@@ -31,6 +31,7 @@ import {
 } from "./testSupport";
 import { parseVideoDatagram } from "./framing";
 import { FEC_HOLD_MS, RTT_SLACK_MS } from "./reassembly";
+import { oldSharpenPreference } from "./transportSwitch";
 
 /** Every runtime a test builds: one left running ticks after the test's `document` is gone. */
 const live: ReturnType<typeof createRuntime>[] = [];
@@ -956,6 +957,19 @@ describe("createWebTransportRuntime", () => {
     expect(snaps[0].fps).toBeCloseTo(3, 6);
     expect(snaps[0].packetsLost).toBe(1);
     rt.destroy();
+  });
+
+  it("hands the presenter each window's client health, and the remembered ?sharpen=old switch (#1449)", async () => {
+    // Seen in an earlier URL of this tab, as the library page's launch leaves it.
+    oldSharpenPreference("?sharpen=old");
+    const clientHealth = vi.fn();
+    const createPresenter = vi.fn(async () => ({ present: () => true, destroy() {}, clientHealth }) as Presenter);
+    const { rt } = setup({ deps: { createPresenter } });
+    rt.start();
+    await vi.waitFor(() => expect(clientHealth).toHaveBeenCalledWith("smooth"), { timeout: 3_000 });
+    expect(createPresenter).toHaveBeenCalledWith(expect.anything(), expect.anything(), { pyrowave: false, oldSharpen: true });
+    rt.destroy();
+    sessionStorage.clear();
   });
 
   it("starts no bench instrument for an ordinary session", async () => {

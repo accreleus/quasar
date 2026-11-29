@@ -28,6 +28,10 @@ own; the two do not move together, and that is deliberate.
 
 - Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page. Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
 
+### Changed
+
+- WebTransport sessions with **Sharpen an upscaled picture** on cost the viewer's GPU much less: the upscale pass takes 5 texture samples per pixel instead of 14, and if the browser still falls behind while it draws (5 of the last 10 seconds reading as slow decoding or uneven presentation), the player turns the pass off until you leave the session view and says so once in the browser console. The setting stays off by default. `?sharpen=old` draws the previous pass, for comparison (#1449).
+
 ### Fixed
 
 - WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream (#1700).

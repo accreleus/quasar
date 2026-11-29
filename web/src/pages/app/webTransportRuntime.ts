@@ -19,6 +19,7 @@ import { fallbackCause, fallbackReason } from "../../webtransport/fallback";
 import { Playout } from "../../webtransport/playout";
 import { createWebGpuPresenter, type Presenter } from "../../webtransport/presenter";
 import { WtTelemetry, type WtTelemetryOptions } from "../../webtransport/telemetry";
+import { oldSharpenPreference } from "../../webtransport/transportSwitch";
 import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../pyrowave/stage";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
@@ -62,7 +63,7 @@ export interface WebTransportRuntimeDeps {
     mintToken(): Promise<WebTransportCoords>;
     pyrowave?: boolean;
   }): MediaTransport;
-  createPresenter(canvas: HTMLCanvasElement, onFatal: (message: string) => void, opts?: { pyrowave?: boolean }): Promise<Presenter | null>;
+  createPresenter(canvas: HTMLCanvasElement, onFatal: (message: string) => void, opts?: { pyrowave?: boolean; oldSharpen?: boolean }): Promise<Presenter | null>;
   decoder?: Pick<DecodeStageOptions, "createDecoder" | "isConfigSupported">;
   audio?: AudioOutDeps;
   mic?: Partial<Omit<MicOutDeps, "send">>;
@@ -402,6 +403,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     const audio = harvestAudio();
     telemetry.setPlayout(playout?.cushion() ?? 0, playout?.arrivalJitterMs() ?? null);
     const snap = telemetry.tick();
+    presenter?.clientHealth?.(snap.clientHealth);
     if (audio?.avOffsetMs != null) {
       // Read by the bench and the hardware pass: how much later than its video the sound is heard.
       cfg.canvas.dataset.avOffsetMs = audio.avOffsetMs.toFixed(1);
@@ -436,7 +438,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           console.warn("presenter:", message);
           fail("gpu_failed", false, undefined, message);
         },
-        { pyrowave: cfg.pyrowave === true },
+        { pyrowave: cfg.pyrowave === true, oldSharpen: oldSharpenPreference() },
       );
     } catch (err) {
       // requestAdapter, requestDevice or configure refused.
