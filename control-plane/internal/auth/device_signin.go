@@ -326,86 +326,147 @@ func (h *Handler) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// pollDeviceSignIn runs the throttle write on its own, then, for an approved
-// row, the issue transaction. Lock order: the user row, then the sign-in row.
+// lockedSignIn is a sign-in row as read after its lock was granted.
+type lockedSignIn struct {
+	signInRow
+	state     string
+	live      bool // expires_at is still ahead, by the clock read after the lock
+	pollable  bool // the poll throttle lets a poll through now
+	interval  int
+	deviceKey string
+}
+
+const (
+	lockByHash     = `SELECT id::text FROM device_sign_ins WHERE device_code_hash = $1 FOR UPDATE`
+	lockByUserCode = `SELECT id::text FROM device_sign_ins WHERE user_code = $1 FOR UPDATE`
+	lockByID       = `SELECT id::text FROM device_sign_ins WHERE id = $1::uuid FOR UPDATE`
+)
+
+// lockSignIn locks one sign-in row (lockSQL is one of the lockBy queries), then
+// reads it in a second statement. Every decision on a row is taken from this read:
+// a statement that waited on the lock answers from its pre-lock snapshot and clock.
+// A caller that also locks the user row takes it first. pgx.ErrNoRows: no such row.
+func lockSignIn(ctx context.Context, tx pgx.Tx, lockSQL, key string) (lockedSignIn, error) {
+	var l lockedSignIn
+	if err := tx.QueryRow(ctx, lockSQL, key).Scan(&l.id); err != nil {
+		return l, err
+	}
+	var userID *string
+	err := tx.QueryRow(ctx, `
+		SELECT state, expires_at > clock_timestamp(),
+		       last_polled_at IS NULL
+		         OR last_polled_at <= clock_timestamp() - make_interval(secs => interval_secs - 1),
+		       interval_secs, user_id::text, device_key, stated_device_name, stated_platform,
+		       host(requested_ip)
+		FROM device_sign_ins WHERE id = $1::uuid
+	`, l.id).Scan(&l.state, &l.live, &l.pollable, &l.interval, &userID, &l.deviceKey,
+		&l.deviceName, &l.platform, &l.requestedIP)
+	if userID != nil {
+		l.userID = *userID
+	}
+	return l, err
+}
+
+// pollDeviceSignIn commits the throttle on its own, then, for an approved row,
+// runs the issue transaction.
 func (s *Service) pollDeviceSignIn(ctx context.Context, hash, userAgent string) (pollResult, error) {
-	var (
-		res       pollResult
-		state     string
-		live      bool
-		userID    *string
-		deviceKey string
-	)
-	err := s.store.pool.QueryRow(ctx, `
-		UPDATE device_sign_ins SET last_polled_at = now()
-		WHERE device_code_hash = $1
-		  AND (last_polled_at IS NULL OR last_polled_at <= now() - make_interval(secs => interval_secs - 1))
-		RETURNING id::text, state, expires_at > now(), user_id::text, device_key,
-		          stated_device_name, stated_platform, host(requested_ip)
-	`, hash).Scan(&res.row.id, &state, &live, &userID, &deviceKey, &res.row.deviceName, &res.row.platform, &res.row.requestedIP)
+	tx, err := s.store.pool.Begin(ctx)
+	if err != nil {
+		return pollResult{}, fmt.Errorf("begin device sign-in poll: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	l, err := lockSignIn(ctx, tx, lockByHash, hash)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return s.store.slowDown(ctx, hash)
+		return pollResult{outcome: pollUnknown}, nil
 	}
 	if err != nil {
-		return res, fmt.Errorf("device sign-in throttle: %w", err)
+		return pollResult{}, fmt.Errorf("device sign-in throttle: %w", err)
+	}
+	res := pollResult{row: l.signInRow}
+	if !l.pollable {
+		// slow_down: +5 s up to 60 s, and nothing else is answered.
+		res.outcome, res.interval = pollSlowDown, l.interval
+		if l.interval < 60 {
+			res.interval += 5
+			if _, err := tx.Exec(ctx, `UPDATE device_sign_ins SET interval_secs = $2 WHERE id = $1::uuid`,
+				l.id, res.interval); err != nil {
+				return pollResult{}, fmt.Errorf("device sign-in slow_down: %w", err)
+			}
+		}
+		return res, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE device_sign_ins SET last_polled_at = clock_timestamp() WHERE id = $1::uuid`,
+		l.id); err != nil {
+		return pollResult{}, fmt.Errorf("device sign-in throttle: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return pollResult{}, fmt.Errorf("commit device sign-in throttle: %w", err)
 	}
 	switch {
-	case state == "pending" && live:
+	case l.state == "pending" && l.live:
 		res.outcome = pollPending
 		return res, nil
-	case state == "denied":
+	case l.state == "denied":
 		res.outcome = pollDenied
 		return res, nil
-	case state != "approved" || !live || userID == nil:
+	case l.state != "approved" || !l.live:
 		res.outcome = pollExpired
 		return res, nil
 	}
-	res.row.userID = *userID
-	return s.issueDeviceSignIn(ctx, res, deviceKey, userAgent)
+	return s.issueDeviceSignIn(ctx, res, userAgent)
 }
 
-// issueDeviceSignIn is the approved → issued transaction; only the poll whose
-// conditional write takes the row mints.
-func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, deviceKey, userAgent string) (pollResult, error) {
+// issueDeviceSignIn is the approved → issued transaction: the user row, then the
+// sign-in row, then the decision. res.row.userID is the approver, fixed once approved.
+func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, userAgent string) (pollResult, error) {
 	tx, err := s.store.pool.Begin(ctx)
 	if err != nil {
 		return res, fmt.Errorf("begin device sign-in issue: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, res.row.userID); err != nil {
+		return res, fmt.Errorf("lock approving user: %w", err)
+	}
 	var u User
 	var disabled bool
 	err = tx.QueryRow(ctx, `
 		SELECT id::text, email, username, role, created_at, disabled_at IS NOT NULL
-		FROM users WHERE id = $1::uuid FOR SHARE
+		FROM users WHERE id = $1::uuid
 	`, res.row.userID).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &disabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		res.outcome = pollExpired
 		return res, nil
 	}
 	if err != nil {
-		return res, fmt.Errorf("lock approving user: %w", err)
+		return res, fmt.Errorf("read approving user: %w", err)
 	}
-	if disabled {
-		if _, err := tx.Exec(ctx, `
-			UPDATE device_sign_ins SET state = 'denied'
-			WHERE id = $1::uuid AND state = 'approved' AND expires_at > clock_timestamp()
-		`, res.row.id); err != nil {
+	l, err := lockSignIn(ctx, tx, lockByID, res.row.id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		res.outcome = pollExpired
+		return res, nil
+	}
+	if err != nil {
+		return res, fmt.Errorf("lock device sign-in: %w", err)
+	}
+	res.row = l.signInRow
+	switch {
+	case l.state == "denied":
+		res.outcome = pollDenied
+		return res, nil
+	case l.state != "approved" || !l.live || l.userID != u.ID:
+		res.outcome = pollExpired
+		return res, nil
+	case disabled:
+		if _, err := tx.Exec(ctx, `UPDATE device_sign_ins SET state = 'denied' WHERE id = $1::uuid`, l.id); err != nil {
 			return res, fmt.Errorf("deny for disabled account: %w", err)
 		}
 		res.outcome = pollDenied
 		return res, tx.Commit(ctx)
 	}
-	ct, err := tx.Exec(ctx, `
-		UPDATE device_sign_ins SET state = 'issued', issued_at = now()
-		WHERE id = $1::uuid AND state = 'approved' AND expires_at > clock_timestamp()
-	`, res.row.id)
-	if err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE device_sign_ins SET state = 'issued', issued_at = clock_timestamp() WHERE id = $1::uuid`,
+		l.id); err != nil {
 		return res, fmt.Errorf("issue device sign-in: %w", err)
-	}
-	if ct.RowsAffected() == 0 {
-		res.outcome = pollExpired
-		return res, nil
 	}
 	var ua *string
 	if userAgent != "" {
@@ -419,7 +480,7 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, deviceK
 		    SET last_seen_at = now(),
 		        user_agent   = COALESCE(EXCLUDED.user_agent, user_devices.user_agent)
 		RETURNING id::text
-	`, u.ID, deviceKey, ua, res.row.deviceName).Scan(&res.deviceID); err != nil {
+	`, u.ID, l.deviceKey, ua, l.deviceName).Scan(&res.deviceID); err != nil {
 		return res, fmt.Errorf("upsert device sign-in device: %w", err)
 	}
 	plaintext, tokenHash, err := generateToken()
@@ -438,30 +499,6 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, deviceK
 	}
 	res.outcome = pollIssued
 	res.token = Token{Plaintext: plaintext, ExpiresAt: expiresAt, User: u}
-	return res, nil
-}
-
-// slowDown answers a poll the throttle refused: +5 s up to 60 s, nothing else read.
-func (s *store) slowDown(ctx context.Context, hash string) (pollResult, error) {
-	res := pollResult{outcome: pollSlowDown}
-	// One statement, so an unknown code costs two in all (the throttle and this).
-	err := s.pool.QueryRow(ctx, `
-		WITH raised AS (
-			UPDATE device_sign_ins SET interval_secs = interval_secs + 5
-			WHERE device_code_hash = $1 AND interval_secs < 60
-			RETURNING interval_secs)
-		SELECT interval_secs FROM raised
-		UNION ALL
-		SELECT interval_secs FROM device_sign_ins
-		WHERE device_code_hash = $1 AND NOT EXISTS (SELECT 1 FROM raised)
-		LIMIT 1
-	`, hash).Scan(&res.interval)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return pollResult{outcome: pollUnknown}, nil
-	}
-	if err != nil {
-		return pollResult{}, fmt.Errorf("device sign-in slow_down: %w", err)
-	}
 	return res, nil
 }
 
@@ -575,7 +612,7 @@ func (h *Handler) handleDeviceDeny(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.deviceUserCodeKO.Release(user.ID)
-	row, err := scanDecided(h.svc.store.pool.QueryRow(r.Context(), decideSQL, code, user.ID, "denied"))
+	row, err := h.svc.store.denyDeviceSignIn(r.Context(), user.ID, code)
 	h.decided(w, r, user.ID, row, err, "device_sign_in.denied")
 }
 
@@ -595,15 +632,34 @@ func (h *Handler) decided(w http.ResponseWriter, r *http.Request, userID string,
 	}
 }
 
-// decideSQL is the user_code's one transition out of pending; $3 is approved or denied.
-const decideSQL = `UPDATE device_sign_ins SET state = $3, user_id = $2::uuid, decided_at = now()
-	WHERE user_code = $1 AND state = 'pending' AND expires_at > clock_timestamp()
-	RETURNING id::text, stated_device_name, stated_platform, host(requested_ip)`
+// decide is the user_code's one transition out of pending, on the locked row.
+// A row that is not pending answers pgx.ErrNoRows, as an unknown code does.
+func decide(ctx context.Context, tx pgx.Tx, code, userID, to string) (signInRow, error) {
+	l, err := lockSignIn(ctx, tx, lockByUserCode, code)
+	if err != nil {
+		return signInRow{}, err
+	}
+	if l.state != "pending" || !l.live {
+		return signInRow{}, pgx.ErrNoRows
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE device_sign_ins SET state = $3, user_id = $2::uuid, decided_at = clock_timestamp()
+		WHERE id = $1::uuid
+	`, l.id, userID, to)
+	return l.signInRow, err
+}
 
-func scanDecided(row pgx.Row) (signInRow, error) {
-	var s signInRow
-	err := row.Scan(&s.id, &s.deviceName, &s.platform, &s.requestedIP)
-	return s, err
+func (s *store) denyDeviceSignIn(ctx context.Context, userID, code string) (signInRow, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return signInRow{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	row, err := decide(ctx, tx, code, userID, "denied")
+	if err != nil {
+		return signInRow{}, err
+	}
+	return row, tx.Commit(ctx)
 }
 
 var errNotFresh = errors.New("session not fresh")
@@ -636,7 +692,7 @@ func (s *store) approveDeviceSignIn(ctx context.Context, userID, tokenHash, code
 	if !fresh {
 		return signInRow{}, errNotFresh
 	}
-	row, err := scanDecided(tx.QueryRow(ctx, decideSQL, code, userID, "approved"))
+	row, err := decide(ctx, tx, code, userID, "approved")
 	if err != nil {
 		return signInRow{}, err
 	}

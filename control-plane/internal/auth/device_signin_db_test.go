@@ -439,7 +439,7 @@ func TestDeviceSignInConcurrentPollsMintOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-gate
-			res, err := e.svc.issueDeviceSignIn(context.Background(), row, "tv-key-1", "")
+			res, err := e.svc.issueDeviceSignIn(context.Background(), row, "")
 			if err != nil {
 				t.Errorf("issue: %v", err)
 			}
@@ -711,7 +711,10 @@ func TestDeviceSignInApproveRacesPasswordChange(t *testing.T) {
 			defer wg.Done()
 			<-gate
 			time.Sleep(time.Duration(rand.IntN(4000)) * time.Microsecond)
-			post(t, e.srv.URL+"/v1/auth/device/approve", map[string]any{"user_code": s.userCode}, tok)
+			r, body := post(t, e.srv.URL+"/v1/auth/device/approve", map[string]any{"user_code": s.userCode}, tok)
+			if r.StatusCode != 204 && r.StatusCode != 401 {
+				t.Errorf("approve during a password change: %d %v; want 204 or 401", r.StatusCode, body)
+			}
 		}()
 		close(gate)
 		wg.Wait()
@@ -748,5 +751,126 @@ func TestDeviceSignInConcurrentMissesBounded(t *testing.T) {
 	wg.Wait()
 	if codes[404] > 5 || codes[404]+codes[429] != n {
 		t.Fatalf("parallel misses: %v; want at most 5 reaching the look-up (404), the rest 429", codes)
+	}
+}
+
+// holdRow locks a sign-in row in its own transaction until release is called;
+// commit=false rolls back, the case where a waiter sees no new row version.
+func (e *deviceEnv) holdRow(uc, sql string) (release func(commit bool)) {
+	e.t.Helper()
+	ctx := context.Background()
+	tx, err := e.pool.Begin(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, sql, strings.ReplaceAll(uc, "-", "")); err != nil {
+		e.t.Fatal(err)
+	}
+	return func(commit bool) {
+		if commit {
+			_ = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+	}
+}
+
+const lockRowSQL = `SELECT 1 FROM device_sign_ins WHERE user_code = $1 FOR UPDATE`
+
+// expireSoon sets expires_at 400 ms ahead; waitPast sleeps until it is behind.
+func (e *deviceEnv) expireSoon(uc string) {
+	e.exec(`UPDATE device_sign_ins SET expires_at = clock_timestamp() + interval '400 milliseconds' WHERE user_code = $1`,
+		strings.ReplaceAll(uc, "-", ""))
+}
+
+func waitPast() { time.Sleep(900 * time.Millisecond) }
+
+// A decision that waited on the row lock past expires_at must find the row expired.
+func TestDeviceSignInApproveAfterDeadlineRefused(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	_, tok := e.user("late", false)
+	for _, path := range []string{"approve", "deny"} {
+		s := e.start()
+		e.expireSoon(s.userCode)
+		release := e.holdRow(s.userCode, lockRowSQL)
+		done := make(chan int)
+		go func() {
+			r, _ := post(t, e.srv.URL+"/v1/auth/device/"+path, map[string]any{"user_code": s.userCode}, tok)
+			done <- r.StatusCode
+		}()
+		waitPast()
+		release(false)
+		if st := <-done; st != 404 || e.state(s.userCode) != "pending" {
+			t.Fatalf("%s that waited past expires_at: %d, state %s; want 404 and the row untouched", path, st, e.state(s.userCode))
+		}
+	}
+}
+
+func TestDeviceSignInIssueAfterDeadlineRefused(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	uid, tok := e.user("lateissue", false)
+	s := e.start()
+	resp, body := e.post("/v1/auth/device/approve", map[string]any{"user_code": s.userCode}, tok)
+	want(t, "approve", resp, body, 204, "")
+	var row pollResult
+	if err := e.pool.QueryRow(context.Background(), `SELECT id::text FROM device_sign_ins WHERE user_code = $1`,
+		strings.ReplaceAll(s.userCode, "-", "")).Scan(&row.row.id); err != nil {
+		t.Fatal(err)
+	}
+	row.row.userID = uid
+	e.expireSoon(s.userCode)
+	release := e.holdRow(s.userCode, lockRowSQL)
+	done := make(chan pollOutcome)
+	go func() {
+		res, err := e.svc.issueDeviceSignIn(context.Background(), row, "")
+		if err != nil {
+			t.Errorf("issue: %v", err)
+		}
+		done <- res.outcome
+	}()
+	waitPast()
+	release(false)
+	if o := <-done; o != pollExpired || e.count(`SELECT count(*) FROM auth_tokens WHERE via_device_sign_in`) != 0 {
+		t.Fatalf("issue that waited past expires_at: outcome %d; want expired and no token", o)
+	}
+}
+
+// An approval past expires_at whose account is now disabled is expired, not denied.
+func TestDeviceSignInDisabledButExpiredIsExpired(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	uid, tok := e.user("disexp", false)
+	s := e.start()
+	resp, body := e.post("/v1/auth/device/approve", map[string]any{"user_code": s.userCode}, tok)
+	want(t, "approve", resp, body, 204, "")
+	e.exec(`UPDATE users SET disabled_at = now() WHERE id = $1::uuid`, uid)
+	e.exec(`UPDATE device_sign_ins SET expires_at = now() - interval '1 second' WHERE user_code = $1`, strings.ReplaceAll(s.userCode, "-", ""))
+	var row pollResult
+	if err := e.pool.QueryRow(context.Background(), `SELECT id::text FROM device_sign_ins WHERE user_code = $1`,
+		strings.ReplaceAll(s.userCode, "-", "")).Scan(&row.row.id); err != nil {
+		t.Fatal(err)
+	}
+	row.row.userID = uid
+	res, err := e.svc.issueDeviceSignIn(context.Background(), row, "")
+	if err != nil || res.outcome != pollExpired || e.state(s.userCode) != "approved" {
+		t.Fatalf("disabled and expired: outcome %d, state %s, %v; want expired with nothing written", res.outcome, e.state(s.userCode), err)
+	}
+}
+
+// A slow_down that waited on a concurrent raise to 60 answers 60, not its snapshot's 55.
+func TestDeviceSignInSlowDownAfterConcurrentRaise(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	s := e.start()
+	e.exec(`UPDATE device_sign_ins SET interval_secs = 55, last_polled_at = now() WHERE device_code_hash = $1`, hashToken(s.deviceCode))
+	release := e.holdRow(s.userCode, `UPDATE device_sign_ins SET interval_secs = 60 WHERE user_code = $1`)
+	done := make(chan map[string]any)
+	go func() {
+		_, body := e.poll(s.deviceCode)
+		done <- body
+	}()
+	time.Sleep(300 * time.Millisecond)
+	release(true)
+	body := <-done
+	if errCode(body) != "slow_down" || body["interval"] != float64(60) {
+		t.Fatalf("slow_down after a concurrent raise: %v; want interval 60", body)
 	}
 }

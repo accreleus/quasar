@@ -102,8 +102,7 @@ func (l *FailureLimiter) ReserveAttempt(key string) bool {
 	if !exists && len(l.entries) >= l.maxEntries && !l.evictOldest() {
 		return false
 	}
-	e.inFlight++
-	e.last = now
+	e.inFlight++ // last is left alone: it dates the failures, which a reservation must not renew
 	l.entries[key] = e
 	l.inFlight++
 	return true
