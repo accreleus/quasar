@@ -660,10 +660,12 @@ describe("DecodeStage", () => {
     const frames: FakeFrame[] = [];
     const keyframes: string[] = [];
     const fatal: string[] = [];
+    const errorTotals: number[] = [];
     const s = new DecodeStage({
       onFrame: (f) => frames.push(f as unknown as FakeFrame),
       requestKeyframe: (r) => keyframes.push(r),
       onFatal: (r) => fatal.push(r),
+      onDecodeError: (n) => errorTotals.push(n),
       createDecoder: (init) => {
         const d = new FakeDecoder(init);
         d.refuseConfigure = opts.refuseConfigure ?? false;
@@ -673,7 +675,7 @@ describe("DecodeStage", () => {
       isConfigSupported: async (c) => ({ supported: true, config: c }),
       now: opts.now ?? (() => 0),
     });
-    return { s, decoders, frames, keyframes, fatal };
+    return { s, decoders, frames, keyframes, fatal, errorTotals };
   }
 
   it("names the H.264 codec from the avcC", () => {
@@ -958,6 +960,54 @@ describe("DecodeStage", () => {
     s.unit(unit(0, 3, true));
     expect(decoders[1].chunks.map((c) => c.type)).toEqual(["key"]);
     expect(frames).toHaveLength(2);
+  });
+
+  it("logs each decoder failure once, with a running count (#1674)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { s, decoders, errorTotals } = stage();
+    s.config(config(0));
+    await flush();
+    s.unit(unit(0, 1, true));
+    decoders[0].fail();
+    decoders[0].fail(); // the same decoder again: neither counted nor restarted
+    await flush();
+    expect(decoders).toHaveLength(2);
+    // decode() throws, then the decoder's error callback reports the same failure.
+    decoders[1].decode = () => {
+      throw new DOMException("closed", "InvalidStateError");
+    };
+    s.unit(unit(0, 2, true));
+    decoders[1].fail();
+    await flush();
+    expect(decoders).toHaveLength(3);
+    expect(warn.mock.calls.map((c) => c[0])).toEqual([
+      "webtransport: video decoder restart (decode_error #1):",
+      "webtransport: video decoder restart (decode_error #2):",
+    ]);
+    expect(errorTotals).toEqual([1, 2]); // the session's wt_decode_errors (amendment 100)
+    warn.mockRestore();
+  });
+
+  it("does not re-arm or count a decoder error after leave(), and still logs it (#1700)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { s, decoders, keyframes, errorTotals } = stage();
+    s.config(config(0));
+    await flush();
+    s.unit(unit(0, 1, true));
+    s.leave(); // PyroWave takes the picture
+    decoders[0].fail();
+    await flush();
+    expect(s.needsKey()).toBe(false);
+    expect(keyframes).toEqual([]);
+    expect(decoders).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain("late video decoder error after leave");
+    expect(errorTotals).toEqual([]);
+    s.config(config(1)); // the picture comes back: a new decoder replaces the closed one
+    await flush();
+    s.unit(unit(1, 2, true));
+    expect(decoders[1].chunks.map((c) => c.type)).toEqual(["key"]);
+    warn.mockRestore();
   });
 
   it(`goes terminal after ${MAX_DECODER_RESTARTS} failures in a row`, async () => {

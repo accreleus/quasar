@@ -18,6 +18,15 @@ members = [
     "crates/gst-pyrowave",
 ]
 
+# Every member opts in with `[lints] workspace = true`. Both are clippy defaults
+# (warn); `deny` keeps them errors without `-D warnings` and if clippy regroups them.
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+let_underscore_future = "deny"
+
+[lints]
+workspace = true
+
 [dependencies]
 # #355: the engine facade, ownership labels and durable-state primitives.
 quasar-runtime = { path = "crates/quasar-runtime" }
@@ -171,6 +180,11 @@ harness = false
 # #149: the production agent runs the release binary (deploy/docker-compose.yml).
 # Debug Rust is 3-10x slower on the hot media/metrics paths and ~5x larger.
 # Dev/test loops (dev.sh build/test, acceptance scripts) stay on debug builds.
+# The WebTransport congestion simulator runs hundreds of minutes-long sessions (#1660), 13x slower
+# unoptimised. Debug assertions and overflow checks stay on.
+[profile.test.package.quasar-node-agent]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
