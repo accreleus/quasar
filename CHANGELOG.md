@@ -26,6 +26,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- Sign in a phone or tablet from your account's devices: the web client shows a QR code for Photon to scan, then the phone that scanned it, and approves it with the 4-digit code the phone shows. A camera that is not Photon lands on `/app/device-pair`, which only says to scan with Photon (amendment 103, #1727).
 - Device sign-in by QR code (control plane): a TV or other device with no keyboard shows a code and a QR link, a signed-in user approves it on their phone, and the device gets a normal, revocable session on that user's account. The device's token never has admin power, and approving needs a sign-in from the last 15 minutes (amendment 102, #1720).
 - A device approval page, `/app/device`, for signing a TV in by QR code: after signing in, you see what the device says it is, the requesting IP and time, and the account it will use, then Approve or Deny. The code comes from the link or is typed (amendment 102, #1720).
 - The session trace's Client lane now plots a WebTransport session's capture-to-present time ("WT capture-to-present ms"), so such a session no longer shows no client latency. It is not glass-to-glass: it starts at encoder output, so capture and encode are not in it, and ends when the frame is handed to the presenter (#1035).

@@ -6,7 +6,7 @@
 // list it can no longer read.
 
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import * as authApi from "../../../api/auth";
 import type { Device } from "../../../api/auth";
 import { ApiError } from "../../../api/client";
@@ -126,6 +126,10 @@ export function AccountDevices() {
           ))}
         </div>
       )}
+
+      <Link className="btn mt4" to="/app/account/devices/pair">
+        Sign in a phone or tablet
+      </Link>
 
       <p className="note mt5">
         Capabilities are measured at sign-in, not advertised by the device. Revoking signs

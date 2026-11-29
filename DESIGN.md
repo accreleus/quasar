@@ -182,6 +182,10 @@ what the device says it is (labelled unverified claims), what the server saw of 
 request and the account it signs into, a `.note.warn`, then Approve (primary) and Deny
 (danger), full width. Styles: `.device-sign-in`, `.device-code` (`styles/login.css`).
 
+The reverse flow (#1727, owner: the same look) uses the same card and styles: "Sign in a
+phone or tablet" from Devices (`/app/account/devices/pair`) and the static
+`/app/device-pair`.
+
 ## Motion and behaviour
 
 - Transitions `.12s`–`.24s ease`. Buttons lift `-.5px` on hover and settle `+.5px` when

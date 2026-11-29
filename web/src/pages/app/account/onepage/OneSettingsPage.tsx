@@ -288,6 +288,9 @@ function DevicesSection() {
       {res.errorMessage && <p className="form-error" role="alert">{res.errorMessage}</p>}
       {group("In use", inUse)}
       {group(`Not used in ${UNUSED_DAYS} days`, unused, true)}
+      <Link className="btn mt4" to="/app/account/devices/pair">
+        Sign in a phone or tablet
+      </Link>
       <p className="muted mt4 os-small">
         Revoking signs that device out at once and ends any session it runs. Capabilities are measured at sign-in.
       </p>
