@@ -5618,7 +5618,9 @@ fn ten_percent_loss_never_grows_the_estimate() {
 /// on its own, no loss) is no outage, no loss and no shortfall. The burst, 73 datagrams after
 /// 5 s of one a frame, goes out at 5 s; the second after it is judged report by report: none
 /// counts a loss, none gives the ABR a reading, the loss bound is never cut and the setpoint
-/// never moves down.
+/// never moves down. The simulated client here has no outage rule (§Loss recovery 5); the
+/// browser's side of #1622 is `web/src/webtransport/reorder.test.ts` ("does not read a keyframe
+/// burst after a quiet scene as an outage").
 #[test]
 fn a_keyframe_burst_after_a_quiet_scene_on_a_reordering_link_moves_nothing() {
     let mut s = reordering(0).with_abr();
