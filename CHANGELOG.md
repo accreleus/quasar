@@ -24,6 +24,8 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+## 0.6.6 — 2026-11-29
+
 ### Upgrading
 - **This release changes the database (migration 0119), so there is no going back below it.** Once applied, an older control plane will not start. For Quasar's own database the way back is a restore of the dump the update takes first (`docs/upgrading.md`, "The one-way migration rule"); on your own database, back up first. Fleet ▸ Releases ▸ Update Quasar waits for live sessions to end before it replaces the control plane (or tick "Update now" to end them), and automatic updates never install a release that changes the database.
 - **Compose and source installs:** node-agent settings already set in `deploy/.env` that did nothing before (the ABR ladder and adaptation knobs, app container hardening, `QUASAR_GOP` and others, 56 in all) take effect at the next recreate. Check `deploy/.env` for stale lines before you update (#1714).
