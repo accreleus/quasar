@@ -228,8 +228,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Poll a device sign-in by device_code (amendment 102). Unauthenticated; on approval returns the login token shape.
-         * @description 200 is the POST /v1/auth/login response shape, with user.role the account's real role; the token is minted at this poll with via_device_sign_in = true (effective role user for every authorization decision: 403 on admin routes, owner access only elsewhere), bound to the device's device_key (LP-SEC-01) and listed in GET /v1/me/devices. Otherwise 400 with error.code authorization_pending (keep polling), slow_down (polled within interval less 1 s; the body carries the interval in force), access_denied (stop; also when the approving account is disabled, which writes denied) or expired_token (stop; also for an unknown or already-used device_code). The throttle write commits on its own; the approval transaction then takes users FOR SHARE, then makes the conditional approved → issued write, then mints (user row before sign-in row, the order approve and the password change use). Served only over TLS (amendment 50). An unknown device_code is charged to a per-address limiter (10, then 1 per 6 s) → 429. See control-api.md §Device sign-in.
+         * Poll a device sign-in by device_code (amendment 102), or a redeemed pairing (amendment 103). Unauthenticated; on approval returns the login token shape.
+         * @description Amendment 103: also accepts the device_code a pairing redeem returned; a pairing that is redeemed answers authorization_pending, approved mints, denied (any reason) answers access_denied, expired/issued answers expired_token. See control-api.md §Reverse QR sign-in, "The phone's poll".
+         *     200 is the POST /v1/auth/login response shape, with user.role the account's real role; the token is minted at this poll with via_device_sign_in = true (effective role user for every authorization decision: 403 on admin routes, owner access only elsewhere), bound to the device's device_key (LP-SEC-01) and listed in GET /v1/me/devices. Otherwise 400 with error.code authorization_pending (keep polling), slow_down (polled within interval less 1 s; the body carries the interval in force), access_denied (stop; also when the approving account is disabled, which writes denied) or expired_token (stop; also for an unknown or already-used device_code). The throttle write commits on its own; the approval transaction then takes users FOR SHARE, then makes the conditional approved → issued write, then mints (user row before sign-in row, the order approve and the password change use). Served only over TLS (amendment 50). An unknown device_code is charged to a per-address limiter (10, then 1 per 6 s) → 429. See control-api.md §Device sign-in.
          */
         post: {
             parameters: {
@@ -425,6 +426,311 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["ReauthenticationRequired"];
                 404: components["responses"]["NotFound"];
+                429: components["responses"]["RateLimited"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/device/pairings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a pairing for the caller's own account and get its first QR secret (amendment 103, accreleus/quasar-protocol#80).
+         * @description Reverse QR sign-in: the signed-in screen shows qr.url as a QR code; a phone redeems it and the owner approves on this screen. Needs a fresh normal session (a bearer token minted in the last 15 minutes and not by a device sign-in), else 403 reauthentication_required. The pairing is bound to the caller and to the starting bearer token; the client keeps a copy of that token in memory for the pairing's life, because the web client shares one token across tabs. No request body; any body is ignored. 409 conflict when PUBLIC_BASE_URL is set and not https. Limits: 5 starts per user then 1 per minute, at most 3 live pairings per user (a soft count) → 429. See control-api.md §Reverse QR sign-in.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Pairing started. */
+                201: {
+                    headers: {
+                        /** @description no-store — the body carries a secret. */
+                        "Cache-Control"?: "no-store";
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            pairing: components["schemas"]["DevicePairing"];
+                            qr: components["schemas"]["DevicePairingQR"];
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["ReauthenticationRequired"];
+                409: components["responses"]["Conflict"];
+                429: components["responses"]["RateLimited"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/device/pairings/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Poll a pairing from the screen that started it (amendment 103).
+         * @description Only the bearer token that started the pairing may call this; any other token, the same user's included, gets 404. state is the effective state: a row in a live state that fails the live predicate (expires_at passed, or the starting token revoked or expired) reads expired. device appears after the redeem and never carries the match code, which the owner reads from the phone and types into approve; contest appears after a second redeem; issued_device_id lets the screen offer Revoke when a contest follows an issue. Limit 120 per user per minute → 429. Never returns the QR secret. See control-api.md §Reverse QR sign-in.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The pairing. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            pairing: components["schemas"]["DevicePairing"];
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                429: components["responses"]["RateLimited"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/device/pairings/{id}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replace a pending pairing's QR secret (amendment 103).
+         * @description Only the bearer token that started the pairing may call this; any other token, the same user's included, gets 404. Only while the pairing is pending and not expired, else 409 conflict; then, if the last secret is under 10 s old, 429 with Retry-After. The previous secret stops redeeming at once. The new secret lives 60 s, capped at the pairing's expires_at.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description A new QR secret. */
+                200: {
+                    headers: {
+                        /** @description no-store — the body carries a secret. */
+                        "Cache-Control"?: "no-store";
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            qr: components["schemas"]["DevicePairingQR"];
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+                429: components["responses"]["RateLimited"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/device/pairings/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve the redeemed device of a pairing, with the match code the phone shows (amendment 103).
+         * @description Only the bearer token that started the pairing may call this; any other token, the same user's included, gets 404. The server compares match_code in constant time. A match moves redeemed → approved. A mismatch is 409 match_code_mismatch with attempts_left; the pairing stays redeemed until the third wrong code, which denies it (match_failed). A malformed code is 400 and not counted. Any other state, or expired, is 409 conflict. Lock order as amendment 102: users FOR SHARE, re-check that the presented token is unrevoked (else 401), then the pairing row FOR UPDATE; compare and write under that lock, attempts_left from the write's RETURNING; a conditional write that takes no row is re-read and answered 409 conflict. The phone's next poll mints the token. Audited as device_pairing.approved.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DevicePairingApproveRequest"];
+                };
+            };
+            responses: {
+                /** @description Approved. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                /** @description match_code_mismatch (with attempts_left), or conflict (the pairing is not redeemed, or has expired). */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DevicePairingMatchError"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/device/pairings/{id}/deny": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deny or cancel a pairing (amendment 103).
+         * @description Only the bearer token that started the pairing may call this; any other token, the same user's included, gets 404. pending, redeemed or approved → denied (denied_reason owner); on pending it is the screen's cancel, on approved it withdraws an approval the phone has not collected. No request body; any body is ignored. Any other state, or expired, is 409 conflict. Audited as device_pairing.denied unless the pairing was pending.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Denied. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/device/redeem": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem a pairing's QR secret from the phone (amendment 103). Unauthenticated; never yields a token by itself.
+         * @description Binds the phone to the pending pairing (pending → redeemed) and returns the phone's device_code and a 4-digit match_code the phone shows and the owner types into approve on the screen. The token comes only from POST /v1/auth/device/token after the owner approves on the screen that started the pairing. A secret that was never issued, was replaced by a refresh, has expired or was already used → 400 expired_token (the same answer for all). A second redeem of a secret whose row was redeemed (redeemed_at set) also contests it: a redeemed or approved one moves to denied (contested) and neither device gets a token; on an ended one it is only recorded. Validation, client version gate and Cache-Control as amendment 102's start. Served only over TLS (amendment 50). The secret is looked up first: a redeem that binds or contests a live pairing is never refused by the limiter. Every other redeem is charged to a per-source limiter (IPv4, or IPv6 /64: 10, then 1 per 6 s) → 429. See control-api.md §Reverse QR sign-in.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DevicePairingRedeemRequest"];
+                };
+            };
+            responses: {
+                /** @description Bound to the pairing; poll POST /v1/auth/device/token with device_code. */
+                200: {
+                    headers: {
+                        /** @description no-store — the body carries a secret. */
+                        "Cache-Control"?: "no-store";
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DevicePairingRedeemResponse"];
+                    };
+                };
+                /** @description expired_token (the secret cannot be used), or validation_failed. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+                /** @description forbidden — the request did not arrive over TLS (amendment 50); show the message to the user. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+                426: components["responses"]["ClientTooOld"];
                 429: components["responses"]["RateLimited"];
             };
         };
@@ -9754,7 +10060,7 @@ export interface components {
         /** @enum {string} */
         SessionState: "pending" | "assigned" | "starting" | "running" | "stopping" | "stopped" | "failed";
         Error: {
-            /** @description e.g. validation_failed, unauthorized, forbidden, not_found, conflict, session_quota_exceeded, home_in_use, home_not_provisioned, parent_app_disabled, profile_ineligible, profile_not_launchable_for_app, no_host_available, capacity_exhausted, host_not_ready, restart_required, stale_revision, unsupported_source, approval_superseded, approval_expired, attempt_conflict, cancel_too_late, retry_exhausted, home_conflict, placement_ineligible, inherited_placement, recovery_uncertain, rate_limited, authorization_pending, slow_down, access_denied, expired_token, reauthentication_required (amendment 102), internal. Open string, not an enum: new codes are additive and an unknown one falls through to a client's generic per-status branch. */
+            /** @description e.g. validation_failed, unauthorized, forbidden, not_found, conflict, session_quota_exceeded, home_in_use, home_not_provisioned, parent_app_disabled, profile_ineligible, profile_not_launchable_for_app, no_host_available, capacity_exhausted, host_not_ready, restart_required, stale_revision, unsupported_source, approval_superseded, approval_expired, attempt_conflict, cancel_too_late, retry_exhausted, home_conflict, placement_ineligible, inherited_placement, recovery_uncertain, rate_limited, authorization_pending, slow_down, access_denied, expired_token, reauthentication_required (amendment 102), match_code_mismatch (amendment 103), internal. Open string, not an enum: new codes are additive and an unknown one falls through to a client's generic per-status branch. */
             code: string;
             message: string;
             /** @description Present on restart_required. */
@@ -9887,6 +10193,95 @@ export interface components {
             requested_at: string;
             /** Format: date-time */
             expires_at: string;
+        };
+        DevicePairingQR: {
+            /**
+             * Format: uri
+             * @description The QR payload. <base> is an https origin with no path (PUBLIC_BASE_URL's scheme, host and port, else https:// + forwarded host or Host); the 256-bit pairing secret rides in the fragment, which no request carries. Example: https://quasar.example.com/app/device-pair#pair=<43 chars>
+             */
+            url: string;
+            /**
+             * Format: date-time
+             * @description When this secret stops redeeming: 60 s after issue, capped at the pairing's expires_at.
+             */
+            expires_at: string;
+        };
+        /** @description A pairing as its starting screen sees it. The device and contest fields are as the phones state them, unverified, and a client labels them so. */
+        DevicePairing: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description Effective state; a live row past expires_at reads expired.
+             * @enum {string}
+             */
+            state: "pending" | "redeemed" | "approved" | "denied" | "expired" | "issued";
+            /** @description The owner, whose account the phone would be signed into. */
+            account_username: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** @description Seconds between screen polls. 2. */
+            interval: number;
+            /** @description Null until a redeem. Never carries the match code. */
+            device: {
+                stated_device_name: string;
+                stated_platform: string;
+                stated_client_version: string | null;
+                /** @description e.g. 198.51.100.23 */
+                requested_ip: string;
+                /** Format: date-time */
+                redeemed_at: string;
+            } | null;
+            /** @description Wrong match codes approve still accepts before it denies the pairing. */
+            match_attempts_left: number;
+            /** @description Null unless a second redeem of the same secret happened. */
+            contest: {
+                stated_device_name: string;
+                stated_platform: string;
+                requested_ip: string;
+                /** Format: date-time */
+                contested_at: string;
+            } | null;
+            /**
+             * Format: uuid
+             * @description The user_devices row the token was bound to, once issued; for a Revoke via DELETE /v1/me/devices/{id}.
+             */
+            issued_device_id: string | null;
+            /** @enum {string|null} */
+            denied_reason: "owner" | "contested" | "match_failed" | "account_disabled" | null;
+        };
+        DevicePairingApproveRequest: {
+            /** @description The 4 digits the redeemed phone shows, typed by the owner. */
+            match_code: string;
+        };
+        /** @description The standard error envelope; on match_code_mismatch, attempts_left is a top-level sibling of error. */
+        DevicePairingMatchError: {
+            error: components["schemas"]["Error"];
+            /** @description Present on match_code_mismatch only; 0 means the pairing is now denied (match_failed). */
+            attempts_left?: number;
+        };
+        DevicePairingRedeemRequest: {
+            /** @description From the QR URL's fragment (pair=). */
+            pairing_secret: string;
+            /** @description As amendment 102's start. */
+            device_key: string;
+            /** @description As the phone states it; unverified. Trimmed; no character of Unicode category Cc, Cf, Zl, Zp, Co or Cn. */
+            device_name: string;
+            /** @description As the phone states it; unverified, e.g. ios. */
+            platform: string;
+            /** @description Optional; strict MAJOR.MINOR.PATCH, else 400; gated against the floor as at login. */
+            client_version?: string;
+            /** @description Optional, as at login (P9-01). */
+            contract_version?: string;
+        };
+        DevicePairingRedeemResponse: {
+            /** @description The phone's secret for POST /v1/auth/device/token; amendment 102's custody rules. */
+            device_code: string;
+            /** @description The phone shows it; the owner types it into approve on the screen that showed the QR code. */
+            match_code: string;
+            /** @description Seconds until the pairing's expires_at. */
+            expires_in: number;
+            /** @description Least seconds between polls. 5. */
+            interval: number;
         };
         DevAgentSessionRequest: {
             /**
