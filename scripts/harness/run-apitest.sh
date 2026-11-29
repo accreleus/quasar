@@ -85,7 +85,7 @@ docker run --rm --network "$NET" \
   -e ADMIN_EMAIL="$ADMIN_EMAIL" -e ADMIN_PASSWORD="$ADMIN_PASS" \
   -e SPEC=/protocol/openapi.yaml \
   -e RESULTS_JSON=/w/results.json \
-  "$GO" sh -c 'go run .'
+  "$GO" sh -c 'go run .; rc=$?; [ ! -f results.json ] || chown --reference=. results.json; exit $rc'
 RC=$?
 set -e
 
