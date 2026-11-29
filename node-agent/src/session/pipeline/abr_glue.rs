@@ -477,10 +477,9 @@ fn report_write_gap(
     }
 }
 
-/// `webtransport::Rate::audio_pacing`: `QUASAR_WT_AUDIO_PACING`, where a bitrate write is free.
-fn audio_pacing(encoder: EncoderChoice) -> bool {
-    crate::session::settings::wt_audio_pacing()
-        && report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
+/// `webtransport::Rate::keyed`: a bitrate write costs `encoder` a keyframe (`report_write_gap`).
+fn keyed(encoder: EncoderChoice) -> bool {
+    !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
 /// Whether `encoder` accepts the live writes a retarget needs (bitrate, plus the
@@ -1689,7 +1688,8 @@ fn feedback_abr_armed(
                 f64::from(setpoint_loop.governor.lock().unwrap().setpoint_kbps())
             }),
             capacity: crate::session::settings::wt_capacity(),
-            audio_pacing: audio_pacing(cfg.encoder),
+            audio_pacing: crate::session::settings::wt_audio_pacing(),
+            keyed: keyed(cfg.encoder),
             retargets: mode != AbrMode::Off,
             // Each client starts afresh: it takes the encoder over (a WebRTC peer that started
             // since owns it until then) and registers new hooks.
@@ -2732,17 +2732,17 @@ mod tests {
         assert_eq!(bitrate(), 11_000, "the queue bound");
     }
 
-    /// #1321 review round 3: legacy's audio pacing runs only where a bitrate write is free; on
-    /// NVENC and VA each write costs a keyframe (`report_write_gap`).
+    /// #1694: legacy paces every encoder, and follows a standing queue down only where a bitrate
+    /// write is free; on NVENC and VA each write costs a keyframe (`report_write_gap`).
     #[test]
-    fn audio_pacing_runs_only_where_a_bitrate_write_is_free() {
+    fn only_nvenc_and_va_are_keyed() {
         for (encoder, want) in [
-            (EncoderChoice::Vulkan, true),
-            (EncoderChoice::Openh264, true),
-            (EncoderChoice::Nvenc, false),
-            (EncoderChoice::Va, false),
+            (EncoderChoice::Vulkan, false),
+            (EncoderChoice::Openh264, false),
+            (EncoderChoice::Nvenc, true),
+            (EncoderChoice::Va, true),
         ] {
-            assert_eq!(audio_pacing(encoder), want, "{encoder:?}");
+            assert_eq!(keyed(encoder), want, "{encoder:?}");
         }
     }
 

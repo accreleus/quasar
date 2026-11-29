@@ -129,10 +129,12 @@ pub(crate) struct Rate {
     pub(crate) setpoint_kbps: Box<dyn Fn() -> f64 + Send + Sync>,
     /// `QUASAR_WT_CAPACITY`: v2, or 0.6.3's sender and reading (`legacy`).
     pub(crate) capacity: crate::session::settings::WtCapacity,
-    /// Legacy paces video and lets the setpoint follow a standing queue (#1321): on with
-    /// `QUASAR_WT_AUDIO_PACING`, and only where a bitrate write is free (no write gap): on NVENC
-    /// and VA each write costs a keyframe, so there legacy stays 0.6.4's sender.
+    /// `QUASAR_WT_AUDIO_PACING`: legacy paces video and lets the setpoint follow a standing queue
+    /// (#1321); off, legacy is 0.6.4's sender.
     pub(crate) audio_pacing: bool,
+    /// A bitrate write costs the session's encoder a keyframe (NVENC, VA): legacy paces with no
+    /// follow-down (`congestion::Estimator::keyed`, #1694).
+    pub(crate) keyed: bool,
     /// False with the ABR off: the estimate is tracked and never written to the encoder,
     /// so nothing would pay for FEC.
     pub(crate) retargets: bool,
@@ -210,6 +212,7 @@ impl<'a> Control<'a> {
         let mut estimator = congestion::Estimator::new(rate.ceiling_kbps, now);
         estimator.legacy = legacy;
         estimator.audio_pacing = rate.audio_pacing;
+        estimator.keyed = rate.keyed;
         estimator.probes = fec && !legacy;
         Self {
             rate,
@@ -324,6 +327,12 @@ impl<'a> Control<'a> {
             );
         }
         let queue = report && self.estimator.follows_queue();
+        // #1694: nothing raises a keyed encoder paced at a standing queue: the link is full, and
+        // the write is a keyframe (sim, 5 Mbit/s: up a step and back down, two writes).
+        let kbps = match self.estimator.keyed_paces() {
+            true => kbps.min((self.rate.setpoint_kbps)() * (1.0 + self.charged)),
+            false => kbps,
+        };
         (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
@@ -1587,6 +1596,9 @@ fn feed(
     video.recovering = control
         .as_ref()
         .is_some_and(|c| !pyrowave && c.estimator.recovering(now));
+    video.keyed = control
+        .as_ref()
+        .is_some_and(|c| !pyrowave && c.estimator.keyed_paces());
     let (room, frame) = video.budget(rates, queued, DATAGRAM_BUFFER, now);
     let log = match pyro {
         Some(rate) if pyrowave => Some(&mut rate.log),
