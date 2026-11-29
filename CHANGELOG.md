@@ -26,7 +26,12 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- The session trace's Client lane now plots a WebTransport session's capture-to-present time ("WT capture-to-present ms"), so such a session no longer shows no client latency. It is not glass-to-glass: it starts at encoder output, so capture and encode are not in it, and ends when the frame is handed to the presenter (#1035).
 - Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page. Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
+
+### Changed
+
+- WebTransport sessions with **Sharpen an upscaled picture** on cost the viewer's GPU much less: the upscale pass takes 5 texture samples per pixel instead of 14, and if the browser still falls behind while it draws (5 of the last 10 seconds reading as slow decoding or uneven presentation), the player turns the pass off until you leave the session view and says so once in the browser console. The setting stays off by default. `?sharpen=old` draws the previous pass, for comparison (#1449).
 
 ### Fixed
 
