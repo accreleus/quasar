@@ -118,6 +118,14 @@ impl Input {
     }
 }
 
+/// Whether a connection takes legacy's sender: `QUASAR_WT_CAPACITY=legacy`, or v2 with no FEC
+/// to probe with (`fec`: the hello offered `xor` and the ABR retargets the encoder). With no
+/// probe, v2's hold climbs back from a lifted cap only after `HOLD` and slowly, 108 s to 1080p
+/// in the simulator where legacy took about 15 (#1675).
+pub(crate) fn capacity_legacy(capacity: crate::session::settings::WtCapacity, fec: bool) -> bool {
+    capacity == crate::session::settings::WtCapacity::Legacy || !fec
+}
+
 /// Where a client's rate estimate goes: the session's ABR, as `rtpgccbwe`'s estimate does on
 /// WebRTC (§Feedback: there is no second bitrate controller).
 pub(crate) struct Rate {
@@ -205,12 +213,19 @@ impl<'a> Control<'a> {
         governor: congestion::Governor,
     ) -> Self {
         let now = std::time::Instant::now();
-        let legacy = rate.capacity == crate::session::settings::WtCapacity::Legacy;
+        let legacy = capacity_legacy(rate.capacity, fec);
+        if legacy && rate.capacity == crate::session::settings::WtCapacity::V2 {
+            tracing::info!(
+                token = "webtransport-capacity-legacy",
+                "WebTransport capacity v2 needs FEC to probe; this connection has none and \
+                 takes legacy's sender"
+            );
+        }
         governor.legacy(legacy);
         let mut estimator = congestion::Estimator::new(rate.ceiling_kbps, now);
         estimator.legacy = legacy;
         estimator.audio_pacing = rate.audio_pacing;
-        estimator.probes = fec && !legacy;
+        estimator.probes = !legacy;
         Self {
             rate,
             estimator,

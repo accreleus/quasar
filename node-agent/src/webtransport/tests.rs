@@ -1747,7 +1747,8 @@ async fn governed_agent(stream: Stream) -> Agent {
     .await
 }
 
-/// A client on the end of `impair`ed path, sending its feedback every 50 ms.
+/// A client on the end of `impair`ed path, sending its feedback every 50 ms. It decodes FEC, as the
+/// web client does: with none, a v2 agent takes legacy's sender (#1675).
 async fn through(
     agent: &mut Agent,
     impair: impl FnMut() -> Option<Duration> + Send + 'static,
@@ -1758,7 +1759,7 @@ async fn through(
         .connect(agent.url.clone())
         .await
         .unwrap();
-    let (session, send, recv, reply) = hello_over(session, TOKEN, json!({"fec": []})).await;
+    let (session, send, recv, reply) = hello_over(session, TOKEN, json!({"fec": ["xor"]})).await;
     assert_eq!(reply["type"], "hello_ack");
     (session, send, recv)
 }
@@ -2432,6 +2433,30 @@ fn rate(retargets: bool) -> Rate {
         observe: Box::new(|_, _, _| {}),
         held: Box::new(|_| {}),
         fec: Box::new(|_| {}),
+    }
+}
+
+/// #1675: v2 with no FEC has no probe to end its hold, so the connection takes legacy's sender;
+/// with FEC it is v2 and probes, and `legacy` is legacy either way.
+#[test]
+fn a_v2_connection_with_no_fec_takes_legacys_sender() {
+    use crate::session::settings::WtCapacity;
+    for (capacity, fec, legacy) in [
+        (WtCapacity::V2, true, false),
+        (WtCapacity::V2, false, true),
+        (WtCapacity::Legacy, true, true),
+        (WtCapacity::Legacy, false, true),
+    ] {
+        let rate = Rate {
+            capacity,
+            ..rate(true)
+        };
+        let c = Control::new(&rate, Arc::default(), fec, Default::default());
+        assert_eq!(
+            (c.estimator.legacy, c.estimator.probes),
+            (legacy, !legacy),
+            "{capacity:?}, FEC {fec}"
+        );
     }
 }
 

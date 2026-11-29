@@ -6971,7 +6971,11 @@ fn an_underfilling_encoder_on_a_policer_still_sets_the_hold() {
 /// A lab row with the lab encoder's keyframes and FEC (`Sim::lab_hw`): 30 s clean, `shape` for
 /// 180 s, then clean again for `after` seconds.
 fn lab_hw_row(legacy: bool, shape: impl Fn(&mut Sim), after: f64) -> Sim {
-    let mut s = Sim::lab_hw(legacy);
+    shaped_row(Sim::lab_hw(legacy), shape, after)
+}
+
+/// `lab_hw_row` from a given `s`.
+fn shaped_row(mut s: Sim, shape: impl Fn(&mut Sim), after: f64) -> Sim {
     s.run(30.0);
     shape(&mut s);
     (s.tokens, s.tokens_at) = (15_000.0, s.t);
@@ -7519,14 +7523,17 @@ fn row(name: &str, s: &Sim, from: f64, to: f64) -> (usize, f64, Option<f64>) {
 
 /// A policer with a bucket of `bucket_s` at `kbps` from 30 s for 180 s (at `first_kbps` for the
 /// first 60 s), then clean for 120 s, under `Sim::lab_hw`, with 300 ms Wi-Fi bursts losing 40 % every
-/// 7 s from 10 s to the end of the shaping when `wifi`; with no FEC, so no probe, when `!fec`.
+/// 7 s from 10 s to the end of the shaping when `wifi`; with no FEC when `!fec` (`no_fec`).
 fn deep_bucket_row(
     mut s: Sim,
     (first_kbps, kbps, bucket_s): (f64, f64, f64),
     wifi: bool,
     fec: bool,
 ) -> Sim {
-    s.est.probes &= fec;
+    if !fec {
+        s = no_fec(s);
+    }
+
     if wifi {
         s.loss_at = Box::new(|t| {
             match (10_000_000..210_000_000).contains(&t) && (t - 10_000_000) % 7_000_000 < 300_000 {
@@ -7548,6 +7555,64 @@ fn deep_bucket_row(
     s
 }
 
+/// `s` as production runs a client with no FEC (`Control::new`): no repairs, and the sender
+/// `super::super::capacity_legacy` picks, legacy's under v2 too (#1675). The ABR keeps its readings:
+/// production builds it before the client's hello.
+fn no_fec(mut s: Sim) -> Sim {
+    use crate::session::settings::WtCapacity;
+    let capacity = if s.est.legacy {
+        WtCapacity::Legacy
+    } else {
+        WtCapacity::V2
+    };
+    let legacy = super::super::capacity_legacy(capacity, false);
+    (s.fec_policy, s.fec_share) = (None, 0.0);
+    (s.est.legacy, s.est.probes) = (legacy, false);
+    s.governor.legacy(legacy);
+    s
+}
+
+/// #1675: a v2 client with no FEC has no probe, and v2's hold then climbs back from a lifted cap only
+/// after `HOLD` and slowly (base 7573a1ec, the 1 MB + Wi-Fi row: back at 1080p 84-110 s after the
+/// clear on 9 of 16 seeds, legacy 0-48). It takes legacy's sender instead. The policer rows of
+/// `deep_bucket_policers_freeze_no_more_than_legacy` and R3/R4 (`lab_hw_row`), all with no FEC, over
+/// `SEEDS`: v2's return to 1080p after the clear and its freezes while shaped are legacy's, p50 and p90
+/// (`Limits`, against legacy on the same seeds), but for 1 s of noise in the return: the ABR keeps v2's
+/// readings.
+#[test]
+fn v2_without_fec_recovers_from_a_lift_as_fast_as_legacy_over_seeds() {
+    let mut limits = Limits::default();
+    let wifi_bucket = |s| deep_bucket_row(s, (5000.0, 5000.0, 1.6), true, false);
+    let rows: [(&str, &(dyn Fn(Sim) -> Sim + Sync)); 3] = [
+        ("1 MB + Wi-Fi", &wifi_bucket),
+        ("R3", &|s| shaped_row(s, shallow, 120.0)),
+        ("R4", &|s| shaped_row(s, policer, 120.0)),
+    ];
+    let p50_p90 = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let at = |tenths: usize| v[(v.len() * tenths).div_ceil(10) - 1];
+        (at(5), at(9))
+    };
+    for (name, row) in rows {
+        // (s after the clear until 1080p for good, 120 never; freezes while shaped)
+        let runs = |legacy: bool| {
+            over_seeds(|k| {
+                let s = row(no_fec(seeded(Sim::lab_hw(legacy), k)));
+                let back = back_after_clear(&s).unwrap_or(120.0);
+                (back, freezes_between(&s, 35.0, 210.0) as f64)
+            })
+        };
+        let (legacy, v2) = (runs(true), runs(false));
+        let back = p50_p90(legacy.iter().map(|r| r.0).collect());
+        let what = format!("{name}, no FEC: s back after the clear, against legacy");
+        limits.at_most(&what, v2.iter().map(|r| r.0), back, (1.0, 1.0));
+        let freezes = p50_p90(legacy.iter().map(|r| r.1).collect());
+        let what = format!("{name}, no FEC: freezes while shaped, against legacy");
+        limits.at_most(&what, v2.iter().map(|r| r.1), freezes, (0.0, 0.0));
+    }
+    limits.check();
+}
+
 /// #1652 (1): Wi-Fi bursts over a 5000 kbit/s policer with a 1 MB bucket (1.6 s). A burst that ended
 /// the hold as "not capacity" let the setpoint climb unheld into the bucket, and the next hold came
 /// only once the bucket had drained (base 8fc7478e: setpoint 5373 at 108 s, 25 freezes, legacy 13):
@@ -7556,54 +7621,33 @@ fn deep_bucket_row(
 /// clean on the bucket's credit and may land the line at up to (0.7225 + 0.139 × 1.95) = 0.993 × it.
 /// Not reproduced at the base: v2 0-2 freezes, legacy 6-8, top line at most 0.90 × the policer, for
 /// 1500-6600 first and 1.7-1.95 s buckets; kept as a guard: no more freezes past the onset's cut than
-/// legacy. Both rows back at 1080p within 30 s of the clear. Seat A A2: with no FEC there is no probe
-/// to prove a release, and the release ends the hold, yet the Wi-Fi row stays under the policer (top
-/// setpoint 1018). Keeping the hold there instead cost 2 freezes and the return to 1080p.
-/// The Wi-Fi row with FEC runs over seeds (`a_deep_bucket_policer_under_wifi_over_seeds`).
+/// legacy. Both rows back at 1080p within 30 s of the clear. The Wi-Fi row with no FEC is legacy's
+/// sender since #1675 (`v2_without_fec_recovers_from_a_lift_as_fast_as_legacy_over_seeds`); with FEC it
+/// runs over seeds (`a_deep_bucket_policer_under_wifi_over_seeds`).
 #[test]
 fn deep_bucket_policers_freeze_no_more_than_legacy() {
-    let mut bad = Vec::new();
-    for (name, first, kbps, bucket_s, wifi, fec) in [
-        (
-            "5000, 1 MB + Wi-Fi, no FEC",
-            5000.0,
-            5000.0,
-            1.6,
-            true,
-            false,
-        ),
-        ("2500 then 6600, 1.95 s", 2500.0, 6600.0, 1.95, false, true),
-    ] {
-        let shape = (first, kbps, bucket_s);
-        let (a, _, a_back) = row(
-            &format!("{name} legacy"),
-            &deep_bucket_row(Sim::lab_hw(true), shape, wifi, fec),
-            35.0,
-            210.0,
-        );
-        let s = deep_bucket_row(Sim::lab_hw(false), shape, wifi, fec);
-        let (n, _, back) = row(&format!("{name} v2"), &s, 35.0, 210.0);
-        let top = s
-            .setpoints
-            .iter()
-            .filter(|p| (40.0..210.0).contains(&p.0))
-            .map(|p| p.1)
-            .max()
-            .unwrap_or(0);
-        eprintln!("  v2 top setpoint 40-210 s {top}, policer {kbps}");
-        // The Wi-Fi rows' freezes are mostly the bursts' own at a low rung, as uncapped (b7f4ce92:
-        // 16, legacy 13).
-        let frozen = if wifi { n > 17 } else { n > a };
-        // With no FEC the hold climbs at `PROBE_PER_S` once `HOLD` has passed (b7f4ce92: back 108 s).
-        let slowest = if fec { 30.0 } else { 120.0 };
-        if frozen || f64::from(top) > kbps || back.is_none_or(|b| b > slowest) {
-            bad.push(format!(
-                "{name}: v2 {n} freezes, top setpoint {top}, back {back:?}; legacy {a} back \
-                 {a_back:?}"
-            ));
-        }
-    }
-    assert!(bad.is_empty(), "{bad:#?}");
+    const POLICER: f64 = 6600.0;
+    let shape = (2500.0, POLICER, 1.95);
+    let (a, _, a_back) = row(
+        "2500 then 6600, 1.95 s legacy",
+        &deep_bucket_row(Sim::lab_hw(true), shape, false, true),
+        35.0,
+        210.0,
+    );
+    let s = deep_bucket_row(Sim::lab_hw(false), shape, false, true);
+    let (n, _, back) = row("2500 then 6600, 1.95 s v2", &s, 35.0, 210.0);
+    let top = s
+        .setpoints
+        .iter()
+        .filter(|p| (40.0..210.0).contains(&p.0))
+        .map(|p| p.1)
+        .max()
+        .unwrap_or(0);
+    eprintln!("  v2 top setpoint 40-210 s {top}, policer {POLICER}");
+    assert!(
+        n <= a && f64::from(top) <= POLICER && back.is_some_and(|b| b <= 30.0),
+        "v2 {n} freezes, top setpoint {top}, back {back:?}; legacy {a} back {a_back:?}"
+    );
 }
 
 /// The `5000, 1 MB + Wi-Fi` row of `deep_bucket_policers_freeze_no_more_than_legacy`, over `SEEDS`
