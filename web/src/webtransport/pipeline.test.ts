@@ -655,7 +655,7 @@ describe("DecodeStage", () => {
     data: bytes(8, frameSeq),
   });
 
-  function stage(opts: { now?: () => number; refuseConfigure?: boolean } = {}) {
+  function stage(opts: { now?: () => number; refuseConfigure?: boolean; isConfigSupported?: (c: VideoDecoderConfig) => Promise<VideoDecoderSupport> } = {}) {
     const decoders: FakeDecoder[] = [];
     const frames: FakeFrame[] = [];
     const keyframes: string[] = [];
@@ -672,7 +672,7 @@ describe("DecodeStage", () => {
         decoders.push(d);
         return d as unknown as VideoDecoder;
       },
-      isConfigSupported: async (c) => ({ supported: true, config: c }),
+      isConfigSupported: opts.isConfigSupported ?? (async (c) => ({ supported: true, config: c })),
       now: opts.now ?? (() => 0),
     });
     return { s, decoders, frames, keyframes, fatal, errorTotals };
@@ -1008,6 +1008,33 @@ describe("DecodeStage", () => {
     expect(decoders[1].chunks.map((c) => c.type)).toEqual(["key"]);
     warn.mockRestore();
   });
+
+  it.each(["is answered unsupported", "is refused by configure()"])(
+    "does not end the session when a configure still in flight at leave() %s (#1702)",
+    async (how) => {
+      let answer = (_supported: boolean) => {};
+      const { s, decoders, fatal, errorTotals } = stage({
+        isConfigSupported: (c) => new Promise((done) => (answer = (supported) => done({ supported, config: c }))),
+      });
+      s.config(config(0));
+      answer(true);
+      await flush();
+      s.config(config(1)); // still checking when PyroWave takes the picture
+      s.leave();
+      decoders[0].refuseConfigure = true;
+      answer(how === "is answered unsupported" ? false : true);
+      await flush();
+      expect(fatal).toEqual([]);
+      expect(errorTotals).toEqual([]); // no decoder failed (amendment 100)
+      expect(decoders[0].configs).toHaveLength(1);
+      expect(decoders[0].state).toBe("closed"); // the void configure does not leak its decoder
+      s.config(config(2)); // the picture comes back
+      answer(true);
+      await flush();
+      s.unit(unit(2, 2, true));
+      expect(decoders[1].chunks.map((c) => c.type)).toEqual(["key"]);
+    },
+  );
 
   it(`goes terminal after ${MAX_DECODER_RESTARTS} failures in a row`, async () => {
     const { s, decoders, fatal } = stage();
