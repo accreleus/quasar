@@ -89,6 +89,11 @@ interface LaneSeries {
   key: string;
   color: string;
   label: string;
+  /** Left out of the caption entirely when the trace has no samples of it. */
+  onlyWithData?: boolean;
+  /** Left out, if it has no samples, when this other key has some: the caption
+   *  is one clipped row, and an empty "max 0" would push the live one off it. */
+  yieldsTo?: string;
 }
 
 interface LaneDef {
@@ -140,6 +145,15 @@ const LANES: LaneDef[] = [
         key: "client.glass_to_glass_ms",
         color: "var(--accent)",
         label: "qualified RVFC capture-to-display ms",
+        yieldsTo: "client.wt_capture_to_present_ms",
+      },
+      // WebTransport only. Not glass-to-glass: capture is stamped at encoder
+      // output, and it ends at present submission.
+      {
+        key: "client.wt_capture_to_present_ms",
+        color: "var(--info)",
+        label: "WT capture-to-present ms",
+        onlyWithData: true,
       },
     ],
     highlightKey: "hitches",
@@ -229,7 +243,11 @@ const LaneChart = memo(function LaneChart({
   const toSvgX = useCallback((ts: number) => ((ts - xMin) / xRange) * width, [xMin, xRange, width]);
 
   const rendered = useMemo<SeriesRender[]>(() => {
-    return laneDef.series.map((s, idx) => {
+    const has = (key: string) => (series[key]?.length ?? 0) > 0;
+    const shown = laneDef.series.filter(
+      (s) => has(s.key) || !(s.onlyWithData || (s.yieldsTo && has(s.yieldsTo))),
+    );
+    return shown.map((s, idx) => {
       const pts = [...(series[s.key] ?? [])]
         .filter((p) => p.ts_unix_ms >= xMin && p.ts_unix_ms <= xMax)
         .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms);
