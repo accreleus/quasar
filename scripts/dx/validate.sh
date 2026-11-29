@@ -154,7 +154,8 @@ build_web() {
     ( cd "$DX_ROOT/web" && npm ci && npm run build )
   else
     dx_info "host node missing/too old — building web/dist in node:22"
-    docker run --rm -v "$DX_ROOT/web":/w -w /w node:22 sh -c 'npm ci && npm run build'
+    # As the invoking user, with the whole repo: the build reads deploy/.
+    docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/h -v "$DX_ROOT":/w -w /w/web node:22 sh -c 'npm ci && npm run build'
   fi
   end=$(date +%s)
   elapsed=$((end - start))

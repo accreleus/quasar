@@ -54,6 +54,9 @@ PG_NET="${PG_NET:-quasar-p3-test}"
 TEST_DATABASE_URL="${TEST_DATABASE_URL:-postgres://postgres:test@quasar-pg3:5432/quasar?sslmode=disable}"
 
 # Common docker-run flags: mount the repo, work from /workspace.
+# The containers run as root over the repo; handback.sh gives what they write back.
+HANDBACK=(bash /workspace/scripts/verify/handback.sh)
+
 # core=0: the container runs as root over the bind-mounted repo, and tests that
 # crash a child on purpose (host_probe::child's `kill -SEGV $$`) otherwise drop a
 # root-owned, mode-0600 `core` into the working tree. git can stat it but not read
@@ -65,7 +68,7 @@ docker_run_args=(--rm --ulimit core=0 -v "$ROOT":/workspace)
 # Run a command inside the container at a given workdir.
 in_container() {
     local workdir="$1"; shift
-    docker run "${docker_run_args[@]}" -w "$workdir" "$IMAGE" "$@"
+    docker run "${docker_run_args[@]}" -w "$workdir" "$IMAGE" "${HANDBACK[@]}" "$@"
 }
 
 # Run a command in the Go toolchain image, from control-plane. A named volume
@@ -82,7 +85,7 @@ in_go_container() {
     # ${extra[@]+...}: an empty array under `set -u` is "unbound" on bash 3.2 (macOS).
     # --ulimit core=0 for the same reason as docker_run_args above.
     docker run --rm --ulimit core=0 ${extra[@]+"${extra[@]}"} -v "$ROOT":/workspace -v quasar-go-mod:/go/pkg/mod \
-        -e GOFLAGS=-buildvcs=false -w /workspace/control-plane "$GO_IMAGE" "$@"
+        -e GOFLAGS=-buildvcs=false -w /workspace/control-plane "$GO_IMAGE" "${HANDBACK[@]}" "$@"
 }
 
 cmd="${1:-}"; shift || true
@@ -171,10 +174,10 @@ case "$cmd" in
         fi
         # Use -it so Ctrl-C reaches long-running servers.
         docker run -it "${docker_run_args[@]}" -w /workspace "$IMAGE" \
-            bash "/workspace/$script" "$@"
+            "${HANDBACK[@]}" bash "/workspace/$script" "$@"
         ;;
     shell)
-        docker run -it "${docker_run_args[@]}" -w /workspace "$IMAGE" bash
+        docker run -it "${docker_run_args[@]}" -w /workspace "$IMAGE" "${HANDBACK[@]}" bash
         ;;
     ""|-h|--help|help)
         sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
