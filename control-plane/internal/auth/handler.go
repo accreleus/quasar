@@ -59,6 +59,11 @@ type Handler struct {
 	deviceStart      *loginLimiter
 	devicePollMiss   *loginLimiter
 	deviceUserCodeKO *ratelimit.FailureLimiter
+
+	// Reverse QR sign-in (amendment 103): control-api.md §Reverse QR sign-in "Rate limits".
+	pairingStart *loginLimiter
+	pairingPoll  *loginLimiter
+	redeemMiss   *loginLimiter
 }
 
 // NewHandler builds the auth HTTP handler.
@@ -74,6 +79,10 @@ func NewHandler(svc *Service, auditors ...audit.Recorder) *Handler {
 		deviceStart:      newLoginLimiter(5, deviceStartRefill),
 		devicePollMiss:   newLoginLimiter(10, devicePollMissRefill),
 		deviceUserCodeKO: ratelimit.NewFailureLimiter(5, deviceUserCodeWindow, 4096),
+
+		pairingStart: newLoginLimiter(5, pairingStartRefill),
+		pairingPoll:  newLoginLimiter(120, pairingPollRefill),
+		redeemMiss:   newLoginLimiter(10, redeemMissRefill),
 	}
 	if len(auditors) > 0 {
 		h.auditor = auditors[0]
@@ -161,6 +170,15 @@ func (h *Handler) Register(mux httpx.Router) {
 	mux.Handle("POST /v1/auth/device/lookup", fresh(h.handleDeviceLookup))
 	mux.Handle("POST /v1/auth/device/approve", fresh(h.handleDeviceApprove))
 	mux.Handle("POST /v1/auth/device/deny", fresh(h.handleDeviceDeny))
+
+	// Reverse QR sign-in (amendment 103): start needs a fresh session; the other four
+	// accept only the starting token (the store answers 404 to any other). Redeem is public.
+	mux.Handle("POST /v1/auth/device/pairings", fresh(h.handlePairingStart))
+	mux.Handle("GET /v1/auth/device/pairings/{id}", h.RequireAuth(http.HandlerFunc(h.handlePairingGet)))
+	mux.Handle("POST /v1/auth/device/pairings/{id}/refresh", h.RequireAuth(http.HandlerFunc(h.handlePairingRefresh)))
+	mux.Handle("POST /v1/auth/device/pairings/{id}/approve", h.RequireAuth(http.HandlerFunc(h.handlePairingApprove)))
+	mux.Handle("POST /v1/auth/device/pairings/{id}/deny", h.RequireAuth(http.HandlerFunc(h.handlePairingDeny)))
+	mux.HandleFunc("POST /v1/auth/device/redeem", h.handleDeviceRedeem)
 }
 
 // --- DTOs (exact shapes from control-api.md) ---------------------------------
