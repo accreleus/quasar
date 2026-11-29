@@ -1135,11 +1135,22 @@ impl Sim {
                 let unbounded = self.unbounded && !legacy;
                 abr.set_share(if unbounded { 0.0 } else { self.fec_share }, at);
                 abr.set_queue_bound(self.est.follows_queue());
-                let kbps = match self.est.keyed_paces() {
+                // `Control::keyed_encoder`, before the estimate and after it.
+                let keyed = legacy && self.est.keyed;
+                let encoder = |abr: &crate::session::abr::Governor, fec: f64| {
+                    Some(f64::from(abr.setpoint_kbps()) * (1.0 + fec))
+                };
+                if keyed {
+                    self.est.encoder_kbps = encoder(abr, self.fec_share);
+                }
+                let kbps = match self.est.keyed_queue_stands() {
                     true => kbps.min(f64::from(abr.setpoint_kbps()) * (1.0 + self.fec_share)),
                     false => kbps,
                 };
                 abr.observe(abr_estimate(kbps, self.fec_share), at);
+                if keyed {
+                    self.est.encoder_kbps = encoder(abr, self.fec_share);
+                }
             }
             if self.write_keys && self.abr.as_ref().map(|a| a.setpoint_kbps()) != written {
                 self.key_asked = true;
@@ -4426,6 +4437,66 @@ fn a_keyframe_held_while_recovering_is_not_paced() {
     assert_eq!(queue(true, true), usize::MAX, "a keyframe recovering");
     assert!(queue(true, false) < 40 * SIZE, "a keyframe otherwise");
     assert!(queue(false, true) < 40 * SIZE, "a P-frame recovering");
+}
+
+/// #1694 review: a keyed encoder's keyframe goes unpaced by its deadline (queued + 150 ms) at the
+/// pace, counting what is held ahead of it, and stays unpaced until it has drained. 5 Mbit/s
+/// (781 KB/s at the pace): 19.5 KB of older video and a 135 KB keyframe take 198 ms; with 116 KB of
+/// it left (148 ms), it was paced again. A 116 KB keyframe queued 90 ms ago takes 148 ms more: 238.
+#[test]
+fn a_keyed_keyframe_goes_unpaced_by_its_deadline_until_it_drains() {
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let push = |video: &mut VideoQueue, n: u32, queued_at: Instant, keyframe: bool| {
+        for _ in 0..n {
+            let h = Held {
+                queued_at,
+                keyframe,
+                ..held(video.next_seq())
+            };
+            video.push(h, BUFFER);
+        }
+    };
+    let keyed = || VideoQueue {
+        keyed: true,
+        ..Default::default()
+    };
+    let mut video = keyed();
+    push(&mut video, 17, t0 - Duration::from_millis(16), false);
+    push(&mut video, 118, t0, true);
+    assert_eq!(video.pace(Some(5000), t0), usize::MAX, "198 ms: not paced");
+    let mut wire = Vec::new();
+    video.feed(34 * SIZE, 0, (t0, Duration::MAX), None, |h| {
+        quic(&mut wire, h)
+    });
+    assert_eq!(video.bytes(), 101 * SIZE);
+    assert_eq!(
+        video.pace(Some(5000), ms(1)),
+        usize::MAX,
+        "116 KB left: not paced"
+    );
+    video.feed(usize::MAX, 0, (ms(1), Duration::MAX), None, |h| {
+        quic(&mut wire, h)
+    });
+    push(&mut video, 40, ms(20), true);
+    assert!(
+        video.pace(Some(5000), ms(20)) < usize::MAX,
+        "the next one drains in 59 ms"
+    );
+
+    let mut fresh = keyed();
+    push(&mut fresh, 101, t0, true);
+    assert!(
+        fresh.pace(Some(5000), t0) < usize::MAX,
+        "148 ms from its queueing: paced"
+    );
+    let mut aged = keyed();
+    push(&mut aged, 101, t0, true);
+    assert_eq!(
+        aged.pace(Some(5000), ms(90)),
+        usize::MAX,
+        "90 + 148 ms: not paced"
+    );
 }
 
 /// #1496 review A M1: the rates `feed` uses. The pacer holds video to the governed rate, never
@@ -8098,7 +8169,59 @@ fn control_feeds_legacys_queue_bound_only_with_audio_pacing() {
             pacing && !keyed,
             "pacing {pacing} keyed {keyed}"
         );
+        // #1694 review: the queue stood and stands no more (a cap lifted, the estimate still at
+        // its delay bound): the estimate reaches the ABR whole, so the setpoint can climb.
+        c.estimator.encoder_kbps = Some(5000.0);
+        c.estimator.queue_standing = false;
+        seen.lock().unwrap().clear();
+        c.feed(6000.0, true);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(6000.0, false)],
+            "pacing {pacing} keyed {keyed}"
+        );
     }
+}
+
+/// #1694 review: a keyed encoder's pace gate reads this report's FEC charge. A 4000 kbit/s estimate
+/// and a 4900 setpoint fit 1.25 × the estimate (5000) with no FEC; the report that brings 5 % FEC
+/// makes it 5145, over the pace, and it is not paced.
+#[test]
+fn a_keyed_pace_gate_reads_this_reports_fec_charge() {
+    use crate::session::settings::WtCapacity;
+    use std::sync::{Arc, OnceLock};
+    let rate = super::super::Rate {
+        measured: Box::new(|_| {}),
+        ceiling_kbps: CEILING,
+        floor_kbps: Box::new(|| 1000.0),
+        setpoint_kbps: Box::new(|| 4900.0),
+        capacity: WtCapacity::Legacy,
+        audio_pacing: true,
+        keyed: true,
+        retargets: true,
+        start: Box::new(|| {}),
+        owns: Box::new(|| false),
+        displaced: Box::new(|| {}),
+        observe: Box::new(|_, _, _| {}),
+        held: Box::new(|_| {}),
+        fec: Box::new(|_| {}),
+    };
+    let governor = Governor::default();
+    governor.govern(4000.0);
+    let mut c = super::super::Control::new(&rate, Arc::new(OnceLock::new()), true, governor);
+    c.estimator.resume_at(4000.0);
+    (c.estimator.queue_standing, c.estimator.queue_stood) = (true, true);
+    // What `Control::feedback` set before the estimate: the setpoint at the last report's charge.
+    c.estimator.encoder_kbps = Some(4900.0);
+    assert!(c.estimator.keyed_paces(), "paced at no FEC");
+    c.fec.as_mut().unwrap().observe(0.01, Instant::now());
+    c.feed(4000.0, true);
+    assert_eq!(c.charged, 0.05);
+    assert!(
+        !c.estimator.keyed_paces(),
+        "paced at {:?}",
+        c.estimator.encoder_kbps
+    );
 }
 
 /// CAP: the lab's `tbf rate 5mbit burst 15kb latency 500ms` behind a 20 ms delay, for 60 s.
@@ -8699,14 +8822,13 @@ fn keyed_row(kbps: Option<f64>, pacing: bool, k: u64) -> [u64; 4] {
 }
 
 /// #1694: the #1321 audio rows on NVENC and VA, where a bitrate write costs a keyframe, so legacy
-/// paces with no follow-down and nothing raises the setpoint while it paces. Over `SEEDS` at 5 and
-/// 2 Mbit/s, and either side of 2 (1.8 is 360p, whose 10.7-frame keyframe sits 8 ms from the client's
-/// freeze line unpaced, so `KEYED_KEY_MAX_WAIT` lets most of them go unpaced), against the 0.6.4
-/// sender these encoders kept through 0.6.6: no more setpoint writes and no more freezes over the
-/// row, forced keyframes at most one a run more (the stall guard in a cap's first seconds, where
-/// that sender has 2-7 a run), and at 5 and 2 Mbit/s audio's p99 at the median seed under half
-/// that sender's (#1694 lab, VA: 324-352 underruns a minute at 5 Mbit/s). 0.6.4: 98 and
-/// 124 ms; paced 33 and 49, clean 2-12 (6 at the median seed).
+/// paces with no follow-down and nothing raises the setpoint while the queue it paces at stands.
+/// Over `SEEDS`, against the 0.6.4 sender these encoders kept through 0.6.6 (#1694 lab, VA: 324-352
+/// underruns a minute at 5 Mbit/s): at 5 and 2 Mbit/s audio's p99 at the median seed within 40 ms of
+/// the clean link's (#1321); at 5 Mbit/s seeds 7 and 15, whose onset write pacing once delayed, no
+/// later than that sender's; at 5, 2, 1.8 (360p, whose 10.7-frame keyframe sits 8 ms from the
+/// client's freeze line unpaced) and 2.2 Mbit/s no seed with more setpoint writes, and no more
+/// forced keyframes or freezes over the row.
 #[test]
 fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
     let clean = over_seeds(|k| keyed_row(None, true, k)[0]);
@@ -8714,6 +8836,7 @@ fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
         v.sort_unstable();
         v[v.len() / 2]
     };
+    let limit = median(clean.clone()) + 40;
     let mut bad = Vec::new();
     for kbps in [5000.0, 2000.0, 1800.0, 2200.0] {
         let rows = over_seeds(|k| {
@@ -8730,6 +8853,15 @@ fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
             for i in 0..4 {
                 (old[i], new[i]) = (old[i] + off[i], new[i] + on[i]);
             }
+            if on[3] > off[3] {
+                bad.push(format!("{kbps} seed {k}: writes {} over {}", on[3], off[3]));
+            }
+            if kbps == 5000.0 && [7, 15].contains(&k) && on[0] > off[0] {
+                bad.push(format!(
+                    "5000 seed {k}: p99 {} over the 0.6.4 sender's {}",
+                    on[0], off[0]
+                ));
+            }
         }
         let p99 = |paced: bool| {
             median(
@@ -8741,15 +8873,49 @@ fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
         let (was, now) = (p99(false), p99(true));
         eprintln!(
             "keyed {kbps} SEEDS [_, forced keys, freezes, writes] 0.6.4 {old:?} paced {new:?}; \
-             p99 at the median seed {was} -> {now} ms, clean {}",
-            median(clean.clone())
+             p99 at the median seed {was} -> {now} ms, limit {limit}"
         );
-        if new[3] > old[3] || new[2] > old[2] || new[1] > old[1] + SEEDS.end {
+        if new[1] > old[1] || new[2] > old[2] {
             bad.push(format!("{kbps}: 0.6.4 {old:?} paced {new:?}"));
         }
-        if kbps != 1800.0 && kbps != 2200.0 && now * 2 > was {
-            bad.push(format!("{kbps}: p99 at the median seed {was} -> {now} ms"));
+        if [5000.0, 2000.0].contains(&kbps) && now > limit {
+            bad.push(format!(
+                "{kbps}: p99 at the median seed {now} ms over {limit}"
+            ));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694 review: a 5 Mbit/s cap from 30 s to 120 s, then the clean link, on NVENC and VA. The queue
+/// stood under the cap; once it lifts the setpoint climbs back to 0.95 × the ceiling within 15 s on
+/// every seed, as the 0.6.4 sender does (8.4-13.5 s; paced 8.0-14.1).
+#[test]
+fn keyed_setpoint_climbs_back_after_a_cap_lifts() {
+    let back = |pacing: bool, k: u64| {
+        let mut s = seeded(Sim::lab_keyed(true), k);
+        s.est.audio_pacing = pacing;
+        s.run(30.0);
+        s.cap_kbps = 5000.0;
+        s.queue_bytes = 1_250_000.0;
+        s.extra_us = Box::new(|_| 20_000);
+        (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        s.run(90.0);
+        s.clear();
+        s.extra_us = Box::new(|_| 0);
+        s.run(120.0);
+        let at = s
+            .setpoints
+            .iter()
+            .find(|&&(t, sp)| t >= 120.0 && f64::from(sp) >= 0.95 * CEILING);
+        at.map_or(f64::INFINITY, |&(t, _)| t - 120.0)
+    };
+    let rows = over_seeds(|k| (back(false, k), back(true, k)));
+    eprintln!("keyed lift: s to 0.95 × the ceiling (0.6.4, paced) {rows:?}");
+    let late: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.0.max(r.1) > 15.0)
+        .collect();
+    assert!(late.is_empty(), "not back within 15 s: {late:?}");
 }

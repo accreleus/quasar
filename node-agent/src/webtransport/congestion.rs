@@ -1141,6 +1141,14 @@ impl Estimator {
         self.keyed && self.legacy_queue()
     }
 
+    /// [`Self::keyed_paces`] and the queue stands now: the ABR is fed no estimate over what the
+    /// encoder sends. Not on `queue_stood` alone, which outlasts a cap that lifted while the estimate
+    /// stays at its delay bound: there the setpoint held 4.5 Mbit/s through 120 s of clean feedback
+    /// with the estimate at 6.76 (#1694 review).
+    pub(crate) fn keyed_queue_stands(&self) -> bool {
+        self.keyed_paces() && self.queue_standing
+    }
+
     /// `VideoQueue::on_hold`: [`Self::drop_held`], or legacy pacing ([`Self::legacy_queue`]). At a
     /// deep rung a keyframe (10.7 frames at 360p) takes 143 ms at the pace, over `PACE_MAX_WAIT`,
     /// so it went into the link's queue unpaced, or not, by the phase of what was held (sim,
@@ -3234,8 +3242,8 @@ const PACE_MAX_WAIT: Duration = Duration::from_millis(100);
 /// source over the pace) still goes after `PACE_MAX_WAIT`. Under the NACK hold
 /// (`retransmit::WINDOW`, 250 ms), or held video expires instead of draining.
 const PACE_MAX_WAIT_HELD: Duration = Duration::from_millis(200);
-/// `VideoQueue::keyed`: a keyframe held behind more than the pace drains in this long goes at QUIC's
-/// own pace: the client's freeze margin over a frame interval (`isFreeze`). The setpoint of an
+/// `VideoQueue::keyed`: a keyframe the pace cannot let go this long after it was queued goes at
+/// QUIC's own pace: the client's freeze margin over a frame interval (`isFreeze`). The setpoint of an
 /// encoder whose bitrate write costs a keyframe stays inside the deadband over the estimate, and
 /// paced under it a 360p keyframe (10.7 frames) crossed the freeze line once a second (sim, 1.8
 /// Mbit/s: 154-206 freezes a run on 7 seeds of 16, unpaced 1-2).
@@ -3290,8 +3298,11 @@ pub(crate) struct VideoQueue {
     /// Paced at the encoder's rate, the one asked after a Wi-Fi burst waited 85-150 ms (#1652).
     pub(crate) recovering: bool,
     /// Legacy paces an encoder whose bitrate write costs a keyframe ([`Estimator::keyed_paces`]): a
-    /// held keyframe the pace cannot drain within `KEYED_KEY_MAX_WAIT` is not paced.
+    /// held keyframe the pace cannot let go within `KEYED_KEY_MAX_WAIT` of its queueing is not
+    /// paced ([`Self::key_escapes`]).
     pub(crate) keyed: bool,
+    /// The keyframe (its `queued_at`) `keyed` let go unpaced: it stays so until it has drained.
+    key_escape: Option<Instant>,
     /// Video was dropped as stale with no keyframe held: units are skipped to the next one
     /// ([`Self::orphaned`]).
     orphaned: bool,
@@ -3355,14 +3366,12 @@ impl VideoQueue {
             }
         }
         self.paced_kbps = kbps;
+        let escape = self.key_escapes(kbps, now);
         // Not a `nack` answer: those go ahead of older video (`push`).
         // What the pace drains in `PACE_MAX_WAIT_HELD` waits that long; more cannot drain in time.
-        let drains_in = |wait: Duration| {
-            kbps.is_some_and(|k| {
-                self.bytes as f64 <= k as f64 * PACE_GAIN / 8.0 * wait.as_millis() as f64
-            })
-        };
-        let drains = drains_in(PACE_MAX_WAIT_HELD);
+        let drains = kbps.is_some_and(|k| {
+            self.bytes as f64 <= k as f64 * PACE_GAIN / 8.0 * PACE_MAX_WAIT_HELD.as_millis() as f64
+        });
         let wait = match self.on_hold && drains {
             true => PACE_MAX_WAIT_HELD,
             false => PACE_MAX_WAIT,
@@ -3372,8 +3381,8 @@ impl VideoQueue {
             .iter()
             .find(|h| !h.resend)
             .is_some_and(|h| now.saturating_duration_since(h.queued_at) >= wait)
-            || (self.recovering || self.keyed && !drains_in(KEYED_KEY_MAX_WAIT))
-                && self.held.iter().any(|h| h.keyframe && !h.resend);
+            || self.recovering && self.held.iter().any(|h| h.keyframe && !h.resend)
+            || escape;
         let Some(kbps) = kbps.filter(|_| !stale) else {
             self.counted = None;
             return usize::MAX;
@@ -3387,6 +3396,35 @@ impl VideoQueue {
         .min(burst);
         self.counted = Some(now);
         self.tokens as usize
+    }
+
+    /// `keyed`: the first held keyframe goes unpaced when the pace at `kbps` would let its last
+    /// datagram go, after everything ahead of it, later than `KEYED_KEY_MAX_WAIT` after it was
+    /// queued; once let go, until it has drained (`key_escape`).
+    fn key_escapes(&mut self, kbps: Option<u64>, now: Instant) -> bool {
+        let key = self
+            .held
+            .iter()
+            .find(|h| h.keyframe && !h.resend)
+            .map(|h| h.queued_at);
+        let (true, Some(key), Some(kbps)) = (self.keyed, key, kbps) else {
+            self.key_escape = None;
+            return false;
+        };
+        if self.key_escape == Some(key) {
+            return true;
+        }
+        let (mut ahead, mut through) = (0, 0);
+        for h in &self.held {
+            ahead += h.datagram.len();
+            if h.keyframe && !h.resend && h.queued_at == key {
+                through = ahead;
+            }
+        }
+        let drain = Duration::from_secs_f64(through as f64 / (kbps as f64 * PACE_GAIN * 125.0));
+        let escapes = now + drain > key + KEYED_KEY_MAX_WAIT;
+        self.key_escape = escapes.then_some(key);
+        escapes
     }
 
     /// What `feed` may hand QUIC now: `(room, frame)`. `room` is the bytes of QUIC's queue

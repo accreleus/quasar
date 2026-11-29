@@ -327,9 +327,12 @@ impl<'a> Control<'a> {
             );
         }
         let queue = report && self.estimator.follows_queue();
-        // #1694: nothing raises a keyed encoder paced at a standing queue: the link is full, and
-        // the write is a keyframe (sim, 5 Mbit/s: up a step and back down, two writes).
-        let kbps = match self.estimator.keyed_paces() {
+        // #1694: a keyed encoder's pace gate reads what it sends at this report's charge, not the
+        // last one's (`congestion::Estimator::legacy_queue`).
+        self.keyed_encoder();
+        // Nothing raises a keyed encoder while the queue it is paced at stands: the link is full,
+        // and the write is a keyframe (sim, 5 Mbit/s: up a step and back down, two writes).
+        let kbps = match self.estimator.keyed_queue_stands() {
             true => kbps.min((self.rate.setpoint_kbps)() * (1.0 + self.charged)),
             false => kbps,
         };
@@ -338,6 +341,15 @@ impl<'a> Control<'a> {
             self.charged,
             queue,
         );
+        self.keyed_encoder();
+    }
+
+    /// Legacy on a keyed encoder: `congestion::Estimator::encoder_kbps` from the setpoint and the
+    /// charge now. Elsewhere it is set at each report, before the estimate, for v2's hold.
+    fn keyed_encoder(&mut self) {
+        if self.estimator.legacy && self.estimator.keyed {
+            self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+        }
     }
 
     /// The repair datagrams that follow one frame's video datagrams. A PyroWave frame gets
