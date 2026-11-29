@@ -128,12 +128,17 @@ func (s *store) getCredentialsByID(ctx context.Context, id string) (credentials,
 	return c, nil
 }
 
-// updatePasswordHash rotates a user's stored password hash (CP-01), only while it
-// is still verifiedHash: a hash replaced since the caller verified it (a bootstrap
-// promotion, a concurrent change) returns ErrInvalidCredentials. Existing bearer
-// tokens are intentionally left intact — the session survives the change.
-func (s *store) updatePasswordHash(ctx context.Context, id, verifiedHash, passwordHash string) error {
-	ct, err := s.pool.Exec(ctx, `
+// rotatePassword rotates a user's stored password hash (CP-01), only while it is
+// still verifiedHash (else ErrInvalidCredentials), then revokes every token and
+// expires every approved device sign-in, in one transaction. The UPDATE users
+// comes first: the user row before the sign-in row (control-api.md §Device sign-in).
+func (s *store) rotatePassword(ctx context.Context, id, verifiedHash, passwordHash string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin password change: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	ct, err := tx.Exec(ctx, `
 		UPDATE users SET password_hash = $3, updated_at = now()
 		WHERE id::text = $1 AND password_hash = $2
 	`, id, verifiedHash, passwordHash)
@@ -143,7 +148,19 @@ func (s *store) updatePasswordHash(ctx context.Context, id, verifiedHash, passwo
 	if ct.RowsAffected() == 0 {
 		return ErrInvalidCredentials
 	}
-	return nil
+	if _, err := tx.Exec(ctx, `
+		UPDATE auth_tokens SET revoked_at = now()
+		WHERE user_id::text = $1 AND revoked_at IS NULL
+	`, id); err != nil {
+		return fmt.Errorf("revoke all user tokens: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE device_sign_ins SET state = 'expired'
+		WHERE user_id = $1::uuid AND state = 'approved'
+	`, id); err != nil {
+		return fmt.Errorf("expire approved device sign-ins: %w", err)
+	}
+	return tx.Commit(ctx)
 }
 
 // createToken stores the hash of a freshly minted bearer token. deviceID, when
@@ -228,46 +245,65 @@ func (s *store) createUserTx(ctx context.Context, tx pgx.Tx, email, username, pa
 // ~70x the next-largest query).
 const lastUsedAtThrottle = 60 * time.Second
 
+// tokenFacts are the facts about a bearer token that authorization reads.
+type tokenFacts struct {
+	hash     string
+	deviceID string // "" when unbound (pre-0020 or no device_key)
+	// viaDeviceSignIn: minted by a device sign-in poll; effective role user.
+	viaDeviceSignIn bool
+	// fresh: minted no more than 15 minutes ago by the database clock.
+	fresh    bool
+	realRole string
+}
+
 // authenticate validates a token hash and returns the owning user plus the
-// token's bound device id ("" when unbound — pre-0020 or no device_key). Every
+// token's facts. Every
 // invalid case (missing, revoked, expired, user disabled) is ErrUserNotFound;
 // the caller maps it to 401 without distinction. last_used_at is touched only
 // when NULL or older than lastUsedAtThrottle (#421), so the common case is one
 // round trip.
-func (s *store) authenticate(ctx context.Context, tokenHash string) (User, string, error) {
+func (s *store) authenticate(ctx context.Context, tokenHash string) (User, tokenFacts, error) {
 	var u User
 	var deviceID *string
 	var lastUsedAt *time.Time
+	f := tokenFacts{hash: tokenHash}
 	err := s.pool.QueryRow(ctx, `
 		SELECT u.id::text, u.email, u.username, u.role, u.created_at,
-		       t.device_id::text, t.last_used_at
+		       t.device_id::text, t.last_used_at, t.via_device_sign_in,
+		       t.created_at > now() - interval '15 minutes'
 		FROM auth_tokens t
 		JOIN users u ON t.user_id = u.id
 		WHERE t.token_hash = $1
 		  AND t.revoked_at IS NULL
 		  AND t.expires_at > now()
 		  AND u.disabled_at IS NULL
-	`, tokenHash).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &deviceID, &lastUsedAt)
+	`, tokenHash).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &deviceID, &lastUsedAt,
+		&f.viaDeviceSignIn, &f.fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return User{}, "", ErrUserNotFound
+		return User{}, tokenFacts{}, ErrUserNotFound
 	}
 	if err != nil {
-		return User{}, "", fmt.Errorf("authenticate token: %w", err)
+		return User{}, tokenFacts{}, fmt.Errorf("authenticate token: %w", err)
 	}
 
 	if lastUsedAt == nil || time.Since(*lastUsedAt) >= lastUsedAtThrottle {
 		if _, err := s.pool.Exec(ctx, `
 			UPDATE auth_tokens SET last_used_at = now() WHERE token_hash = $1
 		`, tokenHash); err != nil {
-			return User{}, "", fmt.Errorf("touch token last_used_at: %w", err)
+			return User{}, tokenFacts{}, fmt.Errorf("touch token last_used_at: %w", err)
 		}
 	}
 
-	dev := ""
 	if deviceID != nil {
-		dev = *deviceID
+		f.deviceID = *deviceID
 	}
-	return u, dev, nil
+	// The one place every identity is built: a device-sign-in token has effective
+	// role user for every authorization decision (control-api.md §Authorization).
+	f.realRole = u.Role
+	if f.viaDeviceSignIn {
+		u.Role = RoleUser
+	}
+	return u, f, nil
 }
 
 // bootstrapAdvisoryLock is a fixed key for pg_advisory_xact_lock so that two
@@ -453,19 +489,6 @@ func (s *store) revokeToken(ctx context.Context, tokenHash string) error {
 	`, tokenHash)
 	if err != nil {
 		return fmt.Errorf("revoke token: %w", err)
-	}
-	return nil
-}
-
-// revokeAllUserTokens revokes every active token for a user — used on password
-// change (CP-01) to force re-authentication on all devices. Idempotent.
-func (s *store) revokeAllUserTokens(ctx context.Context, userID string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE auth_tokens SET revoked_at = now()
-		WHERE user_id::text = $1 AND revoked_at IS NULL
-	`, userID)
-	if err != nil {
-		return fmt.Errorf("revoke all user tokens: %w", err)
 	}
 	return nil
 }

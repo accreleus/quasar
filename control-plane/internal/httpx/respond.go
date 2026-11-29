@@ -71,6 +71,12 @@ const (
 	// invalid_state: an unrecognized ?state= filter value, never widened to the
 	// default. semantics: control-api.md §UI v3 console
 	CodeInvalidState = "invalid_state" // 400
+	// Device sign-in (amendment 102); slow_down carries a top-level `interval`.
+	CodeAuthorizationPending     = "authorization_pending"     // 400
+	CodeSlowDown                 = "slow_down"                 // 400
+	CodeAccessDenied             = "access_denied"             // 400
+	CodeExpiredToken             = "expired_token"             // 400
+	CodeReauthenticationRequired = "reauthentication_required" // 403
 )
 
 // HostIsOwnMachineMessage is the 409 host_not_removable text for a host that is, or

@@ -97,3 +97,43 @@ func TestForgetPreservesConcurrentReservations(t *testing.T) {
 		t.Fatalf("inFlight=%d want 0", l.inFlight)
 	}
 }
+
+func TestReserveAttemptCountsInFlight(t *testing.T) {
+	l := NewFailureLimiter(2, time.Minute, 8)
+	if !l.ReserveAttempt("a") || !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
+		t.Fatal("two attempts in flight must fill a limit of 2")
+	}
+	l.Release("a") // a hit: uncharged
+	if !l.ReserveAttempt("a") {
+		t.Fatal("a released attempt must free its slot")
+	}
+	l.Failure("a")
+	l.Release("a")
+	l.Release("a")
+	if !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
+		t.Fatal("one failure leaves exactly one slot")
+	}
+}
+
+// A successful attempt must not renew the expiry of earlier failures.
+func TestReserveAttemptDoesNotRenewFailures(t *testing.T) {
+	now := time.Unix(100, 0)
+	l := NewFailureLimiter(5, 10*time.Minute, 8)
+	l.now = func() time.Time { return now }
+	for range 4 {
+		l.ReserveAttempt("u")
+		l.Failure("u")
+		l.Release("u")
+	}
+	now = now.Add(10*time.Minute - time.Second)
+	if !l.ReserveAttempt("u") {
+		t.Fatal("one slot must be left before the failures expire")
+	}
+	l.Release("u") // a hit
+	now = now.Add(time.Second)
+	for i := range 5 {
+		if !l.ReserveAttempt("u") {
+			t.Fatalf("attempt %d refused: the four failures should have expired at 10 minutes", i+1)
+		}
+	}
+}
