@@ -26,6 +26,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- A device approval page, `/app/device`, for signing a TV in by QR code: after signing in, you see what the device says it is, the requesting IP and time, and the account it will use, then Approve or Deny. The code comes from the link or is typed (amendment 102, #1720).
 - The session trace's Client lane now plots a WebTransport session's capture-to-present time ("WT capture-to-present ms"), so such a session no longer shows no client latency. It is not glass-to-glass: it starts at encoder output, so capture and encode are not in it, and ends when the frame is handed to the presenter (#1035).
 - Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page. Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
 

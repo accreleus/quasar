@@ -4,6 +4,7 @@
 import { apiFetch } from "./client";
 import type { LoginResponse, MeResponse, User } from "./types";
 import type { DeviceCapabilities } from "../webrtc/capability";
+import type { components } from "./schema";
 
 /** Response body of POST /v1/me/devices (P4-08). */
 export interface PostDeviceResponse {
@@ -135,4 +136,25 @@ export function changePassword(
     token,
     body: { current_password: currentPassword, new_password: newPassword },
   });
+}
+
+// Device sign-in by QR code (control-api.md §Device sign-in, amendment 102): the
+// approver's three calls. A `userCode` is the hyphenated `BCDF-GHJK` form.
+
+export type DeviceSignIn = components["schemas"]["DeviceSignIn"];
+
+export function lookupDeviceSignIn(
+  token: string,
+  userCode: string,
+  signal?: AbortSignal,
+): Promise<{ device_sign_in: DeviceSignIn }> {
+  return apiFetch("/auth/device/lookup", { body: { user_code: userCode }, token, signal });
+}
+
+export function approveDeviceSignIn(token: string, userCode: string): Promise<void> {
+  return apiFetch("/auth/device/approve", { body: { user_code: userCode }, token });
+}
+
+export function denyDeviceSignIn(token: string, userCode: string): Promise<void> {
+  return apiFetch("/auth/device/deny", { body: { user_code: userCode }, token });
 }
