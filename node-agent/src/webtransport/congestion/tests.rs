@@ -8500,6 +8500,46 @@ fn legacy_audio_under_a_rate_cap_stays_near_the_clean_link() {
     );
 }
 
+/// #1503 (lab rows of #1433, 5 Mbit/s cap): the setpoint sat inside the deadband over a 3.86 Mbit/s
+/// estimate, so video plus FEC (~5.2 Mbit/s) ran over the link on average and the round trip grew to
+/// ~1.2 s. On the default sender with a free bitrate write (`legacy`, `QUASAR_WT_AUDIO_PACING` on:
+/// the #1321 follow-down) and on v2, from onset + 15 s: video plus FEC is on average under 0.9 × the
+/// cap (the lab's ~4.54 Mbit/s of payload), and audio waits no more than 40 ms over the clean link's
+/// p99 in the queue it would build. Pacing off (the 0.6.4 sender): 93 ms.
+#[test]
+fn video_plus_fec_stays_under_a_5_mbit_cap_on_average() {
+    let run = |legacy: bool, kbps: Option<f64>| {
+        let mut s = Sim::lab_hw(legacy);
+        s.run(30.0);
+        if let Some(kbps) = kbps {
+            s.cap_kbps = kbps;
+            s.queue_bytes = 1_250_000.0;
+            s.extra_us = Box::new(|_| 20_000);
+        }
+        (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        s.run(210.0);
+        s
+    };
+    for legacy in [true, false] {
+        let clean = audio_late_at(&run(legacy, None), 45.0, 240.0, 0.99);
+        let s = run(legacy, Some(5000.0));
+        let sent: Vec<f64> = s
+            .totals
+            .iter()
+            .filter(|&&(t, _)| (45.0..240.0).contains(&t))
+            .map(|&(_, kbps)| kbps)
+            .collect();
+        let mean = sent.iter().sum::<f64>() / sent.len() as f64;
+        let late = audio_late_at(&s, 45.0, 240.0, 0.99);
+        eprintln!(
+            "legacy {legacy}: video+FEC mean {mean:.0} kbit/s under a 5000 cap; audio late p99 \
+             {late} ms, clean {clean} ms"
+        );
+        assert!(mean < 4500.0, "legacy {legacy}: video+FEC mean {mean:.0}");
+        assert!(late <= clean + 40, "legacy {legacy}: audio p99 {late} ms");
+    }
+}
+
 /// `QUASAR_WT_AUDIO_PACING=off`: legacy is 0.6.4's sender on the audio rows, nothing paced and the
 /// setpoint left inside the deadband, as at 7b5d81e0 (audio p99 93 and 124 ms at 5 and 2 Mbit/s).
 #[test]
