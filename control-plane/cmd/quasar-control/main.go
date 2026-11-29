@@ -215,7 +215,7 @@ func run() error {
 			Addr:         addr,
 			Handler:      h,
 			ReadTimeout:  5 * time.Second,
-			WriteTimeout: 10 * time.Second,
+			WriteTimeout: httpx.WriteTimeout,
 			IdleTimeout:  60 * time.Second,
 		}
 	}

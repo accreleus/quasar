@@ -48,17 +48,17 @@ export class FeedbackRecorder {
   private bytes = 0;
   private seq = 0;
   /** The highest `pkt_seq` arrived, and when each missing one below it was first passed by a
-   *  later arrival, in time order; dropped once older than {@link MAX_REORDER_MS}. */
+   *  later arrival, in time order; dropped once older than {@link MAX_REORDER_MS}. `timed`: its
+   *  lateness is measured, until a message finds its gap an outage ({@link take}). */
   private highest: number | null = null;
-  private passedAt = new Map<number, number>();
+  private passedAt = new Map<number, { at: number; timed: boolean }>();
   /** Lateness measured in the last {@link REORDER_HISTORY_MS} (from `head` on), and how many fall
    *  in each {@link BUCKET_MS} bucket. */
   private lateness: { at: number; bucket: number }[] = [];
   private head = 0;
   private readonly buckets = new Array<number>(Math.ceil(MAX_REORDER_MS / BUCKET_MS)).fill(0);
-  /** Datagrams that arrived since the last message, and the rate of the last message's interval. */
+  /** Datagrams that arrived since the last message. */
   private received = 0;
-  private perMs = 0;
   /** Lateness measured since the last {@link takeLate}. */
   private late = 0;
 
@@ -101,16 +101,16 @@ export class FeedbackRecorder {
   }
 
   private timeReordering(pktSeq: number, at: number): void {
-    for (const [s, t] of this.passedAt) {
-      if (at - t <= MAX_REORDER_MS) break;
+    for (const [s, p] of this.passedAt) {
+      if (at - p.at <= MAX_REORDER_MS) break;
       this.passedAt.delete(s);
     }
     if (this.highest === null || after(pktSeq, this.highest)) {
-      // Reordering within the window can only open a gap of what arrives within it at the current
-      // rate; a wider one is an outage, reported at once.
+      // Whether the gap is an outage is decided when a message reports it ({@link take}).
       const missing = (pktSeq - (this.highest ?? pktSeq) - 1) >>> 0;
-      if (this.highest !== null && missing <= this.perMs * Math.min(MAX_REORDER_MS, this.capMs())) {
-        for (let s = (this.highest + 1) >>> 0; s !== pktSeq; s = (s + 1) >>> 0) this.passedAt.set(s, at);
+      if (this.highest !== null && missing <= MAX_COUNT) {
+        const timed = this.capMs() > 0;
+        for (let s = (this.highest + 1) >>> 0; s !== pktSeq; s = (s + 1) >>> 0) this.passedAt.set(s, { at, timed });
       }
       this.highest = pktSeq;
       return;
@@ -118,7 +118,8 @@ export class FeedbackRecorder {
     const passed = this.passedAt.get(pktSeq);
     if (passed === undefined) return;
     this.passedAt.delete(pktSeq);
-    const bucket = Math.min(Math.floor((at - passed) / BUCKET_MS), this.buckets.length - 1);
+    if (!passed.timed) return;
+    const bucket = Math.min(Math.floor((at - passed.at) / BUCKET_MS), this.buckets.length - 1);
     this.lateness.push({ at, bucket });
     this.buckets[bucket]++;
     this.late++;
@@ -126,7 +127,7 @@ export class FeedbackRecorder {
 
   /** How many late datagrams were measured since the last call. Only a datagram that fills a gap
    *  a later one opened counts: a path that loses without reordering (a resend has its own
-   *  `pkt_seq`) or an outage (a gap too wide to time) measures none, and nothing is measured at all
+   *  `pkt_seq`) or an outage (a gap a message found too wide) measures none, and nothing is measured at all
    *  while {@link capMs} is 0 or less (before the first pong, or a round trip near the agent's
    *  retransmit window), so a rule reading this is off then (#1330). */
   takeLate(): number {
@@ -147,12 +148,30 @@ export class FeedbackRecorder {
     }
     if (last === null) return null;
     let count = Math.min(((last - first) >>> 0) + 1, MAX_COUNT);
+    const interval = Math.max(now - this.lastTake, 1);
     // A gap still inside the window may be a datagram on its way (#1330): it waits, with all after it.
+    // One wider than what arrives in the longest hold at the current rate is an outage (§Loss
+    // recovery 5): reported now, and its lateness is not measured. The rate is measured now, so a
+    // keyframe burst's own arrivals count (#1622).
     const open = now - HOLD_BACK_MS - this.reorderMs(now);
-    for (let i = 0; i < count; i++) {
-      const s = (first + i) >>> 0;
-      if (!this.arrivals.has(s) && (this.passedAt.get(s) ?? -Infinity) > open) count = i;
+    const widest = (this.received / interval) * Math.min(MAX_REORDER_MS, this.capMs());
+    let held = count;
+    for (let i = 0, gapFrom = 0; i < count; i++) {
+      const passed = this.passedAt.get((first + i) >>> 0);
+      if (this.arrivals.has((first + i) >>> 0)) gapFrom = i + 1;
+      else if (passed) {
+        let gapTo = i;
+        while (gapTo < count && !this.arrivals.has((first + gapTo) >>> 0)) gapTo++;
+        if (gapTo - gapFrom > widest) {
+          for (let k = i; k < gapTo; k++) {
+            const p = this.passedAt.get((first + k) >>> 0);
+            if (p) p.timed = false;
+          }
+        } else if (passed.at > open) held = Math.min(held, i);
+        i = gapTo - 1;
+      }
     }
+    count = held;
     if (count === 0) return null;
     let ref = Infinity;
     for (let i = 0; i < count; i++) ref = Math.min(ref, this.arrivals.get((first + i) >>> 0) ?? Infinity);
@@ -169,9 +188,7 @@ export class FeedbackRecorder {
       view.setUint16(i * 2, unit, true);
     }
     this.next = (first + count) >>> 0;
-    const interval = Math.max(now - this.lastTake, 1);
     this.lastTake = now;
-    this.perMs = this.received / interval;
     this.received = 0;
     const recvKbps = Math.round((this.bytes * 8) / interval);
     this.bytes = 0;

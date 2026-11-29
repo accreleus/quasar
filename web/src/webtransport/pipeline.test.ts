@@ -23,11 +23,14 @@ import {
   GPU_REQUEST_TIMEOUT_MS,
   presentGeometry,
   shouldUpscaleSharpen,
+  SHARPEN_BEHIND_S,
+  SHARPEN_WINDOW_S,
   SizeFade,
   upscaleSharpenStrength,
   UPSCALE_SHARPEN_FULL_SCALE,
 } from "./presenter";
 import { avcC, bytes, FakeChunk, FakeDecoder, fakeFrame, flush, packetize, repairOf, type FakeFrame, type UnitSpec } from "./testSupport";
+import type { ClientHealth } from "../webrtc/clientHealth";
 
 beforeEach(() => {
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
@@ -655,7 +658,7 @@ describe("DecodeStage", () => {
     data: bytes(8, frameSeq),
   });
 
-  function stage(opts: { now?: () => number; refuseConfigure?: boolean } = {}) {
+  function stage(opts: { now?: () => number; refuseConfigure?: boolean; isConfigSupported?: (c: VideoDecoderConfig) => Promise<VideoDecoderSupport> } = {}) {
     const decoders: FakeDecoder[] = [];
     const frames: FakeFrame[] = [];
     const keyframes: string[] = [];
@@ -672,7 +675,7 @@ describe("DecodeStage", () => {
         decoders.push(d);
         return d as unknown as VideoDecoder;
       },
-      isConfigSupported: async (c) => ({ supported: true, config: c }),
+      isConfigSupported: opts.isConfigSupported ?? (async (c) => ({ supported: true, config: c })),
       now: opts.now ?? (() => 0),
     });
     return { s, decoders, frames, keyframes, fatal, errorTotals };
@@ -1009,6 +1012,33 @@ describe("DecodeStage", () => {
     warn.mockRestore();
   });
 
+  it.each(["is answered unsupported", "is refused by configure()"])(
+    "does not end the session when a configure still in flight at leave() %s (#1702)",
+    async (how) => {
+      let answer = (_supported: boolean) => {};
+      const { s, decoders, fatal, errorTotals } = stage({
+        isConfigSupported: (c) => new Promise((done) => (answer = (supported) => done({ supported, config: c }))),
+      });
+      s.config(config(0));
+      answer(true);
+      await flush();
+      s.config(config(1)); // still checking when PyroWave takes the picture
+      s.leave();
+      decoders[0].refuseConfigure = true;
+      answer(how === "is answered unsupported" ? false : true);
+      await flush();
+      expect(fatal).toEqual([]);
+      expect(errorTotals).toEqual([]); // no decoder failed (amendment 100)
+      expect(decoders[0].configs).toHaveLength(1);
+      expect(decoders[0].state).toBe("closed"); // the void configure does not leak its decoder
+      s.config(config(2)); // the picture comes back
+      answer(true);
+      await flush();
+      s.unit(unit(2, 2, true));
+      expect(decoders[1].chunks.map((c) => c.type)).toEqual(["key"]);
+    },
+  );
+
   it(`goes terminal after ${MAX_DECODER_RESTARTS} failures in a row`, async () => {
     const { s, decoders, fatal } = stage();
     s.config(config(0));
@@ -1322,19 +1352,84 @@ describe("createWebGpuPresenter", () => {
     });
 
     it("scales the strength with the upscale factor instead of fixing it", async () => {
-      // The texel uniform's z is the weight of (bicubic - bilinear): 2 is the full pass (#1377).
-      const z = async (cw: number, ch: number) => {
+      // The texel uniform's z is the pass's gain: 1 at full strength, 2 for the old pass (#1377).
+      const z = async (cw: number, ch: number, oldSharpen = false) => {
         const g = fakeGpu(false);
         g.canvas.width = cw;
         g.canvas.height = ch;
-        const p = (await createWebGpuPresenter(g.canvas, () => {}))!;
+        const p = (await createWebGpuPresenter(g.canvas, () => {}, { oldSharpen }))!;
         p.present(frame(1280, 720) as unknown as VideoFrame);
         return g.crops[1][2];
       };
-      expect(await z(1344, 756)).toBeCloseTo(2 * upscaleSharpenStrength(1.05), 5);
-      expect(await z(1600, 900)).toBeCloseTo(1, 5);
-      expect(await z(1920, 1080)).toBeCloseTo(2, 5);
-      expect(await z(2560, 1440)).toBeCloseTo(2, 5);
+      expect(await z(1344, 756)).toBeCloseTo(upscaleSharpenStrength(1.05), 5);
+      expect(await z(1600, 900)).toBeCloseTo(0.5, 5);
+      expect(await z(1920, 1080)).toBeCloseTo(1, 5);
+      expect(await z(2560, 1440)).toBeCloseTo(1, 5);
+      expect(await z(1920, 1080, true)).toBeCloseTo(2, 5);
+    });
+
+    // #1449: a client that falls behind while the pass draws loses it.
+    describe("turning itself off when the client falls behind", () => {
+      const session = async (opts: { off?: boolean; oldSharpen?: boolean } = {}) => {
+        const g = fakeGpu(false);
+        if (opts.off) g.canvas.dataset.upscaleSharpen = "off";
+        const p = (await createWebGpuPresenter(g.canvas, () => {}, { oldSharpen: opts.oldSharpen }))!;
+        /** One second: a frame drawn, then its window's health. Returns whether the pass drew it. */
+        const second = (health: ClientHealth) => {
+          p.present(frame(1280, 720) as unknown as VideoFrame);
+          p.clientHealth!(health);
+          return g.drawn.at(-1)!.includes(SHARPEN);
+        };
+        const run = (n: number, health: ClientHealth) => Array.from({ length: n }, () => second(health));
+        return { ...g, p, second, run };
+      };
+
+      it.each(["decode_degrading", "presentation_degrading"] as const)("drops the pass on a run of %s windows, and logs once", async (health) => {
+        const s = await session();
+        expect(s.run(SHARPEN_BEHIND_S, health)).not.toContain(false);
+        // It stays off, however good the client looks afterwards.
+        expect(s.run(SHARPEN_WINDOW_S * 2, "smooth")).not.toContain(true);
+        s.second(health);
+        expect(s.bindings.at(-1)).toBe(3);
+        expect(s.canvas.dataset.upscaleSharpenDropped).toBe(health);
+        expect(console.warn).toHaveBeenCalledTimes(1);
+      });
+
+      it("counts degraded windows that are not in a row, within the last ten", async () => {
+        const s = await session();
+        for (let i = 0; i < SHARPEN_BEHIND_S; i++) {
+          s.second("decode_degrading");
+          s.second("smooth");
+        }
+        expect(s.second("smooth")).toBe(false);
+      });
+
+      it("keeps the pass on fewer degraded windows than that, a hidden tab included", async () => {
+        const s = await session();
+        s.run(SHARPEN_BEHIND_S - 1, "decode_degrading");
+        s.run(SHARPEN_WINDOW_S, "backgrounded_or_hidden");
+        s.run(SHARPEN_BEHIND_S - 1, "presentation_degrading");
+        expect(s.second("smooth")).toBe(true);
+        expect(console.warn).not.toHaveBeenCalled();
+      });
+
+      it("does not count windows the pass did not draw in", async () => {
+        const s = await session({ off: true });
+        s.run(SHARPEN_WINDOW_S, "decode_degrading");
+        delete s.canvas.dataset.upscaleSharpen;
+        expect(s.second("smooth")).toBe(true);
+        expect(console.warn).not.toHaveBeenCalled();
+      });
+
+      it("draws the old pass behind the lab switch, and never drops it", async () => {
+        const s = await session({ oldSharpen: true });
+        expect(s.run(SHARPEN_WINDOW_S, "decode_degrading")).not.toContain(false);
+        // Catmull-Rom's merged middle weight: only the old pass has it.
+        expect(s.drawn.at(-1)).toContain("w12");
+        const now = await session();
+        now.second("smooth");
+        expect(now.drawn.at(-1)).not.toContain("w12");
+      });
     });
   });
 
