@@ -1,0 +1,135 @@
+diff --git a/subprojects/gst-plugins-bad/ext/vulkan/vkav1enc.c b/subprojects/gst-plugins-bad/ext/vulkan/vkav1enc.c
+index a48154d..6089508 100644
+--- a/subprojects/gst-plugins-bad/ext/vulkan/vkav1enc.c
++++ b/subprojects/gst-plugins-bad/ext/vulkan/vkav1enc.c
+@@ -422,7 +422,7 @@ static void
+ _derive_rc_targets (GstVulkanAV1Encoder * self,
+     GstVulkanVideoCapabilities * vk_caps)
+ {
+-  guint max_kbps = vk_caps->encoder.caps.maxBitrate / 1024;
++  guint max_kbps = vk_caps->encoder.caps.maxBitrate / 1000;
+ 
+   /* The cached driver Q index range: written here from the caps the caller
+    * queried, and read by the clamps just below, which are its only
+@@ -1087,7 +1087,7 @@ gst_vulkan_av1_encoder_new_sequence (GstAV1Encoder * encoder,
+     self->rc.bitrate = (guint) gst_util_uint64_scale (
+         (guint64) self->coded_width * self->coded_height *
+         GST_VIDEO_INFO_FPS_N (&self->coded_info),
+-        1, (guint64) GST_VIDEO_INFO_FPS_D (&self->coded_info) * 10 * 1024);
++        1, (guint64) GST_VIDEO_INFO_FPS_D (&self->coded_info) * 10 * 1000);
+   }
+ 
+   _configure_rate_control (self, &vk_caps);
+@@ -1195,8 +1195,8 @@ _setup_rc_pic (GstVulkanEncoderPicture * pic,
+ 
+   if (rc_info->rateControlMode >
+       VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) {
+-    rc_layer->averageBitrate = (guint64) self->rc.bitrate * 1024;
+-    rc_layer->maxBitrate = (guint64) self->rc.max_bitrate * 1024;
++    rc_layer->averageBitrate = (guint64) self->rc.bitrate * 1000;
++    rc_layer->maxBitrate = (guint64) self->rc.max_bitrate * 1000;
+ 
+     rc_info->virtualBufferSizeInMs = AV1ENC_VBV_SIZE_MS;
+     /* measured: ignored by the NVIDIA driver, keep it deterministic */
+diff --git a/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c b/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
+index c566ee0..115b248 100644
+--- a/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
++++ b/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
+@@ -515,7 +515,7 @@ _configure_rate_control (GstVulkanH264Encoder * self,
+     GstVulkanVideoCapabilities * vk_caps)
+ {
+   self->rc.bitrate =
+-      MIN (self->rc.bitrate, vk_caps->encoder.caps.maxBitrate / 1024);
++      MIN (self->rc.bitrate, vk_caps->encoder.caps.maxBitrate / 1000);
+   update_property_uint (self, &self->prop.bitrate, self->rc.bitrate,
+       PROP_BITRATE);
+ 
+@@ -528,7 +528,7 @@ _configure_rate_control (GstVulkanH264Encoder * self,
+       self->rc.max_bitrate = (guint)
+           gst_util_uint64_scale_int (self->rc.bitrate, 100, 66);
+       self->rc.max_bitrate =
+-          MIN (self->rc.max_bitrate, vk_caps->encoder.caps.maxBitrate / 1024);
++          MIN (self->rc.max_bitrate, vk_caps->encoder.caps.maxBitrate / 1000);
+       break;
+     default:
+       break;
+@@ -596,7 +596,7 @@ gst_vulkan_h264_encoder_init_std_sps (GstVulkanH264Encoder * self,
+       return FALSE;
+ 
+     self->rc.bitrate =
+-        desc->max_br * gst_h264_get_cpb_nal_factor (sps->profile_idc) / 1024;
++        desc->max_br * gst_h264_get_cpb_nal_factor (sps->profile_idc) / 1000;
+   }
+ 
+   _configure_rate_control (self, &vk_caps);
+@@ -1486,8 +1486,8 @@ _setup_rc_pic (GstVulkanEncoderPicture * pic,
+ 
+   if (rc_info->rateControlMode >
+       VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) {
+-    rc_layer->averageBitrate = self->rc.bitrate * 1024;
+-    rc_layer->maxBitrate = self->rc.max_bitrate * 1024;
++    rc_layer->averageBitrate = self->rc.bitrate * 1000;
++    rc_layer->maxBitrate = self->rc.max_bitrate * 1000;
+ 
+     /* virtualBufferSizeInMs ~ hrd_buffer_size * 1000LL / bitrate
+      *
+@@ -2333,7 +2333,7 @@ _update_live_bitrate (GstVulkanH264Encoder * self)
+   if (!gst_vulkan_encoder_caps (self->encoder, &vk_caps))
+     return;
+ 
+-  max_kbps = vk_caps.encoder.caps.maxBitrate / 1024;
++  max_kbps = vk_caps.encoder.caps.maxBitrate / 1000;
+ 
+   GST_OBJECT_LOCK (self);
+   self->rc.bitrate = MIN (self->prop.bitrate, max_kbps);
+diff --git a/subprojects/gst-plugins-bad/ext/vulkan/vkh265enc.c b/subprojects/gst-plugins-bad/ext/vulkan/vkh265enc.c
+index 86f5068..f444822 100644
+--- a/subprojects/gst-plugins-bad/ext/vulkan/vkh265enc.c
++++ b/subprojects/gst-plugins-bad/ext/vulkan/vkh265enc.c
+@@ -428,7 +428,7 @@ _configure_rate_control (GstVulkanH265Encoder * self,
+     GstVulkanVideoCapabilities * vk_caps)
+ {
+   self->rc.bitrate =
+-      MIN (self->rc.bitrate, vk_caps->encoder.caps.maxBitrate / 1024);
++      MIN (self->rc.bitrate, vk_caps->encoder.caps.maxBitrate / 1000);
+   update_property_uint (self, &self->prop.bitrate, self->rc.bitrate,
+       PROP_BITRATE);
+ 
+@@ -441,7 +441,7 @@ _configure_rate_control (GstVulkanH265Encoder * self,
+       self->rc.max_bitrate = (guint)
+           gst_util_uint64_scale_int (self->rc.bitrate, 100, 66);
+       self->rc.max_bitrate =
+-          MIN (self->rc.max_bitrate, vk_caps->encoder.caps.maxBitrate / 1024);
++          MIN (self->rc.max_bitrate, vk_caps->encoder.caps.maxBitrate / 1000);
+       break;
+     default:
+       break;
+@@ -646,7 +646,7 @@ gst_vulkan_h265_encoder_init_std_sps (GstVulkanH265Encoder * self,
+       return FALSE;
+ 
+     self->rc.bitrate =
+-        desc->max_br_main * gst_h265_get_cpb_nal_factor (profile) / 1024;
++        desc->max_br_main * gst_h265_get_cpb_nal_factor (profile) / 1000;
+   }
+ 
+   _configure_rate_control (self, &vk_caps);
+@@ -1846,8 +1846,8 @@ _setup_rc_pic (GstVulkanEncoderPicture * pic,
+ 
+   if (rc_info->rateControlMode >
+       VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) {
+-    rc_layer->averageBitrate = self->rc.bitrate * 1024;
+-    rc_layer->maxBitrate = self->rc.max_bitrate * 1024;
++    rc_layer->averageBitrate = self->rc.bitrate * 1000;
++    rc_layer->maxBitrate = self->rc.max_bitrate * 1000;
+ 
+     /* virtualBufferSizeInMs ~ hrd_buffer_size * 1000LL / bitrate
+      *
+@@ -2582,7 +2582,7 @@ _update_live_bitrate (GstVulkanH265Encoder * self)
+   if (!gst_vulkan_encoder_caps (self->encoder, &vk_caps))
+     return;
+ 
+-  max_kbps = vk_caps.encoder.caps.maxBitrate / 1024;
++  max_kbps = vk_caps.encoder.caps.maxBitrate / 1000;
+ 
+   GST_OBJECT_LOCK (self);
+   self->rc.bitrate = MIN (self->prop.bitrate, max_kbps);
