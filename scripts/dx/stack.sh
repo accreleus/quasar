@@ -128,9 +128,11 @@ run_local() {
     up)
       local_require_docker
       dx_info "project=$QUASAR_INSTANCE cp=$DX_CP_PORT tls=$DX_CP_TLS_PORT pg=$DX_PG_PORT"
-      if [ ! -d "$DX_ROOT/web/dist" ]; then
-        dx_warn web "web/dist does not exist — the SPA will 404; run: cd web && npm install && npm run build"
+      if [ ! -f "$DX_ROOT/web/dist/index.html" ]; then
+        dx_warn web "web/dist is not built — the SPA will 404; run: cd web && npm install && npm run build"
       fi
+      # Or the daemon creates the missing bind-mount source as root.
+      mkdir -p "$DX_ROOT/web/dist"
       if dx_local_compose up -d --build --wait; then
         dx_pass up "stack running — sign in at https://127.0.0.1:${DX_CP_TLS_PORT}/ (self-signed; the HTTP port refuses sign-in)"
       else

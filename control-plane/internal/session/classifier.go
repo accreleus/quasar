@@ -247,7 +247,8 @@ func computeDerivedWindows(series map[string][]seriesPoint, events []traceEventR
 	}
 
 	// abr_downshifts: read straight off abr.retarget events (to_kbps < from_kbps),
-	// the source of truth, not a derivative of the setpoint series.
+	// the source of truth, not a derivative of the setpoint series. A fec_bound cut only
+	// keeps video plus FEC under the maximum, not a reaction to loss or rtt (#1660).
 	for _, e := range events {
 		if e.Type != "abr.retarget" {
 			continue
@@ -255,11 +256,12 @@ func computeDerivedWindows(series map[string][]seriesPoint, events []traceEventR
 		var p struct {
 			FromKbps float64 `json:"from_kbps"`
 			ToKbps   float64 `json:"to_kbps"`
+			Reason   string  `json:"reason"`
 		}
 		if json.Unmarshal(e.Payload, &p) != nil {
 			continue
 		}
-		if p.ToKbps < p.FromKbps {
+		if p.ToKbps < p.FromKbps && p.Reason != "fec_bound" {
 			dw.ABRDownshifts = append(dw.ABRDownshifts, abrDownshiftWindow{
 				TsUnixMs: e.TsUnixMs, FromKbps: p.FromKbps, ToKbps: p.ToKbps,
 			})
