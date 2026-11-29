@@ -735,3 +735,70 @@ func TestSweepDevicePairings(t *testing.T) {
 		t.Fatalf("sweep = (%d, %v), want 1 and the recent row kept", n, err)
 	}
 }
+
+// The starting token ends (logout, device revoke) between lockPairing's read and the
+// transition write, which neither lock covers: every move must lose, and the poll
+// must answer expired_token with no token minted.
+func TestPairingMovesLoseToStartingTokenEnd(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	ctx := context.Background()
+	codeHash := hashToken("phone-device-code")
+	cases := []struct {
+		name, from, sql string
+		args            func(id string) []any
+	}{
+		{"refresh", "pending", moveRefresh, func(id string) []any { return []any{id, hashToken("new")} }},
+		{"bind", "pending", moveBind, func(id string) []any {
+			return []any{id, codeHash, "k", "phone", "ios", nil, "10.0.0.1", "1234"}
+		}},
+		{"deny", "pending", moveDeny, func(id string) []any { return []any{id} }},
+		{"approve", "redeemed", moveApprove, func(id string) []any { return []any{id} }},
+		{"mismatch", "redeemed", moveMismatch, func(id string) []any { return []any{id, 1} }},
+		{"contest", "redeemed", moveContest, func(id string) []any { return []any{id, map[string]any{"stated_device_name": "x"}} }},
+		{"issue", "approved", moveIssue, func(id string) []any { return []any{id} }},
+		{"disabled deny", "approved", moveDisabledDeny, func(id string) []any { return []any{id} }},
+	}
+	for i, c := range cases {
+		_, tok := e.user(fmt.Sprintf("ender%d", i), false)
+		var p pairing
+		switch c.from {
+		case "pending":
+			p = e.startPairing(tok)
+		default:
+			var mc string
+			p, _, mc = e.redeemed(tok)
+			if c.from == "approved" {
+				if r, b := e.pairingPost(p.id, "approve", tok, map[string]any{"match_code": mc}); r.StatusCode != 204 {
+					t.Fatalf("%s: approve: %d %v", c.name, r.StatusCode, b)
+				}
+			}
+		}
+		tx, err := e.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, err := lockPairing(ctx, tx, pairingLockByID, p.id)
+		if err != nil || !row.live || row.state != c.from {
+			t.Fatalf("%s: locked read %+v, %v", c.name, row, err)
+		}
+		e.exec(`UPDATE auth_tokens SET revoked_at = now() WHERE token_hash = $1`, hashToken(tok))
+		ok, err := move(ctx, tx, c.sql, c.args(p.id)...)
+		_ = tx.Rollback(ctx)
+		if err != nil || ok {
+			t.Fatalf("%s: the move took the row after the starting token ended (ok=%v, %v)", c.name, ok, err)
+		}
+	}
+
+	// The whole poll: approved, then the screen logs out; expired_token, nothing minted.
+	_, tok := e.user("enderpoll", false)
+	p, dc, mc := e.redeemed(tok)
+	if r, b := e.pairingPost(p.id, "approve", tok, map[string]any{"match_code": mc}); r.StatusCode != 204 {
+		t.Fatalf("approve: %d %v", r.StatusCode, b)
+	}
+	e.exec(`UPDATE auth_tokens SET revoked_at = now() WHERE token_hash = $1`, hashToken(tok))
+	resp, body := e.pairPollNow(dc)
+	want(t, "poll after the starting token ended", resp, body, 400, "expired_token")
+	if e.count(`SELECT count(*) FROM auth_tokens WHERE via_device_sign_in`) != 0 || e.pairingCol(p.id, "state") != "approved" {
+		t.Fatal("a token was minted, or the pairing written, for a pairing whose screen token had ended")
+	}
+}

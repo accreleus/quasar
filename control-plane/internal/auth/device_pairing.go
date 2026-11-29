@@ -68,6 +68,49 @@ const (
 	pairingLockByID     = `SELECT id::text FROM device_pairings WHERE id = $1::uuid FOR UPDATE`
 )
 
+// Transitions out of a live state. Each is conditional on its from-state and on
+// pairingLive, which reads auth_tokens itself: the pairing lock does not cover the
+// starting token, which a logout or device revoke can end at any time, so a write
+// by id alone would act on a pairing that died after lockPairing's read.
+// Zero rows: the move lost. auth_tokens is never locked (rotatePassword takes it
+// before the pairings; locking it here would invert that order).
+const (
+	moveRefresh = `UPDATE device_pairings p
+		SET qr_secret_hash = $2, qr_issued_at = clock_timestamp(),
+		    qr_expires_at = LEAST(clock_timestamp() + interval '60 seconds', p.expires_at)
+		WHERE p.id = $1::uuid AND p.state = 'pending' AND ` + pairingLive + ` RETURNING p.qr_expires_at`
+	moveApprove = `UPDATE device_pairings p SET state = 'approved', decided_at = clock_timestamp()
+		WHERE p.id = $1::uuid AND p.state = 'redeemed' AND ` + pairingLive
+	moveMismatch = `UPDATE device_pairings p
+		SET match_attempts = $2::int,
+		    state = CASE WHEN $2::int >= 3 THEN 'denied' ELSE p.state END,
+		    denied_reason = CASE WHEN $2::int >= 3 THEN 'match_failed' END,
+		    decided_at = CASE WHEN $2::int >= 3 THEN clock_timestamp() END
+		WHERE p.id = $1::uuid AND p.state = 'redeemed' AND ` + pairingLive
+	moveDeny = `UPDATE device_pairings p SET state = 'denied', denied_reason = 'owner', decided_at = clock_timestamp()
+		WHERE p.id = $1::uuid AND p.state IN ('pending','redeemed','approved') AND ` + pairingLive
+	moveBind = `UPDATE device_pairings p
+		SET state = 'redeemed', device_code_hash = $2, device_key = $3, stated_device_name = $4,
+		    stated_platform = $5, stated_client_version = $6, requested_ip = $7::inet,
+		    match_code = $8, redeemed_at = clock_timestamp()
+		WHERE p.id = $1::uuid AND p.state = 'pending' AND p.qr_expires_at > clock_timestamp() AND ` + pairingLive
+	moveContest = `UPDATE device_pairings p
+		SET state = 'denied', denied_reason = 'contested', decided_at = clock_timestamp(),
+		    contested_at = clock_timestamp(), contest = $2
+		WHERE p.id = $1::uuid AND p.state IN ('redeemed','approved') AND ` + pairingLive
+	moveIssue = `UPDATE device_pairings p SET state = 'issued', issued_at = clock_timestamp()
+		WHERE p.id = $1::uuid AND p.state = 'approved' AND ` + pairingLive
+	moveDisabledDeny = `UPDATE device_pairings p
+		SET state = 'denied', denied_reason = 'account_disabled', decided_at = clock_timestamp()
+		WHERE p.id = $1::uuid AND p.state = 'approved' AND ` + pairingLive
+)
+
+// move runs one transition write and reports whether it took the row.
+func move(ctx context.Context, tx pgx.Tx, sql string, args ...any) (bool, error) {
+	tag, err := tx.Exec(ctx, sql, args...)
+	return tag.RowsAffected() == 1, err
+}
+
 var pairingThrottle = throttleSQL{
 	raise: `UPDATE device_pairings SET interval_secs = $2 WHERE id = $1::uuid`,
 	stamp: `UPDATE device_pairings SET last_polled_at = clock_timestamp() WHERE id = $1::uuid`,
@@ -344,12 +387,11 @@ func (s *store) refreshPairing(ctx context.Context, id, tokenID, secretHash stri
 		return time.Time{}, refreshTooSoon{p.refreshWait}
 	}
 	var qrExpires time.Time
-	if err := tx.QueryRow(ctx, `
-		UPDATE device_pairings
-		SET qr_secret_hash = $2, qr_issued_at = clock_timestamp(),
-		    qr_expires_at = LEAST(clock_timestamp() + interval '60 seconds', expires_at)
-		WHERE id = $1::uuid RETURNING qr_expires_at
-	`, p.id, secretHash).Scan(&qrExpires); err != nil {
+	err = tx.QueryRow(ctx, moveRefresh, p.id, secretHash).Scan(&qrExpires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, errPairingConflict
+	}
+	if err != nil {
 		return time.Time{}, err
 	}
 	return qrExpires, tx.Commit(ctx)
@@ -426,24 +468,26 @@ func (s *store) approvePairing(ctx context.Context, userID, tokenID, id, code st
 		return pairingRow{}, 0, errPairingConflict
 	}
 	if subtle.ConstantTimeCompare([]byte(code), []byte(p.matchCode)) == 1 {
-		if _, err := tx.Exec(ctx, `UPDATE device_pairings SET state = 'approved', decided_at = clock_timestamp() WHERE id = $1::uuid`,
-			p.id); err != nil {
-			return pairingRow{}, 0, err
+		ok, err := move(ctx, tx, moveApprove, p.id)
+		if err != nil || !ok {
+			return pairingRow{}, 0, conflictUnless(err)
 		}
 		return p, -1, tx.Commit(ctx)
 	}
 	attempts := p.matchAttempts + 1
-	if _, err := tx.Exec(ctx, `
-		UPDATE device_pairings
-		SET match_attempts = $2::int,
-		    state = CASE WHEN $2::int >= 3 THEN 'denied' ELSE state END,
-		    denied_reason = CASE WHEN $2::int >= 3 THEN 'match_failed' END,
-		    decided_at = CASE WHEN $2::int >= 3 THEN clock_timestamp() END
-		WHERE id = $1::uuid
-	`, p.id, attempts); err != nil {
-		return pairingRow{}, 0, err
+	ok, err := move(ctx, tx, moveMismatch, p.id, attempts)
+	if err != nil || !ok {
+		return pairingRow{}, 0, conflictUnless(err)
 	}
 	return p, pairingMaxMatch - attempts, tx.Commit(ctx)
+}
+
+// conflictUnless is the answer for a transition write that took no row: 409.
+func conflictUnless(err error) error {
+	if err != nil {
+		return err
+	}
+	return errPairingConflict
 }
 
 func (h *Handler) handlePairingDeny(w http.ResponseWriter, r *http.Request) {
@@ -482,11 +526,8 @@ func (s *store) denyPairing(ctx context.Context, id, tokenID string) (pairingRow
 	default:
 		return pairingRow{}, errPairingConflict
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE device_pairings SET state = 'denied', denied_reason = 'owner', decided_at = clock_timestamp()
-		WHERE id = $1::uuid
-	`, p.id); err != nil {
-		return pairingRow{}, err
+	if ok, err := move(ctx, tx, moveDeny, p.id); err != nil || !ok {
+		return pairingRow{}, conflictUnless(err)
 	}
 	return p, tx.Commit(ctx)
 }
@@ -601,29 +642,34 @@ func (s *store) redeemPairing(ctx context.Context, secretHash, deviceKey, name, 
 		if err != nil {
 			return redeemResult{}, err
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE device_pairings
-			SET state = 'redeemed', device_code_hash = $2, device_key = $3, stated_device_name = $4,
-			    stated_platform = $5, stated_client_version = $6, requested_ip = $7::inet,
-			    match_code = $8, redeemed_at = clock_timestamp()
-			WHERE id = $1::uuid
-		`, p.id, codeHash, deviceKey, name, platform, clientVersion, ip, match); err != nil {
+		ok, err := move(ctx, tx, moveBind, p.id, codeHash, deviceKey, name, platform, clientVersion, ip, match)
+		if err != nil {
 			return redeemResult{}, fmt.Errorf("bind pairing: %w", err)
+		}
+		if !ok { // the pairing died after the read: never redeemed, a charged miss
+			return redeemResult{outcome: redeemMiss, charged: true}, nil
 		}
 		res.outcome, res.deviceCode, res.matchCode, res.expiresIn = redeemBound, code, match, p.expiresIn
 	case p.redeemedAt != nil:
 		res.outcome = redeemContested
 		res.contest = map[string]any{"stated_device_name": name, "stated_platform": platform, "requested_ip": ip}
 		live := p.live && (p.state == "redeemed" || p.state == "approved")
+		if live { // neither device gets a token
+			ok, err := move(ctx, tx, moveContest, p.id, res.contest)
+			if err != nil {
+				return redeemResult{}, fmt.Errorf("contest pairing: %w", err)
+			}
+			if ok {
+				res.recorded = true
+				break
+			}
+			// The pairing died after the read: record the contest as on any ended row.
+			if p, err = readPairing(ctx, tx, p.id); err != nil {
+				return redeemResult{}, err
+			}
+			res.row = p
+		}
 		switch {
-		case live: // neither device gets a token
-			_, err = tx.Exec(ctx, `
-				UPDATE device_pairings
-				SET state = 'denied', denied_reason = 'contested', decided_at = clock_timestamp(),
-				    contested_at = clock_timestamp(), contest = $2
-				WHERE id = $1::uuid
-			`, p.id, res.contest)
-			res.recorded = true
 		case p.contestedAt == nil:
 			_, err = tx.Exec(ctx, `UPDATE device_pairings SET contested_at = clock_timestamp(), contest = $2 WHERE id = $1::uuid`,
 				p.id, res.contest)
@@ -708,28 +754,49 @@ func (s *Service) issuePairing(ctx context.Context, res pollResult, userAgent st
 		res.outcome = pollExpired
 		return res, nil
 	case disabled:
-		if _, err := tx.Exec(ctx, `
-			UPDATE device_pairings SET state = 'denied', denied_reason = 'account_disabled', decided_at = clock_timestamp()
-			WHERE id = $1::uuid
-		`, p.id); err != nil {
+		ok, err := move(ctx, tx, moveDisabledDeny, p.id)
+		if err != nil {
 			return res, fmt.Errorf("deny pairing for disabled account: %w", err)
+		}
+		if !ok {
+			return s.lostIssue(ctx, tx, res)
 		}
 		res.outcome = pollDenied
 		return res, tx.Commit(ctx)
 	}
+	// The approved → issued write comes before the mint: no token unless it took the row.
+	ok, err := move(ctx, tx, moveIssue, p.id)
+	if err != nil {
+		return res, fmt.Errorf("issue pairing: %w", err)
+	}
+	if !ok {
+		return s.lostIssue(ctx, tx, res)
+	}
 	if res.deviceID, res.token, err = s.mintDeviceToken(ctx, tx, u, p.deviceKey, p.deviceName, userAgent); err != nil {
 		return res, err
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE device_pairings SET state = 'issued', issued_at = clock_timestamp(), issued_device_id = $2::uuid
-		WHERE id = $1::uuid
-	`, p.id, res.deviceID); err != nil {
-		return res, fmt.Errorf("issue pairing: %w", err)
+	if _, err := tx.Exec(ctx, `UPDATE device_pairings SET issued_device_id = $2::uuid WHERE id = $1::uuid`,
+		p.id, res.deviceID); err != nil {
+		return res, fmt.Errorf("record issued device: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return res, fmt.Errorf("commit pairing issue: %w", err)
 	}
 	res.outcome = pollIssued
+	return res, nil
+}
+
+// lostIssue answers a poll whose transition write took no row, for the state the
+// re-read finds: denied → access_denied, anything else → expired_token.
+func (s *Service) lostIssue(ctx context.Context, tx pgx.Tx, res pollResult) (pollResult, error) {
+	p, err := readPairing(ctx, tx, res.row.id)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return res, err
+	}
+	res.outcome = pollExpired
+	if err == nil && p.effectiveState() == "denied" {
+		res.outcome = pollDenied
+	}
 	return res, nil
 }
 
