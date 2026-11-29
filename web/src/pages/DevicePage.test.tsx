@@ -111,7 +111,7 @@ describe("DevicePage", () => {
     expect(window.location.hash).toBe("");
     expect(window.location.search).toBe("");
     expect(calls(fetch)).toEqual([["/v1/auth/device/lookup", { user_code: "BCDF-GHJK" }]]);
-    expect(screen.getByText("The device says it is")).toBeInTheDocument();
+    expect(screen.getByText("The device says it is (not verified)")).toBeInTheDocument();
     expect(screen.getByText("Living-room TV").tagName).toBe("BDI");
     for (const text of ["tvos", "203.0.113.7", "ada", "BCDF-GHJK"]) {
       expect(screen.getByText(text)).toBeInTheDocument();
@@ -165,6 +165,7 @@ describe("DevicePage", () => {
     fireEvent.click(button(label));
 
     expect(await screen.findByText(outcome)).toBeInTheDocument();
+    expect(window.history.state.usr).toBeNull();
     expect(calls(fetch)[1]).toEqual([`/v1/auth/device/${route}`, { user_code: "BCDF-GHJK" }]);
     expect(fetch.mock.calls[1][1]?.headers).toMatchObject({ Authorization: "Bearer tok" });
   });
@@ -174,6 +175,7 @@ describe("DevicePage", () => {
     open("/app/device#code=BCDF-GHJK");
 
     expect(await screen.findByText(/not waiting for approval/)).toBeInTheDocument();
+    expect(window.history.state.usr).toBeNull();
     typeCode("BCDF-GHJK");
     expect(await screen.findByText("Living-room TV")).toBeInTheDocument();
     expect(fetch).toHaveBeenCalledTimes(2);

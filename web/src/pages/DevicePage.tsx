@@ -128,6 +128,16 @@ function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) 
     }
   }
 
+  const error = actionError ?? request.error;
+  const apiCode = error instanceof ApiError ? error.code : null;
+
+  // A decided or dead code does not stay in history. Not navigate(): the router
+  // would drop the code too and swap this outcome for the entry form.
+  const spent = outcome !== null || apiCode === "not_found";
+  useEffect(() => {
+    if (spent) window.history.replaceState({ ...window.history.state, usr: null }, "");
+  }, [spent]);
+
   if (outcome === "approved") {
     return (
       <p className="auth-note" role="status">
@@ -142,9 +152,6 @@ function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) 
       </p>
     );
   }
-
-  const error = actionError ?? request.error;
-  const apiCode = error instanceof ApiError ? error.code : null;
 
   if (apiCode === "reauthentication_required") {
     return (
@@ -203,7 +210,7 @@ function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) 
       <p className="auth-status">Check that your device shows this code</p>
       <p className="device-code mono">{info.user_code}</p>
 
-      <h2>The device says it is</h2>
+      <h2>The device says it is (not verified)</h2>
       <dl>
         <dt>Name</dt>
         <dd>
