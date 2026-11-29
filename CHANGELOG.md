@@ -26,6 +26,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- The session trace's Client lane now plots a WebTransport session's capture-to-present time ("WT capture-to-present ms"), so such a session no longer shows no client latency. It is not glass-to-glass: it starts at encoder output, so capture and encode are not in it, and ends when the frame is handed to the presenter (#1035).
 - Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page. Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
 
 ### Changed
@@ -34,6 +35,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage is still reported at once (#1622).
 - The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt (lab rows are still to confirm it) (#1715).
 - WebTransport sessions: if the picture moves to PyroWave while the standard video decoder is still being set up, a setup that then fails no longer ends the session as `decoder_unsupported` (#1702).
 - WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream (#1700).
