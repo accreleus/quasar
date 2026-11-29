@@ -102,6 +102,51 @@ describe("FeedbackRecorder", () => {
       expect(r.reorderMs(150)).toBe(0);
     });
 
+    it("judges a gap whole: fills that split it do not publish through a narrow remainder", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 100; s++) r.record(dgram(s), s); // one a millisecond
+      r.take(100);
+      // [100, 300) missing; 101..108 come, leaving 100 alone on the left and 191 on the right.
+      r.record(dgram(300), 101);
+      for (let s = 101; s < 109; s++) r.record(dgram(s), s + 2);
+      r.take(150);
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(150)).toBe(0);
+    });
+
+    it("a gap that lost part of its tracking never counts as all arrived", () => {
+      const r = new FeedbackRecorder(0);
+      r.record(dgram(0), 0);
+      r.record(dgram(20_000), 1);
+      // Every even one splits the gap: past MAX_GAPS ranges the oldest go, still missing.
+      for (let s = 2; s < 20_000; s += 2) r.record(dgram(s), 2);
+      // Every odd one still tracked comes; the evicted ones never do.
+      for (let s = 3; s < 20_000; s += 2) r.record(dgram(s), 3);
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(3)).toBe(0);
+      expect(r.take(10)!.lost).toBeGreaterThan(0);
+    });
+
+    it("expires a gap before a fill can reach it past the 150 ms bound", () => {
+      const r = new FeedbackRecorder(0);
+      // Eight one-datagram gaps, each filled 151 ms after it opened, with no message between.
+      for (let k = 0; k <= 8; k++) r.record(dgram(2 * k), k * 0.1);
+      for (let k = 0; k < 8; k++) r.record(dgram(2 * k + 1), (k + 1) * 0.1 + 151);
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(152)).toBe(0);
+    });
+
+    it("keeps what fills a pending gap as a histogram, not one entry per datagram", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 8_700; s++) r.record(dgram(s), s / 87); // 87 a millisecond
+      r.take(100);
+      // A 13,000 gap, 12,000 of it filled before the next message.
+      r.record(dgram(21_700), 100.1);
+      for (let s = 8_700; s < 20_700; s++) r.record(dgram(s), 100.2 + (s - 8_700) / 300);
+      const gaps = (r as unknown as { gaps: { gap: { late: unknown[] | null } }[] }).gaps;
+      for (const m of gaps) expect(m.gap.late?.length ?? 0).toBeLessThanOrEqual(150 / 5);
+    });
+
     it("bounds the gaps it holds, however many open at once", () => {
       const r = new FeedbackRecorder(0);
       // Every other datagram missing: 10,000 gaps within 100 ms.

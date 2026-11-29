@@ -322,6 +322,21 @@ describe("a path that holds each datagram on its own (#1330)", () => {
     expect(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map((m) => m.lost)).toEqual(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map(() => 0));
   });
 
+  it("never holds a gap it judged an outage, in any slice of it, when the rate then rises (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 20 a millisecond, every 300th 100 ms late (the window opens); 10,000 lost from 150 ms; at
+    // 200 ms the rate rises to 100 a millisecond.
+    const at = (s: number) =>
+      s < 3_000 ? s / 20 + (s % 300 === 150 ? 100 : 0) : s < 13_000 ? Infinity : s < 14_000 ? 150 + (s - 13_000) / 20 : 200 + (s - 14_000) / 100;
+    const msgs = stream(rec, 24_000, at, 400);
+    const first = msgs.find((m) => m.first_pkt_seq + m.count > 3_000)!;
+    // The outage is more than one message carries: the next one reports the rest of it.
+    expect(first.first_pkt_seq + first.count).toBeLessThan(13_000);
+    const rest = msgs.find((m) => m.at > first.at)!;
+    expect(rest.at).toBe(first.at + 50);
+    expect(rest.first_pkt_seq + rest.count).toBeGreaterThan(13_000);
+  });
+
   it("does not take one late datagram, or a short burst, for a path that reorders", () => {
     const rec = new FeedbackRecorder(0);
     // In order, except datagram 500, which comes 150 ms late.
