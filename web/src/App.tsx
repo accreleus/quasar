@@ -56,6 +56,10 @@ const GamePageRoute = gamePage.component("GamePageRoute");
 const RegisterPage = lazyPage(() =>
   import("./pages/RegisterPage").then((m) => ({ default: m.RegisterPage }))
 );
+// Device sign-in approval, reached from a TV's QR code.
+const DevicePage = lazyPage(() =>
+  import("./pages/DevicePage").then((m) => ({ default: m.DevicePage }))
+);
 // First-run setup: admin-only and once per install. What it shares with the admin
 // pages is grouped in vite.config.ts (ADMIN_SHARED), preloaded with /admin.
 const SetupWizard = lazyPage(() =>
@@ -236,6 +240,8 @@ export function App() {
 
       {/* User area — any authenticated user. */}
       <Route element={<RequireAuth />}>
+       {/* Approve a device sign-in: any signed-in user, in the sign-in card. */}
+       <Route path="/app/device" element={<Suspended><DevicePage /></Suspended>} />
        <Route element={<OverlayPreferencesRoute />}>
         <Route path="/app" element={<AppLayout />}>
           <Route index element={<AppIndexPage />} />
