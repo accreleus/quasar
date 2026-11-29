@@ -198,8 +198,10 @@ type OnError = Arc<dyn Fn(String) + Send + Sync>;
 /// source negotiated: the encode pipeline's own caps are the interpipesrc's, which say none.
 pub(crate) const SOURCE_COLORIMETRY: &str = "quasar.source-colorimetry";
 
-/// Answer [`SOURCE_COLORIMETRY`] queries reaching `pad` (the source's last src pad) with its
-/// negotiated colorimetry.
+/// Answer [`SOURCE_COLORIMETRY`] queries reaching `pad` (the source's capsfilter src pad) with
+/// its negotiated colorimetry, or before negotiation the one its `caps` fix. Answering early
+/// matters: an encoder that opened untagged ignores a re-tag whose `GstVideoInfo` equals the
+/// size default (bt709 at HD), so a grant session would stay untagged (#1227).
 pub(crate) fn answer_colorimetry_queries(pad: &gst::Pad) {
     pad.add_probe(gst::PadProbeType::QUERY_UPSTREAM, |pad, info| {
         let Some(gst::PadProbeData::Query(q)) = info.data.as_mut() else {
@@ -213,6 +215,11 @@ pub(crate) fn answer_colorimetry_queries(pad: &gst::Pad) {
         }
         let colorimetry = pad
             .current_caps()
+            .or_else(|| {
+                let filter = pad.parent_element()?;
+                filter.find_property("caps")?;
+                filter.property::<Option<gst::Caps>>("caps")
+            })
             .and_then(|c| c.structure(0)?.get::<String>("colorimetry").ok());
         let mut context = gst::Context::new(SOURCE_COLORIMETRY, false);
         if let Some(c) = colorimetry {
@@ -260,6 +267,9 @@ pub(crate) fn tag_caps_with_source_colorimetry(pad: &gst::Pad) {
     });
     // An interpipesrc sends its caps before the source has negotiated when it starts first,
     // and never again: by the first buffer the source has, so ask once more (#1227).
+    // shortcut: an encoder drops this re-tag when it equals the size default GstVideoInfo, so
+    // only colorimetry a source fixes up front is safe from it; hold the first caps if a
+    // compositor ever states a default one.
     pad.add_probe(gst::PadProbeType::BUFFER, |pad, _| {
         let untagged = pad
             .current_caps()
@@ -1003,6 +1013,74 @@ mod tests {
         source.set_state(gst::State::Null).unwrap();
         let s = caps.structure(0).unwrap();
         assert_eq!(s.get::<&str>("colorimetry").ok(), Some("bt709"), "{caps}");
+    }
+
+    /// The encode side starts before the source has negotiated (seen on AMD): its first caps
+    /// already carry the colorimetry the source's capsfilter fixes. A later re-tag cannot
+    /// replace them, since bt709 equals the HD default `GstVideoInfo` and the encoder keeps
+    /// its untagged input state.
+    #[test]
+    fn the_encoder_input_is_tagged_from_its_first_caps_when_the_source_has_not_negotiated() {
+        gst::init().unwrap();
+        let source = gst::parse::launch(
+            "videotestsrc is-live=true ! capsfilter name=tail \
+             caps=video/x-raw,format=NV12,width=64,height=48,colorimetry=bt709 ! fakesink",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let tail = source.by_name("tail").unwrap().static_pad("src").unwrap();
+        answer_colorimetry_queries(&tail);
+        assert!(tail.current_caps().is_none(), "the source never starts");
+
+        let encode = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder()
+            .caps(&raw())
+            .format(gst::Format::Time)
+            .build();
+        let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+        encode.add_many([src.upcast_ref(), &sink]).unwrap();
+        src.link(&sink).unwrap();
+        let src_pad = src.static_pad("src").unwrap();
+        // As interpipesrc: only context queries cross to the source.
+        src_pad.add_probe(gst::PadProbeType::QUERY_UPSTREAM, move |_, info| {
+            let Some(gst::PadProbeData::Query(q)) = info.data.as_mut() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            if q.type_() != gst::QueryType::Context {
+                return gst::PadProbeReturn::Ok;
+            }
+            match tail.query(q) {
+                true => gst::PadProbeReturn::Handled,
+                false => gst::PadProbeReturn::Ok,
+            }
+        });
+        tag_caps_with_source_colorimetry(&src_pad);
+        let seen = Arc::new(Mutex::new(Vec::<gst::Caps>::new()));
+        let log = seen.clone();
+        let sink_pad = sink.static_pad("sink").unwrap();
+        sink_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(e)) = &info.data {
+                if let gst::EventView::Caps(c) = e.view() {
+                    log.lock().unwrap().push(c.caps_owned());
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        encode.set_state(gst::State::Playing).unwrap();
+        src.push_buffer(gst::Buffer::with_size(64 * 48 * 3 / 2).unwrap())
+            .unwrap();
+        wait_until("encode side negotiated", || {
+            sink_pad.current_caps().is_some()
+        });
+        encode.set_state(gst::State::Null).unwrap();
+        source.set_state(gst::State::Null).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        for caps in seen.iter() {
+            let s = caps.structure(0).unwrap();
+            assert_eq!(s.get::<&str>("colorimetry").ok(), Some("bt709"), "{seen:?}");
+        }
     }
 
     /// A frame PyroWave overholds goes to the standard encoder only once PyroWave has been
