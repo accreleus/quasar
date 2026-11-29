@@ -265,6 +265,7 @@ type pollResult struct {
 	token    Token  // issued
 	deviceID string // issued
 	row      signInRow
+	pairing  bool // the device_code is a pairing's (amendment 103)
 }
 
 func (h *Handler) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
@@ -308,7 +309,11 @@ func (h *Handler) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	case pollIssued:
 		details := res.row.auditDetails()
 		details["device_id"] = res.deviceID
-		audit.TryRecord(r.Context(), h.auditor, res.row.userID, "device_sign_in.issued", "device_sign_in", res.row.id, details)
+		action, target := "device_sign_in.issued", "device_sign_in"
+		if res.pairing {
+			action, target = "device_pairing.issued", "device_pairing"
+		}
+		audit.TryRecord(r.Context(), h.auditor, res.row.userID, action, target, res.row.id, details)
 		resp := map[string]any{
 			"access_token": res.token.Plaintext,
 			"token_type":   "Bearer",
@@ -377,30 +382,14 @@ func (s *Service) pollDeviceSignIn(ctx context.Context, hash, userAgent string) 
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	l, err := lockSignIn(ctx, tx, lockByHash, hash)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pollResult{outcome: pollUnknown}, nil
+		return s.pollPairing(ctx, tx, hash, userAgent)
 	}
 	if err != nil {
 		return pollResult{}, fmt.Errorf("device sign-in throttle: %w", err)
 	}
 	res := pollResult{row: l.signInRow}
-	if !l.pollable {
-		// slow_down: +5 s up to 60 s, and nothing else is answered.
-		res.outcome, res.interval = pollSlowDown, l.interval
-		if l.interval < 60 {
-			res.interval += 5
-			if _, err := tx.Exec(ctx, `UPDATE device_sign_ins SET interval_secs = $2 WHERE id = $1::uuid`,
-				l.id, res.interval); err != nil {
-				return pollResult{}, fmt.Errorf("device sign-in slow_down: %w", err)
-			}
-		}
-		return res, tx.Commit(ctx)
-	}
-	if _, err := tx.Exec(ctx, `UPDATE device_sign_ins SET last_polled_at = clock_timestamp() WHERE id = $1::uuid`,
-		l.id); err != nil {
-		return pollResult{}, fmt.Errorf("device sign-in throttle: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return pollResult{}, fmt.Errorf("commit device sign-in throttle: %w", err)
+	if slow, err := throttle(ctx, tx, signInThrottle, l.id, l.pollable, l.interval, &res); err != nil || slow {
+		return res, err
 	}
 	switch {
 	case l.state == "pending" && l.live:
@@ -416,6 +405,83 @@ func (s *Service) pollDeviceSignIn(ctx context.Context, hash, userAgent string) 
 	return s.issueDeviceSignIn(ctx, res, userAgent)
 }
 
+type throttleSQL struct{ raise, stamp string }
+
+var signInThrottle = throttleSQL{
+	raise: `UPDATE device_sign_ins SET interval_secs = $2 WHERE id = $1::uuid`,
+	stamp: `UPDATE device_sign_ins SET last_polled_at = clock_timestamp() WHERE id = $1::uuid`,
+}
+
+// throttle applies the poll throttle to a locked row and commits tx. slow=true:
+// res is the slow_down answer (+5 s up to 60 s), and nothing else is answered.
+func throttle(ctx context.Context, tx pgx.Tx, q throttleSQL, id string, pollable bool, interval int, res *pollResult) (slow bool, err error) {
+	if !pollable {
+		res.outcome, res.interval = pollSlowDown, interval
+		if interval < 60 {
+			res.interval += 5
+			if _, err := tx.Exec(ctx, q.raise, id, res.interval); err != nil {
+				return true, fmt.Errorf("device poll slow_down: %w", err)
+			}
+		}
+		return true, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, q.stamp, id); err != nil {
+		return false, fmt.Errorf("device poll throttle: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit device poll throttle: %w", err)
+	}
+	return false, nil
+}
+
+// mintDeviceToken upserts the device and mints its token, as a password login does,
+// with via_device_sign_in = true. A new device row is untrusted and named as stated;
+// an existing one keeps both.
+func (s *Service) mintDeviceToken(ctx context.Context, tx pgx.Tx, u User, deviceKey, deviceName, userAgent string) (string, Token, error) {
+	var ua *string
+	if userAgent != "" {
+		ua = &userAgent
+	}
+	var deviceID string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO user_devices (user_id, device_key, user_agent, name)
+		VALUES ($1::uuid, $2, $3, $4)
+		ON CONFLICT (user_id, device_key) DO UPDATE
+		    SET last_seen_at = now(),
+		        user_agent   = COALESCE(EXCLUDED.user_agent, user_devices.user_agent)
+		RETURNING id::text
+	`, u.ID, deviceKey, ua, deviceName).Scan(&deviceID); err != nil {
+		return "", Token{}, fmt.Errorf("upsert signed-in device: %w", err)
+	}
+	plaintext, tokenHash, err := generateToken()
+	if err != nil {
+		return "", Token{}, err
+	}
+	expiresAt := time.Now().Add(s.tokenTTL)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO auth_tokens (user_id, token_hash, expires_at, user_agent, device_id, via_device_sign_in)
+		VALUES ($1::uuid, $2, $3, $4, $5::uuid, true)
+	`, u.ID, tokenHash, expiresAt, ua, deviceID); err != nil {
+		return "", Token{}, fmt.Errorf("insert device token: %w", err)
+	}
+	return deviceID, Token{Plaintext: plaintext, ExpiresAt: expiresAt, User: u}, nil
+}
+
+// lockUser takes the user row (FOR SHARE) and reads it in a second statement, the
+// first step of the lock order. pgx.ErrNoRows: the user is gone.
+func lockUser(ctx context.Context, tx pgx.Tx, userID string) (User, bool, error) {
+	var u User
+	var disabled bool
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, userID); err != nil {
+		return u, false, fmt.Errorf("lock user: %w", err)
+	}
+	err := tx.QueryRow(ctx, `
+		SELECT id::text, email, username, role, created_at, disabled_at IS NOT NULL
+		FROM users WHERE id = $1::uuid
+	`, userID).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &disabled)
+	return u, disabled, err
+}
+
 // issueDeviceSignIn is the approved → issued transaction: the user row, then the
 // sign-in row, then the decision. res.row.userID is the approver, fixed once approved.
 func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, userAgent string) (pollResult, error) {
@@ -425,15 +491,7 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, userAge
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, res.row.userID); err != nil {
-		return res, fmt.Errorf("lock approving user: %w", err)
-	}
-	var u User
-	var disabled bool
-	err = tx.QueryRow(ctx, `
-		SELECT id::text, email, username, role, created_at, disabled_at IS NOT NULL
-		FROM users WHERE id = $1::uuid
-	`, res.row.userID).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &disabled)
+	u, disabled, err := lockUser(ctx, tx, res.row.userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		res.outcome = pollExpired
 		return res, nil
@@ -468,37 +526,13 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, userAge
 		l.id); err != nil {
 		return res, fmt.Errorf("issue device sign-in: %w", err)
 	}
-	var ua *string
-	if userAgent != "" {
-		ua = &userAgent
-	}
-	// A new device row is untrusted and named as stated; an existing one keeps both.
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO user_devices (user_id, device_key, user_agent, name)
-		VALUES ($1::uuid, $2, $3, $4)
-		ON CONFLICT (user_id, device_key) DO UPDATE
-		    SET last_seen_at = now(),
-		        user_agent   = COALESCE(EXCLUDED.user_agent, user_devices.user_agent)
-		RETURNING id::text
-	`, u.ID, l.deviceKey, ua, l.deviceName).Scan(&res.deviceID); err != nil {
-		return res, fmt.Errorf("upsert device sign-in device: %w", err)
-	}
-	plaintext, tokenHash, err := generateToken()
-	if err != nil {
+	if res.deviceID, res.token, err = s.mintDeviceToken(ctx, tx, u, l.deviceKey, l.deviceName, userAgent); err != nil {
 		return res, err
-	}
-	expiresAt := time.Now().Add(s.tokenTTL)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO auth_tokens (user_id, token_hash, expires_at, user_agent, device_id, via_device_sign_in)
-		VALUES ($1::uuid, $2, $3, $4, $5::uuid, true)
-	`, u.ID, tokenHash, expiresAt, ua, res.deviceID); err != nil {
-		return res, fmt.Errorf("insert device sign-in token: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return res, fmt.Errorf("commit device sign-in issue: %w", err)
 	}
 	res.outcome = pollIssued
-	res.token = Token{Plaintext: plaintext, ExpiresAt: expiresAt, User: u}
 	return res, nil
 }
 

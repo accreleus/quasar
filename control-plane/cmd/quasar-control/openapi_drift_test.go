@@ -251,14 +251,7 @@ var allowedUnimplemented = map[string]struct{}{
 // server serves them (the spec carries no x-unimplemented marker for these).
 // Remove each entry in the change that registers the route; a registered entry
 // fails the test so none outlives its handler.
-var pendingImplementation = map[string]string{
-	"POST /v1/auth/device/pairings":            "#1727",
-	"GET /v1/auth/device/pairings/{}":          "#1727",
-	"POST /v1/auth/device/pairings/{}/refresh": "#1727",
-	"POST /v1/auth/device/pairings/{}/approve": "#1727",
-	"POST /v1/auth/device/pairings/{}/deny":    "#1727",
-	"POST /v1/auth/device/redeem":              "#1727",
-}
+var pendingImplementation = map[string]string{}
 
 // unimplementedOperation reports whether an OpenAPI operation carries
 // `x-unimplemented: true` — a documented shape the server does not yet serve.
