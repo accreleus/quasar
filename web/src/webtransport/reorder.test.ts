@@ -298,7 +298,7 @@ describe("a path that holds each datagram on its own (#1330)", () => {
       // The path drops everything sent in the 300 ms before the keyframe: 18 frames.
       const keyAt = 5_000 + phase;
       const { msgs, sentAt, arrival } = quietThenKeyframe(keyAt, (_, at) => at >= keyAt - 300 && at < keyAt);
-      const lastDropped = sentAt.findLastIndex((at) => at < keyAt && at >= keyAt - 300);
+      const lastDropped = sentAt.reduce((k, at, s) => (at < keyAt && at >= keyAt - 300 ? s : k), -1);
       const backAt = Math.min(...sentAt.map((at, s) => (at >= keyAt ? arrival(s) : Infinity)));
       const tick = Math.ceil((backAt + HOLD_BACK_MS) / 50) * 50;
       // By the first message once a datagram after the outage is HOLD_BACK_MS old, all 18 are reported.
