@@ -30,6 +30,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage is still reported at once (#1622).
 - The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt (lab rows are still to confirm it) (#1715).
 - WebTransport sessions: if the picture moves to PyroWave while the standard video decoder is still being set up, a setup that then fails no longer ends the session as `decoder_unsupported` (#1702).
 - WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream (#1700).
