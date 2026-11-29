@@ -292,6 +292,36 @@ describe("a path that holds each datagram on its own (#1330)", () => {
     expect(late).toEqual([]);
   });
 
+  it("reports an outage just before a keyframe at once: the burst after it does not mask it, whatever its phase (#1622)", () => {
+    const late: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      // The path drops everything sent in the 300 ms before the keyframe: 18 frames.
+      const keyAt = 5_000 + phase;
+      const { msgs, sentAt, arrival } = quietThenKeyframe(keyAt, (_, at) => at >= keyAt - 300 && at < keyAt);
+      const lastDropped = sentAt.findLastIndex((at) => at < keyAt && at >= keyAt - 300);
+      const backAt = Math.min(...sentAt.map((at, s) => (at >= keyAt ? arrival(s) : Infinity)));
+      const tick = Math.ceil((backAt + HOLD_BACK_MS) / 50) * 50;
+      // By the first message once a datagram after the outage is HOLD_BACK_MS old, all 18 are reported.
+      if (!msgs.some((m) => m.at <= tick && m.first_pkt_seq + m.count > lastDropped)) {
+        late.push(`phase ${phase}: ${msgs.find((m) => m.first_pkt_seq + m.count > lastDropped)?.at} > ${tick}`);
+      }
+    }
+    expect(late).toEqual([]);
+  });
+
+  it("holds a reordered gap wider than one message can carry, judged by its whole width (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 100 datagrams a millisecond. Every 500th before the block comes 80 ms late, which opens the
+    // window; then a block of 10,000 comes 100 ms late: a gap past MAX_COUNT, under what arrives in
+    // the 150 ms hold at this rate.
+    const at = (s: number) => s / 100 + (s >= 20_000 && s < 30_000 ? 100 : s < 20_000 && s % 500 === 0 ? 80 : 0);
+    const msgs = stream(rec, 45_000, at, 600);
+    const last = msgs[msgs.length - 1];
+    expect(last.first_pkt_seq + last.count).toBe(45_000);
+    // Only the late ones before the window opened are lost; nothing of the block.
+    expect(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map((m) => m.lost)).toEqual(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map(() => 0));
+  });
+
   it("does not take one late datagram, or a short burst, for a path that reorders", () => {
     const rec = new FeedbackRecorder(0);
     // In order, except datagram 500, which comes 150 ms late.

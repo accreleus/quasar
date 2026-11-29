@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeedbackRecorder } from "./feedback";
+import { FeedbackRecorder, MAX_GAPS } from "./feedback";
 import { base64Bytes } from "./framing";
 
 /** A datagram on `channel` carrying `pktSeq` (§Channels: bytes 1..5). */
@@ -87,6 +87,26 @@ describe("FeedbackRecorder", () => {
       for (let s = 0; s < 1_000; s++) if (s % 10 !== 3) r.record(dgram(s), s);
       r.take(1_000);
       expect(r.takeLate()).toBe(0);
+    });
+
+    it("keeps what fills a gap out of the reorder window until a message has judged the gap", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 100; s++) r.record(dgram(s), s); // one a millisecond
+      r.take(100);
+      // A 200-datagram gap, of which 8 come before the next message.
+      r.record(dgram(300), 101);
+      for (let s = 100; s < 108; s++) r.record(dgram(s), s + 2);
+      expect(r.reorderMs(110)).toBe(0);
+      r.take(150); // 192 still missing, wider than reordering opens at this rate: an outage
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(150)).toBe(0);
+    });
+
+    it("bounds the gaps it holds, however many open at once", () => {
+      const r = new FeedbackRecorder(0);
+      // Every other datagram missing: 10,000 gaps within 100 ms.
+      for (let s = 0; s < 20_000; s += 2) r.record(dgram(s), s / 200);
+      expect((r as unknown as { gaps: unknown[] }).gaps.length).toBeLessThanOrEqual(MAX_GAPS);
     });
 
     it("does not time a gap a message found wider than reordering could open, even when the burst fills it", () => {
