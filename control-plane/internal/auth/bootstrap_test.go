@@ -244,7 +244,7 @@ func TestPasswordChangeVerifiedAgainstAReplacedHashIsRefused(t *testing.T) {
 	if _, err := svc.EnsureBootstrapAdmin(ctx, "ada@quasar.local", "ada", "bootstrap-pw-12345"); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
-	if err := svc.store.updatePasswordHash(ctx, u.ID, creds.passwordHash, "attacker"); !errors.Is(err, ErrInvalidCredentials) {
+	if err := svc.store.rotatePassword(ctx, u.ID, creds.passwordHash, "attacker"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("stale password change: got %v, want ErrInvalidCredentials", err)
 	}
 	if _, err := svc.Login(ctx, "ada@quasar.local", "bootstrap-pw-12345", ""); err != nil {
