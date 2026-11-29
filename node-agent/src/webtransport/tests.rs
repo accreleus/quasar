@@ -1761,6 +1761,7 @@ async fn through(
         .unwrap();
     let (session, send, recv, reply) = hello_over(session, TOKEN, json!({"fec": ["xor"]})).await;
     assert_eq!(reply["type"], "hello_ack");
+    assert_eq!(reply["fec"], "xor", "v2 with FEC, so it probes");
     (session, send, recv)
 }
 
