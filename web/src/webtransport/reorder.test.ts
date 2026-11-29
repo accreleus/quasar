@@ -7,6 +7,12 @@ import { bytes, packetize } from "./testSupport";
 
 /** Each datagram's own extra delay, 0 to `spanMs`, by a hash of its number. */
 const spread = (spanMs: number) => (n: number) => (spanMs ? ((Math.imul(n, 2_654_435_761) >>> 0) % (spanMs * 1000)) / 1000 : 0);
+/** The same, by a hash that mixes neighbours too, so datagrams a frame apart also reorder. */
+const jitter = (spanMs: number) => (n: number) => {
+  let h = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+  return (((h ^ (h >>> 16)) >>> 0) % (spanMs * 1000)) / 1000;
+};
 const ONE_WAY_MS = 5;
 /** The agent's retransmit hold (`retransmit::WINDOW`). */
 const AGENT_HOLD_MS = 250;
@@ -176,15 +182,15 @@ const dgram = (pktSeq: number) => {
 };
 
 /** `n` datagrams from 0, `s` arriving at `at(s)` ms (Infinity: lost), with a message every 50 ms
- *  until `until`. */
-function stream(rec: FeedbackRecorder, n: number, at: (s: number) => number, until: number): FeedbackMessage[] {
+ *  until `until`; each message with the time it was taken. */
+function stream(rec: FeedbackRecorder, n: number, at: (s: number) => number, until: number): (FeedbackMessage & { at: number })[] {
   const arrivals = Array.from({ length: n }, (_, s) => [at(s), s]).sort((a, b) => a[0] - b[0]);
-  const out: FeedbackMessage[] = [];
+  const out: (FeedbackMessage & { at: number })[] = [];
   let i = 0;
   for (let t = 50; t <= until; t += 50) {
     for (; i < arrivals.length && arrivals[i][0] <= t; i++) rec.record(dgram(arrivals[i][1]), arrivals[i][0]);
     const m = rec.take(t);
-    if (m) out.push(m);
+    if (m) out.push({ ...m, at: t });
   }
   return out;
 }
@@ -242,6 +248,48 @@ describe("a path that holds each datagram on its own (#1330)", () => {
     const back = msgs.find((m) => m.first_pkt_seq + m.count > 1530)!;
     expect(back.lost).toBe(530);
     expect(back.first_pkt_seq + back.count).toBe(1546);
+  });
+
+  /** #1622: one datagram a frame for 5 s, then a 73-datagram keyframe sent at `keyAt`, then the
+   *  quiet scene again; every datagram held 0–40 ms on its own. `lost` gives the ones the path drops. */
+  const quietThenKeyframe = (keyAt: number, lost: (s: number, sentAt: number) => boolean = () => false) => {
+    const sentAt: number[] = [];
+    for (let f = 0; f * (1000 / 60) < keyAt; f++) sentAt.push(f * (1000 / 60));
+    for (let i = 0; i < 73; i++) sentAt.push(keyAt + i * 0.1);
+    for (let f = Math.ceil(keyAt / (1000 / 60)); f * (1000 / 60) < keyAt + 1000; f++) sentAt.push(f * (1000 / 60));
+    const arrival = (s: number) => (lost(s, sentAt[s]) ? Infinity : sentAt[s] + ONE_WAY_MS + jitter(40)(s));
+    const rec = new FeedbackRecorder(0);
+    const msgs = stream(rec, sentAt.length, arrival, keyAt + 1500);
+    return { rec, msgs, n: sentAt.length, sentAt, arrival };
+  };
+
+  it("does not read a keyframe burst after a quiet scene as an outage, whatever its phase against the cadence (#1622)", () => {
+    const lostAt: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      const { msgs, n } = quietThenKeyframe(5_000 + phase);
+      const last = msgs[msgs.length - 1];
+      expect(last.first_pkt_seq + last.count).toBe(n);
+      const lost = msgs.reduce((k, m) => k + m.lost, 0);
+      if (lost) lostAt.push(`phase ${phase}: ${lost} lost`);
+    }
+    expect(lostAt).toEqual([]);
+  });
+
+  it("still reports an outage on that reordering path at once, without the hold, whatever its phase (#1622)", () => {
+    const late: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      // After the burst, the path drops everything sent for 300 ms: 18 frames.
+      const keyAt = 5_000 + phase;
+      const dropped = (at: number) => at >= keyAt + 300 && at < keyAt + 600;
+      const { msgs, sentAt, arrival } = quietThenKeyframe(keyAt, (_, at) => dropped(at));
+      expect(msgs.reduce((k, m) => k + m.lost, 0)).toBe(18);
+      // The first message once a datagram after the outage is HOLD_BACK_MS old reports all of it;
+      // held as reordering, it would come a message later at some phases.
+      const backAt = Math.min(...sentAt.map((at, s) => (at >= keyAt + 600 ? arrival(s) : Infinity)));
+      const back = msgs.find((m) => m.lost > 0)!;
+      if (back.lost !== 18 || back.at !== Math.ceil((backAt + HOLD_BACK_MS) / 50) * 50) late.push(`phase ${phase}: ${back.lost} at ${back.at}`);
+    }
+    expect(late).toEqual([]);
   });
 
   it("does not take one late datagram, or a short burst, for a path that reorders", () => {

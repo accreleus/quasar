@@ -89,13 +89,17 @@ describe("FeedbackRecorder", () => {
       expect(r.takeLate()).toBe(0);
     });
 
-    it("does not time a gap wider than reordering could open, even when the burst fills it", () => {
+    it("does not time a gap a message found wider than reordering could open, even when the burst fills it", () => {
       const run = (gap: number) => {
         const r = new FeedbackRecorder(0);
         let t = 0;
+        // About one datagram a millisecond, with a message every 50 ms; the gap opens at 100 ms.
         for (let s = 0; s < 100; s++) r.record(dgram(s), t++);
-        r.take(t); // about one datagram a millisecond
-        for (let s = 100 + gap; s < 200 + gap; s++) r.record(dgram(s), t++);
+        r.take(t);
+        for (let s = 100 + gap; s < 200 + gap; s++) {
+          r.record(dgram(s), t++);
+          if (t === 150) r.take(t);
+        }
         for (let s = 100; s < 100 + gap; s++) r.record(dgram(s), t);
         return r.takeLate();
       };
