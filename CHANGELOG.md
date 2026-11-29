@@ -30,6 +30,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- WebTransport sessions: if the picture moves to PyroWave while the standard video decoder is still being set up, a setup that then fails no longer ends the session as `decoder_unsupported` (#1702).
 - WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream (#1700).
 - WebTransport sessions: a video decoder failure the player recovers from on its own is now written to the browser console, once per failure with a running count, so a test pass can count it, and the session's browser metrics carry the page view's total as `wt_decode_errors` (amendment 100). It was silent before (#1674).
 - The E2E stream-hold runner takes its screenshot after recording the hold, so capture stalls no longer inflate WebTransport client loss during the measurement (#1642).

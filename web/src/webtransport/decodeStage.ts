@@ -93,7 +93,7 @@ export class DecodeStage {
   private left = false;
   /** Set once the stage can do nothing more: closed, or a fatal error reported. */
   private stopped = false;
-  /** Bumped per configure, so a late support check cannot apply an old config. */
+  /** Bumped per configure and by leave(), so a late support check applies and reports nothing. */
   private generation = 0;
   private restarts = 0;
   /** Decoder failures over the stage's life, each logged once: the harness's decode-error count. */
@@ -154,10 +154,12 @@ export class DecodeStage {
   /** The picture leaves this stage: PyroWave takes it over mid-session, so the keyframe wait here
    *  is not this connection's and must not end it (#1436). Units held for the old configuration
    *  cannot follow either, and neither may a stale one arrive: the stage drops units and reports no
-   *  keyframe wait until the next config() re-arms it. */
+   *  keyframe wait until the next config() re-arms it. A configure still in flight is void, so its
+   *  failure cannot end the session (#1702); no decoder failed, so none is counted. */
   leave(): void {
     if (this.stopped) return;
     this.left = true;
+    this.generation++;
     this.decodedSeq = null;
     this.needKey = false;
     this.askedKey = false;
