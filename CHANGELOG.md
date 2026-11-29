@@ -56,6 +56,11 @@ own; the two do not move together, and that is deliberate.
   app container hardening, microphone, RTP MTU, `QUASAR_GOP`, `QUASAR_LOG_FORMAT` and others)
   now reach the agent from `deploy/.env`; before, setting one did nothing. An unset one stays
   unset. A line for one that was already in `deploy/.env` takes effect at the next recreate.
+- An empty `X=` line in `deploy/.env` for one of those settings now means unset. Before, an empty
+  `QUASAR_APP_PIDS_LIMIT` failed every app launch, an empty `QUASAR_IMAGE_SOURCE_HOSTS` refused
+  every image build, an empty `QUASAR_CAPTURE_BITSTREAM` hid `QUASAR_CAPTURE_H264`, and the app
+  boot timeout, Steam reveal cap and NVENC and Vulkan session limits logged a warning. A
+  whitespace-only seccomp, 32-bit NVIDIA library path, RTP MTU or mic jitter value is fixed too.
 - A long error, reason or note with a multi-byte character at the length limit is now cut before that character instead of through it. Postgres refused the half character, so the host image error, catalog sync error, release failure reason or library rule note was not saved.
 - The image checks for the PyroWave library's dependencies and the recovery binary's contents now fail when the tool they run is missing, fails or prints nothing, instead of passing.
 

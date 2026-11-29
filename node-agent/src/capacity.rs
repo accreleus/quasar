@@ -8,6 +8,7 @@
 //! `detect()` runs on the agent's select loop, so every external probe here must be bounded
 //! ([`crate::vram::run_bounded`]) or memoized for the process lifetime.
 
+use crate::env_value::non_blank;
 use crate::gpu_identity::DriverIdentities;
 use crate::messages::{
     ConsoleCapabilities, DrmModeCapability, DrmOutputCapability, GpuCapacity, HostCapacity,
@@ -1118,7 +1119,7 @@ fn apply_render_node_pin(gpus: &mut [GpuCapacity], lookup: &dyn Fn(&str) -> Opti
 /// so the ceiling applies to every NVIDIA GPU whenever it is set. Malformed or non-positive
 /// values warn and are ignored — never a silently zero or negative advertised capacity.
 fn nvenc_max_sessions_override(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i32> {
-    let raw = lookup("QUASAR_NVENC_MAX_SESSIONS")?;
+    let raw = non_blank(lookup("QUASAR_NVENC_MAX_SESSIONS"))?;
     match raw.trim().parse::<i32>() {
         Ok(n) if n > 0 => Some(n),
         Ok(n) => {
@@ -1169,7 +1170,7 @@ fn configured_vulkan_render_node(lookup: &dyn Fn(&str) -> Option<String>) -> Opt
 /// negative all warn and fall back: a malformed knob must never advertise zero capacity.
 fn vulkan_max_sessions(lookup: &dyn Fn(&str) -> Option<String>) -> i32 {
     const DEFAULT: i32 = 2;
-    match lookup("QUASAR_VULKAN_MAX_SESSIONS") {
+    match non_blank(lookup("QUASAR_VULKAN_MAX_SESSIONS")) {
         None => DEFAULT,
         Some(raw) => match raw.trim().parse::<i32>() {
             Ok(n) if n > 0 => n,
@@ -1603,6 +1604,21 @@ fn detection_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_session_ceilings_are_unset_without_a_warning() {
+        let lines = crate::test_log::logged(|| {
+            for blank in ["", "  "] {
+                let lookup = crate::test_env::lookup(&[
+                    ("QUASAR_NVENC_MAX_SESSIONS", blank),
+                    ("QUASAR_VULKAN_MAX_SESSIONS", blank),
+                ]);
+                assert_eq!(nvenc_max_sessions_override(&lookup), None);
+                assert_eq!(vulkan_max_sessions(&lookup), vulkan_max_sessions(&|_| None));
+            }
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
 
     fn claimed_output(card: &str, connector: &str) -> DrmOutputCapability {
         DrmOutputCapability {

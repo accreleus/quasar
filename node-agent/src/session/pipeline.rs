@@ -143,6 +143,11 @@ pub(crate) fn audio_disabled() -> bool {
     )
 }
 
+fn capture_path_from(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    crate::env_value::non_blank(lookup("QUASAR_CAPTURE_BITSTREAM"))
+        .or_else(|| crate::env_value::non_blank(lookup("QUASAR_CAPTURE_H264")))
+}
+
 /// Host-level microphone kill switch (`QUASAR_MIC_DISABLED`), flippable without touching
 /// the control plane. When set, every session on this host behaves as if `stream.mic`
 /// were false: no recvonly transceiver, no mic m-line, no receive bin. Mirrors
@@ -817,15 +822,10 @@ pub fn build_encode_pipeline<T: Transport>(
     // profile/colorimetry) or feed the harness's strict ffmpeg decode gate. Knob:
     // QUASAR_CAPTURE_BITSTREAM=<path>, with QUASAR_CAPTURE_H264 as a legacy alias;
     // BITSTREAM wins if both are set.
-    let capture_path = std::env::var("QUASAR_CAPTURE_BITSTREAM")
-        .ok()
-        .or_else(|| std::env::var("QUASAR_CAPTURE_H264").ok());
-    if let Some(path) = capture_path {
-        if !path.is_empty() {
-            // Probe the ENCODER src, not the parser src: the parser src showed 0 buffers
-            // despite vaBeginPicture>0.
-            attach_bitstream_capture(&encoder, &path);
-        }
+    if let Some(path) = capture_path_from(&|k| std::env::var(k).ok()) {
+        // Probe the ENCODER src, not the parser src: the parser src showed 0 buffers
+        // despite vaBeginPicture>0.
+        attach_bitstream_capture(&encoder, &path);
     }
 
     // The resolution lever is built here, not in the runner, because the ABR ladder
@@ -998,5 +998,23 @@ mod source_interpipe_tests {
             EncoderChoice::Nvenc,
             crate::session::Codec::H264
         )));
+    }
+}
+
+#[cfg(test)]
+mod capture_path_tests {
+    use super::capture_path_from;
+
+    #[test]
+    fn a_blank_capture_path_does_not_shadow_the_legacy_alias() {
+        for blank in ["", "  "] {
+            let lookup = crate::test_env::lookup(&[
+                ("QUASAR_CAPTURE_BITSTREAM", blank),
+                ("QUASAR_CAPTURE_H264", "/tmp/a.h264"),
+            ]);
+            assert_eq!(capture_path_from(&lookup).as_deref(), Some("/tmp/a.h264"));
+        }
+        let lookup = crate::test_env::lookup(&[("QUASAR_CAPTURE_H264", " ")]);
+        assert_eq!(capture_path_from(&lookup), None);
     }
 }

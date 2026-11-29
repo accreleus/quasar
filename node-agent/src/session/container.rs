@@ -59,6 +59,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 
+use crate::env_value::non_blank;
 use crate::messages::AppExitPolicy;
 use crate::nvidia_volume::VolumeInfo;
 use crate::runtime::{ApplicationId, ApplicationMount, ApplicationRequest};
@@ -1113,7 +1114,7 @@ impl ContainerRuntime {
             // reached 516 pids the instant the cap was lifted). 8192 still bounds a
             // runaway; GOW/Wolf leave Steam uncapped entirely.
             "--pids-limit".into(),
-            std::env::var("QUASAR_APP_PIDS_LIMIT").unwrap_or_else(|_| "8192".into()),
+            pids_limit_from(std::env::var("QUASAR_APP_PIDS_LIMIT").ok()),
             // Steam's embedded Chromium fails its GPU command buffers and renders
             // black/flashing below ~1 GB of /dev/shm, well above Docker's 64 MB
             // default. shm is tmpfs, allocated on use, so a roomy default is free.
@@ -1155,16 +1156,9 @@ impl ContainerRuntime {
         // launch dies at "bwrap: No permissions to create a new namespace" even though
         // the kernel allows userns. Game containers therefore default to
         // seccomp=unconfined, as GOW/Wolf do. Knob: `QUASAR_APP_SECCOMP`.
-        match std::env::var("QUASAR_APP_SECCOMP").as_deref() {
-            Ok("default") => {} // omit the flag ⇒ Docker's builtin profile
-            Ok(profile) if !profile.is_empty() => {
-                args.push("--security-opt".into());
-                args.push(format!("seccomp={profile}"));
-            }
-            _ => {
-                args.push("--security-opt".into());
-                args.push("seccomp=unconfined".into());
-            }
+        if let Some(option) = seccomp_option(std::env::var("QUASAR_APP_SECCOMP").ok()) {
+            args.push("--security-opt".into());
+            args.push(option);
         }
 
         // seccomp is not the only gate on the user namespaces the images need: Ubuntu's
@@ -2142,6 +2136,19 @@ fn profile_list_state(body: &str, name: &str) -> AppArmorProfileState {
     AppArmorProfileState::NotLoaded
 }
 
+fn pids_limit_from(raw: Option<String>) -> String {
+    non_blank(raw).unwrap_or_else(|| "8192".into())
+}
+
+/// `QUASAR_APP_SECCOMP` as a `--security-opt` value; `None` (`default`) omits the flag,
+/// which keeps Docker's builtin profile.
+fn seccomp_option(raw: Option<String>) -> Option<String> {
+    match non_blank(raw).as_deref() {
+        Some("default") => None,
+        profile => Some(format!("seccomp={}", profile.unwrap_or("unconfined"))),
+    }
+}
+
 /// `QUASAR_APP_APPARMOR_PROFILE`, empty or whitespace treated as unset.
 pub(crate) fn app_apparmor_override() -> Option<String> {
     let v = std::env::var("QUASAR_APP_APPARMOR_PROFILE").ok()?;
@@ -2492,6 +2499,25 @@ mod tests {
     // `sh` here is the #375 probe SCRIPT under test, not an engine binary.
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn a_blank_pids_limit_is_the_default() {
+        for blank in ["", "  "] {
+            assert_eq!(pids_limit_from(Some(blank.into())), "8192");
+        }
+        assert_eq!(pids_limit_from(Some("64".into())), "64");
+    }
+
+    #[test]
+    fn a_blank_seccomp_setting_is_unconfined_like_unset() {
+        for raw in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                seccomp_option(raw.map(String::from)).as_deref(),
+                Some("seccomp=unconfined")
+            );
+        }
+        assert_eq!(seccomp_option(Some("default".into())), None);
+    }
 
     #[test]
     fn runtime_request_preserves_bind_options_and_embeds_seccomp_profile_content() {
