@@ -52,6 +52,9 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- Containerized make targets (`make test-web` and the other `verify.sh` and `dev.sh` runs) no longer
+  leave root-owned files such as `web/dist` or `web/node_modules` in the checkout, which made the
+  next host-side `lint.sh` fail with a permission error.
 - On a Compose or source install, 56 node-agent settings (the ABR ladder and adaptation knobs,
   app container hardening, microphone, RTP MTU, `QUASAR_GOP`, `QUASAR_LOG_FORMAT` and others)
   now reach the agent from `deploy/.env`; before, setting one did nothing. An unset one stays
