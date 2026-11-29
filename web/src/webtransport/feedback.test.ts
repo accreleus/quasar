@@ -147,6 +147,24 @@ describe("FeedbackRecorder", () => {
       for (const m of gaps) expect(m.gap.late?.length ?? 0).toBeLessThanOrEqual(150 / 5);
     });
 
+    it("never holds what survives of a gap that lost a range to eviction", () => {
+      const r = new FeedbackRecorder(0);
+      r.capMs = () => 75;
+      // Ten one-datagram gaps, each filled 60 ms after it opened: the window opens.
+      const warm: [number, number][] = [[0, 0]];
+      for (let k = 0; k < 10; k++) warm.push([2 * k + 2, k], [2 * k + 1, k + 60]);
+      for (const [s, at] of warm.sort((a, b) => a[1] - b[1])) r.record(dgram(s), at);
+      expect(r.take(80)).toMatchObject({ first_pkt_seq: 0, count: 21, lost: 0 });
+      // [21, 14213) missing; filling every other one from 6021 leaves 6000 at the bottom and 4096
+      // singles: one range past MAX_GAPS, so the 6000 go.
+      r.record(dgram(14_213), 81);
+      for (let s = 6_021; s < 14_213; s += 2) r.record(dgram(s), 82);
+      // 10,096 missing, over what arrives in the hold at this rate (4097 in 50 ms, 75 ms hold): an
+      // outage, though only the 4096 singles are still tracked: none of it is held, over two messages.
+      expect(r.take(130)).toMatchObject({ first_pkt_seq: 21, count: 8192, lost: 7096 });
+      expect(r.take(180)).toMatchObject({ first_pkt_seq: 8213, count: 6001, lost: 3000 });
+    });
+
     it("bounds the gaps it holds, however many open at once", () => {
       const r = new FeedbackRecorder(0);
       // Every other datagram missing: 10,000 gaps within 100 ms.

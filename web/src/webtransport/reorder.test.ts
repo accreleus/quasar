@@ -337,6 +337,43 @@ describe("a path that holds each datagram on its own (#1330)", () => {
     expect(rest.first_pkt_seq + rest.count).toBeGreaterThan(13_000);
   });
 
+  it("judges a gap behind a held one only when a message reaches it: rate rising (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 2 a millisecond, every 25th 60 ms late (the window opens). 400..409 come 70 ms late and are
+    // held at 250 ms; behind them 480..979 go out at once at 240 ms and come 65 ms late; from
+    // 255 ms the rate is 20 a millisecond.
+    const at = (s: number) =>
+      s < 400 ? s / 2 + (s % 25 === 12 ? 60 : 0)
+      : s < 410 ? s / 2 + 70
+      : s < 480 ? s / 2
+      : s < 980 ? 240 + (s - 480) / 100 + 65
+      : s < 1_000 ? 245 + (s - 980) / 2
+      : 255 + (s - 1_000) / 20;
+    const msgs = stream(rec, 3_900, at, 450);
+    const last = msgs[msgs.length - 1];
+    expect(last.first_pkt_seq + last.count).toBe(3_900);
+    // Judged at 300 ms, at that rate, the 500 are a reordering, held, and all arrive.
+    expect(msgs.filter((m) => m.at >= 250).map((m) => m.lost)).toEqual(msgs.filter((m) => m.at >= 250).map(() => 0));
+  });
+
+  it("judges a gap behind a held one only when a message reaches it: rate falling (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 20 a millisecond, every 100th 60 ms late (the window opens). 3000..3009 come 80 ms late and
+    // are held at 200 ms; behind them 3800..4299 are lost; from 195 ms the rate is 1 a millisecond.
+    const at = (s: number) =>
+      s < 3_000 ? s / 20 + (s % 100 === 50 ? 60 : 0)
+      : s < 3_010 ? s / 20 + 80
+      : s < 3_800 ? s / 20
+      : s < 4_300 ? Infinity
+      : s < 4_400 ? 190 + (s - 4_300) / 20
+      : 195 + (s - 4_400);
+    const msgs = stream(rec, 4_600, at, 400);
+    // Reached at 250 ms, once 3000..3009 are in, at that rate the 500 are an outage: reported then.
+    const reaches = msgs.find((m) => m.first_pkt_seq + m.count >= 4_300)!;
+    expect(reaches.at).toBe(250);
+    expect(reaches.lost).toBe(500);
+  });
+
   it("does not take one late datagram, or a short burst, for a path that reorders", () => {
     const rec = new FeedbackRecorder(0);
     // In order, except datagram 500, which comes 150 ms late.
