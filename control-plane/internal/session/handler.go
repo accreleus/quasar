@@ -51,6 +51,8 @@ type Handler struct {
 // few times inside that window.
 const capacityExhaustedRetryAfterSeconds = "5"
 
+const stopWriteHeadroom = time.Second
+
 // WithPublicBaseURL hands a proxied client a signaling address it can reach.
 // Optional: unset keeps the header-derived behaviour.
 func (h *Handler) WithPublicBaseURL(base string) *Handler {
@@ -93,7 +95,13 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
 	mux.Handle("POST /v1/sessions/{id}/signaling-token", requireAuth(http.HandlerFunc(h.handleSignalingToken)))
 	mux.Handle("POST /v1/sessions/{id}/transport-token", requireAuth(http.HandlerFunc(h.handleTransportToken)))
-	mux.Handle("DELETE /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleStop)))
+	stop := requireAuth(http.HandlerFunc(h.handleStop))
+	mux.HandleFunc("DELETE /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		// Count authentication against the budget and leave time to write the response.
+		ctx, cancel := context.WithTimeout(r.Context(), httpx.WriteTimeout-stopWriteHeadroom)
+		defer cancel()
+		stop.ServeHTTP(w, r.WithContext(ctx))
+	})
 	mux.Handle("POST /v1/sessions/{id}/swap", requireAuth(http.HandlerFunc(h.handleSwap)))
 	// Live render resolution / UI scale: a relay to the host agent. No state
 	// transition, nothing persisted.
@@ -809,7 +817,12 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	user, _ := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
 
-	sess, err := h.store.Get(r.Context(), id)
+	// Leave time in the route's deadline to record an admin stop after an ack timeout.
+	deadline, _ := r.Context().Deadline()
+	stopCtx, cancel := context.WithDeadline(r.Context(), deadline.Add(-stopWriteHeadroom))
+	defer cancel()
+
+	sess, err := h.store.Get(stopCtx, id)
 	if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, sess, true)) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "session not found")
 		return
@@ -824,7 +837,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wasTerminal := sess.State.IsTerminal()
-	sess, err = h.coord.Stop(r.Context(), id, stopReasonUserRequested)
+	sess, err = h.coord.Stop(stopCtx, id, stopReasonUserRequested)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return
