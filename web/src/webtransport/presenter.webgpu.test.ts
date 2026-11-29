@@ -111,7 +111,7 @@ interface Shot {
 
 /** Presents the still through a real presenter at `w`x`h`, pass on or off, and reads the
  *  target back. A fresh presenter for each shot: an adapter is consumed by requestDevice. */
-async function shoot(opts: { sharpen: boolean; w?: number; h?: number; timed?: boolean }): Promise<Shot> {
+async function shoot(opts: { sharpen: boolean; w?: number; h?: number; timed?: boolean; old?: boolean }): Promise<Shot> {
   const [w, h] = [opts.w ?? CW, opts.h ?? CH];
   // The target and the read-back must belong to the presenter's own device, so they are
   // made after it exists. The canvas stub is what hands it a real texture to draw into.
@@ -124,7 +124,7 @@ async function shoot(opts: { sharpen: boolean; w?: number; h?: number; timed?: b
   } as unknown as HTMLCanvasElement;
   const fatal: string[] = [];
   const warn = vi.spyOn(console, "warn");
-  const presenter: Presenter = (await createWebGpuPresenter(canvas, (m) => fatal.push(m)))!;
+  const presenter: Presenter = (await createWebGpuPresenter(canvas, (m) => fatal.push(m), { oldSharpen: opts.old }))!;
   expect(presenter).not.toBeNull();
   // Both kinds of the pass compiled on a real device: a rejected one only logs, and the pass
   // would then be off for every session with nothing else failing.
@@ -212,7 +212,7 @@ const differing = (a: Px, b: Px) => {
 };
 
 describe("the upscale + sharpen pass, 1080p drawn at 1440p", () => {
-  it("rebuilds edges instead of stretching them, and the switch restores bilinear", async () => {
+  it("sharpens the stretched edges, and the switch restores bilinear", async () => {
     const plain = await shoot({ sharpen: false });
     const sharp = await shoot({ sharpen: true });
     expect(plain.fatal).toEqual([]);
@@ -236,15 +236,19 @@ describe("the upscale + sharpen pass, 1080p drawn at 1440p", () => {
     expect(differing(plain.pixels, sharp.pixels)).toBe(0);
   }, 120_000);
 
-  it("costs a measurable frame time on this adapter", async () => {
-    const plain = await shoot({ sharpen: false });
-    const sharp = await shoot({ sharpen: true });
+  // GPU cost per frame, off against the pass and the old pass (`?sharpen=old`), by canvas size.
+  // Meaningful with PYROWAVE_GPU=native; the zero-copy path's external texture costs more per tap.
+  it.each([[CW, CH], [3840, 2160]])("costs a measurable frame time on this adapter at %ix%i", async (w, h) => {
+    const plain = await shoot({ sharpen: false, w, h });
+    const sharp = await shoot({ sharpen: true, w, h });
+    const old = await shoot({ sharpen: true, w, h, old: true });
     console.log(
-      `presenter-pass cost @1440p plain=${plain.msPerFrame.toFixed(2)} ms/frame ` +
-        `sharp=${sharp.msPerFrame.toFixed(2)} ms/frame (software rasteriser: not the acceptance number)`,
+      `presenter-pass cost @${w}x${h} off=${plain.msPerFrame.toFixed(2)} ms/frame ` +
+        `new=${sharp.msPerFrame.toFixed(2)} old=${old.msPerFrame.toFixed(2)} (SwiftShader unless PYROWAVE_GPU=native)`,
     );
+    expect(old.fatal).toEqual([]);
     expect(sharp.msPerFrame).toBeGreaterThan(0);
-  }, 120_000);
+  }, 180_000);
 });
 
 
