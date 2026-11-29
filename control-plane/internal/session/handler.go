@@ -818,8 +818,10 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	// Leave time in the route's deadline to record an admin stop after an ack timeout.
-	deadline, _ := r.Context().Deadline()
-	stopCtx, cancel := context.WithDeadline(r.Context(), deadline.Add(-stopWriteHeadroom))
+	stopCtx, cancel := r.Context(), context.CancelFunc(func() {})
+	if deadline, ok := r.Context().Deadline(); ok {
+		stopCtx, cancel = context.WithDeadline(r.Context(), deadline.Add(-stopWriteHeadroom))
+	}
 	defer cancel()
 
 	sess, err := h.store.Get(stopCtx, id)
