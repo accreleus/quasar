@@ -97,3 +97,20 @@ func TestForgetPreservesConcurrentReservations(t *testing.T) {
 		t.Fatalf("inFlight=%d want 0", l.inFlight)
 	}
 }
+
+func TestReserveAttemptCountsInFlight(t *testing.T) {
+	l := NewFailureLimiter(2, time.Minute, 8)
+	if !l.ReserveAttempt("a") || !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
+		t.Fatal("two attempts in flight must fill a limit of 2")
+	}
+	l.Release("a") // a hit: uncharged
+	if !l.ReserveAttempt("a") {
+		t.Fatal("a released attempt must free its slot")
+	}
+	l.Failure("a")
+	l.Release("a")
+	l.Release("a")
+	if !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
+		t.Fatal("one failure leaves exactly one slot")
+	}
+}

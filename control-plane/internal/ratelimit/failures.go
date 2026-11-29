@@ -87,6 +87,28 @@ func (l *FailureLimiter) Allow(key string) bool {
 	return !ok || e.count < l.limit
 }
 
+// ReserveAttempt admits key only while its failures plus attempts in flight are
+// under limit, so concurrent attempts cannot all pass admission. On true, call
+// Release exactly once, after Failure when the attempt failed.
+func (l *FailureLimiter) ReserveAttempt(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.pruneExpired(now)
+	e, exists := l.entries[key]
+	if e.count+e.inFlight >= l.limit {
+		return false
+	}
+	if !exists && len(l.entries) >= l.maxEntries && !l.evictOldest() {
+		return false
+	}
+	e.inFlight++
+	e.last = now
+	l.entries[key] = e
+	l.inFlight++
+	return true
+}
+
 // Failure records one failed authentication/handshake for key.
 func (l *FailureLimiter) Failure(key string) {
 	l.mu.Lock()

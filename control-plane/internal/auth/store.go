@@ -156,7 +156,7 @@ func (s *store) rotatePassword(ctx context.Context, id, verifiedHash, passwordHa
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE device_sign_ins SET state = 'expired'
-		WHERE user_id::text = $1 AND state = 'approved'
+		WHERE user_id = $1::uuid AND state = 'approved'
 	`, id); err != nil {
 		return fmt.Errorf("expire approved device sign-ins: %w", err)
 	}
@@ -297,7 +297,12 @@ func (s *store) authenticate(ctx context.Context, tokenHash string) (User, token
 	if deviceID != nil {
 		f.deviceID = *deviceID
 	}
+	// The one place every identity is built: a device-sign-in token has effective
+	// role user for every authorization decision (control-api.md §Authorization).
 	f.realRole = u.Role
+	if f.viaDeviceSignIn {
+		u.Role = RoleUser
+	}
 	return u, f, nil
 }
 

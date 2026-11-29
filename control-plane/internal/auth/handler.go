@@ -533,11 +533,6 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 			h.writeClientTooOld(w)
 			return
 		}
-		// The one place the identity is built: a device-sign-in token has effective
-		// role user for every authorization decision (control-api.md §Authorization).
-		if facts.viaDeviceSignIn {
-			user.Role = RoleUser
-		}
 		ctx := context.WithValue(r.Context(), userCtxKey, user)
 		ctx = context.WithValue(ctx, deviceCtxKey, facts.deviceID)
 		ctx = context.WithValue(ctx, tokenCtxKey, facts)

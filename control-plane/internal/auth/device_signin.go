@@ -389,7 +389,7 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, deviceK
 	if disabled {
 		if _, err := tx.Exec(ctx, `
 			UPDATE device_sign_ins SET state = 'denied'
-			WHERE id = $1::uuid AND state = 'approved' AND expires_at > now()
+			WHERE id = $1::uuid AND state = 'approved' AND expires_at > clock_timestamp()
 		`, res.row.id); err != nil {
 			return res, fmt.Errorf("deny for disabled account: %w", err)
 		}
@@ -398,7 +398,7 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, deviceK
 	}
 	ct, err := tx.Exec(ctx, `
 		UPDATE device_sign_ins SET state = 'issued', issued_at = now()
-		WHERE id = $1::uuid AND state = 'approved' AND expires_at > now()
+		WHERE id = $1::uuid AND state = 'approved' AND expires_at > clock_timestamp()
 	`, res.row.id)
 	if err != nil {
 		return res, fmt.Errorf("issue device sign-in: %w", err)
@@ -444,14 +444,18 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, deviceK
 // slowDown answers a poll the throttle refused: +5 s up to 60 s, nothing else read.
 func (s *store) slowDown(ctx context.Context, hash string) (pollResult, error) {
 	res := pollResult{outcome: pollSlowDown}
+	// One statement, so an unknown code costs two in all (the throttle and this).
 	err := s.pool.QueryRow(ctx, `
-		UPDATE device_sign_ins SET interval_secs = interval_secs + 5
-		WHERE device_code_hash = $1 AND interval_secs < 60
-		RETURNING interval_secs
+		WITH raised AS (
+			UPDATE device_sign_ins SET interval_secs = interval_secs + 5
+			WHERE device_code_hash = $1 AND interval_secs < 60
+			RETURNING interval_secs)
+		SELECT interval_secs FROM raised
+		UNION ALL
+		SELECT interval_secs FROM device_sign_ins
+		WHERE device_code_hash = $1 AND NOT EXISTS (SELECT 1 FROM raised)
+		LIMIT 1
 	`, hash).Scan(&res.interval)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = s.pool.QueryRow(ctx, `SELECT interval_secs FROM device_sign_ins WHERE device_code_hash = $1`, hash).Scan(&res.interval)
-	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pollResult{outcome: pollUnknown}, nil
 	}
@@ -473,19 +477,25 @@ func (h *Handler) requireFreshSession(next http.Handler) http.Handler {
 			return
 		}
 		if f.viaDeviceSignIn || !f.fresh {
-			httpx.WriteError(w, http.StatusForbidden, httpx.CodeReauthenticationRequired,
-				"sign in again with your password to approve a device")
+			writeReauthenticate(w)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
+func writeReauthenticate(w http.ResponseWriter) {
+	httpx.WriteError(w, http.StatusForbidden, httpx.CodeReauthenticationRequired,
+		"sign in again with your password to approve a device")
+}
+
 // userCodeRequest applies the shared refusal order after the freshness check:
 // 429 when the caller's failure budget is spent, then 400 for a malformed code.
+// On true it holds a reservation on the budget: the caller must defer releaseCode.
+// Reserving first bounds concurrent misses, not only sequential ones.
 func (h *Handler) userCodeRequest(w http.ResponseWriter, r *http.Request) (User, string, bool) {
 	user, _ := UserFromContext(r.Context())
-	if !h.deviceUserCodeKO.Allow(user.ID) {
+	if !h.deviceUserCodeKO.ReserveAttempt(user.ID) {
 		writeRateLimited(w, deviceUserCodeWindow)
 		return User{}, "", false
 	}
@@ -493,10 +503,12 @@ func (h *Handler) userCodeRequest(w http.ResponseWriter, r *http.Request) (User,
 		UserCode string `json:"user_code"`
 	}
 	if !decodeJSON(w, r, &req) {
+		h.deviceUserCodeKO.Release(user.ID)
 		return User{}, "", false
 	}
 	code, ok := normaliseUserCode(req.UserCode)
 	if !ok {
+		h.deviceUserCodeKO.Release(user.ID)
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed,
 			"user_code must be 8 letters, as shown on the device")
 		return User{}, "", false
@@ -514,6 +526,7 @@ func (h *Handler) handleDeviceLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer h.deviceUserCodeKO.Release(user.ID)
 	var (
 		name, platform, ip    string
 		clientVersion         *string
@@ -550,6 +563,7 @@ func (h *Handler) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer h.deviceUserCodeKO.Release(user.ID)
 	f, _ := r.Context().Value(tokenCtxKey).(tokenFacts)
 	row, err := h.svc.store.approveDeviceSignIn(r.Context(), user.ID, f.hash, code)
 	h.decided(w, r, user.ID, row, err, "device_sign_in.approved")
@@ -560,6 +574,7 @@ func (h *Handler) handleDeviceDeny(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer h.deviceUserCodeKO.Release(user.ID)
 	row, err := scanDecided(h.svc.store.pool.QueryRow(r.Context(), decideSQL, code, user.ID, "denied"))
 	h.decided(w, r, user.ID, row, err, "device_sign_in.denied")
 }
@@ -570,6 +585,8 @@ func (h *Handler) decided(w http.ResponseWriter, r *http.Request, userID string,
 		h.notPending(w, userID)
 	case errors.Is(err, ErrUserNotFound):
 		httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "invalid or expired token")
+	case errors.Is(err, errNotFresh):
+		writeReauthenticate(w)
 	case err != nil:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not record the decision")
 	default:
@@ -580,7 +597,7 @@ func (h *Handler) decided(w http.ResponseWriter, r *http.Request, userID string,
 
 // decideSQL is the user_code's one transition out of pending; $3 is approved or denied.
 const decideSQL = `UPDATE device_sign_ins SET state = $3, user_id = $2::uuid, decided_at = now()
-	WHERE user_code = $1 AND state = 'pending' AND expires_at > now()
+	WHERE user_code = $1 AND state = 'pending' AND expires_at > clock_timestamp()
 	RETURNING id::text, stated_device_name, stated_platform, host(requested_ip)`
 
 func scanDecided(row pgx.Row) (signInRow, error) {
@@ -589,25 +606,35 @@ func scanDecided(row pgx.Row) (signInRow, error) {
 	return s, err
 }
 
-// approveDeviceSignIn locks the user row, re-checks the presented token is still
-// unrevoked (a password change that committed first revoked it), then decides.
+var errNotFresh = errors.New("session not fresh")
+
+// approveDeviceSignIn locks the user row, re-checks the presented token, then decides.
+// The re-check must be its own statement: one that waited on the lock keeps its
+// pre-lock snapshot and would miss a password change's revocation (race).
 func (s *store) approveDeviceSignIn(ctx context.Context, userID, tokenHash, code string) (signInRow, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return signInRow{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
-	var live bool
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, userID); err != nil {
+		return signInRow{}, err
+	}
+	var fresh bool
 	err = tx.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM auth_tokens
-		               WHERE token_hash = $2 AND revoked_at IS NULL AND expires_at > now())
-		FROM users WHERE id = $1::uuid AND disabled_at IS NULL FOR SHARE
-	`, userID, tokenHash).Scan(&live)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+		SELECT NOT t.via_device_sign_in AND t.created_at > clock_timestamp() - interval '15 minutes'
+		FROM auth_tokens t JOIN users u ON u.id = t.user_id
+		WHERE t.token_hash = $2 AND t.user_id = $1::uuid AND t.revoked_at IS NULL
+		  AND t.expires_at > clock_timestamp() AND u.disabled_at IS NULL
+	`, userID, tokenHash).Scan(&fresh)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return signInRow{}, ErrUserNotFound
 	}
 	if err != nil {
 		return signInRow{}, err
+	}
+	if !fresh {
+		return signInRow{}, errNotFresh
 	}
 	row, err := scanDecided(tx.QueryRow(ctx, decideSQL, code, userID, "approved"))
 	if err != nil {

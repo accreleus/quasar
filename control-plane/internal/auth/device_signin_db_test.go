@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"math/rand/v2"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -209,12 +212,7 @@ func TestDeviceSignInFlow(t *testing.T) {
 	resp, body = e.pollNow(dc)
 	want(t, "poll after issue", resp, body, 400, "expired_token")
 
-	// Revoking the device revokes the token, as for any device.
-	e.exec(`UPDATE auth_tokens SET revoked_at = now() WHERE token_hash = $1`, hashToken(devTok))
-	resp, _ = get(t, e.srv.URL+"/v1/me", devTok)
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("revoked device token: %d", resp.StatusCode)
-	}
+	// Revocation through DELETE /v1/me/devices/{id}: devices.TestDeviceSignInTokenDiesWithItsDevice.
 
 	var actions []string
 	rows, err := e.pool.Query(context.Background(),
@@ -267,6 +265,9 @@ func TestDeviceSignInAdminApproverGetsUserRole(t *testing.T) {
 		t.Fatalf("served role must stay real: %v", body)
 	}
 
+	if u, _, err := e.svc.Authenticate(context.Background(), devTok); err != nil || u.Role != RoleUser {
+		t.Fatalf("Service.Authenticate on a device token: role %q, %v; want user", u.Role, err)
+	}
 	resp, body = get(t, e.srv.URL+"/v1/users", devTok)
 	want(t, "device token on admin route", resp, body, 403, "forbidden")
 	resp, _ = get(t, e.srv.URL+"/v1/users", adminTok)
@@ -617,10 +618,10 @@ func TestDeviceSignInStartValidationAndGate(t *testing.T) {
 		"long key":        with("device_key", strings.Repeat("k", 129)),
 		"blank name":      with("device_name", "   "),
 		"long name":       with("device_name", strings.Repeat("n", 65)),
-		"bidi override":   with("device_name", "TV‮"),
+		"bidi override":   with("device_name", "TV\u202e"),
 		"control char":    with("device_name", "T\x07V"),
-		"line separator":  with("device_name", "T V"),
-		"private use":     with("device_name", "TV"),
+		"line separator":  with("device_name", "T\u2028V"),
+		"private use":     with("device_name", "T\ue000V"),
 		"unassigned":      with("device_name", "T\U000E0080V"),
 		"upper platform":  with("platform", "TVOS"),
 		"loose version":   with("client_version", "1.2"),
@@ -672,5 +673,80 @@ func TestSweepDeviceSignIns(t *testing.T) {
 	n, err := e.svc.SweepDeviceSignIns(context.Background())
 	if err != nil || n != 1 || e.count(`SELECT count(*) FROM device_sign_ins WHERE device_code_hash = 'b'`) != 1 {
 		t.Fatalf("sweep = (%d, %v), want 1 and the recent row kept", n, err)
+	}
+}
+
+// A password change racing an approve: either the change commits first and the
+// approve is refused, or the approve commits first and the sweep expires it.
+// Never an approval that survives the change.
+func TestDeviceSignInApproveRacesPasswordChange(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	e.h.deviceStart = newLoginLimiter(1000, time.Millisecond)
+	uid, _ := e.user("racepw", false)
+	ctx := context.Background()
+	bad := 0
+	for round := range 100 {
+		s := e.start()
+		tok, hash, err := generateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.exec(`INSERT INTO auth_tokens (user_id, token_hash, expires_at) VALUES ($1::uuid, $2, now() + interval '1 hour')`, uid, hash)
+		var cur string
+		if err := e.pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = $1::uuid`, uid).Scan(&cur); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		gate := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-gate
+			time.Sleep(time.Duration(rand.IntN(4000)) * time.Microsecond)
+			if err := e.svc.store.rotatePassword(ctx, uid, cur, fmt.Sprintf("rotated-%d", round)); err != nil {
+				t.Errorf("rotate: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-gate
+			time.Sleep(time.Duration(rand.IntN(4000)) * time.Microsecond)
+			post(t, e.srv.URL+"/v1/auth/device/approve", map[string]any{"user_code": s.userCode}, tok)
+		}()
+		close(gate)
+		wg.Wait()
+		if e.state(s.userCode) == "approved" {
+			bad++
+		}
+	}
+	if bad != 0 {
+		t.Fatalf("%d of 100 rounds left an approval standing after the password change", bad)
+	}
+}
+
+// Concurrent misses on one account: at most 5 reach the look-up.
+func TestDeviceSignInConcurrentMissesBounded(t *testing.T) {
+	e := newDeviceEnv(t, "")
+	_, tok := e.user("burst", false)
+	const n = 30
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	codes := map[int]int{}
+	gate := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			r, _ := post(t, e.srv.URL+"/v1/auth/device/lookup", map[string]any{"user_code": "ZZZZ-ZZZZ"}, tok)
+			mu.Lock()
+			codes[r.StatusCode]++
+			mu.Unlock()
+		}()
+	}
+	close(gate)
+	wg.Wait()
+	if codes[404] > 5 || codes[404]+codes[429] != n {
+		t.Fatalf("parallel misses: %v; want at most 5 reaching the look-up (404), the rest 429", codes)
 	}
 }
