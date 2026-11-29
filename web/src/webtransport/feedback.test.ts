@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FeedbackRecorder } from "./feedback";
+import { FeedbackRecorder, MAX_GAPS } from "./feedback";
 import { base64Bytes } from "./framing";
 
 /** A datagram on `channel` carrying `pktSeq` (§Channels: bytes 1..5). */
@@ -87,6 +87,89 @@ describe("FeedbackRecorder", () => {
       for (let s = 0; s < 1_000; s++) if (s % 10 !== 3) r.record(dgram(s), s);
       r.take(1_000);
       expect(r.takeLate()).toBe(0);
+    });
+
+    it("keeps what fills a gap out of the reorder window until a message has judged the gap", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 100; s++) r.record(dgram(s), s); // one a millisecond
+      r.take(100);
+      // A 200-datagram gap, of which 8 come before the next message.
+      r.record(dgram(300), 101);
+      for (let s = 100; s < 108; s++) r.record(dgram(s), s + 2);
+      expect(r.reorderMs(110)).toBe(0);
+      r.take(150); // 192 still missing, wider than reordering opens at this rate: an outage
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(150)).toBe(0);
+    });
+
+    it("judges a gap whole: fills that split it do not publish through a narrow remainder", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 100; s++) r.record(dgram(s), s); // one a millisecond
+      r.take(100);
+      // [100, 300) missing; 101..108 come, leaving 100 alone on the left and 191 on the right.
+      r.record(dgram(300), 101);
+      for (let s = 101; s < 109; s++) r.record(dgram(s), s + 2);
+      r.take(150);
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(150)).toBe(0);
+    });
+
+    it("a gap that lost part of its tracking never counts as all arrived", () => {
+      const r = new FeedbackRecorder(0);
+      r.record(dgram(0), 0);
+      r.record(dgram(20_000), 1);
+      // Every even one splits the gap: past MAX_GAPS ranges the oldest go, still missing.
+      for (let s = 2; s < 20_000; s += 2) r.record(dgram(s), 2);
+      // Every odd one still tracked comes; the evicted ones never do.
+      for (let s = 3; s < 20_000; s += 2) r.record(dgram(s), 3);
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(3)).toBe(0);
+      expect(r.take(10)!.lost).toBeGreaterThan(0);
+    });
+
+    it("expires a gap before a fill can reach it past the 150 ms bound", () => {
+      const r = new FeedbackRecorder(0);
+      // Eight one-datagram gaps, each filled 151 ms after it opened, with no message between.
+      for (let k = 0; k <= 8; k++) r.record(dgram(2 * k), k * 0.1);
+      for (let k = 0; k < 8; k++) r.record(dgram(2 * k + 1), (k + 1) * 0.1 + 151);
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(152)).toBe(0);
+    });
+
+    it("keeps what fills a pending gap as a histogram, not one entry per datagram", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 8_700; s++) r.record(dgram(s), s / 87); // 87 a millisecond
+      r.take(100);
+      // A 13,000 gap, 12,000 of it filled before the next message.
+      r.record(dgram(21_700), 100.1);
+      for (let s = 8_700; s < 20_700; s++) r.record(dgram(s), 100.2 + (s - 8_700) / 300);
+      const gaps = (r as unknown as { gaps: { gap: { late: unknown[] | null } }[] }).gaps;
+      for (const m of gaps) expect(m.gap.late?.length ?? 0).toBeLessThanOrEqual(150 / 5);
+    });
+
+    it("never holds what survives of a gap that lost a range to eviction", () => {
+      const r = new FeedbackRecorder(0);
+      r.capMs = () => 75;
+      // Ten one-datagram gaps, each filled 60 ms after it opened: the window opens.
+      const warm: [number, number][] = [[0, 0]];
+      for (let k = 0; k < 10; k++) warm.push([2 * k + 2, k], [2 * k + 1, k + 60]);
+      for (const [s, at] of warm.sort((a, b) => a[1] - b[1])) r.record(dgram(s), at);
+      expect(r.take(80)).toMatchObject({ first_pkt_seq: 0, count: 21, lost: 0 });
+      // [21, 14213) missing; filling every other one from 6021 leaves 6000 at the bottom and 4096
+      // singles: one range past MAX_GAPS, so the 6000 go.
+      r.record(dgram(14_213), 81);
+      for (let s = 6_021; s < 14_213; s += 2) r.record(dgram(s), 82);
+      // 10,096 missing, over what arrives in the hold at this rate (4097 in 50 ms, 75 ms hold): an
+      // outage, though only the 4096 singles are still tracked: none of it is held, over two messages.
+      expect(r.take(130)).toMatchObject({ first_pkt_seq: 21, count: 8192, lost: 7096 });
+      expect(r.take(180)).toMatchObject({ first_pkt_seq: 8213, count: 6001, lost: 3000 });
+    });
+
+    it("bounds the gaps it holds, however many open at once", () => {
+      const r = new FeedbackRecorder(0);
+      // Every other datagram missing: 10,000 gaps within 100 ms.
+      for (let s = 0; s < 20_000; s += 2) r.record(dgram(s), s / 200);
+      expect((r as unknown as { gaps: unknown[] }).gaps.length).toBeLessThanOrEqual(MAX_GAPS);
     });
 
     it("does not time a gap a message found wider than reordering could open, even when the burst fills it", () => {

@@ -19,6 +19,8 @@ export const REORDER_MIN_SAMPLES = 8;
 /** Below about 100 measurements in the history this is the largest one or two. */
 const REORDER_PERCENTILE = 0.99;
 const BUCKET_MS = 5;
+/** The most missing ranges held for the reorder window: past it, the oldest go first (read as lost). */
+export const MAX_GAPS = 4096;
 /** Channels whose datagrams carry `pkt_seq` (§Channels): video, audio, audio redundancy, FEC. */
 const COUNTED = new Set([0x01, 0x02, 0x04, 0x06]);
 
@@ -27,6 +29,25 @@ const after = (a: number, b: number) => {
   const d = (a - b) >>> 0;
   return d !== 0 && d < 0x8000_0000;
 };
+
+/** One gap a later arrival opened, however fills split it into ranges: judged once, whole, and
+ *  read by every rule (#1622). While `pending`, what fills it waits in `late`, per lateness bucket,
+ *  and is measured only if it is judged a reordering. `missing` and `ranges`: what is still
+ *  missing and how many ranges hold it. A gap that loses a range (aged or evicted) is an outage. */
+interface Gap {
+  at: number;
+  state: "pending" | "reorder" | "outage";
+  late: number[] | null;
+  missing: number;
+  ranges: number;
+}
+
+/** A range [`from`, `to`) of missing `pkt_seq`s, all of one gap. */
+interface Missing {
+  from: number;
+  to: number;
+  gap: Gap;
+}
 
 export interface FeedbackMessage {
   type: "feedback";
@@ -47,15 +68,16 @@ export class FeedbackRecorder {
   private readonly arrivals = new Map<number, number>();
   private bytes = 0;
   private seq = 0;
-  /** The highest `pkt_seq` arrived, and when each missing one below it was first passed by a
-   *  later arrival, in time order; dropped once older than {@link MAX_REORDER_MS}. `timed`: its
-   *  lateness is measured, until a message finds its gap an outage ({@link take}). */
+  /** The highest `pkt_seq` arrived and when the last datagram did, and the missing ranges below it
+   *  in `pkt_seq` (so also opening) order; dropped once older than {@link MAX_REORDER_MS}. */
   private highest: number | null = null;
-  private passedAt = new Map<number, { at: number; timed: boolean }>();
+  private lastAt: number | null = null;
+  private gaps: Missing[] = [];
   /** Lateness measured in the last {@link REORDER_HISTORY_MS} (from `head` on), and how many fall
    *  in each {@link BUCKET_MS} bucket. */
-  private lateness: { at: number; bucket: number }[] = [];
+  private lateness: { at: number; bucket: number; n: number }[] = [];
   private head = 0;
+  private samples = 0;
   private readonly buckets = new Array<number>(Math.ceil(MAX_REORDER_MS / BUCKET_MS)).fill(0);
   /** Datagrams that arrived since the last message. */
   private received = 0;
@@ -73,13 +95,14 @@ export class FeedbackRecorder {
    *  assembler holds its NACKs by it too, so a late fragment is neither lost nor resent. */
   reorderMs(now: number): number {
     for (; this.head < this.lateness.length && now - this.lateness[this.head].at > REORDER_HISTORY_MS; this.head++) {
-      this.buckets[this.lateness[this.head].bucket]--;
+      this.buckets[this.lateness[this.head].bucket] -= this.lateness[this.head].n;
+      this.samples -= this.lateness[this.head].n;
     }
     if (this.head > 1024) {
       this.lateness = this.lateness.slice(this.head);
       this.head = 0;
     }
-    const n = this.lateness.length - this.head;
+    const n = this.samples;
     if (n < REORDER_MIN_SAMPLES) return 0;
     let b = 0;
     for (let k = Math.ceil(REORDER_PERCENTILE * n); (k -= this.buckets[b]) > 0; b++);
@@ -101,33 +124,88 @@ export class FeedbackRecorder {
   }
 
   private timeReordering(pktSeq: number, at: number): void {
-    for (const [s, p] of this.passedAt) {
-      if (at - p.at <= MAX_REORDER_MS) break;
-      this.passedAt.delete(s);
-    }
+    // Expire first: a fill past the bound is not reordering.
+    let old = 0;
+    while (old < this.gaps.length && at - this.gaps[old].gap.at > MAX_REORDER_MS) old++;
+    this.drop(old);
+    const quietMs = at - (this.lastAt ?? at);
+    this.lastAt = at;
     if (this.highest === null || after(pktSeq, this.highest)) {
-      // Whether the gap is an outage is decided when a message reports it ({@link take}).
-      const missing = (pktSeq - (this.highest ?? pktSeq) - 1) >>> 0;
-      if (this.highest !== null && missing <= MAX_COUNT) {
-        const timed = this.capMs() > 0;
-        for (let s = (this.highest + 1) >>> 0; s !== pktSeq; s = (s + 1) >>> 0) this.passedAt.set(s, { at, timed });
+      const width = (pktSeq - (this.highest ?? pktSeq) - 1) >>> 0;
+      if (this.highest !== null && width > 0) {
+        // With nothing arriving in the longest hold the rate was 0, so the gap is an outage whatever
+        // arrives after it (a keyframe after an outage); otherwise a message judges it ({@link take}).
+        const silent = quietMs > Math.min(MAX_REORDER_MS, this.capMs());
+        const gap: Gap = { at, state: silent ? "outage" : "pending", late: null, missing: width, ranges: 1 };
+        this.gaps.push({ from: (this.highest + 1) >>> 0, to: pktSeq, gap });
+        this.drop(this.gaps.length - MAX_GAPS);
       }
       this.highest = pktSeq;
       return;
     }
-    const passed = this.passedAt.get(pktSeq);
-    if (passed === undefined) return;
-    this.passedAt.delete(pktSeq);
-    if (!passed.timed) return;
-    const bucket = Math.min(Math.floor((at - passed.at) / BUCKET_MS), this.buckets.length - 1);
-    this.lateness.push({ at, bucket });
-    this.buckets[bucket]++;
-    this.late++;
+    // The range holding it: the last one starting at or before it.
+    const base = this.gaps[0]?.from ?? 0;
+    let lo = 0;
+    for (let hi = this.gaps.length; lo < hi; ) {
+      const mid = (lo + hi) >> 1;
+      if (((pktSeq - base) >>> 0) < ((this.gaps[mid].from - base) >>> 0)) hi = mid;
+      else lo = mid + 1;
+    }
+    const m = this.gaps[lo - 1];
+    if (!m || ((pktSeq - m.from) >>> 0) >= ((m.to - m.from) >>> 0)) return;
+    const gap = m.gap;
+    gap.missing--;
+    const bucket = Math.min(Math.floor((at - gap.at) / BUCKET_MS), this.buckets.length - 1);
+    if (gap.state === "reorder") this.measure(bucket, 1, at);
+    else if (gap.state === "pending") (gap.late ??= new Array<number>(this.buckets.length).fill(0))[bucket]++;
+    if (((m.to - m.from) >>> 0) === 1) {
+      this.gaps.splice(lo - 1, 1);
+      gap.ranges--;
+      // Every one arrived: it was reordering.
+      if (gap.ranges === 0 && gap.state === "pending") this.judge(gap, false, at);
+    } else if (pktSeq === m.from) m.from = (m.from + 1) >>> 0;
+    else if (pktSeq === ((m.to - 1) >>> 0)) m.to = pktSeq;
+    else {
+      this.gaps.splice(lo, 0, { from: (pktSeq + 1) >>> 0, to: m.to, gap });
+      m.to = pktSeq;
+      gap.ranges++;
+      this.drop(this.gaps.length - MAX_GAPS);
+    }
+  }
+
+  /** Stops tracking the `n` oldest ranges: what they hold is read as lost, and their gaps are
+   *  outages, so what is left of them is never held and measures nothing. */
+  private drop(n: number): void {
+    if (n <= 0) return;
+    for (const m of this.gaps.slice(0, n)) {
+      m.gap.ranges--;
+      m.gap.state = "outage";
+      m.gap.late = null;
+    }
+    this.gaps = this.gaps.slice(n);
+  }
+
+  private measure(bucket: number, n: number, at: number): void {
+    if (n === 0 || this.capMs() <= 0) return;
+    this.lateness.push({ at, bucket, n });
+    this.buckets[bucket] += n;
+    this.samples += n;
+    this.late += n;
+  }
+
+  /** Judges a pending gap, once: a reordering's lateness so far is measured as of `now`, an outage's dropped. */
+  private judge(gap: Gap, outage: boolean, now: number): void {
+    if (gap.state !== "pending") return;
+    gap.state = outage ? "outage" : "reorder";
+    if (!outage) gap.late?.forEach((n, bucket) => this.measure(bucket, n, now));
+    gap.late = null;
   }
 
   /** How many late datagrams were measured since the last call. Only a datagram that fills a gap
    *  a later one opened counts: a path that loses without reordering (a resend has its own
-   *  `pkt_seq`) or an outage (a gap a message found too wide) measures none, and nothing is measured at all
+   *  `pkt_seq`) or an outage (a gap a message found too wide, or one after a silence) measures none, a
+   *  gap no message has judged yet counts once one judges it a reordering (or all of it arrives), a
+   *  gap that lost a range counts nothing more, and nothing is measured at all
    *  while {@link capMs} is 0 or less (before the first pong, or a round trip near the agent's
    *  retransmit window), so a rule reading this is off then (#1330). */
   takeLate(): number {
@@ -150,28 +228,19 @@ export class FeedbackRecorder {
     let count = Math.min(((last - first) >>> 0) + 1, MAX_COUNT);
     const interval = Math.max(now - this.lastTake, 1);
     // A gap still inside the window may be a datagram on its way (#1330): it waits, with all after it.
-    // One wider than what arrives in the longest hold at the current rate is an outage (§Loss
-    // recovery 5): reported now, and its lateness is not measured. The rate is measured now, so a
-    // keyframe burst's own arrivals count (#1622).
-    const open = now - HOLD_BACK_MS - this.reorderMs(now);
+    // A gap wider than what arrives in the longest hold at the current rate is an outage (§Loss
+    // recovery 5): never held. The rate is measured when a message first reports the gap, so a
+    // keyframe burst's own arrivals count; the gap is judged once, by all it still misses (#1622).
     const widest = (this.received / interval) * Math.min(MAX_REORDER_MS, this.capMs());
-    let held = count;
-    for (let i = 0, gapFrom = 0; i < count; i++) {
-      const passed = this.passedAt.get((first + i) >>> 0);
-      if (this.arrivals.has((first + i) >>> 0)) gapFrom = i + 1;
-      else if (passed) {
-        let gapTo = i;
-        while (gapTo < count && !this.arrivals.has((first + gapTo) >>> 0)) gapTo++;
-        if (gapTo - gapFrom > widest) {
-          for (let k = i; k < gapTo; k++) {
-            const p = this.passedAt.get((first + k) >>> 0);
-            if (p) p.timed = false;
-          }
-        } else if (passed.at > open) held = Math.min(held, i);
-        i = gapTo - 1;
-      }
-    }
-    count = held;
+    const end = (first + count) >>> 0;
+    // In order, up to the first held: a gap behind it waits to be judged until a message reaches it.
+    const held = this.gaps.find((m) => {
+      if (!after(end, m.from) || !after(m.to, first)) return false;
+      this.judge(m.gap, m.gap.missing > widest, now);
+      // After judging, so the lateness of a reordering just judged widens the window.
+      return m.gap.state === "reorder" && m.gap.at > now - HOLD_BACK_MS - this.reorderMs(now);
+    });
+    if (held) count = after(held.from, first) ? (held.from - first) >>> 0 : 0;
     if (count === 0) return null;
     let ref = Infinity;
     for (let i = 0; i < count; i++) ref = Math.min(ref, this.arrivals.get((first + i) >>> 0) ?? Infinity);
