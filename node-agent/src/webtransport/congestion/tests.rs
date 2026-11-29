@@ -107,10 +107,11 @@ struct Sim {
     loss_bounds: Vec<(f64, f64)>,
     /// (seconds, the hold's line) after each message.
     lines: Vec<(f64, Option<f64>)>,
-    /// Per `lines` entry, the line is one no probe has proven, which may sit over the link by
-    /// design: a release's (`Probe::release`, the rate the hold was set from until its probe meets
-    /// the link's edge) or a starved hold's climb (`PROBE_STARVED`, blind as with no FEC).
-    unproven: Vec<bool>,
+    /// Per `lines` entry, why no probe has proven the line, which may then sit over the link
+    /// (`HeldTrack::label`): `RELEASE`, `BLIND_CLIMB` or `AFTER_BLIND_CLIMB`; `None` for a proven or
+    /// congestion-set line.
+    unproven: Vec<Option<&'static str>>,
+    held_track: HeldTrack,
     /// Lab facts (#1433, R3/R4 diagnosis), all off by default. The production resolution ladder
     /// on the ABR's rate, as `abr_glue::step_rung` drives it: on a step the floor follows the
     /// rung, the setpoint is cut to the rate and the encoder restarts with a keyframe.
@@ -167,6 +168,112 @@ struct Sim {
     unbounded: bool,
     /// (seconds, video plus FEC the encoder is asked to send, kbit/s) after each message.
     totals: Vec<(f64, f64)>,
+}
+
+/// A release's line: the rate the hold was set from, until its probe meets the link's edge.
+const RELEASE: &str = "release";
+/// A starved hold's line over the one congestion last set: its climb proves nothing (#1725).
+const BLIND_CLIMB: &str = "blind climb (#1725)";
+/// The first `HOLD_STEP_GAP` of a hold that began after a starved hold ended: its first line is
+/// read off a link the blind climb overfilled (#1725).
+const AFTER_BLIND_CLIMB: &str = "hold after a blind climb (#1725)";
+
+/// What `Sim::unproven` needs to know of the holds before this report.
+#[derive(Default)]
+struct HeldTrack {
+    last: Option<HoldLine>,
+    /// When congestion last set the line (`HoldLine::stepped`), and to what.
+    set: Option<(Instant, f64)>,
+    /// When this hold began, and whether the hold before it ended starved.
+    began: f64,
+    after_blind: bool,
+    last_starved: bool,
+}
+
+impl HeldTrack {
+    fn label(&mut self, held: Option<HoldLine>, secs: f64) -> Option<&'static str> {
+        let label = held.and_then(|h| {
+            if self.last.is_none() {
+                (self.began, self.after_blind) = (secs, self.last_starved);
+            }
+            if self.set.is_none_or(|(at, _)| at != h.stepped) {
+                self.set = Some((h.stepped, h.kbps));
+            }
+            let set = self.set.map_or(f64::INFINITY, |(_, kbps)| kbps);
+            if h.probe.is_some_and(|p| p.release.is_some()) {
+                Some(RELEASE)
+            } else if h.starved && h.kbps > set {
+                Some(BLIND_CLIMB)
+            } else if self.after_blind && secs - self.began < HOLD_STEP_GAP.as_secs_f64() {
+                Some(AFTER_BLIND_CLIMB)
+            } else {
+                None
+            }
+        });
+        if held.is_none() {
+            if let Some(h) = self.last {
+                self.last_starved = h.starved;
+            }
+            self.set = None;
+        }
+        self.last = held;
+        label
+    }
+}
+
+/// #1696 review: only what a starved hold's blind climb raised, and the first second of the hold after
+/// it, are marked #1725. A starved hold's congestion-set line and a later hold's are not.
+#[test]
+fn only_the_blind_climb_and_the_hold_after_it_are_marked() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let hold = |kbps: f64, stepped: Instant, starved: bool| HoldLine {
+        kbps,
+        since: stepped,
+        stepped,
+        trouble: kbps,
+        cause: (stepped, 0.2, kbps),
+        dropped: true,
+        before: kbps,
+        probe: None,
+        probe_wait: stepped,
+        starved,
+        stopped_at: f64::INFINITY,
+        lift_stopped: false,
+    };
+    let mut track = HeldTrack::default();
+    let mut label = |h: Option<HoldLine>, ms: u64| track.label(h, ms as f64 / 1e3);
+    assert_eq!(label(Some(hold(3000.0, at(0), false)), 0), None);
+    assert_eq!(
+        label(Some(hold(3000.0, at(0), true)), 100),
+        None,
+        "starved, as set"
+    );
+    assert_eq!(
+        label(Some(hold(3100.0, at(0), true)), 200),
+        Some(BLIND_CLIMB)
+    );
+    assert_eq!(
+        label(Some(hold(2600.0, at(300), true)), 300),
+        None,
+        "cut by congestion"
+    );
+    assert_eq!(label(None, 400), None);
+    assert_eq!(
+        label(Some(hold(6000.0, at(500), false)), 500),
+        Some(AFTER_BLIND_CLIMB)
+    );
+    assert_eq!(
+        label(Some(hold(6000.0, at(500), false)), 1600),
+        None,
+        "past its first second"
+    );
+    assert_eq!(label(None, 1700), None);
+    assert_eq!(
+        label(Some(hold(6000.0, at(1800), false)), 1800),
+        None,
+        "after a proven hold"
+    );
 }
 
 /// The browser's reassembly (`web/src/webtransport/reassembly.ts`) and decoder, simulated: a
@@ -422,6 +529,7 @@ impl Sim {
             loss_bounds: Vec::new(),
             lines: Vec::new(),
             unproven: Vec::new(),
+            held_track: HeldTrack::default(),
             ladder: None,
             rungs: Vec::new(),
             key_ratio: 5.0,
@@ -1128,11 +1236,8 @@ impl Sim {
         self.loss_bounds
             .push((now as f64 / 1e6, self.est.loss_kbps));
         self.lines.push((now as f64 / 1e6, self.est.held_kbps()));
-        let unproven = self
-            .est
-            .held
-            .is_some_and(|h| h.starved || h.probe.is_some_and(|p| p.release.is_some()));
-        self.unproven.push(unproven);
+        let label = self.held_track.label(self.est.held, now as f64 / 1e6);
+        self.unproven.push(label);
         self.delay_bound
             .push((now as f64 / 1e6, self.est.bound == Bound::Delay));
         self.probes.push((now as f64 / 1e6, self.est.probe_kbps()));
@@ -6830,40 +6935,62 @@ fn a_second_cap_step_to_3000_over_seeds_keeps_the_hold_and_steps_down() {
 fn a_wifi_release_after_a_second_cap_step_never_settles_over_the_step() {
     let r = wifi_release_after_a_step("lab_hw", Sim::lab_hw(false));
     assert!(
-        !r.settled && r.top <= 3000 && !r.ended,
-        "line over 3000 outside a release {}, setpoint {}, hold ended {}",
+        !r.settled && r.release_s <= RELEASE_15_KB_S && r.top <= 3000 && !r.ended,
+        "line over 3000 outside a release {}, {:.2} s in one release, setpoint {}, hold ended {}",
         r.settled,
+        r.release_s,
         r.top,
         r.ended
     );
 }
 
-/// What came of a release row from 130 s: a report with the line over the 3000 step and no release
-/// proving it, the top setpoint, and whether the hold ended.
+/// `release_bound` of these rows' 15 kB bucket at the 3000 step.
+const RELEASE_15_KB_S: f64 = 0.5 + 0.04 / (1.0 / (BETA * BETA) - 1.0);
+
+/// What came of a release row from 130 s: a report with the line over the 3000 step that no
+/// release lifted, the longest a release kept it there (s), the top setpoint, and whether the hold
+/// ended.
 struct Release {
     settled: bool,
+    release_s: f64,
     top: u32,
     ended: bool,
 }
 
-/// The reports from `from` s with the line over `cap` that no probe has proven (`Sim::unproven`),
-/// nor read the first second of a hold (`HOLD_STEP_GAP`: its first line is what the link delivered
-/// while dropping, which a bucket's credit inflates, and the next step corrects).
-fn lines_over(s: &Sim, from: f64, to: f64, cap: f64) -> Vec<(f64, f64)> {
-    let mut began = 0.0;
-    let mut out = Vec::new();
-    for (i, &(t, l)) in s.lines.iter().enumerate() {
-        if i == 0 || s.lines[i - 1].1.is_none() {
-            began = t;
-        }
-        let Some(l) = l.filter(|&l| l > cap && (from..to).contains(&t)) else {
-            continue;
-        };
-        if !s.unproven[i] && t - began >= HOLD_STEP_GAP.as_secs_f64() {
-            out.push((t, l));
+/// The reports from `from` s up to `to` s with the line over `cap`, labelled by `Sim::unproven`.
+fn lines_over(s: &Sim, from: f64, to: f64, cap: f64) -> Vec<(f64, f64, Option<&'static str>)> {
+    let over = |&(i, &(t, l)): &(usize, &(f64, Option<f64>))| {
+        let l = l.filter(|&l| l > cap && (from..to).contains(&t))?;
+        Some((t, l, s.unproven[i]))
+    };
+    s.lines
+        .iter()
+        .enumerate()
+        .filter_map(|e| over(&e))
+        .collect()
+}
+
+/// The longest run of reports a release kept the line over `cap` (s): it ends when the release's
+/// probe meets the link's edge.
+fn release_over(s: &Sim, from: f64, to: f64, cap: f64) -> f64 {
+    let mut runs: Vec<(f64, f64)> = Vec::new();
+    let mut last: Option<f64> = None;
+    for (t, _, label) in lines_over(s, from, to, cap) {
+        let prev = last.replace(t);
+        match runs.last_mut() {
+            Some(run) if label == Some(RELEASE) && prev.is_some_and(|p| t - p < 0.075) => run.1 = t,
+            _ if label == Some(RELEASE) => runs.push((t, t)),
+            _ => last = None,
         }
     }
-    out
+    runs.iter().map(|r| r.1 - r.0).fold(0.0, f64::max)
+}
+
+/// The longest a release may keep the line over a policer with a bucket of `bucket_s` at its rate:
+/// its probe sends at least 1 / `BETA`² of the line it lifted, over the policer, so it drains the
+/// bucket in at most 2.6 × `bucket_s`, and 0.5 s more (10 reports) for its loss to stop it.
+fn release_bound(bucket_s: f64) -> f64 {
+    0.5 + bucket_s / (1.0 / (BETA * BETA) - 1.0)
 }
 
 fn wifi_release_after_a_step(name: &str, mut s: Sim) -> Release {
@@ -6886,7 +7013,9 @@ fn wifi_release_after_a_step(name: &str, mut s: Sim) -> Release {
         .iter()
         .filter(|p| p.0 >= 130.0 && p.1.is_some_and(|l| l > 3000.0))
         .count();
-    let settled = !lines_over(&s, 130.0, f64::MAX, 3000.0).is_empty();
+    let lines = lines_over(&s, 130.0, f64::MAX, 3000.0);
+    let settled = lines.iter().any(|l| l.2 != Some(RELEASE));
+    let release_s = release_over(&s, 130.0, f64::MAX, 3000.0);
     let top = s
         .setpoints
         .iter()
@@ -6896,12 +7025,14 @@ fn wifi_release_after_a_step(name: &str, mut s: Sim) -> Release {
         .unwrap_or(0);
     let ended = s.lines.iter().any(|&(t, l)| t >= 130.0 && l.is_none());
     eprintln!(
-        "  reports with the line over 3000 after 130 s {over}, outside a release {settled}; top \
-         setpoint {top}; hold ended {ended}; freezes {}; rungs {rungs:?}",
+        "  reports with the line over 3000 after 130 s {over}, outside a release {settled}, longest \
+         in one release {release_s:.2} s; top setpoint {top}; hold ended {ended}; freezes {}; rungs \
+         {rungs:?}",
         freezes.len()
     );
     Release {
         settled,
+        release_s,
         top,
         ended,
     }
@@ -6920,6 +7051,9 @@ fn a_wifi_release_over_seeds_never_settles_over_the_step() {
         16,
         0,
     );
+    let ended = runs.iter().map(|r| r.release_s <= RELEASE_15_KB_S);
+    let what = format!("release lab: back under the step within {RELEASE_15_KB_S:.2} s");
+    limits.passes(&what, ended, 16, 0);
     let top = runs.iter().map(|r| r.top <= 3000);
     limits.passes("release lab: setpoint never over the step", top, 16, 0);
     let held = runs.iter().map(|r| !r.ended);
@@ -7162,6 +7296,9 @@ struct ProbeRow {
     shaped: Vec<f64>,
     over: Vec<(f64, f64)>,
     back: Option<f64>,
+    /// The longest a release kept the line over the policer (s), and the reports #1725 marks.
+    release_s: f64,
+    blind: usize,
 }
 
 fn probe_over_policer(name: &str, mut s: Sim, bytes: f64, switch: bool, wifi: bool) -> ProbeRow {
@@ -7202,6 +7339,7 @@ fn probe_over_policer(name: &str, mut s: Sim, bytes: f64, switch: bool, wifi: bo
         .collect();
     let mut top = 0.0_f64;
     let mut over = Vec::new();
+    let (mut release_s, mut blind) = (0.0_f64, 0);
     for (i, &(from, cap)) in caps.iter().enumerate() {
         let to = caps.get(i + 1).map_or(210.0, |c| c.0);
         // A later, higher cap is watched from the switch: a line coming up from under the
@@ -7212,23 +7350,35 @@ fn probe_over_policer(name: &str, mut s: Sim, bytes: f64, switch: bool, wifi: bo
                 top = top.max(l / cap);
             }
         }
-        over.extend(lines_over(&s, start, to, cap).into_iter().take(5));
+        let lines = lines_over(&s, start, to, cap);
+        let fault = |l: &&(f64, f64, Option<&str>)| l.2.is_none();
+        over.extend(lines.iter().filter(fault).take(5).map(|l| (l.0, l.1)));
+        let marked = |l: &&(f64, f64, Option<&str>)| l.2.is_some_and(|m| m != RELEASE);
+        blind += lines.iter().filter(marked).count();
+        release_s = release_s.max(release_over(&s, start, to, cap));
     }
     let back = back_after_clear(&s);
     eprintln!(
-        "  loss while shaped {:.3}, top line 20 s after a cap {:.2} x it",
+        "  loss while shaped {:.3}, top line 20 s after a cap {:.2} x it, longest in one release \
+         {release_s:.2} s, reports over it marked #1725 {blind}",
         loss_between(&s, 30.0, 210.0),
         top
     );
-    ProbeRow { shaped, over, back }
+    ProbeRow {
+        shaped,
+        over,
+        back,
+        release_s,
+        blind,
+    }
 }
 
 /// Seat B, probe rounds 2 and 3 (#1433 M1, M1'): a policer's bucket passes a probe step clean until
 /// it drains, and a raise past the policer's rate then drains it under video and freezes. Under
 /// `Sim::lab_hw`, a 5000 kbit/s policer with buckets to 2 MB (3.2 s at its rate), the same after 60 s
 /// at 2500, and Wi-Fi bursts over a 1 MB bucket: no line over the policer 20 s after the onset or
-/// the switch, but for a line no probe has proven (a release's or a starved hold's) and the first
-/// second of a hold (`lines_over`). Past the onset's cut, a plain policer freezes at most once and the
+/// the switch, but for a release's line (which comes back down within `release_bound`) and the
+/// lines #1725 marks (`Sim::unproven`). Past the onset's cut, a plain policer freezes at most once and the
 /// switch twice, and both are back at 1080p within 25 s of the clear. d463755b: 1 MB froze 14 times; 0bf22755: 1.25 MB
 /// 12, the switch 11 at 750 kB. The Wi-Fi row's freezes follow its Wi-Fi releases (the hold ends and
 /// the estimate climbs into the bucket), which no probe governs: printed.
@@ -7250,7 +7400,9 @@ fn a_deep_bucket_policer_never_lets_the_probe_raise_the_line_over_it() {
         ("2500 then 1 MB", 1_000_000.0, true, false, Some(2)),
     ] {
         let r = probe_over_policer(name, Sim::lab_hw(false), bytes, switch, wifi);
-        let ProbeRow { shaped, over, back } = r;
+        let ProbeRow {
+            shaped, over, back, ..
+        } = r;
         let late = match most {
             Some(most) => shaped.len() > most || back.is_none_or(|b| b > 25.0),
             None => false,
@@ -7276,8 +7428,9 @@ fn a_deep_bucket_policer_over_seeds_keeps_the_probes_line_under_it() {
     // sending over the policer (of 160 s), 0.2 points more loss, 0.5 more freezes, 2 s later back.
     // #1696: the rows asserted no line over the policer at all. Every line over it in the Wi-Fi row
     // is a release's, lifted to the rate the hold was set from until its probe meets the edge
-    // (16 seeds: 0.05-3.45 s); in the 750 kB row they follow a starved hold's climb, which is blind
-    // (1.5-1.6 x the policer for 16-22 s on 5 seeds), or begin a hold. The 1.5 MB row's line is
+    // (16 seeds: 0.05-3.45 s, under `release_bound`); in the 750 kB row they are a starved hold's
+    // blind climb (1.5-1.6 x the policer for 16-22 s on 5 seeds) or the first line of the hold
+    // after it, both #1725 and marked only on those reports (`HeldTrack`). The 1.5 MB row's line is
     // only printed: its bucket is 4.8 s at 2500 and 2.4 s at 5000, past what `PROBE_BUCKET_S`
     // proves, and a raise there lands over the policer on 6 seeds (1.02-1.18 x).
     for (name, bytes, switch, wifi, shaped_at, line_at) in [
@@ -7322,6 +7475,13 @@ fn a_deep_bucket_policer_over_seeds_keeps_the_probes_line_under_it() {
             Some((base, k)) => limits.passes(&what, under, base, k),
             None => eprintln!("SEEDS {what}: {} seeds", under.filter(|&u| u).count()),
         }
+        // A release ends when its probe meets the edge: 1.6 s at 5000 for the 1 MB bucket.
+        let bound = release_bound(bytes * 8.0 / 5_000_000.0);
+        let ended = runs.iter().map(|r| r.release_s <= bound);
+        let what = format!("{name}: back under the policer within {bound:.2} s of a release");
+        limits.passes(&what, ended, 16, 0);
+        let blind: Vec<usize> = runs.iter().map(|r| r.blind).collect();
+        eprintln!("SEEDS {name}: reports over the policer marked #1725, per seed {blind:?}");
     }
     limits.check();
 }
