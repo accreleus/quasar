@@ -716,7 +716,10 @@ H.265; AV1 validates in the Linux harness via dav1d.
 Read in `SessionConfig::from_env` / `abr_config()`. **`smooth` by default**
 (SPT-10 verdict, 2026-06-27 — was `protective` since the AS10-05 ABR-on flip). Floor
 is the explicit kbps if set, else `ceiling × ratio`, clamped to `[500, ceiling-1]`.
-Ceiling = the session's configured bitrate.
+Ceiling = the session's configured bitrate. On WebTransport with FEC, video plus its repairs stays
+at or under it, in both `QUASAR_WT_CAPACITY` modes (#1301, #1660); the repairs of `v2`'s capacity
+probe are not counted: a probe step can send up to about 1.4 × the ceiling, and a lift probe up
+to 3 ×, for as long as the probe carries cleanly (#1696).
 
 ### `QUASAR_ABR_MODE` — SPT-02 / SPT-04
 
@@ -2439,6 +2442,11 @@ org's key). `off` fetches and checks nothing, which is ADR 0001 trust (the pinne
 namespace allowlist); a machine that cannot reach the release host directly over HTTPS runs it
 (below). The release pipeline signs every release (`docs/upgrading.md` "Signing platform
 releases").
+
+Release detection on the control plane's machine asks the same actor (#824): under `verify` or
+`require`, a new stable release whose `.sig` is missing or does not verify is not listed, and the
+detection run counts it (`manifest_invalid`, `manifest_errors` in Fleet ▸ Jobs). Under `off`, or
+with no recovery actor (a Compose or source stack), listing is unchanged.
 
 | Mode | What the release publishes | Outcome |
 |---|---|---|

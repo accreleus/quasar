@@ -24,6 +24,10 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Added
+
+- Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page (new layout). Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
+
 ### Changed
 
 - CI now lints `web/` with ESLint (React hook rules, dropped or misused promises, non-exhaustive switches, and bans on async `setInterval` polls, per-render effect calls and unbounded WebGPU requests). Existing findings are counted in `web/eslint-suppressions.json`; only new ones fail.
@@ -52,6 +56,17 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream; it is logged as a late error and not counted in `wt_decode_errors` (#1700).
+- WebTransport sessions: a video decoder failure the player recovers from on its own is now written to the browser console, once per failure with a running count, so a test pass can count it, and the session's browser metrics carry the page view's total as `wt_decode_errors` (amendment 100). It was silent before (#1674).
+- The E2E stream-hold runner takes its screenshot after recording the hold, so capture stalls no longer inflate WebTransport client loss during the measurement (#1642).
+- No change in behaviour: the three WebTransport outage follow-ups of #1591 were already fixed in 0.6.4. A test now also holds the default sender (`QUASAR_WT_CAPACITY=legacy`) to not reading an outage's own losses as congestion, across the packet-number wrap.
+- A session you stopped is no longer recorded as `host_lost` when the host's heartbeat or connection is reaped before the stop finishes. It ends `stopped` with no error and no `session.failed` activity row, so a native client no longer says the host went away after your own Leave. A host lost while a session is starting or running is reported as before (#1697).
+- A bitrate cut the agent makes only to keep video plus FEC repairs under the configured maximum is traced as `abr.retarget` with reason `fec_bound`, so diagnostics can tell it from a congestion cut (`gcc_downshift`); the session verdict does not cite it as an ABR downshift. Capacity detection v2 (`QUASAR_WT_CAPACITY=v2`, opt-in) now applies that bound too: its sessions no longer send up to a quarter over their configured bitrate while FEC is on (a capacity probe's repairs apart: a probe can send up to about 1.4 × the bitrate, a lift probe up to 3 ×). In the simulator a v2 session then spends longer under 1080p after loss bursts (median 11 to 25 s of 240 s with bursts every 10 s) and can freeze a few more times on some rows (#1660).
+- On a rate-capped link the default sender (`QUASAR_WT_CAPACITY=legacy`) should no longer stay a few percent over the link while the link's queue is still draining (#1693). A few seconds of loss, such as a full queue dropping, made it lose track of the queue for the rest of the cap, which also ended video pacing. The agent now logs why the follow-down is or is not acting (`webtransport-follow-down`).
+- A PyroWave session at 4K120 should no longer fall back to the standard codec a few seconds after it starts. The first full-rate frames can cost the host's bandwidth estimate a cut to under PyroWave's floor, from which it climbs back over about 5 s; in the first 10 s after PyroWave starts, an estimate that is climbing no longer counts toward the 1 s step-down. A link that stays under the floor steps down as before (#1664).
+- H.264, HEVC and AV1 streams from the Vulkan encoders now signal the colours they carry (BT.601 matrix, BT.709 primaries and transfer), so they are no longer shown as BT.709, which removes a small colour shift. The encoder input is tagged with the compositor's colorimetry in every session, not only PyroWave ones, and `vulkanh264enc` and `vulkanav1enc` write it into the stream with two new vendored GStreamer patches; HEVC already did. Pixels do not change, and input with no colorimetry writes none, as before. A session with a PyroWave grant signals BT.709 (its compositor converts with that matrix) even when the encoder starts before the compositor has negotiated, as it often does on AMD; such sessions came out untagged before. The NVENC encoders (`QUASAR_ENCODER=nvenc` or the per-codec fallback) convert with BT.709 and now say so (#1227).
+- A release re-run without a signing key (a fork's lane) now removes the earlier run's `platform-release-manifest.v2.json.sig` instead of leaving a signature that no longer describes the manifest. ADR 0003 no longer claims the signature format can take a new field without a format bump: the verifier refuses unknown fields on purpose, so only a new algorithm that fits the existing entry shape can be added beside ed25519 (#155).
+- Session verdicts report inconclusive when presentation and transport measurements are missing, and now include Photon stats in those measurements when the client sends them (#1690).
 - Containerized make targets (`make test-web` and the other `verify.sh` and `dev.sh` runs) no longer
   leave root-owned files such as `web/dist` or `web/node_modules` in the checkout, which made the
   next host-side `lint.sh` fail with a permission error.
@@ -61,6 +76,10 @@ own; the two do not move together, and that is deliberate.
   unset. A line for one that was already in `deploy/.env` takes effect at the next recreate.
 - A long error, reason or note with a multi-byte character at the length limit is now cut before that character instead of through it. Postgres refused the half character, so the host image error, catalog sync error, release failure reason or library rule note was not saved.
 - The image checks for the PyroWave library's dependencies and the recovery binary's contents now fail when the tool they run is missing, fails or prints nothing, instead of passing.
+
+### Security
+
+- Release detection checks release signatures on an owned install (#824): the control plane asks its own recovery actor to verify each new stable release's `.sig` over the manifest it fetched, and under `verify` or `require` a release whose signature is missing or does not verify is not listed (counted in the detection run's `manifest_errors`). An actor that does not answer refuses the release for that pass; an actor too old to answer the question leaves listing as before, with a WARN. Under `off`, or without a recovery actor, nothing changes.
 
 ## 0.6.5 — 2026-11-28
 
