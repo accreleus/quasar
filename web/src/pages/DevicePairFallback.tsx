@@ -1,9 +1,6 @@
 // /app/device-pair — where a camera app that is not Photon lands after scanning
 // a pairing code (control-api.md §Reverse QR sign-in). Static: no sign-in, no
 // API call, and the secret in the fragment is never read (see pairFallback.ts).
-//
-// TODO(#1727): the contract also asks for a link to where to get Photon; there
-// is no public address for it yet.
 
 import { AuthCard } from "./auth/AuthCard";
 

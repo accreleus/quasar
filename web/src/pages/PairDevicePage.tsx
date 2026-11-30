@@ -48,19 +48,21 @@ type Started = StartedDevicePairing & { token: string };
 
 function PairStart({ onRestart }: { onRestart: () => void }) {
   const { token, logout } = useAuth();
+  // Fixed for the screen's life: the pairing belongs to the token that opened it.
+  const [startToken] = useState(token);
   const [started, setStarted] = useState<Started | null>(null);
   const [error, setError] = useState<unknown>(null);
 
   useEffect(() => {
-    if (!token) return;
+    if (!startToken) return;
     let left = false;
     // Deferred so StrictMode's immediate unmount cancels it: one start per screen.
     const timer = setTimeout(() => {
-      startDevicePairing(token).then(
+      startDevicePairing(startToken).then(
         (res) => {
           // Left before the answer: nothing will ever show this code.
-          if (left) void denyDevicePairing(token, res.pairing.id).catch(() => {});
-          else setStarted({ ...res, token });
+          if (left) void denyDevicePairing(startToken, res.pairing.id).catch(() => {});
+          else setStarted({ ...res, token: startToken });
         },
         (e: unknown) => {
           if (!left) setError(e);
@@ -71,7 +73,7 @@ function PairStart({ onRestart }: { onRestart: () => void }) {
       left = true;
       clearTimeout(timer);
     };
-  }, []);
+  }, [startToken]);
 
   if (started) return <Pairing started={started} onRestart={onRestart} />;
 
@@ -134,6 +136,7 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
   );
   const pairing = res.data ?? started.pairing;
   const { state } = pairing;
+  const { pause } = res;
 
   const [actionError, setActionError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -156,13 +159,13 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
   // Stop polling once nothing more can happen.
   const over = gone || state === "denied" || state === "expired" || (state === "issued" && !!pairing.contest);
   useEffect(() => {
-    if (over) res.pause();
-  }, [over, res.pause]);
+    if (over) pause();
+  }, [over, pause]);
   useEffect(() => {
     if (state !== "issued") return;
-    const timer = setTimeout(res.pause, PAIRING_MS);
+    const timer = setTimeout(pause, PAIRING_MS);
     return () => clearTimeout(timer);
-  }, [state, res.pause]);
+  }, [state, pause]);
 
   // Leaving the screen cancels a pairing nobody has approved. Deferred, so that
   // StrictMode's unmount-and-remount does not count as leaving.
@@ -178,7 +181,7 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
         }
       });
     };
-  }, []);
+  }, [token, id]);
 
   if (gone) {
     return (
