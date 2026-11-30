@@ -9213,7 +9213,8 @@ fn a_kept_rtt_floor_never_follows_a_standing_queue() {
     let start = Instant::now();
     for (keep, idle) in [(true, true), (true, false), (false, true), (false, false)] {
         let governor = Governor::default();
-        (governor.legacy(keep), governor.keep_floor(keep));
+        governor.legacy(keep);
+        governor.keep_floor(keep);
         governor.govern(2000.0);
         let mut w = window(&governor, start);
         w.srtt = Duration::from_secs(2);
@@ -9476,7 +9477,7 @@ fn control_lets_the_floor_go_on_a_longer_route() {
         Duration::from_millis(400),
         Duration::from_millis(20),
     );
-    let mut report = |c: &mut super::super::Control, n: u32| {
+    let report = |c: &mut super::super::Control, n: u32| {
         let at = start + Duration::from_millis(200 * u64::from(n + 1));
         let mut d = vec![0u8; SIZE];
         d[1..5].copy_from_slice(&n.to_le_bytes());
