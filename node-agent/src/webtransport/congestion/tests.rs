@@ -9333,9 +9333,9 @@ fn a_drain_tells_a_longer_route_from_the_senders_own_queue() {
         let (governor, mut w) = queued(320);
         assert_eq!(w.window(), 140_000, "0.7 of 200 KB");
         assert_eq!(w.clone_box().window(), 140_000);
-        w.drains(at(100), 140_001);
+        w.on_end_acks(at(100), 140_001, false, None);
         w.rtt_sample(at(500), ms(after), false);
-        w.drains(at(600), 140_000);
+        w.on_end_acks(at(600), 140_000, false, None);
         // Sent before it had drained.
         w.rtt_sample(at(600 + after - 1), ms(after), false);
         assert!(!governor.route_found() && w.window() == 140_000, "{after}");
@@ -9428,6 +9428,13 @@ fn video_waiting_on_a_kept_floors_window_reads_the_link() {
         true
     };
     assert_eq!(read(100_000, 2000.0, &at_floor), none, "no queue");
+    let since_250 = |ms, e: &mut Estimator| {
+        if ms == 250 {
+            e.off_floor = Some(e.last_update + Duration::from_millis(250));
+        }
+        true
+    };
+    assert_eq!(read(100_000, 2000.0, &since_250), none, "a queue since");
     let other = |pacing: bool| {
         move |_, e: &mut Estimator| {
             e.set_sender(pacing, false);
@@ -9461,6 +9468,19 @@ fn a_window_cut_is_made_again_after_three_seconds() {
     assert_eq!(report(500, 4000.0), BETA * 4000.0);
     assert!(report(3_450, 1500.0) > 3000.0, "2.95 s later");
     assert_eq!(report(3_500, 1500.0), BETA * 1500.0, "3 s later");
+    assert!(report(6_500, 4000.0) < BETA * 1600.0, "never up");
+    // The cut stands, and is the reading, while a queue does and the encoder is over it.
+    est.encoder_kbps = Some(est.estimate_kbps / 0.96);
+    let (m, now) = (at_rate(1500.0, true), at(6_600));
+    assert!(!est.cut_stands(&m, now), "the encoder met it");
+    est.encoder_kbps = Some(est.estimate_kbps / 0.94);
+    assert!(est.cut_stands(&m, now));
+    assert!(
+        !est.cut_stands(&at_rate(1500.0, false), now),
+        "no fresh video"
+    );
+    est.off_floor = Some(now);
+    assert!(!est.cut_stands(&m, now), "no queue");
     est.drain = true;
     est.resume_at(3000.0);
     assert!(est.waiting_since.is_none() && est.window_cut.is_none() && !est.drain);
@@ -9807,11 +9827,15 @@ fn a_codec_switch_forgets_the_keyed_senders_evidence_and_window() {
                     || e.drain
             };
             evidence(&mut c.estimator);
+            governor.5.store(true, Ordering::Relaxed);
+            governor.6.store(true, Ordering::Relaxed);
             governor.govern(5000.0);
             let to = if from == "h264" { "pyrowave" } else { "h264" };
             c.codec(to);
             let case = format!("keyed {keyed}, {from} to {to}");
             assert_eq!(left(&c.estimator), !keyed, "{case}: evidence");
+            assert_eq!(governor.route_found(), !keyed, "{case}: a drain's find");
+            assert_eq!(governor.5.load(Ordering::Relaxed), !keyed, "{case}: drain");
             let mut w = window(&governor, now);
             acked(&mut w, Duration::from_secs(2), Duration::from_millis(20));
             w.rtt_sample(now, Duration::from_millis(20), false);
@@ -9886,6 +9910,8 @@ fn video_waiting_on_the_kept_floors_window_is_held_behind_audio() {
     let mut est = held_back_at(Instant::now());
     assert_eq!(video_rates(&governor, &est, false), (None, None));
     est.waiting_since = Some(est.last_update);
+    assert_eq!(video_rates(&governor, &est, false), (Some(8000), None));
+    (est.delay_kbps, est.bound) = (7000.0, Bound::Delay);
     assert_eq!(video_rates(&governor, &est, false), (Some(8000), None));
     assert_eq!(video_rates(&governor, &est, true), (None, None), "PyroWave");
     est.set_sender(true, false);
