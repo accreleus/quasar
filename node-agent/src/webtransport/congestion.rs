@@ -57,6 +57,9 @@ const AT_FLOOR_MS: f64 = 30.0;
 /// `Estimator::legacy_queue`: off the floor this long. A 110 ms delay spike is off it for about
 /// 0.4 s.
 const QUEUE_STANDING: Duration = Duration::from_secs(1);
+/// `Estimator::spend_cap_write`: a cap is over after this long at the ceiling. A link close to the
+/// ceiling touches it and falls off again; each touch is not a new cap.
+const CAP_OVER: Duration = Duration::from_secs(30);
 /// A video datagram that arrived this much before one sent ahead of it shows the report reordered;
 /// `REORDERING_REPORTS` such reports within `REORDERING` show the path keeps reordering. A count:
 /// half the reports at the 50 ms both clients send (§Feedback caps it at 100 ms). A burst (a Wi-Fi
@@ -811,9 +814,13 @@ pub(crate) struct Estimator {
     /// ([`Self::legacy_queue`] is never true). No effect under v2.
     pub(crate) audio_pacing: bool,
     /// `webtransport::Rate::keyed` (#1694): a bitrate write costs this encoder a keyframe (NVENC,
-    /// VA), so legacy paces it with no follow-down ([`Self::follows_queue`]), only while what it
+    /// VA), so legacy paces it with one follow-down write a cap ([`Self::follows_queue`]), only while what it
     /// sends fits the pace ([`Self::legacy_queue`]).
     pub(crate) keyed: bool,
+    /// Keyed: this cap episode's one bitrate write is spent ([`Self::spend_cap_write`]), and since
+    /// when the estimate has been at its ceiling, which after `CAP_OVER` ends the episode.
+    cap_write_spent: bool,
+    ceiling_since: Option<Instant>,
     /// Since when every video arrival came off the path floor (`Evidence::arrival`), whether
     /// that is `QUEUE_STANDING` at the last report, and whether it was since the estimate last
     /// left its delay bound with the path not reordering (`REORDERING_REPORTS`).
@@ -1054,6 +1061,8 @@ impl Estimator {
             legacy: false,
             audio_pacing: true,
             keyed: false,
+            cap_write_spent: false,
+            ceiling_since: None,
             off_floor: None,
             queue_standing: false,
             queue_stood: false,
@@ -1103,10 +1112,28 @@ impl Estimator {
     }
 
     /// [`Self::legacy_queue`] and the queue stands now: a setpoint over the estimate follows it
-    /// down (`abr::Governor::set_queue_bound`). Never on a keyed encoder: each write is a keyframe,
-    /// and on a capped link those kept the 360p rows at 16-18 freezes a run, 1-2 without (sim).
+    /// down (`abr::Governor::set_queue_bound`). On a keyed encoder, where each write is a keyframe,
+    /// once a cap episode (#1694, [`Self::spend_cap_write`]).
     pub(crate) fn follows_queue(&self) -> bool {
-        self.legacy_queue() && self.queue_standing && !self.keyed
+        self.legacy_queue() && self.queue_standing && !(self.keyed && self.cap_write_spent)
+    }
+
+    /// A report fed as the queue's bound lowered a keyed encoder's setpoint: no other does until the
+    /// cap episode is over, which is the estimate `CAP_OVER` at its ceiling without a break. Nothing
+    /// less re-arms it: not the queue draining and standing again, a loss bound, reordering, a
+    /// silence or a codec switch.
+    pub(crate) fn spend_cap_write(&mut self) {
+        self.cap_write_spent = self.keyed;
+    }
+
+    fn end_cap_episode(&mut self, now: Instant) {
+        self.ceiling_since = match self.bound {
+            Bound::Ceiling => self.ceiling_since.or(Some(now)),
+            _ => None,
+        };
+        self.cap_write_spent &= self
+            .ceiling_since
+            .is_none_or(|at| now.saturating_duration_since(at) < CAP_OVER);
     }
 
     /// A lossy run is on, or ended under `LOSS_WINDOW` ago: the keyframe the client asks for after
@@ -1388,6 +1415,8 @@ impl Estimator {
         self.end_hold("codec-switch");
         self.stop_regrow("codec switch");
         self.settle();
+        // No report said where the estimate was while the other codec ran.
+        self.ceiling_since = None;
     }
 
     /// The loss fraction the last message's window measured, blackouts and an outage's own
@@ -1838,6 +1867,7 @@ impl Estimator {
 
         let was = self.estimate_kbps;
         self.settle();
+        self.end_cap_episode(now);
         if self
             .recover_to
             .is_some_and(|(to, _)| self.estimate_kbps >= to)
@@ -1911,8 +1941,8 @@ impl Estimator {
         let branch = match () {
             _ if self.bound != Bound::Delay => "off-not-delay-bound",
             _ if self.keyed && self.queue_stood && !self.legacy_queue() => "off-keyed-encoder-over",
+            _ if self.follows_queue() => "on",
             _ if self.keyed && self.queue_stood => "keyed-pace-only",
-            _ if self.queue_stood && self.queue_standing => "on",
             _ if self.queue_stood => "off-queue-not-standing",
             _ if self.reordered.len() >= REORDERING_REPORTS => "off-reordering",
             _ => "off-no-queue-stood",
@@ -1989,6 +2019,7 @@ impl Estimator {
         self.loss_kbps *= factor;
         let was = self.estimate_kbps;
         self.settle();
+        self.end_cap_episode(now);
         self.last_decay = Some(now);
         if self.estimate_kbps < was {
             self.unlogged.get_or_insert(was);

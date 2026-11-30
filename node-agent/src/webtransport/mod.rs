@@ -140,8 +140,8 @@ pub(crate) struct Rate {
     /// `QUASAR_WT_AUDIO_PACING`: legacy paces video and lets the setpoint follow a standing queue
     /// (#1321); off, legacy is 0.6.4's sender.
     pub(crate) audio_pacing: bool,
-    /// A bitrate write costs the session's encoder a keyframe (NVENC, VA): legacy paces with no
-    /// follow-down (`congestion::Estimator::keyed`, #1694).
+    /// A bitrate write costs the session's encoder a keyframe (NVENC, VA): legacy paces with one
+    /// follow-down write a cap (`congestion::Estimator::keyed`, #1694).
     pub(crate) keyed: bool,
     /// False with the ABR off: the estimate is tracked and never written to the encoder,
     /// so nothing would pay for FEC.
@@ -341,28 +341,32 @@ impl<'a> Control<'a> {
                     .map(|link| link / (1.0 + self.charged)),
             );
         }
-        let queue = report && self.estimator.follows_queue();
         // #1694: a keyed encoder's pace gate reads what it sends at this report's charge, not the
         // last one's (`congestion::Estimator::legacy_queue`).
         self.keyed_encoder();
+        let queue = report && self.estimator.follows_queue();
         // Nothing raises a keyed encoder while the queue it is paced at stands: the link is full,
         // and the write is a keyframe (sim, 5 Mbit/s: up a step and back down, two writes).
         let kbps = match self.estimator.keyed_queue_stands() {
             true => kbps.min((self.rate.setpoint_kbps)() * (1.0 + self.charged)),
             false => kbps,
         };
+        let setpoint = (self.rate.setpoint_kbps)();
         (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
             queue,
         );
+        if queue && (self.rate.setpoint_kbps)() < setpoint {
+            self.estimator.spend_cap_write();
+        }
         self.keyed_encoder();
     }
 
     /// Legacy on a keyed encoder: `congestion::Estimator::encoder_kbps` from the setpoint and the
     /// charge now. Elsewhere it is set at each report, before the estimate, for v2's hold.
     fn keyed_encoder(&mut self) {
-        if self.estimator.legacy && self.estimator.keyed {
+        if self.estimator.legacy && self.estimator.audio_pacing && self.estimator.keyed {
             self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
         }
     }

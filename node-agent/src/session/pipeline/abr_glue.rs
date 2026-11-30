@@ -2732,8 +2732,8 @@ mod tests {
         assert_eq!(bitrate(), 11_000, "the queue bound");
     }
 
-    /// #1694: legacy paces every encoder, and follows a standing queue down only where a bitrate
-    /// write is free; on NVENC and VA each write costs a keyframe (`report_write_gap`).
+    /// #1694: legacy paces every encoder and follows a standing queue down, on NVENC and VA once a
+    /// cap: there each write costs a keyframe (`report_write_gap`).
     #[test]
     fn only_nvenc_and_va_are_keyed() {
         for (encoder, want) in [
