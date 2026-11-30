@@ -158,3 +158,35 @@ export function approveDeviceSignIn(token: string, userCode: string): Promise<vo
 export function denyDeviceSignIn(token: string, userCode: string): Promise<void> {
   return apiFetch("/auth/device/deny", { body: { user_code: userCode }, token });
 }
+
+// Reverse QR sign-in (control-api.md §Reverse QR sign-in, amendment 103): the
+// signed-in screen's calls. `token` is the one that started the pairing.
+
+export type DevicePairing = components["schemas"]["DevicePairing"];
+
+export interface StartedDevicePairing {
+  pairing: DevicePairing;
+  qr: components["schemas"]["DevicePairingQR"];
+}
+
+const pairing = (id: string, action = "") => `/auth/device/pairings/${encodeURIComponent(id)}${action}`;
+
+export function startDevicePairing(token: string): Promise<StartedDevicePairing> {
+  return apiFetch("/auth/device/pairings", { method: "POST", token });
+}
+
+export function getDevicePairing(token: string, id: string, signal?: AbortSignal): Promise<{ pairing: DevicePairing }> {
+  return apiFetch(pairing(id), { token, signal });
+}
+
+export function refreshDevicePairing(token: string, id: string): Promise<Pick<StartedDevicePairing, "qr">> {
+  return apiFetch(pairing(id, "/refresh"), { method: "POST", token });
+}
+
+export function approveDevicePairing(token: string, id: string, matchCode: string): Promise<void> {
+  return apiFetch(pairing(id, "/approve"), { body: { match_code: matchCode }, token });
+}
+
+export function denyDevicePairing(token: string, id: string): Promise<void> {
+  return apiFetch(pairing(id, "/deny"), { method: "POST", token });
+}

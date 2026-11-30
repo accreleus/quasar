@@ -26,6 +26,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- Sign in a phone or tablet from your account's devices: the web client shows a QR code for Photon to scan, then the phone that scanned it, and approves it with the 4-digit code the phone shows. A camera that is not Photon lands on `/app/device-pair`, which only says to scan with Photon (amendment 103, #1727).
 - Sign in a phone or tablet by QR code (control plane): a signed-in screen shows a QR code, the phone scans it in Photon and shows a 4-digit code, and the owner types that code on the screen to approve. A second phone scanning the same code cancels the sign-in, three wrong codes deny it, and the phone gets a normal, revocable session with no admin power (amendment 103, #1727).
 - Device sign-in by QR code (control plane): a TV or other device with no keyboard shows a code and a QR link, a signed-in user approves it on their phone, and the device gets a normal, revocable session on that user's account. The device's token never has admin power, and approving needs a sign-in from the last 15 minutes (amendment 102, #1720).
 - A device approval page, `/app/device`, for signing a TV in by QR code: after signing in, you see what the device says it is, the requesting IP and time, and the account it will use, then Approve or Deny. The code comes from the link or is typed (amendment 102, #1720).
@@ -37,6 +38,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- A late "signed out" answer to a request made with an older sign-in no longer signs you out of a newer one in the same browser (#1727).
 - WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage, also one just before a keyframe, is still reported at once (#1622).
 - The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt (lab rows are still to confirm it) (#1715).
 - WebTransport sessions: if the picture moves to PyroWave while the standard video decoder is still being set up, a setup that then fails no longer ends the session as `decoder_unsupported` (#1702).

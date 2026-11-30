@@ -14,6 +14,7 @@ import { Button } from "../components/Button";
 import { clockTime } from "../lib/format/clockTime";
 import { useResource } from "../lib/resource/react";
 import { AuthCard } from "./auth/AuthCard";
+import { errorText } from "./auth/errorText";
 import { codeFromHash, normaliseUserCode } from "./auth/userCode";
 
 export function DevicePage() {
@@ -87,14 +88,6 @@ function CodeForm({ initial = "", onCode }: { initial?: string; onCode: (code: s
       </button>
     </form>
   );
-}
-
-function errorText(error: unknown): string {
-  if (!(error instanceof ApiError)) return "Could not reach the server. Check your connection and try again.";
-  if (error.status !== 429) return error.message;
-  const s = error.retryAfterSeconds;
-  const when = s === undefined ? "later" : s < 90 ? `in ${s} seconds` : `in ${Math.ceil(s / 60)} minutes`;
-  return `Too many attempts. Try again ${when}.`;
 }
 
 function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) => void }) {

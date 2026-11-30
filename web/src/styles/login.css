@@ -371,6 +371,14 @@
   text-align: right;
 }
 
+/* The pairing QR code: its own light ground, so the quiet zone is part of it. */
+.auth-scene .device-qr {
+  justify-self: center;
+  width: min(16rem, 100%);
+  height: auto;
+  border-radius: var(--r-control);
+}
+
 /* ---------- WIZARD ----------
    The step indicator and step bodies sit in the same card; give the
    indicator room without touching the steps themselves. */

@@ -120,7 +120,7 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     //   - only with `opts.token`. The sign-in POST carries none, so a wrong
     //     password stays a form error; the setup claim authenticates with
     //     X-Quasar-Setup-Token and is likewise not a session.
-    if (res.status === 401 && opts.token) notifyUnauthorized();
+    if (res.status === 401 && opts.token) notifyUnauthorized(opts.token);
     throw await parseError(res);
   }
   if (res.status === 204 || res.status === 205) return undefined as T;

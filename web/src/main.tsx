@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
@@ -7,6 +7,7 @@ import { SetupStatusProvider } from "./setup/useSetupStatus";
 import { ThemeProvider } from "./settings/ThemeContext";
 import { ToastProvider } from "./components/Toast";
 import { RouteErrorBoundary } from "./components/RouteBoundary";
+import { takePairFallback } from "./pairFallback";
 // Token contract, base, then the shared primitives (v3): tokens define the
 // custom properties every later sheet reads, base owns the reset, fonts,
 // background field and focus ring, primitives owns every shared component
@@ -29,7 +30,14 @@ import "./components/layout.css";
 const root = document.getElementById("root");
 if (!root) throw new Error("#root element not found");
 
-createRoot(root).render(
+// A pairing code opened by a phone's camera: its own tree, with no provider that
+// would call the API (pairFallback.ts).
+const DevicePairFallback = lazy(() =>
+  import("./pages/DevicePairFallback").then((m) => ({ default: m.DevicePairFallback }))
+);
+const pairFallback = takePairFallback();
+
+const app = (
   <StrictMode>
     <BrowserRouter>
       {/* #521: the provider stack (auth/setup/theme/toast) sat ABOVE the only
@@ -49,5 +57,21 @@ createRoot(root).render(
         </ThemeProvider>
       </RouteErrorBoundary>
     </BrowserRouter>
-  </StrictMode>,
+  </StrictMode>
+);
+
+createRoot(root).render(
+  pairFallback ? (
+    <StrictMode>
+      <RouteErrorBoundary>
+        <ThemeProvider>
+          <Suspense fallback={null}>
+            <DevicePairFallback />
+          </Suspense>
+        </ThemeProvider>
+      </RouteErrorBoundary>
+    </StrictMode>
+  ) : (
+    app
+  ),
 );
