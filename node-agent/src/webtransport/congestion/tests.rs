@@ -9402,7 +9402,7 @@ fn video_waiting_on_a_kept_floors_window_reads_the_link() {
             queued_bytes: queued,
             ..NO_QUIC
         };
-        [0, 250, 450, 500, 550].map(|ms| {
+        let reads = [0, 250, 450, 500, 550].map(|ms| {
             let fresh = set(ms, &mut est);
             est.apply(
                 at_rate(rate, fresh),
@@ -9410,7 +9410,9 @@ fn video_waiting_on_a_kept_floors_window_reads_the_link() {
                 path,
             );
             est.measured().unwrap_or(0.0).round()
-        })
+        });
+        assert_eq!(est.window_cut.is_some(), reads != [0.0; 5], "a cut");
+        reads
     };
     let none = [0.0; 5];
     let yes = [0.0, 0.0, 0.0, 1700.0, 1700.0];
