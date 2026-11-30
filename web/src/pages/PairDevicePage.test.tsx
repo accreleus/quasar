@@ -54,7 +54,7 @@ const fail = (status: number, code: string, extra: object = {}, headers?: Record
 function server() {
   const s = {
     pairing: { ...PENDING },
-    calls: [] as { method: string; path: string; token: string; body?: unknown }[],
+    calls: [] as { method: string; path: string; token: string; body?: unknown; keepalive?: boolean }[],
     refreshes: 0,
     start: null as null | (() => Response),
     read: null as null | (() => Response),
@@ -70,7 +70,7 @@ function server() {
       const method = init.method ?? "GET";
       const token = String((init.headers as Record<string, string>)?.Authorization).replace("Bearer ", "");
       const body = init.body ? JSON.parse(String(init.body)) : undefined;
-      s.calls.push({ method, path, token, body });
+      s.calls.push({ method, path, token, body, keepalive: init.keepalive });
       if (path === "/auth/device/pairings") {
         if (s.start) return s.start();
         s.pairing = { ...PENDING };
@@ -336,6 +336,121 @@ describe("PairDevicePage", () => {
     expect(window.location.pathname).toBe("/app/account/devices/pair");
     expect(screen.getByTestId("qr")).toHaveTextContent(URL1);
     expect(s.of("POST /auth/device/pairings")).toHaveLength(2);
+  });
+
+  const pageEvent = (type: "pagehide" | "pageshow") =>
+    act(async () => {
+      window.dispatchEvent(Object.assign(new Event(type), { persisted: true }));
+    });
+
+  it.each([
+    ["pending", 1],
+    ["redeemed", 1],
+    ["approved", 0],
+    ["issued", 0],
+  ])("on pagehide of a %s pairing sends %i cancel", async (state, cancels) => {
+    const s = server();
+    await open();
+    s.set({ state: state as DevicePairing["state"], device: PHONE });
+    await poll();
+
+    await pageEvent("pagehide");
+    await wait(10);
+
+    expect(s.of("/deny")).toHaveLength(cancels);
+    for (const call of s.of("/deny")) expect(call).toMatchObject({ token: "tok", keepalive: true });
+  });
+
+  it("restored from the back/forward cache, shows the pairing as cancelled", async () => {
+    const s = server();
+    await open();
+
+    await pageEvent("pagehide");
+    // Already in the DOM the browser keeps, before any request answers.
+    expect(page()).toContain("cancelled when you left the page");
+    expect(screen.queryByTestId("qr")).not.toBeInTheDocument();
+    const reads = s.of("GET /auth/device/pairings/p1").length;
+    await pageEvent("pageshow");
+    await wait(120_000);
+    expect(s.of("/refresh")).toHaveLength(0);
+    expect(s.of("GET /auth/device/pairings/p1")).toHaveLength(reads);
+
+    await click("Start again");
+    expect(screen.getByTestId("qr")).toHaveTextContent(URL1);
+  });
+
+  it("cancels on beforeunload without asking the user, and once with the pagehide after it", async () => {
+    const s = server();
+    await open();
+    const leaving = new Event("beforeunload", { cancelable: true });
+
+    await act(async () => {
+      window.dispatchEvent(leaving);
+    });
+    await pageEvent("pagehide");
+    await wait(10);
+
+    expect(leaving.defaultPrevented).toBe(false);
+    expect(s.of("/deny")).toHaveLength(1);
+  });
+
+  it("does not cancel when the tab is only hidden", async () => {
+    const s = server();
+    await open();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("blur"));
+    });
+    await wait(30_000);
+
+    expect(s.of("/deny")).toHaveLength(0);
+    expect(screen.getByTestId("qr")).toBeInTheDocument();
+    hidden.mockRestore();
+    delete (document as { visibilityState?: string }).visibilityState;
+  });
+
+  it.each(["pagehide first", "unmount first"])("cancels once when both fire, %s", async (order) => {
+    const s = server();
+    const view = await open();
+
+    if (order === "pagehide first") {
+      await pageEvent("pagehide");
+      view.unmount();
+    } else {
+      view.unmount();
+      await wait(10);
+      await pageEvent("pagehide");
+    }
+    await wait(10);
+
+    expect(s.of("/deny")).toHaveLength(1);
+  });
+
+  it("leaves an approval alone when the page goes before the answer", async () => {
+    const s = server();
+    await open();
+    await redeem(s);
+    fireEvent.change(screen.getByLabelText("4-digit code shown on your phone"), { target: { value: "4721" } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+    await pageEvent("pagehide");
+    await wait(10);
+
+    expect(s.of("/deny")).toHaveLength(0);
+  });
+
+  it("still cancels after a wrong code", async () => {
+    const s = server();
+    await open();
+    await redeem(s);
+    await approve("0000");
+
+    await pageEvent("pagehide");
+    await wait(10);
+
+    expect(s.of("/deny")).toHaveLength(1);
   });
 
   it.each([

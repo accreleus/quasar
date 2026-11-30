@@ -38,6 +38,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- Closing, reloading or navigating away from the phone sign-in screen now cancels a pairing nobody has approved. Before, only leaving it within the app did, so an abandoned pairing stayed live for up to 10 minutes and counted toward the limit of 3 (#1727).
 - A late "signed out" answer to a request made with an older sign-in no longer signs you out of a newer one in the same browser (#1727).
 - WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage, also one just before a keyframe, is still reported at once (#1622).
 - The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt (lab rows are still to confirm it) (#1715).

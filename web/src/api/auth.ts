@@ -188,5 +188,6 @@ export function approveDevicePairing(token: string, id: string, matchCode: strin
 }
 
 export function denyDevicePairing(token: string, id: string): Promise<void> {
-  return apiFetch(pairing(id, "/deny"), { method: "POST", token });
+  // Also sent as the page goes away (closed, reloaded), hence keepalive.
+  return apiFetch(pairing(id, "/deny"), { method: "POST", token, keepalive: true });
 }

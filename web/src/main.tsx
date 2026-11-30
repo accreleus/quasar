@@ -36,6 +36,9 @@ const DevicePairFallback = lazy(() =>
   import("./pages/DevicePairFallback").then((m) => ({ default: m.DevicePairFallback }))
 );
 const pairFallback = takePairFallback();
+// Firefox sends a request made on pagehide during a reload or close only if the
+// document had a pagehide listener from the start; PairDevicePage needs it.
+window.addEventListener("pagehide", () => {});
 
 const app = (
   <StrictMode>
