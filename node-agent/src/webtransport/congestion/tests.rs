@@ -9481,6 +9481,9 @@ fn a_window_cut_is_made_again_after_three_seconds() {
         !est.cut_stands(&at_rate(1500.0, false), now),
         "no fresh video"
     );
+    let last = est.window_cut.unwrap() + WINDOW_CUT_GAP;
+    assert!(est.cut_stands(&m, last - Duration::from_millis(1)));
+    assert!(!est.cut_stands(&m, last), "an encoder that stays over it");
     est.off_floor = Some(now);
     assert!(!est.cut_stands(&m, now), "no queue");
     est.drain = true;

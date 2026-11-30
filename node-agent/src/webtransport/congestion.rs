@@ -1157,8 +1157,11 @@ impl Estimator {
 
     /// [`Self::held_back`] cut the estimate, its queue still stands and the encoder is still over
     /// the estimate (a write takes up to a second): the estimate does not grow, and is the reading.
+    /// Only `WINDOW_CUT_GAP`: an encoder at the ABR's floor stays over it, and held the estimate at
+    /// 155 kbit/s for good on a clean route (sim).
     fn cut_stands(&self, m: &Measured, now: Instant) -> bool {
-        self.window_cut.is_some()
+        self.window_cut
+            .is_some_and(|at| now.saturating_duration_since(at) < WINDOW_CUT_GAP)
             && m.fresh
             && self.lasted(self.off_floor, now)
             && (self.encoder_kbps).is_some_and(|e| self.estimate_kbps < LINK_LIMITED * e)
