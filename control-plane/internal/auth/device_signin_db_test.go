@@ -225,6 +225,9 @@ func TestDeviceSignInFlow(t *testing.T) {
 		_ = rows.Scan(&a)
 		actions = append(actions, a)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Join(actions, ",") != "device_sign_in.approved:"+uid+":device_sign_in,device_sign_in.issued:"+uid+":device_sign_in" {
 		t.Fatalf("audit: %v", actions)
 	}
