@@ -2359,6 +2359,65 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
     }
 }
 
+/// #1694: a connection that starts on PyroWave takes no keyed sender until its encoder is back on a
+/// standard codec, on the same connection.
+#[tokio::test]
+async fn a_pyrowave_connection_takes_the_keyed_sender_at_its_fallback() {
+    let agent = agent_built(
+        Stream::H264,
+        Limits::default(),
+        audio::Plan::default(),
+        "ball",
+        move |_| {
+            Some(Rate {
+                capacity: crate::session::settings::WtCapacity::Legacy,
+                keyed: true,
+                ..rate(true)
+            })
+        },
+    )
+    .await;
+    let media = agent.listener.registry().lock()[SESSION]
+        .media
+        .clone()
+        .unwrap();
+    media.grant_pyrowave(
+        PyroWaveGrant {
+            wanted: true,
+            target_kbps: 200_000,
+            floor_kbps: 100_000,
+            max_rtt_ms: 1_000,
+        },
+        (320, 192, 60),
+        true,
+    );
+    let captured = Captured::default();
+    let _capture = capture_info(&captured);
+    let on = || {
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        logs.lines()
+            .filter(|l| l.contains("webtransport-keyed-sender"))
+            .map(|l| l.contains("on=true"))
+            .collect::<Vec<_>>()
+    };
+    let session = agent.connect().await;
+    let (mut send, mut recv) = session.open_bi().await.unwrap();
+    let hello = json!({"type": "hello", "wt_proto": 1, "token": TOKEN, "session_id": SESSION,
+                       "client": "browser", "pyrowave": true});
+    write_message(&mut send, &hello).await.unwrap();
+    let ack = read_message(&mut recv).await.unwrap();
+    assert_eq!(ack["video"]["codec"], "pyrowave");
+    let ping = json!({"type": "ping", "id": 1, "tc": 0});
+    write_message(&mut send, &ping).await.unwrap();
+    assert_eq!(read_message(&mut recv).await.unwrap()["type"], "pong");
+    assert!(on().is_empty(), "on PyroWave: {:?}", on());
+    let fallback = json!({"type": "codec_fallback", "reason": "decode_error"});
+    write_message(&mut send, &fallback).await.unwrap();
+    let ack = read_message(&mut recv).await.unwrap();
+    assert_eq!(ack["video"]["codec"], "h264");
+    assert_eq!(on(), [true], "back on H.264");
+}
+
 /// #1040: the estimate is the video ABR's, and on WebRTC audio is a peer connection GCC
 /// never sees. A still screen with music: only audio flows, and feedback that reports it
 /// arriving later and later, as behind a queue, moves no estimate.

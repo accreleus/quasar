@@ -181,6 +181,9 @@ struct Sim {
     /// Legacy's window on the RTT floor, as the sim had it through 0.6.6: not production's, whose
     /// window is on the smoothed RTT.
     not_productions_window: bool,
+    /// When each datagram of a flow that shares the bottleneck next enters it (µs): a fixed window of
+    /// them, each sent again a 40 ms round trip after it left.
+    cross: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
 }
 
 /// A release's line: the rate the hold was set from, until its probe meets the link's edge.
@@ -599,6 +602,7 @@ impl Sim {
             forced_keys: Vec::new(),
             quic_in_full: false,
             not_productions_window: false,
+            cross: Default::default(),
         }
     }
 
@@ -671,8 +675,14 @@ impl Sim {
         s.abr = Some(crate::session::abr::Governor::new(cfg, s.start));
         s.write_keys = true;
         s.quic_in_full = true;
-        s.est.keyed = true;
+        s.keyed(true);
         s
+    }
+
+    /// `Control::codec` on NVENC or VA, legacy, the ABR on: `QUASAR_WT_AUDIO_PACING` `on`, or the
+    /// 0.6.4 sender.
+    fn keyed(&mut self, on: bool) {
+        self.est.set_sender(on, on);
     }
 
     /// Ends a lab row's shaping: the clean 50 Mbit/s link again.
@@ -928,6 +938,14 @@ impl Sim {
     /// clock, or `None`.
     fn path(&mut self, bytes: usize, dropped: bool, seq: u32) -> Option<u64> {
         let service = (SIZE as f64 * 8.0 * 1000.0 / self.cap_kbps) as u64;
+        while let Some(std::cmp::Reverse(due)) = self.cross.pop() {
+            if due > self.t {
+                self.cross.push(std::cmp::Reverse(due));
+                break;
+            }
+            self.free_at = self.free_at.max(due) + service;
+            self.cross.push(std::cmp::Reverse(self.free_at + 40_000));
+        }
         let backlog = self.free_at.saturating_sub(self.t) as f64 / service as f64 * SIZE as f64;
         let service = (bytes as f64 * 8.0 * 1000.0 / self.cap_kbps) as u64;
         let refill = |tokens: f64, since: u64, bucket: f64, t: u64, cap: f64| {
@@ -1160,12 +1178,11 @@ impl Sim {
 
     fn send_window(&mut self, quic: &mut Quic, est_kbps: f64) {
         let now = self.t;
-        // `Control::new` and `Control::feedback`.
+        // `Control::new` and `Control::codec`.
         let w = &quic.window.0;
         let legacy = self.est.legacy && !self.not_productions_window;
         w.legacy.store(legacy, Ordering::Relaxed);
-        w.keep_floor
-            .store(self.est.window_on_floor(), Ordering::Relaxed);
+        w.keep_floor.store(self.est.keyed, Ordering::Relaxed);
         while let Some(&(sent, done, _, arrived)) = quic.flight.front() {
             if done > now {
                 break;
@@ -1185,7 +1202,10 @@ impl Sim {
                 w.rtt_sample(at, rtt, idle);
             }
             quic.in_flight -= quic.flight.pop_front().unwrap().2;
+            let at = self.start + Duration::from_micros(done);
+            quic.window.0.drains(at, quic.in_flight as u64);
         }
+        quic.window.0.held = (est_kbps * 1000.0) as u64;
         let window = quic.window.0.sized(est_kbps * 1000.0) as usize;
         while let Some(d) = quic.queue.front() {
             if quic.in_flight + d.len() > window {
@@ -1285,6 +1305,17 @@ impl Sim {
             .as_ref()
             .map(|a| f64::from(a.setpoint_kbps()) * (1.0 + self.fec_share));
         if let Some(kbps) = self.est.on_feedback(&fb, &mut self.log, at, path) {
+            if self
+                .quic
+                .as_ref()
+                .is_some_and(|q| q.window.0.found.swap(false, Ordering::Relaxed))
+            {
+                self.est.route_found();
+            }
+            if self.est.drain {
+                let quic = self.quic.as_ref().expect("a keyed sender is queued");
+                quic.window.0.drain.store(true, Ordering::Relaxed);
+            }
             // The hold acts through the ABR; with none the sender follows the estimate itself.
             let kbps = match self.abr {
                 Some(_) => self.est.hold(kbps),
@@ -8408,6 +8439,7 @@ fn control_feeds_legacys_queue_bound_only_with_audio_pacing() {
         let governor = Governor::default();
         governor.govern(5000.0);
         let mut c = super::super::Control::new(&rate, Arc::new(OnceLock::new()), false, governor);
+        c.codec("h264");
         c.estimator.resume_at(5000.0);
         (c.estimator.queue_standing, c.estimator.queue_stood) = (true, true);
         c.feed(5000.0, true);
@@ -8425,6 +8457,7 @@ fn control_feeds_legacys_queue_bound_only_with_audio_pacing() {
         // The window that connection gets: a 2 s queue over a 20 ms floor.
         let mut w = window(&c.governor, Instant::now());
         acked(&mut w, Duration::from_secs(2), Duration::from_millis(20));
+        w.rtt_sample(Instant::now(), Duration::from_millis(20), false);
         let ms = if pacing && keyed { 100 } else { 2000 };
         assert_eq!(
             w.window(),
@@ -9007,19 +9040,33 @@ fn delay_bound_share(s: &Sim, from: f64, to: f64) -> f64 {
 
 /// One #1694 row on `Sim::lab_keyed` (NVENC, VA), seed `k`: the relay's `delay 20ms rate <kbps>` as
 /// `audio_row` (`None`: clean) with `QUASAR_WT_AUDIO_PACING` `pacing` (off: the 0.6.4 sender, as
-/// these encoders had through 0.6.6). From onset + 15 s: audio lateness p99 (ms); from onset:
-/// forced keyframes (`Sim::forced_keys`), freezes and setpoint writes.
-fn keyed_row(kbps: Option<f64>, pacing: bool, k: u64) -> [u64; 4] {
+/// these encoders had through 0.6.6). See [`keyed_run`].
+fn keyed_row(kbps: Option<f64>, pacing: bool, k: u64) -> [u64; 5] {
+    keyed_run(pacing, k, 210.0, |s| {
+        if let Some(kbps) = kbps {
+            keyed_cap(s, kbps);
+        }
+        (s.tokens, s.tokens_at) = (15_000.0, s.t);
+    })
+}
+
+/// The relay's `delay 20ms rate <kbps>`, from now.
+fn keyed_cap(s: &mut Sim, kbps: f64) {
+    s.cap_kbps = kbps;
+    s.queue_bytes = 1_250_000.0;
+    s.extra_us = Box::new(|_| 20_000);
+}
+
+/// 30 s on the clean link, then `secs` of what `shape` does to it. From onset + 15 s: audio lateness
+/// p99 (ms); from onset: forced keyframes (`Sim::forced_keys`), freezes, setpoint writes, and the
+/// most audio was late (ms) in its first 15 s.
+fn keyed_run(pacing: bool, k: u64, secs: f64, shape: impl Fn(&mut Sim)) -> [u64; 5] {
     let mut s = seeded(Sim::lab_keyed(true), k);
-    s.est.audio_pacing = pacing;
+    s.keyed(pacing);
     s.run(30.0);
-    if let Some(kbps) = kbps {
-        s.cap_kbps = kbps;
-        s.queue_bytes = 1_250_000.0;
-        s.extra_us = Box::new(|_| 20_000);
-    }
-    (s.tokens, s.tokens_at) = (15_000.0, s.t);
-    s.run(210.0);
+    shape(&mut s);
+    s.run(secs);
+    let end = 30.0 + secs;
     let keys = s.forced_keys.iter().filter(|&&t| t >= 30.0).count();
     let writes = s
         .setpoints
@@ -9027,11 +9074,40 @@ fn keyed_row(kbps: Option<f64>, pacing: bool, k: u64) -> [u64; 4] {
         .filter(|w| w[1].0 >= 30.0 && w[1].1 != w[0].1)
         .count();
     [
-        audio_late_at(&s, 45.0, 240.0, 0.99),
+        audio_late_at(&s, 45.0, end, 0.99),
         keys as u64,
-        freezes_between(&s, 30.0, 240.0) as u64,
+        freezes_between(&s, 30.0, end) as u64,
         writes as u64,
+        audio_late_at(&s, 30.0, 45.0, 1.0),
     ]
+}
+
+/// What `keyed_run` gives with pacing on is no worse than with it off: audio p99 and onset at the
+/// median seed, and over `SEEDS` the forced keyframes, freezes and writes named in `sums` (indices).
+fn no_worse(name: &str, sums: &[usize], secs: f64, shape: impl Fn(&mut Sim) + Sync) -> Vec<String> {
+    const WHAT: [&str; 5] = [
+        "audio p99 ms",
+        "forced keys",
+        "freezes",
+        "writes",
+        "onset ms",
+    ];
+    let rows = over_seeds(|k| [false, true].map(|on| keyed_run(on, k, secs, &shape)));
+    let of = |on: usize, i: usize| {
+        let mut v: Vec<u64> = rows.iter().map(|r| r[on][i]).collect();
+        v.sort_unstable();
+        match i {
+            0 | 4 => v[v.len() / 2],
+            _ => v.iter().sum(),
+        }
+    };
+    let all: Vec<_> = (0..5).map(|i| (WHAT[i], of(0, i), of(1, i))).collect();
+    eprintln!("{name} (0.6.4, now): {all:?}");
+    let judged = all.iter().enumerate().filter(|(i, _)| sums.contains(i));
+    judged
+        .filter(|(_, r)| r.2 > r.1)
+        .map(|(_, r)| format!("{name}: {r:?}"))
+        .collect()
 }
 
 /// #1694: the #1321 audio rows on NVENC and VA, where a bitrate write costs a keyframe, so nothing
@@ -9041,7 +9117,7 @@ fn keyed_row(kbps: Option<f64>, pacing: bool, k: u64) -> [u64; 4] {
 /// the clean link's (#1321); at 5 Mbit/s seeds 7 and 15 (worse at review round 2) no
 /// later than that sender's; at 5, 2, 1.8 (360p, whose 10.7-frame keyframe sits 8 ms from the
 /// client's freeze line unpaced) and 2.2 Mbit/s no more freezes over the row, and on every seed no
-/// more setpoint writes or forced keyframes.
+/// more setpoint writes or forced keyframes, and audio at the cap's onset no later.
 #[test]
 fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
     let clean = over_seeds(|k| keyed_row(None, true, k)[0]);
@@ -9056,20 +9132,26 @@ fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
             let off = keyed_row(Some(kbps), false, k);
             (off, keyed_row(Some(kbps), true, k))
         });
-        let (mut old, mut new) = ([0; 4], [0; 4]);
+        let (mut old, mut new) = ([0; 5], [0; 5]);
         for (k, (off, on)) in rows.iter().enumerate() {
             eprintln!(
-                "keyed {kbps} seed {k}: [p99 ms, forced keys, freezes, writes] 0.6.4 {off:?} \
+                "keyed {kbps} seed {k}: [p99 ms, forced keys, freezes, writes, onset ms] 0.6.4 {off:?} \
                  paced {on:?}, clean p99 {}",
                 clean[k]
             );
-            for i in 0..4 {
+            for i in 0..5 {
                 (old[i], new[i]) = (old[i] + off[i], new[i] + on[i]);
             }
             if on[3] > off[3] || on[1] > off[1] {
                 bad.push(format!(
                     "{kbps} seed {k}: writes {} over {}, forced keys {} over {}",
                     on[3], off[3], on[1], off[1]
+                ));
+            }
+            if on[4] > off[4] {
+                bad.push(format!(
+                    "{kbps} seed {k}: onset {} over {} ms",
+                    on[4], off[4]
                 ));
             }
             if kbps == 5000.0 && [7, 15].contains(&k) && on[0] > off[0] {
@@ -9088,7 +9170,7 @@ fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
         };
         let (was, now) = (p99(false), p99(true));
         eprintln!(
-            "keyed {kbps} SEEDS [_, forced keys, freezes, writes] 0.6.4 {old:?} paced {new:?}; \
+            "keyed {kbps} SEEDS [_, forced keys, freezes, writes, _] 0.6.4 {old:?} paced {new:?}; \
              p99 at the median seed {was} -> {now} ms, limit {limit}"
         );
         if new[2] > old[2] {
@@ -9110,7 +9192,7 @@ fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
 fn keyed_setpoint_climbs_back_after_a_cap_lifts() {
     let back = |pacing: bool, k: u64| {
         let mut s = seeded(Sim::lab_keyed(true), k);
-        s.est.audio_pacing = pacing;
+        s.keyed(pacing);
         s.run(30.0);
         s.cap_kbps = 5000.0;
         s.queue_bytes = 1_250_000.0;
@@ -9146,7 +9228,7 @@ fn keyed_video_plus_fec_leaves_the_deadband_under_a_cap() {
         let rows = over_seeds(|k| {
             let run = |pacing: bool| {
                 let mut s = seeded(Sim::lab_keyed(true), k);
-                s.est.audio_pacing = pacing;
+                s.keyed(pacing);
                 s.run(30.0);
                 s.cap_kbps = cap;
                 s.queue_bytes = 1_250_000.0;
@@ -9184,33 +9266,13 @@ fn keyed_video_plus_fec_leaves_the_deadband_under_a_cap() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// `QUASAR_WT_AUDIO_PACING=off` on NVENC and VA is the 0.6.4 sender exactly: report for report what
-/// it is with nothing keyed (#1694).
-#[test]
-fn audio_pacing_off_on_a_keyed_encoder_changes_nothing() {
-    let run = |keyed: bool| {
-        let mut s = Sim::lab_keyed(true);
-        (s.est.keyed, s.est.audio_pacing) = (keyed, false);
-        s.run(30.0);
-        s.cap_kbps = 2000.0;
-        s.queue_bytes = 1_250_000.0;
-        s.extra_us = Box::new(|_| 20_000);
-        s.run(90.0);
-        s.clear();
-        s.run(60.0);
-        let keys = s.forced_keys;
-        (s.trace, s.setpoints, s.audio_late, s.tx, keys)
-    };
-    assert!(run(true) == run(false));
-}
-
 /// #1694: a floor kept never rises over the sender's own queue, however long it stands, not even from
 /// samples taken with room in the window (quinn's `app_limited`, which VA's always were). v2's rises
-/// after 10 s, and so does one no longer kept. A lower sample is always taken, and a new path's
-/// window, which starts with none, takes its first.
+/// after 10 s. A lower sample is always taken, and a new path's window takes its first. Cubic's window on release is the rolling floor's, kept or not.
 #[test]
 fn a_kept_rtt_floor_never_follows_a_standing_queue() {
     let start = Instant::now();
+    let ms = Duration::from_millis;
     for (keep, idle) in [(true, true), (true, false), (false, true), (false, false)] {
         let governor = Governor::default();
         governor.legacy(keep);
@@ -9219,170 +9281,216 @@ fn a_kept_rtt_floor_never_follows_a_standing_queue() {
         let mut w = window(&governor, start);
         w.srtt = Duration::from_secs(2);
         let sample = |w: &mut Window, from: u64, to: u64, rtt: u64| {
-            for ms in (from..to).step_by(10) {
-                let at = start + Duration::from_millis(ms);
-                w.rtt_sample(at, Duration::from_millis(rtt), idle);
+            for at in (from..to).step_by(10) {
+                w.rtt_sample(start + ms(at), ms(rtt), idle);
             }
         };
         sample(&mut w, 0, 1_000, 40);
         sample(&mut w, 1_000, 60_000, 2_000);
         let floor = if keep { 40 } else { 2_000 };
-        assert_eq!(w.min_rtt, Duration::from_millis(floor), "{keep} {idle}");
         assert_eq!(w.window(), 2 * 2000 * floor.max(100) / 8, "{keep} {idle}");
         // quinn's clone, on a migration.
         assert_eq!(w.clone_box().window(), w.window(), "{keep} {idle}: cloned");
-        sample(&mut w, 60_000, 61_000, 30);
-        assert_eq!(w.min_rtt, Duration::from_millis(30), "{keep} {idle}: lower");
+        w.held = 2_000_000;
+        assert_eq!(w.seed(), 2000 * 2_000 / 8, "{keep} {idle}: the release");
+        sample(&mut w, 60_000, 61_000, 300);
+        sample(&mut w, 61_000, 61_010, 120);
+        assert_eq!(w.kept, keep.then_some(ms(40)), "{keep} {idle}: kept");
+        sample(&mut w, 90_000, 90_010, 30);
+        assert_eq!(w.kept, keep.then_some(ms(30)), "{keep} {idle}: lower");
         let mut other = window(&governor, start);
-        other.rtt_sample(start, Duration::from_millis(300), idle);
-        assert_eq!(other.min_rtt, Duration::from_millis(300), "a new path");
+        other.rtt_sample(start, ms(300), idle);
+        assert_eq!(other.min_rtt, ms(300), "a new path");
         governor.keep_floor(false);
-        sample(&mut w, 61_000, 90_000, 400);
-        assert_eq!(
-            w.min_rtt,
-            Duration::from_millis(400),
-            "{keep} {idle}: let go"
-        );
+        sample(&mut w, 91_000, 120_000, 400);
+        assert_eq!((w.kept, w.min_rtt), (None, ms(400)), "{idle}: let go");
     }
 }
 
-/// #1694: an estimator a window holds back, from its first report with video waiting; `after` ms.
-fn waiting(after: &[u64], queued: u64, rate: f64, set: impl Fn(&mut Estimator)) -> Vec<f64> {
+/// #1694: a drain ([`Drain`]), its window 0.7 of itself. A round trip that falls with what is in
+/// flight is the sender's own queue, and the floor stays; one that does not is a route, and the floor
+/// from then on, said once. Only a packet sent after the window had drained says. None when the window
+/// covers the round trip (twice the floor, at least 200 ms), within 3 s of the last, or with no floor
+/// kept; one under way ends with the floor, and quinn's clone carries it.
+#[test]
+fn a_drain_tells_a_longer_route_from_the_senders_own_queue() {
     let start = Instant::now();
+    let ms = Duration::from_millis;
+    let at = |t: u64| start + ms(t);
+    let queued = |srtt: u64| {
+        let governor = Governor::default();
+        governor.legacy(true);
+        governor.keep_floor(true);
+        governor.govern(8000.0);
+        let mut w = window(&governor, start);
+        (w.srtt, w.held) = (ms(srtt), 8_000_000);
+        w.rtt_sample(at(0), ms(20), false);
+        governor.drain();
+        w.rtt_sample(at(10), ms(srtt), false);
+        (governor, w)
+    };
+    for (after, found) in [(300, true), (289, true), (287, false), (224, false)] {
+        let (governor, mut w) = queued(320);
+        assert_eq!(w.window(), 140_000, "0.7 of 200 KB");
+        assert_eq!(w.clone_box().window(), 140_000);
+        w.drains(at(100), 140_001);
+        w.rtt_sample(at(500), ms(after), false);
+        w.drains(at(600), 140_000);
+        // Sent before it had drained.
+        w.rtt_sample(at(600 + after - 1), ms(after), false);
+        assert!(!governor.route_found() && w.window() == 140_000, "{after}");
+        w.rtt_sample(at(600 + after), ms(after), false);
+        let kept = if found { ms(after) } else { ms(20) };
+        assert_eq!(w.kept, Some(kept), "{after}");
+        assert_eq!(governor.route_found(), found, "{after}");
+        assert!(!governor.route_found(), "{after}: once");
+        assert_eq!(w.window(), 2 * 8000 * kept.as_millis().max(100) as u64 / 8);
+        // The next: 3 s after this one began, over the round trip it found.
+        w.srtt = ms(700);
+        for (t, drains) in [(3_000, false), (3_010, true)] {
+            governor.drain();
+            w.rtt_sample(at(t), ms(700), false);
+            assert_eq!(w.draining.is_some(), drains, "{after}: at {t} ms");
+        }
+        governor.keep_floor(false);
+        assert_eq!(w.window(), 2 * 8000 * 700 / 8, "{after}: no floor kept");
+        w.rtt_sample(at(3_020), ms(700), false);
+        assert!(w.draining.is_none() && w.kept.is_none(), "{after}");
+        governor.drain();
+        w.rtt_sample(at(9_000), ms(700), false);
+        assert!(w.draining.is_none(), "{after}: none to begin");
+    }
+    assert!(queued(200).1.draining.is_none(), "the window covers it");
+}
+
+/// One report of a 20-datagram window to [`Estimator::apply`]: `rate` is what arrives, and all that
+/// the window lets go, so it shows no shortfall.
+fn at_rate(rate: f64, fresh: bool) -> Measured {
+    Measured {
+        usage: Usage::Normal,
+        rate_kbps: Some(rate),
+        delivered_kbps: None,
+        gap_us: 0,
+        sent_kbps: fresh.then_some(rate),
+        arrived_sent_kbps: None,
+        probe_sent_kbps: 0.0,
+        fresh,
+        loss: None,
+    }
+}
+
+/// #1694: a keyed estimator at 8 Mbit/s, the link's queue standing since `start`.
+fn held_back_at(start: Instant) -> Estimator {
     let mut est = Estimator::new(CEILING, start);
-    (est.legacy, est.keyed) = (true, true);
+    est.legacy = true;
+    est.set_sender(true, true);
     est.encoder_kbps = Some(8000.0);
     est.off_floor = Some(start);
-    set(&mut est);
-    let path = QuicPath {
-        queued_bytes: queued,
-        ..NO_QUIC
-    };
-    let report = |&ms: &u64| {
-        let m = Measured {
-            usage: Usage::Normal,
-            rate_kbps: Some(rate),
-            delivered_kbps: None,
-            gap_us: 0,
-            // What the window lets go: no reading of a shortfall.
-            sent_kbps: Some(rate),
-            arrived_sent_kbps: None,
-            probe_sent_kbps: 0.0,
-            fresh: true,
-            loss: None,
-        };
-        est.apply(m, start + Duration::from_millis(ms), path);
-        est.measured().unwrap_or(0.0)
-    };
-    after.iter().map(report).collect()
+    est
 }
 
 /// #1694: what a window that holds the sender back reads: 0.85 × the receive rate, once video has
-/// waited on it 100 ms and the link's queue has stood 500 ms; not for a queue QUIC sends at once, a
-/// receive rate that is what the encoder sends, v2, a free write or the switch off.
+/// waited on it and the link's queue stood for the whole 500 ms the rate is measured over. Not for a
+/// queue QUIC sends at once, a receive rate that is what the encoder sends, an arrival at the floor,
+/// a report with no fresh video (a quiet scene behind which a keyframe waits), or any other sender.
 #[test]
 fn video_waiting_on_a_kept_floors_window_reads_the_link() {
-    let at = [400, 450, 500, 550];
-    let read = [0.0, 0.0, 0.85 * 2000.0, 0.85 * 2000.0];
-    let near = |got: Vec<f64>, want: [f64; 4]| {
-        let close = got
-            .iter()
-            .zip(want)
-            .all(|(g, w)| (g - w).abs() < 0.01 * w + 1.0);
-        assert!(close, "{got:?}, want {want:?}");
+    let read = |queued: u64, rate: f64, set: &dyn Fn(u64, &mut Estimator) -> bool| {
+        let start = Instant::now();
+        let mut est = held_back_at(start);
+        let path = QuicPath {
+            queued_bytes: queued,
+            ..NO_QUIC
+        };
+        [0, 250, 450, 500, 550].map(|ms| {
+            let fresh = set(ms, &mut est);
+            est.apply(
+                at_rate(rate, fresh),
+                start + Duration::from_millis(ms),
+                path,
+            );
+            est.measured().unwrap_or(0.0).round()
+        })
     };
-    near(waiting(&at, 100_000, 2000.0, |_| {}), read);
-    near(
-        waiting(&[480, 500, 550, 600], 100_000, 2000.0, |_| {}),
-        [0.0, 0.0, 0.0, 0.85 * 2000.0],
-    );
-    // A codec switch or a silence: nothing waited.
-    let mut est = Estimator::new(CEILING, Instant::now());
-    (est.waiting_since, est.window_cut) = (Some(est.last_update), Some((est.last_update, RTT)));
-    est.long_route = true;
-    est.resume_at(3000.0);
-    assert!(est.waiting_since.is_none() && est.window_cut.is_none() && !est.long_route);
-    let none = [0.0; 4];
-    near(waiting(&at, 1, 2000.0, |_| {}), none);
-    near(waiting(&at, 100_000, 7700.0, |_| {}), none);
-    near(waiting(&at, 100_000, 2000.0, |e| e.off_floor = None), none);
-    near(waiting(&at, 100_000, 2000.0, |e| e.keyed = false), none);
-    near(
-        waiting(&at, 100_000, 2000.0, |e| e.audio_pacing = false),
+    let none = [0.0; 5];
+    let yes = [0.0, 0.0, 0.0, 1700.0, 1700.0];
+    assert_eq!(read(100_000, 2000.0, &|_, _| true), yes);
+    assert_eq!(read(100_000, 2000.0, &|ms, _| ms != 250), none, "quiet");
+    assert_eq!(
+        read(100_000, 2000.0, &|ms, _| ms != 500),
         none,
+        "quiet last"
     );
-    near(waiting(&at, 100_000, 2000.0, |e| e.legacy = false), none);
+    assert_eq!(read(1, 2000.0, &|_, _| true), none, "nothing waits");
+    assert_eq!(read(100_000, 7700.0, &|_, _| true), none, "all arrives");
+    let at_floor = |_, e: &mut Estimator| {
+        e.off_floor = None;
+        true
+    };
+    assert_eq!(read(100_000, 2000.0, &at_floor), none, "no queue");
+    let other = |pacing: bool| {
+        move |_, e: &mut Estimator| {
+            e.set_sender(pacing, false);
+            e.off_floor
+                .get_or_insert(e.last_update - 2 * QUEUE_STANDING);
+            true
+        }
+    };
+    assert_eq!(read(100_000, 2000.0, &other(true)), none, "a free write");
+    assert_eq!(read(100_000, 2000.0, &other(false)), none, "off");
 }
 
-/// #1694: what waits on the window cuts the estimate to 0.85 × the receive rate at once, and again
-/// only 3 s later while the same queue stands.
+/// #1694: what waits on the window cuts the estimate to 0.85 × the receive rate, and again only 3 s
+/// later while the same queue stands. A
+/// codec switch or a silence forgets it.
 #[test]
 fn a_window_cut_is_made_again_after_three_seconds() {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
-    let mut est = Estimator::new(CEILING, start);
-    (est.legacy, est.keyed, est.off_floor) = (true, true, Some(start));
-    let path = QuicPath {
-        queued_bytes: 100_000,
-        cwnd_bytes: 200_000,
-        ..NO_QUIC
-    };
+    let mut est = held_back_at(start);
     let mut report = |ms: u64, rate: f64| {
-        est.encoder_kbps = Some(8000.0);
-        let m = Measured {
-            usage: Usage::Normal,
-            rate_kbps: Some(rate),
-            delivered_kbps: None,
-            gap_us: 0,
-            sent_kbps: Some(rate),
-            arrived_sent_kbps: None,
-            probe_sent_kbps: 0.0,
-            fresh: true,
-            loss: None,
+        let path = QuicPath {
+            queued_bytes: 100_000,
+            ..NO_QUIC
         };
-        est.apply(m, at(ms), path);
+        est.apply(at_rate(rate, true), at(ms), path);
         est.delay_kbps
     };
-    assert!(report(400, 4000.0) > 7900.0);
+    report(0, 4000.0);
+    assert!(report(450, 4000.0) > 7900.0);
     assert_eq!(report(500, 4000.0), BETA * 4000.0);
     assert!(report(3_450, 1500.0) > 3000.0, "2.95 s later");
     assert_eq!(report(3_500, 1500.0), BETA * 1500.0, "3 s later");
+    est.drain = true;
+    est.resume_at(3000.0);
+    assert!(est.waiting_since.is_none() && est.window_cut.is_none() && !est.drain);
 }
 
-/// #1694: from 1.5 to 3 s after a cut, a window that does not fill the round trip at the estimate, on
-/// a round trip the cut did not shorten, is a longer route; the sender's own queue shrinks with the
-/// window. It is one until an arrival is at the path floor.
+/// #1694: a drain is asked for while video still waits a round trip after the cut, and not once an
+/// arrival is at the floor or a drain found a longer route.
 #[test]
-fn a_longer_route_is_told_from_a_queue_by_the_cut() {
+fn a_drain_is_due_when_the_cut_did_not_empty_the_queue() {
     let start = Instant::now();
-    // 4 Mbit/s over 320 ms is 160 KB; the kept floor's window is 100 KB.
-    for (ms, rtt, cwnd, want) in [
-        (1_400, 320, 100_000, false),
-        (1_500, 320, 100_000, true),
-        (1_500, 290, 100_000, true),
-        (1_500, 280, 100_000, false),
-        (1_500, 320, 160_000, false),
-        (2_950, 320, 100_000, true),
-        (3_000, 320, 100_000, false),
+    let path = QuicPath {
+        rtt: Duration::from_millis(320),
+        ..NO_QUIC
+    };
+    for (cut, waiting, off_floor, after, want) in [
+        (true, true, true, 320, true),
+        (true, true, true, 319, false),
+        (true, false, true, 320, false),
+        (false, true, true, 320, false),
+        (true, true, false, 320, false),
     ] {
-        let mut est = Estimator::new(CEILING, start);
-        (est.legacy, est.keyed, est.off_floor) = (true, true, Some(start));
-        est.estimate_kbps = 4000.0;
-        est.window_cut = Some((start, Duration::from_millis(320)));
-        let path = QuicPath {
-            rtt: Duration::from_millis(rtt),
-            cwnd_bytes: cwnd,
-            ..NO_QUIC
-        };
-        est.route_found(start + Duration::from_millis(ms), path);
-        assert_eq!(est.long_route, want, "{ms} ms, {rtt} ms, {cwnd}");
-        assert_eq!(est.window_on_floor(), !want);
-        est.off_floor = None;
-        est.route_found(start + Duration::from_millis(ms), path);
-        assert!(
-            est.window_on_floor() && est.window_cut.is_none(),
-            "at the floor"
-        );
+        let mut est = held_back_at(start);
+        est.window_cut = cut.then_some(start);
+        est.waiting_since = waiting.then_some(start);
+        est.off_floor = off_floor.then_some(start);
+        est.drain_due(start + Duration::from_millis(after), path);
+        assert_eq!(est.drain, want, "{cut} {waiting} {off_floor} {after}");
+        est.route_found();
+        est.drain_due(start + Duration::from_millis(after), path);
+        assert!(!est.drain && est.window_cut.is_none(), "found");
     }
 }
 
@@ -9401,63 +9509,194 @@ fn a_keyed_cap_that_tightens_is_followed_down() {
         s.run(10.0);
         let setpoint = s.abr.as_ref().unwrap().setpoint_kbps();
         let late = audio_late_at(&s, 78.0, 80.0, 0.99);
-        let floor = s.quic.as_ref().unwrap().window.0.min_rtt;
-        (
-            s.est.estimate_kbps(),
-            setpoint,
-            late,
-            floor,
-            s.est.long_route,
-        )
+        let kept = s.quic.as_ref().unwrap().window.0.kept.unwrap();
+        (s.est.estimate_kbps(), setpoint, late, kept)
     });
-    eprintln!(
-        "5 to 2 Mbit/s, 10 s later (estimate, setpoint, audio p99 ms, floor, route): {rows:?}"
-    );
-    let bad = |&&(est, sp, late, floor, route): &&(f64, u32, u64, Duration, bool)| {
-        est > 2200.0 || sp > 2000 || late > 400 || floor > Duration::from_millis(60) || route
+    eprintln!("5 to 2 Mbit/s, 10 s later (estimate, setpoint, audio p99 ms, kept floor): {rows:?}");
+    let bad = |&&(est, sp, late, kept): &&(f64, u32, u64, Duration)| {
+        est > 2200.0 || sp > 2000 || late > 400 || kept > Duration::from_millis(60)
     };
     let bad: Vec<_> = rows.iter().filter(bad).collect();
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// #1694: a route that grows by 200 or 300 ms on a clean link is longer than the kept floor's window
-/// covers: found within 3 s, after which the window covers it and the estimate grows back. From 10 s on
-/// the sender loses no frame, and at 40 s it is at its ceiling on every seed.
-#[test]
-fn a_keyed_sender_follows_a_longer_route() {
-    for ms in [200, 300] {
-        let rows = over_seeds(|k| {
-            let mut s = seeded(Sim::lab_keyed(true), k);
-            s.run(30.0);
-            s.extra_us = Box::new(move |t| if t > 30_000_000 { ms * 1000 } else { 0 });
-            s.run(40.0);
-            let frozen = freezes_between(&s, 40.0, 70.0);
-            let (est, stalls) = (s.est.estimate_kbps(), s.stalls.last().copied());
-            let floor = s.quic.as_ref().unwrap().window.0.min_rtt;
-            (frozen, est, stalls.unwrap_or(0.0), floor)
-        });
-        eprintln!("route +{ms} ms (freezes from 10 s on, estimate, last stall, floor): {rows:?}");
-        let floor = Duration::from_millis(ms);
-        let bad: Vec<_> = rows
-            .iter()
-            .filter(|r| r.0 > 0 || r.1 < 0.99 * CEILING || r.2 > 40.0 || r.3 < floor)
-            .collect();
-        assert!(bad.is_empty(), "+{ms} ms: {bad:?}");
+/// #1694: a route that grows by `ms` on a clean link, over 30 s from the step: against the 0.6.4
+/// sender no more freezes, and at the end the estimate at its ceiling and the kept floor that route's.
+fn keyed_route(ms: u64) {
+    let shape = move |s: &mut Sim| {
+        let at = s.t;
+        s.extra_us = Box::new(move |t| if t > at { ms * 1000 } else { 0 });
+    };
+    let mut bad = no_worse(&format!("route +{ms} ms"), &[0, 2], 30.0, shape);
+    let rows = over_seeds(|k| {
+        let mut s = seeded(Sim::lab_keyed(true), k);
+        s.run(30.0);
+        shape(&mut s);
+        s.run(40.0);
+        let kept = s.quic.as_ref().unwrap().window.0.kept.unwrap();
+        (s.est.estimate_kbps(), kept)
+    });
+    let route = Duration::from_millis(ms);
+    for r in rows {
+        if r.0 < 0.99 * CEILING || r.1 < route || r.1 > route + Duration::from_millis(60) {
+            bad.push(format!("+{ms} ms, 40 s later: {r:?}"));
+        }
     }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// #1694, the route through `Control`: each report tells the window whether the floor is kept. Over a
-/// 400 ms smoothed RTT and a 20 ms floor the window is the floor's until a longer route is found.
 #[test]
-fn control_lets_the_floor_go_on_a_longer_route() {
-    use crate::session::settings::WtCapacity;
-    use std::sync::{Arc, OnceLock};
-    let rate = super::super::Rate {
+fn a_keyed_sender_follows_a_route_200_ms_longer() {
+    keyed_route(200);
+}
+
+#[test]
+fn a_keyed_sender_follows_a_route_300_ms_longer() {
+    keyed_route(300);
+}
+
+/// No resolution ladder, and the ABR's floor at `kbps`.
+fn fixed_resolution(s: &mut Sim, kbps: f64) {
+    s.ladder = None;
+    s.abr.as_mut().unwrap().set_floor_kbps(kbps as u32);
+    s.floor_kbps = kbps;
+}
+
+/// #1694: a fixed-resolution session at 2 Mbit/s with an ABR floor the link carries.
+#[test]
+fn a_keyed_fixed_resolution_session_fits_a_2_mbit_link() {
+    let bad = no_worse(
+        "fixed resolution, floor 1000",
+        &[0, 1, 2, 3, 4],
+        120.0,
+        |s| {
+            fixed_resolution(s, 1000.0);
+            keyed_cap(s, 2000.0);
+        },
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694: the overload row: a fixed-resolution session whose ABR floor (2.4 Mbit/s) is over the link
+/// (2 Mbit/s), so nothing drains the queue and no window shrinks: the floor stays the path's.
+#[test]
+fn a_keyed_fixed_resolution_session_over_its_link_keeps_the_paths_floor() {
+    let mut bad = no_worse(
+        "fixed resolution, floor 2400",
+        &[0, 1, 2, 3, 4],
+        120.0,
+        |s| {
+            fixed_resolution(s, 2400.0);
+            keyed_cap(s, 2000.0);
+        },
+    );
+    let kept = over_seeds(|k| {
+        let mut s = seeded(Sim::lab_keyed(true), k);
+        s.run(30.0);
+        fixed_resolution(&mut s, 2400.0);
+        keyed_cap(&mut s, 2000.0);
+        s.run(120.0);
+        s.quic.as_ref().unwrap().window.0.kept.unwrap()
+    });
+    if kept.iter().any(|&k| k > Duration::from_millis(60)) {
+        bad.push(format!("kept floor {kept:?}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A flow that keeps `bytes` in flight on the bottleneck, spread over a round trip.
+fn cross_traffic(s: &mut Sim, bytes: usize) {
+    let n = (bytes / SIZE) as u64;
+    let step = bytes as u64 * 8 * 1000 / s.cap_kbps as u64 / n;
+    s.cross = (0..n).map(|i| std::cmp::Reverse(s.t + i * step)).collect();
+}
+
+/// #1694: a flow keeps a queue standing on a 4 Mbit/s link (0.5 s of it) that video shares, over
+/// 120 s. The kept floor becomes that queue's round trip at the most, however long it stands: the
+/// smoothed RTT's loop, where the window grows with the queue it makes, is not back.
+#[test]
+fn a_keyed_sender_shares_a_link_with_cross_traffic() {
+    let shape = |s: &mut Sim| {
+        keyed_cap(s, 4000.0);
+        cross_traffic(s, 250_000);
+    };
+    let mut bad = no_worse("cross traffic, 4 Mbit/s", &[0, 1, 2, 3, 4], 120.0, shape);
+    let kept = over_seeds(|k| {
+        let mut s = seeded(Sim::lab_keyed(true), k);
+        s.run(30.0);
+        shape(&mut s);
+        let mut most = Duration::ZERO;
+        for _ in 0..120 {
+            s.run(1.0);
+            most = most.max(s.quic.as_ref().unwrap().window.0.kept.unwrap());
+        }
+        most
+    });
+    eprintln!("cross traffic: the highest kept floor {kept:?}");
+    if kept.iter().any(|&k| k > Duration::from_millis(700)) {
+        bad.push(format!("kept floor {kept:?}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694: the same at 10 Mbit/s, where video's share of a window the size of the path's round trip is
+/// under its ceiling.
+#[test]
+fn a_keyed_sender_shares_a_faster_link_with_cross_traffic() {
+    let bad = no_worse("cross traffic, 10 Mbit/s", &[0, 1, 2, 3, 4], 120.0, |s| {
+        keyed_cap(s, 10_000.0);
+        cross_traffic(s, 400_000);
+    });
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694 review round 4: the route grows by 300 ms over 3 s of a quiet scene (its rate here), which
+/// takes the estimate down with it, so a keyframe waits on the window behind the quiet scene's receive
+/// rate. Then it is busy: the sender is at its ceiling again, as with pacing off, and no more frozen.
+fn keyed_quiet_route(kbps: f64) {
+    let shape = move |s: &mut Sim| {
+        s.content_kbps = Box::new(move |t| if t < 45_000_000 { kbps } else { f64::MAX });
+        let added = |t: u64| (t.saturating_sub(35_000_000) / 10).min(300_000);
+        s.extra_us = Box::new(added);
+    };
+    let name = format!("route +300 ms in a quiet scene, {kbps} kbit/s");
+    let mut bad = no_worse(&name, &[0, 2], 120.0, shape);
+    let end = over_seeds(|k| {
+        let mut s = seeded(Sim::lab_keyed(true), k);
+        s.run(30.0);
+        shape(&mut s);
+        s.run(120.0);
+        s.est.estimate_kbps()
+    });
+    if end.iter().any(|&e| e < 0.95 * CEILING) {
+        bad.push(format!("{name}: estimate at the end {end:?}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_keyed_sender_comes_back_from_a_route_grown_in_a_still_scene() {
+    keyed_quiet_route(300.0);
+}
+
+#[test]
+fn a_keyed_sender_comes_back_from_a_route_grown_in_a_quiet_scene() {
+    keyed_quiet_route(1000.0);
+}
+
+#[test]
+fn a_keyed_sender_comes_back_from_a_route_grown_in_a_half_busy_scene() {
+    keyed_quiet_route(3000.0);
+}
+
+/// A `Rate` whose setpoint is 5 Mbit/s, on legacy, with everything #1694's sender asks for.
+fn keyed_rate() -> super::super::Rate {
+    super::super::Rate {
         measured: Box::new(|_| {}),
         ceiling_kbps: CEILING,
         floor_kbps: Box::new(|| 1000.0),
         setpoint_kbps: Box::new(|| 5000.0),
-        capacity: WtCapacity::Legacy,
+        capacity: crate::session::settings::WtCapacity::Legacy,
         audio_pacing: true,
         keyed: true,
         retargets: true,
@@ -9467,35 +9706,188 @@ fn control_lets_the_floor_go_on_a_longer_route() {
         observe: Box::new(|_, _, _| {}),
         held: Box::new(|_| {}),
         fec: Box::new(|_| {}),
-    };
+    }
+}
+
+/// #1694: the one predicate (`webtransport::keyed_sender`). Without any one of legacy configured, the
+/// switch, an ABR that writes, an encoder a write costs a keyframe and a standard codec, that
+/// encoder has what it had: no audio pacing, the smoothed RTT's window. v2 with no FEC too, which
+/// takes legacy's sender. An encoder a write is free on keeps its audio pacing throughout.
+#[test]
+fn the_keyed_sender_is_on_only_with_all_it_asks_for() {
+    use crate::session::settings::WtCapacity::{Legacy, V2};
+    let all = (Legacy, true, true, true, "h264");
+    for (capacity, audio_pacing, retargets, keyed, codec) in [
+        all,
+        (Legacy, true, true, true, "av1"),
+        (V2, true, true, true, "h264"),
+        (Legacy, false, true, true, "h264"),
+        (Legacy, true, false, true, "h264"),
+        (Legacy, true, true, true, "pyrowave"),
+        (Legacy, true, true, false, "h264"),
+        (Legacy, true, false, false, "h264"),
+        (Legacy, true, true, false, "pyrowave"),
+        (Legacy, false, true, false, "h264"),
+        (V2, true, true, false, "h264"),
+    ] {
+        let rate = super::super::Rate {
+            capacity,
+            audio_pacing,
+            retargets,
+            keyed,
+            ..keyed_rate()
+        };
+        let governor = Governor::default();
+        // No `xor` in the hello: legacy's sender, whichever is configured.
+        let mut c = super::super::Control::new(&rate, Default::default(), false, governor.clone());
+        c.codec(codec);
+        let want = (capacity, audio_pacing, retargets, keyed) == (Legacy, true, true, true)
+            && codec != "pyrowave";
+        let case = format!("{capacity:?} {audio_pacing} {retargets} {keyed} {codec}");
+        assert!(c.estimator.legacy, "{case}");
+        assert_eq!(c.estimator.keyed, want, "{case}");
+        let pacing = audio_pacing && (want || !keyed);
+        assert_eq!(c.estimator.audio_pacing, pacing, "{case}: pacing");
+        governor.govern(5000.0);
+        let mut w = window(&governor, Instant::now());
+        acked(&mut w, Duration::from_secs(2), Duration::from_millis(20));
+        w.rtt_sample(Instant::now(), Duration::from_millis(20), false);
+        let ms = if want { 100 } else { 2000 };
+        assert_eq!(w.window(), 2 * 5000 * ms / 8, "{case}: window");
+        // A keyframe waiting on the window, as held_back reads it: none of it elsewhere.
+        (c.estimator.off_floor, c.estimator.queue_stood) = (Some(c.estimator.last_update), true);
+        c.estimator.encoder_kbps = Some(8000.0);
+        let start = c.estimator.last_update;
+        let path = QuicPath {
+            queued_bytes: 100_000,
+            cwnd_bytes: 100_000,
+            ..NO_QUIC
+        };
+        for ms in [0, 300, 600] {
+            c.estimator.apply(
+                at_rate(2000.0, true),
+                start + Duration::from_millis(ms),
+                path,
+            );
+        }
+        assert_eq!(c.estimator.delay_kbps == BETA * 2000.0, want, "{case}: cut");
+        assert_eq!(c.estimator.measured().is_some(), want, "{case}: reading");
+        let held = video_rates(&governor, &c.estimator, false).0.is_some();
+        // At the delay bound (the cut) with a queue that stood.
+        assert_eq!(held, want, "{case}: held");
+    }
+}
+
+/// #1694: one connection that moves between a standard codec and PyroWave, both ways: PyroWave gets
+/// QUIC's own window and no floor, and nothing of the one's evidence reaches the other. Where the
+/// keyed sender is never on, nothing is touched.
+#[test]
+fn a_codec_switch_forgets_the_keyed_senders_evidence_and_window() {
+    for keyed in [true, false] {
+        let rate = super::super::Rate {
+            keyed,
+            ..keyed_rate()
+        };
+        let governor = Governor::default();
+        let mut c = super::super::Control::new(&rate, Default::default(), false, governor.clone());
+        for from in ["pyrowave", "h264"] {
+            c.codec(from);
+            let now = Instant::now();
+            let evidence = |e: &mut Estimator| {
+                e.waiting_since = Some(now);
+                e.window_cut = Some(now);
+                (e.off_floor, e.queue_standing, e.queue_stood) = (Some(now), true, true);
+                e.drain = true;
+            };
+            let left = |e: &Estimator| {
+                e.waiting_since.is_some()
+                    || e.window_cut.is_some()
+                    || e.off_floor.is_some()
+                    || e.queue_stood
+                    || e.drain
+            };
+            evidence(&mut c.estimator);
+            governor.govern(5000.0);
+            let to = if from == "h264" { "pyrowave" } else { "h264" };
+            c.codec(to);
+            let case = format!("keyed {keyed}, {from} to {to}");
+            assert_eq!(left(&c.estimator), !keyed, "{case}: evidence");
+            let mut w = window(&governor, now);
+            acked(&mut w, Duration::from_secs(2), Duration::from_millis(20));
+            w.rtt_sample(now, Duration::from_millis(20), false);
+            match (keyed, to) {
+                (true, "pyrowave") => {
+                    assert!(!governor.governs(), "{case}: governed");
+                    assert_eq!(w.kept, None, "{case}: kept");
+                }
+                (true, _) => assert_eq!(w.window(), 2 * 5000 * 100 / 8, "{case}"),
+                (false, _) => assert_eq!(w.window(), 2 * 5000 * 2000 / 8, "{case}"),
+            }
+            evidence(&mut c.estimator);
+            c.codec(to);
+            assert!(left(&c.estimator), "{case}: no switch");
+        }
+    }
+}
+
+/// #1694, through `Control`: a report that finds a drain due asks the window for it, and the next
+/// report after the window found a longer route ends the episode.
+#[test]
+fn control_drains_the_window_and_takes_what_it_found() {
+    let rate = keyed_rate();
     let (start, governor) = (Instant::now(), Governor::default());
-    let mut c =
-        super::super::Control::new(&rate, Arc::new(OnceLock::new()), false, governor.clone());
+    let mut c = super::super::Control::new(&rate, Default::default(), false, governor.clone());
+    c.codec("h264");
     let mut w = window(&governor, start);
-    acked(
-        &mut w,
-        Duration::from_millis(400),
-        Duration::from_millis(20),
-    );
+    let path = QuicPath {
+        queued_bytes: 100_000,
+        ..NO_QUIC
+    };
     let report = |c: &mut super::super::Control, n: u32| {
         let at = start + Duration::from_millis(200 * u64::from(n + 1));
         let mut d = vec![0u8; SIZE];
         d[1..5].copy_from_slice(&n.to_le_bytes());
         c.log.record(&d, at, false);
+        c.estimator.off_floor = Some(start);
+        c.estimator.queue_floor = Some((i64::MIN, start));
         let message = serde_json::json!({
             "type": "feedback", "seq": n + 1, "first_pkt_seq": n, "count": 1,
             "ref_us": 1_000_000 + 200_000 * u64::from(n), "recv_kbps": 0, "lost": 0,
             "interval_ms": 50,
             "arrivals_b64": base64::engine::general_purpose::STANDARD.encode([0u8; 2]),
         });
-        c.feedback(&message, NO_QUIC, at);
-        governor.kbps()
+        c.feedback(&message, path, at);
     };
-    let kbps = report(&mut c, 0);
-    assert_eq!(w.window(), 2 * kbps * 100 / 8, "kept");
-    c.estimator.long_route = true;
-    c.estimator.off_floor = Some(start);
-    c.estimator.queue_floor = Some((i64::MIN, start));
-    let kbps = report(&mut c, 1);
-    assert_eq!(w.window(), 2 * kbps * 400 / 8, "let go");
+    report(&mut c, 0);
+    (w.srtt, w.held) = (Duration::from_millis(320), 8_000_000);
+    w.rtt_sample(start, Duration::from_millis(20), false);
+    assert!(w.draining.is_none(), "nothing asked for");
+    c.estimator.window_cut = Some(start);
+    report(&mut c, 1);
+    w.rtt_sample(start, Duration::from_millis(320), false);
+    assert!(w.draining.is_some(), "asked for");
+    w.drains(start, 0);
+    let at = start + Duration::from_millis(320);
+    w.rtt_sample(at, Duration::from_millis(320), false);
+    c.estimator.window_cut = Some(start);
+    report(&mut c, 2);
+    assert!(c.estimator.window_cut.is_none(), "taken");
+    w.rtt_sample(at, Duration::from_millis(320), false);
+    assert!(w.draining.is_none(), "and not asked for again");
+}
+
+/// #1694: video that waits on the keyed sender's window is held in the agent, where audio overtakes
+/// it, before the estimate says anything; with none waiting, or any other legacy sender, it goes
+/// straight to QUIC as before.
+#[test]
+fn video_waiting_on_the_kept_floors_window_is_held_behind_audio() {
+    let governor = Governor::default();
+    governor.govern(8000.0);
+    let mut est = held_back_at(Instant::now());
+    assert_eq!(video_rates(&governor, &est, false), (None, None));
+    est.waiting_since = Some(est.last_update);
+    assert_eq!(video_rates(&governor, &est, false), (Some(8000), None));
+    assert_eq!(video_rates(&governor, &est, true), (None, None), "PyroWave");
+    est.set_sender(true, false);
+    assert_eq!(video_rates(&governor, &est, false), (None, None));
 }
