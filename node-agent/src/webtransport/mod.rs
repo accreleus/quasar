@@ -137,11 +137,11 @@ pub(crate) struct Rate {
     pub(crate) setpoint_kbps: Box<dyn Fn() -> f64 + Send + Sync>,
     /// `QUASAR_WT_CAPACITY`: v2, or 0.6.3's sender and reading (`legacy`).
     pub(crate) capacity: crate::session::settings::WtCapacity,
-    /// `QUASAR_WT_AUDIO_PACING`: legacy paces video and lets the setpoint follow a standing queue
-    /// (#1321); off, legacy is 0.6.4's sender.
+    /// `QUASAR_WT_AUDIO_PACING`: legacy paces video and keeps it out of the link's queue (#1321,
+    /// #1694); off, legacy is 0.6.4's sender.
     pub(crate) audio_pacing: bool,
-    /// A bitrate write costs the session's encoder a keyframe (NVENC, VA): legacy paces with one
-    /// follow-down write a cap (`congestion::Estimator::keyed`, #1694).
+    /// A bitrate write costs the session's encoder a keyframe (NVENC, VA):
+    /// `congestion::Estimator::keyed`.
     pub(crate) keyed: bool,
     /// False with the ABR off: the estimate is tracked and never written to the encoder,
     /// so nothing would pay for FEC.
@@ -228,6 +228,7 @@ impl<'a> Control<'a> {
         estimator.legacy = legacy;
         estimator.audio_pacing = rate.audio_pacing;
         estimator.keyed = rate.keyed;
+        governor.keep_floor(estimator.window_on_floor());
         estimator.probes = !legacy;
         Self {
             rate,
@@ -280,6 +281,7 @@ impl<'a> Control<'a> {
             // from live feedback.
             if self.rate.retargets && self.gone.get().is_none() {
                 let floor = (self.rate.floor_kbps)();
+                self.governor.keep_floor(self.estimator.window_on_floor());
                 self.governor.govern(match self.estimator.legacy {
                     true => kbps.max(floor),
                     false => congestion::governed_kbps(
@@ -341,34 +343,12 @@ impl<'a> Control<'a> {
                     .map(|link| link / (1.0 + self.charged)),
             );
         }
-        // #1694: a keyed encoder's pace gate reads what it sends at this report's charge, not the
-        // last one's (`congestion::Estimator::legacy_queue`).
-        self.keyed_encoder();
         let queue = report && self.estimator.follows_queue();
-        // Nothing raises a keyed encoder while the queue it is paced at stands: the link is full,
-        // and the write is a keyframe (sim, 5 Mbit/s: up a step and back down, two writes).
-        let kbps = match self.estimator.keyed_queue_stands() {
-            true => kbps.min((self.rate.setpoint_kbps)() * (1.0 + self.charged)),
-            false => kbps,
-        };
-        let setpoint = (self.rate.setpoint_kbps)();
         (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
             queue,
         );
-        if queue && (self.rate.setpoint_kbps)() < setpoint {
-            self.estimator.spend_cap_write();
-        }
-        self.keyed_encoder();
-    }
-
-    /// Legacy on a keyed encoder: `congestion::Estimator::encoder_kbps` from the setpoint and the
-    /// charge now. Elsewhere it is set at each report, before the estimate, for v2's hold.
-    fn keyed_encoder(&mut self) {
-        if self.estimator.legacy && self.estimator.audio_pacing && self.estimator.keyed {
-            self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
-        }
     }
 
     /// The repair datagrams that follow one frame's video datagrams. A PyroWave frame gets
@@ -1627,9 +1607,6 @@ fn feed(
     video.recovering = control
         .as_ref()
         .is_some_and(|c| !pyrowave && c.estimator.recovering(now));
-    video.keyed = control
-        .as_ref()
-        .is_some_and(|c| !pyrowave && c.estimator.keyed_paces());
     let (room, frame) = video.budget(rates, queued, DATAGRAM_BUFFER, now);
     let log = match pyro {
         Some(rate) if pyrowave => Some(&mut rate.log),

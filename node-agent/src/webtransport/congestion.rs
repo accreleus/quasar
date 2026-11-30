@@ -57,9 +57,14 @@ const AT_FLOOR_MS: f64 = 30.0;
 /// `Estimator::legacy_queue`: off the floor this long. A 110 ms delay spike is off it for about
 /// 0.4 s.
 const QUEUE_STANDING: Duration = Duration::from_secs(1);
-/// `Estimator::spend_cap_write`: a cap is over after this long at the ceiling. A link close to the
-/// ceiling touches it and falls off again; each touch is not a new cap.
-const CAP_OVER: Duration = Duration::from_secs(30);
+/// [`Estimator::held_back`]: datagrams wait on QUIC's window at every report this long. A keyframe
+/// quinn paces out is seen waiting by one.
+const WAITING: Duration = Duration::from_millis(100);
+/// The least time between two of its cuts while one queue stands (a link that slows again). On a
+/// route longer than the window covers each cut shrinks the window that limits the next reading.
+const WINDOW_CUT_GAP: Duration = Duration::from_secs(3);
+/// [`Estimator::route_found`]: what was in flight at the cut has drained, at 2 Mbit/s 0.8 s of it.
+const ROUTE_AFTER: Duration = Duration::from_millis(1500);
 /// A video datagram that arrived this much before one sent ahead of it shows the report reordered;
 /// `REORDERING_REPORTS` such reports within `REORDERING` show the path keeps reordering. A count:
 /// half the reports at the 50 ms both clients send (§Feedback caps it at 100 ms). A burst (a Wi-Fi
@@ -814,13 +819,15 @@ pub(crate) struct Estimator {
     /// ([`Self::legacy_queue`] is never true). No effect under v2.
     pub(crate) audio_pacing: bool,
     /// `webtransport::Rate::keyed` (#1694): a bitrate write costs this encoder a keyframe (NVENC,
-    /// VA), so legacy paces it with one follow-down write a cap ([`Self::follows_queue`]), only while what it
-    /// sends fits the pace ([`Self::legacy_queue`]).
+    /// VA), so no setpoint follows the queue down and QUIC's window does not grow with it
+    /// ([`Self::window_on_floor`], [`Self::held_back`]).
     pub(crate) keyed: bool,
-    /// Keyed: this cap episode's one bitrate write is spent ([`Self::spend_cap_write`]), and since
-    /// when the estimate has been at its ceiling, which after `CAP_OVER` ends the episode.
-    cap_write_spent: bool,
-    ceiling_since: Option<Instant>,
+    /// Since when every report found datagrams waiting on QUIC's window; when [`Self::held_back`] last
+    /// cut the estimate, from what and at what round trip; and that they wait on a longer route
+    /// ([`Self::route_found`]).
+    waiting_since: Option<Instant>,
+    window_cut: Option<(Instant, f64, Duration)>,
+    long_route: bool,
     /// Since when every video arrival came off the path floor (`Evidence::arrival`), whether
     /// that is `QUEUE_STANDING` at the last report, and whether it was since the estimate last
     /// left its delay bound with the path not reordering (`REORDERING_REPORTS`).
@@ -1061,8 +1068,9 @@ impl Estimator {
             legacy: false,
             audio_pacing: true,
             keyed: false,
-            cap_write_spent: false,
-            ceiling_since: None,
+            waiting_since: None,
+            window_cut: None,
+            long_route: false,
             off_floor: None,
             queue_standing: false,
             queue_stood: false,
@@ -1096,44 +1104,65 @@ impl Estimator {
     /// bound at delay (#1692 lab REORD: 31-36 % of reports unpaced, 72-77 % paced; after a cap
     /// lifted it never let go). The floor is read at the pacer's release and pacing sends in order,
     /// so it can raise neither.
-    /// On a keyed encoder, only while what it sends (`encoder_kbps`) is within the pace's gain over
-    /// the estimate: its setpoint stays inside the deadband with no follow-down, and as a cap began
-    /// it was still 2-3 × the new estimate, so the pacer held what it could never drain and the stall
-    /// guard dropped it (sim, 1.8 Mbit/s: 1806 datagrams, 8 freezes; unpaced the link's queue holds it).
     pub(crate) fn legacy_queue(&self) -> bool {
-        self.legacy
-            && self.audio_pacing
-            && self.bound == Bound::Delay
-            && self.queue_stood
-            && (!self.keyed
-                || self
-                    .encoder_kbps
-                    .is_some_and(|e| e <= self.estimate_kbps * PACE_GAIN))
+        self.legacy && self.audio_pacing && self.bound == Bound::Delay && self.queue_stood
     }
 
     /// [`Self::legacy_queue`] and the queue stands now: a setpoint over the estimate follows it
-    /// down (`abr::Governor::set_queue_bound`). On a keyed encoder, where each write is a keyframe,
-    /// once a cap episode (#1694, [`Self::spend_cap_write`]).
+    /// down (`abr::Governor::set_queue_bound`).
     pub(crate) fn follows_queue(&self) -> bool {
-        self.legacy_queue() && self.queue_standing && !(self.keyed && self.cap_write_spent)
+        self.legacy_queue() && self.queue_standing && !self.keyed
     }
 
-    /// A report fed as the queue's bound lowered a keyed encoder's setpoint: no other does until the
-    /// cap episode is over, which is the estimate `CAP_OVER` at its ceiling without a break. Nothing
-    /// less re-arms it: not the queue draining and standing again, a loss bound, reordering, a
-    /// silence or a codec switch.
-    pub(crate) fn spend_cap_write(&mut self) {
-        self.cap_write_spent = self.keyed;
+    /// Legacy on a keyed encoder, with audio pacing on: QUIC's window is sized on the RTT floor
+    /// (`Governor::keep_floor`), not on the smoothed RTT, which the link's queue raises, and with it
+    /// the window (#1694 lab, 2 Mbit/s: 2-5 s of queue on NVENC and VA).
+    pub(crate) fn window_on_floor(&self) -> bool {
+        self.legacy && self.audio_pacing && self.keyed && !self.long_route
     }
 
-    fn end_cap_episode(&mut self, now: Instant) {
-        self.ceiling_since = match self.bound {
-            Bound::Ceiling => self.ceiling_since.or(Some(now)),
-            _ => None,
+    /// A route longer than the window covers (`WINDOW_RTT_MIN`) holds the sender back as a queue
+    /// does, but stays as long when a cut shrinks what is in flight, where the sender's own queue
+    /// shrinks with it. Until that route is the floor (`Evidence`) the window follows the smoothed
+    /// RTT, and the estimate grows back.
+    fn route_found(&mut self, now: Instant, path: QuicPath) {
+        if self.off_floor.is_none() {
+            (self.window_cut, self.long_route) = (None, false);
+        }
+        let Some((at, from, rtt)) = self.window_cut else {
+            return;
         };
-        self.cap_write_spent &= self
-            .ceiling_since
-            .is_none_or(|at| now.saturating_duration_since(at) < CAP_OVER);
+        let fills = self.estimate_kbps * 125.0 * path.rtt.as_secs_f64();
+        if !self.long_route
+            && self.waiting_since.is_some()
+            && (ROUTE_AFTER..WINDOW_CUT_GAP).contains(&now.saturating_duration_since(at))
+            && (path.cwnd_bytes as f64) < LINK_LIMITED * fills
+            && path.rtt.as_secs_f64() >= 0.9 * rtt.as_secs_f64()
+        {
+            self.long_route = true;
+            self.recover_to = Some((from, now + RECOVERY_HOLD));
+        }
+    }
+
+    /// What the link carries, from a window that holds the sender back ([`Self::window_on_floor`]):
+    /// video waits on it, the link's queue has stood a whole `RATE_WINDOW_US` (so the receive rate is
+    /// the link's) and what arrives is under what the encoder sends. The window bounds that queue, so
+    /// it neither grows (overuse) nor shows a receive rate under the send rate: with no other evidence
+    /// the encoder stayed over the link while the agent dropped its video (sim, 1.8 Mbit/s: a setpoint
+    /// of 6.7 Mbit/s and a freeze every 360 ms for 10 s).
+    fn held_back(&mut self, m: &Measured, now: Instant, path: QuicPath) -> Option<f64> {
+        self.waiting_since = (self.window_on_floor() && path.queued_bytes > BACKLOG_EMPTY as u64)
+            .then(|| self.waiting_since.unwrap_or(now));
+        let lasts = |since: Option<Instant>, d: Duration| {
+            since.is_some_and(|at| now.saturating_duration_since(at) >= d)
+        };
+        let standing = lasts(self.waiting_since, WAITING)
+            && lasts(self.off_floor, Duration::from_micros(RATE_WINDOW_US));
+        m.rate_kbps
+            .filter(|_| m.fresh && standing)
+            .zip(self.encoder_kbps)
+            .filter(|&(r, encoder)| r < LINK_LIMITED * encoder)
+            .map(|(r, _)| r)
     }
 
     /// A lossy run is on, or ended under `LOSS_WINDOW` ago: the keyframe the client asks for after
@@ -1161,19 +1190,6 @@ impl Estimator {
     /// still drain past the pace to give the readings that ratchet the line.
     pub(crate) fn drop_held(&self) -> bool {
         self.held.is_some_and(|h| h.dropped)
-    }
-
-    /// [`Self::legacy_queue`] on a keyed encoder: `VideoQueue::keyed`.
-    pub(crate) fn keyed_paces(&self) -> bool {
-        self.keyed && self.legacy_queue()
-    }
-
-    /// [`Self::keyed_paces`] and the queue stands now: the ABR is fed no estimate over what the
-    /// encoder sends. Not on `queue_stood` alone, which outlasts a cap that lifted while the estimate
-    /// stays at its delay bound: there the setpoint held 4.5 Mbit/s through 120 s of clean feedback
-    /// with the estimate at 6.76 (#1694 review).
-    pub(crate) fn keyed_queue_stands(&self) -> bool {
-        self.keyed_paces() && self.queue_standing
     }
 
     /// `VideoQueue::on_hold`: [`Self::drop_held`], or legacy pacing ([`Self::legacy_queue`]). At a
@@ -1415,8 +1431,6 @@ impl Estimator {
         self.end_hold("codec-switch");
         self.stop_regrow("codec switch");
         self.settle();
-        // No report said where the estimate was while the other codec ran.
-        self.ceiling_since = None;
     }
 
     /// The loss fraction the last message's window measured, blackouts and an outage's own
@@ -1604,6 +1618,21 @@ impl Estimator {
                 }
                 self.delay_kbps = grown;
             }
+        }
+
+        self.route_found(now, path);
+        let held_back = self.held_back(&m, now, path);
+        if let Some(r) = held_back.filter(|&r| {
+            BETA * r < self.delay_kbps
+                && self
+                    .window_cut
+                    .is_none_or(|(at, ..)| now.saturating_duration_since(at) >= WINDOW_CUT_GAP)
+        }) {
+            self.window_cut = Some((now, self.estimate_kbps, path.rtt));
+            self.last_decrease = Some(now);
+            self.delay_kbps = BETA * r;
+            cut_by.push("window");
+            self.stop_regrow("window cut");
         }
 
         let excess = self.excess_loss();
@@ -1867,7 +1896,6 @@ impl Estimator {
 
         let was = self.estimate_kbps;
         self.settle();
-        self.end_cap_episode(now);
         if self
             .recover_to
             .is_some_and(|(to, _)| self.estimate_kbps >= to)
@@ -1881,7 +1909,9 @@ impl Estimator {
                 .rate_kbps
                 .zip(m.sent_kbps)
                 .filter(|&(r, s)| m.fresh && !app_limited && r < LINK_LIMITED * s)
-                .map(|(r, _)| self.estimate_kbps.max(BETA * r)),
+                .map(|(r, _)| r)
+                .or(held_back)
+                .map(|r| self.estimate_kbps.max(BETA * r)),
         };
         let due = self.log_due(now)
             && (self.unlogged.is_some() || self.bound != self.logged.0 || self.measured.is_some());
@@ -1922,6 +1952,7 @@ impl Estimator {
                 held_kbps = self.held.map_or(0, |h| h.kbps as u64),
                 rtt_ms = path.rtt.as_millis() as u64,
                 cwnd_bytes = path.cwnd_bytes,
+                window_on_floor = self.window_on_floor(),
                 quic_congestion_events = path.congestion_events,
                 "WebTransport estimate {from:.0} → {:.0} kbps",
                 self.estimate_kbps
@@ -1940,9 +1971,8 @@ impl Estimator {
         }
         let branch = match () {
             _ if self.bound != Bound::Delay => "off-not-delay-bound",
-            _ if self.keyed && self.queue_stood && !self.legacy_queue() => "off-keyed-encoder-over",
             _ if self.follows_queue() => "on",
-            _ if self.keyed && self.queue_stood => "keyed-pace-only",
+            _ if self.keyed && self.queue_stood => "pace-only",
             _ if self.queue_stood => "off-queue-not-standing",
             _ if self.reordered.len() >= REORDERING_REPORTS => "off-reordering",
             _ => "off-no-queue-stood",
@@ -2019,7 +2049,6 @@ impl Estimator {
         self.loss_kbps *= factor;
         let was = self.estimate_kbps;
         self.settle();
-        self.end_cap_episode(now);
         self.last_decay = Some(now);
         if self.estimate_kbps < was {
             self.unlogged.get_or_insert(was);
@@ -2063,6 +2092,7 @@ impl Estimator {
     fn forget_queue(&mut self) {
         (self.off_floor, self.queue_floor) = (None, None);
         (self.queue_standing, self.queue_stood) = (false, false);
+        (self.waiting_since, self.window_cut, self.long_route) = (None, None, false);
     }
 
     fn settle(&mut self) {
@@ -2799,6 +2829,7 @@ pub(crate) struct Window {
     probe: Arc<AtomicBool>,
     acks: Arc<AtomicU64>,
     legacy: Arc<AtomicBool>,
+    keep_floor: Arc<AtomicBool>,
     /// The rate it was last governed at, bit/s; 0 while Cubic has it.
     held: u64,
     srtt: Duration,
@@ -2821,12 +2852,18 @@ pub(crate) struct Governor(
     Arc<AtomicBool>,
     Arc<AtomicU64>,
     Arc<AtomicBool>,
+    Arc<AtomicBool>,
 );
 
 impl Governor {
     /// `QUASAR_WT_CAPACITY=legacy`: the window is sized on the smoothed RTT, as in 0.6.3.
     pub(crate) fn legacy(&self, legacy: bool) {
         self.3.store(legacy, Ordering::Relaxed);
+    }
+
+    /// [`Estimator::window_on_floor`]: not on the smoothed RTT but the floor, which never rises.
+    pub(crate) fn keep_floor(&self, keep: bool) {
+        self.4.store(keep, Ordering::Relaxed);
     }
 
     pub(crate) fn probe(&self, due: bool) {
@@ -2912,6 +2949,7 @@ impl ControllerFactory for WindowFactory {
             probe: self.0 .1.clone(),
             acks: self.0 .2.clone(),
             legacy: self.0 .3.clone(),
+            keep_floor: self.0 .4.clone(),
             held: 0,
             srtt: Duration::ZERO,
             min_rtt: Duration::ZERO,
@@ -2934,8 +2972,24 @@ impl Window {
         ((self.held as f64 / 8.0 * self.min_rtt.as_secs_f64()) as u64).max(self.first)
     }
 
+    /// A floor kept ([`Governor::keep_floor`]) never rises: 10 s of samples can all be the sender's
+    /// own queue, which nothing drains while the encoder sends what the link carries, and a floor
+    /// that followed it grew the window and the queue every 10 s. `Estimator::route_found` lets it go.
     fn rtt_sample(&mut self, now: Instant, rtt: Duration, idle: bool) {
-        self.min_rtt = self.floor.sample(now, rtt, idle);
+        let floor = self.floor.sample(now, rtt, idle);
+        let keep = self.keep_floor.load(Ordering::Relaxed) && !self.min_rtt.is_zero();
+        self.min_rtt = if keep { self.min_rtt.min(floor) } else { floor };
+    }
+
+    /// The governed window at `bps`: on the RTT floor, not the smoothed RTT, which a queue at the
+    /// link inflates: the window never grows with a standing queue (#1503). Legacy sizes it on the
+    /// smoothed RTT, as 0.6.3, unless [`Governor::keep_floor`].
+    fn sized(&self, bps: f64) -> u64 {
+        let smoothed =
+            self.legacy.load(Ordering::Relaxed) && !self.keep_floor.load(Ordering::Relaxed);
+        let rtt = if smoothed { self.srtt } else { self.min_rtt };
+        let rtt = rtt.max(WINDOW_RTT_MIN).as_secs_f64();
+        ((WINDOW_GAIN * bps / 8.0 * rtt) as u64).max(self.first)
     }
 
     /// Follows the governor: a release starts a new Cubic from `seed`.
@@ -3013,16 +3067,7 @@ impl Controller for Window {
             return u64::MAX;
         }
         match self.governing() {
-            Some(bps) => {
-                // The RTT floor, not the smoothed RTT, which a queue at the link inflates: the
-                // window never grows with a standing queue (#1503).
-                let rtt = match self.legacy.load(Ordering::Relaxed) {
-                    true => self.srtt,
-                    false => self.min_rtt,
-                };
-                let rtt = rtt.max(WINDOW_RTT_MIN).as_secs_f64();
-                ((WINDOW_GAIN * bps as f64 / 8.0 * rtt) as u64).max(self.first)
-            }
+            Some(bps) => self.sized(bps as f64),
             // Released since the last call that could rebuild Cubic.
             None if self.held != 0 => self.seed(),
             None => self.cubic.window(),
@@ -3036,6 +3081,7 @@ impl Controller for Window {
             probe: self.probe.clone(),
             acks: self.acks.clone(),
             legacy: self.legacy.clone(),
+            keep_floor: self.keep_floor.clone(),
             held: self.held,
             srtt: self.srtt,
             min_rtt: self.min_rtt,
@@ -3273,12 +3319,6 @@ const PACE_MAX_WAIT: Duration = Duration::from_millis(100);
 /// source over the pace) still goes after `PACE_MAX_WAIT`. Under the NACK hold
 /// (`retransmit::WINDOW`, 250 ms), or held video expires instead of draining.
 const PACE_MAX_WAIT_HELD: Duration = Duration::from_millis(200);
-/// `VideoQueue::keyed`: a keyframe the pace cannot let go this long after it was queued goes at
-/// QUIC's own pace: the client's freeze margin over a frame interval (`isFreeze`). The setpoint of an
-/// encoder whose bitrate write costs a keyframe stays inside the deadband over the estimate, and
-/// paced under it a 360p keyframe (10.7 frames) crossed the freeze line once a second (sim, 1.8
-/// Mbit/s: 154-206 freezes a run on 7 seeds of 16, unpaced 1-2).
-const KEYED_KEY_MAX_WAIT: Duration = Duration::from_millis(150);
 
 /// Video, FEC and `nack` answers waiting for room in QUIC's datagram queue, so audio, which
 /// goes straight to QUIC, never queues behind more than [`VideoQueue::room`] of video and
@@ -3328,12 +3368,6 @@ pub(crate) struct VideoQueue {
     /// A lossy run is on or just ended ([`Estimator::recovering`]): a held keyframe is not paced.
     /// Paced at the encoder's rate, the one asked after a Wi-Fi burst waited 85-150 ms (#1652).
     pub(crate) recovering: bool,
-    /// Legacy paces an encoder whose bitrate write costs a keyframe ([`Estimator::keyed_paces`]): a
-    /// held keyframe the pace cannot let go within `KEYED_KEY_MAX_WAIT` of its queueing is not
-    /// paced ([`Self::key_escapes`]).
-    pub(crate) keyed: bool,
-    /// The keyframe (its `queued_at`) `keyed` let go unpaced: it stays so until it has drained.
-    key_escape: Option<Instant>,
     /// Video was dropped as stale with no keyframe held: units are skipped to the next one
     /// ([`Self::orphaned`]).
     orphaned: bool,
@@ -3397,7 +3431,6 @@ impl VideoQueue {
             }
         }
         self.paced_kbps = kbps;
-        let escape = self.key_escapes(kbps, now);
         // Not a `nack` answer: those go ahead of older video (`push`).
         // What the pace drains in `PACE_MAX_WAIT_HELD` waits that long; more cannot drain in time.
         let drains = kbps.is_some_and(|k| {
@@ -3412,8 +3445,7 @@ impl VideoQueue {
             .iter()
             .find(|h| !h.resend)
             .is_some_and(|h| now.saturating_duration_since(h.queued_at) >= wait)
-            || self.recovering && self.held.iter().any(|h| h.keyframe && !h.resend)
-            || escape;
+            || self.recovering && self.held.iter().any(|h| h.keyframe && !h.resend);
         let Some(kbps) = kbps.filter(|_| !stale) else {
             self.counted = None;
             return usize::MAX;
@@ -3427,35 +3459,6 @@ impl VideoQueue {
         .min(burst);
         self.counted = Some(now);
         self.tokens as usize
-    }
-
-    /// `keyed`: the first held keyframe goes unpaced when the pace at `kbps` would let its last
-    /// datagram go, after everything ahead of it, later than `KEYED_KEY_MAX_WAIT` after it was
-    /// queued; once let go, until it has drained (`key_escape`).
-    fn key_escapes(&mut self, kbps: Option<u64>, now: Instant) -> bool {
-        let key = self
-            .held
-            .iter()
-            .find(|h| h.keyframe && !h.resend)
-            .map(|h| h.queued_at);
-        let (true, Some(key), Some(kbps)) = (self.keyed, key, kbps) else {
-            self.key_escape = None;
-            return false;
-        };
-        if self.key_escape == Some(key) {
-            return true;
-        }
-        let (mut ahead, mut through) = (0, 0);
-        for h in &self.held {
-            ahead += h.datagram.len();
-            if h.keyframe && !h.resend && h.queued_at == key {
-                through = ahead;
-            }
-        }
-        let drain = Duration::from_secs_f64(through as f64 / (kbps as f64 * PACE_GAIN * 125.0));
-        let escapes = now + drain > key + KEYED_KEY_MAX_WAIT;
-        self.key_escape = escapes.then_some(key);
-        escapes
     }
 
     /// What `feed` may hand QUIC now: `(room, frame)`. `room` is the bytes of QUIC's queue
