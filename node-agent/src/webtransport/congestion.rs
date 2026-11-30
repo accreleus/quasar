@@ -823,10 +823,10 @@ pub(crate) struct Estimator {
     /// ([`Self::window_on_floor`], [`Self::held_back`]).
     pub(crate) keyed: bool,
     /// Since when every report found datagrams waiting on QUIC's window; when [`Self::held_back`] last
-    /// cut the estimate, from what and at what round trip; and that they wait on a longer route
+    /// cut the estimate, and at what round trip; and that they wait on a longer route
     /// ([`Self::route_found`]).
     waiting_since: Option<Instant>,
-    window_cut: Option<(Instant, f64, Duration)>,
+    window_cut: Option<(Instant, Duration)>,
     long_route: bool,
     /// Since when every video arrival came off the path floor (`Evidence::arrival`), whether
     /// that is `QUEUE_STANDING` at the last report, and whether it was since the estimate last
@@ -1124,24 +1124,19 @@ impl Estimator {
     /// A route longer than the window covers (`WINDOW_RTT_MIN`) holds the sender back as a queue
     /// does, but stays as long when a cut shrinks what is in flight, where the sender's own queue
     /// shrinks with it. Until that route is the floor (`Evidence`) the window follows the smoothed
-    /// RTT, and the estimate grows back.
+    /// RTT.
     fn route_found(&mut self, now: Instant, path: QuicPath) {
         if self.off_floor.is_none() {
             (self.window_cut, self.long_route) = (None, false);
         }
-        let Some((at, from, rtt)) = self.window_cut else {
+        let Some((at, rtt)) = self.window_cut else {
             return;
         };
         let fills = self.estimate_kbps * 125.0 * path.rtt.as_secs_f64();
-        if !self.long_route
-            && self.waiting_since.is_some()
-            && (ROUTE_AFTER..WINDOW_CUT_GAP).contains(&now.saturating_duration_since(at))
+        self.long_route |= (ROUTE_AFTER..WINDOW_CUT_GAP)
+            .contains(&now.saturating_duration_since(at))
             && (path.cwnd_bytes as f64) < LINK_LIMITED * fills
-            && path.rtt.as_secs_f64() >= 0.9 * rtt.as_secs_f64()
-        {
-            self.long_route = true;
-            self.recover_to = Some((from, now + RECOVERY_HOLD));
-        }
+            && path.rtt.as_secs_f64() >= 0.9 * rtt.as_secs_f64();
     }
 
     /// What the link carries, from a window that holds the sender back ([`Self::window_on_floor`]):
@@ -1626,9 +1621,9 @@ impl Estimator {
             BETA * r < self.delay_kbps
                 && self
                     .window_cut
-                    .is_none_or(|(at, ..)| now.saturating_duration_since(at) >= WINDOW_CUT_GAP)
+                    .is_none_or(|(at, _)| now.saturating_duration_since(at) >= WINDOW_CUT_GAP)
         }) {
-            self.window_cut = Some((now, self.estimate_kbps, path.rtt));
+            self.window_cut = Some((now, path.rtt));
             self.last_decrease = Some(now);
             self.delay_kbps = BETA * r;
             cut_by.push("window");

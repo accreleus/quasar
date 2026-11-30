@@ -9213,7 +9213,7 @@ fn a_kept_rtt_floor_never_follows_a_standing_queue() {
     let start = Instant::now();
     for (keep, idle) in [(true, true), (true, false), (false, true), (false, false)] {
         let governor = Governor::default();
-        governor.keep_floor(keep);
+        (governor.legacy(keep), governor.keep_floor(keep));
         governor.govern(2000.0);
         let mut w = window(&governor, start);
         w.srtt = Duration::from_secs(2);
@@ -9228,6 +9228,8 @@ fn a_kept_rtt_floor_never_follows_a_standing_queue() {
         let floor = if keep { 40 } else { 2_000 };
         assert_eq!(w.min_rtt, Duration::from_millis(floor), "{keep} {idle}");
         assert_eq!(w.window(), 2 * 2000 * floor.max(100) / 8, "{keep} {idle}");
+        // quinn's clone, on a migration.
+        assert_eq!(w.clone_box().window(), w.window(), "{keep} {idle}: cloned");
         sample(&mut w, 60_000, 61_000, 30);
         assert_eq!(w.min_rtt, Duration::from_millis(30), "{keep} {idle}: lower");
         let mut other = window(&governor, start);
@@ -9295,8 +9297,7 @@ fn video_waiting_on_a_kept_floors_window_reads_the_link() {
     );
     // A codec switch or a silence: nothing waited.
     let mut est = Estimator::new(CEILING, Instant::now());
-    (est.waiting_since, est.window_cut) =
-        (Some(est.last_update), Some((est.last_update, 1.0, RTT)));
+    (est.waiting_since, est.window_cut) = (Some(est.last_update), Some((est.last_update, RTT)));
     est.long_route = true;
     est.resume_at(3000.0);
     assert!(est.waiting_since.is_none() && est.window_cut.is_none() && !est.long_route);
@@ -9310,6 +9311,78 @@ fn video_waiting_on_a_kept_floors_window_reads_the_link() {
         none,
     );
     near(waiting(&at, 100_000, 2000.0, |e| e.legacy = false), none);
+}
+
+/// #1694: what waits on the window cuts the estimate to 0.85 × the receive rate at once, and again
+/// only 3 s later while the same queue stands.
+#[test]
+fn a_window_cut_is_made_again_after_three_seconds() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut est = Estimator::new(CEILING, start);
+    (est.legacy, est.keyed, est.off_floor) = (true, true, Some(start));
+    let path = QuicPath {
+        queued_bytes: 100_000,
+        cwnd_bytes: 200_000,
+        ..NO_QUIC
+    };
+    let mut report = |ms: u64, rate: f64| {
+        est.encoder_kbps = Some(8000.0);
+        let m = Measured {
+            usage: Usage::Normal,
+            rate_kbps: Some(rate),
+            delivered_kbps: None,
+            gap_us: 0,
+            sent_kbps: Some(rate),
+            arrived_sent_kbps: None,
+            probe_sent_kbps: 0.0,
+            fresh: true,
+            loss: None,
+        };
+        est.apply(m, at(ms), path);
+        est.delay_kbps
+    };
+    assert!(report(400, 4000.0) > 7900.0);
+    assert_eq!(report(500, 4000.0), BETA * 4000.0);
+    assert!(report(3_450, 1500.0) > 3000.0, "2.95 s later");
+    assert_eq!(report(3_500, 1500.0), BETA * 1500.0, "3 s later");
+}
+
+/// #1694: from 1.5 to 3 s after a cut, a window that does not fill the round trip at the estimate, on
+/// a round trip the cut did not shorten, is a longer route; the sender's own queue shrinks with the
+/// window. It is one until an arrival is at the path floor.
+#[test]
+fn a_longer_route_is_told_from_a_queue_by_the_cut() {
+    let start = Instant::now();
+    // 4 Mbit/s over 320 ms is 160 KB; the kept floor's window is 100 KB.
+    for (ms, rtt, cwnd, want) in [
+        (1_400, 320, 100_000, false),
+        (1_500, 320, 100_000, true),
+        (1_500, 290, 100_000, true),
+        (1_500, 280, 100_000, false),
+        (1_500, 320, 160_000, false),
+        (2_950, 320, 100_000, true),
+        (3_000, 320, 100_000, false),
+    ] {
+        let mut est = Estimator::new(CEILING, start);
+        (est.legacy, est.keyed, est.off_floor) = (true, true, Some(start));
+        est.estimate_kbps = 4000.0;
+        est.window_cut = Some((start, Duration::from_millis(320)));
+        let path = QuicPath {
+            rtt: Duration::from_millis(rtt),
+            cwnd_bytes: cwnd,
+            ..NO_QUIC
+        };
+        est.route_found(start + Duration::from_millis(ms), path);
+        assert_eq!(est.long_route, want, "{ms} ms, {rtt} ms, {cwnd}");
+        assert_eq!(est.window_on_floor(), !want);
+        est.off_floor = None;
+        est.route_found(start + Duration::from_millis(ms), path);
+        assert!(
+            est.window_on_floor() && est.window_cut.is_none(),
+            "at the floor"
+        );
+    }
 }
 
 /// #1694: a 5 Mbit/s cap that tightens to 2 Mbit/s under the queue it left standing, on every seed:
