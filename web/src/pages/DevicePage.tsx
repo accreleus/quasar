@@ -28,8 +28,8 @@ export function DevicePage() {
   // Per navigation, not per hash value: a repeated redirect can bring the same
   // fragment back before a render sees it gone.
   useEffect(() => {
-    if (hash) open(code);
-  }, [location.key]);
+    if (hash) navigate({ pathname, search }, { replace: true, state: { code } });
+  }, [location.key, hash, code, pathname, search, navigate]);
 
   const valid = normaliseUserCode(code);
   return (
@@ -101,7 +101,8 @@ function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) 
   );
   // A wrong code is charged to a small failure budget, so returning to the tab
   // must not look it up again; pause() is what stops the visibility refresh.
-  useEffect(() => request.pause(), [request.pause]);
+  const { pause } = request;
+  useEffect(() => pause(), [pause]);
 
   const [outcome, setOutcome] = useState<"approved" | "denied" | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);
