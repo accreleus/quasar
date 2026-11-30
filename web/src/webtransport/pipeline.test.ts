@@ -1091,6 +1091,8 @@ describe("createWebGpuPresenter", () => {
       queue: {
         submit: () => calls.push("submit"),
         copyExternalImageToTexture: () => calls.push("copy"),
+        // Done at once, unless a test models a slower GPU.
+        onSubmittedWorkDone: (): Promise<void> => Promise.resolve(),
         writeBuffer: (_b: unknown, _o: number, d: Float32Array) => void crops.push([...d]),
       },
       createBuffer: () => ({}),
@@ -1146,7 +1148,7 @@ describe("createWebGpuPresenter", () => {
       dataset: {} as Record<string, string>,
       getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
     } as unknown as HTMLCanvasElement;
-    return { calls, canvas, deviceDestroyed, lose, viewports, crops, samplers, drawn, blends, constants, textures, bindings, uncaptured: (message: string) => listeners.uncapturederror({ error: { message } }) };
+    return { device, calls, canvas, deviceDestroyed, lose, viewports, crops, samplers, drawn, blends, constants, textures, bindings, uncaptured: (message: string) => listeners.uncapturederror({ error: { message } }) };
   }
 
   it("falls back to copying each frame once an import fails, and closes every frame", async () => {
@@ -1369,66 +1371,121 @@ describe("createWebGpuPresenter", () => {
       expect(await z(1920, 1080, true)).toBeCloseTo(2, 5);
     });
 
-    // #1449: a client that falls behind while the pass draws loses it.
-    describe("turning itself off when the client falls behind", () => {
-      const session = async (opts: { off?: boolean; oldSharpen?: boolean } = {}) => {
+    // #1449: only a GPU behind the frames it is given loses the pass.
+    describe("turning itself off when the GPU falls behind", () => {
+      /** A real presenter over a GPU that takes `gpuMs` per submit, one at a time, on a simulated clock. */
+      const session = async (opts: { fps: number; gpuMs: number; off?: boolean; oldSharpen?: boolean }) => {
+        let now = 0;
+        vi.spyOn(performance, "now").mockImplementation(() => now);
         const g = fakeGpu(false);
+        let free = 0;
+        const running: { at: number; done: () => void }[] = [];
+        g.device.queue.onSubmittedWorkDone = () =>
+          new Promise<void>((done) => {
+            free = Math.max(free, now) + opts.gpuMs;
+            running.push({ at: free, done });
+          });
         if (opts.off) g.canvas.dataset.upscaleSharpen = "off";
         const p = (await createWebGpuPresenter(g.canvas, () => {}, { oldSharpen: opts.oldSharpen }))!;
-        /** One second: a frame drawn, then its window's health. Returns whether the pass drew it. */
-        const second = (health: ClientHealth) => {
+        p.setFps?.(opts.fps);
+        const advance = async (to: number) => {
+          while (running.length > 0 && running[0].at <= to) {
+            const next = running.shift()!;
+            now = next.at;
+            next.done();
+            await Promise.resolve();
+          }
+          now = to;
+        };
+        let second = 1;
+        let arrival = 0;
+        /** Frames `gaps` apart (repeating), closing a window each second with `health`. */
+        const play = async (seconds: number, gaps: number[], health: ClientHealth) => {
+          const end = second + seconds;
+          for (let i = 0; second < end; i++) {
+            arrival += gaps[i % gaps.length];
+            while (second < end && arrival >= second * 1000) {
+              await advance(second++ * 1000);
+              p.clientHealth!(health);
+            }
+            await advance(Math.max(now, arrival));
+            p.present(frame(1280, 720) as unknown as VideoFrame);
+          }
+        };
+        const sharpens = () => {
           p.present(frame(1280, 720) as unknown as VideoFrame);
-          p.clientHealth!(health);
           return g.drawn.at(-1)!.includes(SHARPEN);
         };
-        const run = (n: number, health: ClientHealth) => Array.from({ length: n }, () => second(health));
-        return { ...g, p, second, run };
+        return { ...g, p, play, sharpens };
       };
 
-      it.each(["decode_degrading", "presentation_degrading"] as const)("drops the pass on a run of %s windows, and logs once", async (health) => {
-        const s = await session();
-        expect(s.run(SHARPEN_BEHIND_S, health)).not.toContain(false);
-        // It stays off, however good the client looks afterwards.
-        expect(s.run(SHARPEN_WINDOW_S * 2, "smooth")).not.toContain(true);
-        s.second(health);
-        expect(s.bindings.at(-1)).toBe(3);
-        expect(s.canvas.dataset.upscaleSharpenDropped).toBe(health);
-        expect(console.warn).toHaveBeenCalledTimes(1);
-      });
+      /** `fps` on time. */
+      const steady = (fps: number) => [1000 / fps];
+      /** A game at about 12 fps on a 60 fps stream, in the clumps the lab saw (18 ms, then 217 ms). */
+      const slowGame = [18, 18, 217];
+      const uneven = [0, 0, 0, 0, 0, 0, 200, 8, 500, 2, 2, 16];
+      /** 120 fps with a 600 ms network stall each second, its frames then arriving 2 ms apart. */
+      const stalls = [600, ...Array<number>(39).fill(2), ...Array<number>(39).fill(1000 / 120)];
 
-      it("counts degraded windows that are not in a row, within the last ten", async () => {
-        const s = await session();
-        for (let i = 0; i < SHARPEN_BEHIND_S; i++) {
-          s.second("decode_degrading");
-          s.second("smooth");
-        }
-        expect(s.second("smooth")).toBe(false);
-      });
-
-      it("keeps the pass on fewer degraded windows than that, a hidden tab included", async () => {
-        const s = await session();
-        s.run(SHARPEN_BEHIND_S - 1, "decode_degrading");
-        s.run(SHARPEN_WINDOW_S, "backgrounded_or_hidden");
-        s.run(SHARPEN_BEHIND_S - 1, "presentation_degrading");
-        expect(s.second("smooth")).toBe(true);
+      // The class is what the browser reports in each case; none of it says the GPU is behind.
+      it.each([
+        { name: "a 12 fps source", fps: 60, gpuMs: 4, gaps: slowGame },
+        { name: "an uneven source", fps: 120, gpuMs: 6, gaps: uneven },
+        { name: "network stalls and the bursts after them", fps: 120, gpuMs: 4, gaps: stalls },
+        { name: "a GPU just keeping up with 120 fps", fps: 120, gpuMs: 8, gaps: steady(120) },
+      ])("keeps the pass through $name", async ({ fps, gpuMs, gaps }) => {
+        const s = await session({ fps, gpuMs });
+        await s.play(30, gaps, "presentation_degrading");
+        await s.play(30, gaps, "decode_degrading");
+        expect(s.sharpens()).toBe(true);
         expect(console.warn).not.toHaveBeenCalled();
       });
 
+      it.each([
+        { fps: 120, gpuMs: 10 },
+        { fps: 60, gpuMs: 20 },
+      ])("drops it within 10 s when $fps fps arrive on time and each draw takes $gpuMs ms, logging once", async ({ fps, gpuMs }) => {
+        const s = await session({ fps, gpuMs });
+        // "smooth": the class need not notice for the presenter to.
+        await s.play(SHARPEN_WINDOW_S, steady(fps), "smooth");
+        expect(s.sharpens()).toBe(false);
+        expect(s.bindings.at(-1)).toBe(3);
+        expect(s.canvas.dataset.upscaleSharpenDropped).toBe("late_draws");
+        // It stays off.
+        await s.play(SHARPEN_WINDOW_S * 2, steady(1), "smooth");
+        expect(s.sharpens()).toBe(false);
+        expect(console.warn).toHaveBeenCalledTimes(1);
+      });
+
+      it("needs that many late windows, and reports each window's count", async () => {
+        const s = await session({ fps: 120, gpuMs: 12 });
+        await s.play(SHARPEN_BEHIND_S - 1, steady(120), "smooth");
+        expect(s.canvas.dataset.upscaleSharpenLate).toMatch(/^1\d\d\/1\d\d$/);
+        expect(s.sharpens()).toBe(true);
+      });
+
+      it("does not count a hidden tab's windows", async () => {
+        const s = await session({ fps: 120, gpuMs: 12 });
+        await s.play(SHARPEN_WINDOW_S, steady(120), "backgrounded_or_hidden");
+        expect(s.sharpens()).toBe(true);
+      });
+
       it("does not count windows the pass did not draw in", async () => {
-        const s = await session({ off: true });
-        s.run(SHARPEN_WINDOW_S, "decode_degrading");
+        const s = await session({ fps: 120, gpuMs: 12, off: true });
+        await s.play(SHARPEN_WINDOW_S, steady(120), "smooth");
         delete s.canvas.dataset.upscaleSharpen;
-        expect(s.second("smooth")).toBe(true);
+        expect(s.sharpens()).toBe(true);
         expect(console.warn).not.toHaveBeenCalled();
       });
 
       it("draws the old pass behind the lab switch, and never drops it", async () => {
-        const s = await session({ oldSharpen: true });
-        expect(s.run(SHARPEN_WINDOW_S, "decode_degrading")).not.toContain(false);
+        const s = await session({ fps: 120, gpuMs: 12, oldSharpen: true });
+        await s.play(SHARPEN_WINDOW_S, steady(120), "decode_degrading");
+        expect(s.sharpens()).toBe(true);
         // Catmull-Rom's merged middle weight: only the old pass has it.
         expect(s.drawn.at(-1)).toContain("w12");
-        const now = await session();
-        now.second("smooth");
+        const now = await session({ fps: 120, gpuMs: 1 });
+        now.sharpens();
         expect(now.drawn.at(-1)).not.toContain("w12");
       });
     });
