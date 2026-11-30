@@ -269,6 +269,15 @@ describe("the pass turns itself off on a GPU that cannot keep up (#1449)", () =>
     const frame = device.createTexture({ size: [W, H], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     device.queue.writeTexture({ texture: frame }, source, { bytesPerRow: W * 4 }, [W, H]);
     presenter.setFps!(streamFps);
+    // The last of 3 lone draws, once the pipelines are compiled: what this machine's GPU needs.
+    let drawMs = 0;
+    for (let i = 0; i < 3; i++) {
+      const at = performance.now();
+      presenter.presentTexture!(frame);
+      await device.queue.onSubmittedWorkDone();
+      drawMs = performance.now() - at;
+    }
+    console.log(`presenter-late ${w}x${h} lone draw ${drawMs.toFixed(1)} ms`);
     const draw = setInterval(() => presenter.presentTexture!(frame), 1000 / fps);
     // "presentation_degrading" throughout, as a slow source reports it.
     let s = 0;
@@ -282,18 +291,22 @@ describe("the pass turns itself off on a GPU that cannot keep up (#1449)", () =>
     // The backlog drains here: left queued, it starves the tests that follow.
     await device.queue.onSubmittedWorkDone();
     presenter.destroy();
-    return canvas.dataset.upscaleSharpenDropped;
+    return { dropped: canvas.dataset.upscaleSharpenDropped, drawMs };
   }
 
-  it("keeps the pass on a source at 12 fps", async () => {
-    expect(await play(CW, CH, 12, 60, 8)).toBeUndefined();
+  // A CI software GPU slower than the rule's 50 ms really is behind: nothing to prove there.
+  // pipeline.test.ts covers the rule with a controlled GPU.
+  it("keeps the pass on a source at 12 fps", async (ctx) => {
+    const { dropped, drawMs } = await play(CW, CH, 12, 60, 8);
+    if (drawMs > 40) ctx.skip();
+    expect(dropped).toBeUndefined();
   }, 120_000);
 
   // SwiftShader takes tens of ms a 4K frame; a real GPU is not behind here, so this is its twin only.
   it("drops it when 40 fps of 4K draws pile up", async (ctx) => {
     const adapter = await navigator.gpu!.requestAdapter();
     if (!/swiftshader/i.test(`${adapter!.info.architecture} ${adapter!.info.description}`)) ctx.skip();
-    expect(await play(3840, 2160, 40, 40, 30)).toBe("late_draws");
+    expect((await play(3840, 2160, 40, 40, 30)).dropped).toBe("late_draws");
   }, 180_000);
 });
 
