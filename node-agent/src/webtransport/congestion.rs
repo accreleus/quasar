@@ -2863,8 +2863,8 @@ struct Drain {
 }
 
 /// A drain's window, and the share of the round trip it began at that a route keeps: 0.7 of an own
-/// queue's round trip is under it. At 0.5 and 4 datagrams (BBR's) a +200 ms route froze 22 and 40
-/// times over the seeds, at 0.7 20, and the path as 0.6.4 had it 16 (sim).
+/// queue's round trip is under it. At 0.5 a +200 ms route lost video to the stall guard 15 times over
+/// `SEEDS`, at 0.7 twice (sim).
 const DRAIN_WINDOW: f64 = 0.7;
 const DRAIN_ROUTE: f64 = 0.9;
 

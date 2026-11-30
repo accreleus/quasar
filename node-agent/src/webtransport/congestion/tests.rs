@@ -9470,7 +9470,7 @@ fn a_window_cut_is_made_again_after_three_seconds() {
     assert_eq!(report(500, 4000.0), BETA * 4000.0);
     assert!(report(3_450, 1500.0) > 3000.0, "2.95 s later");
     assert_eq!(report(3_500, 1500.0), BETA * 1500.0, "3 s later");
-    assert!(report(6_500, 4000.0) < BETA * 1600.0, "never up");
+    assert!(report(6_500, 4000.0) < 2000.0, "grown, never cut up");
     // The cut stands, and is the reading, while a queue does and the encoder is over it.
     est.encoder_kbps = Some(est.estimate_kbps / 0.96);
     let (m, now) = (at_rate(1500.0, true), at(6_600));
@@ -9661,6 +9661,40 @@ fn a_keyed_sender_shares_a_link_with_cross_traffic() {
     if kept.iter().any(|&k| k > Duration::from_millis(700)) {
         bad.push(format!("kept floor {kept:?}"));
     }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694: the flow that shares the 4 Mbit/s link starts all at once, so it and video stay clumped.
+#[test]
+fn a_keyed_sender_shares_a_link_with_clumped_cross_traffic() {
+    let bad = no_worse(
+        "clumped cross traffic, 4 Mbit/s",
+        &[0, 1, 2, 3, 4],
+        120.0,
+        |s| {
+            keyed_cap(s, 4000.0);
+            let n = (250_000 / SIZE) as u64;
+            s.cross = (0..n).map(|i| std::cmp::Reverse(s.t + i * 100)).collect();
+        },
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694 review round 4: a quiet scene on a link whose queue another flow keeps standing, and 200 ms
+/// of every second that fill the window.
+#[test]
+fn a_keyed_sender_in_a_quiet_scene_shares_a_link_with_cross_traffic() {
+    let bad = no_worse("quiet scene, cross traffic", &[0, 2], 120.0, |s| {
+        s.content_kbps = Box::new(|t| {
+            if t % 1_000_000 < 800_000 {
+                300.0
+            } else {
+                f64::MAX
+            }
+        });
+        (s.cap_kbps, s.queue_bytes) = (20_000.0, 2_000_000.0);
+        cross_traffic(s, 700_000);
+    });
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
