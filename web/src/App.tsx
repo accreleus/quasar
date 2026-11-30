@@ -60,7 +60,7 @@ const RegisterPage = lazyPage(() =>
 const DevicePage = lazyPage(() =>
   import("./pages/DevicePage").then((m) => ({ default: m.DevicePage }))
 );
-// "Sign in a phone or tablet", reached from the account's devices.
+// "Sign in a phone or tablet", not linked from anywhere until Photon is in the App Store (#1727).
 const PairDevicePage = lazyPage(() =>
   import("./pages/PairDevicePage").then((m) => ({ default: m.PairDevicePage }))
 );
