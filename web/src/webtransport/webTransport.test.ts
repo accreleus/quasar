@@ -959,15 +959,18 @@ describe("createWebTransportRuntime", () => {
     rt.destroy();
   });
 
-  it("hands the presenter each window's client health, and the remembered ?sharpen=old switch (#1449)", async () => {
+  it("hands the presenter the stream's fps, each window's client health and the remembered ?sharpen=old switch (#1449)", async () => {
     // Seen in an earlier URL of this tab, as the library page's launch leaves it.
     oldSharpenPreference("?sharpen=old");
     const clientHealth = vi.fn();
-    const createPresenter = vi.fn(async () => ({ present: () => true, destroy() {}, clientHealth }) as Presenter);
+    const setFps = vi.fn();
+    const createPresenter = vi.fn(async () => ({ present: () => true, destroy() {}, setFps, clientHealth }) as Presenter);
     const { rt } = setup({ deps: { createPresenter } });
     rt.start();
     await vi.waitFor(() => expect(clientHealth).toHaveBeenCalledWith("smooth"), { timeout: 3_000 });
     expect(createPresenter).toHaveBeenCalledWith(expect.anything(), expect.anything(), { pyrowave: false, oldSharpen: true });
+    // helloAck's rate.
+    expect(setFps).toHaveBeenCalledWith(60);
     rt.destroy();
     sessionStorage.clear();
   });

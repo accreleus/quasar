@@ -7,8 +7,8 @@
 // When the frame is smaller than the rect it is drawn into, the draw takes an
 // upscale + sharpen pass instead of the plain bilinear one (#1349): the bilinear
 // stretch is sharpened within the range of its neighbours, so a stream the ladder
-// stepped down looks closer to the size it is shown at. A client that falls behind
-// while the pass draws loses it for the rest of the view. `data-upscale-sharpen`
+// stepped down looks closer to the size it is shown at. A GPU that falls behind the
+// frames it is given loses the pass for the rest of the view. `data-upscale-sharpen`
 // = "off" on the canvas turns it off (the HUD's switch); 1:1, a downscale and the
 // pixel-exact `integer` mode keep the plain path whatever the setting says. The
 // strength ramps with the upscale factor (`upscaleSharpenStrength`), so a size that
@@ -43,10 +43,14 @@ function boundedRequest<T>(p: Promise<T>, ms: number, late: (v: T) => void = () 
   ]).finally(() => clearTimeout(timer));
 }
 
-/** The pass turns itself off when this many of the last SHARPEN_WINDOW_S one-second health windows
- *  were degraded while it drew: one hiccup does not, and a flickering signal still does. */
+/** The pass turns itself off when this many of the last SHARPEN_WINDOW_S one-second windows were
+ *  behind (most of its draws late): one hiccup does not, and a flickering signal still does. */
 export const SHARPEN_BEHIND_S = 5;
 export const SHARPEN_WINDOW_S = 10;
+/** A draw is late when an earlier submit is still not done on the GPU this many stream frame
+ *  intervals after it was made: one for the draw, one for a completion callback landing a frame
+ *  late (pyrowave/stage.ts), one for jitter. */
+export const SHARPEN_LATE_INTERVALS = 3;
 
 /** What the runtime needs of a presenter; a test supplies a fake. */
 export interface Presenter {
@@ -56,7 +60,10 @@ export interface Presenter {
   readonly device?: GPUDevice;
   /** Draws a texture of `device` (the PyroWave decoder's rgba8unorm output). */
   presentTexture?(texture: GPUTexture): boolean;
-  /** One telemetry window's client-health class, once a second. */
+  /** The stream's frame rate, which a late draw is measured in. */
+  setFps?(fps: number): void;
+  /** Closes a one-second window. Only `backgrounded_or_hidden` is read from the class: the
+   *  degraded ones can be the source's or the network's doing. */
   clientHealth?(health: ClientHealth): void;
   destroy(): void;
 }
@@ -437,9 +444,28 @@ export async function createWebGpuPresenter(
     texel: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
   }));
   delete canvas.dataset?.upscaleSharpenDropped;
-  let sharpenDrew = false;
+  delete canvas.dataset?.upscaleSharpenLate;
   let sharpenDropped = false;
+  // The self-disable judges only this GPU, by when each unfinished submit was made. Arrivals in a
+  // burst add submits with no age yet, and a slow or stalled source leaves time to finish, so only
+  // a GPU behind the frames it is given has an old one. Never judge this by present cadence.
+  const unfinished: number[] = [];
+  let lateMs = (SHARPEN_LATE_INTERVALS * 1000) / 60;
+  let sharpenDraws = 0;
+  let lateDraws = 0;
   let behindWindows: boolean[] = [];
+  const judgeSubmit = (sharpened: boolean) => {
+    if (sharpenDropped || opts.oldSharpen) return;
+    const now = performance.now();
+    if (sharpened) {
+      sharpenDraws++;
+      if (unfinished.length > 0 && now - unfinished[0] >= lateMs) lateDraws++;
+    }
+    unfinished.push(now);
+    // Submits complete in order. A lost device abandons them: settle either way.
+    const done = () => void unfinished.shift();
+    void device.queue.onSubmittedWorkDone().then(done, done);
+  };
   const cropData = new Float32Array(4);
   const texelData = new Float32Array(4);
 
@@ -481,6 +507,7 @@ export async function createWebGpuPresenter(
     const enabled = !sharpenDropped && canvas.dataset?.upscaleSharpen !== "off";
     const sampler = mode === "integer" ? (nearest ??= device.createSampler({ magFilter: "nearest", minFilter: "nearest" })) : linear;
     const encoder = device.createCommandEncoder();
+    let sharpened = false;
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
@@ -505,7 +532,7 @@ export async function createWebGpuPresenter(
         { binding: 2, resource: { buffer: uniforms[i].crop } },
       ];
       if (sharpen) {
-        sharpenDrew = true;
+        sharpened = true;
         const full = opts.oldSharpen ? OLD_SHARPEN_GAIN : SHARPEN_GAIN;
         const gain = upscaleSharpenStrength(upscaleScale(mode, canvas.width, canvas.height, layer.w, layer.h)) * full;
         texelData.set([1 / layer.w, 1 / layer.h, gain, 0]);
@@ -522,6 +549,7 @@ export async function createWebGpuPresenter(
     });
     pass.end();
     device.queue.submit([encoder.finish()]);
+    judgeSubmit(sharpened);
   };
 
   // The cross-fade (#1377): `last` is a clone of the newest drawn frame, `prev` what a fade blends from.
@@ -628,17 +656,23 @@ export async function createWebGpuPresenter(
         frame.close();
       }
     },
+    setFps(fps) {
+      if (fps > 0) lateMs = (SHARPEN_LATE_INTERVALS * 1000) / fps;
+    },
     clientHealth(health) {
       // The old arm stays on however far behind: the lab measures it.
       if (sharpenDropped || opts.oldSharpen) return;
-      const behind = sharpenDrew && (health === "decode_degrading" || health === "presentation_degrading");
-      sharpenDrew = false;
+      // A hidden tab holds its callbacks back, so its window says nothing about the GPU.
+      const behind = health !== "backgrounded_or_hidden" && lateDraws * 2 > sharpenDraws;
+      const counted = `${lateDraws}/${sharpenDraws}`;
+      if (sharpenDraws > 0) canvas.dataset.upscaleSharpenLate = counted;
+      sharpenDraws = lateDraws = 0;
       behindWindows = [...behindWindows, behind].slice(-SHARPEN_WINDOW_S);
       if (behindWindows.filter(Boolean).length < SHARPEN_BEHIND_S) return;
       // For the rest of the view: turned back on after recovering, it would fall behind and flap.
       sharpenDropped = true;
-      canvas.dataset.upscaleSharpenDropped = health;
-      console.warn(`presenter: the client fell behind (${health}); the upscale+sharpen pass is off for this session`);
+      canvas.dataset.upscaleSharpenDropped = "late_draws";
+      console.warn(`presenter: the client fell behind (${counted} draws late in the last second); the upscale+sharpen pass is off for this session`);
     },
     destroy() {
       destroyed = true;
