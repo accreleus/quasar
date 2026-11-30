@@ -70,7 +70,15 @@ build_spa() {
 }
 
 mkdir -p "$OUT"
-trap 'docker rm -f "$HOST_NAME" >/dev/null 2>&1 || true' EXIT
+# The host container is removed while cargo runs, so its root-owned target/ is handed
+# back from a second one.
+cleanup() {
+  docker rm -f "$HOST_NAME" >/dev/null 2>&1 || true
+  [ -n "${CARGO_TARGET_VOLUME:-}" ] || [ ! -d "$ROOT/node-agent/target" ] ||
+    docker run --rm -v "$ROOT":/workspace "$IMAGE" \
+      chown -R --reference=/workspace /workspace/node-agent/target || true
+}
+trap cleanup EXIT
 
 failed=0
 for scenario in "$@"; do

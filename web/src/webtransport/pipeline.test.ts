@@ -991,7 +991,7 @@ describe("DecodeStage", () => {
     warn.mockRestore();
   });
 
-  it("does not re-arm on a decoder error after leave(), and still logs it (#1700)", async () => {
+  it("does not re-arm or count a decoder error after leave(), and still logs it (#1700)", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { s, decoders, keyframes, errorTotals } = stage();
     s.config(config(0));
@@ -1004,7 +1004,8 @@ describe("DecodeStage", () => {
     expect(keyframes).toEqual([]);
     expect(decoders).toHaveLength(1);
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(errorTotals).toEqual([1]);
+    expect(String(warn.mock.calls[0][0])).toContain("late video decoder error after leave");
+    expect(errorTotals).toEqual([]);
     s.config(config(1)); // the picture comes back: a new decoder replaces the closed one
     await flush();
     s.unit(unit(1, 2, true));

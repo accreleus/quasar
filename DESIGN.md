@@ -174,6 +174,14 @@ defaults). Rules:
 Admin defaults use the Settings page's `SettingRow`s; the admin timezone default is a
 grouped `<select>`, not the map.
 
+## Device sign-in approval (#1720)
+
+No v3 mock covered `/app/device`. Composition (owner, 2026-11-29): the sign-in page's
+card (`AuthCard`, `login-v3.html`), dark-locked like it. In order: the code to compare,
+what the device says it is (labelled unverified claims), what the server saw of the
+request and the account it signs into, a `.note.warn`, then Approve (primary) and Deny
+(danger), full width. Styles: `.device-sign-in`, `.device-code` (`styles/login.css`).
+
 ## Motion and behaviour
 
 - Transitions `.12s`–`.24s ease`. Buttons lift `-.5px` on hover and settle `+.5px` when

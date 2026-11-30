@@ -218,6 +218,19 @@ func TestVerdictCongestionFalsifiers(t *testing.T) {
 	}
 }
 
+func TestFecBoundCutIsNotAnABRDownshift(t *testing.T) {
+	ev := func(ts int64, payload string) traceEventResp {
+		return traceEventResp{Source: "agent", TsUnixMs: ts, Type: "abr.retarget", Payload: json.RawMessage(payload)}
+	}
+	dw := computeDerivedWindows(map[string][]seriesPoint{}, []traceEventResp{
+		ev(1000, `{"from_kbps":8000,"to_kbps":7400,"reason":"fec_bound"}`),
+		ev(2000, `{"from_kbps":7400,"to_kbps":5000,"reason":"gcc_downshift"}`),
+	})
+	if len(dw.ABRDownshifts) != 1 || dw.ABRDownshifts[0].TsUnixMs != 2000 {
+		t.Fatalf("abr_downshifts = %+v; want only the gcc_downshift at 2000", dw.ABRDownshifts)
+	}
+}
+
 func TestVerdictEncoderSaturationFalsifiers(t *testing.T) {
 	base := int64(3_000_000)
 	series := map[string][]seriesPoint{

@@ -292,6 +292,88 @@ describe("a path that holds each datagram on its own (#1330)", () => {
     expect(late).toEqual([]);
   });
 
+  it("reports an outage just before a keyframe at once: the burst after it does not mask it, whatever its phase (#1622)", () => {
+    const late: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      // The path drops everything sent in the 300 ms before the keyframe: 18 frames.
+      const keyAt = 5_000 + phase;
+      const { msgs, sentAt, arrival } = quietThenKeyframe(keyAt, (_, at) => at >= keyAt - 300 && at < keyAt);
+      const lastDropped = sentAt.reduce((k, at, s) => (at < keyAt && at >= keyAt - 300 ? s : k), -1);
+      const backAt = Math.min(...sentAt.map((at, s) => (at >= keyAt ? arrival(s) : Infinity)));
+      const tick = Math.ceil((backAt + HOLD_BACK_MS) / 50) * 50;
+      // By the first message once a datagram after the outage is HOLD_BACK_MS old, all 18 are reported.
+      if (!msgs.some((m) => m.at <= tick && m.first_pkt_seq + m.count > lastDropped)) {
+        late.push(`phase ${phase}: ${msgs.find((m) => m.first_pkt_seq + m.count > lastDropped)?.at} > ${tick}`);
+      }
+    }
+    expect(late).toEqual([]);
+  });
+
+  it("holds a reordered gap wider than one message can carry, judged by its whole width (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 100 datagrams a millisecond. Every 500th before the block comes 80 ms late, which opens the
+    // window; then a block of 10,000 comes 100 ms late: a gap past MAX_COUNT, under what arrives in
+    // the 150 ms hold at this rate.
+    const at = (s: number) => s / 100 + (s >= 20_000 && s < 30_000 ? 100 : s < 20_000 && s % 500 === 0 ? 80 : 0);
+    const msgs = stream(rec, 45_000, at, 600);
+    const last = msgs[msgs.length - 1];
+    expect(last.first_pkt_seq + last.count).toBe(45_000);
+    // Only the late ones before the window opened are lost; nothing of the block.
+    expect(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map((m) => m.lost)).toEqual(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map(() => 0));
+  });
+
+  it("never holds a gap it judged an outage, in any slice of it, when the rate then rises (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 20 a millisecond, every 300th 100 ms late (the window opens); 10,000 lost from 150 ms; at
+    // 200 ms the rate rises to 100 a millisecond.
+    const at = (s: number) =>
+      s < 3_000 ? s / 20 + (s % 300 === 150 ? 100 : 0) : s < 13_000 ? Infinity : s < 14_000 ? 150 + (s - 13_000) / 20 : 200 + (s - 14_000) / 100;
+    const msgs = stream(rec, 24_000, at, 400);
+    const first = msgs.find((m) => m.first_pkt_seq + m.count > 3_000)!;
+    // The outage is more than one message carries: the next one reports the rest of it.
+    expect(first.first_pkt_seq + first.count).toBeLessThan(13_000);
+    const rest = msgs.find((m) => m.at > first.at)!;
+    expect(rest.at).toBe(first.at + 50);
+    expect(rest.first_pkt_seq + rest.count).toBeGreaterThan(13_000);
+  });
+
+  it("judges a gap behind a held one only when a message reaches it: rate rising (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 2 a millisecond, every 25th 60 ms late (the window opens). 400..409 come 70 ms late and are
+    // held at 250 ms; behind them 480..979 go out at once at 240 ms and come 65 ms late; from
+    // 255 ms the rate is 20 a millisecond.
+    const at = (s: number) =>
+      s < 400 ? s / 2 + (s % 25 === 12 ? 60 : 0)
+      : s < 410 ? s / 2 + 70
+      : s < 480 ? s / 2
+      : s < 980 ? 240 + (s - 480) / 100 + 65
+      : s < 1_000 ? 245 + (s - 980) / 2
+      : 255 + (s - 1_000) / 20;
+    const msgs = stream(rec, 3_900, at, 450);
+    const last = msgs[msgs.length - 1];
+    expect(last.first_pkt_seq + last.count).toBe(3_900);
+    // Judged at 300 ms, at that rate, the 500 are a reordering, held, and all arrive.
+    expect(msgs.filter((m) => m.at >= 250).map((m) => m.lost)).toEqual(msgs.filter((m) => m.at >= 250).map(() => 0));
+  });
+
+  it("judges a gap behind a held one only when a message reaches it: rate falling (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 20 a millisecond, every 100th 60 ms late (the window opens). 3000..3009 come 80 ms late and
+    // are held at 200 ms; behind them 3800..4299 are lost; from 195 ms the rate is 1 a millisecond.
+    const at = (s: number) =>
+      s < 3_000 ? s / 20 + (s % 100 === 50 ? 60 : 0)
+      : s < 3_010 ? s / 20 + 80
+      : s < 3_800 ? s / 20
+      : s < 4_300 ? Infinity
+      : s < 4_400 ? 190 + (s - 4_300) / 20
+      : 195 + (s - 4_400);
+    const msgs = stream(rec, 4_600, at, 400);
+    // Reached at 250 ms, once 3000..3009 are in, at that rate the 500 are an outage: reported then.
+    const reaches = msgs.find((m) => m.first_pkt_seq + m.count >= 4_300)!;
+    expect(reaches.at).toBe(250);
+    expect(reaches.lost).toBe(500);
+  });
+
   it("does not take one late datagram, or a short burst, for a path that reorders", () => {
     const rec = new FeedbackRecorder(0);
     // In order, except datagram 500, which comes 150 ms late.

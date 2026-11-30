@@ -26,8 +26,10 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- Sign in a phone or tablet by QR code (control plane): a signed-in screen shows a QR code, the phone scans it in Photon and shows a 4-digit code, and the owner types that code on the screen to approve. A second phone scanning the same code cancels the sign-in, three wrong codes deny it, and the phone gets a normal, revocable session with no admin power (amendment 103, #1727).
+- Device sign-in by QR code (control plane): a TV or other device with no keyboard shows a code and a QR link, a signed-in user approves it on their phone, and the device gets a normal, revocable session on that user's account. The device's token never has admin power, and approving needs a sign-in from the last 15 minutes (amendment 102, #1720).
+- A device approval page, `/app/device`, for signing a TV in by QR code: after signing in, you see what the device says it is, the requesting IP and time, and the account it will use, then Approve or Deny. The code comes from the link or is typed (amendment 102, #1720).
 - The session trace's Client lane now plots a WebTransport session's capture-to-present time ("WT capture-to-present ms"), so such a session no longer shows no client latency. It is not glass-to-glass: it starts at encoder output, so capture and encode are not in it, and ends when the frame is handed to the presenter (#1035).
-- Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page. Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
 
 ### Changed
 
@@ -35,22 +37,73 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
-- WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage is still reported at once (#1622).
+- WebTransport audio on a rate-capped link should break up much less with the NVENC and VA encoders (VA is Intel's default; NVENC or VA when forced) on the default sender, as 0.6.5 did for Vulkan and openh264 (lab rows are still to confirm it). On the lab at a 5 Mbit/s cap with VA it underran 324-352 times a minute. Those encoders now get the same pacing (video at 1.25 × the estimate once the link's queue has stood a second, room kept for audio), but never a bitrate change for it, since each change there costs a keyframe: no bitrate follow-down, no rise while the link's queue stands, no pacing while the encoder sends more than the pace drains (a cap's first seconds), and a keyframe the pace cannot let go within 150 ms of its arrival is not paced, so it cannot freeze the picture. In the simulator, over 16 runs, audio lateness at its p99 at the median run drops from 98 to 29 ms at 5 Mbit/s and from 124 to 46 ms at 2 Mbit/s (clean 6); at 1.8 Mbit/s (360p) most keyframes go unpaced and audio stays as it was. `QUASAR_WT_AUDIO_PACING=off` puts back the 0.6.4 sender exactly (#1694, #1503).
+- WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage, also one just before a keyframe, is still reported at once (#1622).
 - The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt (lab rows are still to confirm it) (#1715).
 - WebTransport sessions: if the picture moves to PyroWave while the standard video decoder is still being set up, a setup that then fails no longer ends the session as `decoder_unsupported` (#1702).
-- WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream (#1700).
+- Stopping a session on an unresponsive host now returns `202 Accepted` before the HTTP write deadline (#1716).
+- With capacity detection v2 (`QUASAR_WT_CAPACITY=v2`, opt-in), a client that does not decode FEC (its `hello` names no `xor`, or the ABR is off) now gets the default sender's capacity detection: v2 had no probe for it, and after a cap lifted it took 84-110 s to return to 1080p in the simulator where the default took 18-46 s; it now takes 8-31 s. The shipped web client always decodes FEC. The agent logs `webtransport-capacity-legacy` when this applies (lab rows are still to confirm it, #1675).
+- No change in behaviour: capacity detection v2's simulator rows that failed on most seeds (#1696) now run over 16 seeds and check what the design promises. A v2 capacity probe's repairs can still take a session over its configured bitrate while the probe runs (up to 1.4 × it, 3 × while it proves a lifted cap): capping probes at the maximum slowed the return to 1080p after a cap lift (simulator: 15 s where the default took 7, and 89 s on a policer with 4 % random loss) and let one row's setpoint go over its policer, so it was left out.
+
+## 0.6.6 — 2026-11-29
+
+### Upgrading
+- **This release changes the database (migration 0119), so there is no going back below it.** Once applied, an older control plane will not start. For Quasar's own database the way back is a restore of the dump the update takes first (`docs/upgrading.md`, "The one-way migration rule"); on your own database, back up first. Fleet ▸ Releases ▸ Update Quasar waits for live sessions to end before it replaces the control plane (or tick "Update now" to end them), and automatic updates never install a release that changes the database.
+- **Compose and source installs:** node-agent settings already set in `deploy/.env` that did nothing before (the ABR ladder and adaptation knobs, app container hardening, `QUASAR_GOP` and others, 56 in all) take effect at the next recreate. Check `deploy/.env` for stale lines before you update (#1714).
+- **It worked when** Fleet ▸ Releases shows this release everywhere and the run ends `succeeded`.
+
+### Added
+
+- Home layout is set by the server: an admin picks the default sections, their order and titles in Settings, and each user can set their own on the account page (new layout). Clients render it, skip section kinds they do not know, and fall back to today's order on an older server (amendment 101, #1701).
+
+### Changed
+
+- CI now lints `web/` with ESLint (React hook rules, dropped or misused promises, non-exhaustive switches, and bans on async `setInterval` polls, per-render effect calls and unbounded WebGPU requests). Existing findings are counted in `web/eslint-suppressions.json`; only new ones fail.
+- The node-agent tests now fail when the agent reads a `QUASAR_*` setting that is not in
+  `docs/configuration.md`, cannot be set on an owned install, or is not passed through by
+  Compose, unless it is listed with a reason. `QUASAR_HOST_FUSE` and the node agent's own
+  `QUASAR_SESSION_GRACE_SECS` are now documented.
+- Each pull request whose title starts with `fix` gets a "revert proof" CI job: the Go and
+  vitest tests it adds or edits run on the code before the fix, and the job summary says
+  which of them fail there (proved), still pass (unproved) or do not compile. Warn-only for
+  now; `revert-proof: skip <reason>` in the pull request body exempts one.
+- CI runs shellcheck over every shell script in the repository and the scripts the site
+  generates, and fails on new findings. Two harness bugs it found are fixed: the NVENC fallback
+  smoke now searches the agent's stderr during teardown, and `run-apitest.sh` honours
+  `RESULTS_JSON`.
+- CI now lints the control plane with golangci-lint (staticcheck SA, sqlclosecheck,
+  rowserrcheck for pgx, and a ban on building an `http.Client` outside
+  `internal/outbound`); four database reads no longer treat a partial result as
+  complete.
+- CI runs one lint entry point (`scripts/verify/lint.sh`, every check in
+  `scripts/verify/lint.d/`) on each pull request and push, including the DX, release,
+  web schema and served-script checks it did not run before. Clippy in CI now covers
+  test code, and a `protocol/` change also runs the web jobs.
+- CI: a pull request into `develop` or `integration/**` now builds the images its changes affect with `deploy/build-images.sh` and validates them against `deploy/image-contract.json`, publishing nothing. `build-images.sh --cache registry:` reads the cache packages the Images workflow writes (`<image>-cache`) and no longer exits 255 with no message on a `docker-container` builder.
+- Clippy now rejects, in the whole `node-agent/` workspace, a lock or tracing span guard held across `.await`, a future bound to `let _`, and `tokio::sync::watch::Sender::send` (it drops the value when nothing is subscribed; the four calls now use `send_replace`).
+
+### Fixed
+
+- WebTransport sessions: a late error from the standard video decoder, after the picture has moved to PyroWave, no longer restarts it or leaves a keyframe wait that could end the connection as a lost stream; it is logged as a late error and not counted in `wt_decode_errors` (#1700).
 - WebTransport sessions: a video decoder failure the player recovers from on its own is now written to the browser console, once per failure with a running count, so a test pass can count it, and the session's browser metrics carry the page view's total as `wt_decode_errors` (amendment 100). It was silent before (#1674).
 - The E2E stream-hold runner takes its screenshot after recording the hold, so capture stalls no longer inflate WebTransport client loss during the measurement (#1642).
 - No change in behaviour: the three WebTransport outage follow-ups of #1591 were already fixed in 0.6.4. A test now also holds the default sender (`QUASAR_WT_CAPACITY=legacy`) to not reading an outage's own losses as congestion, across the packet-number wrap.
 - A session you stopped is no longer recorded as `host_lost` when the host's heartbeat or connection is reaped before the stop finishes. It ends `stopped` with no error and no `session.failed` activity row, so a native client no longer says the host went away after your own Leave. A host lost while a session is starting or running is reported as before (#1697).
-- Stopping a session on an unresponsive host now returns `202 Accepted` before the HTTP write deadline (#1716).
-- A bitrate cut the agent makes only to keep video plus FEC repairs under the configured maximum is traced as `abr.retarget` with reason `fec_bound`, so diagnostics can tell it from a congestion cut (`gcc_downshift`). Capacity detection v2 (`QUASAR_WT_CAPACITY=v2`, opt-in) now applies that bound too: its sessions no longer send up to a quarter over their configured bitrate while FEC is on (a capacity probe's repairs apart: a probe can send up to about 1.4 × the bitrate, a lift probe up to 3 ×). In the simulator a v2 session then spends longer under 1080p after loss bursts (median 11 to 25 s of 240 s with bursts every 10 s) and can freeze a few more times on some rows; lab rows are still to confirm it (#1660).
-- WebTransport audio on a rate-capped link should break up much less with the NVENC and VA encoders (VA is Intel's default; NVENC or VA when forced) on the default sender, as 0.6.5 did for Vulkan and openh264 (lab rows are still to confirm it). On the lab at a 5 Mbit/s cap with VA it underran 324-352 times a minute. Those encoders now get the same pacing (video at 1.25 × the estimate once the link's queue has stood a second, room kept for audio), but never a bitrate change for it, since each change there costs a keyframe: no bitrate follow-down, no rise while the link's queue stands, no pacing while the encoder sends more than the pace drains (a cap's first seconds), and a keyframe the pace cannot let go within 150 ms of its arrival is not paced, so it cannot freeze the picture. In the simulator, over 16 runs, audio lateness at its p99 at the median run drops from 98 to 29 ms at 5 Mbit/s and from 124 to 46 ms at 2 Mbit/s (clean 6); at 1.8 Mbit/s (360p) most keyframes go unpaced and audio stays as it was. `QUASAR_WT_AUDIO_PACING=off` puts back the 0.6.4 sender exactly (#1694, #1503).
-- On a rate-capped link the default sender (`QUASAR_WT_CAPACITY=legacy`) should no longer stay a few percent over the link while the link's queue is still draining (#1693, lab rows are still to confirm it). A few seconds of loss, such as a full queue dropping, made it lose track of the queue for the rest of the cap, which also ended video pacing. The agent now logs why the follow-down is or is not acting (`webtransport-follow-down`).
-- A PyroWave session at 4K120 should no longer fall back to the standard codec a few seconds after it starts (lab rows are still to confirm it). The first full-rate frames can cost the host's bandwidth estimate a cut to under PyroWave's floor, from which it climbs back over about 5 s; in the first 10 s after PyroWave starts, an estimate that is climbing no longer counts toward the 1 s step-down. A link that stays under the floor steps down as before (#1664).
-- H.264, HEVC and AV1 streams from the Vulkan encoders now signal the colours they carry (BT.601 matrix, BT.709 primaries and transfer), so they are no longer shown as BT.709, which removes a small colour shift (lab rows are still to confirm it). The encoder input is tagged with the compositor's colorimetry in every session, not only PyroWave ones, and `vulkanh264enc` and `vulkanav1enc` write it into the stream with two new vendored GStreamer patches; HEVC already did. Pixels do not change, and input with no colorimetry writes none, as before. A session with a PyroWave grant signals BT.709 (its compositor converts with that matrix) even when the encoder starts before the compositor has negotiated, as it often does on AMD; such sessions came out untagged before (#1227).
+- A bitrate cut the agent makes only to keep video plus FEC repairs under the configured maximum is traced as `abr.retarget` with reason `fec_bound`, so diagnostics can tell it from a congestion cut (`gcc_downshift`); the session verdict does not cite it as an ABR downshift. Capacity detection v2 (`QUASAR_WT_CAPACITY=v2`, opt-in) now applies that bound too: its sessions no longer send up to a quarter over their configured bitrate while FEC is on (a capacity probe's repairs apart: a probe can send up to about 1.4 × the bitrate, a lift probe up to 3 ×). In the simulator a v2 session then spends longer under 1080p after loss bursts (median 11 to 25 s of 240 s with bursts every 10 s) and can freeze a few more times on some rows (#1660).
+- On a rate-capped link the default sender (`QUASAR_WT_CAPACITY=legacy`) should no longer stay a few percent over the link while the link's queue is still draining (#1693). A few seconds of loss, such as a full queue dropping, made it lose track of the queue for the rest of the cap, which also ended video pacing. The agent now logs why the follow-down is or is not acting (`webtransport-follow-down`).
+- A PyroWave session at 4K120 should no longer fall back to the standard codec a few seconds after it starts. The first full-rate frames can cost the host's bandwidth estimate a cut to under PyroWave's floor, from which it climbs back over about 5 s; in the first 10 s after PyroWave starts, an estimate that is climbing no longer counts toward the 1 s step-down. A link that stays under the floor steps down as before (#1664).
+- H.264, HEVC and AV1 streams from the Vulkan encoders now signal the colours they carry (BT.601 matrix, BT.709 primaries and transfer), so they are no longer shown as BT.709, which removes a small colour shift. The encoder input is tagged with the compositor's colorimetry in every session, not only PyroWave ones, and `vulkanh264enc` and `vulkanav1enc` write it into the stream with two new vendored GStreamer patches; HEVC already did. Pixels do not change, and input with no colorimetry writes none, as before. A session with a PyroWave grant signals BT.709 (its compositor converts with that matrix) even when the encoder starts before the compositor has negotiated, as it often does on AMD; such sessions came out untagged before. The NVENC encoders (`QUASAR_ENCODER=nvenc` or the per-codec fallback) convert with BT.709 and now say so (#1227).
 - A release re-run without a signing key (a fork's lane) now removes the earlier run's `platform-release-manifest.v2.json.sig` instead of leaving a signature that no longer describes the manifest. ADR 0003 no longer claims the signature format can take a new field without a format bump: the verifier refuses unknown fields on purpose, so only a new algorithm that fits the existing entry shape can be added beside ed25519 (#155).
 - Session verdicts report inconclusive when presentation and transport measurements are missing, and now include Photon stats in those measurements when the client sends them (#1690).
+- Containerized make targets (`make test-web` and the other `verify.sh` and `dev.sh` runs) no longer
+  leave root-owned files such as `web/dist` or `web/node_modules` in the checkout, which made the
+  next host-side `lint.sh` fail with a permission error.
+- On a Compose or source install, 56 node-agent settings (the ABR ladder and adaptation knobs,
+  app container hardening, microphone, RTP MTU, `QUASAR_GOP`, `QUASAR_LOG_FORMAT` and others)
+  now reach the agent from `deploy/.env`; before, setting one did nothing. An unset one stays
+  unset. A line for one that was already in `deploy/.env` takes effect at the next recreate.
+- A long error, reason or note with a multi-byte character at the length limit is now cut before that character instead of through it. Postgres refused the half character, so the host image error, catalog sync error, release failure reason or library rule note was not saved.
+- The image checks for the PyroWave library's dependencies and the recovery binary's contents now fail when the tool they run is missing, fails or prints nothing, instead of passing.
 
 ### Security
 

@@ -52,8 +52,10 @@ func TestFailureLimiterStateIsBounded(t *testing.T) {
 
 func TestFailureLimiterBoundsInFlightHandshakes(t *testing.T) {
 	l := NewFailureLimiter(10, time.Minute, 8)
-	if !l.Reserve("a", 2, 3) || !l.Reserve("a", 2, 3) {
-		t.Fatal("initial per-key reservations rejected")
+	for range 2 {
+		if !l.Reserve("a", 2, 3) {
+			t.Fatal("initial per-key reservations rejected")
+		}
 	}
 	if l.Reserve("a", 2, 3) {
 		t.Fatal("per-key in-flight limit bypassed")
@@ -79,8 +81,10 @@ func TestFailureLimiterBoundsInFlightHandshakes(t *testing.T) {
 
 func TestForgetPreservesConcurrentReservations(t *testing.T) {
 	l := NewFailureLimiter(10, time.Minute, 8)
-	if !l.Reserve("shared", 2, 4) || !l.Reserve("shared", 2, 4) {
-		t.Fatal("reserve")
+	for range 2 {
+		if !l.Reserve("shared", 2, 4) {
+			t.Fatal("reserve")
+		}
 	}
 	l.Failure("shared")
 	l.Forget("shared")
@@ -95,5 +99,45 @@ func TestForgetPreservesConcurrentReservations(t *testing.T) {
 	l.Release("shared")
 	if l.inFlight != 0 {
 		t.Fatalf("inFlight=%d want 0", l.inFlight)
+	}
+}
+
+func TestReserveAttemptCountsInFlight(t *testing.T) {
+	l := NewFailureLimiter(2, time.Minute, 8)
+	if !l.ReserveAttempt("a") || !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
+		t.Fatal("two attempts in flight must fill a limit of 2")
+	}
+	l.Release("a") // a hit: uncharged
+	if !l.ReserveAttempt("a") {
+		t.Fatal("a released attempt must free its slot")
+	}
+	l.Failure("a")
+	l.Release("a")
+	l.Release("a")
+	if !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
+		t.Fatal("one failure leaves exactly one slot")
+	}
+}
+
+// A successful attempt must not renew the expiry of earlier failures.
+func TestReserveAttemptDoesNotRenewFailures(t *testing.T) {
+	now := time.Unix(100, 0)
+	l := NewFailureLimiter(5, 10*time.Minute, 8)
+	l.now = func() time.Time { return now }
+	for range 4 {
+		l.ReserveAttempt("u")
+		l.Failure("u")
+		l.Release("u")
+	}
+	now = now.Add(10*time.Minute - time.Second)
+	if !l.ReserveAttempt("u") {
+		t.Fatal("one slot must be left before the failures expire")
+	}
+	l.Release("u") // a hit
+	now = now.Add(time.Second)
+	for i := range 5 {
+		if !l.ReserveAttempt("u") {
+			t.Fatalf("attempt %d refused: the four failures should have expired at 10 minutes", i+1)
+		}
 	}
 }

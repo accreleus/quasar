@@ -331,6 +331,46 @@
   text-align: center;
 }
 
+/* ---------- DEVICE APPROVAL (/app/device) ---------- */
+.auth-scene .device-sign-in {
+  display: grid;
+  gap: var(--s3);
+}
+
+.auth-scene .device-sign-in :is(p, h2, dl, dd) {
+  margin: 0;
+}
+
+.auth-scene .device-code {
+  color: var(--fg-strong);
+  font-size: var(--t-h1);
+  letter-spacing: .1em;
+  text-align: center;
+}
+
+.auth-scene .device-sign-in h2 {
+  color: var(--text-3);
+  font-size: var(--t-xs);
+  font-weight: 600;
+}
+
+.auth-scene .device-sign-in dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s1) var(--s4);
+  font-size: var(--t-sm);
+}
+
+.auth-scene .device-sign-in dt {
+  color: var(--text-3);
+}
+
+/* A stated name is up to 64 characters with no space required. */
+.auth-scene .device-sign-in dd {
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
 /* ---------- WIZARD ----------
    The step indicator and step bodies sit in the same card; give the
    indicator room without touching the steps themselves. */

@@ -17,14 +17,16 @@ import { AuthCard } from "./auth/AuthCard";
 import { validateLogin, type LoginErrors } from "./auth/loginValidation";
 
 interface FromState {
-  from?: { pathname: string };
+  from?: { pathname: string; search?: string; hash?: string; state?: unknown };
 }
 
 export function LoginPage() {
   const { status, login, sessionExpired } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const redirectTo = (location.state as FromState | null)?.from?.pathname ?? "/app";
+  // The whole location: /app/device carries its code in the fragment or in state.
+  const from = (location.state as FromState | null)?.from;
+  const redirectTo = from ? { pathname: from.pathname, search: from.search, hash: from.hash } : "/app";
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -37,7 +39,7 @@ export function LoginPage() {
   const passwordRef = useRef<HTMLInputElement>(null);
 
   // Already signed in (e.g. navigated to /login manually) — bounce to the app.
-  if (status === "authenticated") return <Navigate to={redirectTo} replace />;
+  if (status === "authenticated") return <Navigate to={redirectTo} state={from?.state} replace />;
 
   function toggleReveal() {
     setReveal((shown) => !shown);
@@ -61,7 +63,7 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       await login(email.trim(), password, remember);
-      navigate(redirectTo, { replace: true });
+      navigate(redirectTo, { replace: true, state: from?.state });
     } catch (err) {
       // Every server-side failure is a fact about the credentials as far as
       // this form is concerned, so it renders in the password field's slot.
