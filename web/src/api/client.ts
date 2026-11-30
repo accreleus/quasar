@@ -57,6 +57,8 @@ export interface RequestOptions {
    *  this: it authenticates with `X-Quasar-Setup-Token`, not a bearer token. */
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** Lets the request finish after the page is gone. */
+  keepalive?: boolean;
 }
 
 async function parseError(res: Response): Promise<ApiError> {
@@ -109,6 +111,7 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     signal: opts.signal,
+    keepalive: opts.keepalive,
   });
 
   if (!res.ok) {
