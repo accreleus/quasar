@@ -313,11 +313,15 @@ export class DecodeStage {
     const config = this.current;
     if (this.stopped || !config || this.failed.has(decoder)) return;
     this.failed.add(decoder);
+    // After leave() nothing restarts: config() would re-arm the stage and its keyframe wait (#1700),
+    // and the next configuration replaces the closed decoder anyway. Not counted: wt_decode_errors
+    // is failures recovered from or ended on (control-api.md amendment 100).
+    if (this.left) {
+      console.warn("webtransport: late video decoder error after leave (not restarted):", err);
+      return;
+    }
     console.warn(`webtransport: video decoder restart (decode_error #${++this.decodeErrors}):`, err);
     this.opts.onDecodeError?.(this.decodeErrors);
-    // After leave() nothing restarts: config() would re-arm the stage and its keyframe wait (#1700),
-    // and the next configuration replaces the closed decoder anyway.
-    if (this.left) return;
     if (++this.restarts > MAX_DECODER_RESTARTS) {
       this.fatal("decode_error", config);
       return;

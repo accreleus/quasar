@@ -201,6 +201,24 @@ else
   fail "validate-image:refs" "$(printf '%s' "$vi_out" | grep '^FAIL' | head -n 5)"
 fi
 
+printf '\n== build-images registry cache on a docker-container builder ==\n'
+# The stub exits 255 when its reader closes early, as `docker buildx inspect` does.
+bc_dir="$(mktemp -d)"
+cat >"$bc_dir/docker" <<'STUB'
+#!/usr/bin/env bash
+trap 'exit 255' PIPE
+if [ "$1 $2" = "buildx inspect" ]; then echo 'Driver: docker-container'; sleep 0.2; echo 'Nodes:'; fi
+STUB
+chmod +x "$bc_dir/docker"
+bc_rc=0
+bc_out="$(PATH="$bc_dir:$PATH" bash "$ROOT/deploy/build-images.sh" recovery --dry-run --cache registry:reg/ns --cache-mode ro 2>&1)" || bc_rc=$?
+rm -rf "$bc_dir"
+if [ "$bc_rc" = 0 ] && [[ "$bc_out" == *'reg/ns/quasar-recovery-cache:buildcache'* ]]; then
+  pass "build-images:registry-cache" "reads <image>-cache:buildcache with a docker-container builder"
+else
+  fail "build-images:registry-cache" "rc=$bc_rc $(printf '%s' "$bc_out" | tail -n 3)"
+fi
+
 printf '\n== ci-apt-install mirror fallback (#1580) ==\n'
 # Offline: a stubbed apt-get + a fake apt config prove the install script switches to a
 # different mirror on a stall instead of retrying the same one. It runs with no network and no
@@ -1165,6 +1183,29 @@ if awk '/^  devtools-solo:/{f=1;next} f&&/^  [^ ]/{f=0} f' "$ROOT/scripts/verify
   pass "verify:solo-on-the-bridge" "devtools-solo has network_mode: bridge"
 else
   fail "verify:solo-on-the-bridge" "devtools-solo in docker-compose.devtools.yml is not on network_mode: bridge"
+fi
+
+# ── a root container over the repo hands its output back (handback.sh) ───────
+# Without it web/dist and friends stay root-owned and the next host-side npm
+# fails with EACCES. Reuses the logs of the stubbed runs above.
+VERIFY_HANDBACK_BAD=""
+for stage in quick web control agent engine-suite-build versions; do
+  grep -qF ' bash scripts/verify/handback.sh bash ' "$WORK/verify-docker-args-$stage.log" \
+    || VERIFY_HANDBACK_BAD="$VERIFY_HANDBACK_BAD $stage"
+done
+for verb in "go version" "test"; do
+  VERIFY_LOG_S="$WORK/dev-docker-args.log"
+  : > "$VERIFY_LOG_S"
+  # shellcheck disable=SC2086 # the verb and its argument are two words on purpose
+  env PATH="$VERIFY_STUB:$PATH" VERIFY_DOCKER_LOG="$VERIFY_LOG_S" \
+    bash "$ROOT/scripts/dev/dev.sh" $verb >/dev/null 2>&1 || true
+  grep -qF ' bash /workspace/scripts/verify/handback.sh ' "$VERIFY_LOG_S" \
+    || VERIFY_HANDBACK_BAD="$VERIFY_HANDBACK_BAD dev.sh:${verb%% *}"
+done
+if [ -z "$VERIFY_HANDBACK_BAD" ]; then
+  pass "verify:root-containers-hand-back" "verify.sh stages and dev.sh run through handback.sh"
+else
+  fail "verify:root-containers-hand-back" "no handback.sh on:$VERIFY_HANDBACK_BAD"
 fi
 
 printf '\n== degraded reporting ==\n'

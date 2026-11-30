@@ -1970,7 +1970,7 @@
         "reason"
       ],
       "clock": "host_wall",
-      "why": "The in-session ABR governor moved its CBR setpoint. Pairs with the abr.* sample series: the samples say where the setpoint sat, this says when and why it moved."
+      "why": "The in-session ABR governor moved its CBR setpoint. Pairs with the abr.* sample series: the samples say where the setpoint sat, this says when and why it moved. `reason`: `gcc_downshift` (the congestion estimate fell), `recover` (it rose), `fec_bound` (a cut only to keep video plus FEC repairs under the configured maximum; not counted as an ABR downshift by the verdict)."
     },
     {
       "type": "pipeline.source_swapped",

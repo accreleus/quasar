@@ -130,7 +130,7 @@ func (s *store) getCredentialsByID(ctx context.Context, id string) (credentials,
 
 // rotatePassword rotates a user's stored password hash (CP-01), only while it is
 // still verifiedHash (else ErrInvalidCredentials), then revokes every token and
-// expires every approved device sign-in, in one transaction. The UPDATE users
+// expires every approved device sign-in and live pairing, in one transaction. The UPDATE users
 // comes first: the user row before the sign-in row (control-api.md §Device sign-in).
 func (s *store) rotatePassword(ctx context.Context, id, verifiedHash, passwordHash string) error {
 	tx, err := s.pool.Begin(ctx)
@@ -159,6 +159,12 @@ func (s *store) rotatePassword(ctx context.Context, id, verifiedHash, passwordHa
 		WHERE user_id = $1::uuid AND state = 'approved'
 	`, id); err != nil {
 		return fmt.Errorf("expire approved device sign-ins: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE device_pairings SET state = 'expired'
+		WHERE user_id = $1::uuid AND state IN ('pending','redeemed','approved')
+	`, id); err != nil {
+		return fmt.Errorf("expire live device pairings: %w", err)
 	}
 	return tx.Commit(ctx)
 }
@@ -247,6 +253,7 @@ const lastUsedAtThrottle = 60 * time.Second
 
 // tokenFacts are the facts about a bearer token that authorization reads.
 type tokenFacts struct {
+	id       string // auth_tokens.id; a pairing is bound to the token that started it
 	hash     string
 	deviceID string // "" when unbound (pre-0020 or no device_key)
 	// viaDeviceSignIn: minted by a device sign-in poll; effective role user.
@@ -268,7 +275,7 @@ func (s *store) authenticate(ctx context.Context, tokenHash string) (User, token
 	var lastUsedAt *time.Time
 	f := tokenFacts{hash: tokenHash}
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.id::text, u.email, u.username, u.role, u.created_at,
+		SELECT u.id::text, u.email, u.username, u.role, u.created_at, t.id::text,
 		       t.device_id::text, t.last_used_at, t.via_device_sign_in,
 		       t.created_at > now() - interval '15 minutes'
 		FROM auth_tokens t
@@ -277,7 +284,7 @@ func (s *store) authenticate(ctx context.Context, tokenHash string) (User, token
 		  AND t.revoked_at IS NULL
 		  AND t.expires_at > now()
 		  AND u.disabled_at IS NULL
-	`, tokenHash).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &deviceID, &lastUsedAt,
+	`, tokenHash).Scan(&u.ID, &u.Email, &u.Username, &u.Role, &u.CreatedAt, &f.id, &deviceID, &lastUsedAt,
 		&f.viaDeviceSignIn, &f.fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, tokenFacts{}, ErrUserNotFound

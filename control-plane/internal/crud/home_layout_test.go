@@ -156,10 +156,16 @@ func TestHomeLayoutLayers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read activity: %v", err)
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var a string
-		_ = rows.Scan(&a)
+		if err := rows.Scan(&a); err != nil {
+			t.Fatalf("scan activity: %v", err)
+		}
 		actions = append(actions, a)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read activity: %v", err)
 	}
 	if strings.Join(actions, ",") != "home_layout.set:instance,home_layout.cleared:instance" {
 		t.Fatalf("activity: %v (the user's override is never recorded)", actions)

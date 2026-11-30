@@ -347,7 +347,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	jobRegistry.MustRegister(jobs.Definition{
 		ID:          "auth.token_janitor",
 		Name:        "Auth token janitor",
-		Description: "Deletes expired or revoked auth_tokens rows, and device sign-ins an hour past expiry.",
+		Description: "Deletes expired or revoked auth_tokens rows, and device sign-ins and pairings an hour past expiry.",
 		Plane:       jobs.PlaneControl,
 		Scope:       jobs.ScopeInstance,
 		Managed:     true,
@@ -361,7 +361,11 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 			if err != nil {
 				return jobs.Outcome{}, err
 			}
-			return jobs.Succeeded(jobs.Summary{"deleted": n, "device_sign_ins_deleted": d}), nil
+			pd, err := authSvc.SweepDevicePairings(ctx)
+			if err != nil {
+				return jobs.Outcome{}, err
+			}
+			return jobs.Succeeded(jobs.Summary{"deleted": n, "device_sign_ins_deleted": d, "device_pairings_deleted": pd}), nil
 		},
 	})
 

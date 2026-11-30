@@ -51,7 +51,7 @@ for c in "${codecs[@]}"; do
     -v "$PWD":/workspace -v "$out":/out -w /workspace/node-agent \
     -e QUASAR_REF_RECOVERY_OUT=/out -e QUASAR_REF_RECOVERY_CODEC="$c" \
     -e QUASAR_REF_RECOVERY_ENCODER="$encoder" "${knobs[@]}" \
-    "$image" sh -c "gst-inspect-1.0 --exists $el || exit 77; \
+    "$image" bash /workspace/scripts/verify/handback.sh sh -c "gst-inspect-1.0 --exists $el || exit 77; \
       cargo test --lib session::pipeline::ref_recovery::tests::capture_for_harness \
       -- --ignored --exact --nocapture && chown -R $(id -u):$(id -g) /out" || rc=$?
   case $rc in

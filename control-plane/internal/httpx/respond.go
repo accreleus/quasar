@@ -77,6 +77,7 @@ const (
 	CodeAccessDenied             = "access_denied"             // 400
 	CodeExpiredToken             = "expired_token"             // 400
 	CodeReauthenticationRequired = "reauthentication_required" // 403
+	CodeMatchCodeMismatch        = "match_code_mismatch"       // 409, amendment 103; carries attempts_left
 )
 
 // HostIsOwnMachineMessage is the 409 host_not_removable text for a host that is, or
