@@ -29,7 +29,12 @@ describe("the pairing fallback page", () => {
     window.history.replaceState(null, "", `/app/device-pair#pair=${SECRET}`);
     document.body.innerHTML = '<div id="root"></div>';
 
+    const listen = vi.spyOn(window, "addEventListener");
+
     await act(() => import("../main"));
+    // Registered at start, or Firefox drops the pairing screen's cancel (#1727).
+    expect(listen.mock.calls.map(([type]) => type)).toContain("pagehide");
+    listen.mockRestore();
 
     expect(await screen.findByText(/Open Photon on this phone/)).toBeInTheDocument();
     expect(window.location.hash).toBe("");

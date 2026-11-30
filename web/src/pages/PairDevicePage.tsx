@@ -5,7 +5,8 @@
 // A pairing belongs to the bearer token that started it, so every call on it
 // uses the copy held here, never the app's current one.
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { flushSync } from "react-dom";
 import { Link } from "react-router-dom";
 import {
   approveDevicePairing,
@@ -155,9 +156,52 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
     setBusy(false);
   }
   const deny = () => void act(() => denyDevicePairing(token, id));
+  const approving = useRef(false);
+  function approve(code: string) {
+    // The user has said yes: leaving from here on must not withdraw it.
+    approving.current = true;
+    void act(() =>
+      approveDevicePairing(token, id, code).catch((e: unknown) => {
+        approving.current = false;
+        throw e;
+      }),
+    );
+  }
+
+  // Leaving the screen cancels a pairing nobody has approved, once.
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const sent = useRef(false);
+  const cancel = useCallback(() => {
+    const open = stateRef.current === "pending" || stateRef.current === "redeemed";
+    if (!open || approving.current || sent.current) return false;
+    sent.current = true;
+    void denyDevicePairing(token, id).catch(() => {});
+    return true;
+  }, [token, id]);
+
+  // Closing, reloading or leaving the document unmounts nothing; these are the
+  // notices, and neither is a tab switch (the user is looking at the phone).
+  // pagehide alone is not enough: Firefox can drop a request first made as a
+  // closing tab hides, and WebKit can skip pagehide when nothing listens for
+  // beforeunload. A page kept for Back must come back saying it was cancelled,
+  // hence the synchronous render.
+  const [abandoned, setAbandoned] = useState(false);
+  useEffect(() => {
+    // Returns nothing, so beforeunload asks the user nothing.
+    const onLeave = () => {
+      if (cancel()) flushSync(() => setAbandoned(true));
+    };
+    window.addEventListener("pagehide", onLeave);
+    window.addEventListener("beforeunload", onLeave);
+    return () => {
+      window.removeEventListener("pagehide", onLeave);
+      window.removeEventListener("beforeunload", onLeave);
+    };
+  }, [cancel]);
 
   // Stop polling once nothing more can happen.
-  const over = gone || state === "denied" || state === "expired" || (state === "issued" && !!pairing.contest);
+  const over = abandoned || gone || state === "denied" || state === "expired" || (state === "issued" && !!pairing.contest);
   useEffect(() => {
     if (over) pause();
   }, [over, pause]);
@@ -167,22 +211,19 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
     return () => clearTimeout(timer);
   }, [state, pause]);
 
-  // Leaving the screen cancels a pairing nobody has approved. Deferred, so that
-  // StrictMode's unmount-and-remount does not count as leaving.
-  const stateRef = useRef(state);
-  stateRef.current = state;
+  // The same on leaving within the app. Deferred, so that StrictMode's
+  // unmount-and-remount does not count as leaving.
   const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => {
     clearTimeout(leaving.current);
     return () => {
-      leaving.current = setTimeout(() => {
-        if (stateRef.current === "pending" || stateRef.current === "redeemed") {
-          void denyDevicePairing(token, id).catch(() => {});
-        }
-      });
+      leaving.current = setTimeout(cancel);
     };
-  }, [token, id]);
+  }, [cancel]);
 
+  if (abandoned) {
+    return <Ended onRestart={onRestart}>This pairing was cancelled when you left the page.</Ended>;
+  }
   if (gone) {
     return (
       <Ended onRestart={onRestart}>This pairing was started in another session. Start a new one here.</Ended>
@@ -217,7 +258,7 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
           busy={busy}
           mismatch={apiCode(actionError) === "match_code_mismatch"}
           failure={failure}
-          onApprove={(code) => void act(() => approveDevicePairing(token, id, code))}
+          onApprove={approve}
           onDeny={deny}
         />
       );

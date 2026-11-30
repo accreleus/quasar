@@ -252,6 +252,64 @@ describe("the upscale + sharpen pass, 1080p drawn at 1440p", () => {
 });
 
 
+// The self-disable on a real GPU queue: real submit completions, frames paced by the wall clock.
+describe("the pass turns itself off on a GPU that cannot keep up (#1449)", () => {
+  /** Presents the 1080p still at `fps` into `w`x`h` for `seconds` or until the pass drops. */
+  async function play(w: number, h: number, fps: number, streamFps: number, seconds: number) {
+    let target!: GPUTexture;
+    const canvas = {
+      width: w,
+      height: h,
+      dataset: {} as Record<string, string>,
+      getContext: () => ({ configure() {}, getCurrentTexture: () => target }),
+    } as unknown as HTMLCanvasElement;
+    const presenter = (await createWebGpuPresenter(canvas, () => {}))!;
+    const device = presenter.device!;
+    target = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    const frame = device.createTexture({ size: [W, H], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    device.queue.writeTexture({ texture: frame }, source, { bytesPerRow: W * 4 }, [W, H]);
+    presenter.setFps!(streamFps);
+    // The last of 3 lone draws, once the pipelines are compiled: what this machine's GPU needs.
+    let drawMs = 0;
+    for (let i = 0; i < 3; i++) {
+      const at = performance.now();
+      presenter.presentTexture!(frame);
+      await device.queue.onSubmittedWorkDone();
+      drawMs = performance.now() - at;
+    }
+    console.log(`presenter-late ${w}x${h} lone draw ${drawMs.toFixed(1)} ms`);
+    const draw = setInterval(() => presenter.presentTexture!(frame), 1000 / fps);
+    // "presentation_degrading" throughout, as a slow source reports it.
+    let s = 0;
+    while (s < seconds && !canvas.dataset.upscaleSharpenDropped) {
+      await new Promise((r) => setTimeout(r, 1000));
+      presenter.clientHealth!("presentation_degrading");
+      s++;
+      console.log(`presenter-late ${w}x${h} @${fps} fps second ${s}: ${canvas.dataset.upscaleSharpenLate}`);
+    }
+    clearInterval(draw);
+    // The backlog drains here: left queued, it starves the tests that follow.
+    await device.queue.onSubmittedWorkDone();
+    presenter.destroy();
+    return { dropped: canvas.dataset.upscaleSharpenDropped, drawMs };
+  }
+
+  // A CI software GPU slower than the rule's 50 ms really is behind: nothing to prove there.
+  // pipeline.test.ts covers the rule with a controlled GPU.
+  it("keeps the pass on a source at 12 fps", async (ctx) => {
+    const { dropped, drawMs } = await play(CW, CH, 12, 60, 8);
+    if (drawMs > 40) ctx.skip();
+    expect(dropped).toBeUndefined();
+  }, 120_000);
+
+  // SwiftShader takes tens of ms a 4K frame; a real GPU is not behind here, so this is its twin only.
+  it("drops it when 40 fps of 4K draws pile up", async (ctx) => {
+    const adapter = await navigator.gpu!.requestAdapter();
+    if (!/swiftshader/i.test(`${adapter!.info.architecture} ${adapter!.info.description}`)) ctx.skip();
+    expect((await play(3840, 2160, 40, 40, 30)).dropped).toBe("late_draws");
+  }, 180_000);
+});
+
 const meanAbsDiff = (a: Px, b: Px) => {
   let sum = 0;
   for (let i = 0; i < a.length; i += 4) sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);

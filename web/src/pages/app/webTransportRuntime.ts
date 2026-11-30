@@ -592,6 +592,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           // capture.ts scales the mouse by the stream size, which a canvas does not know.
           cfg.canvas.dataset.streamW = String(c.width);
           cfg.canvas.dataset.streamH = String(c.height);
+          presenter?.setFps?.(c.fps);
           if (c.codec !== "pyrowave") {
             pyroStage?.leave();
             playout?.setFps(c.fps);
