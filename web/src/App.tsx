@@ -60,6 +60,10 @@ const RegisterPage = lazyPage(() =>
 const DevicePage = lazyPage(() =>
   import("./pages/DevicePage").then((m) => ({ default: m.DevicePage }))
 );
+// "Sign in a phone or tablet", reached from the account's devices.
+const PairDevicePage = lazyPage(() =>
+  import("./pages/PairDevicePage").then((m) => ({ default: m.PairDevicePage }))
+);
 // First-run setup: admin-only and once per install. What it shares with the admin
 // pages is grouped in vite.config.ts (ADMIN_SHARED), preloaded with /admin.
 const SetupWizard = lazyPage(() =>
@@ -242,6 +246,8 @@ export function App() {
       <Route element={<RequireAuth />}>
        {/* Approve a device sign-in: any signed-in user, in the sign-in card. */}
        <Route path="/app/device" element={<Suspended><DevicePage /></Suspended>} />
+       {/* The reverse: this screen signs a phone in. Outside the account layout, in the card. */}
+       <Route path="/app/account/devices/pair" element={<Suspended><PairDevicePage /></Suspended>} />
        <Route element={<OverlayPreferencesRoute />}>
         <Route path="/app" element={<AppLayout />}>
           <Route index element={<AppIndexPage />} />

@@ -14,6 +14,7 @@ import { Button } from "../components/Button";
 import { clockTime } from "../lib/format/clockTime";
 import { useResource } from "../lib/resource/react";
 import { AuthCard } from "./auth/AuthCard";
+import { errorText } from "./auth/errorText";
 import { codeFromHash, normaliseUserCode } from "./auth/userCode";
 
 export function DevicePage() {
@@ -27,8 +28,8 @@ export function DevicePage() {
   // Per navigation, not per hash value: a repeated redirect can bring the same
   // fragment back before a render sees it gone.
   useEffect(() => {
-    if (hash) open(code);
-  }, [location.key]);
+    if (hash) navigate({ pathname, search }, { replace: true, state: { code } });
+  }, [location.key, hash, code, pathname, search, navigate]);
 
   const valid = normaliseUserCode(code);
   return (
@@ -89,14 +90,6 @@ function CodeForm({ initial = "", onCode }: { initial?: string; onCode: (code: s
   );
 }
 
-function errorText(error: unknown): string {
-  if (!(error instanceof ApiError)) return "Could not reach the server. Check your connection and try again.";
-  if (error.status !== 429) return error.message;
-  const s = error.retryAfterSeconds;
-  const when = s === undefined ? "later" : s < 90 ? `in ${s} seconds` : `in ${Math.ceil(s / 60)} minutes`;
-  return `Too many attempts. Try again ${when}.`;
-}
-
 function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) => void }) {
   const { logout } = useAuth();
   const request = useResource<DeviceSignIn>(
@@ -108,7 +101,8 @@ function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) 
   );
   // A wrong code is charged to a small failure budget, so returning to the tab
   // must not look it up again; pause() is what stops the visibility refresh.
-  useEffect(() => request.pause(), [request.pause]);
+  const { pause } = request;
+  useEffect(() => pause(), [pause]);
 
   const [outcome, setOutcome] = useState<"approved" | "denied" | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);

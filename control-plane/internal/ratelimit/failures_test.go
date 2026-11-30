@@ -104,8 +104,10 @@ func TestForgetPreservesConcurrentReservations(t *testing.T) {
 
 func TestReserveAttemptCountsInFlight(t *testing.T) {
 	l := NewFailureLimiter(2, time.Minute, 8)
-	if !l.ReserveAttempt("a") || !l.ReserveAttempt("a") || l.ReserveAttempt("a") {
-		t.Fatal("two attempts in flight must fill a limit of 2")
+	for i := range 3 {
+		if got := l.ReserveAttempt("a"); got != (i < 2) {
+			t.Fatalf("attempt %d admitted=%v: two in flight must fill a limit of 2", i+1, got)
+		}
 	}
 	l.Release("a") // a hit: uncharged
 	if !l.ReserveAttempt("a") {
