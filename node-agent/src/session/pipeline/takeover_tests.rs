@@ -3875,5 +3875,7 @@ mod audio_opening;
 mod fake_transport;
 /// #1134: packets shrink live on a path that drops the full-size ones.
 mod mtu_shrink;
+/// How long the pacer holds a frame under the bounds `enable_abr` sets.
+mod pacer_queue;
 /// #1131: every RTP packet fits `QUASAR_RTP_MTU`.
 mod rtp_mtu;
