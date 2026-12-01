@@ -24,6 +24,9 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Upgrading
+- **This release changes the database (migrations 0120 and 0121), so there is no going back below it.** Once applied, an older control plane will not start. For Quasar's own database the way back is a restore of the dump the update takes first (`docs/upgrading.md`, "The one-way migration rule"); on your own database, back up first. Fleet ▸ Releases ▸ Update Quasar waits for live sessions to end before it replaces the control plane (or tick "Update now" to end them), and automatic updates never install a release that changes the database.
+
 ### Added
 
 - Groundwork for signing in a phone or tablet with Photon, not linked from the account pages until Photon is generally available: at `/app/account/devices/pair` the web client shows a QR code for Photon to scan, then the phone that scanned it, and approves it with the 4-digit code the phone shows. A camera that is not Photon lands on `/app/device-pair`, which only says to scan with Photon (amendment 103, #1727).
@@ -42,7 +45,7 @@ own; the two do not move together, and that is deliberate.
 - Closing, reloading or navigating away from the phone sign-in screen now cancels a pairing nobody has approved. Before, only leaving it within the app did, so an abandoned pairing stayed live for up to 10 minutes and counted toward the limit of 3 (#1727).
 - A late "signed out" answer to a request made with an older sign-in no longer signs you out of a newer one in the same browser (#1727).
 - WebTransport sessions: on a path that reorders, a keyframe after a quiet scene is no longer reported to the host as lost, which made it cut the bitrate. The browser judged the keyframe's datagrams an outage by the quiet scene's rate; it now uses the rate when it reports, with the keyframe's own datagrams, and a real outage, also one just before a keyframe, is still reported at once (#1622).
-- The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt (lab rows are still to confirm it) (#1715).
+- The Vulkan encoders (H.264, HEVC, AV1) now treat 1 kbit/s as 1000 bit/s, not 1024, so a stream no longer runs about 2.4 % over its configured bitrate. The change is in the toolchain image, which has to be rebuilt. On NVIDIA the lab read 7986-7998 kbit/s at 8000; on AMD a test scene whose keyframes the encoder does not pay back still read 8336-8553, Steam 8002 (#1715).
 - WebTransport sessions: if the picture moves to PyroWave while the standard video decoder is still being set up, a setup that then fails no longer ends the session as `decoder_unsupported` (#1702).
 - Stopping a session on an unresponsive host now returns `202 Accepted` before the HTTP write deadline (#1716).
 - With capacity detection v2 (`QUASAR_WT_CAPACITY=v2`, opt-in), a client that does not decode FEC (its `hello` names no `xor`, or the ABR is off) now gets the default sender's capacity detection: v2 had no probe for it, and after a cap lifted it took 84-110 s to return to 1080p in the simulator where the default took 18-46 s; it now takes 8-31 s. The shipped web client always decodes FEC. On the lab it came back in 52-57 s where 0.6.6 took 82 s or never did, but while the cap lasts such a client now gets the default sender's lower rate (about 0.7 Mbit/s at 360p where 0.6.6's v2 held 3.9 Mbit/s at 540p) and can fall back to WebRTC. The agent logs `webtransport-capacity-legacy` when this applies (#1675).
