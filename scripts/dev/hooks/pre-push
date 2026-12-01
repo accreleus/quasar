@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# pre-push — refuse to push operator infrastructure fingerprints.
+# pre-push — refuse to push operator infrastructure fingerprints, and say whether `make ci`
+# was green for this commit.
+# quasar-hook: a copy made by `make hooks`, which replaces it. Edit scripts/dev/hooks/ instead.
 #
-# Install it once, per clone, by COPYING it out of the worktree:
-#
-#     cp scripts/dev/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+# Install it, once per clone, with `make hooks` (`make init` does it too). That COPIES this
+# file, pre-commit and leak-scan.sh from origin/develop into the clone's .git/hooks, which
+# every linked worktree shares.
 #
 # NOT `git config core.hooksPath scripts/dev/hooks`. That points git at a
 # directory INSIDE the worktree, so the hook it runs is whichever version the
 # checked-out branch carries: reviewing an untrusted branch and then pushing
 # executes that branch's copy of this file, and of leak-scan.sh, as you. A
-# checkout must not be able to change which code your own git runs.
+# checkout must not be able to change which code your own git runs. That is also
+# why this runs the leak scan copied beside it, never the worktree's.
 #
 # This is a local convenience that fails fast, at the last moment where the
 # mistake is still free. The authority is .github/workflows/leak-scan.yml, which
@@ -21,12 +24,27 @@
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
-scan="$root/scripts/dev/leak-scan.sh"
+scan="$(dirname "${BASH_SOURCE[0]}")/quasar-leak-scan"
 
-[ -x "$scan" ] || exit 0 # branch predates the guard; CI still catches it.
+[ -x "$root/scripts/dev/leak-scan.sh" ] || exit 0 # branch predates the guard; CI still catches it.
 
+if [ ! -x "$scan" ]; then
+  echo "pre-push: no leak scan beside this hook: run make hooks" >&2
+  exit 1
+fi
 if ! "$scan"; then
   echo >&2
   echo "pre-push: refusing to push — see the fingerprints above." >&2
   exit 1
+fi
+
+# Advice only: work in progress is pushed daily.
+if [ -f "$root/scripts/verify/ci-local.sh" ]; then
+  head="$(git rev-parse HEAD)"
+  result="$(cat "$(git rev-parse --git-dir)/quasar-ci-result" 2>/dev/null || true)"
+  case "$result" in
+    "RESULT status=ok target=ci head=$head tree=clean "*) echo "pre-push: make ci is green for ${head:0:12}: $result" >&2 ;;
+    "RESULT "*" head=$head "*) echo "pre-push: WARNING: make ci is not green for ${head:0:12}: $result" >&2 ;;
+    *) echo "pre-push: WARNING: make ci has not run for ${head:0:12}" >&2 ;;
+  esac
 fi

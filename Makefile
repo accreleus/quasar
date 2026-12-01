@@ -112,7 +112,7 @@ VERSION ?=
 DRY_RUN ?= 0
 export VERSION DRY_RUN
 
-.PHONY: help init doctor config-check verify docs-metrics-sync docs-trace \
+.PHONY: help init hooks doctor config-check verify ci docs-metrics-sync docs-trace \
 	test test-go test-rust test-uinput test-web test-webgpu test-engines test-engines-build \
         test-db preflight release up down restart rebuild redeploy-cp status health logs logs-follow \
         dev-web dev-cp diagnose diagnose-bundle clean reset agent-creds validate \
@@ -145,6 +145,9 @@ help: ## Show this help (default target)
 init: ## Make a fresh clone/worktree workable (submodule, .env, devtools image, doctor)
 	@bash $(DX)/init.sh
 
+hooks: ## Install the pre-commit and pre-push hooks from origin/develop into this clone (every worktree)
+	@bash $(DX)/hooks.sh install
+
 doctor: ## Check this machine can do Quasar work (remote reachability is advisory)
 	@bash $(DX)/doctor.sh
 
@@ -153,7 +156,11 @@ config-check: ## Validate every compose file set; advise on deploy/.env drift an
 
 ## ── Verify & test ───────────────────────────────────────────────────────────
 
-verify: ## Verify the DX tooling itself (shellcheck, guards, redaction goldens)
+ci: ## Run what CI runs for this change, with test counts — [BASE=develop] [ALL=1]
+	@bash $(DX)/common.sh require-local ci
+	@bash scripts/verify/ci-local.sh
+
+verify: ## The DX tooling self-tests only (shellcheck, guards, redaction goldens); `make ci` is the gate
 	@bash $(DX)/tests/run.sh
 
 test: test-go test-rust test-web ## Run the go, rust and web suites (containerized)
@@ -195,8 +202,7 @@ docs-metrics-sync: ## Copy the metric manifest to its Go + web consumers (drift-
 docs-trace: docs-metrics-sync ## Regenerate the trace-format.md metric table from the manifest
 	@python3 $(DX)/gen_trace_docs.py
 
-preflight: doctor config-check verify ## Pre-push gate: doctor + config-check + verify
-	@printf 'preflight complete — see the RESULT lines above\n'
+preflight: doctor config-check ci ## Pre-merge gate: doctor + config-check + ci
 
 ## ── Release ──────────────────────────────────────────────────────────────────
 

@@ -70,6 +70,13 @@ else
   dx_warn submodule "protocol/ is NOT initialized — control-plane TestOpenAPIDrift will fail; run: git submodule update --init protocol"
 fi
 
+# ── git hooks ────────────────────────────────────────────────────────────────
+hooks_out="$(bash "$DX_DIR/hooks.sh" check 2>&1 || true)"
+case "$hooks_out" in
+  *"RESULT status=ok"*) dx_pass hooks "the pre-commit and pre-push copies match origin/develop" ;;
+  *) dx_warn hooks "$(printf '%s\n' "$hooks_out" | sed -n 's/^\(WARN\|FAIL\) //p' | tr '\n' ';') run: make hooks" ;;
+esac
+
 # ── disk space ───────────────────────────────────────────────────────────────
 # Image builds in this repo are large; under ~10G free they start failing in
 # confusing ways mid-layer.

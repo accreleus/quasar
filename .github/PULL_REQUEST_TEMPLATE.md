@@ -9,14 +9,10 @@
 ## Gates run
 
 <!-- Tick what you actually ran, and paste the RESULT line where there is one.
-     `make verify` is the baseline for any change; see AGENTS.md
+     `make ci` is the baseline for any change; see AGENTS.md
      "Verification levels" for what your change additionally requires. -->
 
-- [ ] `make verify`
-- [ ] `make test-go` · `make test-db` (required for DB-touching Go changes — a green
-      `test-go` alone means the DB tests were SKIPPED)
-- [ ] `make test-rust`
-- [ ] `make test-web`
+- [ ] `make ci` (it runs the gates your change needs):
 - [ ] Remote validation on the `gpu-test` host (required for pipeline / encoder /
       streaming changes — a compiling pipeline is not a working pipeline)
 

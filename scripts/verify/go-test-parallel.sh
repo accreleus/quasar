@@ -14,18 +14,23 @@
 # GTP_ONLY and GTP_SKIP, extended regexes on the import path, choose a subset of the
 # packages, so CI can give a slow package a runner of its own (#928).
 #
-# Needs `psql` and `flock`. -j defaults to the CPU count. Flags after -j go to every
+# The tests run with -json so they can be counted: the line `go-test-parallel: tests: N
+# executed, M skipped` is what ci-count.sh checks (a -run that matches nothing exits 0).
+#
+# Needs `psql`, `flock` and `python3`. -j defaults to the CPU count. Flags after -j go to every
 # `go test`. Exit status is 1 when any package failed; the failed ones are listed last.
 set -euo pipefail
 
 jobs="$(nproc)"
 if [ "${1:-}" = -j ]; then jobs="$2"; shift 2; fi
 : "${TEST_DATABASE_URL:?TEST_DATABASE_URL must name the Postgres server to create the test databases on}"
-for tool in psql flock go; do
+for tool in psql flock go python3; do
   command -v "$tool" >/dev/null || { echo "go-test-parallel: $tool is required" >&2; exit 2; }
 done
 
-cd "$(dirname "$0")/../../control-plane"
+GTP_HERE="$(cd "$(dirname "$0")" && pwd)"
+export GTP_HERE
+cd "$GTP_HERE/../../control-plane"
 
 # postgres://u:p@h:port/db?query -> server part, database, query (kept for every database).
 case "$TEST_DATABASE_URL" in
@@ -79,12 +84,14 @@ run_package() {
   db="gtp_$(printf '%s' "${pkg#*/control-plane/}" | tr -c '[:alnum:]' '_' | tr '[:upper:]' '[:lower:]')"
   db="${db:0:63}"
   local log="$GTP_LOGS/$db.log" rc=0
+  local json="$GTP_LOGS/$db.json"
   echo "$pkg" >> "$GTP_LOGS/ran"
   {
     PGOPTIONS="-c client_min_messages=warning" psql "$TEST_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 \
       -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" &&
-      TEST_DATABASE_URL="$GTP_SERVER/$db$GTP_QUERY" go test "$@" "$pkg"
-  } >"$log" 2>&1 || rc=$?
+      TEST_DATABASE_URL="$GTP_SERVER/$db$GTP_QUERY" go test -json "$@" "$pkg"
+  } >"$json" 2>&1 || rc=$?
+  python3 "$GTP_HERE/ci-go-json.py" "$json" "$GTP_LOGS/$db.counts" >"$log" 2>&1 || rc=$?
   # One package's output at a time, never interleaved with another's.
   flock "$GTP_LOGS/.print" cat "$log"
   [ "$rc" -eq 0 ] || echo "$pkg" >> "$GTP_LOGS/failed"
@@ -111,6 +118,13 @@ if [ "$ran" -ne "$(wc -l < "$GTP_LOGS/packages")" ]; then
   echo "go-test-parallel: only $ran of $(wc -l < "$GTP_LOGS/packages") packages ran" >&2
   exit 1
 fi
+counted="$(cat "$GTP_LOGS"/*.counts | awk 'NF == 2 { n++; e += $1; s += $2 } END { printf "%d %d %d\n", n, e, s }')"
+read -r packages executed skipped <<<"$counted"
+if [ "$packages" -ne "$ran" ]; then
+  echo "go-test-parallel: only $packages of $ran packages were counted" >&2
+  exit 1
+fi
+echo "go-test-parallel: tests: $executed executed, $skipped skipped"
 if [ -s "$GTP_LOGS/failed" ]; then
   echo "go-test-parallel: FAILED packages:"
   sort "$GTP_LOGS/failed" | sed 's/^/  /'

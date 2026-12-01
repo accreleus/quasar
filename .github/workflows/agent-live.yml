@@ -33,6 +33,8 @@ on:
       - 'deploy/patches/**'
       - 'deploy/pins.env'
       - 'deploy/toolchain-hash.sh'
+      - 'scripts/verify/ci-*'
+      - 'scripts/verify/handback.sh'
       - '.github/workflows/agent-live.yml'
       - '.github/workflows/images.yml'
   # A landing on develop runs it too: those runs save the cargo cache every pull request
@@ -45,6 +47,8 @@ on:
       - 'deploy/patches/**'
       - 'deploy/pins.env'
       - 'deploy/toolchain-hash.sh'
+      - 'scripts/verify/ci-*'
+      - 'scripts/verify/handback.sh'
       - '.github/workflows/agent-live.yml'
       - '.github/workflows/images.yml'
   schedule:
@@ -79,34 +83,12 @@ jobs:
         id: image
         run: |
           set -euo pipefail
-          # The Images workflow's derivation: the base's digest is part of the hash.
-          base="$(grep -E '^QUASAR_BASE_IMAGE=' deploy/pins.env | head -1 | cut -d= -f2-)"
-          if ! QUASAR_BASE_DIGEST="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$base")"; then
-            echo "::error::Could not read the base image $base from the registry (the error is on the line above), so the toolchain tag cannot be worked out. This is not a missing toolchain image: re-run the job if the registry was unreachable."
-            exit 1
-          fi
-          export QUASAR_BASE_DIGEST
-          bash deploy/toolchain-hash.sh --explain
-          image="ghcr.io/$GITHUB_REPOSITORY/quasar-gst-toolchain:$(bash deploy/toolchain-hash.sh)"
-          if ! said="$(docker manifest inspect "$image" 2>&1 >/dev/null)"; then
-            echo "::error::No published toolchain image for these pins: $image (the registry said: ${said//$'\n'/ }). A pin, a patch, the toolchain stage or the base image changed. Run the Images workflow on this branch (its toolchain job builds and publishes that tag), then re-run this job."
-            exit 1
-          fi
-          echo "ref=$image" >> "$GITHUB_OUTPUT"
+          ref="$(bash scripts/verify/ci-agent-live.sh image)"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - name: The image carries the pinned GStreamer
         env:
           IMAGE: ${{ steps.image.outputs.ref }}
-        run: |
-          set -euo pipefail
-          want="$(grep -E '^GST_VERSION=' deploy/pins.env | head -1 | cut -d= -f2-)"
-          # What cargo links against, then what the loader resolves at run time.
-          links="$(docker run --rm "$IMAGE" pkg-config --modversion gstreamer-1.0)"
-          loads="$(docker run --rm "$IMAGE" gst-inspect-1.0 --version | sed -n 's/^GStreamer //p')"
-          echo "deploy/pins.env pins GStreamer $want; the image links $links and loads $loads"
-          if [ "$links" != "$want" ] || [ "$loads" != "$want" ]; then
-            echo "::error::$IMAGE is not the GStreamer deploy/pins.env pins (GST_VERSION=$want): it links $links and loads $loads."
-            exit 1
-          fi
+        run: bash scripts/verify/ci-agent-live.sh check-image "$IMAGE"
 
   live:
     name: node-agent (live WebRTC tests, toolchain image)
@@ -144,10 +126,7 @@ jobs:
           IMAGE: ${{ needs.image.outputs.ref }}
         run: |
           mkdir -p "$RUNNER_TEMP/cargo-registry"
-          docker run --rm --ulimit core=0 -v "$PWD":/workspace -w /workspace/node-agent \
-            -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry \
-            -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-            -e QUASAR_REQUIRE_LIVE_WEBRTC=1 -e XDG_RUNTIME_DIR=/tmp "$IMAGE" cargo test --workspace
+          bash scripts/verify/ci-agent-live.sh live "$IMAGE" -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry
       # Keep only the compiled dependencies, as rust-cache does in ci.yml: the test and
       # binary executables and the workspace crates are rebuilt by every run anyway, and
       # they are most of the 2.9 GB. Inside the image, because its root owns the files.
@@ -214,14 +193,4 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cargo-registry"
-          docker run --rm --ulimit core=0 -v "$PWD":/workspace -w /workspace/node-agent \
-            -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry \
-            -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-            "$IMAGE" cargo test --lib webtransport:: -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/wt.log"
-          # A filter that matches nothing passes: insist the session, input and fallback tests ran.
-          for t in a_session_runs_from_hello_through_decodable_frames_to_a_clean_close \
-                   input_arrives_by_datagram_and_control_stream_only_after_hello_ack \
-                   a_client_that_falls_back_leaves_no_client_no_held_key_and_a_live_session; do
-            grep -qF "::$t ... ok" "$RUNNER_TEMP/wt.log" || { echo "missing or failed: $t"; exit 1; }
-          done
-          [ "$(grep -c '^test webtransport::.* ok$' "$RUNNER_TEMP/wt.log")" -ge 80 ]
+          bash scripts/verify/ci-agent-live.sh webtransport "$IMAGE" -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry

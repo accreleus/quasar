@@ -69,11 +69,14 @@ authority is `.github/workflows/leak-scan.yml`**, which runs it on every push an
 pull request and is the one gate a contributor branch cannot rewrite. Everything
 below is a local convenience that fails earlier; it is not the enforcement.
 
-To get that early failure, COPY the hook into `.git/hooks/`, once per clone:
+To get that early failure, install the hooks once per clone (`make init` does it too):
 
 ```
-cp scripts/dev/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+make hooks
 ```
+
+It COPIES `pre-commit`, `pre-push` and the leak scan they run from `origin/develop` into
+`.git/hooks/`, which every linked worktree shares. It never replaces a hook it did not write.
 
 **Do not use `git config core.hooksPath scripts/dev/hooks`.** That path is inside
 the worktree, so the hook git executes is whatever the *currently checked-out
@@ -82,10 +85,8 @@ then pushing anything, would run that branch's `pre-push` — and the
 `leak-scan.sh` it invokes — as you, on your machine, with your credentials. A
 reviewer's checkout must never be able to change which code their own git runs.
 `.git/hooks/` is outside the worktree and a checkout cannot swap it, so the copy
-above stays the version you reviewed until you deliberately re-copy it.
-
-Re-copy after pulling a change to `scripts/dev/hooks/pre-push`; read the diff
-first, exactly as you would any other code you are about to execute.
+never comes from a branch under review. `make doctor` says when it is missing or
+older than `origin/develop`'s; read the diff, then `make hooks` again.
 
 If the scan fires, fix the file. Do not relax the script or widen its exclusions.
 

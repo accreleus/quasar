@@ -106,7 +106,7 @@ The developer interface is the root Makefile — `make help` lists everything.
 ```bash
 make init      # idempotent setup (submodule, devtools image, environment check)
 make doctor    # is this machine ready?
-make verify    # fmt + lint + build across all components
+make ci        # everything CI runs for what you changed
 make test-db   # Go integration tests against a fresh ephemeral Postgres
 make up        # local agentless stack for UI/API work
 ```

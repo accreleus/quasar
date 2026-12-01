@@ -117,7 +117,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Run the checks
-        run: bash scripts/verify/lint.sh
+        run: bash scripts/verify/ci-count.sh lint bash scripts/verify/lint.sh
 
   # Does a `fix` pull request's new test fail on the code before the fix? The Go and vitest
   # tests it adds or edits run on head, then on base's product code with head's test files
@@ -194,9 +194,11 @@ jobs:
         include:
           - part: build, vet, most packages
             pick: skip
+            suite: go-rest
             static: true
           - part: session
             pick: only
+            suite: go-session
             static: false
     defaults:
       run:
@@ -254,7 +256,9 @@ jobs:
       - name: Vet + test the udprelay module
         if: matrix.static
         working-directory: scripts/harness/udprelay
-        run: go vet ./... && go test ./...
+        run: |
+          go vet ./...
+          bash ../../verify/ci-count.sh udprelay go test -count=1 -v ./...
       # The database is thrown away with the job, so crash safety buys nothing: without
       # fsync the DB-heavy packages run about twice as fast. These settings need only a reload.
       - name: Postgres without durability
@@ -274,7 +278,8 @@ jobs:
           TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/quasar?sslmode=disable
           GTP_ONLY: ${{ matrix.pick == 'only' && env.OWN_RUNNER || '' }}
           GTP_SKIP: ${{ matrix.pick == 'skip' && env.OWN_RUNNER || '' }}
-        run: bash "$GITHUB_WORKSPACE/scripts/verify/go-test-parallel.sh" -count=1
+          SUITE: ${{ matrix.suite }}
+        run: bash ../scripts/verify/ci-count.sh "$SUITE" bash ../scripts/verify/go-test-parallel.sh -count=1
 
   go:
     name: control-plane (build + vet + test)
@@ -365,7 +370,7 @@ jobs:
       - name: Install
         run: npm ci
       - name: Unit tests
-        run: npm test -- run --shard=${{ matrix.shard }}/2
+        run: bash ../scripts/verify/ci-count.sh vitest-shard npm test -- run --shard=${{ matrix.shard }}/2
 
   # WebGPU tests in headless Chromium on SwiftShader (web/vitest.webgpu.config.ts, `make test-webgpu`).
   # The image's version must match web/package.json's pinned `playwright`, and the Makefile's
@@ -389,7 +394,7 @@ jobs:
       - name: Install
         run: npm ci
       - name: WebGPU tests
-        run: npx vitest run --config vitest.webgpu.config.ts
+        run: bash ../scripts/verify/ci-count.sh webgpu npx vitest run --config vitest.webgpu.config.ts
 
   # The control image's web stage, built alone (#1119). deploy/Dockerfile.control.prod copies
   # only what that stage names, so a test that imports a fixture from outside web/ (testdata/)
@@ -463,7 +468,7 @@ jobs:
       # pins, no generated secrets, and every generated script parsing and
       # refusing a leftover Compose stack.
       - name: Unit tests
-        run: npm test
+        run: bash ../scripts/verify/ci-count.sh site npm test
       - name: Build
         run: npm run build
 
@@ -524,7 +529,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: bash ../scripts/verify/ci-count.sh node-agent cargo test --workspace
       # The virtual input devices against the runner's real kernel uinput: an
       # ioctl the kernel rejects (the #348 UI_SET_PHYS request number) passes
       # every unit test and fails every session launch. Root is needed for
@@ -539,6 +544,7 @@ jobs:
         # found no rustup default. Hand rustup and cargo their homes explicitly instead, and
         # CARGO_INCREMENTAL so the Test step's binary is reused rather than rebuilt.
         run: >-
+          bash ../scripts/verify/ci-count.sh uinput
           sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
           "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
           "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" QUASAR_REQUIRE_UINPUT=1
@@ -649,7 +655,7 @@ jobs:
           # An artifact does not keep the execute bit.
           chmod 0755 "$suite"
           if [ "${ENGINE_SUITE_AS_ROOT:-}" = 1 ]; then
-            sudo --preserve-env=QUASAR_ENGINE_SUITE_TARGETS,QUASAR_ENGINE_SUITE_LACKS,QUASAR_ENGINE_SUITE_KNOWN "$suite"
+            bash scripts/verify/ci-count.sh engines sudo --preserve-env=QUASAR_ENGINE_SUITE_TARGETS,QUASAR_ENGINE_SUITE_LACKS,QUASAR_ENGINE_SUITE_KNOWN "$suite"
           else
-            "$suite"
+            bash scripts/verify/ci-count.sh engines "$suite"
           fi

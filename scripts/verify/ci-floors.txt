@@ -1,0 +1,18 @@
+# Executed-test floors and skip ceilings, one row per counted suite, read by ci-count.sh in CI
+# and in `make ci`. A suite that executes fewer tests than its floor, or skips/ignores more
+# than its ceiling, fails. Floors only go up and ceilings only go down; anything else is a
+# one-line change here that the pull request explains.
+#
+# suite        parser          min-executed  max-skipped
+node-agent     cargo           3500          40
+agent-live     cargo           3500          40
+webtransport   cargo-filtered  380           1
+uinput         cargo-filtered  6             0
+go-rest        go              1             9999
+go-session     go              1             9999
+udprelay       go-v            1             0
+vitest-shard   vitest          2300          0
+webgpu         vitest          55            0
+site           node            55            0
+engines        engines         8             3
+lint           lint            13            0
