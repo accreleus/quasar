@@ -901,6 +901,8 @@ pub(super) fn enable_abr(
     let fps = abr_loop.fps();
     let floor_bps = (plan.launch_floor_kbps as u64).saturating_mul(1000);
     let ceiling_bps = (plan.ceiling_kbps as u64).saturating_mul(1000);
+    // The estimate is also the pacer's rate: at the ceiling, an encoder over its setpoint keeps 30 ms queued.
+    let pacer_bps = ceiling_bps.saturating_mul(5) / 4;
 
     // webrtcbin emits request-aux-sender once per send RTP session (one transport under
     // max-bundle). Guard to exactly one rtpgccbwe so two estimators can never fight over
@@ -924,13 +926,13 @@ pub(super) fn enable_abr(
             bwe.set_property("min-bitrate", floor_bps as u32);
         }
         if bwe.find_property("max-bitrate").is_some() {
-            bwe.set_property("max-bitrate", ceiling_bps as u32);
+            bwe.set_property("max-bitrate", pacer_bps as u32);
         }
         // Seed the initial estimate AT THE CEILING. Unseeded, rtpgccbwe starts at
         // min-bitrate and ramps, throttling every session to the floor for its first ~30 s
         // on a clean LAN (measured). Seeded, it only walks down on real congestion.
         if bwe.find_property("estimated-bitrate").is_some() {
-            bwe.set_property("estimated-bitrate", ceiling_bps as u32);
+            bwe.set_property("estimated-bitrate", pacer_bps as u32);
         }
 
         // Weak handle, so a ladder-driven floor move can lower `min-bitrate` too (see
