@@ -279,7 +279,7 @@ jobs:
           GTP_ONLY: ${{ matrix.pick == 'only' && env.OWN_RUNNER || '' }}
           GTP_SKIP: ${{ matrix.pick == 'skip' && env.OWN_RUNNER || '' }}
           SUITE: ${{ matrix.suite }}
-        run: bash ../scripts/verify/ci-count.sh "$SUITE" bash ../scripts/verify/go-test-parallel.sh -count=1
+        run: bash ../scripts/verify/ci-count.sh "$SUITE" bash ../scripts/verify/go-test-parallel.sh -j 4 -count=1
 
   go:
     name: control-plane (build + vet + test)

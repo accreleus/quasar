@@ -31,6 +31,7 @@ g    go             5 1
 gv   go-v           2 1
 e    engines        5 3
 l    lint           2 0
+x    lint           =17 0
 zero cargo          0 0
 bad  nope           1 1
 dup  cargo          1 1
@@ -83,6 +84,9 @@ ok e 10 3 "RESULT engine-suite: 10 passed, 3 skipped, 0 known, 0 failed (targets
 no e 7 4 "skipped 4, over the ceiling" "RESULT engine-suite: 6 passed, 4 skipped, 1 known, 0 failed (targets: x)"
 ok l 15 0 "lint: 15 check(s), 0 failed"
 no l 1 0 "executed 1, under the floor of 2" "lint: 1 check(s), 0 failed"
+ok x 17 0 "lint: 17 check(s), 0 failed"
+no x 16 0 "executed 16, under the floor of 17" "lint: 16 check(s), 0 failed"
+no x 18 0 "executed 18, not exactly 17" "lint: 18 check(s), 0 failed"
 expect 1 "status=FAIL executed=? skipped=? rc=?: ci-floors.txt has no single well-formed row for unknown" count unknown true
 expect 1 "no single well-formed row for zero" count zero true
 expect 1 "no single well-formed row for dup" count dup true
@@ -108,6 +112,23 @@ done
 printf '#!/bin/sh\nexit 1\n' > "$work/path/docker"; chmod +x "$work/path/docker"
 expect 1 "ci-gate node-agent: missing image: quasar-devtools:local" env PATH="$work/path" bash "$repo/scripts/verify/ci-gate.sh" node-agent
 expect 1 "ci-gate nope: unknown gate" bash "$repo/scripts/verify/ci-gate.sh" nope
+
+# ── ci-agent-live.sh: its exit code in CI is the suite's, on a stub docker ───
+mkdir "$work/bin"
+agent_live() { PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-agent-live.sh" "$@"; }
+image() { printf '#!/usr/bin/env bash\n%s\n' "$1" > "$work/bin/docker"; chmod +x "$work/bin/docker"; }
+three='echo "test webtransport::a_session_runs_from_hello_through_decodable_frames_to_a_clean_close ... ok"
+echo "test webtransport::input_arrives_by_datagram_and_control_stream_only_after_hello_ack ... ok"
+echo "test webtransport::a_client_that_falls_back_leaves_no_client_no_held_key_and_a_live_session ... ok"'
+many='for i in $(seq 80); do echo "test webtransport::t$i ... ok"; done'
+image 'echo "test result: ok. 4000 passed"; exit 9'
+for c in live webtransport; do expect 9 "4000 passed" agent_live "$c" img; done
+image 'exit 0'; expect 1 "missing or failed: a_session_runs" agent_live webtransport img
+image "$three"; expect 1 "" agent_live webtransport img
+image "$three; $many"; expect 0 "" agent_live webtransport img
+image "$three; $many; exit 101"; expect 101 "" agent_live webtransport img
+image 'echo 1.0'; expect 1 "is not the GStreamer deploy/pins.env pins" agent_live check-image img
+image 'exit 1'; expect 1 "Could not read the base image" agent_live image
 
 # ── ci-local.sh ──────────────────────────────────────────────────────────────
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
@@ -215,6 +236,16 @@ printf '  nightly:\n    runs-on: ubuntu-26.04\n' >> "$live"
 parity 1 "agent-live.yml:nightly is in the workflow but not in ci-jobs.txt"
 printf '  "quoted":\n    runs-on: ubuntu-26.04\n' >> "$ci"
 parity 1 "cannot read this job line"
+printf '  loose:\n    steps:\n    - run: cargo test\n' >> "$ci"
+parity 1 "cannot read this job key: - run: cargo test"
+printf '  quoted:\n    "if": false\n' >> "$ci"
+parity 1 "cannot read this job key"
+printf '  flow:\n    steps:\n      - {run: cargo test}\n' >> "$ci"
+parity 1 "cannot read this step: - {run: cargo test}"
+printf '  odd:\n    steps:\n      - name: a\n        "run": cargo test\n' >> "$ci"
+parity 1 "cannot read this step key"
+printf '  empty:\n    uses: ./x.yml\n' >> "$ci"
+parity 1 "ci.yml:empty has no steps this check can read"
 edit "$ci" 's/^jobs:/jobz:/'
 parity 1 "expected one \`jobs:\` line, found 0"
 # The five checks develop requires. job: edit one job of ci.yml, found by its name.
@@ -248,7 +279,7 @@ for name in 'lint (scripts/verify/lint.d)' 'changed areas' 'control-plane (build
     job "$name" "$how"; parity 1 "ci.yml has no job named \`$name\`, which develop requires"
   done
   job "$name" if; parity 1 "required job \`$name\` must have "
-  job "$name" continue; parity 1 "required job \`$name\` must not continue on error"
+  job "$name" continue; parity 1 "no job or step may set continue-on-error: true"
   printf '  twin:\n    name: %s\n' "$name" >> "$p/.github/workflows/pages.yml"
   parity 1 "more than one job or step is named \`$name\`"
 done
@@ -268,11 +299,50 @@ parity 1 "ci.yml:site is in the workflow but not in ci-jobs.txt"
 echo 'ci-only ci.yml:ghost for some good reason' >> "$map"
 parity 1 "ci-jobs.txt names ci.yml:ghost, which is not in the workflow"
 echo 'ci-only ci.yml:ghost' >> "$map"
-parity 1 "not a gate or a ci-only line with a reason"
+parity 1 "not a gate, a pin, or a ci-only line with a reason"
 edit "$map" 's/^gate site /gate sight /'
 parity 1 "gate sight is not in ci-gate.sh"
 edit "$ci" 's/ci-count.sh node-agent cargo test --workspace/ci-count.sh node-agent cargo test --workspace --locked/'
 parity 1 "ci.yml:rust runs \`cargo test --workspace --locked\`, which no local gate runs"
+for tail in '' ' --workspace || true' ' --workspace -p quasar-runtime'; do
+  edit "$ci" "s/ci-count.sh node-agent cargo test --workspace/ci-count.sh node-agent cargo test$tail/"
+  parity 1 "ci.yml:rust runs \`cargo test$tail\`, which no local gate runs"
+done
+# Steps that cannot be compared are pinned whole: narrowing one, or giving a plain step a
+# condition or an environment, changes or needs a pin.
+pinned() { edit "$@"; parity 1 "is new or changed. If that is meant: pin "; }
+pinned "$ci" 's/run --shard=\${{ matrix.shard }}\/2/& src\/lib/'
+pinned "$ci" 's/shard: \[1, 2\]/shard: [1]/'
+pinned "$ci" 's/target: \[docker-rootful, /target: [/'
+pinned "$ci" 's/go-test-parallel.sh -j 4 -count=1$/& -run TestNothing/'
+pinned "$ci" 's/-v .\/...$/& || true/'
+pinned "$ci" 's/--lib uinput_ -- --ignored/--lib nothing_ -- --ignored/'
+pinned "$ci" 's/ci-count.sh engines "$suite"/ci-count.sh engines "$suite" identity/'
+pinned "$ci" 's/^          GTP_SKIP:.*/          GTP_SKIP: "."/'
+pinned "$ci" 's/^      - name: Clippy$/&\n        if: false/'
+pinned "$ci" 's/^      - name: rustfmt$/&\n        env:\n          RUSTFMT: "true"/'
+pinned "$ci" 's/^        run: cargo fmt --all --check$/        run: |\n          cargo fmt --all --check\n          true/'
+pinned "$ci" 's/\[ "$TESTS" = success \]/true/'
+pinned "$live" 's/ci-agent-live.sh live "$IMAGE"/& -e RUST_TEST_THREADS=1/'
+pinned "$live" 's/^          mkdir -p .*/&\n          set +e/'
+edit "$ci" 's/ci-count.sh udprelay go test -count=1 -v/ci-count.sh udprelay go test -count=1 -v -run TestNothing/'
+parity 1 "ci.yml:go-tests runs \`go test -count=1 -v -run TestNothing ./...\`, which no local gate runs"
+edit "$ci" 's/ci-count.sh udprelay //'
+parity 1 "runs tests without ci-count.sh"
+edit "$ci" 's/^      - name: Clippy$/      - name: Sneaky\n        run: npx playwright test\n&/'
+parity 1 "ci.yml:rust runs tests without ci-count.sh: npx playwright test"
+edit "$p/scripts/verify/ci-agent-live.sh" 's/ci-count.sh agent-live //; s/bash ..\/$here\/cargo/cargo/'
+parity 1 "ci-agent-live.sh runs tests without ci-count.sh"
+edit "$map" 's/^pin ci.yml:go-tests \([0-9a-f]*\) gofmt/pin ci.yml:go-tests 000000000000 gofmt/'
+parity 1 "ci-jobs.txt has a stale pin: pin ci.yml:go-tests 000000000000 gofmt"
+edit "$ci" '/^  web-vitest:$/,/^    steps:/s/^    if:.*/    if: false/'
+parity 1 "ci.yml:web-vitest must have \`if: needs.changes.outputs.web == 'true'\`, not \`false\`"
+edit "$ci" 's/^    name: web WebGPU.*/&\n    if: always()/; /^  web-webgpu:/,/^    steps:/{/^    if: needs/d}'
+parity 1 "ci.yml:web-webgpu must have"
+edit "$ci" 's/^      - name: Clippy$/&\n        shell: bash +e {0}/'
+parity 1 "no job or step may set shell: bash +e {0}"
+edit "$ci" 's/^permissions:$/defaults:\n  run:\n    shell: bash +e {0}\n&/'
+parity 1 "no job or step may set shell: bash +e {0}"
 edit "$ci" 's/bash ..\/scripts\/verify\/ci-count.sh node-agent //'
 parity 1 "ci.yml:rust runs tests without ci-count.sh: cargo test --workspace"
 edit "$ci" 's/bash ..\/scripts\/verify\/ci-count.sh webgpu //'

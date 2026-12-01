@@ -80,7 +80,7 @@ case "$gate" in
     # CI's split, read from CI: the package with a runner of its own, then the rest.
     own="$(sed -n 's/^ *OWN_RUNNER: *//p' ../.github/workflows/ci.yml)"
     [ -n "$own" ] || die "no OWN_RUNNER in ci.yml"
-    # Four at a time, as on CI's four cores: Postgres allows 100 connections.
+    # -j 4 as in CI: Postgres allows 100 connections.
     GTP_SKIP="$own" count go-rest bash ../scripts/verify/go-test-parallel.sh -j 4 -count=1
     GTP_ONLY="$own" count go-session bash ../scripts/verify/go-test-parallel.sh -j 4 -count=1
     ;;

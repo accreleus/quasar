@@ -27,9 +27,9 @@ verdict() { # verdict ok | verdict FAIL <why>
 shift
 
 row="$(awk -v s="$suite" '$1 == s' "$here/ci-floors.txt")" || verdict FAIL "cannot read ci-floors.txt"
-[[ "$row" =~ ^[^[:space:]]+[[:space:]]+([a-z-]+)[[:space:]]+([1-9][0-9]*)[[:space:]]+([0-9]+)[[:space:]]*$ ]] ||
+[[ "$row" =~ ^[^[:space:]]+[[:space:]]+([a-z-]+)[[:space:]]+(=?)([1-9][0-9]*)[[:space:]]+([0-9]+)[[:space:]]*$ ]] ||
   verdict FAIL "ci-floors.txt has no single well-formed row for $suite"
-parser="${BASH_REMATCH[1]}" min="${BASH_REMATCH[2]}" max="${BASH_REMATCH[3]}"
+parser="${BASH_REMATCH[1]}" exact="${BASH_REMATCH[2]}" min="${BASH_REMATCH[3]}" max="${BASH_REMATCH[4]}"
 
 log="$(mktemp)" || verdict FAIL "mktemp failed"
 trap 'rm -f "$log"' EXIT
@@ -85,5 +85,6 @@ esac
 [ -n "$counts" ] || verdict FAIL "could not count the tests in its output"
 [ "$executed" -gt 0 ] || verdict FAIL "it executed zero tests"
 [ "$executed" -ge "$min" ] || verdict FAIL "executed $executed, under the floor of $min (ci-floors.txt)"
+[ -z "$exact" ] || [ "$executed" -eq "$min" ] || verdict FAIL "executed $executed, not exactly $min (ci-floors.txt)"
 [ "$skipped" -le "$max" ] || verdict FAIL "skipped $skipped, over the ceiling of $max (ci-floors.txt)"
 verdict ok

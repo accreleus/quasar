@@ -7,6 +7,9 @@
 #   ci-only <workflow:job[/part]> <reason>
 #       cannot run on a development machine; `make ci` prints it. A one-line command of a mapped
 #       job that no gate runs is named here in full.
+#   pin <workflow:job> <hash> <step name, or `strategy`>
+#       a step or matrix that cannot be compared with a gate (more than one line, a variable, a
+#       condition, an environment). Changing one changes its hash: the check prints the new line.
 gate areas        always -                          ci.yml:changes
 gate lint         always lint                       ci.yml:lint
 gate revert-proof always -                          ci.yml:revert-proof
@@ -27,3 +30,33 @@ ci-only ci.yml:revert-proof/verdict `bash scripts/verify/revert-proof.sh HEAD^1 
 ci-only ci.yml:rust/uinput `sudo modprobe uinput && ls -l /dev/uinput` and the uinput tests need root and the kernel module (make test-uinput on a host that has it)
 ci-only ci.yml:rust/toolchain CI compiles with the newest stable Rust and the runner's GStreamer; here it is the devtools image's
 ci-only ci.yml:engines/docker-rootless,podman-rootful,podman-rootless needs engines and sudo set up on a throwaway VM
+pin ci.yml:changes 12af9d8fc17d Decide
+pin ci.yml:revert-proof 38f68588c17e Self-test
+pin ci.yml:revert-proof cd3f38da33cf Revert proof
+pin ci.yml:go-tests e4d818472067 strategy
+pin ci.yml:go-tests 5f998d28ff86 gofmt
+pin ci.yml:go-tests fed6858b1fef Build
+pin ci.yml:go-tests 71af3d29d644 Vet
+pin ci.yml:go-tests c80612d4c178 Vet + test the udprelay module
+pin ci.yml:go-tests 04a1f6a8cad9 Postgres without durability
+pin ci.yml:go e39519aecaa6 Gather the control-plane jobs
+pin ci.yml:web-vitest 042b68527da4 strategy
+pin ci.yml:web-vitest d4cea1b690af Unit tests
+pin ci.yml:web 0e495557f771 Gather the web jobs
+pin ci.yml:rust f6af9bc272b5 Runner image
+pin ci.yml:rust 731c66687ab3 Install GStreamer dev packages
+pin ci.yml:rust c5ca0ee46c43 Test against the real uinput
+pin ci.yml:engines-build f6af9bc272b5 Runner image
+pin ci.yml:engines-build 3aee0a837a3f Install GStreamer dev packages
+pin ci.yml:engines-build e69d8edff461 Build the suite
+pin ci.yml:engines b9f4a624979b strategy
+pin ci.yml:engines c840dfef9e93 Start ${{ matrix.target }}
+pin ci.yml:engines 9475e6595825 Run the suite
+pin agent-live.yml:image 1e17b4ce371c Pull the toolchain image for these pins
+pin agent-live.yml:image 75fb5b276bad The image carries the pinned GStreamer
+pin agent-live.yml:live 9fa85738f4f3 Pull the toolchain image
+pin agent-live.yml:live 4061f98261a4 Test
+pin agent-live.yml:live 3ddecf03470c Prune the cache to dependencies
+pin agent-live.yml:webtransport 9fa85738f4f3 Pull the toolchain image
+pin agent-live.yml:webtransport d01a3038b467 Test
+pin ci.yml:go-tests 92d29a822f4c Test (with Postgres)
