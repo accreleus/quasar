@@ -608,26 +608,36 @@ pub fn wt_ref_recovery() -> bool {
     })
 }
 
-/// `QUASAR_WT_AUDIO_PACING` (#1321, `docs/configuration.md`): on by default; `0`, `false` or
-/// `off` puts `QUASAR_WT_CAPACITY=legacy` back to 0.6.4's sender. Anything but those, `1`, `true`,
-/// `on` or empty warns and stays on.
-pub fn parse_wt_audio_pacing(raw: Option<&str>) -> bool {
+/// `QUASAR_WT_AUDIO_PACING` (#1321, #1694, `docs/configuration.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WtAudioPacing {
+    Off,
+    /// Where a bitrate write is free (Vulkan, openh264).
+    On,
+    /// On, and on NVENC and VA their own sender (opt-in: worse on long and shared links).
+    Keyed,
+}
+
+/// On by default; `0`, `false` or `off` puts `QUASAR_WT_CAPACITY=legacy` back to 0.6.4's sender.
+/// Anything but those, `keyed`, `1`, `true`, `on` or empty warns and stays on.
+pub fn parse_wt_audio_pacing(raw: Option<&str>) -> WtAudioPacing {
     match raw.map(str::trim) {
-        None | Some("" | "1" | "true" | "on") => true,
-        Some("0" | "false" | "off") => false,
+        None | Some("" | "1" | "true" | "on") => WtAudioPacing::On,
+        Some("0" | "false" | "off") => WtAudioPacing::Off,
+        Some("keyed") => WtAudioPacing::Keyed,
         Some(other) => {
             tracing::warn!(
                 token = "wt-audio-pacing-unrecognised",
-                "QUASAR_WT_AUDIO_PACING={other:?} is not 1|true|on|0|false|off; it stays on"
+                "QUASAR_WT_AUDIO_PACING={other:?} is not 1|true|on|keyed|0|false|off; it stays on"
             );
-            true
+            WtAudioPacing::On
         }
     }
 }
 
 /// The agent's `QUASAR_WT_AUDIO_PACING`, read once for the life of the process.
-pub fn wt_audio_pacing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub fn wt_audio_pacing() -> WtAudioPacing {
+    static ON: std::sync::OnceLock<WtAudioPacing> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         parse_wt_audio_pacing(std::env::var("QUASAR_WT_AUDIO_PACING").ok().as_deref())
     })
@@ -695,17 +705,19 @@ mod tests {
 
     #[test]
     fn audio_pacing_knob_is_on_unless_turned_off() {
+        use WtAudioPacing::{Keyed, Off, On};
         for (raw, want) in [
-            (None, true),
-            (Some(""), true),
-            (Some(" on "), true),
-            (Some("1"), true),
-            (Some("true"), true),
-            (Some("OFF"), true),
-            (Some("no"), true),
-            (Some(" off "), false),
-            (Some("0"), false),
-            (Some("false"), false),
+            (None, On),
+            (Some(""), On),
+            (Some(" on "), On),
+            (Some("1"), On),
+            (Some("true"), On),
+            (Some("OFF"), On),
+            (Some("no"), On),
+            (Some(" keyed "), Keyed),
+            (Some(" off "), Off),
+            (Some("0"), Off),
+            (Some("false"), Off),
         ] {
             assert_eq!(parse_wt_audio_pacing(raw), want, "{raw:?}");
         }

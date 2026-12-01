@@ -482,6 +482,15 @@ fn keyed(encoder: EncoderChoice) -> bool {
     !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
+/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request (#1694).
+fn audio_pacing(setting: crate::session::settings::WtAudioPacing, encoder: EncoderChoice) -> bool {
+    use crate::session::settings::WtAudioPacing::{Keyed, Off};
+    match keyed(encoder) {
+        true => setting == Keyed,
+        false => setting != Off,
+    }
+}
+
 /// Whether `encoder` accepts the live writes a retarget needs (bitrate, plus the
 /// single-frame VBV/CPB cap on hardware). AS-00: a retarget that cannot also retune CPB
 /// must not be applied, so a missing or read-only property disarms the governor and the
@@ -1688,7 +1697,7 @@ fn feedback_abr_armed(
                 f64::from(setpoint_loop.governor.lock().unwrap().setpoint_kbps())
             }),
             capacity: crate::session::settings::wt_capacity(),
-            audio_pacing: crate::session::settings::wt_audio_pacing(),
+            audio_pacing: audio_pacing(crate::session::settings::wt_audio_pacing(), cfg.encoder),
             keyed: keyed(cfg.encoder),
             retargets: mode != AbrMode::Off,
             // Each client starts afresh: it takes the encoder over (a WebRTC peer that started
@@ -2743,6 +2752,10 @@ mod tests {
             (EncoderChoice::Va, true),
         ] {
             assert_eq!(keyed(encoder), want, "{encoder:?}");
+            use crate::session::settings::WtAudioPacing::{Keyed, Off, On};
+            assert_eq!(audio_pacing(On, encoder), !want, "{encoder:?}: the default");
+            assert!(audio_pacing(Keyed, encoder), "{encoder:?}: opted in");
+            assert!(!audio_pacing(Off, encoder), "{encoder:?}: off");
         }
     }
 
