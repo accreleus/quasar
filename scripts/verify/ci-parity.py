@@ -4,16 +4,28 @@
 Fails when a job of ci.yml or agent-live.yml is neither mapped nor CI-ONLY in
 scripts/verify/ci-jobs.txt, when the map names a job or gate that does not exist, when a
 mapped job's one-line command is not in the local gates, or when CI runs a test command that
-is not under ci-count.sh. It reads the workflows by indentation and refuses what it cannot read.
+is not under ci-count.sh. It also pins the jobs develop's branch protection requires
+(REQUIRED): their names, their conditions, and no path filter on ci.yml. It reads the workflows by indentation and refuses what it cannot read.
 """
 import re
 import sys
 from pathlib import Path
 
+# Required check -> its job's `if:`. GitHub matches a check by name and counts a skipped job as
+# passed, so a new condition, or a second job with the name, would let anything through.
+REQUIRED = {
+    "lint (scripts/verify/lint.d)": None,
+    "changed areas": None,
+    "control-plane (build + vet + test)": "always()",
+    "web (typecheck + build + vitest)": "always()",
+    "node-agent (fmt + clippy + test)": "needs.changes.outputs.rust == 'true'",
+}
+
 root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parents[2])
 verify = root / "scripts/verify"
 bad = []
 jobs = {}  # "ci.yml:rust" -> [run text, ...]
+attrs = {}  # "ci.yml:rust" -> {"name": ..., "if": ..., "continue-on-error": True}
 for wf in ("ci.yml", "agent-live.yml"):
     lines = (root / ".github/workflows" / wf).read_text().split("\n")
     starts = [i for i, l in enumerate(lines) if re.match(r"jobs:\s*(#.*)?$", l)]
@@ -34,10 +46,17 @@ for wf in ("ci.yml", "agent-live.yml"):
             if not m:
                 sys.exit(f"ci-parity: {wf}:{i}: cannot read this job line: {line.strip()}")
             job = f"{wf}:{m.group(1)}"
-            jobs[job] = []
+            jobs[job], attrs[job] = [], {}
             continue
         if job is None:
             sys.exit(f"ci-parity: {wf}:{i}: a line before the first job: {line.strip()}")
+        m = re.match(r"""    ["']?(name|if)["']?\s*:\s*(.*)$""", line)
+        if m:
+            if m.group(1) in attrs[job]:
+                sys.exit(f"ci-parity: {wf}:{i}: a second `{m.group(1)}:` in this job")
+            attrs[job][m.group(1)] = re.sub(r"\s+#.*$", "", m.group(2)).strip()
+        if re.search(r"""\bcontinue-on-error["']?\s*:""", line):
+            attrs[job]["continue-on-error"] = True
         m = re.match(r"\s*(?:- )?run:\s*(.*)$", line)
         if not m:
             continue
@@ -53,6 +72,23 @@ for wf in ("ci.yml", "agent-live.yml"):
             jobs[job].append((text, True))
     if not any(j.startswith(wf + ":") for j in jobs):
         sys.exit(f"ci-parity: {wf}: found no jobs")
+
+every = "".join(f.read_text() + "\n" for f in sorted((root / ".github/workflows").glob("*.y*ml")))
+for name, cond in REQUIRED.items():
+    found = [a for job, a in attrs.items() if job.startswith("ci.yml:") and a.get("name") == name]
+    if not found:
+        bad.append(f"ci.yml has no job named `{name}`, which develop requires")
+        continue
+    if len(re.findall(rf"""^\s+name:\s*["']?{re.escape(name)}["']?\s*(?:#.*)?$""", every, re.M)) != 1:
+        bad.append(f"more than one job or step is named `{name}`, which develop requires")
+    if found[0].get("if") != cond:
+        want = f"`if: {cond}`" if cond else "no `if:`"
+        bad.append(f"required job `{name}` must have {want}, not `{found[0].get('if')}`")
+    if "continue-on-error" in found[0]:
+        bad.append(f"required job `{name}` must not continue on error")
+for line in re.split(r"^jobs:", (root / ".github/workflows/ci.yml").read_text(), flags=re.M)[0].split("\n"):
+    if not line.lstrip().startswith("#") and re.search(r"""\bpaths(-ignore)?["']?\s*:""", line):
+        bad.append(f"ci.yml has a path filter, so a required check would never report: {line.strip()}")
 
 gate_script = (verify / "ci-gate.sh").read_text()
 local = gate_script + (verify / "ci-agent-live.sh").read_text() + (root / "Makefile").read_text()

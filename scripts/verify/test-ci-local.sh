@@ -217,6 +217,52 @@ printf '  "quoted":\n    runs-on: ubuntu-26.04\n' >> "$ci"
 parity 1 "cannot read this job line"
 edit "$ci" 's/^jobs:/jobz:/'
 parity 1 "expected one \`jobs:\` line, found 0"
+# The five checks develop requires. job: edit one job of ci.yml, found by its name.
+cat > "$work/job.py" <<'T'
+import re, sys
+path, name, how = sys.argv[1:4]
+s = open(path).read()
+k = s.index(f"    name: {name}\n")
+key = re.compile(r"^  [\w-]+:$", re.M)
+a = max(m.start() for m in key.finditer(s[:k]))
+m = key.search(s[k:])
+b = k + m.start() if m else len(s)
+job, line = s[a:b], f"    name: {name}\n"
+if how == "rename":
+    job = job.replace(line, f"    name: {name} 2\n")
+elif how == "remove":
+    job = ""
+elif how == "noif":
+    job, n = re.subn(r"^    if:.*\n", "", job, count=1, flags=re.M)
+    assert n == 1
+elif how == "if":
+    job = re.sub(r"^    if:.*\n", "", job, flags=re.M).replace(line, line + "    if: false\n")
+elif how == "continue":
+    job = job.replace(line, line + "    continue-on-error: true\n")
+open(path, "w").write(s[:a] + job + s[b:])
+T
+job() { python3 "$work/job.py" "$ci" "$@"; }
+for name in 'lint (scripts/verify/lint.d)' 'changed areas' 'control-plane (build + vet + test)' \
+            'web (typecheck + build + vitest)' 'node-agent (fmt + clippy + test)'; do
+  for how in rename remove; do
+    job "$name" "$how"; parity 1 "ci.yml has no job named \`$name\`, which develop requires"
+  done
+  job "$name" if; parity 1 "required job \`$name\` must have "
+  job "$name" continue; parity 1 "required job \`$name\` must not continue on error"
+  printf '  twin:\n    name: %s\n' "$name" >> "$p/.github/workflows/pages.yml"
+  parity 1 "more than one job or step is named \`$name\`"
+done
+for name in 'control-plane (build + vet + test)' 'web (typecheck + build + vitest)'; do
+  job "$name" noif; parity 1 "required job \`$name\` must have \`if: always()\`, not \`None\`"
+done
+job 'node-agent (fmt + clippy + test)' noif
+parity 1 "must have \`if: needs.changes.outputs.rust == 'true'\`, not \`None\`"
+for key in paths paths-ignore; do
+  for on in push pull_request; do
+    edit "$ci" "s/^  $on:\$/&\n    $key: ['docs']/"
+    parity 1 "ci.yml has a path filter, so a required check would never report: $key: ['docs']"
+  done
+done
 edit "$map" '/^gate site /d'
 parity 1 "ci.yml:site is in the workflow but not in ci-jobs.txt"
 echo 'ci-only ci.yml:ghost for some good reason' >> "$map"

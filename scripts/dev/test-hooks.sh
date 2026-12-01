@@ -58,7 +58,7 @@ git checkout -q scripts
 printf '#!/bin/sh\necho foreign\n' > "$hooks/pre-push"
 expect 0 "a hook that is not Quasar's is installed: left alone" run_hooks install
 [ "$(cat "$hooks/pre-push")" = $'#!/bin/sh\necho foreign' ] || fail "a foreign hook was overwritten"
-rm "$hooks/pre-push"; ln -s /dev/null "$hooks/pre-push"
+rm "$hooks/pre-push"; ln -s "$work/clone/scripts/dev/hooks/pre-push" "$hooks/pre-push"
 expect 0 "left alone" run_hooks install
 [ -L "$hooks/pre-push" ] || fail "a symlinked hook was replaced"
 rm "$hooks/pre-push"
