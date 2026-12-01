@@ -100,7 +100,7 @@ case "$cmd" in
         "${COMPOSE[@]}" up -d --wait postgres
         ;;
     esac
-    "${COMPOSE[@]}" run --rm -T ${GIT_MOUNT[@]+"${GIT_MOUNT[@]}"} "$service" bash scripts/verify/handback.sh bash scripts/verify/ci-gate.sh "$gate" inside
+    "${COMPOSE[@]}" run --rm -T -e CI_COUNTS ${GIT_MOUNT[@]+"${GIT_MOUNT[@]}"} "$service" bash scripts/verify/handback.sh bash scripts/verify/ci-gate.sh "$gate" inside
     ;;
   quick|web|control|agent|engine-suite-build)
     # No Postgres: `devtools-solo` is on Docker's own bridge, so the run leaves no compose

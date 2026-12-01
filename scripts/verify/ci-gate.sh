@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci-gate.sh <gate>: one CI job's commands, run on a development machine (ci-jobs.txt maps the
 # jobs; `make ci` runs the gates). A missing tool or image is a failure, never a skip.
-# lint.d/ci-parity.sh holds the commands here to the ones in the workflows.
+# A changed CI command is changed here too: nothing compares the two.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root="$PWD"
@@ -36,7 +36,7 @@ if [ "${2:-}" != inside ]; then
       ;;
     web-webgpu)
       need docker make
-      count webgpu make test-webgpu
+      make test-webgpu
       ;;
     web-stage)
       need docker
@@ -76,7 +76,7 @@ case "$gate" in
     [ -z "$out" ] || die "gofmt drift in: $out"
     go build ./...
     go vet ./...
-    (cd ../scripts/harness/udprelay && go vet ./... && count udprelay go test -count=1 -v ./...)
+    (cd ../scripts/harness/udprelay && go vet ./... && count udprelay go test -count=1 -json ./...)
     # CI's split, read from CI: the package with a runner of its own, then the rest.
     own="$(sed -n 's/^ *OWN_RUNNER: *//p' ../.github/workflows/ci.yml)"
     [ -n "$own" ] || die "no OWN_RUNNER in ci.yml"
@@ -97,8 +97,8 @@ case "$gate" in
   web-vitest)
     cd web
     npm ci
-    count vitest-shard npm test -- run --shard=1/2
-    count vitest-shard npm test -- run --shard=2/2
+    count vitest-1 npm test -- run --shard=1/2
+    count vitest-2 npm test -- run --shard=2/2
     ;;
   site)
     cd site

@@ -17,7 +17,7 @@ in_image() { # in_image <image> <docker args...> -- <command...>
   while [ "$1" != -- ]; do args+=("$1"); shift; done
   shift
   docker run --rm --ulimit core=0 -v "$PWD":/workspace -w /workspace/node-agent \
-    -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+    -e CI_COUNTS -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     "${args[@]}" "$image" bash ../scripts/verify/handback.sh "$@"
 }
 
@@ -66,7 +66,6 @@ case "$cmd" in
              a_client_that_falls_back_leaves_no_client_no_held_key_and_a_live_session; do
       grep -qF "::$t ... ok" "$log" || { echo "missing or failed: $t"; exit 1; }
     done
-    [ "$(grep -c '^test webtransport::.* ok$' "$log")" -ge 80 ]
     ;;
   *) echo "ci-agent-live.sh: unknown command $cmd" >&2; exit 2 ;;
 esac

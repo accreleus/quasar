@@ -27,7 +27,6 @@ stub rustfmt '[ "$1" = --version ] && exit 0; if grep -q UGLY; then echo Diff; e
 stub shellcheck '[ "$1" = --version ] && exit 0; text="$(cat)"; case "$text $*" in *UGLY*"-e SC2034"*) ;; *UGLY*) echo "-:1:1: warning: bad [SC2034]"; exit 1 ;; esac'
 export PATH="$work/bin:$PATH"
 
-g() { git -C "$work/clone" "$@"; }
 git init -q --bare -b develop "$work/origin.git"
 git clone -q "$work/origin.git" "$work/clone" 2>/dev/null
 cd "$work/clone"
@@ -86,7 +85,7 @@ git checkout -q a.go
 plant b.rs 'fn UGLY() {}'; expect 1 "pre-commit: rustfmt: b.rs" git commit -m x; drop
 plant d.sh 'UGLY'; expect 1 "pre-commit: shellcheck: d.sh" git commit -m x; drop
 plant tool '#!/usr/bin/env bash' 'UGLY'; expect 1 "pre-commit: shellcheck: tool" git commit -m x; drop
-plant notes 'UGLY'; expect 0 "" git commit -qm "not a script"
+plant notes 'UGLY'; ln -s UGLY link.sh; git add -A; expect 0 "" git commit -qm "not a script, and a symlink"
 plant scripts/old.sh 'UGLY'; expect 0 "" git commit -qm baselined
 plant 'a file.sh' 'UGLY'; expect 1 "pre-commit: shellcheck: a file.sh" git commit -m x; drop
 marker='<<<<<<''<'; plant e.txt "$marker HEAD"
@@ -103,27 +102,26 @@ expect 1 "no leak scan beside this hook: run make hooks" git commit -m x
 expect 1 "no leak scan beside this hook: run make hooks" git push origin work
 mv "$work/scan" "$hooks/quasar-leak-scan"; drop
 
-# ── pre-push ─────────────────────────────────────────────────────────────────
-push() { git push --dry-run origin work; }
-head="$(git rev-parse HEAD)" file="$(git rev-parse --git-dir)/quasar-ci-result"
-expect 0 "" push
-plant scripts/verify/ci-local.sh '#!/bin/sh'; git commit -qm ci; head="$(git rev-parse HEAD)"
-expect 0 "WARNING: make ci has not run for ${head:0:12}" push
-echo "RESULT status=ok target=ci head=$head tree=clean base=x" > "$file"
-expect 0 "make ci is green for ${head:0:12}" push
-echo "RESULT status=ok target=ci head=$head tree=dirty base=x" > "$file"
-expect 0 "WARNING: make ci is not green for ${head:0:12}" push
-echo "RESULT status=failed target=ci head=$head tree=clean base=x" > "$file"
-expect 0 "WARNING: make ci is not green for ${head:0:12}" push
-echo "RESULT status=ok target=ci head=$(git rev-parse HEAD~1) tree=clean base=x" > "$file"
-expect 0 "WARNING: make ci has not run for ${head:0:12}" push
-plant f.txt "$home"; git commit -qnm leak
-expect 1 "pre-push: refusing to push" push
-git reset -q --hard HEAD~1
+# ── a branch that drops, or predates, the hooks and the scan ──────────────────
+git rm -q -r scripts; expect 0 "" git commit -qm "no scripts"
+plant f.txt "$home"; expect 1 "pre-commit: operator fingerprints:" git commit -m x; drop
+plant a.go 'package a // UGLY'; expect 1 "pre-commit: gofmt: a.go" git commit -m x; drop
 
-# ── a branch that predates the hooks ─────────────────────────────────────────
-git rm -q -r scripts; git commit -qnm old
-plant a.go 'package a // UGLY'
-expect 0 "" git commit -qm "old branch"
-expect 0 "" push
+# ── pre-push, which judges what is pushed ────────────────────────────────────
+push() { git push --dry-run origin "$@"; }
+sha() { git rev-parse "$1"; }
+file="$(git rev-parse --git-dir)/quasar-ci-result"
+git branch -q other; plant g.txt g; git commit -qm two
+expect 0 "WARNING: make ci has no result for $(sha HEAD | cut -c1-12)" push work
+result() { echo "RESULT status=$1 target=ci head=$(sha "$2") tree=$3 base=x" > "$file"; }
+result ok HEAD clean; expect 0 "make ci is green for $(sha HEAD | cut -c1-12)" push work
+expect 0 "WARNING: make ci has no result for $(sha other | cut -c1-12)" push other   # not HEAD's green
+result ok HEAD dirty; expect 0 "WARNING: make ci is not green for" push work
+result failed HEAD clean; expect 0 "WARNING: make ci is not green for" push work
+git tag -a -m v v1; result ok HEAD clean; expect 0 "make ci is green for" push v1
+git push -q origin other; expect 0 "deleted" push :other
+git switch -q other; plant f.txt "$home"; git commit -qnm leak; git switch -q work
+expect 1 "pre-push: refusing to push refs/heads/other" push other                    # from a clean branch
+expect 1 "pre-push: refusing to push refs/heads/other" push work other               # any of them
+git switch -q other; expect 0 "make ci is green" push work                           # from a leaking one
 echo "hooks test: ok ($cases cases)"

@@ -34,7 +34,7 @@ ephemeral test database) so parallel checkouts and agents never collide.
 | `make init` | First-time setup: protocol submodule, devtools image, git hooks, doctor | Idempotent; **never overwrites `.env`** |
 | `make doctor` | Environment check: docker, go, node, submodule, disk, remote reachability | Remote check is ADVISORY → `degraded`, not failure |
 | `make config-check` | Parses every compose file set (the contributor lane's); diffs `.env` keys vs `docs/configuration.md`; flags keys the retired Compose updater read | Key diff and retired keys are advisory WARN |
-| `make ci` | Every gate CI runs for the changed areas, with each suite's executed and skipped test counts — `[BASE=<branch>] [ALL=1]` | The baseline for ANY change. `scripts/verify/ci-local.sh`; jobs, commands and counts are held to CI by `lint.d/ci-parity.sh`; floors and ceilings in `ci-floors.txt`. Ends with one `RESULT` line, kept in `quasar-ci-result` in the git directory |
+| `make ci` | The gates CI runs on a pull request for the changed areas, with each suite's executed and skipped test counts — `[BASE=<branch>] [ALL=1]` | The baseline for ANY change. Prints what only CI runs (real uinput, three engine modes) and where it differs. Floors and ceilings in `scripts/verify/ci-floors.txt`. Ends with one `RESULT` line, kept in `quasar-ci-result` in the git directory |
 | `make hooks` | Copy the pre-commit and pre-push hooks from origin/develop into the clone's `.git/hooks` | Every linked worktree shares them; a foreign hook is left alone; `make doctor` reports a missing or stale copy |
 | `make verify` | The DX tooling's self-tests only | No DB, no network; builds and tests no component |
 | `make test` | All unit suites | = test-go + test-rust + test-web |

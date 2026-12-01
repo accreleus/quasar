@@ -66,10 +66,11 @@ so.
 
 `scripts/dev/leak-scan.sh` enforces this over git-tracked content. **The
 authority is `.github/workflows/leak-scan.yml`**, which runs it on every push and
-pull request and is the one gate a contributor branch cannot rewrite. Everything
-below is a local convenience that fails earlier; it is not the enforcement.
+pull request, though a pull request's run uses that pull request's copy of the script.
+Everything below is a local convenience that fails earlier; it is not the enforcement.
 
-To get that early failure, install the hooks once per clone (`make init` does it too):
+To get that early failure, install the hooks once per clone, from a checkout you trust (the
+install runs the checkout's own code; `make init` does it too):
 
 ```
 make hooks

@@ -184,8 +184,8 @@ test-web: ## Web SPA: install, typecheck, unit tests, production build
 # The image's version must match web/package.json's pinned `playwright` (and CI's web-webgpu job).
 test-webgpu: ## Web WebGPU tests (the PyroWave decoder vs the golden fixtures) in headless Chromium
 	@bash $(DX)/common.sh require-local test-webgpu
-	docker run --rm --user "$$(id -u):$$(id -g)" -e HOME=/tmp/h -v "$(CURDIR)":/w -w /w/web \
-	  mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579 sh -c 'npm ci --no-audit --no-fund && npx vitest run --config vitest.webgpu.config.ts'
+	docker run --rm --user "$$(id -u):$$(id -g)" -e HOME=/tmp/h -e CI_COUNTS -v "$(CURDIR)":/w -w /w/web \
+	  mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579 sh -c 'npm ci --no-audit --no-fund && bash ../scripts/verify/ci-count.sh webgpu npx vitest run --config vitest.webgpu.config.ts'
 
 test-db: ## Control-plane DB tests against a FRESH ephemeral Postgres (-p 1)
 	@bash $(DX)/testdb.sh

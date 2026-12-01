@@ -3,19 +3,26 @@
 #
 #   scripts/verify/ci-count.sh <suite> <command...>
 #
-# A filter that matches nothing exits 0 from cargo, go and vitest alike, so an exit code
-# alone proves nothing. This runs the command, keeps its own exit code, counts what it
-# executed and what it skipped, and checks both against the suite's row in ci-floors.txt.
-# It fails on: a failing command, output it cannot count, zero tests, fewer than the floor,
-# more skipped than the ceiling, an unknown suite. Its last line is the machine line:
+# A filter that matches nothing exits 0 from cargo, go and vitest alike, so an exit code alone
+# proves nothing. This runs the command, keeps its own exit code, and checks how many tests it
+# executed and skipped against the suite's row in ci-floors.txt. The numbers come from a report
+# the runner writes (vitest JSON, node JUnit, go test -json, a file the script under test
+# fills), not from what tests print. Two runners have none: cargo, whose totals must agree with
+# each test binary cargo says it runs, and the engine suite, whose total must agree with its
+# cases. A test that prints those lines itself can still forge them.
 #
-#   ci-count: suite=<s> status=ok|FAIL executed=<n> skipped=<n> rc=<n>[: why]
+# With CI_COUNTS set, the verdict is also appended to that file (relative to the repository):
+# `<suite> ok|FAIL <executed> <skipped>`. `make ci` reads that, never the log.
 set -uo pipefail   # not -e: the command's exit code is data
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-suite="${1:-}"
+suite="${1:-}" out="${CI_COUNTS:-}"
+unset CI_COUNTS CI_REPORT   # a test must not inherit them
 executed='?' skipped='?' rc='?'
 verdict() { # verdict ok | verdict FAIL <why>
+  if [ -n "$out" ] && ! echo "$suite $1 $executed $skipped" >> "$here/../../$out"; then
+    set -- FAIL "cannot write $out"
+  fi
   printf '\nci-count: suite=%s status=%s executed=%s skipped=%s rc=%s%s\n' \
     "${suite:-?}" "$1" "$executed" "$skipped" "$rc" "${2:+: $2}"
   [ "$1" = ok ] && exit 0
@@ -29,60 +36,67 @@ shift
 row="$(awk -v s="$suite" '$1 == s' "$here/ci-floors.txt")" || verdict FAIL "cannot read ci-floors.txt"
 [[ "$row" =~ ^[^[:space:]]+[[:space:]]+([a-z-]+)[[:space:]]+(=?)([1-9][0-9]*)[[:space:]]+([0-9]+)[[:space:]]*$ ]] ||
   verdict FAIL "ci-floors.txt has no single well-formed row for $suite"
-parser="${BASH_REMATCH[1]}" exact="${BASH_REMATCH[2]}" min="${BASH_REMATCH[3]}" max="${BASH_REMATCH[4]}"
+kind="${BASH_REMATCH[1]}" exact="${BASH_REMATCH[2]}" min="${BASH_REMATCH[3]}" max="${BASH_REMATCH[4]}"
 
-log="$(mktemp)" || verdict FAIL "mktemp failed"
-trap 'rm -f "$log"' EXIT
+work="$(mktemp -d)" || verdict FAIL "mktemp failed"
+trap 'rm -rf "$work"' EXIT
+log="$work/log" report="$work/report"
+case "$kind" in
+  vitest) set -- "$@" --reporter=default ${GITHUB_ACTIONS:+--reporter=github-actions} --reporter=json --outputFile.json="$report" ;;
+  node) export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=$report" ;;
+  file) export CI_REPORT="$report" ;;
+  go|cargo|cargo-filtered|engines) ;;
+  *) verdict FAIL "ci-floors.txt: unknown kind $kind" ;;
+esac
 "$@" 2>&1 | tee "$log"
-rc="${PIPESTATUS[0]}"
+pipe=("${PIPESTATUS[@]}")
+rc="${pipe[0]}"
+unset NODE_OPTIONS
 
-# Each parser prints "<executed> <skipped>", or nothing when the output is not what it expects.
-export LC_ALL=C
+# Each prints "<executed> <skipped>", "contradiction", or nothing it can make sense of.
 plain() { sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | tr -d '\000\r'; }
-# A cargo result with tests filtered out is a narrowed run, or a test re-running its own binary
-# for one case: neither counts. `cargo-filtered` is for the suites that filter by design.
-cargo() {
-  plain | awk -v all="$1" '
+cargo() { # every binary cargo runs has one result, for as many tests as it announced
+  plain | LC_ALL=C awk -v all="$1" '
+    function done() { if (n && results != 1) bad = 1 }
+    /^ +(Running .*\(.*\)|Doc-tests .*)$/ { done(); n++; results = 0; announced = "" }
+    /^running [0-9]+ tests?$/ && announced == "" { announced = $2 }
     /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out/ {
+      # Filtered: a narrowed run, or a test re-running its own binary for one case. Neither counts.
       if (!all && $12 > 0) next
-      n++; e += $4 + $6; s += $8
+      results++; e += $4; s += $8
+      if ($4 + $8 + $10 != announced) bad = 1   # a failed test is not accounted for either
     }
-    END { if (n) print e, s }'
+    END { done(); if (!n) exit; if (bad) print "contradiction"; else print e, s }'
 }
-case "$parser" in
+case "$kind" in
   cargo) counts="$(cargo 0)" ;;
   cargo-filtered) counts="$(cargo 1)" ;;
-  go) counts="$(plain | awk '/^go-test-parallel: tests: [0-9]+ executed, [0-9]+ skipped$/ { n++; e = $3; s = $5 } END { if (n == 1) print e, s }')" ;;
-  go-v) counts="$(plain | awk '/^ *--- (PASS|FAIL): / { n++; e++ } /^ *--- SKIP: / { n++; s++ } END { if (n) print e + 0, s + 0 }')" ;;
-  vitest) counts="$(plain | awk '
-    /^ *Tests  .*\([0-9]+\) *$/ { n++; line = $0 }
-    END {
-      if (n != 1) exit
-      sub(/^ *Tests +/, "", line); sub(/ *\([0-9]+\) *$/, "", line)
-      k = split(line, part, / *\| */)
-      for (i = 1; i <= k; i++) {
-        split(part[i], w, " ")
-        if (w[1] !~ /^[0-9]+$/) exit
-        if (w[2] == "passed" || w[2] == "failed" || w[2] == "expected") e += w[1]
-        else if (w[2] == "skipped" || w[2] == "todo") s += w[1]
-        else exit
-      }
-      print e + 0, s + 0
-    }')" ;;
-  node) counts="$(plain | awk '
-    /^(#|ℹ) (pass|fail|skipped|todo) [0-9]+$/ { c[$2]++; v[$2] = $3 }
-    END { if (c["pass"] == 1 && c["fail"] == 1 && c["skipped"] == 1 && c["todo"] == 1) print v["pass"] + v["fail"], v["skipped"] + v["todo"] }')" ;;
+  file) counts="$(cat "$report" 2>/dev/null)" ;;
+  go) counts="$(python3 "$here/ci-go-json.py" "$log" "$report" >&2 && cat "$report" || echo contradiction)" ;;
+  vitest) counts="$(node -e '
+    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")), c = {};
+    for (const f of r.testResults) for (const t of f.assertionResults) c[t.status] = (c[t.status] || 0) + 1;
+    const all = Object.values(c).reduce((a, b) => a + b, 0), passed = c.passed || 0;
+    const agree = r.success && !c.failed && all === r.numTotalTests && passed === r.numPassedTests;
+    console.log(agree ? `${passed} ${all - passed}` : "contradiction");' "$report")" ;;
+  node)
+    n="$(grep -cE '^[[:space:]]*<testcase ' "$report")"
+    s="$(grep -cE '^[[:space:]]*<skipped' "$report")"
+    if [ ! -s "$report" ]; then counts=""
+    elif grep -q '<failure' "$report" || [ "$(sed -nE 's/^[[:space:]]*<!-- tests ([0-9]+) -->$/\1/p' "$report")" != "$n" ]; then counts=contradiction
+    else counts="$((n - s)) $s"; fi
+    ;;
   engines) counts="$(plain | awk '
-    /^RESULT engine-suite: [0-9]+ passed, [0-9]+ skipped, [0-9]+ known, [0-9]+ failed/ { n++; e = $3 + $7 + $9; s = $5 }
-    END { if (n == 1) print e, s }')" ;;
-  lint) counts="$(plain | awk '/^lint: [0-9]+ check\(s\), [0-9]+ failed$/ { n++; e = $2 } END { if (n == 1) print e, 0 }')" ;;
-  *) verdict FAIL "ci-floors.txt: unknown parser $parser" ;;
+    $1 == "engine-suite" && $4 ~ /^(PASS|SKIP|KNOWN|FAIL)$/ { c[$4]++ }
+    /^RESULT engine-suite: [0-9]+ passed, [0-9]+ skipped, [0-9]+ known, [0-9]+ failed/ { n++; p = $3; s = $5; k = $7; f = $9 }
+    END { if (n) print (n == 1 && !f && p == c["PASS"] + 0 && s == c["SKIP"] + 0 && k == c["KNOWN"] + 0 ? p + k " " s : "contradiction") }')" ;;
 esac
-[[ "$counts" =~ ^([0-9]+)\ ([0-9]+)$ ]] || counts=""
-[ -z "$counts" ] || { executed="${counts% *}" skipped="${counts#* }"; }
+[[ "$counts" =~ ^[0-9]+\ [0-9]+$ ]] && executed="${counts% *}" skipped="${counts#* }"
 
 [ "$rc" -eq 0 ] || verdict FAIL "the command failed"
-[ -n "$counts" ] || verdict FAIL "could not count the tests in its output"
+[ "${pipe[1]}" -eq 0 ] || verdict FAIL "could not capture its output"
+[ "$counts" != contradiction ] || verdict FAIL "its test counts contradict themselves"
+[ "$executed" != '?' ] || verdict FAIL "could not count its tests"
 [ "$executed" -gt 0 ] || verdict FAIL "it executed zero tests"
 [ "$executed" -ge "$min" ] || verdict FAIL "executed $executed, under the floor of $min (ci-floors.txt)"
 [ -z "$exact" ] || [ "$executed" -eq "$min" ] || verdict FAIL "executed $executed, not exactly $min (ci-floors.txt)"

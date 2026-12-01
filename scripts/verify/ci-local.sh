@@ -10,24 +10,26 @@
 # for the live gates), ci-jobs.txt says which gate stands for which CI job, and ci-gate.sh runs
 # it. Every gate but the cheap first one holds the machine-wide lock while it runs
 # (QUASAR_GATE_LOCK, default /tmp/quasar-heavy-gate.lock) and gives it back between gates, so
-# never wrap this command in that lock.
+# never wrap this command in that lock. One run at a time per worktree.
 #
 # One GATE line per gate, then exactly one RESULT line, also written to quasar-ci-result in this
 # worktree's git directory, with the gates' logs beside it in quasar-ci/. Exit 0 only when
 # every gate passed and the tree did not change during the run.
 #
-# It tests this tree as it is; CI tests a pull request merged into its base. ci.yml and
-# agent-live.yml only: leak-scan.yml and the image builds of images.yml are not run here.
+# It runs a pull request's jobs (a push runs every area: ALL=1) on this tree as it is; CI tests
+# the merge with the base. What differs from CI is on ci-jobs.txt's ci-only lines, printed at
+# the end. leak-scan.yml and the image builds of images.yml are not run here.
 set -uo pipefail   # not -e: every gate runs, then the verdict
 
-status=failed reason=interrupted head=unknown tree=unknown scope=unknown base_at=unknown
-passed=0 failed=0 executed=0 skipped=0 result_file=""
+status=failed reason=interrupted head=unknown tree=unknown scope=unknown base_at=-
+passed=0 failed=0 executed=0 skipped=0 result_file="" index=""
 # shellcheck disable=SC2329  # invoked by the trap below
 finish() {
   local line="RESULT status=$status target=ci head=$head tree=$tree base=$base_at scope=$scope gates=$((passed + failed)) failed=$failed executed=$executed skipped=$skipped${reason:+ reason=$reason}"
   if [ -n "$result_file" ] && ! echo "$line" > "$result_file"; then
     line="RESULT status=failed target=ci head=$head reason=cannot-write-$result_file" status=failed
   fi
+  [ -z "$index" ] || rm -f "$index"
   echo "$line"
   [ "$status" = ok ] && exit 0
   exit 1
@@ -39,42 +41,60 @@ die() { echo "ci-local: $1" >&2; reason="${1// /-}"; exit 1; }
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || die "no repository root"
 for t in git flock awk sed sort; do command -v "$t" >/dev/null || die "missing tool: $t"; done
+[ -s scripts/verify/ci-jobs.txt ] || die "no scripts/verify/ci-jobs.txt"
 gitdir="$(git rev-parse --absolute-git-dir)" || die "not a git checkout"
-rm -f "$gitdir/quasar-ci-result" || die "cannot clear the previous result"
-result_file="$gitdir/quasar-ci-result"
-logs="$gitdir/quasar-ci"
-rm -rf "$logs" && mkdir -p "$logs" || die "cannot make $logs"
-head="$(git rev-parse --verify HEAD)" || die "no HEAD"
-
 lock="${QUASAR_GATE_LOCK:-/tmp/quasar-heavy-gate.lock}"
 for fd in /proc/self/fd/*; do
   [ -e "$lock" ] && [ "$fd" -ef "$lock" ] && die "already inside the gate lock: run make ci without flock"
 done
+{ exec 8>"$gitdir/quasar-ci.lock"; } && flock -n 8 || die "another make ci is running in this worktree"
+logs="$gitdir/quasar-ci" counts=.diagnostics/ci-counts
+rm -f "$gitdir/quasar-ci-result" && result_file="$gitdir/quasar-ci-result" || die "cannot clear the previous result"
+rm -rf "$logs" "$counts" && mkdir -p "$logs" "$counts" || die "cannot make $logs and $counts"
 
-# Everything the gates read: the commit, uncommitted edits, and untracked files.
-fingerprint() {
-  { git rev-parse HEAD; git status --porcelain --untracked-files=all; git diff HEAD --binary --no-ext-diff
-    git ls-files -z --others --exclude-standard | xargs -0 git hash-object --no-filters; } 2>&1 | git hash-object --stdin
+# One line per repository (this one, then each initialized submodule): path, HEAD, and the tree
+# of everything in it now but ignored files, whatever the index and the git config say.
+submodules="$([ ! -f .gitmodules ] || git config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2)"
+index="$(mktemp -u)"
+snapshot() {
+  local dir at now sub others=()
+  for sub in $submodules; do others+=(":(exclude)$sub"); done
+  for dir in . $submodules; do
+    [ "$dir" = . ] || [ -e "$dir/.git" ] || continue
+    rm -f "$index"
+    GIT_INDEX_FILE="$index" git -C "$dir" read-tree HEAD &&
+      GIT_INDEX_FILE="$index" git -C "$dir" add -A -- . "${others[@]}" &&
+      now="$(GIT_INDEX_FILE="$index" git -C "$dir" write-tree)" &&
+      at="$(git -C "$dir" rev-parse HEAD)" && echo "$dir $at $now" || return
+    others=()
+  done
 }
-before="$(fingerprint)"
-porcelain="$(git status --porcelain --untracked-files=all)" || die "git status failed"
-if [ -z "$porcelain" ]; then tree=clean; else tree=dirty; fi
+before="$(snapshot)" || die "cannot read the working tree"
+read -r _ head work_tree <<<"$before"
+tree=clean
+while read -r dir at now; do
+  [ "$now" = "$(git -C "$dir" rev-parse "$at^{tree}")" ] || tree=dirty
+  [ "$dir" = . ] || [ "$at" = "$(git rev-parse "HEAD:$dir")" ] || tree=dirty
+done <<<"$before"
 
 declare -A area=([go]=true [web]=true [rust]=true [site]=true [deploy]=true [live]=true)
 scope=all
 case "${ALL:-0}" in
-  1) base_at=- ;;
+  1) ;;
   0)
     base="origin/${BASE:-develop}"
     git rev-parse --verify --quiet "refs/remotes/$base^{commit}" >/dev/null || die "no $base here: git fetch origin, or set BASE"
     merge_base="$(git merge-base "refs/remotes/$base" HEAD)" || die "no merge base with $base"
     base_at="$base@${merge_base:0:12}"
-    changed="$({ git diff --name-only --no-renames --ignore-submodules=none -z "$merge_base" HEAD &&
-      git diff --name-only --no-renames --ignore-submodules=none -z HEAD &&
-      git ls-files -z --others --exclude-standard; } | tr '\0' '\n' | sort -u)" || die "could not list the changed paths"
+    changed="$(git diff --name-only --no-renames --ignore-submodules=none -z "$merge_base" "$work_tree" | tr '\0' '\n')" || die "could not list the changed paths"
+    while read -r dir at now; do
+      [ "$dir" = . ] || { [ "$at" = "$(git rev-parse "$merge_base:$dir")" ] && [ "$now" = "$(git -C "$dir" rev-parse "$at^{tree}")" ]; } || changed+=$'\n'"$dir"
+    done <<<"$before"
     areas="$(bash scripts/verify/ci-changed-areas.sh <<<"$changed")" || die "ci-changed-areas.sh failed"
-    [ "$(grep -c -E '^(go|web|rust|site|deploy)=(true|false)$' <<<"$areas")" -eq 5 ] || die "ci-changed-areas.sh gave an unusable answer"
-    for a in go web rust site deploy; do grep -qx "$a=true" <<<"$areas" || area[$a]=false; done
+    for a in go web rust site deploy; do
+      [ "$(grep -cE "^$a=(true|false)$" <<<"$areas")" -eq 1 ] || die "ci-changed-areas.sh gave an unusable answer"
+      grep -qx "$a=true" <<<"$areas" || area[$a]=false
+    done
     # agent-live.yml's own filter: the first `paths:` list in it.
     mapfile -t globs < <(awk '/^ *paths:$/ { on = 1; next } on && /^ *- / { gsub(/^ *- |[\x27"]/, ""); print; next } on { exit }' .github/workflows/agent-live.yml)
     [ "${#globs[@]}" -gt 0 ] || die "no path filter in agent-live.yml"
@@ -93,27 +113,28 @@ esac
 echo "ci-local: $head ($tree) against $base_at, areas: $scope"
 
 run_gate() { # run_gate <name> <suites>
-  local name="$1" suites="$2" log="$logs/$1.log" rc=0 start n_exec=- n_skip=- why="" s want got
+  local name="$1" suites="$2" log="$logs/$1.log" rc=0 start n_exec=- n_skip=- why="" s e k got
+  : > "$counts/$name"
   if [ "$name" != areas ]; then
     { exec 9>>"$lock"; } 2>/dev/null || { why="cannot open the lock $lock"; rc=1; }
     if [ -z "$why" ] && ! flock -n 9; then echo "ci-local: $name waits for $lock"; flock 9 || { why="flock failed"; rc=1; }; fi
   fi
   start=$SECONDS
   if [ -z "$why" ]; then
-    bash scripts/verify/ci-gate.sh "$name" </dev/null >"$log" 2>&1 9>&-
+    CI_COUNTS="$counts/$name" bash scripts/verify/ci-gate.sh "$name" </dev/null >"$log" 2>&1 8>&- 9>&-
     rc=$?
     [ "$rc" -eq 0 ] || why="exit $rc"
   fi
   exec 9>&-
   if [ "$suites" != - ]; then
     n_exec=0 n_skip=0
-    while read -r e s; do n_exec=$((n_exec + e)) n_skip=$((n_skip + s)); done < <(
-      sed -nE 's/^ci-count: suite=.* executed=([0-9]+) skipped=([0-9]+) .*/\1 \2/p' "$log")
-    # Every suite the gate owes must have been counted, as often as it is listed.
-    for s in $(tr ',' '\n' <<<"$suites" | sort -u); do
-      want="$(tr ',' '\n' <<<"$suites" | grep -cx -- "$s")"
-      got="$(grep -c "^ci-count: suite=$s status=ok " "$log")"
-      [ "$got" -ge "$want" ] || why="${why:+$why; }suite $s counted ok $got of $want times"
+    while read -r s _ e k; do
+      if [[ "$e $k" =~ ^[0-9]+\ [0-9]+$ ]]; then n_exec=$((n_exec + e)) n_skip=$((n_skip + k)); fi
+    done < "$counts/$name"
+    # Every suite the gate owes must have been counted by ci-count.sh, once each.
+    for s in ${suites//,/ }; do
+      got="$(grep -cE "^$s ok [0-9]+ [0-9]+$" "$counts/$name")"
+      [ "$got" = 1 ] || why="${why:+$why; }suite $s counted ok $got times, not once"
     done
     executed=$((executed + n_exec)) skipped=$((skipped + n_skip))
   fi
@@ -125,7 +146,7 @@ run_gate() { # run_gate <name> <suites>
 
 gates=0
 while read -r kind name when suites _ || [ -n "${kind:-}" ]; do
-  case "$kind" in gate) ;; *) continue ;; esac
+  [ "$kind" = gate ] || continue
   gates=$((gates + 1))
   case "$when" in
     always) ;;
@@ -140,9 +161,7 @@ sed -nE 's/^ci-only ([^ ]+) (.*)/CI-ONLY \1: \2/p' scripts/verify/ci-jobs.txt
 reason=""
 if [ "$failed" -gt 0 ]; then
   reason="gates-failed"
-elif [ "$passed" -eq 0 ]; then
-  reason=no-gate-ran
-elif [ "$(fingerprint)" != "$before" ]; then
+elif ! after="$(snapshot)" || [ "$after" != "$before" ]; then
   reason="tree-changed-during-the-run"
 else
   status=ok

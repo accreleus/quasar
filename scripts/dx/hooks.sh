@@ -6,9 +6,9 @@
 #   make hooks          copy them into the clone's .git/hooks (every linked worktree shares it)
 #   hooks.sh check      report a missing or stale copy (make doctor)
 #
-# The copies come from origin/develop, never from the checked-out branch: a checkout must not
-# be able to change which code your own git runs (scripts/dev/hooks/pre-push). A hook this did
-# not write is left alone.
+# Run it from a checkout you trust: this script is the checkout's own code. The copies it makes
+# come from origin/develop, so afterwards a checked-out branch cannot change which code your
+# own git runs (scripts/dev/hooks/pre-push). A hook this did not write is left alone.
 
 set -euo pipefail
 # shellcheck source=scripts/dx/common.sh

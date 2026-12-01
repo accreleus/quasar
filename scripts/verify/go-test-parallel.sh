@@ -14,8 +14,8 @@
 # GTP_ONLY and GTP_SKIP, extended regexes on the import path, choose a subset of the
 # packages, so CI can give a slow package a runner of its own (#928).
 #
-# The tests run with -json so they can be counted: the line `go-test-parallel: tests: N
-# executed, M skipped` is what ci-count.sh checks (a -run that matches nothing exits 0).
+# The tests run with -json so they can be counted (a -run that matches nothing exits 0). With
+# CI_REPORT set, "<executed> <skipped>" is written to that file (ci-count.sh).
 #
 # Needs `psql`, `flock` and `python3`. -j defaults to the CPU count. Flags after -j go to every
 # `go test`. Exit status is 1 when any package failed; the failed ones are listed last.
@@ -28,6 +28,8 @@ for tool in psql flock go python3; do
   command -v "$tool" >/dev/null || { echo "go-test-parallel: $tool is required" >&2; exit 2; }
 done
 
+report="${CI_REPORT:-}"
+unset CI_REPORT   # a test must not inherit it
 GTP_HERE="$(cd "$(dirname "$0")" && pwd)"
 export GTP_HERE
 cd "$GTP_HERE/../../control-plane"
@@ -85,16 +87,17 @@ run_package() {
   db="${db:0:63}"
   local log="$GTP_LOGS/$db.log" rc=0
   local json="$GTP_LOGS/$db.json"
-  echo "$pkg" >> "$GTP_LOGS/ran"
   {
     PGOPTIONS="-c client_min_messages=warning" psql "$TEST_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 \
       -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" &&
       TEST_DATABASE_URL="$GTP_SERVER/$db$GTP_QUERY" go test -json "$@" "$pkg"
   } >"$json" 2>&1 || rc=$?
-  python3 "$GTP_HERE/ci-go-json.py" "$json" "$GTP_LOGS/$db.counts" >"$log" 2>&1 || rc=$?
+  python3 "$GTP_HERE/ci-go-json.py" "$json" "$GTP_LOGS/$db.counts" >"$log" 2>&1 || rc=1
   # One package's output at a time, never interleaved with another's.
   flock "$GTP_LOGS/.print" cat "$log"
-  [ "$rc" -eq 0 ] || echo "$pkg" >> "$GTP_LOGS/failed"
+  # The record that this worker got here: one that was killed leaves none.
+  echo "$pkg $rc" >> "$GTP_LOGS/finished"
+  [ "$rc" -eq 0 ]
 }
 export -f run_package
 
@@ -109,24 +112,17 @@ if ! go test "$@" -run '^$' "${picked[@]}" > "$GTP_LOGS/build.log" 2>&1; then
   exit 1
 fi
 echo "go-test-parallel: test binaries built in $((SECONDS - start)) s"
-xargs -P "$jobs" -I{} bash -c 'run_package "$@"' _ {} "$@" < "$GTP_LOGS/packages" || true
+fanout=0
+xargs -P "$jobs" -I{} bash -c 'run_package "$@"' _ {} "$@" < "$GTP_LOGS/packages" || fanout=$?
 echo "go-test-parallel: $(wc -l < "$GTP_LOGS/packages") package(s) $jobs at a time ($((SECONDS - start)) s)"
-# Every package must have been started: a run_package that never ran must not read as green.
-touch "$GTP_LOGS/ran"
-ran="$(sort -u "$GTP_LOGS/ran" | wc -l)"
-if [ "$ran" -ne "$(wc -l < "$GTP_LOGS/packages")" ]; then
-  echo "go-test-parallel: only $ran of $(wc -l < "$GTP_LOGS/packages") packages ran" >&2
-  exit 1
-fi
-counted="$(cat "$GTP_LOGS"/*.counts | awk 'NF == 2 { n++; e += $1; s += $2 } END { printf "%d %d %d\n", n, e, s }')"
-read -r packages executed skipped <<<"$counted"
-if [ "$packages" -ne "$ran" ]; then
-  echo "go-test-parallel: only $packages of $ran packages were counted" >&2
-  exit 1
-fi
+touch "$GTP_LOGS/finished"
+failed="$(awk '$2 != 0 { print "  " $1 }' "$GTP_LOGS/finished" | sort)"
+[ -z "$failed" ] || printf 'go-test-parallel: FAILED packages:\n%s\n' "$failed"
+# Every package finished (and wrote its counts): one that never ran, or whose worker died, is not green.
+lost="$(cut -d' ' -f1 "$GTP_LOGS/finished" | sort | comm -3 - <(sort "$GTP_LOGS/packages") | tr -d '\t')"
+[ -z "$lost" ] || printf 'go-test-parallel: did not finish exactly once:\n%s\n' "$lost" >&2
+[ "$fanout" -eq 0 ] || echo "go-test-parallel: a worker failed (xargs exit $fanout)" >&2
+[ -z "$failed$lost" ] && [ "$fanout" -eq 0 ] || exit 1
+read -r executed skipped < <(cat "$GTP_LOGS"/*.counts | awk '{ e += $1; s += $2 } END { printf "%d %d\n", e, s }')
 echo "go-test-parallel: tests: $executed executed, $skipped skipped"
-if [ -s "$GTP_LOGS/failed" ]; then
-  echo "go-test-parallel: FAILED packages:"
-  sort "$GTP_LOGS/failed" | sed 's/^/  /'
-  exit 1
-fi
+[ -z "$report" ] || echo "$executed $skipped" > "$report"

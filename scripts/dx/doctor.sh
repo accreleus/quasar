@@ -74,7 +74,7 @@ fi
 hooks_out="$(bash "$DX_DIR/hooks.sh" check 2>&1 || true)"
 case "$hooks_out" in
   *"RESULT status=ok"*) dx_pass hooks "the pre-commit and pre-push copies match origin/develop" ;;
-  *) dx_warn hooks "$(printf '%s\n' "$hooks_out" | sed -n 's/^\(WARN\|FAIL\) //p' | tr '\n' ';') run: make hooks" ;;
+  *) dx_warn hooks "$(printf '%s\n' "$hooks_out" | sed -n 's/^\(WARN\|FAIL\) //p' | tr '\n' ';')" ;;
 esac
 
 # ── disk space ───────────────────────────────────────────────────────────────
