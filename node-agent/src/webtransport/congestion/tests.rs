@@ -174,13 +174,11 @@ struct Sim {
     /// Seconds a keyframe was asked for (a write, the client, the stall guard, a rung step) where
     /// the GOP had none due: what restarts the GOP.
     forced_keys: Vec<f64>,
-    /// `Sim::lab_keyed`, QUIC as production has it: audio waits in its datagram queue behind the video
+    /// `Sim::lab_keyed`, QUIC as production has it (every other row keeps 0.6.6's model, legacy's
+    /// window on the RTT floor): audio waits in its datagram queue behind the video
     /// ahead of it, the estimator reads that queue and the smoothed RTT, and the hold is
     /// `retransmit_window`'s.
     quic_in_full: bool,
-    /// Legacy's window on the RTT floor, as the sim had it through 0.6.6: not production's, whose
-    /// window is on the smoothed RTT.
-    not_productions_window: bool,
     /// When each datagram of a flow that shares the bottleneck next enters it (µs): a fixed window of
     /// them, each sent again a 40 ms round trip after it left.
     cross: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
@@ -325,9 +323,9 @@ struct Client {
     longest: (u64, u64),
     /// When each frame was shown, µs.
     shown_at: Vec<u64>,
-    /// `PENDING_US` counted from the frame's sending, as the sim had it through 0.6.6: not the web
-    /// client's, which counts from the newest fragment (`MAX_PENDING_AGE_MS`).
-    not_the_web_clients_age: bool,
+    /// `PENDING_US` counted from the newest fragment, as the web client does (`MAX_PENDING_AGE_MS`);
+    /// off, from the frame's sending, as the sim had it through 0.6.6.
+    web_clients_age: bool,
 }
 
 /// A keyframe's size in average frames at the encoder's rate; the lab rows also run at 10 × and
@@ -394,9 +392,9 @@ impl Client {
                 .filter(|&f| f > q && f <= now)
                 .find_map(|f| heard(f).min())
         };
-        let last = match self.not_the_web_clients_age {
-            true => Some(q),
-            false => heard(q).max().or_else(later),
+        let last = match self.web_clients_age {
+            false => Some(q),
+            true => heard(q).max().or_else(later),
         };
         let late = last.is_some_and(|at| now >= at + PENDING_US);
         let Some(seqs) = self.handed.get(&q).filter(|s| s.len() >= video as usize) else {
@@ -601,7 +599,6 @@ impl Sim {
             write_keys: false,
             forced_keys: Vec::new(),
             quic_in_full: false,
-            not_productions_window: false,
             cross: Default::default(),
         }
     }
@@ -675,6 +672,7 @@ impl Sim {
         s.abr = Some(crate::session::abr::Governor::new(cfg, s.start));
         s.write_keys = true;
         s.quic_in_full = true;
+        s.client.as_mut().unwrap().web_clients_age = true;
         s.keyed(true);
         s
     }
@@ -1138,7 +1136,9 @@ impl Sim {
                     quic.queued += d.len();
                     quic.queue.push_back(d.into());
                 }
-                None => drop(self.put_audio(self.t)),
+                None => {
+                    self.put_audio(self.t);
+                }
             }
             self.next_audio = self.t + 20_000;
         }
@@ -1180,7 +1180,7 @@ impl Sim {
         let now = self.t;
         // `Control::new` and `Control::codec`.
         let w = &quic.window.0;
-        let legacy = self.est.legacy && !self.not_productions_window;
+        let legacy = self.est.legacy && self.quic_in_full;
         w.legacy.store(legacy, Ordering::Relaxed);
         w.keep_floor.store(self.est.keyed, Ordering::Relaxed);
         while let Some(&(sent, done, _, arrived)) = quic.flight.front() {
@@ -8849,9 +8849,6 @@ fn a_lift_into_a_transient_cap_ends_the_hold_no_later_than_the_base() {
 /// `pacing`.
 fn audio_row(kbps: Option<f64>, pacing: bool) -> Sim {
     let mut s = Sim::lab_hw(true);
-    // Not production's window nor the web client's age, on which these rows fail: the lab judges them.
-    s.not_productions_window = true;
-    s.client.as_mut().unwrap().not_the_web_clients_age = true;
     s.est.audio_pacing = pacing;
     s.run(30.0);
     if let Some(kbps) = kbps {
@@ -9364,6 +9361,25 @@ fn a_drain_tells_a_longer_route_from_the_senders_own_queue() {
         assert!(w.draining.is_none(), "{after}: none to begin");
     }
     assert!(queued(200).1.draining.is_none(), "the window covers it");
+    // Asked for again before it has drained: the same drain, for 6 s at most, then a new one.
+    let (governor, mut w) = queued(320);
+    for (t, window) in [(3_500, 140_000), (6_009, 140_000), (6_011, 140_000)] {
+        governor.drain();
+        w.rtt_sample(at(t), ms(320), false);
+        let began = if t > 6_010 { t } else { 10 };
+        assert_eq!((w.window(), w.drained), (window, Some(at(began))), "{t}");
+    }
+    // Not under Cubic's first window, and not past the governor's release.
+    let (governor, mut w) = queued(320);
+    w.draining = None;
+    w.drained = None;
+    w.held = 1;
+    governor.drain();
+    w.rtt_sample(at(20), ms(320), false);
+    assert_eq!(w.window(), w.first);
+    governor.release();
+    w.sync(at(30));
+    assert!(w.draining.is_none(), "released");
 }
 
 /// One report of a 20-datagram window to [`Estimator::apply`]: `rate` is what arrives, and all that

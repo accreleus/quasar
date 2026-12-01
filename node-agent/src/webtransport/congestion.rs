@@ -2850,7 +2850,7 @@ pub(crate) struct Window {
 }
 
 /// A bounded drain (as BBR's min-RTT probe): the window at [`DRAIN_WINDOW`] of itself until a packet
-/// sent into it is acknowledged. A queue of this sender's own shrinks with what is in flight, whatever
+/// sent into it is acknowledged, two `WINDOW_CUT_GAP`s at most. A queue of this sender's own shrinks with what is in flight, whatever
 /// holds the window up (the ABR's floor, its minimum); a longer route, or another flow's queue, does
 /// not, and its round trip, fixed, is the kept floor from then on. Either way a lower sample takes it.
 #[derive(Clone, Copy)]
@@ -3029,7 +3029,10 @@ impl Window {
         self.min_rtt = self.floor.sample(now, rtt, idle);
         let keep = self.keep_floor.load(Ordering::Relaxed);
         self.kept = keep.then(|| self.kept.map_or(self.min_rtt, |kept| kept.min(rtt)));
-        self.draining = self.draining.filter(|_| keep);
+        let age = (self.drained).map(|at| now.saturating_duration_since(at));
+        self.draining = self
+            .draining
+            .filter(|_| keep && age < Some(WINDOW_CUT_GAP * 2));
         let sent_drained = |from: Instant| now.saturating_duration_since(from) >= rtt;
         if let Some(drain) = self.draining.filter(|d| d.from.is_some_and(sent_drained)) {
             self.draining = None;
@@ -3041,12 +3044,12 @@ impl Window {
         let covers = WINDOW_RTT_MIN
             .max(self.kept.unwrap_or_default())
             .mul_f64(WINDOW_GAIN);
-        let due =
-            (self.drained).is_none_or(|at| now.saturating_duration_since(at) >= WINDOW_CUT_GAP);
+        let due = self.draining.is_none() && age.is_none_or(|age| age >= WINDOW_CUT_GAP);
         if self.drain.swap(false, Ordering::Relaxed) && keep && due && self.srtt > covers {
             self.drained = Some(now);
             self.draining = Some(Drain {
-                bytes: (DRAIN_WINDOW * self.sized(self.held as f64) as f64) as u64,
+                bytes: ((DRAIN_WINDOW * self.sized(self.held as f64) as f64) as u64)
+                    .max(self.first),
                 rtt: self.srtt,
                 from: None,
             });
@@ -3083,6 +3086,7 @@ impl Window {
             None if self.held != 0 => {
                 self.cubic = cubic(self.seed(), now, self.mtu);
                 self.held = 0;
+                self.draining = None;
             }
             None => {}
         }
