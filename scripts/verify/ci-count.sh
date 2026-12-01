@@ -57,8 +57,11 @@ unset NODE_OPTIONS
 plain() { sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | tr -d '\000\r'; }
 cargo() { # every binary cargo runs has one result, for as many tests as it announced
   plain | LC_ALL=C awk -v all="$1" '
-    function done() { if (n && results != 1) bad = 1 }
-    /^ +(Running .*\(.*\)|Doc-tests .*)$/ { done(); n++; results = 0; announced = "" }
+    function done() { if (n && results != want) bad = 1 }
+    /^ +(Running .*\(.*\)|Doc-tests .*)$/ {
+      done(); n++; results = 0; announced = ""
+      want = !/ tests\/engine_suite\/main\.rs /   # the one test with its own harness (the engines suite counts it)
+    }
     /^running [0-9]+ tests?$/ && announced == "" { announced = $2 }
     /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out/ {
       # Filtered: a narrowed run, or a test re-running its own binary for one case. Neither counts.

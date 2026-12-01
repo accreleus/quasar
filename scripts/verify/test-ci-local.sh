@@ -59,6 +59,9 @@ bin() { printf '     Running unittests src/lib.rs (target/debug/%s)\n\nrunning %
 ok c 7 2 "$(bin 5 4 0 1 0)"$'\n'"$(bin 4 3 0 1 0)"
 ok c 5 0 "$(bin 5 5 0 0 0)"$'\n'"   Doc-tests quasar"$'\n\n'"running 0 tests"$'\n'"$(res 0 0 0 0)"
 ok c 5 0 "$(printf '\e[1m     Running\e[0m tests/a.rs (x)\nrunning 5 tests\nrunning 1 test\n%s\n%s' "$(res 1 0 0 4)" "$(res 5 0 0 0)")"   # a test re-running its own binary
+own="     Running tests/engine_suite/main.rs (x)"$'\n'"engine-suite: tables checked; no engine targeted"
+ok c 5 0 "$own"$'\n'"$(bin 5 5 0 0 0)"                                 # the one binary without libtest
+contradiction c "$own"$'\n'"$(res 5 0 0 0)"                          # and it owes no result
 no c 0 0 "it executed zero tests" "$(bin 0 0 0 0 0)"
 contradiction c "$(bin 0 0 0 0 3122)"                                 # a filter that matches nothing
 contradiction c "$(bin 40 40 0 0 3082)"                               # -- --ignored
