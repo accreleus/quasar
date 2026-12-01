@@ -370,8 +370,6 @@ RUN git clone --depth 1 --branch "${GST_VERSION}" \
     && git apply /tmp/gstreamer-webrtc-stats-rtpsession-leak.patch \
     && git apply /tmp/vkh264enc-colour-description.patch \
     && git apply /tmp/vulkanav1enc-colour-description.patch \
-    && git apply /tmp/vkenc-kbit-1000.patch \
-    && ! grep -nw 1024 subprojects/gst-plugins-bad/ext/vulkan/vk*enc.c \
 # Upstream's docs/meson.build subdir_done() workaround (carried verbatim from
 # games-on-whales/gst-wayland-display's build recipe at the same pin) — with -Ddoc=disabled,
 # some subproject docs/meson.build files still probe for doc tooling before honoring the option;
