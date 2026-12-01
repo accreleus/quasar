@@ -2371,6 +2371,7 @@ mod tests {
             setpoint_kbps: Box::new(|| 0.0),
             capacity: crate::session::settings::WtCapacity::V2,
             audio_pacing: true,
+            keyed: false,
             retargets: true,
             start: Box::new(|| {}),
             owns: Box::new(|| false),

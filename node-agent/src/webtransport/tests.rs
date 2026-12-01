@@ -1734,6 +1734,7 @@ async fn governed_agent(stream: Stream) -> Agent {
                 setpoint_kbps: Box::new(|| 0.0),
                 capacity: crate::session::settings::WtCapacity::V2,
                 audio_pacing: true,
+                keyed: false,
                 retargets: true,
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
@@ -2277,6 +2278,7 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
                 setpoint_kbps: Box::new(|| 0.0),
                 capacity: crate::session::settings::WtCapacity::V2,
                 audio_pacing: true,
+                keyed: false,
                 retargets: true,
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
@@ -2357,6 +2359,61 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
     }
 }
 
+/// #1694: a connection takes the keyed sender on a standard codec, from its start; one that starts on
+/// PyroWave once its encoder is back on one, on the same connection.
+#[tokio::test]
+async fn a_connection_takes_the_keyed_sender_with_a_standard_codec() {
+    for pyrowave in [false, true] {
+        let keyed = |_: &gst::Element| {
+            Some(Rate {
+                capacity: crate::session::settings::WtCapacity::Legacy,
+                keyed: true,
+                ..rate(true)
+            })
+        };
+        let plan = audio::Plan::default();
+        let agent = agent_built(Stream::H264, Limits::default(), plan, "ball", keyed).await;
+        let media = agent.listener.registry().lock()[SESSION]
+            .media
+            .clone()
+            .unwrap();
+        let grant = PyroWaveGrant {
+            wanted: pyrowave,
+            target_kbps: 200_000,
+            floor_kbps: 100_000,
+            max_rtt_ms: 1_000,
+        };
+        media.grant_pyrowave(grant, (320, 192, 60), true);
+        let captured = Captured::default();
+        let _capture = capture_info(&captured);
+        let on = || {
+            let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+            logs.lines()
+                .filter(|l| l.contains("webtransport-keyed-sender"))
+                .map(|l| l.contains("on=true"))
+                .collect::<Vec<_>>()
+        };
+        let session = agent.connect().await;
+        let (mut send, mut recv) = session.open_bi().await.unwrap();
+        let hello = json!({"type": "hello", "wt_proto": 1, "token": TOKEN, "session_id": SESSION,
+                           "client": "browser", "pyrowave": pyrowave});
+        write_message(&mut send, &hello).await.unwrap();
+        let ack = read_message(&mut recv).await.unwrap();
+        assert_eq!(ack["video"]["codec"] == "pyrowave", pyrowave);
+        let ping = json!({"type": "ping", "id": 1, "tc": 0});
+        write_message(&mut send, &ping).await.unwrap();
+        assert_eq!(read_message(&mut recv).await.unwrap()["type"], "pong");
+        assert_eq!(on(), vec![true; usize::from(!pyrowave)], "at the start");
+        if pyrowave {
+            let fallback = json!({"type": "codec_fallback", "reason": "decode_error"});
+            write_message(&mut send, &fallback).await.unwrap();
+            let ack = read_message(&mut recv).await.unwrap();
+            assert_eq!(ack["video"]["codec"], "h264");
+            assert_eq!(on(), [true], "back on H.264");
+        }
+    }
+}
+
 /// #1040: the estimate is the video ABR's, and on WebRTC audio is a peer connection GCC
 /// never sees. A still screen with music: only audio flows, and feedback that reports it
 /// arriving later and later, as behind a queue, moves no estimate.
@@ -2378,6 +2435,7 @@ async fn audio_alone_never_moves_the_video_estimate() {
             setpoint_kbps: Box::new(|| 0.0),
             capacity: crate::session::settings::WtCapacity::V2,
             audio_pacing: true,
+            keyed: false,
             retargets: true,
             start: Box::new(|| {}),
             owns: Box::new(|| false),
@@ -2427,6 +2485,7 @@ fn rate(retargets: bool) -> Rate {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -2695,6 +2754,7 @@ fn the_silence_decay_is_never_fed_to_the_collapse_as_a_measured_link() {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -2745,6 +2805,7 @@ fn a_report_gives_the_abr_its_reading_before_its_estimate() {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -2773,6 +2834,7 @@ fn a_client_that_is_gone_neither_starts_nor_feeds_the_abr() {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(move || {
             started.fetch_add(1, SeqCst);
@@ -2840,6 +2902,7 @@ fn the_abr_is_fed_the_estimate_less_the_fec_share() {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -2877,6 +2940,7 @@ async fn lossy_session(retargets: bool) -> (Agent, Arc<crate::session::metrics::
                 setpoint_kbps: Box::new(|| 0.0),
                 capacity: crate::session::settings::WtCapacity::V2,
                 audio_pacing: true,
+                keyed: false,
                 retargets,
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
@@ -3132,6 +3196,7 @@ fn repairs_spend_only_what_the_estimate_leaves_above_the_abr_floor() {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -3197,6 +3262,7 @@ fn governed_by(
         setpoint_kbps: Box::new(move || f64::from(setpoint.lock().unwrap().0.setpoint_kbps())),
         capacity,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -3281,6 +3347,7 @@ fn governed_after_a_report(capacity: crate::session::settings::WtCapacity) -> (f
         setpoint_kbps: Box::new(move || f64::from(setpoint.lock().unwrap().setpoint_kbps())),
         capacity,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -3430,6 +3497,7 @@ fn a_pyrowave_frame_gets_no_repair_at_any_overhead() {
         setpoint_kbps: Box::new(|| 0.0),
         capacity: crate::session::settings::WtCapacity::V2,
         audio_pacing: true,
+        keyed: false,
         retargets: true,
         start: Box::new(|| {}),
         owns: Box::new(|| false),
@@ -5738,6 +5806,7 @@ async fn pyrowave_feedback_under_the_floor_for_1_s_steps_down_for_congestion() {
                 setpoint_kbps: Box::new(|| 0.0),
                 capacity: crate::session::settings::WtCapacity::V2,
                 audio_pacing: true,
+                keyed: false,
                 retargets: true,
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),

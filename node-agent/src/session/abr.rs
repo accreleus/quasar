@@ -492,7 +492,7 @@ impl Governor {
     /// so nothing else lowers it, and the queue it keeps standing holds the audio behind it
     /// (#1503, #1321: 10-16 % over, 1.8-4.8 s of queue on the AMD lab host). Never on a loss bound
     /// (a Wi-Fi burst's cut is not the link) nor on a delay spike the queue drains from, and only
-    /// where a bitrate write is free (`webtransport::Rate::audio_pacing`).
+    /// where a bitrate write is free (`webtransport::Rate::keyed`).
     pub fn set_queue_bound(&mut self, queue: bool) {
         self.queue_bound = queue;
     }

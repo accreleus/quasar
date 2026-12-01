@@ -57,6 +57,9 @@ const AT_FLOOR_MS: f64 = 30.0;
 /// `Estimator::legacy_queue`: off the floor this long. A 110 ms delay spike is off it for about
 /// 0.4 s.
 const QUEUE_STANDING: Duration = Duration::from_secs(1);
+/// The least time between two cuts of [`Estimator::held_back`] while one queue stands (a link that
+/// slows again), and between two [`Drain`]s.
+const WINDOW_CUT_GAP: Duration = Duration::from_secs(3);
 /// A video datagram that arrived this much before one sent ahead of it shows the report reordered;
 /// `REORDERING_REPORTS` such reports within `REORDERING` show the path keeps reordering. A count:
 /// half the reports at the 50 ms both clients send (§Feedback caps it at 100 ms). A burst (a Wi-Fi
@@ -810,6 +813,15 @@ pub(crate) struct Estimator {
     /// `webtransport::Rate::audio_pacing` (#1321): off, `legacy` is 0.6.4's sender
     /// ([`Self::legacy_queue`] is never true). No effect under v2.
     pub(crate) audio_pacing: bool,
+    /// #1694's sender for an encoder a bitrate write costs a keyframe (NVENC, VA), while
+    /// `webtransport::keyed_sender` says so ([`Self::set_sender`]): QUIC's window on the kept RTT
+    /// floor (`Governor::keep_floor`), [`Self::held_back`], and no setpoint following the queue down.
+    keyed: bool,
+    /// Since when every report had fresh video and found datagrams waiting on QUIC's window.
+    waiting_since: Option<Instant>,
+    window_cut: Option<Instant>,
+    /// [`Self::drain_due`], for `Governor::drain`.
+    pub(crate) drain: bool,
     /// Since when every video arrival came off the path floor (`Evidence::arrival`), whether
     /// that is `QUEUE_STANDING` at the last report, and whether it was since the estimate last
     /// left its delay bound with the path not reordering (`REORDERING_REPORTS`).
@@ -1049,6 +1061,10 @@ impl Estimator {
             evidence: Evidence::default(),
             legacy: false,
             audio_pacing: true,
+            keyed: false,
+            waiting_since: None,
+            window_cut: None,
+            drain: false,
             off_floor: None,
             queue_standing: false,
             queue_stood: false,
@@ -1089,7 +1105,66 @@ impl Estimator {
     /// [`Self::legacy_queue`] and the queue stands now: a setpoint over the estimate follows it
     /// down (`abr::Governor::set_queue_bound`).
     pub(crate) fn follows_queue(&self) -> bool {
-        self.legacy_queue() && self.queue_standing
+        self.legacy_queue() && self.queue_standing && !self.keyed
+    }
+
+    /// Legacy's audio pacing, and [`Self::keyed`]. Evidence from under another sender is forgotten.
+    pub(crate) fn set_sender(&mut self, audio_pacing: bool, keyed: bool) {
+        if (self.audio_pacing, self.keyed) != (audio_pacing, keyed) {
+            (self.audio_pacing, self.keyed) = (audio_pacing, keyed);
+            self.forget_queue();
+        }
+    }
+
+    /// Video still waits a round trip after [`Self::held_back`]'s cut: on a longer route, or a queue
+    /// the cut did not drain. The window finds out ([`Drain`]).
+    fn drain_due(&mut self, now: Instant, path: QuicPath) {
+        if self.off_floor.is_none() {
+            self.window_cut = None;
+        }
+        let cut = (self.window_cut).map(|at| now.saturating_duration_since(at));
+        self.drain = self.waiting_since.is_some() && cut.is_some_and(|since| since >= path.rtt);
+    }
+
+    /// It was a longer route: the window that held the sender back is not the link.
+    pub(crate) fn route_found(&mut self) {
+        (self.window_cut, self.waiting_since) = (None, None);
+    }
+
+    /// What the link carries, from a window that holds the sender back ([`Self::keyed`]): video
+    /// waited on it, and the link's queue stood, through the whole rate window (so the receive rate
+    /// is the link's) and what arrives is under what the encoder sends. The window bounds that queue,
+    /// so it neither grows (overuse) nor shows a receive rate under the send rate: with no other
+    /// evidence the encoder stayed over the link while the agent dropped its video (sim, 1.8 Mbit/s:
+    /// a setpoint of 6.7 Mbit/s and a freeze every 360 ms for 10 s).
+    fn held_back(&mut self, m: &Measured, now: Instant, path: QuicPath) -> Option<f64> {
+        self.waiting_since = (self.keyed && m.fresh && path.queued_bytes > BACKLOG_EMPTY as u64)
+            .then(|| self.waiting_since.unwrap_or(now));
+        let waited = self.lasted(self.waiting_since, now) && self.lasted(self.off_floor, now);
+        m.rate_kbps
+            .filter(|_| waited)
+            .zip(self.encoder_kbps)
+            .filter(|&(r, encoder)| r < LINK_LIMITED * encoder)
+            .map(|(r, _)| r)
+    }
+
+    /// A whole rate window since `since`.
+    fn lasted(&self, since: Option<Instant>, now: Instant) -> bool {
+        since.is_some_and(|at| {
+            now.saturating_duration_since(at) >= Duration::from_micros(RATE_WINDOW_US)
+        })
+    }
+
+    /// [`Self::held_back`] cut the estimate, its queue still stands and the encoder is still over
+    /// the estimate (a write takes up to a second): the estimate does not grow, and is the reading.
+    /// Only `WINDOW_CUT_GAP`: an encoder at the ABR's floor stays over it, and held the estimate at
+    /// 155 kbit/s for good on a clean route (sim).
+    fn cut_stands(&self, m: &Measured, now: Instant) -> bool {
+        self.window_cut
+            .is_some_and(|at| now.saturating_duration_since(at) < WINDOW_CUT_GAP)
+            && m.fresh
+            && self.lasted(self.off_floor, now)
+            && (self.encoder_kbps).is_some_and(|e| self.estimate_kbps < LINK_LIMITED * e)
     }
 
     /// A lossy run is on, or ended under `LOSS_WINDOW` ago: the keyframe the client asks for after
@@ -1515,6 +1590,7 @@ impl Estimator {
             .unwrap_or(self.ceiling_kbps);
         let mut cut_by = Vec::new();
 
+        let held_back = self.held_back(&m, now, path);
         match m.usage {
             Usage::Overusing => {
                 let reduce_every = path.rtt.clamp(REDUCE_MIN, REDUCE_MAX);
@@ -1533,6 +1609,7 @@ impl Estimator {
                 }
             }
             Usage::Underusing => {}
+            Usage::Normal if self.cut_stands(&m, now) => {}
             Usage::Normal => {
                 let mut grown = self.delay_kbps * growth;
                 if let Some(to) = recover {
@@ -1546,6 +1623,20 @@ impl Estimator {
                 self.delay_kbps = grown;
             }
         }
+
+        if let Some(r) = held_back.filter(|_| {
+            self.window_cut
+                .is_none_or(|at| now.saturating_duration_since(at) >= WINDOW_CUT_GAP)
+        }) {
+            self.window_cut = Some(now);
+            if BETA * r < self.delay_kbps {
+                self.last_decrease = Some(now);
+                self.delay_kbps = BETA * r;
+                cut_by.push("window");
+                self.stop_regrow("window cut");
+            }
+        }
+        self.drain_due(now, path);
 
         let excess = self.excess_loss();
         match excess {
@@ -1821,7 +1912,8 @@ impl Estimator {
                 .rate_kbps
                 .zip(m.sent_kbps)
                 .filter(|&(r, s)| m.fresh && !app_limited && r < LINK_LIMITED * s)
-                .map(|(r, _)| self.estimate_kbps.max(BETA * r)),
+                .map(|(r, _)| self.estimate_kbps.max(BETA * r))
+                .or(self.cut_stands(&m, now).then_some(self.estimate_kbps)),
         };
         let due = self.log_due(now)
             && (self.unlogged.is_some() || self.bound != self.logged.0 || self.measured.is_some());
@@ -1880,7 +1972,8 @@ impl Estimator {
         }
         let branch = match () {
             _ if self.bound != Bound::Delay => "off-not-delay-bound",
-            _ if self.queue_stood && self.queue_standing => "on",
+            _ if self.follows_queue() => "on",
+            _ if self.keyed && self.queue_stood => "pace-only",
             _ if self.queue_stood => "off-queue-not-standing",
             _ if self.reordered.len() >= REORDERING_REPORTS => "off-reordering",
             _ => "off-no-queue-stood",
@@ -2000,6 +2093,7 @@ impl Estimator {
     fn forget_queue(&mut self) {
         (self.off_floor, self.queue_floor) = (None, None);
         (self.queue_standing, self.queue_stood) = (false, false);
+        (self.waiting_since, self.window_cut, self.drain) = (None, None, false);
     }
 
     fn settle(&mut self) {
@@ -2736,6 +2830,14 @@ pub(crate) struct Window {
     probe: Arc<AtomicBool>,
     acks: Arc<AtomicU64>,
     legacy: Arc<AtomicBool>,
+    keep_floor: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
+    found: Arc<AtomicBool>,
+    draining: Option<Drain>,
+    /// When the last one began.
+    drained: Option<Instant>,
+    /// [`Governor::keep_floor`]'s floor.
+    kept: Option<Duration>,
     /// The rate it was last governed at, bit/s; 0 while Cubic has it.
     held: u64,
     srtt: Duration,
@@ -2746,6 +2848,25 @@ pub(crate) struct Window {
     /// Cubic's first window, which quinn also reads at a path change.
     first: u64,
 }
+
+/// A bounded drain (as BBR's min-RTT probe): the window at [`DRAIN_WINDOW`] of itself until a packet
+/// sent into it is acknowledged, two `WINDOW_CUT_GAP`s at most. A queue of this sender's own shrinks with what is in flight, whatever
+/// holds the window up (the ABR's floor, its minimum); a longer route, or another flow's queue, does
+/// not, and its round trip, fixed, is the kept floor from then on. Either way a lower sample takes it.
+#[derive(Clone, Copy)]
+struct Drain {
+    bytes: u64,
+    /// The smoothed RTT it began at.
+    rtt: Duration,
+    /// When what is in flight was `bytes`.
+    from: Option<Instant>,
+}
+
+/// A drain's window, and the share of the round trip it began at that a route keeps: 0.7 of an own
+/// queue's round trip is under it. At 0.5 a +200 ms route lost video to the stall guard 15 times over
+/// `SEEDS`, at 0.7 twice (sim).
+const DRAIN_WINDOW: f64 = 0.7;
+const DRAIN_ROUTE: f64 = 0.9;
 
 /// Builds a connection's [`Window`]; its handle is the connection's [`Governor`].
 pub(crate) struct WindowFactory(pub(crate) Governor);
@@ -2758,12 +2879,34 @@ pub(crate) struct Governor(
     Arc<AtomicBool>,
     Arc<AtomicU64>,
     Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
 );
 
 impl Governor {
     /// `QUASAR_WT_CAPACITY=legacy`: the window is sized on the smoothed RTT, as in 0.6.3.
     pub(crate) fn legacy(&self, legacy: bool) {
         self.3.store(legacy, Ordering::Relaxed);
+    }
+
+    /// `webtransport::keyed_sender`: the window is sized not on the smoothed RTT, which the link's
+    /// queue raises and with it the window (#1694 lab, 2 Mbit/s: 2-5 s of queue on NVENC and VA),
+    /// but on a floor that never rises but by [`Self::drain`].
+    pub(crate) fn keep_floor(&self, keep: bool) {
+        self.4.store(keep, Ordering::Relaxed);
+        self.5.store(false, Ordering::Relaxed);
+        self.6.store(false, Ordering::Relaxed);
+    }
+
+    /// [`Estimator::drain_due`]: a [`Drain`], if the round trip is longer than the window covers.
+    pub(crate) fn drain(&self) {
+        self.5.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a [`Drain`] found a longer route since the last call ([`Estimator::route_found`]).
+    pub(crate) fn route_found(&self) -> bool {
+        self.6.swap(false, Ordering::Relaxed)
     }
 
     pub(crate) fn probe(&self, due: bool) {
@@ -2826,11 +2969,13 @@ pub(crate) fn video_rates(
     estimator: &Estimator,
     pyrowave: bool,
 ) -> (Option<u64>, Option<u64>) {
-    if pyrowave || !governor.governs() || estimator.legacy && !estimator.legacy_queue() {
+    let paces = !estimator.legacy || estimator.legacy_queue();
+    if pyrowave || !governor.governs() || !paces && estimator.waiting_since.is_none() {
         return (None, None);
     }
     let room = (governor.kbps() as f64).min(estimator.estimate_kbps()) as u64;
-    (Some(room), estimator.found_link().then(|| governor.kbps()))
+    let pace = paces && estimator.found_link();
+    (Some(room), pace.then(|| governor.kbps()))
 }
 
 fn cubic(window: u64, now: Instant, mtu: u16) -> Box<dyn Controller> {
@@ -2849,6 +2994,12 @@ impl ControllerFactory for WindowFactory {
             probe: self.0 .1.clone(),
             acks: self.0 .2.clone(),
             legacy: self.0 .3.clone(),
+            keep_floor: self.0 .4.clone(),
+            drain: self.0 .5.clone(),
+            found: self.0 .6.clone(),
+            draining: None,
+            drained: None,
+            kept: None,
             held: 0,
             srtt: Duration::ZERO,
             min_rtt: Duration::ZERO,
@@ -2871,8 +3022,61 @@ impl Window {
         ((self.held as f64 / 8.0 * self.min_rtt.as_secs_f64()) as u64).max(self.first)
     }
 
+    /// A floor kept ([`Governor::keep_floor`]) never rises with the rolling one: 10 s of samples can
+    /// all be the sender's own queue, which nothing drains while the encoder sends what the link
+    /// carries, and a floor that followed it grew the window and the queue every 10 s.
     fn rtt_sample(&mut self, now: Instant, rtt: Duration, idle: bool) {
         self.min_rtt = self.floor.sample(now, rtt, idle);
+        let keep = self.keep_floor.load(Ordering::Relaxed);
+        self.kept = keep.then(|| self.kept.map_or(self.min_rtt, |kept| kept.min(rtt)));
+        let age = (self.drained).map(|at| now.saturating_duration_since(at));
+        self.draining = self
+            .draining
+            .filter(|_| keep && age < Some(WINDOW_CUT_GAP * 2));
+        let sent_drained = |from: Instant| now.saturating_duration_since(from) >= rtt;
+        if let Some(drain) = self.draining.filter(|d| d.from.is_some_and(sent_drained)) {
+            self.draining = None;
+            if rtt >= drain.rtt.mul_f64(DRAIN_ROUTE) {
+                self.kept = Some(rtt);
+                self.found.store(true, Ordering::Relaxed);
+            }
+        }
+        let covers = WINDOW_RTT_MIN
+            .max(self.kept.unwrap_or_default())
+            .mul_f64(WINDOW_GAIN);
+        let due = self.draining.is_none() && age.is_none_or(|age| age >= WINDOW_CUT_GAP);
+        if self.drain.swap(false, Ordering::Relaxed) && keep && due && self.srtt > covers {
+            self.drained = Some(now);
+            self.draining = Some(Drain {
+                bytes: ((DRAIN_WINDOW * self.sized(self.held as f64) as f64) as u64)
+                    .max(self.first),
+                rtt: self.srtt,
+                from: None,
+            });
+        }
+    }
+
+    /// The window has drained to [`Drain::bytes`].
+    fn drains(&mut self, now: Instant, in_flight: u64) {
+        if let Some(drain) = self.draining.as_mut().filter(|d| in_flight <= d.bytes) {
+            drain.from.get_or_insert(now);
+        }
+    }
+
+    /// The governed window at `bps`: on the RTT floor, not the smoothed RTT, which a queue at the
+    /// link inflates: the window never grows with a standing queue (#1503). Legacy sizes it on the
+    /// smoothed RTT, as 0.6.3, unless [`Governor::keep_floor`].
+    fn sized(&self, bps: f64) -> u64 {
+        let keep = self.keep_floor.load(Ordering::Relaxed);
+        if let Some(drain) = self.draining.filter(|_| keep) {
+            return drain.bytes;
+        }
+        let rtt = match self.legacy.load(Ordering::Relaxed) {
+            true => self.kept.filter(|_| keep),
+            false => Some(self.min_rtt),
+        };
+        let rtt = rtt.unwrap_or(self.srtt).max(WINDOW_RTT_MIN).as_secs_f64();
+        ((WINDOW_GAIN * bps / 8.0 * rtt) as u64).max(self.first)
     }
 
     /// Follows the governor: a release starts a new Cubic from `seed`.
@@ -2882,6 +3086,7 @@ impl Window {
             None if self.held != 0 => {
                 self.cubic = cubic(self.seed(), now, self.mtu);
                 self.held = 0;
+                self.draining = None;
             }
             None => {}
         }
@@ -2920,6 +3125,7 @@ impl Controller for Window {
         largest_packet_num_acked: Option<u64>,
     ) {
         self.sync(now);
+        self.drains(now, in_flight);
         self.cubic
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
@@ -2950,16 +3156,7 @@ impl Controller for Window {
             return u64::MAX;
         }
         match self.governing() {
-            Some(bps) => {
-                // The RTT floor, not the smoothed RTT, which a queue at the link inflates: the
-                // window never grows with a standing queue (#1503).
-                let rtt = match self.legacy.load(Ordering::Relaxed) {
-                    true => self.srtt,
-                    false => self.min_rtt,
-                };
-                let rtt = rtt.max(WINDOW_RTT_MIN).as_secs_f64();
-                ((WINDOW_GAIN * bps as f64 / 8.0 * rtt) as u64).max(self.first)
-            }
+            Some(bps) => self.sized(bps as f64),
             // Released since the last call that could rebuild Cubic.
             None if self.held != 0 => self.seed(),
             None => self.cubic.window(),
@@ -2973,6 +3170,12 @@ impl Controller for Window {
             probe: self.probe.clone(),
             acks: self.acks.clone(),
             legacy: self.legacy.clone(),
+            keep_floor: self.keep_floor.clone(),
+            drain: self.drain.clone(),
+            found: self.found.clone(),
+            draining: self.draining,
+            drained: self.drained,
+            kept: self.kept,
             held: self.held,
             srtt: self.srtt,
             min_rtt: self.min_rtt,

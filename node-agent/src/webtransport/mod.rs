@@ -126,6 +126,17 @@ pub(crate) fn capacity_legacy(capacity: crate::session::settings::WtCapacity, fe
     capacity == crate::session::settings::WtCapacity::Legacy || !fec
 }
 
+/// Whether a connection now on `codec` takes #1694's sender (`congestion::Estimator::set_sender`):
+/// only under `QUASAR_WT_CAPACITY=legacy` itself (v2 with no FEC takes legacy's sender as 0.6.4 had
+/// it), where the ABR can follow its cuts and QUIC's window carries what that encoder sends.
+pub(crate) fn keyed_sender(rate: &Rate, codec: &str) -> bool {
+    rate.capacity == crate::session::settings::WtCapacity::Legacy
+        && rate.audio_pacing
+        && rate.retargets
+        && rate.keyed
+        && codec != "pyrowave"
+}
+
 /// Where a client's rate estimate goes: the session's ABR, as `rtpgccbwe`'s estimate does on
 /// WebRTC (§Feedback: there is no second bitrate controller).
 pub(crate) struct Rate {
@@ -137,10 +148,11 @@ pub(crate) struct Rate {
     pub(crate) setpoint_kbps: Box<dyn Fn() -> f64 + Send + Sync>,
     /// `QUASAR_WT_CAPACITY`: v2, or 0.6.3's sender and reading (`legacy`).
     pub(crate) capacity: crate::session::settings::WtCapacity,
-    /// Legacy paces video and lets the setpoint follow a standing queue (#1321): on with
-    /// `QUASAR_WT_AUDIO_PACING`, and only where a bitrate write is free (no write gap): on NVENC
-    /// and VA each write costs a keyframe, so there legacy stays 0.6.4's sender.
+    /// `QUASAR_WT_AUDIO_PACING`: legacy paces video and keeps it out of the link's queue (#1321,
+    /// #1694); off, legacy is 0.6.4's sender.
     pub(crate) audio_pacing: bool,
+    /// A bitrate write costs the session's encoder a keyframe (NVENC, VA): [`keyed_sender`].
+    pub(crate) keyed: bool,
     /// False with the ABR off: the estimate is tracked and never written to the encoder,
     /// so nothing would pay for FEC.
     pub(crate) retargets: bool,
@@ -203,6 +215,8 @@ struct Control<'a> {
     /// The most FEC the loss called for since the hold began (`Self::feed`); 0 with no hold.
     hold_fec: f64,
     governor: congestion::Governor,
+    /// [`keyed_sender`] at the last [`Self::codec`].
+    keyed: bool,
 }
 
 impl<'a> Control<'a> {
@@ -224,9 +238,8 @@ impl<'a> Control<'a> {
         governor.legacy(legacy);
         let mut estimator = congestion::Estimator::new(rate.ceiling_kbps, now);
         estimator.legacy = legacy;
-        estimator.audio_pacing = rate.audio_pacing;
         estimator.probes = !legacy;
-        Self {
+        let mut control = Self {
             rate,
             estimator,
             log: congestion::SendLog::new(now),
@@ -237,7 +250,32 @@ impl<'a> Control<'a> {
             charged: 0.0,
             hold_fec: 0.0,
             governor,
+            keyed: false,
+        };
+        // Until `stream` names the codec, none that takes `keyed_sender`.
+        control.codec("pyrowave");
+        control
+    }
+
+    /// The connection is on `codec` from now: [`keyed_sender`], or else what that encoder had (an
+    /// encoder a write costs a keyframe: no audio pacing). Nothing of one outlives a change to the
+    /// other, nor does a window its estimate governed.
+    fn codec(&mut self, codec: &str) {
+        let keyed = keyed_sender(self.rate, codec);
+        if std::mem::replace(&mut self.keyed, keyed) != keyed {
+            tracing::info!(
+                token = "webtransport-keyed-sender",
+                on = keyed,
+                codec,
+                "WebTransport video's window on the lowest round trip: {keyed}"
+            );
+            self.governor.keep_floor(keyed);
+            if !keyed {
+                self.governor.release();
+            }
         }
+        self.estimator
+            .set_sender(self.rate.audio_pacing && (keyed || !self.rate.keyed), keyed);
     }
 
     fn feedback(&mut self, message: &Value, path: congestion::QuicPath, now: std::time::Instant) {
@@ -257,7 +295,13 @@ impl<'a> Control<'a> {
             }
         };
         self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+        if self.governor.route_found() {
+            self.estimator.route_found();
+        }
         let estimate = self.estimator.on_feedback(&fb, &mut self.log, now, path);
+        if self.estimator.drain {
+            self.governor.drain();
+        }
         // Before the estimate is fed: the encoder's share follows the level this loss sets.
         if let (Some(fec), Some(loss)) = (self.fec.as_mut(), self.estimator.loss()) {
             let was = fec.overhead();
@@ -2051,6 +2095,9 @@ async fn stream(
     let mut control = media
         .rate()
         .map(|rate| Control::new(rate, client.gone.clone(), fec, governor.clone()));
+    if let Some(control) = control.as_mut() {
+        control.codec(client.config.codec);
+    }
     let mut backlog = congestion::Backlog::default();
     let mut video = congestion::VideoQueue::default();
     // Re-armed while video is held: QUIC says nothing when its queue drains.
@@ -2349,6 +2396,9 @@ async fn stream(
                         pyrowave_frames.forget();
                     }
                     current = config.clone();
+                    if let Some(control) = control.as_mut() {
+                        control.codec(current.codec);
+                    }
                     pacing.queue.clear();
                     pyro = pyro_rate(media, &current, pyro);
                     let ack = hello_ack(&config, media.audio(), reason, fec, audio_red);
