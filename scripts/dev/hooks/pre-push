@@ -38,7 +38,8 @@ refs="$(cat)"
 # What the destination already has, asked now at the URL the push goes to; local tracking refs
 # can be stale. A commit is skipped only when one of these reaches it. If the remote cannot be
 # asked, only the shas git gave us count, and the scan covers more.
-have="$(git ls-remote "$2" 2>/dev/null | cut -f1)" || echo "pre-push: could not list $2; scanning more history" >&2
+# (The URL is never printed: it can carry credentials.)
+have="$(git ls-remote "$2" 2>/dev/null | cut -f1)" || echo "pre-push: could not list remote $1; scanning more history" >&2
 not=()
 for h in $have $(cut -d' ' -f4 <<<"$refs"); do
   git cat-file -e "$h^{commit}" 2>/dev/null && not+=("^$h")

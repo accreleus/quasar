@@ -21,8 +21,8 @@ for line in open(log, errors="replace"):
     except (ValueError, KeyError, TypeError):
         out.append((None, line))
         continue
-    if only and key[0] not in (only, None) and action not in ("output", "build-output"):
-        bad.append(f"a report for another package: {key[0]}")
+    if only and key[0] != only and action in ("run", "pass", "fail", "skip"):
+        bad.append(f"a report for another package: {key[0]}" if key[0] else "an event without a package")
     if action in ("output", "build-output"):
         out.append((key if key[1] else None, ev.get("Output", "")))
     elif key[1] and action == "run":

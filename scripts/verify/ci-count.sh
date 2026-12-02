@@ -86,14 +86,23 @@ case "$kind" in
   node) [ ! -e "$report" ] || counts="$(python3 -c '
 import sys, xml.etree.ElementTree as ET
 try:
-    root = ET.parse(sys.argv[1]).getroot()
+    root = ET.parse(sys.argv[1], ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))).getroot()
 except ET.ParseError:
     sys.exit(print("malformed"))
 cases = list(root.iter("testcase"))
 skipped = sum(1 for c in cases if c.find("skipped") is not None)
-# Elements only: a diagnostic, message or comment says nothing about what ran.
 failed = any(c.find("failure") is not None for c in cases)
-print("contradiction" if failed else f"{len(cases) - skipped} {skipped}")' "$report")" ;;
+# The runner'"'"'s own totals close the report, as its last eight comments: a parent test that
+# skipped the rest of its subtests shows only there. Comments anywhere else are test words.
+keys = ["tests", "suites", "pass", "fail", "cancelled", "skipped", "todo", "duration_ms"]
+tail = [(c.text or "").split() for c in list(root)[-8:] if c.tag is ET.Comment]
+tot = {w[0]: float(w[1]) for w in tail if len(w) == 2 and w[1].replace(".", "", 1).isdigit()}
+if failed or list(tot) != keys or tot["fail"] or tot["cancelled"]:
+    print("contradiction")
+elif tot["skipped"] + tot["todo"] != skipped or tot["pass"] < len(cases) - skipped:
+    print(f"disagree:it says pass {tot['"'"'pass'"'"']:.0f}, skipped {tot['"'"'skipped'"'"'] + tot['"'"'todo'"'"']:.0f}; its report has {len(cases) - skipped} run, {skipped} skipped")
+else:
+    print(f"{len(cases) - skipped} {skipped}")' "$report")" ;;
   engines) counts="$(plain | awk '
     $1 == "engine-suite" && $4 ~ /^(PASS|SKIP|KNOWN|FAIL)$/ { c[$4]++ }
     /^RESULT engine-suite: [0-9]+ passed, [0-9]+ skipped, [0-9]+ known, [0-9]+ failed/ { n++; p = $3; s = $5; k = $7; f = $9 }
@@ -105,6 +114,7 @@ esac
 [ "${pipe[1]}" -eq 0 ] || verdict FAIL "could not capture its output"
 [ "$counts" != contradiction ] || verdict FAIL "its test counts contradict themselves"
 [ "$counts" != malformed ] || verdict FAIL "its report is malformed"
+[ "${counts%%:*}" != disagree ] || verdict FAIL "the runner's own totals disagree with its report (${counts#disagree:})"
 [ "$executed" != '?' ] || verdict FAIL "could not count its tests"
 [ "$executed" -gt 0 ] || verdict FAIL "it executed zero tests"
 [ "$executed" -ge "$min" ] || verdict FAIL "executed $executed, under the floor of $min (ci-floors.txt)"

@@ -29,6 +29,7 @@ c    cargo          5 2
 cf   cargo-filtered 2 0
 v    vitest         5 1
 n    node           5 0
+np   node           1 0
 g    go             2 1
 e    engines        5 3
 f    file           5 0
@@ -93,7 +94,7 @@ no v '?' '?' "could not count its tests" "      Tests  2300 passed (2300)"
 contradiction v "" "$(vit true 2300 6 0 0)"
 contradiction v "" "$(vit true 7 6 1 0)"
 contradiction v "" "$(vit false 6 6 0 0)"
-junit() { # junit <testcases> <skipped> <tests in the summary> [inside the first testcase]
+junit() { # junit <testcases> <skipped> <tests in the summary> [inside the first testcase]: node's shape
   local i
   echo '<testsuites>'
   for ((i = 0; i < $1; i++)); do
@@ -102,10 +103,25 @@ junit() { # junit <testcases> <skipped> <tests in the summary> [inside the first
     [ "$i" -gt 0 ] || echo "    ${4:-}"
     echo '  </testcase>'
   done
-  printf '  <!-- tests %s -->\n</testsuites>\n' "$3"
+  printf '  <!-- %s -->\n' "tests $3" "suites 0" "pass $(($1 - $2))" "fail 0" "cancelled 0" "skipped $2" "todo 0" "duration_ms 7.5"
+  echo '</testsuites>'
 }
 ok n 6 0 "" "$(junit 6 0 6)"
 ok n 6 0 "" "$(junit 6 0 6 '<!-- tests 5 --><!-- checking <failure> XML --><!-- pass 3 -->')"   # a test's own words count for nothing
+# Node's own output for a parent test that runs one subtest, then skips the rest (t.skip): the
+# report has a passing child and no skipped case; only the runner's totals show the skip.
+parent='<testsuites>
+	<testcase name="flat" time="0.1" classname="test"/>
+	<testsuite name="parent" time="0.1" disabled="0" errors="0" tests="1" failures="0" skipped="0">
+		<testcase name="child" time="0.1" classname="test"/>
+	</testsuite>
+	<!-- tests exercised the fallback -->
+	<!-- tests 3 --><!-- suites 0 --><!-- pass 2 --><!-- fail 0 --><!-- cancelled 0 --><!-- skipped 1 --><!-- todo 0 --><!-- duration_ms 70.1 -->
+</testsuites>'
+no np '?' '?' "the runner's own totals disagree with its report (it says pass 2, skipped 1; its report has 2 run, 0 skipped)" "" "$parent"
+ok np 2 0 "" "${parent/skipped 1/skipped 0}"                                # an honest parent: pass counts it too
+contradiction n "" "$(junit 6 0 6 | grep -v duration_ms)"                  # no totals from the runner
+contradiction n "" "$(junit 6 0 6 | sed 's/fail 0/fail 1/')"
 no n '?' '?' "its report is malformed" "" "$(junit 6 0 6 | grep -v '</testcase>')"
 no n 0 0 "it executed zero tests" "# pass 55" "$(junit 0 0 0)"
 no n 5 1 "skipped 1, over the ceiling of 0" "" "$(junit 6 1 6)"
@@ -167,6 +183,7 @@ gostub() { stub "$bin/go" 'case "$*" in
   *"-run ^\$"*) ;;                              # the pre-build: no test runs
   *) p="${*: -1}" R="${R:-pass}"
      [ "$R" != other ] || { p=elsewhere R=pass; }
+     [ "$R" != nameless ] || { printf "{\"Action\":\"run\",\"Test\":\"T\"}\n{\"Action\":\"pass\",\"Test\":\"T\"}\n{\"Action\":\"pass\"}\n"; exit 0; }
      [ "$R" = skip ] && { printf "{\"Action\":\"skip\",\"Package\":\"%s\"}\n" "$p"; exit 0; }
      [ "$R" = none ] || printf "{\"Action\":\"run\",\"Package\":\"%s\",\"Test\":\"T\"}\n{\"Action\":\"%s\",\"Package\":\"%s\",\"Test\":\"T\"}\n" "$p" "$R" "$p"
      printf "{\"Action\":\"%s\",\"Package\":\"%s\"}\n" "${R/none/pass}" "$p"; [ "$R" != fail ] ;;
@@ -179,6 +196,8 @@ expect 1 "go-test-parallel: FAILED packages:" gtp R=fail
 expect 1 "package x/control-plane/a ran no tests" gtp R=none
 expect 1 "package x/control-plane/a ran no tests" gtp R=skip               # [no test files] under other flags
 expect 1 "a report for another package: elsewhere" gtp R=other
+expect 2 "go-test-parallel: GOFLAGS carries a flag not allowed here: -skip=^TestOne$" env GOFLAGS="-mod=mod -skip=^TestOne$" PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d bash "$gtp/scripts/verify/go-test-parallel.sh"
+expect 1 "an event without a package" gtp R=nameless
 for flag in -count=2 -test.count=2 -tags=integration -shuffle=on -run; do
   expect 2 "go-test-parallel: go test flag not allowed here: ${flag%%=*}" env PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d bash "$gtp/scripts/verify/go-test-parallel.sh" "$flag"
 done

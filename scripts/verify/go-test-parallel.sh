@@ -34,6 +34,14 @@ while [ "${#check[@]}" -gt 0 ]; do
     *) echo "go-test-parallel: go test flag not allowed here: ${check[0]} (allowed: -count=1, -v, -run <regexp>)" >&2; exit 2 ;;
   esac
 done
+# GOFLAGS reaches every go test too: the same flags, and only the build flags that pick no tests.
+read -ra check <<<"${GOFLAGS:-}"
+for flag in ${check[@]+"${check[@]}"}; do
+  case "$flag" in
+    -count=1|-v|-run=?*|-mod=*|-modcacherw|-buildvcs=*|-trimpath) ;;
+    *) echo "go-test-parallel: GOFLAGS carries a flag not allowed here: $flag" >&2; exit 2 ;;
+  esac
+done
 for tool in psql flock go python3; do
   command -v "$tool" >/dev/null || { echo "go-test-parallel: $tool is required" >&2; exit 2; }
 done
