@@ -47,7 +47,7 @@ const matches = (sel, classes) => {
 };
 
 /** A world holding the fake clock, the fake page's state and the fake API's record. */
-function world({ wins = windows(50), session = {}, failScreenshotAt = null, webtransport = true, noBench = false, refuse = false, noFrame = false, noSurface = false, revealed = false, stopFails = false, closeFails = false, noUrl = false, url = null, stats = { frames: 100, decoded: 100 }, videoRate = 60, hiddenBetween = null, skew = 0, extraFrames = null, loader = null, onPlay = null, bare = false, hooksDir = null, lockOnClick = true, hud = false, layerStays = false, lockDelayMs = 0, swallowMoves = false, layerAfterMs = 0, noLayer = false, keyUpFails = null, swallowKeyUp = null, fallbackDelayMs = 3000, fallbackReason = "stream_lost", noFallback = false, webBuild = undefined } = {}) {
+function world({ wins = windows(50), session = {}, failScreenshotAt = null, webtransport = true, noBench = false, refuse = false, noFrame = false, noSurface = false, revealed = false, stopFails = false, closeFails = false, noUrl = false, url = null, stats = { frames: 100, decoded: 100 }, videoRate = 60, hiddenBetween = null, skew = 0, extraFrames = null, loader = null, onPlay = null, bare = false, hooksDir = null, lockOnClick = true, hud = false, layerStays = false, lockDelayMs = 0, swallowMoves = false, layerAfterMs = 0, noLayer = false, keyUpFails = null, swallowKeyUp = null, fallbackDelayMs = 3000, fallbackReason = "stream_lost", noFallback = false, webBuild = undefined, dump = null } = {}) {
   const w = { cdp: [], listeners: {}, locked: false, lastX: null, lastY: null, videoStart: T0, hooksDir, faultSeenAt: null, t: T0, stopped: [], live: [], url: "about:blank", ls: new Map(), shots: 0, failScreenshotAt, calls: [], gone: new Set(), secrets: new Set(), handlers: {}, opened: [], closed: [], clicks: [], gotos: [], playAt: null, stageClicks: 0, layerClicks: 0, hudOpen: false, hudClicks: 0, lockAt: 0, noSurface };
   // The page's "Click to play" layer (SessionPage.tsx): raised some time after Play and removed by the FIRST click on it, whether or not that click
   // took the lock (handleClickToPlay); a click before it only opens the HUD shelf.
@@ -82,7 +82,7 @@ function world({ wins = windows(50), session = {}, failScreenshotAt = null, webt
     },
   };
   w.rows = rows;
-  const qbench = { ...(webBuild === undefined ? {} : { build: () => (typeof webBuild === "function" ? webBuild() : webBuild) }), pressKey: () => true, dump: () => ({ frames: noFrame ? [] : extraFrames ?? frames(wins.length), windows: noFrame ? [] : wins }), stats: () => (noFrame ? { frames: 0, decoded: 0 } : stats) };
+  const qbench = { ...(webBuild === undefined ? {} : { build: () => (typeof webBuild === "function" ? webBuild() : webBuild) }), pressKey: () => true, dump: dump ? (since) => dump(w, since) : () => ({ frames: noFrame ? [] : extraFrames ?? frames(wins.length), windows: noFrame ? [] : wins }), stats: () => (noFrame ? { frames: 0, decoded: 0 } : stats) };
   // A chainable fake locator: its element is enabled, and clicking "Play now" starts the session.
   const loc = (desc) => ({
     first: () => loc(desc),
@@ -2971,4 +2971,35 @@ test("#1343 r2 N1: probe().surface requires a non-hidden element with positive b
   assert.equal((await probeWith([{ tagName: "VIDEO", videoWidth: 1920, hidden: true, getBoundingClientRect: () => ({ width: 800, height: 600 }) }])).surface, false, "hidden video is not visible");
   assert.equal((await probeWith([{ tagName: "CANVAS", hidden: false, getBoundingClientRect: () => ({ width: 800, height: 600 }) }])).surface, true);
   assert.equal((await probeWith([{ tagName: "VIDEO", videoWidth: 1920, hidden: false, getBoundingClientRect: () => ({ width: 800, height: 600 }) }])).surface, true);
+});
+
+test("stream-hold drains only what the page recorded since the last drain, and the drains add up to one full dump", async () => {
+  const CAP = 5000;
+  const grabs = [];
+  // A page that records one window and 60 frames a second, keeps the last CAP frames, and resumes from a cursor of counts as web/src/bench/benchController.ts does.
+  const dump = (w, since) => {
+    const secs = Math.floor((w.t - T0) / 1000);
+    const total = secs * 60;
+    const nFrames = typeof since?.frames === "number" && since.frames <= total ? total - since.frames : total;
+    const nWindows = typeof since?.windows === "number" && since.windows <= secs ? secs - since.windows : secs;
+    const out = {
+      frames: Array.from({ length: Math.min(nFrames, CAP) }, (_, k) => ({ present_ms: T0 + Math.round((total - Math.min(nFrames, CAP) + k) * (1000 / 60)), decoded: true })),
+      windows: windows(secs).slice(secs - nWindows),
+      next: { frames: total, windows: secs },
+    };
+    grabs.push({ frames: out.frames.length, windows: out.windows.length });
+    return out;
+  };
+  const holdS = 1200;
+  const w = world({ dump });
+  const { dir } = await run(w, PLAN({ hold_s: holdS }));
+  const held = JSON.parse(read(dir, "01-stream-hold/bench-windows.json")).windows;
+  assert.deepEqual(held, windows(held.length), "the drains reassemble every window, in order, none twice");
+  assert.ok(held.length >= holdS, `${held.length} windows`);
+  assert.ok(grabs.length > holdS / 10 - 2, `${grabs.length} drains`);
+  const worst = grabs.reduce((m, g) => ({ frames: Math.max(m.frames, g.frames), windows: Math.max(m.windows, g.windows) }), { frames: 0, windows: 0 });
+  assert.ok(worst.windows <= 12 && worst.frames <= 12 * 60, `a drain carried ${JSON.stringify(worst)} after ${holdS} s of hold`);
+  const frameRows = JSON.parse(read(dir, "01-stream-hold/bench-frames.json")).frames;
+  assert.equal(new Set(frameRows.map((f) => f.present_ms)).size, frameRows.length, "no frame twice");
+  assert.ok(frameRows.length >= (holdS - 12) * 60, `${frameRows.length} frames kept`);
 });
