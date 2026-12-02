@@ -13,8 +13,8 @@
 # checked-out branch carries: reviewing an untrusted branch and then pushing
 # executes that branch's copy of this file, and of leak-scan.sh, as you. A
 # checkout must not be able to change which code your own git runs. That is also
-# why this runs the leak scan copied beside it, on the commits being pushed, and
-# reads nothing from the worktree.
+# why this runs the leak scan copied beside it, on every commit being pushed (each one
+# the remote does not have yet), and reads nothing from the worktree.
 #
 # This is a local convenience that fails fast, at the last moment where the
 # mistake is still free. .github/workflows/leak-scan.yml runs the scan again on
@@ -33,17 +33,23 @@ result="$(cat "$(git rev-parse --git-dir)/quasar-ci-result" 2>/dev/null || true)
 index="$(mktemp -u)"
 trap 'rm -f "$index"' EXIT
 
+remote="$1"
 # git gives one line per ref: <local ref> <local sha> <remote ref> <remote sha>.
 while read -r _ sha ref _; do
   case "$sha" in *[!0]*) ;; *) continue ;; esac # a deletion
   commit="$(git rev-parse --verify "$sha^{commit}")"
-  rm -f "$index"
-  GIT_INDEX_FILE="$index" git read-tree "$commit"
-  if ! GIT_INDEX_FILE="$index" "$scan" --staged </dev/null; then
-    echo >&2
-    echo "pre-push: refusing to push $ref — see the fingerprints above." >&2
-    exit 1
-  fi
+  # Every commit the push publishes, not only the tip: a fingerprint added and removed again
+  # is still in history. (To a remote with no refs yet, that is the whole history.)
+  new="$(git rev-list "$commit" --not --remotes="$remote")"
+  for c in $new; do
+    rm -f "$index"
+    GIT_INDEX_FILE="$index" git read-tree "$c"
+    if ! GIT_INDEX_FILE="$index" "$scan" --staged </dev/null >/dev/null; then
+      echo >&2
+      echo "pre-push: refusing to push $ref: commit ${c:0:12} carries the fingerprints above." >&2
+      exit 1
+    fi
+  done
   # Advice only: work in progress is pushed daily.
   case "$result" in
     "RESULT status=ok target=ci head=$commit tree=clean "*) echo "pre-push: make ci is green for ${commit:0:12}: $result" >&2 ;;

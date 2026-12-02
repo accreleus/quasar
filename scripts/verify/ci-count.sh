@@ -71,6 +71,7 @@ cargo() { # every binary cargo runs has one result, for as many tests as it anno
     }
     END { done(); if (!n) exit; if (bad) print "contradiction"; else print e, s }'
 }
+counts=""
 case "$kind" in
   cargo) counts="$(cargo 0)" ;;
   cargo-filtered) counts="$(cargo 1)" ;;
@@ -82,13 +83,17 @@ case "$kind" in
     const all = Object.values(c).reduce((a, b) => a + b, 0), passed = c.passed || 0;
     const agree = r.success && !c.failed && all === r.numTotalTests && passed === r.numPassedTests;
     console.log(agree ? `${passed} ${all - passed}` : "contradiction");' "$report")" ;;
-  node)
-    n="$(grep -cE '^[[:space:]]*<testcase ' "$report")"
-    s="$(grep -cE '^[[:space:]]*<skipped' "$report")"
-    if [ ! -s "$report" ]; then counts=""
-    elif grep -q '<failure' "$report" || [ "$(sed -nE 's/^[[:space:]]*<!-- tests ([0-9]+) -->$/\1/p' "$report")" != "$n" ]; then counts=contradiction
-    else counts="$((n - s)) $s"; fi
-    ;;
+  node) [ ! -e "$report" ] || counts="$(python3 -c '
+import sys, xml.etree.ElementTree as ET
+try:
+    root = ET.parse(sys.argv[1], ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))).getroot()
+except ET.ParseError:
+    sys.exit(print("malformed"))
+cases = list(root.iter("testcase"))
+skipped = sum(1 for c in cases if c.find("skipped") is not None)
+said = [e.text.split()[1:] for e in root.iter(ET.Comment) if (e.text or "").split()[:1] == ["tests"]]
+agree = said == [[str(len(cases))]] and not any(c.find("failure") is not None for c in cases)
+print(f"{len(cases) - skipped} {skipped}" if agree else "contradiction")' "$report")" ;;
   engines) counts="$(plain | awk '
     $1 == "engine-suite" && $4 ~ /^(PASS|SKIP|KNOWN|FAIL)$/ { c[$4]++ }
     /^RESULT engine-suite: [0-9]+ passed, [0-9]+ skipped, [0-9]+ known, [0-9]+ failed/ { n++; p = $3; s = $5; k = $7; f = $9 }
@@ -99,6 +104,7 @@ esac
 [ "$rc" -eq 0 ] || verdict FAIL "the command failed"
 [ "${pipe[1]}" -eq 0 ] || verdict FAIL "could not capture its output"
 [ "$counts" != contradiction ] || verdict FAIL "its test counts contradict themselves"
+[ "$counts" != malformed ] || verdict FAIL "its report is malformed"
 [ "$executed" != '?' ] || verdict FAIL "could not count its tests"
 [ "$executed" -gt 0 ] || verdict FAIL "it executed zero tests"
 [ "$executed" -ge "$min" ] || verdict FAIL "executed $executed, under the floor of $min (ci-floors.txt)"

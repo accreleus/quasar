@@ -121,7 +121,13 @@ result failed HEAD clean; expect 0 "WARNING: make ci is not green for" push work
 git tag -a -m v v1; result ok HEAD clean; expect 0 "make ci is green for" push v1
 git push -q origin other; expect 0 "deleted" push :other
 git switch -q other; plant f.txt "$home"; git commit -qnm leak; git switch -q work
-expect 1 "pre-push: refusing to push refs/heads/other" push other                    # from a clean branch
-expect 1 "pre-push: refusing to push refs/heads/other" push work other               # any of them
+leak="$(git rev-parse other | cut -c1-12)"
+expect 1 "pre-push: refusing to push refs/heads/other: commit $leak carries" push other   # from a clean branch
+expect 1 "pre-push: refusing to push refs/heads/other: commit $leak carries" push work other  # any of them
+git switch -q other; git rm -q f.txt; git commit -qm "clean again"; git switch -q work
+expect 1 "pre-push: refusing to push refs/heads/other: commit $leak carries" push other   # history, not the tip
 git switch -q other; expect 0 "make ci is green" push work                           # from a leaking one
+git push -q --no-verify origin other; git switch -q -c later other; plant h.txt h; git commit -qm three
+expect 0 "make ci has no result for $(sha HEAD | cut -c1-12)" push later              # what the remote has is not scanned again
+git switch -q work
 echo "hooks test: ok ($cases cases)"

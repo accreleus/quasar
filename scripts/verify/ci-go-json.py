@@ -5,7 +5,7 @@
 
 Writes "<executed> <skipped>" (subtests included), or fails when the events contradict
 themselves: a result without a start, a start without a result, a passing package with a
-failed test, no package result. Prints package output and the output of every test that did
+failed test, no package result, a package with test files that ran no test. Prints package output and the output of every test that did
 not pass or skip. A line that is not an event, such as a compiler's, is printed as it is.
 """
 import json
@@ -37,6 +37,8 @@ for (pkg, test), result in tests.items():
         bad.append(f"{test} disagrees with the result of {pkg}")
 if not packages:
     bad.append("no package has a result")
+ran = {pkg for pkg, _ in tests}
+bad += [f"package {p} ran no tests" for p, r in packages.items() if r != "skip" and p not in ran]
 for key, text in out:
     if (key is None or tests.get(key) not in ("pass", "skip")) and text != "PASS\n":
         sys.stdout.write(text)

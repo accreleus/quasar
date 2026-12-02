@@ -24,6 +24,9 @@ set -euo pipefail
 jobs="$(nproc)"
 if [ "${1:-}" = -j ]; then jobs="$2"; shift 2; fi
 : "${TEST_DATABASE_URL:?TEST_DATABASE_URL must name the Postgres server to create the test databases on}"
+for a in "$@"; do
+  case "$a" in -count=1) ;; -count|-count=*) echo "go-test-parallel: only -count=1 is supported: each test must report once" >&2; exit 2 ;; esac
+done
 for tool in psql flock go python3; do
   command -v "$tool" >/dev/null || { echo "go-test-parallel: $tool is required" >&2; exit 2; }
 done

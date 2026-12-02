@@ -93,13 +93,20 @@ no v '?' '?' "could not count its tests" "      Tests  2300 passed (2300)"
 contradiction v "" "$(vit true 2300 6 0 0)"
 contradiction v "" "$(vit true 7 6 1 0)"
 contradiction v "" "$(vit false 6 6 0 0)"
-junit() { # junit <testcases> <skipped> <tests in the summary> [more]
+junit() { # junit <testcases> <skipped> <tests in the summary> [inside the first testcase]
   local i
-  for ((i = 0; i < $1; i++)); do echo '  <testcase name="t" time="0.1">'; done
-  for ((i = 0; i < $2; i++)); do echo '    <skipped type="skipped"/>'; done
-  printf '  <!-- tests %s -->\n%s\n' "$3" "${4:-}"
+  echo '<testsuites>'
+  for ((i = 0; i < $1; i++)); do
+    echo '  <testcase name="t" time="0.1">'
+    [ "$i" -ge "$2" ] || echo '    <skipped type="skipped"/>'
+    [ "$i" -gt 0 ] || echo "    ${4:-}"
+    echo '  </testcase>'
+  done
+  printf '  <!-- tests %s -->\n</testsuites>\n' "$3"
 }
 ok n 6 0 "" "$(junit 6 0 6)"
+ok n 6 0 "" "$(junit 6 0 6 '<!-- checking <failure> XML -->')"    # a test's own words are no failure
+no n '?' '?' "its report is malformed" "" "$(junit 6 0 6 | grep -v '</testcase>')"
 no n 0 0 "it executed zero tests" "# pass 55" "$(junit 0 0 0)"
 no n 5 1 "skipped 1, over the ceiling of 0" "" "$(junit 6 1 6)"
 no n '?' '?' "could not count its tests" "# pass 55"
@@ -130,7 +137,8 @@ contradiction g "$(ev run A; run B pass; run C pass; ev pass)"        # a start 
 contradiction g "$(run A pass; run A pass; ev pass)"                  # started twice
 contradiction g "$(run A fail; run B pass; ev pass)"                  # a failed test in a passing package
 contradiction g "$(run A pass; run B pass)"                           # no package result
-no g 0 0 "it executed zero tests" "$(ev output '' 'testing: warning: no tests to run\n'; ev pass)"
+expect 1 "ci-go-json: contradiction: package p ran no tests" tell g 0 "$(ev output '' 'testing: warning: no tests to run\n'; ev pass)"
+ok g 2 0 "$(run A pass; run B pass; ev pass; printf '{"Action":"skip","Package":"q"}\n')"   # a package with no test files
 { run A pass; ev output A 'a log\n'; run C fail; ev output C 'c log\n'; ev fail; echo 'not json'; } > "$work/go.json"
 [ "$(python3 "$v/ci-go-json.py" "$work/go.json" "$work/go.counts")" = $'c log\nnot json' ] || fail "ci-go-json.py: wrong text"
 expect 1 "ci-floors.txt has no single well-formed row for unknown" count unknown true
@@ -155,13 +163,17 @@ stub "$bin/psql" 'exit 0'
 gostub() { stub "$bin/go" 'case "$*" in
   list*) printf "1 0 x/control-plane/%s\n" a b ;;
   *-run*) ;;
-  *) echo "{\"Action\":\"run\",\"Package\":\"p\",\"Test\":\"T\"}"; echo "{\"Action\":\"${R:=pass}\",\"Package\":\"p\",\"Test\":\"T\"}"; echo "{\"Action\":\"$R\",\"Package\":\"p\"}"; [ "$R" = pass ] ;;
+  *) p="${*: -1}" R="${R:-pass}"
+     [ "$R" = none ] || printf "{\"Action\":\"run\",\"Package\":\"%s\",\"Test\":\"T\"}\n{\"Action\":\"%s\",\"Package\":\"%s\",\"Test\":\"T\"}\n" "$p" "$R" "$p"
+     printf "{\"Action\":\"%s\",\"Package\":\"%s\"}\n" "${R/none/pass}" "$p"; [ "$R" != fail ] ;;
 esac'; }
 gostub
 gtp() { env "$@" PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d CI_REPORT="$gtp/report" bash "$gtp/scripts/verify/go-test-parallel.sh" -j 2; }
 expect 0 "go-test-parallel: tests: 2 executed, 0 skipped" gtp
 [ "$(cat "$gtp/report")" = "2 0" ] || fail "go report: $(cat "$gtp/report")"
 expect 1 "go-test-parallel: FAILED packages:" gtp R=fail
+expect 1 "package x/control-plane/a ran no tests" gtp R=none
+expect 2 "go-test-parallel: only -count=1 is supported" env PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d bash "$gtp/scripts/verify/go-test-parallel.sh" -count=2
 stub "$bin/flock" 'kill -9 $PPID'
 expect 1 "go-test-parallel: did not finish exactly once:" gtp R=fail
 expect 1 "go-test-parallel: did not finish exactly once:" gtp
@@ -270,6 +282,14 @@ git -C "$r/protocol" reset -q --hard HEAD~1
 local_ci 0 "tree=clean"
 gate "$good; echo b >> '$r/protocol/openapi.yaml'"
 local_ci 1 "reason=tree-changed-during-the-run"; git -C "$r/protocol" checkout -q .
+# A copy of the submodule's files is refused; nothing goes into the repository's objects.
+gate "$good"
+mv "$r/protocol" "$work/protocol"; mkdir "$r/protocol"; cp "$work/protocol/openapi.yaml" "$r/protocol/"
+local_ci 1 "reason=protocol-has-files-but-is-not-a-git-checkout"
+rm -r "$r/protocol"; mv "$work/protocol" "$r/protocol"
+loose="$(git -C "$r" count-objects)"; echo "unique $RANDOM$RANDOM" > "$r/never-stored"
+local_ci 0 "tree=dirty"; rm "$r/never-stored"
+[ "$(git -C "$r" count-objects)" = "$loose" ] || fail "make ci wrote objects: $loose -> $(git -C "$r" count-objects)"
 gate "$good"; mkdir -p "$r/node-agent"; echo x > "$r/node-agent/x.rs"; say
 local_ci 0 "scope=go,rust,live gates=3"
 git -C "$r" rm -q node-agent/x.rs; say
@@ -285,11 +305,20 @@ for _ in $(seq 100); do [ -e "$work/started" ] && break; sleep 0.1; done
 expect 1 "reason=another-make-ci-is-running-in-this-worktree" timeout 20 bash "$r/scripts/verify/ci-local.sh"
 [ ! -e "$r/.git/quasar-ci-result" ] || fail "the refused run wrote a result"
 touch "$work/go"; wait "$pid" || fail "the first run: $(cat "$work/first")"
-gate "echo \$\$ > '$work/pid'; exec sleep 30"
+# Stopped, the run stops its gate; killed outright, it leaves the gate holding both locks.
+gate "[ \$1 = areas ] || echo \$\$ > '$work/pid'; [ \$1 = areas ] || exec sleep 30"
 bash "$r/scripts/verify/ci-local.sh" > "$work/killed" 2>&1 & pid=$!
 for _ in $(seq 100); do [ -s "$work/pid" ] && break; sleep 0.1; done
-kill -TERM "$pid"; kill -TERM "$(cat "$work/pid")"; wait "$pid" && fail "a killed run exited 0"
-grep -q '^RESULT status=failed .*reason=interrupted$' "$work/killed" || fail "killed: $(cat "$work/killed")"
+kill -TERM "$pid"; wait "$pid" && fail "a stopped run exited 0"
+grep -q '^RESULT status=failed .*reason=interrupted$' "$work/killed" || fail "stopped: $(cat "$work/killed")"
+sleep 0.5; ! kill -0 "$(cat "$work/pid")" 2>/dev/null || fail "the gate outlived the run that was stopped"
+rm "$work/pid"
+bash "$r/scripts/verify/ci-local.sh" > "$work/killed" 2>&1 & pid=$!
+for _ in $(seq 100); do [ -s "$work/pid" ] && break; sleep 0.1; done
+kill -KILL "$pid"; wait "$pid" 2>/dev/null || true
+expect 1 "reason=another-make-ci-is-running-in-this-worktree" timeout 20 bash "$r/scripts/verify/ci-local.sh"
+expect 1 "" flock -n "$QUASAR_GATE_LOCK" true
+kill "$(cat "$work/pid")"
 gate "$good"
 printf 'gate areas always - ci.yml:changes\ngate live always a ci.yml:go' > "$r/scripts/verify/ci-jobs.txt"
 local_ci 0 "gates=2"                                            # no newline at the end of the map

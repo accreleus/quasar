@@ -22,14 +22,15 @@
 set -uo pipefail   # not -e: every gate runs, then the verdict
 
 status=failed reason=interrupted head=unknown tree=unknown scope=unknown base_at=-
-passed=0 failed=0 executed=0 skipped=0 result_file="" index=""
+passed=0 failed=0 executed=0 skipped=0 result_file="" index="" objects="" gate=""
 # shellcheck disable=SC2329  # invoked by the trap below
 finish() {
   local line="RESULT status=$status target=ci head=$head tree=$tree base=$base_at scope=$scope gates=$((passed + failed)) failed=$failed executed=$executed skipped=$skipped${reason:+ reason=$reason}"
   if [ -n "$result_file" ] && ! echo "$line" > "$result_file"; then
     line="RESULT status=failed target=ci head=$head reason=cannot-write-$result_file" status=failed
   fi
-  [ -z "$index" ] || rm -f "$index"
+  [ -z "$gate" ] || kill -TERM -- "-$gate" 2>/dev/null   # its whole process group
+  [ -z "$index" ] || rm -rf "$index" "$objects"
   echo "$line"
   [ "$status" = ok ] && exit 0
   exit 1
@@ -40,7 +41,7 @@ trap 'exit 143' TERM HUP
 die() { echo "ci-local: $1" >&2; reason="${1// /-}"; exit 1; }
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || die "no repository root"
-for t in git flock awk sed sort; do command -v "$t" >/dev/null || die "missing tool: $t"; done
+for t in git flock setsid awk sed sort; do command -v "$t" >/dev/null || die "missing tool: $t"; done
 [ -s scripts/verify/ci-jobs.txt ] || die "no scripts/verify/ci-jobs.txt"
 gitdir="$(git rev-parse --absolute-git-dir)" || die "not a git checkout"
 lock="${QUASAR_GATE_LOCK:-/tmp/quasar-heavy-gate.lock}"
@@ -53,18 +54,30 @@ rm -f "$gitdir/quasar-ci-result" && result_file="$gitdir/quasar-ci-result" || di
 rm -rf "$logs" "$counts" && mkdir -p "$logs" "$counts" || die "cannot make $logs and $counts"
 
 # One line per repository (this one, then each initialized submodule): path, HEAD, and the tree
-# of everything in it now but ignored files, whatever the index and the git config say.
+# of everything in it now but ignored files, whatever the index and the git config say. It is
+# taken at the start and the end of the run, so an edit undone in between is not seen. The
+# objects it writes go to a throwaway directory, not the repository's.
 submodules="$([ ! -f .gitmodules ] || git config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2)"
-index="$(mktemp -u)"
+for sub in $submodules; do
+  # A copy of a submodule's files with no checkout behind it could hold any edit.
+  [ -e "$sub/.git" ] || [ -z "$(ls -A "$sub" 2>/dev/null)" ] ||
+    die "$sub has files but is not a git checkout: git submodule update --init $sub, or empty it"
+done
+index="$(mktemp -u)" objects="$(mktemp -d)" || die "mktemp failed"
+in_scratch() { # in_scratch <dir> <git args...>: git, writing objects to the throwaway directory
+  local dir="$1" real; shift
+  real="$(git -C "$dir" rev-parse --path-format=absolute --git-path objects)" &&
+    GIT_OBJECT_DIRECTORY="$objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$real" git -C "$dir" "$@"
+}
 snapshot() {
   local dir at now sub others=()
   for sub in $submodules; do others+=(":(exclude)$sub"); done
   for dir in . $submodules; do
     [ "$dir" = . ] || [ -e "$dir/.git" ] || continue
     rm -f "$index"
-    GIT_INDEX_FILE="$index" git -C "$dir" read-tree HEAD &&
-      GIT_INDEX_FILE="$index" git -C "$dir" add -A -- . "${others[@]}" &&
-      now="$(GIT_INDEX_FILE="$index" git -C "$dir" write-tree)" &&
+    GIT_INDEX_FILE="$index" in_scratch "$dir" read-tree HEAD &&
+      GIT_INDEX_FILE="$index" in_scratch "$dir" add -A -- . "${others[@]}" &&
+      now="$(GIT_INDEX_FILE="$index" in_scratch "$dir" write-tree)" &&
       at="$(git -C "$dir" rev-parse HEAD)" && echo "$dir $at $now" || return
     others=()
   done
@@ -86,7 +99,7 @@ case "${ALL:-0}" in
     git rev-parse --verify --quiet "refs/remotes/$base^{commit}" >/dev/null || die "no $base here: git fetch origin, or set BASE"
     merge_base="$(git merge-base "refs/remotes/$base" HEAD)" || die "no merge base with $base"
     base_at="$base@${merge_base:0:12}"
-    changed="$(git diff --name-only --no-renames --ignore-submodules=none -z "$merge_base" "$work_tree" | tr '\0' '\n')" || die "could not list the changed paths"
+    changed="$(in_scratch . diff --name-only --no-renames --ignore-submodules=none -z "$merge_base" "$work_tree" | tr '\0' '\n')" || die "could not list the changed paths"
     while read -r dir at now; do
       [ "$dir" = . ] || { [ "$at" = "$(git rev-parse "$merge_base:$dir")" ] && [ "$now" = "$(git -C "$dir" rev-parse "$at^{tree}")" ]; } || changed+=$'\n'"$dir"
     done <<<"$before"
@@ -121,8 +134,13 @@ run_gate() { # run_gate <name> <suites>
   fi
   start=$SECONDS
   if [ -z "$why" ]; then
-    CI_COUNTS="$counts/$name" bash scripts/verify/ci-gate.sh "$name" </dev/null >"$log" 2>&1 8>&- 9>&-
+    # In a process group of its own, so the exit trap can stop all of it. It inherits both
+    # locks: if this script is killed outright, they stay held until the gate itself ends.
+    CI_COUNTS="$counts/$name" setsid bash scripts/verify/ci-gate.sh "$name" </dev/null >"$log" 2>&1 &
+    gate=$!
+    wait "$gate"
     rc=$?
+    gate=""
     [ "$rc" -eq 0 ] || why="exit $rc"
   fi
   exec 9>&-
