@@ -105,12 +105,12 @@ junit() { # junit <testcases> <skipped> <tests in the summary> [inside the first
   printf '  <!-- tests %s -->\n</testsuites>\n' "$3"
 }
 ok n 6 0 "" "$(junit 6 0 6)"
-ok n 6 0 "" "$(junit 6 0 6 '<!-- checking <failure> XML -->')"    # a test's own words are no failure
+ok n 6 0 "" "$(junit 6 0 6 '<!-- tests 5 --><!-- checking <failure> XML --><!-- pass 3 -->')"   # a test's own words count for nothing
 no n '?' '?' "its report is malformed" "" "$(junit 6 0 6 | grep -v '</testcase>')"
 no n 0 0 "it executed zero tests" "# pass 55" "$(junit 0 0 0)"
 no n 5 1 "skipped 1, over the ceiling of 0" "" "$(junit 6 1 6)"
 no n '?' '?' "could not count its tests" "# pass 55"
-contradiction n "" "$(junit 6 0 60)"
+ok n 6 0 "" "$(junit 6 0 60)"                                   # nor does the runner's summary comment
 contradiction n "" "$(junit 6 0 6 '<failure type="x"/>')"
 ok f 5 0 "" "5 0"
 ok x 5 0 "" "5 0"
@@ -137,6 +137,8 @@ contradiction g "$(ev run A; run B pass; run C pass; ev pass)"        # a start 
 contradiction g "$(run A pass; run A pass; ev pass)"                  # started twice
 contradiction g "$(run A fail; run B pass; ev pass)"                  # a failed test in a passing package
 contradiction g "$(run A pass; run B pass)"                           # no package result
+contradiction g "$(run A pass; run B pass; ev pass; ev fail)"           # a package reported twice
+expect 1 "ci-go-json: contradiction: package p reported twice" tell g 0 "$(run A pass; run B pass; ev pass; ev pass)"
 expect 1 "ci-go-json: contradiction: package p ran no tests" tell g 0 "$(ev output '' 'testing: warning: no tests to run\n'; ev pass)"
 ok g 2 0 "$(run A pass; run B pass; ev pass; printf '{"Action":"skip","Package":"q"}\n')"   # a package with no test files
 { run A pass; ev output A 'a log\n'; run C fail; ev output C 'c log\n'; ev fail; echo 'not json'; } > "$work/go.json"
@@ -162,8 +164,10 @@ cp "$repo"/scripts/verify/{go-test-parallel.sh,ci-go-json.py} "$gtp/scripts/veri
 stub "$bin/psql" 'exit 0'
 gostub() { stub "$bin/go" 'case "$*" in
   list*) printf "1 0 x/control-plane/%s\n" a b ;;
-  *-run*) ;;
+  *"-run ^\$"*) ;;                              # the pre-build: no test runs
   *) p="${*: -1}" R="${R:-pass}"
+     [ "$R" != other ] || { p=elsewhere R=pass; }
+     [ "$R" = skip ] && { printf "{\"Action\":\"skip\",\"Package\":\"%s\"}\n" "$p"; exit 0; }
      [ "$R" = none ] || printf "{\"Action\":\"run\",\"Package\":\"%s\",\"Test\":\"T\"}\n{\"Action\":\"%s\",\"Package\":\"%s\",\"Test\":\"T\"}\n" "$p" "$R" "$p"
      printf "{\"Action\":\"%s\",\"Package\":\"%s\"}\n" "${R/none/pass}" "$p"; [ "$R" != fail ] ;;
 esac'; }
@@ -173,7 +177,12 @@ expect 0 "go-test-parallel: tests: 2 executed, 0 skipped" gtp
 [ "$(cat "$gtp/report")" = "2 0" ] || fail "go report: $(cat "$gtp/report")"
 expect 1 "go-test-parallel: FAILED packages:" gtp R=fail
 expect 1 "package x/control-plane/a ran no tests" gtp R=none
-expect 2 "go-test-parallel: only -count=1 is supported" env PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d bash "$gtp/scripts/verify/go-test-parallel.sh" -count=2
+expect 1 "package x/control-plane/a ran no tests" gtp R=skip               # [no test files] under other flags
+expect 1 "a report for another package: elsewhere" gtp R=other
+for flag in -count=2 -test.count=2 -tags=integration -shuffle=on -run; do
+  expect 2 "go-test-parallel: go test flag not allowed here: ${flag%%=*}" env PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d bash "$gtp/scripts/verify/go-test-parallel.sh" "$flag"
+done
+expect 0 "go-test-parallel: tests: 2 executed" env PATH="$bin:$PATH" TEST_DATABASE_URL=postgres://u@h/d bash "$gtp/scripts/verify/go-test-parallel.sh" -j 2 -count=1 -v -run T
 stub "$bin/flock" 'kill -9 $PPID'
 expect 1 "go-test-parallel: did not finish exactly once:" gtp R=fail
 expect 1 "go-test-parallel: did not finish exactly once:" gtp

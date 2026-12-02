@@ -129,5 +129,7 @@ expect 1 "pre-push: refusing to push refs/heads/other: commit $leak carries" pus
 git switch -q other; expect 0 "make ci is green" push work                           # from a leaking one
 git push -q --no-verify origin other; git switch -q -c later other; plant h.txt h; git commit -qm three
 expect 0 "make ci has no result for $(sha HEAD | cut -c1-12)" push later              # what the remote has is not scanned again
+git -C "$work/origin.git" update-ref -d refs/heads/other                              # deleted elsewhere; ours is stale
+expect 1 "pre-push: refusing to push refs/heads/later: commit $leak carries" push later
 git switch -q work
 echo "hooks test: ok ($cases cases)"

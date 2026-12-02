@@ -6,8 +6,8 @@
 # A filter that matches nothing exits 0 from cargo, go and vitest alike, so an exit code alone
 # proves nothing. This runs the command, keeps its own exit code, and checks how many tests it
 # executed and skipped against the suite's row in ci-floors.txt. The numbers come from a report
-# the runner writes (vitest JSON, node JUnit, go test -json, a file the script under test
-# fills), not from what tests print. Two runners have none: cargo, whose totals must agree with
+# the runner writes (vitest JSON, node JUnit read as XML elements, go test -json, a file the
+# script under test fills), not from what tests print. Two runners have none: cargo, whose totals must agree with
 # each test binary cargo says it runs, and the engine suite, whose total must agree with its
 # cases. A test that prints those lines itself can still forge them.
 #
@@ -86,14 +86,14 @@ case "$kind" in
   node) [ ! -e "$report" ] || counts="$(python3 -c '
 import sys, xml.etree.ElementTree as ET
 try:
-    root = ET.parse(sys.argv[1], ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))).getroot()
+    root = ET.parse(sys.argv[1]).getroot()
 except ET.ParseError:
     sys.exit(print("malformed"))
 cases = list(root.iter("testcase"))
 skipped = sum(1 for c in cases if c.find("skipped") is not None)
-said = [e.text.split()[1:] for e in root.iter(ET.Comment) if (e.text or "").split()[:1] == ["tests"]]
-agree = said == [[str(len(cases))]] and not any(c.find("failure") is not None for c in cases)
-print(f"{len(cases) - skipped} {skipped}" if agree else "contradiction")' "$report")" ;;
+# Elements only: a diagnostic, message or comment says nothing about what ran.
+failed = any(c.find("failure") is not None for c in cases)
+print("contradiction" if failed else f"{len(cases) - skipped} {skipped}")' "$report")" ;;
   engines) counts="$(plain | awk '
     $1 == "engine-suite" && $4 ~ /^(PASS|SKIP|KNOWN|FAIL)$/ { c[$4]++ }
     /^RESULT engine-suite: [0-9]+ passed, [0-9]+ skipped, [0-9]+ known, [0-9]+ failed/ { n++; p = $3; s = $5; k = $7; f = $9 }

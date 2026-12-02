@@ -3,7 +3,7 @@
 # package against its own database (#919).
 #
 #   TEST_DATABASE_URL=postgres://user:pass@host:port/db?sslmode=disable \
-#     scripts/verify/go-test-parallel.sh [-j N] [go test flags...]
+#     scripts/verify/go-test-parallel.sh [-j N] [-count=1] [-v] [-run <regexp>]
 #
 # `go test -p 1 ./...` ran one package at a time because every package shares the one
 # database and truncates it in setup. Here each package gets a fresh, empty database
@@ -17,15 +17,22 @@
 # The tests run with -json so they can be counted (a -run that matches nothing exits 0). With
 # CI_REPORT set, "<executed> <skipped>" is written to that file (ci-count.sh).
 #
-# Needs `psql`, `flock` and `python3`. -j defaults to the CPU count. Flags after -j go to every
-# `go test`. Exit status is 1 when any package failed; the failed ones are listed last.
+# Needs `psql`, `flock` and `python3`. -j defaults to the CPU count. The other flags go to every
+# `go test`; any other flag is refused, since one that changes which tests or files run (-tags,
+# -test.count, -shuffle...) would change the count. Exit status is 1 when any package failed; the
+# failed ones are listed last.
 set -euo pipefail
 
 jobs="$(nproc)"
 if [ "${1:-}" = -j ]; then jobs="$2"; shift 2; fi
 : "${TEST_DATABASE_URL:?TEST_DATABASE_URL must name the Postgres server to create the test databases on}"
-for a in "$@"; do
-  case "$a" in -count=1) ;; -count|-count=*) echo "go-test-parallel: only -count=1 is supported: each test must report once" >&2; exit 2 ;; esac
+check=("$@")
+while [ "${#check[@]}" -gt 0 ]; do
+  case "${check[0]}" in
+    -count=1|-v|-run=?*) check=("${check[@]:1}") ;;
+    -run) [ "${#check[@]}" -ge 2 ] && check=("${check[@]:2}") || check=(-run=) ;;
+    *) echo "go-test-parallel: go test flag not allowed here: ${check[0]} (allowed: -count=1, -v, -run <regexp>)" >&2; exit 2 ;;
+  esac
 done
 for tool in psql flock go python3; do
   command -v "$tool" >/dev/null || { echo "go-test-parallel: $tool is required" >&2; exit 2; }
@@ -95,7 +102,7 @@ run_package() {
       -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" &&
       TEST_DATABASE_URL="$GTP_SERVER/$db$GTP_QUERY" go test -json "$@" "$pkg"
   } >"$json" 2>&1 || rc=$?
-  python3 "$GTP_HERE/ci-go-json.py" "$json" "$GTP_LOGS/$db.counts" >"$log" 2>&1 || rc=1
+  python3 "$GTP_HERE/ci-go-json.py" "$json" "$GTP_LOGS/$db.counts" "$pkg" >"$log" 2>&1 || rc=1
   # One package's output at a time, never interleaved with another's.
   flock "$GTP_LOGS/.print" cat "$log"
   # The record that this worker got here: one that was killed leaves none.
