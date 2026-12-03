@@ -1,0 +1,32 @@
+Quasar-authored. Addresses #1715 (WebRTC pacer cadence + congestion protection).
+
+In `rtpgccbwe`'s leaky-bucket pacer (`State::create_buffer_list`), `budget` starts
+each 5 ms (`BURST_TIME`) tick as `elapsed * estimated_bitrate + budget_offset` and
+saves the remainder back with `self.budget_offset = if !leaked { budget } else { 0 }`.
+When the encoder sends less than `estimated_bitrate` (quiet scenes, startup idle, or
+pacer headroom above the video ceiling), `budget` stays positive on every tick and
+`budget_offset` grows without bound (`+(estimated_bitrate - actual_rate)` per second).
+
+Two failures follow:
+1. Once `budget_offset` exceeds one frame (~150 kbit at 8 Mbit/s 60 fps), every frame
+   drains in a single tick (~0.02 ms span): the pacer is effectively turned off.
+2. When congestion starts after a clean or idle period, the hoarded megabits of credit
+   must be burned through before `rtpgccbwe` paces a single packet at the lower rate.
+
+Clamping `budget_offset` to `<= 0` (`budget.min(0)`) keeps negative debt from sending
+an over-sized whole RTP packet (preserving exact average pacing rate even below 1
+packet per 5 ms tick) while discarding unused positive budget at the end of a tick.
+
+--- a/net/rtp/src/gcc/imp.rs
++++ b/net/rtp/src/gcc/imp.rs
+@@ -827,7 +827,9 @@ impl State {
+         );
+ 
+         self.last_push = now;
+-        self.budget_offset = if !leaked { budget } else { 0 };
++        // Never hoard unused positive budget across idle ticks: keep negative debt
++        // from whole-packet sends, discard surplus credit so pacing stays active.
++        self.budget_offset = if !leaked { budget.min(0) } else { 0 };
+ 
+         list
+     }

@@ -819,6 +819,32 @@ fn emit_ladder_step(
     );
 }
 
+/// Pacer / estimator upper bound and seed for `rtpgccbwe` (bits/s), given the
+/// session's video bitrate ceiling (`ceiling_kbps`).
+///
+/// `rtpgccbwe` paces at `estimated-bitrate` in 5 ms (`BURST_TIME`) ticks and leaks
+/// only past 30 ms of queued data (`maximum_remaining_bits = 30 * est / 1000`).
+/// With `budget_offset` capped at `<= 0` (`deploy/patches/rtp/rtpgccbwe-cap-budget-offset.patch`),
+/// a 60 fps frame (16.67 ms) must drain in 3 ticks (15 ms of pacing budget, +11.1%
+/// quantization margin) to finish before the next frame arrives (~12.5 ms median hold,
+/// 10 ms paced span). Combined with RTP framing overhead (~3%) and hardware CBR
+/// overshoot (AMD RADV `vulkanh264enc` ~+7% video → ~+10% RTP, 1 s peaks ~+16%),
+/// 1.25× (`ceiling * 5 / 4`) clears the 3-tick boundary (`1.111 * 1.101 = 1.223`)
+/// without building a 30 ms standing queue. Estimates fed back into `AbrLoop` are
+/// clamped to `ceiling_kbps` ([`bwe_estimate_kbps`]) so the encoder setpoint,
+/// governor EWMA and `gcc_estimate_kbps` telemetry never exceed the tier ceiling.
+pub(crate) fn bwe_pacer_bps(ceiling_kbps: u32) -> u32 {
+    let ceiling_bps = (ceiling_kbps as u64).saturating_mul(1000);
+    (ceiling_bps.saturating_mul(5) / 4).min(u32::MAX as u64) as u32
+}
+
+/// Clamp a raw `rtpgccbwe` `estimated-bitrate` reading (bits/s) to the session's
+/// video ceiling (kbit/s) before feeding `AbrLoop`, `Governor`, and metrics.
+/// Any congested estimate below `ceiling_kbps` passes through verbatim.
+pub(crate) fn bwe_estimate_kbps(est_bps: u32, ceiling_kbps: u32) -> f64 {
+    (est_bps as f64 / 1000.0).min(ceiling_kbps as f64)
+}
+
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
 /// `QUASAR_ABR`, `QUASAR_ABR_MODE`.
 ///
@@ -900,7 +926,8 @@ pub(super) fn enable_abr(
     let codec = cfg.stream.codec;
     let fps = abr_loop.fps();
     let floor_bps = (plan.launch_floor_kbps as u64).saturating_mul(1000);
-    let ceiling_bps = (plan.ceiling_kbps as u64).saturating_mul(1000);
+    let ceiling_kbps = plan.ceiling_kbps;
+    let pacer_bps = bwe_pacer_bps(ceiling_kbps);
 
     // webrtcbin emits request-aux-sender once per send RTP session (one transport under
     // max-bundle). Guard to exactly one rtpgccbwe so two estimators can never fight over
@@ -918,19 +945,21 @@ pub(super) fn enable_abr(
                 return None;
             }
         };
-        // Keep the estimator's own search within the tier bounds (bps); guarded in case a
-        // future plugin rev renames these.
+        // Keep the estimator's own search within [floor, pacer_bps] (bps); guarded in
+        // case a future plugin rev renames these. `pacer_bps` gives the pacer headroom
+        // over `ceiling_kbps` for RTP overhead, CBR overshoot and 5 ms tick quantization
+        // while `bwe_estimate_kbps` keeps the governor/setpoint capped at `ceiling_kbps`.
         if bwe.find_property("min-bitrate").is_some() {
             bwe.set_property("min-bitrate", floor_bps as u32);
         }
         if bwe.find_property("max-bitrate").is_some() {
-            bwe.set_property("max-bitrate", ceiling_bps as u32);
+            bwe.set_property("max-bitrate", pacer_bps);
         }
-        // Seed the initial estimate AT THE CEILING. Unseeded, rtpgccbwe starts at
+        // Seed the initial estimate at `pacer_bps`. Unseeded, rtpgccbwe starts at
         // min-bitrate and ramps, throttling every session to the floor for its first ~30 s
         // on a clean LAN (measured). Seeded, it only walks down on real congestion.
         if bwe.find_property("estimated-bitrate").is_some() {
-            bwe.set_property("estimated-bitrate", ceiling_bps as u32);
+            bwe.set_property("estimated-bitrate", pacer_bps);
         }
 
         // Weak handle, so a ladder-driven floor move can lower `min-bitrate` too (see
@@ -941,10 +970,12 @@ pub(super) fn enable_abr(
         // Fast path: react within the 2 s hysteresis while estimates are changing.
         let notify_loop = abr_loop.clone();
         bwe.connect_notify(Some("estimated-bitrate"), move |bwe, _pspec| {
-            // `estimated-bitrate` is bits/s; the governor works in kbps.
+            // `estimated-bitrate` is bits/s; clamp to `ceiling_kbps` so pacer headroom
+            // never lifts the governor's EWMA, setpoint, or reported GCC estimate above
+            // the configured tier ceiling.
             let est_bps: u32 = bwe.property("estimated-bitrate");
             notify_loop.observe(
-                est_bps as f64 / 1000.0,
+                bwe_estimate_kbps(est_bps, ceiling_kbps),
                 0.0,
                 false,
                 true,
@@ -955,19 +986,22 @@ pub(super) fn enable_abr(
         let armed = start(
             &abr_loop,
             &plan,
-            Box::new(move || tick_bwe.property::<u32>("estimated-bitrate") as f64 / 1000.0),
+            Box::new(move || {
+                bwe_estimate_kbps(tick_bwe.property::<u32>("estimated-bitrate"), ceiling_kbps)
+            }),
             Claim::Take,
         );
         // Only when it really took the encoder and registered its hooks: a start can be
         // refused (a teardown won the race), and then no ABR exists to claim.
         if armed {
             tracing::info!(
-                "AS-03 ABR armed (mode={}): rtpgccbwe → {:?} encoder, codec={}, bounds [{}, {}] kbps @ {} fps",
+                "AS-03 ABR armed (mode={}): rtpgccbwe → {:?} encoder, codec={}, bounds [{}, {}] kbps (pacer {} kbps) @ {} fps",
                 mode.as_str(),
                 choice,
                 codec.as_str(),
                 floor_bps / 1000,
-                ceiling_bps / 1000,
+                ceiling_kbps,
+                pacer_bps / 1000,
                 fps
             );
         }
@@ -4294,5 +4328,98 @@ mod tests {
         write_encoder_speed_bias(&enc, EncoderChoice::Openh264, 2, 4); // inert
         write_encoder_speed_bias(&enc, EncoderChoice::Va, 2, 4); // target-usage absent → guarded
         write_encoder_speed_bias(&enc, EncoderChoice::Nvenc, 2, 4); // preset absent → guarded
+    }
+
+    // ---- #1715 pacer headroom + estimate clamping ----
+
+    /// `bwe_pacer_bps` grants 1.25× (5/4) headroom over `ceiling_kbps` so an encoder
+    /// with RTP framing + CBR overshoot drains inside 3×5 ms ticks without hitting the
+    /// 30 ms leak bucket, while `bwe_estimate_kbps` clamps estimates back to the ceiling
+    /// so neither the encoder setpoint nor the reported GCC estimate exceeds the ceiling.
+    #[test]
+    fn bwe_pacer_headroom_clears_ceiling_while_estimate_and_setpoint_stay_capped() {
+        init();
+        let ceiling_kbps = 8000;
+        let pacer_bps = bwe_pacer_bps(ceiling_kbps);
+        assert_eq!(pacer_bps, 10_000_000);
+        // High ceilings saturate to u32::MAX rather than wrapping.
+        assert_eq!(bwe_pacer_bps(u32::MAX), u32::MAX);
+
+        // Estimates in the pacer headroom band clamp to the ceiling; congestion passes through.
+        assert_eq!(bwe_estimate_kbps(pacer_bps, ceiling_kbps), 8000.0);
+        assert_eq!(bwe_estimate_kbps(8_800_000, ceiling_kbps), 8000.0);
+        assert_eq!(bwe_estimate_kbps(5_000_000, ceiling_kbps), 5000.0);
+
+        // End-to-end through AbrLoop + openh264enc: headroom estimates never raise the
+        // encoder above the ceiling or inflate gcc_estimate_kbps, and congestion still drops.
+        let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let trace =
+            crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+        let mut cfg = cfg_with_floors(2500, None);
+        cfg.stream.bitrate_kbps = ceiling_kbps;
+        cfg.abr_governor.min_interval_ms = 1;
+        let encoder = gst::ElementFactory::make("openh264enc").build().unwrap();
+        encoder.set_property("bitrate", ceiling_kbps * 1000);
+        let (abr_loop, plan) = arm(
+            &encoder,
+            &cfg,
+            metrics.clone(),
+            trace,
+            "pacer-cap".into(),
+            None,
+            RTPGCCBWE,
+        )
+        .unwrap();
+        assert!(start(
+            &abr_loop,
+            &plan,
+            Box::new(move || bwe_estimate_kbps(pacer_bps, ceiling_kbps)),
+            Claim::Take,
+        ));
+        let t0 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        abr_loop.observe(
+            bwe_estimate_kbps(pacer_bps, ceiling_kbps),
+            0.0,
+            false,
+            true,
+            t0,
+        );
+        assert_eq!(encoder.property::<u32>("bitrate"), ceiling_kbps * 1000);
+        assert_eq!(metrics.gcc_estimate_kbps(), ceiling_kbps as f64);
+
+        // Congestion below the deadband drops the encoder setpoint immediately.
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        abr_loop.observe(
+            bwe_estimate_kbps(5_000_000, ceiling_kbps),
+            0.0,
+            false,
+            true,
+            t1,
+        );
+        assert!(
+            encoder.property::<u32>("bitrate") < ceiling_kbps * 1000,
+            "congested estimate must lower encoder bitrate"
+        );
+        assert_eq!(metrics.gcc_estimate_kbps(), 5000.0);
+
+        // Recovery back to `pacer_bps` climbs back to `ceiling_kbps` and never above it.
+        for step in 1..=10 {
+            let t = t1 + std::time::Duration::from_secs(step * 2);
+            abr_loop.observe(
+                bwe_estimate_kbps(pacer_bps, ceiling_kbps),
+                0.0,
+                false,
+                true,
+                t,
+            );
+            assert!(
+                encoder.property::<u32>("bitrate") <= ceiling_kbps * 1000,
+                "encoder bitrate must never exceed ceiling_kbps"
+            );
+        }
+        assert_eq!(encoder.property::<u32>("bitrate"), ceiling_kbps * 1000);
+        assert_eq!(metrics.gcc_estimate_kbps(), ceiling_kbps as f64);
+        metrics.clear_hooks();
     }
 }
