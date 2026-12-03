@@ -1,0 +1,64 @@
+Quasar-authored. Addresses #1715 (WebRTC pacer cadence + congestion protection).
+
+In `rtpgccbwe`'s leaky-bucket pacer (`State::create_buffer_list`), two defects interact
+when a CBR hardware encoder sits at or slightly above its nominal setpoint (+10% RTP
+bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
+
+1. The pacer drains at `1.0 * estimated_bitrate` in 5 ms (`BURST_TIME`) ticks. A 60 fps
+   frame (16.67 ms) needs 3 ticks (15 ms) to empty before the next frame arrives, so any
+   stream above ~0.90x `estimated_bitrate` backs up to `maximum_remaining_bits` (30 ms)
+   and drains/refills across scene dips, producing arrival swings and display beats.
+   Raising `max-bitrate` in the caller instead of pacing headroom inside the bucket
+   leaves a BWE dead zone above the encoder ceiling (delaying congestion backoff) and
+   still leaves the pacer at 1.0x whenever BWE is below the ceiling under congestion.
+
+2. `self.budget_offset = if !leaked { budget } else { 0 }` stores surplus positive budget
+   with no upper cap. Whenever actual RTP rate is below the pacing rate (headroom, quiet
+   scenes, or startup idle), `budget_offset` grows unboundedly, dumping every frame in a
+   single tick (~0.02 ms span, pacer effectively off) and hoarding credit that delays
+   pacing once congestion starts.
+
+Drain the leaky bucket at `1.25 * estimated_bitrate` (cf. libwebrtc `PacingController`'s
+pacing factor) at all bitrates while keeping BWE's `estimated_bitrate` and `max_bitrate`
+unchanged, and clamp `budget_offset` to `<= 0` (`budget.min(0)`) so negative debt from
+whole-packet sends is preserved while surplus positive credit is discarded each tick.
+
+--- a/net/rtp/src/gcc/imp.rs
++++ b/net/rtp/src/gcc/imp.rs
+@@ -785,9 +785,14 @@
+     fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
+         let now = Instant::now();
+         let elapsed = Duration::try_from(now - self.last_push).unwrap();
++        // Pace at 1.25x estimated_bitrate (cf. libwebrtc PacingController
++        // pacing_factor) so CBR+RTP overhead (~10%) and 5 ms tick quantization
++        // drain within one frame at every bitrate while leaving BWE's
++        // estimated_bitrate and max_bitrate untouched.
++        let pacing_bitrate = (self.estimated_bitrate as i64).saturating_mul(5) / 4;
+         let mut budget = (elapsed.whole_nanoseconds() as i64)
+             .mul_div_round(
+-                self.estimated_bitrate as i64,
++                pacing_bitrate,
+                 gst::ClockTime::SECOND.nseconds() as i64,
+             )
+             .unwrap()
+@@ -800,7 +805,7 @@
+         let mut list = BufferList::new();
+ 
+         // Leak the bucket so it can hold at most 30ms of data
+-        let maximum_remaining_bits = 30. * self.estimated_bitrate as f64 / 1000.;
++        let maximum_remaining_bits = 30. * pacing_bitrate as f64 / 1000.;
+         let mut leaked = false;
+         while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
+             let buf = self.buffers.pop_back().unwrap();
+@@ -827,7 +832,10 @@
+         );
+ 
+         self.last_push = now;
+-        self.budget_offset = if !leaked { budget } else { 0 };
++        // Never hoard unused positive budget across idle/headroom ticks: keep
++        // negative debt from whole-packet sends, discard surplus credit so
++        // pacing stays active.
++        self.budget_offset = if !leaked { budget.min(0) } else { 0 };
+ 
+         list
+     }

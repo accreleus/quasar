@@ -1,11 +1,13 @@
 //! #1715 pacer regression test: runs real frames through the `rtpgccbwe` element that
-//! `enable_abr` hands `webrtcbin` and checks both invariants together:
-//! 1. No standing queue (`held_p50 <= 16.67 ms`) across 0–15% CBR+RTP overshoot above the
-//!    session ceiling (fails if `bwe_pacer_bps` headroom in `abr_glue.rs` is reverted).
-//! 2. Pacing stays genuinely active (`span_p50 >= 4.0 ms`, not ~0.02 ms single-tick dumps)
-//!    even after an idle period before streaming starts (fails if
-//!    `deploy/patches/rtp/rtpgccbwe-cap-budget-offset.patch` is reverted).
-//! 3. Encoder setpoint and reported `gcc_estimate_kbps` never exceed `ceiling_kbps`.
+//! `enable_abr` hands `webrtcbin` and checks all three invariants together:
+//! 1. No BWE ceiling dead zone: `max-bitrate` stays strictly at `ceiling_bps` (8000 kbps),
+//!    and encoder bitrate / reported `gcc_estimate_kbps` never exceed `ceiling_kbps`.
+//! 2. No standing queue (`held_p50 <= 16.67 ms`) across 0–15% CBR+RTP overshoot both at
+//!    the session ceiling (8000 kbps) and below it under congestion (4000 kbps).
+//! 3. Pacing stays genuinely active (`span_p50 >= 4.0 ms`, not ~0.02 ms single-tick dumps)
+//!    even after an idle period before streaming starts.
+//!
+//! Both (2) and (3) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
 use glib::translate::UnsafeFrom;
 
@@ -82,11 +84,11 @@ impl Run {
             self.encoder_bps,
             self.reported_gcc_kbps,
         );
-        if self.max_bitrate != abr_glue::bwe_pacer_bps(KBPS) {
+        if self.max_bitrate != KBPS * 1000 {
             return Err(format!(
-                "{moved}: max-bitrate {} != expected pacer bound {}",
+                "{moved}: max-bitrate {} != ceiling {} (BWE ceiling dead zone)",
                 self.max_bitrate,
-                abr_glue::bwe_pacer_bps(KBPS)
+                KBPS * 1000
             ));
         }
         if self.encoder_bps > KBPS * 1000 {
@@ -123,7 +125,7 @@ fn steady(kbps: u32, frames: u32) -> Vec<Frame> {
         .collect()
 }
 
-fn run(name: &str, frames: &[Frame], first: usize) -> Run {
+fn run(name: &str, est_kbps: u32, frames: &[Frame], first: usize) -> Run {
     let mut cfg = host_cfg(false);
     cfg.stream.bitrate_kbps = KBPS;
     cfg.stream.fps = 60;
@@ -135,7 +137,7 @@ fn run(name: &str, frames: &[Frame], first: usize) -> Run {
 
     let webrtc = gst::ElementFactory::make("webrtcbin").build().unwrap();
     let encoder = gst::ElementFactory::make("openh264enc").build().unwrap();
-    encoder.set_property("bitrate", KBPS * 1000);
+    encoder.set_property("bitrate", est_kbps * 1000);
     let metrics = Arc::new(SessionMetrics::new("smooth", 60));
     let (tx, _trace) = mpsc::channel(16);
     let trace = DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
@@ -154,6 +156,9 @@ fn run(name: &str, frames: &[Frame], first: usize) -> Run {
             &[&None::<gstreamer_webrtc::WebRTCDTLSTransport>],
         )
         .expect("enable_abr hands webrtcbin an rtpgccbwe");
+    if est_kbps != KBPS {
+        bwe.set_property("estimated-bitrate", est_kbps * 1000);
+    }
 
     let out = Arc::new(Mutex::new(vec![Vec::new(); frames.len()]));
     let into = out.clone();
@@ -249,20 +254,31 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         return;
     }
     let _serial = serial();
-    let arms: Vec<_> = [0, 7, 10, 15]
+    let mut arms: Vec<_> = [0, 7, 10, 15]
         .into_iter()
         .map(|over| {
             (
                 format!("overshoot-{over}"),
+                KBPS,
                 steady(KBPS * (100 + over) / 100, 300),
                 120,
             )
         })
         .collect();
+    // Congested setpoint (4000 kbps) with +10% CBR+RTP overhead: verifies 1.25x pacer
+    // headroom works below the session ceiling too, not only at max-bitrate.
+    arms.push((
+        "congested-4000-overshoot-10".into(),
+        4000,
+        steady(4400, 300),
+        120,
+    ));
     let errors: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = arms
             .iter()
-            .map(|(name, frames, first)| s.spawn(move || run(name, frames, *first)))
+            .map(|(name, est_kbps, frames, first)| {
+                s.spawn(move || run(name, *est_kbps, frames, *first))
+            })
             .collect();
         handles
             .into_iter()
