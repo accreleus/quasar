@@ -67,6 +67,9 @@ const WINDOW_CUT_GAP: Duration = Duration::from_secs(3);
 const REORDERED_US: u64 = 1_000;
 const REORDERING: Duration = Duration::from_secs(1);
 const REORDERING_REPORTS: usize = 10;
+/// #1446: a queue that stood this recently makes a reordering path's loss and overuse count again:
+/// a capped link's queue ages into the rolling floor, and its arrivals then read as at the floor.
+const QUEUE_MEMORY: Duration = Duration::from_secs(30);
 /// `Estimator::queue_floor` re-anchors to the rolling floor at this age: about twice the longest a
 /// capped link's queue stood in the lab (92 s, #1692), and 9 ms of drift at 50 ppm of clock skew.
 const FLOOR_HELD_MAX: Duration = Duration::from_secs(180);
@@ -835,6 +838,8 @@ pub(crate) struct Estimator {
     queue_floor: Option<(i64, Instant)>,
     /// When each report within `REORDERING` showed the path reorder.
     reordered: VecDeque<Instant>,
+    /// When a queue last stood (`queue_standing`).
+    queue_seen: Option<Instant>,
     /// The newest fresh arrival's one-way delay, and the branch `log_follow` last said and when.
     last_delay: i64,
     follow_logged: (&'static str, Option<Instant>),
@@ -1070,6 +1075,7 @@ impl Estimator {
             queue_stood: false,
             queue_floor: None,
             reordered: VecDeque::new(),
+            queue_seen: None,
             last_delay: 0,
             follow_logged: ("", None),
             holds: true,
@@ -1527,8 +1533,21 @@ impl Estimator {
     }
 
     /// Act on what one message measured.
-    fn apply(&mut self, m: Measured, now: Instant, path: QuicPath) -> Option<f64> {
+    fn apply(&mut self, mut m: Measured, now: Instant, path: QuicPath) -> Option<f64> {
         self.loss = m.loss;
+        // #1446, legacy's video estimate: a path that keeps reordering with no queue standing in
+        // `QUEUE_MEMORY` is not congested. Chrome's QUIC discards what arrives late, and the delay
+        // samples left read as overuse: neither cuts. FEC still reads the loss, and a picture it
+        // still damages is the client's fallback to WebRTC (`REORDER_WINDOW_S`).
+        let reorder_only = self.legacy
+            && self.holds
+            && self.reordered.len() >= REORDERING_REPORTS
+            && self
+                .queue_seen
+                .is_none_or(|at| now.saturating_duration_since(at) > QUEUE_MEMORY);
+        if reorder_only && m.usage == Usage::Overusing {
+            m.usage = Usage::Normal;
+        }
         let was_held = self.held.is_some();
         let dt = now
             .saturating_duration_since(self.last_update)
@@ -1638,7 +1657,7 @@ impl Estimator {
         }
         self.drain_due(now, path);
 
-        let excess = self.excess_loss();
+        let excess = self.excess_loss().filter(|_| !reorder_only);
         match excess {
             Some(loss) if loss > LOSS_HIGH => {
                 let gap = LOSS_DECREASE_GAP + path.rtt;
@@ -2340,6 +2359,9 @@ impl Estimator {
         self.queue_standing = self
             .off_floor
             .is_some_and(|at| now.saturating_duration_since(at) >= QUEUE_STANDING);
+        if self.queue_standing {
+            self.queue_seen = Some(now);
+        }
         if reordered {
             self.reordered.push_back(now);
         }
