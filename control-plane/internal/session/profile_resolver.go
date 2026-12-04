@@ -12,8 +12,17 @@ import (
 //   - unknown id → ErrProfileUnknown.
 //   - admin, or an explicit stream override → all gating bypassed.
 //   - non-user-facing (debug/internal) → ErrProfileIneligible.
-//   - hard eligibility failure → ErrProfileIneligible. A probe-less caller never
-//     hard-fails (unknown allows), so an unmeasured network never blocks a launch.
+//   - an explicit codec no rung carries → ErrRungCodecNotAvailable (400), before
+//     any read.
+//   - hard eligibility failure → ErrProfileIneligible. An unmeasured probe field
+//     allows (an unmeasured network never blocks a launch), but a probe-less
+//     device is refused a chain whose every H.264 rung has an active decode
+//     fail, because without a probe the launch dispatches only H.264.
+//
+// Error order (R9): the gate runs before placement, so a history fault (409)
+// wins over a host fault (503 no_host_available / capacity_exhausted) when both
+// apply. A host capability read that fails gates without host codecs, so the
+// host side is then left to placement's 503.
 //
 // Hard failure means EVERY rung is ineligible, or a chain-level presentation
 // failure is on record. A chain whose top rung is ineligible but whose floor is
@@ -40,19 +49,26 @@ func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, l
 	if p.Visibility != profile.VisibilityUser {
 		return profile.LaunchProfile{}, ErrProfileIneligible
 	}
-	in := c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID)
 	// An explicit codec is judged on the rung clamp 0 will dispatch: the first rung
 	// of that codec, so neither another codec's history nor a later rung of the
-	// same codec decides it. No such rung is a 400 before any 409. Host encode
-	// support is left to placement, whose answer for an explicit codec is 503
-	// no_host_available (codecConstraint), not 409.
+	// same codec decides it. No such rung is a 400 before any read or 409. Host
+	// encode support is left to placement, whose answer for an explicit codec is
+	// 503 no_host_available (codecConstraint), not 409.
 	judged := p
-	if codec := lp.Override.codecOverride(); codec != "" {
+	codec := lp.Override.codecOverride()
+	if codec != "" {
 		if _, err := codecConstraint(p, lp.Override); err != nil {
 			return profile.LaunchProfile{}, err
 		}
-		rungs := rungsWithCodec(p.Rungs, codec)
-		judged.Rungs = rungs[:1]
+		judged.Rungs = rungsWithCodec(p.Rungs, codec)[:1]
+	}
+	var in profile.EvalInput
+	if lp.evalIn != nil {
+		in = *lp.evalIn // a copy: clearing HostCaps.Codecs below must not reach the caller's
+	} else {
+		in = c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID)
+	}
+	if codec != "" {
 		in.HostCaps.Codecs = nil
 	}
 	pe := profile.EvaluateLaunchProfile(judged, in)
@@ -80,10 +96,10 @@ func (c *Coordinator) probeEvalInput(ctx context.Context, userID, deviceID, appI
 		c.log.Warn("AS10-03: device scope load failed, gating without probe or history", "user_id", userID, "err", err)
 		return in
 	}
-	if hf, err := c.store.ProfileFailures(ctx, userID, scope.DeviceKey); err != nil {
+	if chains, rungs, err := c.store.ProfileFailures(ctx, userID, scope.DeviceKey); err != nil {
 		c.log.Warn("AS10-03: profile failure history load failed, gating without it", "user_id", userID, "err", err)
 	} else {
-		in.HistoricalFailures = hf
+		in.HistoricalFailures, in.HistoricalRungFailures = chains, rungs
 	}
 	in.Probe = eligibilityProbe(scope.Probe)
 	return in

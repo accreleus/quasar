@@ -47,6 +47,8 @@ type clientHealthRun struct {
 	class string
 	since time.Time
 	last  time.Time
+	// tuple is the stream the run was measured on; a different one restarts it.
+	tuple streamTuple
 }
 
 // clientNetworkDegraded marks the states that take precedence over any client

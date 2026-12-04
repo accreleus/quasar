@@ -100,12 +100,12 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	// Historical failures: launch-profile ids (presentation side) and rung ids
 	// (one codec's decode side), see Store.ProfileFailures. An unresolved scope
 	// means no history, never the coarse per-user key.
-	var historical map[string]bool
+	var historical, historicalRungs map[string]bool
 	if scopeErr == nil {
-		if hf, err := h.store.ProfileFailures(r.Context(), user.ID, scope.DeviceKey); err != nil {
+		if chains, rungs, err := h.store.ProfileFailures(r.Context(), user.ID, scope.DeviceKey); err != nil {
 			slog.Warn("AS10-11: profile failures load failed, evaluating without history", "user_id", user.ID, "err", err)
 		} else {
-			historical = hf
+			historical, historicalRungs = chains, rungs
 		}
 	}
 
@@ -141,7 +141,7 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Warn("profile host codecs load failed, evaluating without host capabilities", "err", err)
 	}
-	ev := profile.EvaluateLaunchProfiles(catalog, profile.EvalInput{Probe: pr, HostCaps: hostCaps, HistoricalFailures: historical})
+	ev := profile.EvaluateLaunchProfiles(catalog, profile.EvalInput{Probe: pr, HostCaps: hostCaps, HistoricalFailures: historical, HistoricalRungFailures: historicalRungs})
 	// The effective transport is read once, as a launch does; a failed read plans WebRTC.
 	defaultTransport, err := h.store.DefaultTransport(r.Context())
 	if err != nil {

@@ -162,8 +162,8 @@ func TestRungLevelHistoricalFailureIsPerCodec(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			in := EvalInput{
-				Probe:              &Probe{BandwidthKbps: 500000, RTTMs: 5, MaxDecodeHeight: 2160, Codecs: tc.codecs},
-				HistoricalFailures: map[string]bool{"1080p60-h264": true},
+				Probe:                  &Probe{BandwidthKbps: 500000, RTTMs: 5, MaxDecodeHeight: 2160, Codecs: tc.codecs},
+				HistoricalRungFailures: map[string]bool{"1080p60-h264": true},
 			}
 			for _, lp := range chains {
 				pe := EvaluateLaunchProfile(lp, in)
@@ -192,15 +192,36 @@ func TestProbelessChainRefusedWhenEveryH264RungFailed(t *testing.T) {
 		rungAt(1080, 1080, CodecHEVC, "1080p60-hevc"), rungAt(1080, 1080, CodecH264, "1080p60-h264"),
 	}}
 	failed := map[string]bool{"1080p60-h264": true}
-	if got := EvaluateLaunchProfile(lp, EvalInput{HistoricalFailures: failed}); got.Eligibility != EligibilityIneligible {
+	if got := EvaluateLaunchProfile(lp, EvalInput{HistoricalRungFailures: failed}); got.Eligibility != EligibilityIneligible {
 		t.Errorf("probe-less, h264 failed = %s, want ineligible", got.Eligibility)
 	}
 	if got := EvaluateLaunchProfile(lp, EvalInput{}); got.Eligibility == EligibilityIneligible {
 		t.Errorf("probe-less, no history = ineligible, want offered")
 	}
 	probed := &Probe{Codecs: map[Codec]bool{CodecH264: true, CodecHEVC: true}}
-	if got := EvaluateLaunchProfile(lp, EvalInput{Probe: probed, HistoricalFailures: failed}); got.Eligibility == EligibilityIneligible {
+	if got := EvaluateLaunchProfile(lp, EvalInput{Probe: probed, HistoricalRungFailures: failed}); got.Eligibility == EligibilityIneligible {
 		t.Errorf("hevc probe, h264 failed = ineligible, want offered through hevc")
+	}
+}
+
+// TestChainAndRungFailuresSharingAnIDStayApart (review R4): a presentation fail
+// on a launch profile does not ban a rung that happens to carry the same id, and
+// a rung's decode fail does not ban a chain of that id.
+func TestChainAndRungFailuresSharingAnIDStayApart(t *testing.T) {
+	probe := &Probe{BandwidthKbps: 500000, RTTMs: 5, MaxDecodeHeight: 2160,
+		Codecs: map[Codec]bool{CodecH264: true, CodecAV1: true}}
+	lp := LaunchProfile{ID: "1440p60-av1", Visibility: VisibilityUser, Rungs: []Profile{
+		rungAt(1440, 1440, CodecAV1, "1440p60-av1"), rungAt(1080, 1080, CodecH264, "1080p60-h264"),
+	}}
+
+	pe := EvaluateLaunchProfile(chain(), EvalInput{Probe: probe, HistoricalFailures: map[string]bool{"1440p60-av1": true}})
+	if pe.Eligibility != EligibilityEligible || pe.Rungs[0].Eligibility != EligibilityEligible {
+		t.Errorf("chain-level fail on id 1440p60-av1 banned the rung: chain %s, rung %s", pe.Eligibility, pe.Rungs[0].Eligibility)
+	}
+	pe = EvaluateLaunchProfile(lp, EvalInput{Probe: probe, HistoricalRungFailures: map[string]bool{"1440p60-av1": true}})
+	if pe.Eligibility != EligibilityRisky || pe.Rungs[0].Eligibility != EligibilityIneligible {
+		t.Errorf("rung fail on id 1440p60-av1: chain %s (want risky, not refused), rung %s (want ineligible)",
+			pe.Eligibility, pe.Rungs[0].Eligibility)
 	}
 }
 

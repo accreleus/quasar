@@ -17,8 +17,8 @@ import (
 //
 // Latest-outcome-wins: one row per (user, device, profile, codec). A transient
 // failure must never permanently ban a profile: a later sustained smooth run
-// on the same codec clears it, and a fail stops counting after
-// ClientPerfFailureExpiry.
+// on the same rung clears it (RecordProfilePass), and a fail stops counting
+// after ClientPerfFailureExpiry.
 //
 // Codec dimension (migration 0032): decode-side failures key on the wire
 // codec actually streamed, so a broken h265 path never blanks h264. codec =
@@ -34,48 +34,61 @@ const (
 	outcomeFail = "fail"
 )
 
-// RecordProfileOutcome upserts the latest client-performance outcome for
-// (userID, deviceKey, profileID). outcome must be "pass" or "fail";
-// failureReason is nil for a pass. Latest write wins.
-//
-// codec scoping (0032): a fail with a non-empty codec lands in that codec's
-// row only. A pass upserts the profile-level row AND deletes the fail row for
-// the codec that ran — a sustained smooth h265 run clears the h265 suspect
-// mark while leaving other codecs' fails standing.
+// RecordProfileOutcome writes a client-performance fail for (userID, deviceKey,
+// profileID, codec), latest write wins. profileID is the resolved rung id for a
+// decode-side fail and the launch profile id for a presentation (codec "") fail
+// or a session with no rung. A pass goes through RecordProfilePass; outcome
+// "pass" here is RecordProfilePass with no rung, kept for the legacy shape.
 func (s *Store) RecordProfileOutcome(ctx context.Context, userID, deviceKey, profileID, codec, outcome string, failureReason *string) error {
 	if outcome != outcomePass && outcome != outcomeFail {
 		return fmt.Errorf("invalid outcome %q", outcome)
 	}
-	if outcome == outcomeFail {
-		_, err := s.pool.Exec(ctx, `
-			INSERT INTO user_device_profile_history (user_id, device_key, profile_id, codec, outcome, failure_reason)
-			VALUES ($1::uuid, $2, $3, $4, $5, $6)
-			ON CONFLICT (user_id, device_key, profile_id, codec) DO UPDATE
-			    SET outcome        = EXCLUDED.outcome,
-			        failure_reason = EXCLUDED.failure_reason,
-			        updated_at     = now()
-		`, userID, deviceKey, profileID, codec, outcome, failureReason)
-		if err != nil {
-			return fmt.Errorf("record profile outcome: %w", err)
-		}
-		return nil
+	if outcome == outcomePass {
+		return s.RecordProfilePass(ctx, userID, deviceKey, profileID, "", codec)
 	}
-	// Pass: clear the codec-scoped fail, then upsert the profile-level pass
-	// row, in one statement so both commit together. UI-P4: must clear both
-	// shapes — the legacy (launch profile, codec) row and the rung-level rows
-	// for every rung of that profile using this codec — or a permanent ban
-	// would stand on a device that just demonstrated it works.
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO user_device_profile_history (user_id, device_key, profile_id, codec, outcome, failure_reason)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6)
+		ON CONFLICT (user_id, device_key, profile_id, codec) DO UPDATE
+		    SET outcome        = EXCLUDED.outcome,
+		        failure_reason = EXCLUDED.failure_reason,
+		        updated_at     = now()
+	`, userID, deviceKey, profileID, codec, outcome, failureReason)
+	if err != nil {
+		return fmt.Errorf("record profile outcome: %w", err)
+	}
+	return nil
+}
+
+// RecordProfilePass records a sustained smooth run of rungID (wire codec codec)
+// launched from launchProfileID. It upserts the chain-level presentation pass
+// (launchProfileID, ""), which clears a presentation fail, and clears only the
+// decode fails this run is evidence for:
+//
+//   - the rung-level row (rungID, codec): the rung that actually played.
+//   - the legacy (launchProfileID, codec) row, which bans every codec rung of the
+//     chain, only when rungID is the chain's sole rung of that codec. Otherwise
+//     the pass says nothing about the other rungs and the row expires.
+//
+// A pass never clears another rung of the same codec: clamp 4's fallback for a
+// failed 4k60-av1 is 1440p60-av1, and its pass unbanning 4k60-av1 would loop
+// fail, fallback, pass, unban, fail. rungID "" (a session with no resolved rung)
+// clears only the legacy row, the shape such a session's fail was written in.
+func (s *Store) RecordProfilePass(ctx context.Context, userID, deviceKey, launchProfileID, rungID, codec string) error {
+	clearLegacy := rungID == ""
+	if rungID != "" && codec != "" {
+		// A failed read keeps the legacy row: it expires rather than being cleared
+		// on evidence that may not cover it.
+		if lp, err := s.GetLaunchProfile(ctx, launchProfileID); err == nil {
+			same := rungsWithCodec(lp.Rungs, codec)
+			clearLegacy = len(same) == 1 && same[0].ID == rungID
+		}
+	}
 	_, err := s.pool.Exec(ctx, `
 		WITH cleared AS (
 			DELETE FROM user_device_profile_history
-			WHERE user_id = $1::uuid AND device_key = $2 AND codec = $4 AND codec <> ''
-			  AND (
-			      profile_id = $3
-			      OR profile_id IN (
-			          SELECT stream_profile_id FROM launch_profile_rungs
-			          WHERE launch_profile_id = $3
-			      )
-			  )
+			WHERE user_id = $1::uuid AND device_key = $2 AND codec = $5 AND codec <> ''
+			  AND (profile_id = $4 OR ($6 AND profile_id = $3))
 		)
 		INSERT INTO user_device_profile_history (user_id, device_key, profile_id, codec, outcome, failure_reason)
 		VALUES ($1::uuid, $2, $3, '', 'pass', NULL)
@@ -83,9 +96,9 @@ func (s *Store) RecordProfileOutcome(ctx context.Context, userID, deviceKey, pro
 		    SET outcome        = EXCLUDED.outcome,
 		        failure_reason = EXCLUDED.failure_reason,
 		        updated_at     = now()
-	`, userID, deviceKey, profileID, codec)
+	`, userID, deviceKey, launchProfileID, rungID, codec, clearLegacy)
 	if err != nil {
-		return fmt.Errorf("record profile outcome: %w", err)
+		return fmt.Errorf("record profile pass: %w", err)
 	}
 	return nil
 }
@@ -100,55 +113,58 @@ func (s *Store) RecordProfileOutcome(ctx context.Context, userID, deviceKey, pro
 const ClientPerfFailureExpiry = 14 * 24 * time.Hour
 
 // activeFailSQL is the predicate, on alias h, for a fail row that still counts:
-// a fail younger than ClientPerfFailureExpiry. Only a pass on the same codec
-// clears a fail (RecordProfileOutcome deletes it). A pass on another codec never
-// does: clamp 4's fallback for a failed rung is usually a sibling codec at the
-// same size, so letting its pass clear the fail would loop fail, fallback, pass,
-// unban, fail.
+// a fail younger than ClientPerfFailureExpiry. Only a pass on the failed rung
+// clears a fail (RecordProfilePass deletes it). A pass on any other rung never
+// does: clamp 4's fallback for a failed rung is a sibling codec at the same size
+// or the same codec lower down, so letting its pass clear the fail would loop
+// fail, fallback, pass, unban, fail.
 var activeFailSQL = `h.outcome = 'fail'
 	AND h.updated_at > now() - interval '` + strconv.Itoa(int(ClientPerfFailureExpiry/time.Hour)) + ` hours'`
 
-// ProfileFailures returns the ids eligibility must hard-fail for (user,
-// device): the input to EvalInput.HistoricalFailures. deviceKey "" is the
-// coarse per-user default. It holds two kinds of id:
+// ProfileFailures returns the active fails eligibility must hard-fail for (user,
+// device), as two sets so a launch profile and a rung that share an id cannot be
+// confused: EvalInput.HistoricalFailures and HistoricalRungFailures. deviceKey ""
+// is the coarse per-user default.
 //
-//   - a launch profile id, for a profile-level (codec ”) fail. That is the
-//     presentation side, codec- and resolution-independent, so the whole chain
-//     goes ineligible.
-//   - a rung id, for a decode-side fail of one codec (decodeFailures). Only
-//     that rung goes ineligible, in every chain that lists it, so a chain stays
-//     launchable through its other codecs (an H.264 decode fail at 1080p60
+//   - chains: launch profile ids with a presentation (codec "") fail. That is
+//     codec- and resolution-independent, so the whole chain goes ineligible.
+//   - rungs: rung ids with an active decode fail of the rung's current codec.
+//     Only that rung goes ineligible, in every chain that lists it, so a chain
+//     stays launchable through its other codecs (an H.264 decode fail at 1080p60
 //     leaves the HEVC rungs of 1080p60, 1440p60 and 4k60 offered).
 //
 // A device that can decode nothing else is still refused: its other rungs fail
-// codec_not_supported, so every rung is ineligible and so is the chain.
+// codec_not_supported, so every rung is ineligible and so is the chain. A
+// probe-less device has no codec set, so its HEVC/AV1 rungs stay "unknown";
+// eligibility refuses its chain instead when every H.264 rung failed, because
+// with no probe the launch dispatches only H.264 (profile.EvaluateLaunchProfile).
 // Expired fails are ignored (activeFailSQL).
-func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (map[string]bool, error) {
-	chains, rungs, err := s.decodeFailures(ctx, userID, deviceKey)
-	if err != nil {
-		return nil, err
-	}
-	for id := range rungs {
-		chains[id] = true
-	}
-	return chains, nil
+func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (chains, rungs map[string]bool, err error) {
+	return s.decodeFailures(ctx, userID, deviceKey)
 }
 
 // decodeFailures reads the active fails for (user, device) once, for both
 // eligibility (ProfileFailures) and clamp 4 (RungFailures), so the menu and the
-// launch ban the same rungs. chains holds launch profile ids with a
-// presentation (codec ”) fail. rungs holds rung ids with a decode fail: a row
-// keyed by the rung itself, or a pre-UI-P4 row keyed (launch profile, codec),
-// which bans that chain's rungs of the codec wherever else they are listed.
+// launch ban the same rungs. A decode row bans a rung only while the rung's
+// CURRENT codec is the one that failed: a rung an admin re-codecs (H.264 to
+// HEVC) is a different encode and starts clean. Two row shapes:
+//   - keyed by the rung itself (0041).
+//   - a pre-UI-P4 row keyed (launch profile, codec): it bans that chain's rungs
+//     of the codec, wherever else they are listed.
 func (s *Store) decodeFailures(ctx context.Context, userID, deviceKey string) (chains, rungs map[string]bool, err error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT h.profile_id, h.codec, false AS legacy, ''::text AS rung_codec
+		SELECT h.profile_id, h.codec, ''::text AS rung_codec
 		FROM user_device_profile_history h
-		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND `+activeFailSQL+`
-		  AND (h.codec = '' OR EXISTS (
-		      SELECT 1 FROM launch_profile_rungs r WHERE r.stream_profile_id = h.profile_id))
+		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND h.codec = '' AND `+activeFailSQL+`
 		UNION
-		SELECT r.stream_profile_id, h.codec, true, sp.codec::text
+		SELECT sp.id, h.codec, sp.codec::text
+		FROM user_device_profile_history h
+		JOIN stream_profiles sp ON sp.id = h.profile_id
+		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND h.codec <> ''
+		  AND sp.codec IS NOT NULL AND `+activeFailSQL+`
+		  AND EXISTS (SELECT 1 FROM launch_profile_rungs r WHERE r.stream_profile_id = sp.id)
+		UNION
+		SELECT r.stream_profile_id, h.codec, sp.codec::text
 		FROM user_device_profile_history h
 		JOIN launch_profile_rungs r ON r.launch_profile_id = h.profile_id
 		JOIN stream_profiles sp ON sp.id = r.stream_profile_id
@@ -163,20 +179,16 @@ func (s *Store) decodeFailures(ctx context.Context, userID, deviceKey string) (c
 	chains, rungs = map[string]bool{}, map[string]bool{}
 	for rows.Next() {
 		var id, codec, rungCodec string
-		var legacy bool
-		if err := rows.Scan(&id, &codec, &legacy, &rungCodec); err != nil {
+		if err := rows.Scan(&id, &codec, &rungCodec); err != nil {
 			return nil, nil, fmt.Errorf("scan profile failure: %w", err)
 		}
-		switch {
-		case codec == "":
+		if codec == "" {
 			chains[id] = true
-		case !legacy:
+			continue
+		}
+		// catalogToWire is the hevc/h265 bridge: rows carry the wire codec.
+		if wire, ok := catalogToWire(profile.Codec(rungCodec)); ok && wire == codec {
 			rungs[id] = true
-		default:
-			// A legacy row bans only the chain's rungs of the failed codec.
-			if wire, ok := catalogToWire(profile.Codec(rungCodec)); ok && wire == codec {
-				rungs[id] = true
-			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -188,8 +200,8 @@ func (s *Store) decodeFailures(ctx context.Context, userID, deviceKey string) (c
 // RungFailures returns the rung ids this (user, device) may not be given:
 // clamp 4. It is decodeFailures' rung set, the one eligibility reads, so a rung
 // the menu shows as failed is never dispatched and the reverse. Keyed by rung
-// id, so the set covers every chain; lp only short-circuits an empty chain.
-// Presentation-side (codec ”) fails are chain-level and feed only
+// id, so one read covers every chain of a launch; lp only short-circuits an
+// empty chain. Presentation-side (codec "") fails are chain-level and feed only
 // ProfileFailures.
 func (s *Store) RungFailures(ctx context.Context, userID, deviceKey string, lp profile.LaunchProfile) (map[string]bool, error) {
 	if len(lp.Rungs) == 0 {
