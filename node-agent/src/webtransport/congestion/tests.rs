@@ -1458,7 +1458,9 @@ fn over_seeds<T: Send>(run: impl Fn(u64) -> T + Sync) -> Vec<T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let at_once = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
-    let seeds: Vec<u64> = SEEDS.collect();
+    // `SIM_SEEDS=64` judges a change over more seeds than the suite runs.
+    let n = std::env::var("SIM_SEEDS").ok().and_then(|v| v.parse().ok());
+    let seeds: Vec<u64> = n.map_or(SEEDS, |n| 0..n).collect();
     let run = &run;
     let chunk = |seeds: &[u64]| {
         std::thread::scope(|scope| {
@@ -8085,10 +8087,10 @@ fn deep_bucket_policers_over_seeds_freeze_no_more_than_legacy() {
 /// memory, so no hold was ever set: the policer must set one. Seat A A5: the same with two such
 /// bursts every 2 s. Over `SEEDS`, pass rule set before measuring: on every seed the memory is set at
 /// 45 s and a hold is set after it; v2's freezes from 45 s at most legacy's on the same seeds, p50
-/// and p90. Every 10 s, no hold on 2 of 16 seeds (asserted at 14, not 16): the
-/// Wi-Fi burst at 10 s met a busy burst, the memory kept its 12963 and every policer run renewed it
-/// (0 freezes, loss 1.6 %, legacy 12 freezes). Keeping a lower rate in the memory cost the uncapped
-/// Wi-Fi rows (`burst_loss_over_seeds_…`, `lab` every 10 s: p90 118 s under 1080p).
+/// and p90. Every 10 s, no hold on 10 of 64 seeds before `Run::excess`: the Wi-Fi burst at 10 s met
+/// a busy burst, the memory kept its 12963 and every policer run renewed it (0 freezes, loss 1.6 %,
+/// legacy 12 freezes); a policer's run no longer renews it, 64 of 64. Every 2 s, 55 of 64 at both
+/// (all 16 of `SEEDS`): the runs the policer splits off after its loss look like Wi-Fi's.
 #[test]
 fn an_encoder_burst_over_a_policer_does_not_renew_the_wifi_memory() {
     let run = |legacy: bool, busy: fn(u64) -> bool, k: u64| {
@@ -8128,7 +8130,7 @@ fn an_encoder_burst_over_a_policer_does_not_renew_the_wifi_memory() {
         let memory = v2.iter().map(|r| r.1);
         limits.passes(&format!("{name}: Wi-Fi memory at 45 s"), memory, 16, 0);
         let held = v2.iter().map(|r| r.2);
-        limits.passes(&format!("{name}: a hold over the policer"), held, 14, 0);
+        limits.passes(&format!("{name}: a hold over the policer"), held, 16, 0);
     }
     limits.check();
 }
