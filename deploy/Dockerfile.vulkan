@@ -1093,6 +1093,9 @@ RUN printf '%s\n' \
     '[ -z "$MESA_LOADER_DRIVER_OVERRIDE" ] && unset MESA_LOADER_DRIVER_OVERRIDE' \
     '[ -z "$LIBGL_ALWAYS_SOFTWARE" ] && unset LIBGL_ALWAYS_SOFTWARE' \
     '[ -z "$LIBVA_TRACE" ] && unset LIBVA_TRACE' \
+    '[ -z "$MALLOC_ARENA_MAX" ] && unset MALLOC_ARENA_MAX' \
+    '[ -z "$MALLOC_TRIM_THRESHOLD_" ] && unset MALLOC_TRIM_THRESHOLD_' \
+    '[ -z "$MALLOC_MMAP_THRESHOLD_" ] && unset MALLOC_MMAP_THRESHOLD_' \
     'if command -v avahi-daemon >/dev/null 2>&1 && ! avahi-daemon --check 2>/dev/null; then' \
     '  avahi-daemon --daemonize --no-chroot || echo "WARN: avahi-daemon failed to start; Chrome .local mDNS ICE candidates will not resolve" >&2' \
     'fi' \
@@ -1436,6 +1439,9 @@ RUN printf '%s\n' \
     '[ -z "$MESA_LOADER_DRIVER_OVERRIDE" ] && unset MESA_LOADER_DRIVER_OVERRIDE' \
     '[ -z "$LIBGL_ALWAYS_SOFTWARE" ] && unset LIBGL_ALWAYS_SOFTWARE' \
     '[ -z "$LIBVA_TRACE" ] && unset LIBVA_TRACE' \
+    '[ -z "$MALLOC_ARENA_MAX" ] && unset MALLOC_ARENA_MAX' \
+    '[ -z "$MALLOC_TRIM_THRESHOLD_" ] && unset MALLOC_TRIM_THRESHOLD_' \
+    '[ -z "$MALLOC_MMAP_THRESHOLD_" ] && unset MALLOC_MMAP_THRESHOLD_' \
     'if command -v avahi-daemon >/dev/null 2>&1 && ! avahi-daemon --check 2>/dev/null; then' \
     '  avahi-daemon --daemonize --no-chroot || echo "WARN: avahi-daemon failed to start; Chrome .local mDNS ICE candidates will not resolve" >&2' \
     'fi' \
