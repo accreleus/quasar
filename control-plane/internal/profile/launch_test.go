@@ -183,6 +183,27 @@ func TestRungLevelHistoricalFailureIsPerCodec(t *testing.T) {
 	}
 }
 
+// TestProbelessChainRefusedWhenEveryH264RungFailed: with no fresh probe the
+// launch dispatches only H.264, so a chain whose every H.264 rung failed would
+// stream a failed rung as its floor. It is refused instead; one unfailed H.264
+// rung keeps it offered, and a probed HEVC device keeps it too.
+func TestProbelessChainRefusedWhenEveryH264RungFailed(t *testing.T) {
+	lp := LaunchProfile{ID: "1080p60", Visibility: VisibilityUser, Rungs: []Profile{
+		rungAt(1080, 1080, CodecHEVC, "1080p60-hevc"), rungAt(1080, 1080, CodecH264, "1080p60-h264"),
+	}}
+	failed := map[string]bool{"1080p60-h264": true}
+	if got := EvaluateLaunchProfile(lp, EvalInput{HistoricalFailures: failed}); got.Eligibility != EligibilityIneligible {
+		t.Errorf("probe-less, h264 failed = %s, want ineligible", got.Eligibility)
+	}
+	if got := EvaluateLaunchProfile(lp, EvalInput{}); got.Eligibility == EligibilityIneligible {
+		t.Errorf("probe-less, no history = ineligible, want offered")
+	}
+	probed := &Probe{Codecs: map[Codec]bool{CodecH264: true, CodecHEVC: true}}
+	if got := EvaluateLaunchProfile(lp, EvalInput{Probe: probed, HistoricalFailures: failed}); got.Eligibility == EligibilityIneligible {
+		t.Errorf("hevc probe, h264 failed = ineligible, want offered through hevc")
+	}
+}
+
 func rungHasReason(r RungEval, code ReasonCode) bool {
 	for _, x := range r.Reasons {
 		if x.Code == code {
