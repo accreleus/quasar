@@ -677,9 +677,22 @@ AV1 is preferred. Then the rung is clamped by (1) the **placed GPU's** codec set
 (2) the launching device's decode probe
 (`hevc`/`av1` are hard-gated on `capabilities.codecs.<codec> == true` — a
 stale/absent probe means **no** HEVC/AV1: an undecodable codec is a black stream,
-not a quality drop). The first surviving candidate wins; the fallback is always
-`h264`, so a session can never fail to resolve a codec, and its codec is always in
-its GPU's set. Preference when enabled: `av1 > hevc > h264` on AV1-capable GPUs,
+not a quality drop), (3) the device's decode-failure history. The first surviving
+candidate wins; the fallback is always `h264`, so a session can never fail to
+resolve a codec, and its codec is always in its GPU's set.
+
+**Client-performance history.** A sustained decode failure bans only the rung that
+failed (its codec at its size and frame rate), on that device, for 14 days. Only a
+sustained smooth session on the same codec clears it sooner; a pass on another
+codec never does. A presentation failure bans the whole launch profile. Expired
+rows are kept for diagnostics. A session launched with a `stream.width`, `height`
+or `fps` override records nothing. The launch gate refuses a launch profile
+(`409 profile_ineligible`) when history leaves it nothing to stream that the menu
+would offer, using the same probe, host codecs and history as
+`GET /v1/me/profiles`. A device with no fresh probe gets only H.264, so if every
+H.264 rung of a launch profile has an active failure the profile is refused there
+rather than floored onto a failed rung. Admins can still force a codec to retest
+it. Preference when enabled: `av1 > hevc > h264` on AV1-capable GPUs,
 `hevc > h264` otherwise. The decision is logged (`"rung resolved"`, with
 `gpu_codecs` beside `host_codecs`; `"session assigned"` carries the
 `codec_preference`).
