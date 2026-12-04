@@ -36,7 +36,7 @@ use crate::session::metrics::SessionMetrics;
 use crate::session::mount_policy::MountPolicy;
 use crate::session::runner::{
     run_blocking, validate_display_update, AdoptRequest, DiagnosticEventTx, DisplayUpdateRequest,
-    RestreamFailure, SessionEvent, SwapRequest,
+    RestreamFailure, SessionEvent, SwapRequest, WtAdopt,
 };
 use crate::session::signaling::SignalMsg;
 use crate::session::vulkan_fault::{self, GpuGlobalFaultDetector};
@@ -1766,6 +1766,7 @@ fn register_message(
         terminal_home_cleanup_v1: home_cleanup_capable.then_some(true),
         parked_sessions_v1: crate::session::launch_helper::installed().then_some(true),
         adopt_restream_v1: crate::session::launch_helper::installed().then_some(true),
+        adopt_restream_transport_v1: crate::session::launch_helper::installed().then_some(true),
         // The runner, `capacity.compat_tools` and the mounts all need the usable tools directory.
         compat_tools_v1: crate::compat_tools::supported().then_some(true),
         node_name: cfg.node_name.clone(),
@@ -3557,6 +3558,9 @@ struct RunningHandle {
     built: (i32, i32, i32),
     /// An adoption waiting on the runner's restream; the runtime keeps its own id meanwhile.
     restreaming: Option<Restreaming>,
+    /// Its session was served WebTransport: the runtime may carry a sender to release or
+    /// move (amendment 104 (d)).
+    webtransport: bool,
     /// The Region and Input keys its container was started with (amendment 49), for the
     /// same check, and those of a swap the runner has not yet completed.
     region_env: BTreeMap<String, String>,
@@ -3591,6 +3595,12 @@ impl RunningHandle {
     /// Whether adopting `stream` needs the runner's restream, (a)–(b).
     fn needs_restream(&self, stream: &StreamParams) -> bool {
         self.stream.bitrate_kbps != stream.bitrate_kbps || self.stream.fps != stream.fps
+    }
+
+    /// Whether adopting `cfg` needs amendment 104 (d): a WebTransport sender to attach under
+    /// the adopting session's id, or one an earlier session left to release.
+    fn needs_transport(&self, cfg: &SessionConfig) -> bool {
+        self.webtransport || cfg.webtransport
     }
 }
 
@@ -4432,6 +4442,7 @@ impl SessionManager {
                     let exited_flag = exited.clone();
                     let runtime_stream = cfg.stream.clone();
                     let built = (cfg.stream.width, cfg.stream.height, cfg.stream.fps);
+                    let runtime_webtransport = cfg.webtransport;
                     let runtime_region_env = region_env(cfg.container.as_ref());
                     let runtime_compat_tools = cfg
                         .container
@@ -4620,6 +4631,7 @@ impl SessionManager {
                             exited,
                             built,
                             restreaming: None,
+                            webtransport: runtime_webtransport,
                         },
                     );
                     self.health.set_sessions(self.running.len());
@@ -5520,6 +5532,8 @@ impl SessionManager {
             idle_timeout: cfg.idle_timeout,
             app_boot_timeout: cfg.app_boot_timeout,
             restream: None,
+            retransport: false,
+            webtransport: None,
         };
         let refused = match declined {
             Some(why) => Some(why),
@@ -5570,9 +5584,11 @@ impl SessionManager {
             return false;
         };
         let rebuild = h.needs_encoder(&pa.cfg.stream);
+        let restream = rebuild || h.needs_restream(&pa.cfg.stream);
+        let retransport = h.needs_transport(&pa.cfg);
         let key = rebuild_key(pa.gpu_index, &pa.cfg.stream);
         if adopt_declined(h, pa.gpu_index, &pa.cfg).is_some()
-            || !(rebuild || h.needs_restream(&pa.cfg.stream))
+            || !(restream || retransport)
             || (rebuild && self.failed_rebuilds.contains(&key))
         {
             return false;
@@ -5589,7 +5605,12 @@ impl SessionManager {
             container: pa.cfg.container.clone(),
             idle_timeout: pa.cfg.idle_timeout,
             app_boot_timeout: pa.cfg.app_boot_timeout,
-            restream: Some(pa.cfg.stream.clone()),
+            restream: restream.then(|| pa.cfg.stream.clone()),
+            retransport,
+            webtransport: pa.cfg.webtransport.then(|| WtAdopt {
+                session_id: session_id.to_string(),
+                pyrowave: pa.cfg.pyrowave,
+            }),
         };
         let Some(h) = self.running.get_mut(&from) else {
             self.pending.insert(session_id.to_string(), pa);
@@ -5810,6 +5831,7 @@ impl SessionManager {
         };
         h.metrics.drain_window(Instant::now());
         h.stream = cfg.stream.clone();
+        h.webtransport = cfg.webtransport;
         h.held = None;
         h.swapping = false;
         h.kind = cfg.kind;
@@ -10189,6 +10211,7 @@ mod tests {
                 compat_tools: Vec::new(),
                 built: (1920, 1080, 60),
                 restreaming: None,
+                webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
             },
             stop,
@@ -10253,6 +10276,7 @@ mod tests {
                 compat_tools: Vec::new(),
                 built: (1920, 1080, 60),
                 restreaming: None,
+                webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
             },
             display_rx,
@@ -11355,6 +11379,7 @@ mod tests {
                 compat_tools: Vec::new(),
                 built: (1920, 1080, 60),
                 restreaming: None,
+                webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
             },
             capture_rx,
@@ -12572,6 +12597,55 @@ mod tests {
         assert_eq!(mgr.label("k1"), "p1");
         assert_eq!(mgr.running["p1"].stream, want);
         assert!(warm.started.try_recv().is_err(), "nothing was built");
+    }
+
+    // Amendment 104 (d): a WebTransport claim on a WebRTC park with the same stream goes through
+    // the restream path with only (d), naming the play id its sender registers under; the WebRTC
+    // play that later adopts the runtime has it released.
+    #[test]
+    fn a_webtransport_claim_moves_the_runtime_to_its_transport_under_the_play_id() {
+        let (mut mgr, warm) = warm_manager();
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        let (runner, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        assert_eq!(runner, "k1");
+        assert!(req.restream.is_none(), "the stream did not change");
+        assert!(req.retransport);
+        assert_eq!(
+            req.webtransport.as_ref().map(|wt| wt.session_id.as_str()),
+            Some("p1")
+        );
+        assert_eq!(mgr.label("k1"), "k1", "relabelled only once (d) is done");
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        assert_eq!(mgr.label("k1"), "p1");
+        assert!(mgr.running["p1"].webtransport);
+
+        // The play's game exits and a WebRTC park adopts the held runtime: (d) releases it.
+        mgr.on_event("p1", SessionEvent::Running);
+        mgr.on_event("p1", SessionEvent::Held);
+        let cfg = steam_cfg(SessionKind::Parked, "-silent", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "k2", cfg, Some("p1"))));
+        let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        assert!(req.retransport && req.webtransport.is_none());
+    }
+
+    // A WebRTC claim on a WebRTC park with the same stream is today's plain adoption.
+    #[test]
+    fn a_webrtc_claim_on_a_webrtc_park_needs_no_transport_move() {
+        let (mut mgr, warm) = warm_manager();
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        assert!(!req.retransport && req.webtransport.is_none() && req.restream.is_none());
+        assert_eq!(mgr.label("k1"), "p1", "adopted at once");
     }
 
     #[test]

@@ -1366,10 +1366,15 @@ impl Media {
 /// Read every access unit and configuration off `video` (the parser's src pad) into
 /// `media`. A probe, so the graph is the WebRTC one, unchanged.
 pub(crate) fn tap(video: &gst::Pad, media: &Arc<Media>, session_id: &str) {
-    let (media, session_id) = (media.clone(), session_id.to_string());
+    // Weak: an adoption's sender released on a live encode chain (amendment 104 (d)) takes
+    // its probe with it once nothing holds its media.
+    let (media, session_id) = (Arc::downgrade(media), session_id.to_string());
     video.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
         move |_, info| {
+            let Some(media) = media.upgrade() else {
+                return gst::PadProbeReturn::Remove;
+            };
             match &info.data {
                 Some(gst::PadProbeData::Buffer(buffer)) => media.on_unit(buffer),
                 Some(gst::PadProbeData::Event(event)) => {
@@ -2616,7 +2621,7 @@ mod tests {
     fn through_real_parser(
         description: &str,
         first: &[u8],
-    ) -> Option<(Attached, gstreamer_app::AppSrc, gst::Pipeline)> {
+    ) -> Option<(Attached, gstreamer_app::AppSrc, gst::Pipeline, Arc<Media>)> {
         gst::init().unwrap();
         let pipeline = gst::parse::launch(description)
             .map_err(|e| eprintln!("skipping: {e}"))
@@ -2643,7 +2648,13 @@ mod tests {
             assert!(Instant::now() < deadline, "no caps came out of the parser");
             std::thread::sleep(Duration::from_millis(20));
         }
-        Some((media.attach(false, Duration::ZERO).unwrap(), src, pipeline))
+        // The media lives as long as the caller holds it: the tap's probe holds it weakly.
+        Some((
+            media.attach(false, Duration::ZERO).unwrap(),
+            src,
+            pipeline,
+            media,
+        ))
     }
 
     /// No flags: the parser decides which units are deltas.
@@ -2658,7 +2669,7 @@ mod tests {
     #[test]
     fn a_real_h265parse_hands_the_tap_hvc1_with_four_byte_lengths_and_irap_keyframes() {
         let key = streams::hevc_byte_stream(true, 0);
-        let Some((mut client, src, pipeline)) = through_real_parser(
+        let Some((mut client, src, pipeline, _media)) = through_real_parser(
             "appsrc name=src format=time caps=video/x-h265,stream-format=byte-stream,alignment=au \
              ! h265parse name=parse ! rtph265pay pt=96 ! fakesink sync=false",
             &key,
@@ -2703,7 +2714,7 @@ mod tests {
     #[test]
     fn a_real_av1parse_hands_the_tap_obu_temporal_units_and_sequence_header_keyframes() {
         let key = streams::av1_key_tu();
-        let Some((mut client, src, pipeline)) = through_real_parser(
+        let Some((mut client, src, pipeline, _media)) = through_real_parser(
             "appsrc name=src format=time caps=video/x-av1,stream-format=obu-stream,alignment=tu,parsed=true \
              ! av1parse name=parse ! video/x-av1,parsed=true,stream-format=obu-stream,alignment=tu \
              ! fakesink sync=false",

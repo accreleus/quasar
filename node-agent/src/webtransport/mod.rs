@@ -703,6 +703,10 @@ impl Tap {
             return None;
         }
         media::tap(video, &media, session_id);
+        // A tap on a live chain (an adoption, amendment 104 (d)): its caps went by already.
+        if let Some(caps) = gst::prelude::PadExt::current_caps(video) {
+            media.on_caps(&caps, session_id);
+        }
         let pyrowave =
             pyrowave.and_then(|(cfg, grant, feed)| pyrowave_branch(cfg, grant, feed, &media));
         Some(Self {
