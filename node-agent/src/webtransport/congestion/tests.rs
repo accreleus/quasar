@@ -1453,12 +1453,19 @@ fn seeded(mut s: Sim, k: u64) -> Sim {
 /// `run` for every seed of `SEEDS`, in seed order. One row at a time across the suite and half the
 /// cores at once: a run holds tens of MB, and the suite's timing tests run beside these.
 fn over_seeds<T: Send>(run: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    // `SIM_SEEDS=64` judges a change over more seeds than the suite runs.
+    let n = std::env::var("SIM_SEEDS").ok().and_then(|v| v.parse().ok());
+    over(n.map_or(SEEDS, |n| 0..n), run)
+}
+
+/// `over_seeds` over `seeds`.
+fn over<T: Send>(seeds: std::ops::Range<u64>, run: impl Fn(u64) -> T + Sync) -> Vec<T> {
     static ONE_ROW: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_ROW
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let at_once = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
-    let seeds: Vec<u64> = SEEDS.collect();
+    let seeds: Vec<u64> = seeds.collect();
     let run = &run;
     let chunk = |seeds: &[u64]| {
         std::thread::scope(|scope| {
@@ -1497,11 +1504,17 @@ impl Limits {
     }
 
     /// The seeds where `ok` holds: at least `base` less `k`.
+    /// `base` and `k` count seeds of `SEEDS`; over `SIM_SEEDS` the bar scales with the seed count.
     fn passes(&mut self, what: &str, ok: impl IntoIterator<Item = bool>, base: usize, k: usize) {
-        let n = ok.into_iter().filter(|&o| o).count();
-        let line = format!("{what}: {n} seeds; unbounded {base} - {k}");
+        let ok: Vec<bool> = ok.into_iter().collect();
+        let n = ok.iter().filter(|&&o| o).count();
+        let need = (base.saturating_sub(k) * ok.len()).div_ceil(SEEDS.count());
+        let line = format!(
+            "{what}: {n} of {} seeds; unbounded {base} - {k} of 16",
+            ok.len()
+        );
         eprintln!("SEEDS {line}");
-        if n + k < base {
+        if n < need {
             self.0.push(line);
         }
     }
@@ -8085,10 +8098,10 @@ fn deep_bucket_policers_over_seeds_freeze_no_more_than_legacy() {
 /// memory, so no hold was ever set: the policer must set one. Seat A A5: the same with two such
 /// bursts every 2 s. Over `SEEDS`, pass rule set before measuring: on every seed the memory is set at
 /// 45 s and a hold is set after it; v2's freezes from 45 s at most legacy's on the same seeds, p50
-/// and p90. Every 10 s, no hold on 2 of 16 seeds (asserted at 14, not 16): the
-/// Wi-Fi burst at 10 s met a busy burst, the memory kept its 12963 and every policer run renewed it
-/// (0 freezes, loss 1.6 %, legacy 12 freezes). Keeping a lower rate in the memory cost the uncapped
-/// Wi-Fi rows (`burst_loss_over_seeds_…`, `lab` every 10 s: p90 118 s under 1080p).
+/// and p90. Every 10 s, no hold on 10 of 64 seeds before `Run::excess`: the Wi-Fi burst at 10 s met
+/// a busy burst, the memory kept its 12963 and every policer run renewed it (0 freezes, loss 1.6 %,
+/// legacy 12 freezes); a policer's run no longer renews it, 64 of 64. Every 2 s, 55 of 64 at both
+/// (all 16 of `SEEDS`): the runs the policer splits off after its loss look like Wi-Fi's.
 #[test]
 fn an_encoder_burst_over_a_policer_does_not_renew_the_wifi_memory() {
     let run = |legacy: bool, busy: fn(u64) -> bool, k: u64| {
@@ -8128,9 +8141,61 @@ fn an_encoder_burst_over_a_policer_does_not_renew_the_wifi_memory() {
         let memory = v2.iter().map(|r| r.1);
         limits.passes(&format!("{name}: Wi-Fi memory at 45 s"), memory, 16, 0);
         let held = v2.iter().map(|r| r.2);
-        limits.passes(&format!("{name}: a hold over the policer"), held, 14, 0);
+        limits.passes(&format!("{name}: a hold over the policer"), held, 16, 0);
     }
     limits.check();
+}
+
+/// F1 of the #1652 Wi-Fi-row review: Wi-Fi bursts losing 15 % for 300 ms on an uncapped link,
+/// each with a busy scene (twice the rate for 300 ms) and the FEC share rising with the loss: on
+/// the wire the sender rose about 1.3 × into the burst, and read so `Run::excess` took Wi-Fi for a
+/// policer (the first cut, 10 s: 140 holds, 54 seeds off 1080p, 42 freezes, 1362 s under 1080p).
+/// Over 64 seeds, pass rule set before measuring: over all seeds v2's holds, seeds that leave
+/// 1080p, freezes and seconds under 1080p are at most the base's (integration/0.6.8 at
+/// bf50bf966, `base`).
+#[test]
+fn wifi_under_adaptive_fec_and_a_busy_scene_is_no_worse_than_the_base() {
+    let mut bad = Vec::new();
+    // (every s, base: [holds, seeds off 1080p, freezes, s under 1080p])
+    for (every, base) in [
+        (10u64, [117.0, 49.0, 38.0, 1168.25]),
+        (6, [69.0, 30.0, 4.0, 647.3]),
+    ] {
+        let period = every * 1_000_000;
+        let runs = over(0..64, |k| {
+            let mut s = seeded(Sim::lab_hw(false), k);
+            let burst = move |t: u64| t >= 10_000_000 && (t - 10_000_000) % period < 300_000;
+            s.loss_at = Box::new(move |t| if burst(t) { 0.15 } else { 0.0 });
+            s.content_gain = Box::new(move |t| if burst(t) { 2.0 } else { 1.0 });
+            s.run(240.0);
+            let holds = s
+                .lines
+                .windows(2)
+                .filter(|w| w[0].1.is_none() && w[1].1.is_some())
+                .count();
+            let mut under = s.rungs.clone();
+            under.push((240.0, 0));
+            let under: f64 = under
+                .windows(2)
+                .filter(|w| w[0].1 > 0 && w[0].0 >= 10.0)
+                .map(|w| w[1].0 - w[0].0)
+                .sum();
+            let off = s.rungs.iter().any(|r| r.0 >= 10.0 && r.1 > 0);
+            let freezes = freezes_between(&s, 10.0, 240.0);
+            [
+                holds as f64,
+                f64::from(u8::from(off)),
+                freezes as f64,
+                under,
+            ]
+        });
+        let sum: [f64; 4] = std::array::from_fn(|i| runs.iter().map(|r| r[i]).sum());
+        eprintln!("SEEDS every {every} s: [holds, off 1080p, freezes, s under 1080p] {sum:?}, base {base:?}");
+        if sum.iter().zip(base).any(|(v, b)| *v > b + 0.05) {
+            bad.push(format!("every {every} s: {sum:?} over the base {base:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// A lab row on a clean 50 Mbit/s link that reorders from 30 s for 180 s: each datagram delayed
