@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quasar_recovery::actor::{Actor, ActorConfig, ReplaceTiming, TrustConfig};
+use quasar_recovery::actor::{Actor, ActorConfig, ReplaceTiming, ResumeError, TrustConfig};
 use quasar_recovery::console::{ConsolePreflight, ConsoleRequest, ConsoleStatus};
 use quasar_recovery::engine::{Behaviour, FakeContainer, FakeEngine, FakeState, Lifecycle};
 use quasar_recovery::journal::Phase;
@@ -36,6 +36,22 @@ const PROBE_AMD_SOUND: &str =
 const AGENT_RECIPE: &str = "4";
 
 /// A rootful AMD GPU host with sound whose agent image carries the current recipe revision.
+/// `resume`, as the next actor process would: a sibling test's fork (the probe script's
+/// `sh`) copies the previous actor's lease fd until the child's exec closes it, and a
+/// `flock` lives as long as any copy, so a just-released lease can read as held for an
+/// instant. No other process holds it on a real machine.
+fn resume(actor: &Actor) -> Result<(), ResumeError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match actor.resume() {
+            Err(ResumeError::LeaseHeld) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            result => return result,
+        }
+    }
+}
+
 fn rootful() -> FakeState {
     let mut state = amd_host();
     state.probe_output = PROBE_AMD_SOUND.into();
@@ -71,7 +87,7 @@ impl Machine {
             engine: Arc::new(FakeEngine::new(state)),
             dir: tempfile::tempdir().unwrap(),
         };
-        m.actor().resume().expect("a clean install");
+        resume(&m.actor()).expect("a clean install");
         m
     }
 
@@ -477,7 +493,7 @@ fn crash_then_settle(phase: Phase, daemon_restart: bool) -> Settled {
     if daemon_restart {
         m.engine.restart_daemon();
     }
-    m.actor().resume().unwrap_or_else(|e| panic!("{at}: {e}"));
+    resume(&m.actor()).unwrap_or_else(|e| panic!("{at}: {e}"));
 
     let status = m.actor().console_status();
     assert!(status.in_flight.is_none(), "{at}");
@@ -496,7 +512,7 @@ fn crash_then_settle(phase: Phase, daemon_restart: bool) -> Settled {
     }
 
     // Settling again changes nothing, and the machine takes the next request.
-    m.actor().resume().unwrap();
+    resume(&m.actor()).unwrap();
     assert_eq!(m.actor().console_status(), status, "{at}");
     let next = if console_on(&agent) {
         disable()
@@ -968,7 +984,7 @@ fn a_failed_preflight_survives_a_restart_mid_verification() {
         .expect("an attempt");
     actor.wait_attempt();
     drop(actor);
-    m.actor().resume().expect("settles");
+    resume(&m.actor()).expect("settles");
     let agent = m.one_running_agent("after the restart");
     assert_eq!(agent.id, old, "the previous agent is back");
     let last = m.actor().console_status().last.expect("settled");
@@ -1031,7 +1047,7 @@ fn renumbered_i2c_buses_at_a_start_re_create_the_agent_through_a_verified_replac
             .extend(["/dev/i2c-4".to_string(), "/dev/i2c-6".to_string()]);
     });
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     let id = actor
         .recheck_on_start()
         .expect("a re-creation was admitted");
@@ -1049,7 +1065,7 @@ fn renumbered_i2c_buses_at_a_start_re_create_the_agent_through_a_verified_replac
     // Nothing changed since: the next start re-creates nothing.
     drop(actor);
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     assert_eq!(actor.recheck_on_start(), None);
     assert_eq!(m.agent().id, agent.id);
 }
@@ -1070,7 +1086,7 @@ fn a_vanished_i2c_node_never_leaves_the_agent_unstartable() {
         c.exit_code = Some(128);
     });
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     let id = actor.recheck_on_start().expect("re-created");
     actor.wait_attempt();
     assert_actors_own(&actor, &id);
@@ -1085,7 +1101,7 @@ fn a_vanished_i2c_node_never_leaves_the_agent_unstartable() {
     });
     drop(actor);
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     actor.recheck_on_start().expect("re-created");
     actor.wait_attempt();
     let agent = m.one_running_agent("no i2c at all");
@@ -1110,7 +1126,7 @@ fn a_start_re_creates_nothing_that_does_not_move_the_agent() {
     });
     drop(actor);
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     assert_eq!(actor.recheck_on_start(), None);
     assert_eq!(m.agent().id, agent.id, "not re-created");
     assert_eq!(m.inputs()["devices"]["i2c"], serde_json::json!([9]));
@@ -1125,7 +1141,7 @@ fn a_start_whose_probe_fails_keeps_the_agent() {
     m.engine
         .with_state(|s| s.probe_output = "not a report".into());
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     assert_eq!(actor.recheck_on_start(), None);
     assert_eq!(m.agent().id, agent.id);
 }
@@ -1231,7 +1247,7 @@ fn host_sound_is_read_when_console_mode_is_turned_on_and_never_at_a_start() {
         .with_state(|s| s.probe_output = PROBE_AMD_SOUND.into());
     drop(actor);
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     assert_eq!(actor.recheck_on_start(), None);
     assert_eq!(
         m.agent().id,
@@ -1276,7 +1292,7 @@ fn udev_data_is_read_when_console_mode_is_turned_on_and_never_at_a_start() {
         .with_state(|s| s.probe_output = PROBE_ROOTLESS.to_string());
     drop(actor);
     let actor = m.actor();
-    actor.resume().unwrap();
+    resume(&actor).unwrap();
     assert_eq!(actor.recheck_on_start(), None);
     assert_eq!(m.agent().id, agent.id);
     assert_eq!(m.inputs()["devices"]["udev_data"], true);
