@@ -4,8 +4,8 @@
 //!    and encoder bitrate / reported `gcc_estimate_kbps` never exceed `ceiling_kbps`.
 //! 2. No standing queue (`held_p50 <= 16.67 ms`) across 0–15% CBR+RTP overshoot both at
 //!    the session ceiling (8000 kbps) and below it under congestion (4000 kbps).
-//! 3. Pacing stays genuinely active (`span_p50 >= 4.0 ms`, not ~0.02 ms single-tick dumps)
-//!    even after an idle period before streaming starts.
+//! 3. Pacing stays genuinely active (`span_p50 >= 3.0 ms`, >= 2 ticks, not ~0.02 ms
+//!    single-tick dumps) even after an idle period before streaming starts.
 //!
 //! Both (2) and (3) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
@@ -16,7 +16,7 @@ use crate::session::pipeline::{abr_glue, codec_chain::payloader_mtu};
 
 const KBPS: u32 = 8000;
 const LIMIT_MS: f64 = 1000.0 / 60.0;
-const MIN_PACED_SPAN_MS: f64 = 4.0;
+const MIN_PACED_SPAN_MS: f64 = 3.0;
 
 type Frame = (Duration, usize);
 

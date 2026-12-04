@@ -16,16 +16,22 @@ bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
    with no upper cap. Whenever actual RTP rate is below the pacing rate (headroom, quiet
    scenes, or startup idle), `budget_offset` grows unboundedly, dumping every frame in a
    single tick (~0.02 ms span, pacer effectively off) and hoarding credit that delays
-   pacing once congestion starts.
+   pacing once congestion starts. Conversely, clamping `budget_offset` strictly to `<= 0`
+   keeps frames queued in the FIFO across 3 ticks (~11 ms), delaying NACK RTX packets
+   under 2% packet loss + 40 ms delay and pushing 2-RTT recoveries over Chrome's 167 ms
+   freeze threshold.
 
 Drain the leaky bucket at `1.25 * estimated_bitrate` (cf. libwebrtc `PacingController`'s
 pacing factor) at all bitrates while keeping BWE's `estimated_bitrate` and `max_bitrate`
-unchanged, and clamp `budget_offset` to `<= 0` (`budget.min(0)`) so negative debt from
-whole-packet sends is preserved while surplus positive credit is discarded each tick.
+unchanged, and cap `budget_offset` at one pacing tick (`BURST_TIME = 5 ms` of
+`pacing_bitrate`). Negative debt from whole-packet sends is preserved, every 60 fps frame
+remains actively paced across >= 2 ticks (~5 ms span, never a single-tick burst), and
+idle ticks keep at most 1 tick of credit so NACK retransmissions leave promptly without
+multi-frame credit hoarding.
 
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
-@@ -785,9 +785,14 @@
+@@ -785,9 +785,20 @@
      fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
          let now = Instant::now();
          let elapsed = Duration::try_from(now - self.last_push).unwrap();
@@ -34,6 +40,12 @@ whole-packet sends is preserved while surplus positive credit is discarded each 
 +        // drain within one frame at every bitrate while leaving BWE's
 +        // estimated_bitrate and max_bitrate untouched.
 +        let pacing_bitrate = (self.estimated_bitrate as i64).saturating_mul(5) / 4;
++        let tick_budget = (BURST_TIME.whole_nanoseconds() as i64)
++            .mul_div_round(
++                pacing_bitrate,
++                gst::ClockTime::SECOND.nseconds() as i64,
++            )
++            .unwrap();
          let mut budget = (elapsed.whole_nanoseconds() as i64)
              .mul_div_round(
 -                self.estimated_bitrate as i64,
@@ -41,7 +53,7 @@ whole-packet sends is preserved while surplus positive credit is discarded each 
                  gst::ClockTime::SECOND.nseconds() as i64,
              )
              .unwrap()
-@@ -800,7 +805,7 @@
+@@ -800,7 +811,7 @@
          let mut list = BufferList::new();
  
          // Leak the bucket so it can hold at most 30ms of data
@@ -50,15 +62,21 @@ whole-packet sends is preserved while surplus positive credit is discarded each 
          let mut leaked = false;
          while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
              let buf = self.buffers.pop_back().unwrap();
-@@ -827,7 +832,10 @@
+@@ -827,7 +838,16 @@
          );
  
          self.last_push = now;
 -        self.budget_offset = if !leaked { budget } else { 0 };
-+        // Never hoard unused positive budget across idle/headroom ticks: keep
-+        // negative debt from whole-packet sends, discard surplus credit so
-+        // pacing stays active.
-+        self.budget_offset = if !leaked { budget.min(0) } else { 0 };
++        // Cap positive carry-over credit at one pacing tick (BURST_TIME = 5 ms):
++        // prevents idle gaps from hoarding multi-frame credit and bypassing
++        // pacing, preserves negative debt from whole-packet sends, and leaves
++        // 1 tick of immediate credit so NACK RTX packets do not stall behind
++        // multi-tick frame queues under packet loss.
++        self.budget_offset = if !leaked {
++            budget.min(tick_budget)
++        } else {
++            0
++        };
  
          list
      }
