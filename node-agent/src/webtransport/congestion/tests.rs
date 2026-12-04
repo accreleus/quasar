@@ -8569,7 +8569,8 @@ fn deep_cap(s: &mut Sim) {
 
 /// Lab round 2 for 0.6.5's default flip: after a shape clears, v2 is back at 1080p no later than
 /// legacy on the same row (lab: R3 25-27 s against 12, CAP 20-23 against 8-11, REORD 34-44 against
-/// 21-35), with no more freezes while shaped.
+/// 21-35), with no more freezes while shaped. REORD left the comparison with #1446: legacy no longer
+/// steps down on a link that only reorders, v2 still does (`v2_on_a_link_that_reorders_…`).
 #[test]
 fn after_a_shape_clears_v2_is_back_at_1080p_as_soon_as_legacy() {
     // Legacy as 0.6.4 (audio pacing off), the sender the lab figures above are of.
@@ -8586,12 +8587,11 @@ fn after_a_shape_clears_v2_is_back_at_1080p_as_soon_as_legacy() {
         s
     };
     let mut bad = Vec::new();
-    for name in ["R3", "R4", "CAP", "REORD"] {
+    for name in ["R3", "R4", "CAP"] {
         let run = |legacy: bool| match name {
             "R3" => lab_hw_row(legacy, |s| (pacing_off(s), shallow(s)).1, 60.0),
             "R4" => lab_hw_row(legacy, |s| (pacing_off(s), policer(s)).1, 60.0),
-            "CAP" => cap_row(legacy),
-            _ => reorder_row(legacy, 10, !legacy),
+            _ => cap_row(legacy),
         };
         let to = if name == "CAP" { 90.0 } else { 210.0 };
         let (a_n, _, a_back) = row(&format!("{name} legacy"), &run(true), 30.0, to);
