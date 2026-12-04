@@ -14,6 +14,9 @@ checks=("$dir"/*.sh)
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 results=() failed=0
+# Where ci-count.sh wants "<executed> <skipped>". A check must not inherit it.
+report="${CI_REPORT:-}"
+unset CI_REPORT
 for check in "${checks[@]}"; do
   name="$(basename "$check" .sh)" why=""
   printf '\n== %s ==\n' "$name"
@@ -39,4 +42,5 @@ done
 printf '\n== lint ==\n'
 printf '%s\n' "${results[@]}"
 echo "lint: ${#checks[@]} check(s), $failed failed"
+[ -z "$report" ] || echo "${#checks[@]} 0" > "$report" || failed=1
 [ "$failed" -eq 0 ]

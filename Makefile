@@ -112,7 +112,7 @@ VERSION ?=
 DRY_RUN ?= 0
 export VERSION DRY_RUN
 
-.PHONY: help init doctor config-check verify docs-metrics-sync docs-trace \
+.PHONY: help init hooks doctor config-check verify ci docs-metrics-sync docs-trace \
 	test test-go test-rust test-uinput test-web test-webgpu test-engines test-engines-build \
         test-db preflight release up down restart rebuild redeploy-cp status health logs logs-follow \
         dev-web dev-cp diagnose diagnose-bundle clean reset agent-creds validate \
@@ -145,6 +145,9 @@ help: ## Show this help (default target)
 init: ## Make a fresh clone/worktree workable (submodule, .env, devtools image, doctor)
 	@bash $(DX)/init.sh
 
+hooks: ## Install the pre-commit and pre-push hooks from origin/develop into this clone (every worktree)
+	@bash $(DX)/hooks.sh install
+
 doctor: ## Check this machine can do Quasar work (remote reachability is advisory)
 	@bash $(DX)/doctor.sh
 
@@ -153,7 +156,11 @@ config-check: ## Validate every compose file set; advise on deploy/.env drift an
 
 ## ── Verify & test ───────────────────────────────────────────────────────────
 
-verify: ## Verify the DX tooling itself (shellcheck, guards, redaction goldens)
+ci: ## Run what CI runs for this change, with test counts — [BASE=develop] [ALL=1]
+	@bash $(DX)/common.sh require-local ci
+	@bash scripts/verify/ci-local.sh
+
+verify: ## The DX tooling self-tests only (shellcheck, guards, redaction goldens); `make ci` is the gate
 	@bash $(DX)/tests/run.sh
 
 test: test-go test-rust test-web ## Run the go, rust and web suites (containerized)
@@ -177,8 +184,8 @@ test-web: ## Web SPA: install, typecheck, unit tests, production build
 # The image's version must match web/package.json's pinned `playwright` (and CI's web-webgpu job).
 test-webgpu: ## Web WebGPU tests (the PyroWave decoder vs the golden fixtures) in headless Chromium
 	@bash $(DX)/common.sh require-local test-webgpu
-	docker run --rm --user "$$(id -u):$$(id -g)" -e HOME=/tmp/h -v "$(CURDIR)":/w -w /w/web \
-	  mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579 sh -c 'npm ci --no-audit --no-fund && npx vitest run --config vitest.webgpu.config.ts'
+	docker run --rm --user "$$(id -u):$$(id -g)" -e HOME=/tmp/h -e CI_COUNTS -v "$(CURDIR)":/w -w /w/web \
+	  mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579 sh -c 'npm ci --no-audit --no-fund && bash ../scripts/verify/ci-count.sh webgpu npx vitest run --config vitest.webgpu.config.ts'
 
 test-db: ## Control-plane DB tests against a FRESH ephemeral Postgres (-p 1)
 	@bash $(DX)/testdb.sh
@@ -195,8 +202,7 @@ docs-metrics-sync: ## Copy the metric manifest to its Go + web consumers (drift-
 docs-trace: docs-metrics-sync ## Regenerate the trace-format.md metric table from the manifest
 	@python3 $(DX)/gen_trace_docs.py
 
-preflight: doctor config-check verify ## Pre-push gate: doctor + config-check + verify
-	@printf 'preflight complete — see the RESULT lines above\n'
+preflight: doctor config-check ci ## Pre-merge gate: doctor + config-check + ci
 
 ## ── Release ──────────────────────────────────────────────────────────────────
 

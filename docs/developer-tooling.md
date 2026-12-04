@@ -31,10 +31,12 @@ ephemeral test database) so parallel checkouts and agents never collide.
 | Target | What it does | Notes |
 |---|---|---|
 | `make help` | Lists all targets (default target) | Greppable; shows knobs + this worktree's instance/ports |
-| `make init` | First-time setup: protocol submodule, devtools image, doctor | Idempotent; **never overwrites `.env`** |
+| `make init` | First-time setup: protocol submodule, devtools image, git hooks, doctor | Idempotent; **never overwrites `.env`** |
 | `make doctor` | Environment check: docker, go, node, submodule, disk, remote reachability | Remote check is ADVISORY → `degraded`, not failure |
 | `make config-check` | Parses every compose file set (the contributor lane's); diffs `.env` keys vs `docs/configuration.md`; flags keys the retired Compose updater read | Key diff and retired keys are advisory WARN |
-| `make verify` | fmt + lint + build across components + shellcheck + DX self-tests | No DB, no network; the baseline for ANY change |
+| `make ci` | The gates CI runs on a pull request for the changed areas, with each suite's executed and skipped test counts — `[BASE=<branch>] [ALL=1]` | The baseline for ANY change. Prints what only CI runs (real uinput, three engine modes) and where it differs. Floors and ceilings in `scripts/verify/ci-floors.txt`. Ends with one `RESULT` line, kept in `quasar-ci-result` in the git directory |
+| `make hooks` | Copy the pre-commit and pre-push hooks from origin/develop into the clone's `.git/hooks` | Every linked worktree shares them; a foreign hook is left alone; `make doctor` reports a missing or stale copy |
+| `make verify` | The DX tooling's self-tests only | No DB, no network; builds and tests no component |
 | `make test` | All unit suites | = test-go + test-rust + test-web |
 | `make test-go` | Go build/vet/test | DB integration tests SKIP without a database — green here ≠ DB-tested |
 | `make test-rust` | cargo fmt/clippy/test in the `quasar-agent-dev` container | Host has no GStreamer toolchain |
@@ -43,7 +45,7 @@ ephemeral test database) so parallel checkouts and agents never collide.
 | `make test-db` | Go integration tests vs a FRESH ephemeral Postgres | Per-instance port + name; `-p 1` enforced; container always reaped |
 | `make docs-metrics-sync` | Copy `docs/session-trace/metrics.json` (the metric manifest) to its Go embed and web bundle copies | Both copies are byte-equality tested; a stale copy fails `go test ./...` |
 | `make docs-trace` | Sync the manifest, then regenerate the `trace-format.md` §2 metric table from it | Edit the manifest, never the table; `make verify` fails if the table is stale |
-| `make preflight` | doctor + config-check + verify | The pre-merge-to-develop gate |
+| `make preflight` | doctor + config-check + `make ci` | The pre-merge-to-develop gate |
 | `make bench-check` | `qbench check`: HEAD vs the last benched ancestor — `[BASE=<sha> WINDOW=impaired]` | The streaming-path landing gate. Exit 0 clean, 3 regressed (blocks), 4 nothing comparable (**not a pass**), 5 key. Read-only |
 | `make bench-status` | Bench reports waiting on review — `[SPRINT=<slug>]` | Read-only; run it when resuming work. Server + key from `BENCH_URL`/`BENCH_KEY` or `~/.config/qbench/` |
 | `make up` / `down` / `restart` | Local agentless stack (postgres + control-plane + web) | No node-agent locally (needs a Linux GPU host); volumes survive `down`. Sign in on the `https://` address it prints (self-signed): the HTTP port refuses sign-in (#604) |

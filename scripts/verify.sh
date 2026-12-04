@@ -88,6 +88,20 @@ case "$cmd" in
     trap '"${COMPOSE[@]}" stop postgres >/dev/null 2>&1 || true' EXIT
     "${COMPOSE[@]}" run --rm ${GIT_MOUNT[@]+"${GIT_MOUNT[@]}"} devtools bash scripts/verify/handback.sh bash "scripts/verify/$cmd.sh"
     ;;
+  ci-gate)
+    # One gate of `make ci` (scripts/verify/ci-gate.sh). The ones that need Postgres take the
+    # project's network down again, or every worktree would keep one (#1266).
+    gate="${2:?usage: $0 ci-gate <gate>}"
+    service=devtools-solo
+    case "$gate" in
+      go-tests|revert-proof)
+        service=devtools
+        trap '"${COMPOSE[@]}" down --remove-orphans >/dev/null 2>&1 || true' EXIT
+        "${COMPOSE[@]}" up -d --wait postgres
+        ;;
+    esac
+    "${COMPOSE[@]}" run --rm -T -e CI_COUNTS ${GIT_MOUNT[@]+"${GIT_MOUNT[@]}"} "$service" bash scripts/verify/handback.sh bash scripts/verify/ci-gate.sh "$gate" inside
+    ;;
   quick|web|control|agent|engine-suite-build)
     # No Postgres: `devtools-solo` is on Docker's own bridge, so the run leaves no compose
     # network behind (#1266).
@@ -113,7 +127,7 @@ case "$cmd" in
       quasar-devtools:local "$bin" uinput_ --ignored --test-threads=1
     ;;
   *)
-    echo "usage: $0 [quick|web|control|agent|engine-suite-build|uinput|db|full|versions|build|reset-db]" >&2
+    echo "usage: $0 [quick|web|control|agent|engine-suite-build|uinput|ci-gate|db|full|versions|build|reset-db]" >&2
     exit 2
     ;;
 esac

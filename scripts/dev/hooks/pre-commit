@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# pre-commit — the checks on staged content that take seconds: conflict markers, operator
+# fingerprints, gofmt, rustfmt, shellcheck.
+# quasar-hook: a copy made by `make hooks`, which replaces it. Edit scripts/dev/hooks/ instead.
+#
+# How it is installed, and why never with core.hooksPath: see pre-push. It reads the index,
+# not the working tree. `make ci` is the gate; this only fails early. A formatter that is not
+# installed here is skipped with a note. To commit anyway: git commit --no-verify
+set -uo pipefail   # not -e: every check runs, then the verdict
+
+root="$(git rev-parse --show-toplevel)" || exit 1
+cd "$root" || exit 1
+bad=0
+fail() { echo "pre-commit: $*" >&2; bad=1; }
+
+markers="$(git grep --cached -nIE '^(<<<<<<<|>>>>>>>)( |$)')"
+[ $? -le 1 ] || fail "git grep failed"
+[ -z "$markers" ] || fail "conflict markers:"$'\n'"$markers"
+
+scan="$(dirname "${BASH_SOURCE[0]}")/quasar-leak-scan"
+if [ ! -x "$scan" ]; then
+  fail "no leak scan beside this hook: run make hooks"
+else
+  leaks="$("$scan" --staged 2>&1)" || fail "operator fingerprints:"$'\n'"$leaks"
+fi
+
+# A merge stages the other side's files, which its own commits already passed.
+if [ ! -e "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+  list="$(mktemp)" || exit 1
+  trap 'rm -f "$list"' EXIT
+  git diff --cached --name-only --no-renames --diff-filter=ACMT -z > "$list" || fail "could not list the staged files"
+  noted=" "
+  have() { # have <tool> [probe args]: does it run here? (rustup leaves a rustfmt that does not.) One note each.
+    "$@" </dev/null >/dev/null 2>&1 && return 0
+    case "$noted" in *" $1 "*) ;; *) noted+="$1 "; echo "pre-commit: $1 is not installed: skipped" >&2 ;; esac
+    return 1
+  }
+  while IFS= read -r -d '' f; do
+    # Regular files only: a symlink's blob is its target's name.
+    case "$(git ls-files --stage -- ":(top,literal)$f")" in 100*) ;; *) continue ;; esac
+    case "$f" in
+      *.go)
+        have gofmt -l || continue
+        out="$(git cat-file blob ":$f" | gofmt -l 2>&1)" && [ -z "$out" ] || fail "gofmt: $f${out:+ ($out)}"
+        ;;
+      *.rs)
+        have rustfmt --version || continue
+        out="$(git cat-file blob ":$f" | rustfmt --edition 2021 --check 2>&1)" || fail "rustfmt: $f"$'\n'"${out:0:800}"
+        ;;
+      *)
+        case "$f" in
+          *.sh) ;;
+          *) [[ "$(git cat-file blob ":$f" | head -c 64 | tr -d '\0' | head -n 1)" =~ ^\#!.*[/\ ](ba|da)?sh(\ |$) ]] || continue ;;
+        esac
+        have shellcheck --version || continue
+        # A file's findings from before the check (shellcheck.baseline) stay allowed.
+        known="$(git cat-file blob :scripts/verify/shellcheck.baseline 2>/dev/null | awk -v f="$f" '$1 == f { printf "%s%s", s, $2; s = "," }')"
+        out="$(git cat-file blob ":$f" | shellcheck -x -S warning -f gcc ${known:+-e "$known"} - 2>&1)" || fail "shellcheck: $f"$'\n'"${out:0:2000}"
+        ;;
+    esac
+  done < "$list"
+fi
+
+if [ "$bad" -ne 0 ]; then
+  echo "pre-commit: refusing to commit (git commit --no-verify overrides)" >&2
+  exit 1
+fi
