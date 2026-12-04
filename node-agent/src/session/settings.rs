@@ -3,6 +3,7 @@
 //! `baseline()` constructor reproduces the historical env-only behaviour so an
 //! agent that never receives a push behaves exactly as before this feature.
 
+use crate::env_value::non_blank;
 use crate::gpu_vendor::{DetectSource, GpuVendor};
 
 use super::{AbrMode, EncoderChoice};
@@ -310,7 +311,7 @@ impl RuntimeSettings {
             home_root: lookup("QUASAR_HOME_ROOT").unwrap_or_default(),
             // #375: 32-bit NVIDIA driver-lib dir. Empty default ⇒ no explicit
             // override; the agent's startup probe seeds the auto-detected value.
-            nvidia_lib32_path: lookup("QUASAR_NV_LIB32_PATH").unwrap_or_default(),
+            nvidia_lib32_path: non_blank(lookup("QUASAR_NV_LIB32_PATH")).unwrap_or_default(),
             ladder: super::ladder::LadderSettings::from_lookup(lookup),
             abr_governor: super::abr::AbrGovernorSettings::from_lookup(lookup),
         }
@@ -524,7 +525,7 @@ fn encoder_str(e: EncoderChoice) -> &'static str {
 pub(crate) const APP_BOOT_TIMEOUT_DEFAULT_SECS: u64 = 300;
 
 pub(crate) fn app_boot_timeout_from(raw: Option<String>) -> u64 {
-    match raw {
+    match non_blank(raw) {
         Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
             tracing::warn!(
                 token = "knob-invalid-app-boot-timeout",
@@ -643,6 +644,26 @@ fn env_bool(var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_app_boot_timeout_is_the_default_without_a_warning() {
+        let lines = crate::test_log::logged(|| {
+            for blank in ["", "  "] {
+                let secs = app_boot_timeout_from(Some(blank.into()));
+                assert_eq!(secs, APP_BOOT_TIMEOUT_DEFAULT_SECS);
+            }
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_blank_nvidia_lib32_path_is_no_override() {
+        let lookup = crate::test_env::lookup(&[("QUASAR_NV_LIB32_PATH", "  ")]);
+        assert_eq!(
+            RuntimeSettings::baseline_with(&lookup).nvidia_lib32_path,
+            ""
+        );
+    }
 
     #[test]
     fn non_ref_p_knob_is_off_unless_set() {
