@@ -765,8 +765,9 @@ pub(crate) struct Estimator {
     held: Option<HoldLine>,
     /// The last report gave a shortfall reading: a second in a row sets the hold.
     read_last: bool,
-    /// What the last report with fresh video and no lossy run was sent at, kbit/s (`Run::before`).
-    last_sent: f64,
+    /// What the last report with fresh video, no keyframe and no lossy run sent, over what the
+    /// encoder was asked (`Run::before`).
+    last_fill: f64,
     /// The lossy run going on, when the last one ended (`recovering`), and the datagrams the last
     /// message counted (`measure`).
     episode: Option<Run>,
@@ -978,19 +979,23 @@ struct Run {
     /// overflows on a keyframe, a short burst at a constant rate that ends on its own, as Wi-Fi's
     /// does. A Wi-Fi burst does not begin on keyframes.
     key: bool,
-    /// The send rate before it began, and the least any of its reports delivered (sent less
-    /// lost) of that rate (`Run::excess`).
+    /// Each over what the encoder was asked then (setpoint plus FEC), so neither a setpoint
+    /// write nor FEC's share following the loss moves them, and with no keyframe window: what was
+    /// sent before it began, the most it sent, and the least any of its reports delivered (sent
+    /// less lost) of `before` (`Run::excess`).
     before: f64,
+    fill: f64,
     kept: f64,
 }
 
 impl Run {
-    /// A policer's run, not Wi-Fi's: the sender rose over its rate before the run and the loss
-    /// took only that rise, every report still delivering `EXCESS_KEPT` of the earlier rate. A
-    /// Wi-Fi burst takes its share of whatever is sent: those runs kept 0.56-0.83 of it, and a
-    /// policer's 0.86-1.0, in the seat A row (#1652).
+    /// A policer's run, not Wi-Fi's: the content rose over what was sent before the run and the
+    /// loss took only that rise, every report still delivering `EXCESS_KEPT` of the earlier rate.
+    /// A Wi-Fi burst takes its share of whatever is sent (#1652, seat A row: Wi-Fi runs kept
+    /// 0.56-0.83, a policer's 0.86-1.0). On the wire rate, FEC's share rising with the loss read
+    /// as such a rise (`wifi_under_adaptive_fec_…`).
     fn excess(&self) -> bool {
-        self.before > 0.0 && self.top >= self.before / FLOOR_SPREAD && self.kept >= EXCESS_KEPT
+        self.before > 0.0 && self.fill >= self.before / FLOOR_SPREAD && self.kept >= EXCESS_KEPT
     }
 }
 
@@ -1057,7 +1062,7 @@ impl Estimator {
             last_loss_decrease: None,
             held: None,
             read_last: false,
-            last_sent: 0.0,
+            last_fill: 0.0,
             episode: None,
             episode_end: None,
             counted: (0, 0),
@@ -1731,11 +1736,14 @@ impl Estimator {
         // window's loss is noise).
         let (r, l) = std::mem::take(&mut self.counted);
         let key_lost = std::mem::take(&mut self.key_lost);
-        // What this report delivered of `before` (`Run::kept`).
+        // This report's send rate over what the encoder was asked, with no keyframe in it, and
+        // what it delivered of `before` (`Run::fill`, `Run::kept`).
+        let asked = self.encoder_kbps.unwrap_or(1.0).max(1.0);
+        let filled = m.sent_kbps.filter(|_| !self.key_sent).map(|s| s / asked);
         let kept = |before: f64| {
-            m.sent_kbps
-                .zip(m.loss)
-                .map_or(f64::INFINITY, |(s, l)| s * (1.0 - l) / before.max(1.0))
+            filled.zip(m.loss).map_or(f64::INFINITY, |(f, l)| {
+                f * (1.0 - l) / before.max(f64::EPSILON)
+            })
         };
         let prev = self.episode;
         self.episode = match self.episode {
@@ -1747,6 +1755,7 @@ impl Estimator {
                     true => run.top,
                     false => run.top.max(sent),
                 },
+                fill: run.fill.max(filled.unwrap_or(0.0)),
                 kept: run.kept.min(kept(run.before)),
                 ..run
             }),
@@ -1758,16 +1767,17 @@ impl Estimator {
                 peak: 0.0,
                 top: sent,
                 key: key_lost == Some(true),
-                before: self.last_sent,
-                kept: kept(self.last_sent),
+                before: self.last_fill,
+                fill: filled.unwrap_or(0.0),
+                kept: kept(self.last_fill),
             }),
             _ => None,
         };
         if prev.is_some() && self.episode.is_none() {
             self.episode_end = Some(now);
         }
-        if self.episode.is_none() && m.fresh {
-            self.last_sent = m.sent_kbps.unwrap_or(self.last_sent);
+        if let Some(f) = filled.filter(|_| self.episode.is_none() && m.fresh) {
+            self.last_fill = f;
         }
         // Direct `apply` (tests) counts nothing: the window's loss stands in.
         let run_loss = self.episode.map_or(loss, |run| {
