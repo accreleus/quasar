@@ -9,9 +9,6 @@
     "GST_DEBUG": "",
     "LIBGL_ALWAYS_SOFTWARE": "",
     "LIBVA_TRACE": "",
-    "MALLOC_ARENA_MAX": "",
-    "MALLOC_MMAP_THRESHOLD_": "",
-    "MALLOC_TRIM_THRESHOLD_": "",
     "MESA_LOADER_DRIVER_OVERRIDE": "",
     "NODE_NAME": "gpu-host-01",
     "NODE_SECRET_PATH": "/var/lib/quasar-agent/node-secret",
@@ -87,7 +84,7 @@
     "io.quasar.installation": "5f0c1e0e-0c5a-4d1b-9a2f-3e4d5c6b7a89",
     "io.quasar.platform-service": "node-agent",
     "io.quasar.recipe": "4",
-    "io.quasar.spec": "sha256:049c031d17473ab0c6eebaa6002f2977432ec7e21bb8c5ddd79e5ee35bb1f44b"
+    "io.quasar.spec": "sha256:b02ea16a81cfa17b1c1b4cf07b90af397639236409fcf29752da1b0f6c8713de"
   },
   "network_mode": "host",
   "binds": [

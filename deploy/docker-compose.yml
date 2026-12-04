@@ -514,9 +514,14 @@ services:
       #                             reclaimable free heap and genuine retention
       #
       # The agent logs the active combination at startup under target `quasar.mem`.
-      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-}
-      MALLOC_TRIM_THRESHOLD_: ${MALLOC_TRIM_THRESHOLD_:-}
-      MALLOC_MMAP_THRESHOLD_: ${MALLOC_MMAP_THRESHOLD_:-}
+      # Bare keys, never `${VAR:-}`: glibc reads a SET-but-empty tunable as 0, and
+      # MALLOC_MMAP_THRESHOLD_=0 gives every allocation its own mmap'd pages (~100 MiB
+      # more RSS at start and ~0.5 MiB per encoder rebuild, #1188). A bare key is
+      # passed from the shell or .env when set there and left out of the container
+      # otherwise.
+      MALLOC_ARENA_MAX:
+      MALLOC_TRIM_THRESHOLD_:
+      MALLOC_MMAP_THRESHOLD_:
       QUASAR_MALLOC_TRIM: ${QUASAR_MALLOC_TRIM:-}
       # Issue #304 Phase 0 validation: strip audio m-line / decouple pulsesrc clock.
       # QUASAR_AUDIO_DISABLED=1 → video-only offer (no audio track). QUASAR_AUDIO_NO_CLOCK=1
