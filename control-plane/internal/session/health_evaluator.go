@@ -263,6 +263,22 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 		return
 	}
 	launchProfileID := *sess.ProfileID
+	// A row certifies a rung, so it is written only when the session decoded that
+	// rung's size and frame rate. A stream.{width,height,fps} override keeps the
+	// nominal rung id but streams other dimensions, and would otherwise certify a
+	// rung it never ran.
+	if sess.StreamProfileID != nil {
+		rung, err := h.store.GetStreamProfile(ctx, *sess.StreamProfileID)
+		if err != nil {
+			h.log.Warn("cert history: rung load failed, recording nothing", "session_id", sessionID, "err", err)
+			return
+		}
+		if rung.Width != sess.Width || rung.Height != sess.Height || rung.FPS != sess.FPS {
+			h.log.Debug("cert history: session dimensions differ from its rung, recording nothing",
+				"session_id", sessionID, "rung", rung.ID)
+			return
+		}
+	}
 	deviceKey := h.outcomeDeviceKey(ctx, sess, sample)
 	if dec.RecordFail != "" {
 		fr := dec.RecordFail
@@ -277,13 +293,6 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 	} else if dec.RecordPass {
 		if err := h.store.RecordProfileOutcome(ctx, sess.UserID, deviceKey, launchProfileID, sess.Codec, outcomePass, nil); err != nil {
 			h.log.Warn("record profile pass failed", "session_id", sessionID, "err", err)
-		}
-		// The rung-level pass is what lets a pass at this resolution and frame
-		// rate supersede another codec's fail there (Store.ProfileFailures).
-		if sess.StreamProfileID != nil && *sess.StreamProfileID != launchProfileID {
-			if err := h.store.RecordProfileOutcome(ctx, sess.UserID, deviceKey, *sess.StreamProfileID, sess.Codec, outcomePass, nil); err != nil {
-				h.log.Warn("record rung pass failed", "session_id", sessionID, "err", err)
-			}
 		}
 	}
 }
