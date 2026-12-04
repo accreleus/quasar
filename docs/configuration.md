@@ -715,7 +715,7 @@ resolution"). When every rung fails a clamp after placement, for example because
 the placed GPU cannot encode HEVC or AV1 or its encoder is too slow for them, the
 launch still dispatches the last H.264 rung, even if this device has failed it. The
 gate prevents this whenever the facts it reads (host codecs, probe, history) show
-it in advance. Preference when enabled:Preference when enabled: `av1 > hevc > h264` on AV1-capable GPUs,
+it in advance. Preference when enabled: `av1 > hevc > h264` on AV1-capable GPUs,
 `hevc > h264` otherwise. The decision is logged (`"rung resolved"`, with
 `gpu_codecs` beside `host_codecs`; `"session assigned"` carries the
 `codec_preference`).

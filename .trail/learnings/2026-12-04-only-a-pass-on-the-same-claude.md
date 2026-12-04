@@ -5,7 +5,7 @@ date: 2026-12-04
 cost: { minutes: 1, tokens: 1980 }
 id: l-76e651ea
 scope: repo
-status: active
+status: superseded
 replaces: l-e38c4e8a
 src: agent
 touches:
