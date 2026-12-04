@@ -40,15 +40,22 @@ func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, l
 	if p.Visibility != profile.VisibilityUser {
 		return profile.LaunchProfile{}, ErrProfileIneligible
 	}
-	// An explicit codec is judged on that codec's rungs alone, so another codec's
-	// failure history cannot refuse it. No such rung: resolveRung answers 400.
+	in := c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID)
+	// An explicit codec is judged on the rung clamp 0 will dispatch: the first rung
+	// of that codec, so neither another codec's history nor a later rung of the
+	// same codec decides it. No such rung is a 400 before any 409. Host encode
+	// support is left to placement, whose answer for an explicit codec is 503
+	// no_host_available (codecConstraint), not 409.
 	judged := p
 	if codec := lp.Override.codecOverride(); codec != "" {
-		if rungs := rungsWithCodec(p.Rungs, codec); len(rungs) > 0 {
-			judged.Rungs = rungs
+		if _, err := codecConstraint(p, lp.Override); err != nil {
+			return profile.LaunchProfile{}, err
 		}
+		rungs := rungsWithCodec(p.Rungs, codec)
+		judged.Rungs = rungs[:1]
+		in.HostCaps.Codecs = nil
 	}
-	pe := profile.EvaluateLaunchProfile(judged, c.probeEvalInput(ctx, userID, lp.DeviceID))
+	pe := profile.EvaluateLaunchProfile(judged, in)
 	if pe.Eligibility == profile.EligibilityIneligible {
 		c.log.Info("AS10-03: launch profile rejected as ineligible", "user_id", userID, "profile", p.ID)
 		return profile.LaunchProfile{}, ErrProfileIneligible
@@ -56,11 +63,17 @@ func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, l
 	return p, nil
 }
 
-// probeEvalInput builds the eligibility input from the launching device's probe
-// and its chain-level performance history. Any read failure degrades to an empty
-// input (unknown allows), never to a rejection.
-func (c *Coordinator) probeEvalInput(ctx context.Context, userID, deviceID string) profile.EvalInput {
+// probeEvalInput builds the eligibility input from the launching device's probe,
+// its performance history and the app's host capability, the same three inputs
+// GET /v1/me/profiles uses, so the menu and the gate agree. Any read failure
+// degrades that input to empty (unknown allows), never to a rejection.
+func (c *Coordinator) probeEvalInput(ctx context.Context, userID, deviceID, appID string) profile.EvalInput {
 	in := profile.EvalInput{}
+	if hc, err := c.store.profileHostCaps(ctx, userID, appID); err != nil {
+		c.log.Warn("AS10-03: host capability load failed, gating without it", "user_id", userID, "err", err)
+	} else {
+		in.HostCaps = hc
+	}
 
 	scope, err := c.store.ResolveDeviceScope(ctx, userID, deviceID, scopeSiteEligibility)
 	if err != nil {

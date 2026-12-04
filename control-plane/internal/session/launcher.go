@@ -92,7 +92,7 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		// Narrow BEFORE evaluating, or the implicit path resolves profiles the
 		// explicit path is rejected for and the allow-list binds only clients that
 		// bother to name a profile.
-		ev := profile.EvaluateLaunchProfiles(restriction.Filter(catalog), c.probeEvalInput(ctx, userID, lp.DeviceID))
+		ev := profile.EvaluateLaunchProfiles(restriction.Filter(catalog), c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID))
 		resolved, err := c.store.ResolveDefaultProfile(ctx, userID, app, ev.RecommendedID, restriction)
 		if err != nil {
 			return LaunchResult{}, err
