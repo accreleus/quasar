@@ -3627,6 +3627,13 @@ fn decline(owner: u64, id: &str, h: &mut RunningHandle) {
     });
 }
 
+/// End `session_id`'s WebTransport registration, if it has one (idempotent).
+fn end_webtransport(session_id: &str) {
+    if let Some(registry) = crate::webtransport::registry() {
+        registry.end(session_id);
+    }
+}
+
 /// Fires at the earliest restream deadline; never with none in flight.
 async fn restream_timer(due: Option<Instant>) {
     match due {
@@ -5428,13 +5435,10 @@ impl SessionManager {
                 "session {sid}: runner thread ended without a terminal event \
                  (panic or abandoned runner); reaping the session slot"
             );
-            if let Some(mut h) = self.running.remove(&sid) {
-                self.remove_live_refs(&h.home_refs);
-                crate::compat_tools::release(&sid);
-                if let Some(t) = h.thread.take() {
-                    let _ = t.join();
-                }
+            if let Some(t) = self.running.get_mut(&sid).and_then(|h| h.thread.take()) {
+                let _ = t.join();
             }
+            self.drop_running(&sid);
             out.push(AgentMsg::SessionState {
                 session_id: sid,
                 state: "failed".to_string(),
@@ -5889,19 +5893,10 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
-        // The one place a WebTransport registration ends with its session (besides
-        // `session_stop`): every terminal report, and the held `stopped`. A runtime's tap never
-        // ends it (amendment 104), and the control plane sends no stop for a terminal session.
-        if matches!(
-            event,
-            SessionEvent::Stopped { .. }
-                | SessionEvent::Failed(_)
-                | SessionEvent::AppFailed { .. }
-                | SessionEvent::Held
-        ) {
-            if let Some(registry) = crate::webtransport::registry() {
-                registry.end(session_id);
-            }
+        // The held `stopped` ends the session but keeps its handle: its WebTransport
+        // registration ends here; every other end goes through `drop_running`.
+        if matches!(event, SessionEvent::Held) {
+            end_webtransport(session_id);
         }
         if let Some(release) = self.held_report(session_id, &event) {
             return release.into_iter().collect();
@@ -6021,8 +6016,13 @@ impl SessionManager {
 
     /// Remove a terminal session from `running` and free its home refs from the
     /// shared live set (#175), so the GC reaper may reap a now-tombstoned home.
+    /// The one place a session's handle goes, however it ended (a terminal report, its proof,
+    /// or a runner reaped with none): its WebTransport registration ends with it. A runtime's
+    /// tap never ends it (amendment 104), and the control plane sends no stop for a session
+    /// that is already terminal.
     fn drop_running(&mut self, session_id: &str) {
         if let Some(h) = self.running.remove(session_id) {
+            end_webtransport(session_id);
             self.labels.remove(&h.runtime_id);
             self.remove_live_refs(&h.home_refs);
             crate::compat_tools::release(session_id);
@@ -12707,6 +12707,42 @@ mod tests {
         assert!(
             !live,
             "the failed play's WebTransport registration is still live"
+        );
+    }
+
+    // #1214 review: an adopted WebTransport play whose runner ends with no terminal event (a
+    // panic) is reaped, and its registration ends with the handle.
+    #[test]
+    fn an_adopted_webtransport_play_whose_runner_is_reaped_ends_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        mgr.home_cleanup = None;
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        // The fake runner returns with no terminal event, as a panicked one does.
+        mgr.running["p1"].stop.store(true, Ordering::Relaxed);
+        wait_for_finished_thread(&mgr, "p1");
+        mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        let reaped = mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        let live = registry.add_token("p1", "01", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(!mgr.running.contains_key("p1"), "not reaped: {reaped:?}");
+        assert!(
+            !live,
+            "the reaped play's WebTransport registration is still live"
         );
     }
 
