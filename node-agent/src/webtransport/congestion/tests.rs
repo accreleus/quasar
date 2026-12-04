@@ -7582,7 +7582,7 @@ fn a_deep_bucket_policer_over_seeds_keeps_the_probes_line_under_it() {
     // is a release's, lifted to the rate the hold was set from until its probe meets the edge
     // (16 seeds: 0.05-3.45 s, under `release_bound`). A starved hold's blind climb and the first line
     // of the hold after it (#1725) are marked only on those reports (`HeldTrack`); with a starved
-    // hold probing again, none on 16 seeds (5 before). The 1.5 MB row's line is
+    // hold probing again, on none of these 16 seeds (5 before) and on 1 of 64 (1.5 MB row). The 1.5 MB row's line is
     // only printed: its bucket is 4.8 s at 2500 and 2.4 s at 5000, past what `PROBE_BUCKET_S`
     // proves, and a raise there lands over the policer on 6 seeds (1.02-1.18 x).
     for (name, bytes, switch, wifi, shaped_at, line_at) in [
@@ -8085,7 +8085,7 @@ fn deep_bucket_policers_over_seeds_freeze_no_more_than_legacy() {
 /// memory, so no hold was ever set: the policer must set one. Seat A A5: the same with two such
 /// bursts every 2 s. Over `SEEDS`, pass rule set before measuring: on every seed the memory is set at
 /// 45 s and a hold is set after it; v2's freezes from 45 s at most legacy's on the same seeds, p50
-/// and p90. Every 10 s, no hold on 2 of 16 seeds (printed; seed 0, the original row, asserted): the
+/// and p90. Every 10 s, no hold on 2 of 16 seeds (asserted at 14, not 16): the
 /// Wi-Fi burst at 10 s met a busy burst, the memory kept its 12963 and every policer run renewed it
 /// (0 freezes, loss 1.6 %, legacy 12 freezes). Keeping a lower rate in the memory cost the uncapped
 /// Wi-Fi rows (`burst_loss_over_seeds_…`, `lab` every 10 s: p90 118 s under 1080p).
@@ -8128,12 +8128,7 @@ fn an_encoder_burst_over_a_policer_does_not_renew_the_wifi_memory() {
         let memory = v2.iter().map(|r| r.1);
         limits.passes(&format!("{name}: Wi-Fi memory at 45 s"), memory, 16, 0);
         let held = v2.iter().map(|r| r.2);
-        Limits::default().passes(&format!("{name}: a hold over the policer"), held, 16, 0);
-        if !v2[0].2 {
-            limits
-                .0
-                .push(format!("{name}: no hold over the policer on seed 0"));
-        }
+        limits.passes(&format!("{name}: a hold over the policer"), held, 14, 0);
     }
     limits.check();
 }
@@ -8791,6 +8786,42 @@ fn a_lift_stopped_by_a_lossless_shaper_keeps_the_hold() {
             "{bucket_s} s, {usage:?}, {lost} lost"
         );
     }
+}
+
+/// #1725: a starved hold probes again after `PROBE_WAIT`, and that probe meeting the link's edge
+/// ends the blind climb and puts the line back under what the step got through (6000 climbed blind,
+/// 4000 delivered with the receive window's allowance: 3579).
+#[test]
+fn a_starved_hold_probes_again_and_the_edge_ends_its_blind_climb() {
+    let start = Instant::now();
+    let mut est = held_estimator(start, 2000.0, f64::INFINITY);
+    est.held.as_mut().unwrap().probe = Some(Probe::new(4000.0, start, None));
+    est.probe_step((20, 0), None, false, Usage::Normal, start + PROBE_STARVED);
+    assert!(
+        est.held.unwrap().starved,
+        "no probe datagram counted in PROBE_STARVED"
+    );
+    est.held.as_mut().unwrap().kbps = 6000.0;
+    let again = start + PROBE_STARVED + PROBE_WAIT;
+    est.probe_step((20, 0), None, false, Usage::Normal, again);
+    assert_eq!(
+        est.probe_kbps(),
+        Some(CEILING / BETA / BETA),
+        "probes again"
+    );
+    est.probe_counted = (40, 20);
+    let at = again + Duration::from_millis(250);
+    est.probe_step((100, 0), Some((9000.0, 4000.0)), false, Usage::Normal, at);
+    let h = est.held.unwrap();
+    assert!(
+        h.probe.is_none() && !h.starved,
+        "the edge stopped the probe and the climb"
+    );
+    assert!(
+        (h.kbps - BETA * 4000.0 / LINK_LIMITED).abs() < 1.0,
+        "line {}",
+        h.kbps
+    );
 }
 
 /// The last report alone can take the average past the stopped lift's 7000 kbit/s peak.

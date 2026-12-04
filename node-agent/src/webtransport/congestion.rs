@@ -1312,7 +1312,11 @@ impl Estimator {
                 }
                 if probe_loss >= LOSS_LOW && probe_loss >= 2.0 * video_loss {
                     self.probed_at = Some(now);
-                    h.starved = false;
+                    // The blind climb may have left the line over the link, and only it was held
+                    // back by `met`: back under what this step got through.
+                    if std::mem::take(&mut h.starved) && p.received.1 > 0 {
+                        h.kbps = h.kbps.min(BETA * p.allowed_delivery());
+                    }
                 }
                 // The release was wrong: the link drops what the hold kept off it.
                 if let Some(line) = p.release {
