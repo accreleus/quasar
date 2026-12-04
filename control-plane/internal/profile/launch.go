@@ -145,8 +145,9 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 
 	// A presentation-side historical failure is recorded at LAUNCH-PROFILE grain
 	// (re-spec §4.4) because it is genuinely codec- and resolution-independent, so
-	// it hard-fails the whole chain rather than one rung. (A DECODE-side failure
-	// is recorded at rung grain and is applied per rung by evaluateProfile above.)
+	// it hard-fails the whole chain rather than one rung. A DECODE-side failure is
+	// one codec's rung id in the same map, applied per rung by evaluateProfile
+	// above, so the chain stays launchable through its other codecs.
 	if in.HistoricalFailures[lp.ID] {
 		out.Eligibility = EligibilityIneligible
 		out.Reasons = []Reason{{ReasonHistoricalClientPerfFailed,

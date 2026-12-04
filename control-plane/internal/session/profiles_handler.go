@@ -95,28 +95,11 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A nil probe is absent or stale; either way eligibility runs without one.
-	var pr *profile.Probe
-	if dp := scope.Probe; dp != nil {
-		pr = &profile.Probe{
-			BandwidthKbps:    dp.BandwidthKbps,
-			RTTMs:            dp.RTTMs,
-			MaxDecodeHeight:  dp.MaxDecodeHeight,
-			DisplayRefreshHz: dp.DisplayRefreshHz,
-			BrowserName:      dp.BrowserName,
-			// h264 is refused only by an explicit false; hevc/av1 need a true. nil/stale
-			// probe leaves Codecs nil (unknown → allow). Feeds eligibility's
-			// codec_not_supported gate only; never touches HostCaps or launch clamps.
-			Codecs: map[profile.Codec]bool{
-				profile.CodecH264: !dp.H264Refused,
-				profile.CodecHEVC: dp.HEVC,
-				profile.CodecAV1:  dp.AV1,
-			},
-		}
-	}
+	pr := eligibilityProbe(scope.Probe)
 
-	// Historical failures at launch-profile grain; rung-level decode failures feed
-	// the launch resolver's clamp 4 instead. An unresolved scope means no history,
-	// never the coarse per-user key.
+	// Historical failures: launch-profile ids (presentation side) and rung ids
+	// (one codec's decode side), see Store.ProfileFailures. An unresolved scope
+	// means no history, never the coarse per-user key.
 	var historical map[string]bool
 	if scopeErr == nil {
 		if hf, err := h.store.ProfileFailures(r.Context(), user.ID, scope.DeviceKey); err != nil {

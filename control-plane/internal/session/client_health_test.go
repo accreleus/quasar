@@ -116,7 +116,7 @@ func TestCertFailCodec(t *testing.T) {
 		class, sessionCodec, want string
 	}{
 		{ClientHealthUnsupported, "h265", "h265"}, // the gpu-test 2026-07-24 case
-		{ClientHealthUnsupported, "h264", "h264"}, // floor fail — profile-blocks via ProfileFailures
+		{ClientHealthUnsupported, "h264", "h264"}, // floor fail — blocks the h264 rung only
 		{ClientHealthDecode, "av1", "av1"},        // slow software AV1 decode is codec-specific
 		{ClientHealthPresentation, "h265", ""},    // display-side: genuinely profile-level
 		{"future_class", "h265", ""},

@@ -101,9 +101,10 @@ type EvalInput struct {
 	ProbeStale bool
 	// HostCaps is optional host capability (see HostCaps.Known).
 	HostCaps HostCaps
-	// HistoricalFailures marks profile IDs that previously failed client
-	// performance certification for this user/device (AS10-11 feeds this; empty
-	// in AS10-02). A listed profile is hard-ineligible.
+	// HistoricalFailures marks ids that previously failed client performance
+	// certification for this user/device (AS10-11 feeds this). A listed launch
+	// profile is hard-ineligible as a whole; a listed rung is hard-ineligible on
+	// its own, in every chain that lists it.
 	HistoricalFailures map[string]bool
 }
 

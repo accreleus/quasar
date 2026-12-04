@@ -69,8 +69,8 @@ func clientHealthToState(class string) (HealthState, bool) {
 // (migration 0032). Decode-side classes indict the codec the session streamed,
 // so the launch resolver skips that codec instead of eligibility hiding the
 // whole profile. presentation_degrading is codec-independent and stays a
-// profile-level (empty-codec) verdict. A codec='h264' fail still blocks the
-// profile in ProfileFailures, because h264 is the guaranteed floor.
+// profile-level (empty-codec) verdict. A codec='h264' fail blocks only the
+// h264 rung it was recorded on (ProfileFailures), like any other codec.
 func certFailCodec(class, sessionCodec string) string {
 	switch class {
 	case ClientHealthUnsupported, ClientHealthDecode:

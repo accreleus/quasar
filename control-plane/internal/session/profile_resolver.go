@@ -40,7 +40,15 @@ func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, l
 	if p.Visibility != profile.VisibilityUser {
 		return profile.LaunchProfile{}, ErrProfileIneligible
 	}
-	pe := profile.EvaluateLaunchProfile(p, c.probeEvalInput(ctx, userID, lp.DeviceID))
+	// An explicit codec is judged on that codec's rungs alone, so another codec's
+	// failure history cannot refuse it. No such rung: resolveRung answers 400.
+	judged := p
+	if codec := lp.Override.codecOverride(); codec != "" {
+		if rungs := rungsWithCodec(p.Rungs, codec); len(rungs) > 0 {
+			judged.Rungs = rungs
+		}
+	}
+	pe := profile.EvaluateLaunchProfile(judged, c.probeEvalInput(ctx, userID, lp.DeviceID))
 	if pe.Eligibility == profile.EligibilityIneligible {
 		c.log.Info("AS10-03: launch profile rejected as ineligible", "user_id", userID, "profile", p.ID)
 		return profile.LaunchProfile{}, ErrProfileIneligible
@@ -64,14 +72,43 @@ func (c *Coordinator) probeEvalInput(ctx context.Context, userID, deviceID strin
 	} else {
 		in.HistoricalFailures = hf
 	}
-	if dp := scope.Probe; dp != nil {
-		in.Probe = &profile.Probe{
-			BandwidthKbps:    dp.BandwidthKbps,
-			RTTMs:            dp.RTTMs,
-			MaxDecodeHeight:  dp.MaxDecodeHeight,
-			DisplayRefreshHz: dp.DisplayRefreshHz,
-			BrowserName:      dp.BrowserName,
+	in.Probe = eligibilityProbe(scope.Probe)
+	return in
+}
+
+// eligibilityProbe projects a device probe onto eligibility's input; nil stays
+// nil (absent or stale: unknown allows). The launch gate and GET /v1/me/profiles
+// share it, so the menu and the launch judge codecs the same way. Without the
+// codec set here, a device that decodes only H.264 and has failed its H.264 rung
+// would pass the gate on HEVC rungs it cannot use and stream the failed rung.
+func eligibilityProbe(dp *DeviceProbe) *profile.Probe {
+	if dp == nil {
+		return nil
+	}
+	return &profile.Probe{
+		BandwidthKbps:    dp.BandwidthKbps,
+		RTTMs:            dp.RTTMs,
+		MaxDecodeHeight:  dp.MaxDecodeHeight,
+		DisplayRefreshHz: dp.DisplayRefreshHz,
+		BrowserName:      dp.BrowserName,
+		// h264 is refused only by an explicit false; hevc/av1 need a true. Feeds
+		// eligibility's codec_not_supported gate only; never touches HostCaps or
+		// launch clamps.
+		Codecs: map[profile.Codec]bool{
+			profile.CodecH264: !dp.H264Refused,
+			profile.CodecHEVC: dp.HEVC,
+			profile.CodecAV1:  dp.AV1,
+		},
+	}
+}
+
+// rungsWithCodec returns the rungs whose codec is the wire codec given.
+func rungsWithCodec(rungs []profile.Profile, wire string) []profile.Profile {
+	var out []profile.Profile
+	for _, r := range rungs {
+		if w, ok := catalogToWire(r.Codec); ok && w == wire {
+			out = append(out, r)
 		}
 	}
-	return in
+	return out
 }

@@ -3,6 +3,8 @@ package session
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
@@ -14,14 +16,15 @@ import (
 // on the next GET /v1/me/profiles a previously-failed profile goes ineligible.
 //
 // Latest-outcome-wins: one row per (user, device, profile, codec). A transient
-// failure must never permanently ban a profile — a later sustained smooth run
-// overwrites it with outcome='pass'; only outcome='fail' counts.
+// failure must never permanently ban a profile: a later sustained smooth run
+// clears or supersedes it, and a fail stops counting after
+// ClientPerfFailureExpiry.
 //
 // Codec dimension (migration 0032): decode-side failures key on the wire
 // codec actually streamed, so a broken h265 path never blanks h264. codec =
-// '' is the profile-level verdict. Eligibility treats codec IN ('', 'h264')
-// as profile-blocking (h264 is the guaranteed floor); non-h264 fails feed only
-// clamp 4 (CodecFailures), skipping the codec instead of hiding the profile.
+// '' is the profile-level verdict, the only one that blocks a whole chain; a
+// codec fail makes only that codec's rungs ineligible (ProfileFailures) and
+// skips them at launch (clamp 4, RungFailures).
 //
 // Feeds only eligibility/diagnostics, never server ABR.
 
@@ -87,44 +90,69 @@ func (s *Store) RecordProfileOutcome(ctx context.Context, userID, deviceKey, pro
 	return nil
 }
 
-// ProfileFailures returns profile ids that most recently failed client
-// performance certification for (user, device) — input to eligibility's
-// HistoricalFailures map. deviceKey "" is the coarse per-user default.
+// ClientPerfFailureExpiry is how long a client-performance fail keeps counting.
+// Past it, eligibility and clamp 4 ignore the row; the row itself is kept for
+// diagnostics. Without it a single bad session banned a rung for good, because
+// the only clearing write is a pass on the rung the ban hides. 14 days: two
+// weeks of normal use, long enough that a device that truly cannot keep up
+// fails again soon after it is offered the rung, short enough that a passing
+// fault (a bad driver, a bad Wi-Fi week) heals on its own.
+const ClientPerfFailureExpiry = 14 * 24 * time.Hour
+
+// activeFailSQL is the predicate, on alias h, for a fail row that still counts:
+// a fail, younger than ClientPerfFailureExpiry, and not superseded by a later
+// pass on a rung of the same resolution and frame rate, whatever its codec.
+// Rung-level pass rows are written by EvaluateClientHealth next to the
+// launch-profile pass; a launch-profile pass does not supersede, since it does
+// not say which rung ran. (A same-codec pass deletes the fail outright, see
+// RecordProfileOutcome.) A profile-level fail is cleared by its own pass
+// overwriting the row.
+var activeFailSQL = `h.outcome = 'fail'
+	AND h.updated_at > now() - interval '` + strconv.Itoa(int(ClientPerfFailureExpiry/time.Hour)) + ` hours'
+	AND NOT EXISTS (
+	    SELECT 1
+	    FROM user_device_profile_history p
+	    WHERE p.user_id = h.user_id AND p.device_key = h.device_key
+	      AND p.outcome = 'pass' AND p.updated_at > h.updated_at
+	      AND EXISTS (
+	          SELECT 1
+	          FROM stream_profiles ps
+	          JOIN stream_profiles fs ON fs.id = h.profile_id
+	          WHERE ps.id = p.profile_id
+	            AND ps.width = fs.width AND ps.height = fs.height AND ps.fps = fs.fps
+	            AND EXISTS (SELECT 1 FROM launch_profile_rungs r WHERE r.stream_profile_id = ps.id)
+	      )
+	)`
+
+// ProfileFailures returns the ids eligibility must hard-fail for (user,
+// device): the input to EvalInput.HistoricalFailures. deviceKey "" is the
+// coarse per-user default. It holds two kinds of id:
 //
-// Only profile-blocking rows count: empty codec, or codec = 'h264' (the
-// guaranteed floor — a failure there means no codec saves the profile). A
-// non-h264 fail does not blank the profile; RungFailures skips that rung.
+//   - a launch profile id, for a profile-level (codec ”) fail. That is the
+//     presentation side, codec- and resolution-independent, so the whole chain
+//     goes ineligible.
+//   - a rung id, for a decode-side fail of one codec. Only that rung goes
+//     ineligible, in every chain that lists it, so a chain stays launchable
+//     through its other codecs (an H.264 decode fail at 1080p60 leaves the HEVC
+//     rungs of 1080p60, 1440p60 and 4k60 offered). A legacy row keyed
+//     (launch profile, codec) yields that chain's rungs of that codec.
 //
-// UI-P4 addition: decode fails are now keyed by rung id (e.g.
-// "1080p60-h264"), but eligibility looks up launch-profile ids; without the
-// second arm below an h264 decode failure would stop blocking anything, since
-// resolveRung's unconditional floor bypasses clamp 4 and keeps handing back
-// the rung that just failed. Restricted to the floor rung (the last h264 rung
-// by position): unrestricted, a failure on `4k60-h264` would kill
-// [4k60-h264, 1080p60-h264] outright even though clamp 4 correctly lands on
-// the working 1080p rung. Neutral on migrated data — 0036 gives every chain
-// exactly one h264 rung, trivially the last.
+// A device that can decode nothing else is still refused: its other rungs fail
+// codec_not_supported, so every rung is ineligible and so is the chain.
+// Expired and superseded fails are ignored (activeFailSQL).
 func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (map[string]bool, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT profile_id
-		FROM user_device_profile_history
-		WHERE user_id = $1::uuid AND device_key = $2 AND outcome = 'fail'
-		  AND codec IN ('', 'h264')
-		UNION
-		SELECT r.launch_profile_id
+		SELECT h.profile_id, h.codec, ''::text
 		FROM user_device_profile_history h
-		JOIN launch_profile_rungs r ON r.stream_profile_id = h.profile_id
+		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND `+activeFailSQL+`
+		  AND (h.codec = '' OR EXISTS (
+		      SELECT 1 FROM launch_profile_rungs r WHERE r.stream_profile_id = h.profile_id))
+		UNION
+		SELECT r.stream_profile_id, h.codec, COALESCE(sp.codec::text, '')
+		FROM user_device_profile_history h
+		JOIN launch_profile_rungs r ON r.launch_profile_id = h.profile_id
 		JOIN stream_profiles sp ON sp.id = r.stream_profile_id
-		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND h.outcome = 'fail'
-		  AND h.codec = 'h264'
-		  AND sp.codec = 'h264'
-		  AND r.position = (
-		      SELECT MAX(r2.position)
-		      FROM launch_profile_rungs r2
-		      JOIN stream_profiles sp2 ON sp2.id = r2.stream_profile_id
-		      WHERE r2.launch_profile_id = r.launch_profile_id
-		        AND sp2.codec = 'h264'
-		  )
+		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND h.codec <> '' AND `+activeFailSQL+`
 	`, userID, deviceKey)
 	if err != nil {
 		return nil, fmt.Errorf("query profile failures: %w", err)
@@ -133,11 +161,17 @@ func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (
 
 	out := make(map[string]bool)
 	for rows.Next() {
-		var pid string
-		if err := rows.Scan(&pid); err != nil {
+		var id, codec, rungCodec string
+		if err := rows.Scan(&id, &codec, &rungCodec); err != nil {
 			return nil, fmt.Errorf("scan profile failure: %w", err)
 		}
-		out[pid] = true
+		// A legacy (launch profile, codec) row bans only that chain's rungs of the codec.
+		if rungCodec != "" {
+			if wire, ok := catalogToWire(profile.Codec(rungCodec)); !ok || wire != codec {
+				continue
+			}
+		}
+		out[id] = true
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate profile failures: %w", err)
@@ -167,11 +201,11 @@ func (s *Store) RungFailures(ctx context.Context, userID, deviceKey string, lp p
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT profile_id, codec
-		FROM user_device_profile_history
-		WHERE user_id = $1::uuid AND device_key = $2
-		  AND outcome = 'fail' AND codec <> ''
-		  AND (profile_id = $3 OR profile_id = ANY($4))
+		SELECT h.profile_id, h.codec
+		FROM user_device_profile_history h
+		WHERE h.user_id = $1::uuid AND h.device_key = $2
+		  AND h.codec <> '' AND `+activeFailSQL+`
+		  AND (h.profile_id = $3 OR h.profile_id = ANY($4))
 	`, userID, deviceKey, lp.ID, rungIDs)
 	if err != nil {
 		return nil, fmt.Errorf("query rung failures: %w", err)

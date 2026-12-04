@@ -278,6 +278,13 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 		if err := h.store.RecordProfileOutcome(ctx, sess.UserID, deviceKey, launchProfileID, sess.Codec, outcomePass, nil); err != nil {
 			h.log.Warn("record profile pass failed", "session_id", sessionID, "err", err)
 		}
+		// The rung-level pass is what lets a pass at this resolution and frame
+		// rate supersede another codec's fail there (Store.ProfileFailures).
+		if sess.StreamProfileID != nil && *sess.StreamProfileID != launchProfileID {
+			if err := h.store.RecordProfileOutcome(ctx, sess.UserID, deviceKey, *sess.StreamProfileID, sess.Codec, outcomePass, nil); err != nil {
+				h.log.Warn("record rung pass failed", "session_id", sessionID, "err", err)
+			}
+		}
 	}
 }
 
