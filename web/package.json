@@ -34,7 +34,7 @@
     "@vitest/browser-playwright": "5.1.0",
     "@vitest/coverage-v8": "^5.1.0",
     "@webgpu/types": "^0.1.74",
-    "eslint": "9.39.5",
+    "eslint": "10.16.0",
     "eslint-plugin-react-hooks": "5.2.0",
     "jsdom": "^31.0.1",
     "openapi-typescript": "^7.4.0",
