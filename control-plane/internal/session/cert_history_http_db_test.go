@@ -11,21 +11,26 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
 
 func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 	type launch struct {
-		codec     string // explicit stream.codec; "" is Auto
-		admin     bool
-		profile   string // default 1080p60
-		want      int
-		wantCodec string // wire codec dispatched, on 201
+		codec    string // explicit stream.codec; "" is Auto
+		admin    bool
+		profile  string // default 1080p60
+		implicit bool   // no profile_id: the server picks
+		want     int
+		wantCode string // error code, on a non-201
+		wantRung string // rung dispatched, on 201; "" for an implicit launch
 	}
+	type fail struct{ id, codec string }
 	cases := []struct {
 		name       string
 		hostCodecs string
 		probe      map[string]any // nil: the device has no fresh probe
-		fails      []struct{ id, codec string }
+		fails      []fail
 		menu       map[string]string // launch profile or rung id -> eligibility
 		launches   []launch
 	}{
@@ -34,29 +39,32 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			name:       "hevc device keeps its hevc rungs after an h264 fail",
 			hostCodecs: `["h264","h265"]`,
 			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
-			fails:      []struct{ id, codec string }{{"1080p60-h264", "h264"}},
+			fails:      []fail{{"1080p60-h264", "h264"}},
 			menu: map[string]string{
 				"1080p60-hevc": "eligible", "1440p60-hevc": "eligible", "4k60-hevc": "eligible",
 				"1080p60-h264": "ineligible",
 			},
 			launches: []launch{
-				{want: http.StatusCreated, wantCodec: "h265"},
-				{profile: "4k60", want: http.StatusCreated, wantCodec: "h265"},
-				{codec: "h265", want: http.StatusCreated, wantCodec: "h265"},
-				{codec: "h264", want: http.StatusConflict},
-				{codec: "av1", want: http.StatusBadRequest}, // no av1 rung: 400 before any 409
-				{codec: "h264", admin: true, want: http.StatusCreated, wantCodec: "h264"},
+				{want: http.StatusCreated, wantRung: "1080p60-hevc"},
+				{profile: "4k60", want: http.StatusCreated, wantRung: "4k60-hevc"},
+				{codec: "h265", want: http.StatusCreated, wantRung: "1080p60-hevc"},
+				{codec: "h264", want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
+				// No av1 rung: 400 before any 409.
+				{codec: "av1", want: http.StatusBadRequest, wantCode: httpx.CodeValidationFailed},
+				{implicit: true, want: http.StatusCreated},
+				// The admin's own device carries the same fail: the retest bypasses it.
+				{codec: "h264", admin: true, want: http.StatusCreated, wantRung: "1080p60-h264"},
 			},
 		},
 		{
 			name:       "h264-only device is refused, not floored",
 			hostCodecs: `["h264","h265"]`,
 			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": false, "av1": false}},
-			fails:      []struct{ id, codec string }{{"1080p60-h264", "h264"}},
+			fails:      []fail{{"1080p60-h264", "h264"}},
 			menu:       map[string]string{"1080p60": "ineligible", "4k60": "ineligible"},
 			launches: []launch{
-				{want: http.StatusConflict},
-				{codec: "h264", admin: true, want: http.StatusCreated, wantCodec: "h264"},
+				{want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
+				{codec: "h264", admin: true, want: http.StatusCreated, wantRung: "1080p60-h264"},
 			},
 		},
 		{
@@ -66,12 +74,25 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			name:       "host without hevc refuses at the gate",
 			hostCodecs: `["h264"]`,
 			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
-			fails:      []struct{ id, codec string }{{"1080p60-h264", "h264"}},
+			fails:      []fail{{"1080p60-h264", "h264"}},
 			menu:       map[string]string{"1080p60": "ineligible", "1080p60-hevc": "ineligible"},
 			launches: []launch{
-				{want: http.StatusConflict},
+				{want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
 				// An explicit codec the host cannot encode keeps placement's answer.
-				{codec: "h265", want: http.StatusServiceUnavailable},
+				{codec: "h265", want: http.StatusServiceUnavailable, wantCode: httpx.CodeNoHostAvailable},
+			},
+		},
+		{
+			// R9: a host fault and a history fault at once. The gate runs before
+			// placement, so the 409 wins over the 503.
+			name:       "history fault beats host fault",
+			hostCodecs: `["h264"]`,
+			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
+			fails:      []fail{{"1080p60-h264", "h264"}, {"1080p60-hevc", "h265"}},
+			menu:       map[string]string{"1080p60": "ineligible"},
+			launches: []launch{
+				{codec: "h265", want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
+				{want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
 			},
 		},
 		{
@@ -80,11 +101,11 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			name:       "probe-less device with an h264 fail is refused",
 			hostCodecs: `["h264","h265"]`,
 			probe:      nil,
-			fails:      []struct{ id, codec string }{{"1080p60-h264", "h264"}},
+			fails:      []fail{{"1080p60-h264", "h264"}},
 			menu:       map[string]string{"1080p60": "ineligible", "1440p60": "ineligible", "4k60": "ineligible"},
 			launches: []launch{
-				{want: http.StatusConflict},
-				{codec: "h264", admin: true, want: http.StatusCreated, wantCodec: "h264"},
+				{want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
+				{codec: "h264", admin: true, want: http.StatusCreated, wantRung: "1080p60-h264"},
 			},
 		},
 		{
@@ -93,12 +114,12 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			name:       "explicit codec is judged on its first rung",
 			hostCodecs: `["h264","h265"]`,
 			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
-			fails:      []struct{ id, codec string }{{"duo-hevc-2160", "h265"}},
+			fails:      []fail{{"duo-hevc-2160", "h265"}},
 			menu:       map[string]string{"duo": "risky", "duo-hevc-2160": "ineligible", "duo-hevc-1080": "eligible"},
 			launches: []launch{
-				{profile: "duo", codec: "h265", want: http.StatusConflict},
-				{profile: "duo", want: http.StatusCreated, wantCodec: "h265"},
-				{profile: "duo", codec: "h265", admin: true, want: http.StatusCreated, wantCodec: "h265"},
+				{profile: "duo", codec: "h265", want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
+				{profile: "duo", want: http.StatusCreated, wantRung: "duo-hevc-1080"},
+				{profile: "duo", codec: "h265", admin: true, want: http.StatusCreated, wantRung: "duo-hevc-2160"},
 			},
 		},
 	}
@@ -132,18 +153,24 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			userTok := loginTokWithDevice(t, authSvc, "cert@test.local", pass, "tv")
 			adminTok := loginTokWithDevice(t, authSvc, "certadmin@test.local", pass, "tv")
 
-			caps := goodLinkCaps()
-			for k, v := range tc.probe {
-				caps[k] = v
-			}
-			if tc.probe == nil {
-				caps["codecs"] = map[string]bool{"h264": true, "hevc": true, "av1": true}
-				caps["measured_at"] = time.Now().Add(-31 * 24 * time.Hour).UTC().Format(time.RFC3339)
-			}
-			seedDeviceCaps(t, pool, u.ID, "tv", caps, time.Now())
-			for _, f := range tc.fails {
-				if err := store.RecordProfileOutcome(ctx, u.ID, "tv", f.id, f.codec, outcomeFail, strptr("decode_degrading")); err != nil {
-					t.Fatalf("record fail %s: %v", f.id, err)
+			// The admin's own device carries the same probe and the same fails, so an
+			// admin 201 shows the bypass rather than a clean device.
+			failed := map[string]bool{}
+			for _, uid := range []string{u.ID, a.ID} {
+				caps := goodLinkCaps()
+				for k, v := range tc.probe {
+					caps[k] = v
+				}
+				if tc.probe == nil {
+					caps["codecs"] = map[string]bool{"h264": true, "hevc": true, "av1": true}
+					caps["measured_at"] = time.Now().Add(-31 * 24 * time.Hour).UTC().Format(time.RFC3339)
+				}
+				seedDeviceCaps(t, pool, uid, "tv", caps, time.Now())
+				for _, f := range tc.fails {
+					if err := store.RecordProfileOutcome(ctx, uid, "tv", f.id, f.codec, outcomeFail, strptr("decode_degrading")); err != nil {
+						t.Fatalf("record fail %s: %v", f.id, err)
+					}
+					failed[f.id] = true
 				}
 			}
 
@@ -164,14 +191,17 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			}
 
 			for _, l := range tc.launches {
-				tok, pid := userTok, l.profile
+				tok := userTok
 				if l.admin {
 					tok = adminTok
 				}
-				if pid == "" {
-					pid = "1080p60"
+				req := map[string]any{"app_id": appID}
+				if !l.implicit {
+					req["profile_id"] = "1080p60"
+					if l.profile != "" {
+						req["profile_id"] = l.profile
+					}
 				}
-				req := map[string]any{"app_id": appID, "profile_id": pid}
 				if l.codec != "" {
 					req["stream"] = map[string]any{"codec": l.codec}
 				}
@@ -180,14 +210,20 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 					Session struct {
 						ID string `json:"id"`
 					} `json:"session"`
+					Error struct {
+						Code string `json:"code"`
+					} `json:"error"`
 				}
 				decErr := json.NewDecoder(resp.Body).Decode(&out)
 				_ = resp.Body.Close()
 				if resp.StatusCode != l.want {
-					t.Errorf("launch %+v = %d, want %d", l, resp.StatusCode, l.want)
+					t.Errorf("launch %+v = %d (%s), want %d", l, resp.StatusCode, out.Error.Code, l.want)
 					continue
 				}
 				if l.want != http.StatusCreated {
+					if out.Error.Code != l.wantCode {
+						t.Errorf("launch %+v code = %q, want %q", l, out.Error.Code, l.wantCode)
+					}
 					continue
 				}
 				if decErr != nil {
@@ -197,8 +233,21 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 				if err != nil {
 					t.Fatalf("get session: %v", err)
 				}
-				if sess.Codec != l.wantCodec {
-					t.Errorf("launch %+v dispatched %q (%s), want %q", l, sess.Codec, deref(sess.StreamProfileID), l.wantCodec)
+				rungID := deref(sess.StreamProfileID)
+				if l.wantRung != "" && rungID != l.wantRung {
+					t.Errorf("launch %+v dispatched rung %q, want %q", l, rungID, l.wantRung)
+				}
+				if !l.admin && failed[rungID] {
+					t.Errorf("launch %+v dispatched the failed rung %q", l, rungID)
+				}
+				rung, err := store.GetStreamProfile(ctx, rungID)
+				if err != nil {
+					t.Fatalf("launch %+v: rung %q: %v", l, rungID, err)
+				}
+				wire, _ := catalogToWire(rung.Codec)
+				if sess.Width != rung.Width || sess.Height != rung.Height || sess.FPS != rung.FPS || sess.Codec != wire {
+					t.Errorf("launch %+v streams %dx%d@%d %s, rung %s is %dx%d@%d %s", l,
+						sess.Width, sess.Height, sess.FPS, sess.Codec, rung.ID, rung.Width, rung.Height, rung.FPS, wire)
 				}
 				stopSessionRow(t, pool, sess.ID)
 			}

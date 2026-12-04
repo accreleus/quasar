@@ -577,9 +577,7 @@ func TestClientHealthOutcomeKeysOnTheSessionsDevice(t *testing.T) {
 	}
 
 	// The sample declares no device key of its own.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode})
 
 	banned := mustRungFailures(t, store, s.userID, "health-device", mustGetLaunchProfile(t, store, "1080p60"))
@@ -602,9 +600,7 @@ func TestClientHealthOutcomeFallsBackToTheSampleDeviceKey(t *testing.T) {
 
 	sess := runningProfileSession(t, store, pool, s, "1080p60") // device_id stays NULL
 
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode, DeviceKey: "legacy-device"})
 
 	banned := mustRungFailures(t, store, s.userID, "legacy-device", mustGetLaunchProfile(t, store, "1080p60"))
