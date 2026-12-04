@@ -27,6 +27,7 @@ struct Run {
     entered: Vec<Instant>,
     first: usize,
     max_bitrate: u32,
+    est_kbps: u32,
     estimate_bps: u32,
     encoder_bps: u32,
     reported_gcc_kbps: f64,
@@ -91,6 +92,13 @@ impl Run {
                 KBPS * 1000
             ));
         }
+        // An estimate that climbed above the arm's rate would let an unpaced element pass.
+        if self.estimate_bps > self.est_kbps * 1000 {
+            return Err(format!(
+                "{moved}: estimate {} rose above the arm's {} kbps",
+                self.estimate_bps, self.est_kbps
+            ));
+        }
         if self.encoder_bps > KBPS * 1000 {
             return Err(format!(
                 "{moved}: encoder bitrate {} exceeded ceiling {}",
@@ -125,7 +133,7 @@ fn steady(kbps: u32, frames: u32) -> Vec<Frame> {
         .collect()
 }
 
-fn run(name: &str, est_kbps: u32, frames: &[Frame], first: usize) -> Run {
+fn run(name: &str, est_kbps: u32, feedback: bool, frames: &[Frame], first: usize) -> Run {
     let mut cfg = host_cfg(false);
     cfg.stream.bitrate_kbps = KBPS;
     cfg.stream.fps = 60;
@@ -181,7 +189,7 @@ fn run(name: &str, est_kbps: u32, frames: &[Frame], first: usize) -> Run {
                     .build(),
             );
             *seq += 1;
-            if now - *reported >= Duration::from_millis(50) {
+            if feedback && now - *reported >= Duration::from_millis(50) {
                 *reported = now;
                 let packets = glib::ValueArray::new(std::mem::take(packets));
                 drop(held);
@@ -242,6 +250,7 @@ fn run(name: &str, est_kbps: u32, frames: &[Frame], first: usize) -> Run {
         entered,
         first,
         max_bitrate,
+        est_kbps,
         estimate_bps,
         encoder_bps,
         reported_gcc_kbps,
@@ -260,24 +269,27 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             (
                 format!("overshoot-{over}"),
                 KBPS,
+                true,
                 steady(KBPS * (100 + over) / 100, 300),
                 120,
             )
         })
         .collect();
     // Congested setpoint (4000 kbps) with +10% CBR+RTP overhead: verifies 1.25x pacer
-    // headroom works below the session ceiling too, not only at max-bitrate.
+    // headroom works below the session ceiling too, not only at max-bitrate. No TWCC
+    // feedback: lossless feedback would let GCC ramp the estimate past 4400 kbps.
     arms.push((
         "congested-4000-overshoot-10".into(),
         4000,
+        false,
         steady(4400, 300),
         120,
     ));
     let errors: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = arms
             .iter()
-            .map(|(name, est_kbps, frames, first)| {
-                s.spawn(move || run(name, *est_kbps, frames, *first))
+            .map(|(name, est_kbps, feedback, frames, first)| {
+                s.spawn(move || run(name, *est_kbps, *feedback, frames, *first))
             })
             .collect();
         handles
