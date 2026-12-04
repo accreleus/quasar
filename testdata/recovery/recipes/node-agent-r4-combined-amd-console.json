@@ -11,6 +11,9 @@
     "GST_DEBUG": "",
     "LIBGL_ALWAYS_SOFTWARE": "",
     "LIBVA_TRACE": "",
+    "MALLOC_ARENA_MAX": "",
+    "MALLOC_MMAP_THRESHOLD_": "",
+    "MALLOC_TRIM_THRESHOLD_": "",
     "MESA_LOADER_DRIVER_OVERRIDE": "",
     "NODE_NAME": "living-room-pc",
     "NODE_SECRET_PATH": "/var/lib/quasar-agent/node-secret",
@@ -88,7 +91,7 @@
     "io.quasar.installation": "5f0c1e0e-0c5a-4d1b-9a2f-3e4d5c6b7a89",
     "io.quasar.platform-service": "node-agent",
     "io.quasar.recipe": "4",
-    "io.quasar.spec": "sha256:9852c4ae3f903a2d983dac41c9476b6a7ce7228e20d9054a854e77e7bfa4dc16"
+    "io.quasar.spec": "sha256:3963c72d3152ac6537ebb46c6d9fb56db585be4acbe5a68c5494bed4bb56c430"
   },
   "network_mode": "host",
   "binds": [

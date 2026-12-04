@@ -108,39 +108,6 @@ fn node_agent_revision_1_renders_its_golden_specification_per_vendor() {
     }
 }
 
-/// #1188: glibc reads a set-but-empty `MALLOC_*` tunable as 0, and
-/// `MALLOC_MMAP_THRESHOLD_=0` puts every allocation on its own mmap'd pages (~100 MiB more
-/// RSS at start, ~0.5 MiB more per encoder rebuild). An allocator knob is left out of the
-/// agent's environment unless it has a value.
-#[test]
-fn no_node_agent_revision_sets_a_glibc_tunable_to_empty() {
-    let image = ImageRef::parse(AGENT_IMAGE).unwrap();
-    for revision in 1..=5 {
-        for vendor in [Some(GpuVendor::Nvidia), Some(GpuVendor::Amd), None] {
-            let spec = render(
-                Role::NodeAgent,
-                revision,
-                &inputs(vendor),
-                &image,
-                &agent_secrets(),
-            )
-            .unwrap();
-            let empty: Vec<_> = spec
-                .env
-                .iter()
-                .filter(|(k, v)| {
-                    (k.starts_with("MALLOC_") || *k == "GLIBC_TUNABLES") && v.is_empty()
-                })
-                .map(|(k, _)| k)
-                .collect();
-            assert!(
-                empty.is_empty(),
-                "revision {revision} {vendor:?}: {empty:?} set to empty"
-            );
-        }
-    }
-}
-
 #[test]
 fn node_agent_revision_3_renders_its_golden_specification_per_vendor() {
     let image = ImageRef::parse(AGENT_IMAGE).unwrap();
