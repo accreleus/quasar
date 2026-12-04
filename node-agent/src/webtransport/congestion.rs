@@ -70,6 +70,21 @@ const REORDERING_REPORTS: usize = 10;
 /// #1446: a queue that stood this recently makes a reordering path's loss and overuse count again:
 /// a capped link's queue ages into the rolling floor, and its arrivals then read as at the floor.
 const QUEUE_MEMORY: Duration = Duration::from_secs(30);
+/// #1446: a path keeps reordering for this long after the last report that showed it does
+/// (`REORDERING_REPORTS`): it does not flip report by report.
+const REORDERING_HOLD: Duration = Duration::from_secs(2);
+/// #1446: loss a reordering path excuses lasts this long over `LOSS_HIGH` before a trial cut tests
+/// whether it follows the rate; a trial is judged once the send rate fell to `TRIAL_FALL` of its
+/// rate at the cut, at least `TRIAL_SETTLE` and at most `TRIAL_MAX` after it, and the next waits
+/// `TRIAL_GAP` after a trial that found the loss is the path's.
+const TRIAL_AFTER: Duration = Duration::from_secs(5);
+const TRIAL_SETTLE: Duration = Duration::from_secs(1);
+const TRIAL_MAX: Duration = Duration::from_secs(3);
+const TRIAL_GAP: Duration = Duration::from_secs(10);
+const TRIAL_FALL: f64 = 0.95;
+/// The trial's cut: past the ABR's 15 % deadband, so the encoder moves.
+const TRIAL_CUT: f64 = 0.75;
+const TRIAL_GAP_MAX: Duration = Duration::from_secs(60);
 /// `Estimator::queue_floor` re-anchors to the rolling floor at this age: about twice the longest a
 /// capped link's queue stood in the lab (92 s, #1692), and 9 ms of drift at 50 ppm of clock skew.
 const FLOOR_HELD_MAX: Duration = Duration::from_secs(180);
@@ -739,6 +754,47 @@ fn near(delay: i64, floor: i64) -> bool {
     (delay.saturating_sub(floor) as f64) < AT_FLOOR_MS * 1000.0
 }
 
+/// Legacy's test of whether a reordering path's loss follows the rate (#1446).
+#[derive(Clone, Copy, Debug)]
+enum LossTrial {
+    /// Loss over `LOSS_HIGH` since; the earliest the next trial may cut, and the wait after a trial
+    /// that finds the loss the path's; and whether the last trial did (the loss bound may grow).
+    Idle {
+        lossy_since: Option<Instant>,
+        next: Option<Instant>,
+        gap: Duration,
+        excused: bool,
+    },
+    /// Cut at `at` from a loss bound of `before`, with the receive and send rates then.
+    Cut {
+        at: Instant,
+        before: f64,
+        recv: f64,
+        sent: f64,
+        gap: Duration,
+    },
+}
+
+impl LossTrial {
+    const IDLE: Self = Self::Idle {
+        lossy_since: None,
+        next: None,
+        gap: TRIAL_GAP,
+        excused: false,
+    };
+}
+
+/// What legacy's loss bound does on a reordering path this report (#1446).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Excuse {
+    /// Neither cut nor grow on loss: no trial has found the loss the path's.
+    Hold,
+    /// A trial found the loss the path's: it grows as on a clean link.
+    Grow,
+    /// A trial's cut stands until it is judged.
+    Trying,
+}
+
 /// The rate estimate one client's feedback drives, in kbit/s.
 pub(crate) struct Estimator {
     ceiling_kbps: f64,
@@ -838,8 +894,12 @@ pub(crate) struct Estimator {
     queue_floor: Option<(i64, Instant)>,
     /// When each report within `REORDERING` showed the path reorder.
     reordered: VecDeque<Instant>,
-    /// When a queue last stood (`queue_standing`).
+    /// When a queue last stood (`queue_standing`), or a trial found loss that follows the rate.
     queue_seen: Option<Instant>,
+    /// Until when the path keeps reordering (`REORDERING_HOLD`).
+    reordering_until: Option<Instant>,
+    /// Legacy's test of a reordering path's loss (#1446).
+    trial: LossTrial,
     /// The newest fresh arrival's one-way delay, and the branch `log_follow` last said and when.
     last_delay: i64,
     follow_logged: (&'static str, Option<Instant>),
@@ -1076,6 +1136,8 @@ impl Estimator {
             queue_floor: None,
             reordered: VecDeque::new(),
             queue_seen: None,
+            reordering_until: None,
+            trial: LossTrial::IDLE,
             last_delay: 0,
             follow_logged: ("", None),
             holds: true,
@@ -1532,16 +1594,102 @@ impl Estimator {
         self.apply(m, now, path)
     }
 
+    /// #1446: loss on a path that only reorders, under legacy. It neither cuts nor grows the loss
+    /// bound until it has stayed over `LOSS_HIGH` for `TRIAL_AFTER`; then one cut to `TRIAL_CUT` ×
+    /// the estimate. A receive rate that holds while the send rate falls is a link's capacity: cuts
+    /// count again for `QUEUE_MEMORY`. Otherwise the loss is Chrome's discards: the bound goes back
+    /// and may grow, and the next trial waits `TRIAL_GAP`, doubling up to `TRIAL_GAP_MAX`.
+    fn trial_loss(&mut self, m: &Measured, now: Instant, cut_by: &mut Vec<&'static str>) -> Excuse {
+        let excess = self.excess_loss();
+        match self.trial {
+            LossTrial::Idle {
+                lossy_since,
+                next,
+                gap,
+                excused,
+            } => {
+                let since = excess
+                    .filter(|&l| l > LOSS_HIGH)
+                    .map(|_| lossy_since.unwrap_or(now));
+                self.trial = LossTrial::Idle {
+                    lossy_since: since,
+                    next,
+                    gap,
+                    excused,
+                };
+                let due = since.is_some_and(|at| now.saturating_duration_since(at) >= TRIAL_AFTER)
+                    && next.is_none_or(|at| now >= at);
+                let (Some(recv), Some(sent), true) = (m.rate_kbps, m.sent_kbps, due) else {
+                    return if excused { Excuse::Grow } else { Excuse::Hold };
+                };
+                self.trial = LossTrial::Cut {
+                    at: now,
+                    before: self.loss_kbps,
+                    recv,
+                    sent,
+                    gap,
+                };
+                self.loss_kbps = TRIAL_CUT * self.estimate_kbps;
+                cut_by.push("loss-trial");
+                Excuse::Trying
+            }
+            LossTrial::Cut {
+                at,
+                before,
+                recv,
+                sent,
+                gap,
+            } => {
+                let age = now.saturating_duration_since(at);
+                let fell = m.sent_kbps.is_some_and(|s| s <= TRIAL_FALL * sent);
+                if age < TRIAL_SETTLE || !fell && age < TRIAL_MAX {
+                    return Excuse::Trying;
+                }
+                // A send rate that never fell tested nothing: the brake stays on.
+                let follows = !fell || m.rate_kbps.is_some_and(|r| r >= TRIAL_FALL * recv);
+                tracing::info!(
+                    token = "webtransport-reorder-trial",
+                    follows,
+                    fell,
+                    loss_pct = excess.unwrap_or(0.0) * 100.0,
+                    recv_kbps = recv as u64,
+                    now_recv_kbps = m.rate_kbps.unwrap_or(0.0) as u64,
+                    sent_kbps = sent as u64,
+                    now_sent_kbps = m.sent_kbps.unwrap_or(0.0) as u64,
+                    "WebTransport reorder loss trial: the loss {} the rate",
+                    if follows {
+                        "follows"
+                    } else {
+                        "does not follow"
+                    }
+                );
+                if follows {
+                    self.queue_seen = Some(now);
+                    self.trial = LossTrial::IDLE;
+                    return Excuse::Hold;
+                }
+                self.loss_kbps = before;
+                self.trial = LossTrial::Idle {
+                    lossy_since: None,
+                    next: Some(now + gap),
+                    gap: (gap * 2).min(TRIAL_GAP_MAX),
+                    excused: true,
+                };
+                Excuse::Grow
+            }
+        }
+    }
+
     /// Act on what one message measured.
     fn apply(&mut self, mut m: Measured, now: Instant, path: QuicPath) -> Option<f64> {
         self.loss = m.loss;
-        // #1446, legacy's video estimate: a path that keeps reordering with no queue standing in
-        // `QUEUE_MEMORY` is not congested. Chrome's QUIC discards what arrives late, and the delay
-        // samples left read as overuse: neither cuts. FEC still reads the loss, and a picture it
-        // still damages is the client's fallback to WebRTC (`REORDER_WINDOW_S`).
+        // #1446, legacy's video estimate: on a path that keeps reordering with no queue standing in
+        // `QUEUE_MEMORY`, Chrome's QUIC discards what arrives late, and the delay samples left read
+        // as overuse. Overuse is no cut there; loss is excused only until a trial cut shows it does
+        // not follow the rate (`trial_loss`).
         let reorder_only = self.legacy
             && self.holds
-            && self.reordered.len() >= REORDERING_REPORTS
+            && self.reordering_until.is_some_and(|until| now < until)
             && self
                 .queue_seen
                 .is_none_or(|at| now.saturating_duration_since(at) > QUEUE_MEMORY);
@@ -1657,9 +1805,22 @@ impl Estimator {
         }
         self.drain_due(now, path);
 
-        let excess = self.excess_loss().filter(|_| !reorder_only);
+        let excuse = match reorder_only {
+            true => Some(self.trial_loss(&m, now, &mut cut_by)),
+            false => {
+                if let LossTrial::Cut { .. } = self.trial {
+                    self.trial = LossTrial::IDLE;
+                }
+                None
+            }
+        };
+        let excess = match excuse {
+            Some(Excuse::Grow) => None,
+            _ => self.excess_loss(),
+        };
         match excess {
-            Some(loss) if loss > LOSS_HIGH => {
+            _ if excuse == Some(Excuse::Trying) => {}
+            Some(loss) if loss > LOSS_HIGH && excuse.is_none() => {
                 let gap = LOSS_DECREASE_GAP + path.rtt;
                 if self
                     .last_loss_decrease
@@ -2364,6 +2525,9 @@ impl Estimator {
         }
         if reordered {
             self.reordered.push_back(now);
+        }
+        if self.reordered.len() >= REORDERING_REPORTS {
+            self.reordering_until = Some(now + REORDERING_HOLD);
         }
         while self
             .reordered

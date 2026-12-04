@@ -8156,7 +8156,7 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
 
 /// #1446: on a link that reorders with capacity to spare, legacy (the default) never steps under
 /// the launch rung at 5 and 10 ms. At 20 ms it never reaches 360p, and either holds 1080p or damages
-/// the picture enough for the client's fallback to WebRTC (counted from 35 s, past the onset). Chrome's
+/// the picture enough for the client's fallback to WebRTC (counted from 45 s, past the onset). Chrome's
 /// horizon is uncertain (`DISCARD_US`), so each spread runs at 8 ms too, which in the sim discards
 /// at 5 ms as well. The base: 5 ms (8 ms horizon) and 10 ms 177 s under 1080p, 20 ms at 360p.
 #[test]
@@ -8170,7 +8170,7 @@ fn a_link_that_reorders_holds_the_launch_rung_or_falls_back() {
             let name = format!("reorder {spread} ms, discard {} ms", discard / 1000);
             let (_, under, _) = row(&name, &s, 30.0, 210.0);
             let at_360 = time_at(&s, 4, 30.0, 210.0);
-            let fallback = reorder_fallback_at(&s, 35.0);
+            let fallback = reorder_fallback_at(&s, 45.0);
             eprintln!(
                 "  {at_360:.1} s at 360p, fallback at {fallback:?} s, discarded {}",
                 s.discarded
@@ -8227,6 +8227,80 @@ fn a_capped_link_that_reorders_still_steps_down() {
         under > 150.0 && mean <= 1.1 * clean,
         "reordering: {under:.1} s under 1080p, setpoint mean {mean:.0} against {clean:.0}"
     );
+}
+
+/// A lab row under legacy (`Sim::lab_hw`, seed `seed`): from 30 s for 180 s `shape` caps the link at
+/// `cap_kbps` while each datagram is reordered 0 to 2 × `spread_ms`, Chrome discarding at `DISCARD_US`.
+fn capped_reorder_row(shape: fn(&mut Sim), cap_kbps: f64, spread_ms: u64, seed: u64) -> Sim {
+    let mut s = seeded(Sim::lab_hw(true), seed);
+    s.discard_us = Some(DISCARD_US);
+    s.run(30.0);
+    shape(&mut s);
+    s.cap_kbps = cap_kbps;
+    (s.tokens, s.tokens_at) = (15_000.0, s.t);
+    let span = 2 * spread_ms * 1000;
+    s.reorder_us =
+        Box::new(move |seq| (u64::from(seq) + seed * 1_000_003).wrapping_mul(2_654_435_761) % span);
+    s.hold_us = span + 5_000;
+    s.run(180.0);
+    s
+}
+
+/// (mean setpoint, seconds with a frame given up) from 60 s to 210 s, and the client's fallback.
+fn capped_reorder_summary(s: &Sim) -> (f64, usize, Option<f64>) {
+    let setpoints: Vec<f64> = s
+        .setpoints
+        .iter()
+        .filter(|p| (60.0..210.0).contains(&p.0))
+        .map(|p| f64::from(p.1))
+        .collect();
+    let mut secs: Vec<u64> = s
+        .client_asks
+        .iter()
+        .filter(|&&t| (60.0..210.0).contains(&t))
+        .map(|&t| t as u64)
+        .collect();
+    secs.dedup();
+    (
+        setpoints.iter().sum::<f64>() / setpoints.len().max(1) as f64,
+        secs.len(),
+        reorder_fallback_at(s, 45.0),
+    )
+}
+
+/// #1446 review: a capped link that also reorders is congestion, and its loss follows the rate. A
+/// policer (R4 at 5000 and 3000 kbit/s) and R3's shallow queue, at 5 and 10 ms: the trial cut finds
+/// the loss follows the rate, the setpoint sits under the cap, the picture is not damaged in most
+/// seconds, and R3 at 5 ms (base: 720p, no freezes) forces no fallback. Seeds 0 to 3.
+#[test]
+fn a_capped_link_that_reorders_is_cut_under_the_cap() {
+    let rows: [(&str, fn(&mut Sim), f64); 3] = [
+        ("R4 5000", policer, 5000.0),
+        ("R4 3000", policer, 3000.0),
+        ("R3", shallow, 5000.0),
+    ];
+    let mut bad = Vec::new();
+    for (name, shape, cap) in rows {
+        for spread in [5, 10] {
+            for seed in 0..4 {
+                let s = capped_reorder_row(shape, cap, spread, seed);
+                let (mean, damaged, fallback) = capped_reorder_summary(&s);
+                let n = freezes_between(&s, 30.0, 210.0);
+                eprintln!(
+                    "{name} + {spread} ms seed {seed}: setpoint mean {mean:.0}, damaged {damaged} \
+                     of 150 s, freezes {n}, fallback {fallback:?}, rungs {:?}",
+                    s.rungs
+                );
+                if mean > cap || damaged > 75 || name == "R3" && spread == 5 && fallback.is_some() {
+                    bad.push(format!(
+                        "{name} + {spread} ms seed {seed}: setpoint {mean:.0}, damaged {damaged}, \
+                         fallback {fallback:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// v2 (opt-in) on the reorder rows: never at 360p at 10 ms. It still sits at 360p at 20 ms, where
