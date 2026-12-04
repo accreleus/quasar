@@ -176,8 +176,10 @@ const PROBE_LOST_MIN: f64 = 4.0;
 /// A step counts only once this many of the probe's own datagrams are in it.
 const PROBE_MIN: i64 = 20;
 /// A probe that has not counted `PROBE_MIN` of its datagrams in this long is starved (it never got an
-/// idle QUIC queue: lab V3, the session header; a deep buffer's pacing). The hold then climbs at
-/// `PROBE_PER_S` after `HOLD`, as with no FEC, instead of holding for good.
+/// idle QUIC queue: lab V3, the session header; a deep buffer's pacing). The hold then climbs at `PROBE_PER_S` after `HOLD`, as with no FEC,
+/// instead of holding for good, and probes again: a probe that meets the link's edge ends the climb.
+/// Never probing again, a climb from 0.3 × a 2500 policer passed a later 6600 one and ended the
+/// hold at the ceiling (#1725; 3 of 16 seeds in `deep_bucket_policers_over_seeds_…`).
 const PROBE_STARVED: Duration = Duration::from_secs(3);
 /// The probe's bytes go in one burst right behind a frame's (`SendLog::probe_room`): what a frame
 /// interval at the probe's rate leaves, at most, within this long of the frame's last datagram. A
@@ -1241,7 +1243,7 @@ impl Estimator {
         }
         let (r, l) = self.unprobed;
         let floor = self.loss_floor().max(l.max(0.0) / (r + l).max(1.0));
-        let Some(h) = self.held.as_mut().filter(|h| self.probes && !h.starved) else {
+        let Some(h) = self.held.as_mut().filter(|_| self.probes) else {
             return;
         };
         let mut ended = None;
@@ -1310,6 +1312,11 @@ impl Estimator {
                 }
                 if probe_loss >= LOSS_LOW && probe_loss >= 2.0 * video_loss {
                     self.probed_at = Some(now);
+                    // The blind climb may have left the line over the link, and only it was held
+                    // back by `met`: back under what this step got through.
+                    if std::mem::take(&mut h.starved) && p.received.1 > 0 {
+                        h.kbps = h.kbps.min(BETA * p.allowed_delivery());
+                    }
                 }
                 // The release was wrong: the link drops what the hold kept off it.
                 if let Some(line) = p.release {
@@ -1319,7 +1326,7 @@ impl Estimator {
             } else if p.probes < PROBE_MIN
                 && now.saturating_duration_since(p.since) >= PROBE_STARVED
             {
-                h.starved = true;
+                (h.starved, h.probe_wait) = (true, now);
                 ended = p.release.map(|_| "burst-not-capacity");
                 "starved"
             } else if now.saturating_duration_since(p.since) >= PROBE_STEP && p.probes >= PROBE_MIN
@@ -1391,7 +1398,7 @@ impl Estimator {
             return;
         }
         let since = h.stepped.max(h.probe_wait);
-        if !stopped && !h.starved && now.saturating_duration_since(since) >= PROBE_WAIT {
+        if !stopped && now.saturating_duration_since(since) >= PROBE_WAIT {
             let kbps = (h.kbps * PROBE_GAIN).min(self.ceiling_kbps / BETA / BETA);
             tracing::info!(
                 token = "webtransport-hold-probe",
