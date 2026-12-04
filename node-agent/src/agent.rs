@@ -5889,6 +5889,20 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
+        // The one place a WebTransport registration ends with its session (besides
+        // `session_stop`): every terminal report, and the held `stopped`. A runtime's tap never
+        // ends it (amendment 104), and the control plane sends no stop for a terminal session.
+        if matches!(
+            event,
+            SessionEvent::Stopped { .. }
+                | SessionEvent::Failed(_)
+                | SessionEvent::AppFailed { .. }
+                | SessionEvent::Held
+        ) {
+            if let Some(registry) = crate::webtransport::registry() {
+                registry.end(session_id);
+            }
+        }
         if let Some(release) = self.held_report(session_id, &event) {
             return release.into_iter().collect();
         }
@@ -6133,13 +6147,6 @@ impl SessionManager {
                         since: Instant::now(),
                         released: false,
                     });
-                    // The session ended: its WebTransport client goes now, not when a park
-                    // adopts the held runtime (amendment 104 parks a WebTransport play).
-                    if handle.webtransport {
-                        if let Some(registry) = crate::webtransport::registry() {
-                            registry.end(session_id);
-                        }
-                    }
                 }
                 runtime_held = Some(true);
                 self.note_session_count();
@@ -12662,12 +12669,44 @@ mod tests {
             registry.add_token("p1214", "01", expires),
             "live before the exit"
         );
-        mgr.on_event("p1214", SessionEvent::Held);
+        mgr.relay("p1214", SessionEvent::Held);
         let live = registry.add_token("p1214", "02", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
         assert!(
             !live,
             "the held play's WebTransport registration is still live"
+        );
+    }
+
+    // #1214 review: an adopted WebTransport play that fails ends its registration; its
+    // adoption tap never does, and the control plane sends no stop for a failed session.
+    #[test]
+    fn an_adopted_webtransport_play_that_fails_ends_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let label = mgr.label("k1");
+        assert_eq!(label, "p1");
+        mgr.relay(&label, SessionEvent::Failed("encoder fault".into()));
+        let live = registry.add_token("p1", "01", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            !live,
+            "the failed play's WebTransport registration is still live"
         );
     }
 
