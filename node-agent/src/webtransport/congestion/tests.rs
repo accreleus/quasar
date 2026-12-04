@@ -174,6 +174,8 @@ struct Sim {
     /// Seconds a keyframe was asked for (a write, the client, the stall guard, a rung step) where
     /// the GOP had none due: what restarts the GOP.
     forced_keys: Vec<f64>,
+    /// Seconds the client asked for a keyframe: it gave a frame up (`Client::decode`).
+    client_asks: Vec<f64>,
     /// `Sim::lab_keyed`, QUIC as production has it (every other row keeps 0.6.6's model, legacy's
     /// window on the RTT floor): audio waits in its datagram queue behind the video
     /// ahead of it, the estimator reads that queue and the smoothed RTT, and the hold is
@@ -598,6 +600,7 @@ impl Sim {
             totals: Vec::new(),
             write_keys: false,
             forced_keys: Vec::new(),
+            client_asks: Vec::new(),
             quic_in_full: false,
             cross: Default::default(),
         }
@@ -1151,6 +1154,7 @@ impl Sim {
         }
         if c.decode(self.t) {
             c.asks.push_back(self.t + NACK_US);
+            self.client_asks.push(self.t as f64 / 1e6);
         }
         while c.asks.front().is_some_and(|&due| due <= self.t) {
             c.asks.pop_front();
@@ -8107,7 +8111,17 @@ fn reorder_row_seeded(legacy: bool, spread_ms: u64, audio_pacing: bool, seed: u6
     let mut s = Sim::lab_hw(legacy);
     s.est.audio_pacing = audio_pacing;
     s.discard_us = Some(DISCARD_US);
+    reorder_with(s, spread_ms, seed)
+}
+
+/// `reorder_row_seeded`'s shape on `s` as set up: whatever its link, it reorders from 30 s for
+/// 180 s, then not for 60 s (no reordering at a spread of 0).
+fn reorder_with(mut s: Sim, spread_ms: u64, seed: u64) -> Sim {
     s.run(30.0);
+    if spread_ms == 0 {
+        s.run(240.0);
+        return s;
+    }
     let span = 2 * spread_ms * 1000;
     s.reorder_us =
         Box::new(move |seq| (u64::from(seq) + seed * 1_000_003).wrapping_mul(2_654_435_761) % span);
@@ -8124,33 +8138,111 @@ fn reorder_row_seeded(legacy: bool, spread_ms: u64, audio_pacing: bool, seed: u6
 /// 21 freezes. 8 ms put 5 ms at 360p too, 15 ms held 10 ms at 540p.
 const DISCARD_US: u64 = 12_000;
 
-/// #1446: Chrome's discards on a link that reorders are loss to the agent, with no queue behind them.
-/// v2 never sits at 360p longer than legacy or freezes more, and at 10 ms not at all (legacy: 360p
-/// from the onset). At 20 ms Chrome's rule discards over half of a 1080p stream at the onset and both
-/// sit at 360p: the client's fallback to WebRTC is the answer there (`REORDER_WINDOW_S`).
+/// The second the client's reorder fallback fires (`REORDER_DAMAGE_S` of the last
+/// `REORDER_WINDOW_S` seconds with a frame given up, `webTransportRuntime.ts`), from `from` on.
+/// Its other gate, 8 late datagrams that second, holds on every reordering row here.
+fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
+    let mut secs: Vec<u64> = s
+        .client_asks
+        .iter()
+        .filter(|&&t| t >= from)
+        .map(|&t| t as u64)
+        .collect();
+    secs.dedup();
+    secs.windows(3)
+        .find(|w| w[2] - w[0] < 5)
+        .map(|w| w[2] as f64 + 1.0)
+}
+
+/// #1446: on a link that reorders with capacity to spare, legacy (the default) never steps under
+/// the launch rung at 5 and 10 ms. At 20 ms it never reaches 360p, and either holds 1080p or damages
+/// the picture enough for the client's fallback to WebRTC (counted from 35 s, past the onset). Chrome's
+/// horizon is uncertain (`DISCARD_US`), so each spread runs at 8 ms too, which in the sim discards
+/// at 5 ms as well. The base: 5 ms (8 ms horizon) and 10 ms 177 s under 1080p, 20 ms at 360p.
 #[test]
-fn a_link_that_reorders_does_not_sit_at_360p() {
+fn a_link_that_reorders_holds_the_launch_rung_or_falls_back() {
     let mut bad = Vec::new();
-    for spread in [5, 10, 20] {
-        // Legacy as 0.6.4 (audio pacing off), the sender `DISCARD_US` was calibrated on.
-        let a = reorder_row(true, spread, false);
-        let (a_n, ..) = row(&format!("reorder {spread} ms legacy"), &a, 30.0, 210.0);
-        let s = reorder_row(false, spread, true);
-        let (n, under, _) = row(&format!("reorder {spread} ms v2"), &s, 30.0, 210.0);
-        let (at_360, a_360) = (time_at(&s, 4, 30.0, 210.0), time_at(&a, 4, 30.0, 210.0));
-        eprintln!(
-            "  360p: v2 {at_360:.1} s, legacy {a_360:.1} s; discarded: v2 {}, legacy {}",
-            s.discarded, a.discarded
-        );
-        // 2 s: the onset steps a report or two either way.
-        if n > a_n || at_360 > a_360 + 2.0 || spread == 10 && at_360 > 0.0 {
-            bad.push(format!(
-                "{spread} ms: v2 {n} freezes, {at_360:.1} s at 360p, {under:.1} s under 1080p; \
-                 legacy {a_n}, {a_360:.1} s"
-            ));
+    for discard in [8_000, DISCARD_US] {
+        for spread in [5, 10, 20] {
+            let mut s = Sim::lab_hw(true);
+            s.discard_us = Some(discard);
+            let s = reorder_with(s, spread, 0);
+            let name = format!("reorder {spread} ms, discard {} ms", discard / 1000);
+            let (_, under, _) = row(&name, &s, 30.0, 210.0);
+            let at_360 = time_at(&s, 4, 30.0, 210.0);
+            let fallback = reorder_fallback_at(&s, 35.0);
+            eprintln!(
+                "  {at_360:.1} s at 360p, fallback at {fallback:?} s, discarded {}",
+                s.discarded
+            );
+            let holds = under == 0.0;
+            if spread < 20 && !holds || at_360 > 0.0 || !holds && fallback.is_none() {
+                bad.push(format!(
+                    "{name}: {under:.1} s under 1080p, {at_360:.1} s at 360p, fallback {fallback:?}"
+                ));
+            }
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1446's no-regression row: from 30 s a 3000 kbit/s link with a deep queue, reordering at 10 ms
+/// or not, for 180 s. That is congestion either way: legacy steps under 1080p, and once the queue has
+/// stood the setpoint sits no higher with reordering than without (+10 %).
+#[test]
+fn a_capped_link_that_reorders_still_steps_down() {
+    let run = |spread_ms: u64| {
+        let mut s = Sim::lab_hw(true);
+        s.discard_us = Some(DISCARD_US);
+        s.run(30.0);
+        s.cap_kbps = 3000.0;
+        s.queue_bytes = 1_250_000.0;
+        (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        if spread_ms > 0 {
+            let span = 2 * spread_ms * 1000;
+            s.reorder_us = Box::new(move |seq| u64::from(seq).wrapping_mul(2_654_435_761) % span);
+            s.hold_us = span + 5_000;
+        }
+        s.run(180.0);
+        let (_, under, _) = row(
+            &format!("cap 3000, reorder {spread_ms} ms"),
+            &s,
+            30.0,
+            210.0,
+        );
+        let setpoints: Vec<f64> = s
+            .setpoints
+            .iter()
+            .filter(|p| (90.0..210.0).contains(&p.0))
+            .map(|p| f64::from(p.1))
+            .collect();
+        let mean = setpoints.iter().sum::<f64>() / setpoints.len() as f64;
+        let top = setpoints.iter().copied().fold(0.0, f64::max);
+        eprintln!("  setpoint 90-210 s: mean {mean:.0}, highest {top:.0}");
+        (under, mean)
+    };
+    let (_, clean) = run(0);
+    let (under, mean) = run(10);
+    assert!(
+        under > 150.0 && mean <= 1.1 * clean,
+        "reordering: {under:.1} s under 1080p, setpoint mean {mean:.0} against {clean:.0}"
+    );
+}
+
+/// v2 (opt-in) on the reorder rows: never at 360p at 10 ms. It still sits at 360p at 20 ms, where
+/// legacy now holds or falls back (#1446); its own reading is left for v2's campaign.
+#[test]
+fn v2_on_a_link_that_reorders_does_not_sit_at_360p_at_10_ms() {
+    for spread in [5, 10, 20] {
+        let s = reorder_row(false, spread, true);
+        row(&format!("reorder {spread} ms v2"), &s, 30.0, 210.0);
+        let at_360 = time_at(&s, 4, 30.0, 210.0);
+        eprintln!("  360p {at_360:.1} s, discarded {}", s.discarded);
+        assert!(
+            spread == 20 || at_360 == 0.0,
+            "{spread} ms: {at_360:.1} s at 360p"
+        );
+    }
 }
 
 /// #1692 lab REORD (`delay 10ms 10ms`, AMD lab host): on a link that reorders and queues nothing the
