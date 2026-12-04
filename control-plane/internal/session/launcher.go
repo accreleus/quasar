@@ -296,8 +296,9 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		if owner == "" || !c.hostParks(owner) {
 			return LaunchResult{}, errParkRefused
 		}
-		// Every park is WebRTC-only (#1161): a launch that would plan WebTransport supersedes it
-		// and cold-starts Steam behind a 503, so park nothing for that user (#1163).
+		// Every park is WebRTC-only (#1161): where no adoption crosses transports (amendment 104),
+		// a launch that would plan WebTransport supersedes it and cold-starts Steam behind a 503,
+		// so park nothing for that user (#1163).
 		pin, withhold := c.launchWouldPlanWebTransport(ctx, p, owner, launchProfile, lp, ov, env, source)
 		if withhold {
 			return LaunchResult{}, errParkRefused
@@ -663,7 +664,7 @@ func (c *Coordinator) claimCandidate(ctx context.Context, p *CreateParams, k par
 	p.Width, p.Height, p.FPS, p.BitrateKbps = prov.Width, prov.Height, prov.FPS, prov.BitrateKbps
 	p.Codec, p.Playout0Ms = prov.Codec, prov.Playout0Ms
 	p.claim = &parkedClaim{id: k.ID, hostParks: c.hostParks(k.HostID), restream: c.hostRestreams(k.HostID),
-		transport: transportOrWebRTC(prov.Transport)}
+		restreamTransport: c.hostRestreamsTransport(k.HostID), transport: transportOrWebRTC(prov.Transport)}
 	return ps, nil
 }
 

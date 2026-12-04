@@ -110,6 +110,8 @@ type parkedClaim struct {
 	id        string
 	hostParks bool
 	restream  bool
+	// restreamTransport is adopt_restream_transport_v1 (amendment 104) for that host.
+	restreamTransport bool
 	// transport is what the launch's stream plan chose on the parked GPU.
 	transport string
 }
