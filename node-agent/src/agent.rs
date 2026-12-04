@@ -6133,6 +6133,13 @@ impl SessionManager {
                         since: Instant::now(),
                         released: false,
                     });
+                    // The session ended: its WebTransport client goes now, not when a park
+                    // adopts the held runtime (amendment 104 parks a WebTransport play).
+                    if handle.webtransport {
+                        if let Some(registry) = crate::webtransport::registry() {
+                            registry.end(session_id);
+                        }
+                    }
                 }
                 runtime_held = Some(true);
                 self.note_session_count();
@@ -12634,6 +12641,34 @@ mod tests {
         assert!(acked(start(&mut mgr, &warm, "k2", cfg, Some("p1"))));
         let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
         assert!(req.retransport && req.webtransport.is_none());
+    }
+
+    // #1214 review: a WebTransport play whose game exits is held, not stopped; its registration
+    // ends there, so its client stops feeding input into the held Steam.
+    #[test]
+    fn a_held_webtransport_play_ends_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1214", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1214", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        mgr.on_event("p1214", SessionEvent::Running);
+        assert!(
+            registry.add_token("p1214", "01", expires),
+            "live before the exit"
+        );
+        mgr.on_event("p1214", SessionEvent::Held);
+        let live = registry.add_token("p1214", "02", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            !live,
+            "the held play's WebTransport registration is still live"
+        );
     }
 
     // A WebRTC claim on a WebRTC park with the same stream is today's plain adoption.

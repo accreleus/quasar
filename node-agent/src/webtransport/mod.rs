@@ -585,6 +585,17 @@ impl Registry {
         self.lock().get(session_id).and_then(|e| e.media.clone())
     }
 
+    /// An adoption's tap is going (amendment 104): its media stops being served, and the
+    /// session's entry, tokens and end stay the session's own. A no-op once the entry names
+    /// another tap's media.
+    fn detach(&self, session_id: &str, own: &Arc<Media>) {
+        if let Some(entry) = self.lock().get_mut(session_id) {
+            if entry.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
+                entry.media = None;
+            }
+        }
+    }
+
     /// The session is stopping: its tokens go, and its client gets `bye session_ended`.
     pub fn end(&self, session_id: &str) {
         self.end_if(session_id, |_| true);
@@ -678,6 +689,10 @@ pub(crate) struct Tap {
     /// Behind a lock so `release` can stop it through `&self`, ahead of the source teardown.
     pyrowave: Mutex<Option<crate::session::pipeline::pyrowave_branch::Encoder>>,
     media: Arc<Media>,
+    /// False for a tap an adoption attached (amendment 104 (d)): the registration belongs to
+    /// the play session, so this tap's drop never ends it; only `session_stop` or the
+    /// session's own end does.
+    ends_entry: bool,
 }
 
 impl Tap {
@@ -714,7 +729,15 @@ impl Tap {
             session_id: session_id.to_string(),
             pyrowave: Mutex::new(pyrowave),
             media,
+            ends_entry: true,
         })
+    }
+
+    /// This tap was attached by an adoption to a runtime the play session does not own
+    /// (amendment 104 (d)): dropping it leaves the session's registration in place.
+    pub(crate) fn for_adoption(mut self) -> Self {
+        self.ends_entry = false;
+        self
     }
 
     /// The session's audio, for the audio pipeline to tap at its Opus encoder.
@@ -813,10 +836,18 @@ impl Tap {
 impl Drop for Tap {
     fn drop(&mut self) {
         let own = &self.media;
-        self.registry
-            .end_if(&self.session_id, |m| m.is_some_and(|m| Arc::ptr_eq(m, own)));
-        // Its own media too, which the entry may no longer name.
-        self.media.end();
+        if self.ends_entry {
+            self.registry
+                .end_if(&self.session_id, |m| m.is_some_and(|m| Arc::ptr_eq(m, own)));
+            // Its own media too, which the entry may no longer name.
+            self.media.end();
+        } else {
+            // The runtime goes, the session does not: its client reconnects, with the session's
+            // tokens, onto whatever serves it next (a fresh build), as after a rebuild.
+            self.registry.detach(&self.session_id, own);
+            self.media.hand_over();
+            self.media.audio().end();
+        }
         self.release();
     }
 }

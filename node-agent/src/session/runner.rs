@@ -3480,7 +3480,9 @@ pub fn run_blocking(
                     };
                 }
                 // Amendment 104 (d), after (a)–(c): on a rebuild, the new tail's.
-                if moved.is_ok() && req.retransport {
+                // Not once the agent gave up (its deadline): a declined runtime attaches nothing
+                // under the play id, whose fresh build registers there next.
+                if moved.is_ok() && req.retransport && !stop.load(Ordering::Relaxed) {
                     transports.retransport(req.webtransport.as_ref());
                 }
                 match moved {

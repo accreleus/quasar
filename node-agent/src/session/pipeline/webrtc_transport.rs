@@ -393,7 +393,8 @@ impl WebRtcSlot {
             crate::webtransport::Tap::plan(&cfg),
             pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
             rate,
-        )?;
+        )?
+        .for_adoption();
         self.share_input(Some(tap.media().clone()));
         self.tap_audio_for_stream(Some(tap.audio()));
         Some(tap)
