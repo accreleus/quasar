@@ -121,14 +121,10 @@ func (h *Handler) handlePostTraceEvents(w http.ResponseWriter, r *http.Request) 
 		if h.coord != nil {
 			for _, e := range batch {
 				if e.Type == "client.visibility_changed" {
-					if isHidden, present := telemetry.HiddenFlag(e.Payload); present {
-						go func() {
-							cs := ClientHealthSample{
-								Class:    "smooth",
-								IsHidden: isHidden,
-							}
-							h.coord.EvaluateClientHealth(context.Background(), id, cs)
-						}()
+					// Either direction only restarts the smooth window: a visibility
+					// event is not a playback sample, so it never counts toward a pass.
+					if _, present := telemetry.HiddenFlag(e.Payload); present {
+						go h.coord.EvaluateClientHealth(context.Background(), id, ClientHealthSample{})
 					}
 					break
 				}

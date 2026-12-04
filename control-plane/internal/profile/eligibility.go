@@ -101,10 +101,14 @@ type EvalInput struct {
 	ProbeStale bool
 	// HostCaps is optional host capability (see HostCaps.Known).
 	HostCaps HostCaps
-	// HistoricalFailures marks profile IDs that previously failed client
-	// performance certification for this user/device (AS10-11 feeds this; empty
-	// in AS10-02). A listed profile is hard-ineligible.
+	// HistoricalFailures marks LAUNCH PROFILE ids that previously failed client
+	// performance certification for this user/device on the presentation side
+	// (AS10-11 feeds this). A listed launch profile is hard-ineligible as a whole.
 	HistoricalFailures map[string]bool
+	// HistoricalRungFailures marks RUNG ids with an active decode failure. A listed
+	// rung is hard-ineligible on its own, in every chain that lists it. Kept apart
+	// from HistoricalFailures so a chain and a rung sharing an id are not confused.
+	HistoricalRungFailures map[string]bool
 }
 
 // Reason is a reason code plus a human-readable message.
@@ -171,7 +175,7 @@ func evaluateProfile(p Profile, in EvalInput) ProfileEval {
 	if in.HostCaps.Codecs != nil && p.Codec != "" && !in.HostCaps.Codecs[p.Codec] {
 		hard(ReasonHostEncoderNotSupported, "no available host advertises this rung's codec")
 	}
-	if in.HistoricalFailures[p.ID] {
+	if in.HistoricalRungFailures[p.ID] {
 		hard(ReasonHistoricalClientPerfFailed, "this client previously failed performance certification at this profile")
 	}
 

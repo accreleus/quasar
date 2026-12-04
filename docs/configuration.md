@@ -677,9 +677,45 @@ AV1 is preferred. Then the rung is clamped by (1) the **placed GPU's** codec set
 (2) the launching device's decode probe
 (`hevc`/`av1` are hard-gated on `capabilities.codecs.<codec> == true` — a
 stale/absent probe means **no** HEVC/AV1: an undecodable codec is a black stream,
-not a quality drop). The first surviving candidate wins; the fallback is always
-`h264`, so a session can never fail to resolve a codec, and its codec is always in
-its GPU's set. Preference when enabled: `av1 > hevc > h264` on AV1-capable GPUs,
+not a quality drop), (3) the device's decode-failure history. The first surviving
+candidate wins; the fallback is always `h264`, so a session can never fail to
+resolve a codec, and its codec is always in its GPU's set.
+
+**Client-performance history.** A sustained decode failure bans only the rung that
+failed (its codec at its size and frame rate), on that device, for 14 days, and
+only while the rung keeps that codec (an admin who re-codecs a rung starts it
+clean). Only a sustained smooth session on that rung clears the ban sooner. A pass
+on any other rung never does: not another codec at the same size, and not the same
+codec at a lower size, which is usually where the walk fell back to. An older
+history row keyed by launch profile and codec is cleared only by a pass on that
+launch profile's one rung of the codec; otherwise it expires. A presentation
+failure bans the whole launch profile, and a smooth session on any of its rungs
+clears it. Expired rows are kept for diagnostics.
+
+Nothing is recorded for a session that is not streaming its rung: a `stream.width`,
+`height` or `fps` override, a live resize or ladder step away from the rung's size,
+or a browser decoding another codec. A resize or codec change also restarts the
+measurement window. A frame-rate-only ladder step is not seen, so a session on a
+lowered frame rate can still record against its rung.
+
+The launch gate refuses a launch profile (`409 profile_ineligible`) when history
+leaves it nothing to stream that the menu would offer, using the same probe, host
+codecs and history as `GET /v1/me/profiles`. A device with no fresh probe gets only
+H.264, so if every H.264 rung of a launch profile has an active failure the profile
+is refused there rather than floored onto a failed rung. An explicit
+`stream.codec` is judged on the first rung of that codec, the one the launch
+dispatches; when the encoder certification caps that launch to a lower profile,
+the cap skips that profile's failed rungs of the codec, and with none left keeps
+the approved rung. When a history refusal and a host refusal both apply, the
+history `409` is returned, because the gate runs before placement. Admins can
+still force a codec to retest a failed rung, and that session's pass clears it.
+
+Accepted residual: the H.264 floor is unconditional (`control-api.md` "Rung
+resolution"). When every rung fails a clamp after placement, for example because
+the placed GPU cannot encode HEVC or AV1 or its encoder is too slow for them, the
+launch still dispatches the last H.264 rung, even if this device has failed it. The
+gate prevents this whenever the facts it reads (host codecs, probe, history) show
+it in advance. Preference when enabled: `av1 > hevc > h264` on AV1-capable GPUs,
 `hevc > h264` otherwise. The decision is logged (`"rung resolved"`, with
 `gpu_codecs` beside `host_codecs`; `"session assigned"` carries the
 `codec_preference`).

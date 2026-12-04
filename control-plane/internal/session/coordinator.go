@@ -150,6 +150,7 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 	c.swapper = newSwapper(c.store, c.dispatcher, c.log, c.swapSpec, c.supersedeParkedHolder)
 	c.health = newHealthEvaluator(c.store, c.log, c.failSessionWithDetail)
 	c.display = newDisplayState()
+	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()
 	return c
 }

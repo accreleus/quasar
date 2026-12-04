@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -82,7 +83,7 @@ func TestClientHealth_SustainedSmoothRecovers(t *testing.T) {
 	now := time.Now()
 	// A sustained smooth run while in a client-degraded state → clear to healthy AND
 	// certify a pass (latest-outcome-wins clears a prior fail).
-	run := &clientHealthRun{class: ClientHealthSmooth, since: now.Add(-clientSmoothSustainFor - time.Second)}
+	run := &clientHealthRun{class: ClientHealthSmooth, since: now.Add(-clientSmoothSustainFor - time.Second), last: now}
 	d := evaluateClientHealthSample(HealthClientDecodeDegrading, run, ClientHealthSmooth, now)
 	if !d.ClearToHealthy {
 		t.Error("sustained smooth from a client-degraded state must clear to healthy")
@@ -116,7 +117,7 @@ func TestCertFailCodec(t *testing.T) {
 		class, sessionCodec, want string
 	}{
 		{ClientHealthUnsupported, "h265", "h265"}, // the gpu-test 2026-07-24 case
-		{ClientHealthUnsupported, "h264", "h264"}, // floor fail — profile-blocks via ProfileFailures
+		{ClientHealthUnsupported, "h264", "h264"}, // floor fail — blocks the h264 rung only
 		{ClientHealthDecode, "av1", "av1"},        // slow software AV1 decode is codec-specific
 		{ClientHealthPresentation, "h265", ""},    // display-side: genuinely profile-level
 		{"future_class", "h265", ""},
@@ -124,6 +125,45 @@ func TestCertFailCodec(t *testing.T) {
 	for _, c := range cases {
 		if got := certFailCodec(c.class, c.sessionCodec); got != c.want {
 			t.Errorf("certFailCodec(%q, %q) = %q, want %q", c.class, c.sessionCodec, got, c.want)
+		}
+	}
+}
+
+// TestClientHealth_SmoothGapRestartsTheRun: a pass needs consecutive samples. A
+// smooth run whose previous sample is older than the gap bound starts over.
+func TestClientHealth_SmoothGapRestartsTheRun(t *testing.T) {
+	now := time.Now()
+	run := &clientHealthRun{class: ClientHealthSmooth, since: now.Add(-time.Minute), last: now.Add(-clientSmoothMaxGap - time.Second)}
+	d := evaluateClientHealthSample(HealthHealthy, run, ClientHealthSmooth, now)
+	if d.RecordPass {
+		t.Fatal("a smooth run with a gap over the bound must not certify a pass")
+	}
+	if d.Run == nil || !d.Run.since.Equal(now) {
+		t.Fatalf("run = %+v, want a fresh run starting now", d.Run)
+	}
+}
+
+// TestMixedHealthBreaksTheBatch (review R7): any sample whose class or visibility
+// differs from the last one is a break inside the batch, not only the last.
+func TestMixedHealthBreaksTheBatch(t *testing.T) {
+	smooth := statSample{ClientHealth: ClientHealthSmooth, Metrics: json.RawMessage(`{}`)}
+	hidden := statSample{ClientHealth: ClientHealthSmooth, Metrics: json.RawMessage(`{"is_hidden":true}`)}
+	decode := statSample{ClientHealth: ClientHealthDecode, Metrics: json.RawMessage(`{}`)}
+	cases := []struct {
+		name    string
+		samples []statSample
+		want    bool
+	}{
+		{"empty", nil, false},
+		{"one sample", []statSample{smooth}, false},
+		{"all smooth", []statSample{smooth, smooth, smooth}, false},
+		{"degraded in the middle", []statSample{smooth, decode, smooth}, true},
+		{"hidden in the middle", []statSample{smooth, hidden, smooth}, true},
+		{"unclassified first", []statSample{{Metrics: json.RawMessage(`{}`)}, smooth}, true},
+	}
+	for _, tc := range cases {
+		if got := mixedHealth(tc.samples); got != tc.want {
+			t.Errorf("%s: mixedHealth = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

@@ -19,6 +19,7 @@
 package session
 
 import (
+	"errors"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/profile"
@@ -153,6 +154,9 @@ const (
 	capUnresolvable    = "unresolvable"     // the lower chain resolved to no rung
 	capApplied         = "applied"
 	capWalkFailed      = "walk_failed" // first walk failed; no cap decision reached
+	// capLowerFailed: an explicit codec's cap target holds no rung of that codec
+	// this device has not failed, so the gate-approved rung is kept.
+	capLowerFailed = "lower_failed"
 )
 
 // StreamPlan is the decision: what to persist, and enough of the reasoning to
@@ -320,6 +324,17 @@ func (in StreamInputs) planTransport(codec profile.Codec, wantsPyroWave bool) (t
 	return transportWebTransport, ""
 }
 
+// withoutRungs returns rungs minus the ids in drop.
+func withoutRungs(rungs []profile.Profile, drop map[string]bool) []profile.Profile {
+	out := make([]profile.Profile, 0, len(rungs))
+	for _, r := range rungs {
+		if !drop[r.ID] {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // capEligible reports whether the certification cap may run at all.
 func (in StreamInputs) capEligible() bool {
 	return !in.Params.IsAdmin && !in.Override.any() && in.HostID != nil && in.GPUIndex != nil
@@ -361,15 +376,26 @@ func (in StreamInputs) applyCertCap(
 		return chain, rung, decision, stream
 	}
 
+	lowerRungs := in.LowerChain.Rungs
+	if in.Override.codecOverride() != "" {
+		// Clamp 0 takes the first rung of the codec and skips clamp 4. The launch
+		// gate judged only the selected chain's first rung of it, so the hop drops
+		// the cap target's failed rungs first: it lands on the next unfailed rung
+		// of that codec, or, with none, keeps the gate-approved rung (capLowerFailed).
+		lowerRungs = withoutRungs(lowerRungs, in.LowerFailed)
+	}
 	lowerRung, lowerDecision, err := resolveRung(
-		in.LowerChain.Rungs, in.GPUCodecs, in.HostEncoder, in.Probe, in.LowerFailed, in.Override,
+		lowerRungs, in.GPUCodecs, in.HostEncoder, in.Probe, in.LowerFailed, in.Override,
 	)
 	plan.Walks = append(plan.Walks, rungWalk{
 		ChainID: in.LowerChain.ID, Decision: lowerDecision, Failed: in.LowerFailed, Err: err,
 	})
-	if err != nil {
-		// Unreachable today (no override, and the floor always yields a rung), but
-		// keep the uncapped resolution rather than failing the launch if it ever is.
+	switch {
+	case err != nil && in.Override.codecOverride() != "" && errors.Is(err, ErrRungCodecNotAvailable):
+		plan.CapOutcome = capLowerFailed
+		return chain, rung, decision, stream
+	case err != nil:
+		// Keep the uncapped resolution rather than failing an admitted launch.
 		plan.CapOutcome = capUnresolvable
 		return chain, rung, decision, stream
 	}
