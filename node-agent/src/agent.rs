@@ -5893,9 +5893,16 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
-        // The held `stopped` ends the session but keeps its handle: its WebTransport
-        // registration ends here; every other end goes through `drop_running`.
-        if matches!(event, SessionEvent::Held) {
+        // A WebTransport registration ends with its session's report: every terminal one, and
+        // the held `stopped`, so the client reads `session_ended` at once, not after a home
+        // cleanup proof. `drop_running` ends it too, for a runner reaped with no report.
+        if matches!(
+            event,
+            SessionEvent::Stopped { .. }
+                | SessionEvent::Failed(_)
+                | SessionEvent::AppFailed { .. }
+                | SessionEvent::Held
+        ) {
             end_webtransport(session_id);
         }
         if let Some(release) = self.held_report(session_id, &event) {
@@ -12744,6 +12751,42 @@ mod tests {
             !live,
             "the reaped play's WebTransport registration is still live"
         );
+    }
+
+    // #1214 review: on a home-cleanup host a terminal report waits for its proof before the
+    // handle goes, but the WebTransport registration ends at the report.
+    #[test]
+    fn a_terminal_report_ends_the_registration_before_the_home_cleanup_proof() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            directory.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("p1").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_| false));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        mgr.relay("p1", SessionEvent::Failed("encoder fault".into()));
+        let live = registry.add_token("p1", "01", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            mgr.running.contains_key("p1"),
+            "the handle waits for its proof"
+        );
+        assert!(
+            !live,
+            "the failed play's registration waits for the home cleanup proof"
+        );
+        mgr.running["p1"].stop.store(true, Ordering::Relaxed);
     }
 
     // A WebRTC claim on a WebRTC park with the same stream is today's plain adoption.
