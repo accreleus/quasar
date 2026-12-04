@@ -204,10 +204,13 @@ func (h *Handler) handlePostStats(w http.ResponseWriter, r *http.Request) {
 	// One pgx.Batch instead of sequential INSERTs. Write is best-effort, never
 	// fatal: a DB error is logged and the POST still returns 202.
 	batch := make([]telemetry.SampleInput, 0, len(req.Samples))
-	for _, s := range req.Samples {
+	lastAccepted := false
+	for i, s := range req.Samples {
 		// A stamp not plausibly Unix-epoch ms is dropped; counted in the
 		// diagnostic bundle's `ingest`.
-		if !h.acceptTs(id, "stats_sample", s.TsUnixMs) {
+		accepted := h.acceptTs(id, "stats_sample", s.TsUnixMs)
+		lastAccepted = accepted && i == len(req.Samples)-1
+		if !accepted {
 			continue
 		}
 		batch = append(batch, telemetry.SampleInput{TsUnixMs: s.TsUnixMs, Metrics: telemetry.FilterBrowserMetrics(s.Metrics)})
@@ -231,14 +234,18 @@ func (h *Handler) handlePostStats(w http.ResponseWriter, r *http.Request) {
 	// profile-certification history (network states win; a hidden tab never
 	// fails; a sample with no class clears the run). Runs in its own goroutine;
 	// never affects the 202 or ABR.
+	// A dropped last sample is no signal and ends the run (an empty class).
 	if n := len(req.Samples); n > 0 {
 		last := req.Samples[n-1]
 		if h.coord != nil {
-			cs := ClientHealthSample{
-				Class:     last.ClientHealth,
-				Reason:    last.ClientHealthReason,
-				DeviceKey: last.DeviceKey,
-				IsHidden:  sampleIsHidden(last.Metrics),
+			cs := ClientHealthSample{}
+			if lastAccepted {
+				cs = ClientHealthSample{
+					Class:     last.ClientHealth,
+					Reason:    last.ClientHealthReason,
+					DeviceKey: last.DeviceKey,
+					IsHidden:  sampleIsHidden(last.Metrics),
+				}
 			}
 			go h.coord.EvaluateClientHealth(context.Background(), id, cs)
 		}

@@ -82,7 +82,7 @@ func TestClientHealth_SustainedSmoothRecovers(t *testing.T) {
 	now := time.Now()
 	// A sustained smooth run while in a client-degraded state → clear to healthy AND
 	// certify a pass (latest-outcome-wins clears a prior fail).
-	run := &clientHealthRun{class: ClientHealthSmooth, since: now.Add(-clientSmoothSustainFor - time.Second)}
+	run := &clientHealthRun{class: ClientHealthSmooth, since: now.Add(-clientSmoothSustainFor - time.Second), last: now}
 	d := evaluateClientHealthSample(HealthClientDecodeDegrading, run, ClientHealthSmooth, now)
 	if !d.ClearToHealthy {
 		t.Error("sustained smooth from a client-degraded state must clear to healthy")
@@ -125,5 +125,19 @@ func TestCertFailCodec(t *testing.T) {
 		if got := certFailCodec(c.class, c.sessionCodec); got != c.want {
 			t.Errorf("certFailCodec(%q, %q) = %q, want %q", c.class, c.sessionCodec, got, c.want)
 		}
+	}
+}
+
+// TestClientHealth_SmoothGapRestartsTheRun: a pass needs consecutive samples. A
+// smooth run whose previous sample is older than the gap bound starts over.
+func TestClientHealth_SmoothGapRestartsTheRun(t *testing.T) {
+	now := time.Now()
+	run := &clientHealthRun{class: ClientHealthSmooth, since: now.Add(-time.Minute), last: now.Add(-clientSmoothMaxGap - time.Second)}
+	d := evaluateClientHealthSample(HealthHealthy, run, ClientHealthSmooth, now)
+	if d.RecordPass {
+		t.Fatal("a smooth run with a gap over the bound must not certify a pass")
+	}
+	if d.Run == nil || !d.Run.since.Equal(now) {
+		t.Fatalf("run = %+v, want a fresh run starting now", d.Run)
 	}
 }

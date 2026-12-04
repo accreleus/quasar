@@ -17,6 +17,8 @@ import "time"
 //
 // The sustained run mirrors the below-floor run: a single degraded sample is not
 // acted on, and a sustained smooth run certifies a pass (latest-outcome-wins).
+// A pass is the client's own report of decode health, not a server measurement:
+// it says the browser classified 30 s of consecutive playback samples smooth.
 
 // The browser-reported classes; must match clientHealth.ts.
 const (
@@ -33,13 +35,18 @@ const (
 const (
 	clientDegradeSustainFor = 20 * time.Second // degraded ⇒ flip state + record a fail
 	clientSmoothSustainFor  = 30 * time.Second // smooth ⇒ certify a pass
+	// clientSmoothMaxGap is the longest silence a smooth run survives: three
+	// posting cadences. Longer, and the window restarts, so a pass is built from
+	// consecutive samples rather than two smooth posts minutes apart.
+	clientSmoothMaxGap = 15 * time.Second
 )
 
 // clientHealthRun is one session's in-memory degradation/recovery run; since
-// marks the first sample of the current class.
+// marks the first sample of the current class, last the latest one.
 type clientHealthRun struct {
 	class string
 	since time.Time
+	last  time.Time
 }
 
 // clientNetworkDegraded marks the states that take precedence over any client
@@ -110,9 +117,10 @@ func evaluateClientHealthSample(current HealthState, run *clientHealthRun, class
 		return clientDecision{Run: nil}
 	}
 
-	if run == nil || run.class != class {
+	if run == nil || run.class != class || (class == ClientHealthSmooth && now.Sub(run.last) > clientSmoothMaxGap) {
 		run = &clientHealthRun{class: class, since: now}
 	}
+	run.last = now
 	sustainedFor := now.Sub(run.since)
 
 	if class == ClientHealthSmooth {
