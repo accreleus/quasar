@@ -29,11 +29,14 @@ own; the two do not move together, and that is deliberate.
 - One client-performance failure on an H.264 rung no longer bans whole launch profiles. A
   decode failure now makes only that codec's rung ineligible, so a device that decodes HEVC
   keeps the HEVC rungs of 1080p60, 1440p60 and 4K60 after one bad H.264 session. Only a
-  later smooth session on the same codec clears the failure, and failures stop counting
-  after 14 days. A launch with an explicit codec is judged on the rung that codec
-  dispatches. The launch gate now reads the same host codecs as the menu. A device that
-  decodes only H.264, or has no fresh probe, is still refused when its H.264 rungs failed.
-  A session launched with a size or frame-rate override no longer records a result.
+  later smooth session on the failed rung itself clears the failure, so a smooth session
+  on the lower rung a launch fell back to no longer unbans the failed one, and failures
+  stop counting after 14 days. A launch with an explicit codec is judged on the rung that
+  codec dispatches, and an encoder-certification cap no longer moves it onto a failed
+  rung. The launch gate now reads the same host codecs as the menu. A device that decodes
+  only H.264, or has no fresh probe, is still refused when its H.264 rungs failed. A
+  session launched with a size or frame-rate override, resized live away from its rung,
+  or decoding another codec no longer records a result.
 
 ## 0.6.6 — 2026-11-29
 

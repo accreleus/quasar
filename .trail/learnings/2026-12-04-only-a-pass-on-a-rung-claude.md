@@ -5,7 +5,7 @@ date: 2026-12-04
 cost: { minutes: 21, tokens: 293726 }
 id: l-e38c4e8a
 scope: repo
-status: active
+status: superseded
 src: agent
 touches:
   - control-plane/internal/session/cert_history.go
