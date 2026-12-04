@@ -331,7 +331,7 @@ func (s *Store) Get(ctx context.Context) (Settings, error) {
 			PlatformAutoApply:     false,
 			SteamWarmRewarm:       SteamWarmRewarmLibraryOpen,
 			SteamWarmIdleMinutes:  DefaultSteamWarmIdleMinutes,
-			DefaultTransport:      "webrtc",
+			DefaultTransport:      "webtransport", // the 0122 column default
 			RegionInputDefaults:   BuiltInRegionInputDefaults,
 			UpdatedAt:             time.Now().UTC(),
 		}, nil

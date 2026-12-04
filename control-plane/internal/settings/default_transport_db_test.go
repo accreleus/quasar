@@ -17,11 +17,24 @@ func TestDefaultTransportReadPatchAndAudit(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `UPDATE instance_settings SET default_transport = 'webrtc'`)
 	})
 
-	// No singleton row yet: the default is webrtc.
+	// No singleton row yet: the 0122 default, webtransport (amendment 105).
 	st, err := NewStore(pool).Get(context.Background())
 	must(t, err)
-	if st.DefaultTransport != "webrtc" {
-		t.Fatalf("unseeded default_transport = %q, want webrtc", st.DefaultTransport)
+	if st.DefaultTransport != "webtransport" {
+		t.Fatalf("unseeded default_transport = %q, want webtransport", st.DefaultTransport)
+	}
+	// A row created now (a new install's seed) takes the same column default.
+	if _, err := pool.Exec(context.Background(), `INSERT INTO instance_settings (id) VALUES (true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	st, err = NewStore(pool).Get(context.Background())
+	must(t, err)
+	if st.DefaultTransport != "webtransport" {
+		t.Fatalf("new row default_transport = %q, want webtransport", st.DefaultTransport)
+	}
+	// An existing install's row keeps its value: 0122 changes no row.
+	if _, err := pool.Exec(context.Background(), `UPDATE instance_settings SET default_transport = 'webrtc'`); err != nil {
+		t.Fatal(err)
 	}
 
 	patch, _ := auditedPatch(t, pool)

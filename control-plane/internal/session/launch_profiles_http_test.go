@@ -529,7 +529,7 @@ func TestLaunchProfilePyroWave(t *testing.T) {
 	}
 
 	resp := doJSON(t, "POST", base+"/v1/admin/launch-profiles", adminTok,
-		map[string]any{"id": "pw", "display_name": "p", "rungs": []string{"1080p60-h264"}})
+		map[string]any{"id": "pw", "display_name": "p", "rungs": []string{"1080p60-h264"}, "transport": "webrtc"})
 	if b := read(resp); resp.StatusCode != http.StatusCreated || b.Mode != "off" || b.Kbps != nil || warned(b) {
 		t.Fatalf("create: %d %+v", resp.StatusCode, b)
 	}

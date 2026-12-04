@@ -37,6 +37,8 @@ own; the two do not move together, and that is deliberate.
 
 ### Changed
 
+- New installs stream over WebTransport by default, with WebRTC as the automatic fallback (migration 0122, amendment 105, #1218). An existing install keeps its transport; to switch, set Settings ▸ default transport to WebTransport (`PATCH /v1/admin/settings` `{"default_transport": "webtransport"}`), and set it back to `webrtc` to undo.
+
 - WebTransport sessions with **Sharpen an upscaled picture** on cost the viewer's GPU much less: the upscale pass takes 5 texture samples per pixel instead of 14 (26-51 % less of the pass's GPU time on the Mac test client), and if your GPU still cannot keep up while it draws (in 5 of the last 10 seconds, most frames drawn while an earlier one was still unfinished after 3 frame intervals), the player turns the pass off until you leave the session view and says so once in the browser console. A game that renders slowly or unevenly, or a stalling network, does not turn it off. The setting stays off by default. `?sharpen=old` draws the previous pass, for comparison (#1449).
 
 ### Fixed
