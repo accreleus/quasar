@@ -161,7 +161,7 @@ near a whole one), whereas a fixed feedback or driver cost has p50 ≈ p95.
 |---|---|
 | `__qBench.pressKey('Space')` | sends one key down+up and arms an input-to-photon measurement. `false` if the key is unknown or an echo is already outstanding. |
 | `__qBench.windows()` | every completed one-second window so far. |
-| `__qBench.dump()` | `{frames, windows}` — the last 5000 per-frame records plus the windows. |
+| `__qBench.dump(since?)` | `{frames, windows, next}` — the last 5000 per-frame records plus the windows. Pass a previous call's `next` as `since` to get only what was recorded after it (the suite's periodic drain does, so its cost does not grow with session age). |
 | `__qBench.stats()` | `{frames, decoded, located, i2p_missed, no_image, skipped_reads, missed_presentations, callback_ms_mean, callback_ms_max}`. |
 
 Each window is also posted as a `bench.window` trace event
