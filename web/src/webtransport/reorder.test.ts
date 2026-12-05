@@ -7,6 +7,12 @@ import { bytes, packetize } from "./testSupport";
 
 /** Each datagram's own extra delay, 0 to `spanMs`, by a hash of its number. */
 const spread = (spanMs: number) => (n: number) => (spanMs ? ((Math.imul(n, 2_654_435_761) >>> 0) % (spanMs * 1000)) / 1000 : 0);
+/** The same, by a hash that mixes neighbours too, so datagrams a frame apart also reorder. */
+const jitter = (spanMs: number) => (n: number) => {
+  let h = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+  return (((h ^ (h >>> 16)) >>> 0) % (spanMs * 1000)) / 1000;
+};
 const ONE_WAY_MS = 5;
 /** The agent's retransmit hold (`retransmit::WINDOW`). */
 const AGENT_HOLD_MS = 250;
@@ -176,15 +182,15 @@ const dgram = (pktSeq: number) => {
 };
 
 /** `n` datagrams from 0, `s` arriving at `at(s)` ms (Infinity: lost), with a message every 50 ms
- *  until `until`. */
-function stream(rec: FeedbackRecorder, n: number, at: (s: number) => number, until: number): FeedbackMessage[] {
+ *  until `until`; each message with the time it was taken. */
+function stream(rec: FeedbackRecorder, n: number, at: (s: number) => number, until: number): (FeedbackMessage & { at: number })[] {
   const arrivals = Array.from({ length: n }, (_, s) => [at(s), s]).sort((a, b) => a[0] - b[0]);
-  const out: FeedbackMessage[] = [];
+  const out: (FeedbackMessage & { at: number })[] = [];
   let i = 0;
   for (let t = 50; t <= until; t += 50) {
     for (; i < arrivals.length && arrivals[i][0] <= t; i++) rec.record(dgram(arrivals[i][1]), arrivals[i][0]);
     const m = rec.take(t);
-    if (m) out.push(m);
+    if (m) out.push({ ...m, at: t });
   }
   return out;
 }
@@ -242,6 +248,130 @@ describe("a path that holds each datagram on its own (#1330)", () => {
     const back = msgs.find((m) => m.first_pkt_seq + m.count > 1530)!;
     expect(back.lost).toBe(530);
     expect(back.first_pkt_seq + back.count).toBe(1546);
+  });
+
+  /** #1622: one datagram a frame for 5 s, then a 73-datagram keyframe sent at `keyAt`, then the
+   *  quiet scene again; every datagram held 0–40 ms on its own. `lost` gives the ones the path drops. */
+  const quietThenKeyframe = (keyAt: number, lost: (s: number, sentAt: number) => boolean = () => false) => {
+    const sentAt: number[] = [];
+    for (let f = 0; f * (1000 / 60) < keyAt; f++) sentAt.push(f * (1000 / 60));
+    for (let i = 0; i < 73; i++) sentAt.push(keyAt + i * 0.1);
+    for (let f = Math.ceil(keyAt / (1000 / 60)); f * (1000 / 60) < keyAt + 1000; f++) sentAt.push(f * (1000 / 60));
+    const arrival = (s: number) => (lost(s, sentAt[s]) ? Infinity : sentAt[s] + ONE_WAY_MS + jitter(40)(s));
+    const rec = new FeedbackRecorder(0);
+    const msgs = stream(rec, sentAt.length, arrival, keyAt + 1500);
+    return { rec, msgs, n: sentAt.length, sentAt, arrival };
+  };
+
+  it("does not read a keyframe burst after a quiet scene as an outage, whatever its phase against the cadence (#1622)", () => {
+    const lostAt: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      const { msgs, n } = quietThenKeyframe(5_000 + phase);
+      const last = msgs[msgs.length - 1];
+      expect(last.first_pkt_seq + last.count).toBe(n);
+      const lost = msgs.reduce((k, m) => k + m.lost, 0);
+      if (lost) lostAt.push(`phase ${phase}: ${lost} lost`);
+    }
+    expect(lostAt).toEqual([]);
+  });
+
+  it("still reports an outage on that reordering path at once, without the hold, whatever its phase (#1622)", () => {
+    const late: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      // After the burst, the path drops everything sent for 300 ms: 18 frames.
+      const keyAt = 5_000 + phase;
+      const dropped = (at: number) => at >= keyAt + 300 && at < keyAt + 600;
+      const { msgs, sentAt, arrival } = quietThenKeyframe(keyAt, (_, at) => dropped(at));
+      expect(msgs.reduce((k, m) => k + m.lost, 0)).toBe(18);
+      // The first message once a datagram after the outage is HOLD_BACK_MS old reports all of it;
+      // held as reordering, it would come a message later at some phases.
+      const backAt = Math.min(...sentAt.map((at, s) => (at >= keyAt + 600 ? arrival(s) : Infinity)));
+      const back = msgs.find((m) => m.lost > 0)!;
+      if (back.lost !== 18 || back.at !== Math.ceil((backAt + HOLD_BACK_MS) / 50) * 50) late.push(`phase ${phase}: ${back.lost} at ${back.at}`);
+    }
+    expect(late).toEqual([]);
+  });
+
+  it("reports an outage just before a keyframe at once: the burst after it does not mask it, whatever its phase (#1622)", () => {
+    const late: string[] = [];
+    for (let phase = 0; phase < 50; phase += 0.5) {
+      // The path drops everything sent in the 300 ms before the keyframe: 18 frames.
+      const keyAt = 5_000 + phase;
+      const { msgs, sentAt, arrival } = quietThenKeyframe(keyAt, (_, at) => at >= keyAt - 300 && at < keyAt);
+      const lastDropped = sentAt.reduce((k, at, s) => (at < keyAt && at >= keyAt - 300 ? s : k), -1);
+      const backAt = Math.min(...sentAt.map((at, s) => (at >= keyAt ? arrival(s) : Infinity)));
+      const tick = Math.ceil((backAt + HOLD_BACK_MS) / 50) * 50;
+      // By the first message once a datagram after the outage is HOLD_BACK_MS old, all 18 are reported.
+      if (!msgs.some((m) => m.at <= tick && m.first_pkt_seq + m.count > lastDropped)) {
+        late.push(`phase ${phase}: ${msgs.find((m) => m.first_pkt_seq + m.count > lastDropped)?.at} > ${tick}`);
+      }
+    }
+    expect(late).toEqual([]);
+  });
+
+  it("holds a reordered gap wider than one message can carry, judged by its whole width (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 100 datagrams a millisecond. Every 500th before the block comes 80 ms late, which opens the
+    // window; then a block of 10,000 comes 100 ms late: a gap past MAX_COUNT, under what arrives in
+    // the 150 ms hold at this rate.
+    const at = (s: number) => s / 100 + (s >= 20_000 && s < 30_000 ? 100 : s < 20_000 && s % 500 === 0 ? 80 : 0);
+    const msgs = stream(rec, 45_000, at, 600);
+    const last = msgs[msgs.length - 1];
+    expect(last.first_pkt_seq + last.count).toBe(45_000);
+    // Only the late ones before the window opened are lost; nothing of the block.
+    expect(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map((m) => m.lost)).toEqual(msgs.filter((m) => m.first_pkt_seq + m.count > 20_000).map(() => 0));
+  });
+
+  it("never holds a gap it judged an outage, in any slice of it, when the rate then rises (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 20 a millisecond, every 300th 100 ms late (the window opens); 10,000 lost from 150 ms; at
+    // 200 ms the rate rises to 100 a millisecond.
+    const at = (s: number) =>
+      s < 3_000 ? s / 20 + (s % 300 === 150 ? 100 : 0) : s < 13_000 ? Infinity : s < 14_000 ? 150 + (s - 13_000) / 20 : 200 + (s - 14_000) / 100;
+    const msgs = stream(rec, 24_000, at, 400);
+    const first = msgs.find((m) => m.first_pkt_seq + m.count > 3_000)!;
+    // The outage is more than one message carries: the next one reports the rest of it.
+    expect(first.first_pkt_seq + first.count).toBeLessThan(13_000);
+    const rest = msgs.find((m) => m.at > first.at)!;
+    expect(rest.at).toBe(first.at + 50);
+    expect(rest.first_pkt_seq + rest.count).toBeGreaterThan(13_000);
+  });
+
+  it("judges a gap behind a held one only when a message reaches it: rate rising (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 2 a millisecond, every 25th 60 ms late (the window opens). 400..409 come 70 ms late and are
+    // held at 250 ms; behind them 480..979 go out at once at 240 ms and come 65 ms late; from
+    // 255 ms the rate is 20 a millisecond.
+    const at = (s: number) =>
+      s < 400 ? s / 2 + (s % 25 === 12 ? 60 : 0)
+      : s < 410 ? s / 2 + 70
+      : s < 480 ? s / 2
+      : s < 980 ? 240 + (s - 480) / 100 + 65
+      : s < 1_000 ? 245 + (s - 980) / 2
+      : 255 + (s - 1_000) / 20;
+    const msgs = stream(rec, 3_900, at, 450);
+    const last = msgs[msgs.length - 1];
+    expect(last.first_pkt_seq + last.count).toBe(3_900);
+    // Judged at 300 ms, at that rate, the 500 are a reordering, held, and all arrive.
+    expect(msgs.filter((m) => m.at >= 250).map((m) => m.lost)).toEqual(msgs.filter((m) => m.at >= 250).map(() => 0));
+  });
+
+  it("judges a gap behind a held one only when a message reaches it: rate falling (#1622)", () => {
+    const rec = new FeedbackRecorder(0);
+    // 20 a millisecond, every 100th 60 ms late (the window opens). 3000..3009 come 80 ms late and
+    // are held at 200 ms; behind them 3800..4299 are lost; from 195 ms the rate is 1 a millisecond.
+    const at = (s: number) =>
+      s < 3_000 ? s / 20 + (s % 100 === 50 ? 60 : 0)
+      : s < 3_010 ? s / 20 + 80
+      : s < 3_800 ? s / 20
+      : s < 4_300 ? Infinity
+      : s < 4_400 ? 190 + (s - 4_300) / 20
+      : 195 + (s - 4_400);
+    const msgs = stream(rec, 4_600, at, 400);
+    // Reached at 250 ms, once 3000..3009 are in, at that rate the 500 are an outage: reported then.
+    const reaches = msgs.find((m) => m.first_pkt_seq + m.count >= 4_300)!;
+    expect(reaches.at).toBe(250);
+    expect(reaches.lost).toBe(500);
   });
 
   it("does not take one late datagram, or a short burst, for a path that reorders", () => {
