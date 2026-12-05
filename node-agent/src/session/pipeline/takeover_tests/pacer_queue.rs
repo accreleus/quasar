@@ -92,7 +92,7 @@ impl Run {
                 KBPS * 1000
             ));
         }
-        // An estimate that climbed above the arm's rate would let an unpaced element pass.
+        // An estimate that climbed above the arm's rate would let the unpatched 1.0x element pass.
         if self.estimate_bps > self.est_kbps * 1000 {
             return Err(format!(
                 "{moved}: estimate {} rose above the arm's {} kbps",
