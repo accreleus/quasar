@@ -558,12 +558,14 @@ RUN git clone https://github.com/games-on-whales/gst-interpipe.git /opt/gst-inte
 # so the transitive-dep set is also frozen with the SHA (no extra flag needed — the good build used
 # the same bare invocation, only the ref was unpinned).
 ARG GST_PLUGINS_RS_REF
+COPY deploy/patches/rtp/*.patch /tmp/rtp-patches/
 RUN git clone --branch 0.15 \
         https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /opt/gst-plugins-rs \
     && git -C /opt/gst-plugins-rs checkout ${GST_PLUGINS_RS_REF} \
+    && for p in /tmp/rtp-patches/*.patch; do git -C /opt/gst-plugins-rs apply -v "$p"; done \
     && cd /opt/gst-plugins-rs/net/rtp \
     && cargo cinstall --release --prefix=/opt/gst --libdir=/opt/gst/lib64 \
-    && rm -rf /opt/gst-plugins-rs /opt/cargo/registry/src
+    && rm -rf /opt/gst-plugins-rs /opt/cargo/registry/src /tmp/rtp-patches
 
 # gst-wayland-display (compositor element), pinned to the exact commit the vendored patches were
 # taken from — building the compositor at a different ref than the patches risks drift between
