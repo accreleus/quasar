@@ -51,6 +51,17 @@ own; the two do not move together, and that is deliberate.
 - Stopping a session on an unresponsive host now returns `202 Accepted` before the HTTP write deadline (#1716).
 - With capacity detection v2 (`QUASAR_WT_CAPACITY=v2`, opt-in), a client that does not decode FEC (its `hello` names no `xor`, or the ABR is off) now gets the default sender's capacity detection: v2 had no probe for it, and after a cap lifted it took 84-110 s to return to 1080p in the simulator where the default took 18-46 s; it now takes 8-31 s. The shipped web client always decodes FEC. On the lab it came back in 52-57 s where 0.6.6 took 82 s or never did, but while the cap lasts such a client now gets the default sender's lower rate (about 0.7 Mbit/s at 360p where 0.6.6's v2 held 3.9 Mbit/s at 540p) and can fall back to WebRTC. The agent logs `webtransport-capacity-legacy` when this applies (#1675).
 - No change in behaviour: capacity detection v2's simulator rows that failed on most seeds (#1696) now run over 16 seeds and check what the design promises. A v2 capacity probe's repairs can still take a session over its configured bitrate while the probe runs (up to 1.4 × it, 3 × while it proves a lifted cap): capping probes at the maximum slowed the return to 1080p after a cap lift (simulator: 15 s where the default took 7, and 89 s on a policer with 4 % random loss) and let one row's setpoint go over its policer, so it was left out.
+- One client-performance failure on an H.264 rung no longer bans whole launch profiles. A
+  decode failure now makes only that codec's rung ineligible, so a device that decodes HEVC
+  keeps the HEVC rungs of 1080p60, 1440p60 and 4K60 after one bad H.264 session. Only a
+  later smooth session on the failed rung itself clears the failure, so a smooth session
+  on the lower rung a launch fell back to no longer unbans the failed one, and failures
+  stop counting after 14 days. A launch with an explicit codec is judged on the rung that
+  codec dispatches, and an encoder-certification cap no longer moves it onto a failed
+  rung. The launch gate now reads the same host codecs as the menu. A device that decodes
+  only H.264, or has no fresh probe, is still refused when its H.264 rungs failed. A
+  session launched with a size or frame-rate override, resized live away from its rung,
+  or decoding another codec no longer records a result.
 
 ## 0.6.6 — 2026-11-29
 

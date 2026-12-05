@@ -92,7 +92,9 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		// Narrow BEFORE evaluating, or the implicit path resolves profiles the
 		// explicit path is rejected for and the allow-list binds only clients that
 		// bother to name a profile.
-		ev := profile.EvaluateLaunchProfiles(restriction.Filter(catalog), c.probeEvalInput(ctx, userID, lp.DeviceID))
+		in := c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID)
+		lp.evalIn = &in
+		ev := profile.EvaluateLaunchProfiles(restriction.Filter(catalog), in)
 		resolved, err := c.store.ResolveDefaultProfile(ctx, userID, app, ev.RecommendedID, restriction)
 		if err != nil {
 			return LaunchResult{}, err
@@ -824,14 +826,9 @@ func (c *Coordinator) gatherStreamInputs(
 		} else {
 			in.LowerChain = lower
 			rungIDs = append(rungIDs, rungIDsOf(lower)...)
-			if scopeErr == nil {
-				if fr, err := c.store.RungFailures(ctx, sess.UserID, scope.DeviceKey, lower); err != nil {
-					c.log.Warn("rung: decode-failure history load failed for the cap target, resolving without it",
-						"user_id", sess.UserID, "profile_id", lower.ID, "err", err)
-				} else {
-					in.LowerFailed = fr
-				}
-			}
+			// The failure set is keyed by rung id across every chain, so the read
+			// above already covers the cap target.
+			in.LowerFailed = in.FailedRungs
 		}
 	}
 
@@ -912,6 +909,9 @@ func (c *Coordinator) logStreamPlan(in StreamInputs, plan StreamPlan) {
 	case capLowerEmpty:
 		c.log.Warn("SPT-06: cert cap target launch profile has no rungs, proceeding uncapped",
 			"session_id", in.SessionID, "capped_profile_id", plan.CapTarget)
+	case capLowerFailed:
+		c.log.Warn("SPT-06: cert cap target holds only failed rungs of the requested codec, proceeding uncapped",
+			"session_id", in.SessionID, "capped_profile_id", plan.CapTarget, "codec", in.Override.codecOverride())
 	case capUnresolvable:
 		c.log.Warn("SPT-06: cert cap target chain did not resolve, proceeding uncapped",
 			"session_id", in.SessionID, "capped_profile_id", plan.CapTarget,

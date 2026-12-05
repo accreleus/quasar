@@ -4,6 +4,7 @@ package session
 import (
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/profile"
 	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
@@ -71,6 +72,10 @@ type LaunchParams struct {
 	// parked is the library heartbeat's warm start (control-api.md §Warm Steam):
 	// no signaling token, Steam -silent, kind parked, and never an eviction.
 	parked bool
+	// evalIn is the eligibility input the implicit (no profile_id) path already
+	// read to pick a profile, so the gate does not read probe, history and host
+	// codecs a second time. nil: the gate reads its own.
+	evalIn *profile.EvalInput
 }
 
 // isNativeClient is lenient: only the exact string "native" counts, anything
