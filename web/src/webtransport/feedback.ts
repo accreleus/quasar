@@ -79,8 +79,9 @@ export class FeedbackRecorder {
   private head = 0;
   private samples = 0;
   private readonly buckets = new Array<number>(Math.ceil(MAX_REORDER_MS / BUCKET_MS)).fill(0);
-  /** Datagrams that arrived since the last message. */
+  /** Datagrams that arrived since the last message, and the rate of the last message's interval. */
   private received = 0;
+  private perMs = 0;
   /** Lateness measured since the last {@link takeLate}. */
   private late = 0;
 
@@ -229,9 +230,10 @@ export class FeedbackRecorder {
     const interval = Math.max(now - this.lastTake, 1);
     // A gap still inside the window may be a datagram on its way (#1330): it waits, with all after it.
     // A gap wider than what arrives in the longest hold at the current rate is an outage (§Loss
-    // recovery 5): never held. The rate is measured when a message first reports the gap, so a
-    // keyframe burst's own arrivals count; the gap is judged once, by all it still misses (#1622).
-    const widest = (this.received / interval) * Math.min(MAX_REORDER_MS, this.capMs());
+    // recovery 5): never held. The rate is the larger of the last interval's and this one's, so a
+    // keyframe burst's own arrivals count and a sparse interval never narrows it; the gap is judged
+    // once, by all it still misses (#1622).
+    const widest = Math.max(this.perMs, this.received / interval) * Math.min(MAX_REORDER_MS, this.capMs());
     const end = (first + count) >>> 0;
     // In order, up to the first held: a gap behind it waits to be judged until a message reaches it.
     const held = this.gaps.find((m) => {
@@ -258,6 +260,7 @@ export class FeedbackRecorder {
     }
     this.next = (first + count) >>> 0;
     this.lastTake = now;
+    this.perMs = this.received / interval;
     this.received = 0;
     const recvKbps = Math.round((this.bytes * 8) / interval);
     this.bytes = 0;

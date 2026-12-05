@@ -172,6 +172,25 @@ describe("FeedbackRecorder", () => {
       expect((r as unknown as { gaps: unknown[] }).gaps.length).toBeLessThanOrEqual(MAX_GAPS);
     });
 
+    it("holds a gap a sparse interval's rate would call an outage, by the last interval's rate (#1622)", () => {
+      const r = new FeedbackRecorder(0);
+      // Ten one-datagram gaps each filled 33 ms late: a 35 ms window, and 21 datagrams in 60 ms.
+      r.record(dgram(0), 0);
+      for (let k = 0; k < 10; k++) {
+        r.record(dgram(2 * k + 2), k);
+        r.record(dgram(2 * k + 1), k + 33);
+      }
+      expect(r.take(60)).toMatchObject({ first_pkt_seq: 0, count: 21, lost: 0 });
+      expect(r.reorderMs(60)).toBe(35);
+      // A keyframe burst of 47 after a quiet scene: 8 fragments before the tick, the other 39 after.
+      // 8 in 37 ms is 32 over the 150 ms hold, under the 39 missing; the last interval's rate holds it.
+      for (let s = 21; s < 28; s++) r.record(dgram(s), 90);
+      r.record(dgram(67), 91);
+      expect(r.take(97)).toMatchObject({ first_pkt_seq: 21, count: 7, lost: 0 });
+      for (let s = 28; s < 67; s++) r.record(dgram(s), 101);
+      expect(r.take(120)).toMatchObject({ first_pkt_seq: 28, count: 40, lost: 0 });
+    });
+
     it("does not time a gap a message found wider than reordering could open, even when the burst fills it", () => {
       const run = (gap: number) => {
         const r = new FeedbackRecorder(0);
