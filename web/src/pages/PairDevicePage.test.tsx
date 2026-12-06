@@ -295,7 +295,7 @@ describe("PairDevicePage", () => {
 
   it.each([
     ["expired", () => json(200, { pairing: { ...PENDING, state: "expired" } }), "This pairing expired"],
-    ["not found", () => fail(404, "not_found"), "started in another session"],
+    ["not found", () => fail(404, "not_found"), "no longer available. It may have expired"],
     ["unreachable", () => fail(500, "internal"), "server says internal"],
   ])("says so when a poll finds it %s", async (_name, read, text) => {
     const s = server();
