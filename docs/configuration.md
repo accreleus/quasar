@@ -13,6 +13,10 @@ whichever overlays that host needs (`docker-compose.nvidia.yml`,
 are **compose-interpolation only** (consumed by compose, never read by the apps) —
 those are in the last section.
 
+For the node-agent settings that `deploy/docker-compose.yml` passes through as bare keys
+(`QUASAR_GOP:`, no value), an empty or whitespace-only value, such as an `X=` line in
+`deploy/.env`, means the same as unset.
+
 > **Per-session vs. process config.** The node-agent's **stream** knobs
 > (`QUASAR_WIDTH/HEIGHT/FPS/BITRATE_KBPS/H264_PROFILE`) and the `QUASAR_APP_*`
 > launch knobs are **dev / standalone-path defaults**. On a real control-plane
@@ -537,7 +541,7 @@ components deep is refused outright.
 
 | Variable | Default | Values / notes |
 |---|---|---|
-| `QUASAR_IMAGE_SOURCE_HOSTS` | `codeload.github.com,github.com` | Comma-separated, whitespace-trimmed, lowercased host allowlist a template-build `context_url` may point at (`protocol/agent-api.md` `image_build` SSRF containment — the node-agent-side twin of the control-plane's `QUASAR_IMAGE_REGISTRY_HOSTS` above; the two are easy to confuse but gate different things — this one gates where the agent downloads a build **context tarball** from, that one gates registry/artwork hosts). Empty entries are dropped. Alongside the allowlist, the download is capped at 512 MiB compressed (`MAX_CONTEXT_BYTES`), 2 GiB declared-uncompressed (`MAX_EXTRACTED_BYTES`, a decompression-bomb guard), and 100,000 tar entries (`MAX_ENTRIES`, an inode-exhaustion guard) — all compiled-in, not configurable. |
+| `QUASAR_IMAGE_SOURCE_HOSTS` | `codeload.github.com,github.com` | Comma-separated, whitespace-trimmed, lowercased host allowlist a template-build `context_url` may point at (`protocol/agent-api.md` `image_build` SSRF containment — the node-agent-side twin of the control-plane's `QUASAR_IMAGE_REGISTRY_HOSTS` above; the two are easy to confuse but gate different things — this one gates where the agent downloads a build **context tarball** from, that one gates registry/artwork hosts). Empty entries are dropped. An empty value means the default list, not an empty one. Alongside the allowlist, the download is capped at 512 MiB compressed (`MAX_CONTEXT_BYTES`), 2 GiB declared-uncompressed (`MAX_EXTRACTED_BYTES`, a decompression-bomb guard), and 100,000 tar entries (`MAX_ENTRIES`, an inode-exhaustion guard) — all compiled-in, not configurable. |
 
 > See `CLAUDE.md` for the hard-won encoder gotchas (VA stale-registry rescan,
 > `softpipe` hiding the VA encoder, NVENC preset GUIDs on Blackwell, etc.).

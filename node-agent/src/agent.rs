@@ -993,7 +993,7 @@ fn resolve_nvidia_lib32(runtime: &ContainerRuntime) -> String {
     if !runtime.is_nvidia() {
         return String::new();
     }
-    let override_path = std::env::var("QUASAR_NV_LIB32_PATH").unwrap_or_default();
+    let override_path = crate::env_value::var("QUASAR_NV_LIB32_PATH").unwrap_or_default();
     if !override_path.is_empty() {
         info!("nvidia lib32 path: {override_path} (override)");
         // Carried by the RuntimeSettings env baseline; nothing to seed.
