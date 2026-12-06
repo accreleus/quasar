@@ -226,8 +226,10 @@ export class FeedbackRecorder {
     this.gaps = this.gaps.slice(n);
   }
 
-  private measure(bucket: number, n: number, at: number, fromOpen: boolean): void {
-    if (n === 0) return;
+  /** Adds `n` samples to the windows as of `at`; one whose fill (`fillAt`) is already older than
+   *  {@link REORDER_HISTORY_MS} is stale evidence (a late `take()`) and is dropped (#1726). */
+  private measure(bucket: number, n: number, at: number, fromOpen: boolean, fillAt = at): void {
+    if (n === 0 || at - fillAt > REORDER_HISTORY_MS) return;
     if (fromOpen) {
       this.baseWin.add(bucket, n, at);
       this.allWin.add(bucket, n, at);
@@ -243,7 +245,7 @@ export class FeedbackRecorder {
   private judge(gap: Gap, outage: boolean, now: number): void {
     if (gap.state !== "pending") return;
     gap.state = outage ? "outage" : "reorder";
-    if (!outage) gap.late?.forEach((n, bucket) => this.measure(bucket, n, now, false));
+    if (!outage) gap.late?.forEach((n, bucket) => this.measure(bucket, n, now, false, gap.at + bucket * BUCKET_MS));
     gap.late = null;
   }
 
