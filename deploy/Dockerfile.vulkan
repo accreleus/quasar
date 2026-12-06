@@ -319,7 +319,7 @@ ARG CARGO_C_VERSION
 RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
     && rm -rf /opt/cargo/registry/src
 
-# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-one vendored patches, applied in the order below; the
+# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-two vendored patches, applied in the order below; the
 # order is load-bearing (each was diffed against the tree with its predecessors applied) and is
 # documented per patch in deploy/patches/vulkan/README.md. The fifth (gst-wayland-display's own)
 # shares one GstVulkanQueue per VkQueue, so every submitter on a queue takes one submit lock.
@@ -333,6 +333,8 @@ RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
 # vkh264enc.c and vkav1enc.c as the patches above leave them, so they go after those.
 # vkenc-kbit-1000.patch (#1715) edits all three Vulkan encoders, so it goes last; the grep after it
 # fails the build if any of them still converts kbit/s with 1024.
+# gstreamer-nvenc-kbit-1000.patch (#1721) does the same for the NVENC encoders (sys/nvcodec only,
+# so its place is free); it goes after the Vulkan one, and its grep fails the build the same way.
 ARG GST_VERSION
 ARG GST_TESTS
 
@@ -372,6 +374,8 @@ RUN git clone --depth 1 --branch "${GST_VERSION}" \
     && git apply /tmp/vulkanav1enc-colour-description.patch \
     && git apply /tmp/vkenc-kbit-1000.patch \
     && ! grep -nw 1024 subprojects/gst-plugins-bad/ext/vulkan/vk*enc.c \
+    && git apply /tmp/gstreamer-nvenc-kbit-1000.patch \
+    && ! grep -nE '(BitRate|vbvBufferSize) = .*\b1024\b' subprojects/gst-plugins-bad/sys/nvcodec/gstnv*encoder.cpp \
 # Upstream's docs/meson.build subdir_done() workaround (carried verbatim from
 # games-on-whales/gst-wayland-display's build recipe at the same pin) — with -Ddoc=disabled,
 # some subproject docs/meson.build files still probe for doc tooling before honoring the option;
