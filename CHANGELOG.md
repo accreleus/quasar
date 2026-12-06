@@ -24,6 +24,9 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Changed
+- **Dev tooling:** `make ci` runs the gates CI runs on a pull request for the areas a change touches, and counts the tests each executed. A suite that runs no tests, fewer than its floor or skips more than its ceiling (`scripts/verify/ci-floors.txt`) now fails, in CI too. `make preflight` calls it, and `make hooks` (also part of `make init`) installs pre-commit and pre-push hooks for every worktree of a clone.
+
 ### Fixed
 
 - The E2E `stream-hold` runner no longer copies the whole bench frame ring and window list out of the page every 10 s: `__qBench.dump(since)` returns only what is new, so the measurement no longer stalls the page it measures as a long hold ages. Windows from holds past 60 minutes are now all kept, not the last 3600.

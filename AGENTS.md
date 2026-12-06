@@ -14,7 +14,8 @@ when-to-use guidance) is [`docs/developer-tooling.md`](docs/developer-tooling.md
 ## Initialize and inspect
 
 ```
-make init          # idempotent first-time setup: protocol submodule, devtools image, doctor
+make init          # idempotent first-time setup: protocol submodule, devtools image, git hooks, doctor
+make hooks         # (re)install the git hooks for every worktree; run it from a checkout you trust
 make doctor        # environment check — docker, go, node, submodule, disk; remote is ADVISORY
 make config-check  # every compose file set parses; .env keys diffed against docs, retired updater keys flagged (advisory)
 make status        # stack state: healthy / degraded / stopped / failed — never guesses
@@ -279,17 +280,37 @@ Review is governed by `REVIEW.md`: who reviews what, the 3-round budget, and wha
 
 | Change | Required |
 |---|---|
-| Any change | `make verify` (fmt/lint/build all components + shellcheck + DX self-tests) |
-| Go code | + `make test-go`; **DB-touching: + `make test-db`** (green `test-go` alone means DB tests were SKIPPED) |
-| Rust code | + `make test-rust` (runs in the `quasar-agent-dev` container) |
+| Any change, before it lands | `make ci`: every gate CI runs for the areas you changed. Quote its `RESULT` line (`status=ok`, `tree=clean`, your head) |
 | Container runtime (`node-agent/src/runtime*`, `crates/quasar-runtime`) | + `make test-engines` against the engines at hand; CI runs every engine mode, the lab runs the GPU cases (`docs/testing-engine-suite.md`) |
 | Virtual input (`session/virtual_input.rs`, uinput ioctls) | + `make test-uinput` on a host with `/dev/uinput`: it creates the devices in the real kernel and reads them back through evdev. A mock cannot catch an ioctl the kernel rejects. CI runs the same tests on the GitHub runner's kernel |
-| Web code | + `make test-web` — includes a `web/src/api/schema.d.ts` drift check against `protocol/openapi.yaml` (the `npm run gen:api` output; Go's `TestOpenAPIDrift` counterpart); UI surfaces additionally need the design-handoff visual check (CLAUDE.md) |
-| WebGPU code (`web/src/pyrowave/`) | + `make test-webgpu`: decodes the golden fixtures in headless Chromium on SwiftShader, which has `subgroups` but not `shader-f16` (the fast path's f16 storage needs a real GPU) |
-| Pre-merge to develop | `make preflight` |
+| UI surfaces | + the design-handoff visual check (CLAUDE.md) |
+| WebGPU code (`web/src/pyrowave/`) | `make ci` runs it on SwiftShader, which has `subgroups` but not `shader-f16` (the fast path's f16 storage needs a real GPU) |
+| Pre-merge to develop | `make preflight` (doctor + config-check + `make ci`) |
 | Pipeline / encoder / streaming | remote validation on the gpu-test host (`quasar-host`, `quasar-session` skills) — a compiling pipeline is not a working pipeline — **+ `make bench-check`** on runs posted for the new commit before it merges into `develop` (exit 3 blocks; exit 4 is stated in the summary, never called a pass). See "Performance evidence" above |
 | Images / deploy | `quasar-image` skill; contract must pass 150/150 |
 | A candidate app image (steam/kde/xfce/gnome) | `make qa IMAGE=<tag> PROFILE=<name> HOST=<role>` — launches real sessions on a GPU stack and emits one self-contained `report.html` (launch/decode, oracle screenshot, per-device input, clean shutdown, teardown). Repoints the app at the candidate and restores it on exit. |
+
+What each target really runs:
+
+| Target | Runs | Does not run |
+|---|---|---|
+| `make ci` | `lint.sh`, and one gate per CI job of the changed areas (`scripts/verify/ci-jobs.txt`): Go with Postgres, vitest, WebGPU, the web image stage, site, compose, node-agent, the engine suite on rootful Docker, and the live WebRTC and WebTransport suites in the toolchain image | the CI-ONLY list it prints (uinput, three engine modes, version and user differences); leak-scan and image-build workflows; on a clean `origin/develop` only the always-on gates (a push runs every area: `ALL=1`) |
+| `make verify` | the DX tooling's self-tests | any fmt, lint, build or test of a component |
+| `make test-go` | gofmt, build, vet, Go tests | DB tests (they SKIP): `make test-db` |
+| `make test-rust` | fmt, clippy, tests in the devtools image | the live WebRTC tests (they self-skip) |
+| `make test-web` | schema drift, typecheck, vitest, build | WebGPU (`make test-webgpu`), ESLint |
+| pre-commit hook | conflict markers, leak scan, gofmt, rustfmt, shellcheck on what is staged (seconds) | any build or test |
+| pre-push hook | leak scan of the pushed commits (blocks); says whether `make ci` is green for them (does not block) | any build or test |
+
+`make ci` compares with `origin/develop` (`BASE=<branch>`, `ALL=1` for every gate), takes the
+machine-wide gate lock per gate (never wrap it in that lock), and prints each gate's real exit
+code and its executed and skipped test counts. A suite that runs zero tests, fewer than its
+floor, or skips more than its ceiling fails, here and in CI. Both numbers are in
+`scripts/verify/ci-floors.txt`; loosening one is a one-line change the pull request explains.
+None of this can stop a pull request that edits the gate itself: review that change as code.
+A `make test-*` run is for the inner loop: `cargo test <filter>` and `go test -run <x>` exit 0
+when they match nothing, so it is not evidence that a test ran. The `RESULT` line stays in
+`quasar-ci-result` in the worktree's git directory, with the gates' logs in `quasar-ci/`.
 
 A ticket is DONE only when its build + tests pass at the level above. Test before commit;
 commit per unit of work (see CLAUDE.md git contract; branches come off `develop` and merge
