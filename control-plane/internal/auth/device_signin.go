@@ -290,7 +290,7 @@ func (h *Handler) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	}
 	switch res.outcome {
 	case pollUnknown:
-		if !h.devicePollMiss.allow(ratelimit.ClientIP(r, h.trustedProxies)) {
+		if !h.devicePollMiss.allow(ratelimit.PrefixKey(r, h.trustedProxies)) {
 			writeRateLimited(w, devicePollMissRefill)
 			return
 		}

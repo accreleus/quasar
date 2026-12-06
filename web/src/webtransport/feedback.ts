@@ -31,14 +31,21 @@ const after = (a: number, b: number) => {
 };
 
 /** One gap a later arrival opened, however fills split it into ranges: judged once, whole, and
- *  read by every rule (#1622). While `pending`, what fills it waits in `late`, per lateness bucket,
- *  and is measured only if it is judged a reordering. `missing` and `ranges`: what is still
- *  missing and how many ranges hold it. A gap that loses a range (aged or evicted) is an outage. */
+ *  read by every rule (#1622). A gap that fits the baseline open-time rate (the 0.6.6 rule) is
+ *  immediately `reorder` (`fromOpen: true`), measures lateness into both windows at once, and is
+ *  held by the baseline window (`baseWin`) so it matches 0.6.6 identically (neither shorter nor
+ *  longer). A wider gap while `perMs === 0` (cold start or drained rate) or after a silence over
+ *  the longest hold is immediately `outage`; otherwise it starts `pending`, buffers fills in `late`
+ *  (one histogram over the reorder buckets), and is judged once when a message first reaches it by
+ *  comparing its initial `width` against that interval's own rate — rescuing a reordered keyframe
+ *  burst and widening `allWin` from its own fills without a stale previous rate masking a real
+ *  outage. A gap that loses a range (aged or evicted) becomes an outage. */
 interface Gap {
   at: number;
   state: "pending" | "reorder" | "outage";
+  fromOpen: boolean;
   late: number[] | null;
-  missing: number;
+  width: number;
   ranges: number;
 }
 
@@ -47,6 +54,36 @@ interface Missing {
   from: number;
   to: number;
   gap: Gap;
+}
+
+/** Sliding 99th-percentile lateness window over the last {@link REORDER_HISTORY_MS}. */
+class LatenessWindow {
+  private entries: { at: number; bucket: number; n: number }[] = [];
+  private head = 0;
+  private samples = 0;
+  private readonly buckets = new Array<number>(Math.ceil(MAX_REORDER_MS / BUCKET_MS)).fill(0);
+
+  add(bucket: number, n: number, at: number): void {
+    this.entries.push({ at, bucket, n });
+    this.buckets[bucket] += n;
+    this.samples += n;
+  }
+
+  percentile(now: number, capMs: number): number {
+    for (; this.head < this.entries.length && now - this.entries[this.head].at > REORDER_HISTORY_MS; this.head++) {
+      this.buckets[this.entries[this.head].bucket] -= this.entries[this.head].n;
+      this.samples -= this.entries[this.head].n;
+    }
+    if (this.head > 1024) {
+      this.entries = this.entries.slice(this.head);
+      this.head = 0;
+    }
+    const n = this.samples;
+    if (n < REORDER_MIN_SAMPLES) return 0;
+    let b = 0;
+    for (let k = Math.ceil(REORDER_PERCENTILE * n); (k -= this.buckets[b]) > 0; b++);
+    return Math.max(0, Math.min((b + 1) * BUCKET_MS, capMs));
+  }
 }
 
 export interface FeedbackMessage {
@@ -73,18 +110,27 @@ export class FeedbackRecorder {
   private highest: number | null = null;
   private lastAt: number | null = null;
   private gaps: Missing[] = [];
-  /** Lateness measured in the last {@link REORDER_HISTORY_MS} (from `head` on), and how many fall
-   *  in each {@link BUCKET_MS} bucket. */
-  private lateness: { at: number; bucket: number; n: number }[] = [];
-  private head = 0;
-  private samples = 0;
-  private readonly buckets = new Array<number>(Math.ceil(MAX_REORDER_MS / BUCKET_MS)).fill(0);
-  /** Datagrams that arrived since the last message. */
+  /** `baseWin` tracks only `fromOpen` fills (matching 0.6.6 identically); `allWin` also includes
+   *  fills from rescued burst gaps. Taking `max(baseWin, allWin)` lets a keyframe burst widen the
+   *  window to the path's true jitter while ensuring rescued fills can never dilute the 99th
+   *  percentile below 0.6.6. */
+  private readonly baseWin = new LatenessWindow();
+  private readonly allWin = new LatenessWindow();
+  private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
+  /** Datagrams that arrived since the last emitted message (for judging pending burst gaps). */
   private received = 0;
+  /** Baseline rate tracker synced to the non-rescued (0.6.6) message cadence, so holding a
+   *  rescued burst never shifts `perMs` out of phase with the open-time rule. */
+  private rateNext: number | null = null;
+  private rateAt: number;
+  private rateReceived = 0;
+  private perMs = 0;
   /** Lateness measured since the last {@link takeLate}. */
   private late = 0;
 
-  constructor(private lastTake: number) {}
+  constructor(private lastTake: number) {
+    this.rateAt = lastTake;
+  }
 
   /** The most the window may be, in ms: the media path sets it so a held NACK still finds its
    *  fragment in the agent's retransmit window (§Hello ack `retransmit_window_ms`). */
@@ -94,19 +140,8 @@ export class FeedbackRecorder {
    *  late reordered datagrams have recently come, 0 on a path that does not reorder. The frame
    *  assembler holds its NACKs by it too, so a late fragment is neither lost nor resent. */
   reorderMs(now: number): number {
-    for (; this.head < this.lateness.length && now - this.lateness[this.head].at > REORDER_HISTORY_MS; this.head++) {
-      this.buckets[this.lateness[this.head].bucket] -= this.lateness[this.head].n;
-      this.samples -= this.lateness[this.head].n;
-    }
-    if (this.head > 1024) {
-      this.lateness = this.lateness.slice(this.head);
-      this.head = 0;
-    }
-    const n = this.samples;
-    if (n < REORDER_MIN_SAMPLES) return 0;
-    let b = 0;
-    for (let k = Math.ceil(REORDER_PERCENTILE * n); (k -= this.buckets[b]) > 0; b++);
-    return Math.max(0, Math.min((b + 1) * BUCKET_MS, this.capMs()));
+    const cap = this.capMs();
+    return Math.max(this.baseWin.percentile(now, cap), this.allWin.percentile(now, cap));
   }
 
   /** One datagram as it arrived, at `at` ms on the monotonic clock. */
@@ -115,8 +150,10 @@ export class FeedbackRecorder {
     const pktSeq = new DataView(datagram.buffer, datagram.byteOffset, datagram.byteLength).getUint32(1, true);
     this.timeReordering(pktSeq, at);
     this.received++;
+    this.rateReceived++;
     if (this.next === null) this.next = pktSeq;
-    else if (after(this.next, pktSeq)) return; // already reported as lost
+    if (this.rateNext === null) this.rateNext = pktSeq;
+    if (after(this.next, pktSeq)) return; // already reported as lost
     // A bound on what a stalled reader holds: past it, the oldest go first.
     if (this.arrivals.size >= MAX_HELD) this.arrivals.delete(this.arrivals.keys().next().value!);
     this.arrivals.set(pktSeq, at);
@@ -133,10 +170,15 @@ export class FeedbackRecorder {
     if (this.highest === null || after(pktSeq, this.highest)) {
       const width = (pktSeq - (this.highest ?? pktSeq) - 1) >>> 0;
       if (this.highest !== null && width > 0) {
-        // With nothing arriving in the longest hold the rate was 0, so the gap is an outage whatever
-        // arrives after it (a keyframe after an outage); otherwise a message judges it ({@link take}).
-        const silent = quietMs > Math.min(MAX_REORDER_MS, this.capMs());
-        const gap: Gap = { at, state: silent ? "outage" : "pending", late: null, missing: width, ranges: 1 };
+        // First check the open-time baseline rate (0.6.6): if the gap already fits it, classify
+        // as reorder immediately so an intervening sparse tick or holdback shift can never turn it
+        // into false loss. Otherwise, no rescue while `perMs === 0` (cold start or drained rate)
+        // or after a silence over the longest hold (both follow 0.6.6 as an outage); else defer to
+        // the message that first reaches it.
+        const cap = Math.min(MAX_REORDER_MS, this.capMs());
+        const fromOpen = width <= this.perMs * cap;
+        const state: Gap["state"] = fromOpen ? "reorder" : this.perMs === 0 || quietMs > cap ? "outage" : "pending";
+        const gap: Gap = { at, state, fromOpen, late: null, width, ranges: 1 };
         this.gaps.push({ from: (this.highest + 1) >>> 0, to: pktSeq, gap });
         this.drop(this.gaps.length - MAX_GAPS);
       }
@@ -154,10 +196,9 @@ export class FeedbackRecorder {
     const m = this.gaps[lo - 1];
     if (!m || ((pktSeq - m.from) >>> 0) >= ((m.to - m.from) >>> 0)) return;
     const gap = m.gap;
-    gap.missing--;
-    const bucket = Math.min(Math.floor((at - gap.at) / BUCKET_MS), this.buckets.length - 1);
-    if (gap.state === "reorder") this.measure(bucket, 1, at);
-    else if (gap.state === "pending") (gap.late ??= new Array<number>(this.buckets.length).fill(0))[bucket]++;
+    const bucket = Math.min(Math.floor((at - gap.at) / BUCKET_MS), this.bucketCount - 1);
+    if (gap.state === "reorder") this.measure(bucket, 1, at, gap.fromOpen);
+    else if (gap.state === "pending") (gap.late ??= new Array<number>(this.bucketCount).fill(0))[bucket]++;
     if (((m.to - m.from) >>> 0) === 1) {
       this.gaps.splice(lo - 1, 1);
       gap.ranges--;
@@ -185,20 +226,52 @@ export class FeedbackRecorder {
     this.gaps = this.gaps.slice(n);
   }
 
-  private measure(bucket: number, n: number, at: number): void {
-    if (n === 0 || this.capMs() <= 0) return;
-    this.lateness.push({ at, bucket, n });
-    this.buckets[bucket] += n;
-    this.samples += n;
+  /** Adds `n` samples to the windows as of `at`; one whose fill (`fillAt`) is already older than
+   *  {@link REORDER_HISTORY_MS} is stale evidence (a late `take()`) and is dropped (#1726). */
+  private measure(bucket: number, n: number, at: number, fromOpen: boolean, fillAt = at): void {
+    if (n === 0 || at - fillAt > REORDER_HISTORY_MS) return;
+    if (fromOpen) {
+      this.baseWin.add(bucket, n, at);
+      this.allWin.add(bucket, n, at);
+      this.late += n;
+      return;
+    }
+    if (this.capMs() <= 0) return;
+    this.allWin.add(bucket, n, at);
     this.late += n;
   }
 
-  /** Judges a pending gap, once: a reordering's lateness so far is measured as of `now`, an outage's dropped. */
+  /** Judges a pending gap, once: a reordering's lateness so far is measured into `allWin` as of `now`, an outage's dropped. */
   private judge(gap: Gap, outage: boolean, now: number): void {
     if (gap.state !== "pending") return;
     gap.state = outage ? "outage" : "reorder";
-    if (!outage) gap.late?.forEach((n, bucket) => this.measure(bucket, n, now));
+    if (!outage) gap.late?.forEach((n, bucket) => this.measure(bucket, n, now, false, gap.at + bucket * BUCKET_MS));
     gap.late = null;
+  }
+
+  /** Advances the baseline rate tracker along the non-rescued (`fromOpen` + `baseWin`) cadence so
+   *  `perMs` stays identical to 0.6.6 even while a rescued burst gap is held. */
+  private advanceRate(now: number, baseOpen: number): void {
+    const rFirst = this.rateNext;
+    if (rFirst === null) return;
+    let rLast: number | null = null;
+    for (const [s, at] of this.arrivals) {
+      if (at <= now - HOLD_BACK_MS && !after(rFirst, s) && (rLast === null || after(s, rLast))) rLast = s;
+    }
+    if (rLast === null) return;
+    let rCount = Math.min(((rLast - rFirst) >>> 0) + 1, MAX_COUNT);
+    const rEnd = (rFirst + rCount) >>> 0;
+    const rHeld = this.gaps.find((m) => {
+      if (!after(rEnd, m.from) || !after(m.to, rFirst)) return false;
+      return m.gap.fromOpen && m.gap.state === "reorder" && m.gap.at > baseOpen;
+    });
+    if (rHeld) rCount = after(rHeld.from, rFirst) ? (rHeld.from - rFirst) >>> 0 : 0;
+    if (rCount === 0) return;
+    const rateInterval = Math.max(now - this.rateAt, 1);
+    this.rateNext = (rFirst + rCount) >>> 0;
+    this.perMs = this.rateReceived / rateInterval;
+    this.rateAt = now;
+    this.rateReceived = 0;
   }
 
   /** How many late datagrams were measured since the last call. Only a datagram that fills a gap
@@ -228,19 +301,26 @@ export class FeedbackRecorder {
     let count = Math.min(((last - first) >>> 0) + 1, MAX_COUNT);
     const interval = Math.max(now - this.lastTake, 1);
     // A gap still inside the window may be a datagram on its way (#1330): it waits, with all after it.
-    // A gap wider than what arrives in the longest hold at the current rate is an outage (§Loss
-    // recovery 5): never held. The rate is measured when a message first reports the gap, so a
-    // keyframe burst's own arrivals count; the gap is judged once, by all it still misses (#1622).
-    const widest = (this.received / interval) * Math.min(MAX_REORDER_MS, this.capMs());
+    // A `fromOpen` gap (already fit the open-time rate) is held by `baseWin` (exact 0.6.6 parity);
+    // a `pending` gap (wider than the open-time rate, not after a silence) is judged once against
+    // the current interval's rate alone and, if rescued, held by `reorderMs(now)` so a keyframe
+    // burst's own fills can widen the window to the path's true jitter (#1622).
+    const capMs = this.capMs();
+    const baseOpen = now - HOLD_BACK_MS - this.baseWin.percentile(now, capMs);
+    const cap = Math.max(0, Math.min(MAX_REORDER_MS, capMs));
+    const widest = (this.received / interval) * cap;
     const end = (first + count) >>> 0;
     // In order, up to the first held: a gap behind it waits to be judged until a message reaches it.
     const held = this.gaps.find((m) => {
       if (!after(end, m.from) || !after(m.to, first)) return false;
-      this.judge(m.gap, m.gap.missing > widest, now);
-      // After judging, so the lateness of a reordering just judged widens the window.
-      return m.gap.state === "reorder" && m.gap.at > now - HOLD_BACK_MS - this.reorderMs(now);
+      this.judge(m.gap, m.gap.width > widest, now);
+      if (m.gap.state !== "reorder") return false;
+      const open = m.gap.fromOpen ? baseOpen : now - HOLD_BACK_MS - this.reorderMs(now);
+      return m.gap.at > open;
     });
     if (held) count = after(held.from, first) ? (held.from - first) >>> 0 : 0;
+    // Advance the baseline rate tracker before deleting [first, first+count) from `arrivals`.
+    this.advanceRate(now, baseOpen);
     if (count === 0) return null;
     let ref = Infinity;
     for (let i = 0; i < count; i++) ref = Math.min(ref, this.arrivals.get((first + i) >>> 0) ?? Infinity);

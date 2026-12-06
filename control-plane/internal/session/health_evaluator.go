@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
 // healthEvaluator owns the server- and client-health run tracking and the
@@ -18,6 +19,10 @@ type healthEvaluator struct {
 	store       *Store
 	log         *slog.Logger
 	failSession func(sessionID, reason string, detail *string) // = Coordinator.failSessionWithDetail
+
+	// effectiveSize is the session's live external size (displayState), the launch
+	// size until a resize or a ladder step moves it. nil: always the launch size.
+	effectiveSize func(sessionID string, launchW, launchH int32) (int32, int32)
 
 	mu         sync.Mutex
 	healthRuns map[string]belowFloorRun
@@ -217,12 +222,20 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 		class = ClientHealthBackgrounded
 	}
 
+	// A verdict describes one stream: a live resize, a ladder step or a codec the
+	// browser reports decoding instead restarts the window, so a run never spans two.
+	tuple := h.effectiveTuple(sess)
+
 	h.mu.Lock()
 	run := h.clientRuns[sessionID]
+	if run != nil && run.tuple != tuple {
+		run = nil
+	}
 	dec := evaluateClientHealthSample(sess.HealthState, run, class, time.Now())
 	if dec.Run == nil {
 		delete(h.clientRuns, sessionID)
 	} else {
+		dec.Run.tuple = tuple
 		h.clientRuns[sessionID] = dec.Run
 	}
 	h.mu.Unlock()
@@ -254,8 +267,11 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 	// Grain split (§4.4): a decode-side fail is written against the resolved rung
 	// id, since decode failure is resolution-dependent too and a 4K AV1 failure
 	// must not ban the 1080p AV1 rung of the same chain. A presentation-side fail
-	// and every pass keep the launch-profile-level row, which is what feeds
-	// ProfileFailures. No resolved rung (legacy/console) falls back to that row.
+	// keeps the launch-profile-level row, which is what feeds the chain verdict.
+	// A pass writes the chain-level presentation pass and clears only the decode
+	// fail of the rung that played (Store.RecordProfilePass), so a lower rung's
+	// smooth run never unbans the higher rung it fell back from. No resolved rung
+	// (legacy/console) falls back to the launch-profile row for both.
 	//
 	// Return before resolving the key: it costs a read, and most samples record
 	// nothing.
@@ -263,22 +279,78 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 		return
 	}
 	launchProfileID := *sess.ProfileID
+	rungID := deref(sess.StreamProfileID)
+	// A row certifies a rung, so it is written only when the session streamed that
+	// rung: its size and frame rate, at the effective (live) size, in the rung's
+	// codec. A stream.{width,height,fps} override or a live resize keeps the
+	// nominal rung id but streams other dimensions, and would otherwise certify a
+	// rung it never ran.
+	if rungID != "" {
+		rung, err := h.store.GetStreamProfile(ctx, rungID)
+		if err != nil {
+			h.log.Warn("cert history: rung load failed, recording nothing", "session_id", sessionID, "err", err)
+			return
+		}
+		if why := rungMismatch(rung, sess, tuple); why != "" {
+			h.log.Debug("cert history: session stream differs from its rung, recording nothing",
+				"session_id", sessionID, "rung", rung.ID, "differs", why)
+			return
+		}
+	}
 	deviceKey := h.outcomeDeviceKey(ctx, sess, sample)
 	if dec.RecordFail != "" {
 		fr := dec.RecordFail
 		codec := certFailCodec(dec.RecordFail, sess.Codec)
 		historyID := launchProfileID
-		if codec != "" && sess.StreamProfileID != nil {
-			historyID = *sess.StreamProfileID
+		if codec != "" && rungID != "" {
+			historyID = rungID
 		}
 		if err := h.store.RecordProfileOutcome(ctx, sess.UserID, deviceKey, historyID, codec, outcomeFail, &fr); err != nil {
 			h.log.Warn("record profile fail failed", "session_id", sessionID, "err", err)
 		}
 	} else if dec.RecordPass {
-		if err := h.store.RecordProfileOutcome(ctx, sess.UserID, deviceKey, launchProfileID, sess.Codec, outcomePass, nil); err != nil {
+		if err := h.store.RecordProfilePass(ctx, sess.UserID, deviceKey, launchProfileID, rungID, sess.Codec); err != nil {
 			h.log.Warn("record profile pass failed", "session_id", sessionID, "err", err)
 		}
 	}
+}
+
+// streamTuple is what one client-health verdict is about: the size actually
+// streamed, the frame rate and the codec the browser decodes.
+type streamTuple struct {
+	width, height, fps int32
+	codec              string
+}
+
+// effectiveTuple is the session's live stream: the external size from the
+// display cache (a PATCH /display or a ladder step), the launch frame rate, and
+// the browser-reported codec, else the resolved one.
+//
+// shortcut: an fps-only ladder step is not visible here (displayState tracks
+// size, not rate); upgrade when the agent reports the live frame rate.
+func (h *healthEvaluator) effectiveTuple(sess Session) streamTuple {
+	w, ht := sess.Width, sess.Height
+	if h.effectiveSize != nil {
+		w, ht = h.effectiveSize(sess.ID, sess.Width, sess.Height)
+	}
+	codec := sess.Codec
+	if nc := deref(sess.NegotiatedCodec); nc != "" {
+		codec = nc
+	}
+	return streamTuple{width: w, height: ht, fps: sess.FPS, codec: codec}
+}
+
+// rungMismatch names the first way the live stream differs from the rung, or "".
+func rungMismatch(rung profile.Profile, sess Session, t streamTuple) string {
+	switch wire, ok := catalogToWire(rung.Codec); {
+	case rung.Width != sess.Width || rung.Height != sess.Height || rung.FPS != sess.FPS:
+		return "launch_size"
+	case rung.Width != t.width || rung.Height != t.height:
+		return "live_size"
+	case !ok || wire != sess.Codec || t.codec != sess.Codec:
+		return "codec"
+	}
+	return ""
 }
 
 // outcomeDeviceKey is the key this session's history is written under: the device

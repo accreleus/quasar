@@ -136,6 +136,20 @@ describe("FeedbackRecorder", () => {
       expect(r.reorderMs(152)).toBe(0);
     });
 
+    it("drops lateness a late take() would publish after the history has aged out (#1726)", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 10; s++) r.record(dgram(s), s * 20); // 0.05 a millisecond
+      r.take(200);
+      // [11, 20) is wider than that rate opens at, so it waits to be judged; 8 of its 9 fill at ~1 ms.
+      r.record(dgram(10), 200);
+      r.record(dgram(20), 200.5);
+      for (let s = 21; s < 80; s++) r.record(dgram(s), 200.6);
+      for (let s = 11; s < 19; s++) r.record(dgram(s), 201);
+      r.take(1_300); // the timer fired late: the gap is judged a reordering, 1.1 s after its fills
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(1_300)).toBe(0);
+    });
+
     it("keeps what fills a pending gap as a histogram, not one entry per datagram", () => {
       const r = new FeedbackRecorder(0);
       for (let s = 0; s < 8_700; s++) r.record(dgram(s), s / 87); // 87 a millisecond
@@ -170,6 +184,28 @@ describe("FeedbackRecorder", () => {
       // Every other datagram missing: 10,000 gaps within 100 ms.
       for (let s = 0; s < 20_000; s += 2) r.record(dgram(s), s / 200);
       expect((r as unknown as { gaps: unknown[] }).gaps.length).toBeLessThanOrEqual(MAX_GAPS);
+    });
+
+    it("holds a gap a sparse interval's rate would call an outage, by the open-time rate (#1622)", () => {
+      const r = new FeedbackRecorder(0);
+      // Establish a baseline rate first (matching 0.6.6's open-time window warmup).
+      for (let s = 0; s < 10; s++) r.record(dgram(s), s);
+      expect(r.take(50)).toMatchObject({ first_pkt_seq: 0, count: 10, lost: 0 });
+      // Ten one-datagram gaps each filled 33 ms late: a 35 ms window, and 21 datagrams in 60 ms.
+      r.record(dgram(10), 50);
+      for (let k = 0; k < 10; k++) {
+        r.record(dgram(10 + 2 * k + 2), 50 + k);
+        r.record(dgram(10 + 2 * k + 1), 50 + k + 33);
+      }
+      expect(r.take(110)).toMatchObject({ first_pkt_seq: 10, count: 21, lost: 0 });
+      expect(r.reorderMs(110)).toBe(35);
+      // A keyframe burst of 47 after a quiet scene: 8 fragments before the tick, the other 39 after.
+      // 8 in 37 ms is 32 over the 150 ms hold, under the 39 missing; the open-time rate (52.5) holds it.
+      for (let s = 31; s < 38; s++) r.record(dgram(s), 140);
+      r.record(dgram(77), 141);
+      expect(r.take(147)).toMatchObject({ first_pkt_seq: 31, count: 7, lost: 0 });
+      for (let s = 38; s < 77; s++) r.record(dgram(s), 151);
+      expect(r.take(170)).toMatchObject({ first_pkt_seq: 38, count: 40, lost: 0 });
     });
 
     it("does not time a gap a message found wider than reordering could open, even when the burst fills it", () => {

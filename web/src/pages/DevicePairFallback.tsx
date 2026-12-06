@@ -12,6 +12,12 @@ export function DevicePairFallback() {
         <p className="auth-status">
           Open Photon on this phone, choose “Scan a code” and scan the code on the other screen again.
         </p>
+        <p className="link-line">
+          Don’t have Photon? It’s available for Mac and Linux (alpha).{" "}
+          <a className="link-quiet" href="https://github.com/accreleus/photon/releases" target="_blank" rel="noopener noreferrer">
+            Get Photon
+          </a>
+        </p>
       </div>
     </AuthCard>
   );

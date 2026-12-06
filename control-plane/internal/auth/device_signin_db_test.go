@@ -600,6 +600,40 @@ func TestDeviceSignInUnknownDeviceCodeLimit(t *testing.T) {
 	want(t, "known poll", resp, body, 400, "authorization_pending")
 }
 
+func TestDeviceSignInUnknownDeviceCodeLimitBySource(t *testing.T) {
+	h := NewHandler(testService(t, testDB(t)), nil)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	poll := func(addr string) int {
+		r := httptest.NewRequest(http.MethodPost, "https://example.test/v1/auth/device/token",
+			strings.NewReader(`{"device_code":"unknown"}`))
+		r.RemoteAddr = addr
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, tc := range []struct {
+		name, first, sameSource, otherSource string
+	}{
+		{"IPv6 prefix", "[2001:db8:1:2::1]:5000", "[2001:db8:1:2::2]:5001", "[2001:db8:1:3::1]:5000"},
+		{"IPv4 address", "192.0.2.1:5000", "192.0.2.1:5001", "192.0.2.2:5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 10 {
+				if got := poll(tc.first); got != http.StatusBadRequest {
+					t.Fatalf("poll %d status = %d, want 400", i+1, got)
+				}
+			}
+			if got := poll(tc.sameSource); got != http.StatusTooManyRequests {
+				t.Errorf("same source status = %d, want 429", got)
+			}
+			if got := poll(tc.otherSource); got != http.StatusBadRequest {
+				t.Errorf("other source status = %d, want 400", got)
+			}
+		})
+	}
+}
+
 func TestDeviceSignInStartValidationAndGate(t *testing.T) {
 	e := newDeviceEnv(t, "2.0.0")
 	e.h.deviceStart = newLoginLimiter(1000, time.Millisecond)
