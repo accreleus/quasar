@@ -4,6 +4,8 @@
 
 export const FIRST_FRAME_LIMIT_S = 30;
 export const CODEC_LABEL = { h264: "H.264", h265: "HEVC", av1: "AV1", pyrowave: "Auto" };
+/** The Resolution radio's name for a height: the page labels 2160 "4K" (resolutionLabel in launchOptionRules.ts) and every other rung "<h>p". */
+export const resolutionLabel = (height) => (+height >= 2160 ? "4K" : `${height}p`);
 const SESSION_URL = /\/app\/session\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
 
 // Steam's sign-in QR, as fractions of the picture (measured on the lab; the same box the lab proofs cover).
@@ -151,7 +153,7 @@ async function pickAndPlay(page, ctx) {
   }
   await press(page.getByRole("button", { name: "Change", exact: true }), ctx, "Change (Launch options)");
   const sheet = page.getByRole("dialog", { name: /^Launch options/ });
-  for (const [group, label] of [["Codec", CODEC_LABEL[params.codec]], ["Frame rate", `${fps} fps`], ["Resolution", `${height}p`]]) {
+  for (const [group, label] of [["Codec", CODEC_LABEL[params.codec]], ["Frame rate", `${fps} fps`], ["Resolution", resolutionLabel(height)]]) {
     await press(sheet.getByRole("radiogroup", { name: group }).getByRole("radio", { name: new RegExp(`^${label.replace(/\./g, "\\.")}`) }), ctx, `${group} "${label}"`);
   }
   return press(sheet.getByRole("button", { name: /^Play now/ }), ctx, "Play now");

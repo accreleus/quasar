@@ -356,7 +356,7 @@ pub struct LaunchReports {
 /// `QUASAR_STEAM_REVEAL_CAP_SECS`, no higher than the app boot watchdog's budget, or than
 /// that budget's default when the watchdog is off.
 pub fn reveal_cap(raw: Option<String>, boot_budget: Option<Duration>) -> Duration {
-    let secs = match raw {
+    let secs = match crate::env_value::non_blank(raw) {
         Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
             tracing::warn!(
                 token = "knob-invalid-steam-reveal-cap",
@@ -1099,6 +1099,17 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn a_blank_reveal_cap_is_the_default_without_a_warning() {
+        let lines = crate::test_log::logged(|| {
+            for blank in ["", "  "] {
+                let cap = reveal_cap(Some(blank.into()), None);
+                assert_eq!(cap, reveal_cap(None, None));
+            }
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
 
     fn env(flags: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("STEAM_STARTUP_FLAGS".to_string(), flags.to_string())])
