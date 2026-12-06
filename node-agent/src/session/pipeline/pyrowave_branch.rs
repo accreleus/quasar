@@ -140,6 +140,21 @@ pub(crate) struct Feed {
     pad: gst::Pad,
     /// The element that brings the raw caps to system memory, built in the PyroWave pipeline.
     download: Option<&'static str>,
+    /// The caps the pad was built for, until it carries its own.
+    raw: gst::Caps,
+}
+
+impl Feed {
+    /// The width, height and fps PyroWave encodes at: the frames' own, ahead of the scale
+    /// stage, never the stream's (a restream moves only the latter).
+    pub(crate) fn size(&self) -> Option<(i32, i32, i32)> {
+        let caps = self.pad.current_caps().unwrap_or_else(|| self.raw.clone());
+        let s = caps.structure(0)?;
+        let fps = s.get::<gst::Fraction>("framerate").ok()?;
+        let fps = fps.numer() / fps.denom().max(1);
+        Some((s.get("width").ok()?, s.get("height").ok()?, fps))
+            .filter(|&(w, h, f)| w > 0 && h > 0 && f > 0)
+    }
 }
 
 /// The element that brings `raw` (the interpipe's caps) to system memory, `None` when it is
@@ -159,6 +174,7 @@ pub(crate) fn feed_at(pad: gst::Pad, raw: &gst::Caps) -> Result<Feed> {
     Ok(Feed {
         pad,
         download: download_for(raw)?,
+        raw: raw.clone(),
     })
 }
 

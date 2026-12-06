@@ -350,18 +350,32 @@ pub(crate) struct Attached {
     pub(crate) gone: Arc<OnceLock<Gone>>,
 }
 
+/// The session's current WebTransport media client, if any: one cell shared by the slot and
+/// every WebRTC transport's callbacks, so an adoption that attaches or releases a sender
+/// (amendment 106 (d)) moves the gate of transports built before it too.
+pub(crate) type MediaCell = Arc<Mutex<Option<Arc<Media>>>>;
+
 /// What one WebRTC transport's callbacks reach the session's media client through.
 /// `transport` is the video transport's id; `None` for the audio PC.
 #[derive(Clone)]
 pub(crate) struct WebRtcSide {
-    pub(crate) media: Arc<Media>,
+    pub(crate) cell: MediaCell,
     pub(crate) transport: Option<u64>,
 }
 
 impl WebRtcSide {
-    /// One input event from this transport's peer, `inject`ed only while it holds the session.
+    /// Read at each event, never kept: the owner can change under a live transport.
+    fn media(&self) -> Option<Arc<Media>> {
+        self.cell.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// One input event from this transport's peer. With a media client it is `inject`ed only
+    /// while this peer holds the session; with none, always.
     pub(crate) fn input(&self, inject: impl FnOnce()) {
-        let hold = self.media.hold();
+        let Some(media) = self.media() else {
+            return inject();
+        };
+        let hold = media.hold();
         if self
             .transport
             .is_some_and(|t| hold.holder == Holder::WebRtc(t))
@@ -372,22 +386,27 @@ impl WebRtcSide {
 
     /// The peer's PC disconnected: what it held is lifted if it holds the session. `gone`
     /// (failed or closed, not a transient disconnect) also ends its hold. The audio PC only
-    /// releases, for whichever WebRTC peer holds.
-    pub(crate) fn disconnected(&self, gone: bool) {
-        let mut hold = self.media.hold();
+    /// releases, for whichever WebRTC peer holds. False when the session has no media
+    /// client: the caller releases the devices itself.
+    pub(crate) fn disconnected(&self, gone: bool) -> bool {
+        let Some(media) = self.media() else {
+            return false;
+        };
+        let mut hold = media.hold();
         let Holder::WebRtc(holder) = hold.holder else {
-            return;
+            return true;
         };
         match self.transport {
             Some(t) if t != holder => {}
             Some(_) => {
-                self.media.release(&mut hold);
+                media.release(&mut hold);
                 if gone {
                     hold.holder = Holder::None;
                 }
             }
-            None => self.media.release(&mut hold),
+            None => media.release(&mut hold),
         }
+        true
     }
 }
 
@@ -406,14 +425,18 @@ impl Media {
         audio: Arc<Audio>,
         rate: Option<super::Rate>,
     ) -> Arc<Self> {
-        // Before READY: the encoder reads it at stream start.
-        let k = encoder
-            .find_property(ref_recovery::NUM_ANCHORS)
-            .and(encoder.factory())
-            .map_or(0, |f| {
+        // Written before READY: the encoder reads it at stream start. A running encoder (an
+        // adoption's live attach, amendment 106 (d)) holds what it started with, so that is read.
+        let k = match encoder.find_property(ref_recovery::NUM_ANCHORS) {
+            None => 0,
+            Some(_) if encoder.current_state() > gst::State::Null => {
+                encoder.property::<u32>(ref_recovery::NUM_ANCHORS)
+            }
+            Some(_) => encoder.factory().map_or(0, |f| {
                 ref_recovery::anchors_for(&f.name(), crate::session::settings::wt_ref_recovery())
-            });
-        if k > 0 {
+            }),
+        };
+        if k > 0 && encoder.current_state() == gst::State::Null {
             encoder.set_property(ref_recovery::NUM_ANCHORS, k);
         }
         let non_ref = crate::session::pipeline::non_ref_p_property(encoder)
@@ -481,6 +504,15 @@ impl Media {
     #[cfg(test)]
     pub(crate) fn remembered_pads(&self) -> usize {
         self.hold().pads.len()
+    }
+
+    /// The size a PyroWave `hello_ack` announces.
+    #[cfg(test)]
+    pub(crate) fn pyrowave_size(&self) -> Option<(i32, i32, i32)> {
+        self.lock()
+            .pyro
+            .as_ref()
+            .map(|p| (p.width, p.height, p.fps))
     }
 
     #[cfg(test)]
@@ -897,22 +929,40 @@ impl Media {
     /// tap registers, and the client goes with [`Gone::Rebuilt`] — this transport never
     /// renegotiates the codec, so it reconnects onto the new one.
     pub(crate) fn hand_over(&self) {
-        let mut st = self.lock();
-        st.handed_over = true;
-        st.config = None;
-        if let Some(old) = st.client.take() {
-            let _ = old.gone.set(Gone::Rebuilt);
+        let mut hold = self.hold();
+        {
+            let mut st = self.lock();
+            st.handed_over = true;
+            st.config = None;
+            if let Some(old) = st.client.take() {
+                let _ = old.gone.set(Gone::Rebuilt);
+            }
         }
+        self.revoke(&mut hold);
     }
 
     pub(crate) fn end(&self) {
-        let mut st = self.lock();
-        st.ended = true;
-        if let Some(old) = st.client.take() {
-            let _ = old.gone.set(Gone::SessionEnded);
+        let mut hold = self.hold();
+        {
+            let mut st = self.lock();
+            st.ended = true;
+            if let Some(old) = st.client.take() {
+                let _ = old.gone.set(Gone::SessionEnded);
+            }
         }
-        drop(st);
+        self.revoke(&mut hold);
+        drop(hold);
         self.audio.end();
+    }
+
+    /// The removed client's hold ends now, not at its socket task's detach: an event that
+    /// task still has queued must not reach the devices, and its late release must not lift
+    /// what the successor holds.
+    fn revoke(&self, hold: &mut Hold) {
+        if matches!(hold.holder, Holder::Wt(_)) {
+            self.release(hold);
+            hold.holder = Holder::None;
+        }
     }
 
     /// The keyframe request: the force-key-unit event PLI sends. A client drives this,

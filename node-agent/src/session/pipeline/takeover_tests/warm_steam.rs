@@ -1426,6 +1426,8 @@ fn play_assigned_webtransport() -> (Arc<crate::webtransport::Registry>, super::W
         std::time::SystemTime::now() + Duration::from_secs(60),
     );
     *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+    // As the agent's `begin_restream` does before it sends the adoption.
+    assert!(registry.begin_adoption(PLAY));
     (registry, super::WtRegistry)
 }
 
@@ -1465,6 +1467,11 @@ fn play_sender(
         "the adoption did not answer Ok: {:?}",
         &session.log[at..]
     );
+    assert!(
+        registry.media_of(PLAY).is_none(),
+        "the sender was served before the agent committed the adoption"
+    );
+    registry.commit_adoption(PLAY);
     let media = registry
         .media_of(PLAY)
         .expect("no WebTransport sender under the play session's id");
@@ -1559,4 +1566,86 @@ fn a_pyrowave_adoption_of_a_runtime_built_without_a_grant_fails_at_transport() {
     });
     assert!(ended, "the declined runtime never ended");
     session.thread.take().unwrap().join().unwrap();
+}
+
+fn grant() -> crate::webtransport::PyroWaveGrant {
+    crate::webtransport::PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    }
+}
+
+/// Assign `play` WebTransport and start its adoption, as `session_assign` and the agent's
+/// `begin_restream` do.
+fn assign_play(registry: &crate::webtransport::Registry, play: &str) {
+    registry.assign(
+        play,
+        "00",
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    assert!(registry.begin_adoption(play));
+}
+
+// #1214 council S-4: a runtime whose compositor was built for a PyroWave grant keeps its raw
+// PyroWave feed through a rebuild for a standard-codec WebTransport play, so a later PyroWave
+// adoption of it still has a feed (before: the rebuild dropped it and that hello read
+// `encoder_error`; now a missing feed would take step `transport`).
+#[test]
+fn a_grant_built_runtime_keeps_its_pyrowave_feed_through_a_standard_codec_rebuild() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let runtime = tempfile::tempdir().unwrap();
+    std::fs::write(runtime.path().join("quasar-launch-helper"), b"").unwrap();
+    let dir = runtime.path().to_str().unwrap().to_string();
+    let mut session = Session::start_with("grant-built", Duration::from_secs(60), move |cfg| {
+        cfg.runtime_dir = dir;
+        cfg.kind = Some(SessionKind::Parked);
+        cfg.container = Some(app("-silent"));
+        cfg.webtransport = true;
+        cfg.pyrowave = Some(grant());
+    });
+    session.mute = true;
+    let mut nobody = Peer::new();
+    assert!(session.pump(&mut nobody, Duration::from_secs(10), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Running))
+    }));
+    let _helper = FakeHelper::connect(runtime.path(), &session.id);
+    session.mute = false;
+
+    // A standard-codec WebTransport play claims it with an encoder rebuild, (c).
+    let at = adopt_onto(&mut session, Some(other_profile(0)), None);
+    play_sender(&mut session, &registry, at);
+
+    // A PyroWave play claims it next.
+    const PYRO: &str = "takeover-play-1214-pyrowave";
+    assign_play(&registry, PYRO);
+    let at = session.log.len();
+    session
+        .adopt
+        .send(AdoptRequest {
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: Duration::from_secs(60),
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream: None,
+            retransport: true,
+            webtransport: Some(crate::session::runner::WtAdopt {
+                session_id: PYRO.to_string(),
+                pyrowave: Some(grant()),
+            }),
+        })
+        .unwrap();
+    assert!(
+        await_restreamed(&mut session, &mut nobody, at).is_some(),
+        "the PyroWave adoption after the rebuild did not answer Ok: {:?}",
+        &session.log[at..]
+    );
+    registry.commit_adoption(PYRO);
+    assert!(registry.media_of(PYRO).is_some());
+    end(session, &mut nobody);
 }

@@ -391,7 +391,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	placed := claimStream
 	if p.claim != nil {
 		// Planned as holding a PyroWave slot the INSERT found taken: plan it again as busy.
-		// PyroWave moves no standard-stream field claim check 4 compared.
+		// That can move the transport, a check-4 field, after the claim logged its restream;
+		// the agent moves the runtime to whichever is placed (amendment 106 (d)).
 		if ps := claimStream.plan; ps != nil && ps.Update.KeepPyroWaveSlot && !sess.PyroWaveSlot {
 			again, err := c.planPostPlacement(ctx, &sess, launchProfile, lp, ov, env, source)
 			if err != nil {
@@ -400,6 +401,10 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 			}
 			claimStream = claimWithoutSlot(claimStream, again, err)
 			placed = claimStream
+			if claimStream.plan != nil {
+				c.log.Info("warm steam: claim re-planned without a PyroWave slot",
+					"session_id", sess.ID, "transport", claimStream.plan.Update.Transport)
+			}
 		}
 		c.persistPlacedStream(ctx, &sess, claimStream)
 	} else if placed, err = c.applyPostPlacement(ctx, &sess, launchProfile, lp, ov, env, source); err != nil {
@@ -1180,6 +1185,14 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 		if !ok {
 			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID,
 				"assign dispatch failed: the agent connection cannot take a parked session or an adoption")
+			return false
+		}
+		// The claim read the capability on the connection then; this epoch may be a
+		// downgraded agent's, which would adopt with no transport move (#1161).
+		if wire.AdoptSessionID != "" && wire.Transport == transportWebTransport &&
+			!dispatcherRestreamsTransport(c.dispatcher, hostID, epoch) {
+			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID,
+				"assign dispatch failed: the agent connection cannot move an adoption to WebTransport")
 			return false
 		}
 		wire, err := c.fitCompatTools(wire, epoch, hostID)

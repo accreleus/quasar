@@ -92,7 +92,7 @@ pub struct WebRtcSlot {
     /// The session's WebTransport media client, when it has one: each WebRTC transport's
     /// input and releases go through it, keyed by that transport (§Takeover).
     /// An adoption sets or clears it (amendment 106 (d)).
-    webtransport: Mutex<Option<Arc<crate::webtransport::Media>>>,
+    webtransport: crate::webtransport::MediaCell,
     /// The session's WebTransport audio: every audio pipeline this slot builds is tapped
     /// at its Opus encoder (`build_audio`), the first and each replacement.
     stream_audio: Mutex<Option<Arc<crate::webtransport::Audio>>>,
@@ -344,13 +344,13 @@ impl WebRtcSlot {
             capture_times,
             lever,
             observe,
-            webtransport: Mutex::new(None),
+            webtransport: Arc::default(),
             stream_audio: Mutex::new(None),
         })
     }
 
-    /// Route this session's WebRTC input and releases through its WebTransport side. Set
-    /// before the first transport is attached.
+    /// Route this session's WebRTC input and releases through its WebTransport side, on every
+    /// transport, the ones already built included.
     pub(crate) fn share_input(&self, media: Option<Arc<crate::webtransport::Media>>) {
         *self.webtransport.lock().unwrap() = media;
     }
@@ -379,7 +379,7 @@ impl WebRtcSlot {
             self.session_id.clone(),
             Some(self.lever.clone()),
         );
-        let tap = crate::webtransport::Tap::attach(
+        let tap = crate::webtransport::Tap::attach_adopted(
             &registry,
             video,
             &self.encoder,
@@ -393,8 +393,7 @@ impl WebRtcSlot {
             crate::webtransport::Tap::plan(&cfg),
             pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
             rate,
-        )?
-        .for_adoption();
+        )?;
         self.share_input(Some(tap.media().clone()));
         self.tap_audio_for_stream(Some(tap.audio()));
         Some(tap)
@@ -427,11 +426,9 @@ impl WebRtcSlot {
         let cfg = &self.cfg.lock().unwrap().clone();
         let gate = Arc::new(Mutex::new(gate.or_else(|| self.hold_rtp())));
         let id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
-        let side = self.webtransport.lock().unwrap().clone().map(|media| {
-            crate::webtransport::WebRtcSide {
-                media,
-                transport: Some(id),
-            }
+        let side = Some(crate::webtransport::WebRtcSide {
+            cell: self.webtransport.clone(),
+            transport: Some(id),
         });
         let webrtc = make_webrtcbin(cfg.stun.as_deref())?;
         restrict_ice_gathering(&webrtc, PcId::Video);
@@ -783,11 +780,9 @@ impl WebRtcSlot {
         connect_state_logging(
             &audio_webrtc,
             self.devices.clone(),
-            self.webtransport.lock().unwrap().clone().map(|media| {
-                crate::webtransport::WebRtcSide {
-                    media,
-                    transport: None,
-                }
+            Some(crate::webtransport::WebRtcSide {
+                cell: self.webtransport.clone(),
+                transport: None,
             }),
             None,
             String::new(),

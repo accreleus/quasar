@@ -110,7 +110,16 @@ func (c *Coordinator) hostRestreams(hostID string) bool {
 // hostRestreamsTransport is adopt_restream_transport_v1 on the host's current connection
 // (amendment 106): an adoption also moves the runtime to the play session's transport.
 func (c *Coordinator) hostRestreamsTransport(hostID string) bool {
-	r, ok := c.dispatcher.(interface{ SupportsAdoptRestreamTransport(string) bool })
+	return dispatcherRestreamsTransport(c.dispatcher, hostID, nil)
+}
+
+// dispatcherRestreamsTransport is adopt_restream_transport_v1 on one command epoch, or on
+// the host's current connection when there is no epoch that can say.
+func dispatcherRestreamsTransport(d Dispatcher, hostID string, epoch agentws.HomeCommandEpoch) bool {
+	if e, ok := epoch.(interface{ SupportsAdoptRestreamTransport() bool }); ok {
+		return e.SupportsAdoptRestreamTransport()
+	}
+	r, ok := d.(interface{ SupportsAdoptRestreamTransport(string) bool })
 	return ok && r.SupportsAdoptRestreamTransport(hostID)
 }
 

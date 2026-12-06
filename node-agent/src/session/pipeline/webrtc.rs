@@ -698,11 +698,11 @@ pub(super) fn connect_state_logging(
                 | gstreamer_webrtc::WebRTCPeerConnectionState::Closed
                 | gstreamer_webrtc::WebRTCPeerConnectionState::Disconnected
         ) {
-            if let Some(ref side) = webtransport {
-                side.disconnected(
-                    state != gstreamer_webrtc::WebRTCPeerConnectionState::Disconnected,
-                );
-            } else if let Some(ref d) = devices {
+            let gone = state != gstreamer_webrtc::WebRTCPeerConnectionState::Disconnected;
+            let gated = webtransport
+                .as_ref()
+                .is_some_and(|side| side.disconnected(gone));
+            if let Some(d) = devices.as_ref().filter(|_| !gated) {
                 if let Err(e) = d.release_all() {
                     tracing::warn!(
                         token = "disconnect-release-all-failed",

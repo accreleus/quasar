@@ -126,6 +126,8 @@ struct Host {
     /// RECONFIGURE events that reached the encoder from downstream.
     reconfigures: Arc<AtomicU64>,
     metrics: Arc<SessionMetrics>,
+    /// What the session's WebRTC input channels hand the devices (`delivered`).
+    input_state: Arc<crate::session::input::InputState>,
     _trace_rx: mpsc::Receiver<(String, crate::session::runner::TraceEvent)>,
 }
 
@@ -153,11 +155,12 @@ impl Host {
             Arc::new(AtomicU64::new(0)),
         );
         let metrics = Arc::new(SessionMetrics::new("smooth", cfg.stream.fps as u32));
+        let input_state = Arc::new(crate::session::input::InputState::new());
         let enc = build_encode_pipeline::<SessionTransports>(
             &cfg,
             sig_tx.clone(),
             None,
-            Arc::new(crate::session::input::InputState::new()),
+            input_state.clone(),
             &sink,
             metrics.clone(),
             None,
@@ -236,6 +239,7 @@ impl Host {
             keyframes,
             reconfigures,
             metrics,
+            input_state,
             _trace_rx: trace_rx,
         }
     }
@@ -514,6 +518,13 @@ impl PeerPc {
     fn ping(&self) {
         if let Some(dc) = self.channel.lock().unwrap().as_ref() {
             dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"ping","id":1,"tc":0}"#]);
+        }
+    }
+
+    /// One key press on the input channel, as a page sends it.
+    fn key(&self) {
+        if let Some(dc) = self.channel.lock().unwrap().as_ref() {
+            dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"k","code":30,"pressed":true}"#]);
         }
     }
 
@@ -1044,6 +1055,80 @@ fn takeover_crosses_between_webrtc_and_webtransport() {
     assert_eq!(host.errors.len(), 1, "the new peer was told nothing");
     a.stop();
     assert_eq!(host.bus_errors, Vec::<String>::new());
+}
+
+/// Does a key `peer` presses reach the devices within `within`?
+fn key_reaches_devices(host: &mut Host, peer: &mut Peer, within: Duration) -> bool {
+    let before = host.input_state.delivered();
+    peer.video.key();
+    pump(host, peer, within, |h, _| {
+        h.input_state.delivered() > before
+    })
+}
+
+/// Amendment 106 (d) releases the sender of a runtime whose launch transport was never answered
+/// (a WebTransport play that parked; its client opens WebRTC only once WebTransport closes). The
+/// WebRTC peer that answers that transport afterwards is the session's only viewer: its input
+/// reaches the devices.
+#[test]
+fn a_webrtc_peer_answering_after_the_sender_is_released_drives_the_devices() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, _media, _wt) = start_webtransport("released");
+    host.transports.retransport(None).unwrap();
+    let mut a = first_attach(&mut host);
+    assert!(
+        key_reaches_devices(&mut host, &mut a, Duration::from_secs(2)),
+        "the WebRTC peer's input was gated by the released sender"
+    );
+    a.stop();
+}
+
+/// The reverse: (d) attaches a sender to a runtime whose WebRTC transport a peer answered. Once
+/// the WebTransport client holds the session, that peer's input reaches nothing.
+#[test]
+fn a_webrtc_peer_on_a_runtime_given_a_sender_is_gated_by_its_client() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    const PLAY: &str = "takeover-play-gated";
+    let registry = Arc::new(crate::webtransport::Registry::default());
+    registry.assign(
+        PLAY,
+        "00",
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+    let _wt = WtRegistry;
+    assert!(registry.begin_adoption(PLAY));
+    let mut host = Host::start("gated");
+    let mut a = first_attach(&mut host);
+    assert!(
+        key_reaches_devices(&mut host, &mut a, Duration::from_secs(2)),
+        "before (d) nothing gates it"
+    );
+    host.transports
+        .retransport(Some(&crate::session::runner::WtAdopt {
+            session_id: PLAY.to_string(),
+            pyrowave: None,
+        }))
+        .unwrap();
+    registry.commit_adoption(PLAY);
+    let media = registry.media_of(PLAY).expect("a sender under the play id");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !media.ready() {
+        assert!(Instant::now() < deadline, "no caps reached the sender");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _client = media.attach(false, Duration::ZERO).expect("hello accepted");
+    assert!(
+        !key_reaches_devices(&mut host, &mut a, Duration::from_secs(1)),
+        "the WebRTC peer's input bypassed the WebTransport client's hold"
+    );
+    a.stop();
 }
 
 /// Seat A A1: a WebTransport client displaces the WebRTC holder while a new WebRTC peer's

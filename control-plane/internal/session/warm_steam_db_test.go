@@ -28,7 +28,10 @@ type warmDispatcher struct {
 	restream bool // adopt_restream_v1
 	// acrossTransports answers adopt_restream_transport_v1 (amendment 106).
 	acrossTransports bool
-	noEpoch          bool // the agent's socket is gone: no command epoch to send on
+	// epochWithoutTransport is a command epoch whose connection lacks
+	// adopt_restream_transport_v1 while the registry still reads the old one's.
+	epochWithoutTransport bool
+	noEpoch               bool // the agent's socket is gone: no command epoch to send on
 	// incapable is a connection that did not report terminal_home_cleanup_v1.
 	incapable bool
 	// downgradeSwap answers the FIRST swap ack as a lost frame and marks the
@@ -163,8 +166,14 @@ func (e warmEpoch) SupportsHomeCleanup() bool {
 	return !e.d.incapable
 }
 func (e warmEpoch) SupportsParkedSessions() bool { return e.d.SupportsParkedSessions("") }
-func (e warmEpoch) SupportsCompatTools() bool    { return e.d.compat }
-func (e warmEpoch) Send(v any) (bool, error)     { e.d.record(v); return true, nil }
+func (e warmEpoch) SupportsAdoptRestreamTransport() bool {
+	ok := e.d.SupportsAdoptRestreamTransport("")
+	e.d.mu.Lock()
+	defer e.d.mu.Unlock()
+	return ok && !e.d.epochWithoutTransport
+}
+func (e warmEpoch) SupportsCompatTools() bool { return e.d.compat }
+func (e warmEpoch) Send(v any) (bool, error)  { e.d.record(v); return true, nil }
 func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckResult, bool, error) {
 	e.d.record(v)
 	switch v.(type) {
@@ -832,6 +841,38 @@ func TestAWebTransportClaimAdoptsAWebRTCParkAcrossTransports(t *testing.T) {
 	}
 	if r := f.disp.stopReason(k); r != "" {
 		t.Errorf("park stopped with %q, want it adopted", r)
+	}
+}
+
+// #1214 council S-7: the claim read adopt_restream_transport_v1 on the host's connection,
+// and the epoch that queues the assign is a downgraded agent's without it. The assign is not
+// sent: that agent would adopt with no transport move.
+func TestAWebTransportAdoptionIsNotSentOnAnEpochWithoutTheTransportCapability(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setAcrossTransports()
+	caps := `{"bandwidth_kbps":50000,"rtt_ms":5,"max_decode_height":2160,"measured_at":"` +
+		time.Now().UTC().Format(time.RFC3339) + `","codecs":{"h264":true},
+		"webtransport":{"available":true,"datagrams":true},"webgpu":{"available":true},
+		"webcodecs":{"h264":true,"opus_decode":true,"opus_encode":true}}`
+	must(t, exec(t, f.pool, `UPDATE user_devices SET capabilities = $2::jsonb WHERE id = $1::uuid`, f.deviceID, caps))
+	k := f.park(t)
+	f.enableWebTransport(t)
+	f.disp.mu.Lock()
+	f.disp.epochWithoutTransport = true
+	f.disp.mu.Unlock()
+
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	waitState(t, f, res.Session.ID, "failed")
+	f.disp.mu.Lock()
+	defer f.disp.mu.Unlock()
+	for _, a := range f.disp.assigns {
+		if a.SessionID == res.Session.ID {
+			t.Fatalf("the assign adopting %s went out on an epoch that cannot move it", k)
+		}
 	}
 }
 

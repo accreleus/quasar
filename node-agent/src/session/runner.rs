@@ -1727,15 +1727,33 @@ impl SessionTransports {
     /// chain, registered under the id its client presents (#1197). Neither the encoder nor
     /// the WebRTC tail is touched. A session this agent cannot serve WebTransport now gets
     /// no sender, and its client falls back (amendment 54).
-    pub(crate) fn retransport(&mut self, to: Option<&WtAdopt>) {
+    /// `Err` (step `transport`) for a wanted PyroWave grant this encode chain cannot serve.
+    pub(crate) fn retransport(&mut self, to: Option<&WtAdopt>) -> Result<(), RestreamFailure> {
         if let Some(old) = self.webtransport.take() {
             self.slot.share_input(None);
             self.slot.tap_audio_for_stream(None);
             drop(old);
         }
         let (Some(to), Some((video, feed))) = (to, &self.wt_source) else {
-            return;
+            return Ok(());
         };
+        if to.pyrowave.is_some_and(|g| g.wanted) {
+            match feed {
+                None => {
+                    return Err(RestreamFailure::new(
+                        "transport",
+                        "feed-missing: this encode chain has no PyroWave feed",
+                    ))
+                }
+                Some(f) if f.size().is_none() => {
+                    return Err(RestreamFailure::new(
+                        "transport",
+                        "config-unproducible: the PyroWave feed states no size",
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
         let pyrowave = to.pyrowave.map(|grant| (grant, feed.clone()));
         let tap = self
             .slot
@@ -1752,6 +1770,7 @@ impl SessionTransports {
             }
         }
         self.webtransport = tap;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2694,7 +2713,8 @@ fn pyrowave_refused(cfg: &SessionConfig, to: Option<&WtAdopt>) -> Result<(), Res
     if wanted && !(cfg.webtransport && cfg.pyrowave.is_some()) {
         return Err(RestreamFailure::new(
             "transport",
-            "a PyroWave adoption needs a runtime built for a PyroWave grant",
+            "compositor-incompatible: a PyroWave adoption needs a runtime built for a \
+             PyroWave grant",
         ));
     }
     Ok(())
@@ -2757,7 +2777,8 @@ fn rebuild_encode(
     // The new tail carries no WebTransport sender: the adoption attaches the play session's
     // under its own id after, (d) (#1197). A PyroWave grant still builds its feed.
     next.webtransport = false;
-    next.pyrowave = webtransport.and_then(|wt| wt.pyrowave);
+    // A compositor built for a grant keeps its feed, so a later PyroWave adoption has one.
+    next.pyrowave = webtransport.and_then(|wt| wt.pyrowave).or(cfg.pyrowave);
     let resolved = pipeline::resolve_effective_encoder(&mut next)
         .map_err(|e| RestreamFailure::hardware("encoder", format!("{e:#}")))?;
     if let Some((step, why)) = rebuild_refused(cfg.encoder, next.encoder) {
@@ -3483,7 +3504,7 @@ pub fn run_blocking(
                 // Not once the agent gave up (its deadline): a declined runtime attaches nothing
                 // under the play id, whose fresh build registers there next.
                 if moved.is_ok() && req.retransport && !stop.load(Ordering::Relaxed) {
-                    transports.retransport(req.webtransport.as_ref());
+                    moved = transports.retransport(req.webtransport.as_ref());
                 }
                 match moved {
                     Ok(()) => {

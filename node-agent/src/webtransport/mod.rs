@@ -36,7 +36,7 @@ pub use cert::CertReport;
 use cert::{Cert, CertSet};
 pub use media::PyroWaveGrant;
 use media::{Attached, Gone, Out, Refused};
-pub(crate) use media::{Media, WebRtcSide};
+pub(crate) use media::{Media, MediaCell, WebRtcSide};
 
 const WT_PROTO: u32 = 1;
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
@@ -430,6 +430,10 @@ struct Token {
 struct Entry {
     tokens: Vec<Token>,
     media: Option<Arc<Media>>,
+    /// An adoption onto another runtime is in flight (amendment 106 (d)): its sender is
+    /// staged here, unserved, until the agent commits the adoption or gives it up.
+    adopting: bool,
+    staged: Option<Arc<Media>>,
     /// Kept for a token's lifetime after the session ends, so a late `hello` reads
     /// `session_ended` rather than `session_not_ready`.
     ended_at: Option<SystemTime>,
@@ -578,6 +582,57 @@ impl Registry {
         }
     }
 
+    /// The agent starts an adoption that moves a runtime to this session (amendment 106 (d)):
+    /// the sender it attaches is staged, so no `hello` reaches it before the adoption commits.
+    pub(crate) fn begin_adoption(&self, session_id: &str) -> bool {
+        match self
+            .lock()
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none())
+        {
+            Some(entry) => {
+                entry.adopting = true;
+                entry.staged = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// An adoption's sender, wired: staged while its adoption is in flight, refused after.
+    fn stage(&self, session_id: &str, media: Arc<Media>) -> bool {
+        match self
+            .lock()
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none() && e.adopting)
+        {
+            Some(entry) => {
+                entry.staged = Some(media);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The adoption won its deadline: its staged sender, if any, is served from now on.
+    pub(crate) fn commit_adoption(&self, session_id: &str) {
+        if let Some(entry) = self.lock().get_mut(session_id) {
+            entry.adopting = false;
+            if let Some(media) = entry.staged.take() {
+                entry.media = Some(media);
+            }
+        }
+    }
+
+    /// The adoption was given up (its deadline, a failure, a stop): nothing it staged or
+    /// stages later is served; the fresh build registers next.
+    pub(crate) fn abandon_adoption(&self, session_id: &str) {
+        if let Some(entry) = self.lock().get_mut(session_id) {
+            entry.adopting = false;
+            entry.staged = None;
+        }
+    }
+
     /// Test hook (#1005): the media the session's tap registered, so a live test can send a
     /// `hello` at the session's own client path.
     #[cfg(test)]
@@ -590,8 +645,10 @@ impl Registry {
     /// another tap's media.
     fn detach(&self, session_id: &str, own: &Arc<Media>) {
         if let Some(entry) = self.lock().get_mut(session_id) {
-            if entry.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
-                entry.media = None;
+            for slot in [&mut entry.media, &mut entry.staged] {
+                if slot.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
+                    *slot = None;
+                }
             }
         }
     }
@@ -713,8 +770,57 @@ impl Tap {
         )>,
         rate: Option<Rate>,
     ) -> Option<Self> {
+        Self::attach_as(
+            false, registry, video, encoder, session_id, input, audio, pyrowave, rate,
+        )
+    }
+
+    /// A tap an adoption attaches to a runtime the session does not own (amendment 106 (d)):
+    /// staged until the agent commits the adoption (`Registry::begin_adoption`), and its drop
+    /// leaves the session's registration in place. `None` when no adoption is in flight.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_adopted(
+        registry: &Arc<Registry>,
+        video: &gst::Pad,
+        encoder: &gst::Element,
+        session_id: &str,
+        input: Input,
+        audio: audio::Plan,
+        pyrowave: Option<(
+            &crate::session::SessionConfig,
+            PyroWaveGrant,
+            Option<crate::session::pipeline::pyrowave_branch::Feed>,
+        )>,
+        rate: Option<Rate>,
+    ) -> Option<Self> {
+        Self::attach_as(
+            true, registry, video, encoder, session_id, input, audio, pyrowave, rate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_as(
+        adopted: bool,
+        registry: &Arc<Registry>,
+        video: &gst::Pad,
+        encoder: &gst::Element,
+        session_id: &str,
+        input: Input,
+        audio: audio::Plan,
+        pyrowave: Option<(
+            &crate::session::SessionConfig,
+            PyroWaveGrant,
+            Option<crate::session::pipeline::pyrowave_branch::Feed>,
+        )>,
+        rate: Option<Rate>,
+    ) -> Option<Self> {
         let media = Media::new(encoder, input, Audio::new(audio), rate);
-        if !registry.set_media(session_id, media.clone()) {
+        let registered = if adopted {
+            registry.stage(session_id, media.clone())
+        } else {
+            registry.set_media(session_id, media.clone())
+        };
+        if !registered {
             return None;
         }
         media::tap(video, &media, session_id);
@@ -729,15 +835,8 @@ impl Tap {
             session_id: session_id.to_string(),
             pyrowave: Mutex::new(pyrowave),
             media,
-            ends_entry: true,
+            ends_entry: !adopted,
         })
-    }
-
-    /// This tap was attached by an adoption to a runtime the play session does not own
-    /// (amendment 106 (d)): dropping it leaves the session's registration in place.
-    pub(crate) fn for_adoption(mut self) -> Self {
-        self.ends_entry = false;
-        self
     }
 
     /// The session's audio, for the audio pipeline to tap at its Opus encoder.
@@ -770,7 +869,11 @@ fn pyrowave_branch(
     feed: Option<crate::session::pipeline::pyrowave_branch::Feed>,
     media: &Arc<Media>,
 ) -> Option<crate::session::pipeline::pyrowave_branch::Encoder> {
-    let size = (cfg.stream.width, cfg.stream.height, cfg.stream.fps);
+    let size = feed.as_ref().and_then(|f| f.size()).unwrap_or((
+        cfg.stream.width,
+        cfg.stream.height,
+        cfg.stream.fps,
+    ));
     let Some(feed) = feed else {
         media.grant_pyrowave(grant, size, false);
         return None;

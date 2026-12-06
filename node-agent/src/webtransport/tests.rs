@@ -4115,7 +4115,9 @@ const T2: u64 = 102;
 
 fn webrtc(agent: &Agent, transport: u64) -> WebRtcSide {
     WebRtcSide {
-        media: agent.tap.as_ref().unwrap().media().clone(),
+        cell: Arc::new(Mutex::new(Some(
+            agent.tap.as_ref().unwrap().media().clone(),
+        ))),
         transport: Some(transport),
     }
 }
@@ -4356,6 +4358,40 @@ async fn a_handover_ends_the_client_stream_with_no_bye_and_close_zero() {
         Some(CLOSE_NORMAL),
         "a normal close is a lost connection; 4404 would end the view"
     );
+}
+
+/// A rebuild or a session end removes the client (`hand_over`, `end`) while its socket task,
+/// paused here, still has an event queued and its detach to come. Its hold ends with the
+/// removal: the queued event reaches nothing and the late detach lifts nothing a successor holds.
+#[tokio::test]
+async fn a_removed_clients_queued_input_and_late_detach_reach_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for remove in [Media::hand_over as fn(&Media), Media::end] {
+        let agent = agent().await;
+        let media = agent.tap.as_ref().unwrap().media().clone();
+        let old = media.attach(false, Duration::ZERO).unwrap();
+        let key = |code: u32| json!({"t": "k", "code": code, "pressed": true}).to_string();
+        media.input_event(old.id, &key(30), false);
+        assert_eq!(codes_seen(&agent), [30]);
+        remove(&media);
+        assert_eq!(
+            agent.released.load(SeqCst),
+            1,
+            "its key lifted at the removal"
+        );
+        media.input_event(old.id, &key(31), false);
+        media.detach(old.id);
+        assert_eq!(
+            codes_seen(&agent),
+            [30],
+            "the queued event reached the devices"
+        );
+        assert_eq!(
+            agent.released.load(SeqCst),
+            1,
+            "the late detach released what the successor holds"
+        );
+    }
 }
 
 /// #1193: the host missed the WebTransport close on a fallback. The WebRTC attach displaces the
@@ -7051,27 +7087,11 @@ fn an_adoptions_tap_dropped_with_its_runtime_leaves_the_sessions_registration() 
     let registry = Arc::new(Registry::default());
     let expires = SystemTime::now() + TOKEN_TTL;
     registry.assign(SESSION, &token_hash(TOKEN), expires);
-    let tap = |pipeline: &gst::Pipeline| {
-        let tap = Tap::attach(
-            &registry,
-            &pipeline
-                .by_name("parse")
-                .unwrap()
-                .static_pad("src")
-                .unwrap(),
-            &pipeline.by_name("enc").unwrap(),
-            SESSION,
-            no_input(),
-            audio::Plan::default(),
-            None,
-            None,
-        )
-        .unwrap();
-        tap.media().on_caps(&streams::av1_caps(640), SESSION);
-        tap
-    };
+    let tap = |pipeline: &gst::Pipeline| synthetic_tap(&registry, pipeline, false).unwrap();
     let (declined, fresh) = (synthetic(Stream::Av1), synthetic(Stream::Av1));
-    let adopted = tap(&declined).for_adoption();
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &declined, true).unwrap();
+    registry.commit_adoption(SESSION);
     let client = adopted.media().attach(false, Duration::ZERO).unwrap();
 
     drop(adopted);
@@ -7095,4 +7115,120 @@ fn an_adoptions_tap_dropped_with_its_runtime_leaves_the_sessions_registration() 
         .media()
         .attach(false, Duration::ZERO)
         .expect("the reconnect attaches to the fresh build");
+}
+
+/// A tap on a `synthetic` pipeline, its caps seen; `adopted` as amendment 106 (d) attaches one.
+fn synthetic_tap(registry: &Arc<Registry>, pipeline: &gst::Pipeline, adopted: bool) -> Option<Tap> {
+    let attach = if adopted {
+        Tap::attach_adopted
+    } else {
+        Tap::attach
+    };
+    let tap = attach(
+        registry,
+        &pipeline
+            .by_name("parse")
+            .unwrap()
+            .static_pad("src")
+            .unwrap(),
+        &pipeline.by_name("enc").unwrap(),
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        None,
+        None,
+    )?;
+    tap.media().on_caps(&streams::av1_caps(640), SESSION);
+    Some(tap)
+}
+
+/// Amendment 106 (d), #1214 council S-3: a `hello` while an adoption's sender is wired but the
+/// adoption has not committed waits (`session_not_ready`, token kept), so it can never reach a
+/// runtime the deadline then discards. Given up, a late (d) serves nothing, and the same token
+/// redeems on the fresh build.
+#[tokio::test]
+async fn a_hello_before_an_adoption_commits_waits_and_redeems_on_the_fresh_build() {
+    let agent = agent().await;
+    let registry = agent.listener.registry().clone();
+    let play_token = "play-token";
+    registry.assign(
+        SESSION,
+        &token_hash(play_token),
+        SystemTime::now() + TOKEN_TTL,
+    );
+    assert!(registry.begin_adoption(SESSION));
+    let declined = synthetic(Stream::Av1);
+    let adopted = synthetic_tap(&registry, &declined, true).expect("staged");
+
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(
+        reply["code"], "session_not_ready",
+        "a hello reached the adoption's sender before it committed: {reply}"
+    );
+
+    registry.abandon_adoption(SESSION);
+    let late = synthetic(Stream::Av1);
+    assert!(
+        synthetic_tap(&registry, &late, true).is_none(),
+        "a (d) finishing after the adoption was given up staged a sender"
+    );
+    drop(adopted);
+    let fresh = synthetic(Stream::Av1);
+    let _built = synthetic_tap(&registry, &fresh, false).expect("the fresh build registers");
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(reply["type"], "hello_ack", "{reply}");
+}
+
+/// #1214 council S-5: PyroWave encodes the raw frames ahead of the scale stage, so a restream
+/// that moved the stream (here to 320x192@60) leaves them at the compositor's size. The grant,
+/// which `hello_ack` announces, takes the feed's size, never the stream's.
+#[test]
+fn a_pyrowave_grant_announces_the_feeds_size_not_the_restreamed_one() {
+    use crate::session::settings::RuntimeSettings;
+    gst::init().unwrap();
+    let pipeline = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=30/1 \
+         ! queue name=q ! fakesink sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let pad = pipeline.by_name("q").unwrap().static_pad("src").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pad.current_caps().is_none() {
+        assert!(Instant::now() < deadline, "no caps on the queue");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stream = crate::session::StreamParams {
+        width: 320,
+        height: 192,
+        fps: 60,
+        bitrate_kbps: 4000,
+        h264_profile: "constrained-baseline".to_string(),
+        codec: crate::session::Codec::H264,
+        abr_floor_kbps: 0,
+        mic: false,
+    };
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 320i32)
+        .field("height", 192i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw).unwrap();
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        stream,
+        None,
+    );
+    let media = ready_media();
+    let grant = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let _encoder = pyrowave_branch(&cfg, grant, Some(feed), &media);
+    assert_eq!(media.pyrowave_size(), Some((640, 360, 30)));
+    let _ = pipeline.set_state(gst::State::Null);
 }

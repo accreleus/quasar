@@ -342,6 +342,13 @@ func (e *homeCommandEpoch) SupportsHomeCleanup() bool { return e.conn.terminalHo
 // SupportsParkedSessions is this exact connection's parked_sessions_v1.
 func (e *homeCommandEpoch) SupportsParkedSessions() bool { return e.conn.parkedSessionsV1 }
 
+// SupportsAdoptRestreamTransport is this exact connection's adopt_restream_transport_v1,
+// with the two capabilities it rides on (amendment 106).
+func (e *homeCommandEpoch) SupportsAdoptRestreamTransport() bool {
+	c := e.conn
+	return c.parkedSessionsV1 && c.adoptRestreamV1 && c.adoptRestreamTransportV1
+}
+
 // SupportsCompatTools is this exact connection's compat_tools_v1.
 func (e *homeCommandEpoch) SupportsCompatTools() bool { return e.conn.compatToolsV1 }
 

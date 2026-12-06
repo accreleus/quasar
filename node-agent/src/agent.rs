@@ -3634,6 +3634,18 @@ fn end_webtransport(session_id: &str) {
     }
 }
 
+/// Amendment 106 (d): the sender an adoption attaches for `session_id` is served only once
+/// the adoption commits; `committed` false gives it up.
+fn settle_adoption(session_id: &str, committed: bool) {
+    if let Some(registry) = crate::webtransport::registry() {
+        if committed {
+            registry.commit_adoption(session_id);
+        } else {
+            registry.abandon_adoption(session_id);
+        }
+    }
+}
+
 /// Fires at the earliest restream deadline; never with none in flight.
 async fn restream_timer(due: Option<Instant>) {
     match due {
@@ -5408,6 +5420,8 @@ impl SessionManager {
                 continue;
             }
             if self.home_cleanup.is_some() {
+                // The runner is gone: its client is told now, not once the proof lands.
+                end_webtransport(&sid);
                 let event = self
                     .running
                     .get_mut(&sid)
@@ -5625,7 +5639,14 @@ impl SessionManager {
             self.pending.insert(session_id.to_string(), pa);
             return false;
         }
+        // Before the runner can stage a sender: a `hello` waits for the commit (S-3).
+        if request.webtransport.is_some() {
+            if let Some(registry) = crate::webtransport::registry() {
+                registry.begin_adoption(session_id);
+            }
+        }
         if h.adopt.send(request).is_err() {
+            settle_adoption(session_id, false);
             unclaim_runtime(self.hold_owner, session_id, &pa.cfg);
             self.pending.insert(session_id.to_string(), pa);
             return false;
@@ -5675,6 +5696,7 @@ impl SessionManager {
                     r.session_id
                 );
                 let cfg = r.assignment.cfg.clone();
+                settle_adoption(&r.session_id, true);
                 self.finish_adopt(&r.session_id, runtime_id, &cfg);
             }
             Err(failure) => self.restream_failed(runtime_id, r, failure, evt_tx, diagnostic_tx),
@@ -5710,6 +5732,7 @@ impl SessionManager {
                 self.failed_rebuilds.insert(key);
             }
         }
+        settle_adoption(&r.session_id, false);
         if let Some(h) = self.running.get_mut(runtime_id) {
             decline(self.hold_owner, runtime_id, h);
         }
@@ -5756,6 +5779,7 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) {
         if let Some(runtime) = self.restreaming_for(session_id) {
+            settle_adoption(session_id, false);
             if let Some(h) = self.running.get_mut(&runtime) {
                 h.restreaming = None;
                 decline(self.hold_owner, &runtime, h);
@@ -12692,13 +12716,19 @@ mod tests {
         let _serial = crate::session::pipeline::takeover_tests::serial();
         let registry = Arc::new(crate::webtransport::Registry::default());
         let expires = SystemTime::now() + Duration::from_secs(60);
-        registry.assign("p1", "00", expires);
+        registry.assign("p1214-fails", "00", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
         let (mut mgr, warm) = warm_manager();
         parked(&mut mgr, &warm, "k1", (1920, 1080));
         let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
         cfg.webtransport = true;
-        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        assert!(acked(start(
+            &mut mgr,
+            &warm,
+            "p1214-fails",
+            cfg,
+            Some("k1")
+        )));
         warm.adopted.recv_timeout(WAIT).unwrap();
         mgr.restreamed(
             "k1",
@@ -12707,9 +12737,13 @@ mod tests {
             &diagnostic_sender(),
         );
         let label = mgr.label("k1");
-        assert_eq!(label, "p1");
+        assert_eq!(label, "p1214-fails");
+        assert!(
+            registry.add_token(&label, "00a", expires),
+            "live before the failure"
+        );
         mgr.relay(&label, SessionEvent::Failed("encoder fault".into()));
-        let live = registry.add_token("p1", "01", expires);
+        let live = registry.add_token("p1214-fails", "01", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
         assert!(
             !live,
@@ -12724,14 +12758,20 @@ mod tests {
         let _serial = crate::session::pipeline::takeover_tests::serial();
         let registry = Arc::new(crate::webtransport::Registry::default());
         let expires = SystemTime::now() + Duration::from_secs(60);
-        registry.assign("p1", "00", expires);
+        registry.assign("p1214-reaped", "00", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
         let (mut mgr, warm) = warm_manager();
         mgr.home_cleanup = None;
         parked(&mut mgr, &warm, "k1", (1920, 1080));
         let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
         cfg.webtransport = true;
-        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        assert!(acked(start(
+            &mut mgr,
+            &warm,
+            "p1214-reaped",
+            cfg,
+            Some("k1")
+        )));
         warm.adopted.recv_timeout(WAIT).unwrap();
         mgr.restreamed(
             "k1",
@@ -12739,14 +12779,23 @@ mod tests {
             &warm.evt_tx,
             &diagnostic_sender(),
         );
+        assert!(
+            registry.add_token("p1214-reaped", "00a", expires),
+            "live before the reap"
+        );
         // The fake runner returns with no terminal event, as a panicked one does.
-        mgr.running["p1"].stop.store(true, Ordering::Relaxed);
-        wait_for_finished_thread(&mgr, "p1");
+        mgr.running["p1214-reaped"]
+            .stop
+            .store(true, Ordering::Relaxed);
+        wait_for_finished_thread(&mgr, "p1214-reaped");
         mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
         let reaped = mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
-        let live = registry.add_token("p1", "01", expires);
+        let live = registry.add_token("p1214-reaped", "01", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
-        assert!(!mgr.running.contains_key("p1"), "not reaped: {reaped:?}");
+        assert!(
+            !mgr.running.contains_key("p1214-reaped"),
+            "not reaped: {reaped:?}"
+        );
         assert!(
             !live,
             "the reaped play's WebTransport registration is still live"
@@ -12761,32 +12810,82 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let registry = Arc::new(crate::webtransport::Registry::default());
         let expires = SystemTime::now() + Duration::from_secs(60);
-        registry.assign("p1", "00", expires);
+        registry.assign("p1214-proof", "00", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
         let (mut mgr, warm) = warm_manager();
         let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
             directory.path().join("ledger"),
         )
         .unwrap();
-        assert!(ledger.record_active("p1").unwrap());
+        assert!(ledger.record_active("p1214-proof").unwrap());
         mgr.home_cleanup = Some(ledger);
         mgr.home_source_retire = Some(Arc::new(|_| false));
         let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
         cfg.webtransport = true;
-        assert!(acked(start(&mut mgr, &warm, "p1", cfg, None)));
+        assert!(acked(start(&mut mgr, &warm, "p1214-proof", cfg, None)));
         warm.started.recv_timeout(WAIT).unwrap();
-        mgr.relay("p1", SessionEvent::Failed("encoder fault".into()));
-        let live = registry.add_token("p1", "01", expires);
+        assert!(
+            registry.add_token("p1214-proof", "00a", expires),
+            "live before the report"
+        );
+        mgr.relay("p1214-proof", SessionEvent::Failed("encoder fault".into()));
+        let live = registry.add_token("p1214-proof", "01", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
         assert!(
-            mgr.running.contains_key("p1"),
+            mgr.running.contains_key("p1214-proof"),
             "the handle waits for its proof"
         );
         assert!(
             !live,
             "the failed play's registration waits for the home cleanup proof"
         );
-        mgr.running["p1"].stop.store(true, Ordering::Relaxed);
+        mgr.running["p1214-proof"]
+            .stop
+            .store(true, Ordering::Relaxed);
+    }
+
+    // #1214 council S-6: on a home-cleanup host a runner that ends with no terminal event is
+    // reaped with its proof withheld; its WebTransport registration ends then, not at the proof.
+    #[test]
+    fn a_reaped_runner_ends_its_registration_before_the_home_cleanup_proof() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        let id = "p1214-reaped-unproven";
+        registry.assign(id, "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            directory.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active(id).unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_| false));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, id, cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        assert!(
+            registry.add_token(id, "01", expires),
+            "live before the reap"
+        );
+        // The fake runner returns with no terminal event, as a panicked one does.
+        mgr.running[id].stop.store(true, Ordering::Relaxed);
+        wait_for_finished_thread(&mgr, id);
+        mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        let live = registry.add_token(id, "02", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            mgr.running.contains_key(id),
+            "the handle waits for its proof"
+        );
+        assert!(
+            !live,
+            "the reaped runner's registration waits for the home cleanup proof"
+        );
     }
 
     // A WebRTC claim on a WebRTC park with the same stream is today's plain adoption.
