@@ -532,7 +532,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
     const counts =
       shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
-    const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`
+    const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
     reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${asks} kf` : null].slice(-REORDER_WINDOW_S);
     const damaged = reorderSeconds.filter((d) => d !== null);
     // The per-second numbers go into the cause, which fail() logs once.
