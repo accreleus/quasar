@@ -689,7 +689,7 @@ func TestReapHostExceptRunning(t *testing.T) {
 
 	reaped, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected")
 	must(t, err)
-	if len(reaped) != 1 || reaped[0] != inflight.Session.ID {
+	if len(reaped) != 1 || reaped[0].ID != inflight.Session.ID {
 		t.Fatalf("reaped %v, want exactly the in-flight row %s", reaped, inflight.Session.ID)
 	}
 	if got, _ := store.Get(ctx, running.Session.ID); got.State != StateRunning {
