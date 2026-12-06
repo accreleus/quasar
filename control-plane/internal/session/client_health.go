@@ -17,6 +17,8 @@ import "time"
 //
 // The sustained run mirrors the below-floor run: a single degraded sample is not
 // acted on, and a sustained smooth run certifies a pass (latest-outcome-wins).
+// A pass is the client's own report of decode health, not a server measurement:
+// it says the browser classified 30 s of consecutive playback samples smooth.
 
 // The browser-reported classes; must match clientHealth.ts.
 const (
@@ -33,13 +35,20 @@ const (
 const (
 	clientDegradeSustainFor = 20 * time.Second // degraded ⇒ flip state + record a fail
 	clientSmoothSustainFor  = 30 * time.Second // smooth ⇒ certify a pass
+	// clientSmoothMaxGap is the longest silence a smooth run survives: three
+	// posting cadences. Longer, and the window restarts, so a pass is built from
+	// consecutive samples rather than two smooth posts minutes apart.
+	clientSmoothMaxGap = 15 * time.Second
 )
 
 // clientHealthRun is one session's in-memory degradation/recovery run; since
-// marks the first sample of the current class.
+// marks the first sample of the current class, last the latest one.
 type clientHealthRun struct {
 	class string
 	since time.Time
+	last  time.Time
+	// tuple is the stream the run was measured on; a different one restarts it.
+	tuple streamTuple
 }
 
 // clientNetworkDegraded marks the states that take precedence over any client
@@ -69,8 +78,8 @@ func clientHealthToState(class string) (HealthState, bool) {
 // (migration 0032). Decode-side classes indict the codec the session streamed,
 // so the launch resolver skips that codec instead of eligibility hiding the
 // whole profile. presentation_degrading is codec-independent and stays a
-// profile-level (empty-codec) verdict. A codec='h264' fail still blocks the
-// profile in ProfileFailures, because h264 is the guaranteed floor.
+// profile-level (empty-codec) verdict. A codec='h264' fail blocks only the
+// h264 rung it was recorded on (ProfileFailures), like any other codec.
 func certFailCodec(class, sessionCodec string) string {
 	switch class {
 	case ClientHealthUnsupported, ClientHealthDecode:
@@ -110,9 +119,10 @@ func evaluateClientHealthSample(current HealthState, run *clientHealthRun, class
 		return clientDecision{Run: nil}
 	}
 
-	if run == nil || run.class != class {
+	if run == nil || run.class != class || (class == ClientHealthSmooth && now.Sub(run.last) > clientSmoothMaxGap) {
 		run = &clientHealthRun{class: class, since: now}
 	}
+	run.last = now
 	sustainedFor := now.Sub(run.since)
 
 	if class == ClientHealthSmooth {

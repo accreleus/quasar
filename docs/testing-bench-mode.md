@@ -226,6 +226,14 @@ make bench-run HOST=devbox ARGS="--app 'Quasar Benchapp' --profile 1080p60 \
   specs wrongly produces cells whose name claims a pin that never happened, and
   the tag is the only thing that tells the truth (this happened in suite
   `opt-t1`, 2026-08-18).
+- `?sharpen=old` on a WebTransport session draws the previous upscale + sharpen
+  pass, which never turns itself off (#1449). The pass still needs the player's
+  "Sharpen an upscaled picture" switch. The tab remembers the value, as for
+  `?transport=`; `?sharpen=new` goes back. The pass turns itself off when, in 5 of
+  the last 10 seconds, most of its draws were made while an earlier GPU submit was
+  still unfinished 3 stream frame intervals after it was made. The session canvas
+  shows `data-upscale-sharpen-late` (late/draws, last second the pass drew) and,
+  once off, `data-upscale-sharpen-dropped`.
 - `--codec` pins the negotiated codec, and the pin is **verified twice** — `qses`
   against the launch response, `bench_run.sh` against `session.json` — with a
   non-zero exit on mismatch rather than a mislabelled cell.

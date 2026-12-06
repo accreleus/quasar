@@ -10,13 +10,14 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "./AuthProvider";
 import { RequireAuth } from "./RequireAuth";
 import { useAuth } from "./context";
 import { saveSession, loadSession, type PersistedSession } from "./storage";
 import { notifyUnauthorized } from "../api/unauthorized";
+import { apiFetch, ApiError } from "../api/client";
 
 vi.mock("../api/auth", () => ({
   getMe: vi.fn(),
@@ -120,6 +121,42 @@ describe("a token rejected mid-session", () => {
 
     await waitFor(() => expect(screen.getByText(/sign in/)).toBeInTheDocument());
     expect(loadSession()).toBeNull();
+  });
+
+  // A pairing screen calls with the token that started it (#1727), which can
+  // outlive the session stored by a later sign-in.
+  it.each([
+    ["the stored token", false],
+    ["a token since replaced", true],
+  ])("a delayed pairing 401 for %s", async (_name, replaced) => {
+    let answer: (res: Response) => void = () => {};
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+    saveSession(stored, { remember: true });
+    renderApp();
+    await screen.findByText("Cyberpunk 2077");
+
+    const call = apiFetch("/auth/device/pairings/p1", { token: "tok-1" });
+    if (replaced) saveSession({ ...stored, token: "tok-2" }, { remember: true });
+    await act(async () => {
+      answer(new Response(null, { status: 401 }));
+      await expect(call).rejects.toMatchObject({ status: 401 });
+    });
+
+    expect(loadSession()?.token).toBe(replaced ? "tok-2" : undefined);
+    expect(screen.queryByText("Cyberpunk 2077") !== null).toBe(replaced);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps a session stored while the start-up /me was still out", async () => {
+    let reject: (err: unknown) => void = () => {};
+    vi.mocked(authApi.getMe).mockReturnValue(new Promise((_, r) => (reject = r)) as never);
+    saveSession(stored, { remember: true });
+    renderApp();
+
+    saveSession({ ...stored, token: "tok-2" }, { remember: true });
+    await act(async () => reject(new ApiError(401, "unauthorized", "unauthorized")));
+
+    expect(loadSession()?.token).toBe("tok-2");
   });
 
   it("says nothing about an expiry when there was no session to lose", async () => {
