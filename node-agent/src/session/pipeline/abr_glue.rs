@@ -482,11 +482,16 @@ fn keyed(encoder: EncoderChoice) -> bool {
     !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
-/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request (#1694).
-fn audio_pacing(setting: crate::session::settings::WtAudioPacing, encoder: EncoderChoice) -> bool {
+/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request and
+/// under `smooth` (#1694): `protective`'s window loop ignores the queue bound the drain needs.
+fn audio_pacing(
+    setting: crate::session::settings::WtAudioPacing,
+    encoder: EncoderChoice,
+    mode: AbrMode,
+) -> bool {
     use crate::session::settings::WtAudioPacing::{Keyed, Off};
     match keyed(encoder) {
-        true => setting == Keyed,
+        true => setting == Keyed && mode == AbrMode::Smooth,
         false => setting != Off,
     }
 }
@@ -1697,7 +1702,11 @@ fn feedback_abr_armed(
                 f64::from(setpoint_loop.governor.lock().unwrap().setpoint_kbps())
             }),
             capacity: crate::session::settings::wt_capacity(),
-            audio_pacing: audio_pacing(crate::session::settings::wt_audio_pacing(), cfg.encoder),
+            audio_pacing: audio_pacing(
+                crate::session::settings::wt_audio_pacing(),
+                cfg.encoder,
+                mode,
+            ),
             keyed: keyed(cfg.encoder),
             retargets: mode != AbrMode::Off,
             // Each client starts afresh: it takes the encoder over (a WebRTC peer that started
@@ -2752,10 +2761,24 @@ mod tests {
             (EncoderChoice::Va, true),
         ] {
             assert_eq!(keyed(encoder), want, "{encoder:?}");
-            use crate::session::settings::WtAudioPacing::{Keyed, Off, On};
-            assert_eq!(audio_pacing(On, encoder), !want, "{encoder:?}: the default");
-            assert!(audio_pacing(Keyed, encoder), "{encoder:?}: opted in");
-            assert!(!audio_pacing(Off, encoder), "{encoder:?}: off");
+            use crate::session::settings::{
+                parse_wt_audio_pacing,
+                WtAudioPacing::{Keyed, Off},
+            };
+            let (default, smooth) = (parse_wt_audio_pacing(None), AbrMode::Smooth);
+            assert_eq!(
+                audio_pacing(default, encoder, smooth),
+                !want,
+                "{encoder:?}: the default"
+            );
+            assert!(
+                audio_pacing(Keyed, encoder, smooth),
+                "{encoder:?}: opted in"
+            );
+            assert!(!audio_pacing(Off, encoder, smooth), "{encoder:?}: off");
+            // `protective` keeps the 0.6.4 sender on NVENC and VA, opted in or not.
+            let protective = audio_pacing(Keyed, encoder, AbrMode::Protective);
+            assert_eq!(protective, !want, "{encoder:?}: protective");
         }
     }
 
