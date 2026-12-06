@@ -16,6 +16,8 @@
 //! 5. A burst of repairs leads queued media in arrival order but is still paced, and media
 //!    keeps its share while repairs wait (at most three or four repairs in a row), from a busy
 //!    pacer with no idle credit at 8000 kbps and at 3000 kbps, where a tick is two packets.
+//! 6. Repair j of a burst leaves within two ticks plus 2j packet times (half the rate while
+//!    media waits), down to 1000 and 500 kbps, where a tick's budget is under one packet.
 //!
 //! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
@@ -53,8 +55,15 @@ struct Arm {
     /// Frames each followed by a retransmission, as rtprtxsend answers a NACK; a frame listed
     /// more than once is followed by a burst.
     rtx_after: Vec<usize>,
-    /// Media must start within a tick and a half of a burst, which may not raise the rate.
-    burst_bounds: bool,
+    /// Limits for arms built to keep the pacer busy and under the leak at each burst.
+    burst: Option<Burst>,
+}
+
+struct Burst {
+    /// Repairs in a row while media waits, the most in any burst.
+    max_run: usize,
+    /// From the whole burst queued to the next media packet out (median).
+    media_start_ms: f64,
 }
 
 impl Arm {
@@ -70,7 +79,7 @@ impl Arm {
             tail: false,
             span_ms: PACED,
             rtx_after: Vec::new(),
-            burst_bounds: true,
+            burst: None,
         }
     }
 }
@@ -159,6 +168,31 @@ impl Run<'_> {
             .copied()
             .filter(|f| repairs(*f).nth(1).is_some())
             .collect();
+        // rtpgccbwe paces at 1.25x and leaks whatever its queue holds past 30 ms.
+        let pacing_kbps = arm.est_kbps as f64 * 1.25;
+        let packet_ms = self.sizes[frames..]
+            .first()
+            .map_or(0.0, |r| r[0] as f64 * 8.0)
+            / pacing_kbps;
+        // While media waits, repairs get half the rate: repair j of a burst leaves within two
+        // ticks, one packet of shared-budget debt and two packet times per repair before it.
+        let rtx_bound = |j: usize| 2.0 * TICK_MS + (2 * j + 1) as f64 * packet_ms + TIMER_SLACK_MS;
+        // (repair, its place in the burst, wait, bound) for the repair furthest over or nearest.
+        let worst_rtx = followed
+            .iter()
+            .flat_map(|f| repairs(*f).enumerate())
+            .map(|(k, j)| {
+                let wait = ms(last(j) - self.rtx_entered[j - frames]);
+                (j - frames, k, wait, rtx_bound(k))
+            })
+            .max_by(|a, b| (a.2 - a.3).total_cmp(&(b.2 - b.3)));
+        let fourth = sort(
+            bursts
+                .iter()
+                .filter_map(|f| repairs(*f).nth(3))
+                .map(|j| ms(last(j) - self.rtx_entered[j - frames]))
+                .collect(),
+        );
         // Every packet by its place in the output: (left, queued, bits, repair).
         let mut seq = vec![None; packets_out];
         for (i, packets) in self.out.iter().enumerate() {
@@ -167,19 +201,6 @@ impl Run<'_> {
             }
         }
         let seq: Vec<_> = seq.into_iter().map(Option::unwrap).collect();
-        for &f in &bursts {
-            let order: Vec<usize> = repairs(f).map(|j| first_out(j).1).collect();
-            if !order.is_sorted() {
-                return Err(format!(
-                    "{moved}: repairs after frame {f} left out of arrival order"
-                ));
-            }
-            if order[0] > self.out[f].last().unwrap().1 {
-                return Err(format!(
-                    "{moved}: repairs after frame {f} left after all of its media (queued behind it)"
-                ));
-            }
-        }
         // From when a whole burst is queued to the next media packet out.
         let media_start = sort(
             bursts
@@ -202,7 +223,7 @@ impl Run<'_> {
             if *rtx && media_waiting {
                 run_at[n] = 1 + n.checked_sub(1).map_or(0, |m| run_at[m]);
             }
-            if !bursts.is_empty() {
+            if arm.burst.is_some() {
                 let bits = seq[n..]
                     .iter()
                     .filter(|(_, queued, ..)| queued <= left)
@@ -219,9 +240,31 @@ impl Run<'_> {
             runs.sort();
             runs
         };
-        // rtpgccbwe leaks whatever its queue holds past 30 ms at the pacing rate (1.25x).
-        let pacing_kbps = arm.est_kbps as f64 * 1.25;
         let queue_ms = queue_bits as f64 / pacing_kbps;
+        // A burst's decision tick, the tick that sent its first repair: the shared budget there
+        // had no idle credit iff the queue never emptied since the tick before that sent
+        // anything (a tick that sends stops with budget <= 0 or the queue empty, and one that
+        // sends nothing with packets queued had budget <= 0). Outputs of one tick are µs apart.
+        let tick_start = |mut n: usize| {
+            while n > 0 && ms(seq[n].0 - seq[n - 1].0) < 1.0 {
+                n -= 1;
+            }
+            n
+        };
+        let idle_at = |f: usize| {
+            let d = tick_start(first_out(repairs(f).next().unwrap()).1);
+            let Some(prev) = d.checked_sub(1).map(tick_start) else {
+                return Some("no tick sent before it");
+            };
+            let (prev_at, at) = (seq[prev].0, seq[d].0);
+            if !seq[d..].iter().any(|(_, queued, ..)| *queued < prev_at) {
+                return Some("idle credit (the queue emptied since the tick before)");
+            }
+            let media_at = seq[d..]
+                .iter()
+                .any(|(_, queued, _, rtx)| !rtx && *queued < at);
+            (!media_at).then_some("no media queued")
+        };
         // What left from a burst's first repair to the tick of its last, over the pacing rate.
         let burst_rate = sort(
             bursts
@@ -236,7 +279,12 @@ impl Run<'_> {
                         .filter(|(left, ..)| ms(z.0 - *left) > 1.0)
                         .map(|(_, _, bits, _)| bits)
                         .sum();
-                    bits as f64 / ms(z.0 - a.0) / pacing_kbps
+                    let span = ms(z.0 - a.0);
+                    // A one-tick dump leaves nothing before its last tick: no pacing at all.
+                    if span <= 1.0 || bits == 0 {
+                        return f64::INFINITY;
+                    }
+                    bits as f64 / span / pacing_kbps
                 })
                 .collect(),
         );
@@ -248,8 +296,8 @@ impl Run<'_> {
         eprintln!(
             "pacer-queue arm={} held_p50={held_p50:.2} held_p95={held_p95:.2} \
              span_p50={span_p50:.2} rtx_p95={rtx_p95:.2?} media_start={media_start:.2?} \
-             burst_rate={burst_rate:.2?} rtx_runs={runs:?} \
-             queue_ms={queue_ms:.1} max_bps={} est_bps={} enc_bps={} \
+             burst_rate={burst_rate:.2?} rtx_runs={runs:?} queue_ms={queue_ms:.1} \
+             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} max_bps={} est_bps={} enc_bps={} \
              reported_gcc_kbps={:.1}",
             arm.name, self.max_bitrate, self.estimate_bps, self.encoder_bps, self.reported_gcc_kbps,
         );
@@ -298,47 +346,67 @@ impl Run<'_> {
                 arm.span_ms
             ));
         }
-        if let Some(p95) = rtx_p95.filter(|p95| *p95 > RTX_LIMIT_MS) {
+        // Below a packet per tick the first repair may wait out one packet's debt.
+        let rtx_limit = RTX_LIMIT_MS.max(TICK_MS + packet_ms);
+        if let Some(p95) = rtx_p95.filter(|p95| *p95 > rtx_limit) {
             return Err(format!(
                 "{moved}: retransmissions wait {p95:.1} ms (p95) in pacer, over \
-                 {RTX_LIMIT_MS:.1} ms (queued behind media)"
+                 {rtx_limit:.1} ms (queued behind media)"
             ));
         }
-        if !bursts.is_empty() {
+        if let Some((r, k, wait, bound)) = worst_rtx.filter(|w| w.2 > w.3) {
+            return Err(format!(
+                "{moved}: repair {r} (number {k} of its burst) waited {wait:.1} ms, over \
+                 {bound:.1} ms (repairs get under half the rate)"
+            ));
+        }
+        for &f in &bursts {
+            let order: Vec<usize> = repairs(f).map(|j| first_out(j).1).collect();
+            if !order.is_sorted() {
+                return Err(format!(
+                    "{moved}: repairs after frame {f} left out of arrival order"
+                ));
+            }
+            if order[0] > self.out[f].last().unwrap().1 {
+                return Err(format!(
+                    "{moved}: repairs after frame {f} left after all of its media (queued behind it)"
+                ));
+            }
+        }
+        if let (Some(limits), false) = (&arm.burst, bursts.is_empty()) {
             // The arm's premise: a leak would send past the budget and hide the split.
             if queue_ms >= 30.0 {
                 return Err(format!(
                     "{moved}: the queue reached {queue_ms:.1} ms, past the 30 ms leak"
                 ));
             }
-            // And: the frame before each burst still queued, so the pacer had no idle credit.
-            if let Some(f) = bursts.iter().find(|f| last(**f - 1) < self.queued[**f]) {
+            if let Some((f, why)) = bursts.iter().find_map(|f| idle_at(*f).map(|why| (f, why))) {
                 return Err(format!(
-                    "{moved}: the pacer was idle when the burst after frame {f} came"
+                    "{moved}: the burst after frame {f} met {why} at its decision tick"
                 ));
             }
-            // Half a tick of allowance, then half the budget: three packets at most at 3000 and
-            // 8000 kbps, four if a tick wakes late. Unbounded, the whole burst goes first.
-            let run = runs[(runs.len() - 1) / 2];
-            if run > 4 {
+            // Half a tick of allowance caps a call's repairs, whatever the tick schedule: three
+            // at 8000 kbps (media follows in the same tick), four at 3000 (two per tick, and a
+            // late tick's allowance is still capped). Unbounded, the whole burst goes first.
+            let run = runs.last().copied().unwrap_or(0);
+            if run > limits.max_run {
                 return Err(format!(
-                    "{moved}: {run} repairs in a row (median per burst) left while media \
-                     waited, over 4 (repairs starve media)"
+                    "{moved}: {run} repairs in a row left while media waited, over {} \
+                     (repairs starve media)",
+                    limits.max_run
                 ));
             }
-        }
-        if arm.burst_bounds && !bursts.is_empty() {
             let start = percentile(&media_start, 50);
-            if start > 1.5 * TICK_MS {
+            if start > limits.media_start_ms {
                 return Err(format!(
                     "{moved}: media waits {start:.1} ms (median) behind a burst of repairs, \
                      over {:.1} ms (repairs starve media)",
-                    1.5 * TICK_MS
+                    limits.media_start_ms
                 ));
             }
             // Repairs are charged to the budget like media: a burst may not raise the rate.
             let rate = percentile(&burst_rate, 50);
-            if rate.is_nan() || rate > 1.25 {
+            if rate > 1.25 {
                 return Err(format!(
                     "{moved}: a burst of repairs left at {rate:.2}x the pacing rate (median), \
                      over 1.25x (repairs bypass the budget)"
@@ -521,8 +589,8 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
     let mut arms: Vec<Arm> = [0, 7, 10, 15]
         .into_iter()
         .map(|over| Arm {
-            // A 17-packet frame at 9200 kbps fits two ticks of 10000 kbps plus credit only
-            // when the timer wakes on time, so this arm may take a third tick.
+            // A 17-packet frame at 9200 kbps (157 kbit) fits two ticks of 10000 kbps only with
+            // nearly a full tick of credit, which depends on where it lands between ticks.
             span_ms: if over == 15 {
                 PACED.start..2.5 * TICK_MS
             } else {
@@ -598,6 +666,10 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         held: false,
         span_ms: PACED.start..f64::INFINITY,
         rtx_after: (15..300).step_by(30).flat_map(|f| [f; 10]).collect(),
+        burst: Some(Burst {
+            max_run: 3,
+            media_start_ms: 1.5 * TICK_MS,
+        }),
         ..Arm::paced(
             "loss-burst-8000".into(),
             KBPS,
@@ -618,7 +690,11 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         held: false,
         span_ms: 0.0..f64::INFINITY,
         rtx_after: (15..300).step_by(30).flat_map(|f| [f; 5]).collect(),
-        burst_bounds: false,
+        // Two repairs fill the first tick, so media goes in the second.
+        burst: Some(Burst {
+            max_run: 4,
+            media_start_ms: 2.0 * TICK_MS,
+        }),
         ..Arm::paced(
             "contention-3000".into(),
             3000,
@@ -626,7 +702,8 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             (0..300u32)
                 .map(|i| {
                     let packets = match i % 30 {
-                        12..=14 => 8,
+                        12 => 8,
+                        13..=14 => 9,
                         15 => 1,
                         _ => 3,
                     };
@@ -635,6 +712,29 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
                 .collect(),
         )
     });
+    // Below a packet per tick (1000 and 500 kbps: a tick is 0.68 and 0.34 of a 1152 B
+    // packet), one-packet frames at ~75% of the pacing rate and four repairs every half
+    // second; at 500 kbps the 30 ms leak is two packets, so each burst leaks.
+    for (kbps, fps) in [(1000, 100), (500, 50)] {
+        arms.push(Arm {
+            fps,
+            first: fps as usize,
+            held: false,
+            span_ms: 0.0..f64::INFINITY,
+            rtx_after: (fps as usize / 2..5 * fps as usize)
+                .step_by(fps as usize / 2)
+                .flat_map(|f| [f; 4])
+                .collect(),
+            ..Arm::paced(
+                format!("sub-packet-{kbps}"),
+                kbps,
+                false,
+                (0..5 * fps)
+                    .map(|i| (Duration::from_secs(1) * i / fps, payload))
+                    .collect(),
+            )
+        });
+    }
     let errors: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = arms.iter().map(|arm| s.spawn(move || run(arm))).collect();
         handles
