@@ -68,6 +68,7 @@ type conn struct {
 	terminalHomeCleanupV1     bool
 	parkedSessionsV1          bool
 	adoptRestreamV1           bool
+	adoptRestreamTransportV1  bool
 	compatToolsV1             bool
 	policyTyped               bool
 	consoleReports            atomic.Int32 // capacity reports carrying console_capabilities
@@ -356,6 +357,13 @@ func (r *Registry) SupportsParkedSessions(hostID string) bool {
 func (r *Registry) SupportsAdoptRestream(hostID string) bool {
 	c, ok := r.get(hostID)
 	return ok && c.parkedSessionsV1 && c.adoptRestreamV1
+}
+
+// SupportsAdoptRestreamTransport reports adopt_restream_transport_v1 (amendment 106) beside
+// adopt_restream_v1 and parked_sessions_v1 for the host's current connection.
+func (r *Registry) SupportsAdoptRestreamTransport(hostID string) bool {
+	c, ok := r.get(hostID)
+	return ok && c.parkedSessionsV1 && c.adoptRestreamV1 && c.adoptRestreamTransportV1
 }
 
 func (r *Registry) CurrentHomeCommandEpoch(hostID string) (HomeCommandEpoch, bool) {

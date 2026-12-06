@@ -184,8 +184,12 @@ impl Audio {
         let Some(pad) = opus.static_pad("src") else {
             return;
         };
-        let audio = self.clone();
+        // Weak, as the video tap: a released sender's probe goes with its audio.
+        let audio = Arc::downgrade(self);
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let Some(audio) = audio.upgrade() else {
+                return gst::PadProbeReturn::Remove;
+            };
             if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data {
                 if !buffer.flags().contains(gst::BufferFlags::HEADER) {
                     // Signed: the encoder stamps a packet a few ms ahead of the clock (its

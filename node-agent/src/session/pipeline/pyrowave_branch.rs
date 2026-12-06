@@ -135,6 +135,7 @@ impl EncodeStats {
 }
 
 /// Where a granted session's raw frames are taken: the encode queue's src pad.
+#[derive(Clone)]
 pub(crate) struct Feed {
     pad: gst::Pad,
     /// The element that brings the raw caps to system memory, built in the PyroWave pipeline.

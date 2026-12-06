@@ -92,7 +92,7 @@ fn host_cfg_with(mic: bool, fps_rung: bool) -> SessionConfig {
 /// Each test stands up some forty GStreamer threads and binds UDP ports; one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 

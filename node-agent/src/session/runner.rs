@@ -945,6 +945,19 @@ pub struct AdoptRequest {
     /// runtime to it and answers [`SessionEvent::Restreamed`] before anything else of the
     /// adoption; the agent re-labels only on `Ok`.
     pub restream: Option<super::StreamParams>,
+    /// Amendment 106 (d): move the runtime to the adopting session's transport, after any
+    /// restream and answered by the same [`SessionEvent::Restreamed`].
+    pub retransport: bool,
+    /// The adopting session's WebTransport, when the agent serves it: `None` is WebRTC only.
+    pub webtransport: Option<WtAdopt>,
+}
+
+/// Amendment 106 (d): the WebTransport sender an adoption attaches.
+#[derive(Debug, Clone)]
+pub struct WtAdopt {
+    /// The id its client presents in `hello`: the play session's, never the runtime's (#1197).
+    pub session_id: String,
+    pub pyrowave: Option<crate::webtransport::PyroWaveGrant>,
 }
 
 /// `to` runs in `from`'s container with only `STEAM_STARTUP_FLAGS` changed (amendment 39).
@@ -1621,10 +1634,14 @@ pub(crate) struct SessionTransports {
     budget: [ReplacementBudget; 2],
     /// The session's WebTransport client, beside its WebRTC fallback (amendment 54).
     webtransport: Option<crate::webtransport::Tap>,
+    /// Where an adoption attaches a WebTransport sender (amendment 106 (d)): the encoded
+    /// video, and the PyroWave feed of an encode chain built for a grant.
+    wt_source: Option<(gst::Pad, Option<pipeline::pyrowave_branch::Feed>)>,
 }
 
 impl pipeline::Transport for SessionTransports {
     fn attach(mut session: pipeline::EncodedSession) -> anyhow::Result<Self> {
+        let wt_source = (session.video.clone(), session.pyrowave_feed.clone());
         let webtransport = crate::webtransport::registry()
             .filter(|_| session.cfg.webtransport)
             .and_then(|registry| {
@@ -1655,16 +1672,17 @@ impl pipeline::Transport for SessionTransports {
                     ),
                 )
             });
-        let mut slot = pipeline::WebRtcSlot::new(session)?;
+        let slot = pipeline::WebRtcSlot::new(session)?;
         if let Some(tap) = &webtransport {
-            slot.share_input(tap.media().clone());
-            slot.tap_audio_for_stream(tap.audio());
+            slot.share_input(Some(tap.media().clone()));
+            slot.tap_audio_for_stream(Some(tap.audio()));
         }
         // Audio first: `attach_video` takes the encode pipeline to READY.
         let (audio_webrtc, audio_pipeline) = slot.build_audio()?;
         let video = slot.attach_video(false, None)?;
         let mut transports = Self::new(slot, video, audio_webrtc, audio_pipeline);
         transports.webtransport = webtransport;
+        transports.wt_source = Some(wt_source);
         Ok(transports)
     }
 
@@ -1700,7 +1718,40 @@ impl SessionTransports {
                 ReplacementBudget::new(MAX_REPLACEMENTS_PER_WINDOW),
             ],
             webtransport: None,
+            wt_source: None,
         }
+    }
+
+    /// Amendment 106 (d): the runtime moves to the adopting session's transport. A sender an
+    /// earlier session left is released; a WebTransport session gets one on the live encode
+    /// chain, registered under the id its client presents (#1197). Neither the encoder nor
+    /// the WebRTC tail is touched. A session this agent cannot serve WebTransport now gets
+    /// no sender, and its client falls back (amendment 54).
+    pub(crate) fn retransport(&mut self, to: Option<&WtAdopt>) {
+        if let Some(old) = self.webtransport.take() {
+            self.slot.share_input(None);
+            self.slot.tap_audio_for_stream(None);
+            drop(old);
+        }
+        let (Some(to), Some((video, feed))) = (to, &self.wt_source) else {
+            return;
+        };
+        let pyrowave = to.pyrowave.map(|grant| (grant, feed.clone()));
+        let tap = self
+            .slot
+            .attach_webtransport(video, &to.session_id, pyrowave);
+        if let Some(tap) = &tap {
+            // Later audio pipelines are tapped as they are built (`build_audio`).
+            if let Some(opus) = self
+                .audio_pipeline
+                .pipeline
+                .as_ref()
+                .and_then(|p| p.by_name(pipeline::audio_branch::OPUS_ENC_NAME))
+            {
+                tap.audio().tap(&opus);
+            }
+        }
+        self.webtransport = tap;
     }
 
     #[cfg(test)]
@@ -2634,6 +2685,21 @@ fn rebuild_config(
     next
 }
 
+/// Amendment 106 (d): a PyroWave adoption is done warm only on a runtime whose compositor was
+/// built for a PyroWave grant (on the Vulkan path it converts with BT.709 for PyroWave's zero
+/// copy); otherwise the failure branch, step `transport`, without trying. A grant with
+/// `wanted: false` needs no branch.
+fn pyrowave_refused(cfg: &SessionConfig, to: Option<&WtAdopt>) -> Result<(), RestreamFailure> {
+    let wanted = to.and_then(|wt| wt.pyrowave).is_some_and(|g| g.wanted);
+    if wanted && !(cfg.webtransport && cfg.pyrowave.is_some()) {
+        return Err(RestreamFailure::new(
+            "transport",
+            "a PyroWave adoption needs a runtime built for a PyroWave grant",
+        ));
+    }
+    Ok(())
+}
+
 /// The rebuilds amendment 59 (c) refuses before anything is touched: what the compositor
 /// emits is fixed by the encoder family it was built for. A WebTransport tap is no longer a
 /// refusal: it is expected to survive the rebuild, its client reconnecting onto the new
@@ -2661,6 +2727,7 @@ fn rebuild_refused(
 fn rebuild_encode(
     cfg: &SessionConfig,
     to: &super::StreamParams,
+    webtransport: Option<&WtAdopt>,
     old_pipe: &gst::Pipeline,
     old_transports: &SessionTransports,
     sink: &str,
@@ -2687,6 +2754,10 @@ fn rebuild_encode(
 > {
     let (vulkan_contexts, cuda_ctx, va_ctx) = contexts;
     let mut next = rebuild_config(cfg, to, old_pipe);
+    // The new tail carries no WebTransport sender: the adoption attaches the play session's
+    // under its own id after, (d) (#1197). A PyroWave grant still builds its feed.
+    next.webtransport = false;
+    next.pyrowave = webtransport.and_then(|wt| wt.pyrowave);
     let resolved = pipeline::resolve_effective_encoder(&mut next)
         .map_err(|e| RestreamFailure::hardware("encoder", format!("{e:#}")))?;
     if let Some((step, why)) = rebuild_refused(cfg.encoder, next.encoder) {
@@ -3357,62 +3428,80 @@ pub fn run_blocking(
             let rebuilt = req.restream.as_ref().is_some_and(|to| {
                 to.codec != cfg.stream.codec || to.h264_profile != cfg.stream.h264_profile
             });
-            if let Some(to) = &req.restream {
+            if restreamed || req.retransport {
                 let began = Instant::now();
                 #[cfg(test)]
                 {
                     let pause = RESTREAM_PAUSE_MS.load(Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(pause));
                 }
-                let moved = if rebuilt {
-                    let sink = interpipesrc.property::<String>("listen-to");
-                    rebuild_encode(
-                        &cfg,
-                        to,
-                        &encode_pipe,
-                        &transports,
-                        &sink,
-                        defer_encode_teardown,
-                        &stop,
-                        sig_tx.clone(),
-                        &res,
-                        &session_metrics,
-                        (vulkan_contexts.as_ref(), cuda_ctx.as_ref(), va_ctx.as_ref()),
-                        &diagnostic_tx,
-                        &session_id,
-                        (&shared_clock, shared_base),
-                    )
-                    .map(|(next, built, bus)| {
-                        cfg = next;
-                        encode_pipe = built.pipeline;
-                        let mut fresh = built.transport;
-                        fresh.inherit(&mut transports);
-                        transports = fresh;
-                        interpipesrc = built.interpipesrc;
-                        resolution_lever = built.resolution_lever;
-                        encode_bus = bus;
-                        capture_encoder = encode_pipe
-                            .by_name(pipeline::VIDEO_ENCODER_NAME)
-                            .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
-                    })
-                } else {
-                    transports
-                        .restream(to)
-                        .map_err(|(step, e)| RestreamFailure::new(step, format!("{e:#}")))
-                };
+                // What the compositor emits was fixed when it was built: a rebuild keeps the
+                // source's transport fields, which `caps::source_caps` reads on a swap.
+                let source = (cfg.webtransport, cfg.pyrowave);
+                let mut moved = pyrowave_refused(&cfg, req.webtransport.as_ref());
+                if let (Ok(()), Some(to)) = (&moved, &req.restream) {
+                    moved = if rebuilt {
+                        let sink = interpipesrc.property::<String>("listen-to");
+                        rebuild_encode(
+                            &cfg,
+                            to,
+                            req.webtransport.as_ref(),
+                            &encode_pipe,
+                            &transports,
+                            &sink,
+                            defer_encode_teardown,
+                            &stop,
+                            sig_tx.clone(),
+                            &res,
+                            &session_metrics,
+                            (vulkan_contexts.as_ref(), cuda_ctx.as_ref(), va_ctx.as_ref()),
+                            &diagnostic_tx,
+                            &session_id,
+                            (&shared_clock, shared_base),
+                        )
+                        .map(|(next, built, bus)| {
+                            cfg = next;
+                            (cfg.webtransport, cfg.pyrowave) = source;
+                            encode_pipe = built.pipeline;
+                            let mut fresh = built.transport;
+                            fresh.inherit(&mut transports);
+                            transports = fresh;
+                            interpipesrc = built.interpipesrc;
+                            resolution_lever = built.resolution_lever;
+                            encode_bus = bus;
+                            capture_encoder = encode_pipe
+                                .by_name(pipeline::VIDEO_ENCODER_NAME)
+                                .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
+                        })
+                    } else {
+                        transports
+                            .restream(to)
+                            .map_err(|(step, e)| RestreamFailure::new(step, format!("{e:#}")))
+                    };
+                }
+                // Amendment 106 (d), after (a)–(c): on a rebuild, the new tail's.
+                // Not once the agent gave up (its deadline): a declined runtime attaches nothing
+                // under the play id, whose fresh build registers there next.
+                if moved.is_ok() && req.retransport && !stop.load(Ordering::Relaxed) {
+                    transports.retransport(req.webtransport.as_ref());
+                }
                 match moved {
                     Ok(()) => {
                         // Size and fps stay as built: a swap builds its compositor, and
                         // the interpipe caps, from them. The lever and the display update
                         // move what is encoded.
-                        cfg.stream.bitrate_kbps = to.bitrate_kbps;
-                        cfg.stream.codec = to.codec;
-                        cfg.stream.h264_profile = to.h264_profile.clone();
+                        if let Some(to) = &req.restream {
+                            cfg.stream.bitrate_kbps = to.bitrate_kbps;
+                            cfg.stream.codec = to.codec;
+                            cfg.stream.h264_profile = to.h264_profile.clone();
+                        }
                         let elapsed = began.elapsed();
+                        let to = req.restream.as_ref().unwrap_or(&cfg.stream);
                         tracing::info!(
                             token = "runtime-adopt-restreamed",
                             elapsed_ms = elapsed.as_millis() as u64,
                             rebuild = rebuilt,
+                            webtransport = req.webtransport.is_some(),
                             "adopted runtime moved to {:?} {}x{}@{} at {} kbit/s",
                             to.codec,
                             to.width,
@@ -3423,7 +3512,9 @@ pub fn run_blocking(
                         emit(SessionEvent::Restreamed(Ok(elapsed)));
                         // A new video transport: the old viewer's is gone, and this one's
                         // peer leaving is the session's peer leaving.
-                        stale_transport = false;
+                        if restreamed {
+                            stale_transport = false;
+                        }
                         // The agent gave up meanwhile (its deadline): no game is launched
                         // into a home that is being torn down.
                         if stop.load(Ordering::Relaxed) {

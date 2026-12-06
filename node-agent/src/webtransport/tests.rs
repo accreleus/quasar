@@ -7041,3 +7041,58 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
         None
     );
 }
+
+/// Amendment 106 (d), #1214 review: the registration belongs to the play session. A tap an
+/// adoption attached, dropped with its runtime (a declined adoption), lets its client go to
+/// reconnect and leaves the session's entry and tokens for the fresh build; it never ends them.
+#[test]
+fn an_adoptions_tap_dropped_with_its_runtime_leaves_the_sessions_registration() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let tap = |pipeline: &gst::Pipeline| {
+        let tap = Tap::attach(
+            &registry,
+            &pipeline
+                .by_name("parse")
+                .unwrap()
+                .static_pad("src")
+                .unwrap(),
+            &pipeline.by_name("enc").unwrap(),
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        tap.media().on_caps(&streams::av1_caps(640), SESSION);
+        tap
+    };
+    let (declined, fresh) = (synthetic(Stream::Av1), synthetic(Stream::Av1));
+    let adopted = tap(&declined).for_adoption();
+    let client = adopted.media().attach(false, Duration::ZERO).unwrap();
+
+    drop(adopted);
+    assert_eq!(
+        client.gone.get(),
+        Some(&Gone::Rebuilt),
+        "a lost link, not the end"
+    );
+    assert!(
+        registry.media_of(SESSION).is_none(),
+        "the dropped tap is not served"
+    );
+    assert!(
+        registry.add_token(SESSION, &token_hash("reconnect"), expires),
+        "the runtime's tap ended the play session's registration"
+    );
+
+    // The fresh build registers under the same id and the reconnect attaches to it.
+    let built = tap(&fresh);
+    built
+        .media()
+        .attach(false, Duration::ZERO)
+        .expect("the reconnect attaches to the fresh build");
+}

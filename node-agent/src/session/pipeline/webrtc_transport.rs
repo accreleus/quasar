@@ -11,7 +11,7 @@
 //! and the same DTLS association. A new peer therefore gets a new `webrtcbin`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -91,10 +91,11 @@ pub struct WebRtcSlot {
     observe: bool,
     /// The session's WebTransport media client, when it has one: each WebRTC transport's
     /// input and releases go through it, keyed by that transport (§Takeover).
-    webtransport: Option<Arc<crate::webtransport::Media>>,
+    /// An adoption sets or clears it (amendment 106 (d)).
+    webtransport: Mutex<Option<Arc<crate::webtransport::Media>>>,
     /// The session's WebTransport audio: every audio pipeline this slot builds is tapped
     /// at its Opus encoder (`build_audio`), the first and each replacement.
-    stream_audio: OnceLock<Arc<crate::webtransport::Audio>>,
+    stream_audio: Mutex<Option<Arc<crate::webtransport::Audio>>>,
 }
 
 /// Give a `webrtcbin` sink pad the MediaStream id this PC always uses. Left unset,
@@ -343,15 +344,60 @@ impl WebRtcSlot {
             capture_times,
             lever,
             observe,
-            webtransport: None,
-            stream_audio: OnceLock::new(),
+            webtransport: Mutex::new(None),
+            stream_audio: Mutex::new(None),
         })
     }
 
     /// Route this session's WebRTC input and releases through its WebTransport side. Set
     /// before the first transport is attached.
-    pub(crate) fn share_input(&mut self, media: Arc<crate::webtransport::Media>) {
-        self.webtransport = Some(media);
+    pub(crate) fn share_input(&self, media: Option<Arc<crate::webtransport::Media>>) {
+        *self.webtransport.lock().unwrap() = media;
+    }
+
+    /// Amendment 106 (d): a WebTransport sender for `session_id` on this live encode chain,
+    /// built as a launch builds one, with the session's input and audio shared through it.
+    /// `None` when the session is not assigned WebTransport here.
+    pub(crate) fn attach_webtransport(
+        &self,
+        video: &gst::Pad,
+        session_id: &str,
+        pyrowave: Option<(
+            crate::webtransport::PyroWaveGrant,
+            Option<super::pyrowave_branch::Feed>,
+        )>,
+    ) -> Option<crate::webtransport::Tap> {
+        let registry = crate::webtransport::registry()?;
+        let mut cfg = self.cfg.lock().unwrap().clone();
+        cfg.webtransport = true;
+        cfg.pyrowave = pyrowave.as_ref().map(|(grant, _)| *grant);
+        let rate = abr_glue::feedback_abr(
+            &self.encoder,
+            &cfg,
+            self.metrics.clone(),
+            self.trace_tx.clone(),
+            self.session_id.clone(),
+            Some(self.lever.clone()),
+        );
+        let tap = crate::webtransport::Tap::attach(
+            &registry,
+            video,
+            &self.encoder,
+            session_id,
+            crate::webtransport::Input::devices(
+                self.devices.clone(),
+                self.input_state.clone(),
+                cfg.stream.width,
+                cfg.stream.height,
+            ),
+            crate::webtransport::Tap::plan(&cfg),
+            pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
+            rate,
+        )?
+        .for_adoption();
+        self.share_input(Some(tap.media().clone()));
+        self.tap_audio_for_stream(Some(tap.audio()));
+        Some(tap)
     }
 
     /// A WebTransport client took the session: `video`'s peer gets no more media. The
@@ -364,8 +410,8 @@ impl WebRtcSlot {
     }
 
     /// Tap the session's audio for its WebTransport client; before the first `build_audio`.
-    pub(crate) fn tap_audio_for_stream(&self, audio: Arc<crate::webtransport::Audio>) {
-        let _ = self.stream_audio.set(audio);
+    pub(crate) fn tap_audio_for_stream(&self, audio: Option<Arc<crate::webtransport::Audio>>) {
+        *self.stream_audio.lock().unwrap() = audio;
     }
 
     /// Build a video transport on the tail. `replacement` is false for the session's
@@ -381,13 +427,12 @@ impl WebRtcSlot {
         let cfg = &self.cfg.lock().unwrap().clone();
         let gate = Arc::new(Mutex::new(gate.or_else(|| self.hold_rtp())));
         let id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
-        let side = self
-            .webtransport
-            .clone()
-            .map(|media| crate::webtransport::WebRtcSide {
+        let side = self.webtransport.lock().unwrap().clone().map(|media| {
+            crate::webtransport::WebRtcSide {
                 media,
                 transport: Some(id),
-            });
+            }
+        });
         let webrtc = make_webrtcbin(cfg.stun.as_deref())?;
         restrict_ice_gathering(&webrtc, PcId::Video);
         // Signals webrtcbin emits while it builds its send session: connect them first.
@@ -587,7 +632,7 @@ impl WebRtcSlot {
         if let Some(devices) = self
             .devices
             .as_ref()
-            .filter(|_| self.webtransport.is_none())
+            .filter(|_| self.webtransport.lock().unwrap().is_none())
         {
             match devices.release_all() {
                 Ok(()) => tracing::info!(
@@ -680,7 +725,7 @@ impl WebRtcSlot {
         let audio_pipe = gst::Pipeline::new();
         audio_health::watch_bus(&audio_pipe, &self.session_id);
         let audio_tail = add_audio_chain(&audio_pipe, cfg, &self.session_id)?;
-        if let Some(audio) = self.stream_audio.get() {
+        if let Some(audio) = self.stream_audio.lock().unwrap().clone() {
             if let Some(opus) = audio_pipe.by_name(super::audio_branch::OPUS_ENC_NAME) {
                 audio.tap(&opus);
             }
@@ -738,12 +783,12 @@ impl WebRtcSlot {
         connect_state_logging(
             &audio_webrtc,
             self.devices.clone(),
-            self.webtransport
-                .clone()
-                .map(|media| crate::webtransport::WebRtcSide {
+            self.webtransport.lock().unwrap().clone().map(|media| {
+                crate::webtransport::WebRtcSide {
                     media,
                     transport: None,
-                }),
+                }
+            }),
             None,
             String::new(),
         );

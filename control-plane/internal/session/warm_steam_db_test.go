@@ -26,7 +26,9 @@ type warmDispatcher struct {
 	parks    bool
 	compat   bool // answers compat_tools_v1
 	restream bool // adopt_restream_v1
-	noEpoch  bool // the agent's socket is gone: no command epoch to send on
+	// acrossTransports answers adopt_restream_transport_v1 (amendment 106).
+	acrossTransports bool
+	noEpoch          bool // the agent's socket is gone: no command epoch to send on
 	// incapable is a connection that did not report terminal_home_cleanup_v1.
 	incapable bool
 	// downgradeSwap answers the FIRST swap ack as a lost frame and marks the
@@ -56,6 +58,20 @@ func (d *warmDispatcher) SupportsAdoptRestream(string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.parks && d.restream
+}
+
+func (d *warmDispatcher) SupportsAdoptRestreamTransport(string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.parks && d.restream && d.acrossTransports
+}
+
+// setAcrossTransports makes the connection advertise adopt_restream_v1 and
+// adopt_restream_transport_v1 (amendment 106).
+func (d *warmDispatcher) setAcrossTransports() {
+	d.mu.Lock()
+	d.restream, d.acrossTransports = true, true
+	d.mu.Unlock()
 }
 
 func (d *warmDispatcher) setRestream(v bool) {
@@ -786,6 +802,39 @@ func TestAWebTransportClaimOnAWebRTCParkLaunchesCold(t *testing.T) {
 	}
 }
 
+// Amendment 106: on a host whose agent moves an adopted runtime between transports, the same
+// WebTransport claim adopts the WebRTC park warm, and the log names the transport as restreamed.
+func TestAWebTransportClaimAdoptsAWebRTCParkAcrossTransports(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setAcrossTransports()
+	caps := `{"bandwidth_kbps":50000,"rtt_ms":5,"max_decode_height":2160,"measured_at":"` +
+		time.Now().UTC().Format(time.RFC3339) + `","codecs":{"h264":true},
+		"webtransport":{"available":true,"datagrams":true},"webgpu":{"available":true},
+		"webcodecs":{"h264":true,"opus_decode":true,"opus_encode":true}}`
+	must(t, exec(t, f.pool, `UPDATE user_devices SET capabilities = $2::jsonb WHERE id = $1::uuid`, f.deviceID, caps))
+	k := f.park(t)
+	f.enableWebTransport(t)
+
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if res.Session.Transport != transportWebTransport {
+		t.Errorf("claim transport %q, want webtransport", res.Session.Transport)
+	}
+	a := f.disp.assignFor(t, res.Session.ID)
+	if a.AdoptSessionID != k {
+		t.Errorf("claim adopts %q, want the park %s", a.AdoptSessionID, k)
+	}
+	if a.Transport != transportWebTransport || a.WTTokenHash == "" {
+		t.Errorf("assign transport %q token %q, want webtransport with its first token", a.Transport, a.WTTokenHash)
+	}
+	if r := f.disp.stopReason(k); r != "" {
+		t.Errorf("park stopped with %q, want it adopted", r)
+	}
+}
+
 // Only a parked row a racing launch claimed reads as a lost claim (409 home_in_use);
 // one stopped by expiry or eviction in the window is a Steam restart (503).
 func TestAParkStoppedByExpiryInTheWindowIsASteamRestartNotHomeInUse(t *testing.T) {
@@ -1014,6 +1063,22 @@ func TestParkOnExitIsWebRTCOnly(t *testing.T) {
 			t.Errorf("session_stop reason = %q, want user_requested (the runtime is released, Steam stops)", r)
 		}
 	})
+
+	t.Run("a WebTransport play parks on a host that adopts across transports", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		play := f.runningWebTransportTile(t)
+		f.coord.AgentState(context.Background(), f.hostID, heldStop(play))
+		k := f.parkedID(t)
+		if k == "" || f.disp.assignFor(t, k).AdoptSessionID != play {
+			t.Fatalf("park = %q, want a parked row adopting %s (amendment 106)", k, play)
+		}
+		var transport string
+		must(t, f.pool.QueryRow(context.Background(), `SELECT transport FROM sessions WHERE id = $1::uuid`, k).Scan(&transport))
+		if transport != transportWebRTC {
+			t.Errorf("park transport %q, want webrtc: every parked row is", transport)
+		}
+	})
 }
 
 // runningWebTransportTile launches the Steam app on a WebTransport profile and
@@ -1086,6 +1151,37 @@ func TestHeartbeatSkipsAUserWhoseLaunchWouldBeWebTransport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWarmFixture(t, 4)
+			f.enableWebTransport(t)
+			tc.setup(t, f)
+			f.coord.SteamWarmHeartbeat(ctx, f.userID, false, f.deviceID)
+			if n := countParked(t, f.pool); n != tc.parked {
+				t.Fatalf("parked rows = %d, want %d", n, tc.parked)
+			}
+		})
+	}
+}
+
+// Amendment 106: on a host whose agent adopts across transports the planned transport withholds
+// nothing; only a launch that would want PyroWave on every GPU is still withheld.
+func TestHeartbeatAcrossTransportsWithholdsOnlyPyroWave(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		setup  func(t *testing.T, f *warmFixture)
+		parked int
+	}{
+		{"a WebTransport-capable device on a webtransport profile parks", func(t *testing.T, f *warmFixture) {}, 1},
+		{"an opt-in profile on PyroWave prefer, with PyroWave eligible, parks nothing", func(t *testing.T, f *warmFixture) {
+			f.enablePyroWavePrefer(t)
+		}, 0},
+		{"the same with PyroWave off parks", func(t *testing.T, f *warmFixture) {
+			f.enablePyroWavePrefer(t)
+			must(t, exec(t, f.pool, `UPDATE launch_profiles SET pyrowave_mode = 'off'`))
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWarmFixture(t, 4)
+			f.disp.setAcrossTransports()
 			f.enableWebTransport(t)
 			tc.setup(t, f)
 			f.coord.SteamWarmHeartbeat(ctx, f.userID, false, f.deviceID)

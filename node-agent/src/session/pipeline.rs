@@ -832,18 +832,18 @@ pub fn build_encode_pipeline<T: Transport>(
     let resolution_lever = resolution_lever_with_echo(scale, encoder.clone(), &session_metrics);
     // A PyroWave grant takes the raw frames, at the launch stream size, off the queue ahead
     // of the scale stage, by a probe: the encode graph is the same with or without it.
-    let pyrowave_feed = (cfg.webtransport && cfg.pyrowave.is_some())
-        .then_some(())
-        .and_then(|()| {
-            pyrowave_branch::feed_at(queue.static_pad("src")?, &raw_caps)
-                .map_err(|e| {
-                    tracing::warn!(
-                        token = "pyrowave-feed-unavailable",
-                        "no PyroWave for this session on this encode path: {e:#}"
-                    )
-                })
-                .ok()
-        });
+    // A grant rides only a WebTransport assign; an adoption's rebuild keeps it without the
+    // sender, which the adoption attaches after (amendment 106 (d)).
+    let pyrowave_feed = cfg.pyrowave.is_some().then_some(()).and_then(|()| {
+        pyrowave_branch::feed_at(queue.static_pad("src")?, &raw_caps)
+            .map_err(|e| {
+                tracing::warn!(
+                    token = "pyrowave-feed-unavailable",
+                    "no PyroWave for this session on this encode path: {e:#}"
+                )
+            })
+            .ok()
+    });
     let transport = T::attach(EncodedSession {
         cfg: cfg.clone(),
         pipeline: pipeline.clone(),
