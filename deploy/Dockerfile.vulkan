@@ -543,7 +543,7 @@ COPY deploy/patches/interpipe/*.patch /tmp/interpipe-patches/
 RUN git clone https://github.com/games-on-whales/gst-interpipe.git /opt/gst-interpipe \
     && git -C /opt/gst-interpipe checkout ${GST_INTERPIPE_REF} \
     && cd /opt/gst-interpipe \
-    && for p in /tmp/interpipe-patches/*.patch; do git apply -v "$p"; done \
+    && for p in /tmp/interpipe-patches/*.patch; do git apply -v "$p" || exit 1; done \
     && meson setup build --prefix=/opt/gst --libdir=lib64 -Denable-gtk-doc=false \
     && ninja -C build install \
     && rm -rf /opt/gst-interpipe
@@ -566,7 +566,7 @@ COPY deploy/patches/rtp/*.patch /tmp/rtp-patches/
 RUN git clone --branch 0.15 \
         https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /opt/gst-plugins-rs \
     && git -C /opt/gst-plugins-rs checkout ${GST_PLUGINS_RS_REF} \
-    && for p in /tmp/rtp-patches/*.patch; do git -C /opt/gst-plugins-rs apply -v "$p"; done \
+    && for p in /tmp/rtp-patches/*.patch; do git -C /opt/gst-plugins-rs apply -v "$p" || exit 1; done \
     && cd /opt/gst-plugins-rs/net/rtp \
     && cargo cinstall --release --prefix=/opt/gst --libdir=/opt/gst/lib64 \
     && rm -rf /opt/gst-plugins-rs /opt/cargo/registry/src /tmp/rtp-patches
@@ -718,7 +718,7 @@ RUN set -eu; \
     && git checkout ${PYROWAVE_REF} \
     && bash checkout_granite.sh \
     && [ "$(git -C Granite rev-parse HEAD)" = "${GRANITE_REF}" ] \
-    && for p in /tmp/pyrowave-patches/*.patch; do git -C Granite apply -v "$p"; done \
+    && for p in /tmp/pyrowave-patches/*.patch; do git -C Granite apply -v "$p" || exit 1; done \
     && cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/gst \
