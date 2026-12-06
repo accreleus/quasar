@@ -70,6 +70,27 @@ class LatenessWindow {
   }
 
   percentile(now: number, capMs: number): number {
+    const b = this.bucket(now);
+    return b === null ? 0 : Math.max(0, Math.min((b + 1) * BUCKET_MS, capMs));
+  }
+
+  /** The samples in the history as of `now`, and the bucket holding their 99th percentile (null
+   *  below {@link REORDER_MIN_SAMPLES}). */
+  count(now: number): number {
+    this.expire(now);
+    return this.samples;
+  }
+
+  bucket(now: number): number | null {
+    this.expire(now);
+    const n = this.samples;
+    if (n < REORDER_MIN_SAMPLES) return null;
+    let b = 0;
+    for (let k = Math.ceil(REORDER_PERCENTILE * n); (k -= this.buckets[b]) > 0; b++);
+    return b;
+  }
+
+  private expire(now: number): void {
     for (; this.head < this.entries.length && now - this.entries[this.head].at > REORDER_HISTORY_MS; this.head++) {
       this.buckets[this.entries[this.head].bucket] -= this.entries[this.head].n;
       this.samples -= this.entries[this.head].n;
@@ -78,12 +99,12 @@ class LatenessWindow {
       this.entries = this.entries.slice(this.head);
       this.head = 0;
     }
-    const n = this.samples;
-    if (n < REORDER_MIN_SAMPLES) return 0;
-    let b = 0;
-    for (let k = Math.ceil(REORDER_PERCENTILE * n); (k -= this.buckets[b]) > 0; b++);
-    return Math.max(0, Math.min((b + 1) * BUCKET_MS, capMs));
   }
+}
+
+export interface Lateness {
+  samples: number;
+  p99Ms: number | null;
 }
 
 export interface FeedbackMessage {
@@ -116,6 +137,9 @@ export class FeedbackRecorder {
    *  percentile below 0.6.6. */
   private readonly baseWin = new LatenessWindow();
   private readonly allWin = new LatenessWindow();
+  /** Every fill of a gap still tracked, whatever the gap was judged and whatever {@link capMs} is:
+   *  how late the path really delivers, for the reorder fallback (#1446). */
+  private readonly rawWin = new LatenessWindow();
   private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
   /** Datagrams that arrived since the last emitted message (for judging pending burst gaps). */
   private received = 0;
@@ -142,6 +166,15 @@ export class FeedbackRecorder {
   reorderMs(now: number): number {
     const cap = this.capMs();
     return Math.max(this.baseWin.percentile(now, cap), this.allWin.percentile(now, cap));
+  }
+
+  /** How late datagrams filled gaps over the last {@link REORDER_HISTORY_MS}, uncapped by the NACK
+   *  hold budget ({@link capMs}): the fills, and the 99th percentile's 5 ms bucket as its lower edge
+   *  in ms (at least that late), null below {@link REORDER_MIN_SAMPLES} fills. Only datagrams that
+   *  reached the page count: Chrome discards some of the latest unread (#1446). */
+  lateness(now: number): Lateness {
+    const b = this.rawWin.bucket(now);
+    return { samples: this.rawWin.count(now), p99Ms: b === null ? null : b * BUCKET_MS };
   }
 
   /** One datagram as it arrived, at `at` ms on the monotonic clock. */
@@ -197,6 +230,7 @@ export class FeedbackRecorder {
     if (!m || ((pktSeq - m.from) >>> 0) >= ((m.to - m.from) >>> 0)) return;
     const gap = m.gap;
     const bucket = Math.min(Math.floor((at - gap.at) / BUCKET_MS), this.bucketCount - 1);
+    this.rawWin.add(bucket, 1, at);
     if (gap.state === "reorder") this.measure(bucket, 1, at, gap.fromOpen);
     else if (gap.state === "pending") (gap.late ??= new Array<number>(this.bucketCount).fill(0))[bucket]++;
     if (((m.to - m.from) >>> 0) === 1) {
