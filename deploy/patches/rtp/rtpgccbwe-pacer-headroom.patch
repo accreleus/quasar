@@ -1,8 +1,9 @@
-Quasar-authored. Addresses #1715 (WebRTC pacer cadence + congestion protection).
+Quasar-authored. Addresses #1715 (WebRTC pacer cadence + congestion protection) and #1755
+(retransmissions under loss).
 
-In `rtpgccbwe`'s leaky-bucket pacer (`State::create_buffer_list`), two defects interact
-when a CBR hardware encoder sits at or slightly above its nominal setpoint (+10% RTP
-bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
+In `rtpgccbwe`'s leaky-bucket pacer (`State::create_buffer_list`), the first two defects
+interact when a CBR hardware encoder sits at or slightly above its nominal setpoint (+10%
+RTP bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
 
 1. The pacer drains at `1.0 * estimated_bitrate` in 5 ms (`BURST_TIME`) ticks. A 60 fps
    frame (16.67 ms) needs 3 ticks (15 ms) to empty before the next frame arrives, so any
@@ -21,6 +22,19 @@ bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
    under 2% packet loss + 40 ms delay and pushing 2-RTT recoveries over Chrome's 167 ms
    freeze threshold.
 
+3. Every buffer, retransmissions included, waits in one FIFO. rtprtxsend sits in front of
+   this element (webrtcbin's aux-sender bin), so the answer to a NACK queues behind the
+   tail of the frame being paced, a keyframe's last 30 ms or a standing queue when loss has
+   cut the estimate below the encoder's rate: up to ~30 ms more per NACK round trip, enough
+   to push recoveries of 2-3 round trips past Chrome's ~167 ms freeze threshold. That is
+   one candidate cause of #1755 (freezes/run 1.07 -> 2.53 at 2 % loss with defects 1-2
+   fixed); the other is Chrome sizing a leaner jitter buffer for the smoother paced stream.
+   Buffers flagged `GST_RTP_BUFFER_FLAG_RETRANSMISSION` (rtprtxsend sets it) now queue
+   ahead of media, in arrival order, so at normal rates a NACK round's repairs leave at the
+   next tick. While media waits too they take at most half a tick's budget per tick, so a
+   burst of repairs cannot starve fresh video or a recovery keyframe; both classes are
+   charged to the budget.
+
 Drain the leaky bucket at `1.25 * estimated_bitrate` (cf. libwebrtc `PacingController`'s
 pacing factor) at all bitrates while keeping BWE's `estimated_bitrate` and `max_bitrate`
 unchanged, and cap `budget_offset` at one pacing tick (`BURST_TIME = 5 ms` of
@@ -31,7 +45,19 @@ multi-frame credit hoarding.
 
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
-@@ -785,9 +785,20 @@
+@@ -780,14 +780,32 @@ impl Default for State {
+     }
+ }
+ 
++fn is_rtx(buffer: &gst::BufferRef) -> bool {
++    // `BufferRef::flags()` truncates to the flags it names, which drops this RTP one.
++    // SAFETY: reads a plain field of a buffer we hold a reference to.
++    let flags = unsafe { (*buffer.as_ptr()).mini_object.flags };
++    flags & gst_rtp::RTPBufferFlags::RETRANSMISSION.bits() != 0
++}
++
+ impl State {
+     // 4. sending engine implementing a "leaky bucket"
      fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
          let now = Instant::now();
          let elapsed = Duration::try_from(now - self.last_push).unwrap();
@@ -53,16 +79,36 @@ multi-frame credit hoarding.
                  gst::ClockTime::SECOND.nseconds() as i64,
              )
              .unwrap()
-@@ -800,7 +811,7 @@
+@@ -800,11 +818,26 @@ impl State {
          let mut list = BufferList::new();
  
          // Leak the bucket so it can hold at most 30ms of data
 -        let maximum_remaining_bits = 30. * self.estimated_bitrate as f64 / 1000.;
 +        let maximum_remaining_bits = 30. * pacing_bitrate as f64 / 1000.;
          let mut leaked = false;
++        // Retransmissions wait at the back, ahead of media (see the sink chain function).
++        // While media waits too they may take at most half a tick's budget per tick, so a
++        // burst of repairs cannot hold fresh video (or a recovery keyframe) back for long.
++        let rtx_lead = tick_budget / 2;
++        let mut rtx_sent = 0i64;
          while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
-             let buf = self.buffers.pop_back().unwrap();
-@@ -827,7 +838,16 @@
+-            let buf = self.buffers.pop_back().unwrap();
++            let rtx_waiting = self.buffers.iter().rev().take_while(|b| is_rtx(b)).count();
++            let media_waiting = rtx_waiting < self.buffers.len();
++            let next = if rtx_waiting > 0 && (rtx_sent < rtx_lead || !media_waiting) {
++                self.buffers.len() - 1
++            } else {
++                self.buffers.len() - 1 - rtx_waiting
++            };
++            let buf = self.buffers.remove(next).unwrap();
+             let n_bits = buf.size() * 8;
++            if is_rtx(&buf) {
++                rtx_sent += n_bits as i64;
++            }
+ 
+             leaked = budget <= 0 && remaining > maximum_remaining_bits;
+             list_size += buf.size();
+@@ -827,7 +860,16 @@ impl State {
          );
  
          self.last_push = now;
@@ -80,3 +126,21 @@ multi-frame credit hoarding.
  
          list
      }
+@@ -1198,7 +1240,16 @@ impl ObjectSubclass for BandwidthEstimator {
+                     || Err(gst::FlowError::Error),
+                     |this| {
+                         let mut state = this.state.lock().unwrap();
+-                        state.buffers.push_front(buffer);
++                        // Retransmissions (rtprtxsend flags them) queue ahead of media, in
++                        // arrival order, so a NACK round's repairs leave at the next tick
++                        // instead of behind a frame tail or a standing queue.
++                        let at = if is_rtx(&buffer) {
++                            state.buffers.len()
++                                - state.buffers.iter().rev().take_while(|b| is_rtx(b)).count()
++                        } else {
++                            0
++                        };
++                        state.buffers.insert(at, buffer);
+ 
+                         state.flow_return
+                     },
