@@ -3,18 +3,22 @@
 //! 1. No BWE ceiling dead zone: `max-bitrate` stays strictly at `ceiling_bps` (8000 kbps),
 //!    and encoder bitrate / reported `gcc_estimate_kbps` never exceed `ceiling_kbps`.
 //! 2. No standing queue (`held_p50` within one frame interval) across 0–15% CBR+RTP overshoot
-//!    at the session ceiling, below it under congestion (4000 kbps), and at 120 fps.
+//!    at the session ceiling, below it under congestion (4000 kbps), and at 120 fps, where
+//!    even the slow frames (`held_p95`) leave before the next one arrives.
 //! 3. Pacing stays genuinely active (`span_p50 >= 3.0 ms`, >= 2 ticks, not ~0.02 ms
 //!    single-tick dumps) even after an idle period before streaming starts, and one tick of
 //!    credit is carried (`span_p50 < 7.5 ms`; with none a frame takes three ticks, ~10 ms).
 //! 4. Under loss, a retransmission leaves within two ticks even behind a keyframe tail or a
-//!    standing queue (an estimate cut below the stream).
+//!    standing queue (an estimate cut below the stream), one from a real `rtprtxsend` too.
+//! 5. A burst of repairs leads queued media in arrival order but is still paced, and media
+//!    still starts within a tick and a half (repairs take at most half a tick per tick).
 //!
 //! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
 use std::ops::Range;
 
 use glib::translate::UnsafeFrom;
+use gstreamer_rtp::rtp_buffer::RTPBufferExt;
 
 use super::*;
 use crate::session::pipeline::{abr_glue, codec_chain::payloader_mtu};
@@ -25,6 +29,8 @@ const TICK_MS: f64 = 5.0;
 const PACED: Range<f64> = 3.0..1.5 * TICK_MS;
 /// Two ticks. On the unpatched queue order a retransmission waits ~30 ms (#1755).
 const RTX_LIMIT_MS: f64 = 2.0 * TICK_MS;
+/// How late the 5 ms clock wait may wake on a loaded machine and still pass.
+const TIMER_SLACK_MS: f64 = 0.5;
 
 type Frame = (Duration, usize);
 
@@ -37,8 +43,11 @@ struct Arm {
     first: usize,
     /// `held_p50` must stay within one frame interval.
     held: bool,
+    /// `held_p95` too, give or take [`TIMER_SLACK_MS`].
+    tail: bool,
     span_ms: Range<f64>,
-    /// Frames each followed by one retransmission, as rtprtxsend answers a NACK.
+    /// Frames each followed by a retransmission, as rtprtxsend answers a NACK; a frame listed
+    /// more than once is followed by a burst.
     rtx_after: Vec<usize>,
 }
 
@@ -52,6 +61,7 @@ impl Arm {
             frames,
             first: 120,
             held: true,
+            tail: false,
             span_ms: PACED,
             rtx_after: Vec::new(),
         }
@@ -61,7 +71,8 @@ impl Arm {
 struct Run<'a> {
     arm: &'a Arm,
     packets_in: Vec<usize>,
-    out: Vec<Vec<Instant>>,
+    /// Per frame (then per repair): when each packet left and its place in the output.
+    out: Vec<Vec<(Instant, usize)>>,
     entered: Vec<Instant>,
     rtx_entered: Vec<Instant>,
     max_bitrate: u32,
@@ -96,7 +107,8 @@ impl Run<'_> {
             return Err(format!("{moved}: the run moved too little"));
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        let last = |i: usize| *self.out[i].last().unwrap();
+        let last = |i: usize| self.out[i].last().unwrap().0;
+        let first_out = |i: usize| self.out[i][0];
         let sort = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
             v
@@ -108,31 +120,77 @@ impl Run<'_> {
         );
         let spans = sort(
             (arm.first..frames)
-                .map(|i| ms(last(i) - self.out[i][0]))
+                .map(|i| ms(last(i) - first_out(i).0))
                 .collect(),
         );
-        let rtx = sort(
+        // Repairs by the frame they follow: (index among all repairs, frame).
+        let repairs = |frame: usize| {
             arm.rtx_after
                 .iter()
-                .zip(&self.rtx_entered)
                 .enumerate()
-                .filter(|(_, (after, _))| **after >= arm.first)
-                .map(|(j, (_, entered))| ms(last(frames + j) - *entered))
+                .filter(move |(_, after)| **after == frame)
+                .map(|(j, _)| frames + j)
+        };
+        let mut followed: Vec<usize> = arm.rtx_after.clone();
+        followed.dedup();
+        followed.retain(|f| *f >= arm.first);
+        // A burst's first repair, like a lone one, must leave within two ticks.
+        let rtx = sort(
+            followed
+                .iter()
+                .map(|f| {
+                    let j = repairs(*f).next().unwrap();
+                    ms(last(j) - self.rtx_entered[j - frames])
+                })
+                .collect(),
+        );
+        let bursts: Vec<usize> = followed
+            .iter()
+            .copied()
+            .filter(|f| repairs(*f).nth(1).is_some())
+            .collect();
+        for &f in &bursts {
+            let order: Vec<usize> = repairs(f).map(|j| first_out(j).1).collect();
+            if !order.is_sorted() {
+                return Err(format!(
+                    "{moved}: repairs after frame {f} left out of arrival order"
+                ));
+            }
+            if order[0] > self.out[f].last().unwrap().1 {
+                return Err(format!(
+                    "{moved}: repairs after frame {f} left after all of its media (queued behind it)"
+                ));
+            }
+        }
+        let media_start = sort(
+            bursts
+                .iter()
+                .map(|f| ms(first_out(*f).0 - self.entered[*f]))
+                .collect(),
+        );
+        let burst_span = sort(
+            bursts
+                .iter()
+                .map(|f| {
+                    let (a, z) = (
+                        repairs(*f).next().unwrap(),
+                        repairs(*f).next_back().unwrap(),
+                    );
+                    ms(first_out(z).0 - first_out(a).0)
+                })
                 .collect(),
         );
         let held_p50 = percentile(&held, 50);
+        let held_p95 = percentile(&held, 95);
         let span_p50 = percentile(&spans, 50);
         let rtx_p95 = (!rtx.is_empty()).then(|| percentile(&rtx, 95));
         let interval_ms = 1000.0 / arm.fps as f64;
         eprintln!(
-            "pacer-queue arm={} held_p50={held_p50:.2} held_p95={:.2} span_p50={span_p50:.2} \
-             rtx_p95={rtx_p95:.2?} max_bps={} est_bps={} enc_bps={} reported_gcc_kbps={:.1}",
-            arm.name,
-            percentile(&held, 95),
-            self.max_bitrate,
-            self.estimate_bps,
-            self.encoder_bps,
-            self.reported_gcc_kbps,
+            "pacer-queue arm={} held_p50={held_p50:.2} held_p95={held_p95:.2} \
+             span_p50={span_p50:.2} rtx_p95={rtx_p95:.2?} media_start={media_start:.2?} \
+             burst_span={burst_span:.2?} max_bps={} est_bps={} enc_bps={} \
+             reported_gcc_kbps={:.1}",
+            arm.name, self.max_bitrate, self.estimate_bps, self.encoder_bps, self.reported_gcc_kbps,
         );
         if self.max_bitrate != KBPS * 1000 {
             return Err(format!(
@@ -166,6 +224,12 @@ impl Run<'_> {
                 "{moved}: median frame stays {held_p50:.1} ms in pacer, over {interval_ms:.1} ms"
             ));
         }
+        if arm.tail && held_p95 > interval_ms + TIMER_SLACK_MS {
+            return Err(format!(
+                "{moved}: slow frames (p95) stay {held_p95:.1} ms in pacer, past the next frame \
+                 at {interval_ms:.1} ms"
+            ));
+        }
         if !arm.span_ms.contains(&span_p50) {
             return Err(format!(
                 "{moved}: median frame span {span_p50:.2} ms outside {:?} ms (under: pacer \
@@ -178,6 +242,25 @@ impl Run<'_> {
                 "{moved}: retransmissions wait {p95:.1} ms (p95) in pacer, over \
                  {RTX_LIMIT_MS:.1} ms (queued behind media)"
             ));
+        }
+        if !bursts.is_empty() {
+            let start = percentile(&media_start, 50);
+            if start > 1.5 * TICK_MS {
+                return Err(format!(
+                    "{moved}: media queued with a burst of repairs starts after {start:.1} ms \
+                     (median), over {:.1} ms (repairs starve media)",
+                    1.5 * TICK_MS
+                ));
+            }
+            // 16 repairs are ~150 kbit, four ticks of budget at 6000 kbps.
+            let span = percentile(&burst_span, 50);
+            if span < 1.5 * TICK_MS {
+                return Err(format!(
+                    "{moved}: a burst of 16 repairs left within {span:.1} ms (median), under \
+                     {:.1} ms (repairs bypass the budget)",
+                    1.5 * TICK_MS
+                ));
+            }
         }
         Ok(())
     }
@@ -227,7 +310,7 @@ fn run(arm: &Arm) -> Run<'_> {
         bwe.set_property("estimated-bitrate", arm.est_kbps * 1000);
     }
 
-    let out = Arc::new(Mutex::new(vec![Vec::new(); packets_in.len()]));
+    let out = Arc::new(Mutex::new((vec![Vec::new(); packets_in.len()], 0usize)));
     let into = out.clone();
     let epoch = Instant::now();
     let feedback = arm.feedback;
@@ -235,7 +318,11 @@ fn run(arm: &Arm) -> Run<'_> {
     let sink = gst::Pad::builder(gst::PadDirection::Sink)
         .chain_function(move |pad, _, buffer| {
             let now = Instant::now();
-            into.lock().unwrap()[buffer.offset() as usize].push(now);
+            let mut sent = into.lock().unwrap();
+            let (out, n) = &mut *sent;
+            out[buffer.offset() as usize].push((now, *n));
+            *n += 1;
+            drop(sent);
             let mut held = pending.lock().unwrap();
             let (seq, packets, reported) = &mut *held;
             let left = gst::ClockTime::from_nseconds((now - epoch).as_nanos() as u64);
@@ -314,7 +401,7 @@ fn run(arm: &Arm) -> Run<'_> {
     src.set_active(false).unwrap();
     sink.set_active(false).unwrap();
     metrics.clear_hooks();
-    let out = std::mem::take(&mut *out.lock().unwrap());
+    let out = std::mem::take(&mut out.lock().unwrap().0);
     Run {
         arm,
         packets_in,
@@ -355,10 +442,12 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         steady(4400, 60, 300),
     ));
     // 120 fps: a frame interval (8.3 ms) is under two ticks, so one tick of carry may send a
-    // whole frame at once; what must hold is that it drains within its interval.
+    // whole frame at once; what must hold is that it drains within its interval. With no
+    // carry a frame takes two ticks and the slow ones miss it.
     arms.push(Arm {
         fps: 120,
         first: 240,
+        tail: true,
         span_ms: 0.0..f64::INFINITY,
         ..Arm::paced(
             "fps120-overshoot-10".into(),
@@ -397,6 +486,13 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             steady(KBPS * 110 / 100, 60, 300),
         )
     });
+    // A NACK naming 16 packets (a burst loss) while a frame is queued, at 6000 kbps.
+    arms.push(Arm {
+        held: false,
+        span_ms: 0.0..f64::INFINITY,
+        rtx_after: (0..300).step_by(30).flat_map(|f| [f; 16]).collect(),
+        ..Arm::paced("loss-burst-6000".into(), 6000, false, steady(3000, 60, 300))
+    });
     let errors: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = arms.iter().map(|arm| s.spawn(move || run(arm))).collect();
         handles
@@ -405,4 +501,118 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             .collect()
     });
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// The repair a real `rtprtxsend` makes (webrtcbin puts one in front of the pacer) carries
+/// the flag the pacer reads, and leaves ahead of the media queued before it.
+#[test]
+fn a_real_rtprtxsend_repair_leaves_ahead_of_queued_media() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (pt, rtx_pt, ssrc) = (96u8, 97u8, 0x1234_5678u32);
+    let rtx = gst::ElementFactory::make("rtprtxsend")
+        .property(
+            "payload-type-map",
+            gst::Structure::builder("application/x-rtp-pt-map")
+                .field(pt.to_string(), rtx_pt as u32)
+                .build(),
+        )
+        .build()
+        .unwrap();
+    let bwe = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    // 2.5 Mbit/s paced: the 30 packets below leave over ~30 ms once the leak has run.
+    bwe.set_property("estimated-bitrate", 2_000_000u32);
+
+    let out = Arc::new(Mutex::new(Vec::<(Instant, u8, bool)>::new()));
+    let into = out.clone();
+    let sink = gst::Pad::builder(gst::PadDirection::Sink)
+        .chain_function(move |_, _, buffer| {
+            // SAFETY: reads a plain field; `flags()` would drop the RTP-specific bit.
+            let flags = unsafe { (*buffer.as_ptr()).mini_object.flags };
+            let flagged = flags & gstreamer_rtp::RTPBufferFlags::RETRANSMISSION.bits() != 0;
+            let pt = gstreamer_rtp::RTPBuffer::from_buffer_readable(&buffer)
+                .unwrap()
+                .payload_type();
+            into.lock().unwrap().push((Instant::now(), pt, flagged));
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&rtx.static_pad("sink").unwrap()).unwrap();
+    rtx.static_pad("src")
+        .unwrap()
+        .link(&bwe.static_pad("sink").unwrap())
+        .unwrap();
+    bwe.static_pad("src").unwrap().link(&sink).unwrap();
+    sink.set_active(true).unwrap();
+    src.set_active(true).unwrap();
+    bwe.set_state(gst::State::Playing).unwrap();
+    rtx.set_state(gst::State::Playing).unwrap();
+    src.push_event(gst::event::StreamStart::new("rtx"));
+    src.push_event(gst::event::Caps::new(
+        &gst::Caps::builder("application/x-rtp")
+            .field("media", "video")
+            .field("clock-rate", 90000)
+            .field("encoding-name", "H264")
+            .field("payload", pt as i32)
+            .field("ssrc", ssrc)
+            .build(),
+    ));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+    std::thread::sleep(Duration::from_millis(100));
+
+    for seq in 0..30u16 {
+        let mut buffer = gst::Buffer::new_rtp_with_sizes(1100, 0, 0).unwrap();
+        {
+            let mut rtp =
+                gstreamer_rtp::RTPBuffer::from_buffer_writable(buffer.get_mut().unwrap()).unwrap();
+            rtp.set_payload_type(pt);
+            rtp.set_seq(seq);
+            rtp.set_ssrc(ssrc);
+        }
+        src.push(buffer).unwrap();
+    }
+    let asked = Instant::now();
+    rtx.static_pad("src")
+        .unwrap()
+        .send_event(gst::event::CustomUpstream::new(
+            gst::Structure::builder("GstRTPRetransmissionRequest")
+                .field("seqnum", 3u32)
+                .field("ssrc", ssrc)
+                .build(),
+        ));
+    std::thread::sleep(Duration::from_millis(200));
+    rtx.set_state(gst::State::Null).unwrap();
+    bwe.set_state(gst::State::Null).unwrap();
+    src.set_active(false).unwrap();
+    sink.set_active(false).unwrap();
+
+    let out = std::mem::take(&mut *out.lock().unwrap());
+    let repairs: Vec<usize> = (0..out.len()).filter(|i| out[*i].1 == rtx_pt).collect();
+    let media_last = (0..out.len()).rfind(|i| out[*i].1 == pt);
+    let [repair] = repairs[..] else {
+        panic!("expected one repair from rtprtxsend, got {}", repairs.len());
+    };
+    let (left, _, flagged) = out[repair];
+    let waited = (left - asked).as_secs_f64() * 1000.0;
+    eprintln!(
+        "pacer-rtx repair at {repair} of {}, last media at {media_last:?}, waited {waited:.2} ms",
+        out.len()
+    );
+    assert!(
+        flagged,
+        "rtprtxsend's repair lacks GST_RTP_BUFFER_FLAG_RETRANSMISSION"
+    );
+    assert!(
+        media_last.is_some_and(|m| repair < m),
+        "the repair left after all the media queued before it"
+    );
+    assert!(
+        waited <= RTX_LIMIT_MS + TIMER_SLACK_MS,
+        "the repair waited {waited:.1} ms, over {RTX_LIMIT_MS:.1} ms"
+    );
 }
