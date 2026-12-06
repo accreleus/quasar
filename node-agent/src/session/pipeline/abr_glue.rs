@@ -482,14 +482,17 @@ fn keyed(encoder: EncoderChoice) -> bool {
     !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
-/// `webtransport::Rate::audio_pacing`: every encoder by default, NVENC and VA with their own sender
-/// (#1694); `free` leaves those two the 0.6.4 sender, as 0.6.7 did.
-fn audio_pacing(setting: crate::session::settings::WtAudioPacing, encoder: EncoderChoice) -> bool {
-    use crate::session::settings::WtAudioPacing::{Free, Off, On};
-    match setting {
-        On => true,
-        Free => !keyed(encoder),
-        Off => false,
+/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request and
+/// under `smooth` (#1694): `protective`'s window loop ignores the queue bound the drain needs.
+fn audio_pacing(
+    setting: crate::session::settings::WtAudioPacing,
+    encoder: EncoderChoice,
+    mode: AbrMode,
+) -> bool {
+    use crate::session::settings::WtAudioPacing::{Keyed, Off};
+    match keyed(encoder) {
+        true => setting == Keyed && mode == AbrMode::Smooth,
+        false => setting != Off,
     }
 }
 
@@ -1699,7 +1702,11 @@ fn feedback_abr_armed(
                 f64::from(setpoint_loop.governor.lock().unwrap().setpoint_kbps())
             }),
             capacity: crate::session::settings::wt_capacity(),
-            audio_pacing: audio_pacing(crate::session::settings::wt_audio_pacing(), cfg.encoder),
+            audio_pacing: audio_pacing(
+                crate::session::settings::wt_audio_pacing(),
+                cfg.encoder,
+                mode,
+            ),
             keyed: keyed(cfg.encoder),
             retargets: mode != AbrMode::Off,
             // Each client starts afresh: it takes the encoder over (a WebRTC peer that started
@@ -2744,8 +2751,7 @@ mod tests {
     }
 
     /// #1694: the setpoint follows a standing queue down only where a bitrate write is free; on NVENC
-    /// and VA each costs a keyframe (`report_write_gap`). The default paces all four, NVENC and VA
-    /// with their own sender (0.6.7's default left those two unpaced: this fails on it).
+    /// and VA each costs a keyframe (`report_write_gap`).
     #[test]
     fn only_nvenc_and_va_are_keyed() {
         for (encoder, want) in [
@@ -2757,18 +2763,22 @@ mod tests {
             assert_eq!(keyed(encoder), want, "{encoder:?}");
             use crate::session::settings::{
                 parse_wt_audio_pacing,
-                WtAudioPacing::{Free, Off},
+                WtAudioPacing::{Keyed, Off},
             };
-            assert!(
-                audio_pacing(parse_wt_audio_pacing(None), encoder),
+            let (default, smooth) = (parse_wt_audio_pacing(None), AbrMode::Smooth);
+            assert_eq!(
+                audio_pacing(default, encoder, smooth),
+                !want,
                 "{encoder:?}: the default"
             );
-            assert_eq!(
-                audio_pacing(Free, encoder),
-                !want,
-                "{encoder:?}: 0.6.7's default"
+            assert!(
+                audio_pacing(Keyed, encoder, smooth),
+                "{encoder:?}: opted in"
             );
-            assert!(!audio_pacing(Off, encoder), "{encoder:?}: off");
+            assert!(!audio_pacing(Off, encoder, smooth), "{encoder:?}: off");
+            // `protective` keeps the 0.6.4 sender on NVENC and VA, opted in or not.
+            let protective = audio_pacing(Keyed, encoder, AbrMode::Protective);
+            assert_eq!(protective, !want, "{encoder:?}: protective");
         }
     }
 

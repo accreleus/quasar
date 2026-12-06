@@ -275,6 +275,7 @@ impl<'a> Control<'a> {
         }
         self.estimator
             .set_sender(self.rate.audio_pacing && (keyed || !self.rate.keyed), keyed);
+        self.estimator.encoder_restarted();
     }
 
     fn feedback(&mut self, message: &Value, path: congestion::QuicPath, now: std::time::Instant) {
@@ -310,6 +311,9 @@ impl<'a> Control<'a> {
         }
         if let Some(kbps) = estimate.map(|k| self.estimator.hold(k)) {
             self.feed(kbps, true);
+            // What the encoder was just asked for: a drain that ended on this report holds the window
+            // at it, not at the rate before the write.
+            self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
             // QUIC's loss response is given up only while the estimate drives the encoder
             // from live feedback.
             if self.rate.retargets && self.gone.get().is_none() {
