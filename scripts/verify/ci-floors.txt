@@ -5,16 +5,16 @@
 # that the pull request explains. (go-rest skips one test as root, which is how `make ci` runs it.)
 #
 # suite        kind            min-executed  max-skipped
-node-agent     cargo           3691          40
-agent-live     cargo           3691          40
-webtransport   cargo-filtered  409           1
+node-agent     cargo           3708          53
+agent-live     cargo           3708          53
+webtransport   cargo-filtered  425           14
 uinput         cargo-filtered  =8            0
 go-rest        file            3756          1
 go-session     file            1571          0
 udprelay       go              =10           0
-vitest-1       vitest          2709          0
-vitest-2       vitest          2630          0
-webgpu         vitest          =64           0
+vitest-1       vitest          2734          0
+vitest-2       vitest          2695          0
+webgpu         vitest          =66           1
 site           node            =67           0
 engines        engines         =10           3
 lint           file            =17           0

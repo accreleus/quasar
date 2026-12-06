@@ -25,7 +25,7 @@ own; the two do not move together, and that is deliberate.
 ## Unreleased
 
 ### Changed
-- **Dev tooling:** `make ci` runs everything CI runs for the areas a change touches and counts the tests it executed. A suite that runs no tests, fewer than its floor or skips more than its ceiling (`scripts/verify/ci-floors.txt`) now fails, in CI too. `make preflight` calls it, and `make hooks` (also part of `make init`) installs pre-commit and pre-push hooks for every worktree of a clone.
+- **Dev tooling:** `make ci` runs the gates CI runs on a pull request for the areas a change touches, and counts the tests each executed. A suite that runs no tests, fewer than its floor or skips more than its ceiling (`scripts/verify/ci-floors.txt`) now fails, in CI too. `make preflight` calls it, and `make hooks` (also part of `make init`) installs pre-commit and pre-push hooks for every worktree of a clone.
 
 ## 0.6.7 — 2026-12-06
 
