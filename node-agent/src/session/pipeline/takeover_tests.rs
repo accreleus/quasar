@@ -3875,5 +3875,7 @@ mod audio_opening;
 mod fake_transport;
 /// #1134: packets shrink live on a path that drops the full-size ones.
 mod mtu_shrink;
+/// #1715: rtpgccbwe pacer headroom and active pacing under capped budget_offset.
+mod pacer_queue;
 /// #1131: every RTP packet fits `QUASAR_RTP_MTU`.
 mod rtp_mtu;

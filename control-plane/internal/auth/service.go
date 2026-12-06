@@ -326,7 +326,8 @@ func (s *Service) Authenticate(ctx context.Context, plaintextToken string) (User
 	if plaintextToken == "" {
 		return User{}, "", ErrUserNotFound
 	}
-	return s.store.authenticate(ctx, hashToken(plaintextToken))
+	u, f, err := s.store.authenticate(ctx, hashToken(plaintextToken))
+	return u, f.deviceID, err
 }
 
 // Logout revokes a bearer token. Idempotent and never errors on an unknown or
@@ -374,12 +375,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentPassword, n
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	if err := s.store.updatePasswordHash(ctx, userID, creds.passwordHash, hash); err != nil {
-		return err
-	}
-	// Revoke all active tokens so every device must re-authenticate with the new
-	// password. This is the correct security posture for a password change.
-	return s.store.revokeAllUserTokens(ctx, userID)
+	// Revokes every token too, so every device must re-authenticate.
+	return s.store.rotatePassword(ctx, userID, creds.passwordHash, hash)
 }
 
 // ListUsers returns all users paginated. Admin use only (enforced at the handler level).

@@ -22,6 +22,7 @@ type ctxKey int
 const (
 	userCtxKey ctxKey = iota
 	deviceCtxKey
+	tokenCtxKey
 )
 
 // Role values mirror the schema.md users.role CHECK constraint. Authorization is
@@ -51,6 +52,18 @@ type Handler struct {
 
 	// auditor records the admin user-management mutations; nil in tests.
 	auditor audit.Recorder
+
+	// Device sign-in (amendment 102): publicBaseURL is PUBLIC_BASE_URL; the
+	// limiters are control-api.md §Device sign-in "Rate limits".
+	publicBaseURL    string
+	deviceStart      *loginLimiter
+	devicePollMiss   *loginLimiter
+	deviceUserCodeKO *ratelimit.FailureLimiter
+
+	// Reverse QR sign-in (amendment 103): control-api.md §Reverse QR sign-in "Rate limits".
+	pairingStart *loginLimiter
+	pairingPoll  *loginLimiter
+	redeemMiss   *loginLimiter
 }
 
 // NewHandler builds the auth HTTP handler.
@@ -62,6 +75,14 @@ func NewHandler(svc *Service, auditors ...audit.Recorder) *Handler {
 		limiter:   newLoginLimiter(10, 5*time.Second),
 		plaintext: ratelimit.NewFailureLimiter(10, time.Minute, 4096),
 		log:       slog.Default(),
+
+		deviceStart:      newLoginLimiter(5, deviceStartRefill),
+		devicePollMiss:   newLoginLimiter(10, devicePollMissRefill),
+		deviceUserCodeKO: ratelimit.NewFailureLimiter(5, deviceUserCodeWindow, 4096),
+
+		pairingStart: newLoginLimiter(5, pairingStartRefill),
+		pairingPoll:  newLoginLimiter(120, pairingPollRefill),
+		redeemMiss:   newLoginLimiter(10, redeemMissRefill),
 	}
 	if len(auditors) > 0 {
 		h.auditor = auditors[0]
@@ -141,6 +162,23 @@ func (h *Handler) Register(mux httpx.Router) {
 	// class; operator-requested): hard-delete an account. Terminal session
 	// history cascades; active sessions / last admin / self are refused.
 	mux.Handle("DELETE /v1/users/{id}", admin(http.HandlerFunc(h.handleDeleteUser)))
+
+	// Device sign-in (amendment 102): start and poll are public, by design.
+	mux.HandleFunc("POST /v1/auth/device/start", h.handleDeviceStart)
+	mux.HandleFunc("POST /v1/auth/device/token", h.handleDeviceToken)
+	fresh := func(next http.HandlerFunc) http.Handler { return h.RequireAuth(h.requireFreshSession(next)) }
+	mux.Handle("POST /v1/auth/device/lookup", fresh(h.handleDeviceLookup))
+	mux.Handle("POST /v1/auth/device/approve", fresh(h.handleDeviceApprove))
+	mux.Handle("POST /v1/auth/device/deny", fresh(h.handleDeviceDeny))
+
+	// Reverse QR sign-in (amendment 103): start needs a fresh session; the other four
+	// accept only the starting token (the store answers 404 to any other). Redeem is public.
+	mux.Handle("POST /v1/auth/device/pairings", fresh(h.handlePairingStart))
+	mux.Handle("GET /v1/auth/device/pairings/{id}", h.RequireAuth(http.HandlerFunc(h.handlePairingGet)))
+	mux.Handle("POST /v1/auth/device/pairings/{id}/refresh", h.RequireAuth(http.HandlerFunc(h.handlePairingRefresh)))
+	mux.Handle("POST /v1/auth/device/pairings/{id}/approve", h.RequireAuth(http.HandlerFunc(h.handlePairingApprove)))
+	mux.Handle("POST /v1/auth/device/pairings/{id}/deny", h.RequireAuth(http.HandlerFunc(h.handlePairingDeny)))
+	mux.HandleFunc("POST /v1/auth/device/redeem", h.handleDeviceRedeem)
 }
 
 // --- DTOs (exact shapes from control-api.md) ---------------------------------
@@ -290,6 +328,10 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "authentication required")
 		return
+	}
+	// Served shapes keep the real role, effective role aside.
+	if f, ok := r.Context().Value(tokenCtxKey).(tokenFacts); ok {
+		user.Role = f.realRole
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": toFull(user)})
 }
@@ -496,7 +538,7 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 			httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "missing bearer token")
 			return
 		}
-		user, deviceID, err := h.svc.Authenticate(r.Context(), token)
+		user, facts, err := h.svc.store.authenticate(r.Context(), hashToken(token))
 		if err != nil {
 			httpx.WriteError(w, http.StatusUnauthorized, httpx.CodeUnauthorized, "invalid or expired token")
 			return
@@ -510,7 +552,8 @@ func (h *Handler) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), userCtxKey, user)
-		ctx = context.WithValue(ctx, deviceCtxKey, deviceID)
+		ctx = context.WithValue(ctx, deviceCtxKey, facts.deviceID)
+		ctx = context.WithValue(ctx, tokenCtxKey, facts)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

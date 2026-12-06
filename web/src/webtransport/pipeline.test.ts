@@ -23,11 +23,14 @@ import {
   GPU_REQUEST_TIMEOUT_MS,
   presentGeometry,
   shouldUpscaleSharpen,
+  SHARPEN_BEHIND_S,
+  SHARPEN_WINDOW_S,
   SizeFade,
   upscaleSharpenStrength,
   UPSCALE_SHARPEN_FULL_SCALE,
 } from "./presenter";
 import { avcC, bytes, FakeChunk, FakeDecoder, fakeFrame, flush, packetize, repairOf, type FakeFrame, type UnitSpec } from "./testSupport";
+import type { ClientHealth } from "../webrtc/clientHealth";
 
 beforeEach(() => {
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
@@ -655,7 +658,7 @@ describe("DecodeStage", () => {
     data: bytes(8, frameSeq),
   });
 
-  function stage(opts: { now?: () => number; refuseConfigure?: boolean } = {}) {
+  function stage(opts: { now?: () => number; refuseConfigure?: boolean; isConfigSupported?: (c: VideoDecoderConfig) => Promise<VideoDecoderSupport> } = {}) {
     const decoders: FakeDecoder[] = [];
     const frames: FakeFrame[] = [];
     const keyframes: string[] = [];
@@ -672,7 +675,7 @@ describe("DecodeStage", () => {
         decoders.push(d);
         return d as unknown as VideoDecoder;
       },
-      isConfigSupported: async (c) => ({ supported: true, config: c }),
+      isConfigSupported: opts.isConfigSupported ?? (async (c) => ({ supported: true, config: c })),
       now: opts.now ?? (() => 0),
     });
     return { s, decoders, frames, keyframes, fatal, errorTotals };
@@ -1010,6 +1013,33 @@ describe("DecodeStage", () => {
     warn.mockRestore();
   });
 
+  it.each(["is answered unsupported", "is refused by configure()"])(
+    "does not end the session when a configure still in flight at leave() %s (#1702)",
+    async (how) => {
+      let answer = (_supported: boolean) => {};
+      const { s, decoders, fatal, errorTotals } = stage({
+        isConfigSupported: (c) => new Promise((done) => (answer = (supported) => done({ supported, config: c }))),
+      });
+      s.config(config(0));
+      answer(true);
+      await flush();
+      s.config(config(1)); // still checking when PyroWave takes the picture
+      s.leave();
+      decoders[0].refuseConfigure = true;
+      answer(how === "is answered unsupported" ? false : true);
+      await flush();
+      expect(fatal).toEqual([]);
+      expect(errorTotals).toEqual([]); // no decoder failed (amendment 100)
+      expect(decoders[0].configs).toHaveLength(1);
+      expect(decoders[0].state).toBe("closed"); // the void configure does not leak its decoder
+      s.config(config(2)); // the picture comes back
+      answer(true);
+      await flush();
+      s.unit(unit(2, 2, true));
+      expect(decoders[1].chunks.map((c) => c.type)).toEqual(["key"]);
+    },
+  );
+
   it(`goes terminal after ${MAX_DECODER_RESTARTS} failures in a row`, async () => {
     const { s, decoders, fatal } = stage();
     s.config(config(0));
@@ -1061,6 +1091,8 @@ describe("createWebGpuPresenter", () => {
       queue: {
         submit: () => calls.push("submit"),
         copyExternalImageToTexture: () => calls.push("copy"),
+        // Done at once, unless a test models a slower GPU.
+        onSubmittedWorkDone: (): Promise<void> => Promise.resolve(),
         writeBuffer: (_b: unknown, _o: number, d: Float32Array) => void crops.push([...d]),
       },
       createBuffer: () => ({}),
@@ -1116,7 +1148,7 @@ describe("createWebGpuPresenter", () => {
       dataset: {} as Record<string, string>,
       getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
     } as unknown as HTMLCanvasElement;
-    return { calls, canvas, deviceDestroyed, lose, viewports, crops, samplers, drawn, blends, constants, textures, bindings, uncaptured: (message: string) => listeners.uncapturederror({ error: { message } }) };
+    return { device, calls, canvas, deviceDestroyed, lose, viewports, crops, samplers, drawn, blends, constants, textures, bindings, uncaptured: (message: string) => listeners.uncapturederror({ error: { message } }) };
   }
 
   it("falls back to copying each frame once an import fails, and closes every frame", async () => {
@@ -1323,19 +1355,139 @@ describe("createWebGpuPresenter", () => {
     });
 
     it("scales the strength with the upscale factor instead of fixing it", async () => {
-      // The texel uniform's z is the weight of (bicubic - bilinear): 2 is the full pass (#1377).
-      const z = async (cw: number, ch: number) => {
+      // The texel uniform's z is the pass's gain: 1 at full strength, 2 for the old pass (#1377).
+      const z = async (cw: number, ch: number, oldSharpen = false) => {
         const g = fakeGpu(false);
         g.canvas.width = cw;
         g.canvas.height = ch;
-        const p = (await createWebGpuPresenter(g.canvas, () => {}))!;
+        const p = (await createWebGpuPresenter(g.canvas, () => {}, { oldSharpen }))!;
         p.present(frame(1280, 720) as unknown as VideoFrame);
         return g.crops[1][2];
       };
-      expect(await z(1344, 756)).toBeCloseTo(2 * upscaleSharpenStrength(1.05), 5);
-      expect(await z(1600, 900)).toBeCloseTo(1, 5);
-      expect(await z(1920, 1080)).toBeCloseTo(2, 5);
-      expect(await z(2560, 1440)).toBeCloseTo(2, 5);
+      expect(await z(1344, 756)).toBeCloseTo(upscaleSharpenStrength(1.05), 5);
+      expect(await z(1600, 900)).toBeCloseTo(0.5, 5);
+      expect(await z(1920, 1080)).toBeCloseTo(1, 5);
+      expect(await z(2560, 1440)).toBeCloseTo(1, 5);
+      expect(await z(1920, 1080, true)).toBeCloseTo(2, 5);
+    });
+
+    // #1449: only a GPU behind the frames it is given loses the pass.
+    describe("turning itself off when the GPU falls behind", () => {
+      /** A real presenter over a GPU that takes `gpuMs` per submit, one at a time, on a simulated clock. */
+      const session = async (opts: { fps: number; gpuMs: number; off?: boolean; oldSharpen?: boolean }) => {
+        let now = 0;
+        vi.spyOn(performance, "now").mockImplementation(() => now);
+        const g = fakeGpu(false);
+        let free = 0;
+        const running: { at: number; done: () => void }[] = [];
+        g.device.queue.onSubmittedWorkDone = () =>
+          new Promise<void>((done) => {
+            free = Math.max(free, now) + opts.gpuMs;
+            running.push({ at: free, done });
+          });
+        if (opts.off) g.canvas.dataset.upscaleSharpen = "off";
+        const p = (await createWebGpuPresenter(g.canvas, () => {}, { oldSharpen: opts.oldSharpen }))!;
+        p.setFps?.(opts.fps);
+        const advance = async (to: number) => {
+          while (running.length > 0 && running[0].at <= to) {
+            const next = running.shift()!;
+            now = next.at;
+            next.done();
+            await Promise.resolve();
+          }
+          now = to;
+        };
+        let second = 1;
+        let arrival = 0;
+        /** Frames `gaps` apart (repeating), closing a window each second with `health`. */
+        const play = async (seconds: number, gaps: number[], health: ClientHealth) => {
+          const end = second + seconds;
+          for (let i = 0; second < end; i++) {
+            arrival += gaps[i % gaps.length];
+            while (second < end && arrival >= second * 1000) {
+              await advance(second++ * 1000);
+              p.clientHealth!(health);
+            }
+            await advance(Math.max(now, arrival));
+            p.present(frame(1280, 720) as unknown as VideoFrame);
+          }
+        };
+        const sharpens = () => {
+          p.present(frame(1280, 720) as unknown as VideoFrame);
+          return g.drawn.at(-1)!.includes(SHARPEN);
+        };
+        return { ...g, p, play, sharpens };
+      };
+
+      /** `fps` on time. */
+      const steady = (fps: number) => [1000 / fps];
+      /** A game at about 12 fps on a 60 fps stream, in the clumps the lab saw (18 ms, then 217 ms). */
+      const slowGame = [18, 18, 217];
+      const uneven = [0, 0, 0, 0, 0, 0, 200, 8, 500, 2, 2, 16];
+      /** 120 fps with a 600 ms network stall each second, its frames then arriving 2 ms apart. */
+      const stalls = [600, ...Array<number>(39).fill(2), ...Array<number>(39).fill(1000 / 120)];
+
+      // The class is what the browser reports in each case; none of it says the GPU is behind.
+      it.each([
+        { name: "a 12 fps source", fps: 60, gpuMs: 4, gaps: slowGame },
+        { name: "an uneven source", fps: 120, gpuMs: 6, gaps: uneven },
+        { name: "network stalls and the bursts after them", fps: 120, gpuMs: 4, gaps: stalls },
+        { name: "a GPU just keeping up with 120 fps", fps: 120, gpuMs: 8, gaps: steady(120) },
+      ])("keeps the pass through $name", async ({ fps, gpuMs, gaps }) => {
+        const s = await session({ fps, gpuMs });
+        await s.play(30, gaps, "presentation_degrading");
+        await s.play(30, gaps, "decode_degrading");
+        expect(s.sharpens()).toBe(true);
+        expect(console.warn).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        { fps: 120, gpuMs: 10 },
+        { fps: 60, gpuMs: 20 },
+      ])("drops it within 10 s when $fps fps arrive on time and each draw takes $gpuMs ms, logging once", async ({ fps, gpuMs }) => {
+        const s = await session({ fps, gpuMs });
+        // "smooth": the class need not notice for the presenter to.
+        await s.play(SHARPEN_WINDOW_S, steady(fps), "smooth");
+        expect(s.sharpens()).toBe(false);
+        expect(s.bindings.at(-1)).toBe(3);
+        expect(s.canvas.dataset.upscaleSharpenDropped).toBe("late_draws");
+        // It stays off.
+        await s.play(SHARPEN_WINDOW_S * 2, steady(1), "smooth");
+        expect(s.sharpens()).toBe(false);
+        expect(console.warn).toHaveBeenCalledTimes(1);
+      });
+
+      it("needs that many late windows, and reports each window's count", async () => {
+        const s = await session({ fps: 120, gpuMs: 12 });
+        await s.play(SHARPEN_BEHIND_S - 1, steady(120), "smooth");
+        expect(s.canvas.dataset.upscaleSharpenLate).toMatch(/^1\d\d\/1\d\d$/);
+        expect(s.sharpens()).toBe(true);
+      });
+
+      it("does not count a hidden tab's windows", async () => {
+        const s = await session({ fps: 120, gpuMs: 12 });
+        await s.play(SHARPEN_WINDOW_S, steady(120), "backgrounded_or_hidden");
+        expect(s.sharpens()).toBe(true);
+      });
+
+      it("does not count windows the pass did not draw in", async () => {
+        const s = await session({ fps: 120, gpuMs: 12, off: true });
+        await s.play(SHARPEN_WINDOW_S, steady(120), "smooth");
+        delete s.canvas.dataset.upscaleSharpen;
+        expect(s.sharpens()).toBe(true);
+        expect(console.warn).not.toHaveBeenCalled();
+      });
+
+      it("draws the old pass behind the lab switch, and never drops it", async () => {
+        const s = await session({ fps: 120, gpuMs: 12, oldSharpen: true });
+        await s.play(SHARPEN_WINDOW_S, steady(120), "decode_degrading");
+        expect(s.sharpens()).toBe(true);
+        // Catmull-Rom's merged middle weight: only the old pass has it.
+        expect(s.drawn.at(-1)).toContain("w12");
+        const now = await session({ fps: 120, gpuMs: 1 });
+        now.sharpens();
+        expect(now.drawn.at(-1)).not.toContain("w12");
+      });
     });
   });
 
