@@ -34,17 +34,18 @@ const after = (a: number, b: number) => {
  *  read by every rule (#1622). A gap that fits the baseline open-time rate (the 0.6.6 rule) is
  *  immediately `reorder` (`fromOpen: true`), measures lateness into both windows at once, and is
  *  held by the baseline window (`baseWin`) so it matches 0.6.6 identically (neither shorter nor
- *  longer). A wider gap after a silence over the longest hold is immediately `outage`; otherwise
- *  it starts `pending`, buffers fills in `late` (one histogram over the reorder buckets), and is
- *  judged once when a message first reaches it against that interval's own rate — rescuing a
- *  reordered keyframe burst and widening `allWin` from its own fills without a stale previous rate
- *  masking a real outage. A gap that loses a range (aged or evicted) becomes an outage. */
+ *  longer). A wider gap while `perMs === 0` (cold start or drained rate) or after a silence over
+ *  the longest hold is immediately `outage`; otherwise it starts `pending`, buffers fills in `late`
+ *  (one histogram over the reorder buckets), and is judged once when a message first reaches it by
+ *  comparing its initial `width` against that interval's own rate — rescuing a reordered keyframe
+ *  burst and widening `allWin` from its own fills without a stale previous rate masking a real
+ *  outage. A gap that loses a range (aged or evicted) becomes an outage. */
 interface Gap {
   at: number;
   state: "pending" | "reorder" | "outage";
   fromOpen: boolean;
   late: number[] | null;
-  missing: number;
+  width: number;
   ranges: number;
 }
 
@@ -171,12 +172,13 @@ export class FeedbackRecorder {
       if (this.highest !== null && width > 0) {
         // First check the open-time baseline rate (0.6.6): if the gap already fits it, classify
         // as reorder immediately so an intervening sparse tick or holdback shift can never turn it
-        // into false loss. Otherwise, a silence over the longest hold means the rate was 0 (an
-        // outage even if a keyframe follows); else defer to the message that first reaches it.
+        // into false loss. Otherwise, no rescue while `perMs === 0` (cold start or drained rate)
+        // or after a silence over the longest hold (both follow 0.6.6 as an outage); else defer to
+        // the message that first reaches it.
         const cap = Math.min(MAX_REORDER_MS, this.capMs());
         const fromOpen = width <= this.perMs * cap;
-        const state: Gap["state"] = fromOpen ? "reorder" : quietMs > cap ? "outage" : "pending";
-        const gap: Gap = { at, state, fromOpen, late: null, missing: width, ranges: 1 };
+        const state: Gap["state"] = fromOpen ? "reorder" : this.perMs === 0 || quietMs > cap ? "outage" : "pending";
+        const gap: Gap = { at, state, fromOpen, late: null, width, ranges: 1 };
         this.gaps.push({ from: (this.highest + 1) >>> 0, to: pktSeq, gap });
         this.drop(this.gaps.length - MAX_GAPS);
       }
@@ -194,7 +196,6 @@ export class FeedbackRecorder {
     const m = this.gaps[lo - 1];
     if (!m || ((pktSeq - m.from) >>> 0) >= ((m.to - m.from) >>> 0)) return;
     const gap = m.gap;
-    gap.missing--;
     const bucket = Math.min(Math.floor((at - gap.at) / BUCKET_MS), this.bucketCount - 1);
     if (gap.state === "reorder") this.measure(bucket, 1, at, gap.fromOpen);
     else if (gap.state === "pending") (gap.late ??= new Array<number>(this.bucketCount).fill(0))[bucket]++;
@@ -310,7 +311,7 @@ export class FeedbackRecorder {
     // In order, up to the first held: a gap behind it waits to be judged until a message reaches it.
     const held = this.gaps.find((m) => {
       if (!after(end, m.from) || !after(m.to, first)) return false;
-      this.judge(m.gap, m.gap.missing > widest, now);
+      this.judge(m.gap, m.gap.width > widest, now);
       if (m.gap.state !== "reorder") return false;
       const open = m.gap.fromOpen ? baseOpen : now - HOLD_BACK_MS - this.reorderMs(now);
       return m.gap.at > open;

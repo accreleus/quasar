@@ -3,10 +3,17 @@
 // Invariants tested:
 // - I1 (no new false loss): on every generated trace, every pkt_seq reported lost by the new
 //   recorder is also reported lost by develop's recorder (lost(new) ⊆ lost(develop)).
-// - I2 (no slower real outage): a gap that never fills and is NOT rescued by a current-interval
-//   burst (blackouts with quietMs > cap, or outages wider than both open-time and current rates)
-//   is reported lost by the new recorder no later than develop reports it (at most the message
-//   that first reaches it when an earlier rescued burst is held in front of it).
+// - I2 (no slower real outage, asserted for EVERY never-arriving pkt_seq that develop reports lost
+//   across all traces including dynamic-cap traces, with 0 unreported):
+//   Each such pkt_seq belongs to a gap opened when a later arrival passed it, and falls into one of
+//   four exhaustive classes:
+//   1. `fromOpen`: fits the open-time rate (the 0.6.6 rule) -> reported <= reachedAt.
+//   2. `blackout`: wider than open-time rate after silence > cap -> reported <= reachedAt.
+//   3. `judgedOutage`: wider than open-time rate, not after a blackout, not rescued (perMs === 0,
+//      expired before judged, or initial width > widest at judgement) -> reported <= reachedAt.
+//   4. `rescued`: wider than open-time rate, not after a blackout, rescued by the current
+//      interval's rate (!fromOpen && !blackout && rescued) -> reported <= gapOpen + reorderMs +
+//      HOLD_BACK_MS + one tick (or reachedAt if an earlier held gap delayed reaching it).
 // - I2 vs I3 conflict: any causal recorder that fixes #1622 (I3) MUST hold a burst gap at the
 //   tick where develop reports it lost; deleting the remaining arrivals after that tick gives a
 //   prefix-identical trace where those never-filling packets wait up to reorderMs (<= 150 ms).
@@ -69,7 +76,7 @@ interface RunResult {
   msgs: (FeedbackMessage & { at: number })[];
   /** Map from `pkt_seq` reported lost to the tick timestamp when it was reported. */
   lostAt: Map<number, number>;
-  /** Map from tick index to `reorderMs(tick)` read just before `take(tick)`. */
+  /** Map from tick index to `reorderMs(tick)` read just after `take(tick)`. */
   reorderTrace: number[];
 }
 
@@ -92,8 +99,8 @@ function runTrace(
     for (; i < arrivals.length && arrivals[i][0] <= t; i++) {
       rec.record(dgram(arrivals[i][1]), arrivals[i][0]);
     }
-    reorderTrace.push(rec.reorderMs(t));
     const m = rec.take(t);
+    reorderTrace.push(rec.reorderMs(t));
     if (m) {
       msgs.push({ ...m, at: t });
       if (m.lost > 0) for (const s of lostSeqs(m)) lostAt.set(s, t);
@@ -102,13 +109,24 @@ function runTrace(
   return { msgs, lostAt, reorderTrace };
 }
 
+const MAX_COUNT = 8192;
+
+/** Serial-number comparison: is `a` strictly after `b` in u32 arithmetic? */
+const after = (a: number, b: number) => {
+  const d = (a - b) >>> 0;
+  return d !== 0 && d < 0x8000_0000;
+};
+
+/** Serial-number comparison: is `cursor` at or past `target`? */
+const atOrPast = (cursor: number | null, target: number) =>
+  cursor !== null && (cursor === target || (((cursor - target) >>> 0) < 0x8000_0000));
+
 interface GeneratedTrace {
   arrivals: [number, number][];
   arrivalMap: Map<number, number>;
   ticks: number[];
+  tickInterval: number;
   capSeries: number[];
-  /** True blackouts: contiguous dropped ranges whose send span exceeds the max hold. */
-  blackouts: { from: number; to: number; dur: number; maxCap: number }[];
   desc: string;
 }
 
@@ -122,7 +140,6 @@ function generateTrace(rand: () => number, idx: number): GeneratedTrace {
   const segments = 3 + Math.floor(rand() * 6);
 
   const sent: { seq: number; sentAt: number; dropped: boolean; delay: number }[] = [];
-  const blackouts: GeneratedTrace["blackouts"] = [];
   let t = 0;
   let seq = startSeq;
   const parts: string[] = [];
@@ -166,12 +183,10 @@ function generateTrace(rand: () => number, idx: number): GeneratedTrace {
       // Real outage: contiguous drop of 10..190 datagrams over 20..350 ms.
       const n = 10 + Math.floor(rand() * 190);
       const dur = 20 + rand() * 330;
-      const from = seq >>> 0;
       for (let i = 0; i < n; i++) {
         sent.push({ seq: seq >>> 0, sentAt: t + (i / n) * dur, dropped: true, delay: 0 });
         seq = (seq + 1) >>> 0;
       }
-      blackouts.push({ from, to: seq >>> 0, dur, maxCap: Math.max(0, baseCap) });
       t += dur;
       parts.push(`outage(${n},${dur.toFixed(0)}ms)`);
     } else {
@@ -215,8 +230,8 @@ function generateTrace(rand: () => number, idx: number): GeneratedTrace {
     arrivals,
     arrivalMap,
     ticks,
+    tickInterval,
     capSeries,
-    blackouts: dynamicCap ? [] : blackouts,
     desc: `trace#${idx} cap=${baseCap}${dynamicCap ? "(dyn)" : ""} span=${reorderSpan} tick=${tickInterval} [${parts.join(" -> ")}]`,
   };
 }
@@ -238,11 +253,74 @@ function warmup150MsWindow(): { arrivals: [number, number][]; seq: number } {
   return { arrivals, seq };
 }
 
+interface GapRecord {
+  from: number;
+  to: number;
+  width: number;
+  at: number;
+  openCap: number;
+  openPerMs: number;
+  quietMs: number;
+  fromOpen: boolean;
+  blackout: boolean;
+}
+
+/** Reconstruct every gap opened by `tr.arrivals` alongside develop's open-time rate (`perMs`). */
+function reconstructGaps(tr: GeneratedTrace, devMsgs: (FeedbackMessage & { at: number })[]): GapRecord[] {
+  const gaps: GapRecord[] = [];
+  let highest: number | null = null;
+  let lastAt: number | null = null;
+  let devPerMs = 0;
+  let devLastTake = 0;
+  let devReceived = 0;
+  let devMi = 0;
+  let ai = 0;
+
+  for (let ti = 0; ti < tr.ticks.length; ti++) {
+    const t = tr.ticks[ti];
+    const openCap = Math.min(MAX_REORDER_MS, tr.capSeries[ti]);
+    for (; ai < tr.arrivals.length && tr.arrivals[ai][0] <= t; ai++) {
+      const [at, seq] = tr.arrivals[ai];
+      const quietMs = at - (lastAt ?? at);
+      lastAt = at;
+      if (highest === null || after(seq, highest)) {
+        const width = (seq - (highest ?? seq) - 1) >>> 0;
+        if (highest !== null && width > 0) {
+          const fromOpen = width <= devPerMs * openCap;
+          const blackout = !fromOpen && quietMs > openCap;
+          gaps.push({
+            from: (highest + 1) >>> 0,
+            to: seq,
+            width,
+            at,
+            openCap,
+            openPerMs: devPerMs,
+            quietMs,
+            fromOpen,
+            blackout,
+          });
+        }
+        highest = seq;
+      }
+      devReceived++;
+    }
+    if (devMi < devMsgs.length && devMsgs[devMi].at === t) {
+      const interval = Math.max(t - devLastTake, 1);
+      devPerMs = devReceived / interval;
+      devLastTake = t;
+      devReceived = 0;
+      devMi++;
+    }
+  }
+  return gaps;
+}
+
 describe("FeedbackRecorder differential invariants vs 0.6.6 develop (#1622)", () => {
-  it(`I1 (no new false loss) & I2 (no slower real outage) across ${TRACE_COUNT} seeded traces (seed=0x${SEED.toString(16)})`, () => {
+  it(`I1 (no new false loss) & I2 (every never-arriving loss classified and bounded) across ${TRACE_COUNT} seeded traces (seed=0x${SEED.toString(16)})`, () => {
     const rand = mulberry32(SEED);
     const i1Violations: string[] = [];
     const i2Violations: string[] = [];
+    const i2Counts = { fromOpen: 0, blackout: 0, judgedOutage: 0, rescued: 0, unreported: 0 };
 
     for (let idx = 0; idx < TRACE_COUNT; idx++) {
       const tr = generateTrace(rand, idx);
@@ -260,49 +338,160 @@ describe("FeedbackRecorder differential invariants vs 0.6.6 develop (#1622)", ()
         }
       }
 
-      // I2: every blackout (actual arrival silence > cap) is reported no later than the first
-      // tick >= devAt at which `cur` reaches `b.from` (zero hold on the blackout itself).
-      for (const b of tr.blackouts) {
-        if (b.dur <= b.maxCap + HOLD_BACK_MS) continue;
-        // Find the actual silence before the first post-blackout arrival; only a true silence > cap
-        // guarantees no pre-blackout reordered packets arrived during the blackout.
-        const firstAfterIdx = tr.arrivals.findIndex(([, s]) => s === b.to || (((s - b.to) >>> 0) < 0x8000_0000));
-        if (firstAfterIdx <= 0) continue;
-        const quietMs = tr.arrivals[firstAfterIdx][0] - tr.arrivals[firstAfterIdx - 1][0];
-        if (quietMs <= b.maxCap) continue;
+      // Precompute per-tick cursor and arrival counts for `cur` so every never-arriving loss
+      // develop reports can be classified and checked independently.
+      const gaps = reconstructGaps(tr, devRes.msgs);
+      const gapBySeq = new Map<number, GapRecord>();
+      for (const g of gaps) {
+        for (let s = g.from; s !== g.to; s = (s + 1) >>> 0) {
+          if (!tr.arrivalMap.has(s)) gapBySeq.set(s, g);
+        }
+      }
 
-        const devAt = devRes.lostAt.get(b.from);
-        const curAt = curRes.lostAt.get(b.from);
-        if (devAt === undefined || curAt === undefined) continue;
-        // The first tick >= devAt where `cur` is no longer blocked by an earlier gap < b.from:
-        // either its cursor was already at >= b.from entering the tick, or the tick's message
-        // advanced its cursor to >= b.from (including stopping right at b.from because it held it).
-        let reachedAt: number | undefined;
+      // Per-tick cursor before/after `cur.take(t)`, plus arrival prefix counts and `cur`'s last
+      // emitted message timestamp entering each tick.
+      const curBefore: (number | null)[] = new Array(tr.ticks.length);
+      const curAfter: (number | null)[] = new Array(tr.ticks.length);
+      const curPrevMsgAt: number[] = new Array(tr.ticks.length);
+      const curPrevMsgArrIdx: number[] = new Array(tr.ticks.length);
+      const arrCountAtTick: number[] = new Array(tr.ticks.length);
+      const maxArrAtTick: number[] = new Array(tr.ticks.length);
+      {
         let mi = 0;
         let curEnd: number | null = null;
-        const atOrPast = (cursor: number | null, target: number) =>
-          cursor !== null && (cursor === target || (((cursor - target) >>> 0) < 0x8000_0000));
-        for (const t of tr.ticks) {
-          const beforeTick = curEnd;
-          while (mi < curRes.msgs.length && curRes.msgs[mi].at <= t) {
+        let lastMsgAt = 0;
+        let lastMsgArrCount = 0;
+        let ai = 0;
+        let lastArrAt = -Infinity;
+        for (let ti = 0; ti < tr.ticks.length; ti++) {
+          const t = tr.ticks[ti];
+          while (ai < tr.arrivals.length && tr.arrivals[ai][0] <= t) {
+            lastArrAt = tr.arrivals[ai][0];
+            ai++;
+          }
+          arrCountAtTick[ti] = ai;
+          maxArrAtTick[ti] = lastArrAt;
+          curBefore[ti] = curEnd;
+          curPrevMsgAt[ti] = lastMsgAt;
+          curPrevMsgArrIdx[ti] = lastMsgArrCount;
+          if (mi < curRes.msgs.length && curRes.msgs[mi].at === t) {
             curEnd = (curRes.msgs[mi].first_pkt_seq + curRes.msgs[mi].count) >>> 0;
+            lastMsgAt = t;
+            lastMsgArrCount = ai;
             mi++;
           }
-          if (t >= devAt && (atOrPast(beforeTick, b.from) || atOrPast(curEnd, b.from))) {
-            reachedAt = t;
+          curAfter[ti] = curEnd;
+        }
+      }
+
+      const lastTick = tr.ticks[tr.ticks.length - 1];
+      let traceFailed = false;
+
+      // I2: check EVERY pkt_seq that develop reports lost and that never arrives, on EVERY trace.
+      for (const [s, devAt] of devRes.lostAt) {
+        if (tr.arrivalMap.has(s)) continue; // arrived late; not a real loss
+
+        const curAt = curRes.lostAt.get(s);
+        // MUST A: a never-arriving loss develop reports must also be reported by `cur`, unless the
+        // trace ends before devAt + MAX_REORDER_MS + one tick.
+        if (curAt === undefined) {
+          i2Counts.unreported++;
+          if (lastTick >= devAt + MAX_REORDER_MS + tr.tickInterval && !traceFailed) {
+            i2Violations.push(`${tr.desc}: seq=${s} unreported by new (devAt=${devAt.toFixed(1)}, lastTick=${lastTick.toFixed(1)})`);
+            traceFailed = true;
+          }
+          continue;
+        }
+
+        const g = gapBySeq.get(s);
+        if (!g) {
+          i2Violations.push(`${tr.desc}: seq=${s} has no reconstructed gap (devAt=${devAt.toFixed(1)})`);
+          traceFailed = true;
+          break;
+        }
+
+        // First tick >= devAt where `cur` reaches `s` (no earlier held gap < g.from and within MAX_COUNT).
+        let reachedTi = -1;
+        for (let ti = 0; ti < tr.ticks.length; ti++) {
+          if (tr.ticks[ti] < devAt) continue;
+          const before = curBefore[ti];
+          const afterCursor = curAfter[ti];
+          const reachedGap = atOrPast(before, g.from) || atOrPast(afterCursor, g.from);
+          const inCount = before === null || ((s - before) >>> 0) < MAX_COUNT || atOrPast(afterCursor, (s + 1) >>> 0);
+          if (reachedGap && inCount) {
+            reachedTi = ti;
             break;
           }
         }
-        const bound = reachedAt ?? devAt;
-        if (curAt > bound) {
-          i2Violations.push(`${tr.desc}: blackout [${b.from},${b.to}) devAt=${devAt.toFixed(1)} curAt=${curAt.toFixed(1)} reachedAt=${bound.toFixed(1)}`);
-          break;
+        const reachedAt = reachedTi >= 0 ? tr.ticks[reachedTi] : devAt;
+
+        // First tick where `cur.take` reaches `g` to judge it (g.at + HOLD_BACK_MS <= t and cursor >= g.from).
+        let judgeTi = -1;
+        for (let ti = 0; ti < tr.ticks.length; ti++) {
+          if (tr.ticks[ti] < g.at + HOLD_BACK_MS) continue;
+          if (atOrPast(curBefore[ti], g.from) || atOrPast(curAfter[ti], g.from)) {
+            judgeTi = ti;
+            break;
+          }
+        }
+
+        // Classify into the four exhaustive I2 classes.
+        let cls: "fromOpen" | "blackout" | "judgedOutage" | "rescued";
+        if (g.fromOpen) {
+          cls = "fromOpen";
+        } else if (g.blackout) {
+          cls = "blackout";
+        } else {
+          // Pending candidate: rescued iff openPerMs > 0, not expired before judgeTi, and initial
+          // width fits the current interval's rate at judgeTi.
+          let rescued = false;
+          if (g.openPerMs > 0 && judgeTi >= 0) {
+            const expired = maxArrAtTick[judgeTi] - g.at > MAX_REORDER_MS;
+            if (!expired) {
+              const interval = Math.max(tr.ticks[judgeTi] - curPrevMsgAt[judgeTi], 1);
+              const received = arrCountAtTick[judgeTi] - curPrevMsgArrIdx[judgeTi];
+              const cap = Math.max(0, Math.min(MAX_REORDER_MS, tr.capSeries[judgeTi]));
+              const widest = (received / interval) * cap;
+              rescued = g.width <= widest;
+            }
+          }
+          cls = rescued ? "rescued" : "judgedOutage";
+        }
+        i2Counts[cls]++;
+
+        if (cls === "rescued") {
+          // Bound: gapOpen + reorderMs + HOLD_BACK_MS + one tick (using reorderMs at the last
+          // holding tick before curAt, or at curAt if reported immediately at judgeTi), or
+          // reachedAt if an earlier held gap delayed reaching it.
+          const curTi = tr.ticks.indexOf(curAt);
+          const holdReorderMs = curTi > 0 && curTi > judgeTi ? curRes.reorderTrace[curTi - 1] : curRes.reorderTrace[curTi];
+          const bound = Math.max(reachedAt, g.at + holdReorderMs + HOLD_BACK_MS + tr.tickInterval);
+          if (curAt > bound + 1e-9 && !traceFailed) {
+            i2Violations.push(
+              `${tr.desc}: rescued seq=${s} [${g.from},${g.to}) w=${g.width} gapOpen=${g.at.toFixed(1)} devAt=${devAt.toFixed(1)} curAt=${curAt.toFixed(1)} bound=${bound.toFixed(1)} (reorderMs=${holdReorderMs}, tick=${tr.tickInterval})`,
+            );
+            traceFailed = true;
+          }
+        } else {
+          // fromOpen, blackout, and judgedOutage stay <= reachedAt (no later than develop).
+          if (curAt > reachedAt + 1e-9 && !traceFailed) {
+            i2Violations.push(
+              `${tr.desc}: ${cls} seq=${s} [${g.from},${g.to}) w=${g.width} gapOpen=${g.at.toFixed(1)} devAt=${devAt.toFixed(1)} curAt=${curAt.toFixed(1)} reachedAt=${reachedAt.toFixed(1)}`,
+            );
+            traceFailed = true;
+          }
         }
       }
     }
 
     expect(i1Violations).toEqual([]);
+    expect(i2Counts.unreported).toBe(0);
     expect(i2Violations).toEqual([]);
+    // Sanity: every class is exercised across the seeded traces.
+    expect(i2Counts.fromOpen).toBeGreaterThan(0);
+    expect(i2Counts.blackout).toBeGreaterThan(0);
+    expect(i2Counts.judgedOutage).toBeGreaterThan(0);
+    expect(i2Counts.rescued).toBeGreaterThan(0);
   });
 
   it("explicitly demonstrates the I2-vs-I3 causality conflict on prefix-identical traces", () => {
