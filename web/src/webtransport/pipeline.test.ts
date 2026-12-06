@@ -1379,9 +1379,11 @@ describe("createWebGpuPresenter", () => {
         vi.spyOn(performance, "now").mockImplementation(() => now);
         const g = fakeGpu(false);
         let free = 0;
+        let waits = 0;
         const running: { at: number; done: () => void }[] = [];
         g.device.queue.onSubmittedWorkDone = () =>
           new Promise<void>((done) => {
+            waits++;
             free = Math.max(free, now) + opts.gpuMs;
             running.push({ at: free, done });
           });
@@ -1416,7 +1418,7 @@ describe("createWebGpuPresenter", () => {
           p.present(frame(1280, 720) as unknown as VideoFrame);
           return g.drawn.at(-1)!.includes(SHARPEN);
         };
-        return { ...g, p, play, sharpens };
+        return { ...g, p, play, sharpens, waits: () => waits };
       };
 
       /** `fps` on time. */
@@ -1468,6 +1470,15 @@ describe("createWebGpuPresenter", () => {
         const s = await session({ fps: 120, gpuMs: 12 });
         await s.play(SHARPEN_WINDOW_S, steady(120), "backgrounded_or_hidden");
         expect(s.sharpens()).toBe(true);
+      });
+
+      it("tracks no submit completions while the pass is not drawn (#1754)", async () => {
+        const s = await session({ fps: 60, gpuMs: 4, off: true });
+        await s.play(3, steady(60), "smooth");
+        expect(s.waits()).toBe(0);
+        delete s.canvas.dataset.upscaleSharpen;
+        s.sharpens();
+        expect(s.waits()).toBe(1);
       });
 
       it("does not count windows the pass did not draw in", async () => {
