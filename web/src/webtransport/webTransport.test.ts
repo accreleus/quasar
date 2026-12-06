@@ -1526,10 +1526,20 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it("never when frames are given up in 2 of 5 seconds (#1446)", async () => {
+    it("falls back once frames are given up in 3 of 10 seconds, never 3 of 5 (#1446: a 20 ms spread at 360p)", async () => {
       const s = await up();
-      // The same loss in every third second: no five seconds hold three damaged.
-      expect(await streamFor(s, 15_000, { swap: true, lose: (ms) => ms % 3_000 >= 1_300 && ms % 3_000 < 1_700 })).toBeGreaterThanOrEqual(15_000);
+      // The same loss in every fourth second: no five seconds hold three damaged, nine do.
+      const ran = await streamFor(s, 20_000, { swap: true, lose: (ms) => ms % 4_000 >= 1_300 && ms % 4_000 < 1_700 });
+      expect(ran).toBeLessThan(20_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: (\d+ late \d+ kf, ){2}\d+ late \d+ kf$/));
+      s.rt.destroy();
+    });
+
+    it("never when frames are given up in 2 of 10 seconds (#1446)", async () => {
+      const s = await up();
+      // The same loss in every sixth second: no ten seconds hold three damaged.
+      expect(await streamFor(s, 25_000, { swap: true, lose: (ms) => ms % 6_000 >= 1_300 && ms % 6_000 < 1_700 })).toBeGreaterThanOrEqual(25_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });

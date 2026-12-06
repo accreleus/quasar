@@ -33,6 +33,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- **WebTransport on a link that reorders badly (a 20 ms spread) now falls back to WebRTC within about 10-40 s instead of sitting at 360p with freezes, sometimes for good (#1446).** The browser falls back when it gives up frames in 3 of the last 10 seconds on a reordering link, not 3 of 5: at 360p a frame is only a datagram or two, so the damage came too rarely to fire the rule. 5 and 10 ms spreads still never fall back. The simulator's model of Chrome's late-datagram discards now matches the lab's measurement (about 2 % at 10 ms, where it had assumed far more), and with it the default sender holds 1080p at 5 and 10 ms; the agent is unchanged.
 - The phone sign-in screen no longer says a pairing "was started in another session" when it simply expired and was cleaned up; it now says the pairing is no longer available (#1753, amendment 107).
 - Parent row deletion and token cleanup can use indexes for all three device-pairing foreign keys (#1753).
 - An empty `X=` line in `deploy/.env` for an agent setting now means unset (#1718). Before, an empty `QUASAR_APP_PIDS_LIMIT` failed every app launch, an empty `QUASAR_IMAGE_SOURCE_HOSTS` refused every image build, an empty `QUASAR_CAPTURE_BITSTREAM` hid `QUASAR_CAPTURE_H264`, and the app boot timeout, Steam reveal cap and NVENC and Vulkan session limits logged a warning. A whitespace-only seccomp, 32-bit NVIDIA library path, RTP MTU or mic jitter value is fixed too.

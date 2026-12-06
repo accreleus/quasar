@@ -151,12 +151,13 @@ struct Sim {
     /// The `pkt_seq`s whose NACK reached the agent: answered through the agent's queue, as
     /// production answers a `nack`.
     nacked: Vec<u32>,
-    /// Chrome's QUIC (#1446): a datagram arriving over this long (µs) after one sent later is
-    /// discarded unread, as lost to the page as a drop. `None`: every arrival is read.
-    discard_us: Option<u64>,
-    /// (`pkt_seq`, arrival, the `pkt_seq` it resends) of datagrams a later one may still overtake.
-    in_air: VecDeque<(u32, u64, Option<u32>)>,
-    /// Datagrams `discard_us` threw away.
+    /// Chrome's QUIC (#1446): a datagram arriving under its line is discarded unread, as lost to
+    /// the page as a drop. `None`: every arrival is read.
+    horizon: Option<Horizon>,
+    /// (QUIC packet number, sent, arrival, the video `pkt_seq` and the `pkt_seq` it resends; `None`
+    /// for audio) of datagrams on the path a line may still discard.
+    in_air: VecDeque<InAir>,
+    /// Datagrams the line threw away.
     discarded: u32,
     /// (seconds, µs an audio datagram took over the path's base delay), per audio datagram sent.
     audio_late: Vec<(f64, u64)>,
@@ -174,6 +175,8 @@ struct Sim {
     /// Seconds a keyframe was asked for (a write, the client, the stall guard, a rung step) where
     /// the GOP had none due: what restarts the GOP.
     forced_keys: Vec<f64>,
+    /// Seconds the client asked for a keyframe: it gave a frame up (`Client::decode`).
+    client_asks: Vec<f64>,
     /// `Sim::lab_keyed`, QUIC as production has it (every other row keeps 0.6.6's model, legacy's
     /// window on the RTT floor): audio waits in its datagram queue behind the video
     /// ahead of it, the estimator reads that queue and the smoothed RTT, and the hold is
@@ -183,6 +186,44 @@ struct Sim {
     /// them, each sent again a 40 ms round trip after it left.
     cross: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
 }
+
+/// Chrome's QUIC line (#1446, PR #1443): quiche's `DontWaitForPacketsBefore(largest packet the peer
+/// knows is acked + 1)`. Each ack-eliciting packet from the client (its feedback) carries an ACK of
+/// the newest packet in by then; the agent's ACK of that packet rides its next datagram, and once
+/// that one arrives every older packet still on the path is discarded when it lands. Production's
+/// audio (a 10 ms packet and its copy, 200 datagrams a second, amendment 67) is most of what the
+/// line is made of at low rates; the sim's own audio is 0.6.6's, so the line draws those datagrams
+/// itself (`LINE_AUDIO_US`). A datagram is lost when it lands later than one sent after it by more
+/// than a return trip and the trip of the agent's next datagram: a share that grows with the spread
+/// and a little with the rate (`chrome_discards_match_the_lab`).
+/// See `Sim::in_air`.
+type InAir = (u64, u64, u64, Option<(u32, Option<u32>)>);
+
+#[derive(Default)]
+struct Horizon {
+    /// QUIC packets put on the path so far: the next one's number.
+    sent: u64,
+    /// The newest packet in at the client: its number, or its send time (agent µs) when an audio
+    /// datagram of the line's own.
+    landed: Option<u64>,
+    landed_at: u64,
+    /// When the client next sends (agent µs), and how many times it has.
+    next_at: u64,
+    sends: u32,
+}
+
+/// The client's feedback, every 50 ms on its own clock: each send is up to this much (µs) off the
+/// 50 ms grid, so the line moves at every phase of the agent's 60 fps frames (the sim's feedback
+/// is locked to every third frame).
+const LINE_JITTER_US: u64 = 16_667;
+/// Production's audio datagrams, one every this long (µs), as the line sees them.
+const LINE_AUDIO_US: u64 = 5_000;
+/// The lab's return path (its reorder shape is on the client's ingress only): a client packet
+/// reaches the agent this long after it left (µs).
+const ACK_RETURN_US: u64 = 500;
+/// The base one-way delay `Sim::path` adds, which the lab's reorder rows do not have (their shape
+/// is the whole delay, `delay 10ms 10ms`): the client's packet sees what lands this much sooner.
+const PATH_BASE_US: u64 = 10_000;
 
 /// A release's line: the rate the hold was set from, until its probe meets the link's edge.
 const RELEASE: &str = "release";
@@ -588,7 +629,7 @@ impl Sim {
             probes: Vec::new(),
             probe_frame: None,
             nacked: Vec::new(),
-            discard_us: None,
+            horizon: None,
             in_air: VecDeque::new(),
             discarded: 0,
             audio_late: Vec::new(),
@@ -598,6 +639,7 @@ impl Sim {
             totals: Vec::new(),
             write_keys: false,
             forced_keys: Vec::new(),
+            client_asks: Vec::new(),
             quic_in_full: false,
             cross: Default::default(),
         }
@@ -872,9 +914,8 @@ impl Sim {
             .client
             .as_ref()
             .and_then(|c| c.resend_of.get(&seq).copied());
-        if let (Some(h), Some(a)) = (self.discard_us, arrival) {
-            self.discard_overtaken(a, h);
-            self.in_air.push_back((seq, a, of));
+        if let Some(entry) = self.in_air.back_mut().filter(|_| arrival.is_some()) {
+            entry.3 = Some((seq, of));
         }
         if let Some(client) = self.client.as_mut() {
             match client.resend_of.remove(&seq) {
@@ -895,20 +936,57 @@ impl Sim {
         arrival
     }
 
-    /// `discard_us`: what arrives over `h` after `overtaker` (an arrival just put on the path) is
-    /// lost, to the reports and to the client, which NACKs it as a drop.
-    fn discard_overtaken(&mut self, overtaker: u64, h: u64) {
-        let late: Vec<(u32, Option<u32>)> = self
-            .in_air
-            .iter()
-            .filter(|r| r.1 > overtaker + h)
-            .map(|r| (r.0, r.2))
-            .collect();
-        // Nothing sent from now on arrives before `last_arrival`: what lands by it plus `h` is safe.
-        let safe = self.last_arrival + h;
-        self.in_air.retain(|r| r.1 <= overtaker + h && r.1 > safe);
-        self.discarded += late.len() as u32;
-        for (seq, of) in late {
+    /// `horizon`: the client's feedback at `now` acknowledges the newest packet in by then. The
+    /// agent's ACK of it rides the agent's first datagram once it reaches the agent, and from that
+    /// one's arrival every older packet still on the path is discarded: lost to the reports and to
+    /// the client, which NACKs it as a drop. On the sim's path everything lands `PATH_BASE_US` later
+    /// than on the lab's, so the client reads what lands by `now + PATH_BASE_US`.
+    fn client_acks(&mut self, now: u64) {
+        let reorder = &self.reorder_us;
+        let Some(h) = self.horizon.as_mut().filter(|h| now >= h.next_at) else {
+            return;
+        };
+        h.sends += 1;
+        h.next_at = (now / 50_000 + 1) * 50_000 + netem_us(h.sends, 0x5EED, LINE_JITTER_US);
+        // The line's audio: (sent, arrival) of the datagram sent at `k × LINE_AUDIO_US`.
+        let audio = |k: u64| {
+            let sent = k * LINE_AUDIO_US;
+            (sent, sent + PATH_BASE_US + reorder(0x4000_0000 | k as u32))
+        };
+        let by = now + PATH_BASE_US;
+        // What lands by `by` is past every later line: each takes effect after it.
+        self.in_air.retain(|e| {
+            if e.2 <= by {
+                h.landed = Some(h.landed.map_or(e.0, |l| l.max(e.0)));
+                h.landed_at = h.landed_at.max(e.1);
+            }
+            e.2 > by
+        });
+        let newest = now / LINE_AUDIO_US;
+        let oldest = newest.saturating_sub(200);
+        if let Some((sent, _)) = (oldest..=newest).rev().map(audio).find(|a| a.1 <= by) {
+            h.landed_at = h.landed_at.max(sent + 1);
+        }
+        let Some(line) = h.landed else {
+            return;
+        };
+        let landed_at = h.landed_at;
+        // The ACK rides the line's next audio datagram after the client's packet reaches the agent,
+        // behind what the path holds (`last_arrival`, first in first out).
+        let k = (now + ACK_RETURN_US).div_ceil(LINE_AUDIO_US);
+        let at = audio(k)
+            .1
+            .max(self.last_arrival + reorder(0x4000_0000 | k as u32));
+        let mut late = Vec::new();
+        self.in_air.retain(|e| {
+            let gone = (e.0 <= line || e.1 < landed_at) && e.2 > at;
+            if gone {
+                late.push(e.3);
+            }
+            !gone
+        });
+        for (seq, of) in late.into_iter().flatten() {
+            self.discarded += 1;
             if let Some(p) = self.pending.iter_mut().find(|p| p.0 == seq) {
                 p.1 = None;
             }
@@ -971,7 +1049,7 @@ impl Sim {
             0 => 0,
             j => (self.rand() % (2 * j + 1)) as i64 - j as i64,
         };
-        (!dropped && !full).then(|| {
+        let arrival = (!dropped && !full).then(|| {
             // A policer has no queue: the path behind it is as fast as the sender.
             let queued = if self.bucket_bytes.is_some() || passes {
                 self.tokens -= if passes { bytes as f64 } else { 0.0 };
@@ -995,7 +1073,15 @@ impl Sim {
             let at = queued as i64 + 10_000 + (self.extra_us)(self.t) as i64 + jitter;
             self.last_arrival = self.last_arrival.max(at.max(0) as u64);
             self.last_arrival + (self.reorder_us)(seq)
-        })
+        });
+        if let Some(h) = self.horizon.as_mut() {
+            let pn = h.sent;
+            h.sent += 1;
+            if let Some(a) = arrival {
+                self.in_air.push_back((pn, self.t, a, None));
+            }
+        }
+        arrival
     }
 
     fn rand(&mut self) -> u64 {
@@ -1015,6 +1101,7 @@ impl Sim {
     /// QUIC sends what its window allows, the queue hands it what fits in the room the
     /// production `feed` gives it, and QUIC sends again.
     fn drain(&mut self) {
+        self.client_acks(self.t);
         self.client_due();
         let mut quic = self.quic.take().expect("queued mode");
         let est = if self.governor.governs() {
@@ -1151,6 +1238,7 @@ impl Sim {
         }
         if c.decode(self.t) {
             c.asks.push_back(self.t + NACK_US);
+            self.client_asks.push(self.t as f64 / 1e6);
         }
         while c.asks.front().is_some_and(|&due| due <= self.t) {
             c.asks.pop_front();
@@ -1162,7 +1250,8 @@ impl Sim {
     /// The audio datagram handed over at `from` onto the path now; its arrival.
     fn put_audio(&mut self, from: u64) -> Option<u64> {
         let base = from + 10_000 + (self.extra_us)(self.t);
-        let at = self.path(320, false, 0)?;
+        // Its own draw on a path that reorders: a key no video `pkt_seq` reaches.
+        let at = self.path(320, false, 0x8000_0000 | (from / 1000) as u32)?;
         self.audio_late
             .push((from as f64 / 1e6, at.saturating_sub(base)));
         Some(at)
@@ -8200,7 +8289,7 @@ fn wifi_under_adaptive_fec_and_a_busy_scene_is_no_worse_than_the_base() {
 
 /// A lab row on a clean 50 Mbit/s link that reorders from 30 s for 180 s: each datagram delayed
 /// 0 to 2 × `spread_ms` more (the lab's `delay 10ms 10ms`-style shape, #1446), and Chrome's QUIC
-/// discarding a datagram that arrives over `DISCARD_US` after a later one, then clean for 60 s.
+/// discarding what lands under its line (`Horizon`), then clean for 60 s.
 /// `audio_pacing`: legacy's `Rate::audio_pacing` (no effect on v2).
 fn reorder_row(legacy: bool, spread_ms: u64, audio_pacing: bool) -> Sim {
     reorder_row_seeded(legacy, spread_ms, audio_pacing, 0)
@@ -8210,11 +8299,15 @@ fn reorder_row(legacy: bool, spread_ms: u64, audio_pacing: bool) -> Sim {
 fn reorder_row_seeded(legacy: bool, spread_ms: u64, audio_pacing: bool, seed: u64) -> Sim {
     let mut s = Sim::lab_hw(legacy);
     s.est.audio_pacing = audio_pacing;
-    s.discard_us = Some(DISCARD_US);
+    s.horizon = Some(Horizon::default());
+    reorder_with(s, spread_ms, seed)
+}
+
+/// `reorder_row_seeded`'s shape on `s` as set up: it reorders from 30 s for 180 s, then not for 60 s.
+fn reorder_with(mut s: Sim, spread_ms: u64, seed: u64) -> Sim {
     s.run(30.0);
     let span = 2 * spread_ms * 1000;
-    s.reorder_us =
-        Box::new(move |seq| (u64::from(seq) + seed * 1_000_003).wrapping_mul(2_654_435_761) % span);
+    s.reorder_us = Box::new(move |seq| netem_us(seq, seed, span));
     s.hold_us = span + 5_000;
     s.run(180.0);
     s.reorder_us = Box::new(|_| 0);
@@ -8222,39 +8315,189 @@ fn reorder_row_seeded(legacy: bool, spread_ms: u64, audio_pacing: bool, seed: u6
     s
 }
 
-/// The overtaking Chrome's QUIC tolerates before it discards (#1446). Calibrated on legacy against
-/// the lab's reorder rows (both lab hosts, 0.6.0 and 0.6.4 campaigns: 10 ms spread at 360p, 20 ms at
-/// 360p with 12+ freezes): 12 ms gives 10 ms → 360p, 8 % discarded, 8 freezes; 20 ms → 360p, 22 %,
-/// 21 freezes. 8 ms put 5 ms at 360p too, 15 ms held 10 ms at 540p.
-const DISCARD_US: u64 = 12_000;
+/// #1446 lab pass 1 (0.6.8, both lab hosts, WebTransport H.264, ABR off at a fixed rate, `delay X X`
+/// on the client's ingress for 60 s): the share of datagrams sent that never reached the page, per
+/// spread (ms) and rate (kbit/s), NVIDIA and AMD lab host.
+#[allow(clippy::approx_constant)] // 3.14 % is a measurement, not pi.
+const LAB_DISCARDS: [(u64, f64, [f64; 2]); 9] = [
+    (5, 8000.0, [2.36, 2.45]),
+    (5, 4000.0, [1.90, 1.96]),
+    (5, 1000.0, [0.73, 0.50]),
+    (10, 8000.0, [2.40, 1.84]),
+    (10, 4000.0, [1.87, 2.01]),
+    (10, 1000.0, [1.44, 2.43]),
+    (20, 8000.0, [4.43, 5.41]),
+    (20, 4000.0, [3.25, 3.14]),
+    (20, 1000.0, [4.30, 2.85]),
+];
 
-/// #1446: Chrome's discards on a link that reorders are loss to the agent, with no queue behind them.
-/// v2 never sits at 360p longer than legacy or freezes more, and at 10 ms not at all (legacy: 360p
-/// from the onset). At 20 ms Chrome's rule discards over half of a 1080p stream at the onset and both
-/// sit at 360p: the client's fallback to WebRTC is the answer there (`REORDER_WINDOW_S`).
+/// netem's `delay X X` beyond its floor: an independent uniform draw in `0..span` µs per datagram,
+/// keyed by `seq` and `seed` (splitmix64). A multiplicative hash of `seq` is a sawtooth in send order,
+/// which overtakes far more or far less than netem by seed (#1446).
+fn netem_us(seq: u32, seed: u64, span: u64) -> u64 {
+    let mut z = (u64::from(seq) | seed << 32).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) % span
+}
+
+/// A lab pass 1 cell: `Sim::lab_hw` at a fixed `kbps` with the ABR off (the window governed at the
+/// floor, the rate), the path reordering each datagram 0 to 2 × `spread_ms` for 60 s after 5 s
+/// clean. The share (%) of the datagrams put on the path then that Chrome's line discarded.
+fn fixed_rate_reorder(spread_ms: u64, kbps: f64, seed: u64) -> f64 {
+    let mut s = seeded(Sim::lab_hw(true), seed);
+    (s.abr, s.ladder) = (None, None);
+    (s.send_kbps, s.floor_kbps) = (Some(kbps), kbps);
+    s.horizon = Some(Horizon::default());
+    s.run(5.0);
+    let span = 2 * spread_ms * 1000;
+    s.reorder_us = Box::new(move |seq| netem_us(seq, seed, span));
+    s.hold_us = span + 5_000;
+    let (sent, discarded) = (s.tx.len(), s.discarded);
+    s.run(60.0);
+    f64::from(s.discarded - discarded) * 100.0 / (s.tx.len() - sent) as f64
+}
+
+/// #1446: the sim's Chrome discards what the lab measured, with nothing fitted: feedback every 50 ms,
+/// a 0.5 ms return, production's audio. Judged on the 1 Mbit/s cells, the only ones the lab sent at
+/// their rate: at 8 and 4 Mbit/s the ABR was off, so Cubic took the discards as congestion, the
+/// datagram queue stood (`webtransport-video-stalled`) and the page received 1-5 Mbit/s, sent at
+/// QUIC's pace. Each 1 Mbit/s cell's mean over 4 seeds lies within the two lab hosts' range widened
+/// by half its width and 0.5 points; at every rate the share grows with the spread. The rule this
+/// replaced (a datagram 12 ms behind a later one, `DISCARD_US`) discarded nothing at 5 ms and enough
+/// at 10 ms to hold legacy at 360p for 169 s.
 #[test]
-fn a_link_that_reorders_does_not_sit_at_360p() {
+fn chrome_discards_match_the_lab() {
     let mut bad = Vec::new();
-    for spread in [5, 10, 20] {
-        // Legacy as 0.6.4 (audio pacing off), the sender `DISCARD_US` was calibrated on.
-        let a = reorder_row(true, spread, false);
-        let (a_n, ..) = row(&format!("reorder {spread} ms legacy"), &a, 30.0, 210.0);
-        let s = reorder_row(false, spread, true);
-        let (n, under, _) = row(&format!("reorder {spread} ms v2"), &s, 30.0, 210.0);
-        let (at_360, a_360) = (time_at(&s, 4, 30.0, 210.0), time_at(&a, 4, 30.0, 210.0));
-        eprintln!(
-            "  360p: v2 {at_360:.1} s, legacy {a_360:.1} s; discarded: v2 {}, legacy {}",
-            s.discarded, a.discarded
-        );
-        // 2 s: the onset steps a report or two either way.
-        if n > a_n || at_360 > a_360 + 2.0 || spread == 10 && at_360 > 0.0 {
-            bad.push(format!(
-                "{spread} ms: v2 {n} freezes, {at_360:.1} s at 360p, {under:.1} s under 1080p; \
-                 legacy {a_n}, {a_360:.1} s"
-            ));
+    let mut by_rate = std::collections::BTreeMap::<u64, Vec<f64>>::new();
+    for (spread, kbps, lab) in LAB_DISCARDS {
+        let shares = over(0..4, |k| fixed_rate_reorder(spread, kbps, k));
+        let sim = shares.iter().sum::<f64>() / shares.len() as f64;
+        let (lo, hi) = (lab[0].min(lab[1]), lab[0].max(lab[1]));
+        let pad = (hi - lo) / 2.0 + 0.5;
+        eprintln!("{spread} ms {kbps}: sim {sim:.2} % {shares:.2?}, lab {lab:?}");
+        if kbps == 1000.0 && !(lo - pad..=hi + pad).contains(&sim) {
+            bad.push(format!("{spread} ms {kbps}: sim {sim:.2} %, lab {lab:?}"));
+        }
+        by_rate.entry(kbps as u64).or_default().push(sim);
+    }
+    for (kbps, shares) in by_rate {
+        if shares.windows(2).any(|w| w[0] >= w[1]) {
+            bad.push(format!("{kbps}: not growing with the spread {shares:.2?}"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The second the client's reorder fallback fires (`REORDER_DAMAGE_S` of the last
+/// `REORDER_WINDOW_S` seconds with a frame given up, `webTransportRuntime.ts`), from `from` on.
+/// Its other gate, 8 late datagrams that second, holds on every reordering row here.
+fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
+    let mut secs: Vec<u64> = s
+        .client_asks
+        .iter()
+        .filter(|&&t| t >= from)
+        .map(|&t| t as u64)
+        .collect();
+    secs.dedup();
+    secs.windows(3)
+        .find(|w| w[2] - w[0] < 10)
+        .map(|w| w[2] as f64 + 1.0)
+}
+
+/// #1446 with Chrome's discards at the size the lab measured (`chrome_discards_match_the_lab`), over
+/// 16 seeds. 5 and 10 ms: every sender keeps 1080p with capacity to spare, never at 360p and the
+/// client never falls back; the defaults (legacy, and legacy keyed for NVENC/VA) leave 1080p on at
+/// most one seed, with no freeze. 20 ms (3-7 % discarded): no sender carries it, and the client falls
+/// back to WebRTC on every seed, the defaults at a median within 25 s of the onset. With 3 damaged
+/// seconds of 5 it fired late or never there (at 360p a frame is a datagram or two, so the damage
+/// comes every few seconds): legacy never on 1 seed of 16, keyed on 3, v2 on 3. With the line it
+/// replaced (`DISCARD_US`, 12 ms) legacy sat at 360p for 169 s at 10 ms.
+#[test]
+fn a_link_that_reorders_holds_1080p_at_5_and_10_ms_and_falls_back_at_20() {
+    let mut bad = Vec::new();
+    for spread in [5u64, 10, 20] {
+        for (name, kind) in [("legacy", 0u8), ("legacy keyed", 1), ("v2", 2)] {
+            let runs = over(0..16, |k| {
+                let s = match kind {
+                    0 => Sim::lab_hw(true),
+                    1 => Sim::lab_keyed(true),
+                    _ => Sim::lab_hw(false),
+                };
+                let mut s = seeded(s, k);
+                s.est.audio_pacing = true;
+                s.horizon = Some(Horizon::default());
+                let s = reorder_with(s, spread, k);
+                (
+                    time_at(&s, 1, 30.0, 210.0),
+                    time_at(&s, 4, 30.0, 210.0),
+                    freezes_between(&s, 30.0, 210.0),
+                    reorder_fallback_at(&s, 35.0),
+                )
+            });
+            let worst = runs.iter().map(|r| r.0).fold(0.0, f64::max);
+            let at_360 = runs.iter().map(|r| r.1).fold(0.0, f64::max);
+            let freezes: usize = runs.iter().map(|r| r.2).sum();
+            let fallbacks: Vec<Option<f64>> = runs.iter().map(|r| r.3).collect();
+            eprintln!(
+                "reorder {spread} ms {name}: worst seed {worst:.1} s under 1080p, {at_360:.1} s at \
+                 360p, {freezes} freezes, fallback at {fallbacks:?}"
+            );
+            let off = runs.iter().filter(|r| r.0 > 0.0).count();
+            let held = at_360 == 0.0 && (kind == 2 || off <= 1 && freezes == 0);
+            let mut at: Vec<f64> = fallbacks.iter().flatten().map(|t| t - 30.0).collect();
+            at.sort_by(f64::total_cmp);
+            let ok = match spread {
+                20 => at.len() == 16 && (kind == 2 || at[8] <= 25.0),
+                _ => held && at.is_empty(),
+            };
+            if !ok {
+                bad.push(format!(
+                    "{spread} ms {name}: {worst:.1} s under 1080p, {at_360:.1} s at 360p, \
+                     fallback {fallbacks:?}"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1446's no-regression row: from 30 s a 3000 kbit/s link with a deep queue, reordering at 10 ms
+/// or not, for 180 s. That is congestion either way: legacy steps under 1080p, and the setpoint sits
+/// no higher with reordering than without (+10 %).
+#[test]
+fn a_capped_link_that_reorders_still_steps_down() {
+    let run = |spread_ms: u64| {
+        let mut s = Sim::lab_hw(true);
+        s.horizon = Some(Horizon::default());
+        s.run(30.0);
+        s.cap_kbps = 3000.0;
+        s.queue_bytes = 1_250_000.0;
+        (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        if spread_ms > 0 {
+            let span = 2 * spread_ms * 1000;
+            s.reorder_us = Box::new(move |seq| netem_us(seq, 0, span));
+            s.hold_us = span + 5_000;
+        }
+        s.run(180.0);
+        let name = format!("cap 3000, reorder {spread_ms} ms");
+        let (_, under, _) = row(&name, &s, 30.0, 210.0);
+        let setpoints: Vec<f64> = s
+            .setpoints
+            .iter()
+            .filter(|p| (90.0..210.0).contains(&p.0))
+            .map(|p| f64::from(p.1))
+            .collect();
+        let mean = setpoints.iter().sum::<f64>() / setpoints.len() as f64;
+        eprintln!("  setpoint 90-210 s: mean {mean:.0}");
+        (under, mean)
+    };
+    let (_, clean) = run(0);
+    let (under, mean) = run(10);
+    assert!(
+        under > 150.0 && mean <= 1.1 * clean,
+        "reordering: {under:.1} s under 1080p, setpoint mean {mean:.0} against {clean:.0}"
+    );
 }
 
 /// #1692 lab REORD (`delay 10ms 10ms`, AMD lab host): on a link that reorders and queues nothing the
@@ -8288,10 +8531,10 @@ fn legacy_on_a_link_that_reorders_is_the_0_6_4_sender() {
 
 /// Review r4 M-1: 3 Mbit/s behind a 1.25 MB FIFO from 30 s, then from 90 s a clean link that
 /// reorders each datagram 0 to 2 × `spread_ms`, as `reorder_row`.
-fn cap_then_reorder(spread_ms: u64, pacing: bool) -> Sim {
-    let mut s = Sim::lab_hw(true);
+fn cap_then_reorder(spread_ms: u64, pacing: bool, seed: u64) -> Sim {
+    let mut s = seeded(Sim::lab_hw(true), seed);
     s.est.audio_pacing = pacing;
-    s.discard_us = Some(DISCARD_US);
+    s.horizon = Some(Horizon::default());
     s.run(30.0);
     s.cap_kbps = 3000.0;
     s.queue_bytes = 1_250_000.0;
@@ -8300,7 +8543,7 @@ fn cap_then_reorder(spread_ms: u64, pacing: bool) -> Sim {
     s.run(60.0);
     s.clear();
     let span = 2 * spread_ms * 1000;
-    s.reorder_us = Box::new(move |seq| u64::from(seq).wrapping_mul(2_654_435_761) % span);
+    s.reorder_us = Box::new(move |seq| netem_us(seq, seed, span));
     s.hold_us = span + 5_000;
     s.run(180.0);
     s
@@ -8308,26 +8551,36 @@ fn cap_then_reorder(spread_ms: u64, pacing: bool) -> Sim {
 
 /// Review r4 M-1: once a cap had let the queue stand, paced video on a link that reorders kept the
 /// bound at delay and with it the pacing, after the cap lifted too (16538061: paced to the end at
-/// 2445 kbit/s, 0.6.4 back at 8000). A report that shows the path reorder ends legacy's pacing: at
-/// 5 ms the default sender is 0.6.4's after the lift, at 10 ms nothing is paced by the end (both
-/// sit near 500 kbit/s in Chrome's discards there, and their freezes go either way by cap and seed).
+/// 2445 kbit/s, 0.6.4 back at 8000). A report that shows the path reorder ends legacy's pacing: by
+/// the end nothing is paced at 5 or 10 ms on any of 8 seeds, and at 5 ms the default sender is no
+/// worse than 0.6.4's from 120 s over those seeds: no more freezes, frames presented as evenly
+/// (+0.5 ms), and its last setpoint as high (-10 %). Seed for seed the two are not the same: with
+/// Chrome's discards as measured (#1446) each run's discards follow its own send times.
 #[test]
 fn legacy_pacing_ends_on_a_link_that_reorders_after_a_cap_lifts() {
     let summary = |s: &Sim| {
         let freezes = s.client.as_ref().unwrap().freezes();
-        (
-            freezes.iter().filter(|&&t| t >= 120.0).count(),
-            (presented(s, 120.0, 270.0).0 * 10.0).round() / 10.0,
-            s.setpoints.last().map(|p| p.1),
-            s.est.legacy_queue(),
-        )
+        [
+            freezes.iter().filter(|&&t| t >= 120.0).count() as f64,
+            presented(s, 120.0, 270.0).0,
+            s.setpoints.last().map_or(0.0, |p| f64::from(p.1)),
+            f64::from(u8::from(s.est.legacy_queue())),
+        ]
     };
-    let on = summary(&cap_then_reorder(5, true));
-    eprintln!("5 ms, from 120 s (freezes, sd, setpoint, paced): {on:?}");
-    assert_eq!(on, summary(&cap_then_reorder(5, false)), "5 ms");
+    let sum = |runs: Vec<[f64; 4]>| -> [f64; 4] {
+        std::array::from_fn(|i| runs.iter().map(|r| r[i]).sum::<f64>())
+    };
+    let on = sum(over(0..8, |k| summary(&cap_then_reorder(5, true, k))));
+    let off = sum(over(0..8, |k| summary(&cap_then_reorder(5, false, k))));
+    let ten = sum(over(0..8, |k| summary(&cap_then_reorder(10, true, k))));
+    eprintln!("from 120 s over 8 seeds [freezes, sd, setpoint, paced]: 5 ms {on:?}, 0.6.4 {off:?}, 10 ms {ten:?}");
     assert!(
-        !cap_then_reorder(10, true).est.legacy_queue(),
-        "10 ms: paced"
+        on[3] == 0.0
+            && ten[3] == 0.0
+            && on[0] <= off[0]
+            && on[1] <= off[1] + 8.0 * 0.5
+            && on[2] >= 0.9 * off[2],
+        "5 ms {on:?}, 0.6.4 {off:?}, 10 ms {ten:?}"
     );
 }
 
@@ -8335,7 +8588,7 @@ fn legacy_pacing_ends_on_a_link_that_reorders_after_a_cap_lifts() {
 /// µs longer by its `pkt_seq`, `next` being the first sent from then.
 fn audio_row_late(kbps: f64, from: f64, late: impl FnOnce(u32) -> Box<dyn Fn(u32) -> u64>) -> Sim {
     let mut s = Sim::lab_hw(true);
-    s.discard_us = Some(DISCARD_US);
+    s.horizon = Some(Horizon::default());
     s.hold_us = 10_000;
     s.run(30.0);
     s.cap_kbps = kbps;

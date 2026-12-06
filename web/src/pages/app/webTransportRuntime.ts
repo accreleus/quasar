@@ -45,9 +45,11 @@ export const MEDIA_SILENCE_MS = 5_000;
  *  picture must still end (#1426). */
 export const KEY_WAIT_MAX_MS = 30_000;
 /** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: a link that
- *  damages 9 seconds apart, never 3 in a row, never fell back). */
+ *  damages 9 seconds apart, never 3 in a row, never fell back; at a 20 ms spread the agent steps
+ *  down to 360p, where a frame is a datagram or two and the damage comes every few seconds: within
+ *  5 s the rule fired late or never, within 10 s it fires and a 5 or 10 ms spread still does not). */
 export const REORDER_DAMAGE_S = 3;
-export const REORDER_WINDOW_S = 5;
+export const REORDER_WINDOW_S = 10;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
