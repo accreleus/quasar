@@ -196,6 +196,39 @@ describe("BenchController", () => {
     expect(handle.stats()).toMatchObject({ frames: 1, decoded: 1, located: true });
   });
 
+  it("dump(since) returns only what was recorded after the cursor, and the pieces add up to one dump", () => {
+    const h = harness();
+    h.ctl.start();
+    const handle = h.ctl.handle();
+    const frames: unknown[] = [];
+    const windows: unknown[] = [];
+    let since: ReturnType<typeof handle.dump>["next"] | undefined;
+    let worst = 0;
+    // Two simulated hours: a window a second, a frame and a drain every 10 s (decoding a frame is the slow part).
+    for (let s = 1; s <= 7200; s += 1) {
+      if (s % 10 === 0) {
+        h.setFrame(markerImage({ frame_index: s }));
+        h.ctl.onFrame();
+      }
+      h.ctl.closeWindowForTest();
+      if (s % 10 === 0) {
+        const d = handle.dump(since);
+        worst = Math.max(worst, d.frames.length + d.windows.length);
+        frames.push(...d.frames);
+        windows.push(...d.windows);
+        since = d.next;
+      }
+    }
+    h.ctl.stop();
+    expect(worst).toBeLessThanOrEqual(11);
+    // The page holds at most MAX_WINDOWS windows; the drains kept all of them.
+    expect(windows).toHaveLength(7200);
+    expect(frames.map((f) => (f as { frame_index: number }).frame_index)).toEqual(Array.from({ length: 720 }, (_, i) => (i + 1) * 10));
+    expect(handle.dump().windows).toHaveLength(3600);
+    expect(handle.dump(since).windows).toHaveLength(1);
+    expect(handle.dump({ frames: 1e9, windows: -1 }).windows).toHaveLength(3600);
+  });
+
   it("reports the web build through the __qBench handle (#1281)", () => {
     expect(harness().ctl.handle().build()).toEqual(WEB_BUILD);
   });

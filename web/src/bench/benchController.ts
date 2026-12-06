@@ -116,13 +116,30 @@ export interface BenchDeps {
   extraWindowFields?: () => Record<string, number> | null;
 }
 
+/** Counts of frames and windows ever recorded, to resume `dump` from. */
+export interface BenchCursor {
+  frames: number;
+  windows: number;
+}
+
+/** The last `total - since` entries of a capped list that has seen `total` pushes (all of it when `since` is not a count seen so far). */
+function newerThan<T>(list: T[], total: number, since: unknown): T[] {
+  const fresh = typeof since === "number" && since >= 0 && since <= total ? total - since : total;
+  return list.slice(Math.max(0, list.length - fresh));
+}
+
 /** The `window.__qBench` surface the harness drives. */
 export interface BenchHandle {
   enabled: true;
   pressKey: (code: string) => boolean;
   /** The web build's own identity, for a suite run's builds.json (#1281). */
   build: () => WebBuild;
-  dump: () => { frames: BenchFrame[]; windows: BenchWindowPayload[] };
+  /**
+   * Frames and windows held now; with `since` (a previous call's `next`), only those added after it,
+   * so a periodic drain's cost stays flat as the session ages. A cursor from before a page reload or
+   * from the future returns everything held.
+   */
+  dump: (since?: BenchCursor) => { frames: BenchFrame[]; windows: BenchWindowPayload[]; next: BenchCursor };
   windows: () => BenchWindowPayload[];
   stats: () => {
     frames: number;
@@ -211,6 +228,8 @@ export class BenchController {
 
   private readonly ring: BenchFrame[] = [];
   private readonly windowsOut: BenchWindowPayload[] = [];
+  private ringTotal = 0;
+  private windowsTotal = 0;
 
   private windowFrames: BenchFrame[] = [];
   private windowDeltas: IndexDeltaCounts = { missing: 0, duplicated: 0, reordered: 0 };
@@ -359,7 +378,11 @@ export class BenchController {
       enabled: true,
       pressKey: (code: string) => this.pressKey(code),
       build: () => WEB_BUILD,
-      dump: () => ({ frames: [...this.ring], windows: [...this.windowsOut] }),
+      dump: (since?: BenchCursor) => ({
+        frames: newerThan(this.ring, this.ringTotal, since?.frames),
+        windows: newerThan(this.windowsOut, this.windowsTotal, since?.windows),
+        next: { frames: this.ringTotal, windows: this.windowsTotal },
+      }),
       windows: () => [...this.windowsOut],
       stats: () => ({
         frames: this.ring.length,
@@ -588,6 +611,7 @@ export class BenchController {
 
     this.windowFrames.push(frame);
     this.ring.push(frame);
+    this.ringTotal += 1;
     if (this.ring.length > RING_CAPACITY) this.ring.splice(0, this.ring.length - RING_CAPACITY);
   }
 
@@ -649,6 +673,7 @@ export class BenchController {
     this.windowStartMs = nowMs;
 
     this.windowsOut.push(payload);
+    this.windowsTotal += 1;
     if (this.windowsOut.length > MAX_WINDOWS) this.windowsOut.shift();
     try {
       this.deps.emitWindow(payload);

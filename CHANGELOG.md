@@ -24,6 +24,10 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+### Fixed
+
+- The E2E `stream-hold` runner no longer copies the whole bench frame ring and window list out of the page every 10 s: `__qBench.dump(since)` returns only what is new, so the measurement no longer stalls the page it measures as a long hold ages. Windows from holds past 60 minutes are now all kept, not the last 3600.
+
 ## 0.6.7 — 2026-12-06
 
 ### Upgrading
