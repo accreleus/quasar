@@ -267,9 +267,8 @@ impl<'a> Control<'a> {
                 token = "webtransport-keyed-sender",
                 on = keyed,
                 codec,
-                "WebTransport video's window on the lowest round trip: {keyed}"
+                "WebTransport keyed sender (own-queue drain): {keyed}"
             );
-            self.governor.keep_floor(keyed);
             if !keyed {
                 self.governor.release();
             }
@@ -295,13 +294,7 @@ impl<'a> Control<'a> {
             }
         };
         self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
-        if self.governor.route_found() {
-            self.estimator.route_found();
-        }
         let estimate = self.estimator.on_feedback(&fb, &mut self.log, now, path);
-        if self.estimator.drain {
-            self.governor.drain();
-        }
         // Before the estimate is fed: the encoder's share follows the level this loss sets.
         if let (Some(fec), Some(loss)) = (self.fec.as_mut(), self.estimator.loss()) {
             let was = fec.overhead();
@@ -322,7 +315,9 @@ impl<'a> Control<'a> {
             if self.rate.retargets && self.gone.get().is_none() {
                 let floor = (self.rate.floor_kbps)();
                 self.governor.govern(match self.estimator.legacy {
-                    true => kbps.max(floor),
+                    true => kbps
+                        .max(floor)
+                        .max(self.estimator.drain_window_kbps().unwrap_or(0.0)),
                     false => congestion::governed_kbps(
                         kbps,
                         (self.rate.setpoint_kbps)(),

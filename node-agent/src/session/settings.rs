@@ -613,23 +613,24 @@ pub fn wt_ref_recovery() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WtAudioPacing {
     Off,
-    /// Where a bitrate write is free (Vulkan, openh264).
+    /// Every encoder; on NVENC and VA, where a bitrate write costs a keyframe, their own sender.
     On,
-    /// On, and on NVENC and VA their own sender (opt-in: worse on long and shared links).
-    Keyed,
+    /// Only where a bitrate write is free (Vulkan, openh264): NVENC and VA keep the 0.6.4 sender,
+    /// 0.6.7's default.
+    Free,
 }
 
-/// On by default; `0`, `false` or `off` puts `QUASAR_WT_CAPACITY=legacy` back to 0.6.4's sender.
-/// Anything but those, `keyed`, `1`, `true`, `on` or empty warns and stays on.
+/// On by default (`keyed`, 0.6.7's opt-in, is on); `free` is 0.6.7's default; `0`, `false` or `off`
+/// puts `QUASAR_WT_CAPACITY=legacy` back to 0.6.4's sender. Anything else warns and stays on.
 pub fn parse_wt_audio_pacing(raw: Option<&str>) -> WtAudioPacing {
     match raw.map(str::trim) {
-        None | Some("" | "1" | "true" | "on") => WtAudioPacing::On,
+        None | Some("" | "1" | "true" | "on" | "keyed") => WtAudioPacing::On,
         Some("0" | "false" | "off") => WtAudioPacing::Off,
-        Some("keyed") => WtAudioPacing::Keyed,
+        Some("free") => WtAudioPacing::Free,
         Some(other) => {
             tracing::warn!(
                 token = "wt-audio-pacing-unrecognised",
-                "QUASAR_WT_AUDIO_PACING={other:?} is not 1|true|on|keyed|0|false|off; it stays on"
+                "QUASAR_WT_AUDIO_PACING={other:?} is not 1|true|on|keyed|free|0|false|off; it stays on"
             );
             WtAudioPacing::On
         }
@@ -726,7 +727,7 @@ mod tests {
 
     #[test]
     fn audio_pacing_knob_is_on_unless_turned_off() {
-        use WtAudioPacing::{Keyed, Off, On};
+        use WtAudioPacing::{Free, Off, On};
         for (raw, want) in [
             (None, On),
             (Some(""), On),
@@ -735,7 +736,8 @@ mod tests {
             (Some("true"), On),
             (Some("OFF"), On),
             (Some("no"), On),
-            (Some(" keyed "), Keyed),
+            (Some(" keyed "), On),
+            (Some(" free "), Free),
             (Some(" off "), Off),
             (Some("0"), Off),
             (Some("false"), Off),

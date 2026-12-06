@@ -482,12 +482,14 @@ fn keyed(encoder: EncoderChoice) -> bool {
     !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
-/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request (#1694).
+/// `webtransport::Rate::audio_pacing`: every encoder by default, NVENC and VA with their own sender
+/// (#1694); `free` leaves those two the 0.6.4 sender, as 0.6.7 did.
 fn audio_pacing(setting: crate::session::settings::WtAudioPacing, encoder: EncoderChoice) -> bool {
-    use crate::session::settings::WtAudioPacing::{Keyed, Off};
-    match keyed(encoder) {
-        true => setting == Keyed,
-        false => setting != Off,
+    use crate::session::settings::WtAudioPacing::{Free, Off, On};
+    match setting {
+        On => true,
+        Free => !keyed(encoder),
+        Off => false,
     }
 }
 
@@ -2742,7 +2744,8 @@ mod tests {
     }
 
     /// #1694: the setpoint follows a standing queue down only where a bitrate write is free; on NVENC
-    /// and VA each costs a keyframe (`report_write_gap`).
+    /// and VA each costs a keyframe (`report_write_gap`). The default paces all four, NVENC and VA
+    /// with their own sender (0.6.7's default left those two unpaced: this fails on it).
     #[test]
     fn only_nvenc_and_va_are_keyed() {
         for (encoder, want) in [
@@ -2752,9 +2755,19 @@ mod tests {
             (EncoderChoice::Va, true),
         ] {
             assert_eq!(keyed(encoder), want, "{encoder:?}");
-            use crate::session::settings::WtAudioPacing::{Keyed, Off, On};
-            assert_eq!(audio_pacing(On, encoder), !want, "{encoder:?}: the default");
-            assert!(audio_pacing(Keyed, encoder), "{encoder:?}: opted in");
+            use crate::session::settings::{
+                parse_wt_audio_pacing,
+                WtAudioPacing::{Free, Off},
+            };
+            assert!(
+                audio_pacing(parse_wt_audio_pacing(None), encoder),
+                "{encoder:?}: the default"
+            );
+            assert_eq!(
+                audio_pacing(Free, encoder),
+                !want,
+                "{encoder:?}: 0.6.7's default"
+            );
             assert!(!audio_pacing(Off, encoder), "{encoder:?}: off");
         }
     }
