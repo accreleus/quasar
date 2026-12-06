@@ -29,6 +29,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 
+- The page a non-Photon camera lands on after scanning a sign-in QR code (`/app/device-pair`) now links to Photon's download page and says it is available for Mac and Linux (alpha); it still makes no request and never reads the code (#1730).
 - Groundwork for signing in a phone or tablet with Photon, not linked from the account pages until Photon is generally available: at `/app/account/devices/pair` the web client shows a QR code for Photon to scan, then the phone that scanned it, and approves it with the 4-digit code the phone shows. A camera that is not Photon lands on `/app/device-pair`, which only says to scan with Photon. Closing, reloading or leaving that screen cancels a pairing nobody has approved (amendment 103, #1727).
 - Sign in a phone or tablet by QR code (control plane): a signed-in screen shows a QR code, the phone scans it in Photon and shows a 4-digit code, and the owner types that code on the screen to approve. A second phone scanning the same code cancels the sign-in, three wrong codes deny it, and the phone gets a normal, revocable session with no admin power (amendment 103, #1727).
 - Device sign-in by QR code (control plane): a TV or other device with no keyboard shows a code and a QR link, a signed-in user approves it on their phone, and the device gets a normal, revocable session on that user's account. The device's token never has admin power, and approving needs a sign-in from the last 15 minutes (amendment 102, #1720).
