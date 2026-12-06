@@ -33,6 +33,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- The phone sign-in screen no longer says a pairing "was started in another session" when it simply expired and was cleaned up; it now says the pairing is no longer available (#1753, amendment 107).
 - Parent row deletion and token cleanup can use indexes for all three device-pairing foreign keys (#1753).
 - An empty `X=` line in `deploy/.env` for an agent setting now means unset (#1718). Before, an empty `QUASAR_APP_PIDS_LIMIT` failed every app launch, an empty `QUASAR_IMAGE_SOURCE_HOSTS` refused every image build, an empty `QUASAR_CAPTURE_BITSTREAM` hid `QUASAR_CAPTURE_H264`, and the app boot timeout, Steam reveal cap and NVENC and Vulkan session limits logged a warning. A whitespace-only seccomp, 32-bit NVIDIA library path, RTP MTU or mic jitter value is fixed too.
 - The node agent no longer starts with glibc's mmap threshold at 0. Compose and the recovery actor pass `MALLOC_ARENA_MAX`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_` with an empty value when you have not set them, glibc reads an empty value as 0, and a threshold of 0 put every allocation on its own pages: about 100 MiB more memory at start and about 0.5 MiB more after each Hot Loading encoder rebuild. In the dev container 60 rebuilds grew 0.5 MiB each with the empty variables and 23 KiB each without. The agent image's entrypoint now drops them when empty, as it already did for `LIBVA_TRACE`; a value you set still applies. Owned installs get it with their next agent image (#1188).
