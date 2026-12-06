@@ -368,8 +368,9 @@ describe("a path that holds each datagram on its own (#1330)", () => {
       : s < 4_400 ? 190 + (s - 4_300) / 20
       : 195 + (s - 4_400);
     const msgs = stream(rec, 4_600, at, 400);
-    // The 250 ms message still judges by the last interval's 20 a millisecond and holds the 500;
-    // at 300 ms the rate it judges by has fallen, and they are an outage: reported then.
+    // 3800..4299 opened at 190 ms while the rate was 20 a millisecond, so the open-time rule holds
+    // them as reordering at 250 ms; at 300 ms the 60 ms reorder window has elapsed (190 + 5 + 60
+    // = 255 <= 300) and they are reported lost.
     const reaches = msgs.find((m) => m.first_pkt_seq + m.count >= 4_300)!;
     expect(reaches.at).toBe(300);
     expect(reaches.lost).toBe(500);
