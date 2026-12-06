@@ -538,6 +538,9 @@ pub async fn run(cfg: Config) {
                 // control plane while it is away, and on reconnect the control
                 // plane reconciles against the heartbeat rather than assuming
                 // they all died. Give up only if it does not come back.
+                // A restream in flight answers nobody now: its play id is the control plane's to
+                // re-drive.
+                sessions.mgr.drop_restreams("disconnected");
                 let held = sessions.running_count();
                 if held > 0 {
                     if grace.is_zero() {
@@ -2672,10 +2675,16 @@ async fn connect_and_run(
                 let gpu_vram = mgr.vram_cache.read();
                 // Reconcile BEFORE running_ids/drain_metrics, so a session whose runner
                 // died without a terminal event is neither reported live nor drained.
-                mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
-                for reaped in mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL) {
+                for reaped in mgr.reconcile(
+                    Instant::now(),
+                    RUNNER_REAP_GRACE,
+                    PENDING_ASSIGNMENT_TTL,
+                    evt_tx,
+                    diagnostic_tx,
+                ) {
                     send(&mut tx, &reaped).await?;
                 }
+                mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
                 let running = mgr.running_ids();
                 let running_count = running.len();
                 let hb = AgentMsg::Heartbeat {
@@ -2990,7 +2999,9 @@ async fn connect_and_run(
                          draining sessions and restarting agent for a clean gst reset"
                     );
                     // The restart is the clean reset: `gst::init` is a process-wide `Once`.
-                    mgr.begin_drain();
+                    for report in mgr.begin_drain() {
+                        send(&mut tx, &report).await?;
+                    }
                     // Guarded restart: let in-flight sessions unwind for a bounded window, then
                     // exit(0) and let the container restart policy bring the agent back. Never
                     // an exit from a `Drop` — that remains banned.
@@ -3654,6 +3665,9 @@ async fn restream_timer(due: Option<Instant>) {
     }
 }
 
+/// The failed report of a play session a GPU-global drain dropped mid-adoption.
+const DRAIN_FAILURE: &str = "agent draining for GPU-global restart";
+
 /// Amendment 59's one deadline for (a)–(c). Provisional: to be measured on the lab
 /// (accreleus/quasar#1133).
 const ADOPT_RESTREAM_DEADLINE: Duration = Duration::from_secs(5);
@@ -3972,13 +3986,47 @@ impl SessionManager {
     /// Begin a GPU-global drain: latch `draining` (rejecting new assigns) and signal
     /// every running session to stop so in-flight work unwinds before the guarded
     /// restart. Idempotent.
-    fn begin_drain(&mut self) {
+    /// The play sessions whose adoption the drain dropped are reported failed.
+    fn begin_drain(&mut self) -> Vec<AgentMsg> {
         self.draining = true;
-        self.drop_restreams("draining");
+        let dropped = self.drop_restreams("draining");
         for (id, h) in self.running.iter() {
             h.stop.store(true, Ordering::Relaxed);
             info!("gpu-global drain: signalling session {id} to stop");
         }
+        dropped
+            .iter()
+            .filter_map(|play| self.drained_play(play))
+            .collect()
+    }
+
+    /// A play session a drain dropped mid-adoption never runs: its id is retired in the ledger
+    /// first, and its report withheld when that cannot be persisted.
+    fn drained_play(&mut self, play: &str) -> Option<AgentMsg> {
+        if let Some(ledger) = self.home_cleanup.as_mut() {
+            if ledger
+                .retire(play, crate::home_cleanup::TerminalKind::Failed)
+                .is_err()
+            {
+                warn!(
+                    token = "drain-retirement-unavailable",
+                    "session {play}: dropped by the drain, but its retirement could not be \
+                     persisted; its failed report is withheld"
+                );
+                return None;
+            }
+        }
+        Some(AgentMsg::SessionState {
+            session_id: play.to_string(),
+            state: "failed".to_string(),
+            detail: None,
+            error: Some(DRAIN_FAILURE.to_string()),
+            reason_code: None,
+            app_log_tail: None,
+            home_seed: None,
+            runtime_held: None,
+            launch_progress: None,
+        })
     }
 
     /// True when the cached report was probed for a different encoder than the current
@@ -5368,11 +5416,17 @@ impl SessionManager {
         now: Instant,
         runner_grace: Duration,
         pending_ttl: Duration,
+        evt_tx: &mpsc::Sender<(String, SessionEvent)>,
+        diagnostic_tx: &DiagnosticEventTx,
     ) -> Vec<AgentMsg> {
         let mut abandoned: Vec<String> = Vec::new();
         for (sid, h) in self.running.iter_mut() {
+            // A restream in flight is bounded by its own deadline, not the held TTL.
+            let restreaming = h.restreaming.is_some();
             if let Some(held) = h.held.as_mut().filter(|held| {
-                !held.released && now.saturating_duration_since(held.since) >= HELD_RUNTIME_TTL
+                !restreaming
+                    && !held.released
+                    && now.saturating_duration_since(held.since) >= HELD_RUNTIME_TTL
             }) {
                 held.released = true;
                 h.stop.store(true, Ordering::Relaxed);
@@ -5406,6 +5460,11 @@ impl SessionManager {
             // A held runtime's session already ended `stopped`: its runner's end is the
             // release, never a failure (amendment 39).
             let held = self.running.get(&sid).is_some_and(|h| !h.live());
+            // A restream its runner never answered, past the grace an answer had to drain in:
+            // settled here, so the play session builds fresh.
+            let why = "the runtime's runner ended without answering";
+            let failure = RestreamFailure::new("runtime", why);
+            self.restream_failed(&sid, failure, evt_tx, diagnostic_tx);
             if held && self.home_cleanup.is_none() {
                 info!("session {sid}: the held runtime's runner ended; released");
                 self.drop_running(&sid);
@@ -5705,7 +5764,8 @@ impl SessionManager {
 
     /// Restreams that end with nothing built (a reconnect, a drain, the agent stopping): the
     /// play session ends with its registration, as a dropped pending start would.
-    fn drop_restreams(&mut self, why: &str) {
+    fn drop_restreams(&mut self, why: &str) -> Vec<String> {
+        let mut dropped = Vec::new();
         let restreaming: Vec<String> = self
             .running
             .iter()
@@ -5722,8 +5782,10 @@ impl SessionManager {
                      runtime is torn down and nothing is built",
                     r.session_id
                 );
+                dropped.push(r.session_id);
             }
         }
+        dropped
     }
 
     /// Amendment 59's failure branch: the runtime is torn down as a declined runtime (its
@@ -5833,31 +5895,22 @@ impl SessionManager {
         self.restream_failed(runtime_id, failure, evt_tx, diagnostic_tx);
     }
 
-    /// Restreams past their deadline take the failure branch (amendment 59, step `deadline`),
-    /// and those whose runner is gone step `runtime`: before `reconcile` reaps the runner, so
-    /// the play session builds fresh.
+    /// Restreams past their deadline take the failure branch (amendment 59, step `deadline`).
     fn expire_restreams(
         &mut self,
         now: Instant,
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        let ended: Vec<(String, bool)> = self
+        let late: Vec<String> = self
             .running
             .iter()
-            .filter_map(|(id, h)| {
-                let r = h.restreaming.as_ref()?;
-                let dead = h.thread.as_ref().is_some_and(|t| t.is_finished());
-                (dead || now >= r.deadline).then(|| (id.clone(), dead))
-            })
+            .filter(|(_, h)| h.restreaming.as_ref().is_some_and(|r| now >= r.deadline))
+            .map(|(id, _)| id.clone())
             .collect();
-        for (id, dead) in ended {
-            let failure = if dead {
-                RestreamFailure::new("runtime", "the runtime's runner ended")
-            } else {
-                let why = format!("not done within {} s", ADOPT_RESTREAM_DEADLINE.as_secs());
-                RestreamFailure::new("deadline", why)
-            };
+        for id in late {
+            let why = format!("not done within {} s", ADOPT_RESTREAM_DEADLINE.as_secs());
+            let failure = RestreamFailure::new("deadline", why);
             self.restream_failed(&id, failure, evt_tx, diagnostic_tx);
         }
     }
@@ -10823,7 +10876,13 @@ mod tests {
         assert!(live_refs.lock().unwrap().contains("managed-home"));
         assert_eq!(mgr.home_cleanup.as_ref().unwrap().state("held"), None);
         clean.store(true, Ordering::SeqCst);
-        let reports = mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        let reports = mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert!(
             matches!(reports.as_slice(), [AgentMsg::SessionState { state, .. }] if state == "failed")
         );
@@ -11311,12 +11370,24 @@ mod tests {
         // Finished but within the grace window: the normal terminal path finishes its
         // thread just before the loop drains the event and must not be reaped from
         // under it.
-        let first = mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL);
+        let first = mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert!(first.is_empty(), "the grace window must protect the race");
         assert!(mgr.running.contains_key("ghost-sess"));
 
         // Past the grace: reaped, with a terminal state for the control plane.
-        let second = mgr.reconcile(Instant::now(), Duration::ZERO, PENDING_ASSIGNMENT_TTL);
+        let second = mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert_eq!(second.len(), 1);
         match &second[0] {
             AgentMsg::SessionState {
@@ -11361,7 +11432,13 @@ mod tests {
         start_seam_session(&mut mgr, "live-sess", &evt_tx);
         for _ in 0..3 {
             assert!(mgr
-                .reconcile(Instant::now(), Duration::ZERO, PENDING_ASSIGNMENT_TTL)
+                .reconcile(
+                    Instant::now(),
+                    Duration::ZERO,
+                    PENDING_ASSIGNMENT_TTL,
+                    &mpsc::channel(8).0,
+                    &diagnostic_sender()
+                )
                 .is_empty());
         }
         assert!(mgr.running.contains_key("live-sess"));
@@ -11384,13 +11461,25 @@ mod tests {
                 adopt: None,
             },
         );
-        mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL);
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert_eq!(
             mgr.pending.len(),
             1,
             "a fresh assignment must survive the sweep"
         );
-        mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, Duration::ZERO);
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            Duration::ZERO,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert!(mgr.pending.is_empty(), "an aged-out assignment is dropped");
     }
 
@@ -12474,12 +12563,16 @@ mod tests {
             since + Duration::from_secs(29),
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         );
         assert!(!mgr.running["p0"].stop.load(Ordering::Relaxed));
         mgr.reconcile(
             since + HELD_RUNTIME_TTL,
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         );
         assert!(mgr.running["p0"].stop.load(Ordering::Relaxed));
         assert!(mgr.running["p0"].held.unwrap().released);
@@ -12799,8 +12892,20 @@ mod tests {
             .stop
             .store(true, Ordering::Relaxed);
         wait_for_finished_thread(&mgr, "p1214-reaped");
-        mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
-        let reaped = mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        let reaped = mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         let live = registry.add_token("p1214-reaped", "01", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
         assert!(
@@ -12885,8 +12990,20 @@ mod tests {
         // The fake runner returns with no terminal event, as a panicked one does.
         mgr.running[id].stop.store(true, Ordering::Relaxed);
         wait_for_finished_thread(&mgr, id);
-        mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
-        mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         let live = registry.add_token(id, "02", expires);
         *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
         assert!(
@@ -12923,8 +13040,18 @@ mod tests {
         cfg.webtransport = true;
         assert!(acked(start(&mut mgr, &warm, play, cfg, Some("k1"))));
         warm.adopted.recv_timeout(WAIT).unwrap();
-        assert_eq!(registry.adoption_of(play), (true, false), "in flight");
+        assert!(registry.stage_synthetic(play), "(d) staged its sender");
+        assert_eq!(registry.adoption_of(play), (true, true), "in flight");
         (mgr, warm, registry)
+    }
+
+    /// Clears the test registry however the test ends.
+    struct TestRegistry;
+
+    impl Drop for TestRegistry {
+        fn drop(&mut self) {
+            *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        }
     }
 
     type ExitPath = fn(&mut SessionManager, &Warm, &str);
@@ -12981,14 +13108,30 @@ mod tests {
                 true,
             ),
             (
-                "runner reaped (G-4)",
+                "runner reaped past its grace (G-4, R2-1)",
                 |m, w, _| {
                     m.running["k1"].stop.store(true, Ordering::Relaxed);
                     wait_for_finished_thread(m, "k1");
-                    // The heartbeat's order: restreams first, then the reap.
+                    let ttl = Duration::from_secs(60);
+                    m.reconcile(
+                        Instant::now(),
+                        RUNNER_REAP_GRACE,
+                        ttl,
+                        &w.evt_tx,
+                        &diagnostic_sender(),
+                    );
                     m.expire_restreams(Instant::now(), &w.evt_tx, &diagnostic_sender());
-                    m.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
-                    m.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+                    assert!(
+                        m.running["k1"].restreaming.is_some(),
+                        "settled within the grace"
+                    );
+                    m.reconcile(
+                        Instant::now(),
+                        Duration::ZERO,
+                        ttl,
+                        &w.evt_tx,
+                        &diagnostic_sender(),
+                    );
                 },
                 true,
                 true,
@@ -13005,18 +13148,24 @@ mod tests {
                 false,
                 false,
             ),
-            ("drain (G-2)", |m, _, _| m.begin_drain(), false, false),
+            ("drain (G-2)", |m, _, _| drop(m.begin_drain()), false, false),
             ("agent stopping (G-2)", |m, _, _| m.stop_all(), false, false),
         ];
+        let _registry = TestRegistry;
         for (i, (path, exit, lives, fresh)) in paths.into_iter().enumerate() {
             let play = format!("p1214-exit-{i}");
             let (mut mgr, warm, registry) = wt_restream_claim(&play);
             exit(&mut mgr, &warm, &play);
             let expires = SystemTime::now() + Duration::from_secs(60);
             let (adopting, staged) = registry.adoption_of(&play);
+            let served = registry.media_of(&play).is_some();
             let live = registry.add_token(&play, "01", expires);
             let built = warm.started.recv_timeout(Duration::from_secs(2)).ok();
-            *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+            assert_eq!(
+                served,
+                path == "committed",
+                "{path}: the staged sender is served"
+            );
             assert!(
                 !adopting && !staged,
                 "{path}: the adoption is still in flight"
@@ -13201,6 +13350,113 @@ mod tests {
         let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
         cfg.stream.codec = crate::session::Codec::H265;
         assert!(acked(start(mgr, warm, play, cfg, Some(park))));
+    }
+
+    /// The claim's runner ends before its answer drains, through one heartbeat: the reap's
+    /// grace leaves the answer to settle the restream.
+    fn runner_gone_before_its_answer(mgr: &mut SessionManager, warm: &Warm) {
+        rebuild_claim(mgr, warm, "k1", "p1");
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.running["k1"].stop.store(true, Ordering::Relaxed);
+        wait_for_finished_thread(mgr, "k1");
+        let (now, ttl) = (Instant::now(), PENDING_ASSIGNMENT_TTL);
+        mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            ttl,
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        mgr.expire_restreams(now, &warm.evt_tx, &diagnostic_sender());
+    }
+
+    // #1214 council round 3, R2-1: a runner's own answer, drained after it exited, decides
+    // the restream: its encoder refusal keeps its step and is remembered for the epoch.
+    #[test]
+    fn a_runners_refusal_drained_after_it_exited_is_remembered() {
+        let (mut mgr, warm) = warm_manager();
+        runner_gone_before_its_answer(&mut mgr, &warm);
+        let refused = RestreamFailure {
+            step: "encoder",
+            why: "vulkanh265enc refused caps".into(),
+            deterministic: true,
+        };
+        mgr.restreamed("k1", Err(refused), &warm.evt_tx, &diagnostic_sender());
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "p1");
+        assert_eq!(
+            mgr.failed_rebuilds.len(),
+            1,
+            "the encoder refusal was not remembered"
+        );
+    }
+
+    // R2-1: an `Ok` drained after the runner exited is the adoption, not a failure.
+    #[test]
+    fn a_runners_success_drained_after_it_exited_adopts() {
+        let (mut mgr, warm) = warm_manager();
+        runner_gone_before_its_answer(&mut mgr, &warm);
+        let took = Ok(Duration::from_millis(30));
+        mgr.restreamed("k1", took, &warm.evt_tx, &diagnostic_sender());
+        assert_eq!(mgr.label("k1"), "p1", "the adoption was failed");
+        assert!(warm.started.try_recv().is_err(), "built fresh");
+    }
+
+    // R2-3: a held runtime mid-restream is bounded by the restream's deadline, not the held TTL.
+    #[test]
+    fn the_held_ttl_does_not_stop_a_runtime_mid_restream() {
+        let (mut mgr, warm) = warm_manager();
+        restream_claim(&mut mgr, &warm);
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        let since = Instant::now() - HELD_RUNTIME_TTL - Duration::from_secs(1);
+        mgr.running.get_mut("k1").unwrap().held = Some(Held {
+            since,
+            released: false,
+        });
+        let ttl = PENDING_ASSIGNMENT_TTL;
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            ttl,
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let h = &mgr.running["k1"];
+        assert!(!h.stop.load(Ordering::Relaxed), "stopped mid-restream");
+        assert!(h.restreaming.is_some());
+    }
+
+    // R2-2: a drain that drops an adoption reports its play session failed, retired in the
+    // ledger first.
+    #[test]
+    fn a_drain_reports_the_play_session_it_dropped_mid_adoption() {
+        let directory = tempfile::tempdir().unwrap();
+        for ledgered in [false, true] {
+            let (mut mgr, warm) = warm_manager();
+            if ledgered {
+                let mut ledger =
+                    crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+                        directory.path().join("ledger"),
+                    )
+                    .unwrap();
+                assert!(ledger.record_active("p1").unwrap());
+                mgr.home_cleanup = Some(ledger);
+            }
+            restream_claim(&mut mgr, &warm);
+            warm.adopted.recv_timeout(WAIT).unwrap();
+            let reports = mgr.begin_drain();
+            let failed = reports.iter().any(|m| {
+                matches!(m, AgentMsg::SessionState { session_id, state, error, .. }
+                    if session_id == "p1" && state == "failed"
+                        && error.as_deref() == Some(DRAIN_FAILURE))
+            });
+            assert!(failed, "ledgered={ledgered}: {reports:?}");
+            if let Some(ledger) = &mgr.home_cleanup {
+                assert_eq!(
+                    ledger.state("p1"),
+                    Some(crate::home_cleanup::TerminalKind::Failed)
+                );
+            }
+        }
     }
 
     #[test]
@@ -13396,7 +13652,13 @@ mod tests {
         );
         let later = since + HELD_RUNTIME_TTL + Duration::from_secs(1);
         assert!(mgr
-            .reconcile(later, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL)
+            .reconcile(
+                later,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender()
+            )
             .is_empty());
         // A recovery stop meanwhile changes nothing and reports nothing.
         let reply = mgr.handle_control(
@@ -13413,7 +13675,13 @@ mod tests {
 
         gone.store(true, Ordering::Relaxed);
         let proofs: Vec<serde_json::Value> = mgr
-            .reconcile(later, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL)
+            .reconcile(
+                later,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender(),
+            )
             .into_iter()
             .map(|m| serde_json::to_value(m).unwrap())
             .collect();
@@ -13423,7 +13691,13 @@ mod tests {
         assert_eq!(proofs[0]["state"], "stopped");
         assert!(proofs[0].get("runtime_held").is_none());
         assert!(mgr
-            .reconcile(later, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL)
+            .reconcile(
+                later,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender()
+            )
             .is_empty());
         assert!(!mgr.running.contains_key("p0"));
         assert_eq!(
@@ -13478,7 +13752,9 @@ mod tests {
                 .reconcile(
                     since + HELD_RUNTIME_TTL,
                     RUNNER_REAP_GRACE,
-                    PENDING_ASSIGNMENT_TTL
+                    PENDING_ASSIGNMENT_TTL,
+                    &mpsc::channel(8).0,
+                    &diagnostic_sender()
                 )
                 .is_empty());
         });
@@ -14209,11 +14485,19 @@ mod tests {
         mgr.running["p0"].stop.store(true, Ordering::Relaxed);
         wait_finished(&mgr, "p0");
         let now = Instant::now();
-        let mut out = mgr.reconcile(now, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL);
+        let mut out = mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         out.extend(mgr.reconcile(
             now + RUNNER_REAP_GRACE,
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         ));
         assert!(
             out.is_empty(),
@@ -14237,11 +14521,19 @@ mod tests {
         wait_finished(&mgr, "p0");
         // After the usual reap grace for a runner that ended without a word.
         let now = Instant::now();
-        let mut out = as_wire(mgr.reconcile(now, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL));
+        let mut out = as_wire(mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        ));
         out.extend(as_wire(mgr.reconcile(
             now + RUNNER_REAP_GRACE,
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         )));
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0]["state"], "stopped");

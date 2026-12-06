@@ -4394,6 +4394,46 @@ async fn a_removed_clients_queued_input_and_late_detach_reach_nothing() {
     }
 }
 
+/// #1214 council round 2, G-5: a removal releases whoever holds input, a WebRTC fallback peer
+/// too, so no key it holds stays pressed in the game the runtime parks with.
+#[tokio::test]
+async fn a_removal_releases_a_key_held_over_webrtc() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for remove in [Media::hand_over as fn(&Media), Media::end] {
+        let agent = agent().await;
+        let media = agent.tap.as_ref().unwrap().media().clone();
+        media.webrtc_attached(T1);
+        webrtc_key(&agent, T1, 30);
+        assert_eq!(codes_seen(&agent), [30]);
+        remove(&media);
+        assert_eq!(agent.released.load(SeqCst), 1, "the WebRTC key stayed held");
+    }
+}
+
+/// #1214 council round 3, R2-4: an adopted tap dropped before the commit takes only its
+/// staging, under the same lock the commit takes: the commit then serves nothing, and the
+/// session's entry stays for the fresh build.
+#[test]
+fn an_adopted_tap_dropped_before_the_commit_is_never_served() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &pipeline, true).unwrap();
+    assert!(
+        !registry.drop_adopted(SESSION, adopted.media()),
+        "ended the session"
+    );
+    registry.commit_adoption(SESSION);
+    assert!(
+        registry.media_of(SESSION).is_none(),
+        "the dropped sender is served"
+    );
+    assert!(registry.add_token(SESSION, &token_hash("fresh"), expires));
+}
+
 /// #1193: the host missed the WebTransport close on a fallback. The WebRTC attach displaces the
 /// client then, so its control-stream silence 10 s later lifts nothing the WebRTC peer holds.
 #[tokio::test]

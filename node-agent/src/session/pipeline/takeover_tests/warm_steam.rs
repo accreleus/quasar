@@ -147,6 +147,22 @@ impl Drop for FakeHelper {
 }
 
 /// Where in the log `what` first holds after `from`.
+/// A runner test pause for one test, cleared however the test ends.
+struct Pause(&'static std::sync::atomic::AtomicU64);
+
+impl Pause {
+    fn set(pause: &'static std::sync::atomic::AtomicU64, ms: u64) -> Self {
+        pause.store(ms, Ordering::Relaxed);
+        Self(pause)
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 fn after(log: &[SessionEvent], from: usize, what: impl Fn(&SessionEvent) -> bool) -> Option<usize> {
     log.iter()
         .enumerate()
@@ -957,7 +973,7 @@ fn a_restream_whose_session_stops_meanwhile_launches_no_game() {
     }));
     let mut helper = FakeHelper::connect(runtime.path(), &session.id);
     session.mute = false;
-    crate::session::runner::RESTREAM_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::RESTREAM_PAUSE_MS, 400);
     let mut stream = super::host_cfg(false).stream;
     stream.bitrate_kbps /= 2;
     let at = adopt_restreamed(&mut session, stream);
@@ -966,7 +982,6 @@ fn a_restream_whose_session_stops_meanwhile_launches_no_game() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::RESTREAM_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     session.thread.take().unwrap().join().unwrap();
     assert!(
@@ -1314,7 +1329,7 @@ fn a_deadline_mid_rebuild_ends_the_runtime_once_and_launches_nothing() {
     }
     let _serial = serial();
     let (_runtime, mut session, mut helper) = parked_runtime("rebuild-deadline");
-    crate::session::runner::REBUILD_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::REBUILD_PAUSE_MS, 400);
     let at = adopt_restreamed(&mut session, other_profile(0));
     let mut nobody = Peer::new();
     session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
@@ -1322,7 +1337,6 @@ fn a_deadline_mid_rebuild_ends_the_runtime_once_and_launches_nothing() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::REBUILD_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     assert!(
         session.log.iter().skip(at).any(|e| matches!(
@@ -1345,7 +1359,7 @@ fn a_stop_before_a_rebuild_starts_launches_nothing() {
     }
     let _serial = serial();
     let (_runtime, mut session, mut helper) = parked_runtime("rebuild-stopped");
-    crate::session::runner::RESTREAM_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::RESTREAM_PAUSE_MS, 400);
     let at = adopt_restreamed(&mut session, other_profile(0));
     let mut nobody = Peer::new();
     session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
@@ -1353,7 +1367,6 @@ fn a_stop_before_a_rebuild_starts_launches_nothing() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::RESTREAM_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     assert_eq!(terminals(&session.log, at), 1, "{:?}", &session.log[at..]);
     assert!(!session
@@ -1605,7 +1618,7 @@ fn a_stop_before_the_transport_move_fails_the_adoption() {
     let _serial = serial();
     let (registry, _wt) = play_assigned_webtransport();
     let (_runtime, mut session, mut helper) = parked_runtime("retransport-stopped");
-    crate::session::runner::RESTREAM_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::RESTREAM_PAUSE_MS, 400);
     let at = adopt_onto(&mut session, None, None);
     let mut nobody = Peer::new();
     session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
@@ -1613,7 +1626,6 @@ fn a_stop_before_the_transport_move_fails_the_adoption() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::RESTREAM_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     assert!(
         session.log.iter().skip(at).any(|e| matches!(
@@ -1681,6 +1693,7 @@ fn an_unwanted_pyrowave_grant_adopts_a_runtime_built_without_one() {
     media
         .attach(false, Duration::ZERO)
         .expect("the play session's client attaches on the standard codec");
+    assert!(media.pyrowave_size().is_some(), "the grant was dropped");
     end(session, &mut Peer::new());
 }
 

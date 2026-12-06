@@ -645,22 +645,45 @@ impl Registry {
         self.lock().get(session_id).and_then(|e| e.media.clone())
     }
 
-    /// An adoption's tap is going (amendment 106): its media stops being served, and the
-    /// session's entry, tokens and end stay the session's own. A no-op once the entry names
-    /// another tap's media.
-    fn detach(&self, session_id: &str, own: &Arc<Media>) {
-        if let Some(entry) = self.lock().get_mut(session_id) {
-            for slot in [&mut entry.media, &mut entry.staged] {
-                if slot.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
-                    *slot = None;
+    /// An adopted tap's drop, decided under one lock against a racing commit (amendment 106).
+    /// Served (the adoption committed): the session ends with its runtime, true. Staged: only
+    /// that staging goes, and the session's entry, tokens and end stay its own.
+    fn drop_adopted(&self, session_id: &str, own: &Arc<Media>) -> bool {
+        let ended = {
+            let mut sessions = self.lock();
+            let Some(entry) = sessions.get_mut(session_id) else {
+                return false;
+            };
+            if !entry.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
+                if entry.staged.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
+                    entry.staged = None;
                 }
+                return false;
             }
+            end_entry(entry)
+        };
+        for media in ended.into_iter().flatten() {
+            media.end();
         }
+        true
     }
 
     /// The session is stopping: its tokens go, and its client gets `bye session_ended`.
     pub fn end(&self, session_id: &str) {
         self.end_if(session_id, |_| true);
+    }
+
+    /// Test hook: stages a sender for the session's adoption as (d) would, with no pipeline.
+    #[cfg(test)]
+    pub(crate) fn stage_synthetic(&self, session_id: &str) -> bool {
+        gst::init().unwrap();
+        let encoder = gst::ElementFactory::make("identity").build().unwrap();
+        let input = Input {
+            event: Arc::new(|_| {}),
+            release_all: Arc::new(|| {}),
+        };
+        let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+        self.stage(session_id, media)
     }
 
     /// Test hook: whether an adoption for the session is in flight or has a sender staged.
@@ -673,22 +696,16 @@ impl Registry {
 
     /// `end`, only when `names` holds for the entry's media, checked under the same lock: a
     /// tap dropped after its successor registered under the same id (#1197) must leave that
-    /// successor's entry alone. An adoption in flight ends with it. True when it ended.
-    fn end_if(&self, session_id: &str, names: impl FnOnce(Option<&Arc<Media>>) -> bool) -> bool {
+    /// successor's entry alone.
+    fn end_if(&self, session_id: &str, names: impl FnOnce(Option<&Arc<Media>>) -> bool) {
         let ended = self
             .lock()
             .get_mut(session_id)
             .filter(|entry| names(entry.media.as_ref()))
-            .map(|entry| {
-                entry.tokens.clear();
-                entry.ended_at.get_or_insert_with(SystemTime::now);
-                entry.adopting = false;
-                [entry.media.take(), entry.staged.take()]
-            });
-        for media in ended.iter().flatten().flatten() {
+            .map(end_entry);
+        for media in ended.into_iter().flatten().flatten() {
             media.end();
         }
-        ended.is_some()
     }
 
     /// Check `hello`, attach its client and consume its token, in one step: two hellos racing
@@ -733,6 +750,15 @@ impl Registry {
         entry.tokens.remove(index);
         Ok((media, attached))
     }
+}
+
+/// Ends `entry`: its tokens go, and an adoption in flight with it. The senders it served or
+/// staged are returned, to be ended outside the lock.
+fn end_entry(entry: &mut Entry) -> [Option<Arc<Media>>; 2] {
+    entry.tokens.clear();
+    entry.ended_at.get_or_insert_with(SystemTime::now);
+    entry.adopting = false;
+    [entry.media.take(), entry.staged.take()]
 }
 
 /// The registry a session's transports use when no listener runs: a test's own.
@@ -954,16 +980,15 @@ impl Tap {
 impl Drop for Tap {
     fn drop(&mut self) {
         let own = &self.media;
-        let serves = |m: Option<&Arc<Media>>| m.is_some_and(|m| Arc::ptr_eq(m, own));
         if self.ends_entry {
-            self.registry.end_if(&self.session_id, serves);
+            self.registry
+                .end_if(&self.session_id, |m| m.is_some_and(|m| Arc::ptr_eq(m, own)));
             // Its own media too, which the entry may no longer name.
             self.media.end();
-        } else if !self.registry.end_if(&self.session_id, serves) {
-            // Served (a committed adoption), its end was the session's end, above. Staged or
+        } else if !self.registry.drop_adopted(&self.session_id, own) {
+            // Served (a committed adoption), its end was the session's end. Staged or
             // replaced, the runtime goes and the session does not: its client reconnects, with
             // the session's tokens, onto whatever serves it next, as after a rebuild.
-            self.registry.detach(&self.session_id, own);
             self.media.hand_over();
             self.media.audio().end();
         }
