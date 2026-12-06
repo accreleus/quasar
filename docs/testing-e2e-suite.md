@@ -89,6 +89,8 @@ error, exit 2), so a typo cannot silently select a default. `params` may be omit
 `expect_marker: true` (set `false` on a non-marker app so `marker_decoded` is recorded as not judged
 and the scenario is judged on the remaining criteria).
 
+`profile` is `<height>p<fps>` (`1080p60`, `2160p120`). The Launch options sheet is asked for that frame rate and resolution, so the height must be one the sheet lists for the app: `2160` (the sheet's "4K" row, profile id `4k120` at 120 fps), `1440`, `1080` or `720`.
+
 The run ends with one line:
 
 ```
