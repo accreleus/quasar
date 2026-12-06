@@ -15,7 +15,7 @@ import { validateBundle } from "./bundle.mjs";
 import { collect } from "./collect.mjs";
 import { configureTls, loadPlan, makeApi, openHost, probeClient, readThresholds, runnerState, runSuite, secretTooShort, summarise } from "./run.mjs";
 import { review, renderReview } from "./review.mjs";
-import { errorReason } from "./scenarios/stream-common.mjs";
+import { errorReason, resolutionLabel } from "./scenarios/stream-common.mjs";
 import { check, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -229,6 +229,16 @@ test("stream-hold takes its only screenshot after recording the measured hold", 
   assert.deepEqual(r.result.errors, []);
   assert.equal(r.scenario().status, "pass");
   assert.deepEqual(shots, [{ name: "end.png", sincePlayMs: 30_000, holdRecorded: true }]);
+});
+
+test("#1717: a 2160p120 entry asks the page for the 4K radio, and every seeded catalog height has the label the page shows", async () => {
+  const w = world();
+  await run(w, PLAN({ profile: "2160p120" }));
+  const sheet = "dialog:/^Launch options/";
+  assert.ok(w.clicks.includes(`${sheet} > radiogroup:Resolution > radio:/^4K/`), w.clicks.join(" | "));
+  assert.ok(w.clicks.includes(`${sheet} > radiogroup:Frame rate > radio:/^120 fps/`), w.clicks.join(" | "));
+  // The seeded catalog's heights (control-plane/internal/profile) against launchOptionRules.ts resolutionLabel.
+  assert.deepEqual([2160, 1440, 1080, 720].map(resolutionLabel), ["4K", "1440p", "1080p", "720p"]);
 });
 
 test("the codec, frame rate and resolution are asked through the game page's Launch options, and no preference is touched", async () => {
