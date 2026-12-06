@@ -957,9 +957,10 @@ impl Media {
 
     /// The removed client's hold ends now, not at its socket task's detach: an event that
     /// task still has queued must not reach the devices, and its late release must not lift
-    /// what the successor holds.
+    /// what the successor holds. Whoever holds: a WebRTC fallback's key left down would stay
+    /// pressed in the game the runtime parks with.
     fn revoke(&self, hold: &mut Hold) {
-        if matches!(hold.holder, Holder::Wt(_)) {
+        if !matches!(hold.holder, Holder::None) {
             self.release(hold);
             hold.holder = Holder::None;
         }

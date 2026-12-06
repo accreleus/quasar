@@ -7079,19 +7079,17 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
 }
 
 /// Amendment 106 (d), #1214 review: the registration belongs to the play session. A tap an
-/// adoption attached, dropped with its runtime (a declined adoption), lets its client go to
+/// adoption staged, dropped with its runtime (a declined adoption), lets its client go to
 /// reconnect and leaves the session's entry and tokens for the fresh build; it never ends them.
 #[test]
-fn an_adoptions_tap_dropped_with_its_runtime_leaves_the_sessions_registration() {
+fn an_uncommitted_adoptions_tap_dropped_leaves_the_sessions_registration() {
     gst::init().unwrap();
     let registry = Arc::new(Registry::default());
     let expires = SystemTime::now() + TOKEN_TTL;
     registry.assign(SESSION, &token_hash(TOKEN), expires);
-    let tap = |pipeline: &gst::Pipeline| synthetic_tap(&registry, pipeline, false).unwrap();
     let (declined, fresh) = (synthetic(Stream::Av1), synthetic(Stream::Av1));
     assert!(registry.begin_adoption(SESSION));
     let adopted = synthetic_tap(&registry, &declined, true).unwrap();
-    registry.commit_adoption(SESSION);
     let client = adopted.media().attach(false, Duration::ZERO).unwrap();
 
     drop(adopted);
@@ -7100,21 +7098,66 @@ fn an_adoptions_tap_dropped_with_its_runtime_leaves_the_sessions_registration() 
         Some(&Gone::Rebuilt),
         "a lost link, not the end"
     );
-    assert!(
-        registry.media_of(SESSION).is_none(),
-        "the dropped tap is not served"
-    );
+    assert_eq!(registry.adoption_of(SESSION), (true, false), "unstaged");
+    registry.abandon_adoption(SESSION);
     assert!(
         registry.add_token(SESSION, &token_hash("reconnect"), expires),
         "the runtime's tap ended the play session's registration"
     );
 
     // The fresh build registers under the same id and the reconnect attaches to it.
-    let built = tap(&fresh);
+    let built = synthetic_tap(&registry, &fresh, false).unwrap();
     built
         .media()
         .attach(false, Duration::ZERO)
         .expect("the reconnect attaches to the fresh build");
+}
+
+/// #1214 council round 2, G-1: once the adoption committed the runtime is the session's, so
+/// its tap's drop (the runner ending, whatever the agent has not yet heard) ends the session
+/// as its own tap's would: `session_ended`, not a lost link, and the registration with it.
+#[test]
+fn a_committed_adoptions_tap_dropped_ends_the_session() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &pipeline, true).unwrap();
+    registry.commit_adoption(SESSION);
+    let client = adopted.media().attach(false, Duration::ZERO).unwrap();
+    assert!(
+        registry.add_token(SESSION, &token_hash("live"), expires),
+        "live before the drop"
+    );
+
+    drop(adopted);
+    assert_eq!(client.gone.get(), Some(&Gone::SessionEnded));
+    assert!(
+        !registry.add_token(SESSION, &token_hash("after"), expires),
+        "the session's registration outlived its runtime"
+    );
+}
+
+/// #1214 council round 2, G-3: ending a session ends an adoption in flight with it, and a
+/// commit that comes after serves nothing.
+#[test]
+fn an_ended_session_ends_its_adoption_and_a_late_commit_serves_nothing() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    registry.assign(SESSION, &token_hash(TOKEN), SystemTime::now() + TOKEN_TTL);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let staged = synthetic_tap(&registry, &pipeline, true).unwrap();
+    registry.end(SESSION);
+    assert_eq!(registry.adoption_of(SESSION), (false, false));
+    registry.commit_adoption(SESSION);
+    assert!(registry.media_of(SESSION).is_none(), "served after its end");
+    assert!(
+        staged.media().attach(false, Duration::ZERO).is_err(),
+        "the staged sender outlived the session's end"
+    );
 }
 
 /// A tap on a `synthetic` pipeline, its caps seen; `adopted` as amendment 106 (d) attaches one.

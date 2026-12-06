@@ -1727,7 +1727,8 @@ impl SessionTransports {
     /// chain, registered under the id its client presents (#1197). Neither the encoder nor
     /// the WebRTC tail is touched. A session this agent cannot serve WebTransport now gets
     /// no sender, and its client falls back (amendment 54).
-    /// `Err` (step `transport`) for a wanted PyroWave grant this encode chain cannot serve.
+    /// `Err` (step `transport`) for a wanted PyroWave grant this encode chain cannot serve, and
+    /// for a sender the listener could take that did not attach (the adoption was given up).
     pub(crate) fn retransport(&mut self, to: Option<&WtAdopt>) -> Result<(), RestreamFailure> {
         if let Some(old) = self.webtransport.take() {
             self.slot.share_input(None);
@@ -1758,6 +1759,12 @@ impl SessionTransports {
         let tap = self
             .slot
             .attach_webtransport(video, &to.session_id, pyrowave);
+        if tap.is_none() && crate::webtransport::registry().is_some() {
+            return Err(RestreamFailure::new(
+                "transport",
+                "the sender did not attach: the adoption is no longer in flight",
+            ));
+        }
         if let Some(tap) = &tap {
             // Later audio pipelines are tapped as they are built (`build_audio`).
             if let Some(opus) = self
@@ -2844,6 +2851,18 @@ fn rebuild_encode(
             "no encoder in the new pipeline",
         ));
     };
+    // (d) attaches its sender to the running encoder, which reads `num-anchors` only up to
+    // READY: written here so the adoption's client gets reference recovery.
+    if webtransport.is_some()
+        && encoder
+            .find_property(pipeline::ref_recovery::NUM_ANCHORS)
+            .is_some()
+    {
+        let k = encoder.factory().map_or(0, |f| {
+            pipeline::ref_recovery::anchors_for(&f.name(), super::settings::wt_ref_recovery())
+        });
+        encoder.set_property(pipeline::ref_recovery::NUM_ANCHORS, k);
+    }
     #[cfg(test)]
     if REBUILD_BREAK_CAPS.load(Ordering::Relaxed) {
         if let Some(filter) = encoder
@@ -3500,11 +3519,18 @@ pub fn run_blocking(
                             .map_err(|(step, e)| RestreamFailure::new(step, format!("{e:#}")))
                     };
                 }
-                // Amendment 106 (d), after (a)–(c): on a rebuild, the new tail's.
-                // Not once the agent gave up (its deadline): a declined runtime attaches nothing
-                // under the play id, whose fresh build registers there next.
-                if moved.is_ok() && req.retransport && !stop.load(Ordering::Relaxed) {
-                    moved = transports.retransport(req.webtransport.as_ref());
+                // Amendment 106 (d), after (a)–(c): on a rebuild, the new tail's. Not once the
+                // runtime is stopping (the agent gave up, a drain): it attaches nothing under the
+                // play id, and the adoption fails rather than commit with no sender.
+                if moved.is_ok() && req.retransport {
+                    moved = if stop.load(Ordering::Relaxed) {
+                        Err(RestreamFailure::new(
+                            "deadline",
+                            "stopped before the transport move",
+                        ))
+                    } else {
+                        transports.retransport(req.webtransport.as_ref())
+                    };
                 }
                 match moved {
                     Ok(()) => {

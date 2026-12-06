@@ -2672,10 +2672,10 @@ async fn connect_and_run(
                 let gpu_vram = mgr.vram_cache.read();
                 // Reconcile BEFORE running_ids/drain_metrics, so a session whose runner
                 // died without a terminal event is neither reported live nor drained.
+                mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
                 for reaped in mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL) {
                     send(&mut tx, &reaped).await?;
                 }
-                mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
                 let running = mgr.running_ids();
                 let running_count = running.len();
                 let hb = AgentMsg::Heartbeat {
@@ -3974,6 +3974,7 @@ impl SessionManager {
     /// restart. Idempotent.
     fn begin_drain(&mut self) {
         self.draining = true;
+        self.drop_restreams("draining");
         for (id, h) in self.running.iter() {
             h.stop.store(true, Ordering::Relaxed);
             info!("gpu-global drain: signalling session {id} to stop");
@@ -4110,17 +4111,7 @@ impl SessionManager {
         // As a pending start is dropped: the control plane may have reaped the play id, so
         // a restream in flight relabels nothing and builds nothing. The runtime, already
         // handed the adoption, is torn down as a declined one, its proof under its own id.
-        for (id, h) in self.running.iter_mut() {
-            if let Some(r) = h.restreaming.take() {
-                info!(
-                    token = "runtime-adopt-restream-reconnect",
-                    "session {}: reconnected while the runtime of {id} was moving to its \
-                     stream; the runtime is torn down and nothing is built",
-                    r.session_id
-                );
-                decline(self.hold_owner, id, h);
-            }
-        }
+        self.drop_restreams("reconnected");
         // After the loop: a declined runtime holds its tools under its own id by now, and the
         // dropped play id's hold goes.
         crate::compat_tools::retain_holds(self.hold_owner, &|sid| self.running.contains_key(sid));
@@ -4153,7 +4144,8 @@ impl SessionManager {
     /// Not called on an ordinary disconnect any more (#128): the control plane
     /// reconciles against `heartbeat.running_sessions` on reconnect, so a session
     /// the agent is still running is preserved rather than reaped.
-    fn stop_all(&self) {
+    fn stop_all(&mut self) {
+        self.drop_restreams("the agent is stopping");
         for (id, h) in &self.running {
             h.stop.store(true, Ordering::Relaxed);
             info!("signalling session {id} to stop");
@@ -5677,18 +5669,13 @@ impl SessionManager {
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        // `None`: its deadline timer already fired and the session was built fresh. The
-        // first of the answer and the timer decides: a runner that answered `Ok` has
-        // already launched the game.
-        let Some(r) = self
-            .running
-            .get_mut(runtime_id)
-            .and_then(|h| h.restreaming.take())
-        else {
-            return;
-        };
+        // The first of the answer and the timer decides: a runner that answered `Ok` has
+        // already launched the game, and one the timer beat finds its restream settled.
         match result {
             Ok(took) => {
+                let Some(r) = self.settle_restream(runtime_id, true) else {
+                    return;
+                };
                 info!(
                     token = "runtime-adopt-restream-done",
                     elapsed_ms = took.as_millis() as u64,
@@ -5696,10 +5683,46 @@ impl SessionManager {
                     r.session_id
                 );
                 let cfg = r.assignment.cfg.clone();
-                settle_adoption(&r.session_id, true);
                 self.finish_adopt(&r.session_id, runtime_id, &cfg);
             }
-            Err(failure) => self.restream_failed(runtime_id, r, failure, evt_tx, diagnostic_tx),
+            Err(failure) => self.restream_failed(runtime_id, failure, evt_tx, diagnostic_tx),
+        }
+    }
+
+    /// The one settle point of an adoption's restream (amendments 59, 106 (d)): every way it
+    /// ends takes it here. Committed, the sender it staged is served; otherwise nothing it
+    /// registered for the play id is served and the runtime is declined. `None`: settled
+    /// already.
+    fn settle_restream(&mut self, runtime_id: &str, committed: bool) -> Option<Restreaming> {
+        let h = self.running.get_mut(runtime_id)?;
+        let r = h.restreaming.take()?;
+        settle_adoption(&r.session_id, committed);
+        if !committed {
+            decline(self.hold_owner, runtime_id, h);
+        }
+        Some(r)
+    }
+
+    /// Restreams that end with nothing built (a reconnect, a drain, the agent stopping): the
+    /// play session ends with its registration, as a dropped pending start would.
+    fn drop_restreams(&mut self, why: &str) {
+        let restreaming: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, h)| h.restreaming.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in restreaming {
+            if let Some(r) = self.settle_restream(&id, false) {
+                end_webtransport(&r.session_id);
+                crate::compat_tools::release(&r.session_id);
+                info!(
+                    token = "runtime-adopt-restream-dropped",
+                    "session {}: {why} while the runtime of {id} was moving to its stream; the \
+                     runtime is torn down and nothing is built",
+                    r.session_id
+                );
+            }
         }
     }
 
@@ -5708,11 +5731,13 @@ impl SessionManager {
     fn restream_failed(
         &mut self,
         runtime_id: &str,
-        r: Restreaming,
         failure: RestreamFailure,
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
+        let Some(r) = self.settle_restream(runtime_id, false) else {
+            return;
+        };
         let RestreamFailure {
             step,
             why,
@@ -5731,10 +5756,6 @@ impl SessionManager {
             if let Some(key) = r.rebuild.clone() {
                 self.failed_rebuilds.insert(key);
             }
-        }
-        settle_adoption(&r.session_id, false);
-        if let Some(h) = self.running.get_mut(runtime_id) {
-            decline(self.hold_owner, runtime_id, h);
         }
         let session_id = r.session_id;
         unclaim_runtime(self.hold_owner, &session_id, &r.assignment.cfg);
@@ -5779,11 +5800,8 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) {
         if let Some(runtime) = self.restreaming_for(session_id) {
-            settle_adoption(session_id, false);
-            if let Some(h) = self.running.get_mut(&runtime) {
-                h.restreaming = None;
-                decline(self.hold_owner, &runtime, h);
-            }
+            self.settle_restream(&runtime, false);
+            end_webtransport(session_id);
             // The play session ends here: its hold (claimed from the runtime) goes with it.
             crate::compat_tools::release(session_id);
             info!(
@@ -5799,15 +5817,8 @@ impl SessionManager {
             }
             return;
         }
-        if let Some(r) = self
-            .running
-            .get_mut(session_id)
-            .and_then(|h| h.restreaming.take())
-        {
-            let why = "its own id was stopped";
-            let failure = RestreamFailure::new("stopped", why);
-            self.restream_failed(session_id, r, failure, evt_tx, diagnostic_tx);
-        }
+        let failure = RestreamFailure::new("stopped", "its own id was stopped");
+        self.restream_failed(session_id, failure, evt_tx, diagnostic_tx);
     }
 
     /// The runtime's runner ended (failed or stopped) while a restream was in flight: the
@@ -5818,36 +5829,36 @@ impl SessionManager {
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        if let Some(r) = self
-            .running
-            .get_mut(runtime_id)
-            .and_then(|h| h.restreaming.take())
-        {
-            let why = "the runtime ended";
-            let failure = RestreamFailure::new("runtime", why);
-            self.restream_failed(runtime_id, r, failure, evt_tx, diagnostic_tx);
-        }
+        let failure = RestreamFailure::new("runtime", "the runtime ended");
+        self.restream_failed(runtime_id, failure, evt_tx, diagnostic_tx);
     }
 
-    /// Restreams past their deadline take the failure branch (amendment 59, step `deadline`).
+    /// Restreams past their deadline take the failure branch (amendment 59, step `deadline`),
+    /// and those whose runner is gone step `runtime`: before `reconcile` reaps the runner, so
+    /// the play session builds fresh.
     fn expire_restreams(
         &mut self,
         now: Instant,
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        let late: Vec<String> = self
+        let ended: Vec<(String, bool)> = self
             .running
             .iter()
-            .filter(|(_, h)| h.restreaming.as_ref().is_some_and(|r| now >= r.deadline))
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, h)| {
+                let r = h.restreaming.as_ref()?;
+                let dead = h.thread.as_ref().is_some_and(|t| t.is_finished());
+                (dead || now >= r.deadline).then(|| (id.clone(), dead))
+            })
             .collect();
-        for id in late {
-            if let Some(r) = self.running.get_mut(&id).and_then(|h| h.restreaming.take()) {
+        for (id, dead) in ended {
+            let failure = if dead {
+                RestreamFailure::new("runtime", "the runtime's runner ended")
+            } else {
                 let why = format!("not done within {} s", ADOPT_RESTREAM_DEADLINE.as_secs());
-                let failure = RestreamFailure::new("deadline", why);
-                self.restream_failed(&id, r, failure, evt_tx, diagnostic_tx);
-            }
+                RestreamFailure::new("deadline", why)
+            };
+            self.restream_failed(&id, failure, evt_tx, diagnostic_tx);
         }
     }
 
@@ -12898,6 +12909,132 @@ mod tests {
         let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
         assert!(!req.retransport && req.webtransport.is_none() && req.restream.is_none());
         assert_eq!(mgr.label("k1"), "p1", "adopted at once");
+    }
+
+    /// A WebTransport claim by `play` on the park `k1`, its adoption handed to the runner: the
+    /// play's registration assigned and its adoption in flight.
+    fn wt_restream_claim(play: &str) -> (SessionManager, Warm, Arc<crate::webtransport::Registry>) {
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        registry.assign(play, "00", SystemTime::now() + Duration::from_secs(60));
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, play, cfg, Some("k1"))));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        assert_eq!(registry.adoption_of(play), (true, false), "in flight");
+        (mgr, warm, registry)
+    }
+
+    type ExitPath = fn(&mut SessionManager, &Warm, &str);
+
+    // #1214 council round 2: every way an adoption's restream ends settles what it registered
+    // for the play id (`settle_restream`). The play session lives on (committed, or built
+    // fresh) or ends with its registration; no path leaves an adoption in flight.
+    #[test]
+    fn every_way_a_webtransport_adoption_ends_settles_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        // (path, the play session lives on, it is built fresh)
+        let paths: [(&str, ExitPath, bool, bool); 10] = [
+            (
+                "committed",
+                |m, w, _| {
+                    m.restreamed(
+                        "k1",
+                        Ok(Duration::from_millis(5)),
+                        &w.evt_tx,
+                        &diagnostic_sender(),
+                    )
+                },
+                true,
+                false,
+            ),
+            (
+                "failed",
+                |m, w, _| {
+                    let failure = RestreamFailure::new("transport", "no sender");
+                    m.restreamed("k1", Err(failure), &w.evt_tx, &diagnostic_sender());
+                },
+                true,
+                true,
+            ),
+            (
+                "deadline",
+                |m, w, _| {
+                    let late = Instant::now() + ADOPT_RESTREAM_DEADLINE + Duration::from_millis(1);
+                    m.expire_restreams(late, &w.evt_tx, &diagnostic_sender());
+                },
+                true,
+                true,
+            ),
+            (
+                "runtime ended",
+                |m, w, _| m.runtime_ended_mid_restream("k1", &w.evt_tx, &diagnostic_sender()),
+                true,
+                true,
+            ),
+            (
+                "runtime's own id stopped",
+                |m, w, _| assert!(acked(stop(m, w, "k1"))),
+                true,
+                true,
+            ),
+            (
+                "runner reaped (G-4)",
+                |m, w, _| {
+                    m.running["k1"].stop.store(true, Ordering::Relaxed);
+                    wait_for_finished_thread(m, "k1");
+                    // The heartbeat's order: restreams first, then the reap.
+                    m.expire_restreams(Instant::now(), &w.evt_tx, &diagnostic_sender());
+                    m.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+                    m.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+                },
+                true,
+                true,
+            ),
+            (
+                "play id stopped",
+                |m, w, play| assert!(acked(stop(m, w, play))),
+                false,
+                false,
+            ),
+            (
+                "reconnect (G-3)",
+                |m, _, _| m.begin_connection(Vec::new(), Vec::new()),
+                false,
+                false,
+            ),
+            ("drain (G-2)", |m, _, _| m.begin_drain(), false, false),
+            ("agent stopping (G-2)", |m, _, _| m.stop_all(), false, false),
+        ];
+        for (i, (path, exit, lives, fresh)) in paths.into_iter().enumerate() {
+            let play = format!("p1214-exit-{i}");
+            let (mut mgr, warm, registry) = wt_restream_claim(&play);
+            exit(&mut mgr, &warm, &play);
+            let expires = SystemTime::now() + Duration::from_secs(60);
+            let (adopting, staged) = registry.adoption_of(&play);
+            let live = registry.add_token(&play, "01", expires);
+            let built = warm.started.recv_timeout(Duration::from_secs(2)).ok();
+            *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+            assert!(
+                !adopting && !staged,
+                "{path}: the adoption is still in flight"
+            );
+            assert_eq!(live, lives, "{path}: the play's registration");
+            assert_eq!(
+                built.map(|(id, _)| id == play),
+                fresh.then_some(true),
+                "{path}: the fresh build"
+            );
+            if !lives {
+                assert_eq!(
+                    mgr.label("k1"),
+                    "k1",
+                    "{path}: re-labelled onto the play id"
+                );
+            }
+        }
     }
 
     #[test]

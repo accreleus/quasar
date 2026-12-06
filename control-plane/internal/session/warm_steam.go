@@ -248,8 +248,8 @@ func (c *Coordinator) launchWouldPlanWebTransport(ctx context.Context, p CreateP
 	// and a host where every GPU plans WebTransport still withholds the park.
 	var (
 		hasUnadoptable bool
-		webRTCIdx      int32
-		haveWebRTC     bool
+		adoptableIdx   int32
+		haveAdoptable  bool
 	)
 	for _, idx := range gpus {
 		prov := Session{
@@ -274,15 +274,15 @@ func (c *Coordinator) launchWouldPlanWebTransport(ctx context.Context, p CreateP
 			hasUnadoptable = true
 			continue
 		}
-		if !haveWebRTC {
-			webRTCIdx = idx
-			haveWebRTC = true
+		if !haveAdoptable {
+			adoptableIdx = idx
+			haveAdoptable = true
 		}
 	}
 	switch {
-	case haveWebRTC && hasUnadoptable:
-		return &webRTCIdx, false
-	case haveWebRTC:
+	case haveAdoptable && hasUnadoptable:
+		return &adoptableIdx, false
+	case haveAdoptable:
 		return nil, false
 	default:
 		return nil, true

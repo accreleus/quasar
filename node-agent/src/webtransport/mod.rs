@@ -34,8 +34,9 @@ use web_transport_quinn::{quinn, RecvStream, Request, SendStream, Session};
 pub(crate) use audio::Audio;
 pub use cert::CertReport;
 use cert::{Cert, CertSet};
+pub(crate) use media::Gone;
 pub use media::PyroWaveGrant;
-use media::{Attached, Gone, Out, Refused};
+use media::{Attached, Out, Refused};
 pub(crate) use media::{Media, MediaCell, WebRtcSide};
 
 const WT_PROTO: u32 = 1;
@@ -616,7 +617,11 @@ impl Registry {
 
     /// The adoption won its deadline: its staged sender, if any, is served from now on.
     pub(crate) fn commit_adoption(&self, session_id: &str) {
-        if let Some(entry) = self.lock().get_mut(session_id) {
+        if let Some(entry) = self
+            .lock()
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none())
+        {
             entry.adopting = false;
             if let Some(media) = entry.staged.take() {
                 entry.media = Some(media);
@@ -658,22 +663,32 @@ impl Registry {
         self.end_if(session_id, |_| true);
     }
 
+    /// Test hook: whether an adoption for the session is in flight or has a sender staged.
+    #[cfg(test)]
+    pub(crate) fn adoption_of(&self, session_id: &str) -> (bool, bool) {
+        self.lock()
+            .get(session_id)
+            .map_or((false, false), |e| (e.adopting, e.staged.is_some()))
+    }
+
     /// `end`, only when `names` holds for the entry's media, checked under the same lock: a
     /// tap dropped after its successor registered under the same id (#1197) must leave that
-    /// successor's entry alone.
-    fn end_if(&self, session_id: &str, names: impl FnOnce(Option<&Arc<Media>>) -> bool) {
-        let media = self
+    /// successor's entry alone. An adoption in flight ends with it. True when it ended.
+    fn end_if(&self, session_id: &str, names: impl FnOnce(Option<&Arc<Media>>) -> bool) -> bool {
+        let ended = self
             .lock()
             .get_mut(session_id)
             .filter(|entry| names(entry.media.as_ref()))
-            .and_then(|entry| {
+            .map(|entry| {
                 entry.tokens.clear();
                 entry.ended_at.get_or_insert_with(SystemTime::now);
-                entry.media.take()
+                entry.adopting = false;
+                [entry.media.take(), entry.staged.take()]
             });
-        if let Some(media) = media {
+        for media in ended.iter().flatten().flatten() {
             media.end();
         }
+        ended.is_some()
     }
 
     /// Check `hello`, attach its client and consume its token, in one step: two hellos racing
@@ -746,9 +761,9 @@ pub(crate) struct Tap {
     /// Behind a lock so `release` can stop it through `&self`, ahead of the source teardown.
     pyrowave: Mutex<Option<crate::session::pipeline::pyrowave_branch::Encoder>>,
     media: Arc<Media>,
-    /// False for a tap an adoption attached (amendment 106 (d)): the registration belongs to
-    /// the play session, so this tap's drop never ends it; only `session_stop` or the
-    /// session's own end does.
+    /// False for a tap an adoption attached (amendment 106 (d)): its drop ends the session's
+    /// registration only once the adoption committed and the entry still serves it; staged or
+    /// replaced, the client is handed over.
     ends_entry: bool,
 }
 
@@ -939,14 +954,15 @@ impl Tap {
 impl Drop for Tap {
     fn drop(&mut self) {
         let own = &self.media;
+        let serves = |m: Option<&Arc<Media>>| m.is_some_and(|m| Arc::ptr_eq(m, own));
         if self.ends_entry {
-            self.registry
-                .end_if(&self.session_id, |m| m.is_some_and(|m| Arc::ptr_eq(m, own)));
+            self.registry.end_if(&self.session_id, serves);
             // Its own media too, which the entry may no longer name.
             self.media.end();
-        } else {
-            // The runtime goes, the session does not: its client reconnects, with the session's
-            // tokens, onto whatever serves it next (a fresh build), as after a rebuild.
+        } else if !self.registry.end_if(&self.session_id, serves) {
+            // Served (a committed adoption), its end was the session's end, above. Staged or
+            // replaced, the runtime goes and the session does not: its client reconnects, with
+            // the session's tokens, onto whatever serves it next, as after a rebuild.
             self.registry.detach(&self.session_id, own);
             self.media.hand_over();
             self.media.audio().end();

@@ -1568,6 +1568,122 @@ fn a_pyrowave_adoption_of_a_runtime_built_without_a_grant_fails_at_transport() {
     session.thread.take().unwrap().join().unwrap();
 }
 
+// #1214 council round 2, G-1: a committed adoption's runtime ending on its own (here its stop)
+// ends the play session's client as `session_ended`, and its registration, before the agent
+// has heard anything: not a lost link the client would reconnect over.
+#[test]
+fn a_committed_adoptions_runner_ending_ends_the_play_sessions_client() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-committed-end");
+    let at = adopt_onto(&mut session, None, None);
+    let media = play_sender(&mut session, &registry, at);
+    let client = media.attach(false, Duration::ZERO).expect("attaches");
+    let expires = std::time::SystemTime::now() + Duration::from_secs(60);
+    assert!(registry.add_token(PLAY, "01", expires), "live before");
+    end(session, &mut Peer::new());
+    assert_eq!(
+        client.gone.get(),
+        Some(&crate::webtransport::Gone::SessionEnded)
+    );
+    assert!(
+        !registry.add_token(PLAY, "02", expires),
+        "the play's registration outlived its runtime"
+    );
+}
+
+// #1214 council round 2, G-2: a stop before (d) fails the adoption instead of answering `Ok`
+// with no sender for the agent to commit.
+#[test]
+fn a_stop_before_the_transport_move_fails_the_adoption() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, mut helper) = parked_runtime("retransport-stopped");
+    crate::session::runner::RESTREAM_PAUSE_MS.store(400, Ordering::Relaxed);
+    let at = adopt_onto(&mut session, None, None);
+    let mut nobody = Peer::new();
+    session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
+    session.stop.store(true, Ordering::SeqCst);
+    let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.ended.is_some()
+    });
+    crate::session::runner::RESTREAM_PAUSE_MS.store(0, Ordering::Relaxed);
+    assert!(ended, "the runner never ended");
+    assert!(
+        session.log.iter().skip(at).any(|e| matches!(
+            e,
+            SessionEvent::Restreamed(Err(f)) if f.step == "deadline"
+        )),
+        "{:?}",
+        &session.log[at..]
+    );
+    assert_eq!(registry.adoption_of(PLAY), (true, false), "nothing staged");
+    assert!(!helper.sent().iter().any(|c| c.starts_with("launch")));
+    session.thread.take().unwrap().join().unwrap();
+}
+
+// #1214 council round 2, G-2: a listener that holds the play session but takes no sender (its
+// adoption was given up) fails (d) at `transport`; the adoption never commits with nothing.
+#[test]
+fn a_sender_the_listener_refuses_fails_the_adoption_at_transport() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    registry.abandon_adoption(PLAY);
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-refused");
+    let at = adopt_onto(&mut session, None, None);
+    let mut nobody = Peer::new();
+    session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.log
+            .iter()
+            .skip(at)
+            .any(|e| matches!(e, SessionEvent::Restreamed(_)))
+    });
+    assert!(
+        session.log.iter().skip(at).any(|e| matches!(
+            e,
+            SessionEvent::Restreamed(Err(f)) if f.step == "transport"
+        )),
+        "{:?}",
+        &session.log[at..]
+    );
+    let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.ended.is_some()
+    });
+    assert!(ended, "the declined runtime never ended");
+    session.thread.take().unwrap().join().unwrap();
+}
+
+// #1214 council round 2, G-7: a PyroWave grant with `wanted: false` needs no branch, so it
+// adopts a runtime built without a grant: the sender attaches and the grant is kept.
+#[test]
+fn an_unwanted_pyrowave_grant_adopts_a_runtime_built_without_one() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-unwanted-pyrowave");
+    let unwanted = crate::webtransport::PyroWaveGrant {
+        wanted: false,
+        ..grant()
+    };
+    let at = adopt_onto(&mut session, None, Some(unwanted));
+    let media = play_sender(&mut session, &registry, at);
+    media
+        .attach(false, Duration::ZERO)
+        .expect("the play session's client attaches on the standard codec");
+    end(session, &mut Peer::new());
+}
+
 fn grant() -> crate::webtransport::PyroWaveGrant {
     crate::webtransport::PyroWaveGrant {
         wanted: true,
