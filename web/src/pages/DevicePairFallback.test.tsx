@@ -37,6 +37,10 @@ describe("the pairing fallback page", () => {
     listen.mockRestore();
 
     expect(await screen.findByText(/Open Photon on this phone/)).toBeInTheDocument();
+    const link = screen.getByRole("link", { name: "Get Photon" });
+    expect(link).toHaveAttribute("href", "https://github.com/accreleus/photon/releases");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
     expect(window.location.hash).toBe("");
     expect(window.location.pathname).toBe("/app/device-pair");
     expect(fetch).not.toHaveBeenCalled();
