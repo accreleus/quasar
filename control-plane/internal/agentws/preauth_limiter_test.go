@@ -9,20 +9,36 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/ratelimit"
 )
 
-// #674: the pre-auth in-flight cap is per IPv6 /64, not per address, so one
-// subscriber cannot multiply it by rotating addresses inside its prefix.
-func TestServeHTTPCapsPreAuthSocketsPerIPv6Prefix(t *testing.T) {
-	h := &Handler{failures: ratelimit.NewFailureLimiter(enrollmentFailureLimit, time.Minute, 16)}
-	for i := 0; i < enrollmentMaxInFlightIP; i++ {
-		if !h.failures.Reserve("2001:db8:1:2::/64", enrollmentMaxInFlightIP, enrollmentMaxInFlight) {
-			t.Fatalf("reserve %d refused early", i)
-		}
-	}
-	r := httptest.NewRequest("GET", "/agent/ws", nil)
-	r.RemoteAddr = "[2001:db8:1:2:dead:beef::1]:5000" // same /64, new address
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusTooManyRequests {
-		t.Fatalf("status %d, want 429", w.Code)
+func TestServeHTTPCapsPreAuthSocketsPerSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, reservedKey, first, sameSource, otherSource string
+	}{
+		{"IPv6 prefix", "2001:db8:1:2::/64", "[2001:db8:1:2::1]:5000", "[2001:db8:1:2::2]:5001", "[2001:db8:1:3::1]:5000"},
+		{"IPv4 address", "192.0.2.1", "192.0.2.1:5000", "192.0.2.1:5001", "192.0.2.2:5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{failures: ratelimit.NewFailureLimiter(enrollmentFailureLimit, time.Minute, 16)}
+			for i := 0; i < enrollmentMaxInFlightIP; i++ {
+				if !h.failures.Reserve(tc.reservedKey, enrollmentMaxInFlightIP, enrollmentMaxInFlight) {
+					t.Fatalf("reserve %d refused early", i)
+				}
+			}
+			for _, request := range []struct {
+				addr string
+				want int
+			}{
+				{tc.first, http.StatusTooManyRequests},
+				{tc.sameSource, http.StatusTooManyRequests},
+				{tc.otherSource, http.StatusBadRequest}, // reached the WebSocket upgrade
+			} {
+				r := httptest.NewRequest(http.MethodGet, "/agent/ws", nil)
+				r.RemoteAddr = request.addr
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				if w.Code != request.want {
+					t.Errorf("status for %s = %d, want %d", request.addr, w.Code, request.want)
+				}
+			}
+		})
 	}
 }

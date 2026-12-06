@@ -25,10 +25,10 @@ var reapPaths = []struct {
 	}, 1},
 	{"disconnect", inFlightSession, func(ctx context.Context, c *Coordinator, s seedIDs) {
 		c.HostDisconnected(ctx, s.hostID)
-	}, 0},
+	}, 1},
 	{"reconnect", inFlightSession, func(ctx context.Context, c *Coordinator, s seedIDs) {
 		c.AgentReconnected(ctx, s.hostID)
-	}, 0},
+	}, 1},
 	{"stale sweep", runningSession, func(ctx context.Context, c *Coordinator, s seedIDs) {
 		c.sweepStaleHosts(ctx, time.Now().Add(-time.Hour), time.Minute)
 	}, 1},

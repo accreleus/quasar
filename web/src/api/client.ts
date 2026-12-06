@@ -57,6 +57,8 @@ export interface RequestOptions {
    *  this: it authenticates with `X-Quasar-Setup-Token`, not a bearer token. */
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** Lets the request finish after the page is gone. */
+  keepalive?: boolean;
 }
 
 async function parseError(res: Response): Promise<ApiError> {
@@ -109,6 +111,7 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     signal: opts.signal,
+    keepalive: opts.keepalive,
   });
 
   if (!res.ok) {
@@ -120,7 +123,7 @@ export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Prom
     //   - only with `opts.token`. The sign-in POST carries none, so a wrong
     //     password stays a form error; the setup claim authenticates with
     //     X-Quasar-Setup-Token and is likewise not a session.
-    if (res.status === 401 && opts.token) notifyUnauthorized();
+    if (res.status === 401 && opts.token) notifyUnauthorized(opts.token);
     throw await parseError(res);
   }
   if (res.status === 204 || res.status === 205) return undefined as T;

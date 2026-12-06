@@ -1,0 +1,90 @@
+diff --git a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvav1encoder.cpp b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvav1encoder.cpp
+index d515b01..6f408d5 100644
+--- a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvav1encoder.cpp
++++ b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvav1encoder.cpp
+@@ -1066,11 +1066,11 @@ gst_nv_av1_encoder_set_format (GstNvEncoder * encoder,
+   rc_params->multiPass = out_opt.multi_pass;
+ 
+   if (self->bitrate)
+-    rc_params->averageBitRate = self->bitrate * 1024;
++    rc_params->averageBitRate = self->bitrate * 1000;
+   if (self->max_bitrate)
+-    rc_params->maxBitRate = self->max_bitrate * 1024;
++    rc_params->maxBitRate = self->max_bitrate * 1000;
+   if (self->vbv_buffer_size)
+-    rc_params->vbvBufferSize = self->vbv_buffer_size * 1024;
++    rc_params->vbvBufferSize = self->vbv_buffer_size * 1000;
+ 
+   if (self->qp_min_i >= 0) {
+     rc_params->enableMinQP = TRUE;
+@@ -1263,8 +1263,8 @@ gst_nv_av1_encoder_check_reconfigure (GstNvEncoder * encoder,
+   if (self->bitrate_updated) {
+     auto klass = GST_NV_AV1_ENCODER_GET_CLASS (self);
+     if (klass->device_caps.dyn_bitrate_change > 0) {
+-      config->rcParams.averageBitRate = self->bitrate * 1024;
+-      config->rcParams.maxBitRate = self->max_bitrate * 1024;
++      config->rcParams.averageBitRate = self->bitrate * 1000;
++      config->rcParams.maxBitRate = self->max_bitrate * 1000;
+       reconfig = GST_NV_ENCODER_RECONFIGURE_BITRATE;
+     } else {
+       reconfig = GST_NV_ENCODER_RECONFIGURE_FULL;
+diff --git a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp
+index 4a0cedd..d8b4e8d 100644
+--- a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp
++++ b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp
+@@ -1504,11 +1504,11 @@ gst_nv_h264_encoder_set_format (GstNvEncoder * encoder,
+   rc_params->multiPass = out_opt.multi_pass;
+ 
+   if (self->bitrate)
+-    rc_params->averageBitRate = self->bitrate * 1024;
++    rc_params->averageBitRate = self->bitrate * 1000;
+   if (self->max_bitrate)
+-    rc_params->maxBitRate = self->max_bitrate * 1024;
++    rc_params->maxBitRate = self->max_bitrate * 1000;
+   if (self->vbv_buffer_size)
+-    rc_params->vbvBufferSize = self->vbv_buffer_size * 1024;
++    rc_params->vbvBufferSize = self->vbv_buffer_size * 1000;
+ 
+   if (self->qp_min >= 0) {
+     rc_params->enableMinQP = TRUE;
+@@ -2018,8 +2018,8 @@ gst_nv_h264_encoder_check_reconfigure (GstNvEncoder * encoder,
+   if (self->bitrate_updated) {
+     GstNvH264EncoderClass *klass = GST_NV_H264_ENCODER_GET_CLASS (self);
+     if (klass->device_caps.dyn_bitrate_change > 0) {
+-      config->rcParams.averageBitRate = self->bitrate * 1024;
+-      config->rcParams.maxBitRate = self->max_bitrate * 1024;
++      config->rcParams.averageBitRate = self->bitrate * 1000;
++      config->rcParams.maxBitRate = self->max_bitrate * 1000;
+       reconfig = GST_NV_ENCODER_RECONFIGURE_BITRATE;
+     } else {
+       reconfig = GST_NV_ENCODER_RECONFIGURE_FULL;
+diff --git a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh265encoder.cpp b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh265encoder.cpp
+index 57844e5..9b81cee 100644
+--- a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh265encoder.cpp
++++ b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh265encoder.cpp
+@@ -1513,11 +1513,11 @@ gst_nv_h265_encoder_set_format (GstNvEncoder * encoder,
+   rc_params->multiPass = out_opt.multi_pass;
+ 
+   if (self->bitrate)
+-    rc_params->averageBitRate = self->bitrate * 1024;
++    rc_params->averageBitRate = self->bitrate * 1000;
+   if (self->max_bitrate)
+-    rc_params->maxBitRate = self->max_bitrate * 1024;
++    rc_params->maxBitRate = self->max_bitrate * 1000;
+   if (self->vbv_buffer_size)
+-    rc_params->vbvBufferSize = self->vbv_buffer_size * 1024;
++    rc_params->vbvBufferSize = self->vbv_buffer_size * 1000;
+ 
+   if (self->qp_min >= 0) {
+     rc_params->enableMinQP = TRUE;
+@@ -2089,8 +2089,8 @@ gst_nv_h265_encoder_check_reconfigure (GstNvEncoder * encoder,
+   if (self->bitrate_updated) {
+     GstNvH265EncoderClass *klass = GST_NV_H265_ENCODER_GET_CLASS (self);
+     if (klass->device_caps.dyn_bitrate_change > 0) {
+-      config->rcParams.averageBitRate = self->bitrate * 1024;
+-      config->rcParams.maxBitRate = self->max_bitrate * 1024;
++      config->rcParams.averageBitRate = self->bitrate * 1000;
++      config->rcParams.maxBitRate = self->max_bitrate * 1000;
+       reconfig = GST_NV_ENCODER_RECONFIGURE_BITRATE;
+     } else {
+       reconfig = GST_NV_ENCODER_RECONFIGURE_FULL;

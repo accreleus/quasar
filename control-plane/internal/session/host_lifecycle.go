@@ -180,24 +180,20 @@ func (c *Coordinator) UncordonHost(ctx context.Context, hostID string) (Host, er
 // grace window, so a brief websocket blip must not end a live stream. If the host
 // never comes back, sweepStaleHosts is the backstop.
 func (c *Coordinator) HostDisconnected(ctx context.Context, hostID string) {
-	// The reap RETURNS the ids it ended, and only those get their in-memory
-	// state dropped. Forgetting a HELD running session here would close its
-	// browser's signalling connection as terminal and end the stream the grace
-	// window exists to keep alive (#128).
-	ids, err := c.store.ReapHostExceptRunning(ctx, hostID, "host agent connection lost")
+	// The reap RETURNS the sessions it ended, and only those go through
+	// endReaped (activity row + afterTerminal's in-memory cleanup). Forgetting a
+	// HELD running session here would close its browser's signalling connection
+	// as terminal and end the stream the grace window exists to keep alive (#128).
+	const reason = "host agent connection lost"
+	reaped, err := c.store.ReapHostExceptRunning(ctx, hostID, reason)
 	if err != nil {
 		c.log.Error("reap host sessions failed", "host_id", hostID, "err", err)
 		return
 	}
-	if len(ids) > 0 {
-		c.log.Warn("reaped in-flight sessions on host disconnect", "host_id", hostID, "count", len(ids))
+	if len(reaped) > 0 {
+		c.log.Warn("reaped in-flight sessions on host disconnect", "host_id", hostID, "count", len(reaped))
 	}
-	for _, sid := range ids {
-		c.health.forget(sid)
-		c.display.forget(sid)
-		c.swapper.forget(sid)        // #405: any orphaned pending swap
-		c.forgetTerminalSession(sid) // #402: the relay's buffered frames
-	}
+	c.endReaped(ctx, reaped, "host_disconnected", reason)
 }
 
 // AgentReconnected reconciles a host whose agent connected fresh (P2-06).
@@ -216,9 +212,10 @@ func (c *Coordinator) HostDisconnected(ctx context.Context, hostID string) {
 // job_runs_open_per_target single-flight slot until the claim-timeout reaper
 // fires (an hour by default), 409ing every "Run now" in the meantime.
 func (c *Coordinator) AgentReconnected(ctx context.Context, hostID string) {
-	// Only the ids actually reaped; see HostDisconnected for why a held running
-	// session must keep its in-memory state.
-	ids, err := c.store.ReapHostExceptRunning(ctx, hostID, "agent reconnected; in-flight launch not recovered")
+	// Only the sessions actually reaped; see HostDisconnected for why a held
+	// running session must keep its in-memory state.
+	const reason = "agent reconnected; in-flight launch not recovered"
+	reaped, err := c.store.ReapHostExceptRunning(ctx, hostID, reason)
 	if err != nil {
 		c.log.Error("reconcile host sessions failed", "host_id", hostID, "err", err)
 		// The reconcile is the load-bearing half (it releases GPU reservations),
@@ -227,15 +224,10 @@ func (c *Coordinator) AgentReconnected(ctx context.Context, hostID string) {
 		c.reclaimHostJobRuns(ctx, hostID)
 		return
 	}
-	if len(ids) > 0 {
-		c.log.Warn("reconciled in-flight sessions on agent reconnect", "host_id", hostID, "count", len(ids))
+	if len(reaped) > 0 {
+		c.log.Warn("reconciled in-flight sessions on agent reconnect", "host_id", hostID, "count", len(reaped))
 	}
-	for _, sid := range ids {
-		c.health.forget(sid)
-		c.display.forget(sid)
-		c.swapper.forget(sid)        // #405: any orphaned pending swap
-		c.forgetTerminalSession(sid) // #402: the relay's buffered frames
-	}
+	c.endReaped(ctx, reaped, "agent_reconnected", reason)
 	c.reclaimHostJobRuns(ctx, hostID)
 }
 

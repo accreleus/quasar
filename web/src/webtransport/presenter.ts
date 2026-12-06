@@ -5,9 +5,10 @@
 // takes from `hello_ack` `color_space` or the bitstream. Present telemetry is #1035.
 //
 // When the frame is smaller than the rect it is drawn into, the draw takes an
-// upscale + sharpen pass instead of the plain bilinear one (#1349): the frame is
-// reconstructed edge-aware and then sharpened contrast-adaptively, so a stream the
-// ladder stepped down looks close to the size it is shown at. `data-upscale-sharpen`
+// upscale + sharpen pass instead of the plain bilinear one (#1349): the bilinear
+// stretch is sharpened within the range of its neighbours, so a stream the ladder
+// stepped down looks closer to the size it is shown at. A GPU that falls behind the
+// frames it is given loses the pass for the rest of the view. `data-upscale-sharpen`
 // = "off" on the canvas turns it off (the HUD's switch); 1:1, a downscale and the
 // pixel-exact `integer` mode keep the plain path whatever the setting says. The
 // strength ramps with the upscale factor (`upscaleSharpenStrength`), so a size that
@@ -18,6 +19,8 @@
 // fade adds no latency. The previous picture is kept as one extra VideoFrame (a clone of
 // the last drawn; a decoder surface) or, in the copy fallback, the retired copy target
 // for the length of a fade.
+
+import type { ClientHealth } from "../webrtc/clientHealth";
 
 /** How long the adapter and device requests get. A null here ends the session on WebTransport, so
  *  this is longer than the capability probe's bound (a cold GPU can take seconds, a hang never answers). */
@@ -40,6 +43,15 @@ function boundedRequest<T>(p: Promise<T>, ms: number, late: (v: T) => void = () 
   ]).finally(() => clearTimeout(timer));
 }
 
+/** The pass turns itself off when this many of the last SHARPEN_WINDOW_S one-second windows were
+ *  behind (most of its draws late): one hiccup does not, and a flickering signal still does. */
+export const SHARPEN_BEHIND_S = 5;
+export const SHARPEN_WINDOW_S = 10;
+/** A draw is late when an earlier submit is still not done on the GPU this many stream frame
+ *  intervals after it was made: one for the draw, one for a completion callback landing a frame
+ *  late (pyrowave/stage.ts), one for jitter. */
+export const SHARPEN_LATE_INTERVALS = 3;
+
 /** What the runtime needs of a presenter; a test supplies a fake. */
 export interface Presenter {
   /** Draws `frame` and closes it; false when nothing was drawn. */
@@ -48,44 +60,38 @@ export interface Presenter {
   readonly device?: GPUDevice;
   /** Draws a texture of `device` (the PyroWave decoder's rgba8unorm output). */
   presentTexture?(texture: GPUTexture): boolean;
+  /** The stream's frame rate, which a late draw is measured in. */
+  setFps?(fps: number): void;
+  /** Closes a one-second window. Only `backgrounded_or_hidden` is read from the class: the
+   *  degraded ones can be the source's or the network's doing. */
+  clientHealth?(health: ClientHealth): void;
   destroy(): void;
 }
 
-/** `texture_external` for the zero-copy import; `texture_2d<f32>` for the copy fallback. */
-const shader = (texture: string, upscaleSharpen = false) => /* wgsl */ `
-@group(0) @binding(0) var s: sampler;
-@group(0) @binding(1) var t: ${texture};
-// uv scale (xy) and offset (zw): the part of the frame a cover-scaled picture shows.
-@group(0) @binding(2) var<uniform> crop: vec4f;
-${
-  upscaleSharpen
-    ? `// One source texel in uv (xy) and the weight of (bicubic - bilinear) (z), for the upscale pass.
-@group(0) @binding(3) var<uniform> texel: vec4f;`
-    : ""
+// The upscale + sharpen pass (#1349), drawn only when the frame is smaller than the rect it is
+// drawn into: an unsharp mask over the bilinear stretch, bounded to the range of its own taps so
+// it draws no halo. texel.z is the gain; at 0 it is plain bilinear.
+// Five taps (centre, one source texel each way): the fewest that sharpen both axes.
+const SHARPEN_WGSL = /* wgsl */ `
+fn upscaleSharpen(uv: vec2f) -> vec4f {
+  let dx = vec2f(texel.x, 0.0);
+  let dy = vec2f(0.0, texel.y);
+  let c = tap(uv);
+  let l = tap(uv - dx).rgb;
+  let r = tap(uv + dx).rgb;
+  let u = tap(uv - dy).rgb;
+  let d = tap(uv + dy).rgb;
+  let o = c.rgb + (c.rgb - (l + r + u + d) * 0.25) * texel.z;
+  let lo = min(c.rgb, min(min(l, r), min(u, d)));
+  let hi = max(c.rgb, max(max(l, r), max(u, d)));
+  return vec4f(clamp(o, lo, hi), c.a);
 }
-struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
-@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
-  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  var o: V;
-  o.p = vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
-  o.uv = vec2f(xy.x, 1.0 - xy.y) * crop.xy + crop.zw;
-  return o;
-}
-${
-  upscaleSharpen
-    ? `
-fn tap(uv: vec2f) -> vec4f { return textureSampleBaseClampToEdge(t, s, uv); }
+`;
 
-// The upscale + sharpen pass (#1349), drawn only when the frame is smaller than the
-// rect it is drawn into. Written from the published descriptions, not ported:
-//
-//  - Upscale: Catmull-Rom (bicubic) over the 4x4 texels around the pixel, in nine
-//    filtered taps. Its transitions are steeper than bilinear's, and unlike a narrowed
-//    bilinear blend it varies smoothly with position, so thin strokes keep an even width.
-//  - Sharpen: the difference between that and the plain bilinear tap is added back
-//    (an unsharp mask whose blur is the stretch this pass replaces).
-//  - Anti-ringing bound: the result never leaves the range of the four texels around
-//    the pixel, so neither step can draw a halo or a value the frame did not have.
+// shortcut: the 14-tap pass kept only as the lab's A arm (`?sharpen=old`); delete it and the
+// switch once the #1449 lab row passes. Catmull-Rom in nine taps, plus (bicubic - bilinear)
+// added back, clamped to the four texels around the pixel.
+const OLD_SHARPEN_WGSL = /* wgsl */ `
 fn upscaleSharpen(uv: vec2f) -> vec4f {
   let ts = texel.xy;
   let sp = uv / ts;
@@ -111,7 +117,33 @@ fn upscaleSharpen(uv: vec2f) -> vec4f {
   let o = bil + (cr - bil) * texel.z;
   return vec4f(clamp(o, min(min(tl, tr), min(bl, br)), max(max(tl, tr), max(bl, br))).rgb, bil.a);
 }
-`
+`;
+
+/** `texture_external` for the zero-copy import; `texture_2d<f32>` for the copy fallback. */
+const shader = (texture: string, upscaleSharpen = false, oldSharpen = false) => /* wgsl */ `
+@group(0) @binding(0) var s: sampler;
+@group(0) @binding(1) var t: ${texture};
+// uv scale (xy) and offset (zw): the part of the frame a cover-scaled picture shows.
+@group(0) @binding(2) var<uniform> crop: vec4f;
+${
+  upscaleSharpen
+    ? `// One source texel in uv (xy) and the pass's gain (z), for the upscale pass.
+@group(0) @binding(3) var<uniform> texel: vec4f;`
+    : ""
+}
+struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: V;
+  o.p = vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = vec2f(xy.x, 1.0 - xy.y) * crop.xy + crop.zw;
+  return o;
+}
+${
+  upscaleSharpen
+    ? `
+fn tap(uv: vec2f) -> vec4f { return textureSampleBaseClampToEdge(t, s, uv); }
+${oldSharpen ? OLD_SHARPEN_WGSL : SHARPEN_WGSL}`
     : ""
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
@@ -172,8 +204,9 @@ function upscaleFactor(mode: string | undefined, cw: number, ch: number, fw: num
  */
 const UPSCALE_SHARPEN_MIN_SCALE = 1.01;
 
-/** How much of (bicubic − bilinear) is added back on top of bicubic at full strength. */
-const UPSCALE_SHARPEN_STRENGTH = 1;
+/** texel.z at full strength. SHARPEN_GAIN matches the old pass's edge energy at 1.33x, 1.5x and 2x. */
+const SHARPEN_GAIN = 1;
+const OLD_SHARPEN_GAIN = 2;
 
 /** The upscale factor from which the pass runs at full strength. */
 export const UPSCALE_SHARPEN_FULL_SCALE = 1.5;
@@ -300,7 +333,7 @@ const BLEND: GPUBlendComponent = { operation: "add", srcFactor: "constant", dstF
 export async function createWebGpuPresenter(
   canvas: HTMLCanvasElement,
   onFatal: (message: string) => void,
-  opts: { pyrowave?: boolean } = {},
+  opts: { pyrowave?: boolean; oldSharpen?: boolean } = {},
 ): Promise<Presenter | null> {
   const gpu = navigator.gpu as GPU | undefined;
   // Bounded: a browser that never answers falls back to WebRTC (null is no_webgpu).
@@ -355,7 +388,7 @@ export async function createWebGpuPresenter(
     device.pushErrorScope("out-of-memory");
     device.pushErrorScope("validation");
     try {
-      const module = device.createShaderModule({ code: shader(texture, sharpen) });
+      const module = device.createShaderModule({ code: shader(texture, sharpen, opts.oldSharpen) });
       const info = await module.getCompilationInfo?.();
       const error = info?.messages.find((m) => m.type === "error");
       if (error) why = error.message;
@@ -410,6 +443,29 @@ export async function createWebGpuPresenter(
     crop: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     texel: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
   }));
+  delete canvas.dataset?.upscaleSharpenDropped;
+  delete canvas.dataset?.upscaleSharpenLate;
+  let sharpenDropped = false;
+  // The self-disable judges only this GPU, by when each unfinished submit was made. Arrivals in a
+  // burst add submits with no age yet, and a slow or stalled source leaves time to finish, so only
+  // a GPU behind the frames it is given has an old one. Never judge this by present cadence.
+  const unfinished: number[] = [];
+  let lateMs = (SHARPEN_LATE_INTERVALS * 1000) / 60;
+  let sharpenDraws = 0;
+  let lateDraws = 0;
+  let behindWindows: boolean[] = [];
+  const judgeSubmit = (sharpened: boolean) => {
+    if (sharpenDropped || opts.oldSharpen) return;
+    const now = performance.now();
+    if (sharpened) {
+      sharpenDraws++;
+      if (unfinished.length > 0 && now - unfinished[0] >= lateMs) lateDraws++;
+    }
+    unfinished.push(now);
+    // Submits complete in order. A lost device abandons them: settle either way.
+    const done = () => void unfinished.shift();
+    void device.queue.onSubmittedWorkDone().then(done, done);
+  };
   const cropData = new Float32Array(4);
   const texelData = new Float32Array(4);
 
@@ -448,9 +504,10 @@ export async function createWebGpuPresenter(
   const draw = (layers: Layer[], weight = 1) => {
     // Read per frame: the HUD changes the mode mid-session, and it is one attribute read.
     const mode = canvas.dataset?.scalingMode;
-    const enabled = canvas.dataset?.upscaleSharpen !== "off";
+    const enabled = !sharpenDropped && canvas.dataset?.upscaleSharpen !== "off";
     const sampler = mode === "integer" ? (nearest ??= device.createSampler({ magFilter: "nearest", minFilter: "nearest" })) : linear;
     const encoder = device.createCommandEncoder();
+    let sharpened = false;
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
@@ -475,8 +532,9 @@ export async function createWebGpuPresenter(
         { binding: 2, resource: { buffer: uniforms[i].crop } },
       ];
       if (sharpen) {
-        // The pass is 1 + UPSCALE_SHARPEN_STRENGTH times (bicubic - bilinear) at full strength.
-        const gain = upscaleSharpenStrength(upscaleScale(mode, canvas.width, canvas.height, layer.w, layer.h)) * (1 + UPSCALE_SHARPEN_STRENGTH);
+        sharpened = true;
+        const full = opts.oldSharpen ? OLD_SHARPEN_GAIN : SHARPEN_GAIN;
+        const gain = upscaleSharpenStrength(upscaleScale(mode, canvas.width, canvas.height, layer.w, layer.h)) * full;
         texelData.set([1 / layer.w, 1 / layer.h, gain, 0]);
         device.queue.writeBuffer(uniforms[i].texel, 0, texelData);
         entries.push({ binding: 3, resource: { buffer: uniforms[i].texel } });
@@ -491,6 +549,7 @@ export async function createWebGpuPresenter(
     });
     pass.end();
     device.queue.submit([encoder.finish()]);
+    judgeSubmit(sharpened);
   };
 
   // The cross-fade (#1377): `last` is a clone of the newest drawn frame, `prev` what a fade blends from.
@@ -596,6 +655,24 @@ export async function createWebGpuPresenter(
         // Submitted work keeps what it imported; the frame goes back to the decoder now.
         frame.close();
       }
+    },
+    setFps(fps) {
+      if (fps > 0) lateMs = (SHARPEN_LATE_INTERVALS * 1000) / fps;
+    },
+    clientHealth(health) {
+      // The old arm stays on however far behind: the lab measures it.
+      if (sharpenDropped || opts.oldSharpen) return;
+      // A hidden tab holds its callbacks back, so its window says nothing about the GPU.
+      const behind = health !== "backgrounded_or_hidden" && lateDraws * 2 > sharpenDraws;
+      const counted = `${lateDraws}/${sharpenDraws}`;
+      if (sharpenDraws > 0) canvas.dataset.upscaleSharpenLate = counted;
+      sharpenDraws = lateDraws = 0;
+      behindWindows = [...behindWindows, behind].slice(-SHARPEN_WINDOW_S);
+      if (behindWindows.filter(Boolean).length < SHARPEN_BEHIND_S) return;
+      // For the rest of the view: turned back on after recovering, it would fall behind and flap.
+      sharpenDropped = true;
+      canvas.dataset.upscaleSharpenDropped = "late_draws";
+      console.warn(`presenter: the client fell behind (${counted} draws late in the last second); the upscale+sharpen pass is off for this session`);
     },
     destroy() {
       destroyed = true;

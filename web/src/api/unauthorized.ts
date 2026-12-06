@@ -12,7 +12,7 @@
 // importing anything from auth/ — the cycle that would otherwise force this into
 // a React context and out of reach of a plain fetch wrapper.
 
-type Listener = () => void;
+type Listener = (token?: string) => void;
 
 const listeners = new Set<Listener>();
 
@@ -31,8 +31,9 @@ export function onUnauthorized(fn: Listener): () => void {
  * Publish a rejected bearer token. Called by apiFetch, and only for a request
  * that actually carried one — a 401 from the sign-in form is a statement about
  * the credentials just typed, not about a session, and must stay in the form.
+ * `token` is the one rejected: not always the session now stored.
  */
-export function notifyUnauthorized(): void {
+export function notifyUnauthorized(token?: string): void {
   // Copy first: a handler is allowed to unsubscribe itself.
-  for (const fn of [...listeners]) fn();
+  for (const fn of [...listeners]) fn(token);
 }

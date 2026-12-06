@@ -976,18 +976,13 @@ func (s *Store) ReapHost(ctx context.Context, hostID, reason string) ([]Session,
 //
 // The `running` exclusion is the whole point: reaping those was one of the three
 // independent reasons a session died on a control-plane restart.
-// Returns the ids it actually ended. The caller drops those sessions' in-memory
-// state, and it must NOT drop it for the `running` rows this deliberately spared:
+// Returns the sessions it actually ended. The caller ends those through
+// endReaped, and it must NOT touch the `running` rows this deliberately spared:
 // forgetting a live session's relay entry closes its browser's signalling
 // connection with "session is terminal" (#402's Forget path), which would end the
 // very stream the grace window exists to preserve.
-func (s *Store) ReapHostExceptRunning(ctx context.Context, hostID, reason string) ([]string, error) {
-	reaped, err := s.reapSessions(ctx, hostID, reason, `state NOT IN ('stopped','failed','running')`)
-	var out []string
-	for _, sess := range reaped {
-		out = append(out, sess.ID)
-	}
-	return out, err
+func (s *Store) ReapHostExceptRunning(ctx context.Context, hostID, reason string) ([]Session, error) {
+	return s.reapSessions(ctx, hostID, reason, `state NOT IN ('stopped','failed','running')`)
 }
 
 // ReapHeartbeatMissing atomically terminalizes running rows and started stops

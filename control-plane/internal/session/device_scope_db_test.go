@@ -577,16 +577,14 @@ func TestClientHealthOutcomeKeysOnTheSessionsDevice(t *testing.T) {
 	}
 
 	// The sample declares no device key of its own.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode})
 
-	banned, _ := store.RungFailures(ctx, s.userID, "health-device", mustGetLaunchProfile(t, store, "1080p60"))
+	banned := mustRungFailures(t, store, s.userID, "health-device", mustGetLaunchProfile(t, store, "1080p60"))
 	if !banned["1080p60-h264"] {
 		t.Errorf("fail not recorded against the session's device key, got %v", banned)
 	}
-	other, _ := store.RungFailures(ctx, s.userID, "another-device", mustGetLaunchProfile(t, store, "1080p60"))
+	other := mustRungFailures(t, store, s.userID, "another-device", mustGetLaunchProfile(t, store, "1080p60"))
 	if other["1080p60-h264"] {
 		t.Errorf("the fail leaked onto another device's history: %v", other)
 	}
@@ -602,12 +600,10 @@ func TestClientHealthOutcomeFallsBackToTheSampleDeviceKey(t *testing.T) {
 
 	sess := runningProfileSession(t, store, pool, s, "1080p60") // device_id stays NULL
 
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode, DeviceKey: "legacy-device"})
 
-	banned, _ := store.RungFailures(ctx, s.userID, "legacy-device", mustGetLaunchProfile(t, store, "1080p60"))
+	banned := mustRungFailures(t, store, s.userID, "legacy-device", mustGetLaunchProfile(t, store, "1080p60"))
 	if !banned["1080p60-h264"] {
 		t.Errorf("unbound session must still record against the sample's device key, got %v", banned)
 	}
