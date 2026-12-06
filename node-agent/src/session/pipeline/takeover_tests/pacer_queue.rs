@@ -1,13 +1,18 @@
-//! #1715 pacer regression test: runs real frames through the `rtpgccbwe` element that
-//! `enable_abr` hands `webrtcbin` and checks all three invariants together:
+//! #1715 / #1755 pacer regression test: runs real frames through the `rtpgccbwe` element that
+//! `enable_abr` hands `webrtcbin` and checks these invariants together:
 //! 1. No BWE ceiling dead zone: `max-bitrate` stays strictly at `ceiling_bps` (8000 kbps),
 //!    and encoder bitrate / reported `gcc_estimate_kbps` never exceed `ceiling_kbps`.
-//! 2. No standing queue (`held_p50 <= 16.67 ms`) across 0–15% CBR+RTP overshoot both at
-//!    the session ceiling (8000 kbps) and below it under congestion (4000 kbps).
+//! 2. No standing queue (`held_p50` within one frame interval) across 0–15% CBR+RTP overshoot
+//!    at the session ceiling, below it under congestion (4000 kbps), and at 120 fps.
 //! 3. Pacing stays genuinely active (`span_p50 >= 3.0 ms`, >= 2 ticks, not ~0.02 ms
-//!    single-tick dumps) even after an idle period before streaming starts.
+//!    single-tick dumps) even after an idle period before streaming starts, and one tick of
+//!    credit is carried (`span_p50 < 7.5 ms`; with none a frame takes three ticks, ~10 ms).
+//! 4. Under loss, a retransmission leaves within two ticks even behind a keyframe tail or a
+//!    standing queue (an estimate cut below the stream).
 //!
-//! Both (2) and (3) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
+//! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
+
+use std::ops::Range;
 
 use glib::translate::UnsafeFrom;
 
@@ -15,19 +20,51 @@ use super::*;
 use crate::session::pipeline::{abr_glue, codec_chain::payloader_mtu};
 
 const KBPS: u32 = 8000;
-const LIMIT_MS: f64 = 1000.0 / 60.0;
-const MIN_PACED_SPAN_MS: f64 = 3.0;
+const TICK_MS: f64 = 5.0;
+/// At least two ticks (not a single-tick dump), under three (one tick of credit carried).
+const PACED: Range<f64> = 3.0..1.5 * TICK_MS;
+/// Two ticks. On the unpatched queue order a retransmission waits ~30 ms (#1755).
+const RTX_LIMIT_MS: f64 = 2.0 * TICK_MS;
 
 type Frame = (Duration, usize);
 
-struct Run {
+struct Arm {
     name: String,
+    est_kbps: u32,
+    feedback: bool,
+    fps: u32,
+    frames: Vec<Frame>,
+    first: usize,
+    /// `held_p50` must stay within one frame interval.
+    held: bool,
+    span_ms: Range<f64>,
+    /// Frames each followed by one retransmission, as rtprtxsend answers a NACK.
+    rtx_after: Vec<usize>,
+}
+
+impl Arm {
+    fn paced(name: String, est_kbps: u32, feedback: bool, frames: Vec<Frame>) -> Self {
+        Arm {
+            name,
+            est_kbps,
+            feedback,
+            fps: 60,
+            frames,
+            first: 120,
+            held: true,
+            span_ms: PACED,
+            rtx_after: Vec::new(),
+        }
+    }
+}
+
+struct Run<'a> {
+    arm: &'a Arm,
     packets_in: Vec<usize>,
     out: Vec<Vec<Instant>>,
     entered: Vec<Instant>,
-    first: usize,
+    rtx_entered: Vec<Instant>,
     max_bitrate: u32,
-    est_kbps: u32,
     estimate_bps: u32,
     encoder_bps: u32,
     reported_gcc_kbps: f64,
@@ -37,8 +74,9 @@ fn percentile(sorted: &[f64], p: usize) -> f64 {
     sorted[(sorted.len() - 1) * p / 100]
 }
 
-impl Run {
+impl Run<'_> {
     fn judge(&self) -> Result<(), String> {
+        let arm = self.arm;
         let frames = self.entered.len();
         let (packets_in, packets_out) = (
             self.packets_in.iter().sum::<usize>(),
@@ -46,9 +84,9 @@ impl Run {
         );
         let moved = format!(
             "{}: {frames} frames, {packets_in} packets in, {packets_out} out",
-            self.name
+            arm.name
         );
-        if frames < self.first + 60
+        if frames < arm.first + 60
             || self
                 .out
                 .iter()
@@ -64,21 +102,32 @@ impl Run {
             v
         };
         let held = sort(
-            (self.first..frames)
+            (arm.first..frames)
                 .map(|i| ms(last(i) - self.entered[i]))
                 .collect(),
         );
         let spans = sort(
-            (self.first..frames)
+            (arm.first..frames)
                 .map(|i| ms(last(i) - self.out[i][0]))
+                .collect(),
+        );
+        let rtx = sort(
+            arm.rtx_after
+                .iter()
+                .zip(&self.rtx_entered)
+                .enumerate()
+                .filter(|(_, (after, _))| **after >= arm.first)
+                .map(|(j, (_, entered))| ms(last(frames + j) - *entered))
                 .collect(),
         );
         let held_p50 = percentile(&held, 50);
         let span_p50 = percentile(&spans, 50);
+        let rtx_p95 = (!rtx.is_empty()).then(|| percentile(&rtx, 95));
+        let interval_ms = 1000.0 / arm.fps as f64;
         eprintln!(
             "pacer-queue arm={} held_p50={held_p50:.2} held_p95={:.2} span_p50={span_p50:.2} \
-             max_bps={} est_bps={} enc_bps={} reported_gcc_kbps={:.1}",
-            self.name,
+             rtx_p95={rtx_p95:.2?} max_bps={} est_bps={} enc_bps={} reported_gcc_kbps={:.1}",
+            arm.name,
             percentile(&held, 95),
             self.max_bitrate,
             self.estimate_bps,
@@ -93,10 +142,10 @@ impl Run {
             ));
         }
         // An estimate that climbed above the arm's rate would let the unpatched 1.0x element pass.
-        if self.estimate_bps > self.est_kbps * 1000 {
+        if self.estimate_bps > arm.est_kbps * 1000 {
             return Err(format!(
                 "{moved}: estimate {} rose above the arm's {} kbps",
-                self.estimate_bps, self.est_kbps
+                self.estimate_bps, arm.est_kbps
             ));
         }
         if self.encoder_bps > KBPS * 1000 {
@@ -112,41 +161,51 @@ impl Run {
                 self.reported_gcc_kbps
             ));
         }
-        if held_p50 > LIMIT_MS {
+        if arm.held && held_p50 > interval_ms {
             return Err(format!(
-                "{moved}: median frame stays {held_p50:.1} ms in pacer, over {LIMIT_MS:.1} ms"
+                "{moved}: median frame stays {held_p50:.1} ms in pacer, over {interval_ms:.1} ms"
             ));
         }
-        if span_p50 < MIN_PACED_SPAN_MS {
+        if !arm.span_ms.contains(&span_p50) {
             return Err(format!(
-                "{moved}: median frame span {span_p50:.2} ms < {MIN_PACED_SPAN_MS:.1} ms (pacer bypassed)"
+                "{moved}: median frame span {span_p50:.2} ms outside {:?} ms (under: pacer \
+                 bypassed; over: no credit carried between ticks)",
+                arm.span_ms
+            ));
+        }
+        if let Some(p95) = rtx_p95.filter(|p95| *p95 > RTX_LIMIT_MS) {
+            return Err(format!(
+                "{moved}: retransmissions wait {p95:.1} ms (p95) in pacer, over \
+                 {RTX_LIMIT_MS:.1} ms (queued behind media)"
             ));
         }
         Ok(())
     }
 }
 
-fn steady(kbps: u32, frames: u32) -> Vec<Frame> {
-    let bytes = kbps as usize * 1000 / 8 / 60;
+fn steady(kbps: u32, fps: u32, frames: u32) -> Vec<Frame> {
+    let bytes = kbps as usize * 1000 / 8 / fps as usize;
     (0..frames)
-        .map(|i| (Duration::from_secs(1) * i / 60, bytes))
+        .map(|i| (Duration::from_secs(1) * i / fps, bytes))
         .collect()
 }
 
-fn run(name: &str, est_kbps: u32, feedback: bool, frames: &[Frame], first: usize) -> Run {
+fn run(arm: &Arm) -> Run<'_> {
     let mut cfg = host_cfg(false);
     cfg.stream.bitrate_kbps = KBPS;
-    cfg.stream.fps = 60;
+    cfg.stream.fps = arm.fps as i32;
     let payload = payloader_mtu(crate::session::DEFAULT_RTP_MTU) as usize - 12;
-    let packets_in: Vec<usize> = frames
+    let frames = &arm.frames;
+    let mut packets_in: Vec<usize> = frames
         .iter()
         .map(|(_, bytes)| bytes.div_ceil(payload))
         .collect();
+    packets_in.extend(arm.rtx_after.iter().map(|_| 1));
 
     let webrtc = gst::ElementFactory::make("webrtcbin").build().unwrap();
     let encoder = gst::ElementFactory::make("openh264enc").build().unwrap();
-    encoder.set_property("bitrate", est_kbps * 1000);
-    let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+    encoder.set_property("bitrate", arm.est_kbps * 1000);
+    let metrics = Arc::new(SessionMetrics::new("smooth", arm.fps));
     let (tx, _trace) = mpsc::channel(16);
     let trace = DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
     abr_glue::enable_abr(
@@ -164,13 +223,14 @@ fn run(name: &str, est_kbps: u32, feedback: bool, frames: &[Frame], first: usize
             &[&None::<gstreamer_webrtc::WebRTCDTLSTransport>],
         )
         .expect("enable_abr hands webrtcbin an rtpgccbwe");
-    if est_kbps != KBPS {
-        bwe.set_property("estimated-bitrate", est_kbps * 1000);
+    if arm.est_kbps != KBPS {
+        bwe.set_property("estimated-bitrate", arm.est_kbps * 1000);
     }
 
-    let out = Arc::new(Mutex::new(vec![Vec::new(); frames.len()]));
+    let out = Arc::new(Mutex::new(vec![Vec::new(); packets_in.len()]));
     let into = out.clone();
     let epoch = Instant::now();
+    let feedback = arm.feedback;
     let pending = Mutex::new((0u32, Vec::<gst::Structure>::new(), epoch));
     let sink = gst::Pad::builder(gst::PadDirection::Sink)
         .chain_function(move |pad, _, buffer| {
@@ -223,6 +283,8 @@ fn run(name: &str, est_kbps: u32, feedback: bool, frames: &[Frame], first: usize
 
     let start = Instant::now();
     let mut entered = Vec::new();
+    let mut rtx_entered = Vec::new();
+    let mut rtx_after = arm.rtx_after.iter().peekable();
     for (i, (at, bytes)) in frames.iter().enumerate() {
         std::thread::sleep((start + *at).saturating_duration_since(Instant::now()));
         entered.push(Instant::now());
@@ -230,6 +292,16 @@ fn run(name: &str, est_kbps: u32, feedback: bool, frames: &[Frame], first: usize
             let mut buffer =
                 gst::Buffer::with_size(12 + payload.min(bytes - packet * payload)).unwrap();
             buffer.get_mut().unwrap().set_offset(i as u64);
+            src.push(buffer).unwrap();
+        }
+        while rtx_after.next_if_eq(&&i).is_some() {
+            let mut buffer = gst::Buffer::with_size(12 + payload).unwrap();
+            let buf = buffer.get_mut().unwrap();
+            buf.set_offset((frames.len() + rtx_entered.len()) as u64);
+            buf.set_flags(gst::BufferFlags::from_bits_retain(
+                gstreamer_rtp::RTPBufferFlags::RETRANSMISSION.bits(),
+            ));
+            rtx_entered.push(Instant::now());
             src.push(buffer).unwrap();
         }
     }
@@ -244,13 +316,12 @@ fn run(name: &str, est_kbps: u32, feedback: bool, frames: &[Frame], first: usize
     metrics.clear_hooks();
     let out = std::mem::take(&mut *out.lock().unwrap());
     Run {
-        name: name.into(),
+        arm,
         packets_in,
         out,
         entered,
-        first,
+        rtx_entered,
         max_bitrate,
-        est_kbps,
         estimate_bps,
         encoder_bps,
         reported_gcc_kbps,
@@ -263,35 +334,71 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         return;
     }
     let _serial = serial();
-    let mut arms: Vec<_> = [0, 7, 10, 15]
+    let mut arms: Vec<Arm> = [0, 7, 10, 15]
         .into_iter()
         .map(|over| {
-            (
+            Arm::paced(
                 format!("overshoot-{over}"),
                 KBPS,
                 true,
-                steady(KBPS * (100 + over) / 100, 300),
-                120,
+                steady(KBPS * (100 + over) / 100, 60, 300),
             )
         })
         .collect();
     // Congested setpoint (4000 kbps) with +10% CBR+RTP overhead: verifies 1.25x pacer
     // headroom works below the session ceiling too, not only at max-bitrate. No TWCC
     // feedback: lossless feedback would let GCC ramp the estimate past 4400 kbps.
-    arms.push((
+    arms.push(Arm::paced(
         "congested-4000-overshoot-10".into(),
         4000,
         false,
-        steady(4400, 300),
-        120,
+        steady(4400, 60, 300),
     ));
+    // 120 fps: a frame interval (8.3 ms) is under two ticks, so one tick of carry may send a
+    // whole frame at once; what must hold is that it drains within its interval.
+    arms.push(Arm {
+        fps: 120,
+        first: 240,
+        span_ms: 0.0..f64::INFINITY,
+        ..Arm::paced(
+            "fps120-overshoot-10".into(),
+            KBPS,
+            true,
+            steady(KBPS * 110 / 100, 120, 600),
+        )
+    });
+    // #1755, under 2% loss: a retransmission for about one packet in fifty. Behind a 6x
+    // keyframe every 30 frames (what a PLI brings), and behind the standing queue left when
+    // loss cuts the estimate below what the encoder still sends.
+    let keyframes =
+        |(i, (at, bytes)): (usize, Frame)| (at, bytes * if i % 30 == 0 { 6 } else { 1 });
+    arms.push(Arm {
+        span_ms: 0.0..f64::INFINITY,
+        rtx_after: (0..300).step_by(30).collect(),
+        ..Arm::paced(
+            "loss-keyframe".into(),
+            KBPS,
+            false,
+            steady(6000, 60, 300)
+                .into_iter()
+                .enumerate()
+                .map(keyframes)
+                .collect(),
+        )
+    });
+    arms.push(Arm {
+        held: false,
+        span_ms: 0.0..f64::INFINITY,
+        rtx_after: (0..300).step_by(3).collect(),
+        ..Arm::paced(
+            "loss-estimate-cut-6000".into(),
+            6000,
+            false,
+            steady(KBPS * 110 / 100, 60, 300),
+        )
+    });
     let errors: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = arms
-            .iter()
-            .map(|(name, est_kbps, feedback, frames, first)| {
-                s.spawn(move || run(name, *est_kbps, *feedback, frames, *first))
-            })
-            .collect();
+        let handles: Vec<_> = arms.iter().map(|arm| s.spawn(move || run(arm))).collect();
         handles
             .into_iter()
             .filter_map(|h| h.join().unwrap().judge().err())
