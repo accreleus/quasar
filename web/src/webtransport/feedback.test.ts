@@ -136,6 +136,20 @@ describe("FeedbackRecorder", () => {
       expect(r.reorderMs(152)).toBe(0);
     });
 
+    it("drops lateness a late take() would publish after the history has aged out (#1726)", () => {
+      const r = new FeedbackRecorder(0);
+      for (let s = 0; s < 10; s++) r.record(dgram(s), s * 20); // 0.05 a millisecond
+      r.take(200);
+      // [11, 20) is wider than that rate opens at, so it waits to be judged; 8 of its 9 fill at ~1 ms.
+      r.record(dgram(10), 200);
+      r.record(dgram(20), 200.5);
+      for (let s = 21; s < 80; s++) r.record(dgram(s), 200.6);
+      for (let s = 11; s < 19; s++) r.record(dgram(s), 201);
+      r.take(1_300); // the timer fired late: the gap is judged a reordering, 1.1 s after its fills
+      expect(r.takeLate()).toBe(0);
+      expect(r.reorderMs(1_300)).toBe(0);
+    });
+
     it("keeps what fills a pending gap as a histogram, not one entry per datagram", () => {
       const r = new FeedbackRecorder(0);
       for (let s = 0; s < 8_700; s++) r.record(dgram(s), s / 87); // 87 a millisecond

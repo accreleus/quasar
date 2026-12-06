@@ -41,6 +41,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- WebTransport streams: after a stalled browser tab, reordering seen long before is no longer counted as fresh, so loss reports for the next gaps are not delayed (#1726).
 - A session the control plane ends because its host disconnected or its agent reconnected now gets the same `session.failed` activity entry and cleanup as one the stale sweep or a heartbeat ends (#1723).
 - New opt-in for hosts that encode with NVENC or VA on the default WebTransport sender: `QUASAR_WT_AUDIO_PACING=keyed` keeps the sender's own queue out of a rate-capped link. Off by default: those encoders keep the 0.6.6 sender unless you set it, so #1694 is not fixed on a default install. On the lab (VA) audio under a 2 and 5 Mbit/s cap was 204-233 ms late at p99 where it was 2-5 s, and broke up 2-74 times a minute where it was 283-407. Don't use it where the link is shared with large downloads (video can fall to a few hundred kbit/s until they end) or where the route changes length by 200 ms or more. NVENC was not measured. Adaptive bitrate on and a standard codec only (#1694).
 - A late "signed out" answer to a request made with an older sign-in no longer signs you out of a newer one in the same browser (#1727).
