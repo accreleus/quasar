@@ -24,7 +24,7 @@ import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../py
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
 import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
-import { REORDER_MIN_SAMPLES } from "../../webtransport/feedback";
+import type { Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
   type SessionRuntime,
@@ -44,10 +44,14 @@ export const MEDIA_SILENCE_MS = 5_000;
 /** The longest a keyframe wait may last, however slow the path: a connection that never shows a
  *  picture must still end (#1426). */
 export const KEY_WAIT_MAX_MS = 30_000;
-/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: a link that
- *  damages 9 seconds apart, never 3 in a row, never fell back). */
+/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: at 360p a frame
+ *  is a datagram or two, so on a badly reordering link the damage comes every few seconds and a 5 s
+ *  window fired late or never). */
 export const REORDER_DAMAGE_S = 3;
-export const REORDER_WINDOW_S = 5;
+export const REORDER_WINDOW_S = 10;
+/** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
+ *  (#1446): netem `delay 10ms 10ms` delivers up to 20 ms late, `delay 5ms 5ms` under 10. */
+export const REORDER_SEVERE_MS = 10;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
@@ -197,6 +201,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  reorder rule saw in each, null where it did not hold. */
   let keyAsks = 0;
   let reorderSeconds: (string | null)[] = [];
+  /** When the last second with enough fills to judge found reordering severe; null since one did not. */
+  let severeAt: number | null = null;
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
 
@@ -509,18 +515,25 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
 
   /** #1330: Chrome discards the datagrams a reordering path delivers late, so there frames are lost
    *  for good. The view leaves WebTransport, without the reconnect (the same path loses the same
-   *  way), only when that damages the picture: in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds, the
-   *  reorder window's gate of lateness AND a keyframe asked for, i.e. a frame given up. Loss that
-   *  NACK or FEC repaired asks for none. Not before this connection has shown a picture for
-   *  MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same second, between two calls. */
-  function judgeReordering(late: number): void {
+   *  way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a frame was given up (a
+   *  keyframe asked for; loss NACK or FEC repaired asks for none) while reordering was severe. Severe
+   *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
+   *  REORDER_SEVERE_MS or more at the 99th percentile. A second with too few fills to judge, as when
+   *  Chrome discards most late datagrams, takes the last verdict from enough fills if that is under
+   *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
+   *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
+   *  has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same
+   *  second, between two calls. */
+  function judgeReordering(late: Lateness): void {
     const asks = keyAsks;
     keyAsks = 0;
     const now = performance.now();
+    if (late.p99Ms !== null) severeAt = late.p99Ms >= REORDER_SEVERE_MS ? now : null;
+    const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
     const counts =
-      shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" &&
-      late >= REORDER_MIN_SAMPLES && asks > 0;
-    reorderSeconds = [...reorderSeconds, counts ? `${late} late ${asks} kf` : null].slice(-REORDER_WINDOW_S);
+      shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
+    const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
+    reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${asks} kf` : null].slice(-REORDER_WINDOW_S);
     const damaged = reorderSeconds.filter((d) => d !== null);
     // The per-second numbers go into the cause, which fail() logs once.
     if (damaged.length >= REORDER_DAMAGE_S) fail("stream_lost", false, undefined, `reorder: ${damaged.join(", ")}`);
@@ -677,6 +690,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     shownAt = null;
     keyAsks = 0;
     reorderSeconds = [];
+    severeAt = null;
     startInput(t);
     if (timer === null) {
       telemetry.startWindow();

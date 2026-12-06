@@ -5,6 +5,7 @@
 // still decodes inside the browser's <video> and does not go through this seam.
 
 import type { AudioPacket } from "./framing";
+import type { Lateness } from "./feedback";
 import type { PyroWaveFrame } from "../pyrowave/receiver";
 import type { InputWire } from "./inputSender";
 
@@ -72,8 +73,8 @@ export interface MediaSink {
   unit(unit: AccessUnit): void;
   /** A video datagram arrived, whether or not its frame will complete. */
   videoDatagram?(): void;
-  /** Once a second while connected: late datagrams measured that second (`FeedbackRecorder.takeLate`). */
-  second?(late: number): void;
+  /** Once a second while connected: how late datagrams filled gaps (`FeedbackRecorder.lateness`). */
+  second?(late: Lateness): void;
   /** PyroWave frames, complete or at their deadline, in frame_seq order. */
   pyrowave(frame: PyroWaveFrame): void;
   /** Called once, after connect resolved, when the transport is gone. */
