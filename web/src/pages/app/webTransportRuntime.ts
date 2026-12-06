@@ -44,12 +44,15 @@ export const MEDIA_SILENCE_MS = 5_000;
 /** The longest a keyframe wait may last, however slow the path: a connection that never shows a
  *  picture must still end (#1426). */
 export const KEY_WAIT_MAX_MS = 30_000;
-/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: a link that
- *  damages 9 seconds apart, never 3 in a row, never fell back; at a 20 ms spread the agent steps
- *  down to 360p, where a frame is a datagram or two and the damage comes every few seconds: within
- *  5 s the rule fired late or never, within 10 s it fires and a 5 or 10 ms spread still does not). */
+/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: at 360p a frame
+ *  is a datagram or two, so on a badly reordering link the damage comes every few seconds and a 5 s
+ *  window fired late or never). */
 export const REORDER_DAMAGE_S = 3;
 export const REORDER_WINDOW_S = 10;
+/** A second counts only while the reorder window is at least this (#1446): a 10 ms spread or worse
+ *  (netem `delay 10ms 10ms` reaches 20 ms, 5 ms reaches 10 ms), never Wi-Fi's few-ms swaps, whose
+ *  late datagrams beside an interference burst's lost frames kicked a session off WebTransport. */
+export const REORDER_SEVERE_MS = 15;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
@@ -512,16 +515,17 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   /** #1330: Chrome discards the datagrams a reordering path delivers late, so there frames are lost
    *  for good. The view leaves WebTransport, without the reconnect (the same path loses the same
    *  way), only when that damages the picture: in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds, the
-   *  reorder window's gate of lateness AND a keyframe asked for, i.e. a frame given up. Loss that
+   *  reorder window's gate of lateness, a window of REORDER_SEVERE_MS or more, AND a keyframe asked
+   *  for, i.e. a frame given up. Loss that
    *  NACK or FEC repaired asks for none. Not before this connection has shown a picture for
    *  MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same second, between two calls. */
-  function judgeReordering(late: number): void {
+  function judgeReordering(late: number, reorderMs: number): void {
     const asks = keyAsks;
     keyAsks = 0;
     const now = performance.now();
     const counts =
       shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" &&
-      late >= REORDER_MIN_SAMPLES && asks > 0;
+      late >= REORDER_MIN_SAMPLES && reorderMs >= REORDER_SEVERE_MS && asks > 0;
     reorderSeconds = [...reorderSeconds, counts ? `${late} late ${asks} kf` : null].slice(-REORDER_WINDOW_S);
     const damaged = reorderSeconds.filter((d) => d !== null);
     // The per-second numbers go into the cause, which fail() logs once.
@@ -630,8 +634,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           telemetry.keyframeRequested();
           if (t === transport) keyAsks++;
         },
-        second: (late) => {
-          if (t === transport) judgeReordering(late);
+        second: (late, reorderMs) => {
+          if (t === transport) judgeReordering(late, reorderMs);
         },
         lost: (fragments) => {
           // The count is this connection's own, from 0: a reconnect's must add, not replace.

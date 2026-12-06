@@ -1479,18 +1479,28 @@ describe("createWebTransportRuntime fallback", () => {
 
   describe("a path that reorders and damages the picture (#1330)", () => {
     /** Up with a known round trip and retransmit window (the reorder window opens only then), then
-     *  60 fps, a keyframe every 30 frames: `swap` sends each pair of frames second one first; `lose`
-     *  drops one delta in ten, which the client gives up and asks a keyframe for. Runs `ms` or until
-     *  the connection closes; returns how long it ran. */
-    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean; lose: boolean | ((ms: number) => boolean) }, from = { seq: 0, pkt: { n: 0 } }) {
+     *  60 fps, a keyframe every 30 frames: `swap` sends each pair of frames second one first, the first
+     *  that many ms later (`true`: 25 ms, as a 20 ms spread); `lose` drops one delta in ten, which the
+     *  client gives up and asks a keyframe for. Runs `ms` or until the connection closes; returns how
+     *  long it ran. */
+    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number; lose: boolean | ((ms: number) => boolean) }, from = { seq: 0, pkt: { n: 0 } }) {
+      const lateMs = o.swap === true ? 25 : Number(o.swap);
       let ran = 0;
       for (; ran < ms && s.rt.getSnapshot().channelOpen; ran += 33) {
         const lose = typeof o.lose === "function" ? o.lose(ran) : o.lose;
         const pair = [from.seq, from.seq + 1].filter((q) => !(lose && q % 10 === 3));
         from.seq += 2;
-        const d = pair.flatMap((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % 30 === 0, data: bytes(10, q) }, from.pkt));
-        s.agent.last.datagrams(o.swap ? d.reverse() : d);
-        await vi.advanceTimersByTimeAsync(33);
+        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % 30 === 0, data: bytes(10, q) }, from.pkt));
+        if (o.swap === false || d.length < 2) {
+          s.agent.last.datagrams(d.flat());
+          await vi.advanceTimersByTimeAsync(33);
+          continue;
+        }
+        s.agent.last.datagrams(d[1]);
+        await vi.advanceTimersByTimeAsync(lateMs);
+        if (!s.rt.getSnapshot().channelOpen) break;
+        s.agent.last.datagrams(d[0]);
+        await vi.advanceTimersByTimeAsync(33 - lateMs);
       }
       return ran;
     }
@@ -1533,6 +1543,31 @@ describe("createWebTransportRuntime fallback", () => {
       expect(ran).toBeLessThan(20_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: (\d+ late \d+ kf, ){2}\d+ late \d+ kf$/));
+      s.rt.destroy();
+    });
+
+    it("never on Wi-Fi's few-ms swaps beside interference bursts that lose frames (#1446)", async () => {
+      const s = await up();
+      // 2 ms late in every pair, and a burst losing frames in every fourth second: damaged 3 of 10.
+      expect(await streamFor(s, 30_000, { swap: 2, lose: (ms) => ms % 4_000 >= 1_300 && ms % 4_000 < 1_700 })).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("never at a 5 ms spread (10 ms late at most) that loses frames every second (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 15_000, { swap: 9, lose: true })).toBeGreaterThanOrEqual(15_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back within 10 s of the onset at a 10 ms spread (up to 20 ms late) that loses frames (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      expect(await streamFor(s, 10_000, { swap: 19, lose: true }, from)).toBeLessThan(10_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();
     });
 

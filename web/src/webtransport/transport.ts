@@ -72,8 +72,9 @@ export interface MediaSink {
   unit(unit: AccessUnit): void;
   /** A video datagram arrived, whether or not its frame will complete. */
   videoDatagram?(): void;
-  /** Once a second while connected: late datagrams measured that second (`FeedbackRecorder.takeLate`). */
-  second?(late: number): void;
+  /** Once a second while connected: late datagrams measured that second (`FeedbackRecorder.takeLate`)
+   *  and the reorder window then (`FeedbackRecorder.reorderMs`). */
+  second?(late: number, reorderMs: number): void;
   /** PyroWave frames, complete or at their deadline, in frame_seq order. */
   pyrowave(frame: PyroWaveFrame): void;
   /** Called once, after connect resolved, when the transport is gone. */
