@@ -313,7 +313,10 @@ impl<'a> Control<'a> {
             self.feed(kbps, true);
             // What the encoder was just asked for: a drain that ended on this report holds the window
             // at it, not at the rate before the write.
-            self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+            if self.keyed {
+                self.estimator.encoder_kbps =
+                    Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+            }
             // QUIC's loss response is given up only while the estimate drives the encoder
             // from live feedback.
             if self.rate.retargets && self.gone.get().is_none() {

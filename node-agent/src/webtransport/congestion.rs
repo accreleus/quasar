@@ -1851,7 +1851,9 @@ impl Estimator {
             }
         }
 
-        self.own_drain(&m, app_limited, now, &mut cut_by);
+        if self.keyed {
+            self.own_drain(&m, app_limited, now, &mut cut_by);
+        }
 
         let excess = self.excess_loss();
         match excess {
@@ -2232,7 +2234,7 @@ impl Estimator {
                 .off_floor
                 .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64),
             floor_held = self.floor_held().is_some(),
-            foreign_floor = self.foreign.is_some(),
+            foreign_floor = self.keyed.then_some(self.foreign.is_some()),
             over_held_floor_ms = over_ms(self.floor_held()),
             over_rolling_floor_ms = over_ms(self.evidence.floor),
             reordered_reports = self.reordered.len(),
