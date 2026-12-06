@@ -21,7 +21,7 @@
 > The **GStreamer** patches here (`vkh264enc-*`, `vulkanh265enc`, `gstreamer-vulkan-shared-queue-lock`)
 > ARE still applied at build time. Only the `gst-wayland-display-*` ones moved into the branch.
 
-These patches split across **two upstreams**: twenty apply to a from-source **GStreamer**
+These patches split across **two upstreams**: twenty-two apply to a from-source **GStreamer**
 `1.28.8` checkout (`gst-plugins-bad`), while the patches named `gst-wayland-display-*` apply to the
 **gst-wayland-display** compositor checkout itself (see their dedicated sections below). Both sets
 are applied inside `deploy/Dockerfile.vulkan`, each at its own upstream's build step.
@@ -54,6 +54,8 @@ The remaining GStreamer patches are **Quasar-authored** (not from gst-wayland-di
 - `vkh264enc-non-ref-p.patch` (#1322)
 - `gstreamer-webrtc-stats-rtpsession-leak.patch` (not a Vulkan patch: `webrtcbin`, #564)
 - `vkh264enc-colour-description.patch`, `vulkanav1enc-colour-description.patch` (#1227)
+- `vkenc-kbit-1000.patch` (#1715)
+- `gstreamer-nvenc-kbit-1000.patch` (not a Vulkan patch: the NVENC encoders, #1721)
 - `vkh265enc-profile-template.patch` (**candidate — not applied**, see below)
 
 They are applied — **in this order** — to a from-source GStreamer `1.28.8`
@@ -92,15 +94,20 @@ anchors check that the thirteenth to fifteenth create.
 `gstreamer-webrtc-stats-rtpsession-leak.patch` applies **eighteenth**. It touches only
 `ext/webrtc/gstwebrtcstats.c`, which no other patch here does, so its place in the order is free.
 `vkh264enc-colour-description.patch` and `vulkanav1enc-colour-description.patch` apply
-**nineteenth and twentieth (last)**: they edit `vkh264enc.c` and `vkav1enc.c` as the patches
+**nineteenth and twentieth**: they edit `vkh264enc.c` and `vkav1enc.c` as the patches
 above leave them.
-None of the twenty are upstreamed into GStreamer itself yet.
+`vkenc-kbit-1000.patch` applies **twenty-first (last)**: it edits rate-control lines in
+`vkh264enc.c`, `vkh265enc.c` and `vkav1enc.c`, upstream's own and those added by earlier patches.
+`gstreamer-nvenc-kbit-1000.patch` applies **twenty-second (last)**: it touches only the three
+`sys/nvcodec/gstnv{h264,h265,av1}encoder.cpp` files, which no other patch here edits, so its place is
+a convention.
+None of the twenty-two are upstreamed into GStreamer itself yet.
 
 `vkh265enc-profile-template.patch` is a **candidate that is NOT wired into
 `deploy/Dockerfile.vulkan` and is therefore NOT applied to any image today.** It is a
 correctness fix for an upstream defect the Quasar encode path already sidesteps by pinning
 `profile=main` in its capsfilter, so it buys nothing for a Quasar image and everything for
-anyone driving `vulkanh265enc` by hand. When it is wired up it would apply **twenty-first (last)**: it
+anyone driving `vulkanh265enc` by hand. When it is wired up it would apply **twenty-second (last)**: it
 edits `gst_vulkan_h265_encoder_register()` in `vkh265enc.c`, a region no earlier patch
 touches, so its position is a convention rather than a constraint. See its section below.
 
@@ -1681,3 +1688,26 @@ only hardware shows what it wrote. A colorimetry change restarts the AV1 session
 parameters cannot be updated). Image check: `deploy/image-contract.json`; the stream itself is
 checked with `ffprobe -show_streams` on a GPU.
 
+### `vkenc-kbit-1000.patch`
+
+Quasar-authored (#1715). The `bitrate` property is kbit/s, 1 kbit = 1000 bit, as the agent and the
+contracts count it. All three Vulkan encoders converted with 1024, so every stream ran 2.4 % over
+its configured bitrate. The patch changes every such conversion: the rate-control layer's
+`averageBitrate`/`maxBitrate`, the clamp to the driver's `maxBitrate` (including the live
+retarget path), and the default bitrate used when the property is 0. Some of these lines are
+upstream's (`vkh264enc.c`) and some come from earlier patches here, which stay as they are. The
+Dockerfile fails the build if a `1024` is left in `ext/vulkan/vk*enc.c`, so a GStreamer bump or a
+patch re-diff cannot bring one back unnoticed. Hardware check: the encoded video rate of a clean
+session stays at or under its configured maximum, per codec and vendor.
+
+### `gstreamer-nvenc-kbit-1000.patch`
+
+Quasar-authored (#1721). The same unit fix as `vkenc-kbit-1000.patch`, on the NVENC encoders
+(`nvh264enc`, `nvh265enc`, `nvav1enc` and their `nvcuda*`/`nvautogpu*` variants). Upstream set the
+rate control's `averageBitRate`, `maxBitRate` and `vbvBufferSize` from the kbit/s properties with
+`* 1024`; the patch uses `* 1000` at all three, in both places each encoder writes them (the initial
+rate-control setup and the live reconfigure). Left as upstream: the property range `2000 * 1024`
+(an upper bound, not a conversion) and the `1024`-byte SPS/PPS scratch buffers. The shared base
+`gstnvencoder.cpp` has no bitrate conversion. The Dockerfile fails the build if a `1024` is left on
+one of those three fields. Hardware check: with `QUASAR_ENCODER=nvenc` the encoded video rate of a
+clean session stays at or under its configured maximum, per codec. Not measured yet.

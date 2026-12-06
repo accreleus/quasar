@@ -690,6 +690,34 @@ describe("TraceViewer", () => {
       ).toMatch(/max 0/);
     });
 
+    it("plots a WebTransport session's capture-to-present, and only then (#1035)", async () => {
+      const key = "client.wt_capture_to_present_ms";
+      mockGetDiagnosticBundle.mockResolvedValue(BASE_BUNDLE);
+      const webrtc = render(<TraceViewer sessionId="sess-abc" token="tok" />);
+      await waitFor(() => expect(webrtc.container.querySelector(".trace-body")).toBeTruthy());
+      const rvfc = '[data-scale-for="client.glass_to_glass_ms"]';
+      expect(webrtc.container.querySelector(`[data-scale-for="${key}"]`)).toBeNull();
+      expect(webrtc.container.querySelector(rvfc)).toBeTruthy();
+      webrtc.unmount();
+
+      const now = Date.now();
+      mockGetDiagnosticBundle.mockResolvedValue({
+        ...BASE_BUNDLE,
+        series: {
+          [key]: [
+            { ts_unix_ms: now - 30_000, v: 3.2 },
+            { ts_unix_ms: now - 10_000, v: 5.8 },
+          ],
+        },
+      });
+      const { container } = render(<TraceViewer sessionId="sess-abc" token="tok" />);
+      await waitFor(() => expect(container.querySelector(`[data-series="${key}"]`)).toBeTruthy());
+      expect(container.querySelector(`[data-scale-for="${key}"]`)?.textContent).toBe(
+        "WT capture-to-present ms · max 5.8",
+      );
+      expect(container.querySelector(rvfc)).toBeNull();
+    });
+
     it("renders the card head from the v3 panel primitives", async () => {
       mockGetDiagnosticBundle.mockResolvedValue(BASE_BUNDLE);
       const { container } = render(<TraceViewer sessionId="sess-abc" token="tok" />);

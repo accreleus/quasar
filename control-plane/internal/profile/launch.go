@@ -145,9 +145,16 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 
 	// A presentation-side historical failure is recorded at LAUNCH-PROFILE grain
 	// (re-spec §4.4) because it is genuinely codec- and resolution-independent, so
-	// it hard-fails the whole chain rather than one rung. (A DECODE-side failure
-	// is recorded at rung grain and is applied per rung by evaluateProfile above.)
-	if in.HistoricalFailures[lp.ID] {
+	// it hard-fails the whole chain rather than one rung. A DECODE-side failure is
+	// one codec's rung id in HistoricalRungFailures, applied per rung by
+	// evaluateProfile above, so the chain stays launchable through its other codecs.
+	//
+	// With no fresh probe a launch dispatches only H.264 (clamp 2/3: an absent or
+	// stale probe means no to HEVC and AV1), so when every H.264 rung has an
+	// active failure the walk can only end on a failed rung as its floor. The
+	// chain is refused on that history instead; its other rungs keep their own
+	// verdicts (an unmeasured codec stays unknown → allow per rung).
+	if in.HistoricalFailures[lp.ID] || (in.Probe == nil && everyH264RungFailed(lp.Rungs, in.HistoricalRungFailures)) {
 		out.Eligibility = EligibilityIneligible
 		out.Reasons = []Reason{{ReasonHistoricalClientPerfFailed,
 			"this client previously failed performance certification at this profile"}}
@@ -188,6 +195,22 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 		out.Reasons = []Reason{}
 	}
 	return out
+}
+
+// everyH264RungFailed reports whether the chain has an H.264 rung and every one
+// of them is in failures.
+func everyH264RungFailed(rungs []Profile, failures map[string]bool) bool {
+	n := 0
+	for _, r := range rungs {
+		if r.Codec != CodecH264 {
+			continue
+		}
+		if !failures[r.ID] {
+			return false
+		}
+		n++
+	}
+	return n > 0
 }
 
 // anyLaunchable reports whether any rung below the top is eligible or risky.

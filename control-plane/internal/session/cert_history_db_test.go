@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,11 +26,7 @@ func runningProfileSession(t *testing.T, store *Store, pool *pgxpool.Pool, s see
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
-	if _, err := pool.Exec(ctx,
-		`UPDATE sessions SET profile_id = $2, stream_profile_id = $3 WHERE id::text = $1`,
-		sess.ID, profileID, profileID+"-h264"); err != nil {
-		t.Fatalf("set profile_id: %v", err)
-	}
+	setSessionRung(t, pool, sess.ID, profileID, profileID+"-h264", "h264")
 	if _, err := store.Transition(ctx, sess.ID, StateStarting, nil, nil); err != nil {
 		t.Fatalf("→ starting: %v", err)
 	}
@@ -39,6 +36,25 @@ func runningProfileSession(t *testing.T, store *Store, pool *pgxpool.Pool, s see
 	return sess
 }
 
+// setSessionRung ties a session to a launch profile and its resolved rung, with
+// the rung's own dimensions, as a launch that dispatched that rung would. A
+// session whose dimensions differ from its rung certifies nothing.
+func setSessionRung(t *testing.T, pool *pgxpool.Pool, sessionID, profileID, rungID, codec string) {
+	t.Helper()
+	tag, err := pool.Exec(context.Background(), `
+		UPDATE sessions s
+		SET profile_id = $2, stream_profile_id = $3, codec = $4,
+		    width = sp.width, height = sp.height, fps = sp.fps
+		FROM stream_profiles sp
+		WHERE sp.id = $3 AND s.id::text = $1`, sessionID, profileID, rungID, codec)
+	if err != nil {
+		t.Fatalf("set session rung: %v", err)
+	}
+	if tag.RowsAffected() != 1 {
+		t.Fatalf("set session rung %s: %d rows", rungID, tag.RowsAffected())
+	}
+}
+
 func TestCertHistoryRecordAndOverride(t *testing.T) {
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
@@ -46,24 +62,22 @@ func TestCertHistoryRecordAndOverride(t *testing.T) {
 	ctx := context.Background()
 
 	// Fail then pass at the same (user, device, profile): latest-outcome-wins.
-	// codec='h264' — the floor — profile-blocks exactly like a pre-0032 fail.
+	// A legacy (launch profile, h264) row bans that chain's h264 rung only; the
+	// chain stays offered through its other codecs.
 	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "4k120", "h264", outcomeFail, strptr("decode_degrading")); err != nil {
 		t.Fatalf("record fail: %v", err)
 	}
-	fails, err := store.ProfileFailures(ctx, s.userID, "dev-1")
-	if err != nil {
-		t.Fatalf("failures: %v", err)
-	}
-	if !fails["4k120"] {
-		t.Fatal("expected 4k120 in failures after a fail")
+	fails := mustProfileFailures(t, store, s.userID, "dev-1")
+	if len(fails) != 1 || !fails["4k120-h264"] {
+		t.Fatalf("a legacy h264 fail on 4k120 must ban its h264 rung only, got %v", fails)
 	}
 
 	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "4k120", "h264", outcomePass, nil); err != nil {
 		t.Fatalf("record pass: %v", err)
 	}
-	fails, _ = store.ProfileFailures(ctx, s.userID, "dev-1")
-	if fails["4k120"] {
-		t.Fatal("a sustained pass must clear a prior fail (latest-outcome-wins)")
+	fails = mustProfileFailures(t, store, s.userID, "dev-1")
+	if len(fails) != 0 {
+		t.Fatalf("a sustained pass must clear a prior fail (latest-outcome-wins), got %v", fails)
 	}
 }
 
@@ -121,34 +135,50 @@ func TestRungFailuresLegacyAndRungLevelTogether(t *testing.T) {
 	}
 
 	// (3) Neither shape is profile-blocking: eligibility must still offer the chain.
-	fails, err := store.ProfileFailures(ctx, s.userID, "dev-1")
-	if err != nil {
-		t.Fatalf("profile failures: %v", err)
-	}
-	if fails["mixed"] {
+	if fails := mustProfileFailures(t, store, s.userID, "dev-1"); fails["mixed"] {
 		t.Error("codec-scoped decode fails must NOT make the launch profile ineligible")
 	}
 
-	// (4) A PASS clears BOTH shapes for the codec that ran. An av1 pass clears the
-	// rung-level av1 row; the h265 legacy row is untouched.
-	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "mixed", "av1", outcomePass, nil); err != nil {
-		t.Fatalf("record av1 pass: %v", err)
+	// (4) A pass clears only the rung that played (review R1). The 1080p AV1
+	// rung's pass leaves the 4K AV1 fail standing; the 4K rung's own pass clears it.
+	if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "mixed", "mixed-av1-1080", "av1"); err != nil {
+		t.Fatalf("record av1 1080 pass: %v", err)
 	}
-	banned, _ = store.RungFailures(ctx, s.userID, "dev-1", lp)
+	if banned = mustRungFailures(t, store, s.userID, "dev-1", lp); !banned["mixed-av1-2160"] {
+		t.Error("a pass on the 1080p AV1 rung must NOT clear the 4K AV1 fail")
+	}
+	if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "mixed", "mixed-av1-2160", "av1"); err != nil {
+		t.Fatalf("record av1 2160 pass: %v", err)
+	}
+	banned = mustRungFailures(t, store, s.userID, "dev-1", lp)
 	if banned["mixed-av1-2160"] {
-		t.Error("a sustained av1 pass must clear the rung-level av1 fail (proof by success)")
+		t.Error("a pass on the failed 4K AV1 rung must clear its fail")
 	}
 	if !banned["mixed-hevc-1080"] {
 		t.Error("an av1 pass must NOT clear the h265 legacy fail")
 	}
 
-	// (5) An h265 pass clears the legacy row too.
-	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "mixed", "h265", outcomePass, nil); err != nil {
+	// (5) The legacy (mixed, h265) row bans every hevc rung of the chain; the
+	// chain has one, so that rung's pass covers the row's whole scope and clears it.
+	if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "mixed", "mixed-hevc-1080", "h265"); err != nil {
 		t.Fatalf("record h265 pass: %v", err)
 	}
-	banned, _ = store.RungFailures(ctx, s.userID, "dev-1", lp)
+	banned = mustRungFailures(t, store, s.userID, "dev-1", lp)
 	if len(banned) != 0 {
-		t.Fatalf("expected no bans after passes on both codecs, got %v", banned)
+		t.Fatalf("expected no bans after passes on every failed rung, got %v", banned)
+	}
+
+	// (6) A legacy (mixed, av1) row covers two av1 rungs: one rung's pass is not
+	// evidence for the other, so the row stays until it expires.
+	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "mixed", "av1", outcomeFail, strptr("client_unsupported")); err != nil {
+		t.Fatalf("record legacy av1 fail: %v", err)
+	}
+	if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "mixed", "mixed-av1-1080", "av1"); err != nil {
+		t.Fatalf("record av1 1080 pass: %v", err)
+	}
+	banned = mustRungFailures(t, store, s.userID, "dev-1", lp)
+	if !banned["mixed-av1-2160"] || !banned["mixed-av1-1080"] {
+		t.Fatalf("a pass on one of two av1 rungs must leave the legacy av1 row standing, got %v", banned)
 	}
 }
 
@@ -163,7 +193,7 @@ func TestProfileLevelFailStillBlocksEligibility(t *testing.T) {
 	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "1080p60", "", outcomeFail, strptr("presentation_degrading")); err != nil {
 		t.Fatalf("record profile-level fail: %v", err)
 	}
-	fails, _ := store.ProfileFailures(ctx, s.userID, "dev-1")
+	fails := mustProfileFailures(t, store, s.userID, "dev-1")
 	if !fails["1080p60"] {
 		t.Fatal("a profile-level ('') fail must make the launch profile ineligible")
 	}
@@ -171,7 +201,7 @@ func TestProfileLevelFailStillBlocksEligibility(t *testing.T) {
 	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "1080p60", "h264", outcomePass, nil); err != nil {
 		t.Fatalf("record h264 pass: %v", err)
 	}
-	fails, _ = store.ProfileFailures(ctx, s.userID, "dev-1")
+	fails = mustProfileFailures(t, store, s.userID, "dev-1")
 	if fails["1080p60"] {
 		t.Fatal("a sustained pass must clear the profile-level fail")
 	}
@@ -196,11 +226,7 @@ func TestEvaluateClientHealthCodecScopedFail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
-	if _, err := pool.Exec(ctx,
-		`UPDATE sessions SET profile_id = 'hevc-chain', stream_profile_id = 'hevc-chain-hevc', codec = 'h265' WHERE id::text = $1`,
-		sess.ID); err != nil {
-		t.Fatalf("set profile/rung/codec: %v", err)
-	}
+	setSessionRung(t, pool, sess.ID, "hevc-chain", "hevc-chain-hevc", "h265")
 	if _, err := store.Transition(ctx, sess.ID, StateStarting, nil, nil); err != nil {
 		t.Fatalf("→ starting: %v", err)
 	}
@@ -208,16 +234,14 @@ func TestEvaluateClientHealthCodecScopedFail(t *testing.T) {
 		t.Fatalf("→ running: %v", err)
 	}
 
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthUnsupported, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthUnsupported, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthUnsupported, DeviceKey: "dev-1"})
 
-	fails, _ := store.ProfileFailures(ctx, s.userID, "dev-1")
+	fails := mustProfileFailures(t, store, s.userID, "dev-1")
 	if fails["hevc-chain"] {
 		t.Fatal("h265 client_unsupported must not blank the launch profile")
 	}
-	banned, _ := store.RungFailures(ctx, s.userID, "dev-1", lp)
+	banned := mustRungFailures(t, store, s.userID, "dev-1", lp)
 	if !banned["hevc-chain-hevc"] {
 		t.Fatalf("expected the resolved HEVC rung to be banned, got %v", banned)
 	}
@@ -236,121 +260,123 @@ func TestEvaluateClientHealthRecordsFailAndRecovers(t *testing.T) {
 
 	// Seed a sustained decode-degrading run, then a degraded sample → fail recorded
 	// + client_decode_degrading state.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode, DeviceKey: "dev-1"})
 
 	got, _ := store.Get(ctx, sess.ID)
 	if got.HealthState != HealthClientDecodeDegrading {
 		t.Fatalf("health_state: got %q want client_decode_degrading", got.HealthState)
 	}
-	// The decode-side fail is written at RUNG grain (UI-P4), and ProfileFailures
-	// maps an h264 rung failure back to its launch profile — if the FLOOR itself
-	// fails to decode, no codec can save the chain on this device, which is
-	// exactly the pre-UI-P4 meaning.
-	banned, _ := store.RungFailures(ctx, s.userID, "dev-1", mustGetLaunchProfile(t, store, "1080p60"))
+	// The decode-side fail is written at RUNG grain (UI-P4) and blocks that rung
+	// in eligibility, not the launch profile: its other codecs stay offered.
+	banned := mustRungFailures(t, store, s.userID, "dev-1", mustGetLaunchProfile(t, store, "1080p60"))
 	if !banned["1080p60-h264"] {
 		t.Fatalf("sustained decode-degrading must record a fail against the resolved rung, got %v", banned)
 	}
-	fails, _ := store.ProfileFailures(ctx, s.userID, "dev-1")
-	if !fails["1080p60"] {
-		t.Fatal("an h264 (floor) decode failure must still block the launch profile in eligibility")
+	fails := mustProfileFailures(t, store, s.userID, "dev-1")
+	if !fails["1080p60-h264"] || fails["1080p60"] {
+		t.Fatalf("an h264 decode failure must block its rung, not the launch profile, got %v", fails)
 	}
 
 	// Sustained smooth → clears to healthy + certifies a pass.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthSmooth, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthSmooth, since: time.Now().Add(-time.Minute), last: time.Now()})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthSmooth, DeviceKey: "dev-1"})
 
 	got, _ = store.Get(ctx, sess.ID)
 	if got.HealthState != HealthHealthy {
 		t.Fatalf("health_state after recovery: got %q want healthy", got.HealthState)
 	}
-	fails, _ = store.ProfileFailures(ctx, s.userID, "dev-1")
-	if fails["1080p60"] {
+	fails = mustProfileFailures(t, store, s.userID, "dev-1")
+	if fails["1080p60-h264"] {
 		t.Fatal("sustained smooth must clear the cert fail (recovery-on-success)")
 	}
-	banned, _ = store.RungFailures(ctx, s.userID, "dev-1", mustGetLaunchProfile(t, store, "1080p60"))
+	banned = mustRungFailures(t, store, s.userID, "dev-1", mustGetLaunchProfile(t, store, "1080p60"))
 	if banned["1080p60-h264"] {
 		t.Fatal("a pass must clear the rung-level row too, not just the launch-profile-level one")
 	}
 }
 
-// TestProfileFailuresH264ArmOnlyBlocksOnTheFloorRung — the h264 rung→launch
-// profile arm of ProfileFailures must fire ONLY for the rung the floor would
-// hand back.
-//
-// The arm exists because the resolver's unconditional floor bypasses clamp 4: if
-// the FLOOR rung fails decode, the device would be handed the very rung it just
-// failed, forever, with no eligibility signal — so the chain has to go
-// ineligible. That justification does NOT extend to a non-floor h264 rung. In a
-// hand-built chain like [4k60-h264, 1080p60-h264], clamp 4 correctly skips the
-// failed 4K rung and lands on the working 1080p one; blanking the whole chain
-// kills a launch that would have worked, and it does so precisely for the
-// multi-rung configurations the restructure exists to enable.
-func TestProfileFailuresH264ArmOnlyBlocksOnTheFloorRung(t *testing.T) {
+// TestProfileFailuresBlockOnlyTheFailedRung — a decode fail blocks the rung
+// that failed, never its chain, whichever h264 rung it is. Before, a fail on
+// the FLOOR h264 rung blanked every chain whose floor it was, hiding HEVC and
+// AV1 rungs the device decodes fine.
+func TestProfileFailuresBlockOnlyTheFailedRung(t *testing.T) {
 	pool := testDB(t)
 	store, _, _ := newCoord(t, pool)
 	s := seed(t, pool, 4)
 	ctx := context.Background()
 
-	// Two h264 rungs at different resolutions. Legal under the floor rule, and the
-	// exact shape an operator builds when they want 4K on capable clients and a
-	// 1080p fallback on everything else.
 	lp := seedChain(t, pool, "twoh264", []chainRung{
 		{id: "twoh264-4k", codec: "h264", w: 3840, h: 2160, minDec: 2160},
 		{id: "twoh264-1080", codec: "h264", w: 1920, h: 1080, minDec: 1080},
 	})
 
-	// (1) A decode fail on the NON-floor 4K rung.
-	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "twoh264-4k", "h264", outcomeFail, strptr("decode_degrading")); err != nil {
-		t.Fatalf("record 4k rung fail: %v", err)
+	for _, rung := range []string{"twoh264-4k", "twoh264-1080"} {
+		if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", rung, "h264", outcomeFail, strptr("decode_degrading")); err != nil {
+			t.Fatalf("record %s fail: %v", rung, err)
+		}
+		if fails := mustProfileFailures(t, store, s.userID, "dev-1"); !fails[rung] || fails["twoh264"] {
+			t.Fatalf("a fail on %s must block that rung, not the chain, got %v", rung, fails)
+		}
+	}
+	banned := mustRungFailures(t, store, s.userID, "dev-1", lp)
+	if !banned["twoh264-4k"] || !banned["twoh264-1080"] {
+		t.Fatalf("clamp 4 must ban both failed rungs, got %v", banned)
 	}
 
-	fails, err := store.ProfileFailures(ctx, s.userID, "dev-1")
+	// A pass clears only the rung that played: the 1080 floor's pass leaves the
+	// 4K fail, and the 4K rung's own pass (an admin retest) clears it.
+	if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "twoh264", "twoh264-1080", "h264"); err != nil {
+		t.Fatalf("record pass: %v", err)
+	}
+	if fails := mustProfileFailures(t, store, s.userID, "dev-1"); fails["twoh264-1080"] || !fails["twoh264-4k"] {
+		t.Errorf("the 1080 pass must clear its own fail only, got %v", fails)
+	}
+	if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "twoh264", "twoh264-4k", "h264"); err != nil {
+		t.Fatalf("record pass: %v", err)
+	}
+	if fails := mustProfileFailures(t, store, s.userID, "dev-1"); len(fails) != 0 {
+		t.Errorf("each rung's own pass must clear its fail, got %v", fails)
+	}
+}
+
+// seedClientRun installs a client-health run measured on the session's current
+// stream, as the evaluator would have recorded it.
+func seedClientRun(t *testing.T, coord *Coordinator, sessionID string, run clientHealthRun) {
+	t.Helper()
+	sess, err := coord.store.Get(context.Background(), sessionID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	run.tuple = coord.health.effectiveTuple(sess)
+	coord.health.mu.Lock()
+	coord.health.clientRuns[sessionID] = &run
+	coord.health.mu.Unlock()
+}
+
+// mustProfileFailures and mustRungFailures fail the test on a store error, so a
+// negative assertion can never pass on an empty map from a failed read.
+// mustProfileFailures merges eligibility's chain and rung sets; fixtures never
+// share an id between a chain and a rung.
+func mustProfileFailures(t *testing.T, store *Store, userID, deviceKey string) map[string]bool {
+	t.Helper()
+	m, rungs, err := store.ProfileFailures(context.Background(), userID, deviceKey)
 	if err != nil {
 		t.Fatalf("profile failures: %v", err)
 	}
-	if fails["twoh264"] {
-		t.Error("an h264 fail on a NON-floor rung must NOT blank the launch profile — " +
-			"clamp 4 skips that rung and the chain still resolves to its working h264 floor")
+	for id := range rungs {
+		m[id] = true
 	}
+	return m
+}
 
-	// …and clamp 4 does its job at the right grain: the 4K rung is banned, the
-	// 1080p floor is not.
-	banned, err := store.RungFailures(ctx, s.userID, "dev-1", lp)
+func mustRungFailures(t *testing.T, store *Store, userID, deviceKey string, lp profile.LaunchProfile) map[string]bool {
+	t.Helper()
+	m, err := store.RungFailures(context.Background(), userID, deviceKey, lp)
 	if err != nil {
 		t.Fatalf("rung failures: %v", err)
 	}
-	if !banned["twoh264-4k"] {
-		t.Error("the rung-level h264 fail must still ban the 4K rung (clamp 4)")
-	}
-	if banned["twoh264-1080"] {
-		t.Error("a 4K h264 decode failure must NOT ban the 1080p h264 rung")
-	}
-
-	// (2) A decode fail on the FLOOR rung (the last h264 rung) DOES blank the
-	//     chain — that is the case the arm was written for, and it must survive
-	//     the restriction.
-	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "twoh264-1080", "h264", outcomeFail, strptr("decode_degrading")); err != nil {
-		t.Fatalf("record floor rung fail: %v", err)
-	}
-	fails, _ = store.ProfileFailures(ctx, s.userID, "dev-1")
-	if !fails["twoh264"] {
-		t.Fatal("an h264 fail on the FLOOR rung must blank the launch profile — the floor " +
-			"bypasses clamp 4, so the device would be handed the rung it just failed, forever")
-	}
-
-	// (3) A sustained pass on the floor rung clears it again.
-	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "twoh264-1080", "h264", outcomePass, nil); err != nil {
-		t.Fatalf("record floor rung pass: %v", err)
-	}
-	fails, _ = store.ProfileFailures(ctx, s.userID, "dev-1")
-	if fails["twoh264"] {
-		t.Error("a sustained pass on the floor rung must clear the block (latest-outcome-wins)")
-	}
+	return m
 }
 
 // mustGetLaunchProfile reads a chain with its rungs, failing the test on error.
@@ -374,18 +400,14 @@ func TestEvaluateClientHealthUnclassifiedSampleClearsRun(t *testing.T) {
 	sess := runningProfileSession(t, store, pool, s, "1080p60")
 
 	// A real sustained decode failure still records its fail.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode, DeviceKey: "dev-1"})
-	if fails, _ := store.ProfileFailures(ctx, s.userID, "dev-1"); !fails["1080p60"] {
+	if fails := mustProfileFailures(t, store, s.userID, "dev-1"); !fails["1080p60-h264"] {
 		t.Fatal("a sustained decode_degrading must record a fail")
 	}
 
 	// A smooth run that began 31 s ago, then an unmeasured window.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthSmooth, since: time.Now().Add(-31 * time.Second)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthSmooth, since: time.Now().Add(-31 * time.Second), last: time.Now()})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{DeviceKey: "dev-1"})
 	if _, inClientRuns := healthMapsContain(coord, sess.ID); inClientRuns {
 		t.Fatal("a sample with no class must clear the client-health run")
@@ -393,7 +415,7 @@ func TestEvaluateClientHealthUnclassifiedSampleClearsRun(t *testing.T) {
 
 	// The next smooth starts a new run: no pass, so the fail stays.
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthSmooth, DeviceKey: "dev-1"})
-	if fails, _ := store.ProfileFailures(ctx, s.userID, "dev-1"); !fails["1080p60"] {
+	if fails := mustProfileFailures(t, store, s.userID, "dev-1"); !fails["1080p60-h264"] {
 		t.Fatal("smooth on both sides of an unmeasured window must not record a pass")
 	}
 }
@@ -407,9 +429,7 @@ func TestEvaluateClientHealthHiddenNeverRecords(t *testing.T) {
 	sess := runningProfileSession(t, store, pool, s, "1080p60")
 
 	// A long degraded run, but the sample is hidden → no fail, no state flip.
-	coord.health.mu.Lock()
-	coord.health.clientRuns[sess.ID] = &clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Hour)}
-	coord.health.mu.Unlock()
+	seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Hour)})
 	coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{
 		Class: ClientHealthDecode, DeviceKey: "dev-1", IsHidden: true,
 	})
@@ -418,8 +438,383 @@ func TestEvaluateClientHealthHiddenNeverRecords(t *testing.T) {
 	if got.HealthState != HealthHealthy {
 		t.Fatalf("hidden must not flip state: got %q want healthy", got.HealthState)
 	}
-	fails, _ := store.ProfileFailures(ctx, s.userID, "dev-1")
-	if fails["1080p60"] {
+	fails := mustProfileFailures(t, store, s.userID, "dev-1")
+	if len(fails) != 0 {
 		t.Fatal("a hidden tab must NEVER record a cert fail (#1 false-positive guard)")
+	}
+}
+
+// appleTVChains rebuilds 1080p60, 1440p60 and 4k60 the way the default catalog
+// shapes them: an HEVC top rung over the one shared 1080p60-h264 floor.
+func appleTVChains(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	floor := chainRung{id: "1080p60-h264", codec: "h264", w: 1920, h: 1080}
+	enableChainCodecs(t, pool, "1080p60", "hevc", "h264")
+	seedChain(t, pool, "1440p60", []chainRung{{id: "1440p60-hevc", codec: "hevc", w: 2560, h: 1440}, floor})
+	seedChain(t, pool, "4k60", []chainRung{{id: "4k60-hevc", codec: "hevc", w: 3840, h: 2160}, floor})
+}
+
+// TestH264FailKeepsOtherCodecsLaunchable — the Apple TV case end to end, as a
+// non-admin: one 1080p60-h264 decode fail blocks the H.264 rungs it is the floor
+// of, leaves the HEVC rungs of 1080p60, 1440p60 and 4k60 eligible, and the
+// launch streams HEVC. An explicit codec is judged on that codec alone. A device
+// that decodes only H.264 is refused, as before.
+func TestH264FailKeepsOtherCodecsLaunchable(t *testing.T) {
+	cases := []struct {
+		name     string
+		hevc     bool
+		codec    string // explicit stream.codec; "" is Auto
+		wantErr  error
+		wantWire string
+	}{
+		{name: "hevc device, auto", hevc: true, wantWire: "h265"},
+		{name: "hevc device, explicit h265", hevc: true, codec: "h265", wantWire: "h265"},
+		{name: "hevc device, explicit h264 is judged on h264", hevc: true, codec: "h264", wantErr: ErrProfileIneligible},
+		{name: "h264-only device is refused", hevc: false, wantErr: ErrProfileIneligible},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testDB(t)
+			userID, appID, hostID := seed1080pApp(t, pool)
+			store := NewStore(pool)
+			coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
+			ctx := context.Background()
+
+			appleTVChains(t, pool)
+			setHostCodecs(t, pool, hostID, `["h264","h265"]`)
+			upsertCodecProbe(t, pool, userID, tc.hevc, false)
+			if err := store.RecordProfileOutcome(ctx, userID, "codec-device", "1080p60-h264", "h264", outcomeFail, strptr("decode_degrading")); err != nil {
+				t.Fatalf("record fail: %v", err)
+			}
+
+			if tc.hevc {
+				in := coord.probeEvalInput(ctx, userID, "", appID)
+				for _, id := range []string{"1080p60", "1440p60", "4k60"} {
+					pe := profile.EvaluateLaunchProfile(mustGetLaunchProfile(t, store, id), in)
+					if pe.Eligibility == profile.EligibilityIneligible {
+						t.Errorf("%s = ineligible %+v; its HEVC rung must keep it offered", id, pe.Reasons)
+					}
+					for _, r := range pe.Rungs {
+						blocked := r.Eligibility == profile.EligibilityIneligible
+						if (r.Profile.Codec == profile.CodecH264) != blocked {
+							t.Errorf("%s rung %s = %s %+v; want only the h264 rung blocked", id, r.Profile.ID, r.Eligibility, r.Reasons)
+						}
+					}
+				}
+			}
+
+			lp := LaunchParams{AppID: appID, ProfileID: "1080p60"}
+			if tc.codec != "" {
+				lp.Override.Codec = &tc.codec
+			}
+			res, err := coord.LaunchByProfile(ctx, userID, lp)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("launch: got err=%v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("launch: %v", err)
+			}
+			if res.Session.Codec != tc.wantWire {
+				t.Errorf("session codec = %q, want %q", res.Session.Codec, tc.wantWire)
+			}
+		})
+	}
+}
+
+// TestOtherCodecPassNeverClearsAFail — only a pass on the failed rung clears a
+// fail. Clamp 4's fallback for a failed rung is usually a sibling codec at the
+// same size; if its pass cleared the fail, the next launch would pick the failed
+// rung again and loop fail, fallback, pass, unban, fail (review C1). Each
+// subtest asserts on its own: the real fallback pass, a pass at another frame
+// rate, and a pass stamped the same instant as the fail.
+func TestOtherCodecPassNeverClearsAFail(t *testing.T) {
+	setup := func(t *testing.T) (*Store, *Coordinator, *pgxpool.Pool, seedIDs, profile.LaunchProfile) {
+		pool := testDB(t)
+		store, coord, _ := newCoord(t, pool)
+		s := seed(t, pool, 4)
+		appleTVChains(t, pool)
+		seedChain(t, pool, "1080p120", []chainRung{
+			{id: "1080p120-hevc", codec: "hevc", w: 1920, h: 1080, fps: 120},
+			{id: "1080p120-h264", codec: "h264", w: 1920, h: 1080, fps: 120},
+		})
+		if err := store.RecordProfileOutcome(context.Background(), s.userID, "dev-1", "1080p60-hevc", "h265",
+			outcomeFail, strptr("decode_degrading")); err != nil {
+			t.Fatalf("record fail: %v", err)
+		}
+		return store, coord, pool, s, mustGetLaunchProfile(t, store, "1080p60")
+	}
+	// nextRung is the rung the next launch of 1080p60 resolves to on an HEVC device.
+	nextRung := func(t *testing.T, store *Store, s seedIDs, chain profile.LaunchProfile) string {
+		t.Helper()
+		rung, dec, err := resolveRung(chain.Rungs, []string{"h264", "h265"}, hostEncoderCaps{},
+			&DeviceProbe{HEVC: true}, mustRungFailures(t, store, s.userID, "dev-1", chain), StreamOverride{})
+		if err != nil || dec.Floor {
+			t.Fatalf("resolve: %s (floor %v, err %v)", rung.ID, dec.Floor, err)
+		}
+		return rung.ID
+	}
+	historyRow := func(t *testing.T, pool *pgxpool.Pool, id, codec string) string {
+		t.Helper()
+		var outcome string
+		err := pool.QueryRow(context.Background(), `SELECT outcome FROM user_device_profile_history
+			WHERE profile_id = $1 AND codec = $2`, id, codec).Scan(&outcome)
+		if err != nil {
+			return "none"
+		}
+		return outcome
+	}
+
+	t.Run("the fallback's own pass", func(t *testing.T) {
+		store, coord, pool, s, chain := setup(t)
+		ctx := context.Background()
+		if got := nextRung(t, store, s, chain); got != "1080p60-h264" {
+			t.Fatalf("clamp 4 fallback = %s, want 1080p60-h264 on merit", got)
+		}
+
+		sess, err := store.ScheduleAndCreate(ctx, launchParams(s))
+		if err != nil {
+			t.Fatalf("launch: %v", err)
+		}
+		setSessionRung(t, pool, sess.ID, "1080p60", "1080p60-h264", "h264")
+		for _, st := range []State{StateStarting, StateRunning} {
+			if _, err := store.Transition(ctx, sess.ID, st, nil, nil); err != nil {
+				t.Fatalf("→ %s: %v", st, err)
+			}
+		}
+		seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthSmooth, since: time.Now().Add(-time.Minute), last: time.Now()})
+		coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthSmooth, DeviceKey: "dev-1"})
+
+		if got := historyRow(t, pool, "1080p60", ""); got != outcomePass {
+			t.Fatalf("the fallback's smooth run must record the chain pass, got %q", got)
+		}
+		if got := historyRow(t, pool, "1080p60-hevc", "h265"); got != outcomeFail {
+			t.Fatalf("the fallback's pass must keep the hevc fail, row is %q", got)
+		}
+		if got := nextRung(t, store, s, chain); got != "1080p60-h264" {
+			t.Fatalf("next launch = %s, want the failed hevc rung still skipped", got)
+		}
+	})
+
+	t.Run("a pass at another frame rate", func(t *testing.T) {
+		store, _, pool, s, chain := setup(t)
+		if err := store.RecordProfilePass(context.Background(), s.userID, "dev-1", "1080p120", "1080p120-hevc", "h265"); err != nil {
+			t.Fatalf("record pass: %v", err)
+		}
+		if got := historyRow(t, pool, "1080p60-hevc", "h265"); got != outcomeFail {
+			t.Fatalf("a 120 fps hevc pass must keep the 60 fps hevc fail, row is %q", got)
+		}
+		if got := nextRung(t, store, s, chain); got != "1080p60-h264" {
+			t.Fatalf("next launch = %s, want 1080p60-h264", got)
+		}
+	})
+
+	t.Run("a pass stamped the same instant", func(t *testing.T) {
+		store, _, pool, s, chain := setup(t)
+		ctx := context.Background()
+		if err := store.RecordProfilePass(ctx, s.userID, "dev-1", "1080p60", "1080p60-h264", "h264"); err != nil {
+			t.Fatalf("record pass: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now()`); err != nil {
+			t.Fatalf("equalise timestamps: %v", err)
+		}
+		if got := historyRow(t, pool, "1080p60-hevc", "h265"); got != outcomeFail {
+			t.Fatalf("an equal-timestamp h264 pass must keep the hevc fail, row is %q", got)
+		}
+		if got := nextRung(t, store, s, chain); got != "1080p60-h264" {
+			t.Fatalf("next launch = %s, want 1080p60-h264", got)
+		}
+	})
+
+	t.Run("the failed rung's own pass clears it", func(t *testing.T) {
+		store, _, pool, s, chain := setup(t)
+		if err := store.RecordProfilePass(context.Background(), s.userID, "dev-1", "1080p60", "1080p60-hevc", "h265"); err != nil {
+			t.Fatalf("record pass: %v", err)
+		}
+		if got := historyRow(t, pool, "1080p60-hevc", "h265"); got != "none" {
+			t.Fatalf("the hevc rung's own pass must clear its fail, row is %q", got)
+		}
+		if got := nextRung(t, store, s, chain); got != "1080p60-hevc" {
+			t.Fatalf("next launch = %s, want 1080p60-hevc back", got)
+		}
+	})
+}
+
+// TestCertSkippedWhenSessionDimsDifferFromRung — a stream.{width,height,fps}
+// override keeps the nominal rung id but streams other dimensions; its health
+// certifies nothing about that rung, pass or fail, and a smooth run there leaves
+// a pre-existing fail intact.
+func TestCertSkippedWhenSessionDimsDifferFromRung(t *testing.T) {
+	cases := []struct {
+		name  string
+		set   string
+		class string
+	}{
+		{"size override, fail", "width = 1280, height = 720", ClientHealthDecode},
+		{"fps override, fail", "fps = 30", ClientHealthDecode},
+		{"size override, smooth", "width = 1280, height = 720", ClientHealthSmooth},
+		{"fps override, smooth", "fps = 30", ClientHealthSmooth},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testDB(t)
+			store, coord, _ := newCoord(t, pool)
+			s := seed(t, pool, 4)
+			ctx := context.Background()
+
+			if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "1080p60-h264", "h264", outcomeFail, strptr("decode_degrading")); err != nil {
+				t.Fatalf("record fail: %v", err)
+			}
+			sess := runningProfileSession(t, store, pool, s, "1080p60")
+			if _, err := pool.Exec(ctx, `UPDATE sessions SET `+tc.set+` WHERE id::text = $1`, sess.ID); err != nil {
+				t.Fatalf("override: %v", err)
+			}
+			seedClientRun(t, coord, sess.ID, clientHealthRun{class: tc.class, since: time.Now().Add(-time.Minute), last: time.Now()})
+			coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: tc.class, DeviceKey: "dev-1"})
+
+			var n int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_device_profile_history`).Scan(&n); err != nil {
+				t.Fatalf("count history: %v", err)
+			}
+			if n != 1 {
+				t.Fatalf("a session not at its rung's size or rate must record nothing, got %d rows", n)
+			}
+			if fails := mustProfileFailures(t, store, s.userID, "dev-1"); !fails["1080p60-h264"] {
+				t.Fatal("the pre-existing fail must stay")
+			}
+		})
+	}
+}
+
+// TestLiveStreamChangeRecordsNothing (review R6): a live resize away from the rung
+// or a browser decoding another codec makes the session's verdict about some
+// other stream, so nothing is written; and a size change restarts the window.
+func TestLiveStreamChangeRecordsNothing(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(t *testing.T, coord *Coordinator, pool *pgxpool.Pool, sessionID string)
+	}{
+		{"live resize", func(t *testing.T, coord *Coordinator, _ *pgxpool.Pool, id string) {
+			coord.display.setSize(id, 1280, 720, 1920, 1080)
+		}},
+		{"other negotiated codec", func(t *testing.T, _ *Coordinator, pool *pgxpool.Pool, id string) {
+			if _, err := pool.Exec(context.Background(), `UPDATE sessions SET negotiated_codec = 'h265' WHERE id::text = $1`, id); err != nil {
+				t.Fatalf("set negotiated codec: %v", err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testDB(t)
+			store, coord, _ := newCoord(t, pool)
+			s := seed(t, pool, 4)
+			ctx := context.Background()
+			sess := runningProfileSession(t, store, pool, s, "1080p60")
+
+			// A run measured on the launch stream, then the stream changes: the
+			// window restarts, so the next sample cannot complete a verdict.
+			seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
+			tc.change(t, coord, pool, sess.ID)
+			coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode, DeviceKey: "dev-1"})
+			if fails := mustProfileFailures(t, store, s.userID, "dev-1"); len(fails) != 0 {
+				t.Fatalf("a run spanning a stream change must not complete, got %v", fails)
+			}
+
+			// Sustained on the changed stream: still about another stream, nothing written.
+			seedClientRun(t, coord, sess.ID, clientHealthRun{class: ClientHealthDecode, since: time.Now().Add(-time.Minute)})
+			coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{Class: ClientHealthDecode, DeviceKey: "dev-1"})
+			if fails := mustProfileFailures(t, store, s.userID, "dev-1"); len(fails) != 0 {
+				t.Fatalf("a verdict on a stream other than the rung must record nothing, got %v", fails)
+			}
+		})
+	}
+}
+
+// TestLegacyFailBansTheSameRungsEverywhere — a pre-UI-P4 (launch profile, codec)
+// fail bans that chain's rungs of the codec in eligibility AND in clamp 4 on any
+// chain that shares one of those rungs (review F2b).
+func TestLegacyFailBansTheSameRungsEverywhere(t *testing.T) {
+	pool := testDB(t)
+	store, _, _ := newCoord(t, pool)
+	s := seed(t, pool, 4)
+	ctx := context.Background()
+
+	seedChain(t, pool, "big", []chainRung{
+		{id: "big-av1-2160", codec: "av1", w: 3840, h: 2160},
+		{id: "shared-av1-1440", codec: "av1", w: 2560, h: 1440},
+		{id: "big-h264", codec: "h264", w: 1920, h: 1080},
+	})
+	mid := seedChain(t, pool, "mid", []chainRung{
+		{id: "shared-av1-1440", codec: "av1", w: 2560, h: 1440},
+		{id: "mid-hevc", codec: "hevc", w: 2560, h: 1440},
+		{id: "mid-h264", codec: "h264", w: 1920, h: 1080},
+	})
+	if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", "big", "av1", outcomeFail, strptr("client_unsupported")); err != nil {
+		t.Fatalf("record legacy fail: %v", err)
+	}
+	fails := mustProfileFailures(t, store, s.userID, "dev-1")
+	banned, err := store.RungFailures(ctx, s.userID, "dev-1", mid)
+	if err != nil {
+		t.Fatalf("rung failures: %v", err)
+	}
+	for _, id := range []string{"big-av1-2160", "shared-av1-1440"} {
+		if !fails[id] || !banned[id] {
+			t.Errorf("%s: eligibility %v, clamp 4 %v; want both banned", id, fails[id], banned[id])
+		}
+	}
+	for _, id := range []string{"big", "mid", "mid-hevc", "big-h264", "mid-h264"} {
+		if fails[id] || banned[id] {
+			t.Errorf("%s must not be banned by an av1 legacy fail", id)
+		}
+	}
+}
+
+// TestFailExpires — a fail stops counting after ClientPerfFailureExpiry, in
+// eligibility and in clamp 4 alike, without the row being deleted.
+func TestFailExpires(t *testing.T) {
+	cases := []struct {
+		name  string
+		age   time.Duration
+		count bool
+	}{
+		{"just inside the window", ClientPerfFailureExpiry - time.Hour, true},
+		{"just past the window", ClientPerfFailureExpiry + time.Hour, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := testDB(t)
+			store, _, _ := newCoord(t, pool)
+			s := seed(t, pool, 4)
+			ctx := context.Background()
+			appleTVChains(t, pool)
+
+			for _, f := range []struct{ id, codec string }{{"1080p60-h264", "h264"}, {"1080p60", ""}} {
+				if err := store.RecordProfileOutcome(ctx, s.userID, "dev-1", f.id, f.codec, outcomeFail, strptr("decode_degrading")); err != nil {
+					t.Fatalf("record fail: %v", err)
+				}
+			}
+			if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now() - $1::interval`,
+				tc.age.String()); err != nil {
+				t.Fatalf("age rows: %v", err)
+			}
+			fails := mustProfileFailures(t, store, s.userID, "dev-1")
+			banned, err := store.RungFailures(ctx, s.userID, "dev-1", mustGetLaunchProfile(t, store, "1080p60"))
+			if err != nil {
+				t.Fatalf("rung failures: %v", err)
+			}
+			if fails["1080p60-h264"] != tc.count || fails["1080p60"] != tc.count || banned["1080p60-h264"] != tc.count {
+				t.Fatalf("aged %s: profile failures %v, rung failures %v; want counted=%v", tc.age, fails, banned, tc.count)
+			}
+			// Expired or not, the rows stay for diagnostics.
+			var n int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_device_profile_history`).Scan(&n); err != nil {
+				t.Fatalf("count history: %v", err)
+			}
+			if n != 2 {
+				t.Fatalf("history rows = %d, want 2 kept", n)
+			}
+		})
 	}
 }

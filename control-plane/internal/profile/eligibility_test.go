@@ -97,7 +97,7 @@ func TestEvaluateProfileIneligibleOnLowBandwidth(t *testing.T) {
 }
 
 // TestEvaluateHistoricalFailureIsIneligible asserts AS10-11 wiring: a profile
-// listed in HistoricalFailures hard-fails with ReasonHistoricalClientPerfFailed,
+// listed in HistoricalRungFailures hard-fails with ReasonHistoricalClientPerfFailed,
 // even with an otherwise-fine probe (the client previously failed to decode/present
 // it — e.g. constrained-baseline 4k120, bug #228).
 func TestEvaluateHistoricalFailureIsIneligible(t *testing.T) {
@@ -107,8 +107,8 @@ func TestEvaluateHistoricalFailureIsIneligible(t *testing.T) {
 	}
 	// A generous probe that would otherwise make 4k120 eligible.
 	in := EvalInput{
-		Probe:              &Probe{BandwidthKbps: 60000, RTTMs: 10, MaxDecodeHeight: 2160},
-		HistoricalFailures: map[string]bool{"4k120-h264": true},
+		Probe:                  &Probe{BandwidthKbps: 60000, RTTMs: 10, MaxDecodeHeight: 2160},
+		HistoricalRungFailures: map[string]bool{"4k120-h264": true},
 	}
 	pe := EvaluateProfile(p, in)
 	if pe.Eligibility != EligibilityIneligible {
@@ -120,8 +120,8 @@ func TestEvaluateHistoricalFailureIsIneligible(t *testing.T) {
 
 	// A profile NOT in the failure set is unaffected.
 	other := EvaluateProfile(p, EvalInput{
-		Probe:              &Probe{BandwidthKbps: 60000, RTTMs: 10, MaxDecodeHeight: 2160},
-		HistoricalFailures: map[string]bool{"1080p60-h264": true},
+		Probe:                  &Probe{BandwidthKbps: 60000, RTTMs: 10, MaxDecodeHeight: 2160},
+		HistoricalRungFailures: map[string]bool{"1080p60-h264": true},
 	})
 	if other.Eligibility == EligibilityIneligible && hasReason(other, ReasonHistoricalClientPerfFailed) {
 		t.Error("4k120 marked historical-failed when only 1080p60 was in the set")

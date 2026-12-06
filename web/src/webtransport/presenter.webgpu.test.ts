@@ -111,7 +111,7 @@ interface Shot {
 
 /** Presents the still through a real presenter at `w`x`h`, pass on or off, and reads the
  *  target back. A fresh presenter for each shot: an adapter is consumed by requestDevice. */
-async function shoot(opts: { sharpen: boolean; w?: number; h?: number; timed?: boolean }): Promise<Shot> {
+async function shoot(opts: { sharpen: boolean; w?: number; h?: number; timed?: boolean; old?: boolean }): Promise<Shot> {
   const [w, h] = [opts.w ?? CW, opts.h ?? CH];
   // The target and the read-back must belong to the presenter's own device, so they are
   // made after it exists. The canvas stub is what hands it a real texture to draw into.
@@ -124,7 +124,7 @@ async function shoot(opts: { sharpen: boolean; w?: number; h?: number; timed?: b
   } as unknown as HTMLCanvasElement;
   const fatal: string[] = [];
   const warn = vi.spyOn(console, "warn");
-  const presenter: Presenter = (await createWebGpuPresenter(canvas, (m) => fatal.push(m)))!;
+  const presenter: Presenter = (await createWebGpuPresenter(canvas, (m) => fatal.push(m), { oldSharpen: opts.old }))!;
   expect(presenter).not.toBeNull();
   // Both kinds of the pass compiled on a real device: a rejected one only logs, and the pass
   // would then be off for every session with nothing else failing.
@@ -212,7 +212,7 @@ const differing = (a: Px, b: Px) => {
 };
 
 describe("the upscale + sharpen pass, 1080p drawn at 1440p", () => {
-  it("rebuilds edges instead of stretching them, and the switch restores bilinear", async () => {
+  it("sharpens the stretched edges, and the switch restores bilinear", async () => {
     const plain = await shoot({ sharpen: false });
     const sharp = await shoot({ sharpen: true });
     expect(plain.fatal).toEqual([]);
@@ -236,17 +236,79 @@ describe("the upscale + sharpen pass, 1080p drawn at 1440p", () => {
     expect(differing(plain.pixels, sharp.pixels)).toBe(0);
   }, 120_000);
 
-  it("costs a measurable frame time on this adapter", async () => {
-    const plain = await shoot({ sharpen: false });
-    const sharp = await shoot({ sharpen: true });
+  // GPU cost per frame, off against the pass and the old pass (`?sharpen=old`), by canvas size.
+  // Meaningful with PYROWAVE_GPU=native; the zero-copy path's external texture costs more per tap.
+  it.each([[CW, CH], [3840, 2160]])("costs a measurable frame time on this adapter at %ix%i", async (w, h) => {
+    const plain = await shoot({ sharpen: false, w, h });
+    const sharp = await shoot({ sharpen: true, w, h });
+    const old = await shoot({ sharpen: true, w, h, old: true });
     console.log(
-      `presenter-pass cost @1440p plain=${plain.msPerFrame.toFixed(2)} ms/frame ` +
-        `sharp=${sharp.msPerFrame.toFixed(2)} ms/frame (software rasteriser: not the acceptance number)`,
+      `presenter-pass cost @${w}x${h} off=${plain.msPerFrame.toFixed(2)} ms/frame ` +
+        `new=${sharp.msPerFrame.toFixed(2)} old=${old.msPerFrame.toFixed(2)} (SwiftShader unless PYROWAVE_GPU=native)`,
     );
+    expect(old.fatal).toEqual([]);
     expect(sharp.msPerFrame).toBeGreaterThan(0);
-  }, 120_000);
+  }, 180_000);
 });
 
+
+// The self-disable on a real GPU queue: real submit completions, frames paced by the wall clock.
+describe("the pass turns itself off on a GPU that cannot keep up (#1449)", () => {
+  /** Presents the 1080p still at `fps` into `w`x`h` for `seconds` or until the pass drops. */
+  async function play(w: number, h: number, fps: number, streamFps: number, seconds: number) {
+    let target!: GPUTexture;
+    const canvas = {
+      width: w,
+      height: h,
+      dataset: {} as Record<string, string>,
+      getContext: () => ({ configure() {}, getCurrentTexture: () => target }),
+    } as unknown as HTMLCanvasElement;
+    const presenter = (await createWebGpuPresenter(canvas, () => {}))!;
+    const device = presenter.device!;
+    target = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    const frame = device.createTexture({ size: [W, H], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    device.queue.writeTexture({ texture: frame }, source, { bytesPerRow: W * 4 }, [W, H]);
+    presenter.setFps!(streamFps);
+    // The last of 3 lone draws, once the pipelines are compiled: what this machine's GPU needs.
+    let drawMs = 0;
+    for (let i = 0; i < 3; i++) {
+      const at = performance.now();
+      presenter.presentTexture!(frame);
+      await device.queue.onSubmittedWorkDone();
+      drawMs = performance.now() - at;
+    }
+    console.log(`presenter-late ${w}x${h} lone draw ${drawMs.toFixed(1)} ms`);
+    const draw = setInterval(() => presenter.presentTexture!(frame), 1000 / fps);
+    // "presentation_degrading" throughout, as a slow source reports it.
+    let s = 0;
+    while (s < seconds && !canvas.dataset.upscaleSharpenDropped) {
+      await new Promise((r) => setTimeout(r, 1000));
+      presenter.clientHealth!("presentation_degrading");
+      s++;
+      console.log(`presenter-late ${w}x${h} @${fps} fps second ${s}: ${canvas.dataset.upscaleSharpenLate}`);
+    }
+    clearInterval(draw);
+    // The backlog drains here: left queued, it starves the tests that follow.
+    await device.queue.onSubmittedWorkDone();
+    presenter.destroy();
+    return { dropped: canvas.dataset.upscaleSharpenDropped, drawMs };
+  }
+
+  // A CI software GPU slower than the rule's 50 ms really is behind: nothing to prove there.
+  // pipeline.test.ts covers the rule with a controlled GPU.
+  it("keeps the pass on a source at 12 fps", async (ctx) => {
+    const { dropped, drawMs } = await play(CW, CH, 12, 60, 8);
+    if (drawMs > 40) ctx.skip();
+    expect(dropped).toBeUndefined();
+  }, 120_000);
+
+  // SwiftShader takes tens of ms a 4K frame; a real GPU is not behind here, so this is its twin only.
+  it("drops it when 40 fps of 4K draws pile up", async (ctx) => {
+    const adapter = await navigator.gpu!.requestAdapter();
+    if (!/swiftshader/i.test(`${adapter!.info.architecture} ${adapter!.info.description}`)) ctx.skip();
+    expect((await play(3840, 2160, 40, 40, 30)).dropped).toBe("late_draws");
+  }, 180_000);
+});
 
 const meanAbsDiff = (a: Px, b: Px) => {
   let sum = 0;

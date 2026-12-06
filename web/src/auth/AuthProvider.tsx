@@ -60,7 +60,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         // Token rejected (or any failure validating it): fall back to signed-out.
         if (err instanceof ApiError && err.status === 401) {
-          clearSession();
+          // Not a session stored since this request left.
+          if (loadSession()?.token === persisted.token) clearSession();
           setToken(null);
           setUser(null);
         }
@@ -82,8 +83,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // say why. It is deliberately NOT persisted: it describes this navigation.
   useEffect(
     () =>
-      onUnauthorized(() => {
-        if (!loadSession()) return; // already signed out; nothing to report
+      onUnauthorized((rejected) => {
+        const stored = loadSession();
+        if (!stored) return; // already signed out; nothing to report
+        // An old token's 401 (a pairing keeps the one that started it) says
+        // nothing about a newer sign-in, which every tab shares.
+        if (rejected && rejected !== stored.token) return;
         clearSession();
         setToken(null);
         setUser(null);

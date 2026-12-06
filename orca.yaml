@@ -1,0 +1,5 @@
+# Orca workspace settings, shared by every host that opens this repo.
+# setup runs once in each new Orca worktree: protocol submodule, deploy/.env,
+# devtools image and doctor (see `make help`).
+scripts:
+  setup: make init
