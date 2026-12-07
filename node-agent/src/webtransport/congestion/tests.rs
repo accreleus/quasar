@@ -1155,11 +1155,7 @@ impl Sim {
     fn with_line(&mut self, input_hz: u64, mic: bool) {
         self.horizon = Some(Horizon {
             seed: self.rng,
-            input_us: if input_hz > 0 {
-                1_000_000 / input_hz
-            } else {
-                0
-            },
+            input_us: 1_000_000u64.checked_div(input_hz).unwrap_or(0),
             next_input: self.t,
             next_mic: self.t,
             next_feedback: self.t + netem_us(0, self.rng, 50_000),
