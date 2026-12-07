@@ -8645,7 +8645,7 @@ fn chrome_discards_match_the_lab() {
 /// `webTransportRuntime.ts` and `feedback.ts`: the reorder fallback's severity bar, ms, against the
 /// lower edge of the 5 ms bucket holding the 99th percentile of the last second's fills, judged from
 /// at least `REORDER_MIN_SAMPLES` of them.
-const REORDER_SEVERE_MS: u64 = 10;
+const REORDER_SEVERE_MS: u64 = 15;
 const REORDER_MIN_SAMPLES: usize = 8;
 
 /// The second the client's reorder fallback fires, from `from` on: the browser's rule
@@ -8730,7 +8730,8 @@ fn reorder_lab_row(
 /// every sender sits at 360p and the defaults fall back on every seed within 15 s (measured 3-8 s).
 /// v2 (#1757) is held to what it measured: at 5 ms with input 360p for at most 75 s on a seed and 80
 /// freezes (60, 64); idle at 10 ms it falls back on at least 10 seeds, 7 of them within 15 s, with at
-/// most 160 freezes (10, 7, 135); at 20 ms on all within 15 s.
+/// most 160 freezes (10, 7, 135), with input on at least 12, 10 of them within 15 s (14, 11; 15 ms
+/// is on the edge of 10 ms's lateness, as lab pass 2 saw); at 20 ms on all within 15 s.
 #[test]
 fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
     let mut bad = Vec::new();
@@ -8767,6 +8768,7 @@ fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
                             && under.iter().sum::<f64>() <= old_under + 1.0
                     }
                     (10, 2) if input_hz == 0 => at.len() >= 10 && within(7) && freezes <= 160,
+                    (10, 2) => at.len() >= 12 && within(10),
                     _ => within(16),
                 };
                 if !ok {

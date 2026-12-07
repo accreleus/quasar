@@ -50,8 +50,8 @@ export const KEY_WAIT_MAX_MS = 30_000;
 export const REORDER_DAMAGE_S = 3;
 export const REORDER_WINDOW_S = 10;
 /** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
- *  (#1446): netem `delay 10ms 10ms` delivers up to 20 ms late, `delay 5ms 5ms` under 10. */
-export const REORDER_SEVERE_MS = 10;
+ *  (#1446). Lab pass 2: `delay 10ms 10ms` measured 17-19 ms, `delay 5ms 5ms` 9-10, so 15 leaves 5 ms margin. */
+export const REORDER_SEVERE_MS = 15;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
