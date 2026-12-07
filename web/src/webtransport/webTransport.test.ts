@@ -1558,18 +1558,18 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it("never on fills 9 ms late, just under REORDER_SEVERE_MS, that lose frames every second (#1446)", async () => {
+    it("never on fills 14 ms late, just under REORDER_SEVERE_MS, that lose frames every second (#1446)", async () => {
       const s = await up();
-      expect(await streamFor(s, 15_000, { swap: 9, lose: true })).toBeGreaterThanOrEqual(15_000);
+      expect(await streamFor(s, 15_000, { swap: 14, lose: true })).toBeGreaterThanOrEqual(15_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 
-    it("falls back within 10 s of the onset on fills 10 ms late, at REORDER_SEVERE_MS, that lose frames (#1446)", async () => {
+    it("falls back within 10 s of the onset on fills 15 ms late, at REORDER_SEVERE_MS, that lose frames (#1446)", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };
       expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      expect(await streamFor(s, 10_000, { swap: 10, lose: true }, from)).toBeLessThan(10_000);
+      expect(await streamFor(s, 10_000, { swap: 15, lose: true }, from)).toBeLessThan(10_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();
