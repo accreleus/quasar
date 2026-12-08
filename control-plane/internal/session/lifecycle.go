@@ -133,11 +133,22 @@ type agentSnapshot struct {
 // validSnapshot is the stored snapshot while its stamp is the committed swap_id and
 // the connection that wrote it is still the host's; otherwise there is none.
 func validSnapshot(s Session, conn string) *agentSnapshot {
-	if len(s.AgentLifecycle) == 0 || conn == "" {
+	snap := generationSnapshot(s)
+	if snap == nil || conn == "" || snap.Conn != conn {
+		return nil
+	}
+	return snap
+}
+
+// generationSnapshot is the stored snapshot while its stamp is the committed
+// swap_id, whichever connection wrote it: it carries the generation's reveal
+// latch, which outlives that connection (§Session lifecycle fields).
+func generationSnapshot(s Session) *agentSnapshot {
+	if len(s.AgentLifecycle) == 0 {
 		return nil
 	}
 	var snap agentSnapshot
-	if json.Unmarshal(s.AgentLifecycle, &snap) != nil || snap.Conn != conn {
+	if json.Unmarshal(s.AgentLifecycle, &snap) != nil {
 		return nil
 	}
 	if (snap.SwapID == nil) != (s.SwapID == nil) || snap.SwapID != nil && *snap.SwapID != *s.SwapID {
@@ -188,10 +199,16 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = snap.AppBootTimeoutS, snap.RevealCapS
 	}
 	if s.State == StateRunning && s.Kind != "parked" {
+		latch := snap
+		if latch == nil {
+			// No agent on this connection yet (a control-plane restart, a reconnect
+			// before its snapshot): the generation's latch keeps its prior value.
+			latch = generationSnapshot(s)
+		}
 		switch {
-		case snap != nil && snap.Revealed:
+		case latch != nil && latch.Revealed:
 			out.ReadyToReveal = true
-			out.RevealReason = closedEnum(snap.RevealReason, "app_drawn", "needs_user", "reveal_cap", "swap_budget", "no_launch_helper", "other")
+			out.RevealReason = closedEnum(latch.RevealReason, "app_drawn", "needs_user", "reveal_cap", "swap_budget", "no_launch_helper", "other")
 			if out.RevealReason == nil {
 				out.RevealReason = strptr("other")
 			}
