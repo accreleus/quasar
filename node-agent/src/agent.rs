@@ -2285,9 +2285,8 @@ async fn connect_and_run(
     sessions.mgr.policy_delivery_ack = None;
     sessions.mgr.policy_inventory_complete = false;
     sessions.mgr.policy_agent = Some(policy);
-    for msg in sessions.mgr.lifecycle_connected(lifecycle_v1) {
-        send(&mut tx, &msg).await?;
-    }
+    // #1771: the snapshots go out after `capacity`, the handshake's next message.
+    let lifecycle_resend = sessions.mgr.lifecycle_connected(lifecycle_v1);
     health.set_connected(true);
     // #128: the control plane is back, so the sessions held across the outage are
     // safe. Disarmed HERE rather than at the top of the reconnect loop: doing it
@@ -2431,6 +2430,9 @@ async fn connect_and_run(
     };
     send(&mut tx, &capacity_msg).await?;
     info!("capacity report sent");
+    for msg in lifecycle_resend {
+        send(&mut tx, &msg).await?;
+    }
     if let Some(ledger) = sessions.mgr.home_cleanup.as_mut() {
         for session_id in ledger.take_recovered() {
             let lifecycle_v1 = sessions.mgr.lifecycle_v1;
@@ -13945,6 +13947,87 @@ mod tests {
             serde_json::to_value(register).unwrap()["session_lifecycle_v1"],
             true
         );
+    }
+
+    /// #1771: on a (re)connect with a live session the control plane's handshake reads
+    /// `capacity` straight after `registered`; the session's swap resolution and
+    /// `session_lifecycle` resend must follow it, never precede it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconnect_with_a_live_session_sends_capacity_before_its_snapshot() {
+        let _facts = crate::buildinfo::INSTALL_FACTS_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let actor = dir.path().join("actor.sock");
+        let _actor = std::os::unix::net::UnixListener::bind(&actor).unwrap();
+        let release_mgr = ReleaseManager::owned(&actor);
+        let cp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let secret = dir.path().join("secret");
+        let cfg = Config {
+            control_plane_url: format!("ws://{}", cp.local_addr().unwrap()),
+            ..test_cfg(secret.to_str().unwrap(), Some("enrollment-token"))
+        };
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            fn next_type(ws: &mut tungstenite::WebSocket<std::net::TcpStream>) -> String {
+                loop {
+                    if let Message::Text(t) = ws.read().expect("the agent stays connected") {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        return v["type"].as_str().unwrap_or_default().to_string();
+                    }
+                }
+            }
+            let (stream, _) = cp.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            assert_eq!(next_type(&mut ws), "register");
+            ws.send(Message::Text(
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000,"session_lifecycle_v1":true}"#
+                    .into(),
+            ))
+            .unwrap();
+            let mut types = Vec::new();
+            while types.last().map(String::as_str) != Some("session_lifecycle") {
+                types.push(next_type(&mut ws));
+            }
+            let _ = seen_tx.send(types);
+        });
+
+        let (mut mgr, warm) = warm_manager();
+        let scfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", scfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        let health = HealthState::new();
+        let image_mgr = test_image_mgr();
+        let mut sessions = HostSessions::new(
+            LiveRefs::default(),
+            health.clone(),
+            String::new(),
+            image_mgr.clone(),
+            release_mgr.clone(),
+        );
+        sessions.mgr = mgr;
+        let attempt = connect_and_run(
+            &cfg,
+            &health,
+            "",
+            "test",
+            &image_mgr,
+            &release_mgr,
+            &mut sessions,
+            false,
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(60), attempt).await;
+        let types = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake control plane saw the snapshot");
+        let capacity = types.iter().position(|t| t == "capacity");
+        let snapshot = types.iter().position(|t| t == "session_lifecycle");
+        assert!(
+            capacity.is_some() && capacity < snapshot,
+            "capacity must come first after registered: {types:?}"
+        );
+        sessions.mgr.stop_all();
     }
 
     /// Amendment 108: with the echo, every change sends the whole snapshot, the swap reports
