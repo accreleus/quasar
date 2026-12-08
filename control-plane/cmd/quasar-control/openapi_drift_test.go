@@ -196,10 +196,7 @@ func specV1Routes(t *testing.T) map[string]struct{} {
 				continue
 			}
 			// An operation marked `x-unimplemented: true` documents an agreed shape
-			// the server does NOT serve yet (today: GET /v1/sessions/{id}/events —
-			// the session-events SSE amendment whose implementation was parked and
-			// reverted, its contract text deliberately kept for a future
-			// resurrection). Without this skip the drift check reports it as a
+			// the server does NOT serve yet (none today). Without this skip the drift check reports it as a
 			// phantom and fails every branch that pins protocol main. The marker is
 			// removed in the same change that registers the route, at which point
 			// drift-checking resumes automatically.
@@ -210,10 +207,6 @@ func specV1Routes(t *testing.T) map[string]struct{} {
 			// route check merely by carrying the extension.
 			if unimplementedOperation(t, op) {
 				route := normalizeRoute(key, path)
-				if _, ok := markerPendingRemoval[route]; ok {
-					out[route] = struct{}{}
-					continue
-				}
 				if _, ok := allowedUnimplemented[route]; !ok {
 					t.Errorf("operation %s carries x-unimplemented but is NOT in allowedUnimplemented — "+
 						"either implement and register the route, or get the exception reviewed and added to the allowlist", route)
@@ -248,13 +241,6 @@ func devOnlyOperation(t *testing.T, op yaml.Node) bool {
 // hole in the bidirectional drift gate. Remove the entry in the same change
 // that registers the route.
 var allowedUnimplemented = map[string]struct{}{}
-
-// markerPendingRemoval lists routes this server registers while the pinned spec
-// still marks them x-unimplemented; they are drift-checked as implemented. Remove
-// an entry with the protocol pin bump that drops its marker.
-var markerPendingRemoval = map[string]struct{}{
-	"GET /v1/sessions/{}/events": {}, // amendment 108, served since #1765
-}
 
 // pendingImplementation lists operations the pinned spec documents before the
 // server serves them (the spec carries no x-unimplemented marker for these).

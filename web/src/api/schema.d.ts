@@ -3908,8 +3908,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Server-sent session lifecycle events (owner or admin). NOT CURRENTLY SERVED — see x-unimplemented.
-         * @description NOT SERVED YET. Specified 2026-08-02, reverted 2026-08-07, and rewritten by amendment 108 (control-api.md §GET /v1/sessions/{id}/events is normative). `x-unimplemented: true` makes the route-coverage drift test skip it; remove the marker in the same change that registers the route.
+         * Server-sent session lifecycle events (owner or admin).
+         * @description Amendment 108 (control-api.md §GET /v1/sessions/{id}/events is normative).
          *
          *     Level-triggered: each `session` event's data is a full SessionEnvelope with its revision (also the SSE id); one on subscribe and one per new revision, coalesced. A client applies an event only if its revision is >= the one it holds. Heartbeat comment every 25 s; authorization (the GET's check plus the client-version floor) is re-checked on each heartbeat, and a failure closes the stream with a `stream_error` event ({error:{code,message}}), never a session event. The terminal session event is the last one and is published after the failure detail and log-tail write attempt; the client then does one GET and tolerates 404. Per-user stream cap (429 rate_limited). Never an authority: GET stays canonical and clients keep polling as fallback.
          */
