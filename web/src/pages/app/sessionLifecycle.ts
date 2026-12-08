@@ -81,6 +81,7 @@ export function typedSwapStep(
       return { kind: "error", message: "The switch failed and the previous app was restored." };
     case "rejected":
       return { kind: "error", message: "The switch could not be started." };
+    case "other":
     default:
       return { kind: "error", message: "The switch did not finish." };
   }
