@@ -220,6 +220,7 @@ pub fn end_reason(event: &SessionEvent) -> Option<&'static str> {
             Some("app_exited")
         }
         SessionEvent::AppFailed { .. } => Some("launch_failed"),
+        SessionEvent::Failed(why) if super::runner::is_app_exit_failure(why) => Some("app_exited"),
         _ => None,
     }
 }
@@ -393,6 +394,19 @@ mod tests {
             None,
             "its stopping carried it"
         );
+        // #1770: an app that exits after presenting is app_exited, as an early exit is.
+        for why in [
+            "app exited with code 124",
+            "app exited (0)",
+            "app exited (status unavailable)",
+            "app container OOM-killed",
+        ] {
+            assert_eq!(
+                end_reason(&SessionEvent::Failed(why.into())),
+                Some("app_exited"),
+                "{why}"
+            );
+        }
         assert_eq!(end_reason(&SessionEvent::Stopping), None);
         assert_eq!(
             end_reason(&SessionEvent::Stopped {

@@ -4657,6 +4657,12 @@ fn app_exit_failure_reason(status: AppExitStatus) -> String {
     }
 }
 
+/// Whether a `Failed` reason is [`app_exit_failure_reason`]'s: an app that exited after it
+/// presented, which amendment 108 ends with `end_reason: app_exited` (#1770).
+pub fn is_app_exit_failure(reason: &str) -> bool {
+    reason == "app container OOM-killed" || reason.starts_with("app exited")
+}
+
 /// Reason code: the app container exited before it ever presented a frame. Stable wire
 /// value; the admin UI and the client key off it.
 pub const REASON_APP_EXITED_EARLY: &str = "app_exited_early";
@@ -5839,6 +5845,25 @@ mod tests {
             SessionEvent::Failed(reason) => assert_eq!(reason, "app container OOM-killed"),
             other => panic!("expected the unchanged Failed variant, got {other:?}"),
         }
+    }
+
+    /// #1770: every presented app-exit reason is recognised as one, so `end_reason` says
+    /// `app_exited`; a reason built elsewhere is not.
+    #[test]
+    fn every_app_exit_failure_reason_is_recognised() {
+        for status in [
+            AppExitStatus::OomKilled,
+            AppExitStatus::Code(0),
+            AppExitStatus::Code(124),
+            AppExitStatus::Unknown,
+        ] {
+            assert!(crate::session::runner::is_app_exit_failure(
+                &crate::session::runner::app_exit_failure_reason(status)
+            ));
+        }
+        assert!(!crate::session::runner::is_app_exit_failure(
+            "idle: transport lost"
+        ));
     }
 
     // ── swap readiness gate (black-screen fix) ────────────────────────────────
