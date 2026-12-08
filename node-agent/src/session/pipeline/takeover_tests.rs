@@ -3244,7 +3244,7 @@ fn a_reload_that_never_comes_ends_the_session_after_the_peer_rejoin_grace() {
         session
             .log
             .iter()
-            .any(|e| matches!(e, SessionEvent::Stopping)),
+            .any(|e| matches!(e, SessionEvent::StoppingFor("client_disconnected"))),
         "the grace ends with Stopping first"
     );
     assert!(
@@ -3341,10 +3341,10 @@ fn a_game_exit_during_the_peer_rejoin_grace_never_ends_the_held_runtime() {
     );
     assert!(session.ended.is_none());
     assert!(
-        !session
-            .log
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::Stopped { .. })),
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::Stopped { .. }
+        )),
         "the grace emitted Stopping/Stopped after Held: {:?}",
         session.log
     );
@@ -3420,10 +3420,10 @@ fn a_webtransport_takeover_inside_the_peer_rejoin_grace_keeps_the_session() {
         session.ended
     );
     assert!(
-        !session
-            .log
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::Stopped { .. })),
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::Stopped { .. }
+        )),
         "the grace emitted Stopping/Stopped after the takeover: {:?}",
         session.log
     );

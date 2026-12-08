@@ -133,7 +133,7 @@ pub enum LaunchState {
 }
 
 impl LaunchState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             LaunchState::Starting => "starting",
             LaunchState::ClientOnly => "client_only",
@@ -166,7 +166,7 @@ pub enum NeedsUser {
 }
 
 impl NeedsUser {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             NeedsUser::SignIn => "sign_in",
             NeedsUser::SteamGuard => "steam_guard",

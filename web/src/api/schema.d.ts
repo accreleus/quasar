@@ -3859,9 +3859,9 @@ export interface paths {
         };
         /**
          * Server-sent session lifecycle events (owner or admin). NOT CURRENTLY SERVED — see x-unimplemented.
-         * @description NOT IMPLEMENTED AS OF 2026-08-07. The Steam game-exit lifecycle arc that introduced this endpoint was parked and its control-plane implementation reverted; this contract text was deliberately left in place so the agreed shape survives for a future resurrection. `x-unimplemented: true` marks that: the route-coverage drift test skips such operations, because a documented-but-unserved route would otherwise fail every branch as a phantom. Remove the marker in the same change that registers the route. Original amendment text follows.
+         * @description NOT SERVED YET. Specified 2026-08-02, reverted 2026-08-07, and rewritten by amendment 108 (control-api.md §GET /v1/sessions/{id}/events is normative). `x-unimplemented: true` makes the route-coverage drift test skip it; remove the marker in the same change that registers the route.
          *
-         *     Session-events amendment (2026-08-02): SSE stream (text/event-stream) replacing Session-events amendment (2026-08-02): SSE stream (text/event-stream) replacing lifecycle polling for clients that support it. One event type, `session`, whose data is the same envelope as GET /v1/sessions/{id} — sent once on subscribe (snapshot) and on every change to state / state_detail / app_launch_state / home_seed / health_state; the event for a terminal state is final and the server then closes the stream. Comment lines (`:`) are keep-alives (~25s). Best-effort latency optimization, never an authority: the GET remains canonical, and a client MUST retain polling as fallback (older control plane -> 404; dropped stream -> re-subscribe or poll). Bearer-authenticated like every session read (browsers use fetch-streaming, not EventSource, so the Authorization header carries as normal).
+         *     Level-triggered: each `session` event's data is a full SessionEnvelope with its revision (also the SSE id); one on subscribe and one per new revision, coalesced. A client applies an event only if its revision is >= the one it holds. Heartbeat comment every 25 s; authorization (the GET's check plus the client-version floor) is re-checked on each heartbeat, and a failure closes the stream with a `stream_error` event ({error:{code,message}}), never a session event. The terminal session event is the last one and is published after the failure detail and log-tail write attempt; the client then does one GET and tolerates 404. Per-user stream cap (429 rate_limited). Never an authority: GET stays canonical and clients keep polling as fallback.
          */
         get: {
             parameters: {
@@ -3886,6 +3886,8 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
+                426: components["responses"]["ClientTooOld"];
+                429: components["responses"]["RateLimited"];
             };
         };
         put?: never;
@@ -4120,8 +4122,8 @@ export interface paths {
                 };
             };
             responses: {
-                /** @description Swapped. */
-                200: {
+                /** @description Swap accepted; the agent performs it. The session body; from amendment 108 its last_swap carries the new swap_id with outcome in_progress. */
+                202: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -10723,12 +10725,13 @@ export interface components {
             state: components["schemas"]["SessionState"];
             state_detail: string | null;
             error_message: string | null;
-            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early" today. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
+            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early"; amendment 108 documents "app_never_presented" and "answer_rejected" and writes it in the same transaction as the terminal transition. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
             failure_code: string | null;
             /** @description First-run-experience §S5. The app container's own captured log tail (newline-joined, oldest first, ~100 lines bound) - the only surviving copy, since app containers run --rm. Always serialized; null unless a failure warranted capturing it. Rendered preformatted, distinct from error_message's prose rendering. */
             app_log_tail: string | null;
             /**
-             * @description Amendment 24 (#516). Why the control plane stopped the session, from a closed set: "entitlement_revoked" - the owner lost access to the app (amendment 23). Null for a live or failed session and for every other stop. Names no actor and no entitlement row. Always serialized; a client treats an unrecognised value as null.
+             * @deprecated
+             * @description Amendment 24 (#516). Why the control plane stopped the session, from a closed set: "entitlement_revoked" - the owner lost access to the app (amendment 23). Null for a live or failed session and for every other stop. Names no actor and no entitlement row. Always serialized; a client treats an unrecognised value as null. Deprecated by amendment 108 in favour of end_reason; kept and still served.
              * @enum {string|null}
              */
             stop_reason: "entitlement_revoked" | null;
@@ -10758,7 +10761,7 @@ export interface components {
             /** @description AS10-06: optional human explanation accompanying a degraded health state. */
             health_reason?: string;
             /**
-             * @description Steam game-exit lifecycle amendment (2026-08-02): coarse in-container application launch state last reported by the agent (agent-api.md session_metrics. app_launch_state, the normative definition). Read-only; there is no request field. OMITTED when the app image does not report launch state - absence means UNKNOWN, and a client must treat an absent field and an unrecognised value identically and fall back to transport-level readiness. A hint and a metric, never a session-state authority and never access control: `state` remains the only progress signal.
+             * @description Steam game-exit lifecycle amendment (2026-08-02): coarse in-container application launch state last reported by the agent (agent-api.md session_metrics. app_launch_state, the normative definition). Read-only; there is no request field. OMITTED when the app image does not report launch state - absence means UNKNOWN, and a client must treat an absent field and an unrecognised value identically and fall back to transport-level readiness. A hint and a metric, never a session-state authority and never access control: `state` remains the only progress signal. Amendment 108: now served, from the agent's valid lifecycle snapshot, else from the last session_metrics value the control plane holds.
              * @enum {string}
              */
             app_launch_state?: "starting" | "client_only" | "game_running" | "game_exited";
@@ -10775,12 +10778,79 @@ export interface components {
             transport_fallback_reason?: string | null;
             /** @description Amendments 55 and 58: the session's Ultra-low latency (PyroWave) record. Always serialized by a server implementing the amendment; null for every earlier session; absent from an older server. */
             pyrowave?: components["schemas"]["SessionPyroWave"] | null;
+            /**
+             * Format: int64
+             * @description Amendment 108. Unique and increasing per distinct serialized envelope of this session, on GET and SSE alike. A client applies a payload only if its revision is >= the one it holds. Always serialized by a server implementing the amendment; absent from an older one.
+             */
+            revision?: number;
+            /** @description Amendment 108. 1 at launch; incremented when a swap commits. Control-plane owned. */
+            generation?: number;
+            /** @description Amendment 108. The latest accepted swap; null before the first. */
+            last_swap?: null | components["schemas"]["SessionLastSwap"];
+            /**
+             * @description Amendment 108. queued (pending), assigned, preparing (starting), booting (running, not yet ready_to_reveal), ready (running and ready_to_reveal; the last phase: the server grants permission to show the stream, it does not observe presentation). Each generation starts at booting. Null once stopping or terminal, and on a parked session. An unknown value reads as other.
+             * @enum {string|null}
+             */
+            launch_phase?: "queued" | "assigned" | "preparing" | "booting" | "ready" | "other" | null;
+            /** @description Amendment 108. The client may show the stream; exactly launch_phase == ready. Latched per generation. */
+            ready_to_reveal?: boolean;
+            /**
+             * @description Amendment 108. Why the current generation was revealed; null while ready_to_reveal is false. An unknown value reads as other.
+             * @enum {string|null}
+             */
+            reveal_reason?: "app_drawn" | "needs_user" | "reveal_cap" | "swap_budget" | "no_launch_helper" | "deadline" | "legacy" | "other" | null;
+            /** @description Amendment 108. The launch waits on the user inside the stream. From the agent's valid snapshot; null otherwise, and always null when launch_phase is null (stopping, terminal or parked). */
+            needs_user?: null | components["schemas"]["SessionNeedsUser"];
+            /**
+             * @description Amendment 108. Why the session ended; null while live. Set from stopping (or the terminal transition when there is none), first writer wins. Supersedes stop_reason, which is deprecated but still served. An unknown value reads as other.
+             * @enum {string|null}
+             */
+            end_reason?: "user_stopped" | "admin_stopped" | "entitlement_revoked" | "host_draining" | "host_lost" | "start_timed_out" | "session_lost" | "launch_failed" | "signaling_failed" | "stream_unsustainable" | "game_exited" | "app_exited" | "idle_timeout" | "client_disconnected" | "agent_restarted" | "other" | null;
+            reconnectable?: components["schemas"]["SessionReconnectable"];
+            budgets?: components["schemas"]["SessionBudgets"];
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
             started_at: string | null;
             /** Format: date-time */
             ended_at: string | null;
+        };
+        /** @description Amendment 108. Minted when POST /v1/sessions/{id}/swap accepts the swap; the response body that accepts it carries outcome in_progress. */
+        SessionLastSwap: {
+            /** Format: uuid */
+            swap_id: string;
+            /** Format: uuid */
+            target_app_id: string;
+            /**
+             * @description An unknown value reads as other.
+             * @enum {string}
+             */
+            outcome: "in_progress" | "completed" | "rolled_back" | "rejected" | "other";
+            /** @description The generation the swap committed into (completed), else the session's generation when the swap was accepted. */
+            generation: number;
+        };
+        SessionNeedsUser: {
+            /**
+             * @description An unknown value reads as other.
+             * @enum {string}
+             */
+            reason: "sign_in" | "steam_guard" | "cloud_conflict" | "eula" | "install" | "other";
+        };
+        /** @description Amendment 108. Whether POST /v1/sessions/{id}/signaling-token (signaling) and POST /v1/sessions/{id}/transport-token (transport) would succeed now, each per its own route, as eligibility at read time. transport is false on every WebRTC session (409 transport_unavailable). Both false on a stopping or terminal session; signaling false on a live session means the host agent is reconnecting (retryable 503 agent_not_connected). A route may still refuse what true predicted (rate limits; the transport route's 5 s ack). */
+        SessionReconnectable: {
+            signaling: boolean;
+            transport: boolean;
+        };
+        /** @description Amendment 108. The server's clocks, in seconds, so a client times its copy against them. */
+        SessionBudgets: {
+            /** @description The control plane's start watchdog (starting to running). */
+            start_timeout_s: number;
+            /** @description How long an accepted swap may stay unresolved before the control plane ends the session. */
+            swap_ready_timeout_s: number;
+            /** @description The agent's boot budget for the current generation; null when unknown or off. */
+            app_boot_timeout_s: number | null;
+            /** @description The agent's reveal cap for the current generation; null when unknown or off. */
+            reveal_cap_s: number | null;
         };
         LaunchProgress: {
             /** @enum {string} */
