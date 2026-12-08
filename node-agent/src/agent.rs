@@ -2433,7 +2433,8 @@ async fn connect_and_run(
     info!("capacity report sent");
     if let Some(ledger) = sessions.mgr.home_cleanup.as_mut() {
         for session_id in ledger.take_recovered() {
-            send(&mut tx, &recovered_terminal(&session_id)).await?;
+            let lifecycle_v1 = sessions.mgr.lifecycle_v1;
+            send(&mut tx, &recovered_terminal(&session_id, lifecycle_v1)).await?;
         }
     }
 
@@ -5972,6 +5973,8 @@ impl SessionManager {
             swap_echo = h.lifecycle.pending_swap().cloned();
             h.lifecycle.observe(&event);
         }
+        // Amendment 108: `session_state.swap_id` only on a connection that echoed the capability.
+        swap_echo = swap_echo.filter(|_| self.lifecycle_v1);
         // Amendment 108: a failed or ending report the in-flight swap caused carries its id.
         let swap_caused = matches!(
             &event,
@@ -6228,7 +6231,8 @@ impl SessionManager {
 
     /// Map a runner lifecycle event onto a session_state message.
     fn on_event(&mut self, session_id: &str, event: SessionEvent) -> AgentMsg {
-        let end_reason = crate::session::lifecycle::end_reason(&event);
+        let end_reason =
+            crate::session::lifecycle::end_reason(&event).filter(|_| self.lifecycle_v1);
         // Handled ahead of the generic mapping so `reason_code`/`app_log_tail` need not
         // be threaded through every other arm as `None`.
         if let SessionEvent::AppFailed {
@@ -6502,14 +6506,14 @@ const RECOVERED_SESSION_ERROR: &str = "the node agent restarted while this sessi
      (the agent was updated, replaced or stopped), so the session ended";
 
 /// The terminal report for a session found live in the previous agent process's ledger.
-fn recovered_terminal(session_id: &str) -> AgentMsg {
+fn recovered_terminal(session_id: &str, lifecycle_v1: bool) -> AgentMsg {
     let mut msg = qualified_home_terminal(session_id, crate::home_cleanup::TerminalKind::Failed);
     if let AgentMsg::SessionState {
         error, end_reason, ..
     } = &mut msg
     {
         *error = Some(RECOVERED_SESSION_ERROR.to_string());
-        *end_reason = Some("agent_restarted");
+        *end_reason = lifecycle_v1.then_some("agent_restarted");
     }
     msg
 }
@@ -12346,8 +12350,12 @@ mod tests {
     /// host's sessions) is reported failed with a stated reason, not with every field null.
     #[test]
     fn a_session_the_previous_agent_process_ran_ends_failed_with_a_stated_reason() {
-        let json = serde_json::to_value(recovered_terminal("0b9f5d3a-0000-4000-8000-000000000001"))
-            .unwrap();
+        let json = serde_json::to_value(recovered_terminal(
+            "0b9f5d3a-0000-4000-8000-000000000001",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(json["end_reason"], "agent_restarted");
         assert_eq!(json["type"], "session_state");
         assert_eq!(json["state"], "failed");
         assert!(
@@ -12357,6 +12365,11 @@ mod tests {
             "{json}"
         );
         assert!(json.get("reason_code").is_none(), "{json}");
+        let older = serde_json::to_value(recovered_terminal("s", false)).unwrap();
+        assert!(
+            older.get("end_reason").is_none(),
+            "no echo, no end_reason: {older}"
+        );
     }
 
     // ── amendment 39: parked sessions, adoption, held runtimes (#759) ─────────
@@ -13904,7 +13917,17 @@ mod tests {
         out.extend(mgr.relay("p0", SessionEvent::AppPresented));
         lifecycle_swap(&mut mgr, &warm, "s1");
         out.extend(mgr.relay("p0", SessionEvent::SwapDone));
+        out.extend(mgr.relay(
+            "p0",
+            SessionEvent::StoppingWith(crate::session::runner::GAME_EXITED_DETAIL),
+        ));
         assert!(lifecycles(&out).is_empty());
+        for state in as_wire(out) {
+            assert!(
+                state.get("swap_id").is_none() && state.get("end_reason").is_none(),
+                "{state}"
+            );
+        }
         assert!(mgr.lifecycle_out.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secret");

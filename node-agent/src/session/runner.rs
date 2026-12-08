@@ -72,7 +72,7 @@ fn is_sctp_association_error(message: &str) -> bool {
 /// `state_detail` for a session ended by [`is_sctp_association_error`]: terminal
 /// `stopped` with this detail and NO `error_message` (a peer disconnect, not an
 /// agent fault).
-pub(crate) const PEER_DISCONNECT_DETAIL: &str = "peer disconnected: WebRTC data channel closed";
+const PEER_DISCONNECT_DETAIL: &str = "peer disconnected: WebRTC data channel closed";
 
 /// `stopped` detail for a Steam game the player quit (#726): the browser returns to the
 /// library. The text is matched by the web client; `control-api.md` specifies it.
@@ -2160,11 +2160,6 @@ pub(crate) fn stop_for_game_exit(
 /// is starting, not idle. The caller measures `running_for` from the app-presented instant
 /// (falling back to `running_since` for an appless session) and pairs this with a bounded
 /// boot watchdog, so deferring here cannot make a session unkillable.
-/// Every idle-reap failure reason starts with this; `lifecycle::end_reason` keys on it.
-pub(crate) const IDLE_REAP_PREFIX: &str = "idle: ";
-const IDLE_NEVER_ESTABLISHED: &str = "idle: transport never established";
-const IDLE_TRANSPORT_LOST: &str = "idle: transport lost";
-
 fn idle_reap_reason(
     window: Duration,
     running_for: Duration,
@@ -2179,10 +2174,10 @@ fn idle_reap_reason(
         if booting {
             return None;
         }
-        return (running_for >= window).then_some(IDLE_NEVER_ESTABLISHED);
+        return (running_for >= window).then_some("idle: transport never established");
     }
     match unhealthy_for {
-        Some(d) if d >= window => Some(IDLE_TRANSPORT_LOST),
+        Some(d) if d >= window => Some("idle: transport lost"),
         _ => None,
     }
 }

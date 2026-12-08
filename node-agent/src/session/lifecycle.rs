@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::launch_helper::{LaunchState, NeedsUser};
-use super::runner::{SessionEvent, GAME_EXITED_DETAIL, PEER_DISCONNECT_DETAIL};
+use super::runner::{SessionEvent, GAME_EXITED_DETAIL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct NeedsUserFact {
@@ -40,6 +40,9 @@ pub struct Tracker {
     committed: Option<String>,
     /// A swap received and not yet resolved.
     pending: Option<String>,
+    /// Why the next `AppPresented` reveals (`SessionEvent::Revealed`); `reveal_reason` is set
+    /// only together with `revealed`.
+    reveal_why: Option<&'static str>,
     /// The facts the pending swap started from, restored on rollback.
     before_swap: Option<(Facts, bool)>,
     sent: Option<(Option<String>, Facts)>,
@@ -60,6 +63,7 @@ impl Tracker {
                 reveal_cap_s: None,
             },
             booting: false,
+            reveal_why: None,
             committed: None,
             pending: None,
             before_swap: None,
@@ -135,10 +139,12 @@ impl Tracker {
                     f.reveal_reason = Some("other");
                 }
             }
-            SessionEvent::Revealed(why) => f.reveal_reason = Some(reveal_reason(why)),
+            SessionEvent::Revealed(why) => self.reveal_why = Some(reveal_reason(why)),
             SessionEvent::AppPresented => {
-                f.revealed = true;
-                f.reveal_reason.get_or_insert("other");
+                if !f.revealed {
+                    f.revealed = true;
+                    f.reveal_reason = Some(self.reveal_why.take().unwrap_or("other"));
+                }
             }
             SessionEvent::NeedsUser(n) => f.needs_user = n.map(needs_user_fact),
             SessionEvent::LaunchState(s) => f.app_launch_state = s.map(LaunchState::as_str),
@@ -200,22 +206,14 @@ fn reveal_reason(why: &str) -> &'static str {
     }
 }
 
-/// The `session_state.end_reason` this agent can vouch for (amendment 108's agent subset).
-/// `None` where the control plane holds the reason (its own `session_stop`).
+/// The `session_state.end_reason` this agent can vouch for (amendment 108's agent subset): on
+/// the first `stopping` it sends by itself, else on a terminal it sends with no `stopping`
+/// before it. `None` where the control plane holds the reason (its own `session_stop`).
 pub fn end_reason(event: &SessionEvent) -> Option<&'static str> {
     match event {
         SessionEvent::StoppingFor(reason) => Some(reason),
         SessionEvent::StoppingWith(d) if *d == GAME_EXITED_DETAIL => Some("game_exited"),
         SessionEvent::Held => Some("game_exited"),
-        SessionEvent::Stopped {
-            detail: Some(d), ..
-        } if *d == GAME_EXITED_DETAIL => Some("game_exited"),
-        SessionEvent::Stopped {
-            detail: Some(d), ..
-        } if *d == PEER_DISCONNECT_DETAIL => Some("client_disconnected"),
-        SessionEvent::Failed(r) if r.starts_with(super::runner::IDLE_REAP_PREFIX) => {
-            Some("idle_timeout")
-        }
         SessionEvent::AppFailed { reason_code, .. }
             if *reason_code == super::runner::REASON_APP_EXITED_EARLY =>
         {
@@ -270,6 +268,7 @@ mod tests {
         );
         assert_eq!(f.app_launch_state, Some("client_only"));
         t.observe(&SessionEvent::Revealed("Steam needs the user"));
+        assert!(t.take().is_none(), "no reason before the reveal");
         t.observe(&SessionEvent::AppPresented);
         let (_, f) = t.take().unwrap();
         assert_eq!((f.revealed, f.reveal_reason), (true, Some("needs_user")));
@@ -391,7 +390,8 @@ mod tests {
         );
         assert_eq!(
             end_reason(&SessionEvent::Failed("idle: transport lost".into())),
-            Some("idle_timeout")
+            None,
+            "its stopping carried it"
         );
         assert_eq!(end_reason(&SessionEvent::Stopping), None);
         assert_eq!(
