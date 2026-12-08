@@ -204,6 +204,13 @@ sweep's word; it suggested anything unclaimed was ours to delete), and "adoption
 for a leftover container — *adoption* is a Steam launch taking a parked session's
 runtime, and nothing in this sweep resumes or observes a prior session.
 
+## User settings
+
+**Settings descriptor** — the server's account of the user's settings: which fields
+exist, what kind of value each holds and what is valid. It carries no values, no layout
+and no HTTP; a client binds each field's *resource* to a typed call it already has.
+Contract: `protocol/control-api.md` §Settings descriptor.
+
 ## Transports
 
 **Transport** — how a session's media reaches the client: the implementation of the

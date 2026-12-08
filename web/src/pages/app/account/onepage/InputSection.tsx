@@ -17,9 +17,9 @@ import { MOUSE_SENSITIVITY_MAX, MOUSE_SENSITIVITY_MIN } from "../../../../input/
 import "../../../../styles/account-input.css";
 
 type Input = NonNullable<RegionInputWire["input"]>;
-type MatchCursor = NonNullable<Input["match_cursor"]>;
+export type MatchCursor = NonNullable<Input["match_cursor"]>;
 
-const MATCH_OPTIONS: { value: MatchCursor; label: string }[] = [
+export const MATCH_OPTIONS: { value: MatchCursor; label: string }[] = [
   { value: "auto", label: "Auto" },
   { value: "on", label: "Always on" },
   { value: "off", label: "Off" },
@@ -31,16 +31,16 @@ const MATCH_HINT: Record<MatchCursor, string> = {
   off: "Off for every launch. The stream gets your mouse movement as it is, so the cursor can run ahead of your pointer when the stream is bigger than your window.",
 };
 
-const SAVED = "Saved. Applies from your next launch.";
+export const SAVED = "Saved. Applies from your next launch.";
 // A keyboard change closes an idle Steam (control-api.md §Saving ends an idle Steam).
-const IDLE_STEAM_CLOSED = " Your idle Steam was closed so it picks this up.";
+export const IDLE_STEAM_CLOSED = " Your idle Steam was closed so it picks this up.";
 const SENS_STEP = 0.125;
 const SAVE_DELAY_MS = 400;
 
 // The slider moves in powers of two, so 1× sits in the middle of 0.25× to 4×.
 const toPosition = (sensitivity: number) => Math.log2(sensitivity);
 const fromPosition = (position: number) => Math.round(2 ** position * 1000) / 1000;
-const showSensitivity = (v: number) => `${Number(v.toFixed(2))}×`;
+export const showSensitivity = (v: number) => `${Number(v.toFixed(2))}×`;
 
 export function InputSection() {
   const res = useResource<RegionInputWire>({
@@ -143,7 +143,7 @@ const variantName = ({ layout, variant }: Keyboard) => variantsOf(layout, varian
 // option puts it back with `keyboard: null`. A layout change resets the variant, as the admin card does.
 // The pick is held in a draft until its save settles and holds both selects shut meanwhile (as
 // RegionSection does), so a second pick is always made against the first, never the stored value.
-function KeyboardFields({ mine, install, disabled, onSave }: {
+export function KeyboardFields({ mine, install, disabled, onSave }: {
   mine: Keyboard | null;
   install: Keyboard;
   disabled: boolean;
@@ -199,32 +199,46 @@ function KeyboardFields({ mine, install, disabled, onSave }: {
   );
 }
 
-function MatchCursorField({ value, disabled, onChange }: { value: MatchCursor; disabled: boolean; onChange: (v: MatchCursor) => void }) {
+// `label`, `help` and `options` are the settings descriptor's, where it serves them.
+export function MatchCursorField({ value, disabled, onChange, label = "Match cursor to my window", help, options = MATCH_OPTIONS }: {
+  value: MatchCursor;
+  disabled: boolean;
+  onChange: (v: MatchCursor) => void;
+  label?: string;
+  help?: string;
+  options?: { value: MatchCursor; label: string }[];
+}) {
   return (
     <div className="field">
-      <span className="label" id="match-cursor-l">Match cursor to my window</span>
+      <span className="label" id="match-cursor-l">{label}</span>
       <SegmentedControl
-        options={MATCH_OPTIONS}
+        options={options}
         value={value}
         onChange={onChange}
         aria-labelledby="match-cursor-l"
         activation="manual"
         disabled={disabled}
       />
-      <p className="hint">{MATCH_HINT[value]}</p>
+      <p className="hint">{help ?? MATCH_HINT[value]}</p>
     </div>
   );
 }
 
 // Chrome and Edge only: elsewhere the switch stays, disabled, with the reason under it (DESIGN.md "Unavailable toggle").
-function RawMouseField({ checked, disabled, onChange }: { checked: boolean; disabled: boolean; onChange: (v: boolean) => void }) {
+export function RawMouseField({ checked, disabled, onChange, label = "Raw mouse input (no acceleration)", help }: {
+  checked: boolean;
+  disabled: boolean;
+  onChange: (v: boolean) => void;
+  label?: string;
+  help?: string;
+}) {
   const supported = rawMouseSupported();
   return (
     <div className="mt4">
       <div className="ac-sw">
         <Switch
           id="raw-mouse"
-          label="Raw mouse input (no acceleration)"
+          label={label}
           checked={supported && checked}
           onChange={onChange}
           disabled={disabled || !supported}
@@ -233,7 +247,7 @@ function RawMouseField({ checked, disabled, onChange }: { checked: boolean; disa
       </div>
       <p className="hint mt3" id="raw-mouse-hint">
         {supported
-          ? "Moves the cursor exactly as your mouse does, with your system’s acceleration off. Works in Chrome and Edge."
+          ? (help ?? "Moves the cursor exactly as your mouse does, with your system’s acceleration off. Works in Chrome and Edge.")
           : "Not available in this browser. Use Chrome or Edge for raw input."}
       </p>
     </div>
@@ -241,7 +255,15 @@ function RawMouseField({ checked, disabled, onChange }: { checked: boolean; disa
 }
 
 // Shows the slider's position at once, saves once it has rested, and keeps showing it until the save settles.
-function SensitivityField({ value, disabled, onSave }: { value: number; disabled: boolean; onSave: (v: number) => Promise<void> }) {
+export function SensitivityField({ value, disabled, onSave, label = "Sensitivity", help, min = MOUSE_SENSITIVITY_MIN, max = MOUSE_SENSITIVITY_MAX }: {
+  value: number;
+  disabled: boolean;
+  onSave: (v: number) => Promise<void>;
+  label?: string;
+  help?: string;
+  min?: number;
+  max?: number;
+}) {
   const [draft, setDraft] = useState<number | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -259,17 +281,18 @@ function SensitivityField({ value, disabled, onSave }: { value: number; disabled
   return (
     <div className="os-field mt5">
       <SliderField
-        label="Sensitivity"
+        label={label}
         id="mouse-sensitivity"
-        min={toPosition(MOUSE_SENSITIVITY_MIN)}
-        max={toPosition(MOUSE_SENSITIVITY_MAX)}
+        min={toPosition(min)}
+        max={toPosition(max)}
         step={SENS_STEP}
         value={toPosition(shown)}
         onChange={move}
         valueText={showSensitivity(shown)}
-        ticks={["0.25×", "1×", "4×"]}
+        ticks={[min, 1, max].map(showSensitivity)}
         disabled={disabled}
       />
+      {help && <p className="hint mt3">{help}</p>}
     </div>
   );
 }
