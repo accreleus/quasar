@@ -35,7 +35,7 @@ func TestMigration0123UpAndDown(t *testing.T) {
 
 	migrateTo(t, m, 123)
 
-	for id, want := range map[string]*string{presented: strptr("legacy"), booting: nil, starting: nil, parked: nil} {
+	for id, want := range map[string]*string{presented: strptr("legacy"), booting: strptr("legacy"), starting: nil, parked: nil} {
 		var reason *string
 		var deadlineSet bool
 		var rev int64
@@ -53,6 +53,9 @@ func TestMigration0123UpAndDown(t *testing.T) {
 	must(t, pool.QueryRow(ctx, `SELECT revision FROM sessions WHERE id = $1::uuid`, starting).Scan(&rev))
 	if rev != 3 {
 		t.Errorf("revision after two writes = %d, want 3", rev)
+	}
+	if exec(t, pool, `UPDATE sessions SET end_reason = 'runtime_released' WHERE id = $1::uuid`, starting) == nil {
+		t.Error("end_reason outside the enum accepted")
 	}
 
 	migrateTo(t, m, 122)

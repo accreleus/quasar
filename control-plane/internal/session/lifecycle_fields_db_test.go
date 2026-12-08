@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
@@ -77,11 +78,11 @@ func TestLifecycleContainerSwapEndsRevealed(t *testing.T) {
 	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
-	cmd := swapCmd(t, disp)
-	if !isValidUUID(cmd.SwapID) {
-		t.Fatalf("dispatch carries swap_id %q", cmd.SwapID)
+	// A legacy connection is never sent the swap_id it would not understand.
+	if cmd := swapCmd(t, disp); cmd.SwapID != "" {
+		t.Fatalf("legacy dispatch carries swap_id %q", cmd.SwapID)
 	}
-	if ls := lastSwapOf(t, served(t, h, sess.ID)); ls["swap_id"] != cmd.SwapID || ls["outcome"] != "in_progress" {
+	if ls := lastSwapOf(t, served(t, h, sess.ID)); !isValidUUID(ls["swap_id"].(string)) || ls["outcome"] != "in_progress" {
 		t.Fatalf("last_swap while pending: %v", ls)
 	}
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "swap complete"})
@@ -132,7 +133,8 @@ func TestLifecycleRollbackThenNewSwap(t *testing.T) {
 	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
-	first := swapCmd(t, disp).SwapID
+	swapCmd(t, disp)
+	first := lastSwapOf(t, served(t, h, sess.ID))["swap_id"].(string)
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app presented"})
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running",
 		Detail: "swap failed; rolled back: boom"})
@@ -142,14 +144,19 @@ func TestLifecycleRollbackThenNewSwap(t *testing.T) {
 	}
 
 	disp.mu.Lock()
-	disp.lastSwap = nil
+	disp.lastSwap, disp.lifecycleV1 = nil, true
 	disp.mu.Unlock()
 	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
 		t.Fatalf("second swap: %v", err)
 	}
 	second := swapCmd(t, disp).SwapID
-	if second == first {
-		t.Fatal("second swap reused the first swap_id")
+	if !isValidUUID(second) || second == first {
+		t.Fatalf("second swap_id %q (first %s)", second, first)
+	}
+	// A stamped dispatch never resolves by an unstamped report.
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "swap complete"})
+	if got := served(t, h, sess.ID); got.Generation != 1 {
+		t.Fatalf("unstamped report resolved a stamped swap: %+v", got)
 	}
 	// A resolution stamped with the old swap is not this swap's.
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running",
@@ -184,6 +191,9 @@ func TestLifecycleSnapshotFence(t *testing.T) {
 	}
 
 	appB := insertApp(t, store.pool, "appB", 512, 1)
+	disp.mu.Lock()
+	disp.lifecycleV1 = true
+	disp.mu.Unlock()
 	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
@@ -295,5 +305,54 @@ func TestLifecycleReplayedSwapResolutionIsIgnored(t *testing.T) {
 	coord.AgentState(ctx, s.hostID, done)
 	if again := served(t, h, sess.ID); again.Generation != 2 || again.Revision != first.Revision {
 		t.Fatalf("replay changed the row: gen %d rev %d -> %d", again.Generation, first.Revision, again.Revision)
+	}
+}
+
+// A session that ends mid-swap ends the swap with it; the ending report still
+// drives state even when it does not carry the swap's stamp.
+func TestLifecycleEndingReportMidSwap(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	disp.mu.Lock()
+	disp.lifecycleV1 = true
+	disp.mu.Unlock()
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	swapID := swapCmd(t, disp).SwapID
+	// Admission is closed while the swap is in progress, whatever the detail says.
+	must(t, exec(t, store.pool, `UPDATE sessions SET state_detail = 'app booting' WHERE id = $1::uuid`, sess.ID))
+	if _, err := coord.Swap(ctx, sess.ID, appB); !errors.Is(err, ErrSessionNotSwappable) {
+		t.Fatalf("second swap while one is in progress: %v", err)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "stopping", SwapID: &swapID,
+		EndReason: strptr(EndReasonLaunchFailed), LifecycleV1: true})
+	got := served(t, h, sess.ID)
+	if ls := lastSwapOf(t, got); ls["outcome"] != "other" || got.EndReason == nil || *got.EndReason != EndReasonLaunchFailed {
+		t.Fatalf("stamped stopping mid-swap: %+v last_swap %v", got, ls)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "stopped"})
+	if fresh, _ := store.Get(ctx, sess.ID); fresh.State != StateStopped {
+		t.Fatalf("unstamped stopped was dropped: %s", fresh.State)
+	}
+}
+
+// The host-loss reaper writes host_lost only on a row it fails; a stopping row
+// it ends keeps its own reason, or other.
+func TestLifecycleHostLostOnlyOnFailedRows(t *testing.T) {
+	store, _, _, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	live := runningSession(t, store, s)
+	stopping := runningSession(t, store, s)
+	must(t, exec(t, store.pool, `UPDATE sessions SET state = 'stopping' WHERE id = $1::uuid`, stopping.ID))
+	if _, err := store.ReapHost(ctx, s.hostID, "host lost"); err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+	for id, want := range map[string]string{live.ID: EndReasonHostLost, stopping.ID: EndReasonOther} {
+		if got, _ := store.Get(ctx, id); deref(got.EndReason) != want {
+			t.Errorf("%s (%s): end_reason %v, want %s", id, got.State, deref(got.EndReason), want)
+		}
 	}
 }

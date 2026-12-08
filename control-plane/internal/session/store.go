@@ -918,6 +918,9 @@ func (s *Store) CommitSwappedApp(ctx context.Context, id, newAppID, newSharedApp
 // swapCommit is what a commit records for the lifecycle fields (#1760): the swap
 // becomes the committed swap_id, the generation moves on and its reveal restarts,
 // open at once when OpenReveal (a legacy agent's container swap).
+// errSwapNotInProgress: the commit named a swap that is not the in-progress one.
+var errSwapNotInProgress = errors.New("swap not in progress")
+
 type swapCommit struct {
 	SwapID     string
 	OpenReveal bool
@@ -953,7 +956,7 @@ func (s *Store) commitSwap(ctx context.Context, id, newAppID, newSharedAppID, de
 			return fmt.Errorf("release swapped-out shared home hold: %w", err)
 		}
 	}
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE sessions SET app_id = $2::uuid, shared_home_app_id = NULLIF($3, '')::uuid,
 			state_detail = $4, launch_progress = NULL,
 			generation = generation + 1,
@@ -964,8 +967,13 @@ func (s *Store) commitSwap(ctx context.Context, id, newAppID, newSharedAppID, de
 			reveal_reason = CASE WHEN $6 THEN 'legacy' END,
 			reveal_deadline_at = now() + make_interval(secs => $7)
 		WHERE id = $1::uuid AND state = 'running'
-	`, id, newAppID, newSharedAppID, detail, sc.SwapID, sc.OpenReveal, revealDeadline.Seconds()); err != nil {
+		  AND ($5 = '' OR last_swap->>'outcome' = 'in_progress' AND last_swap->>'swap_id' = $5)
+	`, id, newAppID, newSharedAppID, detail, sc.SwapID, sc.OpenReveal, revealDeadline.Seconds())
+	if err != nil {
 		return fmt.Errorf("commit swapped app: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return errSwapNotInProgress // the shared-home release above rolls back with it
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit swapped app: %w", err)
@@ -984,7 +992,7 @@ func (s *Store) commitSwap(ctx context.Context, id, newAppID, newSharedAppID, de
 // The returned Sessions carry only ID, UserID, AppID, HostID, State and
 // StateDetail: decoding more would let one unreadable row block the reap of the
 // whole host. `where` is a literal of this file and may use $4 onward.
-// endReason is recorded on a row that is not already stopping, first writer wins.
+// endReason is recorded only on a row it fails; a stopping row keeps its own, else other.
 func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, where string, args ...any) ([]Session, error) {
 	if !isValidUUID(hostID) {
 		return nil, nil // no such host's sessions to reap
@@ -996,7 +1004,7 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    error_message = CASE WHEN state = 'stopping' THEN error_message ELSE $2 END,
 		    ended_at      = now(),
 		    launch_progress = NULL,
-		    end_reason    = COALESCE(end_reason, $3)
+		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
 		WHERE host_id = $1::uuid AND `+where+`
 		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)

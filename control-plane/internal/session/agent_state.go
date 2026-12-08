@@ -185,6 +185,7 @@ func (c *Coordinator) afterTerminal(sess Session, reasonSource string) {
 	c.health.forget(sess.ID)
 	c.display.forget(sess.ID)
 	c.swapper.forget(sess.ID) // #405: any orphaned pending swap
+	c.forgetAppLaunchState(sess.ID)
 	// #402: a headless session never registers a browser, so the relay's
 	// signaling buffer has no other eviction path.
 	c.forgetTerminalSession(sess.ID)
@@ -238,6 +239,7 @@ func (c *Coordinator) AgentMetrics(ctx context.Context, hostID string, m agentws
 		c.display.observeConsoleMode(m.SessionID, m.ConsoleMode)
 	})
 
+	c.noteAppLaunchState(ctx, m.SessionID, m.AppLaunchState)
 	metrics := buildAgentMetrics(m)
 	// Append only; retention is the telemetry janitor's job. An ingest that also
 	// issued a DELETE ran ~0.4 near-always-empty deletes a second per session on

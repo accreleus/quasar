@@ -116,3 +116,28 @@ func TestSessionRespSerializesLifecycleFields(t *testing.T) {
 		t.Errorf("revision %s", m["revision"])
 	}
 }
+
+func TestDeriveAppLaunchStateAndNeedsUser(t *testing.T) {
+	host := "h"
+	local := lifecycleLocal{AgentConn: "c1", AppLaunchState: strptr("client_only")}
+	s := Session{State: StateRunning, HostID: &host}
+	if got := deriveLifecycle(s, local).AppLaunchState; deref(got) != "client_only" {
+		t.Errorf("metrics fallback: %v", deref(got))
+	}
+	m := agentws.SessionLifecycleMsg{AppLaunchState: strptr("loading_shaders")}
+	m.NeedsUser = &struct {
+		Reason string `json:"reason"`
+	}{"eula"}
+	s.AgentLifecycle, _ = json.Marshal(agentSnapshot{SessionLifecycleMsg: m, Conn: "c1"})
+	got := deriveLifecycle(s, local)
+	if got.AppLaunchState != nil || string(got.NeedsUser) != `{"reason":"eula"}` {
+		t.Errorf("unknown snapshot value must read absent, not fall back: %+v", got)
+	}
+	s.State = StateStopping
+	if got := deriveLifecycle(s, local); string(got.NeedsUser) != "null" {
+		t.Errorf("needs_user on a stopping session: %s", got.NeedsUser)
+	}
+	if appLaunchState(strptr("other")) != nil {
+		t.Error("app_launch_state has no other")
+	}
+}

@@ -153,6 +153,8 @@ type lifecycleLocal struct {
 	// while none is connected.
 	AgentConn    string
 	StartTimeout time.Duration
+	// AppLaunchState is the last metrics sample's, the fallback with no valid snapshot.
+	AppLaunchState *string
 }
 
 func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
@@ -182,7 +184,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			out.NeedsUser, _ = json.Marshal(map[string]*string{"reason": closedEnum(&snap.NeedsUser.Reason,
 				"sign_in", "steam_guard", "cloud_conflict", "eula", "install", "other")})
 		}
-		out.AppLaunchState = closedEnum(snap.AppLaunchState, "starting", "client_only", "game_running", "game_exited")
+		out.AppLaunchState = appLaunchState(snap.AppLaunchState)
 		out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = snap.AppBootTimeoutS, snap.RevealCapS
 	}
 	if s.State == StateRunning && s.Kind != "parked" {
@@ -209,7 +211,13 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			}
 		}
 	}
+	if snap == nil {
+		out.AppLaunchState = local.AppLaunchState
+	}
 	out.LaunchPhase = launchPhase(s, out.ReadyToReveal)
+	if out.LaunchPhase == nil {
+		out.NeedsUser = json.RawMessage("null")
+	}
 	return out
 }
 
@@ -249,11 +257,15 @@ func launchPhase(s Session, ready bool) *string {
 type lifecycleLock struct {
 	mu       sync.RWMutex
 	hostConn map[string]string // host -> this process's id for its current agent connection, under mu
+	// appLaunch is each session's last session_metrics.app_launch_state, under mu.
+	appLaunch map[string]string
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
 }
 
-func newLifecycleLock() *lifecycleLock { return &lifecycleLock{hostConn: map[string]string{}} }
+func newLifecycleLock() *lifecycleLock {
+	return &lifecycleLock{hostConn: map[string]string{}, appLaunch: map[string]string{}}
+}
 
 // readLifecycle runs a session read and its derive under the read side.
 func (c *Coordinator) readLifecycle(fn func()) {
@@ -268,7 +280,48 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	if s.HostID != nil {
 		local.AgentConn = c.life.hostConn[*s.HostID]
 	}
+	if v, ok := c.life.appLaunch[s.ID]; ok {
+		local.AppLaunchState = &v
+	}
 	return local
+}
+
+// noteAppLaunchState keeps a metrics sample's app_launch_state (an unknown value
+// is absent) and bumps the revision when it changed.
+func (c *Coordinator) noteAppLaunchState(ctx context.Context, sessionID string, v *string) {
+	v = appLaunchState(v)
+	c.life.mu.Lock()
+	defer c.life.mu.Unlock()
+	old, had := c.life.appLaunch[sessionID]
+	if v == nil && !had || v != nil && had && old == *v {
+		return
+	}
+	if v == nil {
+		delete(c.life.appLaunch, sessionID)
+	} else {
+		c.life.appLaunch[sessionID] = *v
+	}
+	if err := c.store.bumpRevision(ctx, sessionID); err != nil {
+		c.log.Warn("bump revision for app_launch_state failed", "session_id", sessionID, "err", err)
+	}
+}
+
+func (c *Coordinator) forgetAppLaunchState(sessionID string) {
+	c.life.mu.Lock()
+	delete(c.life.appLaunch, sessionID)
+	c.life.mu.Unlock()
+}
+
+// appLaunchState: an unrecognized value reads as absent (agent-api.md §session_metrics).
+func appLaunchState(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	switch *v {
+	case "starting", "client_only", "game_running", "game_exited":
+		return v
+	}
+	return nil
 }
 
 // setHostUp records an agent connect or disconnect and bumps the revision of
@@ -289,13 +342,14 @@ func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 	}
 }
 
-// BumpLiveRevisions gives every live session a new revision at startup: this
+// BumpRevisions gives every session a new revision at startup: this
 // process starts with none of the last one's process-local state, so what it
 // serves differs under the same row.
-func (c *Coordinator) BumpLiveRevisions(ctx context.Context) error {
+func (c *Coordinator) BumpRevisions(ctx context.Context) error {
 	c.life.mu.Lock()
 	defer c.life.mu.Unlock()
-	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE state NOT IN ('stopped','failed')`)
+	// Every row, terminal included: an envelope of any session can carry process-local state.
+	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision`)
 	return err
 }
 
@@ -437,9 +491,13 @@ func (s *Store) acceptLifecycleSnapshot(ctx context.Context, id, hostID string, 
 }
 
 // beginSwapSQL is the SET clause, with the target app as $3, that mints a swap's
-// swap_id in the same write as its `swapping` guard (amendment 108).
-const beginSwapSQL = `last_swap = jsonb_build_object('swap_id', gen_random_uuid()::text,
+// swap_id in the same write as its `swapping` guard, and swapAdmitSQL the WHERE
+// that refuses it while another is in progress (amendment 108 erratum).
+const (
+	beginSwapSQL = `last_swap = jsonb_build_object('swap_id', gen_random_uuid()::text,
 	'target_app_id', $3::text, 'outcome', 'in_progress', 'generation', generation)`
+	swapAdmitSQL = `(last_swap IS NULL OR last_swap->>'outcome' <> 'in_progress')`
+)
 
 // pendingSwapID reads back the swap_id the guard minted.
 func pendingSwapID(s Session) string {

@@ -577,9 +577,9 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 			}
 			return jobsDispatcher.ReclaimHostRuns(ctx, hostID, reason)
 		}))
-	bumpCtx, bumpCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	if err := coordinator.BumpLiveRevisions(bumpCtx); err != nil {
-		log.Error("bump live session revisions failed; a client may hold a stale envelope under a current revision", "err", err)
+	bumpCtx, bumpCancel := context.WithTimeout(context.Background(), time.Minute)
+	if err := coordinator.BumpRevisions(bumpCtx); err != nil {
+		log.Error("bump session revisions failed; a client may hold a stale envelope under a current revision", "err", err)
 	}
 	bumpCancel()
 

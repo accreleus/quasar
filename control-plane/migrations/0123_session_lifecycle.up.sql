@@ -18,11 +18,10 @@ ALTER TABLE sessions
     -- The latched reveal of the current generation; NULL until something opens it.
     ADD COLUMN reveal_reason      text;
 
--- Latch open only a played running row with presentation evidence; one still
--- `app booting` keeps the deadline the column default just gave it. Parked rows
--- have no reveal and no deadline.
-UPDATE sessions SET reveal_reason = 'legacy'
-    WHERE state = 'running' AND kind = 'play' AND state_detail IS DISTINCT FROM 'app booting';
+-- Every running play row is latched open, so no live client loses its stream on
+-- upgrade (schema.md §0122 session lifecycle). Parked rows have no reveal and no
+-- deadline. Both run before the trigger exists: every row stays at revision 1.
+UPDATE sessions SET reveal_reason = 'legacy' WHERE state = 'running' AND kind = 'play';
 UPDATE sessions SET reveal_deadline_at = NULL WHERE kind = 'parked';
 
 CREATE FUNCTION sessions_bump_revision() RETURNS trigger AS $$

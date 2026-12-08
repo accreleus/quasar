@@ -325,12 +325,20 @@ func toSessionResp(s Session) sessionResp {
 
 // sessionResp is toSessionResp with the coordinator's process-local state (the
 // external-resolution cache, agent connectivity) folded in. A nil coordinator
-// degrades to the plain form. Its revision is exact only under readLifecycle
-// with s read inside it (lockedSession).
+// degrades to the plain form. Its revision is exact only with s read under the
+// same readLifecycle (lockedSessionResp).
 func (h *Handler) sessionResp(s Session) sessionResp {
 	if h.coord == nil {
 		return toSessionResp(s)
 	}
+	var resp sessionResp
+	h.coord.readLifecycle(func() { resp = h.sessionRespHeld(s) })
+	return resp
+}
+
+// sessionRespHeld is sessionResp for a caller already inside readLifecycle
+// (RLock does not nest under a waiting writer).
+func (h *Handler) sessionRespHeld(s Session) sessionResp {
 	st, ok := h.coord.ExternalState(s.ID)
 	return toSessionRespExt(s, st, ok, h.coord.lifecycleLocal(s))
 }
@@ -350,7 +358,7 @@ func (h *Handler) lockedSessionResp(ctx context.Context, id string) (Session, se
 			return
 		}
 		sess = h.coord.latchRevealDeadline(ctx, sess)
-		resp = h.sessionResp(sess)
+		resp = h.sessionRespHeld(sess)
 	})
 	return sess, resp, err
 }
@@ -835,7 +843,11 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		items = make([]sessionResp, 0, len(sessions))
 		for _, s := range sessions {
-			items = append(items, h.sessionResp(s))
+			if h.coord == nil {
+				items = append(items, toSessionResp(s))
+			} else {
+				items = append(items, h.sessionRespHeld(s))
+			}
 		}
 	}
 	if h.coord != nil {

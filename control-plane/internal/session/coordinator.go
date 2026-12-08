@@ -550,6 +550,7 @@ func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason stri
 	c.health.forget(sessionID)
 	c.display.forget(sessionID)
 	c.swapper.forget(sessionID) // #405: any orphaned pending swap
+	c.forgetAppLaunchState(sessionID)
 	// #402: a failed session's browser may never have attached, so nothing else
 	// evicts the relay's buffered signaling frames.
 	c.forgetTerminalSession(sessionID)

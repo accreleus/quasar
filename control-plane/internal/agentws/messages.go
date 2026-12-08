@@ -313,9 +313,11 @@ type GPUVramSample struct {
 // are pointers so an absent key stores as absent, never zero. Trusted host-side
 // reporter, so no browser-path key-filtering applies.
 type SessionMetricsMsg struct {
-	Type                     string   `json:"type"` // "session_metrics"
-	SessionID                string   `json:"session_id"`
-	TsUnixMs                 int64    `json:"ts_unix_ms"`
+	Type      string `json:"type"` // "session_metrics"
+	SessionID string `json:"session_id"`
+	TsUnixMs  int64  `json:"ts_unix_ms"`
+	// AppLaunchState is never stored; the session read keeps the last one (amendment 108).
+	AppLaunchState           *string  `json:"app_launch_state,omitempty"`
 	WindowMs                 *int64   `json:"window_ms"`
 	FPS                      *float64 `json:"fps"`
 	BitrateKbps              *float64 `json:"bitrate_kbps"`

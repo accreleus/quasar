@@ -406,6 +406,8 @@ type fakeDispatcher struct {
 	// lastSwap and lastStop record the most recent acked swap and stop commands.
 	lastSwap *agentws.SessionSwapAppCmd
 	lastStop *agentws.SessionStopCmd
+	// lifecycleV1 is the host connection's session_lifecycle_v1.
+	lifecycleV1 bool
 	// noAck records commands sent WITHOUT an ack. AgentHeartbeat's reverse
 	// reconcile must use Send, never SendWithAck: it runs inside the agent WS
 	// read loop, and that same loop is what would have to read the ack (#128).
@@ -901,4 +903,10 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met within timeout")
+}
+
+func (d *fakeDispatcher) SupportsSessionLifecycle(string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lifecycleV1
 }

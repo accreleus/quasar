@@ -30,9 +30,6 @@ own; the two do not move together, and that is deliberate.
 
 ### Added
 - `GET /v1/sessions/{id}` serves typed lifecycle fields: `revision`, `launch_phase`, `ready_to_reveal` and `reveal_reason`, `needs_user`, `app_launch_state`, `end_reason`, `reconnectable`, `budgets`, `generation` and `last_swap` (#1762, contract accreleus/quasar-protocol#87). The control plane opens the reveal itself for an agent without `session_lifecycle_v1`, and after 180 s for any agent; it reads the agent's `session_lifecycle` snapshot, `end_reason` on `session_state`, and stamps each app swap with a `swap_id`. `stop_reason` is still served. Older agents keep working.
-
-### Added
-
 - **The web server can host a second document at `/play` (#1766).** When the web build carries a `play.html`, `/play` and `/play/*` serve it with a policy that allows WebAssembly, same-origin workers and cross-origin isolation (the app's own policy is unchanged), static files are served from `.br`/`.gz` siblings when present, and a slow static download is no longer cut at 10 s. `QUASAR_PLAY_DOCUMENT=false` turns it off. Sign-in accepts `?next=` for `/app` and `/play` paths. No release ships a `play.html` yet, so nothing changes on an install today.
 
 ### Changed
