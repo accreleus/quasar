@@ -3,7 +3,9 @@ package httpx_test
 import (
 	"bufio"
 	"compress/gzip"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -346,5 +348,25 @@ func TestCompressSkipsEventStream(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
 		t.Fatalf("event stream encoded %q", ce)
+	}
+}
+
+type failingFlusher struct{ *httptest.ResponseRecorder }
+
+func (failingFlusher) FlushError() error { return errors.New("write deadline exceeded") }
+
+// A failed flush reaches the handler through the production wrapper order.
+func TestFlushErrorThroughWrappers(t *testing.T) {
+	var got error
+	h := httpx.RequestLog(httpx.Compress(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(":\n\n"))
+		got = http.NewResponseController(w).Flush()
+	})), slog.New(slog.NewTextHandler(io.Discard, nil)), httpx.AccessLogOff, nil)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip") // or Compress steps aside
+	h.ServeHTTP(failingFlusher{httptest.NewRecorder()}, req)
+	if got == nil {
+		t.Fatal("flush error swallowed")
 	}
 }

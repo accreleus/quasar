@@ -33,7 +33,7 @@ var defaultEventTimings = eventTimings{
 	safety:        5 * time.Second,
 	detect:        250 * time.Millisecond,
 	writeDeadline: httpx.WriteTimeout,
-	holdMax:       10 * time.Second,
+	holdMax:       30 * time.Second,
 	perUser:       10,
 }
 
@@ -51,8 +51,8 @@ type eventHub struct {
 	mu      sync.Mutex
 	subs    map[string]map[chan struct{}]string // session -> wake chan -> user
 	users   map[string]int
-	revs    map[string]int64     // last revision the detector saw
-	held    map[string]time.Time // session -> hold expiry: terminal event waits
+	revs    map[string]int64 // last revision the detector saw
+	held    map[string]*terminalHold
 	running bool
 	done    chan struct{}
 	closed  sync.Once
@@ -62,18 +62,34 @@ func newEventHub(store *Store, log *slog.Logger) *eventHub {
 	return &eventHub{
 		store: store, log: log, t: defaultEventTimings,
 		subs: map[string]map[chan struct{}]string{}, users: map[string]int{},
-		revs: map[string]int64{}, held: map[string]time.Time{}, done: make(chan struct{}),
+		revs: map[string]int64{}, held: map[string]*terminalHold{}, done: make(chan struct{}),
 	}
 }
 
-// subscribe registers a stream; false when the user is at the cap.
+// terminalHold counts the agent reports in flight for a session, each of which
+// may still write the failure detail; one host's release never ends another's.
+type terminalHold struct {
+	n     int
+	until time.Time
+}
+
+// subscribe registers a stream; false when the user is at the cap or the hub is closed.
+// sessionID must be the canonical (lowercase) id.
 func (h *eventHub) subscribe(sessionID, userID string) (chan struct{}, func(), bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	select {
+	case <-h.done:
+		return nil, nil, false
+	default:
+	}
 	if h.users[userID] >= h.t.perUser {
 		return nil, nil, false
 	}
 	wake := make(chan struct{}, 1)
+	// One wake up front: a change the detector recorded for an earlier stream,
+	// after this one's first derive, would otherwise wait for the safety tick.
+	wake <- struct{}{}
 	if h.subs[sessionID] == nil {
 		h.subs[sessionID] = map[chan struct{}]string{}
 	}
@@ -115,27 +131,39 @@ func (h *eventHub) wakeLocked(sessionID string) {
 // holdTerminal defers a terminal event until release, so it carries the failure
 // detail and log tail written after the transition. Bounded by holdMax.
 func (h *eventHub) holdTerminal(sessionID string) {
+	sessionID = strings.ToLower(sessionID)
 	h.mu.Lock()
-	h.held[sessionID] = time.Now().Add(h.t.holdMax)
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+	hd := h.held[sessionID]
+	if hd == nil {
+		hd = &terminalHold{}
+		h.held[sessionID] = hd
+	}
+	hd.n++
+	hd.until = time.Now().Add(h.t.holdMax)
 }
 
 func (h *eventHub) release(sessionID string) {
+	sessionID = strings.ToLower(sessionID)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.held, sessionID)
+	if hd := h.held[sessionID]; hd != nil {
+		if hd.n--; hd.n <= 0 {
+			delete(h.held, sessionID)
+		}
+	}
 	h.wakeLocked(sessionID)
 }
 
 func (h *eventHub) isHeld(sessionID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	until, ok := h.held[sessionID]
-	if ok && time.Now().After(until) {
+	hd := h.held[sessionID]
+	if hd != nil && time.Now().After(hd.until) {
 		delete(h.held, sessionID)
 		return false
 	}
-	return ok
+	return hd != nil
 }
 
 // Close ends every stream. Idempotent.
@@ -252,9 +280,14 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotImplemented, httpx.CodeInternal, "session events are not served")
 		return
 	}
+	// A body would be drained before the headers flush, past any write deadline.
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		w.Header().Set("Connection", "close")
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "the events stream takes no request body")
+		return
+	}
 	user, _ := auth.UserFromContext(r.Context())
-	id := r.PathValue("id")
-	sess, resp, err := h.lockedSessionResp(r.Context(), id)
+	sess, resp, err := h.lockedSessionResp(r.Context(), r.PathValue("id"))
 	if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, sess, true)) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "session not found")
 		return
@@ -267,6 +300,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusForbidden, httpx.CodeForbidden, "not your session")
 		return
 	}
+	id := sess.ID // canonical: the hub's keys match the agent's and the detector's
 	hub := h.coord.events
 	wake, unsubscribe, ok := hub.subscribe(id, user.ID)
 	if !ok {
@@ -274,6 +308,16 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unsubscribe()
+	// Derives stop with the hub, so shutdown is not held by a slow query.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-hub.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 
 	rc := http.NewResponseController(w)
 	// The server's ReadTimeout would otherwise end the request's background read,
@@ -296,6 +340,16 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	var sent int64
 	for {
 		terminal := sess.State.IsTerminal()
+		if terminal && resp.Revision > sent && !hub.isHeld(id) {
+			// Re-derive after the hold is seen clear: the envelope in hand may
+			// predate the failure-detail write that the release follows.
+			s, rs, err := h.lockedSessionResp(ctx, id)
+			if err != nil {
+				_ = out.write(sseStreamError(httpx.CodeNotFound, "session not found"))
+				return
+			}
+			sess, resp = s, rs
+		}
 		if resp.Revision > sent && !(terminal && hub.isHeld(id)) {
 			b, err := json.Marshal(map[string]any{"session": resp})
 			if err != nil {
@@ -311,12 +365,15 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// The reveal deadline passing is a change only a read latches.
+		// Only a deadline still ahead: one already past and unlatched (a parked
+		// row, a failed latch write) is retried by the safety tick, not in a loop.
 		var deadline <-chan time.Time
-		if sess.State == StateRunning && sess.RevealReason == nil && sess.RevealDeadlineAt != nil {
+		if sess.State == StateRunning && sess.Kind != KindParked && sess.RevealReason == nil &&
+			sess.RevealDeadlineAt != nil && time.Until(*sess.RevealDeadlineAt) > 0 {
 			deadline = time.After(time.Until(*sess.RevealDeadlineAt) + 10*time.Millisecond)
 		}
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-hub.done:
 			return
@@ -333,7 +390,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-safety.C:
 		case <-deadline:
 		}
-		s, rs, err := h.lockedSessionResp(r.Context(), id)
+		s, rs, err := h.lockedSessionResp(ctx, id)
 		if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, s, true)) {
 			_ = out.write(sseStreamError(httpx.CodeNotFound, "session not found"))
 			return
@@ -346,9 +403,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // recheckEventsAuth runs the request's own auth middleware again (token, user,
-// client-version floor) and then the GET's access check. "" when still allowed;
-// a transient store error also returns "", so the stream is never closed on a
-// database blip.
+// client-version floor) and then the GET's access check; "" when still allowed.
+// The middleware answers a store error 401, so a database blip closes the stream
+// and the client polls; a transient session read keeps it open.
 func (h *Handler) recheckEventsAuth(r *http.Request, id string) (code, msg string) {
 	var user auth.User
 	var authed bool
@@ -359,9 +416,6 @@ func (h *Handler) recheckEventsAuth(r *http.Request, id string) (code, msg strin
 	if !authed {
 		if rec.status == http.StatusUpgradeRequired {
 			return httpx.CodeClientTooOld, "client version is below the minimum supported version"
-		}
-		if rec.status >= 500 {
-			return "", ""
 		}
 		return httpx.CodeUnauthorized, "invalid or expired token"
 	}

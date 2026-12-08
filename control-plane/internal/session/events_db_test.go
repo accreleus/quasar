@@ -288,3 +288,29 @@ func TestEventsPerUserCapAndShutdown(t *testing.T) {
 		t.Fatalf("stream b after shutdown: %+v", ev)
 	}
 }
+
+// The stream is keyed by the canonical id, whatever case the URL used, and a
+// request with a body is refused before it can stall the handler.
+func TestEventsCanonicalIDAndNoBody(t *testing.T) {
+	f := newEventsFixture(t)
+	f.sid = strings.ToUpper(f.sid)
+	_, ch := f.open(t)
+	first := next(t, ch, 2*time.Second)
+	if envelope(t, first.data)["id"] != strings.ToLower(f.sid) {
+		t.Fatalf("first: %+v", first)
+	}
+	f.coord.setHostUp(context.Background(), f.s.hostID, false)
+	if ev := next(t, ch, 2*time.Second); ev.id <= first.id {
+		t.Fatalf("upper-case stream missed the change: %+v", ev)
+	}
+	req, _ := http.NewRequest(http.MethodGet, f.srv.URL+"/v1/sessions/"+f.sid+"/events", strings.NewReader("x"))
+	req.Header.Set("Authorization", "Bearer "+f.tok)
+	resp, err := f.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("body: %d", resp.StatusCode)
+	}
+}

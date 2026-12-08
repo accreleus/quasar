@@ -320,3 +320,18 @@ func (c *compressWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (c *compressWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
+// FlushError is Flush that reports a failure, for http.ResponseController.
+func (c *compressWriter) FlushError() error {
+	if !c.decided {
+		if err := c.decide(); err != nil {
+			return err
+		}
+	}
+	if c.gz != nil {
+		if err := c.gz.Flush(); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(c.ResponseWriter).Flush()
+}

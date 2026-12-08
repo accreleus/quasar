@@ -72,6 +72,11 @@ func TestEventHubCapHoldAndRelease(t *testing.T) {
 	if !ok {
 		t.Fatal("first subscribe refused")
 	}
+	select {
+	case <-wake: // a new stream re-derives once, whatever the detector already saw
+	default:
+		t.Fatal("no initial wake")
+	}
 	if _, _, ok := h.subscribe("s2", "u1"); ok {
 		t.Fatal("over the cap accepted")
 	}
@@ -97,4 +102,24 @@ func TestEventHubCapHoldAndRelease(t *testing.T) {
 		unsub2()
 	}
 	h.Close()
+}
+
+// Two reports in flight: the first release must not clear the second's hold, and
+// ids are matched case-insensitively against the canonical key.
+func TestEventHubHoldIsCounted(t *testing.T) {
+	h := newEventHub(nil, testLogger())
+	h.holdTerminal("ABC")
+	h.holdTerminal("abc")
+	h.release("abc")
+	if !h.isHeld("abc") {
+		t.Fatal("one release cleared both holds")
+	}
+	h.release("ABC")
+	if h.isHeld("abc") {
+		t.Fatal("still held after both released")
+	}
+	h.Close()
+	if _, _, ok := h.subscribe("abc", "u"); ok {
+		t.Fatal("subscribed after close")
+	}
 }
