@@ -9,12 +9,13 @@
 // no reset flow exists server-side, and a dead link is worse than none
 // (2026-08-28-ui-v3-design.md §9).
 
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { useAuth } from "../auth/context";
 import { AuthCard } from "./auth/AuthCard";
 import { validateLogin, type LoginErrors } from "./auth/loginValidation";
+import { isPlayPath, safeNext } from "./auth/safeNext";
 
 interface FromState {
   from?: { pathname: string; search?: string; hash?: string; state?: unknown };
@@ -26,7 +27,11 @@ export function LoginPage() {
   const location = useLocation();
   // The whole location: /app/device carries its code in the fragment or in state.
   const from = (location.state as FromState | null)?.from;
-  const redirectTo = from ? { pathname: from.pathname, search: from.search, hash: from.hash } : "/app";
+  // `?next=` is how a page outside the router (/play) asks to be returned to.
+  const next = safeNext(new URLSearchParams(location.search).get("next"));
+  const playTarget = next && isPlayPath(next) ? next : null;
+  const redirectTo = next ?? (from ? { pathname: from.pathname, search: from.search, hash: from.hash } : "/app");
+  const redirectState = next ? undefined : from?.state;
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -38,8 +43,15 @@ export function LoginPage() {
   const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
 
+  const authenticated = status === "authenticated";
+  useEffect(() => {
+    if (authenticated && playTarget) window.location.replace(playTarget);
+  }, [authenticated, playTarget]);
+
   // Already signed in (e.g. navigated to /login manually) — bounce to the app.
-  if (status === "authenticated") return <Navigate to={redirectTo} state={from?.state} replace />;
+  if (authenticated) {
+    return playTarget ? null : <Navigate to={redirectTo} state={redirectState} replace />;
+  }
 
   function toggleReveal() {
     setReveal((shown) => !shown);
@@ -63,7 +75,8 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       await login(email.trim(), password, remember);
-      navigate(redirectTo, { replace: true, state: from?.state });
+      // A /play target leaves from the effect above, once the session is in place.
+      if (!playTarget) navigate(redirectTo, { replace: true, state: redirectState });
     } catch (err) {
       // Every server-side failure is a fact about the credentials as far as
       // this form is concerned, so it renders in the password field's slot.
