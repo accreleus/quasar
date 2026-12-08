@@ -210,6 +210,10 @@ func specV1Routes(t *testing.T) map[string]struct{} {
 			// route check merely by carrying the extension.
 			if unimplementedOperation(t, op) {
 				route := normalizeRoute(key, path)
+				if _, ok := markerPendingRemoval[route]; ok {
+					out[route] = struct{}{}
+					continue
+				}
 				if _, ok := allowedUnimplemented[route]; !ok {
 					t.Errorf("operation %s carries x-unimplemented but is NOT in allowedUnimplemented — "+
 						"either implement and register the route, or get the exception reviewed and added to the allowlist", route)
@@ -243,8 +247,13 @@ func devOnlyOperation(t *testing.T, op yaml.Node) bool {
 // an entry here is a REVIEWED decision, not a convenience: every entry is a
 // hole in the bidirectional drift gate. Remove the entry in the same change
 // that registers the route.
-var allowedUnimplemented = map[string]struct{}{
-	"GET /v1/sessions/{}/events": {}, // parked session-events SSE amendment
+var allowedUnimplemented = map[string]struct{}{}
+
+// markerPendingRemoval lists routes this server registers while the pinned spec
+// still marks them x-unimplemented; they are drift-checked as implemented. Remove
+// an entry with the protocol pin bump that drops its marker.
+var markerPendingRemoval = map[string]struct{}{
+	"GET /v1/sessions/{}/events": {}, // amendment 108, served since #1765
 }
 
 // pendingImplementation lists operations the pinned spec documents before the

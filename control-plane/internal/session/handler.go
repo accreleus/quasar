@@ -42,6 +42,8 @@ type Handler struct {
 	// of signaling coordinates. Nil is the default and the LAN case; it still
 	// serializes as [] — see newSignalingResp.
 	iceServers []ice.Server
+	// requireAuth is kept so the event stream can re-run it on each heartbeat.
+	requireAuth func(http.Handler) http.Handler
 }
 
 // capacityExhaustedRetryAfterSeconds is the Retry-After on a 503
@@ -93,6 +95,8 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 	mux.Handle("POST /v1/sessions", requireAuth(http.HandlerFunc(h.handleLaunch)))
 	mux.Handle("GET /v1/sessions", requireAuth(http.HandlerFunc(h.handleList)))
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
+	h.requireAuth = requireAuth
+	mux.Handle("GET /v1/sessions/{id}/events", requireAuth(http.HandlerFunc(h.handleEvents)))
 	mux.Handle("POST /v1/sessions/{id}/signaling-token", requireAuth(http.HandlerFunc(h.handleSignalingToken)))
 	mux.Handle("POST /v1/sessions/{id}/transport-token", requireAuth(http.HandlerFunc(h.handleTransportToken)))
 	stop := requireAuth(http.HandlerFunc(h.handleStop))

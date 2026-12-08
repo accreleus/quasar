@@ -333,3 +333,18 @@ func TestHeadRequestNotCorrupted(t *testing.T) {
 		t.Errorf("status = %d, want 200", res.StatusCode)
 	}
 }
+
+// An event stream is never gzipped, however large its first write.
+func TestCompressSkipsEventStream(t *testing.T) {
+	h := httpx.Compress(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(":" + strings.Repeat(" ", 4096) + "\n\n"))
+	}))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/sessions/x/events", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	h.ServeHTTP(rec, req)
+	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("event stream encoded %q", ce)
+	}
+}
