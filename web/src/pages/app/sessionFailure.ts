@@ -180,12 +180,15 @@ export function accessRevokedFailure(s: EndInput): LaunchFailure | null {
 /** #726 — a normal end the player asked for by quitting the game; null for any other
  * end. Not a failure and not a banner: the page navigates to the library. */
 export function gameExitedFailure(
-  s: Pick<Session, "state" | "state_detail"> & EndInput,
+  s: Pick<Session, "state" | "state_detail"> & Partial<Pick<Session, "failure_code">> & EndInput,
 ): LaunchFailure | null {
   // A newer server with an older agent records `other`; the agent's detail still says why.
+  // #1772: the game's own process ending (`app_exited`, a failed row) is the same end for
+  // the player; an exit before any video carries failure_code and keeps its launch card.
   const exited =
     isTyped(s) && s.end_reason !== "other"
-      ? s.end_reason === "game_exited" && (s.state === "stopping" || s.state === "stopped")
+      ? (s.end_reason === "game_exited" && (s.state === "stopping" || s.state === "stopped")) ||
+        (s.end_reason === "app_exited" && s.failure_code == null)
       : legacyGameExited(s);
   return exited ? { kind: "game_exited", title: "Game closed", message: "The game was closed." } : null;
 }

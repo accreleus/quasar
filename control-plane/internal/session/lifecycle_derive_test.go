@@ -25,9 +25,24 @@ func TestDeriveTreatsAStaleSnapshotAsAbsent(t *testing.T) {
 		t.Fatalf("stale stamp served: %+v", got)
 	}
 	s.AgentLifecycle = snap(&committed)
-	if deriveLifecycle(s, lifecycleLocal{AgentConn: "c2"}).ReadyToReveal {
-		t.Fatal("snapshot from a previous connection served")
+	// A previous connection's snapshot is absent, but the generation's reveal latch
+	// is kept: a control-plane restart ("" until the agent re-registers) or a
+	// reconnect before its first snapshot must not drop a revealed session to booting.
+	for _, conn := range []string{"c2", ""} {
+		got = deriveLifecycle(s, lifecycleLocal{AgentConn: conn})
+		if string(got.NeedsUser) != "null" || got.AppLaunchState != nil {
+			t.Fatalf("conn %q: snapshot from a previous connection served: %+v", conn, got)
+		}
+		if !got.ReadyToReveal || *got.RevealReason != "app_drawn" || *got.LaunchPhase != "ready" {
+			t.Fatalf("conn %q: generation reveal latch lost: %+v", conn, got)
+		}
 	}
+	// The latch is per generation: a previous generation's snapshot does not open this one.
+	s.SwapID = &pending
+	if deriveLifecycle(s, lifecycleLocal{}).ReadyToReveal {
+		t.Fatal("previous generation's latch served")
+	}
+	s.SwapID = &committed
 	got = deriveLifecycle(s, local)
 	if !got.ReadyToReveal || *got.RevealReason != "app_drawn" || string(got.NeedsUser) != `{"reason":"sign_in"}` || *got.LaunchPhase != "ready" {
 		t.Fatalf("current stamp not served: %+v", got)
