@@ -331,10 +331,10 @@ fn a_game_exit_holds_the_runtime_and_an_adoption_launches_the_next_game_for_a_ne
         "the held stop right after the bye: {:?}",
         &session.log[bye..]
     );
-    assert!(!session
-        .log
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::StoppingWith(_))));
+    assert!(!session.log.iter().any(|e| matches!(
+        e,
+        SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::StoppingWith(_)
+    )));
     assert_eq!(byes(&session.log), 1, "one bye for the ended session");
 
     // The old viewer goes; nothing ends while the runtime waits.

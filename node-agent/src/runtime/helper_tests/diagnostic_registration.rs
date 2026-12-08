@@ -90,6 +90,7 @@ fn register() -> AgentMsg {
         engine: None,
         engine_version: None,
         engine_mode: None,
+        session_lifecycle_v1: None,
     }
 }
 

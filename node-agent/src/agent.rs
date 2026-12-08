@@ -1768,6 +1768,7 @@ fn register_message(
         adopt_restream_v1: crate::session::launch_helper::installed().then_some(true),
         // The runner, `capacity.compat_tools` and the mounts all need the usable tools directory.
         compat_tools_v1: crate::compat_tools::supported().then_some(true),
+        session_lifecycle_v1: Some(true),
         node_name: cfg.node_name.clone(),
         agent_version: crate::buildinfo::version().to_string(),
         auth: choose_auth(cfg, prefer_enrollment_token)?,
@@ -1793,6 +1794,16 @@ fn register_message(
     })
 }
 
+/// What `registered` settled: host id, heartbeat interval, the RH05 policy identity and
+/// groups, and whether the control plane echoed `session_lifecycle_v1`.
+type Registration = (
+    String,
+    u64,
+    Option<(String, String)>,
+    Option<Vec<String>>,
+    bool,
+);
+
 /// `register` + the `registered` reply, with the identity persistence a successful
 /// handshake owes. Shared by the normal connect loop and the diagnostic one; everything
 /// after it differs between them.
@@ -1801,7 +1812,7 @@ async fn register_and_await_registered<S, R>(
     tx: &mut S,
     rx: &mut R,
     register_msg: AgentMsg,
-) -> anyhow::Result<(String, u64, Option<(String, String)>, Option<Vec<String>>)>
+) -> anyhow::Result<Registration>
 where
     S: SinkExt<Message, Error = tungstenite::Error> + Unpin,
     R: StreamExt<Item = Result<Message, tungstenite::Error>> + Unpin,
@@ -1827,6 +1838,7 @@ where
             boot_incarnation,
             connection_incarnation,
             config_policy_groups,
+            session_lifecycle_v1,
         } => {
             // A returned node_secret IS the enrollment signal: reconnect never mints one.
             let enrolled = node_secret.is_some();
@@ -1847,6 +1859,7 @@ where
                 heartbeat_interval_ms,
                 boot_incarnation.zip(connection_incarnation),
                 config_policy_groups,
+                session_lifecycle_v1 == Some(true),
             ))
         }
         ControlMsg::Error { code, message } => Err(register_reject_error(
@@ -1979,7 +1992,7 @@ async fn diagnostic_connection(
     crate::buildinfo::set_install_facts(install.clone());
 
     let (mut tx, mut rx) = dial(cfg).await?;
-    let (_host_id, heartbeat_interval_ms, _policy_identity, _policy_groups) =
+    let (_host_id, heartbeat_interval_ms, _policy_identity, _policy_groups, _lifecycle) =
         register_and_await_registered(
             cfg,
             &mut tx,
@@ -2220,7 +2233,7 @@ async fn connect_and_run(
     let _release_upstream_guard = release_mgr.attach_upstream(release_tx);
 
     // --- Steps 1 and 2: send register, receive registered ---
-    let (host_id, heartbeat_interval_ms, policy_identity, policy_groups) =
+    let (host_id, heartbeat_interval_ms, policy_identity, policy_groups, lifecycle_v1) =
         register_and_await_registered(
             cfg,
             &mut tx,
@@ -2272,6 +2285,9 @@ async fn connect_and_run(
     sessions.mgr.policy_delivery_ack = None;
     sessions.mgr.policy_inventory_complete = false;
     sessions.mgr.policy_agent = Some(policy);
+    for msg in sessions.mgr.lifecycle_connected(lifecycle_v1) {
+        send(&mut tx, &msg).await?;
+    }
     health.set_connected(true);
     // #128: the control plane is back, so the sessions held across the outage are
     // safe. Disarmed HERE rather than at the top of the reconnect loop: doing it
@@ -3296,6 +3312,10 @@ type HomeSourceRetire = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 struct SessionManager {
     /// This manager's owner id on compatibility-tool mount holds (`compat_tools`).
     hold_owner: u64,
+    /// This connection's control plane echoed `session_lifecycle_v1` (#1763).
+    lifecycle_v1: bool,
+    /// `session_lifecycle` snapshots a control message produced, sent after its reply.
+    lifecycle_out: Vec<AgentMsg>,
     /// Assigned but not yet started. Aged out by the heartbeat sweep — see
     /// [`PENDING_ASSIGNMENT_TTL`].
     pending: HashMap<String, PendingAssignment>,
@@ -3565,6 +3585,8 @@ struct RunningHandle {
     compat_tools: Vec<String>,
     /// Set once the runner thread has returned, for a fresh build that must wait for it.
     exited: Arc<AtomicBool>,
+    /// The `session_lifecycle` snapshot (#1763).
+    lifecycle: crate::session::lifecycle::Tracker,
 }
 
 impl RunningHandle {
@@ -3743,6 +3765,8 @@ impl SessionManager {
         let deployment_baseline = runtime_settings.clone();
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
+            lifecycle_v1: false,
+            lifecycle_out: Vec::new(),
             pending: HashMap::new(),
             failed_rebuilds: Default::default(),
             running: HashMap::new(),
@@ -4005,6 +4029,139 @@ impl SessionManager {
             .filter(|(_, h)| h.live())
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// `session_swap_app` minus its `swap_id` bookkeeping: the ack.
+    fn swap_app(&mut self, id: String, session_id: &str, app: AppSpec, in_place: bool) -> AgentMsg {
+        let session_id = session_id.to_string();
+        if self.home_cleanup.as_ref().is_some_and(|ledger| {
+            ledger.state(&session_id).is_some() || !ledger.has_record(&session_id)
+        }) {
+            return ack(id, false, Some("session id is not active".to_string()));
+        }
+        // A rejected swap is a no-op: ack{ok:false} and the session keeps its
+        // previous app. Unlike assign/start, a rejected swap never fails the
+        // session (agent-api.md).
+        let container = match app_to_container(app, &self.mount_policy()) {
+            Ok(c) => c,
+            Err(error) => {
+                warn!(
+                    token = "session-swap-rejected",
+                    "session {session_id} swap rejected: {error:#}"
+                );
+                return ack(id, false, Some(error.to_string()));
+            }
+        };
+        match self.running.get_mut(&session_id).filter(|h| h.live()) {
+            Some(h) if h.swapping => {
+                warn!(
+                    token = "session-swap-busy",
+                    "session {session_id} swap rejected: a swap is already running"
+                );
+                ack(id, false, Some("a swap is already running".to_string()))
+            }
+            Some(h) => {
+                // #175: refs accumulate and are only removed at teardown, so a
+                // swapped-away home just waits to become reapable — the reaper
+                // can never take a home this session swapped into.
+                let new_refs: Vec<String> = container
+                    .as_ref()
+                    .map(|c| {
+                        c.mounts
+                            .iter()
+                            .filter_map(|m| gc::ref_of_mount(m))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for r in &new_refs {
+                    if !h.home_refs.contains(r) {
+                        h.home_refs.push(r.clone());
+                    }
+                }
+                let swap_region_env = region_env(container.as_ref());
+                match h.swap.send(SwapRequest {
+                    container,
+                    in_place,
+                }) {
+                    Ok(()) => {
+                        h.swapping = true;
+                        h.swap_region_env = Some(swap_region_env);
+                        if let Ok(mut g) = self.live_refs.lock() {
+                            for r in &new_refs {
+                                g.insert(r.clone());
+                            }
+                        }
+                        info!("session {session_id} swap accepted");
+                        ack(id, true, None)
+                    }
+                    Err(_) => ack(
+                        id,
+                        false,
+                        Some(format!("session {session_id} runner is gone")),
+                    ),
+                }
+            }
+            None => ack(
+                id,
+                false,
+                Some(format!("session {session_id} is not running")),
+            ),
+        }
+    }
+
+    /// The session's snapshot when it changed and the control plane takes it (#1763).
+    fn lifecycle_msg(&mut self, session_id: &str) -> Option<AgentMsg> {
+        if !self.lifecycle_v1 {
+            return None;
+        }
+        let h = self.running.get_mut(session_id).filter(|h| h.live())?;
+        let (swap_id, facts) = h.lifecycle.take()?;
+        Some(AgentMsg::SessionLifecycle {
+            session_id: session_id.to_string(),
+            swap_id,
+            facts,
+        })
+    }
+
+    fn queue_lifecycle(&mut self, session_id: &str) {
+        if let Some(msg) = self.lifecycle_msg(session_id) {
+            self.lifecycle_out.push(msg);
+        }
+    }
+
+    /// A new connection: whether it takes snapshots, and for each live session its last swap
+    /// resolution (the send may have died with the old connection; the control plane takes a
+    /// repeat as a no-op) then its snapshot.
+    fn lifecycle_connected(&mut self, echoed: bool) -> Vec<AgentMsg> {
+        self.lifecycle_v1 = echoed;
+        self.lifecycle_out.clear();
+        if !echoed {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.running_ids() {
+            let Some(h) = self.running.get_mut(&id) else {
+                continue;
+            };
+            h.lifecycle.resend();
+            if let Some((detail, swap_id)) = h.lifecycle.last_resolution().cloned() {
+                out.push(AgentMsg::SessionState {
+                    session_id: id.clone(),
+                    state: "running".to_string(),
+                    detail: Some(detail),
+                    error: None,
+                    reason_code: None,
+                    app_log_tail: None,
+                    home_seed: None,
+                    runtime_held: None,
+                    launch_progress: None,
+                    swap_id: Some(swap_id),
+                    end_reason: None,
+                });
+            }
+            out.extend(self.lifecycle_msg(&id));
+        }
+        out
     }
 
     /// A completed swap's container now holds the runtime's Region and Input values.
@@ -4432,6 +4589,7 @@ impl SessionManager {
                     let exited_flag = exited.clone();
                     let runtime_stream = cfg.stream.clone();
                     let built = (cfg.stream.width, cfg.stream.height, cfg.stream.fps);
+                    let app_boot_timeout = cfg.app_boot_timeout;
                     let runtime_region_env = region_env(cfg.container.as_ref());
                     let runtime_compat_tools = cfg
                         .container
@@ -4620,6 +4778,7 @@ impl SessionManager {
                             exited,
                             built,
                             restreaming: None,
+                            lifecycle: crate::session::lifecycle::Tracker::new(app_boot_timeout),
                         },
                     );
                     self.health.set_sessions(self.running.len());
@@ -4739,84 +4898,19 @@ impl SessionManager {
                 session_id,
                 app,
                 in_place,
+                swap_id,
             } => {
-                if self.home_cleanup.as_ref().is_some_and(|ledger| {
-                    ledger.state(&session_id).is_some() || !ledger.has_record(&session_id)
-                }) {
-                    return Some(ack(id, false, Some("session id is not active".to_string())));
+                let reply = self.swap_app(id, &session_id, app, in_place);
+                let refused = matches!(&reply, AgentMsg::Ack { ok: false, .. });
+                if let Some(h) = self.running.get_mut(&session_id).filter(|h| h.live()) {
+                    if refused {
+                        h.lifecycle.swap_rejected();
+                    } else {
+                        h.lifecycle.swap_received(swap_id.clone());
+                    }
                 }
-                // A rejected swap is a no-op: ack{ok:false} and the session keeps its
-                // previous app. Unlike assign/start, a rejected swap never fails the
-                // session (agent-api.md).
-                let container = match app_to_container(app, &self.mount_policy()) {
-                    Ok(c) => c,
-                    Err(error) => {
-                        warn!(
-                            token = "session-swap-rejected",
-                            "session {session_id} swap rejected: {error:#}"
-                        );
-                        return Some(ack(id, false, Some(error.to_string())));
-                    }
-                };
-                match self.running.get_mut(&session_id).filter(|h| h.live()) {
-                    Some(h) if h.swapping => {
-                        warn!(
-                            token = "session-swap-busy",
-                            "session {session_id} swap rejected: a swap is already running"
-                        );
-                        Some(ack(
-                            id,
-                            false,
-                            Some("a swap is already running".to_string()),
-                        ))
-                    }
-                    Some(h) => {
-                        // #175: refs accumulate and are only removed at teardown, so a
-                        // swapped-away home just waits to become reapable — the reaper
-                        // can never take a home this session swapped into.
-                        let new_refs: Vec<String> = container
-                            .as_ref()
-                            .map(|c| {
-                                c.mounts
-                                    .iter()
-                                    .filter_map(|m| gc::ref_of_mount(m))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for r in &new_refs {
-                            if !h.home_refs.contains(r) {
-                                h.home_refs.push(r.clone());
-                            }
-                        }
-                        let swap_region_env = region_env(container.as_ref());
-                        match h.swap.send(SwapRequest {
-                            container,
-                            in_place,
-                        }) {
-                            Ok(()) => {
-                                h.swapping = true;
-                                h.swap_region_env = Some(swap_region_env);
-                                if let Ok(mut g) = self.live_refs.lock() {
-                                    for r in &new_refs {
-                                        g.insert(r.clone());
-                                    }
-                                }
-                                info!("session {session_id} swap accepted");
-                                Some(ack(id, true, None))
-                            }
-                            Err(_) => Some(ack(
-                                id,
-                                false,
-                                Some(format!("session {session_id} runner is gone")),
-                            )),
-                        }
-                    }
-                    None => Some(ack(
-                        id,
-                        false,
-                        Some(format!("session {session_id} is not running")),
-                    )),
-                }
+                self.queue_lifecycle(&session_id);
+                Some(reply)
             }
             ControlMsg::SessionDisplayUpdate {
                 id,
@@ -5433,6 +5527,8 @@ impl SessionManager {
                 home_seed: None,
                 runtime_held: None,
                 launch_progress: None,
+                swap_id: None,
+                end_reason: None,
             });
         }
         self.health.set_sessions(self.running.len());
@@ -5857,6 +5953,7 @@ impl SessionManager {
         );
         self.labels
             .insert(h.runtime_id.clone(), session_id.to_string());
+        h.lifecycle = crate::session::lifecycle::Tracker::new(cfg.app_boot_timeout);
         self.running.insert(session_id.to_string(), h);
         self.health.set_sessions(self.running.len());
         self.note_session_count();
@@ -5870,6 +5967,40 @@ impl SessionManager {
         if let Some(release) = self.held_report(session_id, &event) {
             return release.into_iter().collect();
         }
+        let mut swap_echo = None;
+        if let Some(h) = self.running.get_mut(session_id) {
+            swap_echo = h.lifecycle.pending_swap().cloned();
+            h.lifecycle.observe(&event);
+        }
+        // Amendment 108: a failed or ending report the in-flight swap caused carries its id.
+        let swap_caused = matches!(
+            &event,
+            SessionEvent::Failed(_)
+                | SessionEvent::AppFailed { .. }
+                | SessionEvent::StoppingWith(_)
+                | SessionEvent::Stopped {
+                    detail: Some(_),
+                    ..
+                }
+        );
+        let mut out = self.relay_event(session_id, event, swap_echo.clone());
+        if swap_caused {
+            for msg in &mut out {
+                if let AgentMsg::SessionState { swap_id, .. } = msg {
+                    swap_id.clone_from(&swap_echo);
+                }
+            }
+        }
+        out.extend(self.lifecycle_msg(session_id));
+        out
+    }
+
+    fn relay_event(
+        &mut self,
+        session_id: &str,
+        event: SessionEvent,
+        swap_echo: Option<String>,
+    ) -> Vec<AgentMsg> {
         let now_ms = || {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -5921,6 +6052,31 @@ impl SessionManager {
                 .prove_home_terminal(session_id, other)
                 .into_iter()
                 .collect(),
+            SessionEvent::NeedsUser(_)
+            | SessionEvent::LaunchState(_)
+            | SessionEvent::Revealed(_)
+            | SessionEvent::Budgets { .. } => Vec::new(),
+            swap @ (SessionEvent::Swapping
+            | SessionEvent::SwapDone
+            | SessionEvent::SwapRolledBack(_)) => {
+                let resolves = !matches!(swap, SessionEvent::Swapping);
+                let mut msg = self.on_event(session_id, swap);
+                if let AgentMsg::SessionState {
+                    swap_id, detail, ..
+                } = &mut msg
+                {
+                    if let (true, Some(id), Some(detail), Some(h)) = (
+                        resolves,
+                        &swap_echo,
+                        detail.as_ref(),
+                        self.running.get_mut(session_id),
+                    ) {
+                        h.lifecycle.resolved(detail.clone(), id.clone());
+                    }
+                    *swap_id = swap_echo;
+                }
+                vec![msg]
+            }
             other => vec![self.on_event(session_id, other)],
         }
     }
@@ -6072,6 +6228,7 @@ impl SessionManager {
 
     /// Map a runner lifecycle event onto a session_state message.
     fn on_event(&mut self, session_id: &str, event: SessionEvent) -> AgentMsg {
+        let end_reason = crate::session::lifecycle::end_reason(&event);
         // Handled ahead of the generic mapping so `reason_code`/`app_log_tail` need not
         // be threaded through every other arm as `None`.
         if let SessionEvent::AppFailed {
@@ -6093,6 +6250,8 @@ impl SessionManager {
                 home_seed: None,
                 runtime_held: None,
                 launch_progress: None,
+                swap_id: None,
+                end_reason,
             };
         }
         let home_seed = if let SessionEvent::HomeSeed(outcome) = &event {
@@ -6152,7 +6311,9 @@ impl SessionManager {
             SessionEvent::NotDisplaying(why) => {
                 ("running", Some(format!("not displaying: {why}")), None)
             }
-            SessionEvent::Stopping => ("stopping", Some("tearing down".to_string()), None),
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) => {
+                ("stopping", Some("tearing down".to_string()), None)
+            }
             SessionEvent::StoppingWith(why) => ("stopping", Some(why.to_string()), None),
             // A clean stop never carries an `error_message`. `detail` carries a reason
             // on a peer disconnect, recorded as `state_detail`, so operators see why it
@@ -6200,6 +6361,10 @@ impl SessionManager {
                 unreachable!("reliable-lane trace events are handled in the event loop")
             }
             SessionEvent::AppFailed { .. } => unreachable!("handled above"),
+            SessionEvent::NeedsUser(_)
+            | SessionEvent::LaunchState(_)
+            | SessionEvent::Revealed(_)
+            | SessionEvent::Budgets { .. } => unreachable!("snapshot-only events end in relay"),
         };
         AgentMsg::SessionState {
             session_id: session_id.to_string(),
@@ -6211,6 +6376,8 @@ impl SessionManager {
             home_seed,
             runtime_held,
             launch_progress,
+            swap_id: None,
+            end_reason,
         }
     }
 }
@@ -6337,8 +6504,12 @@ const RECOVERED_SESSION_ERROR: &str = "the node agent restarted while this sessi
 /// The terminal report for a session found live in the previous agent process's ledger.
 fn recovered_terminal(session_id: &str) -> AgentMsg {
     let mut msg = qualified_home_terminal(session_id, crate::home_cleanup::TerminalKind::Failed);
-    if let AgentMsg::SessionState { error, .. } = &mut msg {
+    if let AgentMsg::SessionState {
+        error, end_reason, ..
+    } = &mut msg
+    {
         *error = Some(RECOVERED_SESSION_ERROR.to_string());
+        *end_reason = Some("agent_restarted");
     }
     msg
 }
@@ -6357,6 +6528,8 @@ fn qualified_home_terminal(
         home_seed: None,
         runtime_held: None,
         launch_progress: None,
+        swap_id: None,
+        end_reason: None,
     }
 }
 
@@ -7050,6 +7223,9 @@ where
         send_fresh_capacity(sink, mgr).await?;
     }
     send(sink, &reply).await?;
+    for msg in std::mem::take(&mut mgr.lifecycle_out) {
+        send(sink, &msg).await?;
+    }
     // A typed apply can withdraw probe-proven codecs (`zerocopy`); the control
     // plane must not keep routing on the old set.
     if typed_applied {
@@ -10190,6 +10366,7 @@ mod tests {
                 built: (1920, 1080, 60),
                 restreaming: None,
                 exited: Arc::new(AtomicBool::new(false)),
+                lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
             stop,
         )
@@ -10254,6 +10431,7 @@ mod tests {
                 built: (1920, 1080, 60),
                 restreaming: None,
                 exited: Arc::new(AtomicBool::new(false)),
+                lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
             display_rx,
         )
@@ -11356,6 +11534,7 @@ mod tests {
                 built: (1920, 1080, 60),
                 restreaming: None,
                 exited: Arc::new(AtomicBool::new(false)),
+                lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
             capture_rx,
         )
@@ -12352,6 +12531,7 @@ mod tests {
                 session_id: "p0".into(),
                 app: AppSpec::default(),
                 in_place: true,
+                swap_id: None,
             },
             &warm.evt_tx,
             &diagnostic_sender(),
@@ -12816,6 +12996,7 @@ mod tests {
                 session_id: "p1".into(),
                 app: AppSpec::default(),
                 in_place: true,
+                swap_id: None,
             },
             &warm.evt_tx,
             &diagnostic_sender(),
@@ -13630,6 +13811,7 @@ mod tests {
                 session_id: "p0".into(),
                 app,
                 in_place: false,
+                swap_id: None,
             };
             assert!(acked(mgr.handle_control(
                 ctrl,
@@ -13671,6 +13853,7 @@ mod tests {
             session_id: "p0".into(),
             app,
             in_place: false,
+            swap_id: None,
         };
         assert!(acked(mgr.handle_control(
             ctrl,
@@ -13685,6 +13868,146 @@ mod tests {
             want
         });
         assert_eq!(recorded["TZ"], "v-TZ");
+    }
+
+    fn lifecycle_swap(mgr: &mut SessionManager, warm: &Warm, swap_id: &str) -> AgentMsg {
+        let ctrl = ControlMsg::SessionSwapApp {
+            id: "swap".into(),
+            session_id: "p0".into(),
+            app: AppSpec {
+                image: "steam".into(),
+                ..Default::default()
+            },
+            in_place: false,
+            swap_id: Some(swap_id.into()),
+        };
+        mgr.handle_control(ctrl, &warm.evt_tx, &diagnostic_sender())
+            .unwrap()
+    }
+
+    fn lifecycles(msgs: &[AgentMsg]) -> Vec<serde_json::Value> {
+        msgs.iter()
+            .filter(|m| matches!(m, AgentMsg::SessionLifecycle { .. }))
+            .map(|m| serde_json::to_value(m).unwrap())
+            .collect()
+    }
+
+    /// #1763: an older control plane (no echo) is sent no `session_lifecycle`.
+    #[test]
+    fn no_session_lifecycle_without_the_capability_echo() {
+        let (mut mgr, warm) = warm_manager();
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        assert!(mgr.lifecycle_connected(false).is_empty());
+        let mut out = mgr.relay("p0", SessionEvent::AppBooting);
+        out.extend(mgr.relay("p0", SessionEvent::AppPresented));
+        lifecycle_swap(&mut mgr, &warm, "s1");
+        out.extend(mgr.relay("p0", SessionEvent::SwapDone));
+        assert!(lifecycles(&out).is_empty());
+        assert!(mgr.lifecycle_out.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let register = register_message(
+            &test_cfg(path.to_str().unwrap(), Some("enrollment-token")),
+            false,
+            Vec::new(),
+            &crate::buildinfo::InstallFacts::default(),
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(register).unwrap()["session_lifecycle_v1"],
+            true
+        );
+    }
+
+    /// Amendment 108: with the echo, every change sends the whole snapshot, the swap reports
+    /// carry the `swap_id`, a rollback or refusal reverts the stamp, and a new registration
+    /// replays the last swap resolution before the snapshot.
+    #[test]
+    fn session_lifecycle_follows_launch_and_swaps_when_echoed() {
+        let (mut mgr, warm) = warm_manager();
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        let first = lifecycles(&mgr.lifecycle_connected(true));
+        assert_eq!(
+            first.len(),
+            1,
+            "a new registration gets every live snapshot"
+        );
+        assert_eq!(first[0]["swap_id"], serde_json::Value::Null);
+        assert_eq!(first[0]["revealed"], false);
+
+        let out = mgr.relay("p0", SessionEvent::AppBooting);
+        assert!(
+            matches!(out[0], AgentMsg::SessionState { .. }),
+            "state first"
+        );
+        mgr.relay("p0", SessionEvent::Revealed("first frame"));
+        let l = lifecycles(&mgr.relay("p0", SessionEvent::AppPresented));
+        assert_eq!(
+            (l[0]["revealed"].as_bool(), l[0]["reveal_reason"].as_str()),
+            (Some(true), Some("app_drawn"))
+        );
+        assert!(lifecycles(&mgr.relay("p0", SessionEvent::AppPresented)).is_empty());
+
+        assert!(acked(Some(lifecycle_swap(&mut mgr, &warm, "s1"))));
+        let queued = lifecycles(&std::mem::take(&mut mgr.lifecycle_out));
+        assert_eq!(queued[0]["swap_id"], "s1");
+        assert_eq!(
+            queued[0]["revealed"], false,
+            "nothing of the outgoing app under s1"
+        );
+        let out = as_wire(mgr.relay("p0", SessionEvent::Swapping));
+        assert_eq!(out[0]["swap_id"], "s1");
+        mgr.relay("p0", SessionEvent::AppBooting);
+        mgr.relay("p0", SessionEvent::AppPresented);
+        let out = as_wire(mgr.relay("p0", SessionEvent::SwapDone));
+        assert_eq!(out[0]["detail"], "swap complete");
+        assert_eq!(out[0]["swap_id"], "s1");
+        assert_eq!(
+            (out[1]["swap_id"].as_str(), out[1]["revealed"].as_bool()),
+            (Some("s1"), Some(true))
+        );
+
+        let replay = as_wire(mgr.lifecycle_connected(true));
+        assert_eq!(replay[0]["type"], "session_state");
+        assert_eq!(
+            (replay[0]["detail"].as_str(), replay[0]["swap_id"].as_str()),
+            (Some("swap complete"), Some("s1"))
+        );
+        assert_eq!(
+            (replay[1]["type"].as_str(), replay[1]["swap_id"].as_str()),
+            (Some("session_lifecycle"), Some("s1"))
+        );
+
+        lifecycle_swap(&mut mgr, &warm, "s2");
+        mgr.lifecycle_out.clear();
+        mgr.relay("p0", SessionEvent::Swapping);
+        let out = as_wire(mgr.relay("p0", SessionEvent::SwapRolledBack("x".into())));
+        assert_eq!(out[0]["swap_id"], "s2", "the resolution carries its swap");
+        assert_eq!(
+            out[1]["swap_id"], "s1",
+            "the snapshot reverts to the committed swap"
+        );
+        assert_eq!(out[1]["revealed"], true);
+
+        // A swap refused as busy resends, stamped with the last committed swap.
+        mgr.running.get_mut("p0").unwrap().swapping = true;
+        assert!(!acked(Some(lifecycle_swap(&mut mgr, &warm, "s3"))));
+        let resent = lifecycles(&std::mem::take(&mut mgr.lifecycle_out));
+        assert_eq!(resent.len(), 1);
+        assert_eq!(resent[0]["swap_id"], "s1");
+
+        let out = as_wire(mgr.relay(
+            "p0",
+            SessionEvent::StoppingWith(crate::session::runner::GAME_EXITED_DETAIL),
+        ));
+        assert_eq!(out[0]["end_reason"], "game_exited");
     }
 
     #[test]
@@ -13716,6 +14039,7 @@ mod tests {
                     session_id: "p1".into(),
                     app: AppSpec::default(),
                     in_place: true,
+                    swap_id: None,
                 },
                 &warm.evt_tx,
                 &diagnostic_sender(),

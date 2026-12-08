@@ -72,7 +72,7 @@ fn is_sctp_association_error(message: &str) -> bool {
 /// `state_detail` for a session ended by [`is_sctp_association_error`]: terminal
 /// `stopped` with this detail and NO `error_message` (a peer disconnect, not an
 /// agent fault).
-const PEER_DISCONNECT_DETAIL: &str = "peer disconnected: WebRTC data channel closed";
+pub(crate) const PEER_DISCONNECT_DETAIL: &str = "peer disconnected: WebRTC data channel closed";
 
 /// `stopped` detail for a Steam game the player quit (#726): the browser returns to the
 /// library. The text is matched by the web client; `control-api.md` specifies it.
@@ -456,6 +456,21 @@ pub enum SessionEvent {
     /// `session_state{running, detail:"app presented"}`; the launch-loading-screen reveal
     /// signal. Latched: at most once per generation, after `AppBooting`.
     AppPresented,
+    /// Steam's helper changed what it needs from the user while the app boots. Feeds the
+    /// `session_lifecycle` snapshot only; no `session_state` goes out for it.
+    NeedsUser(Option<super::launch_helper::NeedsUser>),
+    /// The helper's launch state changed while the app boots; snapshot only, like `NeedsUser`.
+    LaunchState(Option<super::launch_helper::LaunchState>),
+    /// Why the `AppPresented` that follows shows the stream (`AppBootStep::Present`,
+    /// `swap_reveal`); snapshot only.
+    Revealed(&'static str),
+    /// This generation's app-boot watchdog and reveal cap (`None` is off); snapshot only.
+    Budgets {
+        app_boot: Option<Duration>,
+        reveal_cap: Option<Duration>,
+    },
+    /// `Stopping` the runner started itself, with the amendment 108 `end_reason`.
+    StoppingFor(&'static str),
 }
 
 fn serialized_property(element: &gst::Element, name: &str) -> Option<String> {
@@ -2145,6 +2160,11 @@ pub(crate) fn stop_for_game_exit(
 /// is starting, not idle. The caller measures `running_for` from the app-presented instant
 /// (falling back to `running_since` for an appless session) and pairs this with a bounded
 /// boot watchdog, so deferring here cannot make a session unkillable.
+/// Every idle-reap failure reason starts with this; `lifecycle::end_reason` keys on it.
+pub(crate) const IDLE_REAP_PREFIX: &str = "idle: ";
+const IDLE_NEVER_ESTABLISHED: &str = "idle: transport never established";
+const IDLE_TRANSPORT_LOST: &str = "idle: transport lost";
+
 fn idle_reap_reason(
     window: Duration,
     running_for: Duration,
@@ -2159,10 +2179,10 @@ fn idle_reap_reason(
         if booting {
             return None;
         }
-        return (running_for >= window).then_some("idle: transport never established");
+        return (running_for >= window).then_some(IDLE_NEVER_ESTABLISHED);
     }
     match unhealthy_for {
-        Some(d) if d >= window => Some("idle: transport lost"),
+        Some(d) if d >= window => Some(IDLE_TRANSPORT_LOST),
         _ => None,
     }
 }
@@ -3218,6 +3238,8 @@ pub fn run_blocking(
     let mut app_boot_budget = cfg.app_boot_timeout;
     let mut app_boot_started_at: Option<Instant> = None;
     let mut app_presented_at: Option<Instant> = None;
+    let mut needs_user_sent = None;
+    let mut launch_state_sent = None;
     // Takes `res` rather than capturing it: a swap may give the session its launch helper.
     let cap_for = |res: &SessionResources, budget: Option<Duration>| {
         res.launch().map(|_| {
@@ -3228,6 +3250,11 @@ pub fn run_blocking(
         })
     };
     let mut reveal_cap = cap_for(&res, app_boot_budget);
+    let budgets = |app_boot, reveal_cap| SessionEvent::Budgets {
+        app_boot,
+        reveal_cap,
+    };
+    emit(budgets(app_boot_budget, reveal_cap));
     let mut app_boot = AppBootGate::new(reveal_cap, app_boot_budget);
     // Amendment 39 (#759): what this runtime is now and what it is doing.
     let mut kind = cfg.kind;
@@ -3295,7 +3322,7 @@ pub fn run_blocking(
                 PEER_REJOIN_GRACE.as_secs()
             );
             report_switches(&transports, running, &emit);
-            emit(SessionEvent::Stopping);
+            emit(SessionEvent::StoppingFor("client_disconnected"));
             stop_source(&mut current_source, &transports, res.launch());
             super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
             transports.audio_pipeline.finish();
@@ -3453,6 +3480,7 @@ pub fn run_blocking(
             cfg.app_boot_timeout = req.app_boot_timeout;
             app_boot_budget = req.app_boot_timeout;
             reveal_cap = cap_for(&res, app_boot_budget);
+            emit(budgets(app_boot_budget, reveal_cap));
             current_app = req.container;
             follow_app(&mut current_source, &res, current_app.as_ref());
             tracing::info!(
@@ -3995,10 +4023,13 @@ pub fn run_blocking(
                     diagnostic_tx.clone(),
                 ));
                 reveal_cap = cap_for(&res, app_boot_budget);
+                emit(budgets(app_boot_budget, reveal_cap));
             }
             let next_app = req.container.clone();
             gen += 1;
             emit(SessionEvent::Swapping);
+            needs_user_sent = None;
+            launch_state_sent = None;
             if app_boot_started_at.is_some() && app_boot.end_for_swap() {
                 app_presented_at = Some(Instant::now());
                 tracing::info!(
@@ -4186,7 +4217,7 @@ pub fn run_blocking(
                     app_presented_at.is_some()
                 );
                 report_switches(&transports, running, &emit);
-                emit(SessionEvent::Stopping);
+                emit(SessionEvent::StoppingFor("idle_timeout"));
                 stop_source(&mut current_source, &transports, res.launch());
                 super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
                 transports.audio_pipeline.finish();
@@ -4307,6 +4338,14 @@ pub fn run_blocking(
                 if let Some(percent) = progress.next(Instant::now(), reports.shader_percent) {
                     emit(SessionEvent::LaunchProgress(percent));
                 }
+                if reports.needs_user != needs_user_sent {
+                    needs_user_sent = reports.needs_user;
+                    emit(SessionEvent::NeedsUser(needs_user_sent));
+                }
+                if reports.launch_state != launch_state_sent {
+                    launch_state_sent = reports.launch_state;
+                    emit(SessionEvent::LaunchState(launch_state_sent));
+                }
                 match app_boot.tick(Instant::now(), boot_started, commits, frames, reports) {
                     AppBootStep::Held => tracing::info!(
                         session_id = %session_id,
@@ -4318,6 +4357,7 @@ pub fn run_blocking(
                     AppBootStep::Present(reveal) => {
                         let elapsed = boot_started.elapsed();
                         app_presented_at = Some(Instant::now());
+                        emit(SessionEvent::Revealed(reveal));
                         emit(SessionEvent::AppPresented);
                         tracing::info!(
                             session_id = %session_id,
@@ -4865,6 +4905,8 @@ fn perform_swap(
     let started = Instant::now();
     let deadline = started + budget;
     let mut frames_at_first_commit: Option<u64> = None;
+    let mut needs_user_sent = None;
+    let mut launch_state_sent = None;
     // A Steam game the helper follows is held like a launch (#727): a new container's first
     // draw is Steam starting, so the switch screen stays up until the game is on screen.
     // This budget, not the reveal cap (90 s by default), is what ends a long hold. Any other
@@ -4909,6 +4951,14 @@ fn perform_swap(
                 .launch()
                 .map(super::launch_helper::LaunchSocket::reports)
                 .unwrap_or_default();
+            if reports.needs_user != needs_user_sent {
+                needs_user_sent = reports.needs_user;
+                emit(SessionEvent::NeedsUser(needs_user_sent));
+            }
+            if reports.launch_state != launch_state_sent {
+                launch_state_sent = reports.launch_state;
+                emit(SessionEvent::LaunchState(launch_state_sent));
+            }
             let step = gate.tick(Instant::now(), started, commits, frames, reports);
             if step == AppBootStep::Held {
                 tracing::info!(
@@ -4939,6 +4989,7 @@ fn perform_swap(
                 "swap: replacement app has presented its first frame"
             );
             if expects_app {
+                emit(SessionEvent::Revealed(reveal));
                 emit(SessionEvent::AppPresented);
             }
             break Ok(());
@@ -4978,6 +5029,7 @@ fn perform_swap(
                     session_id = %session_id,
                     "swap: Steam is still starting at the {budget:?} budget; switching to it"
                 );
+                emit(SessionEvent::Revealed("swap budget reached"));
                 emit(SessionEvent::AppPresented);
                 break Ok(());
             }

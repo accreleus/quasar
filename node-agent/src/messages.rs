@@ -149,6 +149,9 @@ pub enum AgentMsg {
         /// Amendment 56: the agent applies `session_assign.compat_tools`.
         #[serde(skip_serializing_if = "Option::is_none")]
         compat_tools_v1: Option<bool>,
+        /// Amendment 108: the agent sends `session_lifecycle` once the control plane echoes it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_lifecycle_v1: Option<bool>,
     },
     ConfigPolicyState {
         attempt_id: String,
@@ -275,6 +278,21 @@ pub enum AgentMsg {
         /// Amendment 39: Steam's shader progress, on `running` / `app booting` only.
         #[serde(skip_serializing_if = "Option::is_none")]
         launch_progress: Option<LaunchProgress>,
+        /// Amendment 108: on the reports a swap causes, its `swap_id`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        swap_id: Option<String>,
+        /// Amendment 108: why the session ends, where the agent knows; omitted on a `session_stop`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_reason: Option<&'static str>,
+    },
+    /// Amendment 108: the session's lifecycle facts, whole, stamped with the last `swap_id`
+    /// received (`null` before any swap). Sent only to a control plane that echoed
+    /// `session_lifecycle_v1`.
+    SessionLifecycle {
+        session_id: String,
+        swap_id: Option<String>,
+        #[serde(flatten)]
+        facts: crate::session::lifecycle::Facts,
     },
     /// P1-7 signaling relay: wrap a Phase 0 inner message (offer/ice/…) for the
     /// control-plane relay, which unwraps and forwards it to the browser.
@@ -1128,6 +1146,9 @@ pub enum ControlMsg {
         connection_incarnation: Option<String>,
         #[serde(default)]
         config_policy_groups: Option<Vec<String>>,
+        /// Amendment 108: the echo of `register.session_lifecycle_v1`.
+        #[serde(default)]
+        session_lifecycle_v1: Option<bool>,
     },
     /// Reserve + prepare a placed session (P1-6).
     SessionAssign {
@@ -1196,6 +1217,9 @@ pub enum ControlMsg {
         /// Amendment 39: switch games inside the running Steam when the agent can.
         #[serde(default)]
         in_place: bool,
+        /// Amendment 108: minted by the control plane at acceptance; echoed on the reports.
+        #[serde(default)]
+        swap_id: Option<String>,
     },
     /// Change a running session's compositor-side `wl_output` mode and/or
     /// `preferred_scale` without touching the encode/stream path. Partial: an
@@ -1920,6 +1944,8 @@ mod tests {
             home_seed: None,
             runtime_held: None,
             launch_progress: None,
+            swap_id: None,
+            end_reason: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         let obj = json.as_object().unwrap();
@@ -1944,6 +1970,8 @@ mod tests {
             }),
             runtime_held: None,
             launch_progress: None,
+            swap_id: None,
+            end_reason: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(
@@ -1964,6 +1992,8 @@ mod tests {
             home_seed: None,
             runtime_held: None,
             launch_progress: None,
+            swap_id: None,
+            end_reason: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["reason_code"], "app_exited_early");
@@ -2219,6 +2249,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"], serde_json::json!([]));
@@ -2256,6 +2287,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         for key in [
@@ -2301,6 +2333,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(
@@ -2345,6 +2378,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"][0]["image_id"], "steam");
@@ -2800,6 +2834,8 @@ mod tests {
                 home_seed: None,
                 runtime_held,
                 launch_progress,
+                swap_id: None,
+                end_reason: None,
             })
             .unwrap()
         };
