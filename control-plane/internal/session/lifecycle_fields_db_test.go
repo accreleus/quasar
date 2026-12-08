@@ -226,10 +226,13 @@ func TestLifecycleSnapshotFence(t *testing.T) {
 	if coord.life.dropped.Load() != dropped+1 {
 		t.Fatal("cross-host snapshot accepted")
 	}
-	// A reconnect makes the stored snapshot stale until the agent resends.
+	// A reconnect makes the stored snapshot stale until the agent resends, but the
+	// generation's reveal latch is kept (#1773).
 	coord.AgentReconnected(ctx, s.hostID)
-	if got := served(t, h, sess.ID); got.ReadyToReveal || string(got.NeedsUser) != "null" {
+	if got := served(t, h, sess.ID); string(got.NeedsUser) != "null" {
 		t.Fatalf("previous connection's snapshot served: %+v", got)
+	} else if !got.ReadyToReveal || *got.LaunchPhase != "ready" {
+		t.Fatalf("generation reveal latch lost on reconnect: %+v", got)
 	}
 }
 
