@@ -90,6 +90,11 @@ func compressible(contentType string) bool {
 		contentType = contentType[:i]
 	}
 	contentType = strings.ToLower(strings.TrimSpace(contentType))
+	// An event stream must never be compressed: gzip holds each event until its
+	// block fills, and the stream is a sequence of small flushes.
+	if contentType == "text/event-stream" {
+		return false
+	}
 	for _, p := range compressibleTypes {
 		if strings.HasPrefix(contentType, p) {
 			return true
@@ -315,3 +320,18 @@ func (c *compressWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (c *compressWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
+// FlushError is Flush that reports a failure, for http.ResponseController.
+func (c *compressWriter) FlushError() error {
+	if !c.decided {
+		if err := c.decide(); err != nil {
+			return err
+		}
+	}
+	if c.gz != nil {
+		if err := c.gz.Flush(); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(c.ResponseWriter).Flush()
+}

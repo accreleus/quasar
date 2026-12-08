@@ -87,6 +87,8 @@ type Coordinator struct {
 	display *displayState
 	// life orders lifecycle reads against process-local changes (lifecycle.go).
 	life *lifecycleLock
+	// events wakes the session event streams (events.go).
+	events *eventHub
 
 	// homes is the P5-02 storage seam; nil means no provider, and managed-home
 	// launches then fail loudly (WithHomeProvider).
@@ -155,6 +157,7 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 	})
 	c.display = newDisplayState()
 	c.life = newLifecycleLock()
+	c.events = newEventHub(c.store, c.log)
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()
 	return c
@@ -165,6 +168,7 @@ func (c *Coordinator) Close() {
 	if c.cancel != nil {
 		c.cancel()
 	}
+	c.events.Close()
 }
 
 // forgetTerminalSession drops per-session in-memory state from every registered

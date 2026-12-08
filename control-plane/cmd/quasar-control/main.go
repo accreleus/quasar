@@ -247,12 +247,15 @@ func run() error {
 		log.Info("http→https redirect enabled", "redirect_port", cfg.TLSRedirectPort)
 	}
 	srv := newServer(cfg.ListenAddr, httpx.WarnUnlistedProxy(httpHandler, log, cfg.TrustedProxies))
+	// Event streams never end on their own; Shutdown would wait them out.
+	srv.RegisterOnShutdown(svc.coordinator.CloseEventStreams)
 
 	// Optional HTTPS listener (#376): the same handler over TLS so the browser
 	// gets a secure context. Fatal on misconfiguration when QUASAR_TLS != off.
 	var tlsSrv *http.Server
 	if cfg.TLSEnabled() {
 		tlsSrv = newServer(cfg.TLSAddr, handler)
+		tlsSrv.RegisterOnShutdown(svc.coordinator.CloseEventStreams)
 		// The certificate comes from a callback, not a file pair — the indirection
 		// that lets POST /v1/admin/tls/certificate take effect without a restart
 		// (§S6d): the next handshake picks up the swapped pointer, no rebind.

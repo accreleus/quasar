@@ -7,7 +7,7 @@
 // below reads) — their setters are returned raw for that hook to call
 // directly.
 import { shaderPercent as shaderPercentOf } from "./launchProgress";
-import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { getSession } from "../../api/library";
 import type { Session } from "../../api/types";
 import { reportBestEffortFailure } from "../../lib/reportBestEffortFailure";
@@ -15,6 +15,7 @@ import { healthBanner, type HealthBanner } from "./streamHealth";
 import { accessRevokedFailure, gameExitedFailure, launchFailureFromSession, settleFailure, showsAfterReveal, type LaunchFailure } from "./sessionFailure";
 import { createRevisionGate, isHostLost, serverLaunch, type ServerLaunch } from "./sessionLifecycle";
 import { LEGACY_REVEAL_MAX_MS, legacyLaunch } from "./legacyLifecycle";
+import { watchSessionEvents } from "./sessionEvents";
 
 export interface SessionStatus {
   /** Set to true when a host-offline reap is detected (state=failed, state_detail=host_lost). */
@@ -87,6 +88,10 @@ export function useSessionStatus(
   const [serverReveals, setServerReveals] = useState(false);
   // One gate for every read this hook applies (lifetime: one session id).
   const [newEnough] = useState(createRevisionGate);
+  // The event stream feeds the same appliers as the polls below, which skip
+  // their ticks while it is live (sessionEvents.ts).
+  const streamLive = useRef(false);
+  const appliers = useRef<{ health?: (s: Session) => void; launch?: (s: Session) => void }>({});
   // Steam's shader progress while the app boots (amendment 39): a display hint,
   // never a state input. Null whenever the read does not carry a known step.
   const [shaderPercent, setShaderPercent] = useState<number | null>(null);
@@ -172,78 +177,84 @@ export function useSessionStatus(
     let issued = 0;
     let applied = 0;
     const poll = async () => {
+      if (streamLive.current) return;
       const seq = ++issued;
       try {
         const { session } = await getSession(authToken, sessionId);
         if (cancelled || !newEnough(session)) return;
-        if (seq > applied) {
-          applied = seq;
-          setPolledAppId(session.app_id);
-        }
-        if (isHostLost(session)) {
-          setHostLost(true);
-          return;
-        }
-        const revoked = accessRevokedFailure(session);
-        if (revoked) noteFailure(revoked);
-        const exited = gameExitedFailure(session);
-        if (exited) noteFailure(exited);
-        notePlacement(session as Session);
-        // #484 §3.2: suppress the non-critical banners while the app hasn't
-        // presented — healthBanner() itself decides which kinds that covers.
-        setHealth(healthBanner(session as Session, appPresented));
-        setStartedAt(session.started_at);
-        // Stream WxH ceiling for `PATCH /v1/sessions/{id}/display` validation.
-        // Read from `session.stream` (contract: "always the truth"), not the
-        // router-state tier string (absent on a resumed/deep-linked session).
-        //
-        // Guarded and LAST in the tick: an unexpectedly absent block must not
-        // silently take the health banner and elapsed timer down with it.
-        const s = session.stream as
-          | {
-              width?: number;
-              height?: number;
-              external_width?: number;
-              external_height?: number;
-              rungs?: [number, number][];
-              external_resize_supported?: boolean;
-              external_owner?: "auto" | "pinned";
-              render_width?: number;
-              render_height?: number;
-              ui_scale?: number;
-            }
-          | undefined;
-        if (s?.width && s.height) setPolledStreamSize({ w: s.width, h: s.height });
-        if (s?.rungs) setStreamRungs(s.rungs);
-        if (s?.external_resize_supported != null) {
-          setExternalResizeSupported(s.external_resize_supported);
-        }
-        // Set only on presence (not sticky-reset): absence means either "back
-        // at launch" or "control plane forgot after restart" (§D5) — keep the
-        // last-acked value rather than flapping the control under the user.
-        if (s?.external_width && s.external_height) {
-          setExternalSize({ w: s.external_width, h: s.external_height });
-        }
-        // Amendment 84 (#996): the live render size and UI scale, which a second
-        // tab (or a takeover) reads instead of assuming the launch size. Same
-        // presence rule as externalSize: absent means the control plane does not
-        // know, so the last known value stands rather than flapping the control
-        // back to its default.
-        if (s?.render_width && s.render_height) setPolledRenderSize({ w: s.render_width, h: s.render_height });
-        if (s?.ui_scale != null) setPolledUiScale(s.ui_scale);
-        // Unconditional: absent = "no known owner", so the drawer must stop
-        // rendering the "Auto ·" chip immediately.
-        setExternalOwner(s?.external_owner);
+        apply(session, seq);
       } catch (err) {
         // best-effort; banner just won't update this tick
         reportBestEffortFailure("silent-debug", "session: health poll", err);
       }
     };
+    const apply = (session: Session, seq: number) => {
+      if (seq > applied) {
+        applied = seq;
+        setPolledAppId(session.app_id);
+      }
+      if (isHostLost(session)) {
+        setHostLost(true);
+        return;
+      }
+      const revoked = accessRevokedFailure(session);
+      if (revoked) noteFailure(revoked);
+      const exited = gameExitedFailure(session);
+      if (exited) noteFailure(exited);
+      notePlacement(session as Session);
+      // #484 §3.2: suppress the non-critical banners while the app hasn't
+      // presented — healthBanner() itself decides which kinds that covers.
+      setHealth(healthBanner(session as Session, appPresented));
+      setStartedAt(session.started_at);
+      // Stream WxH ceiling for `PATCH /v1/sessions/{id}/display` validation.
+      // Read from `session.stream` (contract: "always the truth"), not the
+      // router-state tier string (absent on a resumed/deep-linked session).
+      //
+      // Guarded and LAST in the tick: an unexpectedly absent block must not
+      // silently take the health banner and elapsed timer down with it.
+      const s = session.stream as
+        | {
+            width?: number;
+            height?: number;
+            external_width?: number;
+            external_height?: number;
+            rungs?: [number, number][];
+            external_resize_supported?: boolean;
+            external_owner?: "auto" | "pinned";
+            render_width?: number;
+            render_height?: number;
+            ui_scale?: number;
+          }
+        | undefined;
+      if (s?.width && s.height) setPolledStreamSize({ w: s.width, h: s.height });
+      if (s?.rungs) setStreamRungs(s.rungs);
+      if (s?.external_resize_supported != null) {
+        setExternalResizeSupported(s.external_resize_supported);
+      }
+      // Set only on presence (not sticky-reset): absence means either "back
+      // at launch" or "control plane forgot after restart" (§D5) — keep the
+      // last-acked value rather than flapping the control under the user.
+      if (s?.external_width && s.external_height) {
+        setExternalSize({ w: s.external_width, h: s.external_height });
+      }
+      // Amendment 84 (#996): the live render size and UI scale, which a second
+      // tab (or a takeover) reads instead of assuming the launch size. Same
+      // presence rule as externalSize: absent means the control plane does not
+      // know, so the last known value stands rather than flapping the control
+      // back to its default.
+      if (s?.render_width && s.render_height) setPolledRenderSize({ w: s.render_width, h: s.render_height });
+      if (s?.ui_scale != null) setPolledUiScale(s.ui_scale);
+      // Unconditional: absent = "no known owner", so the drawer must stop
+      // rendering the "Auto ·" chip immediately.
+      setExternalOwner(s?.external_owner);
+    };
+    appliers.current.health = (session) => apply(session, ++issued);
     void poll();
     const t = setInterval(() => void poll(), 5000);
     return () => {
       cancelled = true;
       clearInterval(t);
+      appliers.current.health = undefined;
     };
   }, [authToken, sessionId, appPresented, noteFailure, newEnough]);
 
@@ -253,42 +264,74 @@ export function useSessionStatus(
     if (!authToken || !sessionId || appPresented) return;
     let cancelled = false;
     const poll = async () => {
+      if (streamLive.current) return;
       try {
         const { session } = await getSession(authToken, sessionId);
         if (cancelled || !newEnough(session)) return;
-        // The control plane owns "this launch is over". Ask it, don't guess.
-        const verdict = launchFailureFromSession(session);
-        if (verdict) {
-          noteFailure(verdict);
-          return;
-        }
-        notePlacement(session);
-        setShaderPercent(shaderPercentOf(session));
-        const typed = serverLaunch(session);
-        setLaunch((prev) =>
-          prev?.phase === typed?.phase && prev?.stallMs === typed?.stallMs ? prev : typed,
-        );
-        if (typed) {
-          setServerReveals(true);
-          setLaunchDetail(null);
-          if (session.ready_to_reveal) setAppPresented(true);
-          return;
-        }
-        const legacy = legacyLaunch(session);
-        if (!legacy) return;
-        if (legacy.detail !== undefined) setLaunchDetail(legacy.detail);
-        if (legacy.presented) setAppPresented(true);
+        apply(session);
       } catch (err) {
         reportBestEffortFailure("silent-debug", "session: launch progress", err);
       }
     };
+    const apply = (session: Session) => {
+      // The control plane owns "this launch is over". Ask it, don't guess.
+      const verdict = launchFailureFromSession(session);
+      if (verdict) {
+        noteFailure(verdict);
+        return;
+      }
+      notePlacement(session);
+      setShaderPercent(shaderPercentOf(session));
+      const typed = serverLaunch(session);
+      setLaunch((prev) =>
+        prev?.phase === typed?.phase && prev?.stallMs === typed?.stallMs ? prev : typed,
+      );
+      if (typed) {
+        setServerReveals(true);
+        setLaunchDetail(null);
+        if (session.ready_to_reveal) setAppPresented(true);
+        return;
+      }
+      const legacy = legacyLaunch(session);
+      if (!legacy) return;
+      if (legacy.detail !== undefined) setLaunchDetail(legacy.detail);
+      if (legacy.presented) setAppPresented(true);
+    };
+    appliers.current.launch = apply;
     void poll();
     const timer = setInterval(() => void poll(), 1_000);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      appliers.current.launch = undefined;
     };
   }, [authToken, sessionId, appPresented, noteFailure, newEnough]);
+
+  // The event stream: same appliers, same revision gate. Polling resumes on its own
+  // whenever the stream is not live.
+  useEffect(() => {
+    if (!authToken || !sessionId) return;
+    let cancelled = false;
+    const take = (session: Session) => {
+      if (cancelled || !newEnough(session)) return;
+      appliers.current.health?.(session);
+      appliers.current.launch?.(session);
+    };
+    const stop = watchSessionEvents(authToken, sessionId, {
+      onSession: take,
+      onLive: (live) => {
+        streamLive.current = live;
+      },
+      onTerminal: () => {
+        // The row may already be gone: a 404 here is expected, not a failure.
+        getSession(authToken, sessionId).then(({ session }) => take(session), () => undefined);
+      },
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [authToken, sessionId, newEnough]);
 
   // Old-server path: bounds how long the loader waits for the reveal, armed from mount
   // until the app presents or a typed read shows the server holds that clock.

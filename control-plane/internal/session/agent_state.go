@@ -53,6 +53,11 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		c.log.Warn("ignoring unknown agent session state", "state", m.State, "session_id", m.SessionID)
 		return
 	}
+	if to.IsTerminal() {
+		// The terminal event waits for SetFailureDetail below (control-api.md §events).
+		c.events.holdTerminal(m.SessionID)
+		defer c.events.release(m.SessionID)
+	}
 	// A held runtime still mounts the home, so this `stopped` is no cleanup
 	// proof (agent-api.md §session_state, runtime_held): it parks the runtime or
 	// releases it, and a release keeps the claim and holds until the agent's
