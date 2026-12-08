@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -86,6 +87,39 @@ func TestStartReachesRunningBeforeTimeout(t *testing.T) {
 	got, _ := store.Get(ctx, res.Session.ID)
 	if got.State != StateRunning {
 		t.Fatalf("watchdog reaped a healthy running session: state=%s", got.State)
+	}
+	for _, ty := range disp.types() {
+		if ty == "stop" {
+			t.Fatal("watchdog sent session_stop to a running session")
+		}
+	}
+}
+
+// The watchdog's guard is checked under the row lock (#1761): a session that
+// reached running, or sits on another host, is not failed by it.
+func TestStillStartingOnGuardsTheWatchdogFail(t *testing.T) {
+	pool := testDB(t)
+	store := NewStore(pool)
+	s := seed(t, pool, 1)
+	ctx := context.Background()
+
+	sess, err := store.ScheduleAndCreate(ctx, launchParams(s))
+	if err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	reason := "start timed out"
+	other := "00000000-0000-0000-0000-000000000001"
+	if _, err := store.transition(ctx, sess.ID, "", stillStartingOn(other), StateFailed, nil, &reason, nil, nil); !errors.Is(err, errSessionMoved) {
+		t.Fatalf("fail on another host: %v, want errSessionMoved", err)
+	}
+	if _, err := store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil, nil); err != nil {
+		t.Fatalf("→ running: %v", err)
+	}
+	if _, err := store.transition(ctx, sess.ID, "", stillStartingOn(s.hostID), StateFailed, nil, &reason, nil, nil); !errors.Is(err, errSessionMoved) {
+		t.Fatalf("fail after running: %v, want errSessionMoved", err)
+	}
+	if got, _ := store.Get(ctx, sess.ID); got.State != StateRunning {
+		t.Fatalf("state: got %s want running", got.State)
 	}
 }
 

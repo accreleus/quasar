@@ -35,6 +35,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- A session that reaches running just as its start timeout fires is no longer failed and torn down; the timeout now applies only while the session is still starting on its host. A failed session's failure code is saved in the same step as the failure, so a reader never sees the failure without it (#1761).
 - **WebTransport falls back to WebRTC when frames are lost in 3 of the last 10 seconds while packets arrive 15 ms or more out of order (was 3 of 5 seconds at any reordering) (#1446).** The 15 ms is the 99th percentile of how late a reordered packet arrives, measured before the retransmission budget caps it. A second of lost frames still counts when the last measurement in those 10 seconds was 15 ms or more and too few packets arrived late to measure again. In the lab, Chrome discarded about 1 in 50 packets at a 10 ms spread, and the picture fell to 640x360.
 - The phone sign-in screen no longer says a pairing "was started in another session" when it simply expired and was cleaned up; it now says the pairing is no longer available (#1753, amendment 107).
 - Parent row deletion and token cleanup can use indexes for all three device-pairing foreign keys (#1753).

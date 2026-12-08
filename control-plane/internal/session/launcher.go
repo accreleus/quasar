@@ -1270,10 +1270,9 @@ func (c *Coordinator) endUnsentStopOnHost(sessionID string, hostID *string) {
 // work and wedged. Failing it releases its reservation in the same transaction
 // (schema.md invariant #2), and the stop tells the agent to tear down what it
 // did bring up so no container is orphaned. A session that reached running or a
-// terminal state is left untouched.
+// terminal state is left untouched, and gets no stop.
 //
-// The wait selects on c.ctx so shutdown cancels it without reaping. The
-// terminal-state re-check after the timer is the guard for the happy path.
+// The wait selects on c.ctx so shutdown cancels it without reaping.
 func (c *Coordinator) watchStartToRunning(sessionID, hostID string) {
 	timer := time.NewTimer(c.startToRunningTimeout)
 	defer timer.Stop()
@@ -1283,16 +1282,11 @@ func (c *Coordinator) watchStartToRunning(sessionID, hostID string) {
 	case <-timer.C:
 	}
 
-	sess, err := c.store.Get(c.ctx, sessionID)
-	if err != nil {
-		return // gone already; nothing to reap
+	// The state check runs under the row lock: a running report racing the timer must win.
+	if !c.failSessionIf(sessionID, stillStartingOn(hostID), fmt.Sprintf(
+		"start timed out: agent acked start but never reported running within %s", c.startToRunningTimeout), nil) {
+		return
 	}
-	if sess.State != StateAssigned && sess.State != StateStarting {
-		return // reached running, or already terminal/stopping — healthy
-	}
-
-	c.failSession(sessionID, fmt.Sprintf(
-		"start timed out: agent acked start but never reported running within %s", c.startToRunningTimeout))
 
 	// Best-effort teardown so the agent does not leak a half-built session; the
 	// host-disconnect reaper is the backstop if the agent is already gone.

@@ -116,7 +116,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		errMsg = m.Error
 	}
 
-	sess, err := c.store.TransitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg)
+	sess, err := c.store.TransitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode)
 	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Warn("agent reported illegal transition", "session_id", m.SessionID, "to", to, "err", err)
 		return
@@ -139,11 +139,10 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		c.noteStopRequested(sess.ID)
 	}
 
-	// Failure classification and log tail, as a separate update outside the
-	// lifecycle transaction: the transition must commit (releasing the GPU
-	// reservation) whether or not this evidence lands, and threading a hundred
-	// lines of app log through it would sit inside the row lock the scheduler
-	// contends on.
+	// failure_code committed with the transition; the log tail is a separate
+	// update so a hundred lines of app log never sit inside the row lock the
+	// scheduler contends on. The code is repeated here (idempotent) to cover a
+	// same-state `failed` report, which the transition records no code for.
 	//
 	// Guarded on the POST-transition state, never on what the agent reported:
 	// Transition coerces a `failed` report on an already-`stopping` row to
@@ -157,7 +156,6 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// Keyed on the POST-transition state for the same reason the block above is:
 	// a `failed` report on an already-`stopping` row is coerced to `stopped`, and
 	// auditing what the agent said would call an operator stop an app crash.
-	// m.ReasonCode, not sess.FailureCode — SetFailureDetail lands after the read.
 	if sess.State == StateFailed {
 		c.recordSessionFailed(ctx, sess, "agent", m.ReasonCode, "")
 	}

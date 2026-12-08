@@ -109,7 +109,7 @@ func TestStopReasonReadsBackForARevokeOnly(t *testing.T) {
 		t.Errorf("owner's own stop: state %s, stop_reason %v; want stopping, null", state, reason)
 	}
 
-	if _, err := store.TransitionFromHost(ctx, byRoute, s.hostID, StateStopped, strptr("pipeline stopped"), nil); err != nil {
+	if _, err := store.TransitionFromHost(ctx, byRoute, s.hostID, StateStopped, strptr("pipeline stopped"), nil, nil); err != nil {
 		t.Fatalf("agent's stopped report: %v", err)
 	}
 	if state, reason := read(byRoute); state != "stopped" || reason != StopReasonEntitlementRevoked {
