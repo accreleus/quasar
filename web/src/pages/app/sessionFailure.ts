@@ -1,7 +1,7 @@
 // Launch-failure verdicts for the connection loader (UX assessment §2.2/§3.2).
 //
-// Pure mapping from the authoritative session record (SessionPage polls
-// `GET /v1/sessions/{id}` once/sec during launch) to loader copy — replaces a
+// Pure mapping from the authoritative session record (`end_reason` / `failure_code`
+// from the poll; legacyLifecycle.ts for a server without them) to loader copy — replaces a
 // loader that had no terminal state, deliberately not a second client-side
 // notion of "failed".
 //
@@ -10,6 +10,8 @@
 
 import type { Session } from "../../api/types";
 import { failurePresentation } from "../../components/SessionFailureDetail";
+import { legacyAppNeverPresented, legacyGameExited, legacyVideoRefused } from "./legacyLifecycle";
+import { isHostLost, isTyped } from "./sessionLifecycle";
 
 export type LaunchFailureKind =
   /** The control plane says the session failed. */
@@ -41,14 +43,14 @@ export interface LaunchFailure {
   logTail?: string | null;
 }
 
-/** Optional: a control plane older than amendment 24 does not send it. */
-type StopReasonInput = Partial<Pick<Session, "stop_reason">>;
+/** All optional: an older control plane sends none of them. */
+type EndInput = Partial<Pick<Session, "stop_reason" | "end_reason" | "revision">>;
 
 type SessionVerdictInput = Pick<
   Session,
   "state" | "state_detail" | "error_message" | "failure_code" | "app_log_tail"
 > &
-  StopReasonInput;
+  EndInput;
 
 // #484 §3.3: boot-watchdog failure (QUASAR_APP_BOOT_TIMEOUT_SECS expiry)
 // arrives the same way app_exited_early (§S5) does — structured
@@ -60,29 +62,6 @@ const FAILURE_CODE_GENERIC_MESSAGE: Partial<Record<string, string>> = {
     "The app produced no video within the boot time limit. Nothing is running, so it is safe to launch again.",
 };
 
-/** The agent's `stopped` detail for a quit Steam game (node-agent `GAME_EXITED_DETAIL`). */
-const GAME_EXITED_DETAIL = "game exited";
-
-// Defensive fallback ONLY, for a session whose reason arrives embedded in
-// error_message text instead of the structured fields above (e.g. a
-// mismatched agent/control-plane pair mid-rollout). Never the primary path.
-const APP_NEVER_PRESENTED_MARKER = "(app_never_presented)";
-// #565: the agent words a refused video m-line this way (node-agent
-// `remote_description_failure_reason`); the reason has no failure_code of its own.
-const VIDEO_REFUSED_MARKER = "cannot decode the negotiated codec";
-const APP_LOG_TAIL_DELIMITER = "--- app log tail ---\n";
-
-function splitAppNeverPresentedMessage(errorMessage: string): {
-  message: string;
-  logTail: string | null;
-} {
-  const idx = errorMessage.indexOf(APP_LOG_TAIL_DELIMITER);
-  const head = idx === -1 ? errorMessage : errorMessage.slice(0, idx);
-  const logTail = idx === -1 ? null : errorMessage.slice(idx + APP_LOG_TAIL_DELIMITER.length) || null;
-  const message = head.replace(APP_NEVER_PRESENTED_MARKER, "").trim();
-  return { message, logTail };
-}
-
 /**
  * Terminal verdict for a session that has not opened its input channel yet, or
  * `null` while the launch is still legitimately in flight
@@ -93,13 +72,12 @@ export function launchFailureFromSession(s: SessionVerdictInput): LaunchFailure 
   if (revoked) return revoked;
   if (s.state === "failed") {
     // SessionPage's own host-lost card owns this one.
-    if (s.state_detail === "host_lost") return null;
+    if (isHostLost(s)) return null;
 
     // §S5: a known failure_code gets an operator-language headline
     // (`failurePresentation`, components/SessionFailureDetail.tsx — the ONE
     // map, shared with admin/SessionDetail). Covers app_exited_early and
-    // (#484 §3.3) app_never_presented. Unknown code falls to the substring
-    // check, then the generic verdict.
+    // (#484 §3.3) app_never_presented.
     const headline = failurePresentation(s.failure_code);
     if (headline) {
       return {
@@ -114,19 +92,18 @@ export function launchFailureFromSession(s: SessionVerdictInput): LaunchFailure 
       };
     }
 
-    // Defensive fallback (see marker comment above) — not #484's primary path.
-    if (s.error_message?.includes(APP_NEVER_PRESENTED_MARKER)) {
-      const { message, logTail } = splitAppNeverPresentedMessage(s.error_message);
+    const never = legacyAppNeverPresented(s.error_message);
+    if (never) {
       return {
         kind: "failed",
         title: "The game never started",
-        message: message || FAILURE_CODE_GENERIC_MESSAGE.app_never_presented!,
+        message: never.message || FAILURE_CODE_GENERIC_MESSAGE.app_never_presented!,
         detail: s.state_detail ?? undefined,
-        logTail: logTail ?? s.app_log_tail,
+        logTail: never.logTail ?? s.app_log_tail,
       };
     }
 
-    if (s.error_message?.includes(VIDEO_REFUSED_MARKER)) {
+    if (s.failure_code === "answer_rejected" || (!s.failure_code && legacyVideoRefused(s.error_message))) {
       return {
         kind: "failed",
         title: "This browser cannot play the stream",
@@ -135,7 +112,7 @@ export function launchFailureFromSession(s: SessionVerdictInput): LaunchFailure 
           (/Firefox\//.test(navigator.userAgent)
             ? " In Firefox, turn on OpenH264 Video Codec under Add-ons and themes, Plugins."
             : ""),
-        detail: s.error_message,
+        detail: s.error_message ?? undefined,
       };
     }
 
@@ -188,11 +165,11 @@ export function takenOverFailure(): LaunchFailure {
 }
 
 /** #516 — the verdict for a session stopped because its owner lost access to
- * the app (`stop_reason`, control-api.md amendment 24); null for any other
- * end. The copy names no actor: the library sync revokes too, not only an
- * administrator. */
-export function accessRevokedFailure(s: StopReasonInput): LaunchFailure | null {
-  if (s.stop_reason !== "entitlement_revoked") return null;
+ * the app; null for any other end. The copy names no actor: the library sync
+ * revokes too, not only an administrator. */
+export function accessRevokedFailure(s: EndInput): LaunchFailure | null {
+  const reason = isTyped(s) ? s.end_reason : s.stop_reason;
+  if (reason !== "entitlement_revoked") return null;
   return {
     kind: "access_revoked",
     title: "Your access to this app was removed",
@@ -200,17 +177,17 @@ export function accessRevokedFailure(s: StopReasonInput): LaunchFailure | null {
   };
 }
 
-/** #726 — a normal end the player asked for by quitting the game (`control-api.md`
- * `state_detail` "game exited"); null for any other end. Not a failure and not a banner:
- * the page navigates to the library. The detail is advisory text, so this only picks where
- * the user lands, nothing depends on it for correctness. */
-export function gameExitedFailure(s: Pick<Session, "state" | "state_detail">): LaunchFailure | null {
-  // `stopping` too: the agent says why before the container stop finishes, and that is
-  // the row the browser's first poll after the stream drops usually reads.
-  if ((s.state !== "stopped" && s.state !== "stopping") || s.state_detail !== GAME_EXITED_DETAIL) {
-    return null;
-  }
-  return { kind: "game_exited", title: "Game closed", message: "The game was closed." };
+/** #726 — a normal end the player asked for by quitting the game; null for any other
+ * end. Not a failure and not a banner: the page navigates to the library. */
+export function gameExitedFailure(
+  s: Pick<Session, "state" | "state_detail"> & EndInput,
+): LaunchFailure | null {
+  // A newer server with an older agent records `other`; the agent's detail still says why.
+  const exited =
+    isTyped(s) && s.end_reason !== "other"
+      ? s.end_reason === "game_exited" && (s.state === "stopping" || s.state === "stopped")
+      : legacyGameExited(s);
+  return exited ? { kind: "game_exited", title: "Game closed", message: "The game was closed." } : null;
 }
 
 /** The kinds that have a banner once the loader is gone. */
@@ -227,6 +204,12 @@ export function isBannerVerdict(f: LaunchFailure): boolean {
  * keeps the reveal from beginning while one is held. */
 export function showsAfterReveal(f: LaunchFailure): boolean {
   return isBannerVerdict(f) || f.kind === "unreachable" || f.kind === "game_exited";
+}
+
+/** The loader's reveal gate: the channel is open and the app may be shown, with no held
+ * verdict the page could not state afterwards (#484 §3.2). */
+export function isRevealReady(channelOpen: boolean, appPresented: boolean, failure: LaunchFailure | null): boolean {
+  return channelOpen && appPresented && (!failure || showsAfterReveal(failure));
 }
 
 /** The one precedence rule for the page's sticky verdict: the browser's own

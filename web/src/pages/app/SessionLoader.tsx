@@ -18,6 +18,7 @@ import { AccretionVisual } from "./AccretionVisual";
 import { GlyphRail } from "./GlyphRail";
 import { useBootLine } from "./gettingReady";
 import { derivePhase, stallPhaseForStep } from "./loaderPhases";
+import type { ServerLaunch } from "./sessionLifecycle";
 import {
   resolveStall,
   statusPhase,
@@ -49,6 +50,8 @@ interface SessionLoaderProps {
   onExit: () => void;
   /** Test seam — overrides the per-phase stall budget. */
   stallMs?: number;
+  /** The typed launch phase and stall budget; null for a server without them. */
+  serverLaunch?: ServerLaunch | null;
   /** #482: host_id set server-side. Once true, no stall may claim nothing picked it up. */
   hostAssigned?: boolean;
   /** #482: control plane reports `state === "running"`. */
@@ -94,6 +97,7 @@ export function SessionLoader({
   inputOpen = false,
   takeoverRefused = null,
   notice,
+  serverLaunch = null,
 }: SessionLoaderProps) {
   const bootLine = useBootLine(appLaunchState === "starting", shaderPercent);
   const { step, word, verb } = derivePhase({
@@ -162,7 +166,8 @@ export function SessionLoader({
   // so it keeps the budget where it recognises the phase; the step supplies the
   // one it cannot, which is how far the transport actually got.
   const fromStatus = statusPhase(statusMsg);
-  const launchPhase: LaunchPhase = fromStatus === "host" ? stallPhaseForStep(step) : fromStatus;
+  const launchPhase: LaunchPhase =
+    serverLaunch?.phase ?? (fromStatus === "host" ? stallPhaseForStep(step) : fromStatus);
 
   const phaseStartRef = useRef(Date.now());
   const transportStartRef = useRef<number | null>(sessionRunning ? Date.now() : null);
@@ -215,6 +220,7 @@ export function SessionLoader({
           sessionRunning,
           iceState,
           transport,
+          serverStallMs: serverLaunch?.stallMs,
           phaseElapsedMs: now - phaseStartRef.current,
           transportElapsedMs:
             transportStartRef.current === null ? 0 : now - transportStartRef.current,

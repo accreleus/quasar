@@ -440,3 +440,66 @@ describe("useSwapTransition", () => {
     expect(getSession.mock.calls.length).toBe(callsBeforeUnmount);
   });
 });
+
+describe("useSwapTransition with the typed lifecycle fields", () => {
+  const typed = (revision: number, outcome: string, ready: boolean, swap_id = "w2") => ({
+    session: {
+      id: "s1",
+      app_id: outcome === "completed" ? "a2" : "a1",
+      state: "running",
+      // Never read on this path.
+      state_detail: "swap complete",
+      error_message: null,
+      launch_progress: null,
+      revision,
+      launch_phase: ready ? "ready" : "booting",
+      ready_to_reveal: ready,
+      last_swap: { swap_id, target_app_id: "a2", outcome, generation: 2 },
+      budgets: { start_timeout_s: 90, swap_ready_timeout_s: 120, app_boot_timeout_s: null, reveal_cap_s: null },
+    },
+  });
+  const tick = (ms = 1_000) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  const start = () => {
+    const onCommitted = vi.fn();
+    const hook = renderHook(() => useSwapTransition({ authToken: "t", sessionId: "s1", onCommitted, onToast: vi.fn() }));
+    act(() => hook.result.current.startSwap({ id: "a2", name: "Purple App" }));
+    return { ...hook, onCommitted };
+  };
+
+  it("commits on its own swap_id, holds until ready_to_reveal, ignores an older revision", async () => {
+    getSession.mockResolvedValue(typed(4, "completed", true, "w1"));
+    const { result, onCommitted } = start();
+    act(() => result.current.acceptSwap("w2"));
+    await tick();
+    expect(result.current.transition?.phase).toBe("switching"); // the previous swap's outcome
+
+    getSession.mockResolvedValue(typed(6, "completed", false));
+    await tick();
+    expect(onCommitted).toHaveBeenCalledWith("a2", "Purple App");
+    expect(result.current.transition?.phase).toBe("booting");
+
+    getSession.mockResolvedValue(typed(5, "completed", true));
+    await tick();
+    expect(result.current.transition?.phase).toBe("booting"); // stale
+
+    // Past the legacy 180 s hold: the server owns this clock now.
+    getSession.mockResolvedValue(typed(6, "completed", false));
+    await tick(200_000);
+    expect(result.current.transition?.phase).toBe("booting");
+
+    getSession.mockResolvedValue(typed(7, "completed", true));
+    await tick();
+    expect(result.current.transition).toBeNull();
+    expect(onCommitted).toHaveBeenCalledTimes(1);
+  });
+
+  it("times out on the server's swap budget, not the legacy 110 s", async () => {
+    getSession.mockResolvedValue(typed(4, "in_progress", true));
+    const { result } = start();
+    act(() => result.current.acceptSwap("w2"));
+    await tick(115_000);
+    expect(result.current.transition?.phase).toBe("switching");
+    await tick(6_000);
+    expect(result.current.transition?.phase).toBe("timeout");
+  });
+});

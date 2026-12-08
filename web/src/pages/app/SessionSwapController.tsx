@@ -54,7 +54,7 @@ export function SessionSwapController({
   onScreenChange,
   children,
 }: SessionSwapControllerProps) {
-  const { transition, startSwap, rejectSwap } = useSwapTransition({
+  const { transition, startSwap, acceptSwap, rejectSwap } = useSwapTransition({
     authToken,
     sessionId,
     onCommitted,
@@ -88,6 +88,7 @@ export function SessionSwapController({
           onSwapStart?.();
           startSwap(target);
         }}
+        onSwapAccepted={acceptSwap}
         onSwapRejected={rejectSwap}
       />
     ) : null;

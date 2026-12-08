@@ -34,6 +34,8 @@ export interface GamesPaneProps {
   onSwapStart: (target: { id: string; name: string }) => void;
   /** Fired only if the swap REQUEST was rejected (ownership/entitlement/
    *  host-mismatch, network failure) — terminal immediately, nothing to poll. */
+  /** The accepted swap's `swap_id`; null from a server without one. */
+  onSwapAccepted: (swapId: string | null) => void;
   onSwapRejected: (message: string) => void;
 }
 
@@ -58,6 +60,7 @@ export function GamesPane({
   currentAppId,
   swapPending,
   onSwapStart,
+  onSwapAccepted,
   onSwapRejected,
 }: GamesPaneProps) {
   const { token } = useAuth();
@@ -115,9 +118,9 @@ export function GamesPane({
     // Held from here, not the response — see the file header and useSwapTransition.
     onSwapStart({ id: app.id, name: app.name });
     try {
-      await swapSession(token, sessionId, app.id);
-      // Accepted: state_detail is now "swapping"; the owner's poll watches for
-      // the real outcome.
+      const accepted = await swapSession(token, sessionId, app.id);
+      // The owner's poll watches for the real outcome.
+      onSwapAccepted(accepted?.session.last_swap?.swap_id ?? null);
     } catch (e: unknown) {
       onSwapRejected(explain(e));
     }

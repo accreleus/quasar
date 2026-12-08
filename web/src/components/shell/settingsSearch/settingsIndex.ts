@@ -106,7 +106,7 @@ export const ACCOUNT_SETTINGS: readonly SettingEntry[] = [
   overlaySwitch("mic", "Microphone", "mic voice talk mute audio"),
   overlaySwitch("fullscreen", "Fullscreen", "full screen"),
   overlaySwitch("capture", "Capture input", "mouse lock pointer keyboard capture"),
-  overlaySwitch("exit", "Exit session", "quit leave end stop"),
+  overlaySwitch("exit", "End session", "quit leave exit stop"),
   {
     id: "acct-overlay-position", label: "Overlay position", where: "Overlay", icon: "overlay", to: `${A}/overlay`,
     keywords: "hud strip move top bottom left right edge where dock",
