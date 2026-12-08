@@ -170,6 +170,7 @@ export function useSessionStatus(
   // AS10-06: 5s poll for computed stream health. Server computes, client only
   // displays and lets the user choose.
   useEffect(() => {
+    const slots = appliers.current;
     if (!authToken || !sessionId) return;
     let cancelled = false;
     // The interval does not wait for a slow answer: an answer older than one already
@@ -248,19 +249,20 @@ export function useSessionStatus(
       // rendering the "Auto ·" chip immediately.
       setExternalOwner(s?.external_owner);
     };
-    appliers.current.health = (session) => apply(session, ++issued);
+    slots.health = (session) => apply(session, ++issued);
     void poll();
     const t = setInterval(() => void poll(), 5000);
     return () => {
       cancelled = true;
       clearInterval(t);
-      appliers.current.health = undefined;
+      slots.health = undefined;
     };
-  }, [authToken, sessionId, appPresented, noteFailure, newEnough]);
+  }, [authToken, sessionId, appPresented, noteFailure, notePlacement, newEnough]);
 
   // Polls quickly during launch. Gated on `appPresented`, not the channel opening:
   // transport is up 30-50s before a cold app draws anything (#484 §3.2).
   useEffect(() => {
+    const slots = appliers.current;
     if (!authToken || !sessionId || appPresented) return;
     let cancelled = false;
     const poll = async () => {
@@ -297,15 +299,15 @@ export function useSessionStatus(
       if (legacy.detail !== undefined) setLaunchDetail(legacy.detail);
       if (legacy.presented) setAppPresented(true);
     };
-    appliers.current.launch = apply;
+    slots.launch = apply;
     void poll();
     const timer = setInterval(() => void poll(), 1_000);
     return () => {
       cancelled = true;
       clearInterval(timer);
-      appliers.current.launch = undefined;
+      slots.launch = undefined;
     };
-  }, [authToken, sessionId, appPresented, noteFailure, newEnough]);
+  }, [authToken, sessionId, appPresented, noteFailure, notePlacement, newEnough]);
 
   // The event stream: same appliers, same revision gate. Polling resumes on its own
   // whenever the stream is not live.
