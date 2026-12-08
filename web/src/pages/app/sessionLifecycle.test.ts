@@ -51,6 +51,15 @@ describe("end states from the typed fields", () => {
     );
   });
 
+  it("reads the app's own exit as the game closing, unless it exited before any video (#1772)", () => {
+    expect(gameExitedFailure(ended({ state: "failed", end_reason: "app_exited", failure_code: null }))?.kind).toBe(
+      "game_exited",
+    );
+    expect(
+      gameExitedFailure(ended({ state: "failed", end_reason: "app_exited", failure_code: "app_exited_early" })),
+    ).toBeNull();
+  });
+
   it("still reads an older agent's game exit behind a newer server's `other`", () => {
     expect(gameExitedFailure(ended({ end_reason: "other", state_detail: "game exited" }))?.kind).toBe("game_exited");
   });
