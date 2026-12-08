@@ -546,6 +546,9 @@ pub struct ControlInputs {
     /// Seconds of HSTS on the HTTPS listener (`QUASAR_HSTS_MAX_AGE`); needs recipe revision 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hsts_max_age: Option<String>,
+    /// The `/play` off switch (`QUASAR_PLAY_DOCUMENT`); needs recipe revision 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_document: Option<String>,
     pub database: DatabaseInputs,
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -728,7 +731,8 @@ impl Book {
             // Revision 3 (#543): the recipe carries the healthcheck, which Podman drops
             // from an OCI image.
             // Revision 4 (#874): `QUASAR_HSTS_MAX_AGE` is an input.
-            Role::ControlPlane => Some(1..=4),
+            // Revision 5 (#1768): `QUASAR_PLAY_DOCUMENT` is an input.
+            Role::ControlPlane => Some(1..=5),
             // The Postgres image carries no recipe label: its revision is this actor's own
             // (`control::POSTGRES_REVISION`).
             Role::Postgres => Some(1..=1),

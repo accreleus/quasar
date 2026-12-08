@@ -372,7 +372,8 @@ stack or manager definition that re-creates it.
   recorded in machine state at the first install and change with `quasar-recovery reconfigure`, a
   verified replacement with the same images and new inputs. The role, node name, database and
   images are fixed at install. On a combined or control-only machine it also changes the
-  control plane's inputs (the public host, TLS names, trusted proxies, HSTS, ports), re-creating the
+  control plane's inputs (the public host, TLS names, trusted proxies, HSTS, the `/play` off switch
+  `QUASAR_PLAY_DOCUMENT`, ports), re-creating the
   control plane first. Naming a reverse proxy, which sign-in through a proxy on the HTTP port
   needs (#604), is one: `docker exec -it quasar-recovery quasar-recovery reconfigure --yes
   QUASAR_TRUSTED_PROXIES=<proxy address>`. Turning on HSTS (opt-in, off by default) is another:

@@ -933,7 +933,7 @@ fn a_revision_the_book_does_not_carry_is_recipe_unsupported() {
         (Role::NodeAgent, 6),
         (Role::RecoveryActor, 2),
         (Role::ControlPlane, 0),
-        (Role::ControlPlane, 5),
+        (Role::ControlPlane, 6),
         (Role::Postgres, 2),
     ] {
         assert_eq!(
@@ -1078,6 +1078,7 @@ pub fn combined(database: DatabaseInputs) -> Inputs {
         machine_role: quasar_recovery::recipe::ControlRole::Combined,
         trusted_proxies: None,
         hsts_max_age: None,
+        play_document: None,
         http_port: 8080,
         tls_port: 8443,
         public_host: Some("quasar.example.invalid".into()),
@@ -1253,6 +1254,62 @@ fn the_combined_and_control_only_recipes_render_their_golden_specifications() {
         i.control.as_mut().unwrap().hsts_max_age = Some(ok.into());
         let spec = render(Role::ControlPlane, 4, &i, &cp, &control_secrets(true)).unwrap();
         assert_eq!(spec.env["QUASAR_HSTS_MAX_AGE"], ok);
+    }
+
+    // Revision 5 (#1768): QUASAR_PLAY_DOCUMENT, empty unless the operator set it.
+    let mut play = hsts.clone();
+    play.control.as_mut().unwrap().play_document = Some("0".into());
+    let spec = render(Role::ControlPlane, 5, &play, &cp, &control_secrets(true)).unwrap();
+    check("control-plane-r5-combined-play-off.json", &spec);
+    assert_eq!(spec.env["QUASAR_PLAY_DOCUMENT"], "false");
+    let spec = render(
+        Role::ControlPlane,
+        5,
+        &control_only,
+        &cp,
+        &control_secrets(false),
+    )
+    .unwrap();
+    check("control-plane-r5-control-only-external.json", &spec);
+    assert_eq!(spec.env["QUASAR_PLAY_DOCUMENT"], "");
+    // An older revision ignores it: a restore back to revision 4 renders what it did.
+    let older = render(Role::ControlPlane, 4, &play, &cp, &control_secrets(true)).unwrap();
+    assert_eq!(
+        older,
+        render(Role::ControlPlane, 4, &hsts, &cp, &control_secrets(true)).unwrap()
+    );
+    assert!(!older.env.contains_key("QUASAR_PLAY_DOCUMENT"));
+    // Go's strconv.ParseBool, and nothing else.
+    for (raw, rendered) in [
+        ("1", "true"),
+        ("t", "true"),
+        ("T", "true"),
+        ("TRUE", "true"),
+        ("true", "true"),
+        ("True", "true"),
+        ("0", "false"),
+        ("f", "false"),
+        ("F", "false"),
+        ("FALSE", "false"),
+        ("false", "false"),
+        ("False", "false"),
+        (" false ", "false"),
+    ] {
+        let mut i = play.clone();
+        i.control.as_mut().unwrap().play_document = Some(raw.into());
+        let spec = render(Role::ControlPlane, 5, &i, &cp, &control_secrets(true)).unwrap();
+        assert_eq!(spec.env["QUASAR_PLAY_DOCUMENT"], rendered, "{raw:?}");
+    }
+    for bad in ["", "off", "no", "yes", "tRue", "2"] {
+        let mut i = play.clone();
+        i.control.as_mut().unwrap().play_document = Some(bad.into());
+        assert!(
+            matches!(
+                render(Role::ControlPlane, 5, &i, &cp, &control_secrets(true)),
+                Err(RenderError::Invalid(_))
+            ),
+            "{bad:?}"
+        );
     }
 
     // Revision 1 has no fallback variables: an override, else the install-time image.
