@@ -1289,8 +1289,10 @@ fn a_peer_that_attaches_after_the_first_is_gone_gets_the_stream() {
 
 /// `restart_ice` from the peer the transport belongs to: media recovery, and an in-place
 /// signaling re-attach that had a retry in flight. Replacing the transport here would
-/// strand that peer's DTLS association. (An in-place re-attach with nothing in flight
-/// sends the agent nothing at all.)
+/// strand that peer's DTLS association: measured (#1775), a `webrtcbin` peer that keeps its
+/// peer connection gets no RTP and no input channel from the new transport, so a Failed ICE
+/// is not rebuilt host-side either. (An in-place re-attach with nothing in flight sends the
+/// agent nothing at all.)
 #[test]
 fn a_restart_from_the_same_peer_keeps_the_transport() {
     if !live_webrtc_available() {
