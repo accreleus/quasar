@@ -1,0 +1,118 @@
+package session
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/accreleus/quasar/control-plane/internal/agentws"
+)
+
+func TestDeriveTreatsAStaleSnapshotAsAbsent(t *testing.T) {
+	committed, pending := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	snap := func(stamp *string) json.RawMessage {
+		m := agentws.SessionLifecycleMsg{SwapID: stamp, Revealed: true, RevealReason: strptr("app_drawn")}
+		m.NeedsUser = &struct {
+			Reason string `json:"reason"`
+		}{"sign_in"}
+		b, _ := json.Marshal(agentSnapshot{SessionLifecycleMsg: m, Conn: "c1"})
+		return b
+	}
+	host := "h"
+	local := lifecycleLocal{AgentConn: "c1"}
+	s := Session{State: StateRunning, HostID: &host, SwapID: &committed, AgentLifecycle: snap(&pending)}
+	got := deriveLifecycle(s, local)
+	if got.ReadyToReveal || got.RevealReason != nil || string(got.NeedsUser) != "null" || *got.LaunchPhase != "booting" {
+		t.Fatalf("stale stamp served: %+v", got)
+	}
+	s.AgentLifecycle = snap(&committed)
+	if deriveLifecycle(s, lifecycleLocal{AgentConn: "c2"}).ReadyToReveal {
+		t.Fatal("snapshot from a previous connection served")
+	}
+	got = deriveLifecycle(s, local)
+	if !got.ReadyToReveal || *got.RevealReason != "app_drawn" || string(got.NeedsUser) != `{"reason":"sign_in"}` || *got.LaunchPhase != "ready" {
+		t.Fatalf("current stamp not served: %+v", got)
+	}
+	// Before any swap both stamps are null.
+	s.SwapID, s.AgentLifecycle = nil, snap(nil)
+	if !deriveLifecycle(s, local).ReadyToReveal {
+		t.Fatal("null stamp before any swap not served")
+	}
+}
+
+func TestDeriveRevealOnlyWhileRunning(t *testing.T) {
+	s := Session{State: StateStopping, RevealReason: strptr("legacy")}
+	if got := deriveLifecycle(s, lifecycleLocal{}); got.ReadyToReveal || got.LaunchPhase != nil {
+		t.Fatalf("stopping: %+v", got)
+	}
+	s.State = StateRunning
+	if got := deriveLifecycle(s, lifecycleLocal{}); !got.ReadyToReveal || *got.RevealReason != "legacy" {
+		t.Fatalf("latched running: %+v", got)
+	}
+}
+
+func TestDeriveEndReason(t *testing.T) {
+	for _, tc := range []struct {
+		s    Session
+		want *string
+	}{
+		{Session{State: StateRunning, EndReason: strptr(EndReasonHostLost)}, nil},
+		{Session{State: StateStopping, EndReason: strptr(EndReasonUserStopped)}, strptr(EndReasonUserStopped)},
+		{Session{State: StateStopped}, strptr(EndReasonOther)},
+		{Session{State: StateFailed}, strptr(EndReasonLaunchFailed)},
+	} {
+		got := deriveLifecycle(tc.s, lifecycleLocal{}).EndReason
+		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%s/%v: end_reason %v want %v", tc.s.State, deref(tc.s.EndReason), deref(got), deref(tc.want))
+		}
+	}
+	if got := agentEndReason(strptr("runtime_released")); *got != EndReasonOther {
+		t.Errorf("unknown agent end_reason folded to %s", *got)
+	}
+}
+
+func TestDerivePhasesAndReconnectable(t *testing.T) {
+	host := "h"
+	if p := deriveLifecycle(Session{State: StatePending}, lifecycleLocal{}).LaunchPhase; *p != "queued" {
+		t.Errorf("pending without host: %s", *p)
+	}
+	if p := deriveLifecycle(Session{State: StateStarting, HostID: &host}, lifecycleLocal{}).LaunchPhase; *p != "preparing" {
+		t.Errorf("starting: %s", *p)
+	}
+	if got := deriveLifecycle(Session{State: StateRunning, Kind: "parked", RevealReason: strptr("legacy")}, lifecycleLocal{}); got.LaunchPhase != nil || got.ReadyToReveal {
+		t.Errorf("parked: %+v", got)
+	}
+	got := deriveLifecycle(Session{State: StateRunning, HostID: &host, Transport: "webtransport"}, lifecycleLocal{AgentConn: "c"})
+	if !got.Reconnectable.Signaling || !got.Reconnectable.Transport {
+		t.Errorf("connected webtransport: %+v", got.Reconnectable)
+	}
+	if got := deriveLifecycle(Session{State: StateRunning, HostID: &host}, lifecycleLocal{}); got.Reconnectable.Signaling {
+		t.Errorf("agent away still reconnectable")
+	}
+}
+
+func TestDeriveTerminalInProgressSwapReadsOther(t *testing.T) {
+	s := Session{State: StateStopped, LastSwap: json.RawMessage(`{"swap_id":"x","outcome":"in_progress","generation":0}`)}
+	var ls map[string]any
+	_ = json.Unmarshal(deriveLifecycle(s, lifecycleLocal{}).LastSwap, &ls)
+	if ls["outcome"] != "other" {
+		t.Fatalf("outcome %v", ls["outcome"])
+	}
+}
+
+func TestSessionRespSerializesLifecycleFields(t *testing.T) {
+	b, err := json.Marshal(toSessionResp(Session{State: StateRunning, Revision: 7}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(b, &m)
+	for _, k := range []string{"revision", "launch_phase", "ready_to_reveal", "reveal_reason", "needs_user", "end_reason",
+		"reconnectable", "budgets", "generation", "last_swap", "stop_reason"} {
+		if _, ok := m[k]; !ok {
+			t.Errorf("%s not serialized", k)
+		}
+	}
+	if string(m["revision"]) != "7" {
+		t.Errorf("revision %s", m["revision"])
+	}
+}

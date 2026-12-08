@@ -28,6 +28,7 @@ type RegisterMsg struct {
 	ParkedSessionsV1      bool            `json:"parked_sessions_v1,omitempty"`
 	AdoptRestreamV1       bool            `json:"adopt_restream_v1,omitempty"` // amendment 59
 	CompatToolsV1         bool            `json:"compat_tools_v1,omitempty"`
+	SessionLifecycleV1    bool            `json:"session_lifecycle_v1,omitempty"` // #1760
 	ConfigPolicyVersions  map[string]int  `json:"config_policy_versions,omitempty"`
 	ConfigPolicyGroups    []string        `json:"config_policy_groups"`
 	Type                  string          `json:"type"`
@@ -93,6 +94,9 @@ type RegisteredMsg struct {
 	BootIncarnation       string    `json:"boot_incarnation,omitempty"`
 	ConnectionIncarnation string    `json:"connection_incarnation,omitempty"`
 	ConfigPolicyGroups    *[]string `json:"config_policy_groups,omitempty"`
+	// Echo of register.session_lifecycle_v1: the control plane reads the agent's
+	// session_lifecycle snapshots.
+	SessionLifecycleV1 bool `json:"session_lifecycle_v1,omitempty"`
 }
 
 type ConfigPolicyStateMsg struct {

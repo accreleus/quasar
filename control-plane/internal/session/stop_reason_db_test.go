@@ -122,7 +122,7 @@ func TestStopReasonReadsBackForARevokeOnly(t *testing.T) {
 
 	// The host is lost before the agent reports the teardown: the stop still ends
 	// the session `stopped`, and keeps its reason (amendment 24).
-	if _, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected"); err != nil {
+	if _, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected", EndReasonAgentRestarted); err != nil {
 		t.Fatalf("reap host: %v", err)
 	}
 	if state, reason := read(bySweep); state != "stopped" || reason != StopReasonEntitlementRevoked {

@@ -716,8 +716,8 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 		sharedHold = &HomeHoldDecision{Token: token, Created: created,
 			UserID: userID, AppID: p.SharedHomeAppID, SessionID: sessionID}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL WHERE id=$1::uuid`,
-		sessionID, swapDetailInProgress); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+` WHERE id=$1::uuid`,
+		sessionID, swapDetailInProgress, app.ID); err != nil {
 		return swapHomeGuard{}, fmt.Errorf("persist pending swap guard: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -687,7 +687,7 @@ func TestReapHostExceptRunning(t *testing.T) {
 	inflight, err := coord.Launch(ctx, s.userID, s.appID, StreamOverride{})
 	must(t, err)
 
-	reaped, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected")
+	reaped, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected", EndReasonAgentRestarted)
 	must(t, err)
 	if len(reaped) != 1 || reaped[0].ID != inflight.Session.ID {
 		t.Fatalf("reaped %v, want exactly the in-flight row %s", reaped, inflight.Session.ID)

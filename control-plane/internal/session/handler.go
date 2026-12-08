@@ -283,10 +283,11 @@ type sessionResp struct {
 	TransportReason         *string `json:"transport_reason"`
 	TransportFallbackReason *string `json:"transport_fallback_reason"`
 	// Always serialized, null before the stream plan wrote one. semantics: control-api.md §The session's pyrowave
-	PyroWave  *PyroWaveRecord `json:"pyrowave"`
-	CreatedAt time.Time       `json:"created_at"`
-	StartedAt *time.Time      `json:"started_at"`
-	EndedAt   *time.Time      `json:"ended_at"`
+	PyroWave *PyroWaveRecord `json:"pyrowave"`
+	lifecycleResp
+	CreatedAt time.Time  `json:"created_at"`
+	StartedAt *time.Time `json:"started_at"`
+	EndedAt   *time.Time `json:"ended_at"`
 }
 
 type signalingResp struct {
@@ -319,20 +320,42 @@ func (h *Handler) newSignalingResp(r *http.Request, token string, expiresAt time
 // toSessionResp serializes with NO external-resolution overlay, for paths with
 // no coordinator in hand; the HTTP handlers go through h.sessionResp.
 func toSessionResp(s Session) sessionResp {
-	return toSessionRespExt(s, externalState{}, false)
+	return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: defaultStartToRunningTimeout})
 }
 
-// sessionResp is toSessionResp with the coordinator's live external-resolution
-// cache folded in. A nil coordinator degrades to the plain form.
+// sessionResp is toSessionResp with the coordinator's process-local state (the
+// external-resolution cache, agent connectivity) folded in. A nil coordinator
+// degrades to the plain form. Its revision is exact only under readLifecycle
+// with s read inside it (lockedSession).
 func (h *Handler) sessionResp(s Session) sessionResp {
 	if h.coord == nil {
 		return toSessionResp(s)
 	}
 	st, ok := h.coord.ExternalState(s.ID)
-	return toSessionRespExt(s, st, ok)
+	return toSessionRespExt(s, st, ok, h.coord.lifecycleLocal(s))
 }
 
-func toSessionRespExt(s Session, ext externalState, haveExt bool) sessionResp {
+// lockedSessionResp reads the row and serializes it under readLifecycle, so the
+// revision it serves names exactly this envelope (#1760 rule 6).
+func (h *Handler) lockedSessionResp(ctx context.Context, id string) (Session, sessionResp, error) {
+	if h.coord == nil {
+		sess, err := h.store.Get(ctx, id)
+		return sess, toSessionResp(sess), err
+	}
+	var sess Session
+	var resp sessionResp
+	var err error
+	h.coord.readLifecycle(func() {
+		if sess, err = h.store.Get(ctx, id); err != nil {
+			return
+		}
+		sess = h.coord.latchRevealDeadline(ctx, sess)
+		resp = h.sessionResp(sess)
+	})
+	return sess, resp, err
+}
+
+func toSessionRespExt(s Session, ext externalState, haveExt bool, local lifecycleLocal) sessionResp {
 	stream := streamResp{
 		Width: s.Width, Height: s.Height, FPS: s.FPS,
 		BitrateKbps: s.BitrateKbps, H264Profile: s.H264Profile,
@@ -368,7 +391,7 @@ func toSessionRespExt(s Session, ext externalState, haveExt bool) sessionResp {
 			stream.UIScale = &scale
 		}
 	}
-	return sessionRespWithStream(s, stream)
+	return sessionRespWithStream(s, stream, local)
 }
 
 // rungPairs flattens the ladder to the wire's [[w,h], …] shape.
@@ -380,7 +403,7 @@ func rungPairs(rungs []profile.Rung) [][2]int32 {
 	return out
 }
 
-func sessionRespWithStream(s Session, stream streamResp) sessionResp {
+func sessionRespWithStream(s Session, stream streamResp, local lifecycleLocal) sessionResp {
 	return sessionResp{
 		ID:              s.ID,
 		UserID:          s.UserID,
@@ -408,6 +431,7 @@ func sessionRespWithStream(s Session, stream streamResp) sessionResp {
 
 		TransportFallbackReason: s.TransportFallbackReason,
 		PyroWave:                s.PyroWave,
+		lifecycleResp:           deriveLifecycle(s, local),
 		Stream:                  stream,
 		CreatedAt:               s.CreatedAt,
 		StartedAt:               s.StartedAt,
@@ -660,7 +684,7 @@ func (h *Handler) handleSteamWarm(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 	user, _ := auth.UserFromContext(r.Context())
-	sess, err := h.store.Get(r.Context(), r.PathValue("id"))
+	sess, resp, err := h.lockedSessionResp(r.Context(), r.PathValue("id"))
 	if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, sess, true)) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "session not found")
 		return
@@ -673,7 +697,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusForbidden, httpx.CodeForbidden, "not your session")
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"session": h.sessionResp(sess)})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"session": resp})
 }
 
 func (h *Handler) handleSignalingToken(w http.ResponseWriter, r *http.Request) {
@@ -801,14 +825,27 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		fmt.Sscanf(l, "%d", &limit)
 	}
 
-	sessions, next, err := h.store.ListByUser(r.Context(), user.ID, cursor, limit)
+	var items []sessionResp
+	var next string
+	var err error
+	list := func() {
+		var sessions []Session
+		if sessions, next, err = h.store.ListByUser(r.Context(), user.ID, cursor, limit); err != nil {
+			return
+		}
+		items = make([]sessionResp, 0, len(sessions))
+		for _, s := range sessions {
+			items = append(items, h.sessionResp(s))
+		}
+	}
+	if h.coord != nil {
+		h.coord.readLifecycle(list)
+	} else {
+		list()
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
 		return
-	}
-	items := make([]sessionResp, 0, len(sessions))
-	for _, s := range sessions {
-		items = append(items, h.sessionResp(s))
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }
@@ -839,7 +876,11 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wasTerminal := sess.State.IsTerminal()
-	sess, err = h.coord.Stop(stopCtx, id, stopReasonUserRequested)
+	endReason := EndReasonUserStopped
+	if user.ID != sess.UserID {
+		endReason = EndReasonAdminStopped
+	}
+	sess, err = h.coord.StopAs(stopCtx, id, stopReasonUserRequested, endReason)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return

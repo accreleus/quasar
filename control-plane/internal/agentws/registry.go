@@ -68,6 +68,7 @@ type conn struct {
 	terminalHomeCleanupV1     bool
 	parkedSessionsV1          bool
 	adoptRestreamV1           bool
+	sessionLifecycleV1        bool
 	compatToolsV1             bool
 	policyTyped               bool
 	consoleReports            atomic.Int32 // capacity reports carrying console_capabilities

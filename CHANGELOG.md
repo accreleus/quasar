@@ -25,7 +25,11 @@ own; the two do not move together, and that is deliberate.
 ## Unreleased
 
 ### Upgrading
-- **This release changes the database (migration 0122, indexes only), so there is no going back below it.** Once applied, an older control plane will not start against that database.
+- **This release changes the database (migrations 0122 and 0123), so there is no going back below it.** Once applied, an older control plane will not start against that database.
+- A control plane now holds a database-wide advisory lock for its whole life and waits up to 2 minutes for it at start, so two control planes can no longer run against one database; one that loses its lock exits (#1762).
+
+### Added
+- `GET /v1/sessions/{id}` serves typed lifecycle fields: `revision`, `launch_phase`, `ready_to_reveal` and `reveal_reason`, `needs_user`, `app_launch_state`, `end_reason`, `reconnectable`, `budgets`, `generation` and `last_swap` (#1762, contract accreleus/quasar-protocol#87). The control plane opens the reveal itself for an agent without `session_lifecycle_v1`, and after 180 s for any agent; it reads the agent's `session_lifecycle` snapshot, `end_reason` on `session_state`, and stamps each app swap with a `swap_id`. `stop_reason` is still served. Older agents keep working.
 
 ### Added
 

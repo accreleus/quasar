@@ -1,0 +1,299 @@
+package session
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/accreleus/quasar/control-plane/internal/agentws"
+)
+
+// #1760's control-plane test list, against a real Postgres.
+
+func served(t *testing.T, h *Handler, id string) lifecycleResp {
+	t.Helper()
+	_, resp, err := h.lockedSessionResp(context.Background(), id)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return resp.lifecycleResp
+}
+
+func compactJSON(raw json.RawMessage) string {
+	var b bytes.Buffer
+	_ = json.Compact(&b, raw)
+	return b.String()
+}
+
+func lastSwapOf(t *testing.T, l lifecycleResp) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(l.LastSwap, &m); err != nil {
+		t.Fatalf("last_swap %s: %v", l.LastSwap, err)
+	}
+	return m
+}
+
+func swapCmd(t *testing.T, d *fakeDispatcher) agentws.SessionSwapAppCmd {
+	t.Helper()
+	var cmd agentws.SessionSwapAppCmd
+	waitFor(t, func() bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.lastSwap != nil {
+			cmd = *d.lastSwap
+		}
+		return d.lastSwap != nil
+	})
+	return cmd
+}
+
+func lifecycleFixture(t *testing.T) (*Store, *Coordinator, *Handler, *fakeDispatcher, seedIDs) {
+	pool := testDB(t)
+	store := NewStore(pool)
+	s := seed(t, pool, 4)
+	disp := newFakeDispatcher(true)
+	coord := newTestCoordinator(t, store, disp, testLogger())
+	return store, coord, &Handler{store: store, coord: coord}, disp, s
+}
+
+// Container swap from a legacy agent ends with ready_to_reveal true, on a new
+// generation that names the committed swap.
+func TestLifecycleContainerSwapEndsRevealed(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	if served(t, h, sess.ID).ReadyToReveal {
+		t.Fatal("revealed before anything opened it")
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app presented"})
+	before := served(t, h, sess.ID)
+	if !before.ReadyToReveal || *before.RevealReason != "legacy" {
+		t.Fatalf("app presented did not open the launch: %+v", before)
+	}
+
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	cmd := swapCmd(t, disp)
+	if !isValidUUID(cmd.SwapID) {
+		t.Fatalf("dispatch carries swap_id %q", cmd.SwapID)
+	}
+	if ls := lastSwapOf(t, served(t, h, sess.ID)); ls["swap_id"] != cmd.SwapID || ls["outcome"] != "in_progress" {
+		t.Fatalf("last_swap while pending: %v", ls)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "swap complete"})
+	after := served(t, h, sess.ID)
+	ls := lastSwapOf(t, after)
+	if !after.ReadyToReveal || after.Generation != 2 || ls["outcome"] != "completed" || ls["generation"] != float64(2) {
+		t.Fatalf("after commit: %+v last_swap %v", after, ls)
+	}
+	if after.Revision <= before.Revision {
+		t.Fatalf("revision did not move: %d -> %d", before.Revision, after.Revision)
+	}
+}
+
+// An in-place swap never serves the new generation revealed before its app presents.
+func TestLifecycleInPlaceSwapWaitsForPresent(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app presented"})
+
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	swapCmd(t, disp)
+	coord.swapper.mu.Lock()
+	coord.swapper.pendingInPlace[sess.ID] = true
+	coord.swapper.mu.Unlock()
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "swap complete"})
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app booting"})
+	if got := served(t, h, sess.ID); got.Generation != 2 || got.ReadyToReveal {
+		t.Fatalf("new generation revealed before present: %+v", got)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app presented"})
+	if got := served(t, h, sess.ID); !got.ReadyToReveal {
+		t.Fatalf("present did not reveal: %+v", got)
+	}
+}
+
+// Rollback after `app presented` keeps the old generation revealed; a new swap
+// after it gets its own swap_id.
+func TestLifecycleRollbackThenNewSwap(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app presented"})
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	first := swapCmd(t, disp).SwapID
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "app presented"})
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running",
+		Detail: "swap failed; rolled back: boom"})
+	got := served(t, h, sess.ID)
+	if ls := lastSwapOf(t, got); !got.ReadyToReveal || got.Generation != 1 || ls["outcome"] != "rolled_back" || ls["swap_id"] != first {
+		t.Fatalf("after rollback: %+v last_swap %v", got, ls)
+	}
+
+	disp.mu.Lock()
+	disp.lastSwap = nil
+	disp.mu.Unlock()
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("second swap: %v", err)
+	}
+	second := swapCmd(t, disp).SwapID
+	if second == first {
+		t.Fatal("second swap reused the first swap_id")
+	}
+	// A resolution stamped with the old swap is not this swap's.
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running",
+		Detail: "swap complete", SwapID: &first, LifecycleV1: true})
+	if got := served(t, h, sess.ID); got.Generation != 1 {
+		t.Fatalf("stale swap_id committed: %+v", got)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running",
+		Detail: "swap complete", SwapID: &second, LifecycleV1: true})
+	if got := served(t, h, sess.ID); got.Generation != 2 || got.ReadyToReveal {
+		t.Fatalf("v1 commit: %+v (a v1 agent's new generation waits for its snapshot)", got)
+	}
+}
+
+// A v1 agent's snapshot is accepted only from the host's current connection with
+// the committed swap_id, and served only while that connection lasts.
+func TestLifecycleSnapshotFence(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	snap := agentws.SessionLifecycleMsg{SessionID: sess.ID, Revealed: true, RevealReason: strptr("app_drawn"),
+		AppLaunchState: strptr("game_running")}
+	dropped := coord.life.dropped.Load()
+	coord.AgentLifecycle(ctx, s.hostID, snap)
+	if coord.life.dropped.Load() != dropped+1 {
+		t.Fatal("snapshot with no current connection accepted")
+	}
+	coord.AgentReconnected(ctx, s.hostID)
+	coord.AgentLifecycle(ctx, s.hostID, snap)
+	if got := served(t, h, sess.ID); !got.ReadyToReveal || *got.RevealReason != "app_drawn" || *got.AppLaunchState != "game_running" {
+		t.Fatalf("launch snapshot: %+v", got)
+	}
+
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	swapID := swapCmd(t, disp).SwapID
+	// Stamped with the in-flight swap: dropped, never stored.
+	dropped = coord.life.dropped.Load()
+	pending := snap
+	pending.SwapID = &swapID
+	coord.AgentLifecycle(ctx, s.hostID, pending)
+	if coord.life.dropped.Load() != dropped+1 {
+		t.Fatal("snapshot stamped with the in-flight swap was not dropped")
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "running",
+		Detail: "swap complete", SwapID: &swapID, LifecycleV1: true})
+	if got := served(t, h, sess.ID); got.ReadyToReveal {
+		t.Fatalf("old generation's snapshot served after the commit: %+v", got)
+	}
+	pending.NeedsUser = &struct {
+		Reason string `json:"reason"`
+	}{"steam_guard"}
+	coord.AgentLifecycle(ctx, s.hostID, pending)
+	if got := served(t, h, sess.ID); !got.ReadyToReveal || compactJSON(got.NeedsUser) != `{"reason":"steam_guard"}` {
+		t.Fatalf("committed stamp not served: %+v", got)
+	}
+	// Another host's agent cannot write it.
+	other := "44444444-4444-4444-8444-444444444444"
+	coord.AgentReconnected(ctx, other)
+	dropped = coord.life.dropped.Load()
+	coord.AgentLifecycle(ctx, other, pending)
+	if coord.life.dropped.Load() != dropped+1 {
+		t.Fatal("cross-host snapshot accepted")
+	}
+	// A reconnect makes the stored snapshot stale until the agent resends.
+	coord.AgentReconnected(ctx, s.hostID)
+	if got := served(t, h, sess.ID); got.ReadyToReveal || string(got.NeedsUser) != "null" {
+		t.Fatalf("previous connection's snapshot served: %+v", got)
+	}
+}
+
+// Agent connect and disconnect change `reconnectable` with no row column of their
+// own; each must still be a new revision.
+func TestLifecycleAgentDisconnectIsANewRevision(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	coord.AgentReconnected(ctx, s.hostID)
+	up := served(t, h, sess.ID)
+	if !up.Reconnectable.Signaling {
+		t.Fatalf("connected agent: %+v", up.Reconnectable)
+	}
+	coord.HostDisconnected(ctx, s.hostID)
+	down := served(t, h, sess.ID)
+	if down.Reconnectable.Signaling || down.Revision <= up.Revision {
+		t.Fatalf("disconnect: %+v rev %d -> %d", down.Reconnectable, up.Revision, down.Revision)
+	}
+}
+
+// The reveal deadline opens a generation nobody else opened, as its own revision.
+func TestLifecycleRevealDeadline(t *testing.T) {
+	store, _, h, _, s := lifecycleFixture(t)
+	sess := runningSession(t, store, s)
+	before := served(t, h, sess.ID)
+	must(t, exec(t, store.pool, `UPDATE sessions SET reveal_deadline_at = now() - interval '1 second' WHERE id = $1::uuid`, sess.ID))
+	got := served(t, h, sess.ID)
+	if !got.ReadyToReveal || *got.RevealReason != "deadline" || got.Revision <= before.Revision+1 {
+		t.Fatalf("deadline: %+v (rev before %d)", got, before.Revision)
+	}
+	if again := served(t, h, sess.ID); again.Revision != got.Revision {
+		t.Fatalf("latched read rewrote the row: %d -> %d", got.Revision, again.Revision)
+	}
+}
+
+// end_reason: the first writer of `stopping` wins; stop_reason is still served.
+func TestLifecycleEndReasonFirstWriterWins(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	if _, err := coord.Stop(ctx, sess.ID, stopReasonUserRequested); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: sess.ID, State: "stopped",
+		EndReason: strptr(EndReasonIdleTimeout)})
+	if got := served(t, h, sess.ID); got.EndReason == nil || *got.EndReason != EndReasonUserStopped || got.LaunchPhase != nil {
+		t.Fatalf("end_reason %v", deref(got.EndReason))
+	}
+
+	idle := runningSession(t, store, s)
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: idle.ID, State: "stopping",
+		EndReason: strptr(EndReasonIdleTimeout)})
+	if got := served(t, h, idle.ID); *got.EndReason != EndReasonIdleTimeout {
+		t.Fatalf("agent end_reason %v", deref(got.EndReason))
+	}
+}
+
+// A resolution an agent replays after reconnecting is idempotent: once its swap is
+// resolved it changes nothing.
+func TestLifecycleReplayedSwapResolutionIsIgnored(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	swapID := swapCmd(t, disp).SwapID
+	done := agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "swap complete", SwapID: &swapID, LifecycleV1: true}
+	coord.AgentState(ctx, s.hostID, done)
+	first := served(t, h, sess.ID)
+	coord.AgentState(ctx, s.hostID, done)
+	if again := served(t, h, sess.ID); again.Generation != 2 || again.Revision != first.Revision {
+		t.Fatalf("replay changed the row: gen %d rev %d -> %d", again.Generation, first.Revision, again.Revision)
+	}
+}

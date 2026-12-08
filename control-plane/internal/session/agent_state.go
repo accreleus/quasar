@@ -38,7 +38,7 @@ func (c *Coordinator) AgentSignalingFailure(ctx context.Context, hostID, session
 	if err := c.dispatcher.Send(hostID, cmd); err != nil {
 		c.log.Warn("signaling-failure stop dispatch failed", "session_id", sessionID, "err", err)
 	}
-	c.failSession(sessionID, "signaling relay failed: "+reason)
+	c.failSessionIf(sessionID, nil, "signaling relay failed: "+reason, nil, EndReasonSignalingFailed)
 }
 
 // AgentState maps an agent session_state callback onto the state machine. The
@@ -116,7 +116,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		errMsg = m.Error
 	}
 
-	sess, err := c.store.TransitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode)
+	sess, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))
 	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Warn("agent reported illegal transition", "session_id", m.SessionID, "to", to, "err", err)
 		return
@@ -133,6 +133,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 			c.log.Warn("launch progress write failed", "session_id", sess.ID, "err", err)
 		}
 	}
+	c.latchLegacyReveal(ctx, m, sess)
 	if sess.State == StateStopping {
 		// The agent's own teardown (idle timeout): without this it has no record
 		// and AgentHeartbeat would repeat an `error` stop over it at once.
@@ -231,9 +232,11 @@ func (c *Coordinator) AgentMetrics(ctx context.Context, hostID string, m agentws
 	// Fold the external-resolution readback into the cache BEFORE the fallible
 	// insert: the cache validates the next display request and is what the Session
 	// resource serializes, so it must not be hostage to a metrics write.
-	c.display.observe(m.SessionID, m.StreamWidth, m.StreamHeight, m.ExternalResizeSupported, m.ExternalOwner,
-		m.RenderWidth, m.RenderHeight, m.UIScale, hs.Width, hs.Height)
-	c.display.observeConsoleMode(m.SessionID, m.ConsoleMode)
+	c.changeDisplay(m.SessionID, func() {
+		c.display.observe(m.SessionID, m.StreamWidth, m.StreamHeight, m.ExternalResizeSupported, m.ExternalOwner,
+			m.RenderWidth, m.RenderHeight, m.UIScale, hs.Width, hs.Height)
+		c.display.observeConsoleMode(m.SessionID, m.ConsoleMode)
+	})
 
 	metrics := buildAgentMetrics(m)
 	// Append only; retention is the telemetry janitor's job. An ingest that also
