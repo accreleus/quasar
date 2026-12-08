@@ -643,6 +643,8 @@ fn pump_with(
             }
             let pc = match &msg {
                 SignalMsg::Offer { pc, sdp } => {
+                    // As the runner's outbound pump does.
+                    host.transports.offer_sent(pc.unwrap_or_default(), sdp);
                     host.wire
                         .push(("offer", pc.unwrap_or_default(), sdp.clone()));
                     *pc
@@ -1309,6 +1311,134 @@ fn a_restart_from_the_same_peer_keeps_the_transport() {
         rtp(&a.video) > before + 20,
         "media stopped across the re-offer"
     );
+    assert!(input_reaches_host(&mut host, &mut a));
+}
+
+fn offers(host: &Host, pc: PcId) -> usize {
+    host.wire
+        .iter()
+        .filter(|(w, p, _)| *w == "offer" && *p == pc)
+        .count()
+}
+
+/// A client in recovery sent three `restart_ice` per PC in one millisecond (#1774). Each
+/// offer replaced the transport's local description; the session never reconnected.
+#[test]
+fn a_burst_of_restart_requests_gets_one_offer_and_keeps_the_stream() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("burst");
+    let mut a = first_attach(&mut host);
+    let before = [PcId::Video, PcId::Audio].map(|pc| offers(&host, pc));
+
+    for _ in 0..3 {
+        request_offers(&mut host);
+    }
+    let media = rtp(&a.video);
+    pump(&mut host, &mut a, Duration::from_secs(3), |_, _| false);
+
+    for (pc, n) in [PcId::Video, PcId::Audio].into_iter().zip(before) {
+        assert_eq!(offers(&host, pc), n + 1, "{pc}: one offer for the burst");
+    }
+    assert_eq!(host.replaced, []);
+    assert!(
+        rtp(&a.video) > media + 20,
+        "media stopped across the re-offer"
+    );
+    assert!(input_reaches_host(&mut host, &mut a));
+
+    // The exchange is over: the next request is served.
+    request_offers(&mut host);
+    pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
+    assert_eq!(offers(&host, PcId::Video), before[0] + 2);
+}
+
+fn offer_version(sdp: &str) -> u64 {
+    let o = sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("o="))
+        .expect("o= line");
+    o.split_whitespace().nth(2).unwrap().parse().unwrap()
+}
+
+/// The peer's answer to a restart offer is held past the bound while a second request
+/// waits on that offer, so the host offers once more; the held answer lands on the newer
+/// offer, the answer to that one after it. The transport keeps its peer and the stream.
+#[test]
+fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("superseded");
+    let mut a = first_attach(&mut host);
+    let transport = host.transports.video.webrtc.clone();
+    let video = Some(PcId::Video);
+
+    // The second joins: the first's offer has not gone out.
+    host.inbound(SignalMsg::RestartIce { pc: video });
+    host.inbound(SignalMsg::RestartIce { pc: video });
+    // Deliver the restart offer to the peer by hand and hold its answer.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut first = None;
+    let held = loop {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            if let SignalMsg::Offer { pc, sdp } = &msg {
+                if *pc == video {
+                    assert!(first.is_none(), "the joined request made an offer");
+                    first = Some(offer_version(sdp));
+                }
+                host.transports.offer_sent(pc.unwrap_or_default(), sdp);
+                a.pc(*pc).inbound(msg);
+            }
+        }
+        if let Some(SignalMsg::Answer { sdp, .. }) = a.pc_mut(PcId::Video).outbound() {
+            break SignalMsg::Answer { sdp, pc: video };
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the peer never answered the restart offer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let first = first.unwrap();
+
+    let before = offers(&host, PcId::Video);
+    host.transports.expire_restarts(
+        Instant::now() + crate::session::runner::RESTART_ANSWER_BOUND,
+        &host.sig_tx,
+        None,
+        None,
+    );
+    let local = || {
+        transport
+            .property::<Option<gstreamer_webrtc::WebRTCSessionDescription>>("local-description")
+            .and_then(|d| d.sdp().as_text().ok())
+            .map(|t| offer_version(&t))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while local() <= Some(first) {
+        assert!(Instant::now() < deadline, "no re-issued offer was made");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.inbound(held);
+    let media = rtp(&a.video);
+    pump(&mut host, &mut a, Duration::from_secs(3), |_, _| false);
+
+    let reissued: Vec<_> = host
+        .wire
+        .iter()
+        .filter(|(w, pc, _)| *w == "offer" && *pc == PcId::Video)
+        .skip(before)
+        .map(|(_, _, sdp)| offer_version(sdp))
+        .collect();
+    assert_eq!(reissued.len(), 1, "one re-issued offer: {reissued:?}");
+    assert!(reissued[0] > first, "the re-issue is a newer offer");
+    assert_eq!(host.replaced, [], "a late answer cost a transport");
+    assert_eq!(host.transports.video.webrtc, transport);
+    assert!(rtp(&a.video) > media + 20, "media stopped");
     assert!(input_reaches_host(&mut host, &mut a));
 }
 

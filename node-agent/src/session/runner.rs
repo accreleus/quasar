@@ -1583,6 +1583,96 @@ impl ReplacementBudget {
     }
 }
 
+/// How long a restart offer waits for its answer before the gate lets go.
+pub(crate) const RESTART_ANSWER_BOUND: Duration = Duration::from_secs(15);
+
+/// One PC's `restart_ice` exchange (#1774). Each new offer replaces `webrtcbin`'s local
+/// description, so only one may wait for an answer at a time; further requests are
+/// duplicates (`protocol/signaling.md` §Mid-session reconnection).
+#[derive(Default)]
+struct RestartGate {
+    /// When the outstanding restart offer was asked of `webrtcbin`.
+    outstanding: Option<Instant>,
+    /// That offer, once it went out.
+    sent: Option<String>,
+    /// A request joined it before it went out.
+    queued: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartAction {
+    /// Ask `webrtcbin` for an offer.
+    Offer,
+    /// The offer being made serves it.
+    Join,
+    /// Send the waiting offer again, unchanged: the request may come over a socket that
+    /// never got it, and `webrtcbin` is not touched.
+    Resend(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartExpiry {
+    Waiting,
+    /// Unanswered and nobody asked again: the next request makes a new offer.
+    GaveUp,
+    /// Unanswered and asked again meanwhile: the one follow-up offer goes now.
+    Reissue,
+}
+
+impl RestartGate {
+    fn request(&mut self, now: Instant) -> RestartAction {
+        if self.outstanding.is_none() {
+            self.issued(now);
+            return RestartAction::Offer;
+        }
+        match &self.sent {
+            Some(sdp) => RestartAction::Resend(sdp.clone()),
+            None => {
+                self.queued = true;
+                RestartAction::Join
+            }
+        }
+    }
+
+    /// An offer was asked of `webrtcbin` for this exchange.
+    fn issued(&mut self, now: Instant) {
+        *self = Self {
+            outstanding: Some(now),
+            ..Self::default()
+        };
+    }
+
+    /// A new offer (never a resend) for the PC went out: the outstanding one, if any.
+    fn offer_sent(&mut self, sdp: &str) {
+        if self.outstanding.is_some() && self.sent.is_none() {
+            self.sent = Some(sdp.to_string());
+        }
+    }
+
+    /// An answer that can be to the outstanding offer was applied: the exchange is over.
+    /// One that arrives before that offer went out answers an earlier one.
+    fn answered(&mut self) {
+        if self.outstanding.is_none() || self.sent.is_some() {
+            *self = Self::default();
+        }
+    }
+
+    fn expire(&mut self, now: Instant) -> RestartExpiry {
+        match self.outstanding {
+            Some(since) if now.duration_since(since) >= RESTART_ANSWER_BOUND => {
+                let queued = self.queued;
+                *self = Self::default();
+                if queued {
+                    RestartExpiry::Reissue
+                } else {
+                    RestartExpiry::GaveUp
+                }
+            }
+            _ => RestartExpiry::Waiting,
+        }
+    }
+}
+
 /// What one PC's current transport has been told by its peer (#535).
 ///
 /// Kept here, not read back from webrtcbin, which applies a description asynchronously: a
@@ -1594,6 +1684,9 @@ struct Negotiation {
     answer: Option<String>,
     /// The transport was asked for another offer since that answer.
     reoffered: bool,
+    restart: RestartGate,
+    /// The `o=` version of the newest offer the transport sent: a resend repeats one.
+    offer_version: u64,
 }
 
 impl Negotiation {
@@ -1612,9 +1705,26 @@ impl Negotiation {
         self.answer.replace(answer).is_none()
     }
 
+    fn offer_sent(&mut self, sdp: &str) {
+        // `o=<user> <session id> <version> ...`: `webrtcbin` raises the version per offer.
+        let version = sdp
+            .lines()
+            .find_map(|l| l.strip_prefix("o="))
+            .and_then(|o| o.split_whitespace().nth(2)?.parse::<u64>().ok());
+        if let Some(version) = version {
+            if version <= self.offer_version {
+                return;
+            }
+            self.offer_version = version;
+        }
+        self.restart.offer_sent(sdp);
+    }
+
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
     fn replaced(&mut self) -> Option<String> {
         self.reoffered = false;
+        self.restart = RestartGate::default();
+        self.offer_version = 0;
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -1742,6 +1852,80 @@ impl SessionTransports {
         for budget in &mut self.budget {
             budget.recent.clear();
         }
+    }
+
+    /// A restart offer unanswered past [`RESTART_ANSWER_BOUND`] lets go of its PC, and makes
+    /// the one follow-up offer when a request joined it.
+    pub(crate) fn expire_restarts(
+        &mut self,
+        now: Instant,
+        out_tx: &pipeline::OutTx,
+        srd_fail_tx: Option<&pipeline::SrdFailTx>,
+        srd_ok_tx: Option<&pipeline::SrdOkTx>,
+    ) {
+        for pc in [PcId::Video, PcId::Audio] {
+            let bound = RESTART_ANSWER_BOUND.as_secs();
+            match self.negotiation[pc as usize].restart.expire(now) {
+                RestartExpiry::Waiting => {}
+                RestartExpiry::GaveUp => tracing::warn!(
+                    token = "signaling-restart-unanswered",
+                    "{pc} PC: the ICE-restart offer went unanswered for {bound} s; the next \
+                     restart_ice makes a new offer"
+                ),
+                RestartExpiry::Reissue => {
+                    tracing::warn!(
+                        token = "signaling-restart-reissued",
+                        "{pc} PC: the ICE-restart offer went unanswered for {bound} s and the \
+                         peer asked again; offering once more"
+                    );
+                    self.restart_again(pc, out_tx, srd_fail_tx, srd_ok_tx);
+                }
+            }
+        }
+    }
+
+    fn restart_again(
+        &mut self,
+        pc: PcId,
+        out_tx: &pipeline::OutTx,
+        srd_fail_tx: Option<&pipeline::SrdFailTx>,
+        srd_ok_tx: Option<&pipeline::SrdOkTx>,
+    ) {
+        let restart = SignalMsg::RestartIce { pc: Some(pc) };
+        if let Err(e) = self.inbound(restart, out_tx, srd_fail_tx, srd_ok_tx) {
+            tracing::warn!(
+                token = "signaling-restart-reissue-failed",
+                "{pc} PC: re-offer failed: {e:#}"
+            );
+        }
+    }
+
+    /// The next `restart_ice` on each PC makes an offer: the viewer it is for is new.
+    pub(crate) fn forget_restarts(&mut self) {
+        for negotiation in &mut self.negotiation {
+            negotiation.restart = RestartGate::default();
+        }
+    }
+
+    /// The peer is gone: a request that joined its offer may be the next page's, so it is
+    /// served now; nothing else waits on that offer.
+    pub(crate) fn release_restarts(
+        &mut self,
+        out_tx: &pipeline::OutTx,
+        srd_fail_tx: Option<&pipeline::SrdFailTx>,
+        srd_ok_tx: Option<&pipeline::SrdOkTx>,
+    ) {
+        for pc in [PcId::Video, PcId::Audio] {
+            let queued = std::mem::take(&mut self.negotiation[pc as usize].restart).queued;
+            if queued {
+                self.restart_again(pc, out_tx, srd_fail_tx, srd_ok_tx);
+            }
+        }
+    }
+
+    /// An offer for `pc` left for the peer (the runner's outbound pump).
+    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
+        self.negotiation[pc as usize].offer_sent(sdp);
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
@@ -1877,6 +2061,7 @@ impl SessionTransports {
                 };
                 // Not applied either: it would rebind the current peer's transport.
                 if !admitted {
+                    self.negotiation[i].restart.answered();
                     // To this answer's sender only; the streaming peer's late answers
                     // classify `ThisPeer` (same ufrag) and are told nothing (amendment 42).
                     let _ = out_tx.send(SignalMsg::takeover_error(
@@ -1932,6 +2117,7 @@ impl SessionTransports {
                      again on the same transport"
                 );
                 self.negotiation[i].reoffered = true;
+                self.negotiation[i].restart.issued(Instant::now());
                 msg = SignalMsg::RestartIce { pc: Some(pc) };
             }
             server::Inbound::Apply => {
@@ -1939,7 +2125,29 @@ impl SessionTransports {
                 if matches!(msg, SignalMsg::RestartIce { .. })
                     && target.is_some_and(pipeline::has_offered)
                 {
+                    match self.negotiation[i].restart.request(Instant::now()) {
+                        RestartAction::Offer => {}
+                        RestartAction::Join => {
+                            tracing::info!(
+                                token = "signaling-restart-coalesced",
+                                "{pc} PC: ICE restart requested while the last restart offer \
+                                 awaits its answer — that offer answers it"
+                            );
+                            return Ok(None);
+                        }
+                        RestartAction::Resend(sdp) => {
+                            tracing::info!(
+                                token = "signaling-restart-resent",
+                                "{pc} PC: ICE restart requested again while the restart offer \
+                                 awaits its answer — sending that offer again"
+                            );
+                            let _ = out_tx.send(SignalMsg::Offer { sdp, pc: Some(pc) });
+                            return Ok(None);
+                        }
+                    }
                     self.negotiation[i].reoffered = true;
+                } else if matches!(msg, SignalMsg::Answer { .. }) {
+                    self.negotiation[i].restart.answered();
                 }
             }
         }
@@ -3539,6 +3747,7 @@ pub fn run_blocking(
             progress = ProgressThrottle::default();
             // A fresh offer per PC for the new viewer, as `restart_ice` gets; a transport that
             // negotiated with the ended session's viewer is replaced on the answer (#535).
+            transports.forget_restarts();
             for pc in [PcId::Video, PcId::Audio] {
                 if pc == PcId::Audio && transports.audio_webrtc.is_none() {
                     continue;
@@ -3616,6 +3825,9 @@ pub fn run_blocking(
                         cfg.stream.fps,
                     ),
                 });
+            }
+            if let SignalMsg::Offer { sdp, pc } = &msg {
+                transports.offer_sent(pc.unwrap_or_default(), sdp);
             }
             emit(SessionEvent::Signaling(msg));
         }
@@ -3806,6 +4018,15 @@ pub fn run_blocking(
                     return;
                 }
             }
+        }
+        // After the inbound answers: one already queued ends its exchange, not the bound.
+        if held_since.is_none() {
+            transports.expire_restarts(
+                Instant::now(),
+                &sig_tx,
+                Some(&srd_fail_tx),
+                Some(&srd_ok_tx),
+            );
         }
 
         // `sdp.answer_applied`: what the peer agreed to, per applied answer. Parsing runs
@@ -4568,6 +4789,7 @@ pub fn run_blocking(
                             },
                         );
                         peer_rejoin.start(Instant::now());
+                        transports.release_restarts(&sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx));
                     } else {
                         // A VK_ERROR_DEVICE_LOST on the encode bus fails only THIS session
                         // closed; dropping its element retires that per-element device and the
@@ -5166,8 +5388,8 @@ mod tests {
         stop_requested_for_transport_error, swap_reveal, swap_source_ready,
         validate_display_update, AppBootGate, AppBootStep, AppExitStatus, AudioPipelineGuard,
         DiagnosticEventTx, DisplayUpdateRequest, Negotiation, PeerRejoinGrace, PeerRejoinStep,
-        SessionEvent, TraceEvent, VulkanContextBridge, PEER_REJOIN_GRACE, REASON_APP_EXITED_EARLY,
-        VULKAN_DEVICE_CONTEXT,
+        RestartAction, RestartExpiry, RestartGate, SessionEvent, TraceEvent, VulkanContextBridge,
+        PEER_REJOIN_GRACE, REASON_APP_EXITED_EARLY, RESTART_ANSWER_BOUND, VULKAN_DEVICE_CONTEXT,
     };
     use super::{
         in_place_plan, inherit_session_tools, InPlaceAction, InPlaceStep, ProgressThrottle,
@@ -7031,6 +7253,127 @@ mod tests {
             negotiation.who(&late, false),
             pipeline::AnswerFrom::ThisPeerCorrecting,
             "the transport now holds the correction"
+        );
+    }
+
+    /// Three `restart_ice` in one millisecond make one offer; its answer answers all three.
+    #[test]
+    fn a_burst_of_restart_requests_makes_one_offer() {
+        let mut gate = RestartGate::default();
+        let now = Instant::now();
+        let actions: Vec<_> = (0..3).map(|_| gate.request(now)).collect();
+        assert_eq!(
+            actions,
+            [
+                RestartAction::Offer,
+                RestartAction::Join,
+                RestartAction::Join
+            ]
+        );
+        gate.offer_sent("v=0 offer");
+        gate.answered();
+        assert_eq!(
+            gate.expire(now + RESTART_ANSWER_BOUND),
+            RestartExpiry::Waiting
+        );
+        assert_eq!(
+            gate.request(now),
+            RestartAction::Offer,
+            "served after the answer"
+        );
+    }
+
+    /// An answer that lands before the restart offer went out answers an earlier offer.
+    #[test]
+    fn an_answer_before_the_restart_offer_went_out_does_not_end_it() {
+        let mut gate = RestartGate::default();
+        let now = Instant::now();
+        assert_eq!(gate.request(now), RestartAction::Offer);
+        gate.answered();
+        assert_eq!(gate.request(now), RestartAction::Join);
+        gate.offer_sent("v=0 offer");
+        gate.answered();
+        assert_eq!(gate.request(now), RestartAction::Offer);
+    }
+
+    /// Once the offer went out, a request (a retry, or one over a socket that never got
+    /// it) is sent that same offer; `webrtcbin` makes no new one.
+    #[test]
+    fn a_request_after_the_offer_went_out_is_sent_it_again() {
+        let mut gate = RestartGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.request(t0), RestartAction::Offer);
+        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 other");
+        assert_eq!(gate.request(t0), RestartAction::Resend("v=0 offer".into()));
+        assert_eq!(
+            gate.expire(t0 + RESTART_ANSWER_BOUND),
+            RestartExpiry::GaveUp
+        );
+    }
+
+    /// A resend passes the outbound pump too: it must not stand for the next offer.
+    #[test]
+    fn a_resent_offer_is_not_taken_for_the_next_one() {
+        let mut negotiation = Negotiation::default();
+        let offer = |v: u32| format!("v=0\r\no=- 42 {v} IN IP4 0.0.0.0\r\n");
+        let now = Instant::now();
+        assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
+        negotiation.offer_sent(&offer(2));
+        negotiation.restart.answered();
+        assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
+        negotiation.offer_sent(&offer(2));
+        negotiation.offer_sent(&offer(3));
+        assert_eq!(
+            negotiation.restart.request(now),
+            RestartAction::Resend(offer(3))
+        );
+    }
+
+    #[test]
+    fn an_unanswered_restart_offer_is_reissued_once_then_let_go() {
+        let mut gate = RestartGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.request(t0), RestartAction::Offer);
+        assert_eq!(gate.request(t0), RestartAction::Join);
+        assert_eq!(
+            gate.request(t0),
+            RestartAction::Join,
+            "at most one follow-up"
+        );
+        assert_eq!(
+            gate.expire(t0 + RESTART_ANSWER_BOUND - Duration::from_millis(1)),
+            RestartExpiry::Waiting
+        );
+        let t1 = t0 + RESTART_ANSWER_BOUND;
+        assert_eq!(gate.expire(t1), RestartExpiry::Reissue);
+        assert_eq!(
+            gate.request(t1),
+            RestartAction::Offer,
+            "the re-issue is an offer"
+        );
+        assert_eq!(
+            gate.expire(t1 + RESTART_ANSWER_BOUND),
+            RestartExpiry::GaveUp
+        );
+        assert_eq!(
+            gate.request(t1 + RESTART_ANSWER_BOUND),
+            RestartAction::Offer,
+            "never wedged"
+        );
+    }
+
+    #[test]
+    fn a_replaced_transport_forgets_its_restart_offer() {
+        let mut negotiation = Negotiation::default();
+        assert_eq!(
+            negotiation.restart.request(Instant::now()),
+            RestartAction::Offer
+        );
+        negotiation.replaced();
+        assert_eq!(
+            negotiation.restart.request(Instant::now()),
+            RestartAction::Offer
         );
     }
 

@@ -45,6 +45,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 
+- **A burst of ICE-restart requests no longer leaves a session unrejoinable (#1774).** The agent made a fresh offer for every `restart_ice`, so a client in recovery that asked three times at once answered an offer the agent no longer held, and the idle reaper ended the session. While a restart offer awaits its answer, further requests make no new offer: one that arrives once the offer has gone out is sent that same offer again (a retry, or a replacement signaling socket that never got it), and an offer unanswered after 15 s lets go, offering once more if a request joined it before it went out.
 - **A host agent reconnecting with a live session no longer loops (#1771).** It sent the session's lifecycle snapshot before its capacity report, so the control plane closed the connection about once a second after a control-plane restart; the session lived only on the agent's grace and its lifecycle read stuck at booting.
 - **An app that exits by itself after it has streamed now ends its session with `end_reason: app_exited` (#1770).** It read `other`, so a client could not tell it from an unknown end.
 - **A control-plane restart no longer drops a revealed session back to `booting` (#1773).** Until the agent re-registered, the envelope read `launch_phase: booting` and `ready_to_reveal: false`; the generation's reveal latch now survives the connection that wrote it, as the contract says.
