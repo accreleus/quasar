@@ -11,11 +11,11 @@ import (
 	"sync"
 )
 
-// Compression is gzip-only and stdlib-only: zstd/brotli each need a third-party
+// On-the-fly compression is gzip-only and stdlib-only: zstd/brotli each need a third-party
 // encoder in the image, for ~26% vs gzip's ~31% on the SPA bundle. It runs
 // in-process rather than at the edge because only the hardened compose overlay
 // wires Caddy, so a plain deployment would otherwise have no compressing edge
-// at all (#386).
+// at all (#386). Static files may ship their own .br/.gz siblings (spa.go).
 const (
 	// Below this a gzip header plus CPU buys nothing for a body inside one TCP
 	// segment. index.html (1.2 KB) sits under it on purpose.
@@ -98,11 +98,13 @@ func compressible(contentType string) bool {
 	return false
 }
 
-func acceptsGzip(r *http.Request) bool {
+func acceptsGzip(r *http.Request) bool { return acceptsEncoding(r, "gzip") }
+
+func acceptsEncoding(r *http.Request, coding string) bool {
 	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		// Ignore any q-value; a client that lists gzip at all can decode it,
+		// Ignore any q-value; a client that lists a coding at all can decode it,
 		// and "gzip;q=0" is vanishingly rare in practice.
-		if name, _, _ := strings.Cut(part, ";"); strings.EqualFold(strings.TrimSpace(name), "gzip") {
+		if name, _, _ := strings.Cut(part, ";"); strings.EqualFold(strings.TrimSpace(name), coding) {
 			return true
 		}
 	}

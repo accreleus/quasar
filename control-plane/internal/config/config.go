@@ -68,6 +68,9 @@ type Config struct {
 
 	// Non-empty serves the built SPA on non-API paths: same-origin, no proxy.
 	WebRoot string // QUASAR_WEB_ROOT (e.g. /app/web pointing at web/dist)
+	// The off switch for the /play document (#1766): false serves the app there
+	// even when the web root holds play.html.
+	PlayDocument bool // QUASAR_PLAY_DOCUMENT (default true)
 
 	// The images /enroll-host.sh and the Add host stack install, by digest.
 	EnrollPins enrollscript.Pins // QUASAR_ENROLL_SEED_IMAGE, QUASAR_ENROLL_AGENT_IMAGE
@@ -342,6 +345,11 @@ func Load() (*Config, error) {
 	c.BootstrapAdminUsername = os.Getenv("BOOTSTRAP_ADMIN_USERNAME")
 	c.BootstrapAdminPassword = os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
 	c.WebRoot = os.Getenv("QUASAR_WEB_ROOT")
+	playDocument, err := envBool("QUASAR_PLAY_DOCUMENT", true)
+	if err != nil {
+		return nil, err
+	}
+	c.PlayDocument = playDocument
 	c.EnrollPins = enrollscript.Pins{
 		SeedImage:  strings.TrimSpace(os.Getenv("QUASAR_ENROLL_SEED_IMAGE")),
 		AgentImage: strings.TrimSpace(os.Getenv("QUASAR_ENROLL_AGENT_IMAGE")),
