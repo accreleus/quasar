@@ -286,8 +286,20 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "the events stream takes no request body")
 		return
 	}
-	user, _ := auth.UserFromContext(r.Context())
-	sess, resp, err := h.lockedSessionResp(r.Context(), r.PathValue("id"))
+	hub := h.coord.events
+	// Every read below stops with the hub, so shutdown is not held by a slow query.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-hub.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	r = r.WithContext(ctx)
+	user, _ := auth.UserFromContext(ctx)
+	sess, resp, err := h.lockedSessionResp(ctx, r.PathValue("id"))
 	if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, sess, true)) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "session not found")
 		return
@@ -301,23 +313,12 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := sess.ID // canonical: the hub's keys match the agent's and the detector's
-	hub := h.coord.events
 	wake, unsubscribe, ok := hub.subscribe(id, user.ID)
 	if !ok {
 		httpx.WriteError(w, http.StatusTooManyRequests, httpx.CodeRateLimited, "too many open session event streams")
 		return
 	}
 	defer unsubscribe()
-	// Derives stop with the hub, so shutdown is not held by a slow query.
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	go func() {
-		select {
-		case <-hub.done:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	rc := http.NewResponseController(w)
 	// The server's ReadTimeout would otherwise end the request's background read,
@@ -339,18 +340,27 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	defer safety.Stop()
 	var sent int64
 	for {
-		terminal := sess.State.IsTerminal()
-		if terminal && resp.Revision > sent && !hub.isHeld(id) {
-			// Re-derive after the hold is seen clear: the envelope in hand may
-			// predate the failure-detail write that the release follows.
-			s, rs, err := h.lockedSessionResp(ctx, id)
-			if err != nil {
-				_ = out.write(sseStreamError(httpx.CodeNotFound, "session not found"))
-				return
+		send := resp.Revision > sent
+		if send && sess.State.IsTerminal() {
+			// One hold decision: held waits for the release's wake; clear re-derives,
+			// since the envelope in hand may predate the failure-detail write.
+			if send = !hub.isHeld(id); send {
+				s, rs, err := h.lockedSessionResp(ctx, id)
+				switch {
+				case errors.Is(err, ErrNotFound):
+					_ = out.write(sseStreamError(httpx.CodeNotFound, "session not found"))
+					return
+				case ctx.Err() != nil:
+					return
+				case err != nil:
+					send = false // transient; the safety tick retries
+				default:
+					sess, resp = s, rs
+				}
 			}
-			sess, resp = s, rs
 		}
-		if resp.Revision > sent && !(terminal && hub.isHeld(id)) {
+		terminal := sess.State.IsTerminal()
+		if send {
 			b, err := json.Marshal(map[string]any{"session": resp})
 			if err != nil {
 				h.coord.log.Warn("session events: encode failed", "session_id", id, "err", err)

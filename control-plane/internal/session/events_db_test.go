@@ -299,9 +299,11 @@ func TestEventsCanonicalIDAndNoBody(t *testing.T) {
 	if envelope(t, first.data)["id"] != strings.ToLower(f.sid) {
 		t.Fatalf("first: %+v", first)
 	}
-	f.coord.setHostUp(context.Background(), f.s.hostID, false)
-	if ev := next(t, ch, 2*time.Second); ev.id <= first.id {
-		t.Fatalf("upper-case stream missed the change: %+v", ev)
+	f.coord.events.mu.Lock()
+	_, lower := f.coord.events.subs[strings.ToLower(f.sid)]
+	f.coord.events.mu.Unlock()
+	if !lower {
+		t.Fatal("stream not keyed by the canonical id: the agent's terminal hold would miss it")
 	}
 	req, _ := http.NewRequest(http.MethodGet, f.srv.URL+"/v1/sessions/"+f.sid+"/events", strings.NewReader("x"))
 	req.Header.Set("Authorization", "Bearer "+f.tok)
@@ -312,5 +314,33 @@ func TestEventsCanonicalIDAndNoBody(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("body: %d", resp.StatusCode)
+	}
+}
+
+// The stream reads the terminal row while it is held, the detail lands, then the
+// hold is released: the event carries the detail. The narrower window (hold clears
+// between a derive and the send) has no injection point; the re-derive in
+// handleEvents covers it.
+func TestEventsTerminalReadWhileHeldIsRederived(t *testing.T) {
+	f := newEventsFixture(t)
+	ctx := context.Background()
+	_, ch := f.open(t)
+	next(t, ch, 2*time.Second)
+	f.coord.events.holdTerminal(f.sid)
+	if _, err := f.store.Transition(ctx, f.sid, StateFailed, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * f.coord.events.t.detect) // the stream reads the held terminal row
+	tail := "late tail"
+	if err := f.store.SetFailureDetail(ctx, f.sid, nil, &tail); err != nil {
+		t.Fatal(err)
+	}
+	f.coord.events.release(f.sid)
+	var last sseEvent
+	for ev := next(t, ch, 3*time.Second); ev.event != "EOF"; ev = next(t, ch, 3*time.Second) {
+		last = ev
+	}
+	if s := envelope(t, last.data); s["state"] != "failed" || s["app_log_tail"] != tail {
+		t.Fatalf("terminal event: %s", last.data)
 	}
 }

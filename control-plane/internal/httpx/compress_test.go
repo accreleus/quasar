@@ -362,7 +362,7 @@ func TestFlushErrorThroughWrappers(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte(":\n\n"))
 		got = http.NewResponseController(w).Flush()
-	})), slog.New(slog.NewTextHandler(io.Discard, nil)), httpx.AccessLogOff, nil)
+	})), slog.New(slog.NewTextHandler(io.Discard, nil)), httpx.AccessLogErrors, nil) // Off bypasses logWriter
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Encoding", "gzip") // or Compress steps aside
 	h.ServeHTTP(failingFlusher{httptest.NewRecorder()}, req)
