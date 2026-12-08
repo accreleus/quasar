@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { OneSettingsPage } from "./OneSettingsPage";
+import { ApiError } from "../../../../api/client";
 import { AuthContext, type AuthContextValue } from "../../../../auth/context";
 import { ToastProvider } from "../../../../components/Toast";
 
@@ -16,6 +17,17 @@ const api = vi.hoisted(() => ({
   getProfilePreferences: vi.fn(),
   updateProfilePreferences: vi.fn(),
   getMyStorage: vi.fn(),
+  getSettingsDescriptor: vi.fn(),
+}));
+vi.mock("../../../../api/me", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../../api/me")>()),
+  getSettingsDescriptor: api.getSettingsDescriptor,
+}));
+vi.mock("./DescribedSettings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./DescribedSettings")>()),
+  DescribedFields: ({ fields, keyboard }: { fields: { id: string }[]; keyboard?: boolean }) => (
+    <p>described: {fields.map((f) => f.id).join(" ")}{keyboard ? " +keyboard" : ""}</p>
+  ),
 }));
 vi.mock("../../../../api/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../../api/auth")>()),
@@ -88,6 +100,7 @@ const select = () => screen.getByLabelText("Stream default") as HTMLSelectElemen
 const status = () => screen.getByRole("status");
 
 beforeEach(() => {
+  api.getSettingsDescriptor.mockRejectedValue(new ApiError(404, "not_found", "not found"));
   vi.clearAllMocks();
   api.getProfiles.mockResolvedValue({
     recommended_id: "p-fast",
@@ -305,5 +318,35 @@ describe("section links", () => {
     renderPage("/app/account/security");
     expect(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: "Password" })).toHaveAttribute("aria-current", "location");
     expect(screen.getByTestId("where")).toHaveTextContent("/app/account/security");
+  });
+});
+
+describe("Account page and the settings descriptor", () => {
+  const field = (id: string, resource = "region_input", kind = "toggle") => ({ id, resource, kind, label: id });
+
+  it("keeps the built-in Region and Input sections on a server without the endpoint", async () => {
+    renderPage();
+    expect(await screen.findByText("region stub")).toBeTruthy();
+    expect(screen.getByText("input stub")).toBeTruthy();
+  });
+
+  it("puts described groups in their sections, and a group it does not know after Input", async () => {
+    api.getSettingsDescriptor.mockResolvedValue({
+      revision: "r1",
+      groups: [
+        { id: "input", title: "Controls", fields: [field("input.flip_scroll"), field("input.later"), field("input.raw_mouse", "other")] },
+        { id: "pads", title: "Controllers", fields: [field("input.nintendo_layout")] },
+        { id: "later", title: "Later", fields: [field("x", "later_resource")] },
+      ],
+    });
+    renderPage();
+    expect(await screen.findByText("described: input.flip_scroll +keyboard")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Controls" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Controllers" })).toBeTruthy();
+    expect(screen.getByText("described: input.nintendo_layout")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Later" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Region" })).toBeNull();
+    expect(screen.queryByText("region stub")).toBeNull();
+    expect(screen.queryByText("input stub")).toBeNull();
   });
 });

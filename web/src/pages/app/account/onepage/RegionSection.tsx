@@ -8,7 +8,7 @@ import { ApiError } from "../../../../api/client";
 import { getRegionInput, patchRegionInput, type RegionInputWire } from "../../../../api/me";
 import { ResourceStates } from "../../../../components/ResourceStates";
 import { SelectField } from "../../../../components/TextField";
-import { LANGUAGES, REGION_FORMATS, formatExample, withSaved } from "../../../../lib/region/options";
+import { LANGUAGES, REGION_FORMATS, formatExample, nameOf, withSaved } from "../../../../lib/region/options";
 import { useResource } from "../../../../lib/resource/react";
 import { browserZone, buildZones, clockIn, offsetLabel, zoneFor } from "../../../../lib/region/zones";
 import { probeRegion } from "../../../../webrtc/capability";
@@ -19,8 +19,6 @@ const CLOCK_TICK_MS = 30_000;
 const IDLE_STEAM_CLOSED = " Your idle Steam was closed so it picks this up.";
 
 type RegionPatch = NonNullable<RegionInputWire["region"]>;
-
-const nameOf = (list: readonly (readonly [string, string])[], tag: string) => list.find(([v]) => v === tag)?.[1] ?? tag;
 
 export function RegionSection() {
   const res = useResource<RegionInputWire>({

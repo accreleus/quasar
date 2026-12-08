@@ -54,3 +54,10 @@ export function patchRegionInput(
 ): Promise<RegionInputWire> {
   return apiFetch<RegionInputWire>("/me/region-input", { method: "PATCH", body: patch, token });
 }
+
+export type SettingsDescriptorWire = components["schemas"]["SettingsDescriptor"];
+
+/** `GET /v1/settings/descriptor`; `404` on a server older than amendment 109. */
+export function getSettingsDescriptor(token: string): Promise<SettingsDescriptorWire> {
+  return apiFetch<SettingsDescriptorWire>("/settings/descriptor", { token });
+}
