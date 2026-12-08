@@ -85,6 +85,8 @@ type Coordinator struct {
 	// display owns the per-session external-resolution cache and its mutex.
 	// Ephemeral by design — see displayState.
 	display *displayState
+	// life orders lifecycle reads against process-local changes (lifecycle.go).
+	life *lifecycleLock
 
 	// homes is the P5-02 storage seam; nil means no provider, and managed-home
 	// launches then fail loudly (WithHomeProvider).
@@ -148,8 +150,11 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 		o(c)
 	}
 	c.swapper = newSwapper(c.store, c.dispatcher, c.log, c.swapSpec, c.supersedeParkedHolder)
-	c.health = newHealthEvaluator(c.store, c.log, c.failSessionWithDetail)
+	c.health = newHealthEvaluator(c.store, c.log, func(id, reason string, detail *string) {
+		c.failSessionIf(id, nil, reason, detail, EndReasonStreamUnsustainable)
+	})
 	c.display = newDisplayState()
+	c.life = newLifecycleLock()
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()
 	return c
@@ -273,13 +278,19 @@ func (c *Coordinator) Launch(ctx context.Context, userID, appID string, ov Strea
 // Stop transitions to stopping and tells the agent to tear down; the agent
 // confirms via AgentState. Idempotent on a terminal session.
 func (c *Coordinator) Stop(ctx context.Context, sessionID, reason string) (Session, error) {
-	return c.stop(ctx, sessionID, nil, reason, true)
+	return c.stopAs(ctx, sessionID, nil, reason, endReasonForStop(reason), true)
+}
+
+// StopAs is Stop recording endReason rather than the one reason implies (an
+// admin stopping another user's session sends user_requested to the agent).
+func (c *Coordinator) StopAs(ctx context.Context, sessionID, reason, endReason string) (Session, error) {
+	return c.stopAs(ctx, sessionID, nil, reason, endReason, true)
 }
 
 // StopByAdmin stops a session as an admin's DELETE /v1/sessions/{id} does, without awaiting the
 // agent's ack.
 func (c *Coordinator) StopByAdmin(ctx context.Context, sessionID string) error {
-	_, err := c.stop(ctx, sessionID, nil, stopReasonUserRequested, false)
+	_, err := c.stopAs(ctx, sessionID, nil, stopReasonUserRequested, EndReasonAdminStopped, false)
 	if errors.Is(err, errStopNotDelivered) {
 		return nil // AgentHeartbeat re-sends it
 	}
@@ -294,6 +305,10 @@ var errStopNotDelivered = errors.New("session_stop not delivered")
 // (errSessionMoved otherwise); see Store.transition. With awaitAck false a failed
 // dispatch returns the committed session together with errStopNotDelivered.
 func (c *Coordinator) stop(ctx context.Context, sessionID string, only rowGuard, reason string, awaitAck bool) (Session, error) {
+	return c.stopAs(ctx, sessionID, only, reason, endReasonForStop(reason), awaitAck)
+}
+
+func (c *Coordinator) stopAs(ctx context.Context, sessionID string, only rowGuard, reason, endReason string, awaitAck bool) (Session, error) {
 	sess, err := c.store.Get(ctx, sessionID)
 	if err != nil {
 		return Session{}, err
@@ -303,7 +318,7 @@ func (c *Coordinator) stop(ctx context.Context, sessionID string, only rowGuard,
 		return sess, nil
 	}
 
-	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, nil, &reason)
+	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, nil, &reason, &endReason)
 	if err != nil {
 		return Session{}, err
 	}
@@ -501,13 +516,18 @@ func (c *Coordinator) endReaped(ctx context.Context, reaped []Session, reasonSou
 // keys the client banner on a state_detail prefix, not on error_message. A nil
 // detail leaves it untouched (COALESCE).
 func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *string) {
-	c.failSessionIf(sessionID, nil, reason, detail)
+	c.failSessionIf(sessionID, nil, reason, detail, "")
 }
 
 // failSessionIf fails the session only while only holds for the locked row (nil:
-// always), and reports whether this call moved the row.
-func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string) bool {
-	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil)
+// always), and reports whether this call moved the row. An empty endReason
+// leaves end_reason to the derive default.
+func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string, endReason string) bool {
+	var er *string
+	if endReason != "" {
+		er = &endReason
+	}
+	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er)
 	if errors.Is(err, ErrInvalidTransition) || errors.Is(err, errSessionMoved) {
 		c.log.Info("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
 		return false
@@ -530,6 +550,7 @@ func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason stri
 	c.health.forget(sessionID)
 	c.display.forget(sessionID)
 	c.swapper.forget(sessionID) // #405: any orphaned pending swap
+	c.forgetAppLaunchState(sessionID)
 	// #402: a failed session's browser may never have attached, so nothing else
 	// evicts the relay's buffered signaling frames.
 	c.forgetTerminalSession(sessionID)

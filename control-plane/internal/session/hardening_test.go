@@ -43,6 +43,9 @@ func TestStuckStartTimeout(t *testing.T) {
 	if got.ErrorMessage == nil {
 		t.Fatal("stuck-start failure left no error_message")
 	}
+	if got.EndReason == nil || *got.EndReason != EndReasonStartTimedOut {
+		t.Fatalf("end_reason %v, want start_timed_out", deref(got.EndReason))
+	}
 
 	// Reservation released: the single slot is free again (a new launch succeeds).
 	if slots := reservedSlots(t, pool, s.gpuID); slots != 0 {
@@ -109,13 +112,13 @@ func TestStillStartingOnGuardsTheWatchdogFail(t *testing.T) {
 	}
 	reason := "start timed out"
 	other := "00000000-0000-0000-0000-000000000001"
-	if _, err := store.transition(ctx, sess.ID, "", stillStartingOn(other), StateFailed, nil, &reason, nil, nil); !errors.Is(err, errSessionMoved) {
+	if _, err := store.transition(ctx, sess.ID, "", stillStartingOn(other), StateFailed, nil, &reason, nil, nil, nil); !errors.Is(err, errSessionMoved) {
 		t.Fatalf("fail on another host: %v, want errSessionMoved", err)
 	}
 	if _, err := store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil, nil); err != nil {
 		t.Fatalf("→ running: %v", err)
 	}
-	if _, err := store.transition(ctx, sess.ID, "", stillStartingOn(s.hostID), StateFailed, nil, &reason, nil, nil); !errors.Is(err, errSessionMoved) {
+	if _, err := store.transition(ctx, sess.ID, "", stillStartingOn(s.hostID), StateFailed, nil, &reason, nil, nil, nil); !errors.Is(err, errSessionMoved) {
 		t.Fatalf("fail after running: %v, want errSessionMoved", err)
 	}
 	if got, _ := store.Get(ctx, sess.ID); got.State != StateRunning {

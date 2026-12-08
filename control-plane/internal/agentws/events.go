@@ -64,6 +64,12 @@ type Events interface {
 	ConsoleSessionEnded(ctx context.Context, sessionID string) (endedAt time.Time, userStopped bool)
 }
 
+// LifecycleEvents is the optional Events extension that takes session_lifecycle
+// snapshots (#1760).
+type LifecycleEvents interface {
+	AgentLifecycle(ctx context.Context, hostID string, m SessionLifecycleMsg)
+}
+
 // noopEvents is used when no coordinator is wired (e.g. focused tests).
 type noopEvents struct{}
 

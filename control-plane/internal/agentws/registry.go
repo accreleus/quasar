@@ -68,6 +68,7 @@ type conn struct {
 	terminalHomeCleanupV1     bool
 	parkedSessionsV1          bool
 	adoptRestreamV1           bool
+	sessionLifecycleV1        bool
 	compatToolsV1             bool
 	policyTyped               bool
 	consoleReports            atomic.Int32 // capacity reports carrying console_capabilities
@@ -340,6 +341,16 @@ func (e *homeCommandEpoch) SupportsHomeCleanup() bool { return e.conn.terminalHo
 
 // SupportsParkedSessions is this exact connection's parked_sessions_v1.
 func (e *homeCommandEpoch) SupportsParkedSessions() bool { return e.conn.parkedSessionsV1 }
+
+// SupportsSessionLifecycle is this exact connection's session_lifecycle_v1.
+func (e *homeCommandEpoch) SupportsSessionLifecycle() bool { return e.conn.sessionLifecycleV1 }
+
+// SupportsSessionLifecycle reports session_lifecycle_v1 for the host's current
+// connection; a disconnected host has none.
+func (r *Registry) SupportsSessionLifecycle(hostID string) bool {
+	c, ok := r.get(hostID)
+	return ok && c.sessionLifecycleV1
+}
 
 // SupportsCompatTools is this exact connection's compat_tools_v1.
 func (e *homeCommandEpoch) SupportsCompatTools() bool { return e.conn.compatToolsV1 }

@@ -38,13 +38,21 @@ type swapper struct {
 	// rejected or rolled-back swap clears its pending entry before the row leaves
 	// `swapping`, and must not read as unresolved in between.
 	swapSince map[string]time.Time
+	// pendingSwapID is each in-flight swap's swap_id, "" when none could be
+	// minted; pendingInPlace whether it switches games inside a running Steam.
+	pendingSwapID  map[string]string
+	pendingInPlace map[string]bool
+	// pendingStamped: the swap went out with its swap_id, so only a report
+	// stamped with it resolves it (amendment 108 erratum).
+	pendingStamped map[string]bool
 }
 
 func newSwapper(store *Store, dispatcher Dispatcher, log *slog.Logger, resolveSpec func(context.Context, LaunchApp, Session) ([]byte, error),
 	supersede func(context.Context, string, string, string)) *swapper {
 	return &swapper{store: store, dispatcher: dispatcher, log: log, resolveSpec: resolveSpec, supersede: supersede,
 		pendingSwaps: make(map[string]string), pendingShared: make(map[string]string),
-		pendingSharedHold: make(map[string]*HomeHoldDecision), swapSince: make(map[string]time.Time)}
+		pendingSharedHold: make(map[string]*HomeHoldDecision), swapSince: make(map[string]time.Time),
+		pendingSwapID: make(map[string]string), pendingInPlace: make(map[string]bool), pendingStamped: make(map[string]bool)}
 }
 
 // noteSwapStart must run before the durable `swapping` guard is written, or a
@@ -226,6 +234,7 @@ func (s *swapper) Swap(ctx context.Context, sessionID, newAppID string) (Session
 			if relErr := s.store.releaseUnusedSwapSharedClaim(ctx, sessionID, sharedHome); relErr != nil {
 				s.log.Warn("releasing an unused swap shared home claim failed", "session_id", sessionID, "err", relErr)
 			}
+			_ = s.store.resolveSwap(ctx, sessionID, "", "rejected")
 			_ = s.store.SetStateDetail(ctx, sessionID, swapDetailRejected)
 		}
 		return Session{}, fmt.Errorf("home mount: %w", err)
@@ -238,14 +247,22 @@ func (s *swapper) Swap(ctx context.Context, sessionID, newAppID string) (Session
 			return Session{}, err
 		}
 	}
+	// The guard minted the swap_id. A swap whose read-back failed still runs
+	// without one: swap_id is fencing and read-back, never recovery.
+	swapID := ""
+	if fresh, err := s.store.Get(ctx, sessionID); err == nil {
+		sess, swapID = fresh, pendingSwapID(fresh)
+	}
 	s.mu.Lock()
 	s.pendingSwaps[sessionID] = newAppID
 	s.pendingShared[sessionID] = sharedHome
 	s.pendingSharedHold[sessionID] = sharedHold
+	s.pendingSwapID[sessionID] = swapID
+	s.pendingInPlace[sessionID] = inPlace
 	s.mu.Unlock()
 
 	go s.dispatchSwap(*sess.HostID, sessionID, dispatchSpec, app.ManagedHome, inPlace,
-		sess.UserID, homeAppID(app), homeEpoch, homeHold)
+		sess.UserID, homeAppID(app), homeEpoch, homeHold, swapID)
 
 	sess.StateDetail = strptr(swapDetailInProgress)
 	return sess, nil
@@ -276,7 +293,7 @@ func (s *swapper) sharedHomeBusy(ctx context.Context, userID string, conflict *H
 // ended by the sweep (swapUnresolvedAfter). On accept, progress arrives via
 // AgentState.
 func (s *swapper) dispatchSwap(hostID, sessionID string, runtimeSpec []byte, managedHome, inPlace bool,
-	userID, canonicalAppID string, epoch agentws.HomeCommandEpoch, hold *HomeHoldDecision) {
+	userID, canonicalAppID string, epoch agentws.HomeCommandEpoch, hold *HomeHoldDecision, swapID string) {
 	app := runtimeSpec
 	if len(app) == 0 {
 		app = []byte("{}")
@@ -299,6 +316,11 @@ func (s *swapper) dispatchSwap(hostID, sessionID string, runtimeSpec []byte, man
 	var queued bool
 	for attempt := 0; attempt < 3; attempt++ {
 		cmd.InPlace = inPlace && dispatcherParks(s.dispatcher, hostID, epoch)
+		cmd.SwapID = ""
+		if swapID != "" && dispatcherLifecycle(s.dispatcher, hostID, epoch) {
+			cmd.SwapID = swapID
+		}
+		s.noteStamped(sessionID, cmd.SwapID != "")
 		ctx, cancel := context.WithTimeout(context.Background(), swapAckTimeout)
 		switch {
 		case epoch != nil:
@@ -368,6 +390,9 @@ func (s *swapper) dispatchSwap(hostID, sessionID string, runtimeSpec []byte, man
 			}
 		}
 		s.clearPendingSwap(sessionID)
+		if e := s.store.resolveSwap(context.Background(), sessionID, swapID, "rejected"); e != nil {
+			s.log.Warn("record swap rejection failed", "session_id", sessionID, "err", e)
+		}
 		if e := s.store.SetStateDetail(context.Background(), sessionID, swapDetailRejected); e != nil {
 			s.log.Warn("revert swap detail failed", "session_id", sessionID, "err", e)
 		}
@@ -388,6 +413,9 @@ func (s *swapper) forget(sessionID string) {
 	delete(s.pendingShared, sessionID)
 	delete(s.pendingSharedHold, sessionID)
 	delete(s.swapSince, sessionID)
+	delete(s.pendingSwapID, sessionID)
+	delete(s.pendingInPlace, sessionID)
+	delete(s.pendingStamped, sessionID)
 	s.mu.Unlock()
 }
 
@@ -396,7 +424,28 @@ func (s *swapper) clearPendingSwap(sessionID string) {
 	delete(s.pendingSwaps, sessionID)
 	delete(s.pendingShared, sessionID)
 	delete(s.pendingSharedHold, sessionID)
+	delete(s.pendingSwapID, sessionID)
+	delete(s.pendingInPlace, sessionID)
+	delete(s.pendingStamped, sessionID)
 	s.mu.Unlock()
+}
+
+// noteStamped records the resolution mode of the dispatch about to go out.
+func (s *swapper) noteStamped(sessionID string, stamped bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, pending := s.pendingSwaps[sessionID]; pending {
+		s.pendingStamped[sessionID] = stamped
+	}
+}
+
+// dispatcherLifecycle is session_lifecycle_v1 on the epoch, else on the host's current connection.
+func dispatcherLifecycle(d Dispatcher, hostID string, epoch agentws.HomeCommandEpoch) bool {
+	if e, ok := epoch.(interface{ SupportsSessionLifecycle() bool }); ok {
+		return e.SupportsSessionLifecycle()
+	}
+	p, ok := d.(interface{ SupportsSessionLifecycle(string) bool })
+	return ok && p.SupportsSessionLifecycle(hostID)
 }
 
 // pendingSharedFor is the Steam home this session's in-flight swap mounts, ""
@@ -424,17 +473,36 @@ func (s *swapper) handleSwapCallback(ctx context.Context, m agentws.SessionState
 	s.mu.Lock()
 	newAppID, pending := s.pendingSwaps[m.SessionID]
 	newShared := s.pendingShared[m.SessionID]
+	swapID := s.pendingSwapID[m.SessionID]
+	inPlace := s.pendingInPlace[m.SessionID]
+	stamped := s.pendingStamped[m.SessionID]
 	s.mu.Unlock()
 	if !pending {
-		return false
+		// A replayed resolution (an agent resends its last one on reconnect) of a
+		// swap already resolved, or one a restart forgot: the sweep owns the latter.
+		return m.SwapID != nil && State(m.State) == StateRunning &&
+			(m.Detail == swapDetailComplete || strings.Contains(m.Detail, swapDetailRolledBack))
 	}
-
 	to := State(m.State)
-	if to == StateFailed {
-		s.clearPendingSwap(m.SessionID)
-		return false
+	// A stamped dispatch resolves only by its own stamp. A report that does not
+	// carry it never changes the swap, but a non-running one still drives the
+	// session's state (lifecycle reports are never dropped).
+	if stamped && (m.SwapID == nil || *m.SwapID != swapID) {
+		if to != StateRunning {
+			return false
+		}
+		s.log.Info("swap report without this swap's id dropped", "session_id", m.SessionID, "detail", m.Detail)
+		return true
 	}
 	if to != StateRunning {
+		// The swap ends with the session: an in-place swap that cannot launch
+		// its target reports stopping, then stopped.
+		if e := s.store.resolveSwap(ctx, m.SessionID, swapID, "other"); e != nil {
+			s.log.Warn("record swap outcome failed", "session_id", m.SessionID, "err", e)
+		}
+		if to == StateFailed {
+			s.clearPendingSwap(m.SessionID)
+		}
 		return false
 	}
 
@@ -443,10 +511,17 @@ func (s *swapper) handleSwapCallback(ctx context.Context, m agentws.SessionState
 		_ = s.store.SetStateDetail(ctx, m.SessionID, swapDetailInProgress)
 	case strings.Contains(m.Detail, swapDetailRolledBack):
 		s.clearPendingSwap(m.SessionID)
+		_ = s.store.resolveSwap(ctx, m.SessionID, swapID, "rolled_back")
 		_ = s.store.SetStateDetail(ctx, m.SessionID, m.Detail) // keep app_id
 		s.log.Warn("swap rolled back", "session_id", m.SessionID, "detail", m.Detail)
 	case m.Detail == swapDetailComplete:
-		if err := s.store.CommitSwappedApp(ctx, m.SessionID, newAppID, newShared, m.Detail); err != nil {
+		// A legacy agent's container swap opens the reveal at the commit; an
+		// in-place one, or a session_lifecycle_v1 agent's, waits for the new app.
+		sc := swapCommit{SwapID: swapID, OpenReveal: !m.LifecycleV1 && !inPlace}
+		if err := s.store.commitSwap(ctx, m.SessionID, newAppID, newShared, m.Detail, sc); errors.Is(err, errSwapNotInProgress) {
+			s.log.Info("swap complete for a swap no longer in progress dropped", "session_id", m.SessionID)
+			s.clearPendingSwap(m.SessionID)
+		} else if err != nil {
 			s.log.Error("commit swapped app failed", "session_id", m.SessionID, "err", err)
 		} else {
 			s.clearPendingSwap(m.SessionID)

@@ -106,6 +106,23 @@ func run() error {
 		return fmt.Errorf("database: %w", preflightErr)
 	}
 
+	// One control plane per database (#1760): its lifecycle state is process-local.
+	// Taken before migrations, so a second instance migrates nothing; lost means
+	// another may now be writing, so exit rather than drain.
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	instanceLock, err := db.AcquireInstanceLock(lockCtx, cfg.DatabaseURL, 2*time.Minute, 5*time.Second)
+	lockCancel()
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer instanceLock.Release()
+	go func() {
+		if err, lost := <-instanceLock.Lost(); lost {
+			log.Error("instance advisory lock lost; exiting", "err", err)
+			os.Exit(1)
+		}
+	}()
+
 	// --- Migrations ----------------------------------------------------------
 	log.Info("running migrations")
 	if err := migrate.Run(migrations.FS, cfg.DatabaseURL); err != nil {

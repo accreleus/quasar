@@ -64,8 +64,13 @@ func (s *Store) GuardPlacementForSwap(ctx context.Context, sessionID string, app
 	if err := compatToolNotMounted(ctx, tx, sessionID, app); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL WHERE id=$1::uuid`, sessionID, swapDetailInProgress); err != nil {
+	tag, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+`
+		WHERE id=$1::uuid AND `+swapAdmitSQL, sessionID, swapDetailInProgress, app.ID)
+	if err != nil {
 		return fmt.Errorf("persist pending swap: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrSessionNotSwappable
 	}
 	return tx.Commit(ctx)
 }

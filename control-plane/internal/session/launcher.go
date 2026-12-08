@@ -1284,7 +1284,7 @@ func (c *Coordinator) watchStartToRunning(sessionID, hostID string) {
 
 	// The state check runs under the row lock: a running report racing the timer must win.
 	if !c.failSessionIf(sessionID, stillStartingOn(hostID), fmt.Sprintf(
-		"start timed out: agent acked start but never reported running within %s", c.startToRunningTimeout), nil) {
+		"start timed out: agent acked start but never reported running within %s", c.startToRunningTimeout), nil, EndReasonStartTimedOut) {
 		return
 	}
 

@@ -937,6 +937,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	ac.terminalHomeCleanupV1 = caps.TerminalHomeCleanupV1
 	ac.parkedSessionsV1 = caps.ParkedSessionsV1
 	ac.adoptRestreamV1 = caps.AdoptRestreamV1
+	ac.sessionLifecycleV1 = caps.SessionLifecycleV1
 	ac.compatToolsV1 = caps.CompatToolsV1
 	if !caps.CompatToolsV1 {
 		if err := h.store.forgetHostCompatTools(bg, hostID); err != nil {
@@ -1183,12 +1184,31 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			stateCtx, stateCancel := context.WithTimeout(bg, agentDBCallTimeout)
 			h.registry.withCurrent(ac, func() {
 				m.HomeCleanupQualified = ac.terminalHomeCleanupV1
+				m.LifecycleV1 = ac.sessionLifecycleV1
+				if !ac.sessionLifecycleV1 {
+					m.SwapID = nil
+				}
 				if !ac.parkedSessionsV1 {
 					m.RuntimeHeld, m.LaunchProgress = false, nil
 				}
 				h.events.AgentState(stateCtx, hostID, m)
 			})
 			stateCancel()
+		case "session_lifecycle":
+			// Fire-and-forget like session_metrics: a malformed or unnegotiated
+			// snapshot is dropped, never the connection.
+			le, ok := h.events.(LifecycleEvents)
+			if !ok || !ac.sessionLifecycleV1 {
+				continue
+			}
+			var m SessionLifecycleMsg
+			if err := json.Unmarshal(raw, &m); err != nil {
+				h.log.Warn("decode session_lifecycle failed", "host_id", hostID, "err", err)
+				continue
+			}
+			lcCtx, lcCancel := context.WithTimeout(bg, agentDBCallTimeout)
+			h.registry.withCurrent(ac, func() { le.AgentLifecycle(lcCtx, hostID, m) })
+			lcCancel()
 		case "session_metrics":
 			// Fire-and-forget; malformed drops the message, never the connection
 			// (agent-api.md). The coordinator enforces host ownership.
@@ -1578,6 +1598,7 @@ type registerCaps struct {
 	AdoptRestreamV1       bool
 	CompatToolsV1         bool
 	RecoveryRelease       bool // config_policy_versions.recovery_release (amendment 51)
+	SessionLifecycleV1    bool
 }
 
 // handleRegister performs the register handshake and returns the resolved host
@@ -1692,6 +1713,7 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		HostID:              result.HostID,
 		NodeSecret:          result.NodeSecret,
 		HeartbeatIntervalMs: heartbeatIntervalMs,
+		SessionLifecycleV1:  reg.SessionLifecycleV1,
 	}
 	policyTyped := reg.ConfigPolicyVersions["typed_settings"] == 2
 	connectionID := newPolicyUUID()
@@ -1742,7 +1764,7 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 	}
 	return result.HostID, result.RegisteredAt, reg.Images, identity.SourceCommit,
 		registerCaps{TerminalHomeCleanupV1: reg.TerminalHomeCleanupV1, ParkedSessionsV1: reg.ParkedSessionsV1, CompatToolsV1: reg.CompatToolsV1,
-			AdoptRestreamV1: reg.AdoptRestreamV1,
+			AdoptRestreamV1: reg.AdoptRestreamV1, SessionLifecycleV1: reg.SessionLifecycleV1,
 			RecoveryRelease: reg.ConfigPolicyVersions["recovery_release"] == 1},
 		policyTyped, acceptedGroups, connectionID, cleanupRegister, nil
 }
