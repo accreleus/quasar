@@ -2,7 +2,7 @@
 //
 // The regression these lock down: with capture.ts gating every keydown on
 // pointer lock, an uncaptured user pressing the summon chord reached nothing,
-// and the drawer is the only route to "Capture input" and "Exit session".
+// and the drawer is the only route to "Capture input" and "End session".
 //
 // NOT covered here, and not coverable: jsdom implements no Pointer Lock, so
 // `document.pointerLockElement` is stubbed below rather than driven by a real

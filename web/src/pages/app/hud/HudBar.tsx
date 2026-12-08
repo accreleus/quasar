@@ -319,8 +319,8 @@ export function HudBar(props: HudBarProps) {
               <button
                 type="button"
                 className="ib danger"
-                title="Exit session"
-                aria-label="Exit session"
+                title="End session"
+                aria-label="End session"
                 disabled={props.stopping || props.inputCaptured}
                 onClick={props.onStop}
               >

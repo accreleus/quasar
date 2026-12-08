@@ -34,6 +34,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -45,7 +46,7 @@ describe("GamesPane", () => {
   it("asks for the 320 px cover, with a srcset for the rail's 172 px tile", async () => {
     const cover = `/v1/artwork/${"b".repeat(64)}.jpg`;
     listApps.mockResolvedValue({ items: [{ id: "a2", name: "Purple App", cover_url: cover }] });
-    render(<GamesPane sessionId="s1" currentAppId="a1" swapPending={false} onSwapStart={vi.fn()} onSwapRejected={vi.fn()} />);
+    render(<GamesPane sessionId="s1" currentAppId="a1" swapPending={false} onSwapStart={vi.fn()} onSwapAccepted={vi.fn()} onSwapRejected={vi.fn()} />);
     await waitFor(() => expect(screen.getByText("Purple App")).toBeTruthy());
     const img = document.querySelector<HTMLImageElement>(".qs .cv img");
     expect(img).toHaveAttribute("src", `${cover}?w=320`);
@@ -68,6 +69,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={onSwapStart}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -90,6 +92,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={onSwapRejected}
       />,
     );
@@ -109,6 +112,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -122,6 +126,7 @@ describe("GamesPane", () => {
         currentAppId="a2"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -140,6 +145,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -171,6 +177,7 @@ describe("GamesPane", () => {
         currentAppId="a3"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -199,6 +206,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -213,6 +221,7 @@ describe("GamesPane", () => {
         currentAppId="a3"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -238,6 +247,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );
@@ -263,6 +273,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={onSwapRejected}
       />,
     );
@@ -287,6 +298,7 @@ describe("GamesPane", () => {
         currentAppId="a1"
         swapPending={false}
         onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
         onSwapRejected={vi.fn()}
       />,
     );

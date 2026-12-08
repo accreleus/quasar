@@ -148,16 +148,16 @@ describe("AccountOverlay", () => {
   it("offers switches for the strip actions alongside the readouts", () => {
     render(<AccountOverlay />);
     // role: "checkbox" disambiguates the settings switch from the identically
-    // labelled (aria-label="Capture input"/"Exit session") button the live
+    // labelled (aria-label="Capture input"/"End session") button the live
     // preview embeds below it (OverlayPreview.tsx renders the real
     // SessionStrip) — same accessible name, different control.
     expect(screen.getByRole("checkbox", { name: "Capture input" })).toBeTruthy();
-    expect(screen.getByRole("checkbox", { name: "Exit session" })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "End session" })).toBeTruthy();
   });
 
   it("flips to Custom when the exit action is turned off", async () => {
     render(<AccountOverlay />);
-    fireEvent.click(screen.getByRole("checkbox", { name: "Exit session" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "End session" }));
     await waitFor(() =>
       expect(save).toHaveBeenCalledWith(
         expect.objectContaining({

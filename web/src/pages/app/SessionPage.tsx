@@ -58,7 +58,15 @@ import {
   SessionBannerHost,
 } from "./sessionAlerts";
 import { LOCK_TO_STREAM_MS, SessionLoader } from "./SessionLoader";
-import { accessRevokedFailure, isBannerVerdict, showsAfterReveal, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import { accessRevokedFailure, isBannerVerdict, isRevealReady, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import {
+  isRecoveryActive,
+  isSessionOver,
+  loaderExitStops,
+  loaderSessionState,
+  resumeDecision,
+  showRecoveryBanner,
+} from "./sessionLifecycle";
 import { useOverlaySummon } from "./useOverlaySummon";
 import { useMouseSettings } from "./useMouseSettings";
 import { OnScreenControls } from "./OnScreenControls";
@@ -96,19 +104,8 @@ export function parseTierSize(tier: string | undefined): { w: number; h: number 
   return w > 0 && h > 0 ? { w, h } : null;
 }
 
-/** #748: recovery phases that paint the banner, and how long it is held. */
-const RECOVERY_PHASES = ["degraded", "reconnecting", "failed", "signaling-lost"];
+/** #748: how long the recovery banner is held. */
 const RECOVERY_BANNER_GRACE_MS = 500;
-
-/**
- * #524: session states no fresh signaling envelope can rescue; these bounce to
- * the library instead of minting. `stopping` included: mint would likely 409.
- * Pre-`running` states are absent — the loader already renders launch progress.
- * `failed` is absent too: the poller's `launchFailureFromSession` verdict
- * already renders a specific failure screen for it; bouncing here would race
- * that with a worse, generic answer.
- */
-const RESUME_DEAD_STATES: ReadonlySet<string> = new Set(["stopping", "stopped"]);
 
 /**
  * #1490: a resume's transport token may be refused with the contract's retryable
@@ -352,13 +349,13 @@ function SessionPageBody() {
         const { session } = await getSession(authToken, sessionId);
         if (cancelled()) return;
         if (bounceIfRevoked(session)) return;
-        if (RESUME_DEAD_STATES.has(session.state)) {
+        const decision = resumeDecision(session.state);
+        if (decision === "ended") {
           bounce("That session has already ended. Launch it again from your library.");
           return;
         }
-        // A `failed` session is left to the poller's launch-failure verdict
-        // (see RESUME_DEAD_STATES) — no mint, no bounce, no toast.
-        if (session.state === "failed") return;
+        // No mint, no bounce, no toast: the poller's verdict renders it.
+        if (decision === "leave") return;
         // #1415: a session whose plan is WebTransport resumes on it. Minting only
         // WebRTC's token here silently moved every reloaded WebTransport session
         // (PyroWave included) onto WebRTC with nothing said about it.
@@ -429,7 +426,7 @@ function SessionPageBody() {
             const again = await getSession(authToken, sessionId);
             if (cancelled()) return;
             if (bounceIfRevoked(again.session)) return;
-            if (RESUME_DEAD_STATES.has(again.session.state)) {
+            if (resumeDecision(again.session.state) === "ended") {
               bounce("That session has already ended. Launch it again from your library.");
               return;
             }
@@ -509,6 +506,7 @@ function SessionPageBody() {
     polledRenderSize,
     polledUiScale,
     launchDetail,
+    serverLaunch,
     shaderPercent,
     launchFailure,
     noteFailure,
@@ -728,15 +726,14 @@ function SessionPageBody() {
     };
   }, [signalCoords]);
 
-  // This page can no longer continue the session. `unreachable` and a failed
-  // recovery also fire when only signalling gave up and media still flows, so
-  // they count once the input channel is gone too; the rest are server or
-  // close-code verdicts (a takeover leaves the single-peer agent serving the
-  // other tab).
-  const sessionOver =
-    hostLost ||
-    (launchFailure != null && (launchFailure.kind !== "unreachable" || !channelOpen)) ||
-    (recovery?.phase === "failed" && !channelOpen);
+  // This page can no longer continue the session. A takeover counts too: the
+  // single-peer agent is serving the other tab.
+  const sessionOver = isSessionOver({
+    hostLost,
+    failureKind: launchFailure?.kind ?? null,
+    recoveryPhase: recovery?.phase ?? null,
+    channelOpen,
+  });
 
   // #726: the player quit the game; the session ended normally, so go back to the library.
   const gameExited = launchFailure?.kind === "game_exited";
@@ -744,11 +741,8 @@ function SessionPageBody() {
     if (gameExited) navigate("/app", { replace: true });
   }, [gameExited, navigate]);
 
-  // #748: a stall can fire a beat before the end-reason read lands. Hold the recovery banner
-  // for a short grace so a session already ending (or ended by this page) never paints it.
-  // `failed` with the input channel gone skips the grace (#812): the page has no Exit then, and the
-  // banner's "Back to library" is the only way out. With the channel open the runtime may still re-seat.
-  const recoveryActive = recovery != null && RECOVERY_PHASES.includes(recovery.phase);
+  // #748: a stall can fire a beat before the end-reason read lands (showRecoveryBanner).
+  const recoveryActive = isRecoveryActive(recovery?.phase ?? null);
   const [recoveryGraceDone, setRecoveryGraceDone] = useState(false);
   useEffect(() => {
     setRecoveryGraceDone(false);
@@ -756,8 +750,13 @@ function SessionPageBody() {
     const t = setTimeout(() => setRecoveryGraceDone(true), RECOVERY_BANNER_GRACE_MS);
     return () => clearTimeout(t);
   }, [recoveryActive]);
-  const recoveryShown =
-    recoveryActive && (recoveryGraceDone || (recovery?.phase === "failed" && !channelOpen)) && !gameExited && !stopping;
+  const recoveryShown = showRecoveryBanner({
+    recoveryPhase: recovery?.phase ?? null,
+    graceDone: recoveryGraceDone,
+    channelOpen,
+    gameExited,
+    stopping,
+  });
 
   // Release what leaving the page releases, without destroying the transport:
   // a destroy would say `bye` to a session another tab now owns.
@@ -1101,13 +1100,9 @@ function SessionPageBody() {
   // handoff is 1180ms of lock (quasar collapse + aperture) then a 220ms fade.
   // Unmounting earlier cuts the white iris off mid-wipe.
   const LOADER_UNMOUNT_MS = 1_400;
-  // #484 §3.2: the reveal gate is channelOpen AND appPresented, not
-  // channelOpen alone — the compositor's transport comes up 30-50s before a
-  // cold app draws anything, and revealing on transport alone is the defect.
   // A held verdict the page could not show after the reveal keeps the loader (and
   // its card) up instead; see showsAfterReveal.
-  const revealReady =
-    channelOpen && appPresented && (!launchFailure || showsAfterReveal(launchFailure));
+  const revealReady = isRevealReady(channelOpen, appPresented, launchFailure);
   // Layout, not passive: set synchronously at commit, before any network callback can run.
   useLayoutEffect(() => {
     if (revealReady) revealStartedRef.current = true;
@@ -1451,10 +1446,12 @@ function SessionPageBody() {
           pcConnected={pcConnected}
           firstFrame={firstFrame}
           inputOpen={channelOpen}
-          sessionState={sessionRunning ? "running" : hostAssigned ? "assigned" : "pending"}
-          // The poll's "app booting" is the control plane's app_launch_state
-          // "starting" (#484 §3.2): the app is up, it has not presented.
-          appLaunchState={launchDetail === "app booting" ? "starting" : undefined}
+          sessionState={loaderSessionState(hostAssigned, sessionRunning)}
+          // Booting (#484 §3.2): the app is up and may not be shown yet.
+          appLaunchState={
+            serverLaunch?.phase === "app" || launchDetail === "app booting" ? "starting" : undefined
+          }
+          serverLaunch={serverLaunch}
           shaderPercent={shaderPercent}
           // #482: without these the loader falls back to "finding a host" for
           // anything the status string doesn't recognise.
@@ -1464,14 +1461,11 @@ function SessionPageBody() {
           transport={webtransport ? "webtransport" : "webrtc"}
           takeoverRefused={takeoverRefused}
           // handleStop tears the session down server-side so "Back to
-          // library" from a dead launch never orphans a session. Not for a
-          // takeover: the other tab owns the session, and stopping it ends its stream.
-          // Nor a revoke: the control plane already stopped it. Nor a refused
-          // takeover: the session keeps running (amendment 42).
+          // library" from a dead launch never orphans a session (loaderExitStops).
           onExit={() =>
-            takeoverRefused || (launchFailure && isBannerVerdict(launchFailure))
-              ? navigate("/app")
-              : void handleStop()
+            loaderExitStops(takeoverRefused != null, launchFailure != null && isBannerVerdict(launchFailure))
+              ? void handleStop()
+              : navigate("/app")
           }
         />
       )}
@@ -1576,7 +1570,7 @@ function SessionPageBody() {
       </SessionSwapController>
 
       {/* #647: auto-capture was refused or never possible. Under the HUD (z 20),
-          so Exit and the menu stay reachable. */}
+          so End session and the menu stay reachable. */}
       {clickToPlay && !sessionOver && (
         <div className="session-play" onClick={handleClickToPlay}>
           <Button variant="primary" size="lg">

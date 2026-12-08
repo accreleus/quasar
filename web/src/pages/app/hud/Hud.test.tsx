@@ -131,7 +131,7 @@ describe("Hud rest pill", () => {
     expect(screen.getByRole("button", { name: "Microphone" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Fullscreen" })).toBeTruthy();
     expect(chevron()).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Exit session" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "End session" })).toBeTruthy();
   });
 
   it("hides the section tabs until the shelf is open", () => {
@@ -147,7 +147,7 @@ describe("Hud rest pill", () => {
   it("puts Exit last, in danger colours", () => {
     const { container } = renderHud();
     const cluster = container.querySelector(".hud-ctl")!;
-    const exit = screen.getByRole("button", { name: "Exit session" });
+    const exit = screen.getByRole("button", { name: "End session" });
     expect(exit.className).toContain("danger");
     // Its 12px separation is a CSS rule keyed off being the danger button in
     // the cluster; what is assertable here is that nothing follows it.
@@ -356,7 +356,7 @@ describe("Hud capture", () => {
   // meant for them. Ported from the two v1 strip tests.
   it("makes the actions inert while input is captured", () => {
     renderHud({ inputCaptured: true });
-    expect(screen.getByRole("button", { name: "Exit session" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "End session" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("button", { name: "Microphone" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("button", { name: "Fullscreen" })).toHaveProperty("disabled", true);
     // Capture stays live: it is the way back out.
@@ -367,7 +367,7 @@ describe("Hud capture", () => {
     prefs = { ...DEFAULT_OVERLAY_PREFERENCES, stripAutoHide: "always_visible" };
     const { container } = renderHud({ inputCaptured: true });
     expect(container.querySelector(".hud")?.className).not.toContain("hidden");
-    expect(screen.getByRole("button", { name: "Exit session" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "End session" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("button", { name: "Microphone" })).toHaveProperty("disabled", true);
   });
 
@@ -378,7 +378,7 @@ describe("Hud capture", () => {
         <Hud register={register} {...base} inputCaptured={false} />
       </AuthContext.Provider>,
     );
-    expect(screen.getByRole("button", { name: "Exit session" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("button", { name: "End session" })).toHaveProperty("disabled", false);
     expect(screen.getByRole("button", { name: "Fullscreen" })).toHaveProperty("disabled", false);
   });
 
@@ -389,7 +389,7 @@ describe("Hud capture", () => {
 
   it("disables exit while a stop is already in flight", () => {
     renderHud({ stopping: true });
-    expect(screen.getByRole("button", { name: "Exit session" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "End session" })).toHaveProperty("disabled", true);
   });
 
   it("renders the mic unavailable, not hidden, when the server has not granted it", () => {
@@ -409,7 +409,7 @@ describe("Hud capture", () => {
     fireEvent.click(screen.getByRole("button", { name: "Capture input" }));
     fireEvent.click(screen.getByRole("button", { name: "Microphone" }));
     fireEvent.click(screen.getByRole("button", { name: "Fullscreen" }));
-    fireEvent.click(screen.getByRole("button", { name: "Exit session" }));
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
     expect(onGrab).toHaveBeenCalled();
     expect(onToggleMic).toHaveBeenCalled();
     expect(onFullscreen).toHaveBeenCalled();
@@ -556,7 +556,7 @@ describe("Hud swapping", () => {
     const { rerender, register } = renderHud({ swappingTo: "Purple App" });
     expect(screen.getByText(/Switching to/)).toBeTruthy();
     expect(screen.getByText("Purple App")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Exit session" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "End session" })).toBeNull();
 
     rerender(
       <AuthContext.Provider value={authValue}>
@@ -564,7 +564,7 @@ describe("Hud swapping", () => {
       </AuthContext.Provider>,
     );
     expect(screen.queryByText(/Switching to/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Exit session" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "End session" })).toBeTruthy();
   });
 });
 

@@ -152,11 +152,11 @@ vi.mock("./hud/Hud", async () => {
         run?.();
       });
       useImperativeHandle(ref, () => ({ open: hudOpen, close() {}, stageClick() {} }));
-      // The real HUD's Exit session button is wired to onStop, which stops the server session.
+      // The real HUD's End session button is wired to onStop, which stops the server session.
       return (
         <div data-testid="hud">
           <button type="button" onClick={p.onStop as () => void}>
-            Exit session
+            End session
           </button>
         </div>
       );

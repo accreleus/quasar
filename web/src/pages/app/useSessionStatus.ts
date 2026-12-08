@@ -7,19 +7,14 @@
 // below reads) — their setters are returned raw for that hook to call
 // directly.
 import { shaderPercent as shaderPercentOf } from "./launchProgress";
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { getSession } from "../../api/library";
 import type { Session } from "../../api/types";
 import { reportBestEffortFailure } from "../../lib/reportBestEffortFailure";
 import { healthBanner, type HealthBanner } from "./streamHealth";
 import { accessRevokedFailure, gameExitedFailure, launchFailureFromSession, settleFailure, showsAfterReveal, type LaunchFailure } from "./sessionFailure";
-
-/** #484 §3.3: cap on how long the loader waits for "app presented" after
- * "app booting" before revealing anyway. Build-time constant — the design
- * rejected extending frozen `protocol/signaling.md` for this. Independent of
- * the server-side `QUASAR_APP_BOOT_TIMEOUT_SECS` (default 300s); not read
- * from it. */
-const QUASAR_APP_PRESENT_REVEAL_MAX_MS = 180_000;
+import { createRevisionGate, isHostLost, serverLaunch, type ServerLaunch } from "./sessionLifecycle";
+import { LEGACY_REVEAL_MAX_MS, legacyLaunch } from "./legacyLifecycle";
 
 export interface SessionStatus {
   /** Set to true when a host-offline reap is detected (state=failed, state_detail=host_lost). */
@@ -52,15 +47,18 @@ export interface SessionStatus {
   /** Amendment 84: the session's live UI scale, null until the control plane
    *  knows it. 1 is the session default. */
   polledUiScale: number | null;
-  /** UX assessment §2.2: the loader's substage copy while a launch is still in progress. */
+  /** UX assessment §2.2: the loader's substage copy while a launch is still in progress.
+   *  Null once a typed read has landed: `serverLaunch` says it instead. */
   launchDetail: string | null;
+  /** The typed launch phase and stall budget; null for a server without them. */
+  serverLaunch: ServerLaunch | null;
   /** Steam's shader progress (0-100) while the app boots; null when the read carries none. */
   shaderPercent: number | null;
   /** UX assessment §2.2: the loader's terminal verdict. Sticky once set. */
   launchFailure: LaunchFailure | null;
   /** The only way the sticky verdict is written — also called by SessionPage's WebRTC callbacks. */
   noteFailure: (next: LaunchFailure) => void;
-  /** #484 §3.2: has the app committed its first presented frame (or do we not need to wait for it)? */
+  /** #484 §3.2: may the stream be shown (`ready_to_reveal`)? Sticky. */
   appPresented: boolean;
   /** #482: has a host accepted this session (`host_id` set, or state past `assigned`)? Sticky. */
   hostAssigned: boolean;
@@ -83,12 +81,12 @@ export function useSessionStatus(
   // Sticky once set; derived only from the control plane's session record
   // (launch poll below), never a client-side guess.
   const [launchFailure, setLaunchFailure] = useState<LaunchFailure | null>(null);
-  // #484 §3.2: flips true on the first `running` tick whose detail isn't
-  // literally "app booting" — covers both an app session reaching "app
-  // presented" and a no-app/older-agent session on its first running tick
-  // (fail-open rule 1: a stuck loader must be impossible; costs at most one
-  // extra ~1s poll tick, matching the design's "≤1s" reveal-latency bound).
   const [appPresented, setAppPresented] = useState(false);
+  const [launch, setLaunch] = useState<ServerLaunch | null>(null);
+  // The server's reveal deadline replaces the client's cap once it is known to have one.
+  const [serverReveals, setServerReveals] = useState(false);
+  // One gate for every read this hook applies (lifetime: one session id).
+  const [newEnough] = useState(createRevisionGate);
   // Steam's shader progress while the app boots (amendment 39): a display hint,
   // never a state input. Null whenever the read does not carry a known step.
   const [shaderPercent, setShaderPercent] = useState<number | null>(null);
@@ -154,16 +152,15 @@ export function useSessionStatus(
     if (!authToken || !sessionId || stopping) return;
     try {
       const { session } = await getSession(authToken, sessionId);
-      if (session.state === "failed" && session.state_detail === "host_lost") {
-        setHostLost(true);
-      }
+      if (!newEnough(session)) return;
+      if (isHostLost(session)) setHostLost(true);
       const verdict = launchFailureFromSession(session);
       if (verdict) noteFailure(verdict);
     } catch (err) {
       // best-effort; the status bar message is already informative
       reportBestEffortFailure("silent-debug", "session: host-lost poll", err);
     }
-  }, [authToken, sessionId, stopping, noteFailure]);
+  }, [authToken, sessionId, stopping, noteFailure, newEnough]);
 
   // AS10-06: 5s poll for computed stream health. Server computes, client only
   // displays and lets the user choose.
@@ -178,12 +175,12 @@ export function useSessionStatus(
       const seq = ++issued;
       try {
         const { session } = await getSession(authToken, sessionId);
-        if (cancelled) return;
+        if (cancelled || !newEnough(session)) return;
         if (seq > applied) {
           applied = seq;
           setPolledAppId(session.app_id);
         }
-        if (session.state === "failed" && session.state_detail === "host_lost") {
+        if (isHostLost(session)) {
           setHostLost(true);
           return;
         }
@@ -248,19 +245,17 @@ export function useSessionStatus(
       cancelled = true;
       clearInterval(t);
     };
-  }, [authToken, sessionId, appPresented, noteFailure]);
+  }, [authToken, sessionId, appPresented, noteFailure, newEnough]);
 
-  // Polls quickly during launch for agent substage detail. #484 §3.2: used to
-  // stop at channelOpen — 30-50s before a cold app draws anything — so this is
-  // gated on `appPresented` instead, reusing the same state_detail poll (no
-  // new endpoint) to drive the loader's post-transport gate.
+  // Polls quickly during launch. Gated on `appPresented`, not the channel opening:
+  // transport is up 30-50s before a cold app draws anything (#484 §3.2).
   useEffect(() => {
     if (!authToken || !sessionId || appPresented) return;
     let cancelled = false;
     const poll = async () => {
       try {
         const { session } = await getSession(authToken, sessionId);
-        if (cancelled) return;
+        if (cancelled || !newEnough(session)) return;
         // The control plane owns "this launch is over". Ask it, don't guess.
         const verdict = launchFailureFromSession(session);
         if (verdict) {
@@ -269,17 +264,20 @@ export function useSessionStatus(
         }
         notePlacement(session);
         setShaderPercent(shaderPercentOf(session));
-        if (session.state === "assigned") setLaunchDetail("scheduling host");
-        else if (session.state === "starting") setLaunchDetail(session.state_detail ?? "building pipeline");
-        else if (session.state === "running" && session.state_detail === "app booting") setLaunchDetail("app booting");
-        else if (session.state === "running" && session.state_detail === "app presented") setAppPresented(true);
-        else if (session.state === "running") {
-          // No app container, or an older agent that never sends "app
-          // booting" — nothing further to wait for. Reveals on the SAME
-          // tick that stops sending progress copy (fail-open rule 1).
+        const typed = serverLaunch(session);
+        setLaunch((prev) =>
+          prev?.phase === typed?.phase && prev?.stallMs === typed?.stallMs ? prev : typed,
+        );
+        if (typed) {
+          setServerReveals(true);
           setLaunchDetail(null);
-          setAppPresented(true);
+          if (session.ready_to_reveal) setAppPresented(true);
+          return;
         }
+        const legacy = legacyLaunch(session);
+        if (!legacy) return;
+        if (legacy.detail !== undefined) setLaunchDetail(legacy.detail);
+        if (legacy.presented) setAppPresented(true);
       } catch (err) {
         reportBestEffortFailure("silent-debug", "session: launch progress", err);
       }
@@ -290,35 +288,20 @@ export function useSessionStatus(
       cancelled = true;
       clearInterval(timer);
     };
-  }, [authToken, sessionId, appPresented, noteFailure]);
+  }, [authToken, sessionId, appPresented, noteFailure, newEnough]);
 
-  // #484 §3.2 fail-open rule 2: bounds how long the loader stays gated on
-  // `appPresented` — armed from mount, disarmed once it flips true. A
-  // well-behaved launch flips within ~1s of `running`, so this rarely fires.
-  // On expiry: reveal anyway + console warning — a stuck loader must be
-  // impossible.
-  const revealCapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Old-server path: bounds how long the loader waits for the reveal, armed from mount
+  // until the app presents or a typed read shows the server holds that clock.
   useEffect(() => {
-    if (appPresented) {
-      if (revealCapTimerRef.current) {
-        clearTimeout(revealCapTimerRef.current);
-        revealCapTimerRef.current = null;
-      }
-      return;
-    }
-    revealCapTimerRef.current = setTimeout(() => {
+    if (appPresented || serverReveals) return;
+    const t = setTimeout(() => {
       console.warn(
-        `session: app-present reveal cap (${QUASAR_APP_PRESENT_REVEAL_MAX_MS}ms) reached — revealing the stream anyway`,
+        `session: app-present reveal cap (${LEGACY_REVEAL_MAX_MS}ms) reached — revealing the stream anyway`,
       );
       setAppPresented(true);
-    }, QUASAR_APP_PRESENT_REVEAL_MAX_MS);
-    return () => {
-      if (revealCapTimerRef.current) {
-        clearTimeout(revealCapTimerRef.current);
-        revealCapTimerRef.current = null;
-      }
-    };
-  }, [appPresented]);
+    }, LEGACY_REVEAL_MAX_MS);
+    return () => clearTimeout(t);
+  }, [appPresented, serverReveals]);
 
   return {
     hostLost,
@@ -335,6 +318,7 @@ export function useSessionStatus(
     polledRenderSize,
     polledUiScale,
     launchDetail,
+    serverLaunch: launch,
     shaderPercent,
     launchFailure,
     noteFailure,

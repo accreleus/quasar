@@ -1,12 +1,9 @@
-// Quick-switch swap-completion state machine (see SessionSwapTransition.tsx for
-// the screen, swapOutcome.ts for the pure poll classifier this wraps in a timer).
+// Quick-switch swap-completion state machine (see SessionSwapTransition.tsx for the screen).
 //
-// Held from the moment the user picks an app until the SERVER confirms the
-// commit ("swap complete", or "app booting"/"app presented" after "swapping")
-// and, if the new app is still booting, until it presents. Never on the swap POST's 200, which only
-// means the control plane accepted the request (state_detail "swapping",
-// control-plane/internal/session/swapper.go `Swap`). Outcome arrives async via
-// the agent's session_state callback, hence this poll.
+// Held from the moment the user picks an app until the server says this swap
+// (`last_swap.swap_id`) committed and the new app may be shown (`ready_to_reveal`).
+// Never on the POST's answer alone, which only means the swap was accepted.
+// A server without those fields: createLegacySwapStep.
 //
 // #139: the poll only exists from startSwap until the screen clears (phases
 // "switching" and "booting"); torn down by itself/unmount/outcome, never a standing timer.
@@ -15,11 +12,12 @@ import type { ReactNode } from "react";
 import { getSession } from "../../api/library";
 import { reportBestEffortFailure } from "../../lib/reportBestEffortFailure";
 import { shaderPercent } from "./launchProgress";
-import { swapOutcome } from "./swapOutcome";
+import { createLegacySwapStep, LEGACY_BOOT_HOLD_MAX_MS, LEGACY_SWAP_TIMEOUT_MS } from "./legacyLifecycle";
+import { createRevisionGate, isTyped, typedSwapStep } from "./sessionLifecycle";
 
 export type SwapTransitionState =
   | { phase: "switching"; appName: string }
-  // Committed, the new app is booting: held until `app presented` (control-api.md
+  // Committed, the new app is booting: held until it may be shown (control-api.md
   // §Warm Steam, "Quick switch"), with Steam's shader progress when it reports one.
   | { phase: "booting"; appName: string; shaderPercent: number | null }
   | { phase: "error"; appName: string; message: string }
@@ -28,19 +26,6 @@ export type SwapTransitionState =
 /** Poll cadence while a swap is in flight — the 5s health poll is too coarse
  *  against an operation measured at 7.2s end to end on the reference host. */
 const SWAP_POLL_MS = 1_000;
-
-/** Client give-up bound, above the agent's longest swap: an in-place one is
- *  IN_PLACE_QUIT_BOUND 94 s (covers Steam's 60 s exit cloud sync) +
- *  IN_PLACE_LAUNCH_BOUND 5 s = 99 s (node-agent/src/session/runner.rs). A container
- *  swap away from a running Steam game is at most 20 s compositor + END_QUIT_BOUND 30 s
- *  + 10 s container stop + 45 s app ready = 105 s, 115 s if it then rolls back (rare: it
- *  needs a compositor at nearly its full 20 s; realistic worst case about 96 s). The rest
- *  is slack for dispatch and a poll round-trip. Escape hatch only: past it the screen says the switch is taking
- *  longer and may still finish. */
-const CLIENT_SWAP_TIMEOUT_MS = 110_000;
-
-/** Most the screen stays up after the commit waiting for `app presented`. Fail-open. */
-const BOOT_HOLD_MAX_MS = 180_000;
 
 /** How long a terminal transition stays on screen before auto-clearing to
  *  reveal the actual session — long enough to read, short enough not to trap
@@ -63,6 +48,8 @@ export interface UseSwapTransitionResult {
   /** Call the instant the user picks a target app, before the request is even
    *  sent — this is what "held from the moment the user picks" means. */
   startSwap: (target: { id: string; name: string }) => void;
+  /** The `swap_id` the swap request's answer carried; null from a server without one. */
+  acceptSwap: (swapId: string | null) => void;
   /** Call when the swap REQUEST itself was rejected (ownership/entitlement/
    *  host-mismatch, or a network failure) — the server never entered
    *  "swapping", so there is nothing to poll for; this is terminal immediately. */
@@ -79,7 +66,7 @@ export function useSwapTransition({
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // The live swap's token. A tick whose GET outlives its swap (superseded, torn
   // down) compares against its own token, so it cannot act on a later swap.
-  const activeRef = useRef<object | null>(null);
+  const activeRef = useRef<{ swapId: string | null } | null>(null);
 
   const stopPolling = useCallback(() => {
     if (intervalRef.current != null) {
@@ -97,30 +84,17 @@ export function useSwapTransition({
       // Supersede any stray previous poll — the rail disables every tile while
       // one swap is in flight, so this is defensive, not a normal path.
       stopPolling();
-      const me = {};
+      const me: { swapId: string | null } = { swapId: null };
       activeRef.current = me;
       setTransition({ phase: "switching", appName: target.name });
 
-      const deadline = Date.now() + CLIENT_SWAP_TIMEOUT_MS;
-
-      // ROOT CAUSE of the two-swap-in-a-row defect: swapper.Swap() runs
-      // entitlement/reservation/home checks BEFORE committing
-      // state_detail="swapping" (control-plane/internal/session/swapper.go),
-      // so a poll tick can land in a window where GET /v1/sessions/{id} still
-      // returns the PREVIOUS swap's terminal state_detail even though a new
-      // swap was just requested — indistinguishable on the wire from this
-      // swap's own outcome.
-      //
-      // Fix: `armed` tracks whether THIS swap's poll has seen "swapping"
-      // committed at least once (swapper.go always sets it before dispatching
-      // to the agent; only the agent's callback later writes a terminal
-      // detail) — a terminal-looking read before that is provably stale data
-      // from the previous swap. Scoped to this closure so it resets on every
-      // startSwap call.
-      let armed = false;
-      // After the commit the poll only waits for `app presented`.
+      const startedAt = Date.now();
+      // The server's budget replaces this on its first typed read.
+      let timeoutMs = LEGACY_SWAP_TIMEOUT_MS;
       let committed = false;
       let holdDeadline = 0;
+      const newEnough = createRevisionGate();
+      const legacyStep = createLegacySwapStep();
       // Shown when the screen clears, not at the commit: the hold screen covers the toast.
       const nowPlaying = (
         <>
@@ -139,7 +113,7 @@ export function useSwapTransition({
           setTransition(null);
           return;
         }
-        if (!committed && Date.now() >= deadline) {
+        if (!committed && Date.now() - startedAt >= timeoutMs) {
           stopPolling();
           setTransition({ phase: "timeout", appName: target.name });
           onToast(
@@ -153,41 +127,37 @@ export function useSwapTransition({
         try {
           const { session } = await getSession(authToken, sessionId);
           if (activeRef.current !== me) return; // cancelled/superseded while this GET was in flight
-          if (committed) {
-            // Anything but booting (presented, ended, odd detail) lets the stream show.
-            if (session.state === "running" && session.state_detail === "app booting") {
-              const pct = shaderPercent(session);
-              setTransition((prev) =>
-                prev?.phase === "booting" && prev.shaderPercent === pct
-                  ? prev
-                  : { phase: "booting", appName: target.name, shaderPercent: pct },
-              );
-            } else {
-              stopPolling();
-              setTransition(null);
-              if (session.state === "running" && session.state_detail === "app presented") onToast(nowPlaying);
-            }
-            return;
-          }
-          if (session.state === "running" && session.state_detail === "swapping") armed = true;
-          const outcome = swapOutcome(session, armed);
-          if (outcome.kind === "pending") return; // keep polling
-          if (!armed) return; // terminal-looking, but from the PREVIOUS swap — see above; keep polling
-          if (outcome.kind === "success") {
-            onCommitted(session.app_id, target.name);
-            if (session.state_detail === "app booting") {
+          if (!newEnough(session)) return;
+          const typed = isTyped(session);
+          if (typed && session.budgets) timeoutMs = session.budgets.swap_ready_timeout_s * 1_000;
+          const step = typed ? typedSwapStep(session, me.swapId) : legacyStep(session, committed);
+          // The server's reveal deadline ends a typed hold; this only bounds a silent poll.
+          if (committed && typed) holdDeadline = Date.now() + timeoutMs;
+          if (step.kind === "booting") {
+            if (!committed) {
               committed = true;
-              holdDeadline = Date.now() + BOOT_HOLD_MAX_MS;
-              setTransition({ phase: "booting", appName: target.name, shaderPercent: shaderPercent(session) });
-            } else {
-              stopPolling();
-              setTransition(null);
-              onToast(nowPlaying);
+              holdDeadline = Date.now() + (typed ? timeoutMs : LEGACY_BOOT_HOLD_MAX_MS);
+              onCommitted(session.app_id, target.name);
             }
-          } else {
+            const pct = shaderPercent(session);
+            setTransition((prev) =>
+              prev?.phase === "booting" && prev.shaderPercent === pct
+                ? prev
+                : { phase: "booting", appName: target.name, shaderPercent: pct },
+            );
+          } else if (step.kind === "done") {
+            if (!committed) onCommitted(session.app_id, target.name);
             stopPolling();
-            setTransition({ phase: "error", appName: target.name, message: outcome.message });
-            onToast(<>{outcome.message}</>);
+            setTransition(null);
+            onToast(nowPlaying);
+          } else if (committed) {
+            // Ended, superseded or an odd detail: let the stream show.
+            stopPolling();
+            setTransition(null);
+          } else if (step.kind === "error") {
+            stopPolling();
+            setTransition({ phase: "error", appName: target.name, message: step.message });
+            onToast(<>{step.message}</>);
           }
         } catch (err) {
           // Transient poll hiccup — keep trying rather than failing the whole swap.
@@ -200,6 +170,10 @@ export function useSwapTransition({
     },
     [authToken, sessionId, onCommitted, onToast, stopPolling],
   );
+
+  const acceptSwap = useCallback((swapId: string | null) => {
+    if (activeRef.current) activeRef.current.swapId = swapId;
+  }, []);
 
   const rejectSwap = useCallback(
     (message: string) => {
@@ -218,5 +192,5 @@ export function useSwapTransition({
     return () => clearTimeout(t);
   }, [transition]);
 
-  return { transition, startSwap, rejectSwap };
+  return { transition, startSwap, acceptSwap, rejectSwap };
 }
