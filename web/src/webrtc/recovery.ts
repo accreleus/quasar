@@ -149,6 +149,8 @@ export class RecoveryController {
     return this.signalingDown;
   }
 
+  /** Transient loss only (ICE `disconnected`, a media stall). ICE `failed` is
+   *  `terminal()`: `restart_ice` cannot recover it (#1776, amendment 110). */
   interrupted(reason = "Network path interrupted"): void {
     if (this.stopped || this.timer || this.attempt > 0 || this.mediaRetryDeferred) return;
     this.emit("degraded", reason);

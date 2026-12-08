@@ -407,3 +407,59 @@ describe("QuasarSession — a refused takeover (amendment 42)", () => {
     expect(refused).not.toHaveBeenCalled();
   });
 });
+
+// #1776 (amendment 110): ICE `failed` rebuilds at once; `restart_ice` is for
+// `disconnected`, and at most one is unanswered per pc per socket (#1774).
+describe("QuasarSession ICE recovery (#1776)", () => {
+  const ice = (video: StubPeerConnection, s: string) => {
+    video.iceConnectionState = s;
+    (video.oniceconnectionstatechange as () => void)();
+  };
+  const restarts = (ws: StubWebSocket) => ws.sent.filter((m) => m.type === "restart_ice").map((m) => m.pc);
+
+  afterEach(() => vi.useRealTimers());
+
+  it("goes straight to `failed` (the runtime's rebuild) on ICE failed, sending no restart_ice", () => {
+    vi.useFakeTimers();
+    const { ws, video, phases } = startSession();
+    ice(video, "connected");
+    ice(video, "failed");
+    vi.advanceTimersByTime(60_000);
+
+    expect(phases.at(-1)).toBe("failed");
+    expect(phases).not.toContain("reconnecting");
+    expect(restarts(ws)).toEqual([]);
+  });
+
+  it("on disconnected, retries restart_ice but never while one is unanswered", () => {
+    vi.useFakeTimers();
+    const { ws, video, phases } = startSession();
+    ice(video, "connected");
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+
+    vi.advanceTimersByTime(5_000); // ladder step 2: the first is still unanswered
+    expect(restarts(ws)).toEqual(["video"]);
+
+    ws.deliver(offer("A")); // the host answered it
+    vi.advanceTimersByTime(10_000); // ladder step 3
+    expect(restarts(ws)).toEqual(["video", "video"]);
+    expect(phases).toContain("reconnecting");
+  });
+
+  it("a new signaling socket starts clean: the rebind resends the in-flight request", () => {
+    vi.useFakeTimers();
+    const { session, ws, video } = startSession();
+    ice(video, "connected");
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+
+    void session.rebindSignaling("wss://cp.test/v1/signal", "tok2");
+    const ws2 = StubWebSocket.last!;
+    expect(ws2).not.toBe(ws);
+    ws2.onopen!();
+    expect(restarts(ws2)).toEqual(["video"]);
+  });
+});

@@ -143,19 +143,17 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
     expect(states.map((s) => s.phase)).not.toContain("signaling-lost");
   });
 
-  // #128 MB2: `connectionState` goes `failed` when ANY transport fails, ICE
-  // included. Without the ICE guard this terminalises every ICE failure before
-  // the bounded in-place restart ladder gets its first attempt, turning a
-  // recoverable blip into a teardown.
-  it("does not terminalise an ICE failure through the connection-state arm", () => {
+  // #1776: ICE `failed` goes to `failed` (the runtime's rebuild) from the ICE arm,
+  // once; the connection-state arm must not report it again as DTLS.
+  it("reports an ICE failure once, from the ICE arm, not as DTLS", () => {
     const { states, pc } = startSession();
     pc.iceConnectionState = "failed";
     (pc.oniceconnectionstatechange as () => void)();
     pc.connectionState = "failed";
     (pc.onconnectionstatechange as () => void)();
 
-    expect(states.map((s) => s.phase)).not.toContain("failed");
-    expect(states.at(-1)?.phase).toBe("degraded");
+    expect(states.filter((s) => s.phase === "failed")).toHaveLength(1);
+    expect(states.at(-1)?.message).toContain("ICE failed");
   });
 
   it("terminalises a DTLS failure, which an ICE restart cannot fix", () => {

@@ -172,7 +172,7 @@ export class QuasarSession {
     this.recovery = new RecoveryController({
       // Host is the offerer, so it creates the ICE-restart offer; we keep the
       // existing signaling socket and all media/input/telemetry attachments.
-      onRetry: () => this.wsSend({ type: "restart_ice", pc: "video" }),
+      onRetry: () => this.requestRestart("video"),
       onState: (state) => {
         onStatus(state.message);
         onRecoveryState?.(state);
@@ -211,7 +211,10 @@ export class QuasarSession {
       if (s === "connected" || s === "completed") {
         this.recovery.connected();
       } else if (s === "failed") {
-        this.recovery.interrupted("ICE failed — checking whether the path can recover");
+        // #1776, amendment 110: the host never restarts ICE and cannot stand a new
+        // transport in under our kept DTLS, so `restart_ice` cannot recover this.
+        // `failed` makes the runtime rebuild the peer connections at once.
+        this.recovery.terminal("ICE failed — reconnecting with a new connection");
       } else if (s === "disconnected") {
         this.recovery.interrupted("Connection degraded — media path interrupted");
       } else {
@@ -227,12 +230,9 @@ export class QuasarSession {
       this.onWebRtcStateChange?.("connection", prevConnectionState, s);
       prevConnectionState = s;
       // #128: `connectionState` goes `failed` when ANY transport fails, ICE
-      // included, so the ICE guard is load-bearing — without it this fires on
-      // every ICE failure and terminalises the session before the bounded
-      // in-place restart ladder (oniceconnectionstatechange above) gets its
-      // first attempt, turning every recoverable network blip into a teardown.
-      // What is left once ICE is excluded is a DTLS failure, which an ICE
-      // restart does not reset, so it is reported rather than retried.
+      // included; an ICE failure is handled above (#1776: rebuild at once). What
+      // is left once ICE is excluded is a DTLS failure, which an ICE restart
+      // does not reset, so it is reported rather than retried.
       // Previously it went to the tracer and nowhere else, leaving the user on
       // a dead stream with no verdict at all.
       if (s === "failed" && this.pcVideo.iceConnectionState !== "failed") {
@@ -251,6 +251,7 @@ export class QuasarSession {
    */
   private attachSocket(signalingUrl: string, token: string, requestOfferOnOpen: boolean): void {
     const wsUrl = `${signalingUrl}?token=${encodeURIComponent(token)}`;
+    this.restartPending = { video: false, audio: false };
     this.ws = new WebSocket(wsUrl);
 
     this.ws.onopen = () => {
@@ -265,8 +266,8 @@ export class QuasarSession {
             : "ws open — waiting for offer",
       );
       if (requestOfferOnOpen) {
-        this.wsSend({ type: "restart_ice", pc: "video" });
-        this.wsSend({ type: "restart_ice", pc: "audio" });
+        this.requestRestart("video");
+        this.requestRestart("audio");
       }
       // #128: clear the signalling outage BEFORE resolving the waiter, so the
       // runtime never observes a resolved rebind against a stale phase.
@@ -279,7 +280,7 @@ export class QuasarSession {
         // sends its own. Sending both puts two ICE-restart offers on the wire
         // before either is answered, which the control plane's dedupe cannot
         // absorb (it arms on an agent offer, not on the request).
-        if (this.recovery.mediaRetryInFlight()) this.wsSend({ type: "restart_ice", pc: "video" });
+        if (this.recovery.mediaRetryInFlight()) this.requestRestart("video");
         this.recovery.signalingRestored();
         this.pendingRebind("open");
       }
@@ -346,6 +347,7 @@ export class QuasarSession {
 
       const pc = (msg.pc ?? "video") as PcId;
       if (msg.type === "offer" && msg.sdp) {
+        this.restartPending[pc] = false;
         const sdp = msg.sdp;
         const epoch = ++this.offerEpoch[pc];
         this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch));
@@ -505,6 +507,18 @@ export class QuasarSession {
 
   /** The host will send this page no media: its takeover was refused (amendment 42). */
   onTakeoverRefused: ((refusal: TakeoverRefusal) => void) | null = null;
+
+  /** #1776 / #1774: per pc, a `restart_ice` sent on the current socket that no
+   *  offer has answered yet. A new socket starts clean. */
+  private restartPending: Record<PcId, boolean> = { video: false, audio: false };
+
+  /** Ask the host for an offer on `pc`, at most once while one is unanswered on
+   *  this socket: repeats were the burst in #1774. */
+  private requestRestart(pc: PcId): void {
+    if (this.restartPending[pc] || this.ws.readyState !== WebSocket.OPEN) return;
+    this.restartPending[pc] = true;
+    this.wsSend({ type: "restart_ice", pc });
+  }
 
   private wsSend(obj: unknown): void {
     if (this.ws.readyState === WebSocket.OPEN) {
