@@ -148,6 +148,7 @@ const CONTROL_ONLY: &[&str] = &[
     var::TLS_HOSTS,
     var::TRUSTED_PROXIES,
     var::HSTS_MAX_AGE,
+    var::PLAY_DOCUMENT,
     var::HTTP_PORT,
     var::TLS_PORT,
     ENROLL_SEED_IMAGE,
@@ -268,6 +269,7 @@ fn apply_fields(
                     var::TLS_HOSTS => control.tls_hosts = opt(value),
                     var::TRUSTED_PROXIES => control.trusted_proxies = opt(value),
                     var::HSTS_MAX_AGE => control.hsts_max_age = opt(value),
+                    var::PLAY_DOCUMENT => control.play_document = opt(value),
                     var::HTTP_PORT | var::TLS_PORT => {
                         let port = value
                             .trim()
@@ -458,22 +460,18 @@ impl Actor {
         }
         let (after, changed) = apply(&machine.inputs, machine.role, &req.changes)
             .map_err(|why| refuse(Reason::Invalid, format!("{why}; nothing was changed")))?;
-        if req
-            .changes
-            .get(var::HSTS_MAX_AGE)
-            .is_some_and(|v| opt(v).is_some())
-        {
+        if let Some(control) = &after.control {
             let recorded = self.dir.load_service(Role::ControlPlane).map_err(|e| {
                 refuse(Reason::Invalid, format!("machine state is unreadable: {e}"))
             })?;
-            if let Some(r) = recorded.filter(|r| r.recipe_revision < recipe::control::HSTS_REVISION)
-            {
+            if let Some(why) = recorded.and_then(|r| {
+                recipe::control::needs_newer_image(control, r.recipe_revision, |var| {
+                    req.changes.contains_key(var)
+                })
+            }) {
                 return Err(refuse(
                     Reason::Invalid,
-                    format!(
-                        "{}; nothing was changed",
-                        recipe::control::hsts_needs_newer_image(r.recipe_revision)
-                    ),
+                    format!("{why}; nothing was changed"),
                 ));
             }
         }

@@ -92,6 +92,9 @@ pub(super) fn validate(control: &ControlInputs) -> Result<(), RenderError> {
     if let Some(age) = &control.hsts_max_age {
         hsts_max_age(age)?;
     }
+    if let Some(switch) = &control.play_document {
+        play_document(switch)?;
+    }
     if let Some(hosts) = &control.tls_hosts {
         for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
             host_like("a TLS host", host)?;
@@ -127,12 +130,48 @@ pub(super) fn validate(control: &ControlInputs) -> Result<(), RenderError> {
 /// The first control-plane revision that renders `QUASAR_HSTS_MAX_AGE`.
 pub const HSTS_REVISION: u32 = 4;
 
-/// Why a value for `QUASAR_HSTS_MAX_AGE` cannot be applied to a control plane of `revision`.
-/// Asked where the operator sets it (the install, a reconfigure), never in `render`.
-pub fn hsts_needs_newer_image(revision: u32) -> String {
-    format!(
-        "QUASAR_HSTS_MAX_AGE needs a control-plane image of recipe revision {HSTS_REVISION} or later; this one is revision {revision}"
-    )
+/// The first control-plane revision that renders `QUASAR_PLAY_DOCUMENT`.
+pub const PLAY_DOCUMENT_REVISION: u32 = 5;
+
+/// Why an input the operator set (and `asked` for now) cannot be applied to a control plane
+/// of `revision`. Asked where the operator sets it (the install, a reconfigure), never in
+/// `render`.
+pub fn needs_newer_image(
+    control: &ControlInputs,
+    revision: u32,
+    asked: impl Fn(&str) -> bool,
+) -> Option<String> {
+    [
+        (
+            "QUASAR_HSTS_MAX_AGE",
+            HSTS_REVISION,
+            control.hsts_max_age.is_some(),
+        ),
+        (
+            "QUASAR_PLAY_DOCUMENT",
+            PLAY_DOCUMENT_REVISION,
+            control.play_document.is_some(),
+        ),
+    ]
+    .into_iter()
+    .find(|(var, needs, set)| *set && revision < *needs && asked(var))
+    .map(|(var, needs, _)| {
+        format!(
+            "{var} needs a control-plane image of recipe revision {needs} or later; this one is revision {revision}"
+        )
+    })
+}
+
+/// The control plane's rules for `QUASAR_PLAY_DOCUMENT` (`internal/config` `envBool`, Go's
+/// `strconv.ParseBool`).
+pub fn play_document(raw: &str) -> Result<bool, RenderError> {
+    match raw.trim() {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Ok(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Ok(false),
+        _ => Err(RenderError::Invalid(format!(
+            "QUASAR_PLAY_DOCUMENT {raw:?} must be a boolean (1/0, true/false)"
+        ))),
+    }
 }
 
 /// The control plane's rules for `QUASAR_HSTS_MAX_AGE` (`internal/config` `envInt32`):
@@ -273,7 +312,7 @@ pub(super) fn postgres_r1(
 /// Revision 3 (#543) carries the healthcheck a control plane must pass to be verified:
 /// Podman keeps none from an OCI image, so one left to the image never reports there.
 /// Revision 4 (#874) passes `QUASAR_HSTS_MAX_AGE` (empty unless the operator set it); earlier
-/// revisions ignore it.
+/// revisions ignore it. Revision 5 (#1768) does the same for `QUASAR_PLAY_DOCUMENT`.
 pub(super) fn control_plane(
     revision: u32,
     inputs: &Inputs,
@@ -371,6 +410,16 @@ pub(super) fn control_plane(
         env.insert(
             "QUASAR_HSTS_MAX_AGE".into(),
             age.transpose()?.map(|n| n.to_string()).unwrap_or_default(),
+        );
+    }
+    if revision >= PLAY_DOCUMENT_REVISION {
+        let switch = control.play_document.as_deref().map(play_document);
+        env.insert(
+            "QUASAR_PLAY_DOCUMENT".into(),
+            switch
+                .transpose()?
+                .map(|b| b.to_string())
+                .unwrap_or_default(),
         );
     }
     let reference = |i: Option<&ImageRef>| i.map(ImageRef::reference).unwrap_or_default();
