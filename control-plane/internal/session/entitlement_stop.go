@@ -111,11 +111,11 @@ func (c *Coordinator) StopUnentitledSessions(ctx context.Context, appID string) 
 }
 
 func stillRuns(appID string) rowGuard {
-	return func(app string, _ *string) bool { return app == appID }
+	return func(r lockedRow) bool { return r.appID == appID }
 }
 
-func stillSwapping(_ string, detail *string) bool {
-	return detail != nil && *detail == swapDetailInProgress
+func stillSwapping(r lockedRow) bool {
+	return r.stateDetail != nil && *r.stateDetail == swapDetailInProgress
 }
 
 type liveSession struct {

@@ -303,7 +303,7 @@ func (c *Coordinator) stop(ctx context.Context, sessionID string, only rowGuard,
 		return sess, nil
 	}
 
-	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, &reason)
+	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, nil, &reason)
 	if err != nil {
 		return Session{}, err
 	}
@@ -501,20 +501,26 @@ func (c *Coordinator) endReaped(ctx context.Context, reaped []Session, reasonSou
 // keys the client banner on a state_detail prefix, not on error_message. A nil
 // detail leaves it untouched (COALESCE).
 func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *string) {
-	sess, err := c.store.Transition(context.Background(), sessionID, StateFailed, detail, &reason)
-	if errors.Is(err, ErrInvalidTransition) {
-		c.log.Info("session already ended; not failing it", "session_id", sessionID, "reason", reason)
-		return
+	c.failSessionIf(sessionID, nil, reason, detail)
+}
+
+// failSessionIf fails the session only while only holds for the locked row (nil:
+// always), and reports whether this call moved the row.
+func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string) bool {
+	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil)
+	if errors.Is(err, ErrInvalidTransition) || errors.Is(err, errSessionMoved) {
+		c.log.Info("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
+		return false
 	}
 	if err != nil {
 		c.log.Error("fail session", "session_id", sessionID, "reason", reason, "err", err)
-		return
+		return false
 	}
 	// A stop that owned the row coerces the failure to `stopped` (CoerceReport):
 	// that is the stop's end, not a failure.
 	if sess.State != StateFailed {
 		c.afterTerminal(sess, "control_plane")
-		return
+		return true
 	}
 	c.log.Warn("session failed", "session_id", sessionID, "reason", reason)
 	c.recordSessionFailed(context.Background(), sess, "control_plane", nil, reason)
@@ -531,6 +537,7 @@ func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *st
 	// failure would, so re-eval console auto-start now rather than at the next
 	// capacity report. After the transition commits.
 	c.fireConsoleReeval(sess.HostID, sessionID)
+	return true
 }
 
 // WithAuditor wires the audit store so the terminal-failure edge is recorded.

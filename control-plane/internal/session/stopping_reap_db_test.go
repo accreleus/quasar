@@ -148,7 +148,7 @@ func TestStopRacingADisconnectIsNeverAFailure(t *testing.T) {
 			ctx := context.Background()
 			sess := inFlightSession(t, store, s)
 			// coordinator.stop's committed write, before noteStopRequested.
-			_, err := store.transition(ctx, sess.ID, "", nil, StateStopping, strptr("stop requested"), nil, strptr(stopReasonUserRequested))
+			_, err := store.transition(ctx, sess.ID, "", nil, StateStopping, strptr("stop requested"), nil, nil, strptr(stopReasonUserRequested))
 			must(t, err)
 
 			wake := func() { coord.failStart(sess, s.hostID, "session_start dispatch failed: agent disconnected") }
