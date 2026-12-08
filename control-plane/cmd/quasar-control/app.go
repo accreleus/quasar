@@ -1493,6 +1493,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 		return s.authHandler.RequireAuth(s.authHandler.RequireAdmin(next))
 	}
 	s.settingsHandler.Register(mux, admin)
+	s.settingsHandler.RegisterDescriptor(mux, s.authHandler.RequireAuth)
 	s.invitesHandler.Register(mux, admin)
 	s.compatHandler.Register(mux, admin)
 	s.enrollHandler.Register(mux, admin)

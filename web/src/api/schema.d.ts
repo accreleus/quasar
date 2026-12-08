@@ -1497,6 +1497,56 @@ export interface paths {
         };
         trace?: never;
     };
+    "/v1/settings/descriptor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's settings descriptor (amendment 109, accreleus/quasar-protocol#89).
+         * @description Per user, from the bearer identity only. Describes the CONTENT of the user's settings:
+         *     groups of fields, each a known kind bound to a typed resource. See control-api.md
+         *     §Settings descriptor (normative). Carries no values, no layout and no HTTP method, path or
+         *     pointer: a client reads and writes each value through the typed route its resource names
+         *     (region_input = GET/PATCH /v1/me/region-input), which validates as before.
+         *
+         *     CLIENT RULES: skip a field of an unknown kind; skip (or show read-only) a field whose
+         *     resource or id is unknown; skip a group with nothing left; an unknown group id goes to the
+         *     client's generic settings host or is skipped; never write a read_only field; options are
+         *     suggestions, so preserve and round-trip a saved value outside them; ignore unknown keys; a
+         *     404 (older server) or any other failure renders the client's built-in settings screens.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK. Sent with Cache-Control no-store. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SettingsDescriptor"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me/region-input": {
         parameters: {
             query?: never;
@@ -12844,6 +12894,55 @@ export interface components {
         /** @description Whole layout for PUT /v1/me/home and PUT /v1/admin/home. At most 64 KiB. ids unique within the body. Section keys match exactly: a case variant ("ID") or a repeated key is refused. Any break is 400 validation_failed and nothing is written. Top-level keys other than sections (source, say) are ignored. */
         HomeLayoutWrite: {
             sections: components["schemas"]["HomeSectionWrite"][];
+        };
+        /** @description Amendment 109. Unknown keys are ignored by clients, here and in every nested object. Display strings (title, description, label, help, option label) are plain text: not markup, not only whitespace, no Unicode Cc. */
+        SettingsDescriptor: {
+            /** @description Opaque; changes when the descriptor served to this caller changes. */
+            revision: string;
+            /** @description Suggested reading order. The client owns placement and navigation. */
+            groups: components["schemas"]["SettingsGroup"][];
+        };
+        SettingsGroup: {
+            /** @description Unique in the descriptor. An unknown id goes to the client's generic settings host, or is skipped. */
+            id: string;
+            title: string;
+            description?: string;
+            fields: components["schemas"]["SettingsField"][];
+        };
+        SettingsField: {
+            /** @description The value's name within its resource (control-api.md §Settings descriptor, Resources). Not a path. */
+            id: string;
+            /** @description A resource id the client binds to a typed operation it already has. Today: region_input. */
+            resource: string;
+            /**
+             * @description Closed set, extended only by amendment. A client skips a field whose kind it does not know.
+             * @enum {string}
+             */
+            kind: "toggle" | "choice" | "text" | "number" | "timezone";
+            label: string;
+            help?: string;
+            constraints?: components["schemas"]["SettingsConstraints"];
+            /** @description choice and timezone only, and only where the server has a real source of valid values. Display order; values unique. Suggestions, not the validation rule: a saved value outside them is shown and kept, and writes send only changed fields. */
+            options?: components["schemas"]["SettingsOption"][];
+            /**
+             * @description Advisory; the typed route stays the authority. Never set on region_input fields.
+             * @default false
+             */
+            read_only: boolean;
+        };
+        SettingsConstraints: {
+            /** @description Regular expression the whole value must match (text; choice without options), in the subset ECMAScript and RE2 read alike: no lookaround, backreferences or \p{}, ASCII classes only. */
+            pattern?: string;
+            /** @description Inclusive (number). */
+            min?: number;
+            /** @description Inclusive (number). */
+            max?: number;
+            /** @description In Unicode code points (text). */
+            max_length?: number;
+        };
+        SettingsOption: {
+            value: string;
+            label: string;
         };
         KeyboardLayout: {
             /** @description One xkeyboard-config layout name, e.g. gb. */
