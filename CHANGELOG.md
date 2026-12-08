@@ -27,6 +27,10 @@ own; the two do not move together, and that is deliberate.
 ### Upgrading
 - **This release changes the database (migration 0122, indexes only), so there is no going back below it.** Once applied, an older control plane will not start against that database.
 
+### Added
+
+- **The web server can host a second document at `/play` (#1766).** When the web build carries a `play.html`, `/play` and `/play/*` serve it with a policy that allows WebAssembly, same-origin workers and cross-origin isolation (the app's own policy is unchanged), static files are served from `.br`/`.gz` siblings when present, and a slow static download is no longer cut at 10 s. `QUASAR_PLAY_DOCUMENT=false` turns it off. Sign-in accepts `?next=` for `/app` and `/play` paths. No release ships a `play.html` yet, so nothing changes on an install today.
+
 ### Changed
 - Contract wording (amendment 104, #1695): `schema.md` now says a stored platform release manifest is parsed JSON, not the published bytes, so its signature is checked on the fetched asset, never on the stored row. No migration, no behaviour change.
 - **Dev tooling:** `make ci` runs the gates CI runs on a pull request for the areas a change touches, and counts the tests each executed. A suite that runs no tests, fewer than its floor or skips more than its ceiling (`scripts/verify/ci-floors.txt`) now fails, in CI too. `make preflight` calls it, and `make hooks` (also part of `make init`) installs pre-commit and pre-push hooks for every worktree of a clone.
