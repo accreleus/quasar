@@ -532,7 +532,12 @@ func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason stri
 		er = &endReason
 	}
 	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er)
-	if errors.Is(err, ErrInvalidTransition) || errors.Is(err, errSessionMoved) {
+	if errors.Is(err, errSessionMoved) {
+		// The guard said no: the expected end of every healthy start watchdog (#1761), so not worth an Info line.
+		c.log.Debug("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
+		return false
+	}
+	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Info("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
 		return false
 	}
