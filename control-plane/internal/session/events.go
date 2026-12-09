@@ -338,6 +338,13 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 	safety := time.NewTicker(hub.t.safety)
 	defer safety.Stop()
+	var deadlineTimer *time.Timer
+	var deadlineFor time.Time
+	defer func() {
+		if deadlineTimer != nil {
+			deadlineTimer.Stop()
+		}
+	}()
 	var sent int64
 	for {
 		send := resp.Revision > sent
@@ -375,12 +382,27 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// The reveal deadline passing is a change only a read latches.
-		// Only a deadline still ahead: one already past and unlatched (a parked
-		// row, a failed latch write) is retried by the safety tick, not in a loop.
+		// Reuse one timer across iterations and skip it once revealed or past.
 		var deadline <-chan time.Time
-		if sess.State == StateRunning && sess.Kind != KindParked && sess.RevealReason == nil &&
-			sess.RevealDeadlineAt != nil && time.Until(*sess.RevealDeadlineAt) > 0 {
-			deadline = time.After(time.Until(*sess.RevealDeadlineAt) + 10*time.Millisecond)
+		if sess.State == StateRunning && sess.Kind != KindParked && !resp.ReadyToReveal &&
+			sess.RevealReason == nil && sess.RevealDeadlineAt != nil {
+			if d := time.Until(*sess.RevealDeadlineAt); d > 0 {
+				if deadlineTimer == nil {
+					deadlineTimer = time.NewTimer(d + 10*time.Millisecond)
+					deadlineFor = *sess.RevealDeadlineAt
+				} else if !deadlineFor.Equal(*sess.RevealDeadlineAt) {
+					deadlineTimer.Stop()
+					deadlineTimer.Reset(d + 10*time.Millisecond)
+					deadlineFor = *sess.RevealDeadlineAt
+				}
+				deadline = deadlineTimer.C
+			} else if deadlineTimer != nil {
+				deadlineTimer.Stop()
+				deadlineFor = time.Time{}
+			}
+		} else if deadlineTimer != nil {
+			deadlineTimer.Stop()
+			deadlineFor = time.Time{}
 		}
 		select {
 		case <-ctx.Done():
@@ -399,6 +421,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-wake:
 		case <-safety.C:
 		case <-deadline:
+			deadlineFor = time.Time{}
 		}
 		s, rs, err := h.lockedSessionResp(ctx, id)
 		if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, s, true)) {

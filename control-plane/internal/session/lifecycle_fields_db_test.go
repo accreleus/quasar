@@ -545,3 +545,89 @@ func TestLifecycleSwapFencingReplayBeforeDispatch(t *testing.T) {
 		t.Fatalf("matching swap_id did not commit swap 2: gen=%d", got.Generation)
 	}
 }
+
+// reveal_deadline_at starts only when a play session reaches running, never at
+// INSERT or for parked sessions.
+func TestRevealDeadlineStartsOnRunningNotInsert(t *testing.T) {
+	store, _, _, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+
+	sess, err := store.ScheduleAndCreate(ctx, launchParams(s))
+	if err != nil {
+		t.Fatalf("schedule: %v", err)
+	}
+	if sess.RevealDeadlineAt != nil {
+		t.Fatalf("assigned session already has reveal_deadline_at=%v", *sess.RevealDeadlineAt)
+	}
+	sess, err = store.Transition(ctx, sess.ID, StateStarting, nil, nil)
+	if err != nil {
+		t.Fatalf("starting: %v", err)
+	}
+	if sess.RevealDeadlineAt != nil {
+		t.Fatalf("starting session already has reveal_deadline_at=%v", *sess.RevealDeadlineAt)
+	}
+	sess, err = store.Transition(ctx, sess.ID, StateRunning, nil, nil)
+	if err != nil {
+		t.Fatalf("running: %v", err)
+	}
+	if sess.RevealDeadlineAt == nil {
+		t.Fatal("running play session missing reveal_deadline_at")
+	}
+
+	// A parked session transitioning to running never gets a reveal deadline.
+	if _, err := store.Transition(ctx, sess.ID, StateStopped, nil, nil); err != nil {
+		t.Fatalf("stop play: %v", err)
+	}
+	var parkedID string
+	must(t, store.pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, kind, parked_until)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'assigned', 1280, 720, 60, 6000, 'parked', now() + interval '5 minutes')
+		RETURNING id::text`, s.userID, s.appID, s.hostID, s.gpuID).Scan(&parkedID))
+	parked, err := store.Get(ctx, parkedID)
+	if err != nil {
+		t.Fatalf("get parked: %v", err)
+	}
+	if parked.RevealDeadlineAt != nil {
+		t.Fatalf("assigned parked session has reveal_deadline_at=%v", *parked.RevealDeadlineAt)
+	}
+	parked, err = store.Transition(ctx, parked.ID, StateRunning, nil, nil)
+	if err != nil {
+		t.Fatalf("running parked: %v", err)
+	}
+	if parked.RevealDeadlineAt != nil {
+		t.Fatalf("running parked session has reveal_deadline_at=%v", *parked.RevealDeadlineAt)
+	}
+}
+
+// When the generation's agent_lifecycle snapshot already revealed the session,
+// passing reveal_deadline_at must not write reveal_reason='deadline' or bump revision.
+func TestRevealDeadlineSkipsAlreadyRevealedSnapshot(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	coord.AgentReconnected(ctx, s.hostID)
+	coord.AgentLifecycle(ctx, s.hostID, agentws.SessionLifecycleMsg{
+		SessionID:    sess.ID,
+		Revealed:     true,
+		RevealReason: strptr("app_drawn"),
+	})
+	must(t, exec(t, store.pool, `UPDATE sessions SET reveal_deadline_at = now() - interval '1 second' WHERE id = $1::uuid`, sess.ID))
+	before, err := store.Get(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("get before: %v", err)
+	}
+	got := served(t, h, sess.ID)
+	if !got.ReadyToReveal || deref(got.RevealReason) != "app_drawn" {
+		t.Fatalf("unexpected reveal state: %+v", got)
+	}
+	after, err := store.Get(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("get after: %v", err)
+	}
+	if after.RevealReason != nil {
+		t.Fatalf("latch wrote reveal_reason=%q on an already-revealed snapshot", *after.RevealReason)
+	}
+	if after.Revision != before.Revision {
+		t.Fatalf("latch bumped revision %d -> %d on an already-revealed snapshot", before.Revision, after.Revision)
+	}
+}

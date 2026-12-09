@@ -14,8 +14,8 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 )
 
-// revealDeadline opens the reveal of a generation nobody else opened. Twin of the
-// reveal_deadline_at column default in migration 0123.
+// revealDeadline opens the reveal of a generation nobody else opened once the
+// session reaches running (or after a swap commits).
 const revealDeadline = 180 * time.Second
 
 // end_reason vocabulary. semantics: control-api.md §Session lifecycle
@@ -396,6 +396,9 @@ func (c *Coordinator) latchRevealDeadline(ctx context.Context, s Session) Sessio
 	if s.State != StateRunning || s.Kind == "parked" || s.RevealReason != nil || s.RevealDeadlineAt == nil || time.Now().Before(*s.RevealDeadlineAt) {
 		return s
 	}
+	if snap := generationSnapshot(s); snap != nil && snap.Revealed {
+		return s
+	}
 	latched, err := c.store.latchRevealDeadline(ctx, s.ID)
 	if err != nil {
 		c.log.Warn("reveal deadline latch failed", "session_id", s.ID, "err", err)
@@ -483,7 +486,12 @@ func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) error {
 func (s *Store) latchRevealDeadline(ctx context.Context, id string) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `UPDATE sessions
 		SET reveal_reason = CASE WHEN generation > 1 THEN 'swap_budget' ELSE 'deadline' END
-		WHERE id = $1::uuid AND state = 'running' AND reveal_reason IS NULL AND reveal_deadline_at <= now()`, id)
+		WHERE id = $1::uuid AND state = 'running' AND kind = 'play'
+		  AND reveal_reason IS NULL AND reveal_deadline_at <= now()
+		  AND NOT (
+		      COALESCE((agent_lifecycle->>'revealed')::boolean, false)
+		      AND NULLIF(agent_lifecycle->>'swap_id', '')::uuid IS NOT DISTINCT FROM swap_id
+		  )`, id)
 	return tag.RowsAffected() == 1, err
 }
 

@@ -825,9 +825,11 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 			    launch_progress = CASE WHEN $2 = 'running' AND COALESCE($3, state_detail) = 'app booting'
 			                           THEN launch_progress END,
 			    started_at    = CASE WHEN $2 = 'running' AND started_at IS NULL THEN now() ELSE started_at END,
+			    reveal_deadline_at = CASE WHEN $2 = 'running' AND kind = 'play' AND reveal_deadline_at IS NULL
+			                              THEN now() + make_interval(secs => $8) ELSE reveal_deadline_at END,
 			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END
 			WHERE id = $1::uuid
-		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason)
+		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds())
 		if err != nil {
 			return Session{}, fmt.Errorf("update state: %w", err)
 		}
