@@ -327,9 +327,10 @@ func toSessionResp(s Session) sessionResp {
 	return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: defaultStartToRunningTimeout})
 }
 
-// rereadSessionResp re-reads the row and serializes it under readLifecycle so
-// mutation responses carry the exact revision of their envelope. Falls back to
-// s if the follow-up read fails after the mutation already committed.
+// rereadSessionResp re-reads the row and serializes it under its per-session
+// and per-host lifecycle locks so mutation responses carry the exact revision
+// of their envelope. Falls back to s if the follow-up read fails after the
+// mutation already committed.
 func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp {
 	if h.store != nil {
 		if _, resp, err := h.lockedSessionResp(ctx, s.ID); err == nil {
@@ -339,14 +340,12 @@ func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp 
 	if h.coord == nil {
 		return toSessionResp(s)
 	}
-	var resp sessionResp
-	h.coord.readLifecycle(func() { resp = h.sessionRespHeld(s) })
-	return resp
+	return h.sessionRespHeld(s)
 }
 
-// sessionRespHeld is sessionResp for a caller already inside readLifecycle
-// (RLock does not nest under a waiting writer). Terminal envelopes are pure-row
-// and ignore all process-local state.
+// sessionRespHeld builds sessionResp for a caller that holds the session's
+// lifecycle read locks (or for a pure-row terminal session). Terminal envelopes
+// ignore all process-local state.
 func (h *Handler) sessionRespHeld(s Session) sessionResp {
 	if s.State.IsTerminal() {
 		return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: h.coord.startToRunningTimeout})
@@ -355,24 +354,15 @@ func (h *Handler) sessionRespHeld(s Session) sessionResp {
 	return toSessionRespExt(s, st, ok, h.coord.lifecycleLocal(s))
 }
 
-// lockedSessionResp reads the row and serializes it under readLifecycle, so the
-// revision it serves names exactly this envelope (#1760 rule 6).
+// lockedSessionResp reads the row and serializes it under its per-host and
+// per-session read locks, so the revision it serves names exactly this envelope
+// (#1760 rule 6).
 func (h *Handler) lockedSessionResp(ctx context.Context, id string) (Session, sessionResp, error) {
 	if h.coord == nil {
 		sess, err := h.store.Get(ctx, id)
 		return sess, toSessionResp(sess), err
 	}
-	var sess Session
-	var resp sessionResp
-	var err error
-	h.coord.readLifecycle(func() {
-		if sess, err = h.store.Get(ctx, id); err != nil {
-			return
-		}
-		sess = h.coord.latchRevealDeadline(ctx, sess)
-		resp = h.sessionRespHeld(sess)
-	})
-	return sess, resp, err
+	return h.coord.readSessionLifecycle(ctx, id, h.sessionRespHeld)
 }
 
 func toSessionRespExt(s Session, ext externalState, haveExt bool, local lifecycleLocal) sessionResp {
@@ -845,31 +835,26 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		fmt.Sscanf(l, "%d", &limit)
 	}
 
-	var items []sessionResp
-	var next string
-	var err error
-	list := func() {
-		var sessions []Session
-		if sessions, next, err = h.store.ListByUser(r.Context(), user.ID, cursor, limit); err != nil {
-			return
-		}
-		items = make([]sessionResp, 0, len(sessions))
-		for _, s := range sessions {
-			if h.coord == nil {
-				items = append(items, toSessionResp(s))
-			} else {
-				items = append(items, h.sessionRespHeld(s))
-			}
-		}
-	}
-	if h.coord != nil {
-		h.coord.readLifecycle(list)
-	} else {
-		list()
-	}
+	sessions, next, err := h.store.ListByUser(r.Context(), user.ID, cursor, limit)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
 		return
+	}
+	items := make([]sessionResp, 0, len(sessions))
+	for _, s := range sessions {
+		if h.coord == nil {
+			items = append(items, toSessionResp(s))
+			continue
+		}
+		if s.State.IsTerminal() {
+			items = append(items, h.sessionRespHeld(s))
+			continue
+		}
+		if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
+			items = append(items, resp)
+		} else if !errors.Is(rerr, ErrNotFound) {
+			items = append(items, h.sessionRespHeld(s))
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }
@@ -1414,35 +1399,7 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var sessions []AdminSessionRow
-	var items []adminSessionResp
-	var next string
-	var err error
-	list := func() {
-		if sessions, next, err = h.store.ListAll(r.Context(), cursor, limit, filter); err != nil {
-			return
-		}
-		items = make([]adminSessionResp, 0, len(sessions))
-		for _, s := range sessions {
-			var sr sessionResp
-			if h.coord == nil {
-				sr = toSessionResp(s.Session)
-			} else {
-				sr = h.sessionRespHeld(s.Session)
-			}
-			items = append(items, adminSessionResp{
-				sessionResp: sr,
-				Username:    s.Username,
-				AppName:     s.AppName,
-				HostName:    s.HostName,
-			})
-		}
-	}
-	if h.coord != nil {
-		h.coord.readLifecycle(list)
-	} else {
-		list()
-	}
+	sessions, next, err := h.store.ListAll(r.Context(), cursor, limit, filter)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
 		return
@@ -1461,10 +1418,34 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("latest metrics for admin list failed", "err", err)
 		latest = nil
 	}
-	for i, s := range sessions {
-		if ml, ok := latest[s.ID]; ok {
-			items[i].LatestMetrics = toLatestMetrics(ml)
+
+	items := make([]adminSessionResp, 0, len(sessions))
+	for _, s := range sessions {
+		var sr sessionResp
+		switch {
+		case h.coord == nil:
+			sr = toSessionResp(s.Session)
+		case s.State.IsTerminal():
+			sr = h.sessionRespHeld(s.Session)
+		default:
+			if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
+				sr = resp
+			} else if errors.Is(rerr, ErrNotFound) {
+				continue
+			} else {
+				sr = h.sessionRespHeld(s.Session)
+			}
 		}
+		item := adminSessionResp{
+			sessionResp: sr,
+			Username:    s.Username,
+			AppName:     s.AppName,
+			HostName:    s.HostName,
+		}
+		if ml, ok := latest[s.ID]; ok {
+			item.LatestMetrics = toLatestMetrics(ml)
+		}
+		items = append(items, item)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }

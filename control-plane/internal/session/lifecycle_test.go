@@ -499,12 +499,14 @@ func (f *fakeDispatcher) SendWithAck(_ context.Context, _ string, _ string, v an
 		f.lastCapture = &capture
 	}
 	sendErr := f.ackSendErr
+	ackOK := f.ackOK
+	ackErr := f.ackErr
 	f.mu.Unlock()
 	f.sawAssign <- struct{}{}
 	if sendErr != nil {
 		return agentws.AckResult{}, sendErr
 	}
-	return agentws.AckResult{OK: f.ackOK, Error: f.ackErr}, nil
+	return agentws.AckResult{OK: ackOK, Error: ackErr}, nil
 }
 
 func (f *fakeDispatcher) types() []string {

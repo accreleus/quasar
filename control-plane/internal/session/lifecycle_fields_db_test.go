@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 )
@@ -677,5 +679,168 @@ func TestBumpRevisionsSkipsTerminalRows(t *testing.T) {
 		if bumped != tc.wantBump {
 			t.Errorf("%s: rev %d -> %d (bumped=%v, want %v)", tc.name, tc.beforeRev, got.Revision, bumped, tc.wantBump)
 		}
+	}
+}
+
+// A slow write on session A never blocks a read on session B (even on the same
+// host), and a slow host write on host 1 never blocks a read on host 2.
+func TestLifecycleLockPerSessionAndPerHostIsolation(t *testing.T) {
+	store, coord, h, _, s1Seed := lifecycleFixture(t)
+	ctx := context.Background()
+
+	s1 := runningSession(t, store, s1Seed)
+	s2 := runningSession(t, store, s1Seed)
+
+	var host2, gpu2 string
+	must(t, store.pool.QueryRow(ctx, `INSERT INTO hosts (node_name, status, capacity_detection)
+		VALUES ('host-2','online','ok') RETURNING id::text`).Scan(&host2))
+	must(t, store.pool.QueryRow(ctx, `INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total)
+		VALUES ($1, 0, 16384, 4) RETURNING id::text`, host2).Scan(&gpu2))
+	var s3ID string
+	must(t, store.pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running', 1280, 720, 60, 6000)
+		RETURNING id::text`, s1Seed.userID, s1Seed.appID, host2, gpu2).Scan(&s3ID))
+
+	// Warm the host cache on s2 and s3.
+	if _, _, err := h.lockedSessionResp(ctx, s2.ID); err != nil {
+		t.Fatalf("warm s2: %v", err)
+	}
+	if _, _, err := h.lockedSessionResp(ctx, s3ID); err != nil {
+		t.Fatalf("warm s3: %v", err)
+	}
+
+	// 1. Hold s1's write lock: reading s2 on the same host must not block.
+	unlockS1 := coord.life.sessLocks.lock(s1.ID)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.lockedSessionResp(ctx, s2.ID)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			unlockS1()
+			t.Fatalf("read s2 while s1 locked: %v", err)
+		}
+	case <-time.After(time.Second):
+		unlockS1()
+		t.Fatal("read s2 blocked on s1's session lock")
+	}
+	unlockS1()
+
+	// 2. Hold host1's write lock: reading s3 on host2 must not block.
+	unlockH1 := coord.life.hostLocks.lock(s1Seed.hostID)
+	done = make(chan error, 1)
+	go func() {
+		_, _, err := h.lockedSessionResp(ctx, s3ID)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			unlockH1()
+			t.Fatalf("read s3 on host2 while host1 locked: %v", err)
+		}
+	case <-time.After(time.Second):
+		unlockH1()
+		t.Fatal("read s3 on host2 blocked on host1's host lock")
+	}
+	unlockH1()
+
+	// 3. Refcounted lock maps must be empty once all locks are released.
+	coord.life.sessLocks.mu.Lock()
+	sessEntries := len(coord.life.sessLocks.entries)
+	coord.life.sessLocks.mu.Unlock()
+	if sessEntries != 0 {
+		t.Fatalf("sessLocks leaked %d entries", sessEntries)
+	}
+}
+
+// Under concurrent writers (display, app_launch_state, host up/down, agent
+// lifecycle) and readers, one revision never serves two different envelopes.
+func TestLifecycleLockRevisionInvariantUnderConcurrency(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	coord.setHostUp(ctx, s.hostID, true)
+
+	var seenMu sync.Mutex
+	seen := map[int64]string{}
+	var invariantErr error
+	record := func(resp sessionResp) {
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return
+		}
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		if prev, ok := seen[resp.Revision]; ok && prev != string(b) && invariantErr == nil {
+			invariantErr = errors.New("revision " + string(b) + " != " + prev)
+		}
+		seen[resp.Revision] = string(b)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	// 4 concurrent readers.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, resp, err := h.lockedSessionResp(ctx, sess.ID); err == nil {
+					record(resp)
+				}
+			}
+		}()
+	}
+	// Concurrent display writer.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			rw := int32(640 + (i%2)*320)
+			rh := int32(360 + (i%2)*180)
+			coord.changeDisplay(sess.ID, func() {
+				coord.display.setRender(sess.ID, &rw, &rh, nil)
+			})
+		}
+	}()
+	// Concurrent app_launch_state writer.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		states := []string{"starting", "client_only", "game_running"}
+		for i := 0; i < 15; i++ {
+			st := states[i%len(states)]
+			coord.noteAppLaunchState(ctx, sess.ID, &st)
+		}
+	}()
+	// Concurrent host connect/disconnect + lifecycle snapshot writer.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			coord.setHostUp(ctx, s.hostID, i%2 == 0)
+			if i%2 == 0 {
+				coord.AgentLifecycle(ctx, s.hostID, agentws.SessionLifecycleMsg{
+					SessionID: sess.ID, Revealed: i >= 4, RevealReason: strptr("app_drawn"),
+				})
+			}
+		}
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if invariantErr != nil {
+		t.Fatalf("revision invariant violated under concurrency: %v", invariantErr)
 	}
 }

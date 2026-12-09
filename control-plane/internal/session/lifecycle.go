@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -268,39 +269,191 @@ func launchPhase(s Session, ready bool) *string {
 	return &phase
 }
 
-// lifecycleLock orders a reader's row read before its process-local read, and a
-// writer's process-local change together with its revision bump, so one revision
-// never serves two envelopes. shortcut: one RWMutex for every session where the
-// spec says per-session; split it if the write side ever contends.
+type refRWMutex struct {
+	mu   sync.RWMutex
+	refs int
+}
+
+// keyedRWMutex hands out one RWMutex per key and evicts entries once their
+// refcount drops to zero, so per-session locks never leak over process life.
+type keyedRWMutex struct {
+	mu      sync.Mutex
+	entries map[string]*refRWMutex
+}
+
+func newKeyedRWMutex() *keyedRWMutex {
+	return &keyedRWMutex{entries: map[string]*refRWMutex{}}
+}
+
+func (k *keyedRWMutex) rlock(key string) func() {
+	e := k.acquire(key)
+	e.mu.RLock()
+	return func() {
+		e.mu.RUnlock()
+		k.release(key, e)
+	}
+}
+
+func (k *keyedRWMutex) lock(key string) func() {
+	e := k.acquire(key)
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		k.release(key, e)
+	}
+}
+
+func (k *keyedRWMutex) acquire(key string) *refRWMutex {
+	k.mu.Lock()
+	e := k.entries[key]
+	if e == nil {
+		e = &refRWMutex{}
+		k.entries[key] = e
+	}
+	e.refs++
+	k.mu.Unlock()
+	return e
+}
+
+func (k *keyedRWMutex) release(key string, e *refRWMutex) {
+	k.mu.Lock()
+	e.refs--
+	if e.refs == 0 && k.entries[key] == e {
+		delete(k.entries, key)
+	}
+	k.mu.Unlock()
+}
+
+// lifecycleLock preserves the revision invariant (one revision never serves two
+// different envelopes) with per-session and per-host locking instead of a
+// process-wide bottleneck:
+//
+//   - Per-session writers (changeDisplay, noteAppLaunchState) hold sessLocks(S).Lock()
+//     across the in-memory mutation and bumpRevision(S) in Postgres, so no reader of S
+//     can observe (old revision, new local state) or (new revision, old local state).
+//     Other sessions never block on S's DB write.
+//   - Per-host writers (setHostUp) hold hostLocks(H).Lock() across updating hostConn[H]
+//     and bumpHostRevisions(H) in Postgres, and AgentLifecycle holds hostLocks(H).RLock()
+//     across reading hostConn[H] and acceptLifecycleSnapshot, so no reader of a live
+//     session on H observes (old revision, new connection) or a stale connection write.
+//     Sessions on other hosts never block on H's DB write.
+//   - Readers of a live session S on host H hold hostLocks(H).RLock() then
+//     sessLocks(S).RLock() across reading the row and reading process-local state.
+//   - Terminal envelopes are pure-row (ignore all process-local state), so terminal
+//     reads and terminal cleanup (forgetAppLaunchState) need no lock across DB I/O.
+//
+// Global lock order (strict, deadlock-free):
+//
+//	hostLocks(H) -> sessLocks(S) -> stateMu / keyedRWMutex.mu (leaf locks, no I/O).
+//
+// No writer holds both a hostLock and a sessLock simultaneously.
 type lifecycleLock struct {
-	mu       sync.RWMutex
-	hostConn map[string]string // host -> this process's id for its current agent connection, under mu
-	// appLaunch is each session's last session_metrics.app_launch_state, under mu.
-	appLaunch map[string]string
+	hostLocks *keyedRWMutex
+	sessLocks *keyedRWMutex
+
+	stateMu   sync.RWMutex      // leaf lock protecting the maps below; never held across I/O
+	hostConn  map[string]string // canonical host id -> this process's id for its current agent connection
+	appLaunch map[string]string // canonical session id -> last session_metrics.app_launch_state
+	sessHost  map[string]string // canonical session id -> immutable host id (hint for lock order)
+
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
 }
 
 func newLifecycleLock() *lifecycleLock {
-	return &lifecycleLock{hostConn: map[string]string{}, appLaunch: map[string]string{}}
+	return &lifecycleLock{
+		hostLocks: newKeyedRWMutex(),
+		sessLocks: newKeyedRWMutex(),
+		hostConn:  map[string]string{},
+		appLaunch: map[string]string{},
+		sessHost:  map[string]string{},
+	}
 }
 
-// readLifecycle runs a session read and its derive under the read side.
-func (c *Coordinator) readLifecycle(fn func()) {
-	c.life.mu.RLock()
-	defer c.life.mu.RUnlock()
-	fn()
+func (l *lifecycleLock) cachedHost(sessionID string) (string, bool) {
+	l.stateMu.RLock()
+	h, ok := l.sessHost[sessionID]
+	l.stateMu.RUnlock()
+	return h, ok
 }
 
-// lifecycleLocal must be called under readLifecycle.
+func (l *lifecycleLock) setCachedHost(sessionID, hostID string) {
+	l.stateMu.Lock()
+	l.sessHost[sessionID] = hostID
+	l.stateMu.Unlock()
+}
+
+// readSessionLifecycle reads a single session and builds its response under the
+// required per-host and per-session read locks (hostLock -> sessLock). A cold
+// session with an assigned host does one extra read to learn its immutable host
+// id and caches it for all subsequent reads.
+func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build func(Session) sessionResp) (Session, sessionResp, error) {
+	key := strings.ToLower(id)
+	for attempt := 0; attempt < 2; attempt++ {
+		if hostKey, ok := c.life.cachedHost(key); ok {
+			unlockHost := c.life.hostLocks.rlock(hostKey)
+			unlockSess := c.life.sessLocks.rlock(key)
+			sess, err := c.store.Get(ctx, id)
+			if err != nil {
+				unlockSess()
+				unlockHost()
+				return Session{}, sessionResp{}, err
+			}
+			if !sess.State.IsTerminal() && sess.HostID != nil && strings.ToLower(*sess.HostID) != hostKey {
+				newHost := strings.ToLower(*sess.HostID)
+				unlockSess()
+				unlockHost()
+				c.life.setCachedHost(key, newHost)
+				continue
+			}
+			sess = c.latchRevealDeadline(ctx, sess)
+			resp := build(sess)
+			unlockSess()
+			unlockHost()
+			return sess, resp, nil
+		}
+
+		unlockSess := c.life.sessLocks.rlock(key)
+		sess, err := c.store.Get(ctx, id)
+		if err != nil {
+			unlockSess()
+			return Session{}, sessionResp{}, err
+		}
+		if sess.State.IsTerminal() || sess.HostID == nil {
+			sess = c.latchRevealDeadline(ctx, sess)
+			resp := build(sess)
+			unlockSess()
+			return sess, resp, nil
+		}
+		hostKey := strings.ToLower(*sess.HostID)
+		unlockSess()
+		c.life.setCachedHost(key, hostKey)
+	}
+	// Unreachable unless HostID mutated twice during two reads; fall back cleanly.
+	unlockSess := c.life.sessLocks.rlock(key)
+	defer unlockSess()
+	sess, err := c.store.Get(ctx, id)
+	if err != nil {
+		return Session{}, sessionResp{}, err
+	}
+	sess = c.latchRevealDeadline(ctx, sess)
+	return sess, build(sess), nil
+}
+
+// lifecycleLocal snapshots the process-local inputs for deriveLifecycle.
 func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	local := lifecycleLocal{StartTimeout: c.startToRunningTimeout}
-	if s.HostID != nil {
-		local.AgentConn = c.life.hostConn[*s.HostID]
+	if s.State.IsTerminal() {
+		return local
 	}
-	if v, ok := c.life.appLaunch[s.ID]; ok {
+	c.life.stateMu.RLock()
+	if s.HostID != nil {
+		local.AgentConn = c.life.hostConn[strings.ToLower(*s.HostID)]
+	}
+	if v, ok := c.life.appLaunch[strings.ToLower(s.ID)]; ok {
 		local.AppLaunchState = &v
 	}
+	c.life.stateMu.RUnlock()
 	return local
 }
 
@@ -308,31 +461,39 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 // is absent) and bumps the revision when it changed.
 func (c *Coordinator) noteAppLaunchState(ctx context.Context, sessionID string, v *string) {
 	v = appLaunchState(v)
-	changed := false
-	c.life.mu.Lock()
-	old, had := c.life.appLaunch[sessionID]
-	if !(v == nil && !had || v != nil && had && old == *v) {
+	key := strings.ToLower(sessionID)
+	unlock := c.life.sessLocks.lock(key)
+	c.life.stateMu.Lock()
+	old, had := c.life.appLaunch[key]
+	changed := !(v == nil && !had || v != nil && had && old == *v)
+	if changed {
 		if v == nil {
-			delete(c.life.appLaunch, sessionID)
+			delete(c.life.appLaunch, key)
 		} else {
-			c.life.appLaunch[sessionID] = *v
-		}
-		if err := c.store.bumpRevision(ctx, sessionID); err != nil {
-			c.log.Warn("bump revision for app_launch_state failed", "session_id", sessionID, "err", err)
-		} else {
-			changed = true
+			c.life.appLaunch[key] = *v
 		}
 	}
-	c.life.mu.Unlock()
+	c.life.stateMu.Unlock()
+	var err error
+	if changed {
+		err = c.store.bumpRevision(ctx, sessionID)
+	}
+	unlock()
+	if err != nil {
+		c.log.Warn("bump revision for app_launch_state failed", "session_id", sessionID, "err", err)
+		return
+	}
 	if changed {
 		c.wakeSession(sessionID)
 	}
 }
 
 func (c *Coordinator) forgetAppLaunchState(sessionID string) {
-	c.life.mu.Lock()
-	delete(c.life.appLaunch, sessionID)
-	c.life.mu.Unlock()
+	key := strings.ToLower(sessionID)
+	c.life.stateMu.Lock()
+	delete(c.life.appLaunch, key)
+	delete(c.life.sessHost, key)
+	c.life.stateMu.Unlock()
 }
 
 // appLaunchState: an unrecognized value reads as absent (agent-api.md §session_metrics).
@@ -351,17 +512,21 @@ func appLaunchState(v *string) *string {
 // every live session on that host: `reconnectable` moves, and every snapshot the
 // previous connection wrote stops counting.
 func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
-	c.life.mu.Lock()
+	hostKey := strings.ToLower(hostID)
+	unlock := c.life.hostLocks.lock(hostKey)
+	c.life.stateMu.Lock()
 	if up {
-		c.life.hostConn[hostID] = newCmdID()
-	} else if _, ok := c.life.hostConn[hostID]; !ok {
-		c.life.mu.Unlock()
+		c.life.hostConn[hostKey] = newCmdID()
+	} else if _, ok := c.life.hostConn[hostKey]; !ok {
+		c.life.stateMu.Unlock()
+		unlock()
 		return
 	} else {
-		delete(c.life.hostConn, hostID)
+		delete(c.life.hostConn, hostKey)
 	}
+	c.life.stateMu.Unlock()
 	ids, err := c.store.bumpHostRevisions(ctx, hostID)
-	c.life.mu.Unlock()
+	unlock()
 	if err != nil {
 		c.log.Warn("lifecycle revision bump failed", "host_id", hostID, "err", err)
 		return
@@ -376,8 +541,6 @@ func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 // it serves differs under the same row. Terminal envelopes are pure-row and
 // stay untouched.
 func (c *Coordinator) BumpRevisions(ctx context.Context) error {
-	c.life.mu.Lock()
-	defer c.life.mu.Unlock()
 	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE state NOT IN ('stopped','failed')`)
 	return err
 }
@@ -385,18 +548,19 @@ func (c *Coordinator) BumpRevisions(ctx context.Context) error {
 // changeDisplay applies a display-cache change and bumps the session's revision
 // when it changed what stream.* serves.
 func (c *Coordinator) changeDisplay(sessionID string, fn func()) {
-	c.life.mu.Lock()
+	key := strings.ToLower(sessionID)
+	unlock := c.life.sessLocks.lock(key)
 	before, _ := c.display.get(sessionID)
 	fn()
 	after, _ := c.display.get(sessionID)
 	if reflect.DeepEqual(before, after) {
-		c.life.mu.Unlock()
+		unlock()
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := c.store.bumpRevision(ctx, sessionID)
-	c.life.mu.Unlock()
+	unlock()
 	if err != nil {
 		c.log.Warn("lifecycle revision bump failed", "session_id", sessionID, "err", err)
 		return
@@ -450,23 +614,27 @@ func (c *Coordinator) AgentLifecycle(ctx context.Context, hostID string, m agent
 		c.dropSnapshot(m.SessionID, "malformed ids")
 		return
 	}
-	// Read side: this changes the row, and the row carries its own revision.
-	c.life.mu.RLock()
-	conn := c.life.hostConn[hostID]
+	// Read side on this host only: serializes against setHostUp(hostID) so a
+	// stale connection cannot write after host disconnect bumped revisions.
+	hostKey := strings.ToLower(hostID)
+	unlockHost := c.life.hostLocks.rlock(hostKey)
+	c.life.stateMu.RLock()
+	conn := c.life.hostConn[hostKey]
+	c.life.stateMu.RUnlock()
 	if conn == "" {
-		c.life.mu.RUnlock()
+		unlockHost()
 		c.dropSnapshot(m.SessionID, "no current connection for the host")
 		return
 	}
 	m.Type = ""
 	doc, err := json.Marshal(agentSnapshot{SessionLifecycleMsg: m, Conn: conn})
 	if err != nil {
-		c.life.mu.RUnlock()
+		unlockHost()
 		c.dropSnapshot(m.SessionID, "unencodable")
 		return
 	}
 	ok, err := c.store.acceptLifecycleSnapshot(ctx, m.SessionID, hostID, m.SwapID, doc)
-	c.life.mu.RUnlock()
+	unlockHost()
 	if err != nil {
 		c.log.Warn("session_lifecycle write failed", "session_id", m.SessionID, "err", err)
 		return
