@@ -221,6 +221,9 @@ pub fn end_reason(event: &SessionEvent) -> Option<&'static str> {
         }
         SessionEvent::AppFailed { .. } => Some("launch_failed"),
         SessionEvent::Failed(why) if super::runner::is_app_exit_failure(why) => Some("app_exited"),
+        SessionEvent::Failed(why) if super::runner::is_in_place_swap_failure(why) => {
+            Some("launch_failed")
+        }
         _ => None,
     }
 }
@@ -407,6 +410,15 @@ mod tests {
                 "{why}"
             );
         }
+        assert_eq!(
+            end_reason(&SessionEvent::Failed(
+                crate::session::runner::in_place_swap_failure_reason(
+                    "the previous game did not exit"
+                )
+            )),
+            Some("launch_failed"),
+            "failed in-place swap must not report game_exited"
+        );
         assert_eq!(end_reason(&SessionEvent::Stopping), None);
         assert_eq!(
             end_reason(&SessionEvent::Stopped {
