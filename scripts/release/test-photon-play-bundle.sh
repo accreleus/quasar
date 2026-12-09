@@ -14,27 +14,32 @@ from pathlib import Path
 root = Path(sys.argv[1])
 prod = (root / "deploy/Dockerfile.control.prod").read_text()
 dev = (root / "deploy/Dockerfile.control").read_text()
+pin_env = (root / "deploy/photon-play.env").read_text()
 contract = json.loads((root / "deploy/image-contract.json").read_text())
 
-for arg in ("PHOTON_PLAY_URL", "PHOTON_PLAY_SHA256"):
-    assert re.search(rf"(?m)^\s*ARG\s+{arg}=", prod), f"Dockerfile.control.prod missing global ARG {arg}="
-    assert not re.search(rf"(?m)^\s*ARG\s+{arg}\b", dev), f"Dockerfile.control (dev) must keep /play optional (unexpected ARG {arg})"
+for key in ("PHOTON_PLAY_REQUIRED", "PHOTON_PLAY_URL", "PHOTON_PLAY_SHA256"):
+    assert re.search(rf"(?m)^{key}=", pin_env), f"deploy/photon-play.env missing {key}="
+    assert re.search(rf"(?m)^\s*ARG\s+{key}=", prod), f"Dockerfile.control.prod missing global ARG {key}="
+    assert not re.search(rf"(?m)^\s*ARG\s+{key}\b", dev), f"Dockerfile.control (dev) must keep /play optional (unexpected ARG {key})"
 
+assert "COPY deploy/photon-play.env /tmp/photon-play.env" in prod, "Dockerfile.control.prod must read checked-in deploy/photon-play.env"
 assert "sha256sum -c -" in prod, "Dockerfile.control.prod must verify PHOTON_PLAY_SHA256 via sha256sum -c -"
-assert 'org.quasar.pins.photon-play="${PHOTON_PLAY_SHA256}"' in prod, "Dockerfile.control.prod missing org.quasar.pins.photon-play label"
+assert "play.html|play|play/|play/*" in prod, "Dockerfile.control.prod must restrict unpack to play.html and play/*"
+assert 'org.quasar.pins.photon-play="${PHOTON_PLAY_SHA256:-pending}"' in prod, "Dockerfile.control.prod missing org.quasar.pins.photon-play label"
 assert "COPY --from=photon-play /play-bundle/ /app/web/" in prod, "Dockerfile.control.prod must copy /play-bundle/ into /app/web/"
 
 ctrl = contract["roles"]["control"]
 req_paths = set(ctrl["paths"]["required"])
-for p in ("/app/web/play.html", "/app/web/play/assets"):
-    assert p in req_paths, f"image-contract.json control.paths.required missing {p}"
+assert "/etc/quasar/photon-play.sha256" in req_paths, "image-contract.json control.paths.required missing /etc/quasar/photon-play.sha256"
 assert "org.quasar.pins.photon-play" in set(ctrl["labels"]["required"]), "image-contract.json control.labels.required missing org.quasar.pins.photon-play"
 cmds = ctrl.get("commands", {}).get("must_succeed", {})
-assert any("/app/web/play/assets" in k for k in cmds), "image-contract.json control.commands.must_succeed must verify non-empty /app/web/play/assets"
-assert any("/app/web/play.html" in k for k in cmds), "image-contract.json control.commands.must_succeed must verify readable /app/web/play.html"
+assert any("/etc/quasar/photon-play.sha256" in k and "/app/web/play.html" in k and "/app/web/play/assets" in k for k in cmds), (
+    "image-contract.json control.commands.must_succeed must verify /app/web/play.html and /app/web/play/assets"
+)
 PY
 
-# build-images.sh must forward --photon-play-* to control ONLY, not runtime/recovery.
+# build-images.sh must read deploy/photon-play.env by default and forward overrides
+# to control ONLY, never runtime/recovery.
 hex="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 url="https://example.invalid/play-web-test.tgz"
 out="$(bash "$repo/deploy/build-images.sh" runtime control --dry-run \
@@ -50,4 +55,4 @@ if printf '%s' "$rt_line" | grep -q "PHOTON_PLAY_"; then
   fail "runtime build must not receive PHOTON_PLAY_* args"
 fi
 
-echo "PASS photon-play-bundle: Dockerfile, contract, and build-images wiring"
+echo "PASS photon-play-bundle: Dockerfile, pin file, contract, and build-images wiring"

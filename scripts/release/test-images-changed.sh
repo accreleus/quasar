@@ -28,6 +28,7 @@ expect cp web/src/App.tsx
 expect cp web/src/App.tsx docs/a.md
 expect cp control-plane/internal/auth/auth.go control-plane/migrations/0001_x.up.sql
 expect cp deploy/Dockerfile.control.prod
+expect cp deploy/photon-play.env
 expect cp deploy/enroll-host.sh
 expect cp deploy/control-entrypoint.sh
 # The control image's web stage copies only the PyroWave manifest, because

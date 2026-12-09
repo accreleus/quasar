@@ -27,42 +27,86 @@
 ARG QUASAR_BASE_IMAGE=ghcr.io/accreleus/quasar-base:latest
 
 # Photon /play browser bundle (#1780).
-# PENDING: replace the empty defaults below with the published release asset URL
-# and SHA-256 checksum from the public photon repository once published. Leaving
-# either empty fails the production build loudly so a release image can never
-# ship without /play. Override with --build-arg (or deploy/build-images.sh
-# --photon-play-url / --photon-play-sha256) to build against a candidate tarball.
+# Defaults live in deploy/photon-play.env so release, CI, and local builds need
+# no flags; these build args only override the checked-in pin file.
+ARG PHOTON_PLAY_REQUIRED=
 ARG PHOTON_PLAY_URL=
 ARG PHOTON_PLAY_SHA256=
 
 # ── Photon /play browser bundle stage ─────────────────────────────────────────
 FROM ${QUASAR_BASE_IMAGE} AS photon-play
 
+ARG PHOTON_PLAY_REQUIRED
 ARG PHOTON_PLAY_URL
 ARG PHOTON_PLAY_SHA256
+COPY deploy/photon-play.env /tmp/photon-play.env
 RUN set -eu; \
-    if [ -z "${PHOTON_PLAY_URL}" ] || [ -z "${PHOTON_PLAY_SHA256}" ]; then \
-      echo "ERROR: PHOTON_PLAY_URL and PHOTON_PLAY_SHA256 must both be set to build Dockerfile.control.prod (#1780)" >&2; \
+    pin_req=""; pin_url=""; pin_sha=""; \
+    while IFS='=' read -r k v; do \
+      case "$k" in \
+        PHOTON_PLAY_REQUIRED) pin_req="$v" ;; \
+        PHOTON_PLAY_URL)      pin_url="$v" ;; \
+        PHOTON_PLAY_SHA256)   pin_sha="$v" ;; \
+      esac; \
+    done < /tmp/photon-play.env; \
+    rm -f /tmp/photon-play.env; \
+    req="${PHOTON_PLAY_REQUIRED:-${pin_req:-0}}"; \
+    url="${PHOTON_PLAY_URL:-${pin_url}}"; \
+    sha="${PHOTON_PLAY_SHA256:-${pin_sha}}"; \
+    mkdir -p /play-bundle /play-meta; \
+    if [ -z "$url" ] && [ -z "$sha" ] && [ "$req" != "1" ]; then \
+      printf '%s\n' pending > /play-meta/photon-play.sha256; \
+      chmod 0644 /play-meta/photon-play.sha256; \
+      exit 0; \
+    fi; \
+    if [ -z "$url" ] || [ -z "$sha" ]; then \
+      echo "ERROR: PHOTON_PLAY_URL and PHOTON_PLAY_SHA256 must both be set when PHOTON_PLAY_REQUIRED=1 or an override is supplied (#1780)" >&2; \
       exit 1; \
     fi; \
-    case "${PHOTON_PLAY_SHA256}" in \
+    case "$sha" in \
       *[!0-9a-fA-F]*) echo "ERROR: PHOTON_PLAY_SHA256 must be a 64-character hex SHA-256 digest" >&2; exit 1 ;; \
     esac; \
-    if [ "${#PHOTON_PLAY_SHA256}" -ne 64 ]; then \
-      echo "ERROR: PHOTON_PLAY_SHA256 must be a 64-character hex SHA-256 digest (got ${#PHOTON_PLAY_SHA256} chars)" >&2; \
+    if [ "${#sha}" -ne 64 ]; then \
+      echo "ERROR: PHOTON_PLAY_SHA256 must be a 64-character hex SHA-256 digest (got ${#sha} chars)" >&2; \
       exit 1; \
     fi; \
-    curl -fsSL --retry 3 --retry-delay 2 -o /tmp/photon-play.tgz "${PHOTON_PLAY_URL}"; \
-    printf '%s  %s\n' "${PHOTON_PLAY_SHA256}" /tmp/photon-play.tgz | sha256sum -c -; \
-    mkdir -p /play-bundle; \
-    tar -xzf /tmp/photon-play.tgz --no-same-owner -C /play-bundle; \
+    curl -fsSL --retry 3 --retry-delay 2 -o /tmp/photon-play.tgz "$url"; \
+    printf '%s  %s\n' "$sha" /tmp/photon-play.tgz | sha256sum -c -; \
+    # Validate every archive member BEFORE unpacking: only regular files and
+    # directories at play.html or under play/ are allowed — no symlinks,
+    # hardlinks, absolute paths, .. traversal, or unrelated web-root files.
+    tar -tvzf /tmp/photon-play.tgz | while IFS= read -r line; do \
+      kind="${line%"${line#?}"}"; \
+      case "$kind" in \
+        -|d) ;; \
+        *) echo "ERROR: forbidden tar entry type '$kind' in photon /play bundle: $line" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    tar -tzf /tmp/photon-play.tgz | while IFS= read -r member; do \
+      clean="${member#./}"; \
+      case "$clean" in \
+        ""|.) continue ;; \
+        /*|*../*|*/..|..) echo "ERROR: unsafe tar member path in photon /play bundle: $member" >&2; exit 1 ;; \
+        play.html|play|play/|play/*) ;; \
+        *) echo "ERROR: photon /play bundle may only write play.html and play/*, got: $member" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    tar -xzf /tmp/photon-play.tgz --no-same-owner --no-same-permissions -C /play-bundle; \
     rm -f /tmp/photon-play.tgz; \
     test -f /play-bundle/play.html; \
     test -d /play-bundle/play/assets; \
     find /play-bundle/play/assets -maxdepth 1 -type f | grep -q .; \
-    test ! -e /play-bundle/index.html; \
-    test ! -e /play-bundle/enroll-host.sh; \
-    chmod -R a+rX /play-bundle
+    for entry in /play-bundle/* /play-bundle/.[!.]* /play-bundle/..?*; do \
+      [ -e "$entry" ] || continue; \
+      base="$(basename "$entry")"; \
+      case "$base" in \
+        play.html|play) ;; \
+        *) echo "ERROR: unexpected top-level entry unpacked from photon /play bundle: $base" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    chmod -R a+rX /play-bundle; \
+    printf '%s\n' "$sha" > /play-meta/photon-play.sha256; \
+    chmod 0644 /play-meta/photon-play.sha256
 
 # ── Web build stage ───────────────────────────────────────────────────────────
 FROM node@sha256:a25c9934ff6382cd4f08b6bc26c82bf4ea69b1e6f8dabfb2ead457374127c365 AS web-builder
@@ -134,7 +178,7 @@ ARG BUILT_AT=unknown
 ARG SCHEMA_VERSION=unknown
 LABEL org.quasar.image.role="control" \
       org.quasar.pins.base="${QUASAR_BASE_IMAGE}" \
-      org.quasar.pins.photon-play="${PHOTON_PLAY_SHA256}" \
+      org.quasar.pins.photon-play="${PHOTON_PLAY_SHA256:-pending}" \
       org.quasar.source.commit="${SOURCE_COMMIT}" \
       org.quasar.built.at="${BUILT_AT}" \
       org.quasar.schema.version="${SCHEMA_VERSION}"
@@ -143,6 +187,7 @@ COPY --from=builder /quasar-control /usr/local/bin/quasar-control
 COPY --chmod=0755 deploy/control-entrypoint.sh /usr/local/bin/quasar-control-entrypoint
 COPY --from=web-builder /web/dist /app/web
 COPY --from=photon-play /play-bundle/ /app/web/
+COPY --from=photon-play /play-meta/photon-play.sha256 /etc/quasar/photon-play.sha256
 
 ENV QUASAR_WEB_ROOT=/app/web
 

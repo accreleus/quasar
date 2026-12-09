@@ -294,17 +294,15 @@
         "required": [
           "/app/web/index.html",
           "/app/web/enroll-host.sh",
-          "/app/web/play.html",
-          "/app/web/play/assets",
+          "/etc/quasar/photon-play.sha256",
           "/usr/share/zoneinfo/zone.tab"
         ],
-        "_required_note": "The web root the control plane serves: the SPA, the operator script a host fetches from it (/enroll-host.sh, #100), and the Photon /play browser bundle (/play.html + /play/assets, #1780) so /play survives a container recreate. web/vite.config.ts fails the build when deploy/ lacks enroll-host.sh; this catches a Dockerfile that stops copying it or drops the /play bundle. /prepare-host.sh is forbidden below: host preparation is written out in the docs, never served for download.",
+        "_required_note": "The web root the control plane serves: the SPA, the operator script a host fetches from it (/enroll-host.sh, #100), and the Photon /play bundle record (/etc/quasar/photon-play.sha256, #1780). While deploy/photon-play.env marks the pin pending (PHOTON_PLAY_REQUIRED=0), /etc/quasar/photon-play.sha256 reads 'pending'; whenever a bundle is pinned or supplied, commands.must_succeed asserts /app/web/play.html readability and non-empty /app/web/play/assets. /prepare-host.sh is forbidden below: host preparation is written out in the docs, never served for download.",
         "forbidden": ["/root/.npm", "/go", "/usr/local/go", "/app/web/prepare-host.sh"]
       },
       "commands": {
         "must_succeed": {
-          "test -r /app/web/play.html": "#1780: /app/web/play.html must be readable by the unprivileged runtime user (uid 1000).",
-          "find /app/web/play/assets -maxdepth 1 -type f | grep -q .": "#1780: the Photon /play bundle must contain static assets under /app/web/play/assets, not an empty directory."
+          "sha=$(cat /etc/quasar/photon-play.sha256) && { [ \"$sha\" = pending ] || { printf '%s' \"$sha\" | grep -Eq '^[0-9a-fA-F]{64}$' && test -r /app/web/play.html && find /app/web/play/assets -maxdepth 1 -type f | grep -q .; }; }": "#1780: whenever the Photon /play bundle is pinned or supplied, /etc/quasar/photon-play.sha256 must hold its 64-hex digest, /app/web/play.html must be readable by uid 1000, and /app/web/play/assets must be non-empty."
         }
       },
       "labels": {

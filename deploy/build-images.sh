@@ -229,6 +229,7 @@ TOOLCHAIN_REGISTRY="${QUASAR_TOOLCHAIN_REGISTRY:-ghcr.io/accreleus/quasar}"
 # Override with --base-image or QUASAR_BASE_IMAGE (e.g. to pin a base digest for a release).
 BASE_IMAGE_DEFAULT="$(quasar_base_image)" || die "could not read QUASAR_BASE_IMAGE from $PINS_FILE"
 BASE_IMAGE_SET=0
+PHOTON_PLAY_REQUIRED_ARG="${PHOTON_PLAY_REQUIRED:-}"
 PHOTON_PLAY_URL_ARG="${PHOTON_PLAY_URL:-}"
 PHOTON_PLAY_SHA256_ARG="${PHOTON_PLAY_SHA256:-}"
 
@@ -832,8 +833,22 @@ for role in "${ROLES[@]}"; do
   if [ "$DF_REL" = "deploy/Dockerfile.control.prod" ]; then
     ROLE_ARGS+=("${PROVENANCE_ARGS[@]}")
     ROLE_ARGS+=("SCHEMA_VERSION=$(highest_migration)")
-    [ -n "$PHOTON_PLAY_URL_ARG" ]    && ROLE_ARGS+=("PHOTON_PLAY_URL=$PHOTON_PLAY_URL_ARG")
-    [ -n "$PHOTON_PLAY_SHA256_ARG" ] && ROLE_ARGS+=("PHOTON_PLAY_SHA256=$PHOTON_PLAY_SHA256_ARG")
+    _pp_env="$BUILD_CONTEXT/deploy/photon-play.env"
+    _pp_req="$PHOTON_PLAY_REQUIRED_ARG"
+    _pp_url="$PHOTON_PLAY_URL_ARG"
+    _pp_sha="$PHOTON_PLAY_SHA256_ARG"
+    if [ -f "$_pp_env" ]; then
+      while IFS='=' read -r _k _v; do
+        case "$_k" in
+          PHOTON_PLAY_REQUIRED) [ -z "$_pp_req" ] && _pp_req="$_v" ;;
+          PHOTON_PLAY_URL)      [ -z "$_pp_url" ] && _pp_url="$_v" ;;
+          PHOTON_PLAY_SHA256)   [ -z "$_pp_sha" ] && _pp_sha="$_v" ;;
+        esac
+      done < "$_pp_env"
+    fi
+    [ -n "$_pp_req" ] && ROLE_ARGS+=("PHOTON_PLAY_REQUIRED=$_pp_req")
+    [ -n "$_pp_url" ] && ROLE_ARGS+=("PHOTON_PLAY_URL=$_pp_url")
+    [ -n "$_pp_sha" ] && ROLE_ARGS+=("PHOTON_PLAY_SHA256=$_pp_sha")
   fi
   # Both platform components use the same exact tag. Never stamp the shared
   # toolchain: its content and tag are independent of platform release versions.

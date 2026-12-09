@@ -15,7 +15,8 @@
 # COPY source of one of them is not covered here.
 #
 #   quasar-control-plane  control-plane/**  web/**  deploy/enroll-host.sh
-#                         deploy/control-entrypoint.sh  deploy/Dockerfile.control.prod
+#                         deploy/control-entrypoint.sh  deploy/photon-play.env
+#                         deploy/Dockerfile.control.prod
 #                         testdata/pyrowave/manifest.json (typechecked test imports it, #1267)
 #   quasar-node-agent     node-agent/**  deploy/Dockerfile.vulkan  deploy/patches/**
 #                         deploy/audio/**
@@ -48,7 +49,7 @@ esac
 control=false agent=false recovery=false
 while IFS= read -r p; do
   case "$p" in
-    control-plane/*|web/*|deploy/enroll-host.sh|deploy/control-entrypoint.sh|deploy/Dockerfile.control.prod|testdata/pyrowave/manifest.json) control=true ;;
+    control-plane/*|web/*|deploy/enroll-host.sh|deploy/control-entrypoint.sh|deploy/photon-play.env|deploy/Dockerfile.control.prod|testdata/pyrowave/manifest.json) control=true ;;
   esac
   case "$p" in
     node-agent/*|deploy/Dockerfile.vulkan|deploy/patches/*|deploy/audio/*) agent=true ;;
