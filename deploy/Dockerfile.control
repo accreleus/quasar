@@ -44,8 +44,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 FROM debian:bookworm-slim
 
 # ca-certificates: needed for TLS outbound (DB connections, future HTTPS).
+# tzdata: supplies /usr/share/zoneinfo/zone.tab so the settings descriptor's
+# timezone options match the production image (quasar-base carries tzdata).
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates wget util-linux && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata wget util-linux && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /quasar-control /usr/local/bin/quasar-control

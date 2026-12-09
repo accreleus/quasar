@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -84,5 +85,17 @@ func TestDescriptorResponse(t *testing.T) {
 	var d descriptor
 	if err := json.Unmarshal(w.Body.Bytes(), &d); err != nil || len(d.Groups) != 2 {
 		t.Fatalf("body %s: %v", w.Body.String(), err)
+	}
+}
+
+// Dev and prod control-plane images must both ship /usr/share/zoneinfo/zone.tab
+// so the descriptor's timezone options agree across builds.
+func TestDevControlDockerfileInstallsTZData(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "Dockerfile.control"))
+	if err != nil {
+		t.Fatalf("read deploy/Dockerfile.control: %v", err)
+	}
+	if !strings.Contains(string(raw), "tzdata") {
+		t.Fatal("deploy/Dockerfile.control does not install tzdata")
 	}
 }
