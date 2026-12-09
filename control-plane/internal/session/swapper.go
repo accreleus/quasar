@@ -268,7 +268,11 @@ func (s *swapper) Swap(ctx context.Context, sessionID, newAppID string) (Session
 	s.pendingSharedHold[sessionID] = sharedHold
 	s.pendingSwapID[sessionID] = swapID
 	s.pendingInPlace[sessionID] = inPlace
-	s.pendingStamped[sessionID] = swapID != "" && dispatcherLifecycle(s.dispatcher, *sess.HostID, homeEpoch)
+	// Resolution mode follows what dispatchSwap actually sends: pendingStamped
+	// starts false and is set (sticky-true) only by noteStamped once a stamped
+	// frame goes out. Replayed reports with another swap_id are still dropped
+	// before dispatch because wrongStamp is checked independently of stamped.
+	delete(s.pendingStamped, sessionID)
 	s.mu.Unlock()
 	s.wakeSession(sessionID)
 

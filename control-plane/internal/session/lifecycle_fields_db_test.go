@@ -479,7 +479,7 @@ func TestTerminalEnvelopePureRowAcrossCleanupAndHostDisconnect(t *testing.T) {
 
 // A replayed resolution carrying a previous swap's swap_id must never commit or
 // roll back a new swap, even before dispatchSwap runs or when unstamped; and
-// pendingStamped is set synchronously in Swap() and sticky-true.
+// once dispatchSwap sends a stamped frame, pendingStamped is sticky-true.
 func TestLifecycleSwapFencingReplayBeforeDispatch(t *testing.T) {
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
@@ -515,20 +515,17 @@ func TestLifecycleSwapFencingReplayBeforeDispatch(t *testing.T) {
 		t.Fatalf("swap 1 did not commit: gen=%d", got.Generation)
 	}
 
-	// 2) Swap 2 with lifecycleV1=true: pendingStamped must be set synchronously
-	// in Swap() before dispatchSwap even runs, and noteStamped(false) must not clear it.
+	// 2) Swap 2 with lifecycleV1=true: once dispatchSwap sends a stamped command,
+	// pendingStamped becomes sticky-true so a later noteStamped(false) cannot clear it.
 	disp.mu.Lock()
 	disp.lastSwap, disp.lifecycleV1 = nil, true
 	disp.mu.Unlock()
 	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
 		t.Fatalf("swap 2: %v", err)
 	}
-	// Immediately after Swap(), without waiting for dispatchSwap, pendingStamped must be true.
-	coord.swapper.mu.Lock()
-	stampedNow := coord.swapper.pendingStamped[sess.ID]
-	coord.swapper.mu.Unlock()
-	if !stampedNow {
-		t.Fatal("pendingStamped was not set synchronously in Swap()")
+	secondID := swapCmd(t, disp).SwapID
+	if !isValidUUID(secondID) {
+		t.Fatalf("expected stamped swap_id, got %q", secondID)
 	}
 	// Sticky-true: a later false must not downgrade it.
 	coord.swapper.noteStamped(sess.ID, false)
@@ -538,13 +535,115 @@ func TestLifecycleSwapFencingReplayBeforeDispatch(t *testing.T) {
 	if got := served(t, h, sess.ID); got.Generation != 2 {
 		t.Fatalf("unstamped report resolved swap after noteStamped(false): gen=%d", got.Generation)
 	}
-	secondID := swapCmd(t, disp).SwapID
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
 		SessionID: sess.ID, State: "running", Detail: "swap complete",
 		SwapID: &secondID, LifecycleV1: true,
 	})
 	if got := served(t, h, sess.ID); got.Generation != 3 {
 		t.Fatalf("matching swap_id did not commit swap 2: gen=%d", got.Generation)
+	}
+}
+
+type capabilityDropDispatcher struct {
+	*fakeDispatcher
+	mu     sync.Mutex
+	values []bool
+	block  chan struct{}
+}
+
+func (d *capabilityDropDispatcher) SupportsSessionLifecycle(string) bool {
+	d.mu.Lock()
+	if len(d.values) == 0 {
+		d.mu.Unlock()
+		return false
+	}
+	v := d.values[0]
+	if len(d.values) > 1 {
+		d.values = d.values[1:]
+	}
+	d.mu.Unlock()
+	return v
+}
+
+func (d *capabilityDropDispatcher) SendWithAck(ctx context.Context, hostID, cmdID string, cmd any) (agentws.AckResult, error) {
+	if d.block != nil {
+		<-d.block
+	}
+	return d.fakeDispatcher.SendWithAck(ctx, hostID, cmdID, cmd)
+}
+
+// If the agent reconnects without session_lifecycle_v1 between Swap() and
+// dispatchSwap sending the command, the command goes out unstamped and the
+// legacy agent's unstamped "swap complete" must still commit the swap.
+// Replayed reports carrying a different swap_id are still dropped in that window.
+func TestLifecycleSwapCapabilityLostBeforeDispatch(t *testing.T) {
+	store, coord, h, baseDisp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+
+	// Return true on the first capability check (if Swap eagerly checks), then
+	// false when dispatchSwap sends the frame.
+	block := make(chan struct{})
+	dropDisp := &capabilityDropDispatcher{
+		fakeDispatcher: baseDisp,
+		values:         []bool{true, false},
+		block:          block,
+	}
+	coord.swapper.dispatcher = dropDisp
+
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	// While dispatch is blocked: a replayed report with another swap_id must be dropped.
+	staleID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap complete",
+		SwapID: &staleID, LifecycleV1: true,
+	})
+	if got := served(t, h, sess.ID); got.Generation != 1 {
+		t.Fatalf("stale swap_id committed before dispatch: gen=%d", got.Generation)
+	}
+	close(block)
+
+	// Wait for dispatchSwap to finish sending.
+	cmd := swapCmd(t, baseDisp)
+	if cmd.SwapID != "" {
+		// Swap did not eagerly consume `true`, so dispatchSwap got `true` and
+		// sent a stamped command. Commit it, then start swap 2 where the
+		// downgraded connection returns `false` on dispatchSwap.
+		coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+			SessionID: sess.ID, State: "running", Detail: "swap complete",
+			SwapID: &cmd.SwapID, LifecycleV1: true,
+		})
+		if got := served(t, h, sess.ID); got.Generation != 2 {
+			t.Fatalf("first swap did not commit: gen=%d", got.Generation)
+		}
+		baseDisp.mu.Lock()
+		baseDisp.lastSwap = nil
+		baseDisp.mu.Unlock()
+		if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+			t.Fatalf("second swap: %v", err)
+		}
+		cmd = swapCmd(t, baseDisp)
+		if cmd.SwapID != "" {
+			t.Fatalf("expected unstamped command after capability loss, got swap_id=%q", cmd.SwapID)
+		}
+		// Legacy agent sends unstamped "swap complete": must commit!
+		coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+			SessionID: sess.ID, State: "running", Detail: "swap complete",
+		})
+		if got := served(t, h, sess.ID); got.Generation != 3 {
+			t.Fatalf("unstamped swap complete was dropped after unstamped dispatch: gen=%d", got.Generation)
+		}
+		return
+	}
+	// Command went out unstamped: legacy agent's unstamped "swap complete" must commit.
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap complete",
+	})
+	if got := served(t, h, sess.ID); got.Generation != 2 {
+		t.Fatalf("unstamped swap complete was dropped after capability lost before dispatch: gen=%d", got.Generation)
 	}
 }
 
