@@ -1557,27 +1557,24 @@ describe("SessionPage — the server's app_id is the current app (#1230)", () =>
   });
 
   it("ignores a poll answer older than one already applied", async () => {
-    currentSession = makeSession({ state: "running", state_detail: "app presented" });
+    currentSession = makeSession({ state: "running", state_detail: "app presented", revision: 2 });
     renderPage();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    // Every read from here on hangs until released, newest released first.
-    const held: Array<(v: unknown) => void> = [];
-    getSession.mockImplementation(() => new Promise((r) => held.push(r)));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
+    // A newer revision commits app_id=a2; a later stale revision must not move it back.
+    getSession.mockResolvedValueOnce({
+      session: makeSession({ app_id: "a2", state: "running", state_detail: "swap complete", revision: 5 }),
     });
-    expect(held.length).toBeGreaterThanOrEqual(2);
-    const newest = held.pop()!;
     await act(async () => {
-      newest({ session: makeSession({ app_id: "a2", state: "running", state_detail: "swap complete" }) });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(lastCurrentApp).toEqual({ id: "a2", name: "Desktop" });
+    getSession.mockResolvedValueOnce({
+      session: makeSession({ app_id: "a1", state: "running", state_detail: "app presented", revision: 4 }),
+    });
     await act(async () => {
-      for (const r of held) r({ session: makeSession({ state: "running", state_detail: "app presented" }) });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(lastCurrentApp).toEqual({ id: "a2", name: "Desktop" });
   });

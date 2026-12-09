@@ -11,12 +11,15 @@
 // swapWiring.test.tsx, which renders THIS component and drives a real click.
 import { useEffect, type ReactNode } from "react";
 import { GamesPane } from "./hud/panes/GamesPane";
+import type { SessionObserver } from "./sessionObserver";
 import { SessionSwapTransition } from "./SessionSwapTransition";
 import { useSwapTransition } from "./useSwapTransition";
 
 export interface SessionSwapControllerProps {
   sessionId: string | undefined;
   authToken: string | null | undefined;
+  /** Shared revision-gated session observer from useSessionStatus (B4). */
+  observer?: SessionObserver | null;
   /** The session's current app — only its `id` gates whether a rail renders
    *  at all (mirrors the old SessionPage ternary: no session/app id yet, no
    *  rail to offer). */
@@ -46,6 +49,7 @@ export interface SessionSwapControllerProps {
 export function SessionSwapController({
   sessionId,
   authToken,
+  observer = null,
   currentApp,
   onCommitted,
   onToast,
@@ -57,6 +61,7 @@ export function SessionSwapController({
   const { transition, startSwap, acceptSwap, rejectSwap } = useSwapTransition({
     authToken,
     sessionId,
+    observer,
     onCommitted,
     onToast,
   });

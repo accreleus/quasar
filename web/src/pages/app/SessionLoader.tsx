@@ -162,12 +162,15 @@ export function SessionLoader({
   // A stall is never terminal — the loader keeps running; "Keep waiting" re-arms
   // one more full budget on both clocks.
   const [waitAgain, setWaitAgain] = useState(0);
-  // The status string still knows things no signal does (image pull, app boot),
-  // so it keeps the budget where it recognises the phase; the step supplies the
-  // one it cannot, which is how far the transport actually got.
-  const fromStatus = statusPhase(statusMsg);
-  const launchPhase: LaunchPhase =
-    serverLaunch?.phase ?? (fromStatus === "host" ? stallPhaseForStep(step) : fromStatus);
+  // When the server supplies typed lifecycle fields, never match status prose:
+  // serverLaunch.phase names the server-owned phase, and null ("ready") means
+  // only client stream negotiation remains. Older servers fall back to statusPhase.
+  const launchPhase: LaunchPhase = serverLaunch
+    ? (serverLaunch.phase ?? "stream")
+    : (() => {
+        const fromStatus = statusPhase(statusMsg);
+        return fromStatus === "host" ? stallPhaseForStep(step) : fromStatus;
+      })();
 
   const phaseStartRef = useRef(Date.now());
   const transportStartRef = useRef<number | null>(sessionRunning ? Date.now() : null);

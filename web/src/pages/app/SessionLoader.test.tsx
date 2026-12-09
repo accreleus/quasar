@@ -283,4 +283,35 @@ describe("SessionLoader — status block and rail", () => {
     );
     expect(screen.getByRole("button", { name: /back to library/i })).toHaveFocus();
   });
+
+  it("ignores statusMsg text when typed serverLaunch is present, including ready (phase=null)", () => {
+    vi.useFakeTimers();
+    try {
+      // Even if statusMsg says "app booting" (120 s legacy app budget), a typed
+      // serverLaunch with phase=null ("ready") uses the client's 45 s stream phase.
+      render(
+        <SessionLoader
+          statusMsg="app booting"
+          streaming={false}
+          onExit={vi.fn()}
+          wsOpen
+          pcConnected
+          hostAssigned
+          sessionRunning
+          iceState="connected"
+          serverLaunch={{ phase: null, stallMs: 90_000 }}
+        />,
+      );
+      act(() => {
+        vi.advanceTimersByTime(44_000);
+      });
+      expect(screen.queryByText(/still opening the stream/i)).not.toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByText(/still opening the stream/i)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

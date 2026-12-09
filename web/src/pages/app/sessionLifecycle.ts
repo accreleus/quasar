@@ -3,7 +3,7 @@
 // without them is legacyLifecycle.ts.
 import type { Session } from "../../api/types";
 import type { RecoveryPhase } from "../../webrtc/recovery";
-import { legacyBooting, legacyHostLost } from "./legacyLifecycle";
+import { LEGACY_BOOT_HOLD_MAX_MS, LEGACY_STALL_MS, legacyBooting, legacyHostLost } from "./legacyLifecycle";
 
 /** A response that carries `revision` carries every amendment 108 field. */
 export function isTyped(session: Pick<Session, "revision">): boolean {
@@ -49,10 +49,24 @@ export function serverLaunch(
   session: Pick<Session, "revision" | "launch_phase" | "budgets">,
 ): ServerLaunch | null {
   if (!isTyped(session) || !session.budgets) return null;
-  return {
-    phase: (session.launch_phase && STALL_PHASE[session.launch_phase]) || null,
-    stallMs: session.budgets.start_timeout_s * 1_000,
-  };
+  const phase = (session.launch_phase && STALL_PHASE[session.launch_phase]) || null;
+  const stallMs =
+    phase === "app"
+      ? (session.budgets.reveal_cap_s ?? session.budgets.app_boot_timeout_s) != null
+        ? (session.budgets.reveal_cap_s ?? session.budgets.app_boot_timeout_s)! * 1_000
+        : LEGACY_STALL_MS.app
+      : session.budgets.start_timeout_s * 1_000;
+  return { phase, stallMs };
+}
+
+/** How long a committed swap's booting hold may stay up before clearing on its own. */
+export function swapBootHoldMs(session: Pick<Session, "revision" | "budgets">): number {
+  if (!isTyped(session) || !session.budgets) return LEGACY_BOOT_HOLD_MAX_MS;
+  const secs =
+    session.budgets.reveal_cap_s ??
+    session.budgets.app_boot_timeout_s ??
+    session.budgets.swap_ready_timeout_s;
+  return secs * 1_000;
 }
 
 export type SwapStep =

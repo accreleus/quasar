@@ -1133,9 +1133,9 @@ describe("SessionPage — the channel closing inside the reveal (#449)", () => {
   });
 });
 
-// A second launch poll can still be in flight when the first one commits the reveal.
+// A late stopping read landing right as the reveal commits cannot hold an unshowable verdict.
 describe("SessionPage — an overlapping launch poll cannot hold a verdict the reveal has made unshowable (#449)", () => {
-  it("the reveal commits, then the other poll's stopping read lands before the poll's cleanup", async () => {
+  it("the reveal commits, then a stopping read lands before the poll's cleanup", async () => {
     vi.useRealTimers();
     currentSession = makeSession({ state_detail: "app booting" });
     await act(async () => { renderPage(true); });
@@ -1143,18 +1143,22 @@ describe("SessionPage — an overlapping launch poll cannot hold a verdict the r
     await act(async () => lastOnChannel?.(ch));
     const pending: Array<(s: { session: ReturnType<typeof makeSession> }) => void> = [];
     getSession.mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
-    await new Promise((r) => setTimeout(r, 2_150));
-    expect(pending.length).toBe(2);
+    await new Promise((r) => setTimeout(r, 1_150));
+    expect(pending.length).toBe(1);
     let committed = false;
     afterHudCommit = () => {
       committed = true;
-      pending[1]({ session: makeSession({ state: "stopping", state_detail: "stop requested" }) });
+      // Trigger a concurrent end-reason read (e.g. channel blip) while the reveal commits.
+      ch.onclose?.();
     };
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", false);
     slowHudOnOpen = true;
     pending[0]({ session: makeSession({ state_detail: "app presented" }) });
     await new Promise((r) => setTimeout(r, 150));
     expect(committed).toBe(true);
+    if (pending.length > 1) {
+      pending[1]({ session: makeSession({ state: "stopping", state_detail: "stop requested" }) });
+    }
     await new Promise((r) => setTimeout(r, 1_500));
 
     expect(document.querySelector(".sl-root")).toBeNull();
@@ -1168,7 +1172,7 @@ describe("SessionPage — an overlapping launch poll cannot hold a verdict the r
 describe("SessionPage — the reveal waits for a verdict only the loader can show (#449)", () => {
   const TAKEN = "This session moved to another tab";
   const banners = () => document.querySelectorAll(".banner");
-  /** Channel open, an older launch poll still in flight, a newer one answering `newer`. */
+  /** Channel open, one poll answers `newer`, and the returned fn delivers a late `app presented`. */
   async function heldThenLatePresented(newer: Record<string, unknown>) {
     currentSession = makeSession({ state_detail: "app booting" });
     renderPage();
@@ -1177,11 +1181,11 @@ describe("SessionPage — the reveal waits for a verdict only the loader can sho
     const pending: Array<(s: { session: ReturnType<typeof makeSession> }) => void> = [];
     getSession.mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
     await advance(1_100);
-    await advance(1_000);
+    expect(pending.length).toBe(1);
+    await act(async () => pending[0]({ session: makeSession(newer) }));
+    await advance(1_100);
     expect(pending.length).toBe(2);
-    await act(async () => pending[1]({ session: makeSession(newer) }));
-    await advance(100);
-    return () => act(async () => pending[0]({ session: makeSession({ state_detail: "app presented" }) }));
+    return () => act(async () => pending[1]({ session: makeSession({ state_detail: "app presented" }) }));
   }
 
   it("ended is held, then a late app-presented: the loader's card stays, with its button", async () => {

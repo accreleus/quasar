@@ -482,15 +482,36 @@ describe("useSwapTransition with the typed lifecycle fields", () => {
     await tick();
     expect(result.current.transition?.phase).toBe("booting"); // stale
 
-    // Past the legacy 180 s hold: the server owns this clock now.
+    // Still booting while inside the server's swap budget (120 s when agent budgets are null).
     getSession.mockResolvedValue(typed(6, "completed", false));
-    await tick(200_000);
+    await tick(100_000);
     expect(result.current.transition?.phase).toBe("booting");
 
     getSession.mockResolvedValue(typed(7, "completed", true));
     await tick();
     expect(result.current.transition).toBeNull();
     expect(onCommitted).toHaveBeenCalledTimes(1);
+  });
+
+  it("times out a typed booting hold using the server's budget instead of resetting the deadline", async () => {
+    const withRevealCap = (revision: number, ready: boolean) => ({
+      session: {
+        ...typed(revision, "completed", ready).session,
+        budgets: { start_timeout_s: 90, swap_ready_timeout_s: 120, app_boot_timeout_s: 300, reveal_cap_s: 60 },
+      },
+    });
+    getSession.mockResolvedValue(withRevealCap(6, false));
+    const { result, onCommitted } = start();
+    act(() => result.current.acceptSwap("w2"));
+    await tick();
+    expect(onCommitted).toHaveBeenCalledWith("a2", "Purple App");
+    expect(result.current.transition?.phase).toBe("booting");
+
+    // Repeated booting updates must NOT push the deadline forward (A6).
+    await tick(55_000);
+    expect(result.current.transition?.phase).toBe("booting");
+    await tick(6_000);
+    expect(result.current.transition).toBeNull();
   });
 
   it("times out on the server's swap budget, not the legacy 110 s", async () => {

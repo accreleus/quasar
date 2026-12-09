@@ -66,8 +66,22 @@ describe("end states from the typed fields", () => {
 });
 
 describe("serverLaunch", () => {
-  it("names the phase and takes the server's start clock", () => {
-    expect(serverLaunch({ revision: 1, launch_phase: "booting", budgets })).toEqual({ phase: "app", stallMs: 90_000 });
+  it("names the phase and picks the phase-appropriate server budget", () => {
+    // Booting uses reveal_cap_s, else app_boot_timeout_s, else the 180 s fallback — never start_timeout_s.
+    expect(serverLaunch({ revision: 1, launch_phase: "booting", budgets })).toEqual({ phase: "app", stallMs: 180_000 });
+    expect(
+      serverLaunch({ revision: 1, launch_phase: "booting", budgets: { ...budgets, reveal_cap_s: null } }),
+    ).toEqual({ phase: "app", stallMs: 300_000 });
+    expect(
+      serverLaunch({
+        revision: 1,
+        launch_phase: "booting",
+        budgets: { ...budgets, reveal_cap_s: null, app_boot_timeout_s: null },
+      }),
+    ).toEqual({ phase: "app", stallMs: 120_000 });
+    // Pre-running phases use start_timeout_s.
+    expect(serverLaunch({ revision: 1, launch_phase: "preparing", budgets })).toEqual({ phase: "game", stallMs: 90_000 });
+    expect(serverLaunch({ revision: 1, launch_phase: "queued", budgets })).toEqual({ phase: "host", stallMs: 90_000 });
     expect(serverLaunch({ revision: 1, launch_phase: "ready", budgets })?.phase).toBeNull();
     expect(serverLaunch({})).toBeNull();
   });

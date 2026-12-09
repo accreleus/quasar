@@ -492,6 +492,7 @@ function SessionPageBody() {
   // signaling-relay disconnect polls once to explain itself, a failed
   // reconnect posts its own terminal verdict.
   const {
+    observer: sessionObserver,
     hostLost,
     health,
     startedAt,
@@ -1480,6 +1481,7 @@ function SessionPageBody() {
         sessionOver={sessionOver}
         sessionId={sessionId}
         authToken={authToken}
+        observer={sessionObserver}
         currentApp={currentApp}
         onCommitted={(appId, appName) => setCurrentApp({ id: appId, name: appName })}
         onToast={pushToast}
