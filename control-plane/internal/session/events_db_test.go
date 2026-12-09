@@ -344,3 +344,141 @@ func TestEventsTerminalReadWhileHeldIsRederived(t *testing.T) {
 		t.Fatalf("terminal event: %s", last.data)
 	}
 }
+
+// SSE over HTTP/2 delivers the initial snapshot, heartbeats past WriteTimeout,
+// and live updates without hanging or failing on ResponseController deadlines.
+func TestEventsOverHTTP2(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
+	if err != nil {
+		t.Fatalf("auth service: %v", err)
+	}
+	store := NewStore(pool)
+	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
+	coord.events.t = eventTimings{
+		heartbeat: 150 * time.Millisecond, safety: 5 * time.Second, detect: 20 * time.Millisecond,
+		writeDeadline: time.Second, holdMax: 2 * time.Second, perUser: 2,
+	}
+	mux := http.NewServeMux()
+	authHandler := auth.NewHandler(authSvc)
+	authHandler.Register(mux)
+	NewHandler(coord, store).Register(mux, authHandler.RequireAuth, authHandler.RequireAdmin)
+
+	srv := httptest.NewUnstartedServer(httpx.Compress(mux))
+	srv.EnableHTTP2 = true
+	srv.Config.ReadTimeout = 150 * time.Millisecond
+	srv.Config.WriteTimeout = 150 * time.Millisecond
+	srv.Config.RegisterOnShutdown(coord.CloseEventStreams)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	_ = seed(t, pool, 4)
+	u, err := authSvc.Register(ctx, "h2events@test.local", "h2events", "quasar-fixture-pw-07")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	s := currentSeed(t, pool)
+	coord.setHostUp(ctx, s.hostID, true)
+	f := &eventsFixture{
+		store: store, coord: coord, authSvc: authSvc, srv: srv, s: s, userID: u.ID,
+		tok: loginTok(t, authSvc, "h2events@test.local", "quasar-fixture-pw-07"),
+		sid: sessionForUser(t, store, s, u.ID),
+	}
+
+	resp, ch := f.open(t)
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2, got %s", resp.Proto)
+	}
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("subscribe: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	first := next(t, ch, 2*time.Second)
+	if first.event != "session" || first.id < 1 {
+		t.Fatalf("first event: %+v", first)
+	}
+	// Outlive WriteTimeout (150ms) and receive a live update over the same HTTP/2 stream.
+	time.Sleep(400 * time.Millisecond)
+	f.coord.setHostUp(ctx, s.hostID, false)
+	ev := next(t, ch, 2*time.Second)
+	if ev.event != "session" || ev.id <= first.id {
+		t.Fatalf("after disconnect over HTTP/2: %+v", ev)
+	}
+}
+
+// Non-owner gets 403, parked session gets 404 for its owner, and below-floor
+// client version gets 426.
+func TestEventsAccessControlParkedAndVersionFloor(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
+	if err != nil {
+		t.Fatalf("auth service: %v", err)
+	}
+	store := NewStore(pool)
+	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
+	mux := http.NewServeMux()
+	authHandler := auth.NewHandler(authSvc).WithVersionPolicy("2.0.0", "2.0.0")
+	authHandler.Register(mux)
+	NewHandler(coord, store).Register(mux, authHandler.RequireAuth, authHandler.RequireAdmin)
+
+	srv := httptest.NewServer(httpx.Compress(mux))
+	t.Cleanup(srv.Close)
+
+	_ = seed(t, pool, 4)
+	owner, err := authSvc.Register(ctx, "evowner@test.local", "evowner", "quasar-fixture-pw-07")
+	if err != nil {
+		t.Fatalf("register owner: %v", err)
+	}
+	other, err := authSvc.Register(ctx, "evother@test.local", "evother", "quasar-fixture-pw-07")
+	if err != nil {
+		t.Fatalf("register other: %v", err)
+	}
+	_ = other
+	ownerTok := loginTok(t, authSvc, "evowner@test.local", "quasar-fixture-pw-07")
+	otherTok := loginTok(t, authSvc, "evother@test.local", "quasar-fixture-pw-07")
+	s := currentSeed(t, pool)
+	sid := sessionForUser(t, store, s, owner.ID)
+
+	// 1. Non-owner -> 403
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/sessions/"+sid+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+otherTok)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-owner: got %d want 403", resp.StatusCode)
+	}
+
+	// 2. Parked session -> 404 for owner
+	var parkedID string
+	must(t, store.pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, kind, parked_until)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running', 1280, 720, 60, 6000, 'parked', now() + interval '5 minutes')
+		RETURNING id::text`, owner.ID, s.appID, s.hostID, s.gpuID).Scan(&parkedID))
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/v1/sessions/"+parkedID+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerTok)
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("parked session for owner: got %d want 404", resp.StatusCode)
+	}
+
+	// 3. Below-floor client version -> 426
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/v1/sessions/"+sid+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerTok)
+	req.Header.Set("X-Quasar-Client-Version", "1.0.0")
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("below-floor client version: got %d want 426", resp.StatusCode)
+	}
+}

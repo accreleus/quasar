@@ -71,9 +71,7 @@ func (l *InstanceLock) watch(every time.Duration) {
 		case <-t.C:
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), every)
-		var held bool
-		err := l.conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
-			AND pid = pg_backend_pid() AND objid = ($1::bigint & 4294967295)::oid AND granted)`, instanceLockKey).Scan(&held)
+		held, err := isInstanceLockHeld(ctx, l.conn)
 		cancel()
 		if err == nil && !held {
 			err = errors.New("advisory lock no longer held")
@@ -84,6 +82,21 @@ func (l *InstanceLock) watch(every time.Duration) {
 			return
 		}
 	}
+}
+
+// isInstanceLockHeld checks that this backend holds the exact 64-bit advisory
+// lock (classid, objid, objsubid=1) in the current database.
+func isInstanceLockHeld(ctx context.Context, conn *pgx.Conn) (bool, error) {
+	var held bool
+	err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks
+		WHERE locktype = 'advisory'
+		  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND pid = pg_backend_pid()
+		  AND classid = (($1::bigint >> 32) & 4294967295)::oid
+		  AND objid = ($1::bigint & 4294967295)::oid
+		  AND objsubid = 1
+		  AND granted)`, instanceLockKey).Scan(&held)
+	return held, err
 }
 
 // Lost delivers why the lock was lost; nothing arrives while it is held.
