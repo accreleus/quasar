@@ -401,9 +401,9 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 			}
 			if !sess.State.IsTerminal() && sess.HostID != nil && strings.ToLower(*sess.HostID) != hostKey {
 				newHost := strings.ToLower(*sess.HostID)
+				c.life.setCachedHost(key, newHost)
 				unlockSess()
 				unlockHost()
-				c.life.setCachedHost(key, newHost)
 				continue
 			}
 			sess, latched := c.latchRevealDeadline(ctx, sess)
@@ -432,8 +432,8 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 			return sess, resp, nil
 		}
 		hostKey := strings.ToLower(*sess.HostID)
-		unlockSess()
 		c.life.setCachedHost(key, hostKey)
+		unlockSess()
 	}
 	// Unreachable unless HostID mutated twice during two reads; fall back cleanly.
 	unlockSess := c.life.sessLocks.rlock(key)
@@ -501,10 +501,15 @@ func (c *Coordinator) noteAppLaunchState(ctx context.Context, sessionID string, 
 
 func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	key := strings.ToLower(sessionID)
+	// Serialize against readSessionLifecycle caching sessHost under sessLocks
+	// so a concurrent reader that saw a pre-terminal row cannot repopulate
+	// sessHost after terminal cleanup deletes it. No DB I/O happens here.
+	unlock := c.life.sessLocks.lock(key)
 	c.life.stateMu.Lock()
 	delete(c.life.appLaunch, key)
 	delete(c.life.sessHost, key)
 	c.life.stateMu.Unlock()
+	unlock()
 }
 
 // appLaunchState: an unrecognized value reads as absent (agent-api.md §session_metrics).

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -941,5 +942,53 @@ func TestLifecycleLockRevisionInvariantUnderConcurrency(t *testing.T) {
 
 	if invariantErr != nil {
 		t.Fatalf("revision invariant violated under concurrency: %v", invariantErr)
+	}
+}
+
+// Terminal cleanup must serialize against readers caching sessHost under the
+// per-session lock, and terminal reads must never populate sessHost.
+func TestLifecycleSetCachedHostDoesNotLeakAfterTerminalCleanup(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	key := strings.ToLower(sess.ID)
+
+	// Hold the per-session read lock (as readSessionLifecycle does while reading
+	// and caching the host for a live session). forgetAppLaunchState must wait
+	// for the session lock so it cannot run before the reader finishes caching.
+	unlockRead := coord.life.sessLocks.rlock(key)
+	coord.life.setCachedHost(key, strings.ToLower(s.hostID))
+
+	cleaned := make(chan struct{})
+	go func() {
+		coord.forgetAppLaunchState(sess.ID)
+		close(cleaned)
+	}()
+
+	select {
+	case <-cleaned:
+		unlockRead()
+		t.Fatal("forgetAppLaunchState did not wait for per-session read lock; a concurrent reader could leak sessHost")
+	case <-time.After(50 * time.Millisecond):
+		// Good: cleanup is blocked on the session lock.
+	}
+	unlockRead()
+	select {
+	case <-cleaned:
+	case <-time.After(time.Second):
+		t.Fatal("forgetAppLaunchState did not complete after read lock released")
+	}
+	if _, ok := coord.life.cachedHost(key); ok {
+		t.Fatal("sessHost entry survived forgetAppLaunchState")
+	}
+
+	// Transition to terminal and read again: must never repopulate sessHost.
+	if _, err := store.Transition(ctx, sess.ID, StateStopped, nil, nil); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	coord.forgetAppLaunchState(sess.ID)
+	_ = served(t, h, sess.ID)
+	if _, ok := coord.life.cachedHost(key); ok {
+		t.Fatal("reading a terminal session populated sessHost")
 	}
 }
