@@ -297,11 +297,17 @@ func TestLifecycleReplayedSwapResolutionIsIgnored(t *testing.T) {
 	store, coord, h, disp, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
+	disp.mu.Lock()
+	disp.lifecycleV1 = true
+	disp.mu.Unlock()
 	appB := insertApp(t, store.pool, "appB", 512, 1)
 	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
 	swapID := swapCmd(t, disp).SwapID
+	if !isValidUUID(swapID) {
+		t.Fatalf("expected valid swap_id on v1 dispatch, got %q", swapID)
+	}
 	done := agentws.SessionStateMsg{SessionID: sess.ID, State: "running", Detail: "swap complete", SwapID: &swapID, LifecycleV1: true}
 	coord.AgentState(ctx, s.hostID, done)
 	first := served(t, h, sess.ID)
@@ -466,5 +472,76 @@ func TestTerminalEnvelopePureRowAcrossCleanupAndHostDisconnect(t *testing.T) {
 				t.Fatalf("terminal envelope changed across host disconnect:\nbefore: %s\nafter:  %s", afterCleanup, afterDisconnect)
 			}
 		})
+	}
+}
+
+// A replayed resolution carrying a previous swap's swap_id must never commit or
+// roll back a new swap, even before dispatchSwap runs or when unstamped; and
+// pendingStamped is set synchronously in Swap() and sticky-true.
+func TestLifecycleSwapFencingReplayBeforeDispatch(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	appB := insertApp(t, store.pool, "appB", 512, 1)
+
+	// 1) Swap when lifecycleV1=false (unstamped): a replayed report carrying a
+	// different swap_id MUST still be dropped instead of committing/rolling back.
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap 1: %v", err)
+	}
+	swapCmd(t, disp)
+	staleID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap complete",
+		SwapID: &staleID, LifecycleV1: true,
+	})
+	if got := served(t, h, sess.ID); got.Generation != 1 {
+		t.Fatalf("stale swap_id committed an unstamped swap: gen=%d", got.Generation)
+	}
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap failed; rolled back: old",
+		SwapID: &staleID, LifecycleV1: true,
+	})
+	if ls := lastSwapOf(t, served(t, h, sess.ID)); ls["outcome"] != "in_progress" {
+		t.Fatalf("stale swap_id rolled back an unstamped swap: %v", ls)
+	}
+	// Resolve swap 1 cleanly so we can start swap 2 on a v1 connection.
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap complete",
+	})
+	if got := served(t, h, sess.ID); got.Generation != 2 {
+		t.Fatalf("swap 1 did not commit: gen=%d", got.Generation)
+	}
+
+	// 2) Swap 2 with lifecycleV1=true: pendingStamped must be set synchronously
+	// in Swap() before dispatchSwap even runs, and noteStamped(false) must not clear it.
+	disp.mu.Lock()
+	disp.lastSwap, disp.lifecycleV1 = nil, true
+	disp.mu.Unlock()
+	if _, err := coord.Swap(ctx, sess.ID, appB); err != nil {
+		t.Fatalf("swap 2: %v", err)
+	}
+	// Immediately after Swap(), without waiting for dispatchSwap, pendingStamped must be true.
+	coord.swapper.mu.Lock()
+	stampedNow := coord.swapper.pendingStamped[sess.ID]
+	coord.swapper.mu.Unlock()
+	if !stampedNow {
+		t.Fatal("pendingStamped was not set synchronously in Swap()")
+	}
+	// Sticky-true: a later false must not downgrade it.
+	coord.swapper.noteStamped(sess.ID, false)
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap complete",
+	})
+	if got := served(t, h, sess.ID); got.Generation != 2 {
+		t.Fatalf("unstamped report resolved swap after noteStamped(false): gen=%d", got.Generation)
+	}
+	secondID := swapCmd(t, disp).SwapID
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID: sess.ID, State: "running", Detail: "swap complete",
+		SwapID: &secondID, LifecycleV1: true,
+	})
+	if got := served(t, h, sess.ID); got.Generation != 3 {
+		t.Fatalf("matching swap_id did not commit swap 2: gen=%d", got.Generation)
 	}
 }

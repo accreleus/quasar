@@ -259,6 +259,7 @@ func (s *swapper) Swap(ctx context.Context, sessionID, newAppID string) (Session
 	s.pendingSharedHold[sessionID] = sharedHold
 	s.pendingSwapID[sessionID] = swapID
 	s.pendingInPlace[sessionID] = inPlace
+	s.pendingStamped[sessionID] = swapID != "" && dispatcherLifecycle(s.dispatcher, *sess.HostID, homeEpoch)
 	s.mu.Unlock()
 
 	go s.dispatchSwap(*sess.HostID, sessionID, dispatchSpec, app.ManagedHome, inPlace,
@@ -430,12 +431,16 @@ func (s *swapper) clearPendingSwap(sessionID string) {
 	s.mu.Unlock()
 }
 
-// noteStamped records the resolution mode of the dispatch about to go out.
+// noteStamped records that a stamped dispatch has gone out for this swap.
+// Sticky-true: once stamped, a retry or transient disconnect must never clear it.
 func (s *swapper) noteStamped(sessionID string, stamped bool) {
+	if !stamped {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, pending := s.pendingSwaps[sessionID]; pending {
-		s.pendingStamped[sessionID] = stamped
+		s.pendingStamped[sessionID] = true
 	}
 }
 
@@ -484,10 +489,13 @@ func (s *swapper) handleSwapCallback(ctx context.Context, m agentws.SessionState
 			(m.Detail == swapDetailComplete || strings.Contains(m.Detail, swapDetailRolledBack))
 	}
 	to := State(m.State)
-	// A stamped dispatch resolves only by its own stamp. A report that does not
-	// carry it never changes the swap, but a non-running one still drives the
+	// Always drop a running report whose swap_id is present and differs from
+	// this swap's, even before dispatchSwap runs or when unstamped. Once stamped,
+	// also drop unstamped running reports. Non-running reports still drive the
 	// session's state (lifecycle reports are never dropped).
-	if stamped && (m.SwapID == nil || *m.SwapID != swapID) {
+	wrongStamp := m.SwapID != nil && *m.SwapID != swapID
+	missingStamp := stamped && m.SwapID == nil
+	if wrongStamp || missingStamp {
 		if to != StateRunning {
 			return false
 		}
