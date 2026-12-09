@@ -5,7 +5,12 @@ export function safeNext(next: string | null): string | null {
   if (!next?.startsWith("/")) return null;
   // The parser reads "//host", "/\\host" and "/<tab>/host" as another origin, and
   // folds "..", so both checks below see what the browser would actually load.
-  const url = new URL(next, window.location.origin);
+  let url: URL;
+  try {
+    url = new URL(next, window.location.origin);
+  } catch {
+    return null;
+  }
   if (url.origin !== window.location.origin) return null;
   // An encoded slash or backslash is a path separator to the server, not to this check.
   if (!/^\/(app|play)(\/|$)/.test(url.pathname) || /%2f|%5c/i.test(url.pathname)) return null;

@@ -27,6 +27,10 @@ describe("safeNext", () => {
     "/app/..%2fadmin",
     "/app/..%5Cadmin",
     "/app/..\\..\\admin",
+    "//[",
+    "//[::1",
+    "/\\[",
+    "//:80/app",
   ])("rejects %j", (next) => {
     expect(safeNext(next)).toBeNull();
   });
