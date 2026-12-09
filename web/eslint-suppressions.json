@@ -204,16 +204,6 @@
       "count": 1
     }
   },
-  "src/pages/app/useSessionStatus.ts": {
-    "no-restricted-syntax": {
-      "count": 2
-    }
-  },
-  "src/pages/app/useSwapTransition.tsx": {
-    "no-restricted-syntax": {
-      "count": 1
-    }
-  },
   "src/pages/app/webTransportRuntime.ts": {
     "@typescript-eslint/no-floating-promises": {
       "count": 2
