@@ -4370,10 +4370,13 @@ pub fn run_blocking(
                         "in-place swap failed: {reason}; the session ends"
                     );
                     report_switches(&transports, running, &emit);
-                    stop_source(&mut current_source, &transports, None);
+                    stop_for_game_exit(&emit, &mut current_source, &transports, None);
                     super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
                     transports.audio_pipeline.finish();
-                    emit(SessionEvent::Failed(in_place_swap_failure_reason(reason)));
+                    emit(SessionEvent::Stopped {
+                        bytes_used: compute_bytes_used(&cfg),
+                        detail: Some(GAME_EXITED_DETAIL),
+                    });
                     return;
                 }
             }
@@ -4880,19 +4883,6 @@ fn app_exit_failure_reason(status: AppExitStatus) -> String {
 /// presented, which amendment 108 ends with `end_reason: app_exited` (#1770).
 pub fn is_app_exit_failure(reason: &str) -> bool {
     reason == "app container OOM-killed" || reason.starts_with("app exited")
-}
-
-const IN_PLACE_SWAP_FAILED_PREFIX: &str = "in-place swap failed: ";
-
-/// The `SessionEvent::Failed` message for an in-place swap that could not complete.
-pub fn in_place_swap_failure_reason(reason: &str) -> String {
-    format!("{IN_PLACE_SWAP_FAILED_PREFIX}{reason}")
-}
-
-/// Whether a `Failed` reason is [`in_place_swap_failure_reason`]'s: a failed in-place
-/// swap ends the session with `end_reason: launch_failed`, not as a normal game exit.
-pub fn is_in_place_swap_failure(reason: &str) -> bool {
-    reason.starts_with(IN_PLACE_SWAP_FAILED_PREFIX)
 }
 
 /// Reason code: the app container exited before it ever presented a frame. Stable wire
