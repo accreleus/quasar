@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { useSessionStatus } from "./useSessionStatus";
 import {
   accessRevokedFailure,
+  gameExitedFailure,
   isBannerVerdict,
   launchFailureFromSession,
   showsAfterReveal,
@@ -34,6 +35,17 @@ const kinds: [LaunchFailure["kind"], LaunchFailure, boolean][] = [
   ["unreachable", unreachableFailure(), true],
   ["taken_over", takenOverFailure(), true],
   ["access_revoked", accessRevokedFailure({ stop_reason: "entitlement_revoked" })!, true],
+  [
+    "swap_failed",
+    gameExitedFailure({
+      revision: 2,
+      state: "stopped",
+      state_detail: "game exited",
+      end_reason: "game_exited",
+      last_swap: { swap_id: "w1", target_app_id: "a2", outcome: "other", generation: 1 },
+    })!,
+    true,
+  ],
 ];
 
 describe("noteFailure", () => {
@@ -61,7 +73,9 @@ describe("noteFailure", () => {
   it("agrees with the page's banner kinds", () => {
     for (const [, failure, shown] of kinds) {
       expect(showsAfterReveal(failure)).toBe(shown);
-      expect(isBannerVerdict(failure)).toBe(failure.kind === "taken_over" || failure.kind === "access_revoked");
+      expect(isBannerVerdict(failure)).toBe(
+        failure.kind === "taken_over" || failure.kind === "access_revoked" || failure.kind === "swap_failed",
+      );
     }
   });
 });

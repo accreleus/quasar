@@ -63,6 +63,26 @@ describe("end states from the typed fields", () => {
   it("still reads an older agent's game exit behind a newer server's `other`", () => {
     expect(gameExitedFailure(ended({ end_reason: "other", state_detail: "game exited" }))?.kind).toBe("game_exited");
   });
+
+  it("shows a swap_failed banner instead of silent game_exited when an in-place swap ended the session", () => {
+    const failedSwap = { swap_id: "w1", target_app_id: "a2", outcome: "other" as const, generation: 1 };
+    const inProgressSwap = { swap_id: "w2", target_app_id: "a2", outcome: "in_progress" as const, generation: 1 };
+    const completedSwap = { swap_id: "w3", target_app_id: "a2", outcome: "completed" as const, generation: 2 };
+    const rolledBackSwap = { swap_id: "w4", target_app_id: "a2", outcome: "rolled_back" as const, generation: 1 };
+
+    const fromOther = gameExitedFailure(ended({ end_reason: "game_exited", last_swap: failedSwap }));
+    expect(fromOther?.kind).toBe("swap_failed");
+    expect(fromOther?.title).toBe("Could not switch game");
+
+    const fromInProgress = gameExitedFailure(ended({ end_reason: "game_exited", last_swap: inProgressSwap }));
+    expect(fromInProgress?.kind).toBe("swap_failed");
+
+    // Normal quits after a completed or rolled-back swap remain ordinary game_exited.
+    expect(gameExitedFailure(ended({ end_reason: "game_exited", last_swap: completedSwap }))?.kind).toBe("game_exited");
+    expect(gameExitedFailure(ended({ end_reason: "game_exited", last_swap: rolledBackSwap }))?.kind).toBe("game_exited");
+    // A user stop during a swap is not a game exit or swap_failed verdict.
+    expect(gameExitedFailure(ended({ end_reason: "user_stopped", last_swap: failedSwap }))).toBeNull();
+  });
 });
 
 describe("serverLaunch", () => {

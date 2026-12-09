@@ -25,7 +25,9 @@ export type LaunchFailureKind =
   /** #516 — the control plane stopped the session: its owner lost access to the app. */
   | "access_revoked"
   /** #726 — the player quit the Steam game; the page returns to the library. */
-  | "game_exited";
+  | "game_exited"
+  /** An in-place game switch failed to start the new game and ended the session. */
+  | "swap_failed";
 
 export interface LaunchFailure {
   kind: LaunchFailureKind;
@@ -44,7 +46,7 @@ export interface LaunchFailure {
 }
 
 /** All optional: an older control plane sends none of them. */
-type EndInput = Partial<Pick<Session, "stop_reason" | "end_reason" | "revision">>;
+type EndInput = Partial<Pick<Session, "stop_reason" | "end_reason" | "revision" | "last_swap">>;
 
 type SessionVerdictInput = Pick<
   Session,
@@ -178,7 +180,10 @@ export function accessRevokedFailure(s: EndInput): LaunchFailure | null {
 }
 
 /** #726 — a normal end the player asked for by quitting the game; null for any other
- * end. Not a failure and not a banner: the page navigates to the library. */
+ * end. Not a failure and not a banner: the page navigates to the library.
+ * When the session ended while an in-place swap was unresolved (`last_swap.outcome`
+ * is `in_progress` or `other` per agent-api.md §session_swap_app), returns a
+ * `swap_failed` banner verdict instead of silently returning to the library. */
 export function gameExitedFailure(
   s: Pick<Session, "state" | "state_detail"> & Partial<Pick<Session, "failure_code">> & EndInput,
 ): LaunchFailure | null {
@@ -190,12 +195,20 @@ export function gameExitedFailure(
       ? (s.end_reason === "game_exited" && (s.state === "stopping" || s.state === "stopped")) ||
         (s.end_reason === "app_exited" && s.failure_code == null)
       : legacyGameExited(s);
-  return exited ? { kind: "game_exited", title: "Game closed", message: "The game was closed." } : null;
+  if (!exited) return null;
+  if (s.last_swap && (s.last_swap.outcome === "in_progress" || s.last_swap.outcome === "other")) {
+    return {
+      kind: "swap_failed",
+      title: "Could not switch game",
+      message: "The new game could not start, so this session ended. Return to your library to launch it again.",
+    };
+  }
+  return { kind: "game_exited", title: "Game closed", message: "The game was closed." };
 }
 
 /** The kinds that have a banner once the loader is gone. */
 export function isBannerVerdict(f: LaunchFailure): boolean {
-  return f.kind === "access_revoked" || f.kind === "taken_over";
+  return f.kind === "access_revoked" || f.kind === "taken_over" || f.kind === "swap_failed";
 }
 
 /** What the page can still show after the loader's reveal has begun: a banner
@@ -217,11 +230,17 @@ export function isRevealReady(channelOpen: boolean, appPresented: boolean, failu
 
 /** The one precedence rule for the page's sticky verdict: the browser's own
  * guess ("unreachable") yields to anything the control plane says about the
- * session's end, a revoked access beats every other verdict, a game exit beats the rest
- * (a `stopping` / "tearing down" read before it must not hold the page back), and otherwise
- * the first verdict stands. */
+ * session's end, a revoked access beats every other verdict, a game exit or
+ * failed swap beats the rest (a `stopping` / "tearing down" read before it must
+ * not hold the page back), and otherwise the first verdict stands. */
 export function settleFailure(prev: LaunchFailure | null, next: LaunchFailure): LaunchFailure {
   const rank = (f: LaunchFailure) =>
-    f.kind === "unreachable" ? 0 : f.kind === "access_revoked" ? 3 : f.kind === "game_exited" ? 2 : 1;
+    f.kind === "unreachable"
+      ? 0
+      : f.kind === "access_revoked"
+        ? 3
+        : f.kind === "game_exited" || f.kind === "swap_failed"
+          ? 2
+          : 1;
   return prev && rank(prev) >= rank(next) ? prev : next;
 }
