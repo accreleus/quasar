@@ -75,7 +75,8 @@ RUN mkdir -p /var/lib/quasar-control && chown quasar:quasar /var/lib/quasar-cont
 # The SPA is mounted at runtime via QUASAR_WEB_ROOT (see docker-compose.yml).
 # Nothing to COPY here — the SPA is built separately with `pnpm build`. The dev
 # overlay bind-mounts ../web/dist read-only; the web build writes it 0755/0644,
-# so uid 1000 reads it.
+# so uid 1000 reads it. The Photon /play bundle (#1780) is required only in the
+# production image (Dockerfile.control.prod) and stays optional in this dev image.
 
 USER quasar
 

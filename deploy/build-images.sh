@@ -82,6 +82,7 @@
 #   --rust-version V        --cargo-c-version V      --cuda-pkg-version V
 #   --docker-version V      dev stage only; static Docker CLI version
 #   --cuda-enable 0|1        --gst-tests enabled|disabled
+#   --photon-play-url URL    --photon-play-sha256 HEX  (control role only, #1780)
 #   --build-arg KEY=VALUE   (repeatable escape hatch for anything not listed)
 #
 #   Every override is checked against the ARGs the Dockerfile actually declares and
@@ -228,6 +229,8 @@ TOOLCHAIN_REGISTRY="${QUASAR_TOOLCHAIN_REGISTRY:-ghcr.io/accreleus/quasar}"
 # Override with --base-image or QUASAR_BASE_IMAGE (e.g. to pin a base digest for a release).
 BASE_IMAGE_DEFAULT="$(quasar_base_image)" || die "could not read QUASAR_BASE_IMAGE from $PINS_FILE"
 BASE_IMAGE_SET=0
+PHOTON_PLAY_URL_ARG="${PHOTON_PLAY_URL:-}"
+PHOTON_PLAY_SHA256_ARG="${PHOTON_PLAY_SHA256:-}"
 
 # CUDA_ENABLE defaults to 1: the shipped lineage is ALWAYS CUDA-built, so one
 # /opt/gst and one agent binary serve both vendors. Verified safe on non-NVIDIA hosts
@@ -258,8 +261,10 @@ while [ $# -gt 0 ]; do
     --cargo-c-version)  add_arg "CARGO_C_VERSION=${2:?}";          shift 2 ;;
     --cuda-pkg-version) add_arg "CUDA_PKG_VERSION=${2:?}";         shift 2 ;;
     --docker-version)   add_arg "DOCKER_VERSION=${2:?}";           shift 2 ;;
-    --cuda-enable)      add_arg "CUDA_ENABLE=${2:?}";              shift 2 ;;
-    --gst-tests)        add_arg "GST_TESTS=${2:?}";                shift 2 ;;
+    --cuda-enable)        add_arg "CUDA_ENABLE=${2:?}";              shift 2 ;;
+    --gst-tests)          add_arg "GST_TESTS=${2:?}";                shift 2 ;;
+    --photon-play-url)    PHOTON_PLAY_URL_ARG="${2:?}";              shift 2 ;;
+    --photon-play-sha256) PHOTON_PLAY_SHA256_ARG="${2:?}";           shift 2 ;;
     --build-arg)
         case "${2:?--build-arg needs KEY=VALUE}" in *=*) : ;; *) die "--build-arg expects KEY=VALUE, got '$2'";; esac
         add_arg "$2"; shift 2 ;;
@@ -827,6 +832,8 @@ for role in "${ROLES[@]}"; do
   if [ "$DF_REL" = "deploy/Dockerfile.control.prod" ]; then
     ROLE_ARGS+=("${PROVENANCE_ARGS[@]}")
     ROLE_ARGS+=("SCHEMA_VERSION=$(highest_migration)")
+    [ -n "$PHOTON_PLAY_URL_ARG" ]    && ROLE_ARGS+=("PHOTON_PLAY_URL=$PHOTON_PLAY_URL_ARG")
+    [ -n "$PHOTON_PLAY_SHA256_ARG" ] && ROLE_ARGS+=("PHOTON_PLAY_SHA256=$PHOTON_PLAY_SHA256_ARG")
   fi
   # Both platform components use the same exact tag. Never stamp the shared
   # toolchain: its content and tag are independent of platform release versions.

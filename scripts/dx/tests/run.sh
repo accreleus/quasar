@@ -3984,6 +3984,9 @@ rc_of 0 "release:signature-contract" -- bash "$ROOT/scripts/release/test-platfor
 # ADR 0008's release-time check: refuse a release its own recovery actor cannot manage.
 rc_of 0 "release:compatibility-check" -- bash "$ROOT/scripts/release/test-release-compatibility.sh"
 
+# Photon /play browser bundle pin & image contract (#1780).
+rc_of 0 "release:photon-play-bundle" -- bash "$ROOT/scripts/release/test-photon-play-bundle.sh"
+
 printf '\n== test-db runner selection (#125) ==\n'
 # make test-db must work on a host with no Go toolchain outside containers --
 # every fleet host. The Postgres side was already ephemeral and per-worktree;

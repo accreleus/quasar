@@ -291,14 +291,27 @@
         "forbidden": ["go", "node", "npm", "cargo", "gcc"]
       },
       "paths": {
-        "required": ["/app/web/index.html", "/app/web/enroll-host.sh", "/usr/share/zoneinfo/zone.tab"],
-        "_required_note": "The web root the control plane serves: the SPA, and the operator script a host fetches from it (/enroll-host.sh, #100). web/vite.config.ts fails the build when deploy/ lacks it; this catches a Dockerfile that stops copying it into the web build. /prepare-host.sh is forbidden below: host preparation is written out in the docs, never served for download.",
+        "required": [
+          "/app/web/index.html",
+          "/app/web/enroll-host.sh",
+          "/app/web/play.html",
+          "/app/web/play/assets",
+          "/usr/share/zoneinfo/zone.tab"
+        ],
+        "_required_note": "The web root the control plane serves: the SPA, the operator script a host fetches from it (/enroll-host.sh, #100), and the Photon /play browser bundle (/play.html + /play/assets, #1780) so /play survives a container recreate. web/vite.config.ts fails the build when deploy/ lacks enroll-host.sh; this catches a Dockerfile that stops copying it or drops the /play bundle. /prepare-host.sh is forbidden below: host preparation is written out in the docs, never served for download.",
         "forbidden": ["/root/.npm", "/go", "/usr/local/go", "/app/web/prepare-host.sh"]
+      },
+      "commands": {
+        "must_succeed": {
+          "test -r /app/web/play.html": "#1780: /app/web/play.html must be readable by the unprivileged runtime user (uid 1000).",
+          "find /app/web/play/assets -maxdepth 1 -type f | grep -q .": "#1780: the Photon /play bundle must contain static assets under /app/web/play/assets, not an empty directory."
+        }
       },
       "labels": {
         "required": [
           "org.quasar.image.role",
           "org.quasar.pins.base",
+          "org.quasar.pins.photon-play",
           "org.quasar.source.commit",
           "org.quasar.built.at",
           "org.quasar.schema.version",
