@@ -31,16 +31,15 @@ type eventTimings struct {
 var defaultEventTimings = eventTimings{
 	heartbeat:     25 * time.Second,
 	safety:        5 * time.Second,
-	detect:        250 * time.Millisecond,
+	detect:        time.Second,
 	writeDeadline: httpx.WriteTimeout,
 	holdMax:       30 * time.Second,
 	perUser:       10,
 }
 
-// eventHub wakes each stream when its session's revision moves. Every row write
-// bumps revision (the sessions_revision trigger) and every no-row-write change
-// bumps it with a one-column write (lifecycle.go), so one batched revision read
-// sees every change without hooking each of the ~30 UPDATE sites.
+// eventHub wakes each stream when its session changes. Writers in this process
+// wake the hub directly for immediate delivery; a 1 s batched revision poll
+// stays as a backstop so any unhooked writer still delivers promptly.
 // Nothing is queued per subscriber: a stream derives the latest envelope when
 // woken, so a slow reader costs one blocked write, never a growing buffer.
 type eventHub struct {
@@ -114,6 +113,10 @@ func (h *eventHub) subscribe(sessionID, userID string) (chan struct{}, func(), b
 }
 
 func (h *eventHub) wake(sessionID string) {
+	if h == nil || sessionID == "" {
+		return
+	}
+	sessionID = strings.ToLower(sessionID)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.wakeLocked(sessionID)
@@ -368,6 +371,7 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		terminal := sess.State.IsTerminal()
 		if send {
+			first := sent == 0
 			b, err := json.Marshal(map[string]any{"session": resp})
 			if err != nil {
 				h.coord.log.Warn("session events: encode failed", "session_id", id, "err", err)
@@ -379,6 +383,13 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 			sent = resp.Revision
 			if terminal {
 				return
+			}
+			if first {
+				// One immediate heartbeat after the first non-terminal event so
+				// clients can mark the stream live and stop polling at once.
+				if out.write(":\n\n") != nil {
+					return
+				}
 			}
 		}
 		// The reveal deadline passing is a change only a read latches.

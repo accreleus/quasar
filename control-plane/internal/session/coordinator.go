@@ -158,9 +158,17 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 	c.display = newDisplayState()
 	c.life = newLifecycleLock()
 	c.events = newEventHub(c.store, c.log)
+	c.swapper.wake = c.wakeSession
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()
 	return c
+}
+
+// wakeSession notifies any open SSE streams for sessionID directly.
+func (c *Coordinator) wakeSession(sessionID string) {
+	if c.events != nil {
+		c.events.wake(sessionID)
+	}
 }
 
 // Close cancels the lifecycle context, stopping in-flight watchdogs. Idempotent.
@@ -327,6 +335,7 @@ func (c *Coordinator) stopAs(ctx context.Context, sessionID string, only rowGuar
 		return Session{}, err
 	}
 	c.noteStopRequested(sessionID)
+	c.wakeSession(sessionID)
 
 	if sess.HostID != nil {
 		cmd := agentws.SessionStopCmd{Type: "session_stop", ID: newCmdID(), SessionID: sessionID, Reason: reason}
@@ -513,6 +522,7 @@ func (c *Coordinator) endReaped(ctx context.Context, reaped []Session, reasonSou
 			c.recordSessionFailed(ctx, sess, "control_plane", nil, reason)
 		}
 		c.afterTerminal(sess, reasonSource)
+		c.wakeSession(sess.ID)
 	}
 }
 
@@ -549,6 +559,7 @@ func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason stri
 	// that is the stop's end, not a failure.
 	if sess.State != StateFailed {
 		c.afterTerminal(sess, "control_plane")
+		c.wakeSession(sessionID)
 		return true
 	}
 	c.log.Warn("session failed", "session_id", sessionID, "reason", reason)
@@ -567,6 +578,7 @@ func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason stri
 	// failure would, so re-eval console auto-start now rather than at the next
 	// capacity report. After the transition commits.
 	c.fireConsoleReeval(sess.HostID, sessionID)
+	c.wakeSession(sessionID)
 	return true
 }
 

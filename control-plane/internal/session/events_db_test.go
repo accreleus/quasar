@@ -482,3 +482,86 @@ func TestEventsAccessControlParkedAndVersionFloor(t *testing.T) {
 		t.Fatalf("below-floor client version: got %d want 426", resp.StatusCode)
 	}
 }
+
+// Writers wake the SSE hub directly without waiting for the backstop poll, and
+// the server sends one immediate heartbeat right after the first session event.
+func TestEventsDirectWakeAndImmediateHeartbeat(t *testing.T) {
+	f := newEventsFixture(t)
+	ctx := context.Background()
+	// Make detect/safety/heartbeat very slow so only direct wakes and the
+	// immediate post-first-event heartbeat can satisfy our tight deadlines.
+	f.coord.events.t.detect = 10 * time.Second
+	f.coord.events.t.safety = 10 * time.Second
+	f.coord.events.t.heartbeat = 10 * time.Second
+
+	_, ch := f.open(t)
+
+	// Expect first session event, followed immediately by a ":" heartbeat.
+	first := next(t, ch, time.Second)
+	if first.event != "session" {
+		t.Fatalf("first event: %+v", first)
+	}
+	select {
+	case hb := <-ch:
+		if hb.event != ":" {
+			t.Fatalf("expected immediate heartbeat after first event, got %+v", hb)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no immediate heartbeat after first session event")
+	}
+
+	// 1. AgentLifecycle direct wake.
+	f.coord.AgentLifecycle(ctx, f.s.hostID, agentws.SessionLifecycleMsg{
+		SessionID:    f.sid,
+		Revealed:     true,
+		RevealReason: strptr("app_drawn"),
+	})
+	ev := next(t, ch, time.Second)
+	if ev.event != "session" || envelope(t, ev.data)["ready_to_reveal"] != true {
+		t.Fatalf("AgentLifecycle did not wake stream directly: %+v", ev)
+	}
+
+	// 2. Display change direct wake.
+	rw, rh := int32(640), int32(360)
+	f.coord.changeDisplay(f.sid, func() {
+		f.coord.display.setRender(f.sid, &rw, &rh, nil)
+	})
+	ev = next(t, ch, time.Second)
+	stream := envelope(t, ev.data)["stream"].(map[string]any)
+	if stream["render_width"] != float64(640) {
+		t.Fatalf("changeDisplay did not wake stream directly: %+v", ev)
+	}
+
+	// 3. App launch state direct wake.
+	f.coord.noteAppLaunchState(ctx, f.sid, strptr("game_running"))
+	ev = next(t, ch, time.Second)
+	if ev.event != "session" {
+		t.Fatalf("noteAppLaunchState did not wake stream directly: %+v", ev)
+	}
+
+	// 4. Host disconnect direct wake.
+	f.coord.setHostUp(ctx, f.s.hostID, false)
+	ev = next(t, ch, time.Second)
+	if envelope(t, ev.data)["reconnectable"].(map[string]any)["signaling"] != false {
+		t.Fatalf("setHostUp(false) did not wake stream directly: %+v", ev)
+	}
+
+	// 5. Swap start + commit direct wake.
+	f.coord.setHostUp(ctx, f.s.hostID, true)
+	_ = next(t, ch, time.Second) // host up wake
+	appB := insertApp(t, f.store.pool, "appB", 512, 1)
+	if _, err := f.coord.Swap(ctx, f.sid, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	ev = next(t, ch, time.Second)
+	if envelope(t, ev.data)["state_detail"] != swapDetailInProgress {
+		t.Fatalf("Swap did not wake stream directly: %+v", ev)
+	}
+	f.coord.AgentState(ctx, f.s.hostID, agentws.SessionStateMsg{
+		SessionID: f.sid, State: "running", Detail: swapDetailComplete,
+	})
+	ev = next(t, ch, time.Second)
+	if envelope(t, ev.data)["generation"] != float64(2) {
+		t.Fatalf("swap commit did not wake stream directly: %+v", ev)
+	}
+}

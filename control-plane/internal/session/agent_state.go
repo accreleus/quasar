@@ -103,6 +103,8 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 			c.log.Warn("invalid_home_seed", "session_id", m.SessionID)
 		} else if err := c.store.SetInitialHomeSeed(ctx, m.SessionID, hostID, seed); err != nil {
 			c.log.Error("record home seed failed", "session_id", m.SessionID, "err", err)
+		} else {
+			c.wakeSession(m.SessionID)
 		}
 	}
 
@@ -139,6 +141,9 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		}
 	}
 	c.latchLegacyReveal(ctx, m, sess)
+	if !sess.State.IsTerminal() {
+		c.wakeSession(sess.ID)
+	}
 	if sess.State == StateStopping {
 		// The agent's own teardown (idle timeout): without this it has no record
 		// and AgentHeartbeat would repeat an `error` stop over it at once.

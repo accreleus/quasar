@@ -308,19 +308,24 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 // is absent) and bumps the revision when it changed.
 func (c *Coordinator) noteAppLaunchState(ctx context.Context, sessionID string, v *string) {
 	v = appLaunchState(v)
+	changed := false
 	c.life.mu.Lock()
-	defer c.life.mu.Unlock()
 	old, had := c.life.appLaunch[sessionID]
-	if v == nil && !had || v != nil && had && old == *v {
-		return
+	if !(v == nil && !had || v != nil && had && old == *v) {
+		if v == nil {
+			delete(c.life.appLaunch, sessionID)
+		} else {
+			c.life.appLaunch[sessionID] = *v
+		}
+		if err := c.store.bumpRevision(ctx, sessionID); err != nil {
+			c.log.Warn("bump revision for app_launch_state failed", "session_id", sessionID, "err", err)
+		} else {
+			changed = true
+		}
 	}
-	if v == nil {
-		delete(c.life.appLaunch, sessionID)
-	} else {
-		c.life.appLaunch[sessionID] = *v
-	}
-	if err := c.store.bumpRevision(ctx, sessionID); err != nil {
-		c.log.Warn("bump revision for app_launch_state failed", "session_id", sessionID, "err", err)
+	c.life.mu.Unlock()
+	if changed {
+		c.wakeSession(sessionID)
 	}
 }
 
@@ -347,16 +352,22 @@ func appLaunchState(v *string) *string {
 // previous connection wrote stops counting.
 func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 	c.life.mu.Lock()
-	defer c.life.mu.Unlock()
 	if up {
 		c.life.hostConn[hostID] = newCmdID()
 	} else if _, ok := c.life.hostConn[hostID]; !ok {
+		c.life.mu.Unlock()
 		return
 	} else {
 		delete(c.life.hostConn, hostID)
 	}
-	if err := c.store.bumpHostRevisions(ctx, hostID); err != nil {
+	ids, err := c.store.bumpHostRevisions(ctx, hostID)
+	c.life.mu.Unlock()
+	if err != nil {
 		c.log.Warn("lifecycle revision bump failed", "host_id", hostID, "err", err)
+		return
+	}
+	for _, id := range ids {
+		c.wakeSession(id)
 	}
 }
 
@@ -375,18 +386,22 @@ func (c *Coordinator) BumpRevisions(ctx context.Context) error {
 // when it changed what stream.* serves.
 func (c *Coordinator) changeDisplay(sessionID string, fn func()) {
 	c.life.mu.Lock()
-	defer c.life.mu.Unlock()
 	before, _ := c.display.get(sessionID)
 	fn()
 	after, _ := c.display.get(sessionID)
 	if reflect.DeepEqual(before, after) {
+		c.life.mu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := c.store.bumpRevision(ctx, sessionID); err != nil {
+	err := c.store.bumpRevision(ctx, sessionID)
+	c.life.mu.Unlock()
+	if err != nil {
 		c.log.Warn("lifecycle revision bump failed", "session_id", sessionID, "err", err)
+		return
 	}
+	c.wakeSession(sessionID)
 }
 
 // latchRevealDeadline opens a running generation's reveal once its deadline has
@@ -437,26 +452,30 @@ func (c *Coordinator) AgentLifecycle(ctx context.Context, hostID string, m agent
 	}
 	// Read side: this changes the row, and the row carries its own revision.
 	c.life.mu.RLock()
-	defer c.life.mu.RUnlock()
 	conn := c.life.hostConn[hostID]
 	if conn == "" {
+		c.life.mu.RUnlock()
 		c.dropSnapshot(m.SessionID, "no current connection for the host")
 		return
 	}
 	m.Type = ""
 	doc, err := json.Marshal(agentSnapshot{SessionLifecycleMsg: m, Conn: conn})
 	if err != nil {
+		c.life.mu.RUnlock()
 		c.dropSnapshot(m.SessionID, "unencodable")
 		return
 	}
 	ok, err := c.store.acceptLifecycleSnapshot(ctx, m.SessionID, hostID, m.SwapID, doc)
+	c.life.mu.RUnlock()
 	if err != nil {
 		c.log.Warn("session_lifecycle write failed", "session_id", m.SessionID, "err", err)
 		return
 	}
 	if !ok {
 		c.dropSnapshot(m.SessionID, "swap_id is not the committed swap, or the session is not this host's live session")
+		return
 	}
+	c.wakeSession(m.SessionID)
 }
 
 func (c *Coordinator) dropSnapshot(sessionID, why string) {
@@ -474,13 +493,25 @@ func (s *Store) bumpRevision(ctx context.Context, id string) error {
 	return err
 }
 
-func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) error {
+func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) ([]string, error) {
 	if !isValidUUID(hostID) {
-		return nil
+		return nil, nil
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision
-		WHERE host_id = $1::uuid AND state NOT IN ('stopped','failed')`, hostID)
-	return err
+	rows, err := s.pool.Query(ctx, `UPDATE sessions SET revision = revision
+		WHERE host_id = $1::uuid AND state NOT IN ('stopped','failed') RETURNING id::text`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *Store) latchRevealDeadline(ctx context.Context, id string) (bool, error) {
