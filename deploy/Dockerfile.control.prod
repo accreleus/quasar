@@ -73,8 +73,9 @@ RUN set -eu; \
     curl -fsSL --retry 3 --retry-delay 2 -o /tmp/photon-play.tgz "$url"; \
     printf '%s  %s\n' "$sha" /tmp/photon-play.tgz | sha256sum -c -; \
     # Validate every archive member BEFORE unpacking: only regular files and
-    # directories at play.html or under play/ are allowed — no symlinks,
-    # hardlinks, absolute paths, .. traversal, or unrelated web-root files.
+    # directories at play.html or under play/ (plus macOS AppleDouble ._*
+    # sidecars excluded on extract) are allowed — no symlinks, hardlinks,
+    # absolute paths, .. traversal, or unrelated web-root files.
     tar -tvzf /tmp/photon-play.tgz | while IFS= read -r line; do \
       kind="${line%"${line#?}"}"; \
       case "$kind" in \
@@ -87,11 +88,11 @@ RUN set -eu; \
       case "$clean" in \
         ""|.) continue ;; \
         /*|*../*|*/..|..) echo "ERROR: unsafe tar member path in photon /play bundle: $member" >&2; exit 1 ;; \
-        play.html|play|play/|play/*) ;; \
+        play.html|play|play/|play/*|._play.html|._play) ;; \
         *) echo "ERROR: photon /play bundle may only write play.html and play/*, got: $member" >&2; exit 1 ;; \
       esac; \
     done; \
-    tar -xzf /tmp/photon-play.tgz --no-same-owner --no-same-permissions -C /play-bundle; \
+    tar -xzf /tmp/photon-play.tgz --no-same-owner --no-same-permissions --exclude='._*' --exclude='*/._*' -C /play-bundle; \
     rm -f /tmp/photon-play.tgz; \
     test -f /play-bundle/play.html; \
     test -d /play-bundle/play/assets; \
