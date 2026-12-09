@@ -578,10 +578,12 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 			return jobsDispatcher.ReclaimHostRuns(ctx, hostID, reason)
 		}))
 	bumpCtx, bumpCancel := context.WithTimeout(context.Background(), time.Minute)
-	if err := coordinator.BumpRevisions(bumpCtx); err != nil {
-		log.Error("bump session revisions failed; a client may hold a stale envelope under a current revision", "err", err)
-	}
+	bumpErr := coordinator.BumpRevisions(bumpCtx)
 	bumpCancel()
+	if bumpErr != nil {
+		janitorStop()
+		return nil, fmt.Errorf("bump session revisions: %w", bumpErr)
+	}
 
 	// #128: the backstop for the grace window. HostDisconnected and
 	// AgentReconnected no longer reap `running` rows -- the agent may be holding

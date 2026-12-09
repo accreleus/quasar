@@ -631,3 +631,51 @@ func TestRevealDeadlineSkipsAlreadyRevealedSnapshot(t *testing.T) {
 		t.Fatalf("latch bumped revision %d -> %d on an already-revealed snapshot", before.Revision, after.Revision)
 	}
 }
+
+// BumpRevisions only rewrites non-terminal sessions; terminal envelopes are pure-row.
+func TestBumpRevisionsSkipsTerminalRows(t *testing.T) {
+	store, coord, _, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+
+	run := runningSession(t, store, s)
+	stopping := runningSession(t, store, s)
+	stopping, err := store.Transition(ctx, stopping.ID, StateStopping, nil, nil)
+	if err != nil {
+		t.Fatalf("stopping: %v", err)
+	}
+	stopped := runningSession(t, store, s)
+	stopped, err = store.Transition(ctx, stopped.ID, StateStopped, nil, nil)
+	if err != nil {
+		t.Fatalf("stopped: %v", err)
+	}
+	failed := runningSession(t, store, s)
+	failed, err = store.Transition(ctx, failed.ID, StateFailed, nil, nil)
+	if err != nil {
+		t.Fatalf("failed: %v", err)
+	}
+
+	if err := coord.BumpRevisions(ctx); err != nil {
+		t.Fatalf("BumpRevisions: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		id        string
+		beforeRev int64
+		wantBump  bool
+	}{
+		{"running", run.ID, run.Revision, true},
+		{"stopping", stopping.ID, stopping.Revision, true},
+		{"stopped", stopped.ID, stopped.Revision, false},
+		{"failed", failed.ID, failed.Revision, false},
+	} {
+		got, err := store.Get(ctx, tc.id)
+		if err != nil {
+			t.Fatalf("get %s: %v", tc.name, err)
+		}
+		bumped := got.Revision > tc.beforeRev
+		if bumped != tc.wantBump {
+			t.Errorf("%s: rev %d -> %d (bumped=%v, want %v)", tc.name, tc.beforeRev, got.Revision, bumped, tc.wantBump)
+		}
+	}
+}

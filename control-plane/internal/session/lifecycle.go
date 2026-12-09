@@ -360,14 +360,14 @@ func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 	}
 }
 
-// BumpRevisions gives every session a new revision at startup: this
-// process starts with none of the last one's process-local state, so what it
-// serves differs under the same row.
+// BumpRevisions gives every non-terminal session a new revision at startup:
+// this process starts with none of the last one's process-local state, so what
+// it serves differs under the same row. Terminal envelopes are pure-row and
+// stay untouched.
 func (c *Coordinator) BumpRevisions(ctx context.Context) error {
 	c.life.mu.Lock()
 	defer c.life.mu.Unlock()
-	// Every row, terminal included: an envelope of any session can carry process-local state.
-	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision`)
+	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE state NOT IN ('stopped','failed')`)
 	return err
 }
 
