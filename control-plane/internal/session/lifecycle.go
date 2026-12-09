@@ -189,31 +189,35 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			out.LastSwap, _ = json.Marshal(ls)
 		}
 	}
-	snap := validSnapshot(s, local.AgentConn)
-	if snap != nil {
-		if snap.NeedsUser != nil {
-			out.NeedsUser, _ = json.Marshal(map[string]*string{"reason": closedEnum(&snap.NeedsUser.Reason,
-				"sign_in", "steam_guard", "cloud_conflict", "eula", "install", "other")})
-		}
-		out.AppLaunchState = appLaunchState(snap.AppLaunchState)
-		out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = snap.AppBootTimeoutS, snap.RevealCapS
-	}
-	if s.State == StateRunning && s.Kind != "parked" {
-		latch := snap
-		if latch == nil {
-			// No agent on this connection yet (a control-plane restart, a reconnect
-			// before its snapshot): the generation's latch keeps its prior value.
-			latch = generationSnapshot(s)
-		}
-		switch {
-		case latch != nil && latch.Revealed:
-			out.ReadyToReveal = true
-			out.RevealReason = closedEnum(latch.RevealReason, "app_drawn", "needs_user", "reveal_cap", "swap_budget", "no_launch_helper", "other")
-			if out.RevealReason == nil {
-				out.RevealReason = strptr("other")
+	if !s.State.IsTerminal() {
+		snap := validSnapshot(s, local.AgentConn)
+		if snap != nil {
+			if snap.NeedsUser != nil {
+				out.NeedsUser, _ = json.Marshal(map[string]*string{"reason": closedEnum(&snap.NeedsUser.Reason,
+					"sign_in", "steam_guard", "cloud_conflict", "eula", "install", "other")})
 			}
-		case s.RevealReason != nil:
-			out.ReadyToReveal, out.RevealReason = true, s.RevealReason
+			out.AppLaunchState = appLaunchState(snap.AppLaunchState)
+			out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = snap.AppBootTimeoutS, snap.RevealCapS
+		} else {
+			out.AppLaunchState = local.AppLaunchState
+		}
+		if s.State == StateRunning && s.Kind != "parked" {
+			latch := snap
+			if latch == nil {
+				// No agent on this connection yet (a control-plane restart, a reconnect
+				// before its snapshot): the generation's latch keeps its prior value.
+				latch = generationSnapshot(s)
+			}
+			switch {
+			case latch != nil && latch.Revealed:
+				out.ReadyToReveal = true
+				out.RevealReason = closedEnum(latch.RevealReason, "app_drawn", "needs_user", "reveal_cap", "swap_budget", "no_launch_helper", "other")
+				if out.RevealReason == nil {
+					out.RevealReason = strptr("other")
+				}
+			case s.RevealReason != nil:
+				out.ReadyToReveal, out.RevealReason = true, s.RevealReason
+			}
 		}
 	}
 	live := s.State == StateRunning && local.AgentConn != ""
@@ -227,9 +231,6 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 				out.EndReason = strptr(EndReasonLaunchFailed)
 			}
 		}
-	}
-	if snap == nil {
-		out.AppLaunchState = local.AppLaunchState
 	}
 	out.LaunchPhase = launchPhase(s, out.ReadyToReveal)
 	if out.LaunchPhase == nil {

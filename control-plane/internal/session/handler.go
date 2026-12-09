@@ -327,11 +327,15 @@ func toSessionResp(s Session) sessionResp {
 	return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: defaultStartToRunningTimeout})
 }
 
-// sessionResp is toSessionResp with the coordinator's process-local state (the
-// external-resolution cache, agent connectivity) folded in. A nil coordinator
-// degrades to the plain form. Its revision is exact only with s read under the
-// same readLifecycle (lockedSessionResp).
-func (h *Handler) sessionResp(s Session) sessionResp {
+// rereadSessionResp re-reads the row and serializes it under readLifecycle so
+// mutation responses carry the exact revision of their envelope. Falls back to
+// s if the follow-up read fails after the mutation already committed.
+func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp {
+	if h.store != nil {
+		if _, resp, err := h.lockedSessionResp(ctx, s.ID); err == nil {
+			return resp
+		}
+	}
 	if h.coord == nil {
 		return toSessionResp(s)
 	}
@@ -341,8 +345,12 @@ func (h *Handler) sessionResp(s Session) sessionResp {
 }
 
 // sessionRespHeld is sessionResp for a caller already inside readLifecycle
-// (RLock does not nest under a waiting writer).
+// (RLock does not nest under a waiting writer). Terminal envelopes are pure-row
+// and ignore all process-local state.
 func (h *Handler) sessionRespHeld(s Session) sessionResp {
+	if s.State.IsTerminal() {
+		return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: h.coord.startToRunningTimeout})
+	}
 	st, ok := h.coord.ExternalState(s.ID)
 	return toSessionRespExt(s, st, ok, h.coord.lifecycleLocal(s))
 }
@@ -376,7 +384,7 @@ func toSessionRespExt(s Session, ext externalState, haveExt bool, local lifecycl
 		Mic:        s.Mic,
 		Rungs:      rungPairs(profile.AvailableRungs(s.Width, s.Height)),
 	}
-	if haveExt {
+	if haveExt && !s.State.IsTerminal() {
 		// Emitted whenever the size is KNOWN, including when it equals the launch
 		// size. Suppressing that case would make the poll non-authoritative: a
 		// client holding its last-acked value on absence could never learn that
@@ -666,7 +674,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	h.recordActivity(r.Context(), user.ID, "session.launched", "session", res.Session.ID, launched)
 
 	body := map[string]any{
-		"session":   h.sessionResp(res.Session),
+		"session":   h.rereadSessionResp(r.Context(), res.Session),
 		"signaling": h.newSignalingResp(r, res.SignalingToken, res.TokenExpiresAt),
 	}
 	if res.Transport != nil {
@@ -911,7 +919,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	if wasTerminal {
 		status = http.StatusOK
 	}
-	httpx.WriteJSON(w, status, map[string]any{"session": h.sessionResp(sess)})
+	httpx.WriteJSON(w, status, map[string]any{"session": h.rereadSessionResp(r.Context(), sess)})
 }
 
 // handleSwap swaps a running session's source app. Owner-or-admin, validated
@@ -994,7 +1002,7 @@ func (h *Handler) handleSwap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.sessionResp(swapped)})
+	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.rereadSessionResp(r.Context(), swapped)})
 }
 
 // handleDisplayUpdate changes a running session's render resolution or UI scale.
@@ -1072,7 +1080,7 @@ func (h *Handler) handleDisplayUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.sessionResp(updated)})
+	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.rereadSessionResp(r.Context(), updated)})
 }
 
 // --- helpers -----------------------------------------------------------------
@@ -1406,7 +1414,35 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessions, next, err := h.store.ListAll(r.Context(), cursor, limit, filter)
+	var sessions []AdminSessionRow
+	var items []adminSessionResp
+	var next string
+	var err error
+	list := func() {
+		if sessions, next, err = h.store.ListAll(r.Context(), cursor, limit, filter); err != nil {
+			return
+		}
+		items = make([]adminSessionResp, 0, len(sessions))
+		for _, s := range sessions {
+			var sr sessionResp
+			if h.coord == nil {
+				sr = toSessionResp(s.Session)
+			} else {
+				sr = h.sessionRespHeld(s.Session)
+			}
+			items = append(items, adminSessionResp{
+				sessionResp: sr,
+				Username:    s.Username,
+				AppName:     s.AppName,
+				HostName:    s.HostName,
+			})
+		}
+	}
+	if h.coord != nil {
+		h.coord.readLifecycle(list)
+	} else {
+		list()
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
 		return
@@ -1425,19 +1461,10 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("latest metrics for admin list failed", "err", err)
 		latest = nil
 	}
-
-	items := make([]adminSessionResp, 0, len(sessions))
-	for _, s := range sessions {
-		item := adminSessionResp{
-			sessionResp: h.sessionResp(s.Session),
-			Username:    s.Username,
-			AppName:     s.AppName,
-			HostName:    s.HostName,
-		}
+	for i, s := range sessions {
 		if ml, ok := latest[s.ID]; ok {
-			item.LatestMetrics = toLatestMetrics(ml)
+			items[i].LatestMetrics = toLatestMetrics(ml)
 		}
-		items = append(items, item)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }

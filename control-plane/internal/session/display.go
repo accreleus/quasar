@@ -148,6 +148,9 @@ func (c *Coordinator) UpdateDisplay(ctx context.Context, sessionID string, upd D
 		// resource, so a 202 must make them known to every reader at once.
 		c.display.setRender(sessionID, upd.RenderWidth, upd.RenderHeight, upd.UIScale)
 	})
+	if fresh, err := c.store.Get(ctx, sessionID); err == nil {
+		sess = fresh
+	}
 	c.log.Info("display update accepted by agent", "session_id", sessionID)
 	return sess, nil
 }

@@ -359,3 +359,112 @@ func TestLifecycleHostLostOnlyOnFailedRows(t *testing.T) {
 		}
 	}
 }
+
+// PATCH /v1/sessions/{id}/display must return the post-bump revision and an
+// envelope byte-identical to a subsequent GET at that same revision.
+func TestDisplayPatchMatchesGetAtSameRevision(t *testing.T) {
+	pool := testDB(t)
+	srv, authSvc, store, _ := newDisplayServer(t, pool, true)
+	ctx := context.Background()
+
+	_ = seed(t, pool, 4)
+	owner, err := authSvc.Register(ctx, "disprev@test.local", "disprev", "unrelated-pw-11")
+	if err != nil {
+		t.Fatalf("register owner: %v", err)
+	}
+	tok := loginTok(t, authSvc, "disprev@test.local", "unrelated-pw-11")
+	sid := sessionForUser(t, store, currentSeed(t, pool), owner.ID)
+
+	beforeResp := doJSON(t, "GET", srv.URL+"/v1/sessions/"+sid, tok, nil)
+	before := decodeSessionResp(t, beforeResp)
+
+	patchHTTP := doJSON(t, "PATCH", srv.URL+"/v1/sessions/"+sid+"/display", tok,
+		map[string]any{"render_width": 640, "render_height": 360, "ui_scale": 1.5})
+	if patchHTTP.StatusCode != 202 {
+		t.Fatalf("PATCH display: got %d want 202", patchHTTP.StatusCode)
+	}
+	patchBody := decodeSessionResp(t, patchHTTP)
+
+	getHTTP := doJSON(t, "GET", srv.URL+"/v1/sessions/"+sid, tok, nil)
+	if getHTTP.StatusCode != 200 {
+		t.Fatalf("GET session: got %d want 200", getHTTP.StatusCode)
+	}
+	getBody := decodeSessionResp(t, getHTTP)
+
+	if patchBody.Revision <= before.Revision {
+		t.Fatalf("PATCH returned pre-bump revision %d (before=%d)", patchBody.Revision, before.Revision)
+	}
+	if patchBody.Revision != getBody.Revision {
+		t.Fatalf("PATCH revision %d != GET revision %d", patchBody.Revision, getBody.Revision)
+	}
+	pb, _ := json.Marshal(patchBody)
+	gb, _ := json.Marshal(getBody)
+	if !bytes.Equal(pb, gb) {
+		t.Fatalf("PATCH envelope != GET envelope at rev %d:\npatch: %s\nget:   %s", patchBody.Revision, pb, gb)
+	}
+}
+
+// A terminal session's envelope is pure-row: byte-identical before terminal
+// cleanup forgets process-local maps, after cleanup, and after host disconnect.
+func TestTerminalEnvelopePureRowAcrossCleanupAndHostDisconnect(t *testing.T) {
+	for _, termState := range []State{StateStopped, StateFailed} {
+		t.Run(string(termState), func(t *testing.T) {
+			store, coord, h, _, s := lifecycleFixture(t)
+			ctx := context.Background()
+			sess := runningSession(t, store, s)
+			coord.AgentReconnected(ctx, s.hostID)
+
+			bootS, capS := 90, 60
+			snap := agentws.SessionLifecycleMsg{
+				SessionID:       sess.ID,
+				Revealed:        true,
+				RevealReason:    strptr("app_drawn"),
+				AppLaunchState:  strptr("game_running"),
+				AppBootTimeoutS: &bootS,
+				RevealCapS:      &capS,
+			}
+			snap.NeedsUser = &struct {
+				Reason string `json:"reason"`
+			}{"sign_in"}
+			coord.AgentLifecycle(ctx, s.hostID, snap)
+			coord.noteAppLaunchState(ctx, sess.ID, strptr("client_only"))
+			rw, rh, scale := int32(640), int32(360), 1.5
+			coord.changeDisplay(sess.ID, func() {
+				coord.display.setSize(sess.ID, 1280, 720, sess.Width, sess.Height)
+				coord.display.setRender(sess.ID, &rw, &rh, &scale)
+			})
+
+			// Move row terminal directly so we can observe the envelope BEFORE
+			// afterTerminal forgets the process-local maps.
+			termSess, err := store.Transition(ctx, sess.ID, termState, nil, nil)
+			if err != nil {
+				t.Fatalf("transition to %s: %v", termState, err)
+			}
+
+			readBytes := func() []byte {
+				_, resp, err := h.lockedSessionResp(ctx, sess.ID)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				b, err := json.Marshal(resp)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				return b
+			}
+
+			beforeCleanup := readBytes()
+			coord.afterTerminal(termSess, "agent")
+			afterCleanup := readBytes()
+			coord.HostDisconnected(ctx, s.hostID)
+			afterDisconnect := readBytes()
+
+			if !bytes.Equal(beforeCleanup, afterCleanup) {
+				t.Fatalf("terminal envelope changed across cleanup:\nbefore: %s\nafter:  %s", beforeCleanup, afterCleanup)
+			}
+			if !bytes.Equal(afterCleanup, afterDisconnect) {
+				t.Fatalf("terminal envelope changed across host disconnect:\nbefore: %s\nafter:  %s", afterCleanup, afterDisconnect)
+			}
+		})
+	}
+}
