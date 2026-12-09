@@ -154,11 +154,15 @@ func (s *Store) SetTransportFallbackReason(ctx context.Context, sessionID, reaso
 	if !isValidUUID(sessionID) {
 		return nil
 	}
-	if _, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET transport_fallback_reason = $2
 		WHERE id = $1::uuid AND state NOT IN ('stopped', 'failed')
-	`, sessionID, reason); err != nil {
+	`, sessionID, reason)
+	if err != nil {
 		return fmt.Errorf("set transport fallback reason: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(sessionID)
 	}
 	return nil
 }

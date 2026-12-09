@@ -565,3 +565,62 @@ func TestEventsDirectWakeAndImmediateHeartbeat(t *testing.T) {
 		t.Fatalf("swap commit did not wake stream directly: %+v", ev)
 	}
 }
+
+// Store writes (SetStateDetail, Transition), a reader latching the reveal
+// deadline, and swap-sweep timeouts must all wake SSE subscribers directly
+// without waiting for the 1 s poll backstop.
+func TestEventsDirectWakeStoreWritersAndRevealLatch(t *testing.T) {
+	f := newEventsFixture(t)
+	ctx := context.Background()
+	f.coord.events.t.detect = 10 * time.Second
+	f.coord.events.t.safety = 10 * time.Second
+	f.coord.events.t.heartbeat = 10 * time.Second
+
+	// Push reveal_deadline_at far into the future first so opening the stream does
+	// not immediately latch it.
+	must(t, exec(t, f.store.pool, `UPDATE sessions SET reveal_deadline_at = now() + interval '1 hour', reveal_reason = NULL WHERE id = $1::uuid`, f.sid))
+
+	_, ch := f.open(t)
+	first := next(t, ch, time.Second)
+	if first.event != "session" {
+		t.Fatalf("first event: %+v", first)
+	}
+
+	// 1. Direct Store.SetStateDetail write wakes the stream without the backstop poll.
+	if err := f.store.SetStateDetail(ctx, f.sid, "pulling image"); err != nil {
+		t.Fatalf("SetStateDetail: %v", err)
+	}
+	ev := next(t, ch, time.Second)
+	if envelope(t, ev.data)["state_detail"] != "pulling image" {
+		t.Fatalf("SetStateDetail did not wake stream directly: %+v", ev)
+	}
+
+	// 2. Reader-triggered reveal deadline latch wakes another open SSE stream directly.
+	must(t, exec(t, f.store.pool, `UPDATE sessions SET reveal_deadline_at = now() - interval '1 second' WHERE id = $1::uuid`, f.sid))
+	getResp := doJSON(t, "GET", f.srv.URL+"/v1/sessions/"+f.sid, f.tok, nil)
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET session: %d", getResp.StatusCode)
+	}
+	getResp.Body.Close()
+	ev = next(t, ch, time.Second)
+	if env := envelope(t, ev.data); env["ready_to_reveal"] != true || env["reveal_reason"] != "deadline" {
+		t.Fatalf("latchRevealDeadline did not wake stream directly: %+v", env)
+	}
+
+	// 3. Swap-sweep timeout wakes the stream directly.
+	appB := insertApp(t, f.store.pool, "appB", 512, 1)
+	if _, err := f.coord.Swap(ctx, f.sid, appB); err != nil {
+		t.Fatalf("swap: %v", err)
+	}
+	_ = next(t, ch, time.Second) // swap-start wake
+	f.coord.swapper.mu.Lock()
+	f.coord.swapper.swapSince[f.sid] = time.Now().Add(-swapUnresolvedAfter - time.Second)
+	f.coord.swapper.mu.Unlock()
+	if _, err := f.coord.StopUnentitledSessions(ctx, ""); err != nil {
+		t.Fatalf("swap sweep: %v", err)
+	}
+	ev = next(t, ch, time.Second)
+	if envelope(t, ev.data)["state"] != "stopping" {
+		t.Fatalf("swap sweep did not wake stream directly: %+v", ev)
+	}
+}

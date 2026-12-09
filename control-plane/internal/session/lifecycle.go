@@ -406,10 +406,13 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 				c.life.setCachedHost(key, newHost)
 				continue
 			}
-			sess = c.latchRevealDeadline(ctx, sess)
+			sess, latched := c.latchRevealDeadline(ctx, sess)
 			resp := build(sess)
 			unlockSess()
 			unlockHost()
+			if latched {
+				c.wakeSession(sess.ID)
+			}
 			return sess, resp, nil
 		}
 
@@ -420,9 +423,12 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 			return Session{}, sessionResp{}, err
 		}
 		if sess.State.IsTerminal() || sess.HostID == nil {
-			sess = c.latchRevealDeadline(ctx, sess)
+			sess, latched := c.latchRevealDeadline(ctx, sess)
 			resp := build(sess)
 			unlockSess()
+			if latched {
+				c.wakeSession(sess.ID)
+			}
 			return sess, resp, nil
 		}
 		hostKey := strings.ToLower(*sess.HostID)
@@ -431,13 +437,18 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 	}
 	// Unreachable unless HostID mutated twice during two reads; fall back cleanly.
 	unlockSess := c.life.sessLocks.rlock(key)
-	defer unlockSess()
 	sess, err := c.store.Get(ctx, id)
 	if err != nil {
+		unlockSess()
 		return Session{}, sessionResp{}, err
 	}
-	sess = c.latchRevealDeadline(ctx, sess)
-	return sess, build(sess), nil
+	sess, latched := c.latchRevealDeadline(ctx, sess)
+	resp := build(sess)
+	unlockSess()
+	if latched {
+		c.wakeSession(sess.ID)
+	}
+	return sess, resp, nil
 }
 
 // lifecycleLocal snapshots the process-local inputs for deriveLifecycle.
@@ -570,25 +581,27 @@ func (c *Coordinator) changeDisplay(sessionID string, fn func()) {
 
 // latchRevealDeadline opens a running generation's reveal once its deadline has
 // passed, as a row write, so the change carries its own revision. Call it under
-// readLifecycle before the derive; it returns the row to serve.
-func (c *Coordinator) latchRevealDeadline(ctx context.Context, s Session) Session {
+// readLifecycle before the derive; it returns the row to serve and whether a
+// write happened (caller wakes SSE subscribers after releasing locks).
+func (c *Coordinator) latchRevealDeadline(ctx context.Context, s Session) (Session, bool) {
 	if s.State != StateRunning || s.Kind == "parked" || s.RevealReason != nil || s.RevealDeadlineAt == nil || time.Now().Before(*s.RevealDeadlineAt) {
-		return s
+		return s, false
 	}
 	if snap := generationSnapshot(s); snap != nil && snap.Revealed {
-		return s
+		return s, false
 	}
 	latched, err := c.store.latchRevealDeadline(ctx, s.ID)
 	if err != nil {
 		c.log.Warn("reveal deadline latch failed", "session_id", s.ID, "err", err)
-		return s
+		return s, false
 	}
 	if latched {
 		if fresh, err := c.store.Get(ctx, s.ID); err == nil {
-			return fresh
+			return fresh, true
 		}
+		return s, true
 	}
-	return s
+	return s, false
 }
 
 // latchLegacyReveal applies the reveal triggers of an agent without

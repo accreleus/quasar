@@ -158,6 +158,7 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 	c.display = newDisplayState()
 	c.life = newLifecycleLock()
 	c.events = newEventHub(c.store, c.log)
+	c.store.setWake(c.wakeSession)
 	c.swapper.wake = c.wakeSession
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()

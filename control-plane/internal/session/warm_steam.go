@@ -1197,11 +1197,14 @@ func (s *Store) SetLaunchProgress(ctx context.Context, id, hostID string, progre
 	if !isValidUUID(id) || !isValidUUID(hostID) {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE sessions SET launch_progress = $3
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET launch_progress = $3
 		WHERE id = $1::uuid AND host_id = $2::uuid AND state = 'running' AND state_detail = $4`,
 		id, hostID, []byte(progress), appDetailBooting)
 	if err != nil {
 		return fmt.Errorf("set launch progress: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }

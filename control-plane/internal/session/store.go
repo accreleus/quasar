@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -142,6 +143,25 @@ type Store struct {
 	// table and the trust boundary, internal/telemetry owns observability storage
 	// and its retention.
 	tel telemetry.Store
+	// onWake is wired by Coordinator to wake open SSE streams directly after any
+	// successful session row write (outside locks / after commit).
+	onWake atomic.Pointer[func(string)]
+}
+
+func (s *Store) setWake(fn func(string)) {
+	if s == nil {
+		return
+	}
+	s.onWake.Store(&fn)
+}
+
+func (s *Store) notifyWake(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	if fn := s.onWake.Load(); fn != nil && *fn != nil {
+		(*fn)(sessionID)
+	}
 }
 
 // NewStore defaults to PolicySpread with the live free-VRAM veto disabled.
@@ -856,6 +876,7 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 	if err := tx.Commit(ctx); err != nil {
 		return Session{}, fmt.Errorf("commit: %w", err)
 	}
+	s.notifyWake(sess.ID)
 	return sess, nil
 }
 
@@ -874,7 +895,7 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 	if !isValidUUID(id) {
 		return ErrNotFound
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions
 		SET failure_code = COALESCE($2, failure_code),
 		    app_log_tail = COALESCE($3, app_log_tail)
@@ -882,6 +903,9 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 	`, id, failureCode, appLogTail)
 	if err != nil {
 		return fmt.Errorf("set session failure detail: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -893,13 +917,16 @@ func (s *Store) SetStateDetail(ctx context.Context, id, detail string) error {
 	if !isValidUUID(id) {
 		return nil // no such row to update; mirrors the 0-rows-affected no-op below
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET state_detail = $2,
 		    launch_progress = CASE WHEN $2 = 'app booting' THEN launch_progress END
 		WHERE id = $1::uuid AND state NOT IN ('stopped','failed')
 	`, id, detail)
 	if err != nil {
 		return fmt.Errorf("set state_detail: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -1106,10 +1133,14 @@ func (s *Store) EndUnstartedStop(ctx context.Context, id string) (Session, error
 	if !isValidUUID(id) {
 		return Session{}, ErrNotFound
 	}
-	return scanSession(s.pool.QueryRow(ctx, `
+	sess, err := scanSession(s.pool.QueryRow(ctx, `
 		UPDATE sessions SET state = 'stopped', ended_at = now(), launch_progress = NULL
 		WHERE id = $1::uuid AND state = 'stopping' AND started_at IS NULL
 		RETURNING `+sessionCols, id))
+	if err == nil {
+		s.notifyWake(sess.ID)
+	}
+	return sess, err
 }
 
 // Host mirrors the schema.md `hosts` columns; the response DTO is built from it.
@@ -1634,9 +1665,12 @@ func (s *Store) UpdateSessionCodec(ctx context.Context, id, codec string) error 
 	if !isValidUUID(id) {
 		return nil // no such row to update
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE sessions SET codec = $2 WHERE id = $1::uuid`, id, codec)
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET codec = $2 WHERE id = $1::uuid`, id, codec)
 	if err != nil {
 		return fmt.Errorf("update session codec: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -1649,7 +1683,7 @@ func (s *Store) ApplyPyroWaveSwitch(ctx context.Context, id string, active bool,
 	if !isValidUUID(id) {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions
 		SET pyrowave = pyrowave || jsonb_build_object(
 		        'active', $2::bool,
@@ -1664,6 +1698,9 @@ func (s *Store) ApplyPyroWaveSwitch(ctx context.Context, id string, active bool,
 	if err != nil {
 		return fmt.Errorf("apply pyrowave switch: %w", err)
 	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
+	}
 	return nil
 }
 
@@ -1677,12 +1714,15 @@ func (s *Store) UpdateSessionNegotiatedCodec(ctx context.Context, id, codec stri
 	if !isValidUUID(id) {
 		return nil // no such row to update
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET negotiated_codec = $2
 		WHERE id = $1::uuid AND state NOT IN ('stopped','failed')
 	`, id, codec)
 	if err != nil {
 		return fmt.Errorf("update session negotiated codec: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -1797,7 +1837,7 @@ func (s *Store) UpdateHealthState(ctx context.Context, id string, hs HealthState
 	if !isValidUUID(id) {
 		return nil // no such row to update
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET
 			health_state = $2,
 			health_state_reason = $3,
@@ -1806,6 +1846,9 @@ func (s *Store) UpdateHealthState(ctx context.Context, id string, hs HealthState
 	`, id, string(hs), reason)
 	if err != nil {
 		return fmt.Errorf("update health state: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }

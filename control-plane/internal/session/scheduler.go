@@ -226,6 +226,9 @@ func (s *Store) ScheduleAndCreate(ctx context.Context, p CreateParams) (Session,
 				return Session{}, diagnosisErr
 			}
 		}
+		if err == nil {
+			s.notifyWake(sess.ID)
+		}
 		return sess, err
 	}
 }
