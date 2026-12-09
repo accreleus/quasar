@@ -41,13 +41,11 @@ vi.mock("../../../../api/library", () => ({
   updateProfilePreferences: api.updateProfilePreferences,
 }));
 vi.mock("../../../../api/storage", () => ({ getMyStorage: api.getMyStorage }));
-vi.mock("./RegionSection", () => ({ RegionSection: () => <p>region stub</p> }));
 vi.mock("../AccountOverlay", () => ({ AccountOverlay: () => <p>overlay stub</p> }));
 vi.mock("../AccountAppearance", () => ({ AccountAppearance: () => <p>appearance stub</p> }));
 vi.mock("../AccountSessions", () => ({ AccountSessions: () => <p>sessions stub</p> }));
 vi.mock("../AccountStorage", () => ({ AccountStorage: () => <p>storage stub</p> }));
 vi.mock("../PasswordCard", () => ({ PasswordCard: () => <p>password stub</p> }));
-vi.mock("./InputSection", () => ({ InputSection: () => <p>input stub</p> }));
 
 const logout = vi.fn();
 const auth = {
@@ -324,10 +322,18 @@ describe("section links", () => {
 describe("Account page and the settings descriptor", () => {
   const field = (id: string, resource = "region_input", kind = "toggle") => ({ id, resource, kind, label: id });
 
-  it("keeps the built-in Region and Input sections on a server without the endpoint", async () => {
+  it("feeds the default Region and Input descriptors into DescribedFields when the endpoint returns 404", async () => {
     renderPage();
-    expect(await screen.findByText("region stub")).toBeTruthy();
-    expect(screen.getByText("input stub")).toBeTruthy();
+    expect(
+      await screen.findByText("described: region.timezone region.language region.region_format"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        "described: input.match_cursor input.mouse_sensitivity input.raw_mouse input.flip_scroll input.nintendo_layout +keyboard",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Region" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Input" })).toBeTruthy();
   });
 
   it("puts described groups in their sections, and a group it does not know after Input", async () => {
@@ -346,7 +352,5 @@ describe("Account page and the settings descriptor", () => {
     expect(screen.getByText("described: input.nintendo_layout")).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Later" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Region" })).toBeNull();
-    expect(screen.queryByText("region stub")).toBeNull();
-    expect(screen.queryByText("input stub")).toBeNull();
   });
 });

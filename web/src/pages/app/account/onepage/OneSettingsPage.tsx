@@ -34,10 +34,8 @@ import { AccountStorage } from "../AccountStorage";
 import { SteamDialogsField } from "../SteamDialogsField";
 import { LaunchFullscreenField } from "../LaunchFullscreenField";
 import { PasswordCard } from "../PasswordCard";
-import { InputSection } from "./InputSection";
 import { buildCapChips, deviceLabel } from "../DeviceCard";
-import { DescribedFields, describedGroups, type DescribedGroup } from "./DescribedSettings";
-import { RegionSection } from "./RegionSection";
+import { DEFAULT_SETTINGS_DESCRIPTOR, DescribedFields, describedGroups, type DescribedGroup } from "./DescribedSettings";
 import { ONE_PAGE_SECTIONS, sectionForPath, type OneSectionId } from "./sections";
 
 const DAY = 864e5;
@@ -58,11 +56,9 @@ export function OneSettingsPage() {
     document.querySelector(".os-link.active")?.scrollIntoView({ block: "nearest", inline: "center" });
   }, [target, key]);
 
-  const body: Record<OneSectionId, ReactNode> = {
+  const body: Record<Exclude<OneSectionId, "region" | "input">, ReactNode> = {
     profile: <ProfileStrip />,
     streaming: <StreamSection />,
-    region: <RegionSection />,
-    input: <InputSection />,
     overlay: <AccountOverlay />,
     home: <div className="card sec-card"><HomeLayoutEditor scope="/me/home" /></div>,
     appearance: <AccountAppearance />,
@@ -72,12 +68,17 @@ export function OneSettingsPage() {
     sessions: <AccountSessions />,
   };
 
-  // The server's account of the region and input settings; any failed read keeps the built-in sections.
+  // The server's account of the region and input settings; an older server (404)
+  // or failed read feeds the static default descriptor into the same renderer (B5).
   const descriptor = useResource<SettingsDescriptorWire>({
     label: "your settings",
     fetch: ({ token }) => getSettingsDescriptor(token),
   });
-  const sections = pageSections(body, descriptor.loading, describedGroups(descriptor.data));
+  const sections = pageSections(
+    body,
+    descriptor.loading,
+    describedGroups(descriptor.data) ?? DEFAULT_SETTINGS_DESCRIPTOR.groups,
+  );
 
   return (
     <>
@@ -115,13 +116,16 @@ interface PageSection {
   body: ReactNode;
 }
 
-/** The page's sections. A described group takes its own section's place (`region`, `input`); any
- *  other group follows Input. */
-function pageSections(body: Record<OneSectionId, ReactNode>, loading: boolean, groups: DescribedGroup[] | null): PageSection[] {
+/** The page's sections. Region and Input always render through DescribedFields
+ *  (using the static default descriptor on older servers); any extra group follows Input. */
+function pageSections(
+  body: Record<Exclude<OneSectionId, "region" | "input">, ReactNode>,
+  loading: boolean,
+  groups: DescribedGroup[],
+): PageSection[] {
   return ONE_PAGE_SECTIONS.flatMap((s): PageSection[] => {
     if (s.id !== "region" && s.id !== "input") return [{ ...s, body: body[s.id] }];
     if (loading) return [{ ...s, body: <div className="card sec-card"><ResourceStates loading /></div> }];
-    if (!groups) return [{ ...s, body: body[s.id] }];
     const group = groups.find((g) => g.id === s.id);
     // Input stays without a group: the keyboard control is never described.
     const own: PageSection[] = group || s.id === "input"

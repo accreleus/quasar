@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApiError } from "../../../../api/client";
-import { InputSection } from "./InputSection";
+import { DEFAULT_INPUT_GROUP, DescribedFields } from "./DescribedSettings";
+
+const InputSection = () => <DescribedFields fields={DEFAULT_INPUT_GROUP.fields} keyboard />;
 
 vi.mock("../../../../auth/context", () => ({ useAuth: () => ({ token: "tok" }) }));
 const getRegionInput = vi.hoisted(() => vi.fn());
@@ -113,11 +115,11 @@ describe("Input section: sensitivity", () => {
     await waitFor(() => expect(el).toHaveAttribute("aria-valuetext", "1×"));
   });
 
-  it("is disabled until the settings have loaded, and says so when they cannot", async () => {
+  it("hides controls and says so when the settings cannot be read", async () => {
     getRegionInput.mockRejectedValue(new ApiError(500, "internal", "boom"));
     render(<InputSection />);
     expect(await screen.findByRole("alert")).toBeInTheDocument();
-    expect(screen.getByLabelText("Sensitivity")).toBeDisabled();
+    expect(screen.queryByLabelText("Sensitivity")).toBeNull();
   });
 });
 

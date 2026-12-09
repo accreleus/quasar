@@ -10,12 +10,13 @@ import { SelectField, Switch, TextField } from "../../../../components/TextField
 import { LANGUAGES, REGION_FORMATS, formatExample, nameOf, withSaved } from "../../../../lib/region/options";
 import { browserZone, buildZones, clockIn, offsetLabel, zoneFor } from "../../../../lib/region/zones";
 import { useResource } from "../../../../lib/resource/react";
+import { MOUSE_SENSITIVITY_MAX, MOUSE_SENSITIVITY_MIN } from "../../../../input/mouseScale";
 import { probeRegion } from "../../../../webrtc/capability";
 import "../../../../styles/account-input.css";
 import {
   IDLE_STEAM_CLOSED, KeyboardFields, MATCH_OPTIONS, MatchCursorField, RawMouseField, SAVED, SensitivityField,
   showSensitivity, type MatchCursor,
-} from "./InputSection";
+} from "./inputControls";
 import { TimezonePicker } from "./TimezonePicker";
 import { WorldMap } from "./WorldMap";
 
@@ -23,6 +24,88 @@ export type DescribedGroup = SettingsDescriptorWire["groups"][number];
 type Field = DescribedGroup["fields"][number];
 type Value = string | number | boolean | null;
 type Patch = Pick<RegionInputWire, "region" | "input">;
+
+/** Static fallback descriptor used when an older server returns 404 on
+ *  `/v1/settings/descriptor` (B5). Keeps Region and Input on one renderer. */
+export const DEFAULT_SETTINGS_DESCRIPTOR: SettingsDescriptorWire = {
+  revision: "default",
+  groups: [
+    {
+      id: "region",
+      title: "Region",
+      description:
+        "The clock, language and formats your games and desktops start with. Follows you to every device and applies from your next launch.",
+      fields: [
+        { id: "region.timezone", resource: "region_input", kind: "timezone", label: "Timezone", read_only: false },
+        {
+          id: "region.language",
+          resource: "region_input",
+          kind: "choice",
+          label: "Language",
+          help: "Games and Steam start in this language where they have it.",
+          read_only: false,
+        },
+        {
+          id: "region.region_format",
+          resource: "region_input",
+          kind: "choice",
+          label: "Region format",
+          help: "For dates, numbers and time",
+          read_only: false,
+        },
+      ],
+    },
+    {
+      id: "input",
+      title: "Input",
+      description:
+        "Keyboard, mouse and controller. Follows you to every device and applies from your next launch.",
+      fields: [
+        {
+          id: "input.match_cursor",
+          resource: "region_input",
+          kind: "choice",
+          label: "Match cursor to my window",
+          options: MATCH_OPTIONS,
+          read_only: false,
+        },
+        {
+          id: "input.mouse_sensitivity",
+          resource: "region_input",
+          kind: "number",
+          label: "Sensitivity",
+          constraints: { min: MOUSE_SENSITIVITY_MIN, max: MOUSE_SENSITIVITY_MAX },
+          read_only: false,
+        },
+        {
+          id: "input.raw_mouse",
+          resource: "region_input",
+          kind: "toggle",
+          label: "Raw mouse input (no acceleration)",
+          read_only: false,
+        },
+        {
+          id: "input.flip_scroll",
+          resource: "region_input",
+          kind: "toggle",
+          label: "Flip scroll direction",
+          read_only: false,
+        },
+        {
+          id: "input.nintendo_layout",
+          resource: "region_input",
+          kind: "toggle",
+          label: "Nintendo layout (swap A/B and X/Y)",
+          help: "For Switch-style controllers: the button printed A acts as A in games.",
+          read_only: false,
+        },
+      ],
+    },
+  ],
+};
+
+export const DEFAULT_REGION_GROUP = DEFAULT_SETTINGS_DESCRIPTOR.groups[0]!;
+export const DEFAULT_INPUT_GROUP = DEFAULT_SETTINGS_DESCRIPTOR.groups[1]!;
 
 interface Binding {
   part: "region" | "input";
@@ -78,14 +161,14 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
 
   // One PATCH at a time: each response carries the whole resource, so a late one would revert a later field.
   const queue = useRef<Promise<void>>(Promise.resolve());
-  const send = (patch: Patch, saved: string = SAVED): Promise<void> => {
+  const send = (patch: Patch, saved: string = SAVED, failed = "Could not save your settings."): Promise<void> => {
     const run = queue.current.then(async () => {
       setStatus(null);
       try {
         const r = await res.mutate(({ token }) => patchRegionInput(token, patch), (_, r) => r);
         setStatus({ ok: true, text: r.parked_session_stopped ? saved + IDLE_STEAM_CLOSED : saved });
       } catch (e) {
-        setStatus({ ok: false, text: e instanceof ApiError ? e.message : "Could not save your settings." });
+        setStatus({ ok: false, text: e instanceof ApiError ? e.message : failed });
       }
     });
     queue.current = run;
@@ -94,10 +177,10 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
 
   const data = res.data;
   const current = (id: string, b: Binding): Value => (id in drafts ? drafts[id]! : read(data, b.part, b.key));
-  const save = (f: Field, b: Binding, value: Value, saved?: string): Promise<void> => {
+  const save = (f: Field, b: Binding, value: Value, saved?: string, failed?: string): Promise<void> => {
     if (f.read_only || value === current(f.id, b)) return Promise.resolve();
     setDrafts((d) => ({ ...d, [f.id]: value }));
-    return send({ [b.part]: { [b.key]: value } } as Patch, saved).finally(() =>
+    return send({ [b.part]: { [b.key]: value } } as Patch, saved, failed).finally(() =>
       setDrafts((d) => {
         if (d[f.id] !== value) return d;
         const { [f.id]: _, ...rest } = d;
@@ -122,14 +205,24 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
         onInvalid={() => setStatus({ ok: false, text: `${f.label} is not an accepted value.` })} />;
     }
     const language = mine("region.language") ?? followedLang;
+    const langOptions = language ? withSaved(LANGUAGES, language) : LANGUAGES;
     const example = isFormat
       ? formatExample(value ?? installFormat ?? language, mine("region.timezone") ?? followedTz, new Date())
       : "";
     const empty = isFormat
       ? installFormat
         ? `Install default (${nameOf(options, installFormat)})`
-        : `Same as language (${nameOf(LANGUAGES, language)})`
+        : `Same as language (${nameOf(langOptions, language)})`
       : `Follow my browser (${browserLang ? nameOf(options, browserLang) : `install default: ${nameOf(options, followedLang)}`})`;
+    const onSelect = (next: string | null) => {
+      const ok = isFormat
+        ? SAVED
+        : next
+          ? `Saved. Your next launch starts in ${nameOf(options, next)}.`
+          : "Saved. Your next launch follows your browser's language.";
+      const failed = isFormat ? "Could not save your region format." : "Could not save your language.";
+      void save(f, b, next, ok, failed);
+    };
     return (
       <SelectField
         key={f.id}
@@ -137,10 +230,11 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
         id={b.dom}
         value={value ?? ""}
         disabled={f.read_only}
-        onChange={(e) => void save(f, b, e.target.value || null)}
+        onChange={(e) => onSelect(e.target.value || null)}
         hint={
           <>
             {f.help}
+            {example && (f.help?.endsWith(".") ? " " : ", like")}
             {example && <span className="rg-ex">{example}</span>}
           </>
         }
@@ -167,7 +261,12 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
             followed={followedTz}
             following={browserTz ? ", following your browser" : ", the install default"}
             disabled={disabled || f.id in drafts}
-            onPick={(tz) => void save(f, b, tz)}
+            onPick={(tz, city) => {
+              const ok = tz
+                ? `Saved. Your next launch starts at ${city} time.`
+                : "Saved. Your next launch follows your browser's timezone.";
+              void save(f, b, tz, ok, "Could not save your timezone.");
+            }}
           />
         );
       case "number": {
@@ -190,7 +289,7 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
         return (
           <MatchCursorField
             label={f.label}
-            help={f.help}
+            help={f.help || undefined}
             options={listed.some((o) => o.value === picked) ? listed : [...listed, { value: picked, label: picked }]}
             value={picked}
             disabled={disabled}
@@ -203,7 +302,7 @@ export function DescribedFields({ fields, keyboard = false }: { fields: readonly
       case "toggle": {
         const checked = effective === true;
         if (b.key === "raw_mouse") {
-          return <RawMouseField label={f.label} help={f.help} checked={checked} disabled={disabled} onChange={(v) => void save(f, b, v)} />;
+          return <RawMouseField label={f.label} help={f.help || undefined} checked={checked} disabled={disabled} onChange={(v) => void save(f, b, v)} />;
         }
         const hint = f.help ? `${b.dom}-hint` : undefined;
         return (
@@ -279,7 +378,7 @@ function TimezoneControl({ field, value, followed, following, disabled, onPick }
   followed: string;
   following: string;
   disabled: boolean;
-  onPick: (tz: string | null) => void;
+  onPick: (tz: string | null, city: string) => void;
 }) {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -288,17 +387,18 @@ function TimezoneControl({ field, value, followed, following, disabled, onPick }
   }, []);
   const [reveal, setReveal] = useState(0);
   const served = useMemo(() => buildZones(new Date(), field.options?.map((o) => o.value)), [field.options]);
-  // A saved zone the list does not carry is listed too, so it stays selected.
+  // When the server supplies an explicit list, keep a saved zone outside it selectable too.
   const zones = useMemo(
-    () => (value && !served.some((z) => z.tz === value) ? [zoneFor(value, served, new Date()), ...served] : served),
-    [served, value],
+    () => (field.options && value && !served.some((z) => z.tz === value) ? [zoneFor(value, served, new Date()), ...served] : served),
+    [field.options, served, value],
   );
   const nowZone = zoneFor(value ?? followed, zones, now);
+  const pick = (tz: string | null) => onPick(tz, tz ? zoneFor(tz, zones, now).city : "");
   return (
     <div className="field">
       <span className="label" id="tz-label">{field.label}</span>
       <div className="tz-pick">
-        <TimezonePicker zones={zones} value={value} followed={zoneFor(followed, zones, now)} disabled={disabled} onPick={onPick} reveal={reveal} />
+        <TimezonePicker zones={zones} value={value} followed={zoneFor(followed, zones, now)} disabled={disabled} onPick={pick} reveal={reveal} />
         <WorldMap
           zones={zones}
           selectedTz={nowZone.tz}
@@ -306,7 +406,7 @@ function TimezoneControl({ field, value, followed, following, disabled, onPick }
           disabled={disabled}
           onPick={(tz) => {
             setReveal((n) => n + 1);
-            onPick(tz);
+            pick(tz);
           }}
         />
       </div>
