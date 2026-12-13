@@ -10,6 +10,10 @@ import { check as holdCheck, judge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stre
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
 export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s"];
+export const TRANSITION_TOLERANCE_MS = 2000;
+export const STATS_WINDOW_MS = 1000;
+export const COUNTER_EDGE_TOLERANCE_MS = 2000;
+export const STATS_FLUSH_WAIT_MS = 6500;
 
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
@@ -111,33 +115,91 @@ function median(values) {
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
+function latestStatsTs(entries, sid) {
+  const want = sid.toLowerCase();
+  let latest = -Infinity;
+  for (const { session, row } of entries) {
+    if (session === want && finite(row?.ts_unix_ms) && row.ts_unix_ms > latest) latest = row.ts_unix_ms;
+  }
+  return latest;
+}
+
+/**
+ * Checks that shaping apply/clear transitions and post-window duration stayed within
+ * `toleranceMs` of the scheduled edges. Returns a failure reason string, or null when valid.
+ */
+export function checkTransitionTiming({
+  plannedApplyAt = null,
+  appliedAt = null,
+  plannedClearAt = null,
+  clearedAt = null,
+  holdEndAt = null,
+  postMs = 0,
+  toleranceMs = TRANSITION_TOLERANCE_MS,
+} = {}) {
+  if (!finite(appliedAt) || !finite(clearedAt)) {
+    return `shaping transitions did not complete (applied=${finite(appliedAt)}, cleared=${finite(clearedAt)})`;
+  }
+  if (!finite(plannedApplyAt) || Math.abs(appliedAt - plannedApplyAt) > toleranceMs) {
+    const drift = finite(plannedApplyAt) ? Math.round(appliedAt - plannedApplyAt) : "unknown";
+    return `shaping apply transition outside timing tolerance (drift ${drift} ms, tolerance ${toleranceMs} ms)`;
+  }
+  if (!finite(plannedClearAt) || Math.abs(clearedAt - plannedClearAt) > toleranceMs) {
+    const drift = finite(plannedClearAt) ? Math.round(clearedAt - plannedClearAt) : "unknown";
+    return `shaping clear transition outside timing tolerance (drift ${drift} ms, tolerance ${toleranceMs} ms)`;
+  }
+  if (postMs > 0 && (!finite(holdEndAt) || holdEndAt - clearedAt < postMs - toleranceMs)) {
+    const got = finite(holdEndAt) ? Math.round(holdEndAt - clearedAt) : "unknown";
+    return `post-shaping window truncated outside timing tolerance (got ${got} ms, want >= ${postMs - toleranceMs} ms)`;
+  }
+  return null;
+}
+
 /**
  * Summarises the deciding cumulative deltas and per-second medians over the three shaping phases
- * (`pre`, `impaired`, `post`) on the browser clock. Absent keys or empty phases stay `null`, never 0.
+ * (`pre`, `impaired`, `post`) on the browser clock.
+ *
+ * - Windowed gauges (`MEDIAN_KEYS`) are bucketed by BOTH window bounds (`start >= from && end <= to`),
+ *   excluding straddlers so a window ending exactly at `shapeAppliedMs` is clean (`pre`), not `impaired`.
+ * - Cumulative counters (`DELTA_KEYS`) require bounded coverage (`<= counterEdgeToleranceMs`) at both
+ *   edges of the phase; sparse edges yield `null` rather than an under- or over-attributed delta.
+ * - Absent keys or empty phases stay `null`, never 0.
  */
-export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrameMs = null, shapeAppliedMs = null, shapeClearedMs = null, holdEndMs = null }) {
-  const points = [];
+export function summarizeWindows({
+  statsRows = [],
+  benchWindows = [],
+  firstFrameMs = null,
+  shapeAppliedMs = null,
+  shapeClearedMs = null,
+  holdEndMs = null,
+  counterEdgeToleranceMs = COUNTER_EDGE_TOLERANCE_MS,
+}) {
+  const counterPoints = [];
+  const windowedSamples = [];
   for (const row of statsRows) {
     if (row && finite(row.ts_unix_ms) && row.metrics && typeof row.metrics === "object") {
-      points.push({ ts: row.ts_unix_ms, metrics: row.metrics });
+      counterPoints.push({ ts: row.ts_unix_ms, metrics: row.metrics });
+      const start = finite(row.t_start_ms) ? row.t_start_ms : row.ts_unix_ms - STATS_WINDOW_MS;
+      const end = row.ts_unix_ms;
+      if (end > start) windowedSamples.push({ start, end, metrics: row.metrics });
     }
   }
   for (const w of benchWindows) {
-    if (w && typeof w === "object" && finite(w.t_end_ms)) {
-      points.push({ ts: w.t_end_ms, metrics: w });
+    if (w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms > w.t_start_ms) {
+      windowedSamples.push({ start: w.t_start_ms, end: w.t_end_ms, metrics: w });
     }
   }
-  points.sort((a, b) => a.ts - b.ts);
+  counterPoints.sort((a, b) => a.ts - b.ts);
 
   const phases = [
-    ["pre", firstFrameMs, shapeAppliedMs, false],
-    ["impaired", shapeAppliedMs, shapeClearedMs, false],
-    ["post", shapeClearedMs, holdEndMs, true],
+    ["pre", firstFrameMs, shapeAppliedMs],
+    ["impaired", shapeAppliedMs, shapeClearedMs],
+    ["post", shapeClearedMs, holdEndMs],
   ];
 
   const out = {};
-  for (const [phase, from, to, inclusiveEnd] of phases) {
-    if (!finite(from) || !finite(to) || to < from) {
+  for (const [phase, from, to] of phases) {
+    if (!finite(from) || !finite(to) || to <= from) {
       out[phase] = {
         from_ms: finite(from) ? from : null,
         to_ms: finite(to) ? to : null,
@@ -146,23 +208,27 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
       };
       continue;
     }
-    const inPhase = (ts) => ts >= from && (inclusiveEnd ? ts <= to : ts < to);
     const deltas = {};
     for (const k of DELTA_KEYS) {
       let before = null;
-      const vals = [];
-      for (const pt of points) {
+      let afterStart = null;
+      let endPt = null;
+      const endLo = Math.max(from, to - counterEdgeToleranceMs);
+      for (const pt of counterPoints) {
         if (!Object.hasOwn(pt.metrics, k) || !finite(pt.metrics[k])) continue;
-        if (pt.ts < from) before = pt.metrics[k];
-        else if (inPhase(pt.ts)) vals.push(pt.metrics[k]);
+        const val = pt.metrics[k];
+        if (pt.ts >= from - counterEdgeToleranceMs && pt.ts <= from) {
+          before = { ts: pt.ts, val };
+        } else if (afterStart === null && pt.ts > from && pt.ts <= Math.min(to, from + counterEdgeToleranceMs)) {
+          afterStart = { ts: pt.ts, val };
+        }
+        if (pt.ts >= endLo && pt.ts <= to) {
+          endPt = { ts: pt.ts, val };
+        }
       }
-      if (!vals.length) {
-        deltas[k] = null;
-      } else if (before !== null) {
-        const d = vals.at(-1) - before;
-        deltas[k] = d >= 0 ? d : null;
-      } else if (vals.length >= 2) {
-        const d = vals.at(-1) - vals[0];
+      const startPt = before ?? (from === firstFrameMs ? afterStart : null);
+      if (startPt && endPt && endPt.ts > startPt.ts) {
+        const d = endPt.val - startPt.val;
         deltas[k] = d >= 0 ? d : null;
       } else {
         deltas[k] = null;
@@ -171,15 +237,39 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
     const medians = {};
     for (const k of MEDIAN_KEYS) {
       const vals = [];
-      for (const pt of points) {
-        if (!inPhase(pt.ts)) continue;
-        if (Object.hasOwn(pt.metrics, k) && finite(pt.metrics[k])) vals.push(pt.metrics[k]);
+      for (const sample of windowedSamples) {
+        if (sample.start < from || sample.end > to) continue;
+        if (Object.hasOwn(sample.metrics, k) && finite(sample.metrics[k])) vals.push(sample.metrics[k]);
       }
       medians[k] = median(vals);
     }
     out[phase] = { from_ms: from, to_ms: to, deltas, medians };
   }
   return out;
+}
+
+/**
+ * Lists any deciding shaped-window metrics missing (`null` / non-finite) across the active phases.
+ * A non-empty list invalidates the A/B run (no pass).
+ */
+export function missingWindowMetrics(summary, { pre = true, impaired = true, post = true, expectMarker = true } = {}) {
+  const active = [
+    ...(pre ? ["pre"] : []),
+    ...(impaired ? ["impaired"] : []),
+    ...(post ? ["post"] : []),
+  ];
+  const medianKeys = expectMarker ? MEDIAN_KEYS : MEDIAN_KEYS.filter((k) => k !== "g2g_p50_ms");
+  const missing = [];
+  for (const phase of active) {
+    const p = summary?.[phase];
+    for (const k of DELTA_KEYS) {
+      if (!finite(p?.deltas?.[k])) missing.push(`${phase}.deltas.${k}`);
+    }
+    for (const k of medianKeys) {
+      if (!finite(p?.medians?.[k])) missing.push(`${phase}.medians.${k}`);
+    }
+  }
+  return missing;
 }
 
 export default {
@@ -276,28 +366,39 @@ export default {
       rec.step("first-frame", { first_frame_s: firstFrameS });
 
       const shapeHook = `shape:${params.shape}`;
-      const holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
-      const applyAt = firstFrameAt === null ? Infinity : firstFrameAt + params.shape_at_s * 1000;
-      const clearAt = firstFrameAt === null ? Infinity : applyAt + params.shape_for_s * 1000;
+      const postMs = Math.max(0, (params.hold_s - params.shape_at_s - params.shape_for_s) * 1000);
+      let holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
+      const plannedApplyAt = firstFrameAt === null ? Infinity : firstFrameAt + params.shape_at_s * 1000;
+      let clearAt = Infinity;
+      let appliedAt = null;
+      let clearedAt = null;
       let shapeAppliedMs = null;
       let shapeClearedMs = null;
       let applied = false;
       let cleared = false;
+      const marks = [];
 
       const applyIfDue = async () => {
-        if (!applied && firstFrameAt !== null && now() >= applyAt) {
+        if (!applied && firstFrameAt !== null && now() >= plannedApplyAt) {
           await ctx.hook(shapeHook, "apply");
           applied = true;
+          appliedAt = now();
           shapeAppliedMs = tb();
-          rec.step("shape-applied", { shape: params.shape, ms: now() - firstFrameAt });
+          clearAt = appliedAt + params.shape_for_s * 1000;
+          holdUntil = Math.max(holdUntil, clearAt + postMs);
+          marks.push({ ts_unix_ms: Math.trunc(shapeAppliedMs), mark: "impair", level: params.shape });
+          rec.step("shape-applied", { shape: params.shape, ms: appliedAt - firstFrameAt });
         }
       };
       const clearIfDue = async () => {
         if (applied && !cleared && now() >= clearAt) {
           await ctx.hook(shapeHook, "clear");
           cleared = true;
+          clearedAt = now();
           shapeClearedMs = tb();
-          rec.step("shape-cleared", { shape: params.shape, ms: now() - firstFrameAt });
+          holdUntil = Math.max(holdUntil, clearedAt + postMs);
+          marks.push({ ts_unix_ms: Math.trunc(shapeClearedMs), mark: "clear", level: params.shape });
+          rec.step("shape-cleared", { shape: params.shape, ms: clearedAt - firstFrameAt });
         }
       };
 
@@ -306,7 +407,7 @@ export default {
       while (now() < holdUntil) {
         const nextEdge = Math.min(
           holdUntil,
-          !applied ? applyAt : Infinity,
+          !applied ? plannedApplyAt : Infinity,
           applied && !cleared ? clearAt : Infinity,
           now() + 1000,
         );
@@ -322,34 +423,75 @@ export default {
         }
       }
       await clearIfDue();
+      const holdEndAt = firstFrameAt === null ? null : now();
       const holdEndBrowserMs = firstFrameAt === null ? null : tb();
 
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
       await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
-      const statsRows = dedupStatsRows(postedStats, sid);
+      // Wait for the browser's final 5 s /stats batch covering the end of the measured hold
+      // without extending holdEndBrowserMs or pulling extra bench frames/windows.
+      if (holdEndBrowserMs !== null) {
+        const flushDeadline = now() + STATS_FLUSH_WAIT_MS;
+        const needTs = holdEndBrowserMs - STATS_WINDOW_MS;
+        while (now() < flushDeadline && latestStatsTs(postedStats, sid) < needTs) {
+          await sleep(Math.min(250, flushDeadline - now()));
+        }
+      }
+      const statsRows = dedupStatsRows(postedStats, sid).filter(
+        (row) => holdEndBrowserMs === null || row.ts_unix_ms <= holdEndBrowserMs,
+      );
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
       rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...statsRows]);
+      if (marks.length) rec.jsonl("marks.jsonl", marks);
 
       const row = await api.session(sid);
       if (!row || row.id !== sid) throw new Error("the API no longer returns the session this run started");
       if (row.app_id !== undefined && row.app_id !== app.id) throw new Error("the launched session is for another app than the one asked for");
       rec.json("session.json", { session: row });
       const known = [...windows].reverse().find((w) => w?.offset_unknown === false && finite(w.offset_ms));
+      const windowSummary = summarizeWindows({
+        statsRows,
+        benchWindows: windows,
+        firstFrameMs: firstFrameBrowserMs,
+        shapeAppliedMs,
+        shapeClearedMs,
+        holdEndMs: holdEndBrowserMs,
+      });
       result = {
         criteria: judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
         clock_offset_ms: known ? known.offset_ms : null,
-        windows: summarizeWindows({
-          statsRows,
-          benchWindows: windows,
-          firstFrameMs: firstFrameBrowserMs,
-          shapeAppliedMs,
-          shapeClearedMs,
-          holdEndMs: holdEndBrowserMs,
-        }),
+        windows: windowSummary,
+        ...(applied ? { shaping: params.shape } : {}),
       };
-      if (TERMINAL.includes(row.state)) result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };
+      if (TERMINAL.includes(row.state)) {
+        result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };
+      } else if (firstFrameAt !== null) {
+        const timingProblem = checkTransitionTiming({
+          plannedApplyAt,
+          appliedAt,
+          plannedClearAt: clearAt,
+          clearedAt,
+          holdEndAt,
+          postMs,
+        });
+        const missing = timingProblem
+          ? []
+          : missingWindowMetrics(windowSummary, {
+              pre: params.shape_at_s > 0,
+              impaired: true,
+              post: postMs > 0,
+              expectMarker: params.expect_marker !== false,
+            });
+        if (timingProblem) {
+          result = { ...result, status: "error", reason: timingProblem };
+        } else if (missing.length) {
+          const shownMissing = missing.slice(0, 6).join(", ");
+          const extra = missing.length > 6 ? ` (+${missing.length - 6} more)` : "";
+          result = { ...result, status: "error", reason: `missing deciding shaped-window metrics: ${shownMissing}${extra}` };
+        }
+      }
       rec.step("hold-done");
       await shot(firstFrameAt === null ? "no-frame" : "end");
     } catch (err) {

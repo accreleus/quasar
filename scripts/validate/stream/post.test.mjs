@@ -449,13 +449,13 @@ test("a missing client label leaves the host as the role and is counted", () => 
 
 // bench_submit.py opens more than session.json in a scenario directory. The ones this suite never
 // writes would reach the run unchecked (a verdict's validity and its free-text reason, a caps trace
-// as tags, soak marks and steps as events, a report as an artifact), so their presence is a refusal.
+// as tags, soak steps as events, a report as an artifact), so their presence is a refusal.
+// (`marks.jsonl` IS written by stream-shaped and validated strictly in the test below.)
 test("a file in a scenario directory that this suite does not write refuses the scenario, named", () => {
   for (const [file, body] of [
     ["caps-negotiated.json", JSON.stringify({ events: [{ payload: { codec: "h264", profile: "main" } }] })],
     ["verdict.json", JSON.stringify({ verdict: "likely_network_congestion", evidence: ["free text"] })],
     ["steps.jsonl", '{"t_start_ms": 1, "level": "moderate"}\n'],
-    ["marks.jsonl", '{"ts_unix_ms": 1, "mark": "impair"}\n'],
     ["REPORT.md", "# a hand-written report\n"],
   ]) {
     const dir = bundle();
@@ -466,6 +466,94 @@ test("a file in a scenario directory that this suite does not write refuses the 
     assert.equal(rec.calls.length, 0, `${file}: nothing is run`);
     assert.match(said, new RegExp(`${file.replace(/\./g, "\\.")} is not a file this suite writes`), file);
   }
+});
+
+test("marks.jsonl is accepted only in stream-shaped's strict sanitized shape and reaches bench_submit.py as impaired phase edges (#1286)", (t) => {
+  for (const [why, body] of [
+    ["empty", "\n"],
+    ["not json", "not-json\n"],
+    ["missing level", '{"ts_unix_ms": 1, "mark": "impair"}\n'],
+    ["extra field", '{"ts_unix_ms": 1, "mark": "impair", "level": "c2", "cmd": "tc qdisc"}\n'],
+    ["bad mark", '{"ts_unix_ms": 1, "mark": "toggle", "level": "c2"}\n'],
+    ["bad level", '{"ts_unix_ms": 1, "mark": "impair", "level": "C2 ; rm -rf /"}\n'],
+    ["non-numeric ts", '{"ts_unix_ms": "1", "mark": "impair", "level": "c2"}\n'],
+  ]) {
+    const dir = bundle();
+    fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), body);
+    const rec = recorder();
+    const out = postBundle(dir, { host: HOST, spawn: rec.spawn });
+    assert.deepEqual([out.status, out.posted, out.failed], ["failed", 0, 1], why);
+    assert.equal(rec.calls.length, 0, why);
+  }
+
+  // Valid marks.jsonl on the same clock as metrics.jsonl passes postBundle and gives bench_submit.py
+  // netem.impair/netem.clear events, conditions.netem.level, and impaired phase windows.
+  const dir = bundle();
+  const metricRows = fs
+    .readFileSync(path.join(dir, SC, "metrics.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  const tsList = metricRows.map((r) => r.ts_unix_ms).sort((a, b) => a - b);
+  const lo = tsList[0];
+  const hi = tsList.at(-1);
+  const impairTs = Math.trunc(lo + (hi - lo) * 0.25);
+  const clearTs = Math.trunc(lo + (hi - lo) * 0.75);
+  fs.writeFileSync(
+    path.join(dir, SC, "marks.jsonl"),
+    [
+      JSON.stringify({ ts_unix_ms: impairTs, mark: "impair", level: "c2" }),
+      JSON.stringify({ ts_unix_ms: clearTs, mark: "clear", level: "c2" }),
+    ].join("\n") + "\n",
+  );
+  edit(dir, "network.json", (n) => ({ ...n, shaping: "c2" }));
+  assert.equal(postBundle(dir, { host: HOST, spawn: recorder().spawn }).posted, 1);
+
+  if (spawnSync("python3", ["--version"], { encoding: "utf8" }).error) {
+    t.skip("python3 is not installed; cannot inspect bench_submit.py payload");
+    return;
+  }
+  const dry = spawnSync(process.execPath, [path.join(HERE, "post.mjs"), dir, "--host", HOST, "--dry-run"], {
+    env: ENV,
+    encoding: "utf8",
+  });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /"netem": \{"level": "c2"\}/);
+
+  // Inspect the exact payload bench_submit.py builds for this scenario directory.
+  const py = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+args = types.SimpleNamespace(
+    suite="e2e", scenario="stream-shaped/transport=webrtc/codec=h264/profile=1080p60/shape=c2",
+    host="gpu-test", repo="accreleus/quasar", commit="9e3c207f",
+    tags={}, ext_id_salt="", conditions=None, verdict="PASS",
+    settle_secs=0.0, warmup_secs=20.0, extra_artifacts=[]
+)
+payload = mod.build_payload(sys.argv[2], sys.argv[3], args)
+print(json.dumps({
+    "events": payload["events"],
+    "netem": payload["conditions"].get("netem"),
+    "phases": sorted((payload["summary"].get("phases") or {}).keys()),
+    "artifacts": [a.split("/")[-1] for a in payload["artifacts"]],
+}))
+`;
+  const r = spawnSync("python3", ["-c", py, path.join(DX, "bench_submit.py"), path.join(dir, SC), ROOT], {
+    env: ENV,
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const built = JSON.parse(r.stdout);
+  assert.deepEqual(built.netem, { level: "c2" });
+  const impairEv = built.events.find((e) => e.type === "netem.impair");
+  const clearEv = built.events.find((e) => e.type === "netem.clear");
+  assert.deepEqual(impairEv, { ts_unix_ms: impairTs, type: "netem.impair", payload: { level: "c2" } });
+  assert.deepEqual(clearEv, { ts_unix_ms: clearTs, type: "netem.clear", payload: { level: "c2" } });
+  assert.ok(built.phases.includes("impaired_secs"), `expected impaired phase rollup, got ${JSON.stringify(built.phases)}`);
+  assert.ok(!built.events.some((e) => e.type === "harness.mark" && ["warmup", "observe"].includes(e.payload?.phase)));
+  assert.ok(built.artifacts.includes("marks.jsonl"));
 });
 
 test("a folder named like a Markdown file is refused too: bench_submit.py would try to upload it", () => {

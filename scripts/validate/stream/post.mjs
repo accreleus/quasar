@@ -176,13 +176,15 @@ function sessionProblem(file, sc) {
 
 /**
  * Files `bench_submit.py` reads from or uploads out of a scenario directory that this suite
- * never writes: another harness's session verdict, its caps.negotiated trace, the soak's marks
- * and steps, and a hand-written report. Each would reach the run without passing a shape — the
- * verdict as the run's validity and its free-text reason, the caps as the tags `codec`,
- * `codec_profile` and `encoder_negotiated`, the marks and steps as events, the report as an
- * artifact — so a bundle that carries one is refused, and the file is named.
+ * never writes: another harness's session verdict, its caps.negotiated trace, soak steps,
+ * and a hand-written report. Each would reach the run without passing a shape — the verdict
+ * as the run's validity and its free-text reason, the caps as the tags `codec`,
+ * `codec_profile` and `encoder_negotiated`, the steps as events, the report as an artifact —
+ * so a bundle that carries one is refused, and the file is named. (`marks.jsonl` IS written
+ * by `stream-shaped` and validated strictly in `filesProblem` below.)
  */
-const FOREIGN_FILES = ["caps-negotiated.json", "verdict.json", "steps.jsonl", "marks.jsonl"];
+const FOREIGN_FILES = ["caps-negotiated.json", "verdict.json", "steps.jsonl"];
+const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
 // A name a reason may echo: a file the bundle wrote may be called anything.
 const PLAIN_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -251,6 +253,34 @@ function filesProblem(sdir) {
         if (!shape) return `conditions.json's negotiated holds ${PLAIN_NAME.test(k) ? k : "a member"} this suite does not write`;
         const ok = shape === "number" ? typeof v === "number" && Number.isFinite(v) : fits(shape, v);
         if (!ok) return `conditions.json's negotiated ${k} is not the shape session.json was checked for`;
+      }
+    }
+  }
+  if (present("marks.jsonl")) {
+    const lines = fs
+      .readFileSync(path.join(sdir, "marks.jsonl"), "utf8")
+      .split("\n")
+      .filter((l) => l.trim());
+    if (!lines.length) return "marks.jsonl is empty (expected impair/clear mark rows)";
+    for (const line of lines) {
+      let row;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        return "marks.jsonl is not valid JSONL";
+      }
+      if (!isObj(row)) return "marks.jsonl holds a row that is not an object";
+      if (Object.keys(row).sort().join(",") !== "level,mark,ts_unix_ms") {
+        return "marks.jsonl holds a row with unexpected or missing fields (expected ts_unix_ms, mark, level)";
+      }
+      if (!(typeof row.ts_unix_ms === "number" && Number.isFinite(row.ts_unix_ms))) {
+        return "marks.jsonl ts_unix_ms must be a finite number";
+      }
+      if (row.mark !== "impair" && row.mark !== "clear") {
+        return "marks.jsonl mark must be impair or clear";
+      }
+      if (!fits(SHAPE_LEVEL, row.level)) {
+        return "marks.jsonl level must be a symbolic shape name";
       }
     }
   }
