@@ -19,9 +19,9 @@ const OUTPUT_MAX = 2000; // characters of each stream written to the timeline
 const READ_MAX = 64_000; // bytes of each stream kept at all
 const FACT = /^[\w.:-]{1,100}$/;
 
-/** The hook names a scenario module declares; a name of the wrong shape is a defect of the module, said before anything runs. */
-export function declaredHooks(scenario) {
-  const names = scenario.hooks ?? [];
+/** The hook names a scenario module declares (a static list, or a function of the entry's params); a name of the wrong shape is a defect of the module, said before anything runs. */
+export function declaredHooks(scenario, params) {
+  const names = (typeof scenario.hooks === "function" ? scenario.hooks(params) : scenario.hooks) ?? [];
   if (!Array.isArray(names) || names.some((n) => typeof n !== "string" || !HOOK_NAME.test(n)) || new Set(names).size !== names.length) {
     throw new Error(`the scenario declares hooks that are not a list of distinct names like fault:webtransport-block (${JSON.stringify(names).slice(0, 80)})`);
   }
