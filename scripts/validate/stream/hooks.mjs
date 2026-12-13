@@ -202,10 +202,10 @@ export class Hooks {
       try {
         const r = await a.applying;
         if (!ok(r)) throw new Error(`hook ${name} apply failed (${this.redact(why(r))})`);
+        return r;
       } finally {
         delete a.applying;
       }
-      return;
     }
     const a = this.applied.get(name);
     if (!a) throw new Error(`hook ${name} is not applied`);
@@ -214,6 +214,7 @@ export class Hooks {
     if (!ok(r)) throw new Error(`hook ${name} clear failed (${this.redact(why(r))})`);
     this.applied.delete(name);
     this.writeLedger(this.readLedger().filter((e) => e.id !== a.id));
+    return r;
   }
 
   /** Clears everything still applied, last applied first. Returns what could not be cleared (it stays applied, and in the ledger). */

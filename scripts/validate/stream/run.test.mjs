@@ -1874,11 +1874,17 @@ test("transport-fallback: the event the page posts counts, and only a well-forme
   assert.deepEqual(fallbackEvents(body([{ ts_unix_ms: 5, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }])), [{ ts_unix_ms: 5, reason: "stream_lost" }]);
   assert.deepEqual(fallbackEvents(body([{ type: "transport.fallback", payload: { reason: "Bad Reason!" } }, { type: "playout.changed", payload: { reason: "x" } }, null, { type: "transport.fallback", payload: {} }])), []);
   assert.deepEqual(fallbackEvents("{not json"), []);
-  assert.deepEqual(fallbackEvents(body([{ ts_unix_ms: "soon", type: "transport.fallback", payload: { reason: "internal" } }])), [{ ts_unix_ms: null, reason: "internal" }]);
+  assert.deepEqual(fallbackEvents(body([{ ts_unix_ms: "soon", type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "internal" } }])), [{ ts_unix_ms: null, reason: "internal" }]);
+  // Missing or mismatched from/to is rejected (#1287).
+  assert.deepEqual(fallbackEvents(body([
+    { ts_unix_ms: 5, type: "transport.fallback", payload: { reason: "stream_lost" } },
+    { ts_unix_ms: 5, type: "transport.fallback", payload: { from: "webrtc", to: "webtransport", reason: "stream_lost" } },
+    { ts_unix_ms: 5, type: "transport.fallback", payload: { from: "webtransport", to: "other", reason: "stream_lost" } },
+  ])), []);
   // Through the page: a POST to this session's trace endpoint AFTER the fault is read; the same body to another path, or to another session's endpoint, is not.
   for (const [path_, seen] of [[`/v1/sessions/${SID}/trace/events`, true], [`/v1/sessions/${OTHER}/trace/events`, false], ["/v1/other", false]]) {
     const { w, hooksDir } = fallbackWorld({ noFallback: true });
-    w.onFault = () => w.emit("request", { url: () => `${BASE}${path_}`, method: () => "POST", postData: () => body([{ ts_unix_ms: 5, type: "transport.fallback", payload: { reason: "stream_lost" } }]) });
+    w.onFault = () => w.emit("request", { url: () => `${BASE}${path_}`, method: () => "POST", postData: () => body([{ ts_unix_ms: 5, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }]) });
     const r = await runReal(w, FALLBACK("mid", { hold_s: 10 }), { hooksDir });
     assert.equal(r.by().fallback_event.pass, seen, path_);
     if (seen) assert.match(r.by().fallback_event.observed, /^stream_lost \(the page's own post only/);
@@ -1989,7 +1995,7 @@ test("input-kbm: a sample that is not a number is not counted", async () => {
 
 import { probe, streamCentre } from "./scenarios/stream-common.mjs";
 const keyEvents = (w) => w.cdp.filter(([m]) => m === "Input.dispatchKeyEvent").map(([, p]) => `${p.type}:${p.code}`);
-const posts = (reason = "stream_lost") => JSON.stringify({ client: "browser", events: [{ ts_unix_ms: 5, type: "transport.fallback", payload: { reason } }] });
+const posts = (reason = "stream_lost") => JSON.stringify({ client: "browser", events: [{ ts_unix_ms: 5, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason } }] });
 const post = (w, body) => w.emit("request", { url: () => `${BASE}/v1/sessions/${SID}/trace/events`, method: () => "POST", postData: () => body });
 
 test("B1: a mid run whose session fell back at connect is an error, the hook is not applied, and nothing before the fault counts", async () => {
@@ -3161,29 +3167,29 @@ test("stream-shaped applies shape:<level> after first frame, clears it, records 
   assert.equal(empty.impaired.medians.stage_assembly_mean_ms, null);
 });
 
-test("plans/reorder.json loads with reorder5/reorder10/reorder20 WT entries and stream-shaped records fallback_after_shape_s (#1286)", async () => {
+test("plans/reorder.json loads with explicit reorder expectations and stream-shaped verdicts pass/fail correctly (#1286, #1287)", async () => {
   const plan = loadPlan("reorder");
   assert.equal(plan.name, "reorder");
   assert.equal(plan.scenarios.length, 3);
   assert.deepEqual(
     plan.scenarios.map((e) => e.params),
-    ["reorder5", "reorder10", "reorder20"].map((shape) => ({
-      transport: "webtransport",
-      codec: "h264",
-      profile: "1080p60",
-      hold_s: 200,
-      shape,
-      shape_at_s: 30,
-      shape_for_s: 120,
-    })),
+    [
+      { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: 200, shape: "reorder5", shape_at_s: 30, shape_for_s: 120, expect_fallback: false },
+      { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: 200, shape: "reorder10", shape_at_s: 30, shape_for_s: 120, expect_fallback: true, fallback_within_s: 15 },
+      { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: 200, shape: "reorder20", shape_at_s: 30, shape_for_s: 120, expect_fallback: true, fallback_within_s: 15 },
+    ],
   );
   for (const e of plan.scenarios) {
     assert.equal(e.scenario, "stream-shaped");
     assert.equal(checkShaped({ ...e.params, app: "Quasar Benchapp" }), null);
   }
+  const baseReorder = { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: 60, app: "Quasar Benchapp", shape: "reorder10", shape_at_s: 20, shape_for_s: 20 };
+  assert.match(checkShaped({ ...baseReorder, expect_fallback: "yes" }), /expect_fallback must be a boolean/);
+  assert.match(checkShaped({ ...baseReorder, transport: "webrtc", expect_fallback: true, fallback_within_s: 15 }), /requires transport webtransport/);
+  assert.match(checkShaped({ ...baseReorder, expect_fallback: true }), /fallback_within_s must be/);
+  assert.match(checkShaped({ ...baseReorder, expect_fallback: false, fallback_within_s: 15 }), /fallback_within_s requires expect_fallback: true/);
+  assert.match(checkShaped({ ...baseReorder, expect_fallback: true, fallback_within_s: 50 }), /exceeds hold_s/);
 
-  // Run stream-shaped with a transport.fallback trace event posted 6.5 s after shape-applied.
-  const hooksDir = mkHooks("", ["shape-reorder10"]);
   const holdS = 60;
   const shapeAtS = 20;
   const shapeForS = 20;
@@ -3199,55 +3205,187 @@ test("plans/reorder.json loads with reorder5/reorder10/reorder20 WT entries and 
     offset_ms: 0,
     offset_unknown: false,
   }));
-  const w = world({
-    wins: shapedWins,
-    session: { transport: "webtransport", transport_fallback_reason: "stream_lost" },
-    onPlay: (worldState) => {
-      // Pre-shape and other-session events must be ignored; the post-shape event for SID decides.
-      worldState.emit("request", {
-        url: () => `${BASE}/v1/sessions/${OTHER}/trace/events`,
-        method: () => "POST",
-        postData: () => JSON.stringify({ client: "browser", events: [{ ts_unix_ms: T0 + (shapeAtS + 2) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }] }),
-      });
-      worldState.emit("request", {
-        url: () => `${BASE}/v1/sessions/${SID}/trace/events`,
-        method: () => "POST",
-        postData: () => JSON.stringify({
-          client: "browser",
-          events: [
-            { ts_unix_ms: T0 + (shapeAtS - 5) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } },
-            { ts_unix_ms: T0 + shapeAtS * 1000 + 6500, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } },
-          ],
-        }),
-      });
-      worldState.emit("request", {
-        url: () => `${BASE}/v1/sessions/${SID}/stats`,
-        method: () => "POST",
-        postData: () => JSON.stringify({
-          samples: [{ ts_unix_ms: T0 + shapeAtS * 1000 + 1000, metrics: { freeze_count: 1, wt_keyframe_requests: 2, present_interval_sd_ms: 2.0, present_interval_p95_ms: 17.0, is_hidden: 0 } }],
-        }),
-      });
-    },
-  });
-  const entry = {
-    scenario: "stream-shaped",
-    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder10", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+
+  // Helper: WebTransport session that starts clean on WT (0 <video> frames), optionally falls back
+  // at `fbOffsetMs` after shape-applied and starts advancing WebRTC <video> frames.
+  const wtWorld = ({ fbOffsetMs = null, videoAdvances = true, earlyFallback = false } = {}) => {
+    let fbSent = false;
+    const w = world({
+      wins: shapedWins,
+      session: { transport: "webtransport", ...(earlyFallback ? { transport_fallback_reason: "connect_timeout" } : {}) },
+      onPlay: (worldState) => {
+        // Other-session event must always be ignored.
+        worldState.emit("request", {
+          url: () => `${BASE}/v1/sessions/${OTHER}/trace/events`,
+          method: () => "POST",
+          postData: () => JSON.stringify({ client: "browser", events: [{ ts_unix_ms: T0 + (shapeAtS + 2) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }] }),
+        });
+        worldState.emit("request", {
+          url: () => `${BASE}/v1/sessions/${SID}/stats`,
+          method: () => "POST",
+          postData: () => JSON.stringify({
+            samples: [{ ts_unix_ms: T0 + shapeAtS * 1000 + 1000, metrics: { freeze_count: 1, wt_keyframe_requests: 2, present_interval_sd_ms: 2.0, present_interval_p95_ms: 17.0, is_hidden: 0 } }],
+          }),
+        });
+      },
+    });
+    w.videoStart = earlyFallback ? T0 : Infinity;
+    const origSleep = w.sleep;
+    w.sleep = async (ms) => {
+      await origSleep(ms);
+      if (fbOffsetMs !== null && !fbSent && w.t >= T0 + shapeAtS * 1000 + fbOffsetMs) {
+        fbSent = true;
+        w.rows[SID].transport_fallback_reason = "stream_lost";
+        if (videoAdvances) w.videoStart = T0 + shapeAtS * 1000 + fbOffsetMs;
+        w.emit("request", {
+          url: () => `${BASE}/v1/sessions/${SID}/trace/events`,
+          method: () => "POST",
+          postData: () => JSON.stringify({
+            client: "browser",
+            events: [{ ts_unix_ms: T0 + shapeAtS * 1000 + fbOffsetMs, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }],
+          }),
+        });
+      }
+    };
+    return w;
   };
-  const r = await runReal(w, entry, { hooksDir });
-  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
-  assert.equal(r.sc().fallback_after_shape_s, 6.5);
-  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+
+  // 10 ms row: on WT when shaping starts, falls back within 15 s (at 6.5 s), WebRTC <video> advances -> PASS.
+  const entry10 = {
+    scenario: "stream-shaped",
+    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder10", shape_at_s: shapeAtS, shape_for_s: shapeForS, expect_fallback: true, fallback_within_s: 15 },
+  };
+  const r10 = await runReal(wtWorld({ fbOffsetMs: 6500, videoAdvances: true }), entry10, { hooksDir: mkHooks("", ["shape-reorder10"]) });
+  assert.deepEqual(r10.result.errors, [], `bundle errors: ${r10.result.errors}`);
+  assert.equal(r10.sc().status, "pass", JSON.stringify(r10.sc().criteria));
+  assert.equal(r10.sc().fallback_after_shape_s, 6.5);
+  assert.equal(r10.by().transport_before_shape.pass, true);
+  assert.equal(r10.by().fallback_within_limit.pass, true);
+  assert.equal(r10.by().webrtc_video_advancing.pass, true);
+  const metricsRows = read(r10.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
   const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
   assert.ok(metricKeys.has("wt_keyframe_requests"), "metrics.jsonl captures wt_keyframe_requests");
   assert.ok(metricKeys.has("reordered"), "metrics.jsonl captures reordered");
 
-  // Without a fallback event, fallback_after_shape_s is recorded as null.
-  const noFb = await runReal(
-    world({ wins: shapedWins, session: { transport: "webtransport" } }),
-    { scenario: "stream-shaped", params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder5", shape_at_s: shapeAtS, shape_for_s: shapeForS } },
-    { hooksDir: mkHooks("", ["shape-reorder5"]) },
+  // 10 ms row failures: fallback too late (> 15 s), WebRTC <video> stuck, or already on WebRTC before shape.
+  const late10 = await runReal(wtWorld({ fbOffsetMs: 18_000, videoAdvances: true }), entry10, { hooksDir: mkHooks("", ["shape-reorder10"]) });
+  assert.equal(late10.sc().status, "fail");
+  assert.equal(late10.by().fallback_within_limit.pass, false);
+
+  const stuckVideo = await runReal(wtWorld({ fbOffsetMs: 6500, videoAdvances: false }), entry10, { hooksDir: mkHooks("", ["shape-reorder10"]) });
+  assert.equal(stuckVideo.sc().status, "fail");
+  assert.equal(stuckVideo.by().fallback_within_limit.pass, true);
+  assert.equal(stuckVideo.by().webrtc_video_advancing.pass, false);
+
+  const early10 = await runReal(wtWorld({ fbOffsetMs: 6500, earlyFallback: true }), entry10, { hooksDir: mkHooks("", ["shape-reorder10"]) });
+  assert.equal(early10.sc().status, "fail");
+  assert.equal(early10.by().transport_before_shape.pass, false);
+
+  // 5 ms row: on WT when shaping starts, stays on WT -> PASS; falling back -> FAIL.
+  const entry5 = {
+    scenario: "stream-shaped",
+    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder5", shape_at_s: shapeAtS, shape_for_s: shapeForS, expect_fallback: false },
+  };
+  const ok5 = await runReal(wtWorld(), entry5, { hooksDir: mkHooks("", ["shape-reorder5"]) });
+  assert.deepEqual(ok5.result.errors, [], `bundle errors: ${ok5.result.errors}`);
+  assert.equal(ok5.sc().status, "pass", JSON.stringify(ok5.sc().criteria));
+  assert.equal(ok5.sc().fallback_after_shape_s, null);
+  assert.equal(ok5.by().transport_before_shape.pass, true);
+  assert.equal(ok5.by().stays_on_webtransport.pass, true);
+
+  const bad5 = await runReal(wtWorld({ fbOffsetMs: 6500, videoAdvances: true }), entry5, { hooksDir: mkHooks("", ["shape-reorder5"]) });
+  assert.equal(bad5.sc().status, "fail");
+  assert.equal(bad5.by().stays_on_webtransport.pass, false);
+});
+
+test("stream-shaped delayed hook: uses hook activation timestamp when reported, else marks in-hook fallback timing-uncertain (#1287)", async () => {
+  const holdS = 40;
+  const shapeAtS = 10;
+  const shapeForS = 15;
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder10", shape_at_s: shapeAtS, shape_for_s: shapeForS, expect_fallback: true, fallback_within_s: 15 },
+  };
+
+  // Helper that advances virtual sleep instantaneously while also tracking real wall-clock elapsed
+  // time during spawned shell hooks so [hookStart, hookEnd] has real positive duration.
+  const delayedWorld = ({ emitAfterStartMs }) => {
+    const realStart = Date.now();
+    let virtualOffset = 0;
+    const wins = Array.from({ length: holdS }, (_, i) => ({
+      t_start_ms: T0 + i * 1000,
+      t_end_ms: T0 + (i + 1) * 1000,
+      n: 60,
+      decoded: 60,
+      missing_indices: 0,
+      no_image: 0,
+      g2g_p50_ms: 85,
+      offset_ms: 0,
+      offset_unknown: false,
+    }));
+    const w = world({ wins, session: { transport: "webtransport" } });
+    w.videoStart = Infinity;
+    w.now = () => {
+      w.t = T0 + virtualOffset + (Date.now() - realStart);
+      return w.t;
+    };
+    w.sleep = async (ms) => {
+      virtualOffset += ms;
+      w.now();
+    };
+    const origSession = w.api.session;
+    let sessionReads = 0;
+    w.api.session = async (id) => {
+      const row = await origSession(id);
+      sessionReads += 1;
+      // 1st read is play() verifying the launch; 2nd read is applyIfDue()'s pre-shape snapshot
+      // immediately before ctx.hook(shapeHook, "apply") starts.
+      if (sessionReads === 2) {
+        setTimeout(() => {
+          const ts = w.now();
+          w.rows[SID].transport_fallback_reason = "stream_lost";
+          w.videoStart = ts;
+          w.emit("request", {
+            url: () => `${BASE}/v1/sessions/${SID}/trace/events`,
+            method: () => "POST",
+            postData: () => JSON.stringify({
+              client: "browser",
+              events: [{ ts_unix_ms: ts, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }],
+            }),
+          });
+        }, emitAfterStartMs);
+      }
+      return row;
+    };
+    return { w, realStart };
+  };
+
+  // Case 1: delayed hook WITHOUT activation timestamp; fallback fires 80 ms into a 250 ms hook.
+  // Must NOT be dropped to null — reported as "timing-uncertain".
+  const unannotatedHooks = mkHooks('if [ "$1" = "apply" ]; then sleep 0.25; fi', ["shape-reorder10"]);
+  const { w: w1 } = delayedWorld({ emitAfterStartMs: 80 });
+  const r1 = await runReal(w1, entry, { hooksDir: unannotatedHooks });
+  assert.deepEqual(r1.result.errors, [], `bundle errors: ${r1.result.errors}`);
+  assert.equal(r1.sc().fallback_after_shape_s, "timing-uncertain");
+  assert.equal(r1.by().transport_before_shape.pass, true);
+  assert.equal(r1.by().fallback_within_limit.pass, null);
+  assert.match(r1.by().fallback_within_limit.expected, /timing-uncertain/);
+  assert.equal(r1.by().webrtc_video_advancing.pass, true);
+
+  // Case 2: delayed hook WITH activation timestamp (`applied_at_ms=...`); activates at 30 ms,
+  // fallback fires at 130 ms, hook exits at 280 ms. Must measure exact positive seconds from
+  // the hook's activation timestamp and pass `fallback_within_limit`.
+  const { w: w2, realStart: realStart2 } = delayedWorld({ emitAfterStartMs: 130 });
+  const reportedHooks = mkHooks(
+    `if [ "$1" = "apply" ]; then sleep 0.03; node -e 'console.log("applied_at_ms=" + (${T0 + shapeAtS * 1000} + (Date.now() - ${realStart2})))'; sleep 0.25; fi`,
+    ["shape-reorder10"],
   );
-  assert.deepEqual(noFb.result.errors, [], `bundle errors: ${noFb.result.errors}`);
-  assert.equal(noFb.sc().status, "pass");
-  assert.equal(noFb.sc().fallback_after_shape_s, null);
+  const r2 = await runReal(w2, entry, { hooksDir: reportedHooks });
+  assert.deepEqual(r2.result.errors, [], `bundle errors: ${r2.result.errors}`);
+  assert.equal(r2.sc().status, "pass", JSON.stringify(r2.sc().criteria));
+  assert.equal(typeof r2.sc().fallback_after_shape_s, "number");
+  assert.ok(r2.sc().fallback_after_shape_s >= 0 && r2.sc().fallback_after_shape_s < 0.25, `got ${r2.sc().fallback_after_shape_s}`);
+  assert.equal(r2.by().fallback_within_limit.pass, true);
+  assert.equal(r2.by().webrtc_video_advancing.pass, true);
+  assert.equal(r2.timeline().find((x) => x.ev === "shape-applied").source, "hook");
 });

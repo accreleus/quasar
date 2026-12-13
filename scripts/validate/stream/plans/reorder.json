@@ -10,7 +10,8 @@
         "hold_s": 200,
         "shape": "reorder5",
         "shape_at_s": 30,
-        "shape_for_s": 120
+        "shape_for_s": 120,
+        "expect_fallback": false
       }
     },
     {
@@ -22,7 +23,9 @@
         "hold_s": 200,
         "shape": "reorder10",
         "shape_at_s": 30,
-        "shape_for_s": 120
+        "shape_for_s": 120,
+        "expect_fallback": true,
+        "fallback_within_s": 15
       }
     },
     {
@@ -34,7 +37,9 @@
         "hold_s": 200,
         "shape": "reorder20",
         "shape_at_s": 30,
-        "shape_for_s": 120
+        "shape_for_s": 120,
+        "expect_fallback": true,
+        "fallback_within_s": 15
       }
     }
   ]

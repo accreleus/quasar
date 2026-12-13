@@ -25,12 +25,12 @@ export function check(p) {
   return holdCheck(rest);
 }
 
-/** The `transport.fallback` events in a trace-events POST body, shape-checked; anything else in the body is ignored. */
+/** The `transport.fallback` (webtransport -> webrtc) events in a trace-events POST body, shape-checked; anything else in the body is ignored. */
 export function fallbackEvents(postData) {
   let body;
   try { body = JSON.parse(postData); } catch { return []; }
   return (Array.isArray(body?.events) ? body.events : [])
-    .filter((e) => e?.type === "transport.fallback" && typeof e.payload?.reason === "string" && REASON.test(e.payload.reason))
+    .filter((e) => e?.type === "transport.fallback" && e.payload?.from === "webtransport" && e.payload?.to === "webrtc" && typeof e.payload?.reason === "string" && REASON.test(e.payload.reason))
     .map((e) => ({ ts_unix_ms: finite(e.ts_unix_ms) ? e.ts_unix_ms : null, reason: e.payload.reason }));
 }
 

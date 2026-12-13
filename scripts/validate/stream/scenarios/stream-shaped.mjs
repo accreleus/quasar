@@ -4,13 +4,13 @@
 // and records per-window (pre / impaired / post) deltas and medians of the deciding metrics in
 // `scenario.json`. Reads only what the product exposes; wraps no browser API.
 import { benchRows } from "../benchfold.mjs";
-import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
-import { check as holdCheck, judge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
+import { cannotRun, crit, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
+import { check as holdCheck, judge as holdJudge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
 import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
-export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s"];
+export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s", "expect_fallback", "fallback_within_s"];
 
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
@@ -89,7 +89,7 @@ export function hooks(p) {
 
 /** Why `p` cannot be run, or null. */
 export function check(p) {
-  const { shape, shape_at_s, shape_for_s, ...rest } = p;
+  const { shape, shape_at_s, shape_for_s, expect_fallback, fallback_within_s, ...rest } = p;
   if (typeof shape !== "string" || !SHAPE_LEVEL.test(shape)) {
     return `shape must be a level matching ${SHAPE_LEVEL} (e.g. c2), got ${shown(shape)}`;
   }
@@ -99,10 +99,26 @@ export function check(p) {
   if (!finite(shape_for_s) || shape_for_s <= 0) {
     return `shape_for_s must be a positive finite number of seconds, got ${shown(shape_for_s)}`;
   }
+  if (expect_fallback !== undefined && typeof expect_fallback !== "boolean") {
+    return `expect_fallback must be a boolean, got ${shown(expect_fallback)}`;
+  }
+  if (expect_fallback !== undefined && rest.transport !== "webtransport") {
+    return "expect_fallback requires transport webtransport";
+  }
+  if (expect_fallback === true) {
+    if (!finite(fallback_within_s) || fallback_within_s <= 0) {
+      return `fallback_within_s must be a positive finite number of seconds when expect_fallback is true, got ${shown(fallback_within_s)}`;
+    }
+  } else if (fallback_within_s !== undefined) {
+    return "fallback_within_s requires expect_fallback: true";
+  }
   const base = holdCheck(rest);
   if (base) return base;
   if (shape_at_s + shape_for_s > rest.hold_s) {
     return `shape_at_s (${shape_at_s}) + shape_for_s (${shape_for_s}) exceeds hold_s (${rest.hold_s})`;
+  }
+  if (expect_fallback === true && shape_at_s + fallback_within_s > rest.hold_s) {
+    return `shape_at_s (${shape_at_s}) + fallback_within_s (${fallback_within_s}) exceeds hold_s (${rest.hold_s})`;
   }
   return null;
 }
@@ -186,17 +202,219 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
 }
 
 /**
- * Seconds from `shape-applied` (on the browser clock) to the first `transport.fallback` trace
- * event posted for `sid` at or after `shapeAppliedMs`, or null when none was posted or either
- * timestamp is missing.
+ * Extracts a hook-reported activation timestamp (Unix ms on the runner clock) from a hook result's
+ * direct field or stdout (`applied_at_ms=<ms>`, `activated_at_ms=<ms>`, or JSON line with either
+ * key), validated to fall inside `[startMs, endMs]`. Returns null when absent or out of range.
  */
-export function fallbackAfterShapeS(events, sid, shapeAppliedMs) {
-  if (!sid || !finite(shapeAppliedMs) || !Array.isArray(events)) return null;
+export function parseHookActivatedMs(hookResult, startMs, endMs) {
+  if (!hookResult || typeof hookResult !== "object" || !finite(startMs) || !finite(endMs)) return null;
+  let ts = null;
+  if (finite(hookResult.applied_at_ms)) ts = hookResult.applied_at_ms;
+  else if (finite(hookResult.activated_at_ms)) ts = hookResult.activated_at_ms;
+  else if (typeof hookResult.stdout === "string") {
+    for (const line of hookResult.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const kv = /^(?:applied_at_ms|activated_at_ms)\s*=\s*(\d{10,16})$/.exec(trimmed);
+      if (kv) {
+        ts = Number(kv[1]);
+        break;
+      }
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const obj = JSON.parse(trimmed);
+          if (finite(obj?.applied_at_ms)) { ts = obj.applied_at_ms; break; }
+          if (finite(obj?.activated_at_ms)) { ts = obj.activated_at_ms; break; }
+        } catch { /* ignore non-JSON stdout lines */ }
+      }
+    }
+  }
+  return finite(ts) && ts >= startMs && ts <= endMs ? ts : null;
+}
+
+/**
+ * Resolves the first `transport.fallback` trace event for `sid` caused by shaping:
+ * - When the hook reported an activation timestamp (`hookReported: true`), measures from
+ *   `shapeAppliedMs` (ignoring earlier events).
+ * - Otherwise, an event inside `[hookStartMs, hookEndMs]` (when the hook took non-zero time)
+ *   is reported as `"timing-uncertain"` (never dropped to null), and an event after `hookEndMs`
+ *   is measured from `hookEndMs`.
+ */
+export function fallbackAfterShape(events, sid, { shapeAppliedMs = null, hookStartMs = null, hookEndMs = null, hookReported = false } = {}) {
+  if (!sid || !Array.isArray(events)) return { afterS: null, timingUncertain: false, event: null };
   const want = sid.toLowerCase();
-  const hit = events
-    .filter((e) => e && e.session === want && finite(e.ts_unix_ms) && e.ts_unix_ms >= shapeAppliedMs)
-    .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms)[0];
-  return hit ? (hit.ts_unix_ms - shapeAppliedMs) / 1000 : null;
+  const mine = events
+    .filter((e) => e && e.session === want && finite(e.ts_unix_ms))
+    .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms);
+  if (hookReported && finite(shapeAppliedMs)) {
+    const hit = mine.find((e) => e.ts_unix_ms >= shapeAppliedMs);
+    return hit ? { afterS: (hit.ts_unix_ms - shapeAppliedMs) / 1000, timingUncertain: false, event: hit } : { afterS: null, timingUncertain: false, event: null };
+  }
+  const start = finite(hookStartMs) ? hookStartMs : shapeAppliedMs;
+  const end = finite(hookEndMs) ? hookEndMs : shapeAppliedMs;
+  if (!finite(start) || !finite(end)) return { afterS: null, timingUncertain: false, event: null };
+  const hit = mine.find((e) => e.ts_unix_ms >= start);
+  if (!hit) return { afterS: null, timingUncertain: false, event: null };
+  if (end > start && hit.ts_unix_ms <= end) {
+    return { afterS: "timing-uncertain", timingUncertain: true, event: hit };
+  }
+  return { afterS: (hit.ts_unix_ms - end) / 1000, timingUncertain: false, event: hit };
+}
+
+/**
+ * Seconds from `shape-applied` (on the browser clock) to the first `transport.fallback` trace
+ * event posted for `sid`, `"timing-uncertain"` when it fell inside an un-timestamped hook apply
+ * window, or null when none occurred.
+ */
+export function fallbackAfterShapeS(events, sid, shapeAppliedMs, opts = {}) {
+  return fallbackAfterShape(events, sid, { shapeAppliedMs, ...opts }).afterS;
+}
+
+/**
+ * Criteria for `stream-shaped`. When `params.expect_fallback` is absent, inherits `stream-hold`'s
+ * criteria unchanged. When `params.expect_fallback` is boolean (#1287), replaces `transport_as_asked`
+ * with explicit shaped-transport expectations: on WebTransport when shaping starts, and either
+ * stays on WebTransport (`false`) or falls back within `fallback_within_s` with WebRTC `<video>`
+ * advancing afterwards (`true`).
+ */
+export function judgeShaped({
+  params,
+  session,
+  windows,
+  frames,
+  firstFrameS,
+  stats,
+  hidden = [],
+  videoSamples = [],
+  malformedFrames = false,
+  thresholds,
+  beforeShape = null,
+  fallback = { afterS: null, timingUncertain: false, event: null },
+  shapeHookStartMs = null,
+  shapeAppliedMs = null,
+}) {
+  const base = holdJudge({ params, session, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds });
+  if (params.expect_fallback === undefined) return base;
+
+  let beforeCrit;
+  if (!beforeShape) {
+    beforeCrit = crit("transport_before_shape", null, null, "not judged: shaping was never applied");
+  } else {
+    const onWt = beforeShape.row?.transport === "webtransport";
+    const noReason = !beforeShape.row?.transport_fallback_reason;
+    const noEvent = beforeShape.fallbackEvents === 0;
+    const noVideo = !(finite(beforeShape.videoFrames) && beforeShape.videoFrames > 0);
+    const ok = onWt && noReason && noEvent && noVideo;
+    const issues = [];
+    if (!onWt) issues.push(`transport=${beforeShape.row?.transport ?? "unknown"}`);
+    if (!noReason) issues.push(`transport_fallback_reason=${beforeShape.row.transport_fallback_reason}`);
+    if (!noEvent) issues.push(`${beforeShape.fallbackEvents} transport.fallback event(s) before shape`);
+    if (!noVideo) issues.push(`<video> already decoded ${beforeShape.videoFrames} frames`);
+    beforeCrit = crit(
+      "transport_before_shape",
+      ok,
+      ok ? "webtransport (0 <video> frames, no fallback)" : issues.join("; "),
+      "webtransport when shaping starts (no fallback and 0 <video> frames)",
+    );
+  }
+
+  const out = [];
+  for (const c of base) {
+    if (c.id === "transport_as_asked") {
+      out.push(beforeCrit);
+      if (params.expect_fallback === false) {
+        const postStart = finite(shapeHookStartMs) ? shapeHookStartMs : shapeAppliedMs;
+        const postVideo = finite(postStart)
+          ? videoSamples.filter((v) => finite(v.t) && finite(v.videoFrames) && v.t >= postStart && v.videoFrames > 0)
+          : [];
+        const stayed = Boolean(
+          session &&
+          session.transport === "webtransport" &&
+          !session.transport_fallback_reason &&
+          fallback.event === null &&
+          postVideo.length === 0,
+        );
+        const issues = [];
+        if (!session) issues.push("no session row");
+        else {
+          if (session.transport !== "webtransport") issues.push(`transport=${session.transport}`);
+          if (session.transport_fallback_reason) issues.push(`fell back (${session.transport_fallback_reason})`);
+        }
+        if (fallback.event) issues.push(`transport.fallback trace event (${fallback.event.reason})`);
+        if (postVideo.length) issues.push(`<video> decoded ${postVideo.at(-1).videoFrames} frames`);
+        out.push(
+          crit(
+            "stays_on_webtransport",
+            session ? stayed : null,
+            stayed ? "webtransport (no fallback, 0 <video> frames)" : issues.join("; "),
+            "stays on webtransport (no fallback and 0 <video> frames)",
+          ),
+        );
+      } else {
+        const limitS = params.fallback_within_s;
+        let fbCrit;
+        if (!beforeShape) {
+          fbCrit = crit("fallback_within_limit", null, null, "not judged: shaping was never applied");
+        } else if (fallback.timingUncertain) {
+          fbCrit = crit(
+            "fallback_within_limit",
+            null,
+            null,
+            `not judged: fallback occurred during shape hook apply (timing-uncertain; hook reported no activation timestamp), expected <= ${limitS} s`,
+          );
+        } else if (finite(fallback.afterS)) {
+          fbCrit = crit(
+            "fallback_within_limit",
+            fallback.afterS >= 0 && fallback.afterS <= limitS,
+            `${fallback.afterS} s (${fallback.event.reason})`,
+            `<= ${limitS} s after shape applied`,
+          );
+        } else {
+          fbCrit = crit(
+            "fallback_within_limit",
+            false,
+            session?.transport_fallback_reason
+              ? `session row reported ${session.transport_fallback_reason} with no post-shape transport.fallback trace event`
+              : "no transport.fallback after shape",
+            `<= ${limitS} s after shape applied`,
+          );
+        }
+        out.push(fbCrit);
+
+        let videoCrit;
+        if (!beforeShape) {
+          videoCrit = crit("webrtc_video_advancing", null, null, "not judged: shaping was never applied");
+        } else if (!fallback.event && !session?.transport_fallback_reason) {
+          videoCrit = crit("webrtc_video_advancing", false, "no fallback occurred", "<video> (WebRTC) frames advancing after fallback");
+        } else {
+          const afterMs = finite(fallback.event?.ts_unix_ms) ? fallback.event.ts_unix_ms : shapeAppliedMs;
+          const afterSamples = finite(afterMs)
+            ? videoSamples.filter((v) => finite(v.t) && finite(v.videoFrames) && v.t >= afterMs)
+            : [];
+          const advancing =
+            afterSamples.length >= 2 &&
+            afterSamples.at(-1).videoFrames > afterSamples[0].videoFrames &&
+            afterSamples.at(-1).videoFrames > 0;
+          videoCrit = crit(
+            "webrtc_video_advancing",
+            advancing,
+            afterSamples.length < 2
+              ? "fewer than 2 <video> samples after fallback"
+              : `<video> ${afterSamples[0].videoFrames} -> ${afterSamples.at(-1).videoFrames} frames over ${afterSamples.length} samples`,
+            "<video> (WebRTC) frames advancing after fallback",
+          );
+        }
+        out.push(videoCrit);
+      }
+      continue;
+    }
+    if (params.expect_fallback === true && (c.id === "frameless_seconds" || c.id === "present_cadence")) {
+      out.push(crit(c.id, null, null, "not judged: scenario expects a mid-stream transport fallback"));
+      continue;
+    }
+    out.push(c);
+  }
+  return out;
 }
 
 export default {
@@ -210,9 +428,9 @@ export default {
 
     const cover = params.cover_qr ?? params.app === "Steam";
     const shot = (label) => shotCovered(page, rec, label, cover);
-    const tb = () => {
+    const tb = (t = now()) => {
       const offset = ctx.clockOffset?.();
-      return now() + (finite(offset) ? offset : 0);
+      return t + (finite(offset) ? offset : 0);
     };
 
     const pending = watchApiErrors(page, ctx);
@@ -305,17 +523,37 @@ export default {
       const holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
       const applyAt = firstFrameAt === null ? Infinity : firstFrameAt + params.shape_at_s * 1000;
       const clearAt = firstFrameAt === null ? Infinity : applyAt + params.shape_for_s * 1000;
+      let shapeHookStartMs = null;
+      let shapeHookEndMs = null;
       let shapeAppliedMs = null;
+      let shapeAppliedReported = false;
       let shapeClearedMs = null;
+      let beforeShape = null;
       let applied = false;
       let cleared = false;
 
       const applyIfDue = async () => {
         if (!applied && firstFrameAt !== null && now() >= applyAt) {
-          await ctx.hook(shapeHook, "apply");
+          const preRow = await api.session(sid);
+          beforeShape = {
+            row: preRow ? { transport: preRow.transport, transport_fallback_reason: preRow.transport_fallback_reason } : null,
+            videoFrames: (await probe(page)).videoFrames,
+            fallbackEvents: postedFallbacks.filter((e) => e.session === sid.toLowerCase()).length,
+          };
+          const hookStartRunnerMs = now();
+          shapeHookStartMs = tb(hookStartRunnerMs);
+          const hookResult = await ctx.hook(shapeHook, "apply");
+          const hookEndRunnerMs = now();
+          shapeHookEndMs = tb(hookEndRunnerMs);
           applied = true;
-          shapeAppliedMs = tb();
-          rec.step("shape-applied", { shape: params.shape, ms: now() - firstFrameAt });
+          const activatedRunnerMs = parseHookActivatedMs(hookResult, hookStartRunnerMs, hookEndRunnerMs);
+          shapeAppliedReported = activatedRunnerMs !== null;
+          shapeAppliedMs = tb(activatedRunnerMs ?? hookEndRunnerMs);
+          rec.step("shape-applied", {
+            shape: params.shape,
+            ms: (activatedRunnerMs ?? hookEndRunnerMs) - firstFrameAt,
+            ...(shapeAppliedReported ? { source: "hook" } : {}),
+          });
         }
       };
       const clearIfDue = async () => {
@@ -363,10 +601,31 @@ export default {
       if (row.app_id !== undefined && row.app_id !== app.id) throw new Error("the launched session is for another app than the one asked for");
       rec.json("session.json", { session: row });
       const known = [...windows].reverse().find((w) => w?.offset_unknown === false && finite(w.offset_ms));
+      const fallback = fallbackAfterShape(postedFallbacks, sid, {
+        shapeAppliedMs,
+        hookStartMs: shapeHookStartMs,
+        hookEndMs: shapeHookEndMs,
+        hookReported: shapeAppliedReported,
+      });
       result = {
-        criteria: judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
+        criteria: judgeShaped({
+          params,
+          session: row,
+          windows,
+          frames,
+          firstFrameS,
+          stats,
+          hidden,
+          videoSamples,
+          malformedFrames,
+          thresholds: ctx.thresholds,
+          beforeShape,
+          fallback,
+          shapeHookStartMs,
+          shapeAppliedMs,
+        }),
         clock_offset_ms: known ? known.offset_ms : null,
-        fallback_after_shape_s: fallbackAfterShapeS(postedFallbacks, sid, shapeAppliedMs),
+        fallback_after_shape_s: fallback.afterS,
         windows: summarizeWindows({
           statsRows,
           benchWindows: windows,

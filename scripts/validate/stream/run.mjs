@@ -387,7 +387,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
             });
             const hook = async (name, phase) => {
               if (!names.includes(name)) throw new Error(`the scenario did not declare hook ${JSON.stringify(String(name)).slice(0, 50)}`);
-              await hooks.call(name, phase, { scenario: e.id, transport: e.params.transport, session: [...launches.owned].at(-1) }, (ev, d) => rec.step(ev, d));
+              return hooks.call(name, phase, { scenario: e.id, transport: e.params.transport, session: [...launches.owned].at(-1) }, (ev, d) => rec.step(ev, d));
             };
             out = await scenario.run(page, { baseUrl, params: e.params, rec, api, creds, client, thresholds, secrets, launches, now, sleep: racedSleep, clockOffset: () => clock.offset, hook });
           }
