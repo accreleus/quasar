@@ -157,6 +157,8 @@ services:
       QUASAR_HSTS_MAX_AGE: ${QUASAR_HSTS_MAX_AGE:-}
       # false serves the app on /play instead of play.html (docs/configuration.md).
       QUASAR_PLAY_DOCUMENT: ${QUASAR_PLAY_DOCUMENT:-}
+      # Pre-auth agent register window, 5..30 s; raise it for an agent before 0.5.0.
+      QUASAR_AGENT_REGISTER_TIMEOUT_S: ${QUASAR_AGENT_REGISTER_TIMEOUT_S:-}
       # STUN/TURN servers handed to the browser with every session's signaling
       # coordinates (#509). UNSET (the default) means none, so the browser
       # gathers host candidates only — correct for the LAN/VPN deployments this
