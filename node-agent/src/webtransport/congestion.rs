@@ -57,6 +57,10 @@ const AT_FLOOR_MS: f64 = 30.0;
 /// `Estimator::legacy_queue`: off the floor this long. A 110 ms delay spike is off it for about
 /// 0.4 s.
 const QUEUE_STANDING: Duration = Duration::from_secs(1);
+/// How long a keyed sender holds upward AIMD growth at a proven link rate after the last sign
+/// of congestion (overuse, sending over what arrived, or a fresh queue off the floor), before
+/// probing again.
+const CAP_HOLD: Duration = Duration::from_secs(5);
 /// [`Estimator::own_drain`]: a queue this deep (µs over the floor) is drained.
 const DRAIN_ABOVE_US: i64 = 100_000;
 /// [`Estimator::own_drain`] starts once every video arrival has been off the floor this long, and
@@ -64,6 +68,11 @@ const DRAIN_ABOVE_US: i64 = 100_000;
 /// arrivals for its step plus the rate window (`RATE_WINDOW_US`), under 1 s for +300 ms.
 const DRAIN_START: Duration = Duration::from_millis(250);
 const DRAIN_OVER: Duration = Duration::from_secs(1);
+/// [`Estimator::own_drain`]: a queue that keeps growing over this span (mean depth up by
+/// `DRAIN_GROW_US` between its two halves while more was sent than arrived over it) starts a drain
+/// even when `sent/recv` stays under `1 / LINK_LIMITED` (lab VA 5 Mbit/s: 1.01-1.05).
+const DRAIN_GROW_WINDOW: Duration = Duration::from_secs(2);
+const DRAIN_GROW_US: i64 = 20_000;
 /// After a drain found its queue another flow's, the next waits this long, doubled for each such
 /// verdict in a row up to `DRAIN_HOLDOFF_MAX`: a flow that refills the queue (TCP's sawtooth) is
 /// not drained again and again.
@@ -855,12 +864,22 @@ pub(crate) struct Estimator {
     foreign_run: (u32, Option<Instant>),
     /// Since when video was sent `LINK_LIMITED` over what arrived (`DRAIN_OVER`).
     over_since: Option<Instant>,
+    /// Recent off-floor `(at, depth_us, sent_kbps, rate_kbps)` samples over `DRAIN_GROW_WINDOW`
+    /// for slow-growth drain detection (`Estimator::own_drain`).
+    drain_samples: VecDeque<(Instant, i64, f64, f64)>,
     /// Video sent on the wire per kbit/s asked of the encoder, smoothed: lab VA about 1.03 (CBR
     /// overshoot and datagram headers), NVENC about 0.90 (#1694 council).
     wire_ratio: f64,
     /// The link the last drain read that did not empty its queue, while the encoder is still over
     /// the estimate it left ([`Self::drain_window_kbps`]).
     drained: Option<f64>,
+    /// The keyed sender's proven link rate `(wire_kbps, last_congested)` from an emptied drain or
+    /// link-limited reading: bounds upward AIMD growth while congestion signals keep refreshing it,
+    /// and clears immediately when delivery exceeds it or after `CAP_HOLD` without congestion.
+    cap_link: Option<(f64, Instant)>,
+    /// Link rate from a keyed drain that already wrote down before a rung restart or brief loss
+    /// bound ended it: restored once the backlog finishes emptying to the floor.
+    restore_link: Option<f64>,
     /// Since when every video arrival came off the path floor (`Evidence::arrival`), whether
     /// that is `QUEUE_STANDING` at the last report, and whether it was since the estimate last
     /// left its delay bound with the path not reordering (`REORDERING_REPORTS`).
@@ -890,7 +909,8 @@ pub(crate) struct Estimator {
 
 /// [`Estimator::own_drain`]: when it began, the deepest it has read and the last (µs), what the link
 /// delivered while the queue grew, when video was first sent under that with the depth then (µs),
-/// and whether it has cut the estimate yet.
+/// whether it has cut the estimate yet, the encoder rate when the drain armed, and whether the ABR
+/// has already written down once for this drain.
 #[derive(Debug, Clone, Copy)]
 struct OwnDrain {
     at: Instant,
@@ -899,6 +919,9 @@ struct OwnDrain {
     link: f64,
     under: Option<(Instant, i64)>,
     cut: bool,
+    cut_to: Option<f64>,
+    start_encoder: Option<f64>,
+    wrote: bool,
 }
 
 /// v2's hold (`HOLD`).
@@ -1140,8 +1163,11 @@ impl Estimator {
             foreign_path: 0,
             foreign_run: (0, None),
             over_since: None,
+            drain_samples: VecDeque::new(),
             wire_ratio: 1.0,
             drained: None,
+            cap_link: None,
+            restore_link: None,
             off_floor: None,
             queue_standing: false,
             queue_stood: false,
@@ -1186,7 +1212,11 @@ impl Estimator {
     pub(crate) fn follows_queue(&self) -> bool {
         self.legacy_queue()
             && self.queue_standing
-            && (!self.keyed || self.draining.as_ref().is_some_and(|d| self.drain_slow(d)))
+            && (!self.keyed
+                || self
+                    .draining
+                    .as_ref()
+                    .is_some_and(|d| !d.wrote && self.drain_slow(d)))
     }
 
     /// How far the latest arrival sat over the path's floor (µs).
@@ -1201,9 +1231,14 @@ impl Estimator {
     }
 
     /// The encoder restarted on a configuration (a rung step): what the drain read of the queue
-    /// is not what the restart's pause and keyframe make of it.
+    /// is not what the restart's pause and keyframe make of it. If the drain already cut the
+    /// encoder, keep its link reading so the estimate still restores once the backlog empties.
     pub(crate) fn encoder_restarted(&mut self) {
-        self.draining = None;
+        if let Some(d) = self.draining.take() {
+            if d.wrote {
+                self.restore_link = Some(d.link);
+            }
+        }
     }
 
     /// Legacy's audio pacing, and [`Self::keyed`]. Evidence from under another sender is forgotten.
@@ -1251,10 +1286,118 @@ impl Estimator {
         // What arrives while the queue grows is what the link carries; once video is paced under it
         // the receive rate is the pacer's. A sender with room under its estimate made no queue.
         let reading = m.rate_kbps.filter(|_| m.fresh && !app_limited);
+        let lasted = |since: Option<Instant>, d| {
+            since.is_some_and(|at| now.saturating_duration_since(at) >= d)
+        };
+        if let Some((link, at)) = self.cap_link {
+            let clean = m.usage != Usage::Overusing && self.off_floor.is_none() && !sending_over;
+            let lifted = (link / LINK_LIMITED).max(link + 280.0);
+            let brief_queue = self
+                .off_floor
+                .is_some_and(|since| now.saturating_duration_since(since) < DRAIN_JUDGE);
+            let climbing = self
+                .encoder_kbps
+                .is_some_and(|enc| enc < BETA * (0.93 * link / self.wire_ratio));
+            if self.foreign.is_some()
+                || (clean && m.fresh && m.rate_kbps.is_some_and(|r| r > lifted))
+            {
+                self.cap_link = None;
+            } else if m.usage == Usage::Overusing || sending_over || brief_queue || climbing {
+                let next = reading
+                    .filter(|&r| {
+                        sending_over
+                            && eligible
+                            && self.foreign.is_none()
+                            && self.draining.is_none_or(|d| !d.wrote)
+                            && m.loss.is_none_or(|l| l < LOSS_LOW)
+                            && self
+                                .encoder_kbps
+                                .is_none_or(|enc| enc * self.wire_ratio > r)
+                    })
+                    .unwrap_or(link);
+                self.cap_link = Some((next, now));
+            } else if now.saturating_duration_since(at) >= CAP_HOLD {
+                self.cap_link = None;
+            }
+        } else if eligible
+            && sending_over
+            && self.foreign.is_none()
+            && m.loss.is_none_or(|l| l < LOSS_LOW)
+        {
+            if let Some(r) = reading {
+                self.cap_link = Some((r, now));
+            }
+        }
         let Some(mut drain) = self.draining else {
-            let lasted = |since: Option<Instant>, d| {
-                since.is_some_and(|at| now.saturating_duration_since(at) >= d)
-            };
+            if let Some(mut link) = self.restore_link {
+                if let Some(r) = reading.filter(|&r| {
+                    sending_over
+                        && m.loss.is_none_or(|l| l < LOSS_LOW)
+                        && r < link
+                        && self
+                            .encoder_kbps
+                            .is_none_or(|enc| enc * self.wire_ratio > r)
+                }) {
+                    link = r;
+                    self.restore_link = Some(r);
+                }
+                if depth <= AT_FLOOR_MS as i64 * 1000 {
+                    self.restore_link = None;
+                    self.foreign_run = (0, None);
+                    self.cap_link = Some((link, now));
+                    let back = 0.93 * (link / self.wire_ratio);
+                    self.delay_kbps = self.delay_kbps.max(back);
+                    if m.loss.is_none_or(|l| l < LOSS_LOW) {
+                        self.loss_kbps = self.loss_kbps.max(back);
+                    }
+                    return;
+                }
+                if self
+                    .encoder_kbps
+                    .is_some_and(|enc| enc * self.wire_ratio < 0.5 * link)
+                {
+                    return;
+                }
+            }
+            if self.off_floor.is_none() || !eligible {
+                self.drain_samples.clear();
+            } else if m.fresh {
+                if let (Some(s), Some(r)) = (m.sent_kbps, m.rate_kbps) {
+                    self.drain_samples.push_back((now, depth, s, r));
+                }
+                while self
+                    .drain_samples
+                    .front()
+                    .is_some_and(|&(at, ..)| now.saturating_duration_since(at) > DRAIN_GROW_WINDOW)
+                {
+                    self.drain_samples.pop_front();
+                }
+            }
+            let growing = m.loss.is_none_or(|l| l < LOSS_LOW)
+                && self.drain_samples.front().is_some_and(|&(first, ..)| {
+                    now.saturating_duration_since(first)
+                        >= DRAIN_GROW_WINDOW.saturating_sub(FEEDBACK_INTERVAL * 2)
+                })
+                && {
+                    let half = DRAIN_GROW_WINDOW / 2;
+                    let (mut old_d, mut old_n, mut new_d, mut new_n) = (0i128, 0i128, 0i128, 0i128);
+                    let (mut sent_sum, mut recv_sum) = (0.0f64, 0.0f64);
+                    for &(at, d, s, r) in &self.drain_samples {
+                        if now.saturating_duration_since(at) > half {
+                            old_d += i128::from(d);
+                            old_n += 1;
+                        } else {
+                            new_d += i128::from(d);
+                            new_n += 1;
+                        }
+                        sent_sum += s;
+                        recv_sum += r;
+                    }
+                    old_n > 0
+                        && new_n > 0
+                        && new_d / new_n >= old_d / old_n + i128::from(DRAIN_GROW_US)
+                        && sent_sum > 1.01 * recv_sum
+                };
             let held_off = match self.foreign_run {
                 (n @ 1.., Some(at)) => {
                     let wait = DRAIN_HOLDOFF
@@ -1266,11 +1409,12 @@ impl Estimator {
             };
             if eligible
                 && lasted(self.off_floor, DRAIN_START)
-                && lasted(self.over_since, DRAIN_OVER)
+                && (lasted(self.over_since, DRAIN_OVER) || growing)
                 && !held_off
                 && !app_limited
                 && depth > DRAIN_ABOVE_US
             {
+                self.drain_samples.clear();
                 self.draining = Some(OwnDrain {
                     at: now,
                     deepest: depth,
@@ -1278,33 +1422,75 @@ impl Estimator {
                     link: reading.unwrap_or(self.estimate_kbps),
                     under: None,
                     cut: false,
+                    cut_to: None,
+                    start_encoder: self.encoder_kbps,
+                    wrote: false,
                 });
                 self.drain_cut(depth, now, cut_by);
             }
             return;
         };
         if !eligible {
+            if drain.wrote && self.bound == Bound::Loss {
+                self.restore_link = Some(drain.link);
+            }
             self.end_drain(&drain);
             return;
+        }
+        if !drain.wrote
+            && drain.cut
+            && self
+                .encoder_kbps
+                .zip(drain.start_encoder)
+                .is_some_and(|(enc, was)| {
+                    enc < was - 1.0
+                        && (drain.cut_to.is_some_and(|to| enc <= to * 1.02 + 1.0)
+                            || enc < BETA * drain.link * 0.95)
+                })
+        {
+            drain.wrote = true;
         }
         if depth <= AT_FLOOR_MS as i64 * 1000 {
             // Only an emptied queue proves the link reading; the encoder sends `wire_ratio` of its
             // rate on the wire, so over 1 that much less goes back (lab VA: 1.03).
             self.draining = None;
+            self.restore_link = None;
             self.foreign_run = (0, None);
+            self.cap_link = Some((drain.link, now));
             let link = drain.link / self.wire_ratio.max(1.0);
-            self.delay_kbps = self.delay_kbps.max(link);
+            let back = match drain.wrote {
+                true => 0.93 * (drain.link / self.wire_ratio),
+                false => link,
+            };
+            self.delay_kbps = self.delay_kbps.max(back);
+            if drain.wrote && m.loss.is_none_or(|l| l < LOSS_LOW) {
+                self.loss_kbps = self.loss_kbps.max(back);
+            }
             return;
         }
-        // While the queue grows, what arrives is the link: a cap that tightens mid-drain lowers it.
-        if let Some(r) = reading.filter(|&r| depth > drain.last && r < drain.link) {
+        // While the queue grows past its peak and the encoder is still over what arrives,
+        // a cap that tightens mid-drain lowers the link and re-arms the cut.
+        if let Some(r) = reading.filter(|&r| {
+            sending_over
+                && m.loss.is_none_or(|l| l < LOSS_LOW)
+                && depth > drain.deepest
+                && r < drain.link
+                && self
+                    .encoder_kbps
+                    .is_none_or(|enc| enc * self.wire_ratio > r)
+        }) {
+            if r < BETA * drain.link {
+                (drain.wrote, drain.cut_to, drain.start_encoder) = (false, None, self.encoder_kbps);
+            }
             drain.link = r;
             drain.under = None;
         }
         (drain.deepest, drain.last) = (drain.deepest.max(depth), depth);
         self.draining = Some(drain);
         self.drain_cut(depth, now, cut_by);
-        drain.cut = self.draining.is_some_and(|d| d.cut);
+        if let Some(d) = self.draining {
+            (drain.cut, drain.cut_to) = (d.cut, d.cut_to);
+        }
         // Judged from when the encoder went under the link (the cut reached it: a write and its
         // keyframe), and again each time the queue shrank: what is left once the sender's own part
         // has gone is another flow's.
@@ -1345,6 +1531,7 @@ impl Estimator {
             }
             self.foreign = Some((self.last_delay, now));
             self.off_floor = None;
+            (self.cap_link, self.restore_link) = (None, None);
             self.foreign_run = (self.foreign_run.0 + 1, Some(now));
         }
     }
@@ -1356,17 +1543,25 @@ impl Estimator {
         self.drained = Some(drain.link);
     }
 
-    /// The drain's cut, while it is slow: the link over one plus the depth in seconds.
+    /// The drain's cut, while it is slow and has not written yet: the delivered rate adjusted for
+    /// `wire_ratio`, divided by one plus the depth in seconds.
     fn drain_cut(&mut self, depth: i64, now: Instant, cut_by: &mut Vec<&'static str>) {
-        let Some(mut drain) = self.draining.filter(|d| self.drain_slow(d)) else {
+        let Some(mut drain) = self.draining.filter(|d| !d.wrote && self.drain_slow(d)) else {
             return;
         };
-        let to = drain.link / (1.0 + depth.max(0) as f64 / 1e6);
-        if to < self.delay_kbps {
+        let to = (drain.link / self.wire_ratio) / (1.0 + depth.max(0) as f64 / 1e6);
+        let target = self
+            .encoder_kbps
+            .map_or(to, |enc| to.min(enc))
+            .min(self.ceiling_kbps);
+        if target < self.delay_kbps
+            || (!drain.cut && self.encoder_kbps.is_some_and(|enc| target < enc))
+        {
             if !std::mem::replace(&mut drain.cut, true) {
                 cut_by.push("drain");
             }
-            (self.delay_kbps, self.last_decrease) = (to, Some(now));
+            drain.cut_to = Some(target);
+            (self.delay_kbps, self.last_decrease) = (target, Some(now));
             self.draining = Some(drain);
         }
     }
@@ -1845,6 +2040,23 @@ impl Estimator {
                 if let Some(cap) = cap {
                     if grown > cap {
                         grown = self.delay_kbps.max(cap);
+                    }
+                }
+                if self.keyed {
+                    if let Some((link, _)) = self.cap_link {
+                        let link_cap = 0.93 * link / self.wire_ratio;
+                        let hold = match self.encoder_kbps {
+                            Some(enc)
+                                if enc >= BETA * link_cap && enc <= link / self.wire_ratio =>
+                            {
+                                (enc * 1.13).min(link / BETA)
+                            }
+                            _ => link_cap,
+                        }
+                        .min(self.ceiling_kbps);
+                        if grown > hold {
+                            grown = self.delay_kbps.max(hold);
+                        }
                     }
                 }
                 self.delay_kbps = grown;
@@ -2329,7 +2541,9 @@ impl Estimator {
         (self.off_floor, self.queue_floor) = (None, None);
         (self.queue_standing, self.queue_stood) = (false, false);
         (self.draining, self.drained, self.foreign) = (None, None, None);
+        (self.cap_link, self.restore_link) = (None, None);
         (self.foreign_run, self.over_since) = ((0, None), None);
+        self.drain_samples.clear();
     }
 
     fn settle(&mut self) {
@@ -2353,6 +2567,7 @@ impl Estimator {
         self.queue_stood &= bound == Bound::Delay;
         if bound == Bound::Ceiling {
             (self.queue_floor, self.foreign, self.foreign_run) = (None, None, (0, None));
+            (self.cap_link, self.restore_link) = (None, None);
         }
     }
 
@@ -2594,7 +2809,9 @@ impl Estimator {
         }
         self.queue_stood =
             (self.queue_stood || self.queue_standing) && self.reordered.len() < REORDERING_REPORTS;
-        self.queue_floor = match self.queue_stood {
+        let keep_floor = self.queue_stood
+            || (self.keyed && self.queue_floor.is_some() && self.off_floor.is_some());
+        self.queue_floor = match keep_floor {
             true => self
                 .queue_floor
                 .filter(|&(_, since)| now.saturating_duration_since(since) < FLOOR_HELD_MAX)

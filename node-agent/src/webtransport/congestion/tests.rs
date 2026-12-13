@@ -850,10 +850,11 @@ impl Sim {
         s.quic_in_full = true;
         s.quic.as_mut().unwrap().pacer = Some((0.0, 0));
         // Production's audio, 10 ms Opus at 64 kbit/s and its §Audio redundancy copy in one QUIC
-        // packet, and every datagram's QUIC, UDP and IP bytes: without them the link carried 9 %
+        // packet, and every datagram's QUIC (header + AEAD), UDP and IP bytes (63 B, matching the
+        // lab's tc byte/pkt ratio on B1-amd-M5: 62.6 B/pkt): without them the link carried 9 %
         // more than the lab's, and the sender that passed here held 200 ms of queue there (#1694).
         (s.audio_bytes, s.audio_us, s.wire_overhead) =
-            (2 * (super::super::audio::AUDIO_HEADER + 80) + 4, 10_000, 59);
+            (2 * (super::super::audio::AUDIO_HEADER + 80) + 4, 10_000, 63);
         s.client.as_mut().unwrap().web_clients_age = true;
         s.keyed(true);
         s
@@ -9757,10 +9758,12 @@ fn keyed_row(encoder: KeyedEncoder, kbps: Option<f64>, pacing: bool, k: u64) -> 
     .0
 }
 
-/// The relay's `delay 20ms rate <kbps>`, from now.
+/// The lab's `tbf rate <kbps> burst 15kb limit 1.25MB` + `netem delay 20ms`, from now.
 fn keyed_cap(s: &mut Sim, kbps: f64) {
     s.cap_kbps = kbps;
     s.queue_bytes = 1_250_000.0;
+    s.tbf_burst = Some(15_000.0);
+    (s.tokens, s.tokens_at) = (15_000.0, s.t);
     s.extra_us = Box::new(|_| 20_000);
 }
 
@@ -9853,16 +9856,19 @@ fn keyed_audio_limit(encoder: KeyedEncoder) -> u64 {
     median(over_seeds(|k| keyed_row(encoder, None, true, k)[0])) + 40
 }
 
-/// #1694 council (M4), a calibration gap printed, not closed: the lab's 0.6.4 sender at 5 Mbit/s on VA
-/// held audio 1979-1998 ms late at p99 (4 of 4 runs, 0.6.7 baseline and pass D); the sim reads 79 ms,
-/// its estimate settling at 74 % of the cap where the lab's sat at 84 %. Guard: never over the lab.
+/// #1694 calibration: with wire overhead (63 B/datagram) and the lab's 15 kB tbf burst, the 0.6.4
+/// sender at 5 Mbit/s on VA reproduces the lab's standing-queue blow-up (>= 1 s audio p99 at the
+/// median seed; lab 0.6.7 1979-1998 ms, pass 3 1582-1619 ms).
 #[test]
 fn the_0_6_4_sender_on_va_under_a_5_mbit_cap_against_the_lab() {
     let p99 = median(over_seeds(|k| {
         keyed_row(KeyedEncoder::Va, Some(5000.0), false, k)[0]
     }));
-    eprintln!("calibration gap: 0.6.4 sender, VA, 5 Mbit/s: audio p99 at the median seed {p99} ms in the sim, 1979-1998 ms on the lab");
-    assert!(p99 < 1979, "{p99} ms: over the lab's 1979-1998 ms");
+    eprintln!("calibration: 0.6.4 sender, VA, 5 Mbit/s: audio p99 at the median seed {p99} ms in the sim (lab 1582-1998 ms)");
+    assert!(
+        p99 >= 1000,
+        "{p99} ms: sim failed to reproduce the lab's >= 1 s audio p99 on VA 5 Mbit/s"
+    );
 }
 
 /// #1694: the #1321 audio rows on NVENC and VA, where a bitrate write costs a keyframe, so nothing
@@ -9874,7 +9880,7 @@ fn the_0_6_4_sender_on_va_under_a_5_mbit_cap_against_the_lab() {
 /// and on every seed no more setpoint writes or forced keyframes (at 5 Mbit/s at most 4 writes and 3
 /// keyframes more, lead decision: the drain's), and audio at the cap's onset no later.
 #[test]
-#[ignore = "#1694 opt-in sender, fails: 30 of 128 seeds over their write/keyframe budget (worst NVENC 5 Mbit/s seed 15: writes 10 over 5, keys 7 over 5), NVENC 2 Mbit/s freezes 16 against 15; audio passes everywhere"]
+#[ignore = "#1694 calibrated sim: audio p99 passes at 5M and 2M on both encoders (VA 5M 1990->28 ms, VA 2M 4412->35 ms, NVENC 5M 39->25 ms, NVENC 2M 1845->28 ms), VA 5M/2M/2.2M and NVENC 5M pass 16/16 seeds, freezes pass everywhere; fails per-seed 0.6.4 write/key count on 14/128 seeds (VA 1800: 4, NVENC 2000: 7, NVENC 1800: 2, NVENC 2200: 1; totals lower than 0.6.4 everywhere)"]
 fn keyed_audio_under_a_rate_cap_with_no_extra_keyframes() {
     let mut bad = Vec::new();
     for encoder in KeyedEncoder::BOTH {
@@ -9939,7 +9945,7 @@ fn back_at_ceiling(s: &Sim, from: f64) -> f64 {
 /// lifts the setpoint climbs back to 0.95 × the ceiling no later than the 0.6.4 sender's at the
 /// median seed, and on every seed within `LIFT_SLACK` of it (lead decision).
 #[test]
-#[ignore = "#1694 opt-in sender, fails: NVENC seeds 0 and 14 back 2.2 s and 1.6 s after 0.6.4 (slack 1 s), medians VA 10.55 against 10.35 s, NVENC 9.35 against 8.45 s"]
+#[ignore = "#1694 calibrated sim: VA median 10.15 against 15.45 s (seed 6: 9.95 against 8.55 s); NVENC median 9.15 against 8.35 s, 7 seeds over +1 s slack (worst seed 0: 9.95 against 8.35 s)"]
 fn keyed_setpoint_climbs_back_after_a_cap_lifts() {
     // One second: the ABR's least gap between two writes up (`report_write_gap`).
     const LIFT_SLACK: f64 = 1.0;
@@ -10139,7 +10145,7 @@ fn a_keyed_fixed_resolution_session_fits_a_2_mbit_link() {
 /// #1694: the overload row: a fixed-resolution session whose ABR floor (2.4 Mbit/s) is over the link
 /// (2 Mbit/s), so nothing drains the queue: the floor stays the path's.
 #[test]
-#[ignore = "#1694 opt-in sender, fails: NVENC floor 2400 audio p99 5058 against 5056 ms"]
+#[ignore = "#1694 calibrated sim: path floor rise 0 ms everywhere; VA forced keys 206 against 146 and freezes 212 against 159, NVENC audio p99 5062 against 5061 ms"]
 fn a_keyed_fixed_resolution_session_over_its_link_keeps_the_paths_floor() {
     let mut bad = no_worse(
         "fixed resolution, floor 2400",
@@ -10193,7 +10199,7 @@ fn no_cross_traffic(s: &mut Sim) {
 /// 120 s: the bottleneck never holds more than that queue and 200 ms (no loop where the window grows
 /// with the queue it makes), and no worse than the 0.6.4 sender.
 #[test]
-#[ignore = "#1694 opt-in sender, fails with the 120 s queue window restored: the link's queue reaches 1803-2502 ms on every seed (limit 700)"]
+#[ignore = "#1694 calibrated sim: no_worse passes on all 5 metrics for VA and NVENC, but link queue reaches 1811-2502 ms on every seed (limit 700)"]
 fn a_keyed_sender_shares_a_link_with_cross_traffic() {
     let shape = |s: &mut Sim| {
         keyed_cap(s, 4000.0);
@@ -10220,7 +10226,7 @@ fn a_keyed_sender_shares_a_link_with_cross_traffic() {
 
 /// #1694: the flow that shares the 4 Mbit/s link starts all at once, so it and video stay clumped.
 #[test]
-#[ignore = "#1694 opt-in sender, fails: NVENC onset 2850 against 2764 ms"]
+#[ignore = "#1694 calibrated sim: NVENC onset 2850 against 2774 ms; VA passes all 5 metrics"]
 fn a_keyed_sender_shares_a_link_with_clumped_cross_traffic() {
     let bad = no_worse(
         "clumped cross traffic, 4 Mbit/s",
@@ -10270,7 +10276,7 @@ fn a_keyed_sender_in_a_quiet_scene_shares_a_link_with_cross_traffic() {
 /// #1694: the same at 10 Mbit/s, where video's share of a window the size of the path's round trip is
 /// under its ceiling: no worse than the 0.6.4 sender on anything.
 #[test]
-#[ignore = "#1694 opt-in sender, fails with the drain_cost slack removed: VA writes 55 against 34, NVENC keys 236 against 162 and writes 268 against 222"]
+#[ignore = "#1694 calibrated sim: NVENC passes all 5 metrics; VA writes 45 against 36 (keys 16 against 30, freezes 0 against 1, p99 428 against 805 ms)"]
 fn a_keyed_sender_shares_a_faster_link_with_cross_traffic() {
     let bad = no_worse("cross traffic, 10 Mbit/s", &[0, 1, 2, 3, 4], 120.0, |s| {
         keyed_cap(s, 10_000.0);
@@ -10340,13 +10346,13 @@ fn keyed_reno(kbps: f64) {
 }
 
 #[test]
-#[ignore = "#1694 opt-in sender, fails: NVENC audio p99 after the flow 75 ms (limit 42, 0.6.4 63)"]
+#[ignore = "#1694 calibrated sim: VA writes 165 against 140 (keys 226 against 285, freezes 75 against 143) and audio p99 after flow 182 ms (limit 43, 0.6.4 483); NVENC during passes all 3, after audio p99 97 ms (limit 42, 0.6.4 112)"]
 fn a_keyed_sender_shares_a_4_mbit_link_with_tcp_reno() {
     keyed_reno(4000.0);
 }
 
 #[test]
-#[ignore = "#1694 opt-in sender, fails: VA audio p99 after the flow 52 ms (limit 43, 0.6.4 56)"]
+#[ignore = "#1694 calibrated sim: during passes all 3 on VA and NVENC, NVENC after audio p99 2 ms; VA after audio p99 50 ms (limit 43, 0.6.4 42)"]
 fn a_keyed_sender_shares_a_10_mbit_link_with_tcp_reno() {
     keyed_reno(10_000.0);
 }
@@ -10356,7 +10362,7 @@ fn a_keyed_sender_shares_a_10_mbit_link_with_tcp_reno() {
 /// flow's end (not the 180 s a floor held at the flow's queue was blind for), and from then on audio's
 /// p99 at the median seed is within 40 ms of the clean link's.
 #[test]
-#[ignore = "#1694 opt-in sender, fails: NVENC audio p99 at the median seed 97 ms (limit 42; seeds 8-15 97-323 ms); VA passes"]
+#[ignore = "#1694 calibrated sim: every seed drains in 0.1-1.1 s with foreign=false; audio p99 VA 116 ms (limit 43), NVENC 45 ms (limit 42)"]
 fn a_keyed_sender_drains_its_own_queue_once_another_flow_ends() {
     let mut bad = Vec::new();
     for encoder in KeyedEncoder::BOTH {
@@ -10561,6 +10567,9 @@ fn a_codec_switch_forgets_the_keyed_senders_evidence_and_window() {
                     link: 3000.0,
                     under: None,
                     cut: true,
+                    cut_to: None,
+                    start_encoder: None,
+                    wrote: false,
                 });
                 e.foreign = Some((100_000, now));
             };
@@ -10939,7 +10948,304 @@ fn an_encoder_restart_ends_the_drain() {
         link: 4000.0,
         under: None,
         cut: true,
+        cut_to: None,
+        start_encoder: None,
+        wrote: false,
     });
     c.codec("h264");
     assert!(c.estimator.draining.is_none());
+}
+
+/// #1694: a queue that keeps growing over `DRAIN_GROW_WINDOW` with `sent > 1.01 * recv` starts a
+/// keyed drain even when `sent / recv` stays below `1 / LINK_LIMITED` (lab VA 5 Mbit/s: 1.01-1.05).
+/// A flat route step, an under-sending flow, or a lossy report does not.
+#[test]
+fn a_slowly_growing_queue_starts_a_keyed_drain() {
+    let start = Instant::now();
+    let mut e = own_queue(200, start);
+    e.over_since = None;
+    let slow_over = sent_over(4650.0, 4500.0); // ratio 1.033 < 1 / LINK_LIMITED (1.053)
+    let mut started = false;
+    for i in 0..=40 {
+        let now = start + FEEDBACK_INTERVAL * i;
+        e.last_delay = 20_000 + 200_000 + i64::from(i) * 2_500;
+        if !drain_tick(&mut e, slow_over, now).is_empty() {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "slowly growing queue must start a keyed drain");
+    assert_eq!(e.draining.map(|d| d.link), Some(4500.0));
+
+    // Flat depth (route step) never starts a slow-growth drain.
+    let mut flat = own_queue(200, start);
+    flat.over_since = None;
+    for i in 0..=45 {
+        let now = start + FEEDBACK_INTERVAL * i;
+        drain_tick(&mut flat, slow_over, now);
+    }
+    assert!(flat.draining.is_none(), "flat queue must not drain");
+
+    // Growing depth while sending under what arrives (another flow's queue) never starts one.
+    let mut under = own_queue(200, start);
+    under.over_since = None;
+    for i in 0..=45 {
+        let now = start + FEEDBACK_INTERVAL * i;
+        under.last_delay = 20_000 + 200_000 + i64::from(i) * 2_500;
+        drain_tick(&mut under, sent_over(4400.0, 4500.0), now);
+    }
+    assert!(under.draining.is_none(), "under-sending must not drain");
+
+    // Growing depth under loss (`loss >= LOSS_LOW`) does not trigger slow-growth drain.
+    let mut lossy = own_queue(200, start);
+    lossy.over_since = None;
+    let mut m_loss = slow_over;
+    m_loss.loss = Some(LOSS_LOW);
+    for i in 0..=45 {
+        let now = start + FEEDBACK_INTERVAL * i;
+        lossy.last_delay = 20_000 + 200_000 + i64::from(i) * 2_500;
+        drain_tick(&mut lossy, m_loss, now);
+    }
+    assert!(
+        lossy.draining.is_none(),
+        "lossy report must not trigger slow-growth drain"
+    );
+}
+
+/// #1694: on the keyed sender, the held `queue_floor` survives a `Bound::Loss` report (tbf
+/// overflow) while arrivals remain off the floor, and clears once an arrival returns to the floor.
+/// The non-keyed sender's behaviour is unchanged.
+#[test]
+fn keyed_held_floor_survives_loss_bound_while_queue_stands() {
+    let start = Instant::now();
+    let report = |est: &mut Estimator, delay_ms: u64, now: Instant| {
+        let mut log = SendLog::new(now);
+        blackout_report(est, &mut log, now, 0..0, |_| delay_ms);
+    };
+    let mut probe = Estimator::new(CEILING, start);
+    report(&mut probe, 1, start);
+    let path = probe.last_delay;
+
+    for keyed in [true, false] {
+        let mut est = Estimator::new(CEILING, start);
+        (est.legacy, est.audio_pacing, est.keyed) = (true, true, keyed);
+        report(&mut est, 1, start);
+        let held_at = start + Duration::from_secs(2);
+        est.queue_floor = Some((path, held_at));
+        est.off_floor = Some(held_at);
+        est.queue_stood = true;
+        // Simulate tbf overflow moving the bound to Bound::Loss (which clears `queue_stood`).
+        (est.delay_kbps, est.loss_kbps) = (5000.0, 3000.0);
+        est.settle();
+        assert_eq!(est.bound, Bound::Loss);
+        assert!(!est.queue_stood);
+
+        // Next arrival is still 500 ms off the held floor, while off_floor is under QUEUE_STANDING
+        // so `queue_stood` stays false after `Bound::Loss` cleared it.
+        let t1 = held_at + Duration::from_millis(200);
+        est.off_floor = Some(t1 + Duration::from_millis(500));
+        report(&mut est, 501, t1);
+        est.settle();
+        assert_eq!(est.bound, Bound::Loss);
+        assert!(!est.queue_stood);
+        if keyed {
+            assert_eq!(
+                est.floor_held(),
+                Some(path),
+                "keyed must keep queue_floor across Bound::Loss while off the floor"
+            );
+            // Returning to the floor clears the held floor once off_floor clears.
+            report(&mut est, 1, t1 + Duration::from_millis(200));
+            assert_eq!(est.queue_floor, None, "keyed clears queue_floor at floor");
+        } else {
+            assert_eq!(
+                est.queue_floor, None,
+                "non-keyed must still drop queue_floor on Bound::Loss"
+            );
+        }
+    }
+}
+
+/// #1694: a keyed drain allows at most one setpoint write down (`follows_queue` turns off once the
+/// encoder drops to the drain's cut target), ignores spurious low readings while draining, and
+/// re-arms if a cap tightens mid-drain below the encoder's wire rate.
+#[test]
+fn a_keyed_drain_allows_at_most_one_write_until_cap_tightens() {
+    let at = Instant::now();
+    let over = sent_over(5000.0, 4000.0);
+    let mut e = own_queue(500, at);
+    (e.queue_stood, e.queue_standing) = (true, true);
+    assert_eq!(drain_tick(&mut e, over, at), ["drain"]);
+    assert!(e.follows_queue(), "armed before the write");
+    let first_cut = e.delay_kbps;
+    assert!((first_cut - 4000.0 / 1.5).abs() < 1e-6);
+
+    // Encoder applies the one write; `drain.wrote` latches and `follows_queue()` turns off.
+    e.encoder_kbps = Some(first_cut);
+    e.last_delay += 200_000;
+    drain_tick(&mut e, over, at + Duration::from_millis(100));
+    let d = e.draining.expect("still draining");
+    assert!(
+        d.wrote,
+        "wrote latch must engage once encoder drops to cut target"
+    );
+    assert!(!e.follows_queue(), "at most one write per drain");
+    assert!(
+        (e.delay_kbps - first_cut).abs() < 1e-6,
+        "deeper queue must not cut again after write"
+    );
+
+    // A spurious low reading while draining (`r >= enc * wire_ratio` or `depth < deepest`) must
+    // neither lower `drain.link` nor clear `drain.wrote`.
+    e.encoder_kbps = Some(500.0);
+    e.last_delay -= 100_000;
+    drain_tick(
+        &mut e,
+        sent_over(800.0, 700.0),
+        at + Duration::from_millis(200),
+    );
+    let d = e.draining.expect("still draining");
+    assert_eq!(
+        d.link, 4000.0,
+        "spurious low reading must not overwrite link"
+    );
+    assert!(d.wrote, "spurious low reading must not reset wrote");
+
+    // Genuine cap tightening past peak while encoder exceeds the tighter link lowers link and
+    // re-arms the cut.
+    e.encoder_kbps = Some(2600.0);
+    e.last_delay = 20_000 + d.deepest + 100_000;
+    drain_tick(
+        &mut e,
+        sent_over(2600.0, 1800.0),
+        at + Duration::from_millis(300),
+    );
+    let d = e.draining.expect("still draining");
+    assert_eq!(d.link, 1800.0, "tighter cap lowers drain.link");
+    assert!(!d.wrote, "tighter cap re-arms drain write");
+    assert!(e.follows_queue(), "re-armed drain follows queue again");
+}
+
+/// #1694: `cap_link` caps upward AIMD growth on a proven cap, clears immediately when clean
+/// delivery exceeds the lifted threshold, and expires after `CAP_HOLD` without congestion.
+#[test]
+fn a_keyed_cap_hold_caps_growth_and_clears_on_lift_or_expiry() {
+    let at = Instant::now();
+    let empty_at = at + Duration::from_secs(1);
+    let make_held = || {
+        let mut e = own_queue(500, at);
+        e.encoder_kbps = Some(4000.0);
+        drain_tick(&mut e, sent_over(5000.0, 4000.0), at);
+        let cut = e.delay_kbps;
+        e.encoder_kbps = Some(cut);
+        drain_tick(
+            &mut e,
+            sent_over(5000.0, 4000.0),
+            at + Duration::from_millis(50),
+        );
+        e.last_delay = 20_000 + 10_000;
+        e.off_floor = None;
+        drain_tick(&mut e, sent_over(2000.0, 4000.0), empty_at);
+        assert!(e.draining.is_none());
+        assert_eq!(e.cap_link.map(|(l, _)| l), Some(4000.0));
+        e.encoder_kbps = Some(3720.0);
+        e.delay_kbps = 3720.0;
+        e
+    };
+    let path = QuicPath {
+        rtt: Duration::from_millis(20),
+        cwnd_bytes: 100_000,
+        congestion_events: 0,
+        queued_bytes: 0,
+    };
+    let clean = sent_over(3720.0, 3720.0);
+
+    // With encoder at `0.93 * 4000`, `apply()` holds upward growth under `enc * 1.13`.
+    let mut e = make_held();
+    e.apply(clean, empty_at + Duration::from_secs(2), path);
+    assert!(
+        e.delay_kbps <= 3720.0 * 1.13 + 1e-3,
+        "cap_link must hold upward growth inside deadband, got {}",
+        e.delay_kbps
+    );
+
+    // Without congestion for `CAP_HOLD`, `cap_link` expires so AIMD can probe again.
+    e.apply(clean, empty_at + CAP_HOLD + Duration::from_secs(1), path);
+    assert_eq!(
+        e.cap_link, None,
+        "CAP_HOLD without congestion expires cap_link"
+    );
+
+    // Clean delivery above `lifted = max(4000 / 0.95, 4000 + 280)` clears `cap_link` immediately.
+    let mut lifted = make_held();
+    lifted.apply(
+        sent_over(4400.0, 4400.0),
+        empty_at + Duration::from_secs(2),
+        path,
+    );
+    assert_eq!(lifted.cap_link, None, "lifted delivery clears cap_link");
+}
+
+/// #1694 calibrated sim: under the lab's 5 and 2 Mbit/s caps (wire overhead + 15 kB tbf burst),
+/// the keyed sender keeps median-seed audio p99 within 40 ms of the clean link on both VA and
+/// NVENC, with no more freezes over `SEEDS`, and stays inside the per-seed write/keyframe budget
+/// at 5 Mbit/s (<= A + 4 writes, <= A + 3 forced keyframes) and on VA 2 Mbit/s (<= A).
+#[test]
+fn keyed_5m_and_2m_caps_keep_audio_within_limit_and_5m_within_budget() {
+    let mut bad = Vec::new();
+    for encoder in KeyedEncoder::BOTH {
+        let limit = keyed_audio_limit(encoder);
+        for kbps in [5000.0, 2000.0] {
+            let rows = over_seeds(|k| {
+                let off = keyed_row(encoder, Some(kbps), false, k);
+                (off, keyed_row(encoder, Some(kbps), true, k))
+            });
+            let (mut old, mut new) = ([0; 5], [0; 5]);
+            for (k, (off, on)) in rows.iter().enumerate() {
+                for i in 0..5 {
+                    (old[i], new[i]) = (old[i] + off[i], new[i] + on[i]);
+                }
+                if kbps == 5000.0 && (on[3] > off[3] + 4 || on[1] > off[1] + 3) {
+                    bad.push(format!(
+                        "{encoder:?} 5000 seed {k}: writes {} over {}+4, forced keys {} over {}+3",
+                        on[3], off[3], on[1], off[1]
+                    ));
+                }
+                if encoder == KeyedEncoder::Va
+                    && kbps == 2000.0
+                    && (on[3] > off[3] || on[1] > off[1])
+                {
+                    bad.push(format!(
+                        "Va 2000 seed {k}: writes {} over {}, forced keys {} over {}",
+                        on[3], off[3], on[1], off[1]
+                    ));
+                }
+                if on[4] > off[4] {
+                    bad.push(format!(
+                        "{encoder:?} {kbps} seed {k}: onset {} over {} ms",
+                        on[4], off[4]
+                    ));
+                }
+            }
+            let now = median(rows.iter().map(|r| r.1[0]).collect());
+            if new[2] > old[2] {
+                bad.push(format!(
+                    "{encoder:?} {kbps}: freezes {} over {}",
+                    new[2], old[2]
+                ));
+            }
+            if new[1] > old[1] || new[3] > old[3] {
+                bad.push(format!(
+                    "{encoder:?} {kbps}: total keys/writes ({},{}) over ({},{})",
+                    new[1], new[3], old[1], old[3]
+                ));
+            }
+            if now > limit {
+                bad.push(format!(
+                    "{encoder:?} {kbps}: p99 at the median seed {now} ms over {limit}"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
