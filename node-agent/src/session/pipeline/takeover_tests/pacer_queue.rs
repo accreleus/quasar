@@ -57,6 +57,12 @@ struct Arm {
     rtx_after: Vec<usize>,
     /// Limits for arms built to keep the pacer busy and under the leak at each burst.
     burst: Option<Burst>,
+    /// Optional `QUASAR_WEBRTC_PACER` override applied to `rtpgccbwe` before playing.
+    pacer: Option<&'static str>,
+    /// Idle gap before frames start (tests carry-over credit hoarding).
+    idle_ms: u64,
+    /// Optional mid-run estimate cut: `(frame_index, new_estimated_kbps)`.
+    cut_estimate_at: Option<(usize, u32)>,
 }
 
 struct Burst {
@@ -80,6 +86,9 @@ impl Arm {
             span_ms: PACED,
             rtx_after: Vec::new(),
             burst: None,
+            pacer: None,
+            idle_ms: 500,
+            cut_estimate_at: None,
         }
     }
 }
@@ -462,6 +471,12 @@ fn run(arm: &Arm) -> Run<'_> {
             &[&None::<gstreamer_webrtc::WebRTCDTLSTransport>],
         )
         .expect("enable_abr hands webrtcbin an rtpgccbwe");
+    if let Some(spec) = arm.pacer {
+        abr_glue::apply_webrtc_pacer(
+            &bwe,
+            crate::session::settings::parse_webrtc_pacer(Some(spec)),
+        );
+    }
     if arm.est_kbps != KBPS {
         bwe.set_property("estimated-bitrate", arm.est_kbps * 1000);
     }
@@ -525,7 +540,9 @@ fn run(arm: &Arm) -> Run<'_> {
 
     // Idle period before media begins: on unpatched rtpgccbwe this hoards ~5 Mbit of
     // positive budget_offset and disables pacing (~0.02 ms span) for every frame below.
-    std::thread::sleep(Duration::from_millis(500));
+    if arm.idle_ms > 0 {
+        std::thread::sleep(Duration::from_millis(arm.idle_ms));
+    }
 
     let start = Instant::now();
     let mut entered = Vec::new();
@@ -535,6 +552,11 @@ fn run(arm: &Arm) -> Run<'_> {
     let mut rtx_after = arm.rtx_after.iter().peekable();
     for (i, (at, _)) in frames.iter().enumerate() {
         std::thread::sleep((start + *at).saturating_duration_since(Instant::now()));
+        if let Some((cut_frame, cut_kbps)) = arm.cut_estimate_at {
+            if i == cut_frame {
+                bwe.set_property("estimated-bitrate", cut_kbps * 1000);
+            }
+        }
         entered.push(Instant::now());
         for size in &sizes[i] {
             let mut buffer = gst::Buffer::with_size(*size).unwrap();
@@ -856,5 +878,188 @@ fn a_real_rtprtxsend_repair_leaves_ahead_of_queued_media() {
     assert!(
         waited <= RTX_LIMIT_MS + TIMER_SLACK_MS,
         "the repair waited {waited:.1} ms, over {RTX_LIMIT_MS:.1} ms"
+    );
+}
+
+impl Run<'_> {
+    fn frame_metrics(&self, range: Range<usize>) -> (f64, f64, f64, f64) {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let sort = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let held = sort(
+            range
+                .clone()
+                .map(|i| ms(self.out[i].last().unwrap().0 - self.entered[i]))
+                .collect(),
+        );
+        let spans = sort(
+            range
+                .map(|i| ms(self.out[i].last().unwrap().0 - self.out[i][0].0))
+                .collect(),
+        );
+        (
+            percentile(&held, 50),
+            percentile(&held, 95),
+            percentile(&spans, 50),
+            percentile(&spans, 95),
+        )
+    }
+}
+
+/// `QUASAR_WEBRTC_PACER=upstream` reproduces unpatched gst-plugins-rs `rtpgccbwe` (0.6.6):
+/// 1. 500 ms of startup idle hoards unbounded carry credit and dumps each frame in one tick.
+/// 2. Without startup idle credit, +10 % CBR overshoot at 1.0x pacing builds a standing queue
+///    over a full 60 fps frame interval (#1715).
+/// Both assertions fail if the preset is ignored.
+#[test]
+fn upstream_preset_reproduces_unpatched_element() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let idle_arm = Arm {
+        pacer: Some("upstream"),
+        idle_ms: 500,
+        first: 30,
+        ..Arm::paced(
+            "upstream-idle-credit".into(),
+            KBPS,
+            false,
+            steady(KBPS, 60, 180),
+        )
+    };
+    let overshoot_arm = Arm {
+        pacer: Some("upstream"),
+        idle_ms: 0,
+        first: 60,
+        ..Arm::paced(
+            "upstream-overshoot-10".into(),
+            KBPS,
+            false,
+            steady(KBPS * 110 / 100, 60, 240),
+        )
+    };
+
+    let (idle_run, overshoot_run) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&idle_arm));
+        let b = s.spawn(|| run(&overshoot_arm));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+
+    let (idle_held_p50, _, idle_span_p50, _) =
+        idle_run.frame_metrics(idle_arm.first..idle_run.entered.len());
+    let (over_held_p50, over_held_p95, over_span_p50, _) =
+        overshoot_run.frame_metrics(overshoot_arm.first..overshoot_run.entered.len());
+    eprintln!(
+        "pacer-upstream arm=upstream-idle-credit span_p50={idle_span_p50:.2} held_p50={idle_held_p50:.2}"
+    );
+    eprintln!(
+        "pacer-upstream arm=upstream-overshoot-10 span_p50={over_span_p50:.2} held_p50={over_held_p50:.2} held_p95={over_held_p95:.2}"
+    );
+
+    assert!(
+        idle_span_p50 < 1.0,
+        "upstream idle credit should dump frames in one tick (< 1.0 ms), got span_p50={idle_span_p50:.2} ms"
+    );
+    let interval_ms = 1000.0 / 60.0;
+    assert!(
+        over_held_p50 > interval_ms,
+        "upstream overshoot-10 should hold p50 over a frame interval ({interval_ms:.2} ms), got held_p50={over_held_p50:.2} ms"
+    );
+}
+
+/// #1755 "estimate cut under loss": stream at 8000 kbps, then GCC cuts the estimate to 3500 kbps
+/// for 2 s with ~2 % drops (1 RTX every 3 frames) and ~1/s keyframes of 8 average frames.
+/// Compares default, `upstream`, `max-queue-ms=10`, and `max-carry-ticks=4`; asserts
+/// `max-queue-ms=10` keeps p95 frame span <= 12 ms where the default does not.
+#[test]
+fn estimate_cut_under_loss_compares_pacer_presets() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let keyframes = [90usize, 150usize];
+    let base_frames: Vec<Frame> = steady(KBPS, 60, 180)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (at, bytes))| {
+            if keyframes.contains(&i) {
+                (at, bytes * 8)
+            } else {
+                (at, bytes)
+            }
+        })
+        .collect();
+    // 2% drops over ~15 packets/frame ~= 1 repair every 3 frames during the 2 s cut window.
+    let rtx_after: Vec<usize> = (60..180).step_by(3).collect();
+    let presets: [(&str, Option<&'static str>); 4] = [
+        ("default", None),
+        ("upstream", Some("upstream")),
+        ("max-queue-ms=10", Some("max-queue-ms=10")),
+        ("max-carry-ticks=4", Some("max-carry-ticks=4")),
+    ];
+    let arms: Vec<Arm> = presets
+        .iter()
+        .map(|(label, spec)| Arm {
+            pacer: *spec,
+            idle_ms: 0,
+            first: 65,
+            cut_estimate_at: Some((60, 3500)),
+            rtx_after: rtx_after.clone(),
+            ..Arm::paced(
+                format!("cut-loss-{label}"),
+                KBPS,
+                false,
+                base_frames.clone(),
+            )
+        })
+        .collect();
+
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let results: Vec<(&str, f64, f64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = arms
+            .iter()
+            .zip(presets.iter().map(|(l, _)| *l))
+            .map(|(arm, label)| s.spawn(move || (label, run(arm))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                let (label, r) = h.join().unwrap();
+                let (held_p50, held_p95, span_p50, span_p95) =
+                    r.frame_metrics(r.arm.first..r.entered.len());
+                let kf_complete: Vec<f64> = keyframes
+                    .iter()
+                    .map(|&kf| ms(r.out[kf].last().unwrap().0 - r.entered[kf]))
+                    .collect();
+                let kf_span: Vec<f64> = keyframes
+                    .iter()
+                    .map(|&kf| ms(r.out[kf].last().unwrap().0 - r.out[kf][0].0))
+                    .collect();
+                eprintln!(
+                    "pacer-cut-loss preset={label} span_p50={span_p50:.2} span_p95={span_p95:.2} \
+                     held_p50={held_p50:.2} held_p95={held_p95:.2} kf_complete_ms={kf_complete:.2?} \
+                     kf_span_ms={kf_span:.2?}"
+                );
+                (label, span_p50, span_p95)
+            })
+            .collect()
+    });
+
+    let default_span_p95 = results.iter().find(|(l, _, _)| *l == "default").unwrap().2;
+    let mq10_span_p95 = results
+        .iter()
+        .find(|(l, _, _)| *l == "max-queue-ms=10")
+        .unwrap()
+        .2;
+    assert!(
+        mq10_span_p95 <= 12.0,
+        "max-queue-ms=10 should keep cut-window p95 frame span <= 12.0 ms, got {mq10_span_p95:.2} ms"
+    );
+    assert!(
+        default_span_p95 > 12.0,
+        "default (max-queue-ms=30) should exceed 12.0 ms p95 frame span under cut, got {default_span_p95:.2} ms"
     );
 }
