@@ -27,12 +27,20 @@ export const crit = (id, pass, observed, expected) => ({ id, pass, observed: pas
 export const firstFrameCriterion = (firstFrameS) =>
   crit("first_frame_s", finite(firstFrameS) && firstFrameS >= 0 ? firstFrameS <= FIRST_FRAME_LIMIT_S : firstFrameS === null ? false : null, finite(firstFrameS) && firstFrameS >= 0 ? firstFrameS : null, `<= ${FIRST_FRAME_LIMIT_S} s: the first frame the client decoded (it can still be under the loader)`);
 
-/** pass needs the first frame and no failed criterion; a first frame that could not be judged is an error with its reason. */
-export function verdict({ status, reason, criteria = [] }) {
+/** pass needs the first frame, every required criterion judged pass, and no failed criterion; an unjudged required criterion is an error with its reason (#1287). */
+export function verdict({ status, reason, criteria = [], required = [] }) {
   if (status) return { status, ...(reason ? { reason } : {}) };
   if (criteria.some((c) => c.pass === false)) return { status: "fail" };
-  if (criteria.find((c) => c.id === "first_frame_s")?.pass === true) return { status: "pass" };
-  return { status: "error", reason: "no first frame could be judged" };
+  if (criteria.find((c) => c.id === "first_frame_s")?.pass !== true) {
+    return { status: "error", reason: "no first frame could be judged" };
+  }
+  for (const id of required) {
+    const c = criteria.find((x) => x.id === id);
+    if (c?.pass !== true) {
+      return { status: "error", reason: c?.expected ? `${id}: ${c.expected}` : `${id} could not be judged` };
+    }
+  }
+  return { status: "pass" };
 }
 
 /** A screenshot with a black box over the QR a launcher shows; no stream surface to place it on means no shot at all. */

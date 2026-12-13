@@ -348,6 +348,18 @@ test("pass needs the first frame and no failed criterion; a first frame that cou
   assert.deepEqual(verdict({ criteria: [{ id: "a", pass: true }] }), { status: "error", reason: "no first frame could be judged" });
   assert.deepEqual(verdict({ criteria: [] }), { status: "error", reason: "no first frame could be judged" });
   assert.deepEqual(verdict({ status: "error", reason: "x", criteria: [] }), { status: "error", reason: "x" });
+  assert.deepEqual(
+    verdict({ criteria: [ok, { id: "fallback_within_limit", pass: null, expected: "timing-uncertain" }], required: ["fallback_within_limit"] }),
+    { status: "error", reason: "fallback_within_limit: timing-uncertain" },
+  );
+  assert.deepEqual(
+    verdict({ criteria: [ok, { id: "fallback_within_limit", pass: true }], required: ["fallback_within_limit"] }),
+    { status: "pass" },
+  );
+  assert.deepEqual(
+    verdict({ criteria: [ok, { id: "other", pass: false }, { id: "fallback_within_limit", pass: null }], required: ["fallback_within_limit"] }),
+    { status: "fail" },
+  );
 });
 
 test("a session stop that is not confirmed makes the scenario an error naming the session, and 'stopped' is never written", async () => {
@@ -3361,11 +3373,13 @@ test("stream-shaped delayed hook: uses hook activation timestamp when reported, 
   };
 
   // Case 1: delayed hook WITHOUT activation timestamp; fallback fires 80 ms into a 250 ms hook.
-  // Must NOT be dropped to null — reported as "timing-uncertain".
+  // Must NOT be dropped to null — reported as "timing-uncertain", and scenario status is NOT pass.
   const unannotatedHooks = mkHooks('if [ "$1" = "apply" ]; then sleep 0.25; fi', ["shape-reorder10"]);
   const { w: w1 } = delayedWorld({ emitAfterStartMs: 80 });
   const r1 = await runReal(w1, entry, { hooksDir: unannotatedHooks });
   assert.deepEqual(r1.result.errors, [], `bundle errors: ${r1.result.errors}`);
+  assert.equal(r1.sc().status, "error");
+  assert.match(r1.sc().reason, /timing-uncertain/);
   assert.equal(r1.sc().fallback_after_shape_s, "timing-uncertain");
   assert.equal(r1.by().transport_before_shape.pass, true);
   assert.equal(r1.by().fallback_within_limit.pass, null);
@@ -3388,4 +3402,109 @@ test("stream-shaped delayed hook: uses hook activation timestamp when reported, 
   assert.equal(r2.by().fallback_within_limit.pass, true);
   assert.equal(r2.by().webrtc_video_advancing.pass, true);
   assert.equal(r2.timeline().find((x) => x.ev === "shape-applied").source, "hook");
+});
+
+test("stream-shaped unannotated hook bounds delay by hook start and finish and never passes on inconclusive timing (#1287)", async () => {
+  const holdS = 70;
+  const shapeAtS = 10;
+  const shapeForS = 35;
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder10", shape_at_s: shapeAtS, shape_for_s: shapeForS, expect_fallback: true, fallback_within_s: 15 },
+  };
+  // Short real-time hook so the virtual clock can advance across multi-second hook windows cleanly.
+  const slowHooks = mkHooks('if [ "$1" = "apply" ]; then sleep 0.06; fi', ["shape-reorder10"]);
+
+  const boundedWorld = ({ hookDurationMs, fbAfterHookStartMs }) => {
+    const wins = Array.from({ length: holdS }, (_, i) => ({
+      t_start_ms: T0 + i * 1000,
+      t_end_ms: T0 + (i + 1) * 1000,
+      n: 60,
+      decoded: 60,
+      missing_indices: 0,
+      no_image: 0,
+      g2g_p50_ms: 85,
+      offset_ms: 0,
+      offset_unknown: false,
+    }));
+    const w = world({ wins, session: { transport: "webtransport" } });
+    w.videoStart = Infinity;
+    let hookStartMs = null;
+    let fbSent = false;
+    const emitFallbackAt = (ts) => {
+      if (fbSent) return;
+      fbSent = true;
+      w.rows[SID].transport_fallback_reason = "stream_lost";
+      w.videoStart = ts;
+      w.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/trace/events`,
+        method: () => "POST",
+        postData: () => JSON.stringify({
+          client: "browser",
+          events: [{ ts_unix_ms: ts, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }],
+        }),
+      });
+    };
+    const origSleep = w.sleep;
+    w.sleep = async (ms) => {
+      await origSleep(ms);
+      if (hookStartMs !== null && fbAfterHookStartMs > hookDurationMs && w.t >= hookStartMs + fbAfterHookStartMs) {
+        emitFallbackAt(hookStartMs + fbAfterHookStartMs);
+      }
+    };
+    const origSession = w.api.session;
+    let sessionReads = 0;
+    w.api.session = async (id) => {
+      const row = await origSession(id);
+      sessionReads += 1;
+      // 2nd read is applyIfDue()'s pre-shape snapshot immediately before ctx.hook("apply").
+      if (sessionReads === 2) {
+        hookStartMs = w.t;
+        if (fbAfterHookStartMs <= hookDurationMs) {
+          setTimeout(() => {
+            w.t = hookStartMs + fbAfterHookStartMs;
+            emitFallbackAt(w.t);
+          }, 15);
+        }
+        setTimeout(() => {
+          w.t = hookStartMs + hookDurationMs;
+        }, 30);
+      }
+      return row;
+    };
+    return w;
+  };
+
+  // (a) Fallback 20 s into an unannotated 25 s hook -> timing-uncertain, scenario status is NOT pass.
+  const inHook20 = await runReal(boundedWorld({ hookDurationMs: 25_000, fbAfterHookStartMs: 20_000 }), entry, { hooksDir: slowHooks });
+  assert.deepEqual(inHook20.result.errors, [], `bundle errors: ${inHook20.result.errors}`);
+  assert.equal(inHook20.sc().status, "error");
+  assert.match(inHook20.sc().reason, /timing-uncertain/);
+  assert.equal(inHook20.sc().fallback_after_shape_s, "timing-uncertain");
+  assert.equal(inHook20.by().fallback_within_limit.pass, null);
+
+  // (b) Fallback 14 s after an unannotated 5 s hook (delay bounded to 14..19 s against 15 s) ->
+  // upper bound exceeds 15 s, so inconclusive -> timing-uncertain and scenario status is NOT pass.
+  const straddle = await runReal(boundedWorld({ hookDurationMs: 5_000, fbAfterHookStartMs: 19_000 }), entry, { hooksDir: slowHooks });
+  assert.deepEqual(straddle.result.errors, [], `bundle errors: ${straddle.result.errors}`);
+  assert.equal(straddle.sc().status, "error");
+  assert.match(straddle.sc().reason, /timing-uncertain/);
+  assert.equal(straddle.sc().fallback_after_shape_s, "timing-uncertain");
+  assert.equal(straddle.by().fallback_within_limit.pass, null);
+  assert.match(straddle.by().fallback_within_limit.expected, /14\.\.19 s/);
+
+  // (c) Fallback 9 s after an unannotated 5 s hook (bounded 9..14 s <= 15 s, known after activation) -> PASS.
+  const boundedPass = await runReal(boundedWorld({ hookDurationMs: 5_000, fbAfterHookStartMs: 14_000 }), entry, { hooksDir: slowHooks });
+  assert.deepEqual(boundedPass.result.errors, [], `bundle errors: ${boundedPass.result.errors}`);
+  assert.equal(boundedPass.sc().status, "pass", JSON.stringify(boundedPass.sc().criteria));
+  assert.equal(boundedPass.sc().fallback_after_shape_s, 14);
+  assert.equal(boundedPass.by().fallback_within_limit.pass, true);
+  assert.match(boundedPass.by().fallback_within_limit.observed, /9\.\.14 s/);
+
+  // (d) Fallback 16 s after an unannotated 5 s hook (lower bound 16 s > 15 s) -> FAIL.
+  const boundedFail = await runReal(boundedWorld({ hookDurationMs: 5_000, fbAfterHookStartMs: 21_000 }), entry, { hooksDir: slowHooks });
+  assert.deepEqual(boundedFail.result.errors, [], `bundle errors: ${boundedFail.result.errors}`);
+  assert.equal(boundedFail.sc().status, "fail");
+  assert.equal(boundedFail.sc().fallback_after_shape_s, 16);
+  assert.equal(boundedFail.by().fallback_within_limit.pass, false);
 });

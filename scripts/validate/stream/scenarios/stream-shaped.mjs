@@ -233,41 +233,49 @@ export function parseHookActivatedMs(hookResult, startMs, endMs) {
 }
 
 /**
- * Resolves the first `transport.fallback` trace event for `sid` caused by shaping:
+ * Resolves the first `transport.fallback` trace event for `sid` caused by shaping (#1287):
  * - When the hook reported an activation timestamp (`hookReported: true`), measures from
  *   `shapeAppliedMs` (ignoring earlier events).
- * - Otherwise, an event inside `[hookStartMs, hookEndMs]` (when the hook took non-zero time)
- *   is reported as `"timing-uncertain"` (never dropped to null), and an event after `hookEndMs`
- *   is measured from `hookEndMs`.
+ * - Otherwise, bounds the delay between `[hookStartMs, hookEndMs]`:
+ *   `minS = (event - hookEndMs) / 1000` and `maxS = (event - hookStartMs) / 1000`.
+ *   When `hookEndMs > hookStartMs`, an event on or before `hookEndMs` is not known to follow
+ *   activation (`"timing-uncertain"`). When `limitS` is given, an event after `hookEndMs` passes
+ *   only when the upper bound `maxS <= limitS`, fails when `minS > limitS`, and otherwise stays
+ *   `"timing-uncertain"`.
  */
-export function fallbackAfterShape(events, sid, { shapeAppliedMs = null, hookStartMs = null, hookEndMs = null, hookReported = false } = {}) {
-  if (!sid || !Array.isArray(events)) return { afterS: null, timingUncertain: false, event: null };
+export function fallbackAfterShape(
+  events,
+  sid,
+  { shapeAppliedMs = null, hookStartMs = null, hookEndMs = null, hookReported = false, limitS = null } = {},
+) {
+  const none = { afterS: null, minS: null, maxS: null, timingUncertain: false, event: null };
+  if (!sid || !Array.isArray(events)) return none;
   const want = sid.toLowerCase();
   const mine = events
     .filter((e) => e && e.session === want && finite(e.ts_unix_ms))
     .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms);
   if (hookReported && finite(shapeAppliedMs)) {
     const hit = mine.find((e) => e.ts_unix_ms >= shapeAppliedMs);
-    return hit ? { afterS: (hit.ts_unix_ms - shapeAppliedMs) / 1000, timingUncertain: false, event: hit } : { afterS: null, timingUncertain: false, event: null };
+    if (!hit) return none;
+    const afterS = (hit.ts_unix_ms - shapeAppliedMs) / 1000;
+    return { afterS, minS: afterS, maxS: afterS, timingUncertain: false, event: hit };
   }
   const start = finite(hookStartMs) ? hookStartMs : shapeAppliedMs;
   const end = finite(hookEndMs) ? hookEndMs : shapeAppliedMs;
-  if (!finite(start) || !finite(end)) return { afterS: null, timingUncertain: false, event: null };
+  if (!finite(start) || !finite(end)) return none;
   const hit = mine.find((e) => e.ts_unix_ms >= start);
-  if (!hit) return { afterS: null, timingUncertain: false, event: null };
+  if (!hit) return none;
+  const minS = (hit.ts_unix_ms - end) / 1000;
+  const maxS = (hit.ts_unix_ms - start) / 1000;
   if (end > start && hit.ts_unix_ms <= end) {
-    return { afterS: "timing-uncertain", timingUncertain: true, event: hit };
+    return { afterS: "timing-uncertain", minS, maxS, timingUncertain: true, event: hit };
   }
-  return { afterS: (hit.ts_unix_ms - end) / 1000, timingUncertain: false, event: hit };
-}
-
-/**
- * Seconds from `shape-applied` (on the browser clock) to the first `transport.fallback` trace
- * event posted for `sid`, `"timing-uncertain"` when it fell inside an un-timestamped hook apply
- * window, or null when none occurred.
- */
-export function fallbackAfterShapeS(events, sid, shapeAppliedMs, opts = {}) {
-  return fallbackAfterShape(events, sid, { shapeAppliedMs, ...opts }).afterS;
+  if (end > start && finite(limitS)) {
+    if (maxS <= limitS) return { afterS: maxS, minS, maxS, timingUncertain: false, event: hit };
+    if (minS > limitS) return { afterS: minS, minS, maxS, timingUncertain: false, event: hit };
+    return { afterS: "timing-uncertain", minS, maxS, timingUncertain: true, event: hit };
+  }
+  return { afterS: minS, minS, maxS, timingUncertain: false, event: hit };
 }
 
 /**
@@ -356,17 +364,19 @@ export function judgeShaped({
         if (!beforeShape) {
           fbCrit = crit("fallback_within_limit", null, null, "not judged: shaping was never applied");
         } else if (fallback.timingUncertain) {
-          fbCrit = crit(
-            "fallback_within_limit",
-            null,
-            null,
-            `not judged: fallback occurred during shape hook apply (timing-uncertain; hook reported no activation timestamp), expected <= ${limitS} s`,
-          );
+          const detail =
+            finite(fallback.minS) && finite(fallback.maxS) && fallback.minS > 0
+              ? `fallback delay bounded to ${fallback.minS}..${fallback.maxS} s (timing-uncertain; hook reported no activation timestamp)`
+              : "fallback occurred during shape hook apply (timing-uncertain; hook reported no activation timestamp)";
+          fbCrit = crit("fallback_within_limit", null, null, `not judged: ${detail}, expected <= ${limitS} s`);
         } else if (finite(fallback.afterS)) {
+          const lowerS = finite(fallback.minS) ? fallback.minS : fallback.afterS;
+          const upperS = finite(fallback.maxS) ? fallback.maxS : fallback.afterS;
+          const range = upperS > lowerS ? `${lowerS}..${upperS} s` : `${fallback.afterS} s`;
           fbCrit = crit(
             "fallback_within_limit",
-            fallback.afterS >= 0 && fallback.afterS <= limitS,
-            `${fallback.afterS} s (${fallback.event.reason})`,
+            lowerS >= 0 && upperS <= limitS,
+            `${range} (${fallback.event.reason})`,
             `<= ${limitS} s after shape applied`,
           );
         } else {
@@ -606,6 +616,7 @@ export default {
         hookStartMs: shapeHookStartMs,
         hookEndMs: shapeHookEndMs,
         hookReported: shapeAppliedReported,
+        limitS: params.expect_fallback === true ? params.fallback_within_s : null,
       });
       result = {
         criteria: judgeShaped({
@@ -646,6 +657,12 @@ export default {
     } finally {
       await Promise.allSettled(pending);
     }
-    return { ...result, ...verdict(result) };
+    return {
+      ...result,
+      ...verdict({
+        ...result,
+        required: params.expect_fallback === true ? ["fallback_within_limit"] : [],
+      }),
+    };
   },
 };

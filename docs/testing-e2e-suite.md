@@ -151,6 +151,15 @@ make e2e-run TARGET=... PLAN=... HOOKS=<dir>        # or QUASAR_E2E_HOOKS=<dir>
   `QUASAR_E2E_PASSWORD`, `QUASAR_E2E_CRED_FILE`), plus `QUASAR_E2E_SCENARIO` (the scenario directory name),
   `QUASAR_E2E_SESSION` (only once a session was launched), `QUASAR_E2E_TRANSPORT` and `QUASAR_E2E_PHASE`.
   `clear` must be safe to run when `apply` did nothing or only half of it.
+- **Activation timestamp (optional).** A `shape:<level>` hook whose `apply` takes measurable time (such as
+  an SSH hop or remote qdisc install) can print `applied_at_ms=<unix-ms>` (or a JSON line
+  `{"applied_at_ms": <unix-ms>}`) on stdout using the **runner's** wall clock (`Date.now()` / `date +%s%3N`)
+  when shaping actually took effect. When the timestamp falls inside `[hook start, hook finish]`,
+  `stream-shaped` measures `fallback_after_shape_s` from it and tags the `shape-applied` timeline step with
+  `source: "hook"`. Without it, `stream-shaped` bounds an unannotated hook's fallback delay between hook
+  start and hook finish: a fallback row passes only when the event is known to follow hook finish and its
+  upper bound (`event - hook start`) meets `fallback_within_s`; inconclusive cases stay
+  `"timing-uncertain"` and the scenario does not pass.
 - **Timeline.** Each run is a `hook` row: hook, phase, exit code, `timed_out`, milliseconds, and the first
   2000 characters of its output, redacted like everything the bundle holds.
 - **Cleared on every exit path.** The scenario asks for `apply` when it needs the fault, so it can be
