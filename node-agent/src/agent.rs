@@ -4648,6 +4648,10 @@ impl SessionManager {
                                 // The runtime it was to adopt shares its managed home: it
                                 // must be gone before this session's container starts.
                                 if let Some(after) = after {
+                                    // Committed to this build: `starting` now, not after the
+                                    // old runtime's teardown, which can outlast a client's
+                                    // attach grace (#1782). Nothing is built until it is gone.
+                                    let _ = evt_tx2.try_send((panic_sid.clone(), SessionEvent::Starting));
                                     let deadline = Instant::now() + ADOPT_RELEASE_WAIT;
                                     while !after.load(Ordering::Relaxed) {
                                         let event = if stop.load(Ordering::Relaxed) {
@@ -12789,6 +12793,100 @@ mod tests {
             exited.load(Ordering::Relaxed),
             "built once the old runtime was gone"
         );
+    }
+
+    // #1782: `starting` at the decline, the build only once the old runtime is gone.
+    #[test]
+    fn a_declined_adoption_reports_starting_before_the_old_runtime_exits() {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let runner: RunnerFn = Arc::new(
+            move |sid,
+                  _cfg,
+                  _evt,
+                  _diag,
+                  stop,
+                  _sig,
+                  _swap,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt| {
+                let _ = started_tx.send(sid.clone());
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // A slow teardown: Steam using its whole stop window, held up to 20 s.
+                if sid == "k1" {
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(20));
+                }
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let start =
+            |mgr: &mut SessionManager, id: &str, cfg: SessionConfig, adopt: Option<&str>| {
+                mgr.pending.insert(
+                    id.to_string(),
+                    PendingAssignment {
+                        cfg,
+                        assigned_at: Instant::now(),
+                        preparation: None,
+                        gpu_index: 0,
+                        adopt: adopt.map(str::to_string),
+                    },
+                );
+                let reply = mgr.handle_control(
+                    ControlMsg::SessionStart {
+                        id: format!("start-{id}"),
+                        session_id: id.to_string(),
+                    },
+                    &evt_tx,
+                    &diagnostic_sender(),
+                );
+                assert!(acked(reply));
+            };
+        start(
+            &mut mgr,
+            "k1",
+            steam_cfg(SessionKind::Parked, "-silent", (1280, 720)),
+            None,
+        );
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "k1");
+        mgr.on_event("k1", SessionEvent::Running);
+        mgr.running["k1"].metrics.set_launch_helper_connected();
+        let exited = mgr.running["k1"].exited.clone();
+        // Larger than the park: declined.
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        start(&mut mgr, "p1", cfg, Some("k1"));
+        assert!(mgr.running["k1"].stop.load(Ordering::Relaxed));
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match evt_rx.try_recv() {
+                Ok((sid, SessionEvent::Starting)) if sid == "p1" => break,
+                Ok(_) => {}
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => panic!("no starting for p1 while the old runtime was exiting"),
+            }
+        }
+        assert!(
+            !exited.load(Ordering::Relaxed),
+            "the old runtime is still exiting"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            started.try_recv().is_err(),
+            "nothing is built while the old runtime is still exiting"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), "p1");
+        assert!(exited.load(Ordering::Relaxed));
     }
 
     #[test]
