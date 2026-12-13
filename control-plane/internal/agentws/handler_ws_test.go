@@ -18,10 +18,13 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func websocketTestServer(t *testing.T) (*httptest.Server, string) {
+func websocketTestServer(t *testing.T, opts ...func(*Handler)) (*httptest.Server, string) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := NewHandler(nil, log, nil, nil, nil, nil, nil)
+	for _, o := range opts {
+		o(h)
+	}
 	// #401/#406: a Handler owns two drain goroutines. Without Close every test
 	// that builds one leaks them for the life of the test binary, which is what
 	// the package's goleak ignores were papering over.
@@ -49,10 +52,9 @@ func TestAgentRejectsBinaryRegister(t *testing.T) {
 	}
 }
 
-// #627: a peer that upgrades and never sends register holds an admission slot
-// until the server drops it, so that hold must be short, not the 15 s capacity window.
-func TestSilentAgentSocketIsDroppedQuickly(t *testing.T) {
-	_, url := websocketTestServer(t)
+// silentHold dials and sends nothing; it returns how long the server held the socket.
+func silentHold(t *testing.T, url string) time.Duration {
+	t.Helper()
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -63,8 +65,23 @@ func TestSilentAgentSocketIsDroppedQuickly(t *testing.T) {
 	if _, _, err := conn.ReadMessage(); err == nil {
 		t.Fatal("a silent peer was sent a message instead of being dropped")
 	}
-	if held := time.Since(start); held > 13*time.Second {
-		t.Fatalf("silent peer held its slot for %s, want under 13s", held)
+	return time.Since(start)
+}
+
+// #627, #674: a peer that upgrades and never sends register holds an admission slot
+// until the server drops it, so that hold is the 5 s register window.
+func TestSilentAgentSocketIsDroppedQuickly(t *testing.T) {
+	_, url := websocketTestServer(t)
+	if held := silentHold(t, url); held < 4*time.Second || held > 7*time.Second {
+		t.Fatalf("silent peer held its slot for %s, want about 5s", held)
+	}
+}
+
+// #674: an install with a pre-0.5.0 agent raises the window; the raise is honoured.
+func TestRaisedRegisterWindowIsHonoured(t *testing.T) {
+	_, url := websocketTestServer(t, func(h *Handler) { h.WithRegisterTimeout(7 * time.Second) })
+	if held := silentHold(t, url); held < 6500*time.Millisecond || held > 9*time.Second {
+		t.Fatalf("silent peer held its slot for %s, want about 7s", held)
 	}
 }
 
