@@ -9,10 +9,11 @@
         "transport": "webtransport",
         "codec": "h264",
         "profile": "1080p60",
-        "hold_s": 255,
+        "hold_s": 270,
         "shape": "m5",
         "shape_at_s": 30,
-        "shape_for_s": 195
+        "shape_for_s": 210,
+        "verdict": "keyed"
       }
     },
     {
@@ -23,10 +24,11 @@
         "transport": "webtransport",
         "codec": "h264",
         "profile": "1080p60",
-        "hold_s": 255,
+        "hold_s": 270,
         "shape": "m2",
         "shape_at_s": 30,
-        "shape_for_s": 195
+        "shape_for_s": 210,
+        "verdict": "keyed"
       }
     },
     {
@@ -40,7 +42,8 @@
         "hold_s": 255,
         "shape": "tighten",
         "shape_at_s": 30,
-        "shape_for_s": 195
+        "shape_for_s": 195,
+        "verdict": "keyed"
       }
     },
     {
@@ -54,7 +57,8 @@
         "hold_s": 255,
         "shape": "sh4",
         "shape_at_s": 30,
-        "shape_for_s": 195
+        "shape_for_s": 195,
+        "verdict": "keyed"
       }
     }
   ]

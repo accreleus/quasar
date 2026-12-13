@@ -10,7 +10,8 @@ import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
-export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s"];
+export const DEFAULT_ONSET_S = 15;
+export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s", "verdict", "onset_s"];
 
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
@@ -94,7 +95,7 @@ export function hooks(p) {
 
 /** Why `p` cannot be run, or null. */
 export function check(p) {
-  const { shape, shape_at_s, shape_for_s, ...rest } = p;
+  const { shape, shape_at_s, shape_for_s, verdict: mode, onset_s, ...rest } = p;
   if (typeof shape !== "string" || !SHAPE_LEVEL.test(shape)) {
     return `shape must be a level matching ${SHAPE_LEVEL} (e.g. c2), got ${shown(shape)}`;
   }
@@ -103,6 +104,12 @@ export function check(p) {
   }
   if (!finite(shape_for_s) || shape_for_s <= 0) {
     return `shape_for_s must be a positive finite number of seconds, got ${shown(shape_for_s)}`;
+  }
+  if (mode !== undefined && mode !== "keyed") {
+    return `verdict must be "keyed" when set, got ${shown(mode)}`;
+  }
+  if (onset_s !== undefined && (!finite(onset_s) || onset_s <= 0 || onset_s >= shape_for_s)) {
+    return `onset_s must be a positive finite number of seconds less than shape_for_s (${shape_for_s}), got ${shown(onset_s)}`;
   }
   const base = holdCheck(rest);
   if (base) return base;
@@ -120,10 +127,11 @@ function median(values) {
 }
 
 /**
- * Summarises the deciding cumulative deltas and per-second medians over the three shaping phases
- * (`pre`, `impaired`, `post`) on the browser clock. Absent keys or empty phases stay `null`, never 0.
+ * Summarises the deciding cumulative deltas and per-second medians over the shaping phases
+ * (`pre`, `impaired`, `impaired_onset`, `impaired_settled`, `post`) on the browser clock.
+ * Absent keys or empty phases stay `null`, never 0.
  */
-export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrameMs = null, shapeAppliedMs = null, shapeClearedMs = null, holdEndMs = null }) {
+export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrameMs = null, shapeAppliedMs = null, shapeClearedMs = null, holdEndMs = null, onsetS = DEFAULT_ONSET_S }) {
   const points = [];
   for (const row of statsRows) {
     if (row && finite(row.ts_unix_ms) && row.metrics && typeof row.metrics === "object") {
@@ -137,9 +145,19 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
   }
   points.sort((a, b) => a.ts - b.ts);
 
+  const onsetMs = finite(onsetS) && onsetS > 0 ? onsetS * 1000 : DEFAULT_ONSET_S * 1000;
+  const onsetEnd =
+    finite(shapeAppliedMs) && finite(shapeClearedMs)
+      ? Math.min(shapeAppliedMs + onsetMs, shapeClearedMs)
+      : null;
+  const settledStart =
+    finite(onsetEnd) && finite(shapeClearedMs) && onsetEnd < shapeClearedMs ? onsetEnd : null;
+
   const phases = [
     ["pre", firstFrameMs, shapeAppliedMs, false],
     ["impaired", shapeAppliedMs, shapeClearedMs, false],
+    ["impaired_onset", shapeAppliedMs, onsetEnd, false],
+    ["impaired_settled", settledStart, shapeClearedMs, false],
     ["post", shapeClearedMs, holdEndMs, true],
   ];
 
@@ -224,6 +242,49 @@ export function fallbackAfterShapeS(events, sid, shapeAppliedMs) {
     .filter((e) => e && e.session === want && finite(e.ts_unix_ms) && e.ts_unix_ms >= shapeAppliedMs)
     .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms)[0];
   return hit ? (hit.ts_unix_ms - shapeAppliedMs) / 1000 : null;
+}
+
+/**
+ * Deciding criteria for `verdict: "keyed"` (#1287, #1694): a keyed run never passes without
+ * settled WebTransport audio evidence (zero underruns/min, recorded buffer depth, audio arrival
+ * p99) and verified host-half evidence (effective encoder, abr_mode=smooth, keyed pacing mode,
+ * ABR writes, and encoder-forced keyframes). Client-only runs and missing wire fields withhold
+ * a pass rather than passing silently.
+ */
+export function judgeKeyed({ windows, params }) {
+  if (params?.verdict !== "keyed") return [];
+  const settled = windows?.impaired_settled ?? null;
+  const underrunsDelta = settled?.deltas?.wt_audio_underruns ?? null;
+  const underrunsPerMin = settled?.rates?.wt_audio_underruns_per_min ?? null;
+  const bufferMs = settled?.medians?.wt_audio_buffer_ms ?? null;
+  const arrivalP99Ms = settled?.medians?.wt_audio_arrival_p99_ms ?? null;
+  const hasAudio = underrunsDelta !== null && bufferMs !== null;
+  return [
+    {
+      id: "keyed_audio_evidence",
+      pass: hasAudio,
+      observed: { wt_audio_underruns: underrunsDelta, wt_audio_buffer_ms: bufferMs },
+      expected: "settled wt_audio_underruns and wt_audio_buffer_ms recorded",
+    },
+    {
+      id: "keyed_audio_underruns_settled",
+      pass: underrunsPerMin !== null && underrunsPerMin === 0,
+      observed: underrunsPerMin,
+      expected: "0 / min in impaired_settled",
+    },
+    {
+      id: "keyed_audio_arrival_p99",
+      pass: false,
+      observed: arrivalP99Ms,
+      expected: "wt_audio_arrival_p99_ms recorded and within limit in impaired_settled (#1287)",
+    },
+    {
+      id: "keyed_host_evidence",
+      pass: false,
+      observed: "client half only",
+      expected: "host half verified (effective encoder, abr_mode=smooth, keyed pacing mode, ABR writes, encoder-forced keyframes; #1287)",
+    },
+  ];
 }
 
 export default {
@@ -390,18 +451,23 @@ export default {
       if (row.app_id !== undefined && row.app_id !== app.id) throw new Error("the launched session is for another app than the one asked for");
       rec.json("session.json", { session: row });
       const known = [...windows].reverse().find((w) => w?.offset_unknown === false && finite(w.offset_ms));
+      const windowSummary = summarizeWindows({
+        statsRows,
+        benchWindows: windows,
+        firstFrameMs: firstFrameBrowserMs,
+        shapeAppliedMs,
+        shapeClearedMs,
+        holdEndMs: holdEndBrowserMs,
+        onsetS: params.onset_s ?? DEFAULT_ONSET_S,
+      });
       result = {
-        criteria: judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
+        criteria: [
+          ...judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
+          ...judgeKeyed({ windows: windowSummary, params }),
+        ],
         clock_offset_ms: known ? known.offset_ms : null,
         fallback_after_shape_s: fallbackAfterShapeS(postedFallbacks, sid, shapeAppliedMs),
-        windows: summarizeWindows({
-          statsRows,
-          benchWindows: windows,
-          firstFrameMs: firstFrameBrowserMs,
-          shapeAppliedMs,
-          shapeClearedMs,
-          holdEndMs: holdEndBrowserMs,
-        }),
+        windows: windowSummary,
       };
       if (TERMINAL.includes(row.state)) result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };
       rec.step("hold-done");

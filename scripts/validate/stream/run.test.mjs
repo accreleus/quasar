@@ -3252,22 +3252,28 @@ test("plans/reorder.json loads with reorder5/reorder10/reorder20 WT entries and 
   assert.equal(noFb.sc().fallback_after_shape_s, null);
 });
 
-test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped records WT audio underruns/buffer and keyframe sums (#1286)", async () => {
+test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and keyed verdict withholds pass on underruns or missing evidence (#1286, #1287)", async () => {
   const plan = loadPlan("keyed");
   assert.equal(plan.name, "keyed");
   assert.equal(plan.scenarios.length, 4);
   assert.deepEqual(
     plan.scenarios.map((e) => e.params),
-    ["m5", "m2", "tighten", "sh4"].map((shape) => ({
+    [
+      ["m5", 270, 210],
+      ["m2", 270, 210],
+      ["tighten", 255, 195],
+      ["sh4", 255, 195],
+    ].map(([shape, hold_s, shape_for_s]) => ({
       app: "Steam",
       expect_marker: false,
       transport: "webtransport",
       codec: "h264",
       profile: "1080p60",
-      hold_s: 255,
+      hold_s,
       shape,
       shape_at_s: 30,
-      shape_for_s: 195,
+      shape_for_s,
+      verdict: "keyed",
     })),
   );
   for (const e of plan.scenarios) {
@@ -3275,9 +3281,9 @@ test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped rec
     assert.equal(checkShaped(e.params), null);
     assert.deepEqual(shapedHooks(e.params), [`shape:${e.params.shape}`]);
   }
+  assert.match(checkShaped({ ...plan.scenarios[0].params, verdict: "bogus" }), /verdict must be "keyed"/);
+  assert.match(checkShaped({ ...plan.scenarios[0].params, onset_s: 210 }), /onset_s must be/);
 
-  // Run stream-shaped with WT audio metrics (cumulative underruns, 1s min buffer, 1s sum keyframe requests).
-  const hooksDir = mkHooks("", ["shape-m5"]);
   const holdS = 60;
   const shapeAtS = 15;
   const shapeForS = 30;
@@ -3291,7 +3297,11 @@ test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped rec
     offset_ms: 0,
     offset_unknown: false,
   }));
-  const w = world({
+
+  // 1. High-underrun fixture (6 underruns over 30 s impaired = 12/min overall, 4 over 15 s settled = 16/min):
+  //    keyed verdict MUST withhold a pass rather than passing silently.
+  const hooksDir = mkHooks("", ["shape-m5"]);
+  const highUnderrunWorld = world({
     wins: shapedWins,
     session: { transport: "webtransport" },
     onPlay: (worldState) => {
@@ -3320,7 +3330,7 @@ test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped rec
       });
     },
   });
-  const entry = {
+  const keyedEntry = {
     scenario: "stream-shaped",
     params: {
       expect_marker: false,
@@ -3331,19 +3341,31 @@ test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped rec
       shape: "m5",
       shape_at_s: shapeAtS,
       shape_for_s: shapeForS,
+      verdict: "keyed",
     },
   };
-  const r = await runReal(w, entry, { hooksDir });
+  const r = await runReal(highUnderrunWorld, keyedEntry, { hooksDir });
   assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
   const sc = r.sc();
-  assert.equal(sc.status, "pass");
+  assert.equal(sc.status, "fail", "12 underruns/min keyed fixture must withhold a pass");
+  const byId = Object.fromEntries(sc.criteria.map((c) => [c.id, c]));
+  assert.equal(byId.keyed_audio_evidence?.pass, true);
+  assert.equal(byId.keyed_audio_underruns_settled?.pass, false);
+  assert.equal(byId.keyed_audio_underruns_settled?.observed, 16);
+  assert.equal(byId.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(byId.keyed_host_evidence?.pass, false);
+
   assert.equal(sc.windows.pre.deltas.wt_audio_underruns, 0);
   assert.equal(sc.windows.pre.rates.wt_audio_underruns_per_min, 0);
   assert.equal(sc.windows.pre.medians.wt_audio_buffer_ms, 48);
   assert.equal(sc.windows.pre.sums.wt_keyframe_requests, 0);
   assert.equal(sc.windows.impaired.deltas.wt_audio_underruns, 6);
-  // 6 underruns over a 30 s impaired window = 12 / min.
+  // 6 underruns over a 30 s impaired window = 12 / min; split into 15 s onset (+2 = 8/min) and 15 s settled (+4 = 16/min).
   assert.equal(sc.windows.impaired.rates.wt_audio_underruns_per_min, 12);
+  assert.equal(sc.windows.impaired_onset.deltas.wt_audio_underruns, 2);
+  assert.equal(sc.windows.impaired_onset.rates.wt_audio_underruns_per_min, 8);
+  assert.equal(sc.windows.impaired_settled.deltas.wt_audio_underruns, 4);
+  assert.equal(sc.windows.impaired_settled.rates.wt_audio_underruns_per_min, 16);
   assert.equal(sc.windows.impaired.medians.wt_audio_buffer_ms, 22);
   assert.equal(sc.windows.impaired.sums.wt_keyframe_requests, 4);
   assert.equal(sc.windows.post.deltas.wt_audio_underruns, 0);
@@ -3356,10 +3378,40 @@ test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped rec
     assert.ok(metricKeys.has(k), `metrics.jsonl missing ${k}`);
   }
 
+  // 2. Missing-evidence fixture (no wt_audio_* stats posted): keyed verdict MUST withhold a pass.
+  const missingWorld = world({
+    wins: shapedWins,
+    session: { transport: "webtransport" },
+    onPlay: (worldState) => {
+      const samples = Array.from({ length: holdS }, (_, i) => ({
+        ts_unix_ms: T0 + i * 1000 + 500,
+        metrics: { present_interval_sd_ms: 1.5, present_interval_p95_ms: 17.0, is_hidden: 0, freeze_count: 0 },
+      }));
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples }),
+      });
+    },
+  });
+  const missingRun = await runReal(missingWorld, keyedEntry, { hooksDir });
+  assert.deepEqual(missingRun.result.errors, [], `bundle errors: ${missingRun.result.errors}`);
+  const missingSc = missingRun.sc();
+  assert.equal(missingSc.status, "fail", "missing-evidence keyed fixture must withhold a pass");
+  const missingById = Object.fromEntries(missingSc.criteria.map((c) => [c.id, c]));
+  assert.equal(missingById.keyed_audio_evidence?.pass, false);
+  assert.equal(missingById.keyed_audio_underruns_settled?.pass, false);
+  assert.equal(missingById.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(missingById.keyed_host_evidence?.pass, false);
+  assert.equal(missingSc.windows.impaired_settled.deltas.wt_audio_underruns, null);
+  assert.equal(missingSc.windows.impaired_settled.medians.wt_audio_buffer_ms, null);
+
   // Absent WT audio/keyframe fields stay null, never 0.
   const empty = summarizeWindows({});
   assert.equal(empty.impaired.deltas.wt_audio_underruns, null);
   assert.equal(empty.impaired.rates.wt_audio_underruns_per_min, null);
   assert.equal(empty.impaired.medians.wt_audio_buffer_ms, null);
   assert.equal(empty.impaired.sums.wt_keyframe_requests, null);
+  assert.equal(empty.impaired_onset.deltas.wt_audio_underruns, null);
+  assert.equal(empty.impaired_settled.deltas.wt_audio_underruns, null);
 });
