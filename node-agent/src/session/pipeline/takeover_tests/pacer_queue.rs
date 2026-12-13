@@ -456,6 +456,8 @@ fn run(arm: &Arm) -> Run<'_> {
     let metrics = Arc::new(SessionMetrics::new("smooth", arm.fps));
     let (tx, _trace) = mpsc::channel(16);
     let trace = DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+    let expected_pacer = crate::session::settings::parse_webrtc_pacer(arm.pacer);
+    cfg.webrtc_pacer = expected_pacer;
     abr_glue::enable_abr(
         &webrtc,
         &encoder,
@@ -471,12 +473,30 @@ fn run(arm: &Arm) -> Run<'_> {
             &[&None::<gstreamer_webrtc::WebRTCDTLSTransport>],
         )
         .expect("enable_abr hands webrtcbin an rtpgccbwe");
-    if let Some(spec) = arm.pacer {
-        abr_glue::apply_webrtc_pacer(
-            &bwe,
-            crate::session::settings::parse_webrtc_pacer(Some(spec)),
-        );
-    }
+    assert_eq!(
+        bwe.property::<f64>("pacing-factor"),
+        expected_pacer.pacing_factor,
+        "arm {}: request-aux-sender did not apply pacing-factor",
+        arm.name
+    );
+    assert_eq!(
+        bwe.property::<i32>("max-carry-ticks"),
+        expected_pacer.max_carry_ticks,
+        "arm {}: request-aux-sender did not apply max-carry-ticks",
+        arm.name
+    );
+    assert_eq!(
+        bwe.property::<u32>("max-queue-ms"),
+        expected_pacer.max_queue_ms,
+        "arm {}: request-aux-sender did not apply max-queue-ms",
+        arm.name
+    );
+    assert_eq!(
+        bwe.property::<bool>("rtx-lead"),
+        expected_pacer.rtx_lead,
+        "arm {}: request-aux-sender did not apply rtx-lead",
+        arm.name
+    );
     if arm.est_kbps != KBPS {
         bwe.set_property("estimated-bitrate", arm.est_kbps * 1000);
     }
@@ -1063,4 +1083,225 @@ fn estimate_cut_under_loss_compares_pacer_presets() {
         default_span_p95 > 12.0,
         "default (max-queue-ms=30) should exceed 12.0 ms p95 frame span under cut, got {default_span_p95:.2} ms"
     );
+}
+
+/// Production `request-aux-sender` callback in `enable_abr` applies every `QUASAR_WEBRTC_PACER`
+/// property with no second write; removing the call or any single property write fails here.
+#[test]
+fn request_aux_sender_applies_all_four_pacer_properties() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut cfg = host_cfg(false);
+    cfg.stream.bitrate_kbps = KBPS;
+    cfg.stream.fps = 60;
+    let want = crate::session::settings::parse_webrtc_pacer(Some(
+        "pacing-factor=1.5,max-carry-ticks=4,max-queue-ms=10,rtx-lead=false",
+    ));
+    cfg.webrtc_pacer = want;
+
+    let webrtc = gst::ElementFactory::make("webrtcbin").build().unwrap();
+    let encoder = gst::ElementFactory::make("openh264enc").build().unwrap();
+    encoder.set_property("bitrate", KBPS * 1000);
+    let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+    let (tx, _trace) = mpsc::channel(16);
+    let trace = DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+    abr_glue::enable_abr(
+        &webrtc,
+        &encoder,
+        &cfg,
+        metrics.clone(),
+        trace,
+        "pacer-props".into(),
+        None,
+    );
+    let bwe = webrtc
+        .emit_by_name::<Option<gst::Element>>(
+            "request-aux-sender",
+            &[&None::<gstreamer_webrtc::WebRTCDTLSTransport>],
+        )
+        .expect("enable_abr hands webrtcbin an rtpgccbwe");
+
+    assert_eq!(bwe.property::<f64>("pacing-factor"), 1.5);
+    assert_eq!(bwe.property::<i32>("max-carry-ticks"), 4);
+    assert_eq!(bwe.property::<u32>("max-queue-ms"), 10);
+    assert!(!bwe.property::<bool>("rtx-lead"));
+    metrics.clear_hooks();
+}
+
+/// `pacing_factor * estimated_bitrate` must truncate (not round to nearest) so the default 1.25x
+/// is byte-identical to integration's `estimated_bitrate * 5 / 4`: at 3_500_002 bps truncation
+/// yields 4_375_002 bps (rounding yields 4_375_003 bps). With `max-queue-ms=8000` the leak
+/// threshold is exactly `pacing_bitrate` bytes (35_000_016 bits vs 35_000_024 bits).
+#[test]
+fn pacing_bitrate_truncates_instead_of_rounding() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let bwe = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    bwe.set_property("estimated-bitrate", 3_500_002u32);
+    bwe.set_property("pacing-factor", 1.25f64);
+    bwe.set_property("max-carry-ticks", 0i32);
+    bwe.set_property("max-queue-ms", 8_000u32);
+
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    let sink = gst::Pad::builder(gst::PadDirection::Sink)
+        .chain_function(move |_, _, buffer| {
+            let _ = tx.send(buffer.size());
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&bwe.static_pad("sink").unwrap()).unwrap();
+    bwe.static_pad("src").unwrap().link(&sink).unwrap();
+    sink.set_active(true).unwrap();
+    src.set_active(true).unwrap();
+    bwe.set_state(gst::State::Playing).unwrap();
+    src.push_event(gst::event::StreamStart::new("trunc"));
+    src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-rtp",
+    )));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+
+    // Prime ~900 ms of negative budget debt (500_000 B = 4_000_000 bits at 4.375 Mbit/s).
+    src.push(gst::Buffer::with_size(500_000).unwrap()).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("priming buffer should leave on first tick"),
+        500_000
+    );
+
+    // Push exactly 4_375_002 B (35_000_016 bits == truncated maximum_remaining_bits): must NOT leak.
+    for size in [1_000_000usize, 1_000_000, 1_000_000, 1_000_000, 375_002] {
+        src.push(gst::Buffer::with_size(size).unwrap()).unwrap();
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "4_375_002 B equals the truncated 8000 ms ceiling and must not leak while in budget debt"
+    );
+
+    // One more byte reaches 4_375_003 B (35_000_024 bits): strictly over 4_375_002 (truncation ->
+    // leaks on the next 5 ms tick), but equal to 4_375_003 (rounding -> would NOT leak for ~800 ms).
+    src.push(gst::Buffer::with_size(1).unwrap()).unwrap();
+    let leaked = rx.recv_timeout(Duration::from_millis(150));
+
+    bwe.set_state(gst::State::Null).unwrap();
+    src.set_active(false).unwrap();
+    sink.set_active(false).unwrap();
+
+    assert!(
+        leaked.is_ok(),
+        "4_375_003 B must leak immediately under truncated pacing_bitrate=4_375_002 (rounding to 4_375_003 would hold it)"
+    );
+}
+
+/// `rtx-lead` is startup-only (`MUTABLE_READY`, not `MUTABLE_PLAYING`): mutable before streaming,
+/// refused (keeps value) once `Playing`, so queued repairs cannot strand behind media.
+#[test]
+fn rtx_lead_is_startup_only_and_refuses_live_change() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+
+    let bwe = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    let pspec = bwe
+        .find_property("rtx-lead")
+        .expect("rtpgccbwe exposes rtx-lead");
+    let flags = pspec.flags();
+    assert!(
+        flags.contains(gst::PARAM_FLAG_MUTABLE_READY),
+        "rtx-lead must be MUTABLE_READY, got {flags:?}"
+    );
+    assert!(
+        !flags.contains(gst::PARAM_FLAG_MUTABLE_PLAYING),
+        "rtx-lead must not be MUTABLE_PLAYING, got {flags:?}"
+    );
+
+    // Before Playing (Null/Ready), rtx-lead can be changed freely.
+    assert!(bwe.property::<bool>("rtx-lead"));
+    bwe.set_property("rtx-lead", false);
+    assert!(!bwe.property::<bool>("rtx-lead"));
+    bwe.set_property("rtx-lead", true);
+    assert!(bwe.property::<bool>("rtx-lead"));
+
+    bwe.set_property("estimated-bitrate", 2_000_000u32);
+    bwe.set_property("max-queue-ms", 200u32);
+    let out = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let into = out.clone();
+    let sink = gst::Pad::builder(gst::PadDirection::Sink)
+        .chain_function(move |_, _, buffer| {
+            // SAFETY: reads plain mini_object flags field.
+            let raw_flags = unsafe { (*buffer.as_ptr()).mini_object.flags };
+            let is_rtx = raw_flags & gstreamer_rtp::RTPBufferFlags::RETRANSMISSION.bits() != 0;
+            into.lock().unwrap().push(is_rtx);
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&bwe.static_pad("sink").unwrap()).unwrap();
+    bwe.static_pad("src").unwrap().link(&sink).unwrap();
+    sink.set_active(true).unwrap();
+    src.set_active(true).unwrap();
+    bwe.set_state(gst::State::Playing).unwrap();
+    src.push_event(gst::event::StreamStart::new("rtx-startup"));
+    src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-rtp",
+    )));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Attempt live toggle true -> false while Playing: must be refused and stay true.
+    bwe.set_property("rtx-lead", false);
+    assert!(
+        bwe.property::<bool>("rtx-lead"),
+        "rtx-lead change true -> false while Playing must be refused"
+    );
+
+    // Queue 25 media packets followed by 1 RTX packet; RTX must still lead queued media.
+    for _ in 0..25 {
+        src.push(gst::Buffer::with_size(1100).unwrap()).unwrap();
+    }
+    let mut rtx_buf = gst::Buffer::with_size(1100).unwrap();
+    rtx_buf
+        .get_mut()
+        .unwrap()
+        .set_flags(gst::BufferFlags::from_bits_retain(
+            gstreamer_rtp::RTPBufferFlags::RETRANSMISSION.bits(),
+        ));
+    src.push(rtx_buf).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    bwe.set_state(gst::State::Null).unwrap();
+    src.set_active(false).unwrap();
+    sink.set_active(false).unwrap();
+
+    let order = std::mem::take(&mut *out.lock().unwrap());
+    let rtx_pos = order
+        .iter()
+        .position(|&is_rtx| is_rtx)
+        .expect("RTX buffer must leave");
+    assert!(
+        rtx_pos < order.len() - 1,
+        "after refused live toggle, RTX must still lead queued media (left at {rtx_pos} of {})",
+        order.len()
+    );
+
+    // Opposite direction: set false before Playing, then attempt false -> true while Playing.
+    let bwe2 = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    bwe2.set_property("rtx-lead", false);
+    assert!(!bwe2.property::<bool>("rtx-lead"));
+    bwe2.set_state(gst::State::Playing).unwrap();
+    bwe2.set_property("rtx-lead", true);
+    assert!(
+        !bwe2.property::<bool>("rtx-lead"),
+        "rtx-lead change false -> true while Playing must be refused"
+    );
+    bwe2.set_state(gst::State::Null).unwrap();
 }

@@ -1520,6 +1520,11 @@ mod tests {
     #[test]
     fn the_non_reference_p_knob_is_an_agent_variable() {
         assert!(is_agent_variable("QUASAR_NON_REF_P"));
+    }
+
+    /// #1755: `reconfigure` accepts `QUASAR_WEBRTC_PACER` as an agent variable.
+    #[test]
+    fn the_webrtc_pacer_knob_is_an_agent_variable() {
         assert!(is_agent_variable("QUASAR_WEBRTC_PACER"));
     }
 

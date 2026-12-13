@@ -41,7 +41,7 @@ RTP bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
    - `pacing-factor` (double, default `1.25`, range `0.5..=10.0`): multiplier on `estimated-bitrate`
    - `max-carry-ticks` (int, default `1`, range `-1..=i32::MAX`; `-1` = unbounded upstream carry)
    - `max-queue-ms` (uint, default `30`, range `0..=10000`): leaky-bucket queue ceiling (`maximum_remaining_bits`)
-   - `rtx-lead` (boolean, default `true`): separate RTX FIFO ahead of queued media
+   - `rtx-lead` (boolean, default `true`, startup-only / `mutable_ready`): separate RTX FIFO ahead of queued media
 
 Drain the leaky bucket at `pacing-factor * estimated_bitrate` (default `1.25`, cf. libwebrtc
 `PacingController`'s pacing factor) at all bitrates while keeping BWE's `estimated_bitrate`
@@ -59,11 +59,11 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +const DEFAULT_MAX_CARRY_TICKS: i32 = 1;
 +const DEFAULT_MAX_QUEUE_MS: u32 = 30;
 +const DEFAULT_RTX_LEAD: bool = true;
- 
+
  static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
      gst::DebugCategory::new(
 @@ -747,6 +751,18 @@ struct State {
- 
+
      // Implemented like a leaky bucket
      buffers: VecDeque<gst::Buffer>,
 +    // Retransmissions (rtprtxsend flags them), oldest first. They leave ahead of `buffers`
@@ -80,7 +80,7 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +    rtx_lead: bool,
      // Number of bits remaining from previous burst
      budget_offset: i64,
- 
+
 @@ -770,6 +786,12 @@ impl Default for State {
              estimator,
              detector: Detector::new(estimator),
@@ -97,7 +97,7 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 @@ -780,30 +802,68 @@ impl Default for State {
      }
  }
- 
+
 +fn is_rtx(buffer: &gst::BufferRef) -> bool {
 +    // `BufferRef::flags()` truncates to the flags it names, which drops this RTP one.
 +    // SAFETY: reads a plain field of a buffer we hold a reference to.
@@ -116,7 +116,7 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +        // quantization drain within one frame at every bitrate while leaving BWE's
 +        // estimated_bitrate and max_bitrate untouched.
 +        let pacing_bitrate = ((self.estimated_bitrate as f64) * self.pacing_factor)
-+            .round()
++            .trunc()
 +            .max(1.0) as i64;
 +        let tick_budget = (BURST_TIME.whole_nanoseconds() as i64)
              .mul_div_round(
@@ -145,10 +145,10 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +            .sum::<f64>()
 +            * 8.;
          let total_size = remaining;
- 
+
          let mut list_size = 0;
          let mut list = BufferList::new();
- 
+
 -        // Leak the bucket so it can hold at most 30ms of data
 -        let maximum_remaining_bits = 30. * self.estimated_bitrate as f64 / 1000.;
 +        // Leak the bucket so it can hold at most max_queue_ms of data
@@ -170,11 +170,11 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +                self.buffers.pop_back().unwrap()
 +            };
              let n_bits = buf.size() * 8;
- 
+
              leaked = budget <= 0 && remaining > maximum_remaining_bits;
 @@ -827,7 +887,17 @@ impl State {
          );
- 
+
          self.last_push = now;
 -        self.budget_offset = if !leaked { budget } else { 0 };
 +        // Cap positive carry-over credit at max_carry_ticks pacing ticks (BURST_TIME = 5 ms;
@@ -188,7 +188,7 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +        } else {
 +            budget.min(tick_budget.saturating_mul(self.max_carry_ticks as i64))
 +        };
- 
+
          list
      }
 @@ -1198,7 +1268,11 @@ impl ObjectSubclass for BandwidthEstimator {
@@ -201,7 +201,7 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +                        } else {
 +                            state.buffers.push_front(buffer);
 +                        }
- 
+
                          state.flow_return
                      },
 @@ -1341,6 +1415,36 @@ impl ObjectImpl for BandwidthEstimator {
@@ -234,14 +234,14 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +                    .build(),
 +                glib::ParamSpecBoolean::builder("rtx-lead")
 +                    .nick("RTX Lead")
-+                    .blurb("Route retransmissions into a separate FIFO that leads queued media while allowance lasts")
++                    .blurb("Route retransmissions into a separate FIFO that leads queued media while allowance lasts (startup-only)")
 +                    .default_value(DEFAULT_RTX_LEAD)
-+                    .mutable_playing()
++                    .mutable_ready()
 +                    .build(),
              ]
          });
- 
-@@ -1369,6 +1473,22 @@ impl ObjectImpl for BandwidthEstimator {
+
+@@ -1369,6 +1473,37 @@ impl ObjectImpl for BandwidthEstimator {
                  state.estimator = value.get().unwrap();
                  state.detector.estimator_impl = state.estimator.to_impl()
              }
@@ -258,13 +258,28 @@ and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing tic
 +                state.max_queue_ms = value.get::<u32>().expect("type checked upstream");
 +            }
 +            "rtx-lead" => {
++                let new_val = value.get::<bool>().expect("type checked upstream");
++                let current_state = self.obj().current_state();
 +                let mut state = self.state.lock().unwrap();
-+                state.rtx_lead = value.get::<bool>().expect("type checked upstream");
++                if current_state > gst::State::Ready
++                    || state.flow_return.is_ok()
++                    || !state.rtx.is_empty()
++                {
++                    let cur_val = state.rtx_lead;
++                    drop(state);
++                    gst::warning!(
++                        CAT,
++                        imp = self,
++                        "Ignoring rtx-lead change ({cur_val} -> {new_val}) while element is streaming (state {current_state:?})"
++                    );
++                    return;
++                }
++                state.rtx_lead = new_val;
 +            }
              _ => unimplemented!(),
          }
      }
-@@ -1391,6 +1511,22 @@ impl ObjectImpl for BandwidthEstimator {
+@@ -1391,6 +1526,22 @@ impl ObjectImpl for BandwidthEstimator {
                  let state = self.state.lock().unwrap();
                  state.estimator.to_value()
              }

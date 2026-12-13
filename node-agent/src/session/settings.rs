@@ -692,15 +692,23 @@ pub fn parse_webrtc_pacer(raw: Option<&str>) -> WebRtcPacer {
             "QUASAR_WEBRTC_PACER: {detail}"
         );
     };
-    for part in s.split(',') {
+    for (idx, part) in s.split(',').enumerate() {
         let token = part.trim();
         if token.is_empty() {
             warn(format!("{s:?} contains an empty item; ignoring it"));
             continue;
         }
         match token {
-            "default" => cfg = WebRtcPacer::default(),
-            "upstream" => cfg = WebRtcPacer::UPSTREAM,
+            "default" | "upstream" if idx == 0 => {
+                cfg = if token == "upstream" {
+                    WebRtcPacer::UPSTREAM
+                } else {
+                    WebRtcPacer::default()
+                };
+            }
+            "default" | "upstream" => warn(format!(
+                "preset {token:?} must appear first; ignoring it to keep earlier overrides"
+            )),
             _ => match token.split_once('=') {
                 Some((k, v)) => {
                     let (k, v) = (k.trim(), v.trim());
@@ -912,6 +920,27 @@ mod tests {
                 .all(|l| l.contains("webrtc-pacer-unrecognised"))
                 && warn_lines.len() == 6,
             "{warn_lines:?}"
+        );
+
+        let late_preset_lines = crate::test_log::logged(|| {
+            assert_eq!(
+                parse_webrtc_pacer(Some("max-queue-ms=10,upstream")),
+                WebRtcPacer {
+                    max_queue_ms: 10,
+                    ..def
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("upstream,default")),
+                WebRtcPacer::UPSTREAM
+            );
+        });
+        assert!(
+            late_preset_lines
+                .iter()
+                .all(|l| l.contains("webrtc-pacer-unrecognised"))
+                && late_preset_lines.len() == 2,
+            "{late_preset_lines:?}"
         );
     }
 
