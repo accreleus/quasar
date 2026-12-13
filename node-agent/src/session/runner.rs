@@ -1694,6 +1694,11 @@ struct Negotiation {
     offer_version: u64,
     /// The transport's ICE failed (#1781).
     failed: bool,
+    /// Its peer's applied answer declared it reads `transport_failed`.
+    accepts_transport_failed: bool,
+    /// A new offer went out and no answer was handed over since: one that comes now is
+    /// applied, a later one is a duplicate `webrtcbin` drops once back in `stable`.
+    offer_pending: bool,
     /// The PC's newest offer's `offer_seq`, for the session's life: a replacement keeps it.
     offer_seq: u64,
 }
@@ -1706,11 +1711,18 @@ impl Negotiation {
     /// `answer` was handed to the transport. One that names no peer is not what the next
     /// answer is read against: the transport has negotiated with nobody through it. True
     /// when it is the transport's first: a peer the host has just accepted.
-    fn applied(&mut self, answer: String) -> bool {
+    /// `accepts_transport_failed`: what the answer declared, `None` when it declared nothing,
+    /// which leaves the peer's record as it was.
+    fn applied(&mut self, answer: String, accepts_transport_failed: Option<bool>) -> bool {
         if !pipeline::names_a_peer(&answer) {
             return false;
         }
         self.reoffered = false;
+        // Only an applied answer records `accepts` (amendment 111, second erratum).
+        if let Some(accepts) = accepts_transport_failed.filter(|_| self.offer_pending) {
+            self.accepts_transport_failed = accepts;
+        }
+        self.offer_pending = false;
         self.answer.replace(answer).is_none()
     }
 
@@ -1728,6 +1740,7 @@ impl Negotiation {
             self.offer_version = version;
         }
         self.offer_seq += 1;
+        self.offer_pending = true;
         self.restart.offer_sent(sdp, self.offer_seq, now);
         self.offer_seq
     }
@@ -1747,12 +1760,22 @@ impl Negotiation {
         !std::mem::replace(&mut self.failed, true)
     }
 
+    /// Amendment 111: true to send `transport_failed`, once per failed transport and only to
+    /// a peer that declared it.
+    /// shortcut: one report per transport and none before a restart offer; the third erratum's
+    /// per-`attachment_id` report on an applied answer goes here once that erratum merges.
+    fn tell_failed(&mut self, failed_now: bool, wt_carries_media: bool) -> bool {
+        self.newly_failed(failed_now, wt_carries_media) && self.accepts_transport_failed
+    }
+
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
     fn replaced(&mut self) -> Option<String> {
         self.reoffered = false;
         self.restart = RestartGate::default();
         self.offer_version = 0;
         self.failed = false;
+        self.accepts_transport_failed = false;
+        self.offer_pending = false;
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -1972,16 +1995,28 @@ impl SessionTransports {
         })
     }
 
-    /// Note, once per transport, that a transport's ICE failed. The host changes nothing
-    /// else: the transport stays, and so does the session.
-    pub(crate) fn note_failed_transports(&mut self) {
+    /// Note, once per transport, that a transport's ICE failed, and tell a client that declared
+    /// it (amendment 111). The host changes nothing else: the transport stays, and so does the
+    /// session.
+    pub(crate) fn report_failed_transports(&mut self, out_tx: &pipeline::OutTx) {
         for pc in [PcId::Video, PcId::Audio] {
             let (failed, wt) = (self.ice_failed_now(pc), self.wt_carries_media());
-            if self.negotiation[pc as usize].newly_failed(failed, wt) {
+            let negotiation = &mut self.negotiation[pc as usize];
+            let was_failed = negotiation.failed;
+            let tell = negotiation.tell_failed(failed, wt);
+            if negotiation.failed && !was_failed {
                 tracing::warn!(
                     token = "transport-ice-failed",
-                    "{pc} PC: the transport's ICE failed"
+                    "{pc} PC: the transport's ICE failed; the client {}",
+                    if tell {
+                        "is told (transport_failed)"
+                    } else {
+                        "did not declare transport_failed and is told nothing"
+                    }
                 );
+            }
+            if tell {
+                let _ = out_tx.send(SignalMsg::ice_failed(pc));
             }
         }
     }
@@ -2239,9 +2274,15 @@ impl SessionTransports {
                 }
             }
         }
-        let answer = match &msg {
-            SignalMsg::Answer { sdp, .. } => Some(sdp.clone()),
-            _ => None,
+        let (answer, accepts_transport_failed) = match &msg {
+            // An `accepts` value the host does not know is ignored.
+            SignalMsg::Answer { sdp, accepts, .. } => (
+                Some(sdp.clone()),
+                accepts
+                    .as_ref()
+                    .map(|a| a.iter().any(|a| a == signaling::TRANSPORT_FAILED)),
+            ),
+            _ => (None, None),
         };
         match server::apply_inbound_as_offerer(
             msg,
@@ -2254,7 +2295,8 @@ impl SessionTransports {
             // Recorded only now: an answer that does not parse was handed to nothing, and
             // must not stand for the peer the next answer is read against.
             Ok(()) => {
-                let accepted = answer.is_some_and(|a| self.negotiation[i].applied(a));
+                let accepted = answer
+                    .is_some_and(|a| self.negotiation[i].applied(a, accepts_transport_failed));
                 if accepted && matches!(pc, PcId::Video) {
                     self.webrtc_attached();
                 }
@@ -4120,7 +4162,7 @@ pub fn run_blocking(
                 Some(&srd_fail_tx),
                 Some(&srd_ok_tx),
             );
-            transports.note_failed_transports();
+            transports.report_failed_transports(&sig_tx);
         }
 
         // `sdp.answer_applied`: what the peer agreed to, per applied answer. Parsing runs
@@ -7360,7 +7402,7 @@ mod tests {
             negotiation.who(&late, false),
             pipeline::AnswerFrom::ThisPeer
         );
-        negotiation.applied(late.clone());
+        negotiation.applied(late.clone(), None);
 
         assert_eq!(
             negotiation.who(&current, false),
@@ -7372,14 +7414,14 @@ mod tests {
     fn a_correction_is_applied_once_the_transport_was_asked_to_offer_again() {
         let mut negotiation = Negotiation::default();
         let (late, current) = (answer_sdp("old1", "AA:01"), answer_sdp("new2", "AA:01"));
-        negotiation.applied(late.clone());
+        negotiation.applied(late.clone(), None);
         negotiation.reoffered = true;
 
         assert_eq!(
             negotiation.who(&current, false),
             pipeline::AnswerFrom::ThisPeer
         );
-        negotiation.applied(current.clone());
+        negotiation.applied(current.clone(), None);
         assert!(!negotiation.reoffered);
         assert_eq!(
             negotiation.who(&late, false),
@@ -7519,12 +7561,12 @@ mod tests {
         assert!(!negotiation.superseded(None), "no field: as before");
     }
 
-    /// The peer answers a new offer from its transport.
-    fn answer_offer(negotiation: &mut Negotiation, peer: (&str, &str)) {
+    /// The peer answers a new offer from its transport, declaring `accepts`.
+    fn answer_offer(negotiation: &mut Negotiation, peer: (&str, &str), accepts: Option<bool>) {
         let version = negotiation.offer_version + 1;
         let offer = format!("v=0\r\no=- 1 {version} IN IP4 0.0.0.0\r\n");
         negotiation.offer_sent(&offer, Instant::now());
-        negotiation.applied(answer_sdp(peer.0, peer.1));
+        negotiation.applied(answer_sdp(peer.0, peer.1), accepts);
     }
 
     const PEER_A: (&str, &str) = ("aaaa", "AA:01");
@@ -7535,7 +7577,7 @@ mod tests {
     #[test]
     fn a_failed_transport_is_noted_once() {
         let mut negotiation = Negotiation::default();
-        answer_offer(&mut negotiation, PEER_A);
+        answer_offer(&mut negotiation, PEER_A, None);
         assert!(!negotiation.newly_failed(false, false));
         assert!(negotiation.newly_failed(true, false));
         assert!(!negotiation.newly_failed(true, false), "once per transport");
@@ -7548,14 +7590,14 @@ mod tests {
     #[test]
     fn a_failed_webrtc_tail_under_webtransport_is_not_taken_as_failed_until_fallback() {
         let mut negotiation = Negotiation::default();
-        answer_offer(&mut negotiation, PEER_A);
+        answer_offer(&mut negotiation, PEER_A, None);
         assert!(!negotiation.newly_failed(true, true));
         assert!(!negotiation.failed, "not taken as failed");
         assert_eq!(client_link(Ice::Failed, true, true, false), Some(true));
 
         // The fallback's peer is a new one on this PC.
         negotiation.replaced();
-        answer_offer(&mut negotiation, PEER_B);
+        answer_offer(&mut negotiation, PEER_B, None);
         assert!(negotiation.newly_failed(true, false));
         assert_eq!(client_link(Ice::Checking, false, true, true), Some(false));
     }
@@ -7565,7 +7607,7 @@ mod tests {
     #[test]
     fn a_new_peer_after_a_failed_transport_replaces_it_and_clears_the_failure() {
         let mut negotiation = Negotiation::default();
-        answer_offer(&mut negotiation, PEER_A);
+        answer_offer(&mut negotiation, PEER_A, None);
         assert!(negotiation.newly_failed(true, false));
         assert_eq!(
             negotiation.who(&answer_sdp(PEER_B.0, PEER_B.1), true),
@@ -7580,6 +7622,123 @@ mod tests {
             client_link(Ice::Checking, false, false, negotiation.failed),
             None
         );
+    }
+
+    /// Amendment 111 (a): a peer that never declared `transport_failed` is never sent it. Its
+    /// transport still reads failed, so the idle window runs.
+    #[test]
+    fn an_undeclared_peer_is_never_told_its_transport_failed() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, None);
+        assert!(!negotiation.tell_failed(true, false));
+        assert!(!negotiation.tell_failed(true, false));
+        assert!(negotiation.failed, "the idle window still runs");
+    }
+
+    /// (b): a declared peer is told once when its transport's ICE fails, and not again
+    /// (the third erratum sends no report before a restart offer).
+    #[test]
+    fn a_declared_peer_is_told_once_per_failed_transport() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, Some(true));
+        assert!(!negotiation.tell_failed(false, false));
+        assert!(negotiation.tell_failed(true, false));
+        assert!(!negotiation.tell_failed(true, false), "once per transport");
+    }
+
+    /// (c): the declaration is the peer's, not the socket's. The same peer's later answer
+    /// that declares nothing (over a replacement socket, after its `restart_ice`) keeps it;
+    /// one that declares a list without it ends it; a value the host does not know is moot.
+    #[test]
+    fn a_replacement_socket_for_a_declared_peer_keeps_its_declaration() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, Some(true));
+        answer_offer(&mut negotiation, PEER_A, None);
+        assert!(negotiation.accepts_transport_failed);
+        answer_offer(&mut negotiation, PEER_A, Some(false));
+        assert!(!negotiation.tell_failed(true, false));
+    }
+
+    /// (d): a rebuilt or replacing peer starts with no declaration: it is told nothing until
+    /// its own answer declares, and an undeclared one is never told.
+    #[test]
+    fn a_new_peer_that_has_not_declared_is_not_told() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, Some(true));
+        negotiation.replaced();
+        assert!(!negotiation.tell_failed(true, false), "not answered yet");
+        negotiation.replaced();
+        answer_offer(&mut negotiation, PEER_B, None);
+        assert!(!negotiation.tell_failed(true, false), "undeclared");
+        assert!(
+            !Negotiation::default().tell_failed(true, false),
+            "a rebuild's new transport"
+        );
+        negotiation.replaced();
+        answer_offer(&mut negotiation, PEER_B, Some(true));
+        assert!(
+            negotiation.tell_failed(true, false),
+            "declared with its own answer"
+        );
+    }
+
+    /// (e): while a WebTransport client carries the media, its unused WebRTC tail failing is
+    /// not reported; after a fallback, the WebRTC peer follows amendments 110 and 111.
+    #[test]
+    fn a_failed_webrtc_tail_under_webtransport_is_not_reported_until_fallback() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, Some(true));
+        assert!(!negotiation.tell_failed(true, true));
+        assert!(!negotiation.failed, "not taken as failed");
+        assert_eq!(client_link(Ice::Failed, true, true, false), Some(true));
+
+        // The fallback's peer is a new one on this PC.
+        negotiation.replaced();
+        answer_offer(&mut negotiation, PEER_B, Some(true));
+        assert!(negotiation.tell_failed(true, false));
+        assert!(negotiation.failed);
+        assert_eq!(client_link(Ice::Checking, false, true, true), Some(false));
+    }
+
+    /// Third erratum: after a failed transport, a new peer's answer replaces the transport
+    /// (amendment 27), which clears the failed state and the old peer's declaration, so
+    /// nothing more is sent until it declares, and the idle window stops.
+    #[test]
+    fn a_new_peer_after_a_failed_transport_does_not_inherit_the_declaration() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, Some(true));
+        assert!(negotiation.tell_failed(true, false));
+        assert_eq!(
+            negotiation.who(&answer_sdp(PEER_B.0, PEER_B.1), true),
+            pipeline::AnswerFrom::NewPeer
+        );
+        negotiation.replaced();
+        assert!(
+            !negotiation.failed,
+            "the failed state goes with the transport"
+        );
+        assert_eq!(
+            client_link(Ice::Checking, false, false, negotiation.failed),
+            None
+        );
+        answer_offer(&mut negotiation, PEER_B, None);
+        assert!(!negotiation.tell_failed(false, false));
+        assert!(
+            !negotiation.tell_failed(true, false),
+            "A's declaration is not inherited"
+        );
+    }
+
+    /// (f): only an applied answer records `accepts`. A duplicate once the transport is back
+    /// in `stable` (no offer since the last answer) and an answer to a superseded offer
+    /// (dropped by `inbound` before it is applied) record nothing.
+    #[test]
+    fn a_dropped_answer_records_no_declaration() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A, None);
+        negotiation.applied(answer_sdp(PEER_A.0, PEER_A.1), Some(true));
+        assert!(!negotiation.tell_failed(true, false), "a duplicate");
+        assert!(negotiation.superseded(Some(negotiation.offer_seq - 1)));
     }
 
     #[test]
@@ -7632,15 +7791,15 @@ mod tests {
     #[test]
     fn an_answer_that_names_no_peer_is_not_recorded() {
         let mut negotiation = Negotiation::default();
-        negotiation.applied(String::new());
+        negotiation.applied(String::new(), None);
         assert_eq!(
             negotiation.who(&answer_sdp("aaaa", "AA:01"), false),
             pipeline::AnswerFrom::ThisPeer,
             "the first real answer is still the first"
         );
 
-        negotiation.applied(answer_sdp("aaaa", "AA:01"));
-        negotiation.applied("not sdp".to_string());
+        negotiation.applied(answer_sdp("aaaa", "AA:01"), None);
+        negotiation.applied("not sdp".to_string(), None);
         assert_eq!(negotiation.replaced(), Some("aaaa".to_string()));
     }
 
@@ -7649,20 +7808,23 @@ mod tests {
     #[test]
     fn only_a_transports_first_answer_is_a_peer_the_host_accepts() {
         let mut negotiation = Negotiation::default();
-        assert!(!negotiation.applied(String::new()), "it names no peer");
-        assert!(negotiation.applied(answer_sdp("aaaa", "AA:01")));
         assert!(
-            !negotiation.applied(answer_sdp("bbbb", "AA:01")),
+            !negotiation.applied(String::new(), None),
+            "it names no peer"
+        );
+        assert!(negotiation.applied(answer_sdp("aaaa", "AA:01"), None));
+        assert!(
+            !negotiation.applied(answer_sdp("bbbb", "AA:01"), None),
             "the same peer correcting"
         );
         negotiation.replaced();
-        assert!(negotiation.applied(answer_sdp("cccc", "CC:03")));
+        assert!(negotiation.applied(answer_sdp("cccc", "CC:03"), None));
     }
 
     #[test]
     fn a_replaced_transport_starts_unanswered_and_names_the_peer_it_left() {
         let mut negotiation = Negotiation::default();
-        negotiation.applied(answer_sdp("aaaa", "AA:01"));
+        negotiation.applied(answer_sdp("aaaa", "AA:01"), None);
         negotiation.reoffered = true;
 
         assert_eq!(negotiation.replaced(), Some("aaaa".to_string()));

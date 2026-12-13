@@ -349,10 +349,14 @@ export class QuasarSession {
       const pc = (msg.pc ?? "video") as PcId;
       if (msg.type === "offer" && msg.sdp) {
         this.restartPending[pc] = false;
+        // Amendment 111: an offer for a peer connection being replaced is not answered.
+        if (this.replacing) return;
         const sdp = msg.sdp;
         const offerSeq = msg.offer_seq;
         const epoch = ++this.offerEpoch[pc];
         this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch, offerSeq));
+      } else if (msg.type === "transport_failed") {
+        this.transportFailed(pc);
       } else if (msg.type === "ice" && msg.candidate) {
         const candidate = msg.candidate;
         // Behind the offer it followed: applied before that offer, a candidate
@@ -414,8 +418,10 @@ export class QuasarSession {
       if (superseded()) return;
       await target.setLocalDescription(answer);
       if (superseded()) return;
-      // Amendment 111: echo the offer's number.
-      this.wsSend({ type: "answer", pc, sdp: answer.sdp, offer_seq: offerSeq });
+      // Amendment 111: echo the offer's number, and declare on every answer that this
+      // peer reads `transport_failed`.
+      this.wsSend({ type: "answer", pc, sdp: answer.sdp, offer_seq: offerSeq, accepts: ["transport_failed"] });
+      this.answered[pc] = true;
       if (pc === "video") {
         this.onStatus("answer sent — awaiting ICE");
       }
@@ -510,6 +516,26 @@ export class QuasarSession {
 
   /** The host will send this page no media: its takeover was refused (amendment 42). */
   onTakeoverRefused: ((refusal: TakeoverRefusal) => void) | null = null;
+
+  /** Per pc, this peer connection has sent an answer. */
+  private readonly answered: Record<PcId, boolean> = { video: false, audio: false };
+  /** A rebuild was chosen: these peer connections are being replaced. */
+  private replacing = false;
+
+  /**
+   * Amendment 111: the host's ICE for `pc` failed, so `restart_ice` cannot bring it
+   * back; rebuild every pc at once (amendment 110's rule). Before this peer
+   * connection's first answer the report is about the transport it is replacing
+   * (third erratum): it is ignored, and the offer that follows is answered.
+   */
+  private transportFailed(pc: PcId): void {
+    if (!this.answered[pc]) {
+      console.info(`[quasar] transport_failed for ${pc} before this peer's first answer: ignored`);
+      return;
+    }
+    this.replacing = true;
+    this.recovery.terminal(`The host lost the ${pc} connection — reconnecting with a new connection`);
+  }
 
   /** #1776 / #1774: per pc, a `restart_ice` sent on the current socket that no
    *  offer has answered yet. A new socket starts clean. */

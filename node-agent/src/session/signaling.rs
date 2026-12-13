@@ -72,13 +72,16 @@ pub enum SignalMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer_seq: Option<u64>,
     },
-    /// Client -> host. SDP answer; `offer_seq` echoes the offer's (amendment 111).
+    /// Client -> host. SDP answer; `offer_seq` echoes the offer's (amendment 111), and
+    /// `accepts` names the optional host messages this peer reads ([`TRANSPORT_FAILED`]).
     Answer {
         sdp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc: Option<PcId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepts: Option<Vec<String>>,
     },
     /// Either direction. Trickled ICE candidate.
     Ice {
@@ -91,6 +94,13 @@ pub enum SignalMsg {
     RestartIce {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc: Option<PcId>,
+    },
+    /// Host -> client. The ICE agent of `pc`'s transport failed (amendment 111).
+    #[serde(rename = "transport_failed")]
+    TransportFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pc: Option<PcId>,
+        reason: String,
     },
     /// Either direction (diagnostics). From the host, `code` says why a taking client gets
     /// no media (signaling.md, amendment 42); `pc` absent means video.
@@ -108,6 +118,9 @@ pub enum SignalMsg {
 /// Amendment 42 `code`s.
 pub const TAKEOVER_ABANDONED: &str = "takeover_abandoned";
 pub const TAKEOVER_RATE_LIMITED: &str = "takeover_rate_limited";
+/// The `accepts` entry a peer declares to be sent `transport_failed` (amendment 111): a
+/// client that does not know a message type may fail on it.
+pub const TRANSPORT_FAILED: &str = "transport_failed";
 /// A WebTransport client took the session (amendment 54); the control plane closes `4410`.
 pub const TAKEN_OVER: &str = "taken_over";
 
@@ -118,6 +131,14 @@ impl SignalMsg {
             message: message.to_string(),
             code: Some(code.to_string()),
             pc: Some(pc),
+        }
+    }
+
+    /// Amendment 111's report that `pc`'s ICE failed.
+    pub fn ice_failed(pc: PcId) -> Self {
+        SignalMsg::TransportFailed {
+            pc: Some(pc),
+            reason: "ice_failed".to_string(),
         }
     }
 
@@ -277,6 +298,10 @@ mod tests {
 
     #[test]
     fn amendment_111_shapes() {
+        assert_eq!(
+            SignalMsg::ice_failed(PcId::Video).to_json().unwrap(),
+            r#"{"type":"transport_failed","pc":"video","reason":"ice_failed"}"#
+        );
         let offer = SignalMsg::Offer {
             sdp: "v=0".into(),
             pc: Some(PcId::Video),
@@ -286,9 +311,14 @@ mod tests {
             offer.to_json().unwrap(),
             r#"{"type":"offer","sdp":"v=0","pc":"video","offer_seq":7}"#
         );
-        let json = r#"{"type":"answer","pc":"video","offer_seq":7,"sdp":"v=0"}"#;
+        let json = r#"{"type":"answer","pc":"video","offer_seq":7,"accepts":["transport_failed"],"sdp":"v=0"}"#;
         match SignalMsg::from_json(json).unwrap() {
-            SignalMsg::Answer { offer_seq, .. } => assert_eq!(offer_seq, Some(7)),
+            SignalMsg::Answer {
+                offer_seq, accepts, ..
+            } => {
+                assert_eq!(offer_seq, Some(7));
+                assert_eq!(accepts, Some(vec![TRANSPORT_FAILED.to_string()]));
+            }
             other => panic!("expected answer, got {other:?}"),
         }
     }

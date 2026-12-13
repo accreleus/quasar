@@ -238,6 +238,7 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
             sdp: text,
             pc: None,
             offer_seq: None,
+            accepts: None,
         });
     });
     webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);

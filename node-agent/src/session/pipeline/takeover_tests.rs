@@ -246,6 +246,7 @@ impl Host {
                 sdp: munge(sdp),
                 pc,
                 offer_seq: None,
+                accepts: None,
             },
             (msg, _) => msg,
         };
@@ -456,6 +457,7 @@ impl PeerPc {
                 sdp: with_fingerprint(&sdp, own),
                 pc,
                 offer_seq: None,
+                accepts: None,
             },
             (msg, _) => msg,
         })
@@ -664,6 +666,7 @@ fn pump_with(
                         sdp,
                         pc: Some(id),
                         offer_seq: None,
+                        accepts: None,
                     },
                     SignalMsg::Ice { candidate, .. } if carry_ice => SignalMsg::Ice {
                         candidate,
@@ -1407,6 +1410,7 @@ fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
                 sdp,
                 pc: video,
                 offer_seq: None,
+                accepts: None,
             };
         }
         assert!(
@@ -1565,6 +1569,7 @@ fn an_answer_the_displaced_peer_had_sent_costs_no_transport() {
         sdp: video_sdp(&host, "answer", 0).to_string(),
         pc: Some(PcId::Video),
         offer_seq: None,
+        accepts: None,
     };
 
     let mut b = Peer::new();
@@ -1947,6 +1952,7 @@ fn abandon_a_takeover(host: &mut Host) {
             sdp,
             pc: Some(pc),
             offer_seq: None,
+            accepts: None,
         });
     }
     assert_eq!(host.replaced, [PcId::Video, PcId::Audio]);
@@ -2407,6 +2413,7 @@ fn answer_to_the_pending_video_offer(host: &mut Host, peer: &mut Peer) -> Signal
                 sdp,
                 pc: Some(PcId::Video),
                 offer_seq: None,
+                accepts: None,
             };
         }
         assert!(Instant::now() < deadline, "the peer never answered");
@@ -2432,6 +2439,7 @@ fn a_late_answer_to_the_old_offer_costs_no_second_transport() {
         sdp: with_other_ice(&last_answer(&host, PcId::Video)),
         pc: Some(PcId::Video),
         offer_seq: None,
+        accepts: None,
     };
     host.inbound(to_old_offer.clone());
     assert_eq!(host.replaced, [PcId::Video]);
@@ -2552,6 +2560,7 @@ fn a_malformed_answer_costs_no_transport() {
         sdp: sdp.to_string(),
         pc: Some(PcId::Video),
         offer_seq: None,
+        accepts: None,
     };
     // Once the transport is waiting for its answer: an empty one then fails to parse.
     let offered = Instant::now() + Duration::from_secs(10);
@@ -2637,6 +2646,7 @@ fn every_replacement_transport_makes_its_offer() {
             sdp: sdp.clone(),
             pc: Some(PcId::Video),
             offer_seq: None,
+            accepts: None,
         });
         assert_eq!(
             host.replaced.len(),
@@ -2664,6 +2674,7 @@ fn every_replacement_transport_makes_its_offer() {
             sdp,
             pc: Some(PcId::Video),
             offer_seq: None,
+            accepts: None,
         });
         let applied = |h: &Host| {
             h.transports
@@ -2821,6 +2832,7 @@ impl Session {
                                 sdp,
                                 pc: Some(id),
                                 offer_seq: None,
+                                accepts: None,
                             }
                         }
                         SignalMsg::Ice { candidate, .. } => SignalMsg::Ice {
@@ -2858,6 +2870,7 @@ impl Session {
                 sdp,
                 pc: Some(pc),
                 offer_seq: None,
+                accepts: None,
             });
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
@@ -2952,6 +2965,7 @@ impl Session {
                 sdp,
                 pc: Some(pc),
                 offer_seq: None,
+                accepts: None,
             });
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
@@ -2962,6 +2976,7 @@ impl Session {
             sdp,
             pc: Some(refused),
             offer_seq: None,
+            accepts: None,
         });
         session.pump(&mut a, Duration::from_secs(2), |s, _| s.ended.is_some());
         session
@@ -3038,6 +3053,7 @@ fn a_first_answer_that_cannot_be_applied_still_fails_the_launch() {
         sdp,
         pc: Some(PcId::Video),
         offer_seq: None,
+        accepts: None,
     });
 
     let ended = session.ends_within(Duration::from_secs(10));
@@ -3094,6 +3110,7 @@ fn an_answer_naming_no_peer_from_a_second_client_leaves_the_streaming_peer_alone
         sdp,
         pc: Some(PcId::Video),
         offer_seq: None,
+        accepts: None,
     });
     let before = rtp(&a.video);
     session.pump(&mut a, Duration::from_secs(3), |s, _| s.ended.is_some());
@@ -3225,6 +3242,7 @@ fn a_peerless_answer_on_a_taken_over_transport_is_dropped_without_an_error() {
         sdp: without_fingerprint(&with_other_ice(&answer)),
         pc: Some(PcId::Video),
         offer_seq: None,
+        accepts: None,
     });
     let before = rtp(&b.video);
     session.pump(&mut b, Duration::from_secs(3), |s, _| s.ended.is_some());
@@ -3985,7 +4003,7 @@ fn browser_host() {
                             let answer = SignalMsg::Answer {
                                 sdp: last_answer(&host, pc),
                                 pc: Some(pc),
-                                offer_seq: None,
+                                offer_seq: None, accepts: None,
                             };
                             // Once the new transport has offered. If that offer is out
                             // already, now: held for the next one, it would land after

@@ -367,10 +367,10 @@ describe("QuasarSession offers for one pc (#535)", () => {
   });
 });
 
-describe("QuasarSession — offer_seq (amendment 111)", () => {
-  type Sent = { type: string; offer_seq?: number };
+describe("QuasarSession — a failed host transport (amendment 111)", () => {
+  type Sent = { type: string; pc?: string; offer_seq?: number; accepts?: string[] };
 
-  it("echoes the offer's offer_seq on its answer", async () => {
+  it("echoes the offer's offer_seq and declares transport_failed on every answer", async () => {
     const { ws, video } = startSession();
     ws.deliver({ ...offer("A"), offer_seq: 7 });
     await video.drain();
@@ -378,8 +378,42 @@ describe("QuasarSession — offer_seq (amendment 111)", () => {
     await video.drain();
 
     const answers = (ws.sent as Sent[]).filter((m) => m.type === "answer");
-    expect(answers.map((m) => m.offer_seq)).toEqual([7, undefined]);
+    expect(answers.map((m) => [m.offer_seq, m.accepts])).toEqual([
+      [7, ["transport_failed"]],
+      [undefined, ["transport_failed"]],
+    ]);
     expect("offer_seq" in answers[1]).toBe(false);
+  });
+
+  it.each(["video", "audio"])(
+    "rebuilds at once on transport_failed for %s, and answers no later offer",
+    async (pc) => {
+      const { ws, phases } = startSession();
+      ws.deliver(offer("A", pc));
+      await settle();
+      await StubPeerConnection.all[pc === "video" ? 0 : 1].drain();
+
+      ws.deliver({ type: "transport_failed", pc, reason: "ice_failed" });
+      expect(phases.at(-1)).toBe("failed");
+
+      ws.deliver(offer("B", pc));
+      await settle();
+      await StubPeerConnection.all[pc === "video" ? 0 : 1].drain();
+      expect(ws.answers()).toEqual([`${pc}: answer to A`]);
+    },
+  );
+
+  // Third erratum: a report before this peer's first answer is about the transport
+  // it is replacing.
+  it("ignores transport_failed before this peer's first answer, and answers the offer", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const { ws, video, phases } = startSession();
+    ws.deliver({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    ws.deliver(offer("A"));
+    await video.drain();
+
+    expect(phases).not.toContain("failed");
+    expect(ws.answers()).toEqual(["video: answer to A"]);
   });
 });
 

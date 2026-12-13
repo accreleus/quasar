@@ -90,3 +90,22 @@ func TestNonNegotiationFramesAreTransparent(t *testing.T) {
 		t.Fatal("ice must always relay")
 	}
 }
+
+// Amendment 111: `transport_failed` neither opens a negotiation nor closes one.
+func TestTransportFailedNeitherOpensNorClosesANegotiation(t *testing.T) {
+	failed := []byte(`{"type":"transport_failed","pc":"video","reason":"ice_failed"}`)
+	restart := []byte(`{"type":"restart_ice","pc":"video"}`)
+
+	n := newNegotiationState()
+	n.noteAgentFrame(failed)
+	if allow, _ := n.allowBrowserFrame(restart); !allow {
+		t.Fatal("transport_failed opened a negotiation: the restart_ice after it was dropped")
+	}
+
+	n = newNegotiationState()
+	n.noteAgentFrame([]byte(`{"type":"offer","pc":"video","offer_seq":3,"sdp":"v=0"}`))
+	n.noteAgentFrame(failed)
+	if allow, _ := n.allowBrowserFrame(restart); allow {
+		t.Fatal("transport_failed closed the outstanding offer's negotiation")
+	}
+}

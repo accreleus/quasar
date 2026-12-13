@@ -320,6 +320,9 @@ fn handle_inbound(
             "peer signaled error: {message}"
         ),
         SignalMsg::Bye => tracing::info!("peer signaled bye"),
+        SignalMsg::TransportFailed { pc, .. } => {
+            tracing::info!("peer reported the {} transport failed", pc_name(pc))
+        }
     }
     Ok(())
 }
@@ -585,6 +588,7 @@ mod inbound_tests {
             sdp: format!("v=0\r\na=ice-ufrag:{ufrag}\r\n"),
             pc: Some(pc),
             offer_seq: None,
+            accepts: None,
         }
     }
 
