@@ -1056,6 +1056,10 @@ fn the_agent_register_window_is_a_seed_input_for_a_revision_6_control_plane() {
             let why = installed.expect_err("revision 5 renders no QUASAR_AGENT_REGISTER_TIMEOUT_S");
             assert!(format!("{why:?}").contains("revision 6"), "{why:?}");
             assert!(cp.is_none());
+            // Refused before anything durable: no machine state, no database.
+            assert!(!dir.path().join("machine.json").exists());
+            assert!(state.container_named(names::POSTGRES).is_none());
+            assert!(!state.volumes.contains_key(names::POSTGRES_DATA_VOLUME));
         }
     }
 }

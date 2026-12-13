@@ -427,7 +427,8 @@ func Load() (*Config, error) {
 	}
 
 	c.AgentRegisterTimeout = defaultAgentRegisterTimeoutS * time.Second
-	if v := os.Getenv("QUASAR_AGENT_REGISTER_TIMEOUT_S"); v != "" {
+	// Trimmed like the recovery actor's check, so an owned install and Compose agree.
+	if v := strings.TrimSpace(os.Getenv("QUASAR_AGENT_REGISTER_TIMEOUT_S")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < defaultAgentRegisterTimeoutS || n > maxAgentRegisterTimeoutS {
 			slog.Warn("ignoring QUASAR_AGENT_REGISTER_TIMEOUT_S: not whole seconds from 5 to 30",

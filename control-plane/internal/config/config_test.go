@@ -964,16 +964,18 @@ func TestLoadHSTSMaxAge(t *testing.T) {
 // anything else (0, unbounded, garbage) warns and stays at 5 s.
 func TestLoadAgentRegisterTimeout(t *testing.T) {
 	for in, want := range map[string]time.Duration{
-		"":    5 * time.Second,
-		"5":   5 * time.Second,
-		"11":  11 * time.Second,
-		"30":  30 * time.Second,
-		"0":   5 * time.Second,
-		"4":   5 * time.Second,
-		"31":  5 * time.Second,
-		"-1":  5 * time.Second,
-		"10s": 5 * time.Second,
-		"7.5": 5 * time.Second,
+		"":     5 * time.Second,
+		"5":    5 * time.Second,
+		"11":   11 * time.Second,
+		" 11 ": 11 * time.Second,
+		"   ":  5 * time.Second,
+		"30":   30 * time.Second,
+		"0":    5 * time.Second,
+		"4":    5 * time.Second,
+		"31":   5 * time.Second,
+		"-1":   5 * time.Second,
+		"10s":  5 * time.Second,
+		"7.5":  5 * time.Second,
 	} {
 		t.Setenv("DATABASE_URL", "postgres://test")
 		t.Setenv("QUASAR_AGENT_REGISTER_TIMEOUT_S", in)

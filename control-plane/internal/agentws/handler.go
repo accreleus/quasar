@@ -918,9 +918,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	bg := preparation.ConnectionContext(context.Background())
 
 	// Step 1 — register
-	registerCtx, cancelRegister := context.WithTimeout(bg, handshakeTimeout)
-	hostID, registeredAt, regImages, regCommit, caps, policyTyped, acceptedGroups, connectionID, cleanupRegister, err := h.handleRegister(registerCtx, conn, clientIP)
-	cancelRegister()
+	hostID, registeredAt, regImages, regCommit, caps, policyTyped, acceptedGroups, connectionID, cleanupRegister, err := h.handleRegister(bg, conn, clientIP)
 	h.failures.Release(clientIP)
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
@@ -1646,6 +1644,9 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		return refuse("protocol_error", "node_name and agent_version are required", errors.New("missing required register fields"))
 	}
 
+	// The DB budget starts once the frame is in: a raised register window must not eat it.
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	result, err := h.resolveAuth(ctx, reg)
 	if err != nil {
 		code, msg := "auth_failed", "authentication failed"

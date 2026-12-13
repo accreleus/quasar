@@ -1162,7 +1162,12 @@ impl Actor {
         }
         if let Some(control) = &checked.control {
             let found = self.ensure_image(&control.image)?;
-            supported_revision(Role::ControlPlane, &found, &control.image)?;
+            let revision = supported_revision(Role::ControlPlane, &found, &control.image)?;
+            if let Some(why) =
+                recipe::control::needs_newer_image(&control.inputs, revision, |_| true)
+            {
+                return Err(ResumeError::Inputs(why));
+            }
             install_images.insert(Role::ControlPlane, control.image.clone());
             if let Some(postgres) = &control.postgres_image {
                 self.ensure_image(postgres)?;
