@@ -155,6 +155,12 @@ impl Feed {
         Some((s.get("width").ok()?, s.get("height").ok()?, fps))
             .filter(|&(w, h, f)| w > 0 && h > 0 && f > 0)
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_download_for_test(mut self, download: Option<&'static str>) -> Self {
+        self.download = download;
+        self
+    }
 }
 
 /// The element that brings `raw` (the interpipe's caps) to system memory, `None` when it is

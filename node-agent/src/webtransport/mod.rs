@@ -688,6 +688,62 @@ impl Registry {
         self.stage(session_id, media)
     }
 
+    /// Test hook: a synthetic sender whose video caps are ready so `probe_hello` can redeem
+    /// a play token once published.
+    #[cfg(test)]
+    fn ready_synthetic_media(session_id: &str) -> Arc<Media> {
+        gst::init().unwrap();
+        let encoder = gst::ElementFactory::make("identity").build().unwrap();
+        let input = Input {
+            event: Arc::new(|_| {}),
+            release_all: Arc::new(|| {}),
+        };
+        let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+        let caps = gst::Caps::builder("video/x-av1")
+            .field("stream-format", "obu-stream")
+            .field("alignment", "tu")
+            .field("width", 640i32)
+            .field("height", 360i32)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build();
+        media.on_caps(&caps, session_id);
+        media
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_ready_synthetic(&self, session_id: &str) -> bool {
+        self.stage(session_id, Self::ready_synthetic_media(session_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready_synthetic(&self, session_id: &str) -> Option<Arc<Media>> {
+        let media = Self::ready_synthetic_media(session_id);
+        self.set_media(session_id, media.clone()).then_some(media)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_hash_for_test(token: &str) -> String {
+        token_hash(token)
+    }
+
+    /// Test hook: runs the real `hello` redemption path and returns `Ok(())` or the wire
+    /// refusal code (`session_not_ready`, `session_ended`, `auth_failed`, ...).
+    #[cfg(test)]
+    pub(crate) fn probe_hello(&self, session_id: &str, token: &str) -> Result<(), &'static str> {
+        let hello = Hello {
+            kind: "hello".to_string(),
+            wt_proto: WT_PROTO,
+            token: token.to_string(),
+            session_id: session_id.to_string(),
+            pyrowave: false,
+            audio_red: false,
+            fec: Value::Null,
+        };
+        self.redeem(&hello, SystemTime::now(), Duration::ZERO)
+            .map(|_| ())
+            .map_err(|r| r.code().0)
+    }
+
     /// Test hook: whether an adoption for the session is in flight or has a sender staged.
     #[cfg(test)]
     pub(crate) fn adoption_of(&self, session_id: &str) -> (bool, bool) {
@@ -813,14 +869,18 @@ impl Tap {
         )>,
         rate: Option<Rate>,
     ) -> Option<Self> {
+        // Launch path keeps its encoder fallback (never returns Err for !adopted).
         Self::attach_as(
             false, registry, video, encoder, session_id, input, audio, pyrowave, rate,
         )
+        .ok()
+        .flatten()
     }
 
     /// A tap an adoption attaches to a runtime the session does not own (amendment 106 (d)):
     /// staged until the agent commits the adoption (`Registry::begin_adoption`), and its drop
-    /// leaves the session's registration in place. `None` when no adoption is in flight.
+    /// leaves the session's registration in place. `Ok(None)` when no adoption is in flight;
+    /// `Err` when a wanted PyroWave branch fails to construct synchronously.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach_adopted(
         registry: &Arc<Registry>,
@@ -835,7 +895,7 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
-    ) -> Option<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         Self::attach_as(
             true, registry, video, encoder, session_id, input, audio, pyrowave, rate,
         )
@@ -856,7 +916,7 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
-    ) -> Option<Self> {
+    ) -> anyhow::Result<Option<Self>> {
         let media = Media::new(encoder, input, Audio::new(audio), rate);
         let registered = if adopted {
             registry.stage(session_id, media.clone())
@@ -864,22 +924,31 @@ impl Tap {
             registry.set_media(session_id, media.clone())
         };
         if !registered {
-            return None;
+            return Ok(None);
         }
+        let pyrowave = match pyrowave {
+            Some((cfg, grant, feed)) => match pyrowave_branch(cfg, grant, feed, &media) {
+                Ok(encoder) => encoder,
+                Err(error) if adopted && grant.wanted => {
+                    registry.drop_adopted(session_id, &media);
+                    return Err(error);
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
         media::tap(video, &media, session_id);
         // A tap on a live chain (an adoption, amendment 106 (d)): its caps went by already.
         if let Some(caps) = gst::prelude::PadExt::current_caps(video) {
             media.on_caps(&caps, session_id);
         }
-        let pyrowave =
-            pyrowave.and_then(|(cfg, grant, feed)| pyrowave_branch(cfg, grant, feed, &media));
-        Some(Self {
+        Ok(Some(Self {
             registry: registry.clone(),
             session_id: session_id.to_string(),
             pyrowave: Mutex::new(pyrowave),
             media,
             ends_entry: !adopted,
-        })
+        }))
     }
 
     /// The session's audio, for the audio pipeline to tap at its Opus encoder.
@@ -904,22 +973,31 @@ impl Tap {
     }
 }
 
-/// Start the PyroWave encode of a granted session, gated on a PyroWave client. With no feed
-/// or encoder the grant still stands, unusable, so a `hello` reads `encoder_error`.
+/// Start the PyroWave encode of a granted session, gated on a PyroWave client.
+/// A `wanted: false` grant is retained without building an encode branch.
+/// For a wanted grant with no feed or a synchronous encoder construction failure, the grant
+/// is marked unusable (`encoder_error`) and `Err` is returned; launch callers keep the
+/// standard-stream fallback while warm adoptions propagate the error through step (d).
 fn pyrowave_branch(
     cfg: &crate::session::SessionConfig,
     grant: PyroWaveGrant,
     feed: Option<crate::session::pipeline::pyrowave_branch::Feed>,
     media: &Arc<Media>,
-) -> Option<crate::session::pipeline::pyrowave_branch::Encoder> {
+) -> anyhow::Result<Option<crate::session::pipeline::pyrowave_branch::Encoder>> {
     let size = feed.as_ref().and_then(|f| f.size()).unwrap_or((
         cfg.stream.width,
         cfg.stream.height,
         cfg.stream.fps,
     ));
+    if !grant.wanted {
+        media.grant_pyrowave(grant, size, false);
+        return Ok(None);
+    }
     let Some(feed) = feed else {
         media.grant_pyrowave(grant, size, false);
-        return None;
+        return Err(anyhow::anyhow!(
+            "feed-missing: this encode chain has no PyroWave feed"
+        ));
     };
     media.grant_pyrowave(grant, size, true);
     let (gate, frames, errors) = (
@@ -952,7 +1030,7 @@ fn pyrowave_branch(
     match started {
         Ok(encoder) => {
             media.pyrowave_encoder(encoder.enc.clone());
-            Some(encoder)
+            Ok(Some(encoder))
         }
         Err(error) => {
             tracing::warn!(
@@ -960,7 +1038,7 @@ fn pyrowave_branch(
                 "PyroWave encoder did not start: {error:#}"
             );
             media.switch_off(None, "encoder_error");
-            None
+            Err(error)
         }
     }
 }

@@ -943,6 +943,61 @@ fn forced_game_exit(_: &str) -> bool {
     false
 }
 
+/// The manager's single commit decision for an adoption restream/retransport (amendments 59,
+/// 106). The runner waits on this after emitting [`SessionEvent::Restreamed(Ok(_))`] so it
+/// never emits adopting reports or launches the helper before the manager has checked the
+/// deadline, relabeled the runtime, and published any staged WebTransport sender.
+#[derive(Debug, Clone)]
+pub struct AdoptDecision(Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>);
+
+impl AdoptDecision {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new((
+            std::sync::Mutex::new(None),
+            std::sync::Condvar::new(),
+        )))
+    }
+
+    pub(crate) fn authorize(&self) {
+        let mut decided = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        if decided.is_none() {
+            *decided = Some(true);
+            self.0 .1.notify_all();
+        }
+    }
+
+    pub(crate) fn reject(&self) {
+        let mut decided = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        if decided.is_none() {
+            *decided = Some(false);
+            self.0 .1.notify_all();
+        }
+    }
+
+    pub(crate) fn wait(&self, stop: &AtomicBool) -> bool {
+        let mut decided = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(ok) = *decided {
+                return ok && !stop.load(Ordering::Relaxed);
+            }
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let (guard, _) = self
+                .0
+                 .1
+                .wait_timeout(decided, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner());
+            decided = guard;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decided(&self) -> Option<bool> {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// A `session_assign` that adopts this runner's runtime (amendment 39, `adopt_session_id`).
 /// The agent has already checked that it may, and re-labels the runtime's reports.
 #[derive(Debug, Clone)]
@@ -965,6 +1020,9 @@ pub struct AdoptRequest {
     pub retransport: bool,
     /// The adopting session's WebTransport, when the agent serves it: `None` is WebRTC only.
     pub webtransport: Option<WtAdopt>,
+    /// The manager's authorization gate for a restream/retransport adoption; `None` when
+    /// already committed synchronously (non-restream adoption or direct runner tests).
+    pub commit: Option<AdoptDecision>,
 }
 
 /// Amendment 106 (d): the WebTransport sender an adoption attaches.
@@ -1883,7 +1941,8 @@ impl SessionTransports {
         let pyrowave = to.pyrowave.map(|grant| (grant, feed.clone()));
         let tap = self
             .slot
-            .attach_webtransport(video, &to.session_id, pyrowave);
+            .attach_webtransport(video, &to.session_id, pyrowave)
+            .map_err(|e| RestreamFailure::new("transport", format!("{e:#}")))?;
         if tap.is_none() && crate::webtransport::registry().is_some() {
             return Err(RestreamFailure::new(
                 "transport",
@@ -3787,15 +3846,21 @@ pub fn run_blocking(
                             to.bitrate_kbps
                         );
                         emit(SessionEvent::Restreamed(Ok(elapsed)));
+                        // Wait for the manager's single commit decision (deadline -> relabel ->
+                        // publish sender -> authorize) before emitting adopting reports or
+                        // launching the helper.
+                        let authorized = match &req.commit {
+                            Some(decision) => decision.wait(&stop),
+                            None => !stop.load(Ordering::Relaxed),
+                        };
+                        if !authorized {
+                            stop.store(true, Ordering::Relaxed);
+                            continue 'tick;
+                        }
                         // A new video transport: the old viewer's is gone, and this one's
                         // peer leaving is the session's peer leaving.
                         if restreamed {
                             stale_transport = false;
-                        }
-                        // The agent gave up meanwhile (its deadline): no game is launched
-                        // into a home that is being torn down.
-                        if stop.load(Ordering::Relaxed) {
-                            continue 'tick;
                         }
                     }
                     Err(failure) => {

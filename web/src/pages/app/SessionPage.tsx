@@ -115,13 +115,11 @@ function waitForFallbackAttachState(
   if (signal.aborted) return Promise.resolve("abandon");
   return new Promise((resolve) => {
     let settled = false;
-    observer.setFast("wt-fallback", true);
     const finish = (verdict: "proceed" | "abandon") => {
       if (settled) return;
       settled = true;
       unsubscribe();
       signal.removeEventListener("abort", onAbort);
-      observer.setFast("wt-fallback", false);
       resolve(verdict);
     };
     const onAbort = () => finish("abandon");
@@ -479,7 +477,23 @@ function SessionPageBody() {
               return;
             }
           }
-          await fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused));
+          fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused), session.app_id);
+          return;
+        }
+        if (remembered) {
+          // Reload of a session that already fell back to WebRTC: keep it on the same
+          // state gate (amendment 106) so a reload while `assigned`/`starting` waits
+          // for `running` instead of minting at once.
+          setCurrentApp((prev) => (prev.id ? prev : { id: session.app_id, name: prev.name }));
+          if (fallbackAttachDecision(session.state) === "wait") {
+            setSwitching(true);
+          }
+          setPendingFallback({
+            reason: remembered,
+            cause: fallbackCause ?? "",
+            alreadyRemembered: true,
+            appId: session.app_id,
+          });
           return;
         }
         let res: Awaited<ReturnType<typeof mintSignalingToken>>;
@@ -621,52 +635,109 @@ function SessionPageBody() {
     runtimeRef.current?.setMouse(mouse);
   }, [mouse]);
 
-  const sessionObserverRef = useRef(sessionObserver);
-  sessionObserverRef.current = sessionObserver;
-  const fallbackWaitAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => fallbackWaitAbortRef.current?.abort(), []);
+  type PendingFallbackAttach = {
+    reason: string;
+    cause: string;
+    /** True when resuming a fallback already recorded in sessionStorage (reload):
+     *  do not emit a second transport.fallback trace or overwrite the stored marker. */
+    alreadyRemembered: boolean;
+    /** Optional app_id discovered during resume before installing signalCoords. */
+    appId?: string;
+  };
+  const [pendingFallback, setPendingFallback] = useState<PendingFallbackAttach | null>(null);
 
   // The runtime has already closed WebTransport (control-api.md §Transport fallback, "Close first").
-  // The launch's signaling token may have expired, so a fresh one is minted.
-  // Amendment 106 (transport-webtransport.md §Hello): while the session is still `assigned` or
-  // `starting` (e.g. a fresh build after a declined adoption), keep the WebRTC attach pending and
-  // proceed at `running` or abandon at `stopping` or a terminal state.
-  const fallBackToWebRtc = async (reason: string, cause: string) => {
-    fallbackWaitAbortRef.current?.abort();
-    const waitAbort = new AbortController();
-    fallbackWaitAbortRef.current = waitAbort;
+  // Every WebTransport fallback attach — live onFallback, early mount fallback before the
+  // observer reaches the component, resume 409/503 fallback, and reload of a remembered
+  // fallback — passes through this single state gate (amendment 106, transport-webtransport.md
+  // §Hello): wait while `assigned`/`starting`, persist + mint at `running`, abandon at
+  // `stopping` or a terminal state, and recheck state before installing in-flight coordinates.
+  const fallBackToWebRtc = (reason: string, cause: string, appId?: string) => {
     setSwitching(true);
     // Capture went with the WebTransport connection: ask for it again once WebRTC is up.
     // `||`: a first reveal still owed keeps its "Click to play".
     if (!autoArmedRef.current) resumeFullscreenRef.current = document.fullscreenElement !== null;
     autoArmedRef.current ||= "resume";
-    rememberFallback(sessionId ?? "", reason, cause);
-    new TraceEventEmitter(sessionId ?? "", authToken ?? "").emitTransportFallback(reason);
     // Before the mint: a mint that hangs or fails must not hide why WebTransport gave up.
     setFallbackCause(cause);
-    const observer = sessionObserverRef.current;
-    if (observer) {
-      const verdict = await waitForFallbackAttachState(observer, waitAbort.signal);
-      if (waitAbort.signal.aborted) return;
-      if (verdict === "abandon") {
+    setPendingFallback({ reason, cause, alreadyRemembered: false, appId });
+  };
+
+  useEffect(() => {
+    if (stopping || !pendingFallback || !sessionObserver || !authToken || !sessionId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let abandonedByState = false;
+    const noteState = (state: string) => {
+      if (fallbackAttachDecision(state) === "abandon") {
+        abandonedByState = true;
+      }
+    };
+    const initial = sessionObserver.latest();
+    if (initial) noteState(initial.state);
+    sessionObserver.setFast("wt-fallback", true);
+    const unsubGuard = sessionObserver.subscribe((s) => noteState(s.state));
+
+    const isAbandoned = () => {
+      if (abandonedByState) return true;
+      const latest = sessionObserver.latest();
+      return latest != null && fallbackAttachDecision(latest.state) === "abandon";
+    };
+
+    void (async () => {
+      const verdict = await waitForFallbackAttachState(sessionObserver, signal);
+      if (signal.aborted) return;
+      if (verdict === "abandon" || isAbandoned()) {
+        setPendingFallback(null);
         setSwitching(false);
         void pollEndReason();
         return;
       }
-    }
-    try {
-      const { signaling } = await mintSignalingToken(authToken ?? "", sessionId ?? "");
-      if (waitAbort.signal.aborted) return;
-      if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
-      setFallbackReason(reason);
-      setSignalCoords({ url: signaling.url, token: signaling.token, replacement: true, iceServers: signaling.ice_servers ?? [] });
-    } catch (err) {
-      if (waitAbort.signal.aborted) return;
-      setSwitching(false);
-      noteFailure(unreachableFailure(err instanceof ApiError ? err.message : undefined));
-      void pollEndReason();
-    }
-  };
+      if (!pendingFallback.alreadyRemembered) {
+        rememberFallback(sessionId, pendingFallback.reason, pendingFallback.cause);
+        new TraceEventEmitter(sessionId, authToken).emitTransportFallback(pendingFallback.reason);
+      }
+      try {
+        const { signaling } = await mintSignalingToken(authToken, sessionId);
+        if (signal.aborted) return;
+        // Recheck state before installing coordinates from an in-flight mint.
+        if (isAbandoned()) {
+          setPendingFallback(null);
+          setSwitching(false);
+          void pollEndReason();
+          return;
+        }
+        if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
+        setPendingFallback(null);
+        if (pendingFallback.appId) {
+          setCurrentApp((prev) => (prev.id ? prev : { id: pendingFallback.appId, name: prev.name }));
+        }
+        setFallbackReason(pendingFallback.reason);
+        setSignalCoords({
+          url: signaling.url,
+          token: signaling.token,
+          replacement: true,
+          iceServers: signaling.ice_servers ?? [],
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        setPendingFallback(null);
+        setSwitching(false);
+        if (isAbandoned()) {
+          void pollEndReason();
+          return;
+        }
+        noteFailure(unreachableFailure(err instanceof ApiError ? err.message : undefined));
+        void pollEndReason();
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      unsubGuard();
+      sessionObserver.setFast("wt-fallback", false);
+    };
+  }, [pendingFallback, sessionObserver, authToken, sessionId, stopping]);
 
   useEffect(() => {
     // A WebTransport view needs no signaling coordinates: a resume (#1415) seats

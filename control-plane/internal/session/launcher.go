@@ -1103,7 +1103,7 @@ func (c *Coordinator) dispatchAssignStartWithTopology(sess Session, runtimeSpec 
 		assign.PyroWave = sess.PyroWave.grant()
 	}
 	crossTransport := adoptCrossesTransport(sess, assign.Transport)
-	if !c.sendHomeBoundAssignChecked(hostID, sess.ID, runtimeSpec, assign, expected, crossTransport) {
+	if !c.sendHomeBoundAssign(hostID, sess.ID, runtimeSpec, assign, expected, crossTransport) {
 		return
 	}
 
@@ -1229,14 +1229,9 @@ func (c *Coordinator) failStart(sess Session, hostID, reason string) {
 }
 
 // sendHomeBoundAssign uses the exact authenticated command epoch for both the
-// cleanup-capability decision and socket queue handoff. An epoch replaced
+// cleanup/transport-capability decisions and socket queue handoff. An epoch replaced
 // before enqueue causes a fresh decision; an enqueued frame remains uncertain.
-func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, assign agentws.SessionAssignCmd, expected *homeDispatchExpectation) bool {
-	return c.sendHomeBoundAssignChecked(hostID, sessionID, app, assign, expected,
-		assign.AdoptSessionID != "" && assign.Transport == transportWebTransport)
-}
-
-func (c *Coordinator) sendHomeBoundAssignChecked(hostID, sessionID string, app []byte, assign agentws.SessionAssignCmd, expected *homeDispatchExpectation, crossTransport bool) bool {
+func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, assign agentws.SessionAssignCmd, expected *homeDispatchExpectation, crossTransport bool) bool {
 	provider, epochAware := c.dispatcher.(interface {
 		CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
 	})

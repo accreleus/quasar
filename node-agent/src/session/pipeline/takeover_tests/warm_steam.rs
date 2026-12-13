@@ -111,6 +111,13 @@ impl FakeHelper {
         ));
     }
 
+    /// Non-blocking check for a command already sent to the helper.
+    fn try_command(&mut self) -> Option<String> {
+        let mut line = String::new();
+        matches!(self.reader.read_line(&mut line), Ok(n) if n > 0)
+            .then(|| line.trim_end().to_string())
+    }
+
     /// The next command the runner sent, while `session` and `peer` keep talking.
     fn command(&mut self, session: &mut Session, peer: &mut Peer) -> String {
         self.command_within(session, peer, Duration::from_secs(10))
@@ -256,6 +263,7 @@ fn adopt_as(session: &mut Session, flags: &str, kind: Option<SessionKind>) -> us
             restream: None,
             retransport: false,
             webtransport: None,
+            commit: None,
         })
         .unwrap();
     at
@@ -1058,6 +1066,7 @@ fn adopt_restreamed(session: &mut Session, stream: crate::session::StreamParams)
             restream: Some(stream),
             retransport: false,
             webtransport: None,
+            commit: None,
         })
         .unwrap();
     at
@@ -1463,6 +1472,7 @@ fn adopt_onto(
                 session_id: PLAY.to_string(),
                 pyrowave,
             }),
+            commit: None,
         })
         .unwrap();
     at
@@ -1767,6 +1777,7 @@ fn a_grant_built_runtime_keeps_its_pyrowave_feed_through_a_standard_codec_rebuil
                 session_id: PYRO.to_string(),
                 pyrowave: Some(grant()),
             }),
+            commit: None,
         })
         .unwrap();
     assert!(
@@ -1777,4 +1788,84 @@ fn a_grant_built_runtime_keeps_its_pyrowave_feed_through_a_standard_codec_rebuil
     registry.commit_adoption(PYRO);
     assert!(registry.media_of(PYRO).is_some());
     end(session, &mut nobody);
+}
+
+// #1214 round 2 (must 1): the runner must not emit adopting events or launch the helper
+// after queueing `Restreamed(Ok(_))` until the manager authorizes the commit decision.
+#[test]
+fn runner_waits_for_manager_authorization_before_launching_helper() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for authorize in [false, true] {
+        let (_runtime, mut session, mut helper) = parked_runtime("adopt-commit-gate");
+        let decision = crate::session::runner::AdoptDecision::new();
+        let at = session.log.len();
+        let mut next = super::host_cfg(false).stream;
+        next.bitrate_kbps += 500;
+        session
+            .adopt
+            .send(AdoptRequest {
+                kind: Some(SessionKind::Play),
+                container: Some(app("-applaunch 730")),
+                idle_timeout: Duration::from_secs(60),
+                app_boot_timeout: Some(Duration::from_secs(300)),
+                restream: Some(next),
+                retransport: false,
+                webtransport: None,
+                commit: Some(decision.clone()),
+            })
+            .unwrap();
+        let mut peer = Peer::new();
+        assert!(
+            await_restreamed(&mut session, &mut peer, at).is_some(),
+            "restream did not answer Ok"
+        );
+        // Before the manager decides: no helper launch command and no adopting Starting event.
+        session.pump(&mut peer, Duration::from_millis(120), |_, _| false);
+        assert!(
+            helper.try_command().is_none(),
+            "helper launched before manager authorized (authorize={authorize})"
+        );
+        assert!(
+            !session.log[at..]
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Starting)),
+            "Starting emitted before manager authorized (authorize={authorize}): {:?}",
+            &session.log[at..]
+        );
+
+        if authorize {
+            decision.authorize();
+            assert_eq!(
+                helper.command(&mut session, &mut peer),
+                "launch 730",
+                "helper did not launch after manager authorized"
+            );
+            end(session, &mut peer);
+        } else {
+            decision.reject();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !session.log[at..]
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Stopped { .. }))
+            {
+                assert!(Instant::now() < deadline, "rejected runner never stopped");
+                session.pump(&mut peer, Duration::from_millis(20), |_, _| false);
+            }
+            assert!(
+                helper.try_command().is_none(),
+                "rejected adoption launched the helper"
+            );
+            assert!(
+                !session.log[at..]
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::Starting)),
+                "rejected adoption emitted Starting: {:?}",
+                &session.log[at..]
+            );
+            session.thread.take().unwrap().join().unwrap();
+        }
+    }
 }

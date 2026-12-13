@@ -28,6 +28,7 @@ import { ThemeProvider } from "../../settings/ThemeContext";
 const getSession = vi.fn();
 const stopSession = vi.fn();
 const mintSignalingToken = vi.fn();
+const mintTransportToken = vi.fn();
 const updateSessionDisplay = vi.fn();
 const listApps = vi.fn();
 vi.mock("../../api/library", () => ({
@@ -35,6 +36,7 @@ vi.mock("../../api/library", () => ({
   listApps: (...a: unknown[]) => listApps(...a),
   stopSession: (...a: unknown[]) => stopSession(...a),
   mintSignalingToken: (...a: unknown[]) => mintSignalingToken(...a),
+  mintTransportToken: (...a: unknown[]) => mintTransportToken(...a),
   updateSessionDisplay: (...a: unknown[]) => updateSessionDisplay(...a),
 }));
 
@@ -114,6 +116,8 @@ const emitTransportFallback = vi.fn();
 
 /** The WebTransport runtime's callbacks, so a test plays its verdict without a QUIC connection. */
 let lastWtCallbacks: { onFallback(reason: string, cause: string): void } | null = null;
+/** Optional hook invoked synchronously from `runtime.start()`, before observer state re-renders. */
+let onWtStart: ((cb: { onFallback(reason: string, cause: string): void }) => void) | null = null;
 vi.mock("./webTransportRuntime", async () => {
   const { IDLE_SNAPSHOT } = await import("./sessionRuntime");
   return {
@@ -122,7 +126,9 @@ vi.mock("./webTransportRuntime", async () => {
       return {
         getSnapshot: () => IDLE_SNAPSHOT,
         subscribe: () => () => {},
-        start() {},
+        start() {
+          onWtStart?.(cfg.callbacks);
+        },
         destroy() {},
         engage: () => null,
         release() {},
@@ -313,6 +319,10 @@ beforeEach(() => {
   lastOnRecovery = null;
   lastTransport = null;
   lastWtCallbacks = null;
+  onWtStart = null;
+  mintTransportToken.mockRejectedValue(
+    new ApiError(409, "transport_unavailable", "the session's transport is webrtc"),
+  );
   lastDrawerProps = null;
   lastStripProps = null;
   lastCurrentApp = undefined;
@@ -1525,6 +1535,101 @@ describe("SessionPage — WebTransport falls back to WebRTC (A11)", () => {
       expect(screen.queryByText("Switching to WebRTC…")).toBeNull();
     },
   );
+
+  it("gates an early fallback before the observer reaches the component (amendment 106)", async () => {
+    currentSession = makeSession({ state: "starting" });
+    mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    // Fire onFallback synchronously inside runtime.start(), on the first commit before
+    // useSessionStatus's setObserver re-render delivers the observer to SessionPage.
+    onWtStart = (cb) => {
+      onWtStart = null;
+      cb.onFallback("connect_timeout", "connect_timeout: early");
+    };
+    renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+    expect(sessionStorage.getItem("quasar.wt-fallback.s1")).toBeNull();
+
+    currentSession = makeSession({ state: "running" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).toHaveBeenCalledWith("t", "s1");
+    expect(sessionStorage.getItem("quasar.wt-fallback.s1")).toBe("connect_timeout");
+    expect(lastTransport).not.toBeNull();
+  });
+
+  it("does not persist the fallback marker before waiting and gates a reload during a declined build (amendment 106)", async () => {
+    currentSession = makeSession({ transport: "webtransport", state: "starting" });
+    mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    const first = renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+    });
+    // Still waiting for running: marker must NOT be persisted yet.
+    expect(sessionStorage.getItem("quasar.wt-fallback.s1")).toBeNull();
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    first.unmount();
+
+    // Reload during the declined build (no router state, still starting): even if a
+    // fallback marker were already stored, resume must stay gated on `running`.
+    sessionStorage.setItem("quasar.wt-fallback.s1", "connect_timeout");
+    render(
+      <MemoryRouter initialEntries={["/app/session/s1"]}>
+        <ThemeProvider>
+          <ToastProvider>
+            <Routes>
+              <Route path="/app/session/:id" element={<SessionPage />} />
+              <Route path="/app" element={<SummaryProbe />} />
+            </Routes>
+          </ToastProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+
+    currentSession = makeSession({ transport: "webtransport", state: "running" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).toHaveBeenCalledWith("t", "s1");
+    expect(lastTransport).not.toBeNull();
+  });
+
+  it("rechecks state before installing coordinates when the session stops during an in-flight mint (amendment 106)", async () => {
+    currentSession = makeSession({ state: "running" });
+    let resolveMint!: (v: unknown) => void;
+    mintSignalingToken.mockReturnValue(new Promise((r) => (resolveMint = r)));
+    renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+    });
+    expect(mintSignalingToken).toHaveBeenCalledTimes(1);
+
+    // Session moves to stopping while mintSignalingToken is still in flight.
+    currentSession = makeSession({ state: "stopping" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    await act(async () => {
+      resolveMint({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    });
+    expect(lastTransport).toBeNull();
+    expect(screen.queryByText("Switching to WebRTC…")).toBeNull();
+  });
 });
 
 describe("SessionPage — quick-switch holds sound at swap start (#768)", () => {

@@ -587,7 +587,8 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 		return nil, &ParkedClaimRefusedError{HolderID: k.id, Cause: v.Cause}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE sessions SET state = 'stopped', state_detail = $2,
-		ended_at = now(), launch_progress = NULL WHERE id = $1::uuid`, k.id, claimedDetail); err != nil {
+		ended_at = now(), launch_progress = NULL,
+		end_reason = COALESCE(end_reason, $3) WHERE id = $1::uuid`, k.id, claimedDetail, EndReasonOther); err != nil {
 		return nil, fmt.Errorf("claim parked session: %w", err)
 	}
 	k.restream = v.Restream
@@ -978,8 +979,8 @@ func (c *Coordinator) endHeldRuntime(ctx context.Context, hostID string, m agent
 	if m.Detail != "" {
 		detail = &m.Detail
 	}
-	ended, parked, err := c.store.endHeldPlay(ctx, hostID, m.SessionID, detail, c.hostParks(hostID), c.hostRestreams(hostID),
-		c.hostRestreamsTransport(hostID))
+	ended, parked, err := c.store.endHeldPlay(ctx, hostID, m.SessionID, detail, agentEndReason(m.EndReason),
+		c.hostParks(hostID), c.hostRestreams(hostID), c.hostRestreamsTransport(hostID))
 	if errors.Is(err, ErrNotFound) {
 		c.log.Warn("ignoring session state from non-owner host", "session_id", m.SessionID)
 		return
@@ -1031,7 +1032,7 @@ func (c *Coordinator) dispatchParked(k Session) {
 // With restream (adopt_restream_v1) the parked
 // row keeps the size and fps of the row the ended session adopted, the size
 // the runtime was built with (amendment 59).
-func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detail *string, hostParks, restream, restreamTransport bool) (ended, parked *Session, err error) {
+func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detail, endReason *string, hostParks, restream, restreamTransport bool) (ended, parked *Session, err error) {
 	if !isValidUUID(sessionID) {
 		return nil, nil, ErrNotFound
 	}
@@ -1070,8 +1071,9 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	}
 	end, err := scanSession(tx.QueryRow(ctx, `UPDATE sessions SET state = 'stopped',
 		    state_detail = COALESCE($2, state_detail), launch_progress = NULL,
-		    ended_at = COALESCE(ended_at, now())
-		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail))
+		    ended_at = COALESCE(ended_at, now()),
+		    end_reason = COALESCE(end_reason, $3)
+		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail, endReason))
 	if err != nil {
 		return nil, nil, fmt.Errorf("stop held session: %w", err)
 	}

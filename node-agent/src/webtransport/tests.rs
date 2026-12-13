@@ -7202,25 +7202,36 @@ fn an_ended_session_ends_its_adoption_and_a_late_commit_serves_nothing() {
 
 /// A tap on a `synthetic` pipeline, its caps seen; `adopted` as amendment 106 (d) attaches one.
 fn synthetic_tap(registry: &Arc<Registry>, pipeline: &gst::Pipeline, adopted: bool) -> Option<Tap> {
-    let attach = if adopted {
-        Tap::attach_adopted
+    let video = pipeline
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = pipeline.by_name("enc").unwrap();
+    let tap = if adopted {
+        Tap::attach_adopted(
+            registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+        )
+        .unwrap()
     } else {
-        Tap::attach
-    };
-    let tap = attach(
-        registry,
-        &pipeline
-            .by_name("parse")
-            .unwrap()
-            .static_pad("src")
-            .unwrap(),
-        &pipeline.by_name("enc").unwrap(),
-        SESSION,
-        no_input(),
-        audio::Plan::default(),
-        None,
-        None,
-    )?;
+        Tap::attach(
+            registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+        )
+    }?;
     tap.media().on_caps(&streams::av1_caps(640), SESSION);
     Some(tap)
 }
@@ -7314,4 +7325,127 @@ fn a_pyrowave_grant_announces_the_feeds_size_not_the_restreamed_one() {
     let _encoder = pyrowave_branch(&cfg, grant, Some(feed), &media);
     assert_eq!(media.pyrowave_size(), Some((640, 360, 30)));
     let _ = pipeline.set_state(gst::State::Null);
+}
+
+/// #1214 round 2 (must 2): synchronous PyroWave branch construction failure with a valid feed
+/// must NOT commit a wanted warm adoption (`attach_adopted` returns `Err` and stages nothing);
+/// `wanted: false` retains its grant without building a branch; launch-path `Tap::attach`
+/// keeps its encoder fallback; and after abandoning the failed adoption, the same play token
+/// reaches the fresh build.
+#[tokio::test]
+async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_build() {
+    use crate::session::settings::RuntimeSettings;
+    let agent = agent().await;
+    let registry = agent.listener.registry().clone();
+    let play_token = "pyro-fallback-play-token";
+    registry.assign(
+        SESSION,
+        &token_hash(play_token),
+        SystemTime::now() + TOKEN_TTL,
+    );
+    assert!(registry.begin_adoption(SESSION));
+
+    let raw_pipe = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=60/1 \
+         ! queue name=q ! fakesink sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 640i32)
+        .field("height", 360i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let pad = raw_pipe.by_name("q").unwrap().static_pad("src").unwrap();
+    // Valid feed with a valid size(), whose synchronous encoder branch build fails because
+    // the download element is absent.
+    let failing_feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw)
+        .unwrap()
+        .with_download_for_test(Some("quasar_nonexistent_download_element"));
+    assert_eq!(failing_feed.size(), Some((640, 360, 60)));
+
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        crate::session::StreamParams::default(),
+        None,
+    );
+    let wanted = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let enc_pipe = synthetic(Stream::Av1);
+    let video_pad = enc_pipe
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = enc_pipe.by_name("enc").unwrap();
+
+    // 1. Wanted warm adoption with synchronous branch failure propagates Err and stages nothing.
+    let err = Tap::attach_adopted(
+        &registry,
+        &video_pad,
+        &enc,
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, wanted, Some(failing_feed.clone()))),
+        None,
+    );
+    assert!(
+        err.is_err(),
+        "synchronous PyroWave branch failure must fail wanted warm adoption"
+    );
+    assert_eq!(
+        registry.adoption_of(SESSION),
+        (true, false),
+        "failed adoption must not leave a staged sender"
+    );
+
+    // 2. Unwanted grant (`wanted: false`) retains the grant without building a branch.
+    let unwanted = PyroWaveGrant {
+        wanted: false,
+        ..wanted
+    };
+    let unwanted_tap = Tap::attach_adopted(
+        &registry,
+        &video_pad,
+        &enc,
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, unwanted, Some(failing_feed.clone()))),
+        None,
+    )
+    .expect("wanted:false must not fail on branch build")
+    .expect("staged");
+    assert_eq!(unwanted_tap.media().pyrowave_grant(), Some(unwanted));
+    drop(unwanted_tap);
+
+    // 3. After abandoning the adoption, the fresh build (`Tap::attach`, launch path) keeps its
+    //    encoder fallback and the SAME play token redeems on the fresh build.
+    registry.abandon_adoption(SESSION);
+    let fresh = synthetic(Stream::Av1);
+    let fresh_tap = Tap::attach(
+        &registry,
+        &fresh.by_name("parse").unwrap().static_pad("src").unwrap(),
+        &fresh.by_name("enc").unwrap(),
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, wanted, Some(failing_feed))),
+        None,
+    )
+    .expect("launch path must keep standard-stream fallback on PyroWave branch error");
+    fresh_tap.media().on_caps(&streams::av1_caps(640), SESSION);
+
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(
+        reply["type"], "hello_ack",
+        "same play token must reach the fresh build: {reply}"
+    );
+    let _ = raw_pipe.set_state(gst::State::Null);
 }

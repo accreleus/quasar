@@ -357,7 +357,8 @@ impl WebRtcSlot {
 
     /// Amendment 106 (d): a WebTransport sender for `session_id` on this live encode chain,
     /// built as a launch builds one, with the session's input and audio shared through it.
-    /// `None` when the session is not assigned WebTransport here.
+    /// `Ok(None)` when the session is not assigned WebTransport here; `Err` when a wanted
+    /// PyroWave branch fails to construct synchronously.
     pub(crate) fn attach_webtransport(
         &self,
         video: &gst::Pad,
@@ -366,8 +367,10 @@ impl WebRtcSlot {
             crate::webtransport::PyroWaveGrant,
             Option<super::pyrowave_branch::Feed>,
         )>,
-    ) -> Option<crate::webtransport::Tap> {
-        let registry = crate::webtransport::registry()?;
+    ) -> anyhow::Result<Option<crate::webtransport::Tap>> {
+        let Some(registry) = crate::webtransport::registry() else {
+            return Ok(None);
+        };
         let mut cfg = self.cfg.lock().unwrap().clone();
         cfg.webtransport = true;
         cfg.pyrowave = pyrowave.as_ref().map(|(grant, _)| *grant);
@@ -379,7 +382,7 @@ impl WebRtcSlot {
             self.session_id.clone(),
             Some(self.lever.clone()),
         );
-        let tap = crate::webtransport::Tap::attach_adopted(
+        let Some(tap) = crate::webtransport::Tap::attach_adopted(
             &registry,
             video,
             &self.encoder,
@@ -393,10 +396,13 @@ impl WebRtcSlot {
             crate::webtransport::Tap::plan(&cfg),
             pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
             rate,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         self.share_input(Some(tap.media().clone()));
         self.tap_audio_for_stream(Some(tap.audio()));
-        Some(tap)
+        Ok(Some(tap))
     }
 
     /// A WebTransport client took the session: `video`'s peer gets no more media. The
