@@ -686,13 +686,16 @@ pub fn parse_webrtc_pacer(raw: Option<&str>) -> WebRtcPacer {
         return WebRtcPacer::default();
     };
     let mut cfg = WebRtcPacer::default();
+    let warn = |detail: String| {
+        tracing::warn!(
+            token = "webrtc-pacer-unrecognised",
+            "QUASAR_WEBRTC_PACER: {detail}"
+        );
+    };
     for part in s.split(',') {
         let token = part.trim();
         if token.is_empty() {
-            tracing::warn!(
-                token = "webrtc-pacer-unrecognised",
-                "QUASAR_WEBRTC_PACER={s:?} contains an empty item; ignoring it"
-            );
+            warn(format!("{s:?} contains an empty item; ignoring it"));
             continue;
         }
         match token {
@@ -706,47 +709,39 @@ pub fn parse_webrtc_pacer(raw: Option<&str>) -> WebRtcPacer {
                             Ok(f) if f.is_finite() && (0.5..=10.0).contains(&f) => {
                                 cfg.pacing_factor = f;
                             }
-                            _ => tracing::warn!(
-                                token = "webrtc-pacer-unrecognised",
-                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected 0.5..=10.0); keeping {}",
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected 0.5..=10.0); keeping {}",
                                 cfg.pacing_factor
-                            ),
+                            )),
                         },
                         "max-carry-ticks" | "max_carry_ticks" => match v.parse::<i32>() {
                             Ok(n) if n >= -1 => cfg.max_carry_ticks = n,
-                            _ => tracing::warn!(
-                                token = "webrtc-pacer-unrecognised",
-                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected >= -1); keeping {}",
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected >= -1); keeping {}",
                                 cfg.max_carry_ticks
-                            ),
+                            )),
                         },
                         "max-queue-ms" | "max_queue_ms" => match v.parse::<u32>() {
                             Ok(ms) if ms <= 10_000 => cfg.max_queue_ms = ms,
-                            _ => tracing::warn!(
-                                token = "webrtc-pacer-unrecognised",
-                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected 0..=10000); keeping {}",
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected 0..=10000); keeping {}",
                                 cfg.max_queue_ms
-                            ),
+                            )),
                         },
                         "rtx-lead" | "rtx_lead" => match v {
                             "1" | "true" | "on" => cfg.rtx_lead = true,
                             "0" | "false" | "off" => cfg.rtx_lead = false,
-                            _ => tracing::warn!(
-                                token = "webrtc-pacer-unrecognised",
-                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected true|false|1|0|on|off); keeping {}",
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected true|false|1|0|on|off); keeping {}",
                                 cfg.rtx_lead
-                            ),
+                            )),
                         },
-                        _ => tracing::warn!(
-                            token = "webrtc-pacer-unrecognised",
-                            "QUASAR_WEBRTC_PACER: unknown key {k:?}; ignoring it"
-                        ),
+                        _ => warn(format!("unknown key {k:?}; ignoring it")),
                     }
                 }
-                None => tracing::warn!(
-                    token = "webrtc-pacer-unrecognised",
-                    "QUASAR_WEBRTC_PACER: unrecognised token {token:?} (expected default|upstream|k=v); ignoring it"
-                ),
+                None => warn(format!(
+                    "unrecognised token {token:?} (expected default|upstream|k=v); ignoring it"
+                )),
             },
         }
     }

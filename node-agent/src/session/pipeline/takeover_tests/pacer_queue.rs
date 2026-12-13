@@ -912,6 +912,7 @@ impl Run<'_> {
 /// 1. 500 ms of startup idle hoards unbounded carry credit and dumps each frame in one tick.
 /// 2. Without startup idle credit, +10 % CBR overshoot at 1.0x pacing builds a standing queue
 ///    over a full 60 fps frame interval (#1715).
+///
 /// Both assertions fail if the preset is ignored.
 #[test]
 fn upstream_preset_reproduces_unpatched_element() {

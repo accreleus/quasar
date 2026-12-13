@@ -25,25 +25,29 @@ RTP bitrate on AMD Vulkan H.264 after #1715's 1024 -> 1000 kbit fix):
 3. Every buffer, retransmissions included, waits in one FIFO. rtprtxsend sits in front of
    this element (webrtcbin's aux-sender bin), so the answer to a NACK queues behind the
    tail of the frame being paced, a keyframe's last 30 ms or a standing queue when loss has
-   cut the estimate below the encoder's rate: up to ~30 ms more per NACK round trip, enough
-   to push recoveries of 2-3 round trips past Chrome's ~167 ms freeze threshold. That is
-   one candidate cause of #1755 (freezes/run 1.07 -> 2.53 at 2 % loss with defects 1-2
-   fixed); the other is Chrome sizing a leaner jitter buffer for the smoother paced stream.
-   Buffers flagged `GST_RTP_BUFFER_FLAG_RETRANSMISSION` (rtprtxsend sets it) now wait in
-   their own FIFO and leave ahead of media while an allowance lasts: it accrues at half the
+   cut the estimate below the encoder's rate: up to ~30 ms more per NACK round trip.
+   Buffers flagged `GST_RTP_BUFFER_FLAG_RETRANSMISSION` (rtprtxsend sets it) wait in their
+   own FIFO and leave ahead of media while an allowance lasts: it accrues at half the
    pacing rate, holds at most half a tick, carries across ticks (a debt included, never
-   reset by a leak) and is charged only for repairs sent while media waits. A NACK round's
-   repairs after a quiet spell leave at the next tick; under contention media keeps about
-   half the budget at any rate, including where a tick's budget is under one packet. Both
-   classes are charged to the budget.
+   reset by a leak) and is charged only for repairs sent while media waits. Both classes
+   are charged to the budget.
 
-Drain the leaky bucket at `1.25 * estimated_bitrate` (cf. libwebrtc `PacingController`'s
-pacing factor) at all bitrates while keeping BWE's `estimated_bitrate` and `max_bitrate`
-unchanged, and cap `budget_offset` at one pacing tick (`BURST_TIME = 5 ms` of
-`pacing_bitrate`). Negative debt from whole-packet sends is preserved, every 60 fps frame
-remains actively paced across >= 2 ticks (~5 ms span, never a single-tick burst), and
-idle ticks keep at most 1 tick of credit so NACK retransmissions leave promptly without
-multi-frame credit hoarding.
+4. #1755 cause: not yet measured. Putting RTX ahead of media was neutral against 0.6.7 on
+   the lab under 2 % loss, so the remaining hypotheses — pacer frame spreading when GCC
+   cuts the estimate under loss vs. a leaner receiver jitter-buffer cushion on a paced
+   stream — must be separated on one image. Four element properties expose the pacer
+   parameters with today's defaults unchanged (overridable via `QUASAR_WEBRTC_PACER`,
+   including the `upstream` 0.6.6 preset `1.0 / -1 / 30 / false`):
+   - `pacing-factor` (double, default `1.25`, range `0.5..=10.0`): multiplier on `estimated-bitrate`
+   - `max-carry-ticks` (int, default `1`, range `-1..=i32::MAX`; `-1` = unbounded upstream carry)
+   - `max-queue-ms` (uint, default `30`, range `0..=10000`): leaky-bucket queue ceiling (`maximum_remaining_bits`)
+   - `rtx-lead` (boolean, default `true`): separate RTX FIFO ahead of queued media
+
+Drain the leaky bucket at `pacing-factor * estimated_bitrate` (default `1.25`, cf. libwebrtc
+`PacingController`'s pacing factor) at all bitrates while keeping BWE's `estimated_bitrate`
+and `max_bitrate` unchanged, cap `budget_offset` at `max-carry-ticks` pacing ticks (default
+`1`, `BURST_TIME = 5 ms`; `-1` leaves carry unbounded), leak above `max-queue-ms` (default
+`30` ms), and route retransmissions ahead of media when `rtx-lead` is true (default).
 
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
