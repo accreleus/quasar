@@ -3160,3 +3160,94 @@ test("stream-shaped applies shape:<level> after first frame, clears it, records 
   assert.equal(empty.impaired.deltas.freeze_count, null);
   assert.equal(empty.impaired.medians.stage_assembly_mean_ms, null);
 });
+
+test("plans/reorder.json loads with reorder5/reorder10/reorder20 WT entries and stream-shaped records fallback_after_shape_s (#1286)", async () => {
+  const plan = loadPlan("reorder");
+  assert.equal(plan.name, "reorder");
+  assert.equal(plan.scenarios.length, 3);
+  assert.deepEqual(
+    plan.scenarios.map((e) => e.params),
+    ["reorder5", "reorder10", "reorder20"].map((shape) => ({
+      transport: "webtransport",
+      codec: "h264",
+      profile: "1080p60",
+      hold_s: 200,
+      shape,
+      shape_at_s: 30,
+      shape_for_s: 120,
+    })),
+  );
+  for (const e of plan.scenarios) {
+    assert.equal(e.scenario, "stream-shaped");
+    assert.equal(checkShaped({ ...e.params, app: "Quasar Benchapp" }), null);
+  }
+
+  // Run stream-shaped with a transport.fallback trace event posted 6.5 s after shape-applied.
+  const hooksDir = mkHooks("", ["shape-reorder10"]);
+  const holdS = 60;
+  const shapeAtS = 20;
+  const shapeForS = 20;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => ({
+    t_start_ms: T0 + i * 1000,
+    t_end_ms: T0 + (i + 1) * 1000,
+    n: 60,
+    decoded: 60,
+    missing_indices: 0,
+    no_image: 0,
+    reordered: i >= shapeAtS && i < shapeAtS + 7 ? 3 : 0,
+    g2g_p50_ms: 85,
+    offset_ms: 0,
+    offset_unknown: false,
+  }));
+  const w = world({
+    wins: shapedWins,
+    session: { transport: "webtransport", transport_fallback_reason: "stream_lost" },
+    onPlay: (worldState) => {
+      // Pre-shape and other-session events must be ignored; the post-shape event for SID decides.
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${OTHER}/trace/events`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ client: "browser", events: [{ ts_unix_ms: T0 + (shapeAtS + 2) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }] }),
+      });
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/trace/events`,
+        method: () => "POST",
+        postData: () => JSON.stringify({
+          client: "browser",
+          events: [
+            { ts_unix_ms: T0 + (shapeAtS - 5) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } },
+            { ts_unix_ms: T0 + shapeAtS * 1000 + 6500, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } },
+          ],
+        }),
+      });
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({
+          samples: [{ ts_unix_ms: T0 + shapeAtS * 1000 + 1000, metrics: { freeze_count: 1, wt_keyframe_requests: 2, present_interval_sd_ms: 2.0, present_interval_p95_ms: 17.0, is_hidden: 0 } }],
+        }),
+      });
+    },
+  });
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder10", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+  };
+  const r = await runReal(w, entry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  assert.equal(r.sc().fallback_after_shape_s, 6.5);
+  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
+  assert.ok(metricKeys.has("wt_keyframe_requests"), "metrics.jsonl captures wt_keyframe_requests");
+  assert.ok(metricKeys.has("reordered"), "metrics.jsonl captures reordered");
+
+  // Without a fallback event, fallback_after_shape_s is recorded as null.
+  const noFb = await runReal(
+    world({ wins: shapedWins, session: { transport: "webtransport" } }),
+    { scenario: "stream-shaped", params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder5", shape_at_s: shapeAtS, shape_for_s: shapeForS } },
+    { hooksDir: mkHooks("", ["shape-reorder5"]) },
+  );
+  assert.deepEqual(noFb.result.errors, [], `bundle errors: ${noFb.result.errors}`);
+  assert.equal(noFb.sc().status, "pass");
+  assert.equal(noFb.sc().fallback_after_shape_s, null);
+});

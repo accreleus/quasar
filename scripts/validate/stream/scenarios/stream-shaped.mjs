@@ -6,6 +6,7 @@
 import { benchRows } from "../benchfold.mjs";
 import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
 import { check as holdCheck, judge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
+import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
@@ -14,6 +15,7 @@ export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
 const STATS_POST = /^\/v1\/sessions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/stats$/i;
+const TRACE_POST = /^\/v1\/sessions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/trace\/events$/i;
 
 // Browser stats keys copied from POST /v1/sessions/{id}/stats: the review-checked cadence/visibility
 // keys plus the shaped-scenario deciding browser metrics (all defined in docs/session-trace/metrics.json).
@@ -26,6 +28,7 @@ export const STATS_KEYS = [
   "jitter_buffer_ms",
   "playout_target_ms",
   "packets_lost",
+  "wt_keyframe_requests",
 ];
 
 // Cumulative counters summarised as deltas across each phase (pre / impaired / post).
@@ -182,6 +185,20 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
   return out;
 }
 
+/**
+ * Seconds from `shape-applied` (on the browser clock) to the first `transport.fallback` trace
+ * event posted for `sid` at or after `shapeAppliedMs`, or null when none was posted or either
+ * timestamp is missing.
+ */
+export function fallbackAfterShapeS(events, sid, shapeAppliedMs) {
+  if (!sid || !finite(shapeAppliedMs) || !Array.isArray(events)) return null;
+  const want = sid.toLowerCase();
+  const hit = events
+    .filter((e) => e && e.session === want && finite(e.ts_unix_ms) && e.ts_unix_ms >= shapeAppliedMs)
+    .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms)[0];
+  return hit ? (hit.ts_unix_ms - shapeAppliedMs) / 1000 : null;
+}
+
 export default {
   name,
   hooks,
@@ -201,13 +218,22 @@ export default {
     const pending = watchApiErrors(page, ctx);
     const origin = new URL(ctx.baseUrl).origin;
     const postedStats = [];
+    const postedFallbacks = [];
     page.on("request", (q) => {
       let u;
       try { u = new URL(q.url()); } catch { return; }
-      const m = u.origin === origin && q.method() === "POST" ? STATS_POST.exec(u.pathname) : null;
-      if (!m) return;
-      const session = m[1].toLowerCase();
-      for (const row of statsSamples(q.postData?.() ?? "")) postedStats.push({ session, row });
+      if (u.origin !== origin || q.method() !== "POST") return;
+      const sm = STATS_POST.exec(u.pathname);
+      if (sm) {
+        const session = sm[1].toLowerCase();
+        for (const row of statsSamples(q.postData?.() ?? "")) postedStats.push({ session, row });
+        return;
+      }
+      const tm = TRACE_POST.exec(u.pathname);
+      if (tm) {
+        const session = tm[1].toLowerCase();
+        for (const ev of fallbackEvents(q.postData?.() ?? "")) postedFallbacks.push({ session, ...ev });
+      }
     });
 
     let result;
@@ -340,6 +366,7 @@ export default {
       result = {
         criteria: judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
         clock_offset_ms: known ? known.offset_ms : null,
+        fallback_after_shape_s: fallbackAfterShapeS(postedFallbacks, sid, shapeAppliedMs),
         windows: summarizeWindows({
           statsRows,
           benchWindows: windows,
