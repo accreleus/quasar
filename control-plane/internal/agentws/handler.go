@@ -44,10 +44,9 @@ const (
 	// Bounds register's DB work and the wait for the first capacity message.
 	handshakeTimeout = 15 * time.Second
 	// How long an unauthenticated socket may hold an admission slot before its
-	// register arrives (#627). An agent built before #627 waits for its recovery
-	// actor's status (10 s budget) between dialling and register, so this covers that
-	// plus a round trip. Drop it to 5 s once no supported agent waits.
-	registerReadTimeout = 11 * time.Second
+	// register arrives (#627, #674). An agent before 0.5.0 waits up to 10 s for its
+	// recovery actor first: QUASAR_AGENT_REGISTER_TIMEOUT_S raises it (WithRegisterTimeout).
+	registerReadTimeout = 5 * time.Second
 	// Bounds the read loop's per-message DB work (#416) so a stalled store
 	// surfaces as a dropped agent connection instead of parking the loop. Must
 	// stay below db.DefaultStatementTimeout (30s) or the DB's own timeout wins
@@ -101,6 +100,8 @@ type Handler struct {
 	// every fleet host share one enrollment budget.
 	trustedProxies []*net.IPNet
 
+	registerTimeout time.Duration
+
 	// auditor records the amendment 18 console.access.restored event; nil in
 	// tests and the route-recording drift test.
 	auditor audit.Recorder
@@ -130,6 +131,12 @@ func (h *Handler) WithConsoleDisconnectGrace(grace time.Duration) *Handler {
 // (#438).
 func (h *Handler) WithTrustedProxies(nets []*net.IPNet) *Handler {
 	h.trustedProxies = nets
+	return h
+}
+
+// WithRegisterTimeout sets the pre-auth register window; config.Load bounds it to 5..30 s.
+func (h *Handler) WithRegisterTimeout(d time.Duration) *Handler {
+	h.registerTimeout = d
 	return h
 }
 
@@ -321,6 +328,8 @@ func NewHandler(pool *pgxpool.Pool, log *slog.Logger, registry *Registry, events
 		imageEvents:   noopImageEvents{},
 		releaseEvents: noopReleaseEvents{},
 		imageLimiter:  newImageStateLimiter(),
+
+		registerTimeout: registerReadTimeout,
 	}
 	h.diagnostics = newDiagnosticQueue(events, log)
 	h.vram = newVramQueue(h.store, log)
@@ -909,9 +918,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	bg := preparation.ConnectionContext(context.Background())
 
 	// Step 1 — register
-	registerCtx, cancelRegister := context.WithTimeout(bg, handshakeTimeout)
-	hostID, registeredAt, regImages, regCommit, caps, policyTyped, acceptedGroups, connectionID, cleanupRegister, err := h.handleRegister(registerCtx, conn, clientIP)
-	cancelRegister()
+	hostID, registeredAt, regImages, regCommit, caps, policyTyped, acceptedGroups, connectionID, cleanupRegister, err := h.handleRegister(bg, conn, clientIP)
 	h.failures.Release(clientIP)
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
@@ -1623,10 +1630,10 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		h.writeError(conn, code, msg)
 		return "", time.Time{}, nil, nil, registerCaps{}, false, nil, "", ImageCleanupRegister{}, err
 	}
-	conn.SetReadDeadline(time.Now().Add(registerReadTimeout))
+	conn.SetReadDeadline(time.Now().Add(h.registerTimeout))
 	raw, err := readTextMessage(conn)
 	if err != nil {
-		return fail(fmt.Errorf("read: %w", describeHandshakeRead(err)))
+		return fail(fmt.Errorf("read: %w", describeHandshakeRead(err, h.registerTimeout)))
 	}
 
 	var reg RegisterMsg
@@ -1640,6 +1647,9 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		return refuse("protocol_error", "node_name and agent_version are required", errors.New("missing required register fields"))
 	}
 
+	// The DB budget starts once the frame is in: a raised register window must not eat it.
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	result, err := h.resolveAuth(ctx, reg)
 	if err != nil {
 		code, msg := "auth_failed", "authentication failed"
@@ -1794,17 +1804,18 @@ func (h *Handler) handleCapacity(ctx context.Context, conn *websocket.Conn, ac *
 }
 
 // describeHandshakeRead names the one register-read failure operators meet in the
-// field: the agent opened the socket and then sent nothing for registerReadTimeout.
+// field: the agent opened the socket and then sent nothing for the register window.
 // Before #191 the agent ran its container-runtime probes INSIDE that window, so a
 // slow docker daemon on the host surfaced here as a bare i/o timeout and, on the
 // agent, as "connection reset without closing handshake" — two logs that did not
 // look like the same event. Everything else passes through unchanged.
-func describeHandshakeRead(err error) error {
+func describeHandshakeRead(err error, window time.Duration) error {
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		return fmt.Errorf("no register within %s of the connection opening — an agent "+
 			"whose container runtime answers slowly can take longer than this to prepare "+
-			"its register (#191): %w", registerReadTimeout, err)
+			"its register (#191), and an agent before 0.5.0 needs "+
+			"QUASAR_AGENT_REGISTER_TIMEOUT_S raised (#674): %w", window, err)
 	}
 	return err
 }

@@ -474,6 +474,55 @@ fn the_play_document_switch_needs_a_revision_5_control_plane_and_a_boolean() {
 }
 
 #[test]
+fn the_agent_register_window_needs_a_revision_6_control_plane_and_5_to_30_seconds() {
+    let m = Machine::install_at(combined_env(), "6");
+    let actor = m.actor();
+    assert_eq!(
+        env(&m.control_plane(), "QUASAR_AGENT_REGISTER_TIMEOUT_S"),
+        ""
+    );
+    // Never unbounded or below the default.
+    for bad in ["0", "4", "31", "10s"] {
+        let refused = actor
+            .reconfigure(changes(&[("QUASAR_AGENT_REGISTER_TIMEOUT_S", bad)]))
+            .expect_err(bad);
+        assert_eq!(refused.reason, Reason::Invalid);
+        assert!(
+            refused.message.contains("QUASAR_AGENT_REGISTER_TIMEOUT_S"),
+            "{}",
+            refused.message
+        );
+    }
+    let (_, result) = run(
+        &actor,
+        changes(&[("QUASAR_AGENT_REGISTER_TIMEOUT_S", "11")]),
+    );
+    assert_eq!(result.state, State::Succeeded, "{}", result.output);
+    assert_eq!(
+        env(&m.control_plane(), "QUASAR_AGENT_REGISTER_TIMEOUT_S"),
+        "11"
+    );
+    assert_eq!(m.inputs()["control"]["agent_register_timeout_s"], "11");
+    let (_, result) = run(&actor, changes(&[("QUASAR_AGENT_REGISTER_TIMEOUT_S", "")]));
+    assert_eq!(result.state, State::Succeeded, "{}", result.output);
+    assert_eq!(
+        env(&m.control_plane(), "QUASAR_AGENT_REGISTER_TIMEOUT_S"),
+        ""
+    );
+
+    let older = Machine::install_at(combined_env(), "5");
+    let refused = older
+        .actor()
+        .reconfigure(changes(&[("QUASAR_AGENT_REGISTER_TIMEOUT_S", "11")]))
+        .expect_err("revision 5");
+    assert!(
+        refused.message.contains("revision 6"),
+        "{}",
+        refused.message
+    );
+}
+
+#[test]
 fn a_combined_hosts_home_root_moves_the_control_plane_and_the_agent() {
     let m = Machine::install(combined_env());
     let actor = m.actor();

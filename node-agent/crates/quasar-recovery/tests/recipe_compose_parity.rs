@@ -474,6 +474,8 @@ const COMPOSE_ONLY_KNOBS: &[&str] = &[
     "QUASAR_HSTS_MAX_AGE",
     // Likewise, from revision 5.
     "QUASAR_PLAY_DOCUMENT",
+    // Likewise, from revision 6.
+    "QUASAR_AGENT_REGISTER_TIMEOUT_S",
 ];
 
 /// A combined machine's control plane at `revision`, and the inputs it was rendered from.
@@ -486,6 +488,7 @@ fn control_plane_at(revision: u32) -> (Inputs, ContainerSpec) {
         trusted_proxies: None,
         hsts_max_age: None,
         play_document: None,
+        agent_register_timeout_s: None,
         http_port: 8080,
         tls_port: 8443,
         public_host: Some("quasar.example.invalid".into()),
