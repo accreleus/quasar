@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,17 +46,35 @@ func TestARaisedRegisterWindowOutlastsTheRegisterDBBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServices: %v", err)
 	}
-	defer svc.Stop()
 	mux := http.NewServeMux()
 	svc.RegisterRoutes(mux)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	// httptest.Server.Close does not join hijacked WebSocket handlers, so track the
+	// /agent/ws handler ourselves: teardown closes the socket, waits for the handler's
+	// disconnect cleanup (DB work), and only then stops the handler and services.
+	var handlers sync.WaitGroup
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
+		mux.ServeHTTP(w, r)
+	}))
 
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/agent/ws", nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+		done := make(chan struct{})
+		go func() { handlers.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Errorf("the /agent/ws handler did not return after the client closed")
+		}
+		svc.agentHandler.Close()
+		svc.Stop()
+		srv.Close()
+	}()
 	time.Sleep(16 * time.Second) // past the 15 s DB budget, inside the 20 s window
 	if err := conn.WriteJSON(map[string]any{
 		"type": "register", "node_name": "register-window-host", "agent_version": "dev",
