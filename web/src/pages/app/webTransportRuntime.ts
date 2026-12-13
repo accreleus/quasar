@@ -23,8 +23,8 @@ import { oldSharpenPreference } from "../../webtransport/transportSwitch";
 import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../pyrowave/stage";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
-import { PING_MS, SECOND_MIN_GAP_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
-import type { Lateness } from "../../webtransport/feedback";
+import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
+import { latenessWindow, REORDER_HISTORY_MS, type Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
   type SessionRuntime,
@@ -199,17 +199,19 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let pong: { at: number; rttMs: number } | null = null;
   /** When this connection first showed a picture; null until it has. */
   let shownAt: number | null = null;
-  /** Keyframe requests sent since the last `second`, picture height tracking for the collapse leg,
-   *  and damaged seconds within the last REORDER_WINDOW_S (expired by elapsed time, not callback count). */
-  let keyAsks = 0;
+  /** Per-window keyframe requests, picture height tracking for the collapse leg, and damaged
+   *  windows within the last REORDER_WINDOW_S (all keyed by the shared monotonic one-second
+   *  window boundary `latenessWindow`). */
+  const keyAsksByWindow = new Map<number, number>();
   let launchHeight: number | null = cfg.launchHeight && cfg.launchHeight > 0 ? cfg.launchHeight : null;
   let lastHeight: number | null = null;
-  let pictureShrank = false;
-  let reorderDamage: { at: number; note: string }[] = [];
-  /** When the reorder rule last judged an elapsed one-second window; null before the first on this connection. */
-  let lastReorderJudgeAt: number | null = null;
-  /** When the last second with enough fills to judge found reordering severe; null since one did not. */
-  let severeAt: number | null = null;
+  const heightChanges: { win: number; height: number }[] = [];
+  const pictureShrankWindows = new Set<number>();
+  let reorderDamage: { win: number; note: string }[] = [];
+  /** Last monotonic one-second window judged by the reorder rule; null before the first on this connection. */
+  let lastReorderWindow: number | null = null;
+  /** Monotonic one-second window index where reordering was last seen severe; null since one was not. */
+  let severeWindow: number | null = null;
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
 
@@ -511,9 +513,15 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
         const captureUs = frame.timestamp;
         const h = frame.displayHeight;
         if (h > 0) {
+          const w = latenessWindow(performance.now());
           launchHeight ??= h;
-          if (lastHeight !== null && h < lastHeight) pictureShrank = true;
-          lastHeight = h;
+          if (lastHeight !== null && h < lastHeight) pictureShrankWindows.add(w);
+          if (h !== lastHeight) {
+            lastHeight = h;
+            const tail = heightChanges.at(-1);
+            if (tail && tail.win === w) tail.height = h;
+            else heightChanges.push({ win: w, height: h });
+          }
         }
         telemetry.decodeOut(captureUs);
         pl.push(frame, captureUs);
@@ -526,49 +534,69 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     await connectTransport(cfg.coords, false);
   }
 
+  function heightForWindow(win: number): number | null {
+    let h: number | null = null;
+    for (const c of heightChanges) {
+      if (c.win <= win) h = c.height;
+      else break;
+    }
+    return h;
+  }
+
+  function pruneHeights(win: number): void {
+    let keep = -1;
+    for (let i = 0; i < heightChanges.length; i++) {
+      if (heightChanges[i].win <= win) keep = i;
+      else break;
+    }
+    if (keep > 0) heightChanges.splice(0, keep);
+  }
+
   /** #1330, #1446, #1759: Chrome discards the datagrams a reordering path delivers late, so there
    *  frames are lost for good. The view leaves WebTransport, without the reconnect (the same path
    *  loses the same way), when REORDER_DAMAGE_S damaged seconds accumulate within REORDER_WINDOW_S
-   *  of elapsed time. A second counts when either leg holds:
-   *  - Keyframe leg: reordering is severe (this second's uncapped p99 lateness >= REORDER_SEVERE_MS,
-   *    or the last verdict from enough fills was severe and is under REORDER_WINDOW_S old when this
-   *    second has too few fills to judge) and a frame was given up and a keyframe was asked for in
-   *    that second (loss NACK or FEC repaired asks for none).
-   *  - Collapse leg: THIS second has current severe reorder evidence (p99 >= REORDER_SEVERE_MS; a
+   *  monotonic one-second windows. A window counts when either leg holds:
+   *  - Keyframe leg: reordering is severe (this window's uncapped p99 lateness >= REORDER_SEVERE_MS,
+   *    or the last verdict from enough fills was severe and is within REORDER_WINDOW_S windows when
+   *    this window has too few fills to judge) and a frame was given up and a keyframe was asked for
+   *    in that window (loss NACK or FEC repaired asks for none).
+   *  - Collapse leg: THIS window has current severe reorder evidence (p99 >= REORDER_SEVERE_MS; a
    *    null p99 from clean in-order delivery never carries forward a prior severe verdict) and the
-   *    decoded picture got smaller in that second or is at or under half the launch height (at 360p
+   *    decoded picture got smaller in that window or is at or under half the launch height (at 360p
    *    a frame is a datagram or two, so keyframe asks stop accruing even while the ladder sits
    *    collapsed).
-   *  Each elapsed one-second window is judged at most once so queued Worker ticks after a
-   *  main-thread stall cannot count one rolling window multiple times, and damage expires by
-   *  elapsed time rather than callback count. Not before this connection has shown a picture for
-   *  MEDIA_SILENCE_MS, nor in a hidden tab. */
+   *  Every late-fill sample, keyframe ask, and shrink belongs to a single monotonic one-second
+   *  window (`latenessWindow`), and each window votes at most once. Not before this connection has
+   *  shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. */
   function judgeReordering(late: Lateness): void {
     const now = performance.now();
-    // Queued Worker ticks after a main-thread stall arrive milliseconds apart and read the same
-    // rolling lateness window: count each elapsed one-second window at most once (#1446).
-    if (lastReorderJudgeAt !== null && now - lastReorderJudgeAt < SECOND_MIN_GAP_MS) return;
-    lastReorderJudgeAt = now;
-    const asks = keyAsks;
-    keyAsks = 0;
-    const shrank = pictureShrank;
-    pictureShrank = false;
+    const win = late.window ?? latenessWindow(now);
+    // Monotonic one-second window boundary: each window is judged and votes at most once (#1446).
+    if (lastReorderWindow !== null && win <= lastReorderWindow) return;
+    lastReorderWindow = win;
+    const asks = keyAsksByWindow.get(win) ?? 0;
+    const shrank = pictureShrankWindows.has(win);
+    for (const k of keyAsksByWindow.keys()) if (k <= win) keyAsksByWindow.delete(k);
+    for (const k of pictureShrankWindows) if (k <= win) pictureShrankWindows.delete(k);
+    const height = heightForWindow(win);
+    pruneHeights(win);
     const currentSevere = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
-    if (late.p99Ms !== null) severeAt = currentSevere ? now : null;
-    const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
+    if (late.p99Ms !== null) severeWindow = currentSevere ? win : null;
+    const severe = severeWindow !== null && win - severeWindow <= REORDER_WINDOW_S;
     const collapsed =
-      shrank || (lastHeight !== null && launchHeight !== null && lastHeight * 2 <= launchHeight);
+      shrank || (height !== null && launchHeight !== null && height * 2 <= launchHeight);
+    const winEnd = late.window !== undefined ? (win + 1) * REORDER_HISTORY_MS : now;
     const counts =
       shownAt !== null &&
-      now - shownAt >= MEDIA_SILENCE_MS &&
+      winEnd - shownAt >= MEDIA_SILENCE_MS &&
       document.visibilityState === "visible" &&
       ((severe && asks > 0) || (currentSevere && collapsed));
-    const cutoff = now - REORDER_WINDOW_S * 1000;
-    reorderDamage = reorderDamage.filter((d) => d.at > cutoff);
+    const cutoff = win - REORDER_WINDOW_S;
+    reorderDamage = reorderDamage.filter((d) => d.win > cutoff);
     if (counts) {
       const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
-      const detail = `${asks} kf${currentSevere && collapsed && lastHeight !== null ? ` ${lastHeight}p` : ""}`;
-      reorderDamage.push({ at: now, note: `${late.samples} late p99 ${p99} ms ${detail}` });
+      const detail = `${asks} kf${currentSevere && collapsed && height !== null ? ` ${height}p` : ""}`;
+      reorderDamage.push({ win, note: `${late.samples} late p99 ${p99} ms ${detail}` });
     }
     // The per-second numbers go into the cause, which fail() logs once.
     if (reorderDamage.length >= REORDER_DAMAGE_S) {
@@ -677,7 +705,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
         decoded: () => stage?.decoded ?? null,
         keyframeRequested: () => {
           telemetry.keyframeRequested();
-          if (t === transport) keyAsks++;
+          if (t === transport) {
+            const w = latenessWindow(performance.now());
+            keyAsksByWindow.set(w, (keyAsksByWindow.get(w) ?? 0) + 1);
+          }
         },
         second: (late) => {
           if (t === transport) judgeReordering(late);
@@ -726,12 +757,13 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     openedAt = performance.now();
     pong = null;
     shownAt = null;
-    keyAsks = 0;
+    keyAsksByWindow.clear();
     lastHeight = null;
-    pictureShrank = false;
+    heightChanges.length = 0;
+    pictureShrankWindows.clear();
     reorderDamage = [];
-    lastReorderJudgeAt = null;
-    severeAt = null;
+    lastReorderWindow = null;
+    severeWindow = null;
     startInput(t);
     if (timer === null) {
       telemetry.startWindow();

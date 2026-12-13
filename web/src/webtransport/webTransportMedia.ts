@@ -71,9 +71,6 @@ export const TOKEN_REFRESH_AGE_MS = 45_000;
 
 /** The client pings once a second (§Ping and pong). */
 export const PING_MS = 1_000;
-/** Minimum elapsed time between two `second` lateness reports: allows normal Worker timer jitter
- *  while coalescing back-to-back queued ticks after a main-thread stall (#1446). */
-export const SECOND_MIN_GAP_MS = PING_MS - 50;
 /** A datagram carries at least this much on any path (§Channels, "Datagram size"). */
 const MAX_INPUT_DATAGRAM = 1148;
 
@@ -521,16 +518,16 @@ export class WebTransportMedia implements MediaTransport {
       const message = live.on ? feedback.take(this.now()) : null;
       if (message) this.send(withDecoded(message, sink));
     };
-    let lastSecondAt: number | null = null;
     const second = () => {
       if (!live.on) return;
       const now = this.now();
-      // A stalled main thread delivers queued Worker ticks milliseconds apart, which would sample
-      // the same rolling lateness window repeatedly: report each elapsed second at most once (#1446).
-      if (lastSecondAt !== null && now - lastSecondAt < SECOND_MIN_GAP_MS) return;
-      lastSecondAt = now;
+      // Ping cadence stays independent of the reorder decision; each completed monotonic
+      // one-second lateness window is drained and delivered at most once (#1446).
       ping();
-      sink.second?.(feedback.lateness(now));
+      for (const late of feedback.drainLateness(now)) {
+        if (!live.on) break;
+        sink.second?.(late);
+      }
     };
     this.stopTickers.push(ticker(PING_MS, second), ticker(FEEDBACK_MS, report));
     void (async () => {

@@ -19,6 +19,8 @@ export const REORDER_MIN_SAMPLES = 8;
 /** Below about 100 measurements in the history this is the largest one or two. */
 const REORDER_PERCENTILE = 0.99;
 const BUCKET_MS = 5;
+/** Upper bound on retained closed one-second lateness windows if `drainLateness` is delayed or unused. */
+const MAX_RETAINED_LATENESS_WINDOWS = 60;
 /** The most missing ranges held for the reorder window: past it, the oldest go first (read as lost). */
 export const MAX_GAPS = 4096;
 /** Channels whose datagrams carry `pkt_seq` (§Channels): video, audio, audio redundancy, FEC. */
@@ -102,7 +104,71 @@ class LatenessWindow {
   }
 }
 
+/** Monotonic one-second window index for `at` ms: every late-fill sample belongs to exactly one
+ *  window `[w * REORDER_HISTORY_MS, (w + 1) * REORDER_HISTORY_MS)` (#1446). */
+export function latenessWindow(at: number): number {
+  return Math.floor(at / REORDER_HISTORY_MS);
+}
+
+/** Disjoint one-second 99th-percentile lateness windows: every fill at `at` is assigned to
+ *  exactly one monotonic window `latenessWindow(at)` and each completed window is drained at most
+ *  once, so overlapping callbacks can never double-count a burst (#1446). */
+class WindowedLateness {
+  private readonly windows = new Map<number, { samples: number; buckets: number[] }>();
+  private lastDrained: number;
+  private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
+
+  constructor(startAt: number) {
+    this.lastDrained = latenessWindow(startAt) - 1;
+  }
+
+  add(bucket: number, n: number, at: number): void {
+    const win = latenessWindow(at);
+    if (win <= this.lastDrained) return;
+    let entry = this.windows.get(win);
+    if (!entry) {
+      entry = { samples: 0, buckets: new Array<number>(this.bucketCount).fill(0) };
+      this.windows.set(win, entry);
+    }
+    entry.buckets[bucket] += n;
+    entry.samples += n;
+    if (this.windows.size > MAX_RETAINED_LATENESS_WINDOWS) {
+      const oldest = win - MAX_RETAINED_LATENESS_WINDOWS;
+      for (const k of this.windows.keys()) {
+        if (k < oldest) this.windows.delete(k);
+      }
+    }
+  }
+
+  /** Drains every monotonic one-second window strictly before `latenessWindow(now)` that has not
+   *  been drained yet, in ascending order. Each window is returned at most once. */
+  drain(now: number): Lateness[] {
+    const closedThrough = latenessWindow(now) - 1;
+    if (closedThrough <= this.lastDrained) return [];
+    const first = Math.max(this.lastDrained + 1, closedThrough - MAX_RETAINED_LATENESS_WINDOWS + 1);
+    const out: Lateness[] = [];
+    for (let win = first; win <= closedThrough; win++) {
+      const entry = this.windows.get(win);
+      this.windows.delete(win);
+      if (!entry || entry.samples < REORDER_MIN_SAMPLES) {
+        out.push({ window: win, samples: entry?.samples ?? 0, p99Ms: null });
+        continue;
+      }
+      let b = 0;
+      for (let k = Math.ceil(REORDER_PERCENTILE * entry.samples); (k -= entry.buckets[b]) > 0; b++);
+      out.push({ window: win, samples: entry.samples, p99Ms: b * BUCKET_MS });
+    }
+    for (const k of this.windows.keys()) {
+      if (k <= closedThrough) this.windows.delete(k);
+    }
+    this.lastDrained = closedThrough;
+    return out;
+  }
+}
+
 export interface Lateness {
+  /** Monotonic one-second window index (`latenessWindow`); set by {@link FeedbackRecorder.drainLateness}. */
+  window?: number;
   samples: number;
   p99Ms: number | null;
 }
@@ -137,9 +203,9 @@ export class FeedbackRecorder {
    *  percentile below 0.6.6. */
   private readonly baseWin = new LatenessWindow();
   private readonly allWin = new LatenessWindow();
-  /** Every fill of a gap still tracked, whatever the gap was judged and whatever {@link capMs} is:
-   *  how late the path really delivers, for the reorder fallback (#1446). */
-  private readonly rawWin = new LatenessWindow();
+  /** Every fill of a gap still tracked, whatever the gap was judged and whatever {@link capMs} is,
+   *  partitioned into disjoint monotonic one-second windows for the reorder fallback (#1446). */
+  private readonly rawWin: WindowedLateness;
   private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
   /** Datagrams that arrived since the last emitted message (for judging pending burst gaps). */
   private received = 0;
@@ -154,6 +220,7 @@ export class FeedbackRecorder {
 
   constructor(private lastTake: number) {
     this.rateAt = lastTake;
+    this.rawWin = new WindowedLateness(lastTake);
   }
 
   /** The most the window may be, in ms: the media path sets it so a held NACK still finds its
@@ -168,13 +235,14 @@ export class FeedbackRecorder {
     return Math.max(this.baseWin.percentile(now, cap), this.allWin.percentile(now, cap));
   }
 
-  /** How late datagrams filled gaps over the last {@link REORDER_HISTORY_MS}, uncapped by the NACK
-   *  hold budget ({@link capMs}): the fills, and the 99th percentile's 5 ms bucket as its lower edge
-   *  in ms (at least that late), null below {@link REORDER_MIN_SAMPLES} fills. Only datagrams that
-   *  reached the page count: Chrome discards some of the latest unread (#1446). */
-  lateness(now: number): Lateness {
-    const b = this.rawWin.bucket(now);
-    return { samples: this.rawWin.count(now), p99Ms: b === null ? null : b * BUCKET_MS };
+  /** Drains every completed monotonic one-second window strictly before `latenessWindow(now)`,
+   *  uncapped by the NACK hold budget ({@link capMs}). Every late-fill sample belongs to a single
+   *  window and each window is returned at most once: the fills and the 99th percentile's 5 ms
+   *  bucket as its lower edge in ms (at least that late), null below {@link REORDER_MIN_SAMPLES}
+   *  fills. Only datagrams that reached the page count: Chrome discards some of the latest unread
+   *  (#1446). */
+  drainLateness(now: number): Lateness[] {
+    return this.rawWin.drain(now);
   }
 
   /** One datagram as it arrived, at `at` ms on the monotonic clock. */

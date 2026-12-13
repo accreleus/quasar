@@ -226,4 +226,37 @@ describe("FeedbackRecorder", () => {
       expect(run(300)).toBe(0); // an outage, filled late: not reordering
     });
   });
+
+  describe("drainLateness (#1446)", () => {
+    it("assigns each fill to one monotonic one-second window: 970-977 ms fills never appear at 1950 or 2000 ms", () => {
+      const r = new FeedbackRecorder(0);
+      // 8 gaps opened at 935..942 ms and filled 35 ms later at 970..977 ms (all in window 0).
+      r.record(dgram(0), 934);
+      for (let k = 0; k < 8; k++) {
+        r.record(dgram(2 * k + 2), 935 + k);
+      }
+      for (let k = 0; k < 8; k++) {
+        r.record(dgram(2 * k + 1), 970 + k);
+      }
+      expect(r.drainLateness(1_000)).toEqual([{ window: 0, samples: 8, p99Ms: 35 }]);
+      expect(r.drainLateness(1_950)).toEqual([]);
+      expect(r.drainLateness(2_000)).toEqual([{ window: 1, samples: 0, p99Ms: null }]);
+    });
+
+    it("keeps a late 1100 ms drain and an on-time 2000 ms drain disjoint without dropping the second window", () => {
+      const r = new FeedbackRecorder(0);
+      // Window 0 ([0, 1000)): 8 fills at 535..542 ms (35 ms late).
+      r.record(dgram(0), 499);
+      for (let k = 0; k < 8; k++) r.record(dgram(2 * k + 2), 500 + k);
+      for (let k = 0; k < 8; k++) r.record(dgram(2 * k + 1), 535 + k);
+      // Window 1 ([1000, 2000)): 4 fills before the late 1100 ms drain (at 1045..1048 ms)
+      // and 4 more after (at 1545..1548 ms), all 35 ms late.
+      for (let k = 8; k < 12; k++) r.record(dgram(2 * k + 2), 1_010 + (k - 8));
+      for (let k = 8; k < 12; k++) r.record(dgram(2 * k + 1), 1_045 + (k - 8));
+      expect(r.drainLateness(1_100)).toEqual([{ window: 0, samples: 8, p99Ms: 35 }]);
+      for (let k = 12; k < 16; k++) r.record(dgram(2 * k + 2), 1_510 + (k - 12));
+      for (let k = 12; k < 16; k++) r.record(dgram(2 * k + 1), 1_545 + (k - 12));
+      expect(r.drainLateness(2_000)).toEqual([{ window: 1, samples: 8, p99Ms: 35 }]);
+    });
+  });
 });

@@ -1667,7 +1667,8 @@ describe("createWebTransportRuntime fallback", () => {
         await vi.advanceTimersByTimeAsync(13);
         feedbackTick();
       }
-      // Simulate a main-thread stall releasing 3 queued Worker ticks 2 ms apart on the same window.
+      // Simulate a main-thread stall releasing 3 queued Worker ticks 2 ms apart on the same window:
+      // ping cadence stays independent of the reorder decision, while the window votes at most once.
       const pingsBefore = agent.sent("ping").length;
       secondTick();
       await vi.advanceTimersByTimeAsync(2);
@@ -1675,7 +1676,7 @@ describe("createWebTransportRuntime fallback", () => {
       await vi.advanceTimersByTimeAsync(2);
       secondTick();
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(agent.sent("ping")).toHaveLength(pingsBefore + 1);
+      expect(agent.sent("ping")).toHaveLength(pingsBefore + 3);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
 
       // Two more genuine elapsed one-second windows with severe reordering reach 3 and fall back.
@@ -1693,6 +1694,177 @@ describe("createWebTransportRuntime fallback", () => {
         secondTick();
       }
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("counts one 8-fill burst at 970-977 ms once even when callbacks fire at 1000 and 1950 ms (#1446)", async () => {
+      vi.useFakeTimers();
+      let secondTick: () => void = () => {};
+      let feedbackTick: () => void = () => {};
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const s = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            ticker: (ms, onTick) => {
+              if (ms === 1_000) secondTick = onTick;
+              else if (ms === 50) feedbackTick = onTick;
+              return () => {};
+            },
+          }),
+      });
+      const from = { seq: 0, pkt: { n: 0 } };
+      const pushClean = (configId: number, keyframe: boolean) => {
+        const d = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe, data: bytes(10, from.seq) }, from.pkt);
+        from.seq++;
+        agent.last.datagrams(d);
+      };
+      const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        const delayed: Uint8Array[][] = [];
+        for (let k = 0; k < count; k++) {
+          const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          const d1 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          delayed.push(d0);
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + k - performance.now()));
+          agent.last.datagrams(d1);
+        }
+        for (let k = 0; k < count; k++) {
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + lateMs + k - performance.now()));
+          agent.last.datagrams(delayed[k]);
+        }
+      };
+
+      s.rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      agent.last.control({ type: "pong", id: 1, tc: performance.now() - 20, ts: 0, tw: 0 });
+      for (let sec = 1; sec <= 6; sec++) {
+        pushClean(0, sec === 1);
+        await vi.advanceTimersByTimeAsync(sec * 1_000 - performance.now());
+        feedbackTick();
+        secondTick();
+      }
+      // Step to 540p (half launch height) at t = 6000 ms.
+      agent.last.control(helloAck(1, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      pushClean(1, true);
+
+      // Eight severe fills (35 ms late) at 6970..6977 ms (970..977 ms into window 6).
+      await pushLateBurst(1, 6_935, 35, 8);
+      // Callback 1 at 7000 ms (1000 ms) -> counts window 6 (vote #1).
+      await vi.advanceTimersByTimeAsync(7_000 - performance.now());
+      const pingsBefore = agent.sent("ping").length;
+      secondTick();
+      // Callback 2 at 7950 ms (1950 ms, 950 ms later) -> must NOT recount the 6970..6977 ms burst.
+      await vi.advanceTimersByTimeAsync(7_950 - performance.now());
+      secondTick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(agent.sent("ping")).toHaveLength(pingsBefore + 2);
+      // Clean window 7 completes at 8000 ms with 0 fills -> still 1 vote.
+      await vi.advanceTimersByTimeAsync(8_000 - performance.now());
+      pushClean(1, false);
+      secondTick();
+      // One more genuine severe window (window 8) -> total votes MUST be 2, not 3 (no fallback).
+      await pushLateBurst(1, 8_500, 35, 8);
+      await vi.advanceTimersByTimeAsync(9_000 - performance.now());
+      secondTick();
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+
+      // A third genuine severe window (window 9) reaches 3 votes and falls back.
+      await pushLateBurst(1, 9_500, 35, 8);
+      await vi.advanceTimersByTimeAsync(10_000 - performance.now());
+      secondTick();
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("delivers both observation and ping when a 1000 ms callback lands at 1100 ms and the next lands on time at 2000 ms (#1446)", async () => {
+      vi.useFakeTimers();
+      let secondTick: () => void = () => {};
+      let feedbackTick: () => void = () => {};
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const s = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            ticker: (ms, onTick) => {
+              if (ms === 1_000) secondTick = onTick;
+              else if (ms === 50) feedbackTick = onTick;
+              return () => {};
+            },
+          }),
+      });
+      const from = { seq: 0, pkt: { n: 0 } };
+      const pushClean = (configId: number, keyframe: boolean) => {
+        const d = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe, data: bytes(10, from.seq) }, from.pkt);
+        from.seq++;
+        agent.last.datagrams(d);
+      };
+      const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        const delayed: Uint8Array[][] = [];
+        for (let k = 0; k < count; k++) {
+          const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          const d1 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          delayed.push(d0);
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + k - performance.now()));
+          agent.last.datagrams(d1);
+        }
+        for (let k = 0; k < count; k++) {
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + lateMs + k - performance.now()));
+          agent.last.datagrams(delayed[k]);
+        }
+      };
+
+      s.rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      agent.last.control({ type: "pong", id: 1, tc: performance.now() - 20, ts: 0, tw: 0 });
+      for (let sec = 1; sec <= 6; sec++) {
+        pushClean(0, sec === 1);
+        await vi.advanceTimersByTimeAsync(sec * 1_000 - performance.now());
+        feedbackTick();
+        secondTick();
+      }
+      // Step to 540p (half launch height) at t = 6000 ms.
+      agent.last.control(helloAck(1, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      pushClean(1, true);
+
+      // Window 6 ([6000, 7000)): severe burst, callback arrives 100 ms late at 7100 ms (vote #1).
+      await pushLateBurst(1, 6_500, 35, 8);
+      await vi.advanceTimersByTimeAsync(7_100 - performance.now());
+      const pingsBefore = agent.sent("ping").length;
+      secondTick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(agent.sent("ping")).toHaveLength(pingsBefore + 1);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+
+      // Window 7 ([7000, 8000)): severe burst, callback arrives on time at 8000 ms (only 900 ms after
+      // the late 7100 ms callback). Both the ping AND the window-7 observation must go through (vote #2).
+      await pushLateBurst(1, 7_500, 35, 8);
+      await vi.advanceTimersByTimeAsync(8_000 - performance.now());
+      secondTick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(agent.sent("ping")).toHaveLength(pingsBefore + 2);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+
+      // Window 8 ([8000, 9000)): severe burst, callback arrives at 9000 ms -> vote #3 -> fallback.
+      await pushLateBurst(1, 8_500, 35, 8);
+      await vi.advanceTimersByTimeAsync(9_000 - performance.now());
+      secondTick();
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(agent.sent("ping")).toHaveLength(pingsBefore + 3);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();
     });
