@@ -1687,6 +1687,8 @@ struct Negotiation {
     restart: RestartGate,
     /// The `o=` version of the newest offer the transport sent: a resend repeats one.
     offer_version: u64,
+    /// The transport's ICE failed (#1781).
+    failed: bool,
 }
 
 impl Negotiation {
@@ -1720,11 +1722,22 @@ impl Negotiation {
         self.restart.offer_sent(sdp);
     }
 
+    /// The transport's ICE reads `failed_now`. True the first time it fails. While a
+    /// WebTransport client carries the media this WebRTC tail is unused: it is not taken as
+    /// failed.
+    fn newly_failed(&mut self, failed_now: bool, wt_carries_media: bool) -> bool {
+        if !failed_now || wt_carries_media {
+            return false;
+        }
+        !std::mem::replace(&mut self.failed, true)
+    }
+
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
     fn replaced(&mut self) -> Option<String> {
         self.reoffered = false;
         self.restart = RestartGate::default();
         self.offer_version = 0;
+        self.failed = false;
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -1926,6 +1939,46 @@ impl SessionTransports {
     /// An offer for `pc` left for the peer (the runner's outbound pump).
     pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
         self.negotiation[pc as usize].offer_sent(sdp);
+    }
+
+    fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
+        match pc {
+            PcId::Video => Some(&self.video.webrtc),
+            PcId::Audio => self.audio_webrtc.as_ref(),
+        }
+    }
+
+    /// Has `pc`'s current transport's ICE agent failed?
+    fn ice_failed_now(&self, pc: PcId) -> bool {
+        self.webrtc(pc).is_some_and(|w| {
+            w.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state")
+                == gstreamer_webrtc::WebRTCICEConnectionState::Failed
+        })
+    }
+
+    /// Note, once per transport, that a transport's ICE failed. The host changes nothing
+    /// else: the transport stays, and so does the session.
+    pub(crate) fn note_failed_transports(&mut self) {
+        for pc in [PcId::Video, PcId::Audio] {
+            let (failed, wt) = (self.ice_failed_now(pc), self.wt_carries_media());
+            if self.negotiation[pc as usize].newly_failed(failed, wt) {
+                tracing::warn!(
+                    token = "transport-ice-failed",
+                    "{pc} PC: the transport's ICE failed"
+                );
+            }
+        }
+    }
+
+    /// A WebTransport client is attached and carries the media: its live connection, not the
+    /// session's assigned transport, which stays `webtransport` after a fallback.
+    fn wt_carries_media(&self) -> bool {
+        self.webtransport.as_ref().is_some_and(|tap| tap.attached())
+    }
+
+    /// The video transport's ICE failed: the idle window runs until a new peer attaches.
+    pub(crate) fn video_failed(&self) -> bool {
+        self.negotiation[PcId::Video as usize].failed
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
@@ -2395,16 +2448,19 @@ fn idle_reap_reason(
 /// attached; it is detached once its connection closes or goes silent
 /// (`transport-webtransport.md` §Bye and error). A session that streamed only on
 /// WebTransport never had a WebRTC peer, so its ICE stays `New` after that client leaves.
+/// `failed`: the video transport's ICE failed, so it stays gone whatever a restart offer moves
+/// its ICE state to, until a new peer attaches (#1781).
 fn client_link(
     ice: gstreamer_webrtc::WebRTCICEConnectionState,
     wt_attached: bool,
     ever_connected: bool,
+    failed: bool,
 ) -> Option<bool> {
     use gstreamer_webrtc::WebRTCICEConnectionState as S;
     if wt_attached || ice_is_connected(ice) {
         return Some(true);
     }
-    (ice_is_dead(ice) || (ever_connected && ice == S::New)).then_some(false)
+    (failed || ice_is_dead(ice) || (ever_connected && ice == S::New)).then_some(false)
 }
 
 /// Was `msg` posted by an element that is still in `pipeline`?
@@ -4027,6 +4083,7 @@ pub fn run_blocking(
                 Some(&srd_fail_tx),
                 Some(&srd_ok_tx),
             );
+            transports.note_failed_transports();
         }
 
         // `sdp.answer_applied`: what the peer agreed to, per applied answer. Parsing runs
@@ -4396,7 +4453,9 @@ pub fn run_blocking(
                 .webtransport
                 .as_ref()
                 .is_some_and(|tap| tap.attached());
-            match client_link(ice, wt_attached, ever_connected) {
+            // A failed video transport stays lost until a new peer attaches, whatever a
+            // restart offer moves its ICE state to (#1781).
+            match client_link(ice, wt_attached, ever_connected, transports.video_failed()) {
                 Some(true) => {
                     ever_connected = true;
                     streamed = true;
@@ -6535,7 +6594,7 @@ mod tests {
     fn reaped_at(ticks: impl IntoIterator<Item = (Ice, bool)>) -> Option<u64> {
         let (mut ever_connected, mut lost_since) = (false, None::<u64>);
         for (t, (ice, wt_attached)) in (0u64..).zip(ticks) {
-            match client_link(ice, wt_attached, ever_connected) {
+            match client_link(ice, wt_attached, ever_connected, false) {
                 Some(true) => {
                     ever_connected = true;
                     lost_since = None;
@@ -6596,15 +6655,50 @@ mod tests {
 
     #[test]
     fn webrtc_links_read_as_before() {
-        assert_eq!(client_link(Ice::Connected, false, false), Some(true));
-        assert_eq!(client_link(Ice::Completed, false, true), Some(true));
-        assert_eq!(client_link(Ice::Disconnected, false, true), Some(false));
-        assert_eq!(client_link(Ice::Failed, false, false), Some(false));
-        assert_eq!(client_link(Ice::New, false, false), None);
+        assert_eq!(client_link(Ice::Connected, false, false, false), Some(true));
+        assert_eq!(client_link(Ice::Completed, false, true, false), Some(true));
+        assert_eq!(
+            client_link(Ice::Disconnected, false, true, false),
+            Some(false)
+        );
+        assert_eq!(client_link(Ice::Failed, false, false, false), Some(false));
+        assert_eq!(client_link(Ice::New, false, false, false), None);
         // An ICE restart after a connection gets a fresh clock, as it always did.
-        assert_eq!(client_link(Ice::Checking, false, true), None);
+        assert_eq!(client_link(Ice::Checking, false, true, false), None);
         // A WebTransport client attached is connected whatever ICE says.
-        assert_eq!(client_link(Ice::Failed, true, true), Some(true));
+        assert_eq!(client_link(Ice::Failed, true, true, false), Some(true));
+    }
+
+    /// #1781: once the video transport's ICE failed, a restart offer that moves its
+    /// ICE state off `failed` does not restart the idle window; the session ends at it.
+    #[test]
+    fn a_failed_video_transport_is_reaped_at_the_idle_window() {
+        let (mut ever_connected, mut lost_since) = (false, None::<u64>);
+        let ticks = secs(60, (Ice::Connected, false))
+            .chain(secs(1, (Ice::Failed, false)))
+            .chain(secs(600, (Ice::Checking, false)));
+        let mut reaped = None;
+        for (t, (ice, _)) in (0u64..).zip(ticks) {
+            let failed = t >= 60;
+            match client_link(ice, false, ever_connected, failed) {
+                Some(true) => {
+                    ever_connected = true;
+                    lost_since = None;
+                }
+                Some(false) => {
+                    lost_since.get_or_insert(t);
+                }
+                None => lost_since = None,
+            }
+            let unhealthy_for = lost_since.map(|s| Duration::from_secs(t - s));
+            if idle_reap_reason(WINDOW, Duration::from_secs(t), true, unhealthy_for, false)
+                .is_some()
+            {
+                reaped = Some(t);
+                break;
+            }
+        }
+        assert_eq!(reaped, Some(60 + 120));
     }
 
     // ── #484 app-boot visibility ──────────────────────────────────────────────
@@ -7327,6 +7421,68 @@ mod tests {
         assert_eq!(
             negotiation.restart.request(now),
             RestartAction::Resend(offer(3))
+        );
+    }
+
+    /// The peer answers a new offer from its transport.
+    fn answer_offer(negotiation: &mut Negotiation, peer: (&str, &str)) {
+        let version = negotiation.offer_version + 1;
+        negotiation.offer_sent(&format!("v=0\r\no=- 1 {version} IN IP4 0.0.0.0\r\n"));
+        negotiation.applied(answer_sdp(peer.0, peer.1));
+    }
+
+    const PEER_A: (&str, &str) = ("aaaa", "AA:01");
+    const PEER_B: (&str, &str) = ("bbbb", "BB:02");
+
+    /// #1781: a transport's failure is noted once, and it then reads failed, so the
+    /// idle window runs.
+    #[test]
+    fn a_failed_transport_is_noted_once() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A);
+        assert!(!negotiation.newly_failed(false, false));
+        assert!(negotiation.newly_failed(true, false));
+        assert!(!negotiation.newly_failed(true, false), "once per transport");
+        assert!(negotiation.failed, "the idle window runs");
+    }
+
+    /// While a WebTransport client carries the media, its unused WebRTC tail failing is not
+    /// taken as failed, and the idle window does not start; after a fallback, the WebRTC
+    /// peer's transport is.
+    #[test]
+    fn a_failed_webrtc_tail_under_webtransport_is_not_taken_as_failed_until_fallback() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A);
+        assert!(!negotiation.newly_failed(true, true));
+        assert!(!negotiation.failed, "not taken as failed");
+        assert_eq!(client_link(Ice::Failed, true, true, false), Some(true));
+
+        // The fallback's peer is a new one on this PC.
+        negotiation.replaced();
+        answer_offer(&mut negotiation, PEER_B);
+        assert!(negotiation.newly_failed(true, false));
+        assert_eq!(client_link(Ice::Checking, false, true, true), Some(false));
+    }
+
+    /// After a failed transport, a new peer's answer replaces the transport (amendment 27),
+    /// which clears the failed state, so the idle window stops.
+    #[test]
+    fn a_new_peer_after_a_failed_transport_replaces_it_and_clears_the_failure() {
+        let mut negotiation = Negotiation::default();
+        answer_offer(&mut negotiation, PEER_A);
+        assert!(negotiation.newly_failed(true, false));
+        assert_eq!(
+            negotiation.who(&answer_sdp(PEER_B.0, PEER_B.1), true),
+            pipeline::AnswerFrom::NewPeer
+        );
+        negotiation.replaced();
+        assert!(
+            !negotiation.failed,
+            "the failed state goes with the transport"
+        );
+        assert_eq!(
+            client_link(Ice::Checking, false, false, negotiation.failed),
+            None
         );
     }
 
