@@ -18,6 +18,10 @@
 //!    pacer with no idle credit at 8000 kbps and at 3000 kbps, where a tick is two packets.
 //! 6. Repair j of a burst leaves within two ticks plus 2j packet times (half the rate while
 //!    media waits), down to 1000 and 500 kbps, where a tick's budget is under one packet.
+//! 7. Zero-tick carry (#1752): after an idle gap, a burst under the 30 ms leak still leaves
+//!    packets queued after its first tick (the 1-tick carry cap holds), and every following
+//!    tick whose predecessor exhausted its budget sends at most one tick's elapsed budget
+//!    (no carried allowance).
 //!
 //! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
@@ -856,5 +860,175 @@ fn a_real_rtprtxsend_repair_leaves_ahead_of_queued_media() {
     assert!(
         waited <= RTX_LIMIT_MS + TIMER_SLACK_MS,
         "the repair waited {waited:.1} ms, over {RTX_LIMIT_MS:.1} ms"
+    );
+}
+
+/// #1752 zero-tick carry: after an idle gap, a burst strictly below the 30 ms leak still leaves
+/// queued packets after its first tick (proving the 1-tick carry cap held), and every subsequent
+/// tick whose predecessor exhausted its budget sends no more than one tick's elapsed budget
+/// (no carried allowance). Removing the carry cap dumps each burst in a single tick.
+#[test]
+fn pacer_carries_zero_allowance_after_exhausted_tick() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+
+    // 8000 kbps estimate -> 10000 kbps (1.25x) pacing rate:
+    // 1 tick (5 ms) = 50 kbit; 30 ms leak = 300 kbit.
+    // A 30-packet burst of 1000 B (240 kbit = 24 ms) stays safely below the 30 ms leak while
+    // spanning ~4 ticks with the 1-tick carry cap: ~13 packets on tick 0 (1 elapsed + 1 carry),
+    // leaving ~17 packets to drain across zero-carry ticks (~6, ~6, ~5 packets).
+    const PKT_BYTES: usize = 1000;
+    const BURST_PACKETS: usize = 30;
+    const TRIALS: usize = 5;
+    const IDLE_MS: u64 = 120;
+    let pacing_kbps = KBPS as f64 * 1.25;
+
+    let bwe = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    bwe.set_property("estimated-bitrate", KBPS * 1000);
+
+    let out = Arc::new(Mutex::new(Vec::<(Instant, usize, usize)>::new()));
+    let into = out.clone();
+    let sink = gst::Pad::builder(gst::PadDirection::Sink)
+        .chain_function(move |_, _, buffer| {
+            into.lock()
+                .unwrap()
+                .push((Instant::now(), buffer.size(), buffer.offset() as usize));
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&bwe.static_pad("sink").unwrap()).unwrap();
+    bwe.static_pad("src").unwrap().link(&sink).unwrap();
+    sink.set_active(true).unwrap();
+    src.set_active(true).unwrap();
+    bwe.set_state(gst::State::Playing).unwrap();
+    src.push_event(gst::event::StreamStart::new("zero-carry"));
+    src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-rtp",
+    )));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+
+    let mut pushed_at = Vec::with_capacity(TRIALS);
+    for trial in 0..TRIALS {
+        // Idle long enough (~20+ ticks) that removing the carry cap hoards multi-burst credit.
+        std::thread::sleep(Duration::from_millis(IDLE_MS));
+        for _ in 0..BURST_PACKETS {
+            let mut buffer = gst::Buffer::with_size(PKT_BYTES).unwrap();
+            buffer.get_mut().unwrap().set_offset(trial as u64);
+            src.push(buffer).unwrap();
+        }
+        pushed_at.push(Instant::now());
+        // Wait for the ~24 ms burst to drain before the next idle gap begins.
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    bwe.set_state(gst::State::Null).unwrap();
+    src.set_active(false).unwrap();
+    sink.set_active(false).unwrap();
+
+    let out = std::mem::take(&mut *out.lock().unwrap());
+    assert_eq!(
+        out.len(),
+        TRIALS * BURST_PACKETS,
+        "expected {} packets out, got {}",
+        TRIALS * BURST_PACKETS,
+        out.len()
+    );
+
+    struct Tick {
+        first_at: Instant,
+        last_at: Instant,
+        bits: usize,
+        last_pkt_bits: usize,
+    }
+
+    let mut first_ticks_ms = Vec::new();
+    let mut zero_carry_ticks = 0usize;
+    let mut budget_limited_zero_carry = 0usize;
+    let mut max_zero_carry_excess_ms = f64::NEG_INFINITY;
+
+    for (trial, &push_done) in pushed_at.iter().enumerate() {
+        // Packets from one create_buffer_list() leave microseconds apart; consecutive ticks are
+        // scheduled 5 ms apart (BURST_TIME), so a 2 ms gap cleanly separates ticks.
+        let mut ticks: Vec<Tick> = Vec::new();
+        for &(at, size, _) in out.iter().filter(|&&(_, _, t)| t == trial) {
+            let bits = size * 8;
+            match ticks.last_mut() {
+                Some(tick)
+                    if at.saturating_duration_since(tick.last_at) < Duration::from_millis(2) =>
+                {
+                    tick.last_at = at;
+                    tick.bits += bits;
+                    tick.last_pkt_bits = bits;
+                }
+                _ => ticks.push(Tick {
+                    first_at: at,
+                    last_at: at,
+                    bits,
+                    last_pkt_bits: bits,
+                }),
+            }
+        }
+        assert!(
+            !ticks.is_empty(),
+            "trial {trial}: expected at least one pacing tick"
+        );
+        if ticks[0].first_at > push_done {
+            first_ticks_ms.push((ticks[0].bits - ticks[0].last_pkt_bits) as f64 / pacing_kbps);
+        }
+        // Any tick k whose predecessor ran after `push_done` could not have emptied the queue
+        // (tick k still carries packets from the same burst) and could not have leaked (the whole
+        // burst is 24 ms < 30 ms). Therefore ticks[k - 1] exhausted its entire budget and carried
+        // zero positive allowance into ticks[k].
+        for k in 1..ticks.len() {
+            if ticks[k - 1].first_at <= push_done {
+                continue;
+            }
+            zero_carry_ticks += 1;
+            if k + 1 < ticks.len() {
+                budget_limited_zero_carry += 1;
+            }
+            let elapsed_ms = ticks[k]
+                .first_at
+                .saturating_duration_since(ticks[k - 1].first_at)
+                .as_secs_f64()
+                * 1000.0;
+            // rtpgccbwe pops while `budget > 0`, so the bits sent before the final packet must
+            // stay within this tick's elapsed budget alone (no carried positive allowance).
+            let sent_before_last_ms = (ticks[k].bits - ticks[k].last_pkt_bits) as f64 / pacing_kbps;
+            let allowed_ms = elapsed_ms + TIMER_SLACK_MS;
+            max_zero_carry_excess_ms =
+                max_zero_carry_excess_ms.max(sent_before_last_ms - elapsed_ms);
+            assert!(
+                sent_before_last_ms <= allowed_ms,
+                "trial {trial} tick {k}: sent {sent_before_last_ms:.2} ms of budget before its \
+                 last packet after {elapsed_ms:.2} ms elapsed (limit {allowed_ms:.2} ms; \
+                 carried allowance past an exhausted tick)"
+            );
+        }
+    }
+
+    first_ticks_ms.sort_by(f64::total_cmp);
+    let first_tick_p50 = (!first_ticks_ms.is_empty()).then(|| percentile(&first_ticks_ms, 50));
+    eprintln!(
+        "pacer-zero-carry trials={TRIALS} zero_carry_ticks={zero_carry_ticks} \
+         budget_limited={budget_limited_zero_carry} max_excess_ms={max_zero_carry_excess_ms:.2} \
+         first_tick_p50_ms={first_tick_p50:.2?}"
+    );
+    assert!(
+        budget_limited_zero_carry >= TRIALS,
+        "expected at least {TRIALS} budget-limited zero-carry ticks across {TRIALS} bursts, \
+         got {budget_limited_zero_carry} (total zero-carry ticks: {zero_carry_ticks}; \
+         carry cap missing or too large)"
+    );
+    let first_p50 = first_tick_p50.expect("expected at least one unstraddled post-idle tick");
+    let first_limit_ms = 2.0 * TICK_MS + TIMER_SLACK_MS;
+    assert!(
+        first_p50 <= first_limit_ms,
+        "post-idle first tick sent {first_p50:.2} ms of budget before its last packet (median), \
+         over {first_limit_ms:.2} ms (carry cap exceeded 1 tick)"
     );
 }
