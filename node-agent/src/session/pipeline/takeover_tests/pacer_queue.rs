@@ -18,6 +18,11 @@
 //!    pacer with no idle credit at 8000 kbps and at 3000 kbps, where a tick is two packets.
 //! 6. Repair j of a burst leaves within two ticks plus 2j packet times (half the rate while
 //!    media waits), down to 1000 and 500 kbps, where a tick's budget is under one packet.
+//! 7. Zero-tick carry (#1752): using `rtpgccbwe`'s own per-tick `TRACE` log, carry-over credit
+//!    never exceeds one pacing tick even after idle gaps (independent of tick wake jitter),
+//!    a burst under the 30 ms leak leaves packets queued across multiple ticks, and every tick
+//!    that exhausts its budget with packets still queued carries `<= 0` stored allowance
+//!    (preserving whole-packet debt, never positive credit).
 //!
 //! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
@@ -856,5 +861,384 @@ fn a_real_rtprtxsend_repair_leaves_ahead_of_queued_media() {
     assert!(
         waited <= RTX_LIMIT_MS + TIMER_SLACK_MS,
         "the repair waited {waited:.1} ms, over {RTX_LIMIT_MS:.1} ms"
+    );
+}
+
+/// Parsed `rtpgccbwe` per-tick `TRACE` log emitted by `State::create_buffer_list()`:
+/// `"{elapsed} bitrate: {est}kbps budget: {budget}kb/{total_budget}kb sending: {sending}kb Remaining: {remaining}kb/{total_size}kb"`.
+#[derive(Debug, PartialEq)]
+struct PacerTick {
+    elapsed_ns: u128,
+    bitrate_kbps: f64,
+    /// Remaining budget at tick exit, right before `State::budget_offset` is updated.
+    budget_kb: f64,
+    /// `elapsed_bits + previous budget_offset` at tick entry.
+    total_budget_kb: f64,
+    sending_kb: f64,
+    remaining_kb: f64,
+    total_size_kb: f64,
+}
+
+fn parse_time_duration_ns(s: &str) -> Option<u128> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut total: u128 = 0;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits_end == 0 {
+            return None;
+        }
+        let val: u128 = rest[..digits_end].parse().ok()?;
+        rest = &rest[digits_end..];
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if unit_end == 0 {
+            return None;
+        }
+        let scale: u128 = match &rest[..unit_end] {
+            "d" => 86_400_000_000_000,
+            "h" => 3_600_000_000_000,
+            "m" => 60_000_000_000,
+            "s" => 1_000_000_000,
+            "ms" => 1_000_000,
+            "µs" | "μs" | "us" => 1_000,
+            "ns" => 1,
+            _ => return None,
+        };
+        total = total.checked_add(val.checked_mul(scale)?)?;
+        rest = &rest[unit_end..];
+    }
+    Some(total)
+}
+
+fn parse_pacer_tick_trace(msg: &str) -> Option<PacerTick> {
+    let mut parts = msg.split_whitespace();
+    let elapsed_ns = parse_time_duration_ns(parts.next()?)?;
+    if parts.next()? != "bitrate:" {
+        return None;
+    }
+    let bitrate_kbps = parts.next()?.strip_suffix("kbps")?.parse::<f64>().ok()?;
+    if parts.next()? != "budget:" {
+        return None;
+    }
+    let (budget_s, total_budget_s) = parts.next()?.split_once('/')?;
+    let budget_kb = budget_s.strip_suffix("kb")?.parse::<f64>().ok()?;
+    let total_budget_kb = total_budget_s.strip_suffix("kb")?.parse::<f64>().ok()?;
+    if parts.next()? != "sending:" {
+        return None;
+    }
+    let sending_kb = parts.next()?.strip_suffix("kb")?.parse::<f64>().ok()?;
+    if parts.next()? != "Remaining:" {
+        return None;
+    }
+    let (remaining_s, total_size_s) = parts.next()?.split_once('/')?;
+    let remaining_kb = remaining_s.strip_suffix("kb")?.parse::<f64>().ok()?;
+    let total_size_kb = total_size_s.strip_suffix("kb")?.parse::<f64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(PacerTick {
+        elapsed_ns,
+        bitrate_kbps,
+        budget_kb,
+        total_budget_kb,
+        sending_kb,
+        remaining_kb,
+        total_size_kb,
+    })
+}
+
+/// Captures `rtpgccbwe` `TRACE` lines for one `bwe` instance. The log function is removed on
+/// drop (including unwind); `gst_debug_set_active` and thresholds are never touched here because
+/// they are process-wide and not thread-safe, so the test runs in its own process with
+/// `GST_DEBUG` set before GStreamer initializes.
+struct PacerTraceCapture {
+    log_fn: Option<gst::log::DebugLogFunction>,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl PacerTraceCapture {
+    fn start(bwe: &gst::Element) -> Self {
+        let bwe_addr = bwe.as_ptr() as usize;
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let log_fn = gst::log::add_log_function(move |cat, level, _file, func, _line, obj, msg| {
+            if cat.name() == "rtpgccbwe"
+                && level == gst::DebugLevel::Trace
+                && func.ends_with("create_buffer_list")
+                && obj.is_some_and(|o| o.as_ptr() as usize == bwe_addr)
+            {
+                if let Some(text) = msg.get() {
+                    sink.lock().unwrap().push(text.to_string());
+                }
+            }
+        });
+        Self {
+            log_fn: Some(log_fn),
+            lines,
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.restore();
+        std::mem::take(&mut *self.lines.lock().unwrap())
+    }
+
+    fn restore(&mut self) {
+        if let Some(log_fn) = self.log_fn.take() {
+            gst::log::remove_log_function(log_fn);
+        }
+    }
+}
+
+impl Drop for PacerTraceCapture {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+#[test]
+fn parse_pacer_tick_trace_handles_signed_budget_and_compound_durations() {
+    let tick = parse_pacer_tick_trace(
+        "5ms685µs359ns bitrate: 8000.00kbps budget: -3.60kb/100.40kb sending: 104.00kb Remaining: 136.00kb/240.00kb",
+    )
+    .expect("valid tick trace");
+    assert_eq!(tick.elapsed_ns, 5_685_359);
+    assert_eq!(tick.bitrate_kbps, 8000.0);
+    assert_eq!(tick.budget_kb, -3.60);
+    assert_eq!(tick.total_budget_kb, 100.40);
+    assert_eq!(tick.sending_kb, 104.00);
+    assert_eq!(tick.remaining_kb, 136.00);
+    assert_eq!(tick.total_size_kb, 240.00);
+
+    let zero = parse_pacer_tick_trace(
+        "0s bitrate: 8000.00kbps budget: 0.00kb/0.00kb sending: 0.00kb Remaining: 0.00kb/0.00kb",
+    )
+    .expect("zero duration trace");
+    assert_eq!(zero.elapsed_ns, 0);
+
+    let compound = parse_time_duration_ns("1s2ms3µs4ns").expect("compound duration");
+    assert_eq!(compound, 1_002_003_004);
+}
+
+/// #1752 zero-tick carry: reads `rtpgccbwe`'s own per-tick `TRACE` log (`elapsed`, `budget`,
+/// `total_budget`, `Remaining`) to verify directly against the pacer's real tick boundaries:
+/// 1. Carry-over into any tick never exceeds one pacing tick (`5 ms`), even after 120 ms idle
+///    gaps, regardless of scheduler wake jitter (subtracting the tick's exact `elapsed` budget).
+/// 2. After any tick that exhausts its budget with packets still queued below the 30 ms leak
+///    threshold, the stored `budget_offset` carried into the next tick is `<= 0` (and preserves
+///    negative whole-packet debt rather than carrying positive credit).
+#[test]
+fn pacer_carries_zero_allowance_after_exhausted_tick() {
+    const CHILD_ENV: &str = "QUASAR_PACER_TRACE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let name = format!(
+            "{}::pacer_carries_zero_allowance_after_exhausted_tick",
+            module_path!().split_once("::").unwrap().1
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env("GST_DEBUG", "rtpgccbwe:7")
+            .env("GST_DEBUG_FILE", "/dev/null")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "trace child failed ({}):\n{stdout}\n{stderr}",
+            out.status
+        );
+        eprint!("{stderr}");
+        return;
+    }
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+
+    // 8000 kbps estimate -> 10000 kbps (1.25x) pacing rate:
+    // 1 tick (5 ms) = 50 kb; 30 ms leak = 300 kb.
+    // A 30-packet burst of 1000 B (240 kb = 24 ms) stays strictly below the 30 ms leak while
+    // spanning ~4 ticks with the 1-tick carry cap: tick 0 exhausts its budget with ~136 kb still
+    // queued, and subsequent ticks drain with <= 0 stored allowance carried from their predecessor.
+    const PKT_BYTES: usize = 1000;
+    const BURST_PACKETS: usize = 30;
+    const TRIALS: usize = 5;
+    const IDLE_MS: u64 = 120;
+    // `human_kbits` formats to 0.01 kb (0.001 ms at 10 Mbps); 0.05 kb (0.005 ms) absorbs
+    // rounding error across two formatted fields while rejecting any positive carry >= 0.01 ms.
+    const TRACE_ROUND_KB: f64 = 0.05;
+
+    let pacing_kbps = KBPS as f64 * 1.25;
+    let pacing_kb_per_ms = pacing_kbps / 1000.0;
+    let tick_budget_kb = TICK_MS * pacing_kb_per_ms;
+    let max_remaining_kb = 30.0 * pacing_kb_per_ms;
+
+    let bwe = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    bwe.set_property("estimated-bitrate", KBPS * 1000);
+    let trace = PacerTraceCapture::start(&bwe);
+
+    let out_count = Arc::new(Mutex::new(0usize));
+    let into = out_count.clone();
+    let sink = gst::Pad::builder(gst::PadDirection::Sink)
+        .chain_function(move |_, _, _buffer| {
+            *into.lock().unwrap() += 1;
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&bwe.static_pad("sink").unwrap()).unwrap();
+    bwe.static_pad("src").unwrap().link(&sink).unwrap();
+    sink.set_active(true).unwrap();
+    src.set_active(true).unwrap();
+    bwe.set_state(gst::State::Playing).unwrap();
+    src.push_event(gst::event::StreamStart::new("zero-carry"));
+    src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-rtp",
+    )));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+
+    for trial in 0..TRIALS {
+        // Idle long enough (~24 ticks) that removing or widening the carry cap hoards credit.
+        std::thread::sleep(Duration::from_millis(IDLE_MS));
+        for _ in 0..BURST_PACKETS {
+            let mut buffer = gst::Buffer::with_size(PKT_BYTES).unwrap();
+            buffer.get_mut().unwrap().set_offset(trial as u64);
+            src.push(buffer).unwrap();
+        }
+        // Wait for the ~24 ms burst to drain completely before the next idle gap begins.
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    bwe.set_state(gst::State::Null).unwrap();
+    src.set_active(false).unwrap();
+    sink.set_active(false).unwrap();
+
+    let raw_lines = trace.finish();
+    let packets_out = *out_count.lock().unwrap();
+    assert_eq!(
+        packets_out,
+        TRIALS * BURST_PACKETS,
+        "expected {} packets out, got {packets_out}",
+        TRIALS * BURST_PACKETS,
+    );
+
+    let ticks: Vec<PacerTick> = raw_lines
+        .iter()
+        .map(|line| {
+            parse_pacer_tick_trace(line)
+                .unwrap_or_else(|| panic!("unexpected rtpgccbwe TRACE line: {line:?}"))
+        })
+        .collect();
+    assert!(
+        !ticks.is_empty(),
+        "expected rtpgccbwe per-tick TRACE lines, captured none"
+    );
+
+    let expected_sent_kb = (TRIALS * BURST_PACKETS * PKT_BYTES * 8) as f64 / 1000.0;
+    let trace_sent_kb: f64 = ticks.iter().map(|t| t.sending_kb).sum();
+    assert!(
+        (trace_sent_kb - expected_sent_kb).abs() <= 1.0,
+        "trace recorded {trace_sent_kb:.2} kb sent, expected {expected_sent_kb:.2} kb"
+    );
+
+    // Exact elapsed budget credited at tick entry, in kb (`elapsed_s * pacing_kbps`).
+    let elapsed_kb = |t: &PacerTick| t.elapsed_ns as f64 * pacing_kbps / 1e9;
+    // Stored `budget_offset` carried into tick `t`: `total_budget - elapsed_bits`.
+    let carried_in_kb = |t: &PacerTick| t.total_budget_kb - elapsed_kb(t);
+
+    let mut idle_ticks = 0usize;
+    let mut exhausted_ticks = 0usize;
+    let mut max_carry_ms = f64::NEG_INFINITY;
+    let mut max_exhausted_carry_ms = f64::NEG_INFINITY;
+    let mut max_debt_drift_ms = 0.0f64;
+
+    for (i, tick) in ticks.iter().enumerate() {
+        assert!(
+            (tick.bitrate_kbps - KBPS as f64).abs() < 0.01,
+            "tick {i}: estimated bitrate drifted to {:.2} kbps (expected {KBPS})",
+            tick.bitrate_kbps,
+        );
+        if tick.total_size_kb == 0.0 {
+            idle_ticks += 1;
+        }
+        let carry_kb = carried_in_kb(tick);
+        let carry_ms = carry_kb / pacing_kb_per_ms;
+        max_carry_ms = max_carry_ms.max(carry_ms);
+        assert!(
+            carry_kb <= tick_budget_kb + TRACE_ROUND_KB,
+            "tick {i}: carried {carry_ms:.3} ms ({carry_kb:.2} kb) into tick \
+             (total_budget={:.2} kb, elapsed={:.3} ms), over 1-tick cap {TICK_MS:.2} ms",
+            tick.total_budget_kb,
+            tick.elapsed_ns as f64 / 1e6,
+        );
+    }
+
+    for i in 0..ticks.len().saturating_sub(1) {
+        let tick = &ticks[i];
+        // A tick that leaves packets queued while strictly below the 30 ms leak threshold did not
+        // leak, so the `while budget > 0` loop exited only after exhausting its budget (`<= 0`).
+        if tick.remaining_kb <= 0.0 || tick.total_size_kb >= max_remaining_kb - 1.0 {
+            continue;
+        }
+        exhausted_ticks += 1;
+        assert!(
+            tick.budget_kb <= TRACE_ROUND_KB,
+            "tick {i}: left {:.2} kb queued below the leak threshold with positive budget {:.2} kb",
+            tick.remaining_kb,
+            tick.budget_kb,
+        );
+        let next = &ticks[i + 1];
+        let stored_kb = carried_in_kb(next);
+        let stored_ms = stored_kb / pacing_kb_per_ms;
+        max_exhausted_carry_ms = max_exhausted_carry_ms.max(stored_ms);
+        assert!(
+            stored_kb <= TRACE_ROUND_KB,
+            "tick {i} -> {}: stored allowance after exhausted tick was {stored_ms:+.3} ms \
+             ({stored_kb:+.2} kb; prev budget={:.2} kb, remaining={:.2}/{:.2} kb, \
+             next total_budget={:.2} kb, elapsed={:.3} ms); expected <= 0",
+            i + 1,
+            tick.budget_kb,
+            tick.remaining_kb,
+            tick.total_size_kb,
+            next.total_budget_kb,
+            next.elapsed_ns as f64 / 1e6,
+        );
+        // Whole-packet overshoot debt must carry intact into the next tick (not be forgiven or
+        // padded with positive credit).
+        let drift_kb = stored_kb - tick.budget_kb;
+        max_debt_drift_ms = max_debt_drift_ms.max(drift_kb.abs() / pacing_kb_per_ms);
+        assert!(
+            drift_kb <= 2.0 * TRACE_ROUND_KB,
+            "tick {i} -> {}: stored allowance {stored_kb:+.2} kb exceeded prior tick's ending \
+             budget {:.2} kb by {drift_kb:+.2} kb (debt forgiven or positive credit added)",
+            i + 1,
+            tick.budget_kb,
+        );
+    }
+
+    eprintln!(
+        "pacer-zero-carry trials={TRIALS} ticks={} idle_ticks={idle_ticks} \
+         exhausted_ticks={exhausted_ticks} max_carry_ms={max_carry_ms:.3} \
+         max_exhausted_carry_ms={max_exhausted_carry_ms:.3} max_debt_drift_ms={max_debt_drift_ms:.3}",
+        ticks.len(),
+    );
+    assert!(
+        idle_ticks >= TRIALS * 5,
+        "expected at least {} idle ticks across {TRIALS} idle gaps, got {idle_ticks}",
+        TRIALS * 5,
+    );
+    assert!(
+        exhausted_ticks >= TRIALS,
+        "expected at least {TRIALS} exhausted non-leaking ticks across {TRIALS} bursts, \
+         got {exhausted_ticks} (carry cap missing or too large)",
     );
 }
