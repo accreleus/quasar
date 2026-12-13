@@ -213,6 +213,30 @@ func TestEndReasonHeldStopAndClaimedPark(t *testing.T) {
 	if got := deref(readSSEEndReason(claimedPlay.Session.ID)); got != EndReasonUserStopped {
 		t.Fatalf("raced held-stop SSE end_reason = %q, want %q", got, EndReasonUserStopped)
 	}
+
+	// 4. #1214 round 3 (must 6): a held stop with no end_reason stores `other`, the value
+	//    GET and SSE serve, never SQL NULL.
+	bare, err := coord.LaunchByProfile(ctx, u.ID, LaunchParams{AppID: steam, DeviceID: devID})
+	if err != nil {
+		t.Fatalf("launch bare play: %v", err)
+	}
+	disp.assignFor(t, bare.Session.ID)
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: bare.Session.ID, State: "running"})
+	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{
+		SessionID:   bare.Session.ID,
+		State:       "stopped",
+		Detail:      "game exited",
+		RuntimeHeld: true,
+	})
+	if got := readDBEndReason(bare.Session.ID); got == nil || *got != EndReasonOther {
+		t.Fatalf("omitted-reason held-stop DB end_reason = %v, want %q", got, EndReasonOther)
+	}
+	if got := deref(readGETEndReason(bare.Session.ID)); got != EndReasonOther {
+		t.Fatalf("omitted-reason held-stop GET end_reason = %q, want %q", got, EndReasonOther)
+	}
+	if got := deref(readSSEEndReason(bare.Session.ID)); got != EndReasonOther {
+		t.Fatalf("omitted-reason held-stop SSE end_reason = %q, want %q", got, EndReasonOther)
+	}
 }
 
 // realRegistryRaceDispatcher wraps a real *agentws.Registry and runs a hook

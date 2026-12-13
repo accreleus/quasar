@@ -2460,6 +2460,11 @@ async fn connect_and_run(
     };
     send(&mut tx, &capacity_msg).await?;
     info!("capacity report sent");
+    // Amendment 59 via 106: ahead of any report a fresh build waiting on them makes.
+    for proof in sessions.mgr.undelivered_proofs() {
+        send(&mut tx, &proof).await?;
+        sessions.mgr.proof_delivered(&proof);
+    }
     for msg in lifecycle_resend {
         send(&mut tx, &msg).await?;
     }
@@ -2728,6 +2733,7 @@ async fn connect_and_run(
                     diagnostic_tx,
                 ) {
                     send(&mut tx, &reaped).await?;
+                    mgr.proof_delivered(&reaped);
                 }
                 mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
                 let running = mgr.running_ids();
@@ -2819,8 +2825,9 @@ async fn connect_and_run(
                             }
                             reply_result?;
                         }
-                        for report in mgr.home_cleanup_reports.drain(..) {
+                        for report in std::mem::take(&mut mgr.home_cleanup_reports) {
                             send(&mut tx, &report).await?;
+                            mgr.proof_delivered(&report);
                         }
                         if was_config_update {
                             // The overlay may have flipped the effective encoder live, so
@@ -3021,6 +3028,7 @@ async fn connect_and_run(
                 let msgs = mgr.relay(&session_id, event);
                 for msg in &msgs {
                     send(&mut tx, msg).await?;
+                    mgr.proof_delivered(msg);
                 }
                 if terminal && msgs.iter().any(|m| matches!(m, AgentMsg::SessionState { .. })) {
                     // Console auto-start is level-triggered by capacity.
@@ -3462,6 +3470,9 @@ struct SessionManager {
     /// Ack-less qualified terminals emitted after a repeated or never-recorded
     /// session_stop. The control loop drains these after the command ack.
     home_cleanup_reports: Vec<AgentMsg>,
+    /// Terminal proofs produced and not yet sent, each with the release a fresh build may
+    /// wait on (amendment 59 via 106): released on delivery, replayed first on reconnect.
+    undelivered_proofs: Vec<(AgentMsg, Arc<AtomicBool>)>,
     /// A deterministic runtime seam for cleanup-proof tests. Production uses
     /// the durable application journal adapter when this is absent.
     home_source_retire: Option<HomeSourceRetire>,
@@ -3684,6 +3695,10 @@ impl RunningHandle {
 struct AdoptCommitGuard(AdoptDecision);
 
 impl AdoptCommitGuard {
+    fn claim(&self, now: Instant) -> bool {
+        self.0.claim(now)
+    }
+
     fn authorize(&self) {
         self.0.authorize();
     }
@@ -3921,6 +3936,7 @@ impl SessionManager {
             console_access: crate::release::console::ConsoleAccessManager::without_actor(),
             home_cleanup: None,
             home_cleanup_reports: Vec::new(),
+            undelivered_proofs: Vec::new(),
             home_source_retire: None,
             source_policy: None,
             probe_handle: None,
@@ -4794,15 +4810,7 @@ impl SessionManager {
                                 // must be gone before this session's container starts.
                                 if let Some(after) = after {
                                     let deadline = Instant::now() + ADOPT_RELEASE_WAIT;
-                                    while !after.load(Ordering::Acquire) {
-                                        let event = if stop.load(Ordering::Relaxed) {
-                                            SessionEvent::Stopped { bytes_used: None, detail: None }
-                                        } else if Instant::now() >= deadline {
-                                            SessionEvent::Failed("the runtime it was to adopt did not shut down".to_string())
-                                        } else {
-                                            std::thread::sleep(Duration::from_millis(20));
-                                            continue;
-                                        };
+                                    if let Some(event) = await_adopted_release(&after, &stop, deadline) {
                                         let _ = evt_tx2.try_send((panic_sid.clone(), event));
                                         return;
                                     }
@@ -5849,7 +5857,8 @@ impl SessionManager {
         if let Some(handle) = &self.probe_handle {
             handle.launch_arrived(pa.gpu_index);
         }
-        let commit = AdoptDecision::new();
+        let deadline = Instant::now() + ADOPT_RESTREAM_DEADLINE;
+        let commit = AdoptDecision::new(deadline);
         let request = AdoptRequest {
             kind: pa.cfg.kind,
             container: pa.cfg.container.clone(),
@@ -5897,7 +5906,7 @@ impl SessionManager {
             session_id: session_id.to_string(),
             rebuild: rebuild.then_some(key),
             assignment: pa,
-            deadline: Instant::now() + ADOPT_RESTREAM_DEADLINE,
+            deadline,
             commit: AdoptCommitGuard(commit),
         });
         true
@@ -5924,19 +5933,19 @@ impl SessionManager {
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        // One decision owned by the manager: check the stored deadline even when a late
-        // `Ok` is dequeued ahead of the timer arm.
+        // One decision shared with the runner: a late `Ok` (dequeued ahead of the timer arm,
+        // or after the runner gave up at the deadline) loses the claim and commits nothing.
         match result {
             Ok(took) => {
-                let Some(expired) = self
+                let Some(claimed) = self
                     .running
                     .get(runtime_id)
                     .and_then(|h| h.restreaming.as_ref())
-                    .map(|r| now >= r.deadline)
+                    .map(|r| r.commit.claim(now))
                 else {
                     return;
                 };
-                if expired {
+                if !claimed {
                     let why = format!("not done within {} s", ADOPT_RESTREAM_DEADLINE.as_secs());
                     let failure = RestreamFailure::new("deadline", why);
                     self.restream_failed(runtime_id, failure, evt_tx, diagnostic_tx);
@@ -5972,15 +5981,12 @@ impl SessionManager {
     /// The one abort settle point of an adoption's restream (amendments 59, 106 (d)): every
     /// non-commit end takes it here. Nothing it registered for the play id is served, the
     /// runner's commit gate is rejected, and the runtime is declined. `None`: settled already.
-    fn settle_restream(&mut self, runtime_id: &str, committed: bool) -> Option<Restreaming> {
-        debug_assert!(!committed, "commit goes through restreamed_at");
+    fn settle_restream(&mut self, runtime_id: &str) -> Option<Restreaming> {
         let h = self.running.get_mut(runtime_id)?;
         let r = h.restreaming.take()?;
-        settle_adoption(&r.session_id, committed);
-        if !committed {
-            r.commit.reject();
-            decline(self.hold_owner, runtime_id, h);
-        }
+        settle_adoption(&r.session_id, false);
+        r.commit.reject();
+        decline(self.hold_owner, runtime_id, h);
         Some(r)
     }
 
@@ -5995,7 +6001,7 @@ impl SessionManager {
             .map(|(id, _)| id.clone())
             .collect();
         for id in restreaming {
-            if let Some(r) = self.settle_restream(&id, false) {
+            if let Some(r) = self.settle_restream(&id) {
                 end_webtransport(&r.session_id);
                 crate::compat_tools::release(&r.session_id);
                 info!(
@@ -6019,7 +6025,7 @@ impl SessionManager {
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        let Some(r) = self.settle_restream(runtime_id, false) else {
+        let Some(r) = self.settle_restream(runtime_id) else {
             return;
         };
         let RestreamFailure {
@@ -6084,7 +6090,7 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) {
         if let Some(runtime) = self.restreaming_for(session_id) {
-            self.settle_restream(&runtime, false);
+            self.settle_restream(&runtime);
             end_webtransport(session_id);
             // The play session ends here: its hold (claimed from the runtime) goes with it.
             crate::compat_tools::release(session_id);
@@ -6485,10 +6491,36 @@ impl SessionManager {
         }
         let released = handle.home_released.clone();
         let msg = self.on_event(session_id, event);
-        // Only after verified source removal, durable retirement, and producing the qualified
-        // terminal proof may a fresh build waiting on this declined runtime start.
-        released.store(true, Ordering::Release);
+        // A fresh build waiting on this runtime starts once the proof is sent, not produced:
+        // a failed send would otherwise let its progress reach the next connection first.
+        self.undelivered_proofs.push((msg.clone(), released));
         Some(msg)
+    }
+
+    /// `msg` was sent: a terminal proof it carries releases whatever waits on it.
+    fn proof_delivered(&mut self, msg: &AgentMsg) {
+        let AgentMsg::SessionState {
+            session_id, state, ..
+        } = msg
+        else {
+            return;
+        };
+        self.undelivered_proofs.retain(|(proof, released)| {
+            let same = matches!(proof, AgentMsg::SessionState { session_id: id, state: st, .. }
+                if id == session_id && st == state);
+            if same {
+                released.store(true, Ordering::Release);
+            }
+            !same
+        });
+    }
+
+    /// Proofs a lost connection never carried, for the next one to send before any report.
+    fn undelivered_proofs(&self) -> Vec<AgentMsg> {
+        self.undelivered_proofs
+            .iter()
+            .map(|(msg, _)| msg.clone())
+            .collect()
     }
 
     /// The session's launch is over: no host-wide quiet period is owed for it any more.
@@ -6767,6 +6799,33 @@ fn stream_to_params(s: StreamSpec) -> anyhow::Result<StreamParams> {
 
 fn ack(id: String, ok: bool, error: Option<String>) -> AgentMsg {
     AgentMsg::Ack { id, ok, error }
+}
+
+/// A fresh build's wait for the runtime it was to adopt (amendment 59): `None` once released,
+/// else the session's end. Past `deadline`, or once stopped, the session gives up, but its
+/// report still waits for the release: no report under its id precedes the runtime's proof.
+fn await_adopted_release(
+    released: &AtomicBool,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Option<SessionEvent> {
+    let mut gave_up = None;
+    while !released.load(Ordering::Acquire) {
+        if gave_up.is_none() {
+            if stop.load(Ordering::Relaxed) {
+                gave_up = Some(SessionEvent::Stopped {
+                    bytes_used: None,
+                    detail: None,
+                });
+            } else if Instant::now() >= deadline {
+                gave_up = Some(SessionEvent::Failed(
+                    "the runtime it was to adopt did not shut down".to_string(),
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    gave_up
 }
 
 /// `session_state.error` for a session the previous agent process was still running when it
@@ -15558,6 +15617,61 @@ mod tests {
         );
     }
 
+    // #1214 round 3 (must 1): the manager stalls after the runner queued `Restreamed(Ok)`
+    // (a backpressured WebSocket write); the runner leaves the gate on its own. When the
+    // manager finally dequeues `Ok`, before its own timer fired, it must not relabel, publish
+    // the staged sender or authorize: the runner's rejection is the one decision.
+    #[test]
+    fn a_stalled_manager_cannot_commit_after_the_runner_left_the_gate() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let _guard = TestRegistry;
+        let play = "p1";
+        let play_token = "stalled-manager-token";
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        registry.assign(
+            play,
+            &crate::webtransport::Registry::token_hash_for_test(play_token),
+            SystemTime::now() + Duration::from_secs(60),
+        );
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+
+        let (mut mgr, warm) = warm_manager();
+        mgr.hotload_cross_transport = true;
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, play, cfg, Some("k1"))));
+        let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        let decision = req.commit.expect("restream adoption carries commit gate");
+        assert!(registry.stage_ready_synthetic(play));
+
+        // The runner's side of the gate, as `run_blocking` takes it once it gives up.
+        assert!(!decision.wait(&AtomicBool::new(true)));
+
+        let before_deadline = Instant::now();
+        assert!(before_deadline < mgr.running["k1"].restreaming.as_ref().unwrap().deadline);
+        mgr.restreamed_at(
+            "k1",
+            Ok(Duration::from_millis(40)),
+            before_deadline,
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+
+        assert_eq!(decision.decided(), Some(false));
+        assert_eq!(mgr.label("k1"), "k1", "a lost claim must not relabel");
+        assert_eq!(
+            registry.probe_hello(play, play_token),
+            Err("session_not_ready"),
+            "a lost claim must not publish the staged sender"
+        );
+        assert_eq!(
+            warm.started.recv_timeout(WAIT).unwrap().0,
+            play,
+            "the play session is built fresh"
+        );
+    }
+
     // #1214 round 2 (must 3): decline ordering (amendment 59 via 106). On a cleanup-capable
     // agent, a fresh build after a PyroWave decline must wait for the old runtime's qualified
     // terminal proof (`prove_home_terminal`: verified source removal + durable retirement),
@@ -15671,11 +15785,62 @@ mod tests {
             mgr.home_cleanup.as_ref().unwrap().state("k1"),
             Some(crate::home_cleanup::TerminalKind::Stopped)
         );
+        // #1214 round 3 (must 3): the send of that proof fails (the connection drops), so it
+        // was produced but never carried: the fresh build still waits.
+        assert!(
+            warm.started
+                .recv_timeout(Duration::from_millis(150))
+                .is_err(),
+            "fresh build started on a proof that was never sent"
+        );
+        // The next connection replays it ahead of everything else; its send releases p1.
+        let replay = mgr.undelivered_proofs();
+        assert!(
+            matches!(replay.as_slice(), [AgentMsg::SessionState { session_id, state, .. }]
+                if session_id == "k1" && state == "stopped"),
+            "the lost proof is replayed on reconnect: {replay:?}"
+        );
+        mgr.begin_connection(Vec::new(), Vec::new());
+        assert_eq!(mgr.undelivered_proofs().len(), 1, "a reconnect keeps it");
+        mgr.proof_delivered(&replay[0]);
+        assert!(mgr.undelivered_proofs().is_empty());
         assert_eq!(
             warm.started.recv_timeout(WAIT).unwrap().0,
             "p1",
-            "fresh build starts once k1's terminal proof is produced"
+            "fresh build starts once k1's terminal proof is sent"
         );
+    }
+
+    // #1214 round 3 (must 3): a fresh build that gives up on the runtime it was to adopt
+    // (the 90 s wait, or a stop) reports only once that runtime's proof is out.
+    #[test]
+    fn a_fresh_build_that_gives_up_reports_after_the_old_proof() {
+        for stopped in [false, true] {
+            let released = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(stopped));
+            let (r, st) = (released.clone(), stop.clone());
+            let waiting = std::thread::spawn(move || {
+                await_adopted_release(&r, &st, Instant::now() - Duration::from_millis(1))
+            });
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(
+                !waiting.is_finished(),
+                "the play reported before the old runtime's proof (stopped={stopped})"
+            );
+            released.store(true, Ordering::Release);
+            let event = waiting.join().unwrap();
+            assert!(
+                matches!(
+                    (&event, stopped),
+                    (Some(SessionEvent::Failed(_)), false)
+                        | (Some(SessionEvent::Stopped { .. }), true)
+                ),
+                "{event:?}"
+            );
+        }
+        let released = AtomicBool::new(true);
+        let later = Instant::now() + Duration::from_secs(60);
+        assert!(await_adopted_release(&released, &AtomicBool::new(false), later).is_none());
     }
 
     // #1214 round 2 (must 4): agent-initiated stop (`StoppingFor` / `StoppingWith`) must end

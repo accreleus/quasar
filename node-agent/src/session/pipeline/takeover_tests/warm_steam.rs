@@ -1800,7 +1800,8 @@ fn runner_waits_for_manager_authorization_before_launching_helper() {
     let _serial = serial();
     for authorize in [false, true] {
         let (_runtime, mut session, mut helper) = parked_runtime("adopt-commit-gate");
-        let decision = crate::session::runner::AdoptDecision::new();
+        let decision =
+            crate::session::runner::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
         let at = session.log.len();
         let mut next = super::host_cfg(false).stream;
         next.bitrate_kbps += 500;
@@ -1837,6 +1838,7 @@ fn runner_waits_for_manager_authorization_before_launching_helper() {
         );
 
         if authorize {
+            assert!(decision.claim(Instant::now()));
             decision.authorize();
             assert_eq!(
                 helper.command(&mut session, &mut peer),

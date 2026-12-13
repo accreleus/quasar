@@ -86,7 +86,7 @@ impl LaunchProgress {
 // Ack/SessionState) are written for the wire but never read back by Rust,
 // which rustc's dead_code lint flags even though serde serializes them.
 #[allow(dead_code)]
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMsg {
     Register {
@@ -711,7 +711,7 @@ impl ReadinessCheck {
 }
 
 /// The auth credential in a `register` message.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum Auth {
     Enrollment { enrollment_token: String },

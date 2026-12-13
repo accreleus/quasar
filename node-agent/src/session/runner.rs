@@ -943,58 +943,108 @@ fn forced_game_exit(_: &str) -> bool {
     false
 }
 
-/// The manager's single commit decision for an adoption restream/retransport (amendments 59,
-/// 106). The runner waits on this after emitting [`SessionEvent::Restreamed(Ok(_))`] so it
-/// never emits adopting reports or launches the helper before the manager has checked the
-/// deadline, relabeled the runtime, and published any staged WebTransport sender.
+/// The single commit decision for an adoption restream/retransport (amendments 59, 106). One
+/// deadline is shared by both sides and the first to reach the state wins: the manager claims
+/// it before the deadline, then relabels, publishes any staged WebTransport sender and
+/// authorizes; or the runner rejects it at the deadline, however stalled the manager is. A
+/// manager that loses the claim never publishes the sender.
 #[derive(Debug, Clone)]
-pub struct AdoptDecision(Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>);
+pub struct AdoptDecision(Arc<AdoptGate>);
+
+#[derive(Debug)]
+struct AdoptGate {
+    state: std::sync::Mutex<Decision>,
+    decided: std::sync::Condvar,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Open,
+    /// The manager won; it is committing synchronously and authorizes next.
+    Claimed,
+    Authorized,
+    Rejected,
+}
 
 impl AdoptDecision {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new((
-            std::sync::Mutex::new(None),
-            std::sync::Condvar::new(),
-        )))
+    pub(crate) fn new(deadline: Instant) -> Self {
+        Self(Arc::new(AdoptGate {
+            state: std::sync::Mutex::new(Decision::Open),
+            decided: std::sync::Condvar::new(),
+            deadline,
+        }))
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, Decision> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The manager's claim, before it commits anything: `false` once the deadline has passed
+    /// or the runner left, and the adoption is then a failure.
+    pub(crate) fn claim(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        if *state == Decision::Open {
+            *state = if now < self.0.deadline {
+                Decision::Claimed
+            } else {
+                Decision::Rejected
+            };
+            self.0.decided.notify_all();
+        }
+        *state == Decision::Claimed
+    }
+
+    /// After a won [`Self::claim`]: the runner may emit adopting reports and launch the helper.
     pub(crate) fn authorize(&self) {
-        let mut decided = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
-        if decided.is_none() {
-            *decided = Some(true);
-            self.0 .1.notify_all();
+        let mut state = self.state();
+        if *state == Decision::Claimed {
+            *state = Decision::Authorized;
+            self.0.decided.notify_all();
         }
     }
 
     pub(crate) fn reject(&self) {
-        let mut decided = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
-        if decided.is_none() {
-            *decided = Some(false);
-            self.0 .1.notify_all();
+        let mut state = self.state();
+        if matches!(*state, Decision::Open | Decision::Claimed) {
+            *state = Decision::Rejected;
+            self.0.decided.notify_all();
         }
     }
 
+    /// The runner's wait: bounded by the shared deadline, never by the manager's progress.
     pub(crate) fn wait(&self, stop: &AtomicBool) -> bool {
-        let mut decided = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         loop {
-            if let Some(ok) = *decided {
-                return ok && !stop.load(Ordering::Relaxed);
-            }
-            if stop.load(Ordering::Relaxed) {
-                return false;
+            match *state {
+                Decision::Authorized => return !stop.load(Ordering::Relaxed),
+                Decision::Rejected => return false,
+                Decision::Open
+                    if stop.load(Ordering::Relaxed) || Instant::now() >= self.0.deadline =>
+                {
+                    *state = Decision::Rejected;
+                    self.0.decided.notify_all();
+                    return false;
+                }
+                // A claim is held only across the manager's synchronous commit.
+                Decision::Open | Decision::Claimed => {}
             }
             let (guard, _) = self
                 .0
-                 .1
-                .wait_timeout(decided, Duration::from_millis(20))
+                .decided
+                .wait_timeout(state, Duration::from_millis(20))
                 .unwrap_or_else(|e| e.into_inner());
-            decided = guard;
+            state = guard;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn decided(&self) -> Option<bool> {
-        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+        match *self.state() {
+            Decision::Open | Decision::Claimed => None,
+            Decision::Authorized => Some(true),
+            Decision::Rejected => Some(false),
+        }
     }
 }
 
@@ -5598,6 +5648,46 @@ mod tests {
         in_place_plan, inherit_session_tools, InPlaceAction, InPlaceStep, ProgressThrottle,
         SwapRequest, IN_PLACE_LAUNCH_BOUND, IN_PLACE_QUIT_BOUND,
     };
+
+    // #1214 round 3: a manager that never answers (blocked on a backpressured WebSocket
+    // write) cannot hold the runner past the shared deadline, and loses the claim after it.
+    #[test]
+    fn adopt_decision_wait_ends_at_the_deadline_without_the_manager() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let decision = super::AdoptDecision::new(Instant::now() + Duration::from_millis(60));
+        let runner = decision.clone();
+        let started = Instant::now();
+        let waited = std::thread::spawn(move || runner.wait(&AtomicBool::new(false)));
+        assert!(
+            !waited.join().unwrap(),
+            "the runner must leave the gate rejected"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !decision.claim(Instant::now() - Duration::from_secs(1)),
+            "a late manager must not win the decision the runner already took"
+        );
+        decision.authorize();
+        assert_eq!(decision.decided(), Some(false));
+    }
+
+    #[test]
+    fn adopt_decision_claim_then_authorize_releases_the_runner() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let decision = super::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
+        assert!(decision.claim(Instant::now()));
+        assert_eq!(decision.decided(), None, "claimed is not yet authorized");
+        decision.reject();
+        assert!(!decision.wait(&AtomicBool::new(false)));
+        let decision = super::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
+        assert!(decision.claim(Instant::now()));
+        decision.authorize();
+        assert!(decision.wait(&AtomicBool::new(false)));
+        let past = super::AdoptDecision::new(Instant::now());
+        assert!(!past.claim(Instant::now()), "a claim at the deadline loses");
+    }
     use gstreamer::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
