@@ -205,7 +205,7 @@ fn handle_inbound(
     srd_ok_tx: Option<&SrdOkTx>,
 ) -> Result<()> {
     match msg {
-        SignalMsg::Answer { sdp, pc } => {
+        SignalMsg::Answer { sdp, pc, .. } => {
             if role != Role::Offerer {
                 tracing::warn!(
                     token = "signaling-unexpected-answer",
@@ -231,7 +231,7 @@ fn handle_inbound(
                 srd_ok_tx.cloned(),
             )?;
         }
-        SignalMsg::Offer { sdp, pc } => {
+        SignalMsg::Offer { sdp, pc, .. } => {
             if role != Role::Answerer {
                 tracing::warn!(
                     token = "signaling-unexpected-offer",
@@ -410,7 +410,7 @@ pub(crate) fn classify_inbound(
     from: impl FnOnce(&str) -> AnswerFrom,
 ) -> Inbound {
     match msg {
-        SignalMsg::Answer { sdp, pc } => {
+        SignalMsg::Answer { sdp, pc, .. } => {
             let from_displaced = pipeline::ice_ufrag(sdp)
                 .is_some_and(|ufrag| displaced.iter().any(|gone| gone == ufrag));
             if from_displaced {
@@ -584,6 +584,7 @@ mod inbound_tests {
         SignalMsg::Answer {
             sdp: format!("v=0\r\na=ice-ufrag:{ufrag}\r\n"),
             pc: Some(pc),
+            offer_seq: None,
         }
     }
 

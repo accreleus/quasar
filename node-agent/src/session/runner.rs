@@ -1583,19 +1583,22 @@ impl ReplacementBudget {
     }
 }
 
-/// How long a restart offer waits for its answer before the gate lets go.
+/// How long a restart offer waits for its answer, from when it went out, before the gate
+/// lets go (amendment 111).
 pub(crate) const RESTART_ANSWER_BOUND: Duration = Duration::from_secs(15);
+/// A request this soon after the restart offer went out is the same burst: it gets nothing.
+const RESTART_BURST: Duration = Duration::from_secs(1);
 
 /// One PC's `restart_ice` exchange (#1774). Each new offer replaces `webrtcbin`'s local
 /// description, so only one may wait for an answer at a time; further requests are
 /// duplicates (`protocol/signaling.md` §Mid-session reconnection).
 #[derive(Default)]
 struct RestartGate {
-    /// When the outstanding restart offer was asked of `webrtcbin`.
+    /// When the outstanding restart offer was asked of `webrtcbin`, then when it went out.
     outstanding: Option<Instant>,
-    /// That offer, once it went out.
-    sent: Option<String>,
-    /// A request joined it before it went out.
+    /// That offer and its `offer_seq`, once it went out.
+    sent: Option<(String, u64)>,
+    /// A further request joined it.
     queued: bool,
 }
 
@@ -1605,9 +1608,9 @@ enum RestartAction {
     Offer,
     /// The offer being made serves it.
     Join,
-    /// Send the waiting offer again, unchanged: the request may come over a socket that
-    /// never got it, and `webrtcbin` is not touched.
-    Resend(String),
+    /// Send the waiting offer again, unchanged and with its `offer_seq`: the request may
+    /// come over a socket that never got it, and `webrtcbin` is not touched.
+    Resend(String, u64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1621,16 +1624,16 @@ enum RestartExpiry {
 
 impl RestartGate {
     fn request(&mut self, now: Instant) -> RestartAction {
-        if self.outstanding.is_none() {
+        let Some(since) = self.outstanding else {
             self.issued(now);
             return RestartAction::Offer;
-        }
+        };
+        self.queued = true;
         match &self.sent {
-            Some(sdp) => RestartAction::Resend(sdp.clone()),
-            None => {
-                self.queued = true;
-                RestartAction::Join
+            Some((sdp, seq)) if now.saturating_duration_since(since) >= RESTART_BURST => {
+                RestartAction::Resend(sdp.clone(), *seq)
             }
+            _ => RestartAction::Join,
         }
     }
 
@@ -1642,10 +1645,12 @@ impl RestartGate {
         };
     }
 
-    /// A new offer (never a resend) for the PC went out: the outstanding one, if any.
-    fn offer_sent(&mut self, sdp: &str) {
+    /// A new offer (never a resend) for the PC went out: the outstanding one, if any. Its
+    /// bound runs from now.
+    fn offer_sent(&mut self, sdp: &str, seq: u64, now: Instant) {
         if self.outstanding.is_some() && self.sent.is_none() {
-            self.sent = Some(sdp.to_string());
+            self.outstanding = Some(now);
+            self.sent = Some((sdp.to_string(), seq));
         }
     }
 
@@ -1659,7 +1664,7 @@ impl RestartGate {
 
     fn expire(&mut self, now: Instant) -> RestartExpiry {
         match self.outstanding {
-            Some(since) if now.duration_since(since) >= RESTART_ANSWER_BOUND => {
+            Some(since) if now.saturating_duration_since(since) >= RESTART_ANSWER_BOUND => {
                 let queued = self.queued;
                 *self = Self::default();
                 if queued {
@@ -1689,6 +1694,8 @@ struct Negotiation {
     offer_version: u64,
     /// The transport's ICE failed (#1781).
     failed: bool,
+    /// The PC's newest offer's `offer_seq`, for the session's life: a replacement keeps it.
+    offer_seq: u64,
 }
 
 impl Negotiation {
@@ -1707,7 +1714,8 @@ impl Negotiation {
         self.answer.replace(answer).is_none()
     }
 
-    fn offer_sent(&mut self, sdp: &str) {
+    /// An offer is leaving for the peer: its `offer_seq`, a new number unless it repeats one.
+    fn offer_sent(&mut self, sdp: &str, now: Instant) -> u64 {
         // `o=<user> <session id> <version> ...`: `webrtcbin` raises the version per offer.
         let version = sdp
             .lines()
@@ -1715,11 +1723,18 @@ impl Negotiation {
             .and_then(|o| o.split_whitespace().nth(2)?.parse::<u64>().ok());
         if let Some(version) = version {
             if version <= self.offer_version {
-                return;
+                return self.offer_seq;
             }
             self.offer_version = version;
         }
-        self.restart.offer_sent(sdp);
+        self.offer_seq += 1;
+        self.restart.offer_sent(sdp, self.offer_seq, now);
+        self.offer_seq
+    }
+
+    /// Does an answer naming `offer_seq` answer an offer other than the outstanding one?
+    fn superseded(&self, offer_seq: Option<u64>) -> bool {
+        offer_seq.is_some_and(|seq| seq != self.offer_seq)
     }
 
     /// The transport's ICE reads `failed_now`. True the first time it fails. While a
@@ -1936,9 +1951,10 @@ impl SessionTransports {
         }
     }
 
-    /// An offer for `pc` left for the peer (the runner's outbound pump).
-    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
-        self.negotiation[pc as usize].offer_sent(sdp);
+    /// An offer for `pc` is leaving for the peer (the runner's outbound pump): its
+    /// `offer_seq`. A resend of the outstanding offer already carries one.
+    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) -> u64 {
+        self.negotiation[pc as usize].offer_sent(sdp, Instant::now())
     }
 
     fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
@@ -2013,6 +2029,9 @@ impl SessionTransports {
             );
         }
         self.unanswered = [true, self.audio_webrtc.is_some()];
+        for (new, old) in self.negotiation.iter_mut().zip(&old.negotiation) {
+            new.offer_seq = old.offer_seq;
+        }
     }
 
     /// Amendment 59 (a)–(b) on an adopted runtime: the video PC gets a new transport
@@ -2052,6 +2071,18 @@ impl SessionTransports {
             _ => PcId::Video,
         };
         let i = pc as usize;
+        // Amendment 111: an answer to a superseded offer is dropped before anything reads it.
+        if let SignalMsg::Answer { offer_seq, .. } = msg {
+            if self.negotiation[i].superseded(offer_seq) {
+                tracing::info!(
+                    token = "signaling-answer-superseded",
+                    "{pc} PC: dropped an answer to offer {offer_seq:?}; the outstanding offer \
+                     is {}",
+                    self.negotiation[i].offer_seq
+                );
+                return Ok(None);
+            }
+        }
         let target = match pc {
             PcId::Video => Some(&self.video.webrtc),
             PcId::Audio => self.audio_webrtc.as_ref(),
@@ -2188,13 +2219,17 @@ impl SessionTransports {
                             );
                             return Ok(None);
                         }
-                        RestartAction::Resend(sdp) => {
+                        RestartAction::Resend(sdp, seq) => {
                             tracing::info!(
                                 token = "signaling-restart-resent",
                                 "{pc} PC: ICE restart requested again while the restart offer \
                                  awaits its answer — sending that offer again"
                             );
-                            let _ = out_tx.send(SignalMsg::Offer { sdp, pc: Some(pc) });
+                            let _ = out_tx.send(SignalMsg::Offer {
+                                sdp,
+                                pc: Some(pc),
+                                offer_seq: Some(seq),
+                            });
                             return Ok(None);
                         }
                     }
@@ -3829,7 +3864,7 @@ pub fn run_blocking(
         // live. The running-transition is single-shot via the `!running` guard, and
         // `AppSource::first_frame` is an idempotent `AtomicBool` store rather than a
         // one-shot promise, so there is no double-satisfy crash path.
-        while let Ok(msg) = sig_rx.try_recv() {
+        while let Ok(mut msg) = sig_rx.try_recv() {
             if matches!(msg, SignalMsg::Offer { .. }) && !running {
                 running = true;
                 running_since = Some(Instant::now());
@@ -3882,8 +3917,10 @@ pub fn run_blocking(
                     ),
                 });
             }
-            if let SignalMsg::Offer { sdp, pc } = &msg {
-                transports.offer_sent(pc.unwrap_or_default(), sdp);
+            if let SignalMsg::Offer { sdp, pc, offer_seq } = &mut msg {
+                if offer_seq.is_none() {
+                    *offer_seq = Some(transports.offer_sent(pc.unwrap_or_default(), sdp));
+                }
             }
             emit(SessionEvent::Signaling(msg));
         }
@@ -5448,7 +5485,8 @@ mod tests {
         validate_display_update, AppBootGate, AppBootStep, AppExitStatus, AudioPipelineGuard,
         DiagnosticEventTx, DisplayUpdateRequest, Negotiation, PeerRejoinGrace, PeerRejoinStep,
         RestartAction, RestartExpiry, RestartGate, SessionEvent, TraceEvent, VulkanContextBridge,
-        PEER_REJOIN_GRACE, REASON_APP_EXITED_EARLY, RESTART_ANSWER_BOUND, VULKAN_DEVICE_CONTEXT,
+        PEER_REJOIN_GRACE, REASON_APP_EXITED_EARLY, RESTART_ANSWER_BOUND, RESTART_BURST,
+        VULKAN_DEVICE_CONTEXT,
     };
     use super::{
         in_place_plan, inherit_session_tools, InPlaceAction, InPlaceStep, ProgressThrottle,
@@ -7364,7 +7402,7 @@ mod tests {
                 RestartAction::Join
             ]
         );
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 1, now);
         gate.answered();
         assert_eq!(
             gate.expire(now + RESTART_ANSWER_BOUND),
@@ -7385,24 +7423,56 @@ mod tests {
         assert_eq!(gate.request(now), RestartAction::Offer);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Join);
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 1, now);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Offer);
     }
 
-    /// Once the offer went out, a request (a retry, or one over a socket that never got
-    /// it) is sent that same offer; `webrtcbin` makes no new one.
+    /// Amendment 111: inside 1 s of the restart offer going out a request is the same burst
+    /// and gets nothing; later it is sent that same offer with its `offer_seq` (a retry, or
+    /// one over a socket that never got it), and `webrtcbin` makes no new one. The 15 s run
+    /// from the send, and a request that joined makes one new offer at the lapse.
     #[test]
-    fn a_request_after_the_offer_went_out_is_sent_it_again() {
+    fn a_request_after_the_burst_is_sent_the_outstanding_offer_again() {
         let mut gate = RestartGate::default();
         let t0 = Instant::now();
         assert_eq!(gate.request(t0), RestartAction::Offer);
-        gate.offer_sent("v=0 offer");
-        gate.offer_sent("v=0 other");
-        assert_eq!(gate.request(t0), RestartAction::Resend("v=0 offer".into()));
+        let sent = t0 + Duration::from_secs(2);
+        gate.offer_sent("v=0 offer", 7, sent);
+        gate.offer_sent("v=0 other", 8, sent);
+        assert_eq!(
+            gate.request(sent + RESTART_BURST - Duration::from_millis(1)),
+            RestartAction::Join,
+            "the same burst"
+        );
+        assert_eq!(
+            gate.request(sent + RESTART_BURST),
+            RestartAction::Resend("v=0 offer".into(), 7)
+        );
+        assert_eq!(
+            gate.expire(t0 + RESTART_ANSWER_BOUND),
+            RestartExpiry::Waiting,
+            "the bound runs from the send"
+        );
+        assert_eq!(
+            gate.expire(sent + RESTART_ANSWER_BOUND),
+            RestartExpiry::Reissue
+        );
+    }
+
+    #[test]
+    fn an_unanswered_restart_offer_nobody_asked_again_for_is_let_go() {
+        let mut gate = RestartGate::default();
+        let t0 = Instant::now();
+        assert_eq!(gate.request(t0), RestartAction::Offer);
+        gate.offer_sent("v=0 offer", 1, t0);
         assert_eq!(
             gate.expire(t0 + RESTART_ANSWER_BOUND),
             RestartExpiry::GaveUp
+        );
+        assert_eq!(
+            gate.request(t0 + RESTART_ANSWER_BOUND),
+            RestartAction::Offer
         );
     }
 
@@ -7413,21 +7483,47 @@ mod tests {
         let offer = |v: u32| format!("v=0\r\no=- 42 {v} IN IP4 0.0.0.0\r\n");
         let now = Instant::now();
         assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
-        negotiation.offer_sent(&offer(2));
+        assert_eq!(negotiation.offer_sent(&offer(2), now), 1);
         negotiation.restart.answered();
         assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
-        negotiation.offer_sent(&offer(2));
-        negotiation.offer_sent(&offer(3));
         assert_eq!(
-            negotiation.restart.request(now),
-            RestartAction::Resend(offer(3))
+            negotiation.offer_sent(&offer(2), now),
+            1,
+            "a resend keeps its number"
         );
+        assert_eq!(negotiation.offer_sent(&offer(3), now), 2);
+        assert_eq!(
+            negotiation.restart.request(now + RESTART_BURST),
+            RestartAction::Resend(offer(3), 2)
+        );
+    }
+
+    /// Amendment 111: `offer_seq` rises per new offer for the PC's life, across a replaced
+    /// transport, and only an answer naming another offer is superseded.
+    #[test]
+    fn offer_seq_counts_across_transports_and_names_the_outstanding_offer() {
+        let mut negotiation = Negotiation::default();
+        let offer = |id: u32, v: u32| format!("v=0\r\no=- {id} {v} IN IP4 0.0.0.0\r\n");
+        let now = Instant::now();
+        assert_eq!(negotiation.offer_sent(&offer(1, 2), now), 1);
+        assert_eq!(negotiation.offer_sent(&offer(1, 3), now), 2);
+        negotiation.replaced();
+        assert_eq!(
+            negotiation.offer_sent(&offer(9, 2), now),
+            3,
+            "a replacement transport continues the count"
+        );
+        assert!(!negotiation.superseded(Some(3)));
+        assert!(negotiation.superseded(Some(2)));
+        assert!(negotiation.superseded(Some(4)));
+        assert!(!negotiation.superseded(None), "no field: as before");
     }
 
     /// The peer answers a new offer from its transport.
     fn answer_offer(negotiation: &mut Negotiation, peer: (&str, &str)) {
         let version = negotiation.offer_version + 1;
-        negotiation.offer_sent(&format!("v=0\r\no=- 1 {version} IN IP4 0.0.0.0\r\n"));
+        let offer = format!("v=0\r\no=- 1 {version} IN IP4 0.0.0.0\r\n");
+        negotiation.offer_sent(&offer, Instant::now());
         negotiation.applied(answer_sdp(peer.0, peer.1));
     }
 

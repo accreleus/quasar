@@ -64,17 +64,21 @@ pub struct IceCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SignalMsg {
-    /// Host -> client. SDP offer (host is the offerer).
+    /// Host -> client. SDP offer (host is the offerer). `offer_seq`: amendment 111.
     Offer {
         sdp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc: Option<PcId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer_seq: Option<u64>,
     },
-    /// Client -> host. SDP answer.
+    /// Client -> host. SDP answer; `offer_seq` echoes the offer's (amendment 111).
     Answer {
         sdp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc: Option<PcId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer_seq: Option<u64>,
     },
     /// Either direction. Trickled ICE candidate.
     Ice {
@@ -162,6 +166,7 @@ mod tests {
         let m = SignalMsg::Offer {
             sdp: "v=0\r\n".to_string(),
             pc: None,
+            offer_seq: None,
         };
         let json = m.to_json().unwrap();
         assert_eq!(json, r#"{"type":"offer","sdp":"v=0\r\n"}"#);
@@ -172,6 +177,7 @@ mod tests {
         let m = SignalMsg::Offer {
             sdp: "v=0\r\n".to_string(),
             pc: Some(PcId::Audio),
+            offer_seq: None,
         };
         let json = m.to_json().unwrap();
         assert_eq!(json, r#"{"type":"offer","sdp":"v=0\r\n","pc":"audio"}"#);
@@ -181,7 +187,7 @@ mod tests {
     fn answer_with_pc_parses_back() {
         let json = r#"{"type":"answer","pc":"video","sdp":"v=0\r\n"}"#;
         match SignalMsg::from_json(json).unwrap() {
-            SignalMsg::Answer { sdp, pc } => {
+            SignalMsg::Answer { sdp, pc, .. } => {
                 assert_eq!(sdp, "v=0\r\n");
                 assert_eq!(pc, Some(PcId::Video));
             }
@@ -194,7 +200,7 @@ mod tests {
         // Pre-#304 shape: no pc field → defaults to None (treated as Video).
         let json = r#"{"type":"answer","sdp":"v=0\r\n"}"#;
         match SignalMsg::from_json(json).unwrap() {
-            SignalMsg::Answer { sdp, pc } => {
+            SignalMsg::Answer { sdp, pc, .. } => {
                 assert_eq!(sdp, "v=0\r\n");
                 assert_eq!(pc, None);
             }
@@ -267,6 +273,24 @@ mod tests {
             }
         ));
         assert_eq!(parsed.to_json().unwrap(), plain);
+    }
+
+    #[test]
+    fn amendment_111_shapes() {
+        let offer = SignalMsg::Offer {
+            sdp: "v=0".into(),
+            pc: Some(PcId::Video),
+            offer_seq: Some(7),
+        };
+        assert_eq!(
+            offer.to_json().unwrap(),
+            r#"{"type":"offer","sdp":"v=0","pc":"video","offer_seq":7}"#
+        );
+        let json = r#"{"type":"answer","pc":"video","offer_seq":7,"sdp":"v=0"}"#;
+        match SignalMsg::from_json(json).unwrap() {
+            SignalMsg::Answer { offer_seq, .. } => assert_eq!(offer_seq, Some(7)),
+            other => panic!("expected answer, got {other:?}"),
+        }
     }
 
     #[test]

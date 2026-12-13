@@ -242,13 +242,14 @@ impl Host {
 
     fn inbound(&mut self, msg: SignalMsg) {
         let msg = match (msg, self.munge_answer) {
-            (SignalMsg::Answer { sdp, pc }, Some(munge)) => SignalMsg::Answer {
+            (SignalMsg::Answer { sdp, pc, .. }, Some(munge)) => SignalMsg::Answer {
                 sdp: munge(sdp),
                 pc,
+                offer_seq: None,
             },
             (msg, _) => msg,
         };
-        if let SignalMsg::Answer { sdp, pc } = &msg {
+        if let SignalMsg::Answer { sdp, pc, .. } = &msg {
             self.wire
                 .push(("answer", pc.unwrap_or_default(), sdp.clone()));
         }
@@ -451,9 +452,10 @@ impl PeerPc {
     /// `_add_fingerprint_to_media`), so an answer is made to name the certificate's own.
     fn outbound(&mut self) -> Option<SignalMsg> {
         Some(match (self.rx.try_recv().ok()?, &self.fingerprint) {
-            (SignalMsg::Answer { sdp, pc }, Some(own)) => SignalMsg::Answer {
+            (SignalMsg::Answer { sdp, pc, .. }, Some(own)) => SignalMsg::Answer {
                 sdp: with_fingerprint(&sdp, own),
                 pc,
+                offer_seq: None,
             },
             (msg, _) => msg,
         })
@@ -642,7 +644,7 @@ fn pump_with(
                 continue;
             }
             let pc = match &msg {
-                SignalMsg::Offer { pc, sdp } => {
+                SignalMsg::Offer { pc, sdp, .. } => {
                     // As the runner's outbound pump does.
                     host.transports.offer_sent(pc.unwrap_or_default(), sdp);
                     host.wire
@@ -658,7 +660,11 @@ fn pump_with(
             while let Some(msg) = attached.pc_mut(id).outbound() {
                 // The answerer speaks the Phase-0 shapes; tag them as the SPA does.
                 let msg = match msg {
-                    SignalMsg::Answer { sdp, .. } => SignalMsg::Answer { sdp, pc: Some(id) },
+                    SignalMsg::Answer { sdp, .. } => SignalMsg::Answer {
+                        sdp,
+                        pc: Some(id),
+                        offer_seq: None,
+                    },
                     SignalMsg::Ice { candidate, .. } if carry_ice => SignalMsg::Ice {
                         candidate,
                         pc: Some(id),
@@ -1387,7 +1393,7 @@ fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
     let mut first = None;
     let held = loop {
         while let Ok(msg) = host.sig_rx.try_recv() {
-            if let SignalMsg::Offer { pc, sdp } = &msg {
+            if let SignalMsg::Offer { pc, sdp, .. } = &msg {
                 if *pc == video {
                     assert!(first.is_none(), "the joined request made an offer");
                     first = Some(offer_version(sdp));
@@ -1397,7 +1403,11 @@ fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
             }
         }
         if let Some(SignalMsg::Answer { sdp, .. }) = a.pc_mut(PcId::Video).outbound() {
-            break SignalMsg::Answer { sdp, pc: video };
+            break SignalMsg::Answer {
+                sdp,
+                pc: video,
+                offer_seq: None,
+            };
         }
         assert!(
             Instant::now() < deadline,
@@ -1554,6 +1564,7 @@ fn an_answer_the_displaced_peer_had_sent_costs_no_transport() {
     let stale = SignalMsg::Answer {
         sdp: video_sdp(&host, "answer", 0).to_string(),
         pc: Some(PcId::Video),
+        offer_seq: None,
     };
 
     let mut b = Peer::new();
@@ -1932,7 +1943,11 @@ fn last_answer(host: &Host, pc: PcId) -> String {
 fn abandon_a_takeover(host: &mut Host) {
     for pc in [PcId::Video, PcId::Audio] {
         let sdp = with_other_ice(&last_answer(host, pc));
-        host.inbound(SignalMsg::Answer { sdp, pc: Some(pc) });
+        host.inbound(SignalMsg::Answer {
+            sdp,
+            pc: Some(pc),
+            offer_seq: None,
+        });
     }
     assert_eq!(host.replaced, [PcId::Video, PcId::Audio]);
 }
@@ -2391,6 +2406,7 @@ fn answer_to_the_pending_video_offer(host: &mut Host, peer: &mut Peer) -> Signal
             return SignalMsg::Answer {
                 sdp,
                 pc: Some(PcId::Video),
+                offer_seq: None,
             };
         }
         assert!(Instant::now() < deadline, "the peer never answered");
@@ -2415,6 +2431,7 @@ fn a_late_answer_to_the_old_offer_costs_no_second_transport() {
     let to_old_offer = SignalMsg::Answer {
         sdp: with_other_ice(&last_answer(&host, PcId::Video)),
         pc: Some(PcId::Video),
+        offer_seq: None,
     };
     host.inbound(to_old_offer.clone());
     assert_eq!(host.replaced, [PcId::Video]);
@@ -2534,6 +2551,7 @@ fn a_malformed_answer_costs_no_transport() {
     let malformed = |sdp: &str| SignalMsg::Answer {
         sdp: sdp.to_string(),
         pc: Some(PcId::Video),
+        offer_seq: None,
     };
     // Once the transport is waiting for its answer: an empty one then fails to parse.
     let offered = Instant::now() + Duration::from_secs(10);
@@ -2618,6 +2636,7 @@ fn every_replacement_transport_makes_its_offer() {
         host.inbound(SignalMsg::Answer {
             sdp: sdp.clone(),
             pc: Some(PcId::Video),
+            offer_seq: None,
         });
         assert_eq!(
             host.replaced.len(),
@@ -2644,6 +2663,7 @@ fn every_replacement_transport_makes_its_offer() {
         host.inbound(SignalMsg::Answer {
             sdp,
             pc: Some(PcId::Video),
+            offer_seq: None,
         });
         let applied = |h: &Host| {
             h.transports
@@ -2797,7 +2817,11 @@ impl Session {
                     let msg = match msg {
                         SignalMsg::Answer { sdp, .. } => {
                             self.answers[id as usize] = Some(sdp.clone());
-                            SignalMsg::Answer { sdp, pc: Some(id) }
+                            SignalMsg::Answer {
+                                sdp,
+                                pc: Some(id),
+                                offer_seq: None,
+                            }
                         }
                         SignalMsg::Ice { candidate, .. } => SignalMsg::Ice {
                             candidate,
@@ -2830,9 +2854,11 @@ impl Session {
         assert!(up, "the first peer never streamed: {}", describe(&a));
         for pc in [PcId::Video, PcId::Audio] {
             let sdp = with_other_ice(session.answers[pc as usize].as_ref().unwrap());
-            let _ = session
-                .to_host
-                .send(SignalMsg::Answer { sdp, pc: Some(pc) });
+            let _ = session.to_host.send(SignalMsg::Answer {
+                sdp,
+                pc: Some(pc),
+                offer_seq: None,
+            });
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
         assert!(
@@ -2922,9 +2948,11 @@ impl Session {
         let answers = session.answers.clone();
         for pc in [PcId::Video, PcId::Audio] {
             let sdp = as_b(answers[pc as usize].as_ref().unwrap());
-            let _ = session
-                .to_host
-                .send(SignalMsg::Answer { sdp, pc: Some(pc) });
+            let _ = session.to_host.send(SignalMsg::Answer {
+                sdp,
+                pc: Some(pc),
+                offer_seq: None,
+            });
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
         assert!(replaced, "offers per PC: {:?}", session.offers);
@@ -2933,6 +2961,7 @@ impl Session {
         let _ = session.to_host.send(SignalMsg::Answer {
             sdp,
             pc: Some(refused),
+            offer_seq: None,
         });
         session.pump(&mut a, Duration::from_secs(2), |s, _| s.ended.is_some());
         session
@@ -3008,6 +3037,7 @@ fn a_first_answer_that_cannot_be_applied_still_fails_the_launch() {
     let _ = session.to_host.send(SignalMsg::Answer {
         sdp,
         pc: Some(PcId::Video),
+        offer_seq: None,
     });
 
     let ended = session.ends_within(Duration::from_secs(10));
@@ -3063,6 +3093,7 @@ fn an_answer_naming_no_peer_from_a_second_client_leaves_the_streaming_peer_alone
     let _ = session.to_host.send(SignalMsg::Answer {
         sdp,
         pc: Some(PcId::Video),
+        offer_seq: None,
     });
     let before = rtp(&a.video);
     session.pump(&mut a, Duration::from_secs(3), |s, _| s.ended.is_some());
@@ -3193,6 +3224,7 @@ fn a_peerless_answer_on_a_taken_over_transport_is_dropped_without_an_error() {
     let _ = session.to_host.send(SignalMsg::Answer {
         sdp: without_fingerprint(&with_other_ice(&answer)),
         pc: Some(PcId::Video),
+        offer_seq: None,
     });
     let before = rtp(&b.video);
     session.pump(&mut b, Duration::from_secs(3), |s, _| s.ended.is_some());
@@ -3893,7 +3925,7 @@ fn browser_host() {
                     if attached.as_ref().is_some_and(|(a, _)| *a == id) {
                         match SignalMsg::from_json(&text) {
                             Ok(msg) => {
-                                if let SignalMsg::Answer { sdp, pc } = &msg {
+                                if let SignalMsg::Answer { sdp, pc, .. } = &msg {
                                     eprintln!(
                                         "HOST answer {} from socket {id}: {}",
                                         pc.unwrap_or_default(),
@@ -3915,7 +3947,7 @@ fn browser_host() {
                     }
                     while let Ok(msg) = host.sig_rx.try_recv() {
                         let mut video_offer = false;
-                        if let SignalMsg::Offer { sdp, pc } = &msg {
+                        if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                             eprintln!("HOST offer {}: {}", pc.unwrap_or_default(), sdp_facts(sdp));
                             video_offer = pc.unwrap_or_default() == PcId::Video;
                         }
@@ -3953,6 +3985,7 @@ fn browser_host() {
                             let answer = SignalMsg::Answer {
                                 sdp: last_answer(&host, pc),
                                 pc: Some(pc),
+                                offer_seq: None,
                             };
                             // Once the new transport has offered. If that offer is out
                             // already, now: held for the next one, it would land after

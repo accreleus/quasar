@@ -137,6 +137,7 @@ fn create_offer_with_options(
         let _ = out_tx.send(SignalMsg::Offer {
             sdp: text,
             pc: Some(pc),
+            offer_seq: None,
         });
     });
     webrtc.emit_by_name::<()>("create-offer", &[&options, &promise]);
@@ -236,6 +237,7 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
         let _ = out_tx.send(SignalMsg::Answer {
             sdp: text,
             pc: None,
+            offer_seq: None,
         });
     });
     webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);

@@ -367,6 +367,22 @@ describe("QuasarSession offers for one pc (#535)", () => {
   });
 });
 
+describe("QuasarSession — offer_seq (amendment 111)", () => {
+  type Sent = { type: string; offer_seq?: number };
+
+  it("echoes the offer's offer_seq on its answer", async () => {
+    const { ws, video } = startSession();
+    ws.deliver({ ...offer("A"), offer_seq: 7 });
+    await video.drain();
+    ws.deliver(offer("B"));
+    await video.drain();
+
+    const answers = (ws.sent as Sent[]).filter((m) => m.type === "answer");
+    expect(answers.map((m) => m.offer_seq)).toEqual([7, undefined]);
+    expect("offer_seq" in answers[1]).toBe(false);
+  });
+});
+
 describe("QuasarSession — the host's bye (#753)", () => {
   it("reports it once, and nothing else does", async () => {
     const { session, ws, video } = startSession();

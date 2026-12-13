@@ -338,6 +338,7 @@ export class QuasarSession {
         message?: string;
         code?: string;
         pc?: PcId;
+        offer_seq?: number;
       };
       try {
         msg = JSON.parse(ev.data) as typeof msg;
@@ -349,8 +350,9 @@ export class QuasarSession {
       if (msg.type === "offer" && msg.sdp) {
         this.restartPending[pc] = false;
         const sdp = msg.sdp;
+        const offerSeq = msg.offer_seq;
         const epoch = ++this.offerEpoch[pc];
-        this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch));
+        this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch, offerSeq));
       } else if (msg.type === "ice" && msg.candidate) {
         const candidate = msg.candidate;
         // Behind the offer it followed: applied before that offer, a candidate
@@ -397,7 +399,7 @@ export class QuasarSession {
   }
 
   /** Apply one offer and answer it, unless a later offer for `pc` arrives first. */
-  private async answerOffer(pc: PcId, sdp: string, epoch: number): Promise<void> {
+  private async answerOffer(pc: PcId, sdp: string, epoch: number, offerSeq?: number): Promise<void> {
     // The answer to a superseded offer is never sent: the later offer is next in
     // the queue and its answer is the one the host is waiting for.
     const superseded = () => epoch !== this.offerEpoch[pc];
@@ -412,7 +414,8 @@ export class QuasarSession {
       if (superseded()) return;
       await target.setLocalDescription(answer);
       if (superseded()) return;
-      this.wsSend({ type: "answer", pc, sdp: answer.sdp });
+      // Amendment 111: echo the offer's number.
+      this.wsSend({ type: "answer", pc, sdp: answer.sdp, offer_seq: offerSeq });
       if (pc === "video") {
         this.onStatus("answer sent — awaiting ICE");
       }

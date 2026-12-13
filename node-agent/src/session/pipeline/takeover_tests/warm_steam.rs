@@ -1398,6 +1398,7 @@ fn the_old_viewers_late_answer_after_a_rebuild_is_stale() {
         .send(SignalMsg::Answer {
             sdp: old_answer,
             pc: Some(crate::session::signaling::PcId::Video),
+            offer_seq: None,
         })
         .unwrap();
     session.pump(&mut b, Duration::from_secs(2), |_, _| false);
