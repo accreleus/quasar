@@ -357,8 +357,8 @@ export interface FakeFrame {
   close(): void;
 }
 
-export function fakeFrame(timestamp = 0): FakeFrame {
-  return { timestamp, displayWidth: 1920, displayHeight: 1080, closed: false, close() { this.closed = true; } };
+export function fakeFrame(timestamp = 0, displayWidth = 1920, displayHeight = 1080): FakeFrame {
+  return { timestamp, displayWidth, displayHeight, closed: false, close() { this.closed = true; } };
 }
 
 export class FakeDecoder {
@@ -376,12 +376,16 @@ export class FakeDecoder {
   /** `decodeQueueSize` follows the frames waiting, as a real decoder's does; off, a test sets it. */
   queueFollowsWaiting = false;
   private waiting: FakeChunk[] = [];
+  private frameWidth = 1920;
+  private frameHeight = 1080;
   /** No keyframe decoded since the last configure(): a browser would reject a delta. */
   private keySeen = false;
   constructor(readonly init: VideoDecoderInit) {}
   configure(c: VideoDecoderConfig) {
     if (this.refuseConfigure) throw new DOMException("Unsupported configuration", "NotSupportedError");
     this.configs.push(c);
+    this.frameWidth = c.codedWidth ?? 1920;
+    this.frameHeight = c.codedHeight ?? 1080;
     this.state = "configured";
     this.keySeen = false;
   }
@@ -395,10 +399,10 @@ export class FakeDecoder {
       this.waiting.push(chunk);
       if (this.queueFollowsWaiting) this.decodeQueueSize = this.waiting.length;
     }
-    else this.init.output(fakeFrame(chunk.timestamp) as unknown as VideoFrame);
+    else this.init.output(fakeFrame(chunk.timestamp, this.frameWidth, this.frameHeight) as unknown as VideoFrame);
   }
   emit() {
-    for (const c of this.waiting.splice(0)) this.init.output(fakeFrame(c.timestamp) as unknown as VideoFrame);
+    for (const c of this.waiting.splice(0)) this.init.output(fakeFrame(c.timestamp, this.frameWidth, this.frameHeight) as unknown as VideoFrame);
     if (this.queueFollowsWaiting) this.decodeQueueSize = 0;
   }
   /** The decoder failing the way WebCodecs reports it: error callback, then closed. */

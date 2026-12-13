@@ -8649,13 +8649,27 @@ const REORDER_SEVERE_MS: u64 = 15;
 const REORDER_MIN_SAMPLES: usize = 8;
 
 /// The second the client's reorder fallback fires, from `from` on: the browser's rule
-/// (`webTransportRuntime.ts judgeReordering`) on the fills that reached the page (`Horizon::fills`)
-/// and its keyframe requests, judged once a second. A second counts when a frame was given up and
-/// reordering is severe: the second's fills at least `REORDER_SEVERE_MS` late at the 99th percentile,
-/// or too few to judge with the last verdict severe and under 10 s old. It fires at 3 counted seconds
-/// of the last 10.
+/// (`webTransportRuntime.ts judgeReordering`) on the fills that reached the page (`Horizon::fills`),
+/// its keyframe requests, and the ladder's picture height (`Sim::rungs`), judged once a second.
+/// A second counts when reordering is severe and either leg holds:
+/// - Keyframe leg: a frame was given up and a keyframe was asked for in that second.
+/// - Collapse leg: the decoded picture got smaller in that second or is at or under half the
+///   launch height.
+///
+/// Reordering is severe when the second's fills are at least `REORDER_SEVERE_MS` late at the 99th
+/// percentile, or too few to judge with the last verdict severe and under 10 s old. It fires at 3
+/// counted seconds of the last 10.
 fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
     let fills = &s.horizon.as_ref()?.fills;
+    let heights: Vec<i32> = crate::session::rungs::available_rungs(1920, 1080)
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let launch_h = s.rungs.first().and_then(|&(_, r)| heights.get(r).copied());
+    let height_at = |t: f64| -> Option<i32> {
+        let (_, r) = s.rungs.iter().rev().find(|&&(rt, _)| rt <= t)?;
+        heights.get(*r).copied()
+    };
     let end = s.t / 1_000_000;
     let mut severe_at: Option<u64> = None;
     let mut counted = VecDeque::new();
@@ -8679,7 +8693,16 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
             .client_asks
             .iter()
             .any(|&t| t > (k - 1) as f64 && t <= k as f64);
-        counted.push_back(severe && asked);
+        let shrank = s.rungs.windows(2).any(|w| {
+            w[1].0 > (k - 1) as f64
+                && w[1].0 <= k as f64
+                && heights.get(w[1].1) < heights.get(w[0].1)
+        });
+        let collapsed = shrank
+            || height_at(k as f64)
+                .zip(launch_h)
+                .is_some_and(|(h, l)| h * 2 <= l);
+        counted.push_back(severe && (asked || collapsed));
         if counted.len() > 10 {
             counted.pop_front();
         }
@@ -8780,6 +8803,46 @@ fn a_link_that_reorders_falls_back_at_10_and_20_ms_never_at_5() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// #1446, #1759: collapse leg on its own (keyframe asks cleared before judging). Over `SEEDS`, a
+/// 10 ms reordering spread collapses the ladder and falls back on the collapse leg alone; a 5 ms
+/// spread is never severe and never falls back.
+#[test]
+fn a_link_that_reorders_falls_back_on_collapse_at_10_ms_never_at_5() {
+    let run = |spread: u64, input_hz: u64, mic: bool, seed: u64| {
+        let mut s = seeded(Sim::lab_hw(true), seed);
+        as_lab(&mut s, input_hz, mic);
+        let mut s = reorder_with(s, spread, seed);
+        // Strip keyframe asks so only the collapse leg can count a damaged second.
+        s.client_asks.clear();
+        reorder_fallback_at(&s, 30.0).map(|t| t - 30.0)
+    };
+    let mut bad = Vec::new();
+    for (input_hz, mic) in [(0, false), (125, true)] {
+        let runs_5 = over_seeds(|k| run(5, input_hz, mic, k));
+        let runs_10 = over_seeds(|k| run(10, input_hz, mic, k));
+        let n = runs_10.len();
+        let at_5: Vec<f64> = runs_5.into_iter().flatten().collect();
+        let mut at_10: Vec<f64> = runs_10.into_iter().flatten().collect();
+        at_10.sort_by(f64::total_cmp);
+        eprintln!(
+            "collapse-only input {input_hz} mic {mic}: 5 ms {at_5:.0?}, 10 ms ({}/{n}) {at_10:.0?}",
+            at_10.len(),
+        );
+        if !at_5.is_empty() {
+            bad.push(format!(
+                "input {input_hz} mic {mic} 5 ms fell back: {at_5:.1?}"
+            ));
+        }
+        if at_10.len() < n || at_10.iter().any(|&t| t > 15.0) {
+            bad.push(format!(
+                "input {input_hz} mic {mic} 10 ms collapse fallback: {}/{n} {at_10:.1?}",
+                at_10.len(),
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// #1446's no-regression row: from 30 s a 3000 kbit/s link with a deep queue, reordering at 10 ms
 /// or not, for 180 s. That is congestion either way: legacy steps under 1080p, and the setpoint sits
 /// no higher with reordering than without (+10 %).
@@ -8807,7 +8870,8 @@ fn a_capped_link_that_reorders_still_steps_down() {
             .map(|p| f64::from(p.1))
             .collect();
         let mean = setpoints.iter().sum::<f64>() / setpoints.len() as f64;
-        eprintln!("  setpoint 90-210 s: mean {mean:.0}");
+        let fb = reorder_fallback_at(&s, 30.0).map(|t| t - 30.0);
+        eprintln!("  setpoint 90-210 s: mean {mean:.0}, fallback after {fb:?} s");
         (under, mean)
     };
     let (_, clean) = run(0);

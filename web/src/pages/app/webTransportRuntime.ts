@@ -89,6 +89,8 @@ export interface WebTransportRuntimeConfig {
   canvas: HTMLCanvasElement;
   /** The launched tier's fps, for client health's per-frame budget; absent: unknown. */
   tierFps?: number;
+  /** The launched stream's height in pixels, for the reorder collapse check; falls back to the first video config. */
+  launchHeight?: number;
   /** The page view's posted cumulative counters; a WebRTC fallback continues them. */
   counters?: PostedCounters;
   /** The session wants PyroWave (`session.pyrowave.wanted`): offer it in `hello` if this browser can decode it. */
@@ -197,9 +199,12 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let pong: { at: number; rttMs: number } | null = null;
   /** When this connection first showed a picture; null until it has. */
   let shownAt: number | null = null;
-  /** Keyframe requests sent since the last `second`, and the last REORDER_WINDOW_S seconds: what the
-   *  reorder rule saw in each, null where it did not hold. */
+  /** Keyframe requests sent since the last `second`, picture height tracking for the collapse leg,
+   *  and the last REORDER_WINDOW_S seconds: what the reorder rule saw in each, null where it did not hold. */
   let keyAsks = 0;
+  let launchHeight: number | null = cfg.launchHeight && cfg.launchHeight > 0 ? cfg.launchHeight : null;
+  let lastHeight: number | null = null;
+  let pictureShrank = false;
   let reorderSeconds: (string | null)[] = [];
   /** When the last second with enough fills to judge found reordering severe; null since one did not. */
   let severeAt: number | null = null;
@@ -502,6 +507,12 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       ...deps.decoder,
       onFrame: (frame) => {
         const captureUs = frame.timestamp;
+        const h = frame.displayHeight;
+        if (h > 0) {
+          launchHeight ??= h;
+          if (lastHeight !== null && h < lastHeight) pictureShrank = true;
+          lastHeight = h;
+        }
         telemetry.decodeOut(captureUs);
         pl.push(frame, captureUs);
       },
@@ -513,27 +524,42 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     await connectTransport(cfg.coords, false);
   }
 
-  /** #1330: Chrome discards the datagrams a reordering path delivers late, so there frames are lost
-   *  for good. The view leaves WebTransport, without the reconnect (the same path loses the same
-   *  way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a frame was given up (a
-   *  keyframe asked for; loss NACK or FEC repaired asks for none) while reordering was severe. Severe
-   *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
-   *  REORDER_SEVERE_MS or more at the 99th percentile. A second with too few fills to judge, as when
-   *  Chrome discards most late datagrams, takes the last verdict from enough fills if that is under
-   *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
-   *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
-   *  has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same
-   *  second, between two calls. */
+  /** #1330, #1446, #1759: Chrome discards the datagrams a reordering path delivers late, so there
+   *  frames are lost for good. The view leaves WebTransport, without the reconnect (the same path
+   *  loses the same way), when REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds count as
+   *  damaged while reordering is severe. A second counts when reordering is severe and either leg
+   *  holds:
+   *  - Keyframe leg: a frame was given up and a keyframe was asked for in that second (loss NACK or
+   *    FEC repaired asks for none).
+   *  - Collapse leg: the decoded picture got smaller in that second or is at or under half the
+   *    launch height (at 360p a frame is a datagram or two, so keyframe asks stop accruing even
+   *    while the ladder sits collapsed).
+   *  Severe is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget)
+   *  late by REORDER_SEVERE_MS or more at the 99th percentile. A second with too few fills to judge,
+   *  as when Chrome discards most late datagrams, takes the last verdict from enough fills if that
+   *  is under REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a
+   *  path never seen reordering (plain loss) or seen reordering mildly never counts. Not before this
+   *  connection has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the
+   *  same second, between two calls. */
   function judgeReordering(late: Lateness): void {
     const asks = keyAsks;
     keyAsks = 0;
+    const shrank = pictureShrank;
+    pictureShrank = false;
     const now = performance.now();
     if (late.p99Ms !== null) severeAt = late.p99Ms >= REORDER_SEVERE_MS ? now : null;
     const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
+    const collapsed =
+      shrank || (lastHeight !== null && launchHeight !== null && lastHeight * 2 <= launchHeight);
     const counts =
-      shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
+      shownAt !== null &&
+      now - shownAt >= MEDIA_SILENCE_MS &&
+      document.visibilityState === "visible" &&
+      severe &&
+      (asks > 0 || collapsed);
     const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
-    reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${asks} kf` : null].slice(-REORDER_WINDOW_S);
+    const detail = `${asks} kf${collapsed && lastHeight !== null ? ` ${lastHeight}p` : ""}`;
+    reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${detail}` : null].slice(-REORDER_WINDOW_S);
     const damaged = reorderSeconds.filter((d) => d !== null);
     // The per-second numbers go into the cause, which fail() logs once.
     if (damaged.length >= REORDER_DAMAGE_S) fail("stream_lost", false, undefined, `reorder: ${damaged.join(", ")}`);
@@ -605,6 +631,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           // capture.ts scales the mouse by the stream size, which a canvas does not know.
           cfg.canvas.dataset.streamW = String(c.width);
           cfg.canvas.dataset.streamH = String(c.height);
+          if (c.height > 0) launchHeight ??= c.height;
           presenter?.setFps?.(c.fps);
           if (c.codec !== "pyrowave") {
             pyroStage?.leave();
@@ -689,6 +716,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     pong = null;
     shownAt = null;
     keyAsks = 0;
+    lastHeight = null;
+    pictureShrank = false;
     reorderSeconds = [];
     severeAt = null;
     startInput(t);

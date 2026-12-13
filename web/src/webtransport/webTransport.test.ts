@@ -1484,15 +1484,16 @@ describe("createWebTransportRuntime fallback", () => {
      *  in order); `lose` drops one delta in ten, which the
      *  client gives up and asks a keyframe for. Runs `ms` or until the connection closes; returns how
      *  long it ran. */
-    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number }, from = { seq: 0, pkt: { n: 0 } }) {
+    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number; configId?: number; keyFirst?: boolean }, from = { seq: 0, pkt: { n: 0 } }) {
       let ran = 0;
+      const configId = o.configId ?? 0;
       for (; ran < ms && s.rt.getSnapshot().channelOpen; ran += 33) {
         const lose = typeof o.lose === "function" ? o.lose(ran) : o.lose;
         const swap = typeof o.swap === "function" ? o.swap(ran) : o.swap;
         const lateMs = swap === true ? 25 : Number(swap);
         const pair = [from.seq, from.seq + 1].filter((q) => !(lose && q % 10 === 3));
         from.seq += 2;
-        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % (o.gop ?? 30) === 0, data: bytes(10, q) }, from.pkt));
+        const d = pair.map((q, i) => packetize({ configId, frameSeq: q & 0xffff, keyframe: (o.keyFirst && ran === 0 && i === 0) || q % (o.gop ?? 30) === 0, data: bytes(10, q) }, from.pkt));
         if (swap === false || d.length < 2) {
           s.agent.last.datagrams(d.flat());
           await vi.advanceTimersByTimeAsync(33);
@@ -1547,6 +1548,58 @@ describe("createWebTransportRuntime fallback", () => {
       expect(ran).toBeLessThan(20_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: (${SECOND}, ){2}${SECOND}$`)));
+      s.rt.destroy();
+    });
+
+    it("falls back on the 3rd damaged second when severe reordering collapses 1080 -> 720 -> 540 with no keyframe asks (#1446, #1759)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      // Clean for 6 s so the startup grace (MEDIA_SILENCE_MS) has passed at 1080p.
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // Severe reordering (p99 20 ms), zero frame loss / keyframe asks: step 1080 -> 720 (damaged #1).
+      s.agent.last.control(helloAck(1, avcC(), 1280, 720));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 1_000, { swap: 20, lose: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      // Step 720 -> 540 (damaged #2: shrank and at half launch height).
+      s.agent.last.control(helloAck(2, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 1_000, { swap: 20, lose: false, configId: 2, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      // Hold at 540 (damaged #3: still at half launch height -> falls back).
+      await streamFor(s, 1_500, { swap: 20, lose: false, configId: 2 }, from);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      expect(s.agent.sent("hello")).toHaveLength(1);
+      s.rt.destroy();
+    });
+
+    it("never falls back when p99 lateness is 10 ms even if the ladder collapses to 360p (#1446, #1759)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      for (const [id, w, h] of [[1, 1280, 720], [2, 960, 540], [3, 640, 360]] as const) {
+        s.agent.last.control(helloAck(id, avcC(), w, h));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await streamFor(s, 1_000, { swap: 10, lose: false, configId: id, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      }
+      expect(await streamFor(s, 10_000, { swap: 10, lose: false, configId: 3 }, from)).toBeGreaterThanOrEqual(10_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("never falls back on a rate cap with no reordering even if the ladder collapses to 360p (#1446, #1759)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      for (const [id, w, h] of [[1, 1280, 720], [2, 960, 540], [3, 640, 360]] as const) {
+        s.agent.last.control(helloAck(id, avcC(), w, h));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await streamFor(s, 1_000, { swap: false, lose: false, configId: id, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      }
+      expect(await streamFor(s, 10_000, { swap: false, lose: false, configId: 3 }, from)).toBeGreaterThanOrEqual(10_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
 

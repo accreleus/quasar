@@ -194,6 +194,7 @@ function SessionPageBody() {
   // server records it, and a `hello` that does not offer PyroWave steps the
   // session down to the standard codec for good.
   const [resumedPyrowave, setResumedPyrowave] = useState(false);
+  const [resumedLaunchHeight, setResumedLaunchHeight] = useState<number | undefined>();
   const containerRef = useRef<HTMLDivElement>(null);
   // The HUD owns whether it is open and on which section; this page only asks
   // it to open (summon chord, stage click, touch button) and to collapse.
@@ -405,6 +406,7 @@ function SessionPageBody() {
           if ("coords" in mint) {
             setCurrentApp((prev) => (prev.id ? prev : { id: session.app_id, name: prev.name }));
             setResumedPyrowave(session.pyrowave?.wanted === true);
+            setResumedLaunchHeight(session.stream?.height || undefined);
             setWtCoords(mint.coords);
             return; // no signaling mint: this session is WebTransport's
           }
@@ -656,6 +658,7 @@ function SessionPageBody() {
           canvas: canvasRef.current,
           pyrowave: state?.pyrowave === true || resumedPyrowave,
           tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+          launchHeight: parseTierSize(state?.tier)?.h ?? resumedLaunchHeight,
           counters: postedCountersRef.current,
           callbacks: {
             ...inputCallbacks,
@@ -716,7 +719,7 @@ function SessionPageBody() {
       runtimeRef.current = null;
       setRuntimeSnap(IDLE_SNAPSHOT);
     };
-  }, [signalCoords, webtransport, resumedPyrowave]);
+  }, [signalCoords, webtransport, resumedPyrowave, resumedLaunchHeight]);
 
   // Mic spec §3.4: release the device and reset to off on transport
   // rebuild/teardown — never carried across a reconnect.
