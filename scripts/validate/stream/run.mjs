@@ -363,7 +363,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
           const scenario = await load(e.scenario);
           const bad = scenario.check?.(e.params);
           if (bad) throw new Error(`the plan cannot be run: ${bad}`);
-          const names = declaredHooks(scenario);
+          const names = declaredHooks(scenario, e.params);
           const missing = names.filter((n) => !hooks?.has(n));
           // A hook an earlier scenario could not clear is tried again; while it stays applied nothing runs on its faulted path.
           stuck = hooks ? await hooks.clearAll((ev, d) => rec.step(ev, d)) : [];
@@ -420,7 +420,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       }
       counts[["pass", "fail", "skipped"].includes(out.status) ? out.status : "error"] += 1;
       const reason = typeof out.reason === "string" && out.reason.trim() ? out.reason : out.status === "error" ? "error with no message" : null;
-      rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [] });
+      rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [], ...(out.windows ? { windows: out.windows } : {}) });
       if (out.status === "skipped") rec.step("skipped", { reason: out.reason });
     }
 

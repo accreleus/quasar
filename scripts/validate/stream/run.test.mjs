@@ -3013,3 +3013,150 @@ test("stream-hold drains only what the page recorded since the last drain, and t
   assert.equal(new Set(frameRows.map((f) => f.present_ms)).size, frameRows.length, "no frame twice");
   assert.ok(frameRows.length >= (holdS - 12) * 60, `${frameRows.length} frames kept`);
 });
+
+// ── stream-shaped (#1286): timed shaping hook + per-window summary ──────────
+import { check as checkShaped, hooks as shapedHooks, summarizeWindows } from "./scenarios/stream-shaped.mjs";
+
+test("declaredHooks accepts a function of the entry's params and still rejects malformed names (#1286)", () => {
+  const dyn = { hooks: (p) => [`shape:${p.shape}`] };
+  assert.deepEqual(declaredHooks(dyn, { shape: "c2" }), ["shape:c2"]);
+  assert.deepEqual(declaredHooks({ hooks: [BLOCK] }, {}), [BLOCK]);
+  assert.throws(() => declaredHooks({ hooks: () => ["not-a-hook"] }, {}), /list of distinct names/);
+  assert.throws(() => declaredHooks({ hooks: () => ["shape:c2", "shape:c2"] }, {}), /list of distinct names/);
+  assert.deepEqual(shapedHooks({ shape: "c2" }), ["shape:c2"]);
+});
+
+test("plans/c2.json loads and stream-shaped validates shape, shape_at_s and shape_for_s (#1286)", () => {
+  const plan = loadPlan("c2");
+  assert.equal(plan.name, "c2");
+  assert.equal(plan.scenarios.length, 1);
+  const entry = plan.scenarios[0];
+  assert.equal(entry.scenario, "stream-shaped");
+  assert.deepEqual(entry.params, {
+    transport: "webrtc",
+    codec: "h264",
+    profile: "1080p60",
+    hold_s: 115,
+    shape: "c2",
+    shape_at_s: 25,
+    shape_for_s: 60,
+  });
+  assert.equal(checkShaped({ ...entry.params, app: "Quasar Benchapp" }), null);
+
+  const base = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 115, app: "Quasar Benchapp", shape: "c2", shape_at_s: 25, shape_for_s: 60 };
+  assert.match(checkShaped({ ...base, shape: "C2!" }), /shape must be/);
+  assert.match(checkShaped({ ...base, shape_at_s: -1 }), /shape_at_s/);
+  assert.match(checkShaped({ ...base, shape_for_s: 0 }), /shape_for_s/);
+  assert.match(checkShaped({ ...base, shape_at_s: 80, shape_for_s: 40 }), /exceeds hold_s/);
+});
+
+test("stream-shaped applies shape:<level> after first frame, clears it, records timeline ms and per-window deltas/medians in scenario.json (#1286)", async () => {
+  const hooksDir = mkHooks("", ["shape-c2"]);
+  // Hold 60 s: pre 0..20 s, impaired 20..40 s, post 40..60 s.
+  const holdS = 60;
+  const shapeAtS = 20;
+  const shapeForS = 20;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => {
+    const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+    return {
+      t_start_ms: T0 + i * 1000,
+      t_end_ms: T0 + (i + 1) * 1000,
+      n: 60,
+      decoded: 60,
+      missing_indices: 0,
+      no_image: 0,
+      g2g_p50_ms: inImp ? 140 : 105,
+      stage_assembly_mean_ms: inImp ? 28.5 : 6.7,
+      stage_jb_target_mean_ms: inImp ? 54 : 41,
+      offset_ms: 0,
+      offset_unknown: false,
+    };
+  });
+  const w = world({
+    wins: shapedWins,
+    onPlay: (worldState) => {
+      // Emit browser /stats samples covering pre, impaired, and post phases.
+      const samples = [];
+      let freezes = 0;
+      let lost = 0;
+      for (let i = 0; i < holdS; i += 1) {
+        const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+        if (inImp && (i === shapeAtS + 2 || i === shapeAtS + 10)) freezes += 1;
+        if (inImp) lost += 5;
+        samples.push({
+          ts_unix_ms: T0 + i * 1000 + 500,
+          metrics: {
+            present_interval_sd_ms: 1.8,
+            present_interval_p95_ms: inImp ? 22.0 : 17.1,
+            present_beat_fraction: inImp ? 0.03 : 0.005,
+            is_hidden: 0,
+            freeze_count: freezes,
+            jitter_buffer_ms: inImp ? 68.0 : 42.0,
+            playout_target_ms: inImp ? 60.0 : 50.0,
+            packets_lost: lost,
+          },
+        });
+      }
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples }),
+      });
+    },
+  });
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "c2", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+  };
+  const r = await runReal(w, entry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  assert.equal(r.sc().status, "pass");
+  assert.deepEqual(logOf(hooksDir), [`apply 01-stream-shaped ${SID} webrtc`, `clear 01-stream-shaped ${SID} webrtc`]);
+
+  const tl = r.timeline();
+  const applied = tl.find((x) => x.ev === "shape-applied");
+  const cleared = tl.find((x) => x.ev === "shape-cleared");
+  assert.ok(applied && cleared, "shape-applied and shape-cleared steps must be recorded");
+  assert.equal(applied.shape, "c2");
+  assert.equal(cleared.shape, "c2");
+  assert.equal(applied.ms, shapeAtS * 1000);
+  assert.equal(cleared.ms, (shapeAtS + shapeForS) * 1000);
+
+  const sc = r.sc();
+  assert.ok(sc.windows && sc.windows.pre && sc.windows.impaired && sc.windows.post, "scenario.json records pre/impaired/post windows");
+  assert.equal(sc.windows.pre.deltas.freeze_count, 0);
+  assert.equal(sc.windows.pre.deltas.packets_lost, 0);
+  assert.equal(sc.windows.impaired.deltas.freeze_count, 2);
+  assert.equal(sc.windows.impaired.deltas.packets_lost, shapeForS * 5);
+  assert.equal(sc.windows.post.deltas.freeze_count, 0);
+  assert.equal(sc.windows.post.deltas.packets_lost, 0);
+  assert.equal(sc.windows.pre.medians.stage_assembly_mean_ms, 6.7);
+  assert.equal(sc.windows.impaired.medians.stage_assembly_mean_ms, 28.5);
+  assert.equal(sc.windows.impaired.medians.stage_jb_target_mean_ms, 54);
+  assert.equal(sc.windows.impaired.medians.jitter_buffer_ms, 68);
+  assert.equal(sc.windows.impaired.medians.playout_target_ms, 60);
+  assert.equal(sc.windows.impaired.medians.g2g_p50_ms, 140);
+  assert.equal(sc.windows.pre.medians.present_beat_fraction, 0.005);
+  assert.equal(sc.windows.pre.medians.present_interval_p95_ms, 17.1);
+  assert.equal(sc.windows.pre.medians.g2g_p50_ms, 105);
+
+  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
+  for (const k of ["freeze_count", "stage_assembly_mean_ms", "stage_jb_target_mean_ms", "jitter_buffer_ms", "playout_target_ms", "g2g_p50_ms", "packets_lost", "present_beat_fraction", "present_interval_p95_ms"]) {
+    assert.ok(metricKeys.has(k), `metrics.jsonl missing deciding key ${k}`);
+  }
+
+  // Review runs cleanly on the stream-shaped bundle.
+  const rev = review(r.dir);
+  assert.equal(rev.result.status, "ok", `review failed: ${JSON.stringify(rev)}`);
+
+  // Without a matching shape-c2 hook script, the scenario is skipped before opening a page.
+  const skippedRun = await runReal(world(), entry, { hooksDir: mkHooks("", ["fault-webtransport-block"]) });
+  assert.equal(skippedRun.sc().status, "skipped");
+  assert.match(skippedRun.sc().reason, /shape:c2/);
+
+  // Unit sanity: empty summarizeWindows leaves every field null, never 0.
+  const empty = summarizeWindows({});
+  assert.equal(empty.impaired.deltas.freeze_count, null);
+  assert.equal(empty.impaired.medians.stage_assembly_mean_ms, null);
+});
