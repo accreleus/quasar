@@ -609,6 +609,36 @@ pub fn wt_ref_recovery() -> bool {
     })
 }
 
+/// `QUASAR_HOTLOAD_CROSS_TRANSPORT` (#1214, `docs/configuration.md`): `1`, `true` or `on`
+/// advertises `adopt_restream_transport_v1` and enables cross-transport Hot Loading adoption;
+/// anything else is off, and anything but `0`, `false`, `off` or empty warns.
+pub fn parse_hotload_cross_transport(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        None | Some("" | "0" | "false" | "off") => false,
+        Some(other) => {
+            tracing::warn!(
+                token = "hotload-cross-transport-unrecognised",
+                "QUASAR_HOTLOAD_CROSS_TRANSPORT={other:?} is not 1|true|on|0|false|off; \
+                 cross-transport Hot Loading stays off"
+            );
+            false
+        }
+    }
+}
+
+/// The agent's `QUASAR_HOTLOAD_CROSS_TRANSPORT`, read once for the life of the process.
+pub fn hotload_cross_transport() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hotload_cross_transport(
+            std::env::var("QUASAR_HOTLOAD_CROSS_TRANSPORT")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// `QUASAR_WT_AUDIO_PACING` (#1321, #1694, `docs/configuration.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WtAudioPacing {
@@ -721,6 +751,24 @@ mod tests {
             (Some("true"), true),
         ] {
             assert_eq!(parse_wt_ref_recovery(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn hotload_cross_transport_knob_is_off_unless_turned_on() {
+        for (raw, want) in [
+            (None, false),
+            (Some(""), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("yes"), false),
+            (Some("ON"), false),
+            (Some(" on "), true),
+            (Some("1"), true),
+            (Some("true"), true),
+        ] {
+            assert_eq!(parse_hotload_cross_transport(raw), want, "{raw:?}");
         }
     }
 

@@ -264,6 +264,9 @@ type Session struct {
 	// AdoptSessionID is the runtime a dispatch asks the agent to adopt (a claim
 	// or a park on exit). Not persisted.
 	AdoptSessionID string
+	// AdoptTransport is the assigned transport of the session AdoptSessionID
+	// names (amendment 106). Not persisted.
+	AdoptTransport string
 	Width          int32
 	Height         int32
 	FPS            int32

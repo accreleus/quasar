@@ -147,6 +147,22 @@ impl Drop for FakeHelper {
 }
 
 /// Where in the log `what` first holds after `from`.
+/// A runner test pause for one test, cleared however the test ends.
+struct Pause(&'static std::sync::atomic::AtomicU64);
+
+impl Pause {
+    fn set(pause: &'static std::sync::atomic::AtomicU64, ms: u64) -> Self {
+        pause.store(ms, Ordering::Relaxed);
+        Self(pause)
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
 fn after(log: &[SessionEvent], from: usize, what: impl Fn(&SessionEvent) -> bool) -> Option<usize> {
     log.iter()
         .enumerate()
@@ -238,6 +254,8 @@ fn adopt_as(session: &mut Session, flags: &str, kind: Option<SessionKind>) -> us
             idle_timeout: Duration::from_secs(60),
             app_boot_timeout: Some(Duration::from_secs(300)),
             restream: None,
+            retransport: false,
+            webtransport: None,
         })
         .unwrap();
     at
@@ -955,7 +973,7 @@ fn a_restream_whose_session_stops_meanwhile_launches_no_game() {
     }));
     let mut helper = FakeHelper::connect(runtime.path(), &session.id);
     session.mute = false;
-    crate::session::runner::RESTREAM_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::RESTREAM_PAUSE_MS, 400);
     let mut stream = super::host_cfg(false).stream;
     stream.bitrate_kbps /= 2;
     let at = adopt_restreamed(&mut session, stream);
@@ -964,7 +982,6 @@ fn a_restream_whose_session_stops_meanwhile_launches_no_game() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::RESTREAM_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     session.thread.take().unwrap().join().unwrap();
     assert!(
@@ -1039,6 +1056,8 @@ fn adopt_restreamed(session: &mut Session, stream: crate::session::StreamParams)
             idle_timeout: Duration::from_secs(60),
             app_boot_timeout: Some(Duration::from_secs(300)),
             restream: Some(stream),
+            retransport: false,
+            webtransport: None,
         })
         .unwrap();
     at
@@ -1310,7 +1329,7 @@ fn a_deadline_mid_rebuild_ends_the_runtime_once_and_launches_nothing() {
     }
     let _serial = serial();
     let (_runtime, mut session, mut helper) = parked_runtime("rebuild-deadline");
-    crate::session::runner::REBUILD_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::REBUILD_PAUSE_MS, 400);
     let at = adopt_restreamed(&mut session, other_profile(0));
     let mut nobody = Peer::new();
     session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
@@ -1318,7 +1337,6 @@ fn a_deadline_mid_rebuild_ends_the_runtime_once_and_launches_nothing() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::REBUILD_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     assert!(
         session.log.iter().skip(at).any(|e| matches!(
@@ -1341,7 +1359,7 @@ fn a_stop_before_a_rebuild_starts_launches_nothing() {
     }
     let _serial = serial();
     let (_runtime, mut session, mut helper) = parked_runtime("rebuild-stopped");
-    crate::session::runner::RESTREAM_PAUSE_MS.store(400, Ordering::Relaxed);
+    let _pause = Pause::set(&crate::session::runner::RESTREAM_PAUSE_MS, 400);
     let at = adopt_restreamed(&mut session, other_profile(0));
     let mut nobody = Peer::new();
     session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
@@ -1349,7 +1367,6 @@ fn a_stop_before_a_rebuild_starts_launches_nothing() {
     let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
         s.ended.is_some()
     });
-    crate::session::runner::RESTREAM_PAUSE_MS.store(0, Ordering::Relaxed);
     assert!(ended, "the runner never ended");
     assert_eq!(terminals(&session.log, at), 1, "{:?}", &session.log[at..]);
     assert!(!session
@@ -1407,4 +1424,357 @@ fn the_old_viewers_late_answer_after_a_rebuild_is_stale() {
         "the new viewer stopped streaming"
     );
     end(session, &mut b);
+}
+
+// ── amendment 106 (d): an adoption moves the runtime to the play session's transport ──
+
+const PLAY: &str = "takeover-play-1214";
+
+/// The test registry, with the play session assigned WebTransport as `session_assign` does it.
+fn play_assigned_webtransport() -> (Arc<crate::webtransport::Registry>, super::WtRegistry) {
+    let registry = Arc::new(crate::webtransport::Registry::default());
+    registry.assign(
+        PLAY,
+        "00",
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+    // As the agent's `begin_restream` does before it sends the adoption.
+    assert!(registry.begin_adoption(PLAY));
+    (registry, super::WtRegistry)
+}
+
+fn adopt_onto(
+    session: &mut Session,
+    restream: Option<crate::session::StreamParams>,
+    pyrowave: Option<crate::webtransport::PyroWaveGrant>,
+) -> usize {
+    let at = session.log.len();
+    session
+        .adopt
+        .send(AdoptRequest {
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: Duration::from_secs(60),
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream,
+            retransport: true,
+            webtransport: Some(crate::session::runner::WtAdopt {
+                session_id: PLAY.to_string(),
+                pyrowave,
+            }),
+        })
+        .unwrap();
+    at
+}
+
+/// The sender the play session's client reaches, once the restream answered `Ok`.
+fn play_sender(
+    session: &mut Session,
+    registry: &crate::webtransport::Registry,
+    at: usize,
+) -> Arc<crate::webtransport::Media> {
+    let mut nobody = Peer::new();
+    assert!(
+        await_restreamed(session, &mut nobody, at).is_some(),
+        "the adoption did not answer Ok: {:?}",
+        &session.log[at..]
+    );
+    assert!(
+        registry.media_of(PLAY).is_none(),
+        "the sender was served before the agent committed the adoption"
+    );
+    registry.commit_adoption(PLAY);
+    let media = registry
+        .media_of(PLAY)
+        .expect("no WebTransport sender under the play session's id");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !media.ready() {
+        assert!(
+            Instant::now() < deadline,
+            "the sender never got the live caps"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    media
+}
+
+// Amendment 106 (d) on a WebRTC park: the play session's sender is attached on the live encode
+// chain under the play id, and its client attaches.
+#[test]
+fn a_webtransport_claim_attaches_a_sender_to_a_webrtc_park_under_the_play_id() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, _helper) = parked_runtime("retransport");
+    let at = adopt_onto(&mut session, None, None);
+    let media = play_sender(&mut session, &registry, at);
+    assert!(registry.media_of(&session.id).is_none());
+    let _client = media
+        .attach(false, Duration::ZERO)
+        .expect("the play session's client attaches");
+    end(session, &mut Peer::new());
+}
+
+// #1197: when the adoption also rebuilds the encoder, (c), the new tail's sender is registered
+// under the play id the client presents and its tokens sit under, never the runtime's own id.
+#[test]
+fn a_rebuild_adoption_registers_the_sender_under_the_play_id() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-rebuild");
+    let at = adopt_onto(&mut session, Some(other_profile(0)), None);
+    let media = play_sender(&mut session, &registry, at);
+    assert!(
+        registry.media_of(&session.id).is_none(),
+        "the sender was registered under the runtime's id"
+    );
+    let _client = media
+        .attach(false, Duration::ZERO)
+        .expect("the play session's client attaches to the rebuilt tail");
+    end(session, &mut Peer::new());
+}
+
+// A PyroWave adoption onto a runtime whose compositor was not built for a grant: the failure
+// branch at step `transport`, without trying (d).
+#[test]
+fn a_pyrowave_adoption_of_a_runtime_built_without_a_grant_fails_at_transport() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, mut helper) = parked_runtime("retransport-pyrowave");
+    let grant = crate::webtransport::PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let at = adopt_onto(&mut session, None, Some(grant));
+    let mut nobody = Peer::new();
+    session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.log
+            .iter()
+            .skip(at)
+            .any(|e| matches!(e, SessionEvent::Restreamed(_)))
+    });
+    assert!(
+        session.log.iter().skip(at).any(|e| matches!(
+            e,
+            SessionEvent::Restreamed(Err(f)) if f.step == "transport" && !f.deterministic
+        )),
+        "{:?}",
+        &session.log[at..]
+    );
+    assert!(registry.media_of(PLAY).is_none());
+    assert!(!helper.sent().iter().any(|c| c.starts_with("launch")));
+    let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.ended.is_some()
+    });
+    assert!(ended, "the declined runtime never ended");
+    session.thread.take().unwrap().join().unwrap();
+}
+
+// #1214 council round 2, G-1: a committed adoption's runtime ending on its own (here its stop)
+// ends the play session's client as `session_ended`, and its registration, before the agent
+// has heard anything: not a lost link the client would reconnect over.
+#[test]
+fn a_committed_adoptions_runner_ending_ends_the_play_sessions_client() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-committed-end");
+    let at = adopt_onto(&mut session, None, None);
+    let media = play_sender(&mut session, &registry, at);
+    let client = media.attach(false, Duration::ZERO).expect("attaches");
+    let expires = std::time::SystemTime::now() + Duration::from_secs(60);
+    assert!(registry.add_token(PLAY, "01", expires), "live before");
+    end(session, &mut Peer::new());
+    assert_eq!(
+        client.gone.get(),
+        Some(&crate::webtransport::Gone::SessionEnded)
+    );
+    assert!(
+        !registry.add_token(PLAY, "02", expires),
+        "the play's registration outlived its runtime"
+    );
+}
+
+// #1214 council round 2, G-2: a stop before (d) fails the adoption instead of answering `Ok`
+// with no sender for the agent to commit.
+#[test]
+fn a_stop_before_the_transport_move_fails_the_adoption() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, mut helper) = parked_runtime("retransport-stopped");
+    let _pause = Pause::set(&crate::session::runner::RESTREAM_PAUSE_MS, 400);
+    let at = adopt_onto(&mut session, None, None);
+    let mut nobody = Peer::new();
+    session.pump(&mut nobody, Duration::from_millis(150), |_, _| false);
+    session.stop.store(true, Ordering::SeqCst);
+    let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.ended.is_some()
+    });
+    assert!(ended, "the runner never ended");
+    assert!(
+        session.log.iter().skip(at).any(|e| matches!(
+            e,
+            SessionEvent::Restreamed(Err(f)) if f.step == "deadline"
+        )),
+        "{:?}",
+        &session.log[at..]
+    );
+    assert_eq!(registry.adoption_of(PLAY), (true, false), "nothing staged");
+    assert!(!helper.sent().iter().any(|c| c.starts_with("launch")));
+    session.thread.take().unwrap().join().unwrap();
+}
+
+// #1214 council round 2, G-2: a listener that holds the play session but takes no sender (its
+// adoption was given up) fails (d) at `transport`; the adoption never commits with nothing.
+#[test]
+fn a_sender_the_listener_refuses_fails_the_adoption_at_transport() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    registry.abandon_adoption(PLAY);
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-refused");
+    let at = adopt_onto(&mut session, None, None);
+    let mut nobody = Peer::new();
+    session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.log
+            .iter()
+            .skip(at)
+            .any(|e| matches!(e, SessionEvent::Restreamed(_)))
+    });
+    assert!(
+        session.log.iter().skip(at).any(|e| matches!(
+            e,
+            SessionEvent::Restreamed(Err(f)) if f.step == "transport"
+        )),
+        "{:?}",
+        &session.log[at..]
+    );
+    let ended = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.ended.is_some()
+    });
+    assert!(ended, "the declined runtime never ended");
+    session.thread.take().unwrap().join().unwrap();
+}
+
+// #1214 council round 2, G-7: a PyroWave grant with `wanted: false` needs no branch, so it
+// adopts a runtime built without a grant: the sender attaches and the grant is kept.
+#[test]
+fn an_unwanted_pyrowave_grant_adopts_a_runtime_built_without_one() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let (_runtime, mut session, _helper) = parked_runtime("retransport-unwanted-pyrowave");
+    let unwanted = crate::webtransport::PyroWaveGrant {
+        wanted: false,
+        ..grant()
+    };
+    let at = adopt_onto(&mut session, None, Some(unwanted));
+    let media = play_sender(&mut session, &registry, at);
+    media
+        .attach(false, Duration::ZERO)
+        .expect("the play session's client attaches on the standard codec");
+    assert!(media.pyrowave_size().is_some(), "the grant was dropped");
+    end(session, &mut Peer::new());
+}
+
+fn grant() -> crate::webtransport::PyroWaveGrant {
+    crate::webtransport::PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    }
+}
+
+/// Assign `play` WebTransport and start its adoption, as `session_assign` and the agent's
+/// `begin_restream` do.
+fn assign_play(registry: &crate::webtransport::Registry, play: &str) {
+    registry.assign(
+        play,
+        "00",
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    assert!(registry.begin_adoption(play));
+}
+
+// #1214 council S-4: a runtime whose compositor was built for a PyroWave grant keeps its raw
+// PyroWave feed through a rebuild for a standard-codec WebTransport play, so a later PyroWave
+// adoption of it still has a feed (before: the rebuild dropped it and that hello read
+// `encoder_error`; now a missing feed would take step `transport`).
+#[test]
+fn a_grant_built_runtime_keeps_its_pyrowave_feed_through_a_standard_codec_rebuild() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (registry, _wt) = play_assigned_webtransport();
+    let runtime = tempfile::tempdir().unwrap();
+    std::fs::write(runtime.path().join("quasar-launch-helper"), b"").unwrap();
+    let dir = runtime.path().to_str().unwrap().to_string();
+    let mut session = Session::start_with("grant-built", Duration::from_secs(60), move |cfg| {
+        cfg.runtime_dir = dir;
+        cfg.kind = Some(SessionKind::Parked);
+        cfg.container = Some(app("-silent"));
+        cfg.webtransport = true;
+        cfg.pyrowave = Some(grant());
+    });
+    session.mute = true;
+    let mut nobody = Peer::new();
+    assert!(session.pump(&mut nobody, Duration::from_secs(10), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Running))
+    }));
+    let _helper = FakeHelper::connect(runtime.path(), &session.id);
+    session.mute = false;
+
+    // A standard-codec WebTransport play claims it with an encoder rebuild, (c).
+    let at = adopt_onto(&mut session, Some(other_profile(0)), None);
+    play_sender(&mut session, &registry, at);
+
+    // A PyroWave play claims it next.
+    const PYRO: &str = "takeover-play-1214-pyrowave";
+    assign_play(&registry, PYRO);
+    let at = session.log.len();
+    session
+        .adopt
+        .send(AdoptRequest {
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: Duration::from_secs(60),
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream: None,
+            retransport: true,
+            webtransport: Some(crate::session::runner::WtAdopt {
+                session_id: PYRO.to_string(),
+                pyrowave: Some(grant()),
+            }),
+        })
+        .unwrap();
+    assert!(
+        await_restreamed(&mut session, &mut nobody, at).is_some(),
+        "the PyroWave adoption after the rebuild did not answer Ok: {:?}",
+        &session.log[at..]
+    );
+    registry.commit_adoption(PYRO);
+    assert!(registry.media_of(PYRO).is_some());
+    end(session, &mut nobody);
 }

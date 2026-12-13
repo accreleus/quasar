@@ -1374,6 +1374,12 @@ describe("SessionPage — post-session summary", () => {
 describe("SessionPage — WebTransport falls back to WebRTC (A11)", () => {
   const wt = { url: "https://agent/wt", token: "w", expires_at: "2026-11-06T12:01:00Z", cert_hashes: [] };
 
+  beforeEach(() => {
+    // Amendment 106 keys fallback attach on lifecycle state: while `assigned`/`starting`
+    // the attach waits for `running`; the baseline fallback tests exercise an already-running session.
+    currentSession = makeSession({ state: "running" });
+  });
+
   it("reports the reason, mints a fresh signaling token and carries on over WebRTC", async () => {
     mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
     renderPage({ webtransport: wt });
@@ -1461,6 +1467,64 @@ describe("SessionPage — WebTransport falls back to WebRTC (A11)", () => {
     expect(hud.transportFallbackReason).toBe("internal");
     expect(hud.transportFallbackCause).toBe("internal: TypeError: reader failed");
   });
+
+  it("keeps the WebRTC fallback attach pending while assigned/starting and proceeds at running (amendment 106)", async () => {
+    currentSession = makeSession({ state: "assigned" });
+    mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    // Still assigned, then starting: no signaling mint or WebRTC attach yet.
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+    expect(screen.getAllByText("Switching to WebRTC…").length).toBeGreaterThan(0);
+
+    currentSession = makeSession({ state: "starting" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+
+    // Server moves the session to running: the pending attach proceeds.
+    currentSession = makeSession({ state: "running" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).toHaveBeenCalledWith("t", "s1");
+    expect(lastTransport).not.toBeNull();
+  });
+
+  it.each(["stopping", "stopped", "failed"] as const)(
+    "abandons a pending WebRTC fallback attach when the session reaches %s (amendment 106)",
+    async (endState) => {
+      currentSession = makeSession({ state: "starting" });
+      mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+      renderPage({ webtransport: wt });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      await act(async () => {
+        lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+      });
+      expect(mintSignalingToken).not.toHaveBeenCalled();
+
+      currentSession = makeSession({ state: endState });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_100);
+      });
+      expect(mintSignalingToken).not.toHaveBeenCalled();
+      expect(lastTransport).toBeNull();
+      expect(screen.queryByText("Switching to WebRTC…")).toBeNull();
+    },
+  );
 });
 
 describe("SessionPage — quick-switch holds sound at swap start (#768)", () => {

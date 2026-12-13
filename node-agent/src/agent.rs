@@ -36,7 +36,7 @@ use crate::session::metrics::SessionMetrics;
 use crate::session::mount_policy::MountPolicy;
 use crate::session::runner::{
     run_blocking, validate_display_update, AdoptRequest, DiagnosticEventTx, DisplayUpdateRequest,
-    RestreamFailure, SessionEvent, SwapRequest,
+    RestreamFailure, SessionEvent, SwapRequest, WtAdopt,
 };
 use crate::session::signaling::SignalMsg;
 use crate::session::vulkan_fault::{self, GpuGlobalFaultDetector};
@@ -538,6 +538,9 @@ pub async fn run(cfg: Config) {
                 // control plane while it is away, and on reconnect the control
                 // plane reconciles against the heartbeat rather than assuming
                 // they all died. Give up only if it does not come back.
+                // A restream in flight answers nobody now: its play id is the control plane's to
+                // re-drive.
+                sessions.mgr.drop_restreams("disconnected");
                 let held = sessions.running_count();
                 if held > 0 {
                     if grace.is_zero() {
@@ -1752,6 +1755,29 @@ fn register_message(
     policy_available: bool,
     image_mgr: Option<&ImageManager>,
 ) -> anyhow::Result<AgentMsg> {
+    register_message_with(
+        cfg,
+        prefer_enrollment_token,
+        images,
+        install,
+        home_cleanup_capable,
+        policy_available,
+        image_mgr,
+        crate::session::settings::hotload_cross_transport(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_message_with(
+    cfg: &Config,
+    prefer_enrollment_token: bool,
+    images: Vec<crate::messages::RegisterImageEntry>,
+    install: &crate::buildinfo::InstallFacts,
+    home_cleanup_capable: bool,
+    policy_available: bool,
+    image_mgr: Option<&ImageManager>,
+    hotload_cross_transport: bool,
+) -> anyhow::Result<AgentMsg> {
     let (image_versions_complete, image_versions) = image_mgr
         .map(ImageManager::version_snapshot)
         .unwrap_or((false, Vec::new()));
@@ -1766,6 +1792,10 @@ fn register_message(
         terminal_home_cleanup_v1: home_cleanup_capable.then_some(true),
         parked_sessions_v1: crate::session::launch_helper::installed().then_some(true),
         adopt_restream_v1: crate::session::launch_helper::installed().then_some(true),
+        // Amendment 106 (#1214): gated behind QUASAR_HOTLOAD_CROSS_TRANSPORT (default off).
+        adopt_restream_transport_v1: (crate::session::launch_helper::installed()
+            && hotload_cross_transport)
+            .then_some(true),
         // The runner, `capacity.compat_tools` and the mounts all need the usable tools directory.
         compat_tools_v1: crate::compat_tools::supported().then_some(true),
         session_lifecycle_v1: Some(true),
@@ -2690,7 +2720,13 @@ async fn connect_and_run(
                 let gpu_vram = mgr.vram_cache.read();
                 // Reconcile BEFORE running_ids/drain_metrics, so a session whose runner
                 // died without a terminal event is neither reported live nor drained.
-                for reaped in mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL) {
+                for reaped in mgr.reconcile(
+                    Instant::now(),
+                    RUNNER_REAP_GRACE,
+                    PENDING_ASSIGNMENT_TTL,
+                    evt_tx,
+                    diagnostic_tx,
+                ) {
                     send(&mut tx, &reaped).await?;
                 }
                 mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
@@ -3008,7 +3044,9 @@ async fn connect_and_run(
                          draining sessions and restarting agent for a clean gst reset"
                     );
                     // The restart is the clean reset: `gst::init` is a process-wide `Once`.
-                    mgr.begin_drain();
+                    for report in mgr.begin_drain() {
+                        send(&mut tx, &report).await?;
+                    }
                     // Guarded restart: let in-flight sessions unwind for a bounded window, then
                     // exit(0) and let the container restart policy bring the agent back. Never
                     // an exit from a `Drop` — that remains banned.
@@ -3317,6 +3355,9 @@ struct SessionManager {
     hold_owner: u64,
     /// This connection's control plane echoed `session_lifecycle_v1` (#1763).
     lifecycle_v1: bool,
+    /// `QUASAR_HOTLOAD_CROSS_TRANSPORT` (#1214): default off. When false, step (d) is
+    /// unreachable even if a cross-transport adoption arrives.
+    hotload_cross_transport: bool,
     /// `session_lifecycle` snapshots a control message produced, sent after its reply.
     lifecycle_out: Vec<AgentMsg>,
     /// Assigned but not yet started. Aged out by the heartbeat sweep — see
@@ -3580,6 +3621,9 @@ struct RunningHandle {
     built: (i32, i32, i32),
     /// An adoption waiting on the runner's restream; the runtime keeps its own id meanwhile.
     restreaming: Option<Restreaming>,
+    /// Its session was served WebTransport: the runtime may carry a sender to release or
+    /// move (amendment 106 (d)).
+    webtransport: bool,
     /// The Region and Input keys its container was started with (amendment 49), for the
     /// same check, and those of a swap the runner has not yet completed.
     region_env: BTreeMap<String, String>,
@@ -3617,6 +3661,12 @@ impl RunningHandle {
     fn needs_restream(&self, stream: &StreamParams) -> bool {
         self.stream.bitrate_kbps != stream.bitrate_kbps || self.stream.fps != stream.fps
     }
+
+    /// Whether adopting `cfg` needs amendment 106 (d): a WebTransport sender to attach under
+    /// the adopting session's id, or one an earlier session left to release.
+    fn needs_transport(&self, cfg: &SessionConfig) -> bool {
+        self.webtransport || cfg.webtransport
+    }
 }
 
 /// An adoption whose restream the runner is running (amendment 59). On failure the
@@ -3642,6 +3692,25 @@ fn decline(owner: u64, id: &str, h: &mut RunningHandle) {
     });
 }
 
+/// End `session_id`'s WebTransport registration, if it has one (idempotent).
+fn end_webtransport(session_id: &str) {
+    if let Some(registry) = crate::webtransport::registry() {
+        registry.end(session_id);
+    }
+}
+
+/// Amendment 106 (d): the sender an adoption attaches for `session_id` is served only once
+/// the adoption commits; `committed` false gives it up.
+fn settle_adoption(session_id: &str, committed: bool) {
+    if let Some(registry) = crate::webtransport::registry() {
+        if committed {
+            registry.commit_adoption(session_id);
+        } else {
+            registry.abandon_adoption(session_id);
+        }
+    }
+}
+
 /// Fires at the earliest restream deadline; never with none in flight.
 async fn restream_timer(due: Option<Instant>) {
     match due {
@@ -3649,6 +3718,9 @@ async fn restream_timer(due: Option<Instant>) {
         None => std::future::pending().await,
     }
 }
+
+/// The failed report of a play session a GPU-global drain dropped mid-adoption.
+const DRAIN_FAILURE: &str = "agent draining for GPU-global restart";
 
 /// Amendment 59's one deadline for (a)–(c). Provisional: to be measured on the lab
 /// (accreleus/quasar#1133).
@@ -3664,7 +3736,12 @@ fn rebuild_key(gpu_index: i32, stream: &StreamParams) -> RebuildKey {
 }
 
 /// Why `h` may not be adopted by an assign for `gpu_index` with `cfg`, `None` when it may.
-fn adopt_declined(h: &RunningHandle, gpu_index: i32, cfg: &SessionConfig) -> Option<&'static str> {
+fn adopt_declined(
+    h: &RunningHandle,
+    gpu_index: i32,
+    cfg: &SessionConfig,
+    hotload_cross_transport: bool,
+) -> Option<&'static str> {
     let adoptable = !h.stop.load(Ordering::Relaxed)
         && h.restreaming.is_none()
         && match h.held {
@@ -3679,6 +3756,8 @@ fn adopt_declined(h: &RunningHandle, gpu_index: i32, cfg: &SessionConfig) -> Opt
         Some("it is not a streamed session")
     } else if !h.fits(&cfg.stream) {
         Some("it was built smaller or slower, or with another mic")
+    } else if !hotload_cross_transport && h.needs_transport(cfg) {
+        Some("cross-transport adoption is disabled")
     } else if h.region_env != region_env(cfg.container.as_ref()) {
         Some("its container was started with other Region and Input values")
     } else if cfg.kind != Some(SessionKind::Parked) && !h.metrics.launch_helper_connected() {
@@ -3769,6 +3848,7 @@ impl SessionManager {
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
             lifecycle_v1: false,
+            hotload_cross_transport: crate::session::settings::hotload_cross_transport(),
             lifecycle_out: Vec::new(),
             pending: HashMap::new(),
             failed_rebuilds: Default::default(),
@@ -3970,12 +4050,49 @@ impl SessionManager {
     /// Begin a GPU-global drain: latch `draining` (rejecting new assigns) and signal
     /// every running session to stop so in-flight work unwinds before the guarded
     /// restart. Idempotent.
-    fn begin_drain(&mut self) {
+    /// The play sessions whose adoption the drain dropped are reported failed.
+    fn begin_drain(&mut self) -> Vec<AgentMsg> {
         self.draining = true;
+        let dropped = self.drop_restreams("draining");
         for (id, h) in self.running.iter() {
             h.stop.store(true, Ordering::Relaxed);
             info!("gpu-global drain: signalling session {id} to stop");
         }
+        dropped
+            .iter()
+            .filter_map(|play| self.drained_play(play))
+            .collect()
+    }
+
+    /// A play session a drain dropped mid-adoption never runs: its id is retired in the ledger
+    /// first, and its report withheld when that cannot be persisted.
+    fn drained_play(&mut self, play: &str) -> Option<AgentMsg> {
+        if let Some(ledger) = self.home_cleanup.as_mut() {
+            if ledger
+                .retire(play, crate::home_cleanup::TerminalKind::Failed)
+                .is_err()
+            {
+                warn!(
+                    token = "drain-retirement-unavailable",
+                    "session {play}: dropped by the drain, but its retirement could not be \
+                     persisted; its failed report is withheld"
+                );
+                return None;
+            }
+        }
+        Some(AgentMsg::SessionState {
+            session_id: play.to_string(),
+            state: "failed".to_string(),
+            detail: None,
+            error: Some(DRAIN_FAILURE.to_string()),
+            reason_code: None,
+            app_log_tail: None,
+            home_seed: None,
+            runtime_held: None,
+            launch_progress: None,
+            swap_id: None,
+            end_reason: None,
+        })
     }
 
     /// True when the cached report was probed for a different encoder than the current
@@ -4241,17 +4358,7 @@ impl SessionManager {
         // As a pending start is dropped: the control plane may have reaped the play id, so
         // a restream in flight relabels nothing and builds nothing. The runtime, already
         // handed the adoption, is torn down as a declined one, its proof under its own id.
-        for (id, h) in self.running.iter_mut() {
-            if let Some(r) = h.restreaming.take() {
-                info!(
-                    token = "runtime-adopt-restream-reconnect",
-                    "session {}: reconnected while the runtime of {id} was moving to its \
-                     stream; the runtime is torn down and nothing is built",
-                    r.session_id
-                );
-                decline(self.hold_owner, id, h);
-            }
-        }
+        self.drop_restreams("reconnected");
         // After the loop: a declined runtime holds its tools under its own id by now, and the
         // dropped play id's hold goes.
         crate::compat_tools::retain_holds(self.hold_owner, &|sid| self.running.contains_key(sid));
@@ -4284,7 +4391,8 @@ impl SessionManager {
     /// Not called on an ordinary disconnect any more (#128): the control plane
     /// reconciles against `heartbeat.running_sessions` on reconnect, so a session
     /// the agent is still running is preserved rather than reaped.
-    fn stop_all(&self) {
+    fn stop_all(&mut self) {
+        self.drop_restreams("the agent is stopping");
         for (id, h) in &self.running {
             h.stop.store(true, Ordering::Relaxed);
             info!("signalling session {id} to stop");
@@ -4593,6 +4701,7 @@ impl SessionManager {
                     let runtime_stream = cfg.stream.clone();
                     let built = (cfg.stream.width, cfg.stream.height, cfg.stream.fps);
                     let app_boot_timeout = cfg.app_boot_timeout;
+                    let runtime_webtransport = cfg.webtransport;
                     let runtime_region_env = region_env(cfg.container.as_ref());
                     let runtime_compat_tools = cfg
                         .container
@@ -4782,6 +4891,7 @@ impl SessionManager {
                             built,
                             restreaming: None,
                             lifecycle: crate::session::lifecycle::Tracker::new(app_boot_timeout),
+                            webtransport: runtime_webtransport,
                         },
                     );
                     self.health.set_sessions(self.running.len());
@@ -5442,11 +5552,17 @@ impl SessionManager {
         now: Instant,
         runner_grace: Duration,
         pending_ttl: Duration,
+        evt_tx: &mpsc::Sender<(String, SessionEvent)>,
+        diagnostic_tx: &DiagnosticEventTx,
     ) -> Vec<AgentMsg> {
         let mut abandoned: Vec<String> = Vec::new();
         for (sid, h) in self.running.iter_mut() {
+            // A restream in flight is bounded by its own deadline, not the held TTL.
+            let restreaming = h.restreaming.is_some();
             if let Some(held) = h.held.as_mut().filter(|held| {
-                !held.released && now.saturating_duration_since(held.since) >= HELD_RUNTIME_TTL
+                !restreaming
+                    && !held.released
+                    && now.saturating_duration_since(held.since) >= HELD_RUNTIME_TTL
             }) {
                 held.released = true;
                 h.stop.store(true, Ordering::Relaxed);
@@ -5480,12 +5596,19 @@ impl SessionManager {
             // A held runtime's session already ended `stopped`: its runner's end is the
             // release, never a failure (amendment 39).
             let held = self.running.get(&sid).is_some_and(|h| !h.live());
+            // A restream its runner never answered, past the grace an answer had to drain in:
+            // settled here, so the play session builds fresh.
+            let why = "the runtime's runner ended without answering";
+            let failure = RestreamFailure::new("runtime", why);
+            self.restream_failed(&sid, failure, evt_tx, diagnostic_tx);
             if held && self.home_cleanup.is_none() {
                 info!("session {sid}: the held runtime's runner ended; released");
                 self.drop_running(&sid);
                 continue;
             }
             if self.home_cleanup.is_some() {
+                // The runner is gone: its client is told now, not once the proof lands.
+                end_webtransport(&sid);
                 let event = self
                     .running
                     .get_mut(&sid)
@@ -5513,13 +5636,10 @@ impl SessionManager {
                 "session {sid}: runner thread ended without a terminal event \
                  (panic or abandoned runner); reaping the session slot"
             );
-            if let Some(mut h) = self.running.remove(&sid) {
-                self.remove_live_refs(&h.home_refs);
-                crate::compat_tools::release(&sid);
-                if let Some(t) = h.thread.take() {
-                    let _ = t.join();
-                }
+            if let Some(t) = self.running.get_mut(&sid).and_then(|h| h.thread.take()) {
+                let _ = t.join();
             }
+            self.drop_running(&sid);
             out.push(AgentMsg::SessionState {
                 session_id: sid,
                 state: "failed".to_string(),
@@ -5593,7 +5713,7 @@ impl SessionManager {
             );
             return Adoption::Fresh { after: None };
         };
-        let mut declined = adopt_declined(h, gpu_index, cfg);
+        let mut declined = adopt_declined(h, gpu_index, cfg, self.hotload_cross_transport);
         if declined.is_none()
             && h.needs_encoder(&cfg.stream)
             && self
@@ -5619,6 +5739,8 @@ impl SessionManager {
             idle_timeout: cfg.idle_timeout,
             app_boot_timeout: cfg.app_boot_timeout,
             restream: None,
+            retransport: false,
+            webtransport: None,
         };
         let refused = match declined {
             Some(why) => Some(why),
@@ -5669,9 +5791,11 @@ impl SessionManager {
             return false;
         };
         let rebuild = h.needs_encoder(&pa.cfg.stream);
+        let restream = rebuild || h.needs_restream(&pa.cfg.stream);
+        let retransport = h.needs_transport(&pa.cfg);
         let key = rebuild_key(pa.gpu_index, &pa.cfg.stream);
-        if adopt_declined(h, pa.gpu_index, &pa.cfg).is_some()
-            || !(rebuild || h.needs_restream(&pa.cfg.stream))
+        if adopt_declined(h, pa.gpu_index, &pa.cfg, self.hotload_cross_transport).is_some()
+            || !(restream || retransport)
             || (rebuild && self.failed_rebuilds.contains(&key))
         {
             return false;
@@ -5688,7 +5812,12 @@ impl SessionManager {
             container: pa.cfg.container.clone(),
             idle_timeout: pa.cfg.idle_timeout,
             app_boot_timeout: pa.cfg.app_boot_timeout,
-            restream: Some(pa.cfg.stream.clone()),
+            restream: restream.then(|| pa.cfg.stream.clone()),
+            retransport,
+            webtransport: pa.cfg.webtransport.then(|| WtAdopt {
+                session_id: session_id.to_string(),
+                pyrowave: pa.cfg.pyrowave,
+            }),
         };
         let Some(h) = self.running.get_mut(&from) else {
             self.pending.insert(session_id.to_string(), pa);
@@ -5699,7 +5828,14 @@ impl SessionManager {
             self.pending.insert(session_id.to_string(), pa);
             return false;
         }
+        // Before the runner can stage a sender: a `hello` waits for the commit (S-3).
+        if request.webtransport.is_some() {
+            if let Some(registry) = crate::webtransport::registry() {
+                registry.begin_adoption(session_id);
+            }
+        }
         if h.adopt.send(request).is_err() {
+            settle_adoption(session_id, false);
             unclaim_runtime(self.hold_owner, session_id, &pa.cfg);
             self.pending.insert(session_id.to_string(), pa);
             return false;
@@ -5730,18 +5866,13 @@ impl SessionManager {
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        // `None`: its deadline timer already fired and the session was built fresh. The
-        // first of the answer and the timer decides: a runner that answered `Ok` has
-        // already launched the game.
-        let Some(r) = self
-            .running
-            .get_mut(runtime_id)
-            .and_then(|h| h.restreaming.take())
-        else {
-            return;
-        };
+        // The first of the answer and the timer decides: a runner that answered `Ok` has
+        // already launched the game, and one the timer beat finds its restream settled.
         match result {
             Ok(took) => {
+                let Some(r) = self.settle_restream(runtime_id, true) else {
+                    return;
+                };
                 info!(
                     token = "runtime-adopt-restream-done",
                     elapsed_ms = took.as_millis() as u64,
@@ -5751,8 +5882,48 @@ impl SessionManager {
                 let cfg = r.assignment.cfg.clone();
                 self.finish_adopt(&r.session_id, runtime_id, &cfg);
             }
-            Err(failure) => self.restream_failed(runtime_id, r, failure, evt_tx, diagnostic_tx),
+            Err(failure) => self.restream_failed(runtime_id, failure, evt_tx, diagnostic_tx),
         }
+    }
+
+    /// The one settle point of an adoption's restream (amendments 59, 106 (d)): every way it
+    /// ends takes it here. Committed, the sender it staged is served; otherwise nothing it
+    /// registered for the play id is served and the runtime is declined. `None`: settled
+    /// already.
+    fn settle_restream(&mut self, runtime_id: &str, committed: bool) -> Option<Restreaming> {
+        let h = self.running.get_mut(runtime_id)?;
+        let r = h.restreaming.take()?;
+        settle_adoption(&r.session_id, committed);
+        if !committed {
+            decline(self.hold_owner, runtime_id, h);
+        }
+        Some(r)
+    }
+
+    /// Restreams that end with nothing built (a reconnect, a drain, the agent stopping): the
+    /// play session ends with its registration, as a dropped pending start would.
+    fn drop_restreams(&mut self, why: &str) -> Vec<String> {
+        let mut dropped = Vec::new();
+        let restreaming: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, h)| h.restreaming.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in restreaming {
+            if let Some(r) = self.settle_restream(&id, false) {
+                end_webtransport(&r.session_id);
+                crate::compat_tools::release(&r.session_id);
+                info!(
+                    token = "runtime-adopt-restream-dropped",
+                    "session {}: {why} while the runtime of {id} was moving to its stream; the \
+                     runtime is torn down and nothing is built",
+                    r.session_id
+                );
+                dropped.push(r.session_id);
+            }
+        }
+        dropped
     }
 
     /// Amendment 59's failure branch: the runtime is torn down as a declined runtime (its
@@ -5760,11 +5931,13 @@ impl SessionManager {
     fn restream_failed(
         &mut self,
         runtime_id: &str,
-        r: Restreaming,
         failure: RestreamFailure,
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
+        let Some(r) = self.settle_restream(runtime_id, false) else {
+            return;
+        };
         let RestreamFailure {
             step,
             why,
@@ -5783,9 +5956,6 @@ impl SessionManager {
             if let Some(key) = r.rebuild.clone() {
                 self.failed_rebuilds.insert(key);
             }
-        }
-        if let Some(h) = self.running.get_mut(runtime_id) {
-            decline(self.hold_owner, runtime_id, h);
         }
         let session_id = r.session_id;
         unclaim_runtime(self.hold_owner, &session_id, &r.assignment.cfg);
@@ -5830,10 +6000,8 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) {
         if let Some(runtime) = self.restreaming_for(session_id) {
-            if let Some(h) = self.running.get_mut(&runtime) {
-                h.restreaming = None;
-                decline(self.hold_owner, &runtime, h);
-            }
+            self.settle_restream(&runtime, false);
+            end_webtransport(session_id);
             // The play session ends here: its hold (claimed from the runtime) goes with it.
             crate::compat_tools::release(session_id);
             info!(
@@ -5849,15 +6017,8 @@ impl SessionManager {
             }
             return;
         }
-        if let Some(r) = self
-            .running
-            .get_mut(session_id)
-            .and_then(|h| h.restreaming.take())
-        {
-            let why = "its own id was stopped";
-            let failure = RestreamFailure::new("stopped", why);
-            self.restream_failed(session_id, r, failure, evt_tx, diagnostic_tx);
-        }
+        let failure = RestreamFailure::new("stopped", "its own id was stopped");
+        self.restream_failed(session_id, failure, evt_tx, diagnostic_tx);
     }
 
     /// The runtime's runner ended (failed or stopped) while a restream was in flight: the
@@ -5868,15 +6029,8 @@ impl SessionManager {
         evt_tx: &mpsc::Sender<(String, SessionEvent)>,
         diagnostic_tx: &DiagnosticEventTx,
     ) {
-        if let Some(r) = self
-            .running
-            .get_mut(runtime_id)
-            .and_then(|h| h.restreaming.take())
-        {
-            let why = "the runtime ended";
-            let failure = RestreamFailure::new("runtime", why);
-            self.restream_failed(runtime_id, r, failure, evt_tx, diagnostic_tx);
-        }
+        let failure = RestreamFailure::new("runtime", "the runtime ended");
+        self.restream_failed(runtime_id, failure, evt_tx, diagnostic_tx);
     }
 
     /// Restreams past their deadline take the failure branch (amendment 59, step `deadline`).
@@ -5893,11 +6047,9 @@ impl SessionManager {
             .map(|(id, _)| id.clone())
             .collect();
         for id in late {
-            if let Some(r) = self.running.get_mut(&id).and_then(|h| h.restreaming.take()) {
-                let why = format!("not done within {} s", ADOPT_RESTREAM_DEADLINE.as_secs());
-                let failure = RestreamFailure::new("deadline", why);
-                self.restream_failed(&id, r, failure, evt_tx, diagnostic_tx);
-            }
+            let why = format!("not done within {} s", ADOPT_RESTREAM_DEADLINE.as_secs());
+            let failure = RestreamFailure::new("deadline", why);
+            self.restream_failed(&id, failure, evt_tx, diagnostic_tx);
         }
     }
 
@@ -5909,6 +6061,7 @@ impl SessionManager {
         };
         h.metrics.drain_window(Instant::now());
         h.stream = cfg.stream.clone();
+        h.webtransport = cfg.webtransport;
         h.held = None;
         h.swapping = false;
         h.kind = cfg.kind;
@@ -5967,6 +6120,18 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
+        // A WebTransport registration ends with its session's report: every terminal one, and
+        // the held `stopped`, so the client reads `session_ended` at once, not after a home
+        // cleanup proof. `drop_running` ends it too, for a runner reaped with no report.
+        if matches!(
+            event,
+            SessionEvent::Stopped { .. }
+                | SessionEvent::Failed(_)
+                | SessionEvent::AppFailed { .. }
+                | SessionEvent::Held
+        ) {
+            end_webtransport(session_id);
+        }
         if let Some(release) = self.held_report(session_id, &event) {
             return release.into_iter().collect();
         }
@@ -6146,8 +6311,13 @@ impl SessionManager {
 
     /// Remove a terminal session from `running` and free its home refs from the
     /// shared live set (#175), so the GC reaper may reap a now-tombstoned home.
+    /// The one place a session's handle goes, however it ended (a terminal report, its proof,
+    /// or a runner reaped with none): its WebTransport registration ends with it. A runtime's
+    /// tap never ends it (amendment 106), and the control plane sends no stop for a session
+    /// that is already terminal.
     fn drop_running(&mut self, session_id: &str) {
         if let Some(h) = self.running.remove(session_id) {
+            end_webtransport(session_id);
             self.labels.remove(&h.runtime_id);
             self.remove_live_refs(&h.home_refs);
             crate::compat_tools::release(session_id);
@@ -10371,6 +10541,7 @@ mod tests {
                 compat_tools: Vec::new(),
                 built: (1920, 1080, 60),
                 restreaming: None,
+                webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
                 lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
@@ -10436,6 +10607,7 @@ mod tests {
                 compat_tools: Vec::new(),
                 built: (1920, 1080, 60),
                 restreaming: None,
+                webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
                 lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
@@ -10927,7 +11099,13 @@ mod tests {
         assert!(live_refs.lock().unwrap().contains("managed-home"));
         assert_eq!(mgr.home_cleanup.as_ref().unwrap().state("held"), None);
         clean.store(true, Ordering::SeqCst);
-        let reports = mgr.reconcile(Instant::now(), Duration::ZERO, Duration::from_secs(60));
+        let reports = mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert!(
             matches!(reports.as_slice(), [AgentMsg::SessionState { state, .. }] if state == "failed")
         );
@@ -11415,12 +11593,24 @@ mod tests {
         // Finished but within the grace window: the normal terminal path finishes its
         // thread just before the loop drains the event and must not be reaped from
         // under it.
-        let first = mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL);
+        let first = mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert!(first.is_empty(), "the grace window must protect the race");
         assert!(mgr.running.contains_key("ghost-sess"));
 
         // Past the grace: reaped, with a terminal state for the control plane.
-        let second = mgr.reconcile(Instant::now(), Duration::ZERO, PENDING_ASSIGNMENT_TTL);
+        let second = mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert_eq!(second.len(), 1);
         match &second[0] {
             AgentMsg::SessionState {
@@ -11465,7 +11655,13 @@ mod tests {
         start_seam_session(&mut mgr, "live-sess", &evt_tx);
         for _ in 0..3 {
             assert!(mgr
-                .reconcile(Instant::now(), Duration::ZERO, PENDING_ASSIGNMENT_TTL)
+                .reconcile(
+                    Instant::now(),
+                    Duration::ZERO,
+                    PENDING_ASSIGNMENT_TTL,
+                    &mpsc::channel(8).0,
+                    &diagnostic_sender()
+                )
                 .is_empty());
         }
         assert!(mgr.running.contains_key("live-sess"));
@@ -11488,13 +11684,25 @@ mod tests {
                 adopt: None,
             },
         );
-        mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL);
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert_eq!(
             mgr.pending.len(),
             1,
             "a fresh assignment must survive the sweep"
         );
-        mgr.reconcile(Instant::now(), RUNNER_REAP_GRACE, Duration::ZERO);
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            Duration::ZERO,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         assert!(mgr.pending.is_empty(), "an aged-out assignment is dropped");
     }
 
@@ -11539,6 +11747,7 @@ mod tests {
                 compat_tools: Vec::new(),
                 built: (1920, 1080, 60),
                 restreaming: None,
+                webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
                 lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
@@ -12402,6 +12611,56 @@ mod tests {
         INSTALLED.store(false, Ordering::Relaxed);
     }
 
+    // #1214: adopt_restream_transport_v1 is advertised only when both the launch helper is
+    // installed AND QUASAR_HOTLOAD_CROSS_TRANSPORT is enabled (default off).
+    #[test]
+    fn register_advertises_adopt_restream_transport_only_when_flag_and_helper_on() {
+        use crate::session::launch_helper::INSTALLED;
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let cfg = test_cfg(path.to_str().unwrap(), Some("enrollment-token"));
+        let cap = |flag: Option<bool>| {
+            let register = match flag {
+                None => register_message(
+                    &cfg,
+                    false,
+                    Vec::new(),
+                    &crate::buildinfo::InstallFacts::default(),
+                    true,
+                    true,
+                    None,
+                ),
+                Some(on) => register_message_with(
+                    &cfg,
+                    false,
+                    Vec::new(),
+                    &crate::buildinfo::InstallFacts::default(),
+                    true,
+                    true,
+                    None,
+                    on,
+                ),
+            }
+            .unwrap();
+            serde_json::to_value(register).unwrap()["adopt_restream_transport_v1"].clone()
+        };
+        INSTALLED.store(true, Ordering::Relaxed);
+        assert_eq!(
+            cap(None),
+            serde_json::Value::Null,
+            "default flag off: capability omitted even with launch helper"
+        );
+        assert_eq!(cap(Some(false)), serde_json::Value::Null);
+        assert_eq!(cap(Some(true)), true);
+        INSTALLED.store(false, Ordering::Relaxed);
+        assert_eq!(
+            cap(Some(true)),
+            serde_json::Value::Null,
+            "flag on without launch helper: capability omitted"
+        );
+    }
+
     /// What the fake runtimes below were told.
     struct Warm {
         started: std::sync::mpsc::Receiver<(String, Option<SessionKind>)>,
@@ -12588,12 +12847,16 @@ mod tests {
             since + Duration::from_secs(29),
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         );
         assert!(!mgr.running["p0"].stop.load(Ordering::Relaxed));
         mgr.reconcile(
             since + HELD_RUNTIME_TTL,
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         );
         assert!(mgr.running["p0"].stop.load(Ordering::Relaxed));
         assert!(mgr.running["p0"].held.unwrap().released);
@@ -12769,6 +13032,540 @@ mod tests {
         assert!(warm.started.try_recv().is_err(), "nothing was built");
     }
 
+    // Amendment 106 (d): a WebTransport claim on a WebRTC park with the same stream goes through
+    // the restream path with only (d), naming the play id its sender registers under; the WebRTC
+    // play that later adopts the runtime has it released.
+    #[test]
+    fn a_webtransport_claim_moves_the_runtime_to_its_transport_under_the_play_id() {
+        let (mut mgr, warm) = warm_manager();
+        mgr.hotload_cross_transport = true;
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        let (runner, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        assert_eq!(runner, "k1");
+        assert!(req.restream.is_none(), "the stream did not change");
+        assert!(req.retransport);
+        assert_eq!(
+            req.webtransport.as_ref().map(|wt| wt.session_id.as_str()),
+            Some("p1")
+        );
+        assert_eq!(mgr.label("k1"), "k1", "relabelled only once (d) is done");
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        assert_eq!(mgr.label("k1"), "p1");
+        assert!(mgr.running["p1"].webtransport);
+
+        // The play's game exits and a WebRTC park adopts the held runtime: (d) releases it.
+        mgr.on_event("p1", SessionEvent::Running);
+        mgr.on_event("p1", SessionEvent::Held);
+        let cfg = steam_cfg(SessionKind::Parked, "-silent", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "k2", cfg, Some("p1"))));
+        let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        assert!(req.retransport && req.webtransport.is_none());
+    }
+
+    // #1214: with QUASAR_HOTLOAD_CROSS_TRANSPORT off (the default), cross-transport adoption
+    // in either direction is declined on the agent and falls back to a fresh build; step (d)
+    // is never entered.
+    #[test]
+    fn cross_transport_adoption_is_declined_when_flag_is_off() {
+        // WebRTC park -> WebTransport play: declined, built fresh.
+        let (mut mgr, warm) = warm_manager();
+        assert!(!mgr.hotload_cross_transport, "default must be off");
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut wt_play = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        wt_play.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", wt_play, Some("k1"))));
+        assert!(
+            warm.adopted.try_recv().is_err(),
+            "flag off must not send an AdoptRequest across transports"
+        );
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "p1");
+        assert!(mgr.running["k1"].stop.load(Ordering::Relaxed));
+
+        // WebTransport held play -> WebRTC park: declined, built fresh.
+        let (mut mgr, warm) = warm_manager();
+        assert!(!mgr.hotload_cross_transport, "default must be off");
+        let mut wt_play = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        wt_play.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p2", wt_play, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        mgr.on_event("p2", SessionEvent::Running);
+        mgr.on_event("p2", SessionEvent::Held);
+        let rtc_park = steam_cfg(SessionKind::Parked, "-silent", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "k2", rtc_park, Some("p2"))));
+        assert!(
+            warm.adopted.try_recv().is_err(),
+            "flag off must not adopt a held WebTransport play onto a WebRTC park"
+        );
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "k2");
+    }
+
+    // Amendment 106 ("The lifecycle of a claim") + Amendment 108: adopting a runtime across
+    // transports resets the lifecycle tracker so the play id's fresh snapshot has swap_id=null
+    // and its own reveal state, whatever swaps the runtime saw under an earlier id.
+    #[test]
+    fn cross_transport_adoption_resets_lifecycle_tracker_for_play_id() {
+        let (mut mgr, warm) = warm_manager();
+        mgr.hotload_cross_transport = true;
+        mgr.lifecycle_connected(true);
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        // Simulate an earlier swap + reveal recorded on the runtime before the claim.
+        mgr.running
+            .get_mut("k1")
+            .unwrap()
+            .lifecycle
+            .swap_received(Some("old-swap".into()));
+        mgr.running
+            .get_mut("k1")
+            .unwrap()
+            .lifecycle
+            .observe(&SessionEvent::Revealed("app_drawn"));
+        mgr.running
+            .get_mut("k1")
+            .unwrap()
+            .lifecycle
+            .observe(&SessionEvent::AppPresented);
+
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let out = mgr.relay(
+            "p1",
+            SessionEvent::LaunchState(Some(crate::session::launch_helper::LaunchState::Starting)),
+        );
+        let lc = lifecycles(&out);
+        assert_eq!(
+            lc.len(),
+            1,
+            "expected fresh session_lifecycle snapshot: {out:?}"
+        );
+        assert_eq!(lc[0]["session_id"], "p1");
+        assert!(
+            lc[0]["swap_id"].is_null(),
+            "swap_id must be null: {}",
+            lc[0]
+        );
+        assert_eq!(lc[0]["revealed"], false, "reveal must reset: {}", lc[0]);
+    }
+
+    // #1214 review: a WebTransport play whose game exits is held, not stopped; its registration
+    // ends there, so its client stops feeding input into the held Steam.
+    #[test]
+    fn a_held_webtransport_play_ends_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1214", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1214", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        mgr.on_event("p1214", SessionEvent::Running);
+        assert!(
+            registry.add_token("p1214", "01", expires),
+            "live before the exit"
+        );
+        mgr.relay("p1214", SessionEvent::Held);
+        let live = registry.add_token("p1214", "02", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            !live,
+            "the held play's WebTransport registration is still live"
+        );
+    }
+
+    // #1214 review: an adopted WebTransport play that fails ends its registration; its
+    // adoption tap never does, and the control plane sends no stop for a failed session.
+    #[test]
+    fn an_adopted_webtransport_play_that_fails_ends_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1214-fails", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        mgr.hotload_cross_transport = true;
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(
+            &mut mgr,
+            &warm,
+            "p1214-fails",
+            cfg,
+            Some("k1")
+        )));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let label = mgr.label("k1");
+        assert_eq!(label, "p1214-fails");
+        assert!(
+            registry.add_token(&label, "00a", expires),
+            "live before the failure"
+        );
+        mgr.relay(&label, SessionEvent::Failed("encoder fault".into()));
+        let live = registry.add_token("p1214-fails", "01", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            !live,
+            "the failed play's WebTransport registration is still live"
+        );
+    }
+
+    // #1214 review: an adopted WebTransport play whose runner ends with no terminal event (a
+    // panic) is reaped, and its registration ends with the handle.
+    #[test]
+    fn an_adopted_webtransport_play_whose_runner_is_reaped_ends_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1214-reaped", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        mgr.hotload_cross_transport = true;
+        mgr.home_cleanup = None;
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(
+            &mut mgr,
+            &warm,
+            "p1214-reaped",
+            cfg,
+            Some("k1")
+        )));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.restreamed(
+            "k1",
+            Ok(Duration::from_millis(5)),
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        assert!(
+            registry.add_token("p1214-reaped", "00a", expires),
+            "live before the reap"
+        );
+        // The fake runner returns with no terminal event, as a panicked one does.
+        mgr.running["p1214-reaped"]
+            .stop
+            .store(true, Ordering::Relaxed);
+        wait_for_finished_thread(&mgr, "p1214-reaped");
+        mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        let reaped = mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        let live = registry.add_token("p1214-reaped", "01", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            !mgr.running.contains_key("p1214-reaped"),
+            "not reaped: {reaped:?}"
+        );
+        assert!(
+            !live,
+            "the reaped play's WebTransport registration is still live"
+        );
+    }
+
+    // #1214 review: on a home-cleanup host a terminal report waits for its proof before the
+    // handle goes, but the WebTransport registration ends at the report.
+    #[test]
+    fn a_terminal_report_ends_the_registration_before_the_home_cleanup_proof() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        registry.assign("p1214-proof", "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            directory.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("p1214-proof").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_| false));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, "p1214-proof", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        assert!(
+            registry.add_token("p1214-proof", "00a", expires),
+            "live before the report"
+        );
+        mgr.relay("p1214-proof", SessionEvent::Failed("encoder fault".into()));
+        let live = registry.add_token("p1214-proof", "01", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            mgr.running.contains_key("p1214-proof"),
+            "the handle waits for its proof"
+        );
+        assert!(
+            !live,
+            "the failed play's registration waits for the home cleanup proof"
+        );
+        mgr.running["p1214-proof"]
+            .stop
+            .store(true, Ordering::Relaxed);
+    }
+
+    // #1214 council S-6: on a home-cleanup host a runner that ends with no terminal event is
+    // reaped with its proof withheld; its WebTransport registration ends then, not at the proof.
+    #[test]
+    fn a_reaped_runner_ends_its_registration_before_the_home_cleanup_proof() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        let directory = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        let expires = SystemTime::now() + Duration::from_secs(60);
+        let id = "p1214-reaped-unproven";
+        registry.assign(id, "00", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            directory.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active(id).unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_| false));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, id, cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        assert!(
+            registry.add_token(id, "01", expires),
+            "live before the reap"
+        );
+        // The fake runner returns with no terminal event, as a panicked one does.
+        mgr.running[id].stop.store(true, Ordering::Relaxed);
+        wait_for_finished_thread(&mgr, id);
+        mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        mgr.reconcile(
+            Instant::now(),
+            Duration::ZERO,
+            Duration::from_secs(60),
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        let live = registry.add_token(id, "02", expires);
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        assert!(
+            mgr.running.contains_key(id),
+            "the handle waits for its proof"
+        );
+        assert!(
+            !live,
+            "the reaped runner's registration waits for the home cleanup proof"
+        );
+    }
+
+    // A WebRTC claim on a WebRTC park with the same stream is today's plain adoption.
+    #[test]
+    fn a_webrtc_claim_on_a_webrtc_park_needs_no_transport_move() {
+        let (mut mgr, warm) = warm_manager();
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        let (_, req) = warm.adopted.recv_timeout(WAIT).unwrap();
+        assert!(!req.retransport && req.webtransport.is_none() && req.restream.is_none());
+        assert_eq!(mgr.label("k1"), "p1", "adopted at once");
+    }
+
+    /// A WebTransport claim by `play` on the park `k1`, its adoption handed to the runner: the
+    /// play's registration assigned and its adoption in flight.
+    fn wt_restream_claim(play: &str) -> (SessionManager, Warm, Arc<crate::webtransport::Registry>) {
+        let registry = Arc::new(crate::webtransport::Registry::default());
+        registry.assign(play, "00", SystemTime::now() + Duration::from_secs(60));
+        *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+        let (mut mgr, warm) = warm_manager();
+        mgr.hotload_cross_transport = true;
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        cfg.webtransport = true;
+        assert!(acked(start(&mut mgr, &warm, play, cfg, Some("k1"))));
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        assert!(registry.stage_synthetic(play), "(d) staged its sender");
+        assert_eq!(registry.adoption_of(play), (true, true), "in flight");
+        (mgr, warm, registry)
+    }
+
+    /// Clears the test registry however the test ends.
+    struct TestRegistry;
+
+    impl Drop for TestRegistry {
+        fn drop(&mut self) {
+            *crate::webtransport::TEST_REGISTRY.lock().unwrap() = None;
+        }
+    }
+
+    type ExitPath = fn(&mut SessionManager, &Warm, &str);
+
+    // #1214 council round 2: every way an adoption's restream ends settles what it registered
+    // for the play id (`settle_restream`). The play session lives on (committed, or built
+    // fresh) or ends with its registration; no path leaves an adoption in flight.
+    #[test]
+    fn every_way_a_webtransport_adoption_ends_settles_its_registration() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
+        // (path, the play session lives on, it is built fresh)
+        let paths: [(&str, ExitPath, bool, bool); 10] = [
+            (
+                "committed",
+                |m, w, _| {
+                    m.restreamed(
+                        "k1",
+                        Ok(Duration::from_millis(5)),
+                        &w.evt_tx,
+                        &diagnostic_sender(),
+                    )
+                },
+                true,
+                false,
+            ),
+            (
+                "failed",
+                |m, w, _| {
+                    let failure = RestreamFailure::new("transport", "no sender");
+                    m.restreamed("k1", Err(failure), &w.evt_tx, &diagnostic_sender());
+                },
+                true,
+                true,
+            ),
+            (
+                "deadline",
+                |m, w, _| {
+                    let late = Instant::now() + ADOPT_RESTREAM_DEADLINE + Duration::from_millis(1);
+                    m.expire_restreams(late, &w.evt_tx, &diagnostic_sender());
+                },
+                true,
+                true,
+            ),
+            (
+                "runtime ended",
+                |m, w, _| m.runtime_ended_mid_restream("k1", &w.evt_tx, &diagnostic_sender()),
+                true,
+                true,
+            ),
+            (
+                "runtime's own id stopped",
+                |m, w, _| assert!(acked(stop(m, w, "k1"))),
+                true,
+                true,
+            ),
+            (
+                "runner reaped past its grace (G-4, R2-1)",
+                |m, w, _| {
+                    m.running["k1"].stop.store(true, Ordering::Relaxed);
+                    wait_for_finished_thread(m, "k1");
+                    let ttl = Duration::from_secs(60);
+                    m.reconcile(
+                        Instant::now(),
+                        RUNNER_REAP_GRACE,
+                        ttl,
+                        &w.evt_tx,
+                        &diagnostic_sender(),
+                    );
+                    m.expire_restreams(Instant::now(), &w.evt_tx, &diagnostic_sender());
+                    assert!(
+                        m.running["k1"].restreaming.is_some(),
+                        "settled within the grace"
+                    );
+                    m.reconcile(
+                        Instant::now(),
+                        Duration::ZERO,
+                        ttl,
+                        &w.evt_tx,
+                        &diagnostic_sender(),
+                    );
+                },
+                true,
+                true,
+            ),
+            (
+                "play id stopped",
+                |m, w, play| assert!(acked(stop(m, w, play))),
+                false,
+                false,
+            ),
+            (
+                "reconnect (G-3)",
+                |m, _, _| m.begin_connection(Vec::new(), Vec::new()),
+                false,
+                false,
+            ),
+            ("drain (G-2)", |m, _, _| drop(m.begin_drain()), false, false),
+            ("agent stopping (G-2)", |m, _, _| m.stop_all(), false, false),
+        ];
+        let _registry = TestRegistry;
+        for (i, (path, exit, lives, fresh)) in paths.into_iter().enumerate() {
+            let play = format!("p1214-exit-{i}");
+            let (mut mgr, warm, registry) = wt_restream_claim(&play);
+            exit(&mut mgr, &warm, &play);
+            let expires = SystemTime::now() + Duration::from_secs(60);
+            let (adopting, staged) = registry.adoption_of(&play);
+            let served = registry.media_of(&play).is_some();
+            let live = registry.add_token(&play, "01", expires);
+            let built = warm.started.recv_timeout(Duration::from_secs(2)).ok();
+            assert_eq!(
+                served,
+                path == "committed",
+                "{path}: the staged sender is served"
+            );
+            assert!(
+                !adopting && !staged,
+                "{path}: the adoption is still in flight"
+            );
+            assert_eq!(live, lives, "{path}: the play's registration");
+            assert_eq!(
+                built.map(|(id, _)| id == play),
+                fresh.then_some(true),
+                "{path}: the fresh build"
+            );
+            if !lives {
+                assert_eq!(
+                    mgr.label("k1"),
+                    "k1",
+                    "{path}: re-labelled onto the play id"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_failed_restream_tears_the_runtime_down_and_builds_fresh() {
         let (mut mgr, warm) = warm_manager();
@@ -12933,6 +13730,113 @@ mod tests {
         let mut cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
         cfg.stream.codec = crate::session::Codec::H265;
         assert!(acked(start(mgr, warm, play, cfg, Some(park))));
+    }
+
+    /// The claim's runner ends before its answer drains, through one heartbeat: the reap's
+    /// grace leaves the answer to settle the restream.
+    fn runner_gone_before_its_answer(mgr: &mut SessionManager, warm: &Warm) {
+        rebuild_claim(mgr, warm, "k1", "p1");
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        mgr.running["k1"].stop.store(true, Ordering::Relaxed);
+        wait_for_finished_thread(mgr, "k1");
+        let (now, ttl) = (Instant::now(), PENDING_ASSIGNMENT_TTL);
+        mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            ttl,
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        mgr.expire_restreams(now, &warm.evt_tx, &diagnostic_sender());
+    }
+
+    // #1214 council round 3, R2-1: a runner's own answer, drained after it exited, decides
+    // the restream: its encoder refusal keeps its step and is remembered for the epoch.
+    #[test]
+    fn a_runners_refusal_drained_after_it_exited_is_remembered() {
+        let (mut mgr, warm) = warm_manager();
+        runner_gone_before_its_answer(&mut mgr, &warm);
+        let refused = RestreamFailure {
+            step: "encoder",
+            why: "vulkanh265enc refused caps".into(),
+            deterministic: true,
+        };
+        mgr.restreamed("k1", Err(refused), &warm.evt_tx, &diagnostic_sender());
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "p1");
+        assert_eq!(
+            mgr.failed_rebuilds.len(),
+            1,
+            "the encoder refusal was not remembered"
+        );
+    }
+
+    // R2-1: an `Ok` drained after the runner exited is the adoption, not a failure.
+    #[test]
+    fn a_runners_success_drained_after_it_exited_adopts() {
+        let (mut mgr, warm) = warm_manager();
+        runner_gone_before_its_answer(&mut mgr, &warm);
+        let took = Ok(Duration::from_millis(30));
+        mgr.restreamed("k1", took, &warm.evt_tx, &diagnostic_sender());
+        assert_eq!(mgr.label("k1"), "p1", "the adoption was failed");
+        assert!(warm.started.try_recv().is_err(), "built fresh");
+    }
+
+    // R2-3: a held runtime mid-restream is bounded by the restream's deadline, not the held TTL.
+    #[test]
+    fn the_held_ttl_does_not_stop_a_runtime_mid_restream() {
+        let (mut mgr, warm) = warm_manager();
+        restream_claim(&mut mgr, &warm);
+        warm.adopted.recv_timeout(WAIT).unwrap();
+        let since = Instant::now() - HELD_RUNTIME_TTL - Duration::from_secs(1);
+        mgr.running.get_mut("k1").unwrap().held = Some(Held {
+            since,
+            released: false,
+        });
+        let ttl = PENDING_ASSIGNMENT_TTL;
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            ttl,
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let h = &mgr.running["k1"];
+        assert!(!h.stop.load(Ordering::Relaxed), "stopped mid-restream");
+        assert!(h.restreaming.is_some());
+    }
+
+    // R2-2: a drain that drops an adoption reports its play session failed, retired in the
+    // ledger first.
+    #[test]
+    fn a_drain_reports_the_play_session_it_dropped_mid_adoption() {
+        let directory = tempfile::tempdir().unwrap();
+        for ledgered in [false, true] {
+            let (mut mgr, warm) = warm_manager();
+            if ledgered {
+                let mut ledger =
+                    crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+                        directory.path().join("ledger"),
+                    )
+                    .unwrap();
+                assert!(ledger.record_active("p1").unwrap());
+                mgr.home_cleanup = Some(ledger);
+            }
+            restream_claim(&mut mgr, &warm);
+            warm.adopted.recv_timeout(WAIT).unwrap();
+            let reports = mgr.begin_drain();
+            let failed = reports.iter().any(|m| {
+                matches!(m, AgentMsg::SessionState { session_id, state, error, .. }
+                    if session_id == "p1" && state == "failed"
+                        && error.as_deref() == Some(DRAIN_FAILURE))
+            });
+            assert!(failed, "ledgered={ledgered}: {reports:?}");
+            if let Some(ledger) = &mgr.home_cleanup {
+                assert_eq!(
+                    ledger.state("p1"),
+                    Some(crate::home_cleanup::TerminalKind::Failed)
+                );
+            }
+        }
     }
 
     #[test]
@@ -13129,7 +14033,13 @@ mod tests {
         );
         let later = since + HELD_RUNTIME_TTL + Duration::from_secs(1);
         assert!(mgr
-            .reconcile(later, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL)
+            .reconcile(
+                later,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender()
+            )
             .is_empty());
         // A recovery stop meanwhile changes nothing and reports nothing.
         let reply = mgr.handle_control(
@@ -13146,7 +14056,13 @@ mod tests {
 
         gone.store(true, Ordering::Relaxed);
         let proofs: Vec<serde_json::Value> = mgr
-            .reconcile(later, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL)
+            .reconcile(
+                later,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender(),
+            )
             .into_iter()
             .map(|m| serde_json::to_value(m).unwrap())
             .collect();
@@ -13156,7 +14072,13 @@ mod tests {
         assert_eq!(proofs[0]["state"], "stopped");
         assert!(proofs[0].get("runtime_held").is_none());
         assert!(mgr
-            .reconcile(later, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL)
+            .reconcile(
+                later,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender()
+            )
             .is_empty());
         assert!(!mgr.running.contains_key("p0"));
         assert_eq!(
@@ -13211,7 +14133,9 @@ mod tests {
                 .reconcile(
                     since + HELD_RUNTIME_TTL,
                     RUNNER_REAP_GRACE,
-                    PENDING_ASSIGNMENT_TTL
+                    PENDING_ASSIGNMENT_TTL,
+                    &mpsc::channel(8).0,
+                    &diagnostic_sender()
                 )
                 .is_empty());
         });
@@ -14176,11 +15100,19 @@ mod tests {
         mgr.running["p0"].stop.store(true, Ordering::Relaxed);
         wait_finished(&mgr, "p0");
         let now = Instant::now();
-        let mut out = mgr.reconcile(now, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL);
+        let mut out = mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
         out.extend(mgr.reconcile(
             now + RUNNER_REAP_GRACE,
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         ));
         assert!(
             out.is_empty(),
@@ -14204,11 +15136,19 @@ mod tests {
         wait_finished(&mgr, "p0");
         // After the usual reap grace for a runner that ended without a word.
         let now = Instant::now();
-        let mut out = as_wire(mgr.reconcile(now, RUNNER_REAP_GRACE, PENDING_ASSIGNMENT_TTL));
+        let mut out = as_wire(mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        ));
         out.extend(as_wire(mgr.reconcile(
             now + RUNNER_REAP_GRACE,
             RUNNER_REAP_GRACE,
             PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
         )));
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0]["state"], "stopped");

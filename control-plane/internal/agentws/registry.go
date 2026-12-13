@@ -68,6 +68,7 @@ type conn struct {
 	terminalHomeCleanupV1     bool
 	parkedSessionsV1          bool
 	adoptRestreamV1           bool
+	adoptRestreamTransportV1  bool
 	sessionLifecycleV1        bool
 	compatToolsV1             bool
 	policyTyped               bool
@@ -352,6 +353,13 @@ func (r *Registry) SupportsSessionLifecycle(hostID string) bool {
 	return ok && c.sessionLifecycleV1
 }
 
+// SupportsAdoptRestreamTransport is this exact connection's adopt_restream_transport_v1,
+// with the two capabilities it rides on (amendment 106).
+func (e *homeCommandEpoch) SupportsAdoptRestreamTransport() bool {
+	c := e.conn
+	return c.parkedSessionsV1 && c.adoptRestreamV1 && c.adoptRestreamTransportV1
+}
+
 // SupportsCompatTools is this exact connection's compat_tools_v1.
 func (e *homeCommandEpoch) SupportsCompatTools() bool { return e.conn.compatToolsV1 }
 
@@ -367,6 +375,13 @@ func (r *Registry) SupportsParkedSessions(hostID string) bool {
 func (r *Registry) SupportsAdoptRestream(hostID string) bool {
 	c, ok := r.get(hostID)
 	return ok && c.parkedSessionsV1 && c.adoptRestreamV1
+}
+
+// SupportsAdoptRestreamTransport reports adopt_restream_transport_v1 (amendment 106) beside
+// adopt_restream_v1 and parked_sessions_v1 for the host's current connection.
+func (r *Registry) SupportsAdoptRestreamTransport(hostID string) bool {
+	c, ok := r.get(hostID)
+	return ok && c.parkedSessionsV1 && c.adoptRestreamV1 && c.adoptRestreamTransportV1
 }
 
 func (r *Registry) CurrentHomeCommandEpoch(hostID string) (HomeCommandEpoch, bool) {

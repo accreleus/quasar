@@ -1922,6 +1922,24 @@ describe("createWebTransportRuntime fallback", () => {
       expect(agent.conns).toHaveLength(1);
       expect(callbacks.onFallback).not.toHaveBeenCalled();
     });
+
+    it("falls back to WebRTC when session_not_ready exhausts the reconnect budget on a live session (amendment 106)", async () => {
+      vi.useFakeTimers();
+      const agent = new FakeAgent();
+      agent.replies = [[helloAck(0, avcC())]];
+      const { callbacks, rt } = setup({
+        createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create }),
+      });
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rt.getSnapshot().channelOpen).toBe(true);
+      // Every reconnect attempt gets session_not_ready (e.g. encode-tail rebuild stalled).
+      agent.replies = [{ type: "error", code: "session_not_ready" }].map((r) => [r]);
+      agent.last.closeWith(4400);
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.any(String));
+      expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
+    });
   });
 
   describe("media watchdog (#1297)", () => {

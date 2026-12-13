@@ -794,7 +794,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     recovering = true;
     set({ status: "reconnecting over WebTransport…", channelOpen: false, inputCaptured: false, pointerLocked: false,
       recovery: { phase: "reconnecting", attempt: 0, maxAttempts: 1, message: "Connection lost. Reconnecting…" } });
-    recoveryDeadline = setTimeout(() => fail("stream_lost", true), 60_000);
+    let sessionLive = false;
+    recoveryDeadline = setTimeout(() => fail("stream_lost", !sessionLive, undefined, lostCause ?? "connect_timeout"), 60_000);
     let attempt = 0;
     let connectivityFailed = false;
     let endedAtOnce = 0;
@@ -808,6 +809,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             fail("session_ended");
             return;
           }
+          sessionLive = true;
           if (reconnected && !connectivityFailed) {
             fail("stream_lost", false, undefined, lostCause);
             return;
@@ -858,6 +860,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             }
           }
           if (destroyed || failed) return;
+          sessionLive = false;
           connectivityFailed = true;
           const t = transport;
           transport = null;

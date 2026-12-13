@@ -72,6 +72,7 @@ import { useMouseSettings } from "./useMouseSettings";
 import { OnScreenControls } from "./OnScreenControls";
 import type { VirtualPadState } from "../../input/virtualPad";
 import { useSessionStatus } from "./useSessionStatus";
+import type { SessionObserver } from "./sessionObserver";
 import { useDisplayPatch, type ServerDisplay } from "./useDisplayPatch";
 import { enterLaunchFullscreen, leaveLaunchFullscreen } from "../../input/launchFullscreen";
 import { sendEscComboEnabled } from "../../input/summonCombo";
@@ -89,6 +90,53 @@ import { useDarkLock } from "../../settings/ThemeContext";
 import { percentileFraction, recommendation } from "./sessionSummary";
 
 const SWITCHING_STATUS = "Switching to WebRTC…";
+
+/**
+ * Amendment 106 (transport-webtransport.md §Hello): a WebTransport fallback to
+ * WebRTC waits while the session is `assigned` or `starting` (e.g. a fresh build
+ * after a declined adoption), proceeds once `running`, and abandons on `stopping`
+ * or a terminal state.
+ */
+function fallbackAttachDecision(state: string): "proceed" | "abandon" | "wait" {
+  if (state === "running") return "proceed";
+  if (state === "stopping" || state === "stopped" || state === "failed") return "abandon";
+  return "wait";
+}
+
+function waitForFallbackAttachState(
+  observer: SessionObserver,
+  signal: AbortSignal,
+): Promise<"proceed" | "abandon"> {
+  const initial = observer.latest();
+  if (initial) {
+    const decision = fallbackAttachDecision(initial.state);
+    if (decision !== "wait") return Promise.resolve(decision);
+  }
+  if (signal.aborted) return Promise.resolve("abandon");
+  return new Promise((resolve) => {
+    let settled = false;
+    observer.setFast("wt-fallback", true);
+    const finish = (verdict: "proceed" | "abandon") => {
+      if (settled) return;
+      settled = true;
+      unsubscribe();
+      signal.removeEventListener("abort", onAbort);
+      observer.setFast("wt-fallback", false);
+      resolve(verdict);
+    };
+    const onAbort = () => finish("abandon");
+    const unsubscribe = observer.subscribe((session) => {
+      const decision = fallbackAttachDecision(session.state);
+      if (decision !== "wait") finish(decision);
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    const latest = observer.latest();
+    if (latest) {
+      const decision = fallbackAttachDecision(latest.state);
+      if (decision !== "wait") finish(decision);
+    }
+  });
+}
 
 /**
  * Stream size out of the tier string ("1920×1080@60" → {w:1920,h:1080}).
@@ -573,9 +621,20 @@ function SessionPageBody() {
     runtimeRef.current?.setMouse(mouse);
   }, [mouse]);
 
+  const sessionObserverRef = useRef(sessionObserver);
+  sessionObserverRef.current = sessionObserver;
+  const fallbackWaitAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => fallbackWaitAbortRef.current?.abort(), []);
+
   // The runtime has already closed WebTransport (control-api.md §Transport fallback, "Close first").
   // The launch's signaling token may have expired, so a fresh one is minted.
+  // Amendment 106 (transport-webtransport.md §Hello): while the session is still `assigned` or
+  // `starting` (e.g. a fresh build after a declined adoption), keep the WebRTC attach pending and
+  // proceed at `running` or abandon at `stopping` or a terminal state.
   const fallBackToWebRtc = async (reason: string, cause: string) => {
+    fallbackWaitAbortRef.current?.abort();
+    const waitAbort = new AbortController();
+    fallbackWaitAbortRef.current = waitAbort;
     setSwitching(true);
     // Capture went with the WebTransport connection: ask for it again once WebRTC is up.
     // `||`: a first reveal still owed keeps its "Click to play".
@@ -585,12 +644,24 @@ function SessionPageBody() {
     new TraceEventEmitter(sessionId ?? "", authToken ?? "").emitTransportFallback(reason);
     // Before the mint: a mint that hangs or fails must not hide why WebTransport gave up.
     setFallbackCause(cause);
+    const observer = sessionObserverRef.current;
+    if (observer) {
+      const verdict = await waitForFallbackAttachState(observer, waitAbort.signal);
+      if (waitAbort.signal.aborted) return;
+      if (verdict === "abandon") {
+        setSwitching(false);
+        void pollEndReason();
+        return;
+      }
+    }
     try {
       const { signaling } = await mintSignalingToken(authToken ?? "", sessionId ?? "");
+      if (waitAbort.signal.aborted) return;
       if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
       setFallbackReason(reason);
       setSignalCoords({ url: signaling.url, token: signaling.token, replacement: true, iceServers: signaling.ice_servers ?? [] });
     } catch (err) {
+      if (waitAbort.signal.aborted) return;
       setSwitching(false);
       noteFailure(unreachableFailure(err instanceof ApiError ? err.message : undefined));
       void pollEndReason();

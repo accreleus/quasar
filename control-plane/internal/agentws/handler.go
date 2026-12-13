@@ -937,6 +937,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	ac.terminalHomeCleanupV1 = caps.TerminalHomeCleanupV1
 	ac.parkedSessionsV1 = caps.ParkedSessionsV1
 	ac.adoptRestreamV1 = caps.AdoptRestreamV1
+	ac.adoptRestreamTransportV1 = caps.AdoptRestreamTransportV1
 	ac.sessionLifecycleV1 = caps.SessionLifecycleV1
 	ac.compatToolsV1 = caps.CompatToolsV1
 	if !caps.CompatToolsV1 {
@@ -1599,6 +1600,8 @@ type registerCaps struct {
 	CompatToolsV1         bool
 	RecoveryRelease       bool // config_policy_versions.recovery_release (amendment 51)
 	SessionLifecycleV1    bool
+	// AdoptRestreamTransportV1 is amendment 106's register capability.
+	AdoptRestreamTransportV1 bool
 }
 
 // handleRegister performs the register handshake and returns the resolved host
@@ -1764,8 +1767,9 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 	}
 	return result.HostID, result.RegisteredAt, reg.Images, identity.SourceCommit,
 		registerCaps{TerminalHomeCleanupV1: reg.TerminalHomeCleanupV1, ParkedSessionsV1: reg.ParkedSessionsV1, CompatToolsV1: reg.CompatToolsV1,
-			AdoptRestreamV1: reg.AdoptRestreamV1, SessionLifecycleV1: reg.SessionLifecycleV1,
-			RecoveryRelease: reg.ConfigPolicyVersions["recovery_release"] == 1},
+			AdoptRestreamV1: reg.AdoptRestreamV1, AdoptRestreamTransportV1: reg.AdoptRestreamTransportV1,
+			SessionLifecycleV1: reg.SessionLifecycleV1,
+			RecoveryRelease:    reg.ConfigPolicyVersions["recovery_release"] == 1},
 		policyTyped, acceptedGroups, connectionID, cleanupRegister, nil
 }
 
