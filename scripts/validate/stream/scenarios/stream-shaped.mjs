@@ -29,10 +29,14 @@ export const STATS_KEYS = [
   "playout_target_ms",
   "packets_lost",
   "wt_keyframe_requests",
+  "wt_audio_underruns",
+  "wt_audio_buffer_ms",
 ];
 
 // Cumulative counters summarised as deltas across each phase (pre / impaired / post).
-export const DELTA_KEYS = ["freeze_count", "packets_lost"];
+export const DELTA_KEYS = ["freeze_count", "packets_lost", "wt_audio_underruns"];
+// Per-second count gauges summarised as sums across each phase (pre / impaired / post).
+export const SUM_KEYS = ["wt_keyframe_requests"];
 // Per-window gauges/summaries summarised by median across each phase (pre / impaired / post).
 export const MEDIAN_KEYS = [
   "stage_assembly_mean_ms",
@@ -42,6 +46,7 @@ export const MEDIAN_KEYS = [
   "g2g_p50_ms",
   "present_beat_fraction",
   "present_interval_p95_ms",
+  "wt_audio_buffer_ms",
 ];
 
 /** Projects the manifest browser keys for `stream-shaped` from a `/stats` POST body. */
@@ -146,6 +151,8 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
         to_ms: finite(to) ? to : null,
         deltas: Object.fromEntries(DELTA_KEYS.map((k) => [k, null])),
         medians: Object.fromEntries(MEDIAN_KEYS.map((k) => [k, null])),
+        sums: Object.fromEntries(SUM_KEYS.map((k) => [k, null])),
+        rates: { wt_audio_underruns_per_min: null },
       };
       continue;
     }
@@ -180,7 +187,27 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
       }
       medians[k] = median(vals);
     }
-    out[phase] = { from_ms: from, to_ms: to, deltas, medians };
+    const sums = {};
+    for (const k of SUM_KEYS) {
+      let sum = 0;
+      let seen = false;
+      for (const pt of points) {
+        if (!inPhase(pt.ts)) continue;
+        if (Object.hasOwn(pt.metrics, k) && finite(pt.metrics[k])) {
+          sum += pt.metrics[k];
+          seen = true;
+        }
+      }
+      sums[k] = seen ? sum : null;
+    }
+    const durMs = to - from;
+    const rates = {
+      wt_audio_underruns_per_min:
+        deltas.wt_audio_underruns !== null && durMs > 0
+          ? (deltas.wt_audio_underruns * 60_000) / durMs
+          : null,
+    };
+    out[phase] = { from_ms: from, to_ms: to, deltas, medians, sums, rates };
   }
   return out;
 }

@@ -3251,3 +3251,115 @@ test("plans/reorder.json loads with reorder5/reorder10/reorder20 WT entries and 
   assert.equal(noFb.sc().status, "pass");
   assert.equal(noFb.sc().fallback_after_shape_s, null);
 });
+
+test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and stream-shaped records WT audio underruns/buffer and keyframe sums (#1286)", async () => {
+  const plan = loadPlan("keyed");
+  assert.equal(plan.name, "keyed");
+  assert.equal(plan.scenarios.length, 4);
+  assert.deepEqual(
+    plan.scenarios.map((e) => e.params),
+    ["m5", "m2", "tighten", "sh4"].map((shape) => ({
+      app: "Steam",
+      expect_marker: false,
+      transport: "webtransport",
+      codec: "h264",
+      profile: "1080p60",
+      hold_s: 255,
+      shape,
+      shape_at_s: 30,
+      shape_for_s: 195,
+    })),
+  );
+  for (const e of plan.scenarios) {
+    assert.equal(e.scenario, "stream-shaped");
+    assert.equal(checkShaped(e.params), null);
+    assert.deepEqual(shapedHooks(e.params), [`shape:${e.params.shape}`]);
+  }
+
+  // Run stream-shaped with WT audio metrics (cumulative underruns, 1s min buffer, 1s sum keyframe requests).
+  const hooksDir = mkHooks("", ["shape-m5"]);
+  const holdS = 60;
+  const shapeAtS = 15;
+  const shapeForS = 30;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => ({
+    t_start_ms: T0 + i * 1000,
+    t_end_ms: T0 + (i + 1) * 1000,
+    n: 60,
+    decoded: 0,
+    missing_indices: 0,
+    no_image: 0,
+    offset_ms: 0,
+    offset_unknown: false,
+  }));
+  const w = world({
+    wins: shapedWins,
+    session: { transport: "webtransport" },
+    onPlay: (worldState) => {
+      const samples = [];
+      let underruns = 0;
+      for (let i = 0; i < holdS; i++) {
+        const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+        if (inImp && (i === shapeAtS + 5 || i === shapeAtS + 15 || i === shapeAtS + 25)) underruns += 2;
+        samples.push({
+          ts_unix_ms: T0 + i * 1000 + 500,
+          metrics: {
+            present_interval_sd_ms: 1.5,
+            present_interval_p95_ms: 17.0,
+            is_hidden: 0,
+            freeze_count: 0,
+            wt_audio_underruns: underruns,
+            wt_audio_buffer_ms: inImp ? 22.0 : 48.0,
+            wt_keyframe_requests: inImp && (i === shapeAtS + 1 || i === shapeAtS + 10) ? 2 : 0,
+          },
+        });
+      }
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples }),
+      });
+    },
+  });
+  const entry = {
+    scenario: "stream-shaped",
+    params: {
+      expect_marker: false,
+      transport: "webtransport",
+      codec: "h264",
+      profile: "1080p60",
+      hold_s: holdS,
+      shape: "m5",
+      shape_at_s: shapeAtS,
+      shape_for_s: shapeForS,
+    },
+  };
+  const r = await runReal(w, entry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  const sc = r.sc();
+  assert.equal(sc.status, "pass");
+  assert.equal(sc.windows.pre.deltas.wt_audio_underruns, 0);
+  assert.equal(sc.windows.pre.rates.wt_audio_underruns_per_min, 0);
+  assert.equal(sc.windows.pre.medians.wt_audio_buffer_ms, 48);
+  assert.equal(sc.windows.pre.sums.wt_keyframe_requests, 0);
+  assert.equal(sc.windows.impaired.deltas.wt_audio_underruns, 6);
+  // 6 underruns over a 30 s impaired window = 12 / min.
+  assert.equal(sc.windows.impaired.rates.wt_audio_underruns_per_min, 12);
+  assert.equal(sc.windows.impaired.medians.wt_audio_buffer_ms, 22);
+  assert.equal(sc.windows.impaired.sums.wt_keyframe_requests, 4);
+  assert.equal(sc.windows.post.deltas.wt_audio_underruns, 0);
+  assert.equal(sc.windows.post.medians.wt_audio_buffer_ms, 48);
+  assert.equal(sc.windows.post.sums.wt_keyframe_requests, 0);
+
+  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
+  for (const k of ["wt_audio_underruns", "wt_audio_buffer_ms", "wt_keyframe_requests"]) {
+    assert.ok(metricKeys.has(k), `metrics.jsonl missing ${k}`);
+  }
+
+  // Absent WT audio/keyframe fields stay null, never 0.
+  const empty = summarizeWindows({});
+  assert.equal(empty.impaired.deltas.wt_audio_underruns, null);
+  assert.equal(empty.impaired.rates.wt_audio_underruns_per_min, null);
+  assert.equal(empty.impaired.medians.wt_audio_buffer_ms, null);
+  assert.equal(empty.impaired.sums.wt_keyframe_requests, null);
+});
