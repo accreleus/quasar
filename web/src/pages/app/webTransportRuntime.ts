@@ -23,7 +23,7 @@ import { oldSharpenPreference } from "../../webtransport/transportSwitch";
 import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../pyrowave/stage";
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
-import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
+import { PING_MS, SECOND_MIN_GAP_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
 import type { Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
@@ -200,12 +200,14 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   /** When this connection first showed a picture; null until it has. */
   let shownAt: number | null = null;
   /** Keyframe requests sent since the last `second`, picture height tracking for the collapse leg,
-   *  and the last REORDER_WINDOW_S seconds: what the reorder rule saw in each, null where it did not hold. */
+   *  and damaged seconds within the last REORDER_WINDOW_S (expired by elapsed time, not callback count). */
   let keyAsks = 0;
   let launchHeight: number | null = cfg.launchHeight && cfg.launchHeight > 0 ? cfg.launchHeight : null;
   let lastHeight: number | null = null;
   let pictureShrank = false;
-  let reorderSeconds: (string | null)[] = [];
+  let reorderDamage: { at: number; note: string }[] = [];
+  /** When the reorder rule last judged an elapsed one-second window; null before the first on this connection. */
+  let lastReorderJudgeAt: number | null = null;
   /** When the last second with enough fills to judge found reordering severe; null since one did not. */
   let severeAt: number | null = null;
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
@@ -526,28 +528,33 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
 
   /** #1330, #1446, #1759: Chrome discards the datagrams a reordering path delivers late, so there
    *  frames are lost for good. The view leaves WebTransport, without the reconnect (the same path
-   *  loses the same way), when REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds count as
-   *  damaged while reordering is severe. A second counts when reordering is severe and either leg
-   *  holds:
-   *  - Keyframe leg: a frame was given up and a keyframe was asked for in that second (loss NACK or
-   *    FEC repaired asks for none).
-   *  - Collapse leg: the decoded picture got smaller in that second or is at or under half the
-   *    launch height (at 360p a frame is a datagram or two, so keyframe asks stop accruing even
-   *    while the ladder sits collapsed).
-   *  Severe is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget)
-   *  late by REORDER_SEVERE_MS or more at the 99th percentile. A second with too few fills to judge,
-   *  as when Chrome discards most late datagrams, takes the last verdict from enough fills if that
-   *  is under REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a
-   *  path never seen reordering (plain loss) or seen reordering mildly never counts. Not before this
-   *  connection has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the
-   *  same second, between two calls. */
+   *  loses the same way), when REORDER_DAMAGE_S damaged seconds accumulate within REORDER_WINDOW_S
+   *  of elapsed time. A second counts when either leg holds:
+   *  - Keyframe leg: reordering is severe (this second's uncapped p99 lateness >= REORDER_SEVERE_MS,
+   *    or the last verdict from enough fills was severe and is under REORDER_WINDOW_S old when this
+   *    second has too few fills to judge) and a frame was given up and a keyframe was asked for in
+   *    that second (loss NACK or FEC repaired asks for none).
+   *  - Collapse leg: THIS second has current severe reorder evidence (p99 >= REORDER_SEVERE_MS; a
+   *    null p99 from clean in-order delivery never carries forward a prior severe verdict) and the
+   *    decoded picture got smaller in that second or is at or under half the launch height (at 360p
+   *    a frame is a datagram or two, so keyframe asks stop accruing even while the ladder sits
+   *    collapsed).
+   *  Each elapsed one-second window is judged at most once so queued Worker ticks after a
+   *  main-thread stall cannot count one rolling window multiple times, and damage expires by
+   *  elapsed time rather than callback count. Not before this connection has shown a picture for
+   *  MEDIA_SILENCE_MS, nor in a hidden tab. */
   function judgeReordering(late: Lateness): void {
+    const now = performance.now();
+    // Queued Worker ticks after a main-thread stall arrive milliseconds apart and read the same
+    // rolling lateness window: count each elapsed one-second window at most once (#1446).
+    if (lastReorderJudgeAt !== null && now - lastReorderJudgeAt < SECOND_MIN_GAP_MS) return;
+    lastReorderJudgeAt = now;
     const asks = keyAsks;
     keyAsks = 0;
     const shrank = pictureShrank;
     pictureShrank = false;
-    const now = performance.now();
-    if (late.p99Ms !== null) severeAt = late.p99Ms >= REORDER_SEVERE_MS ? now : null;
+    const currentSevere = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
+    if (late.p99Ms !== null) severeAt = currentSevere ? now : null;
     const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
     const collapsed =
       shrank || (lastHeight !== null && launchHeight !== null && lastHeight * 2 <= launchHeight);
@@ -555,14 +562,18 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       shownAt !== null &&
       now - shownAt >= MEDIA_SILENCE_MS &&
       document.visibilityState === "visible" &&
-      severe &&
-      (asks > 0 || collapsed);
-    const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
-    const detail = `${asks} kf${collapsed && lastHeight !== null ? ` ${lastHeight}p` : ""}`;
-    reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${detail}` : null].slice(-REORDER_WINDOW_S);
-    const damaged = reorderSeconds.filter((d) => d !== null);
+      ((severe && asks > 0) || (currentSevere && collapsed));
+    const cutoff = now - REORDER_WINDOW_S * 1000;
+    reorderDamage = reorderDamage.filter((d) => d.at > cutoff);
+    if (counts) {
+      const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
+      const detail = `${asks} kf${currentSevere && collapsed && lastHeight !== null ? ` ${lastHeight}p` : ""}`;
+      reorderDamage.push({ at: now, note: `${late.samples} late p99 ${p99} ms ${detail}` });
+    }
     // The per-second numbers go into the cause, which fail() logs once.
-    if (damaged.length >= REORDER_DAMAGE_S) fail("stream_lost", false, undefined, `reorder: ${damaged.join(", ")}`);
+    if (reorderDamage.length >= REORDER_DAMAGE_S) {
+      fail("stream_lost", false, undefined, `reorder: ${reorderDamage.map((d) => d.note).join(", ")}`);
+    }
   }
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before
@@ -718,7 +729,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     keyAsks = 0;
     lastHeight = null;
     pictureShrank = false;
-    reorderSeconds = [];
+    reorderDamage = [];
+    lastReorderJudgeAt = null;
     severeAt = null;
     startInput(t);
     if (timer === null) {

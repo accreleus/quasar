@@ -8651,14 +8651,16 @@ const REORDER_MIN_SAMPLES: usize = 8;
 /// The second the client's reorder fallback fires, from `from` on: the browser's rule
 /// (`webTransportRuntime.ts judgeReordering`) on the fills that reached the page (`Horizon::fills`),
 /// its keyframe requests, and the ladder's picture height (`Sim::rungs`), judged once a second.
-/// A second counts when reordering is severe and either leg holds:
-/// - Keyframe leg: a frame was given up and a keyframe was asked for in that second.
-/// - Collapse leg: the decoded picture got smaller in that second or is at or under half the
-///   launch height.
+/// A second counts when either leg holds:
+/// - Keyframe leg: a frame was given up and a keyframe was asked for in that second while
+///   reordering is severe (this second's fills are at least `REORDER_SEVERE_MS` late at the 99th
+///   percentile, or too few to judge with the last verdict severe and under 10 s old).
+/// - Collapse leg: THIS second has current severe reorder evidence (`n >= REORDER_MIN_SAMPLES` and
+///   p99 >= `REORDER_SEVERE_MS`; a sparse/clean second never carries forward a prior severe
+///   verdict) and the decoded picture got smaller in that second or is at or under half the launch
+///   height.
 ///
-/// Reordering is severe when the second's fills are at least `REORDER_SEVERE_MS` late at the 99th
-/// percentile, or too few to judge with the last verdict severe and under 10 s old. It fires at 3
-/// counted seconds of the last 10.
+/// It fires at 3 counted seconds of the last 10.
 fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
     let fills = &s.horizon.as_ref()?.fills;
     let heights: Vec<i32> = crate::session::rungs::available_rungs(1920, 1080)
@@ -8680,13 +8682,15 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
         late.clone()
             .for_each(|f| buckets[(f.1 / 5_000).min(29) as usize] += 1);
         let n = late.count();
+        let mut current_severe = false;
         if n >= REORDER_MIN_SAMPLES {
             let (mut want, mut b) = (((n * 99).div_ceil(100)) as isize, 0);
             while want - buckets[b] as isize > 0 {
                 want -= buckets[b] as isize;
                 b += 1;
             }
-            severe_at = (b as u64 * 5 >= REORDER_SEVERE_MS).then_some(k);
+            current_severe = b as u64 * 5 >= REORDER_SEVERE_MS;
+            severe_at = current_severe.then_some(k);
         }
         let severe = severe_at.is_some_and(|at| k - at <= 10);
         let asked = s
@@ -8702,7 +8706,7 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
             || height_at(k as f64)
                 .zip(launch_h)
                 .is_some_and(|(h, l)| h * 2 <= l);
-        counted.push_back(severe && (asked || collapsed));
+        counted.push_back((severe && asked) || (current_severe && collapsed));
         if counted.len() > 10 {
             counted.pop_front();
         }
@@ -8872,13 +8876,80 @@ fn a_capped_link_that_reorders_still_steps_down() {
         let mean = setpoints.iter().sum::<f64>() / setpoints.len() as f64;
         let fb = reorder_fallback_at(&s, 30.0).map(|t| t - 30.0);
         eprintln!("  setpoint 90-210 s: mean {mean:.0}, fallback after {fb:?} s");
-        (under, mean)
+        (under, mean, fb)
     };
-    let (_, clean) = run(0);
-    let (under, mean) = run(10);
+    let (_, clean, fb_clean) = run(0);
+    let (under, mean, fb_reord) = run(10);
     assert!(
         under > 150.0 && mean <= 1.1 * clean,
         "reordering: {under:.1} s under 1080p, setpoint mean {mean:.0} against {clean:.0}"
+    );
+    assert!(
+        fb_clean.is_none(),
+        "capped link without reordering must never fall back: {fb_clean:?}"
+    );
+    assert!(
+        fb_reord.is_some_and(|t| t <= 15.0),
+        "capped link with 10 ms reordering should fall back within 15 s: {fb_reord:?}"
+    );
+}
+
+/// #1446 r2 must 1: one severe reordering second while collapsed at or under half launch height,
+/// followed by clean in-order seconds (no fills -> p99 None), must not carry the stale severe
+/// verdict forward and trigger a collapse-only fallback.
+#[test]
+fn a_severe_second_followed_by_clean_in_order_collapse_never_falls_back() {
+    let mut s = Sim::lab_hw(true);
+    as_lab(&mut s, 0, false);
+    s.run(30.0);
+    // Cap to 1500 kbit/s with no reordering so the ladder legitimately steps down to <= 540p.
+    s.cap_kbps = 1500.0;
+    s.queue_bytes = 1_250_000.0;
+    (s.tokens, s.tokens_at) = (15_000.0, s.t);
+    s.run(30.0);
+    let heights: Vec<i32> = crate::session::rungs::available_rungs(1920, 1080)
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let cur_h = s
+        .rungs
+        .last()
+        .and_then(|&(_, r)| heights.get(r).copied())
+        .expect("ladder rung recorded");
+    assert!(
+        cur_h * 2 <= 1080,
+        "expected ladder <= 540p under 1500 kbit/s cap before reorder spike, got {cur_h}p"
+    );
+    // Inject 1 s of severe reordering (20 ms spread) then return to completely in-order delivery.
+    let span = 40_000;
+    s.reorder_us = Box::new(move |seq| netem_us(seq, 0, span));
+    s.hold_us = span + 5_000;
+    s.run(1.0);
+    s.reorder_us = Box::new(|_| 0);
+    s.hold_us = 0;
+    s.run(15.0);
+    // Strip keyframe asks to exercise the collapse-only leg in isolation.
+    s.client_asks.clear();
+    // Confirm the 1 s spike actually produced severe fills (>= REORDER_MIN_SAMPLES, p99 >= 15 ms).
+    let spike_fills: Vec<u64> = s
+        .horizon
+        .as_ref()
+        .expect("horizon enabled")
+        .fills
+        .iter()
+        .filter(|f| f.0 > 60_000_000 && f.0 <= 61_000_000)
+        .map(|f| f.1)
+        .collect();
+    assert!(
+        spike_fills.len() >= REORDER_MIN_SAMPLES
+            && spike_fills.iter().any(|&us| us >= REORDER_SEVERE_MS * 1000),
+        "expected severe fills during the 1 s spike, got {} fills",
+        spike_fills.len()
+    );
+    assert_eq!(
+        reorder_fallback_at(&s, 30.0),
+        None,
+        "stale severe verdict must not trigger collapse-only fallback on subsequent in-order seconds"
     );
 }
 

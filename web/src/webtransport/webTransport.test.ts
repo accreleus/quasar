@@ -11,7 +11,7 @@ import {
 import type { InputMsg } from "../input/inputSender";
 import type { Presenter } from "./presenter";
 import { TransportError, type MediaSink, type MediaTransport, type TransportEnd } from "./transport";
-import { createWebTransportRuntime as createRuntime, MEDIA_SILENCE_MS, type WebTransportRuntimeDeps } from "../pages/app/webTransportRuntime";
+import { createWebTransportRuntime as createRuntime, MEDIA_SILENCE_MS, REORDER_WINDOW_S, type WebTransportRuntimeDeps } from "../pages/app/webTransportRuntime";
 import type { BenchDeps } from "../bench/benchController";
 import { ApiError } from "../api/client";
 import { getSession, mintTransportToken } from "../api/library";
@@ -1601,6 +1601,188 @@ describe("createWebTransportRuntime fallback", () => {
       expect(await streamFor(s, 10_000, { swap: false, lose: false, configId: 3 }, from)).toBeGreaterThanOrEqual(10_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
+    });
+
+    it("never falls back on collapse when one severe second is followed by clean in-order seconds at half height (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      // Startup grace passes at 1080p.
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // Step to 540p (half launch height) and inject one severe second with zero keyframe asks.
+      s.agent.last.control(helloAck(1, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 1_000, { swap: 20, lose: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      // Reordering ends: 10 s of completely in-order delivery (p99 === null) while still at 540p.
+      expect(await streamFor(s, 10_000, { swap: false, lose: false, configId: 1 }, from)).toBeGreaterThanOrEqual(10_000);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("counts a burst of queued worker ticks 2 ms apart as at most one damaged second (#1446)", async () => {
+      vi.useFakeTimers();
+      let secondTick: () => void = () => {};
+      let feedbackTick: () => void = () => {};
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const s = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            ticker: (ms, onTick) => {
+              if (ms === 1_000) secondTick = onTick;
+              else if (ms === 50) feedbackTick = onTick;
+              return () => {};
+            },
+          }),
+      });
+      const from = { seq: 0, pkt: { n: 0 } };
+      s.rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      agent.last.control({ type: "pong", id: 1, tc: performance.now() - 20, ts: 0, tw: 0 });
+      // Drive startup grace cleanly at 1080p, advancing feedback and second ticks manually.
+      for (let sec = 0; sec < 6; sec++) {
+        for (let k = 0; k < 31; k++) {
+          const d = packetize({ configId: 0, frameSeq: from.seq & 0xffff, keyframe: from.seq % 30 === 0, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          agent.last.datagrams(d);
+          await vi.advanceTimersByTimeAsync(33);
+          feedbackTick();
+        }
+        secondTick();
+      }
+      // Step down to 540p and produce 1 s (~1023 ms) of severe reordering (p99 = 20 ms) in the rolling window.
+      agent.last.control(helloAck(1, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      for (let k = 0; k < 31; k++) {
+        const d0 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: k === 0, data: bytes(10, from.seq) }, from.pkt);
+        from.seq++;
+        const d1 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+        from.seq++;
+        agent.last.datagrams(d1);
+        await vi.advanceTimersByTimeAsync(20);
+        agent.last.datagrams(d0);
+        await vi.advanceTimersByTimeAsync(13);
+        feedbackTick();
+      }
+      // Simulate a main-thread stall releasing 3 queued Worker ticks 2 ms apart on the same window.
+      const pingsBefore = agent.sent("ping").length;
+      secondTick();
+      await vi.advanceTimersByTimeAsync(2);
+      secondTick();
+      await vi.advanceTimersByTimeAsync(2);
+      secondTick();
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(agent.sent("ping")).toHaveLength(pingsBefore + 1);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+
+      // Two more genuine elapsed one-second windows with severe reordering reach 3 and fall back.
+      for (let extra = 0; extra < 2; extra++) {
+        for (let k = 0; k < 31; k++) {
+          const d0 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          const d1 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          agent.last.datagrams(d1);
+          await vi.advanceTimersByTimeAsync(20);
+          agent.last.datagrams(d0);
+          await vi.advanceTimersByTimeAsync(13);
+        }
+        secondTick();
+      }
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("coalesces burst sink.second callbacks and expires reorder damage by elapsed time (#1446)", async () => {
+      vi.useFakeTimers();
+      let sink!: MediaSink;
+      const callbacks = { onDisconnectSuspected: vi.fn(), onSessionTakenOver: vi.fn(), onTransportFailed: vi.fn(), onFallback: vi.fn() };
+      const fake: MediaTransport = {
+        connect: async (s) => void (sink = s),
+        requestKeyframe: () => {},
+        sendMic: () => false,
+        codecFallback: () => {},
+        input: { reliable: () => {}, datagram: () => false },
+        close: () => {},
+      };
+      const rt = createWebTransportRuntime({
+        sessionId: "s1",
+        authToken: "auth",
+        coords: COORDS,
+        canvas: document.createElement("canvas"),
+        launchHeight: 1080,
+        callbacks,
+        deps: {
+          createTransport: () => fake,
+          createPresenter: async () => ({ present: (f) => (f.close(), true), destroy: () => {} }),
+          decoder: {
+            createDecoder: (init) => new FakeDecoder(init) as unknown as VideoDecoder,
+            isConfigSupported: async (c) => ({ supported: true, config: c }),
+          },
+          createTracer: () => ({ start() {}, stop() {}, emitBenchWindow() {} }),
+          telemetry: { fetch: async () => new Response("{}") },
+        },
+      });
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(sink).toBeDefined();
+      let frameSeq = 0;
+      const pushUnit = (configId: number, keyframe: boolean) => {
+        sink.videoDatagram?.();
+        sink.unit({ configId, frameSeq: frameSeq++, keyframe, ts90k: frameSeq * 1500, captureUs: frameSeq * 16_667, data: bytes(10, frameSeq) });
+      };
+      sink.config({ configId: 0, codec: "h264", description: avcC(), width: 1920, height: 1080, fps: 60 });
+      await vi.advanceTimersByTimeAsync(0);
+      for (let sec = 0; sec < 6; sec++) {
+        pushUnit(0, sec === 0);
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      // Step to 540p (half launch height) and present one frame.
+      sink.config({ configId: 1, codec: "h264", description: avcC(), width: 960, height: 540, fps: 60 });
+      await vi.advanceTimersByTimeAsync(0);
+      pushUnit(1, true);
+      await vi.advanceTimersByTimeAsync(20);
+
+      // Burst of 3 callbacks 2 ms apart counts as 1 damaged second, not 3.
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(2);
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(2);
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+
+      // A second genuine damaged window 1 s later reaches 2 (still under 3).
+      await vi.advanceTimersByTimeAsync(1_000);
+      pushUnit(1, false);
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+
+      // After REORDER_WINDOW_S of elapsed time with NO sink.second callbacks (while video keeps
+      // arriving so media_silent does not fire), the prior 2 damaged seconds expire by elapsed time.
+      for (let sec = 0; sec < REORDER_WINDOW_S + 1; sec++) {
+        await vi.advanceTimersByTimeAsync(1_000);
+        pushUnit(1, false);
+      }
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+
+      // Two more genuine seconds (3 total in the fresh window) now trigger fallback.
+      await vi.advanceTimersByTimeAsync(1_000);
+      pushUnit(1, false);
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      pushUnit(1, false);
+      sink.second?.({ samples: 20, p99Ms: 20 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      rt.destroy();
     });
 
     it("never on Wi-Fi's few-ms swaps beside interference bursts that lose frames (#1446)", async () => {
