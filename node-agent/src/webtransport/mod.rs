@@ -35,8 +35,8 @@ pub(crate) use audio::Audio;
 pub use cert::CertReport;
 use cert::{Cert, CertSet};
 pub use media::PyroWaveGrant;
-use media::{Attached, Gone, Out, Refused};
-pub(crate) use media::{Media, WebRtcSide};
+use media::{Attached, Gone, Out};
+pub(crate) use media::{Media, Refused, WebRtcSide};
 
 const WT_PROTO: u32 = 1;
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
@@ -699,8 +699,9 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> Option<Self> {
-        let media = Media::new(encoder, input, Audio::new(audio), rate);
+        let media = Media::new(encoder, input, Audio::new(audio), rate, ownership);
         if !registry.set_media(session_id, media.clone()) {
             return None;
         }
@@ -725,7 +726,8 @@ impl Tap {
         audio::Plan::for_session(cfg)
     }
 
-    /// A client is attached and being sent video: the session's idle reap counts it.
+    /// A client is attached and being sent video.
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.media.attached()
     }

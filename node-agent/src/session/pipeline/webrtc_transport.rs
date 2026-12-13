@@ -219,6 +219,12 @@ impl VideoTransport {
         let _ = self.webrtc.set_state(gst::State::Null);
     }
 
+    /// The host sends this transport the stream: the tail opened for its peer and no
+    /// WebTransport client has taken the session from it. Routing state, not frames.
+    pub(crate) fn sending(&self) -> bool {
+        self.gate.lock().unwrap().is_none() && self.muted.lock().unwrap().is_none()
+    }
+
     /// Tear the transport down under a live encode chain. The caller holds RTP at `tail`.
     fn retire(&self, tail: &gst::Pad, pipeline: &gst::Pipeline) {
         self.retired.store(true, Ordering::SeqCst);
@@ -258,6 +264,7 @@ impl WebRtcSlot {
             session_id,
             observe,
             pyrowave_feed: _,
+            ownership: _,
         } = session;
         let codec = cfg.stream.codec;
         let pay = build_video_payloader(codec, cfg.rtp_mtu)?;

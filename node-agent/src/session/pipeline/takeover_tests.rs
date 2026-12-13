@@ -19,6 +19,7 @@ use super::{
     build_source_pipeline, resolve_effective_encoder, EncodePipeline, OutTx,
 };
 use crate::session::metrics::SessionMetrics;
+use crate::session::owner::{Owner, PEER_REJOIN_GRACE};
 use crate::session::runner::{DiagnosticEventTx, SessionEvent, SessionTransports};
 use crate::session::signaling::{PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED};
 use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
@@ -164,6 +165,7 @@ impl Host {
             trace,
             format!("takeover-{tag}"),
             &resolved.factory,
+            Arc::default(),
         )
         .expect("encode pipeline");
 
@@ -467,6 +469,7 @@ impl PeerPc {
                 gstreamer_webrtc::WebRTCSDPType::Offer,
                 Some(self.tx.clone()),
                 self.id,
+                None,
                 None,
                 None,
             )
@@ -825,7 +828,7 @@ fn threads() -> usize {
 }
 
 /// `pc.close()` in a browser: an SCTP ABORT, then the peer connections go — what a page does
-/// on a reload (amendment 92: `runner::PeerRejoinGrace` holds the session for the rejoin).
+/// on a reload (amendment 92: `owner::Owned::grace` holds the session for the rejoin).
 fn close_as_a_browser(session: &mut Session, peer: &mut Peer) {
     let sent = peer.video.abort_sctp();
     let left = session.pump(peer, Duration::from_secs(2), |_, _| {
@@ -3251,6 +3254,182 @@ fn an_abandoned_takeover_is_reaped_when_idle() {
     );
 }
 
+/// A peer that vanishes leaves the host's ICE `connected` until consent lapses, 30 s later
+/// (measured on 1.28.8, no `disconnected` in between). True once `host`'s video transport
+/// reads `failed`.
+fn video_ice_fails(host: &Host) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let failed = || {
+        host.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state")
+            == gstreamer_webrtc::WebRTCICEConnectionState::Failed
+    };
+    while !failed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    failed()
+}
+
+/// #1781: a transport whose ICE failed after the runner last read it, and that a takeover
+/// retires before the next read, still starts the failure-held deadline.
+#[test]
+fn a_failure_is_read_from_the_transport_a_takeover_retires() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("retire-failed");
+    let a = first_attach(&mut host);
+    a.stop();
+    assert!(video_ice_fails(&host), "the host's ICE never failed");
+    assert_eq!(
+        host.transports.failure_since(),
+        None,
+        "nothing has read it yet"
+    );
+
+    for pc in [PcId::Video, PcId::Audio] {
+        let sdp = with_other_ice(&last_answer(&host, pc));
+        host.inbound(SignalMsg::Answer { sdp, pc: Some(pc) });
+    }
+
+    assert_eq!(host.replaced, [PcId::Video, PcId::Audio]);
+    assert!(
+        host.transports.failure_since().is_some(),
+        "the retired transport's failure was lost with it"
+    );
+}
+
+/// #1781 Must 2: the video m-line is read from the description webrtcbin holds. A duplicate
+/// answer keeping video never reaches webrtcbin (the transport is `stable`), so a peer that
+/// refused video, connected over the bundled data channel, still holds the deadline.
+#[test]
+fn a_duplicate_answer_keeping_video_leaves_the_deadline_armed() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("dup-refused");
+    let a = first_attach(&mut host);
+    a.stop();
+    assert!(video_ice_fails(&host), "the host's ICE never failed");
+    host.transports.note_failures();
+    assert!(host.transports.failure_since().is_some(), "not armed");
+
+    // A second page takes over, refusing video; ICE and DTLS come up for its data channel.
+    host.munge_answer = Some(|a: String| {
+        if a.contains("m=video") {
+            video_inactive(&a)
+        } else {
+            a
+        }
+    });
+    request_offers(&mut host);
+    let mut b = Peer::new();
+    let connected = |h: &Host| {
+        let webrtc = &h.transports.video.webrtc;
+        webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+            == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+    };
+    let up = pump(&mut host, &mut b, Duration::from_secs(20), |h, _| {
+        connected(h)
+    });
+    assert!(up, "the refusing peer never connected: {}", describe(&b));
+    assert_eq!(host.replaced.first(), Some(&PcId::Video));
+    // Past the keyframe that opens the tail to it.
+    pump(&mut host, &mut b, Duration::from_secs(2), |_, _| false);
+    host.transports.note_failures();
+    assert!(
+        host.transports.failure_since().is_some(),
+        "no video route yet"
+    );
+
+    host.munge_answer = None;
+    let duplicate = last_answer(&host, PcId::Video).replacen("a=inactive", "a=recvonly", 1);
+    assert_eq!(
+        host.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCSignalingState>("signaling-state"),
+        gstreamer_webrtc::WebRTCSignalingState::Stable,
+        "the duplicate-answer gate drops it"
+    );
+    host.inbound(SignalMsg::Answer {
+        sdp: duplicate,
+        pc: Some(PcId::Video),
+    });
+    pump(&mut host, &mut b, Duration::from_secs(1), |_, _| false);
+    host.transports.note_failures();
+    assert!(
+        host.transports.failure_since().is_some(),
+        "an answer webrtcbin never took ended the deadline"
+    );
+}
+
+/// #1781 through the runner: the peer vanishes, its video transport's ICE fails and is
+/// logged once, and the session ends a window after the failure although a takeover
+/// replaced the transport since.
+#[test]
+fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let window = Duration::from_secs(10);
+    let mut session = Session::start("ice-failed", window);
+    let mut a = Peer::new();
+    let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
+    assert!(up, "the first peer never streamed: {}", describe(&a));
+    let said = || {
+        crate::test_log::warnings()
+            .iter()
+            .filter(|l| l.contains("transport-ice-failed") && l.contains("video PC"))
+            .count()
+    };
+    let before = said();
+    a.stop();
+    // Nobody answers the takeover's new transports.
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let failed = session.pump(&mut nobody, Duration::from_secs(45), |_, _| said() > before);
+    assert!(failed, "the runner never logged the failure");
+    let failed_at = Instant::now();
+    session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
+    for pc in [PcId::Video, PcId::Audio] {
+        let sdp = with_other_ice(session.answers[pc as usize].as_ref().unwrap());
+        let _ = session
+            .to_host
+            .send(SignalMsg::Answer { sdp, pc: Some(pc) });
+    }
+
+    let reaped = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::StoppingFor("idle_timeout")))
+    });
+    let after = failed_at.elapsed();
+    assert!(reaped, "the session was not reaped: {:?}", session.ended);
+    assert_eq!(
+        session.offers[PcId::Video as usize],
+        2,
+        "the takeover's transport offered"
+    );
+    // The takeover 4 s after the failure would have given its transport a window of its own.
+    // The lower bound allows the runner's 100 ms tick and this pump's polling.
+    assert!(
+        after + Duration::from_millis(500) >= window && after < window + Duration::from_secs(2),
+        "reaped {after:?} after the failure"
+    );
+    assert_eq!(said(), before + 1, "the failure is logged once");
+    let ended = session.ends_within(Duration::from_secs(15));
+    assert!(
+        matches!(&ended, Some(SessionEvent::Failed(reason)) if reason.starts_with("idle:")),
+        "{ended:?}"
+    );
+}
+
 /// The session's first transport, never answered by anyone: a stop ends it on `develop`
 /// too, and still does.
 #[test]
@@ -3565,6 +3744,259 @@ fn a_webtransport_takeover_inside_the_peer_rejoin_grace_keeps_the_session() {
     assert!(
         matches!(ended, Some(SessionEvent::Stopped { .. })),
         "the session did not stop: {ended:?}"
+    );
+}
+
+/// #1781 Must 3 through the runner: the peer vanishes and its ICE failure (which also ends
+/// its hold on the media) starts the deadline; a WebTransport client then attaches and
+/// leaves between two ticks. It took the media, so the deadline ends and the window runs
+/// from its leaving.
+#[test]
+fn a_webtransport_client_between_ticks_ends_a_failure_held_deadline() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let registry = webtransport_registry("wt-failed");
+    let window = Duration::from_secs(10);
+    let mut session = Session::start_with("wt-failed", window, |cfg| {
+        cfg.webtransport = true;
+    });
+    let mut a = Peer::new();
+    assert!(
+        session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)),
+        "the first peer never streamed: {}",
+        describe(&a)
+    );
+    let media = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(media) = registry.media_of(&session.id) {
+                break media;
+            }
+            assert!(Instant::now() < deadline, "the tap never registered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let said = || {
+        crate::test_log::warnings()
+            .iter()
+            .filter(|l| l.contains("transport-ice-failed") && l.contains("video PC"))
+            .count()
+    };
+    let before = said();
+    a.stop();
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let failed = session.pump(&mut nobody, Duration::from_secs(45), |_, _| said() > before);
+    assert!(failed, "the runner never logged the failure");
+    session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
+
+    let client = media
+        .attach(false, Duration::ZERO)
+        .expect("the WebTransport hello is accepted");
+    media.detach(client.id);
+    let left = Instant::now();
+
+    let reaped = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::StoppingFor("idle_timeout")))
+    });
+    let after = left.elapsed();
+    assert!(reaped, "the session was not reaped: {:?}", session.ended);
+    // The failure's own deadline was 6 s after the client left.
+    assert!(
+        after + Duration::from_millis(500) >= window && after < window + Duration::from_secs(2),
+        "reaped {after:?} after the client left"
+    );
+    let ended = session.ends_within(Duration::from_secs(15));
+    assert!(
+        matches!(&ended, Some(SessionEvent::Failed(reason)) if reason.starts_with("idle:")),
+        "{ended:?}"
+    );
+}
+
+/// #1781 finding 1: only an answer webrtcbin applied makes its peer the session's owner. After
+/// an adoption nobody owns it; a duplicate the gate drops and an answer webrtcbin refuses
+/// leave it so, and the viewer's answer to the next offer takes it.
+#[test]
+fn an_answer_owns_the_session_only_once_webrtcbin_applied_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("owner-confirmed");
+    let mut a = first_attach(&mut host);
+    let video = host.transports.video.id;
+    assert_eq!(host.transports.owner(), Owner::WebRtc(video));
+    host.transports.adopted();
+    assert_eq!(host.transports.owner(), Owner::None);
+    let answer = last_answer(&host, PcId::Video);
+    host.inbound(SignalMsg::Answer {
+        sdp: answer.clone(),
+        pc: Some(PcId::Video),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(host.transports.owner(), Owner::None, "a dropped duplicate");
+
+    host.inbound(SignalMsg::RestartIce {
+        pc: Some(PcId::Video),
+    });
+    let webrtc = host.transports.video.webrtc.clone();
+    let offering = move || {
+        webrtc.property::<gstreamer_webrtc::WebRTCSignalingState>("signaling-state")
+            == gstreamer_webrtc::WebRTCSignalingState::HaveLocalOffer
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !offering() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(offering(), "no restart offer");
+    // One m-line short of the offer: webrtcbin refuses it, and it still names A.
+    let short = answer[..answer.rfind("m=").expect("two m-lines")].to_string();
+    host.inbound(SignalMsg::Answer {
+        sdp: short,
+        pc: Some(PcId::Video),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(offering(), "webrtcbin took the short answer");
+    assert_eq!(host.transports.owner(), Owner::None, "a refused answer");
+
+    let owned = pump(&mut host, &mut a, Duration::from_secs(10), |h, _| {
+        h.transports.owner() == Owner::WebRtc(video)
+    });
+    assert!(
+        owned,
+        "the viewer's applied answer did not take the session"
+    );
+}
+
+/// #1781 finding 2: a `hello` and the grace's expiry are ordered under the owner lock. One
+/// accepted before the runner checks the expiry ends the grace; one after it decided is
+/// refused.
+#[test]
+fn a_hello_and_the_grace_expiry_are_ordered_under_the_owner_lock() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (host, media, _wt) = start_webtransport("hello-expiry");
+    let lapsed = Instant::now()
+        .checked_sub(PEER_REJOIN_GRACE)
+        .expect("monotonic clock past the grace");
+    host.transports.ownership.lock().grace = Some(lapsed);
+    let client = media
+        .attach(false, Duration::ZERO)
+        .expect("a hello before the expiry check is accepted");
+    assert!(
+        !host.transports.ownership.lock().grace_ends(Instant::now()),
+        "the expiry ended a session its client had taken"
+    );
+    media.detach(client.id);
+
+    host.transports.ownership.lock().grace = Some(lapsed);
+    assert!(host.transports.ownership.lock().grace_ends(Instant::now()));
+    assert!(
+        matches!(
+            media.attach(false, Duration::ZERO),
+            Err(crate::webtransport::Refused::Ended)
+        ),
+        "a hello after the expiry was decided"
+    );
+}
+
+/// #1781 finding 2: a `hello` inside the grace ends it at its acceptance, whoever owns the
+/// session after it: here a WebRTC peer that takes it before the runner's next tick.
+#[test]
+fn a_hello_ends_the_grace_though_a_webrtc_peer_takes_the_session_after_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, media, _wt) = start_webtransport("hello-then-webrtc");
+    let _a = first_attach(&mut host);
+    let launch = host.transports.video.id;
+    // A's data channel ended.
+    host.transports.ownership.lock().grace = Some(Instant::now());
+    let _client = media
+        .attach(false, Duration::ZERO)
+        .expect("the hello is accepted");
+    assert_eq!(
+        host.transports.ownership.lock().grace,
+        None,
+        "the hello left the grace armed"
+    );
+
+    let _b = attach(&mut host);
+    assert_ne!(host.transports.video.id, launch);
+    assert_eq!(
+        host.transports.owner(),
+        Owner::WebRtc(host.transports.video.id)
+    );
+    assert!(!host
+        .transports
+        .ownership
+        .lock()
+        .grace_ends(Instant::now() + PEER_REJOIN_GRACE));
+}
+
+/// #1781 finding 4 through the runner: WebRTC never connected (nothing the peer says reaches
+/// the host), and a WebTransport client attaches and leaves between two ticks. It was the
+/// session's client: the window runs from its leaving, not from the session's start.
+#[test]
+fn a_webtransport_client_between_ticks_starts_the_window_from_its_leaving() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let registry = webtransport_registry("wt-between");
+    let window = Duration::from_secs(10);
+    let started = Instant::now();
+    let mut session = Session::start_with("wt-between", window, |cfg| {
+        cfg.webtransport = true;
+    });
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let media = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            session.pump(&mut nobody, Duration::from_millis(20), |_, _| false);
+            if let Some(media) = registry.media_of(&session.id) {
+                if media.ready() {
+                    break media;
+                }
+            }
+            assert!(Instant::now() < deadline, "the tap never got caps");
+        }
+    };
+    session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
+
+    let client = media
+        .attach(false, Duration::ZERO)
+        .expect("the WebTransport hello is accepted");
+    media.detach(client.id);
+    let left = Instant::now();
+    assert!(
+        left.duration_since(started) + Duration::from_secs(2) < window,
+        "too slow a start to tell the windows apart"
+    );
+
+    let reaped = session.pump(&mut nobody, window * 2, |s, _| {
+        s.log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::StoppingFor("idle_timeout")))
+    });
+    let after = left.elapsed();
+    assert!(reaped, "the session was not reaped: {:?}", session.ended);
+    assert!(
+        after + Duration::from_millis(500) >= window && after < window + Duration::from_secs(2),
+        "reaped {after:?} after the client left"
+    );
+    let ended = session.ends_within(Duration::from_secs(15));
+    assert!(
+        matches!(&ended, Some(SessionEvent::Failed(reason)) if reason == "idle: transport lost"),
+        "{ended:?}"
     );
 }
 

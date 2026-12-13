@@ -337,6 +337,8 @@ pub(crate) struct Media {
     hold: Mutex<Hold>,
     encoder: glib::WeakRef<gst::Element>,
     rate: Option<super::Rate>,
+    /// The session's media owner: taken before `hold` when both are.
+    ownership: Arc<crate::session::owner::Ownership>,
 }
 
 /// The client half `Media::attach` hands back.
@@ -405,6 +407,7 @@ impl Media {
         input: super::Input,
         audio: Arc<Audio>,
         rate: Option<super::Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> Arc<Self> {
         // Before READY: the encoder reads it at stream start.
         let k = encoder
@@ -433,6 +436,7 @@ impl Media {
             hold: Mutex::default(),
             encoder: encoder.downgrade(),
             rate,
+            ownership,
         })
     }
 
@@ -618,9 +622,12 @@ impl Media {
     pub(crate) fn attach(&self, offer: bool, rtt: Duration) -> Result<Attached, Refused> {
         let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
         let gone = Arc::new(OnceLock::new());
+        // Under the owner lock: a hello the runner's expiry already ended the session for is
+        // refused, and one before it is the session's owner before that expiry is checked.
+        let mut own = self.ownership.lock();
         let mut hold = self.hold();
         let mut st = self.lock();
-        if st.ended {
+        if st.ended || own.closed() {
             return Err(Refused::Ended);
         }
         let standard = st.config.clone().ok_or(Refused::NotReady)?;
@@ -713,7 +720,9 @@ impl Media {
             }
         }
         hold.holder = Holder::Wt(id);
+        own.wt_accepted(id);
         drop(hold);
+        drop(own);
         if config.codec != "pyrowave" {
             self.keyframe();
         }
@@ -727,6 +736,7 @@ impl Media {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.lock().client.is_some()
     }
@@ -878,6 +888,8 @@ impl Media {
     /// ends; a displaced client's was lifted when its successor took over, and the successor's
     /// keys are not its to release.
     pub(crate) fn detach(&self, id: u64) {
+        let mut own = self.ownership.lock();
+        own.wt_left(id, Instant::now());
         let mut hold = self.hold();
         {
             let mut st = self.lock();
@@ -1652,6 +1664,7 @@ mod tests {
             audio: Audio::new(audio::Plan::default()),
             input: crate::webtransport::tests::no_input(),
             hold: Mutex::default(),
+            ownership: Arc::default(),
             encoder: glib::WeakRef::new(),
             rate: None,
         });
@@ -1726,6 +1739,7 @@ mod tests {
                 crate::webtransport::tests::no_input(),
                 Audio::new(audio::Plan::default()),
                 None,
+                Arc::default(),
             ),
             encoder,
             forced,
@@ -2078,6 +2092,7 @@ mod tests {
             crate::webtransport::tests::no_input(),
             Audio::new(audio::Plan::default()),
             None,
+            Arc::default(),
         );
         media.lock().refs.k = k;
         media.lock().eager = true;
@@ -2390,6 +2405,7 @@ mod tests {
             crate::webtransport::tests::no_input(),
             Audio::new(audio::Plan::default()),
             Some(rate),
+            Arc::default(),
         );
         media.on_caps(&caps(1280), "s");
         let a = media.attach(false, Duration::ZERO).unwrap();
@@ -2589,6 +2605,7 @@ mod tests {
             audio: Audio::new(audio::Plan::default()),
             input: crate::webtransport::tests::no_input(),
             hold: Mutex::default(),
+            ownership: Arc::default(),
             encoder: glib::WeakRef::new(),
             rate: None,
         });
@@ -2629,6 +2646,7 @@ mod tests {
             crate::webtransport::tests::no_input(),
             Audio::new(audio::Plan::default()),
             None,
+            Arc::default(),
         );
         tap(&parse.static_pad("src").unwrap(), &media, "s");
         pipeline.set_state(gst::State::Playing).unwrap();
@@ -2748,6 +2766,7 @@ mod tests {
             audio: Audio::new(audio::Plan::default()),
             input: crate::webtransport::tests::no_input(),
             hold: Mutex::default(),
+            ownership: Arc::default(),
             encoder: glib::WeakRef::new(),
             rate: None,
         })

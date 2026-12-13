@@ -28,16 +28,12 @@ use super::{pipeline, SessionConfig};
 
 mod direct_display;
 use super::launch_helper::{HelperCommand, LaunchReports, STEAM_CLIENT_APPID};
+use super::owner::{Owned, Owner, Ownership, PEER_REJOIN_GRACE};
 use crate::messages::{AppExitPolicy, SessionKind, VideoTopology};
 
 const SCTP_STOP_RACE_GRACE: Duration = Duration::from_secs(1);
 
 const SCTP_STOP_RACE_POLL: Duration = Duration::from_millis(20);
-
-/// Amendment 92 (#1005): a reload rejoins its own live session inside this peer-rejoin
-/// grace, counted from after the one-second stop-race grace above. The contract names ten
-/// seconds; no env knob.
-const PEER_REJOIN_GRACE: Duration = Duration::from_secs(10);
 
 /// Case-insensitive substring signatures of a WebRTC DataChannel / SCTP association
 /// failure on the encode bus. gst reports it as a generic `RESOURCE/WRITE` GError
@@ -98,53 +94,6 @@ fn stop_requested_for_transport_error(stop: &AtomicBool, message: &str) -> bool 
         }
     }
     false
-}
-
-/// Amendment 92 (#1005): what the peer-rejoin grace decides on a tick.
-#[derive(Debug, PartialEq, Eq)]
-enum PeerRejoinStep {
-    /// Inside the grace: keep encoding to nobody and drain signaling, so a reload can
-    /// attach a new peer and the session continues.
-    Hold,
-    /// The grace passed with no rejoin: end the session on the peer-disconnect path.
-    End,
-}
-
-/// Amendment 92 (#1005): holds a session whose `"input"` DataChannel association ended,
-/// with no stop in flight, for [`PEER_REJOIN_GRACE`]. Pure apart from the `now` it is
-/// given, so the disposition is unit tested.
-#[derive(Debug, Default)]
-struct PeerRejoinGrace {
-    /// The instant the grace started, once the stop-race grace above was waited out.
-    since: Option<Instant>,
-}
-
-impl PeerRejoinGrace {
-    /// The association of the session's peer ended: start the grace. A second error from
-    /// the same transport does not restart the clock.
-    fn start(&mut self, now: Instant) {
-        self.since.get_or_insert(now);
-    }
-
-    /// A reload attached a peer's new transport: the session continues, so the grace ends.
-    fn clear(&mut self) {
-        self.since = None;
-    }
-
-    fn holding(&self) -> bool {
-        self.since.is_some()
-    }
-
-    /// What this tick does: [`PeerRejoinStep::Hold`] inside the grace, and [`PeerRejoinStep::End`]
-    /// at its deadline.
-    fn step(&self, now: Instant) -> PeerRejoinStep {
-        match self.since {
-            Some(since) if now.saturating_duration_since(since) >= PEER_REJOIN_GRACE => {
-                PeerRejoinStep::End
-            }
-            _ => PeerRejoinStep::Hold,
-        }
-    }
 }
 
 /// #378: fail closed on a detected renderer degradation rather than stream a silently
@@ -1687,6 +1636,9 @@ struct Negotiation {
     restart: RestartGate,
     /// The `o=` version of the newest offer the transport sent: a resend repeats one.
     offer_version: u64,
+    /// This transport's ICE failed and it has not been routed since (#1781): logged once per
+    /// failure, so a transport routed again that fails again is logged again.
+    ice_failed: bool,
 }
 
 impl Negotiation {
@@ -1695,14 +1647,12 @@ impl Negotiation {
     }
 
     /// `answer` was handed to the transport. One that names no peer is not what the next
-    /// answer is read against: the transport has negotiated with nobody through it. True
-    /// when it is the transport's first: a peer the host has just accepted.
-    fn applied(&mut self, answer: String) -> bool {
-        if !pipeline::names_a_peer(&answer) {
-            return false;
+    /// answer is read against: the transport has negotiated with nobody through it.
+    fn applied(&mut self, answer: String) {
+        if pipeline::names_a_peer(&answer) {
+            self.reoffered = false;
+            self.answer = Some(answer);
         }
-        self.reoffered = false;
-        self.answer.replace(answer).is_none()
     }
 
     fn offer_sent(&mut self, sdp: &str) {
@@ -1720,8 +1670,24 @@ impl Negotiation {
         self.restart.offer_sent(sdp);
     }
 
+    /// The transport reads `ice`, and `routed` ([`video_routed`] for video). True when its
+    /// ICE has just failed.
+    fn observe_ice(
+        &mut self,
+        ice: gstreamer_webrtc::WebRTCICEConnectionState,
+        routed: bool,
+    ) -> bool {
+        if routed {
+            self.ice_failed = false;
+            return false;
+        }
+        ice == gstreamer_webrtc::WebRTCICEConnectionState::Failed
+            && !std::mem::replace(&mut self.ice_failed, true)
+    }
+
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
     fn replaced(&mut self) -> Option<String> {
+        self.ice_failed = false;
         self.reoffered = false;
         self.restart = RestartGate::default();
         self.offer_version = 0;
@@ -1746,10 +1712,15 @@ pub(crate) struct SessionTransports {
     budget: [ReplacementBudget; 2],
     /// The session's WebTransport client, beside its WebRTC fallback (amendment 54).
     webtransport: Option<crate::webtransport::Tap>,
+    /// The session's media owner, the grace and the idle clock (#1781).
+    pub(crate) ownership: Arc<Ownership>,
+    session_id: String,
 }
 
 impl pipeline::Transport for SessionTransports {
     fn attach(mut session: pipeline::EncodedSession) -> anyhow::Result<Self> {
+        let ownership = session.ownership.clone();
+        let session_id = session.session_id.clone();
         let webtransport = crate::webtransport::registry()
             .filter(|_| session.cfg.webtransport)
             .and_then(|registry| {
@@ -1778,6 +1749,7 @@ impl pipeline::Transport for SessionTransports {
                         session.session_id.clone(),
                         Some(session.lever.clone()),
                     ),
+                    ownership.clone(),
                 )
             });
         let mut slot = pipeline::WebRtcSlot::new(session)?;
@@ -1788,8 +1760,9 @@ impl pipeline::Transport for SessionTransports {
         // Audio first: `attach_video` takes the encode pipeline to READY.
         let (audio_webrtc, audio_pipeline) = slot.build_audio()?;
         let video = slot.attach_video(false, None)?;
-        let mut transports = Self::new(slot, video, audio_webrtc, audio_pipeline);
+        let mut transports = Self::new(slot, video, audio_webrtc, audio_pipeline, ownership);
         transports.webtransport = webtransport;
+        transports.session_id = session_id;
         Ok(transports)
     }
 
@@ -1810,6 +1783,7 @@ impl SessionTransports {
         video: pipeline::VideoTransport,
         audio_webrtc: Option<gst::Element>,
         audio_pipeline: Option<gst::Pipeline>,
+        ownership: Arc<Ownership>,
     ) -> Self {
         Self {
             slot: Arc::new(slot),
@@ -1825,6 +1799,8 @@ impl SessionTransports {
                 ReplacementBudget::new(MAX_REPLACEMENTS_PER_WINDOW),
             ],
             webtransport: None,
+            ownership,
+            session_id: String::new(),
         }
     }
 
@@ -1926,6 +1902,116 @@ impl SessionTransports {
     /// An offer for `pc` left for the peer (the runner's outbound pump).
     pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
         self.negotiation[pc as usize].offer_sent(sdp);
+    }
+
+    fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
+        match pc {
+            PcId::Video => Some(&self.video.webrtc),
+            PcId::Audio => self.audio_webrtc.as_ref(),
+        }
+    }
+
+    /// `pc`'s transport now: its ICE, and whether it is routed ([`video_routed`]; for audio,
+    /// ICE and DTLS up).
+    fn reading(&self, pc: PcId) -> (gstreamer_webrtc::WebRTCICEConnectionState, bool) {
+        let Some(webrtc) = self.webrtc(pc) else {
+            return (gstreamer_webrtc::WebRTCICEConnectionState::New, false);
+        };
+        let ice =
+            webrtc.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
+        let connected = established(webrtc);
+        let routed = match pc {
+            PcId::Video => video_routed(
+                ice,
+                connected,
+                !pipeline::committed_refuses_video(webrtc),
+                self.video.sending(),
+            ),
+            PcId::Audio => connected && ice_is_connected(ice),
+        };
+        (ice, routed)
+    }
+
+    /// Each PC's [`Self::reading`]. Never taken under the owner lock: webrtcbin may run
+    /// [`Self::on_confirmed`] holding its own lock, which a property read takes (deadlock).
+    pub(crate) fn readings(&self) -> [(gstreamer_webrtc::WebRTCICEConnectionState, bool); 2] {
+        [PcId::Video, PcId::Audio].map(|pc| self.reading(pc))
+    }
+
+    /// Note a failed ICE in each of the owner's transports' `readings` (#1781), logged once
+    /// per failure; the video transport's starts or keeps the failure-held idle deadline, and
+    /// routing it ends that. Only the current video transport's owner records anything. The
+    /// transport stays.
+    pub(crate) fn note_failed_transports(
+        &mut self,
+        own: &mut Owned,
+        readings: [(gstreamer_webrtc::WebRTCICEConnectionState, bool); 2],
+        now: Instant,
+    ) {
+        for (pc, (ice, routed)) in [PcId::Video, PcId::Audio].into_iter().zip(readings) {
+            self.note(own, pc, ice, routed, now);
+        }
+    }
+
+    fn note(
+        &mut self,
+        own: &mut Owned,
+        pc: PcId,
+        ice: gstreamer_webrtc::WebRTCICEConnectionState,
+        routed: bool,
+        now: Instant,
+    ) {
+        if own.owner != Owner::WebRtc(self.video.id) {
+            return;
+        }
+        let record = &mut self.negotiation[pc as usize];
+        if record.observe_ice(ice, routed) {
+            tracing::warn!(
+                token = "transport-ice-failed",
+                "{pc} PC: the transport's ICE failed"
+            );
+        }
+        if pc == PcId::Video {
+            if routed {
+                own.end_failure();
+            } else if record.ice_failed {
+                own.failure.get_or_insert(now);
+            }
+        }
+    }
+
+    /// The runner's failure note, now.
+    #[cfg(test)]
+    pub(crate) fn note_failures(&mut self) {
+        let (ownership, readings) = (self.ownership.clone(), self.readings());
+        self.note_failed_transports(&mut ownership.lock(), readings, Instant::now());
+    }
+
+    /// When the failure-held idle deadline started, while it holds.
+    #[cfg(test)]
+    pub(crate) fn failure_since(&self) -> Option<Instant> {
+        self.ownership.lock().failure
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Owner {
+        self.ownership.lock().owner
+    }
+
+    /// The current video transport's peer holds the session, outside a grace: its data
+    /// channel ending is the session's peer leaving.
+    pub(crate) fn video_peer_holds(&self) -> bool {
+        let own = self.ownership.lock();
+        own.owner == Owner::WebRtc(self.video.id) && own.grace.is_none()
+    }
+
+    /// A runtime was adopted (amendment 39): the previous viewer owns nothing, its transports
+    /// record nothing for the new session, and a failure-held deadline ends.
+    pub(crate) fn adopted(&mut self) {
+        self.ownership.lock().adopted();
+        for record in &mut self.negotiation {
+            record.ice_failed = false;
+        }
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
@@ -2076,6 +2162,10 @@ impl SessionTransports {
                     "{pc} PC: the answer is from a peer this transport has not negotiated \
                      with — replacing the transport"
                 );
+                // Its last reading first, so a failure since the last tick is not lost with it.
+                let (ice, routed) = self.reading(pc);
+                let ownership = self.ownership.clone();
+                self.note(&mut ownership.lock(), pc, ice, routed, Instant::now());
                 if let Some(gone) = self.negotiation[i].replaced() {
                     let displaced = &mut self.displaced[i];
                     displaced.push(gone);
@@ -2155,6 +2245,10 @@ impl SessionTransports {
             SignalMsg::Answer { sdp, .. } => Some(sdp.clone()),
             _ => None,
         };
+        let confirm = answer
+            .as_deref()
+            .filter(|sdp| pc == PcId::Video && pipeline::names_a_peer(sdp))
+            .map(|_| self.on_confirmed(self.negotiation[i].answer.is_none()));
         match server::apply_inbound_as_offerer(
             msg,
             &self.video.webrtc,
@@ -2162,13 +2256,13 @@ impl SessionTransports {
             out_tx,
             srd_fail_tx,
             srd_ok_tx,
+            confirm,
         ) {
             // Recorded only now: an answer that does not parse was handed to nothing, and
             // must not stand for the peer the next answer is read against.
             Ok(()) => {
-                let accepted = answer.is_some_and(|a| self.negotiation[i].applied(a));
-                if accepted && matches!(pc, PcId::Video) {
-                    self.webrtc_attached();
+                if let Some(answer) = answer {
+                    self.negotiation[i].applied(answer);
                 }
             }
             Err(e) => tracing::warn!(
@@ -2179,26 +2273,36 @@ impl SessionTransports {
         Ok(None)
     }
 
-    /// A WebRTC peer's first answer was applied: it takes the session from a WebTransport
-    /// client (`transport-webtransport.md` §Takeover), at once, so that client's delayed
-    /// silence release cannot lift what the peer holds (#1193).
-    fn webrtc_attached(&self) {
-        let Some(tap) = &self.webtransport else {
-            return;
-        };
-        if tap.media().webrtc_attached(self.video.id) {
-            tracing::info!(
-                token = "webtransport-taken-over-by-webrtc",
-                "a WebRTC peer took the session from its WebTransport client: that client is \
-                 closed 4410 and its keys and buttons are released"
-            );
-        }
+    /// What runs once webrtcbin applied a video answer naming a peer, `first` on its
+    /// transport: the peer owns the session if [`Owned::webrtc_applied`] says so, and then
+    /// takes it from a WebTransport client (`transport-webtransport.md` §Takeover) at once,
+    /// so that client's delayed silence release cannot lift what the peer holds (#1193).
+    /// Read against this adoption: an answer applied after the next is the previous viewer's.
+    fn on_confirmed(&self, first: bool) -> pipeline::OnConfirmed {
+        let ownership = self.ownership.clone();
+        let epoch = ownership.lock().epoch();
+        let transport = self.video.id;
+        let media = self.webtransport.as_ref().map(|tap| tap.media().clone());
+        let session_id = self.session_id.clone();
+        Box::new(move || {
+            let mut own = ownership.lock();
+            if !own.webrtc_applied(transport, epoch, first) {
+                return;
+            }
+            if media.is_some_and(|media| media.webrtc_attached(transport)) {
+                tracing::info!(
+                    token = "webtransport-taken-over-by-webrtc",
+                    session_id = %session_id,
+                    "a WebRTC peer took the session from its WebTransport client: that client \
+                     is closed 4410 and its keys and buttons are released"
+                );
+            }
+        })
     }
 
     /// A WebTransport client took the session from the peer of the current video transport
     /// since the last call: that peer's media stops, and the client holding signaling is told
-    /// `taken_over` (`transport-webtransport.md` §Takeover). True when it happened, so the
-    /// caller treats that transport as one whose viewer left.
+    /// `taken_over` (`transport-webtransport.md` §Takeover). True when it happened.
     pub(crate) fn take_from_webrtc(&self, out_tx: &pipeline::OutTx) -> bool {
         let displaced = self
             .webtransport
@@ -2368,15 +2472,27 @@ pub(crate) fn stop_for_game_exit(
 /// is starting, not idle. The caller measures `running_for` from the app-presented instant
 /// (falling back to `running_since` for an appless session) and pairs this with a bounded
 /// boot watchdog, so deferring here cannot make a session unkillable.
+///
+/// `failure_held` (`Owned::failure`, #1781): the deadline is the failure's, `unhealthy_for`,
+/// whether or not the transport ever established, booting or not.
 fn idle_reap_reason(
     window: Duration,
     running_for: Duration,
     ever_connected: bool,
     unhealthy_for: Option<Duration>,
     booting: bool,
+    failure_held: bool,
 ) -> Option<&'static str> {
     if window.is_zero() {
         return None;
+    }
+    if failure_held {
+        let reason = if ever_connected {
+            "idle: transport lost"
+        } else {
+            "idle: transport never established"
+        };
+        return unhealthy_for.is_some_and(|d| d >= window).then_some(reason);
     }
     if !ever_connected {
         if booting {
@@ -2390,21 +2506,35 @@ fn idle_reap_reason(
     }
 }
 
-/// The session's media client this tick, for the idle reap: `Some(true)` connected,
-/// `Some(false)` gone, `None` still connecting. A WebTransport client counts while it is
-/// attached; it is detached once its connection closes or goes silent
-/// (`transport-webtransport.md` §Bye and error). A session that streamed only on
-/// WebTransport never had a WebRTC peer, so its ICE stays `New` after that client leaves.
+/// A WebRTC owner's link this tick, for the idle reap (`Owned::link`): `Some(true)`
+/// connected, `Some(false)` gone, `None` still connecting.
 fn client_link(
     ice: gstreamer_webrtc::WebRTCICEConnectionState,
-    wt_attached: bool,
     ever_connected: bool,
 ) -> Option<bool> {
     use gstreamer_webrtc::WebRTCICEConnectionState as S;
-    if wt_attached || ice_is_connected(ice) {
+    if ice_is_connected(ice) {
         return Some(true);
     }
     (ice_is_dead(ice) || (ever_connected && ice == S::New)).then_some(false)
+}
+
+/// `webrtc`'s aggregate connection state is connected: ICE and DTLS up.
+fn established(webrtc: &gst::Element) -> bool {
+    webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+        == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+}
+
+/// The video transport's peer gets the stream (#1781): ICE connected and the aggregate state
+/// `connected` (webrtcbin updates the two on separate tasks), its answer kept the video
+/// m-line, and the host sends to it ([`pipeline::VideoTransport::sending`]).
+fn video_routed(
+    ice: gstreamer_webrtc::WebRTCICEConnectionState,
+    connected: bool,
+    video_kept: bool,
+    sending: bool,
+) -> bool {
+    ice_is_connected(ice) && connected && video_kept && sending
 }
 
 /// Was `msg` posted by an element that is still in `pipeline`?
@@ -2953,6 +3083,7 @@ fn rebuild_encode(
         diagnostic_tx.clone(),
         session_id.to_string(),
         &resolved.factory,
+        old_transports.ownership.clone(),
     )
     .map_err(|e| RestreamFailure::hardware("encoder", format!("{e:#}")))?;
     // Every way out after this tears the new pipeline down as the old one went.
@@ -3333,6 +3464,7 @@ pub fn run_blocking(
         diagnostic_tx.clone(),
         session_id.clone(),
         &resolved_encoder.factory,
+        Arc::default(),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -3423,11 +3555,9 @@ pub fn run_blocking(
         .by_name(pipeline::VIDEO_ENCODER_NAME)
         .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
     let mut running_since: Option<Instant> = None;
-    let mut ever_connected = false;
-    // The session has streamed on some transport; `ever_connected` is the current one's.
+    // The session has streamed on some transport; `Owned::ever_connected` is the owner's.
     let mut streamed = false;
-    let mut unhealthy_since: Option<Instant> = None;
-    // When the video transport was last replaced for a new peer (#535).
+    // When the video transport was last replaced for a new peer (#535), or adopted.
     let mut transport_since: Option<Instant> = None;
     // One debounce tracker for the session's lifetime, so a repeat marker across separate
     // bus-pump iterations is what trips the fail-closed path.
@@ -3464,13 +3594,6 @@ pub fn run_blocking(
     let mut current_app = cfg.container.clone();
     // A play session's game exited and the session ended; the runtime waits for adoption.
     let mut held_since: Option<Instant> = None;
-    // Amendment 92 (#1005): the session's peer-rejoin grace, started when the `"input"`
-    // DataChannel's association ends with no stop in flight. While holding it stays
-    // `running`, encoding to nobody, and a reload's new peer clears it.
-    let mut peer_rejoin = PeerRejoinGrace::default();
-    // The video transport last served a viewer who left. Its SCTP association dying is
-    // not this session's peer leaving, until a new peer's answer replaces it.
-    let mut stale_transport = false;
     let mut in_place: Option<(InPlaceStep, Option<super::container::ContainerSpec>)> = None;
     let mut progress = ProgressThrottle::default();
     let mut app_boot_counter_warned = false;
@@ -3516,7 +3639,9 @@ pub fn run_blocking(
         // `"input"` DataChannel association ended. A reload inside it clears the grace (a
         // new peer's transport replaces the old one); with no rejoin, the deadline ends
         // the session on the same clean peer-disconnect path as before.
-        if peer_rejoin.step(Instant::now()) == PeerRejoinStep::End {
+        // Decided under the owner lock: a `hello` accepted before it clears the grace, and
+        // one after it is refused.
+        if transports.ownership.lock().grace_ends(Instant::now()) {
             tracing::warn!(
                 token = "peer-rejoin-grace-expired",
                 session_id = %session_id,
@@ -3558,8 +3683,7 @@ pub fn run_blocking(
             held_since = Some(Instant::now());
             // The runtime is held for adoption: the peer-rejoin grace's deadline must never
             // tear it down (a new session that adopted it inside the grace would be killed).
-            peer_rejoin.clear();
-            stale_transport = true;
+            transports.ownership.lock().grace = None;
             app_boot_started_at = None;
             app_presented_at = None;
             if let Some(launch) = res.launch() {
@@ -3651,9 +3775,6 @@ pub fn run_blocking(
                             to.bitrate_kbps
                         );
                         emit(SessionEvent::Restreamed(Ok(elapsed)));
-                        // A new video transport: the old viewer's is gone, and this one's
-                        // peer leaving is the session's peer leaving.
-                        stale_transport = false;
                         // The agent gave up meanwhile (its deadline): no game is launched
                         // into a home that is being torn down.
                         if stop.load(Ordering::Relaxed) {
@@ -3707,9 +3828,8 @@ pub fn run_blocking(
             running = true;
             effective_media_sent = true;
             running_since = Some(now);
-            ever_connected = false;
-            unhealthy_since = None;
             transport_since = Some(now);
+            transports.adopted();
             app_boot_started_at = None;
             app_presented_at = None;
             if req.kind == Some(SessionKind::Parked) {
@@ -3977,12 +4097,7 @@ pub fn run_blocking(
 
         // Before the inbound answers: a WebRTC peer accepted after the WebTransport client
         // must not have its new transport muted.
-        if transports.take_from_webrtc(&sig_tx) {
-            stale_transport = true;
-            // Amendment 92 (#1005): a WebTransport `hello` during the peer-rejoin grace is a
-            // new peer, so the session continues on its same id (the grace must not end it).
-            peer_rejoin.clear();
-        }
+        transports.take_from_webrtc(&sig_tx);
 
         // Inbound relay signaling (answer/ICE from the browser). A held runtime has no
         // viewer: what its old one still sends is dropped.
@@ -3994,13 +4109,10 @@ pub fn run_blocking(
                 Ok(None) => {}
                 // The idle reap watches the new video transport, which has yet to connect.
                 Ok(Some(PcId::Video)) => {
-                    ever_connected = false;
-                    unhealthy_since = None;
-                    transport_since = Some(Instant::now());
-                    stale_transport = false;
                     // Amendment 92 (#1005): a reload inside the peer-rejoin grace attached
                     // a new peer, so the session continues on the same id and stream.
-                    peer_rejoin.clear();
+                    transports.ownership.lock().new_transport();
+                    transport_since = Some(Instant::now());
                 }
                 Ok(Some(PcId::Audio)) => {}
                 Err(e) => {
@@ -4382,80 +4494,74 @@ pub fn run_blocking(
             }
         }
 
-        // Idle reap: watch the media client on either transport. A parked or held
-        // runtime has no viewer to wait for, and neither does a session inside its
-        // peer-rejoin grace (amendment 92): that grace owns its own deadline.
-        let watched =
-            held_since.is_none() && !peer_rejoin.holding() && kind != Some(SessionKind::Parked);
-        if let Some(since) = running_since.filter(|_| watched) {
-            let ice = transports
-                .video
-                .webrtc
-                .property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
-            let wt_attached = transports
-                .webtransport
-                .as_ref()
-                .is_some_and(|tap| tap.attached());
-            match client_link(ice, wt_attached, ever_connected) {
-                Some(true) => {
-                    ever_connected = true;
-                    streamed = true;
-                    unhealthy_since = None;
-                }
-                Some(false) => {
-                    unhealthy_since.get_or_insert_with(Instant::now);
-                }
-                None => unhealthy_since = None,
-            }
-            let reap_window = cfg.idle_timeout;
+        // The failure note and the idle reap, decided under the owner lock against the owner
+        // as it is now (#1781). A parked or held runtime has no viewer to wait for, and
+        // neither does a session inside its peer-rejoin grace (amendment 92): that grace owns
+        // its own deadline.
+        let reaped = held_since.is_none().then(|| {
+            let now = Instant::now();
+            let readings = transports.readings();
+            let ownership = transports.ownership.clone();
+            let mut own = ownership.lock();
+            transports.note_failed_transports(&mut own, readings, now);
+            let since = running_since
+                .filter(|_| own.grace.is_none() && kind != Some(SessionKind::Parked))?;
+            let ice = readings[PcId::Video as usize].0;
+            let link = own.link(transports.video.id, client_link(ice, own.ever_connected));
+            own.fold(link, now);
+            streamed |= own.ever_connected;
             // #484: charge the never-connected window from the app-presented instant, not
             // the first offer — a cold app boot is 30–50 s. Appless sessions keep the old
-            // clock.
-            // A replaced transport gets the whole window to connect, from its own start.
+            // clock. A replaced transport gets the whole window to connect, from its own
+            // start, unless the video transport failed.
             let running_for = app_presented_at
                 .unwrap_or(since)
                 .max(transport_since.unwrap_or(since))
                 .elapsed();
             let booting = app_boot_started_at.is_some() && app_presented_at.is_none();
-            if let Some(reason) = idle_reap_reason(
-                reap_window,
+            let reason = idle_reap_reason(
+                cfg.idle_timeout,
                 running_for,
-                ever_connected,
-                unhealthy_since.map(|u| u.elapsed()),
+                own.ever_connected,
+                own.lost_since.map(|u| now.saturating_duration_since(u)),
                 booting,
-            ) {
+                own.failure.is_some(),
+            )?;
+            own.close();
+            Some((reason, own.ever_connected, running_for))
+        });
+        if let Some((reason, ever_connected, running_for)) = reaped.flatten() {
+            tracing::warn!(
+                token = "session-teardown-summary",
+                session_id = %session_id,
+                "session teardown: reason={reason} ever_connected={streamed} \
+                 transport_connected={ever_connected} running_for={}s app_presented={}",
+                running_for.as_secs(),
+                app_presented_at.is_some()
+            );
+            report_switches(&transports, running, &emit);
+            emit(SessionEvent::StoppingFor("idle_timeout"));
+            stop_source(&mut current_source, &transports, res.launch());
+            super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
+            transports.audio_pipeline.finish();
+            // A session that streamed and then went idle is an ended session (the
+            // takeover-abandoned path leaves it to this reap), not a fault.
+            if streamed {
                 tracing::warn!(
-                    token = "session-teardown-summary",
-                    session_id = %session_id,
-                    "session teardown: reason={reason} ever_connected={streamed} \
-                     transport_connected={ever_connected} running_for={}s app_presented={}",
-                    running_for.as_secs(),
-                    app_presented_at.is_some()
+                    token = "runner-idle-reap-after-stream",
+                    reason = %reason,
+                    "session ended via idle reap (it had streamed)"
                 );
-                report_switches(&transports, running, &emit);
-                emit(SessionEvent::StoppingFor("idle_timeout"));
-                stop_source(&mut current_source, &transports, res.launch());
-                super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
-                transports.audio_pipeline.finish();
-                // A session that streamed and then went idle is an ended session (the
-                // takeover-abandoned path leaves it to this reap), not a fault.
-                if streamed {
-                    tracing::warn!(
-                        token = "runner-idle-reap-after-stream",
-                        reason = %reason,
-                        "session ended via idle reap (it had streamed)"
-                    );
-                } else {
-                    tracing::error!(
-                        token = "runner-idle-reap-failed",
-                        reason = %reason,
-                        "session ended via idle reap (it never streamed)"
-                    );
-                }
-                report_switches(&transports, running, &emit);
-                emit(SessionEvent::Failed(reason.to_string()));
-                return;
+            } else {
+                tracing::error!(
+                    token = "runner-idle-reap-failed",
+                    reason = %reason,
+                    "session ended via idle reap (it never streamed)"
+                );
             }
+            report_switches(&transports, running, &emit);
+            emit(SessionEvent::Failed(reason.to_string()));
+            return;
         }
 
         // Pump the current source's bus (non-blocking): launch its container on the
@@ -4703,10 +4809,10 @@ pub fn run_blocking(
         // Pump the encode bus (the transport); this paces the loop at ~POLL ms.
         if let Some(m) = encode_bus.timed_pop(gst::ClockTime::from_mseconds(POLL)) {
             match m.view() {
-                // The viewer of an ended session left (amendment 39): its association dying
-                // ends nothing.
+                // The viewer of an ended session left (amendment 39), or the transport's peer
+                // does not hold the session: its association dying ends nothing.
                 gst::MessageView::Error(err)
-                    if (held_since.is_some() || stale_transport || peer_rejoin.holding())
+                    if (held_since.is_some() || !transports.video_peer_holds())
                         && is_sctp_association_error(&format!(
                             "{} {:?}",
                             err.error(),
@@ -4788,7 +4894,11 @@ pub fn run_blocking(
                                 }),
                             },
                         );
-                        peer_rejoin.start(Instant::now());
+                        transports
+                            .ownership
+                            .lock()
+                            .grace
+                            .get_or_insert(Instant::now());
                         transports.release_restarts(&sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx));
                     } else {
                         // A VK_ERROR_DEVICE_LOST on the encode bus fails only THIS session
@@ -5383,11 +5493,11 @@ fn roll_back_stopped_app(
 mod tests {
     use super::{
         app_exit_event, audio_path_label, client_link, context_object_identity,
-        effective_encoder_device_path, fold_display_update, idle_reap_reason,
+        effective_encoder_device_path, fold_display_update, ice_is_connected, idle_reap_reason,
         is_sctp_association_error, mic_state_label, running_report,
         stop_requested_for_transport_error, swap_reveal, swap_source_ready,
-        validate_display_update, AppBootGate, AppBootStep, AppExitStatus, AudioPipelineGuard,
-        DiagnosticEventTx, DisplayUpdateRequest, Negotiation, PeerRejoinGrace, PeerRejoinStep,
+        validate_display_update, video_routed, AppBootGate, AppBootStep, AppExitStatus,
+        AudioPipelineGuard, DiagnosticEventTx, DisplayUpdateRequest, Negotiation, Owned, Owner,
         RestartAction, RestartExpiry, RestartGate, SessionEvent, TraceEvent, VulkanContextBridge,
         PEER_REJOIN_GRACE, REASON_APP_EXITED_EARLY, RESTART_ANSWER_BOUND, VULKAN_DEVICE_CONTEXT,
     };
@@ -6340,35 +6450,31 @@ mod tests {
     #[test]
     fn the_peer_rejoin_grace_holds_until_its_deadline_then_ends_with_the_exact_detail() {
         assert_eq!(PEER_REJOIN_GRACE, Duration::from_secs(10));
-        let mut grace = PeerRejoinGrace::default();
-        assert!(!grace.holding());
-        assert_eq!(grace.step(Instant::now()), PeerRejoinStep::Hold);
-
+        let mut own = Owned::default();
         let started = Instant::now();
-        grace.start(started);
-        assert!(grace.holding());
+        assert!(!own.grace_ends(started + PEER_REJOIN_GRACE), "no grace");
+
+        own.grace.get_or_insert(started);
         // A second association error from the same transport does not restart the clock.
-        grace.start(started + Duration::from_secs(3));
-        assert_eq!(grace.step(started), PeerRejoinStep::Hold);
-        assert_eq!(
-            grace.step(started + Duration::from_secs(9)),
-            PeerRejoinStep::Hold,
+        own.grace.get_or_insert(started + Duration::from_secs(3));
+        assert!(!own.grace_ends(started));
+        assert!(
+            !own.grace_ends(started + Duration::from_secs(9)),
             "the grace holds the session before its deadline"
-        );
-        assert_eq!(
-            grace.step(started + PEER_REJOIN_GRACE),
-            PeerRejoinStep::End,
-            "the deadline ends the session"
         );
 
         // A reload's new peer clears the grace: the session continues, so nothing ends.
-        grace.clear();
-        assert!(!grace.holding());
-        assert_eq!(
-            grace.step(started + PEER_REJOIN_GRACE),
-            PeerRejoinStep::Hold,
+        own.new_transport();
+        assert!(
+            !own.grace_ends(started + PEER_REJOIN_GRACE),
             "a cleared grace cannot end the session"
         );
+        own.grace = Some(started);
+        assert!(
+            own.grace_ends(started + PEER_REJOIN_GRACE),
+            "the deadline ends the session"
+        );
+        assert!(own.closed());
     }
 
     /// A game exit tells the browser why on the `stopping` row too, before the container
@@ -6487,6 +6593,7 @@ mod tests {
             Duration::from_secs(9999),
             false,
             None,
+            false,
             false
         )
         .is_none());
@@ -6495,14 +6602,20 @@ mod tests {
     #[test]
     fn never_connected_reaps_after_window() {
         // Before the window, ICE may still be negotiating.
-        assert!(idle_reap_reason(WINDOW, Duration::from_secs(60), false, None, false).is_none());
-        assert!(idle_reap_reason(WINDOW, WINDOW, false, None, false).is_some());
-        assert!(idle_reap_reason(WINDOW, Duration::from_secs(200), false, None, false).is_some());
+        assert!(
+            idle_reap_reason(WINDOW, Duration::from_secs(60), false, None, false, false).is_none()
+        );
+        assert!(idle_reap_reason(WINDOW, WINDOW, false, None, false, false).is_some());
+        assert!(
+            idle_reap_reason(WINDOW, Duration::from_secs(200), false, None, false, false).is_some()
+        );
     }
 
     #[test]
     fn connected_then_healthy_is_kept() {
-        assert!(idle_reap_reason(WINDOW, Duration::from_secs(9999), true, None, false).is_none());
+        assert!(
+            idle_reap_reason(WINDOW, Duration::from_secs(9999), true, None, false, false).is_none()
+        );
     }
 
     #[test]
@@ -6514,6 +6627,7 @@ mod tests {
             Duration::from_secs(9999),
             true,
             Some(Duration::from_secs(5)),
+            false,
             false
         )
         .is_none());
@@ -6521,33 +6635,49 @@ mod tests {
 
     #[test]
     fn connected_then_durably_gone_reaps() {
-        assert!(
-            idle_reap_reason(WINDOW, Duration::from_secs(9999), true, Some(WINDOW), false)
-                .is_some()
-        );
+        assert!(idle_reap_reason(
+            WINDOW,
+            Duration::from_secs(9999),
+            true,
+            Some(WINDOW),
+            false,
+            false
+        )
+        .is_some());
     }
 
     // ── #1179 the client on either transport ───────────────────────────────────
     use gstreamer_webrtc::WebRTCICEConnectionState as Ice;
 
     /// The runner's idle-reap bookkeeping over 1 s ticks of (ICE state, WebTransport client
-    /// attached): the second it reaps at, if any.
+    /// attached): the second it reaps at, if any. A WebTransport client is accepted when it
+    /// attaches; a WebRTC peer whose ICE moves off `New` had its first answer applied.
     fn reaped_at(ticks: impl IntoIterator<Item = (Ice, bool)>) -> Option<u64> {
-        let (mut ever_connected, mut lost_since) = (false, None::<u64>);
+        let (t0, mut own, mut client) = (Instant::now(), Owned::default(), 0);
         for (t, (ice, wt_attached)) in (0u64..).zip(ticks) {
-            match client_link(ice, wt_attached, ever_connected) {
-                Some(true) => {
-                    ever_connected = true;
-                    lost_since = None;
-                }
-                Some(false) => {
-                    lost_since.get_or_insert(t);
-                }
-                None => lost_since = None,
+            let now = t0 + Duration::from_secs(t);
+            let holds = matches!(own.owner, Owner::Wt { left: false, .. });
+            if wt_attached && !holds {
+                client += 1;
+                own.wt_accepted(client);
+            } else if !wt_attached && holds {
+                own.wt_left(client, now);
             }
-            let unhealthy_for = lost_since.map(|s| Duration::from_secs(t - s));
+            if ice != Ice::New && !wt_attached && !matches!(own.owner, Owner::WebRtc(_)) {
+                assert!(own.webrtc_applied(0, own.epoch(), true));
+            }
+            own.fold(own.link(0, client_link(ice, own.ever_connected)), now);
+            let unhealthy_for = own.lost_since.map(|s| now - s);
             let running_for = Duration::from_secs(t);
-            if idle_reap_reason(WINDOW, running_for, ever_connected, unhealthy_for, false).is_some()
+            if idle_reap_reason(
+                WINDOW,
+                running_for,
+                own.ever_connected,
+                unhealthy_for,
+                false,
+                false,
+            )
+            .is_some()
             {
                 return Some(t);
             }
@@ -6596,15 +6726,526 @@ mod tests {
 
     #[test]
     fn webrtc_links_read_as_before() {
-        assert_eq!(client_link(Ice::Connected, false, false), Some(true));
-        assert_eq!(client_link(Ice::Completed, false, true), Some(true));
-        assert_eq!(client_link(Ice::Disconnected, false, true), Some(false));
-        assert_eq!(client_link(Ice::Failed, false, false), Some(false));
-        assert_eq!(client_link(Ice::New, false, false), None);
+        assert_eq!(client_link(Ice::Connected, false), Some(true));
+        assert_eq!(client_link(Ice::Completed, true), Some(true));
+        assert_eq!(client_link(Ice::Disconnected, true), Some(false));
+        assert_eq!(client_link(Ice::Failed, false), Some(false));
+        assert_eq!(client_link(Ice::New, false), None);
         // An ICE restart after a connection gets a fresh clock, as it always did.
-        assert_eq!(client_link(Ice::Checking, false, true), None);
+        assert_eq!(client_link(Ice::Checking, true), None);
+        let mut own = Owned::default();
+        assert!(own.webrtc_applied(7, 0, true));
         // A WebTransport client attached is connected whatever ICE says.
-        assert_eq!(client_link(Ice::Failed, true, true), Some(true));
+        own.wt_accepted(1);
+        assert_eq!(own.link(7, Some(false)), Some(true));
+        // A failed transport stays gone through a restart and at ICE alone (#1781).
+        assert!(own.webrtc_applied(8, 0, true));
+        own.failure = Some(Instant::now());
+        assert_eq!(own.link(8, Some(true)), Some(false));
+        // Only the owner's transport is read: another's ICE is nobody's link.
+        own.failure = None;
+        assert_eq!(own.link(9, Some(false)), None);
+    }
+
+    /// One second of the idle-reap simulation. The current video transport reads `ice`, its
+    /// aggregate state (`dtls`), whether its answer kept the video m-line and whether the host
+    /// sends to it; a WebTransport client is attached (`wt`). Events, in the runner's order: a
+    /// WebTransport client accepted since the last tick (`hello`), a new peer's answer
+    /// replacing the video transport (whose last reading is `retired_reads`, or the previous
+    /// tick's), the current transport's first answer applied, a runtime adopted. Then the
+    /// tick's reading, and the reap unless inside amendment 92's grace.
+    #[derive(Clone, Copy)]
+    struct Tick {
+        ice: Ice,
+        dtls: bool,
+        video_kept: bool,
+        sending: bool,
+        wt: bool,
+        hello: bool,
+        replaced: bool,
+        retired_reads: Option<Ice>,
+        answered: bool,
+        in_place: bool,
+        adopted: bool,
+        watched: bool,
+    }
+
+    fn at(ice: Ice) -> Tick {
+        Tick {
+            ice,
+            dtls: ice_is_connected(ice),
+            video_kept: true,
+            sending: true,
+            wt: false,
+            hello: false,
+            replaced: false,
+            retired_reads: None,
+            answered: false,
+            in_place: false,
+            adopted: false,
+            watched: true,
+        }
+    }
+
+    impl Tick {
+        fn wt(self) -> Self {
+            Self { wt: true, ..self }
+        }
+        fn hello(self) -> Self {
+            Self {
+                hello: true,
+                ..self
+            }
+        }
+        /// A new peer's answer replaced the transport, and its first answer was applied.
+        fn replaced(self) -> Self {
+            Self {
+                replaced: true,
+                answered: true,
+                ..self
+            }
+        }
+        /// The same, the old transport having read `ice` since the last tick.
+        fn replaced_after(self, ice: Ice) -> Self {
+            Self {
+                retired_reads: Some(ice),
+                ..self.replaced()
+            }
+        }
+        /// The transport's first answer.
+        fn answered(self) -> Self {
+            Self {
+                answered: true,
+                ..self
+            }
+        }
+        /// An answer after the transport's first, applied in place.
+        fn answered_in_place(self) -> Self {
+            Self {
+                in_place: true,
+                ..self
+            }
+        }
+        fn adopted(self) -> Self {
+            Self {
+                adopted: true,
+                ..self
+            }
+        }
+        fn in_grace(self) -> Self {
+            Self {
+                watched: false,
+                ..self
+            }
+        }
+        fn dtls_pending(self) -> Self {
+            Self {
+                dtls: false,
+                ..self
+            }
+        }
+        fn video_refused(self) -> Self {
+            Self {
+                video_kept: false,
+                ..self
+            }
+        }
+        fn not_sending(self) -> Self {
+            Self {
+                sending: false,
+                ..self
+            }
+        }
+    }
+
+    fn run(n: u64, tick: Tick) -> impl Iterator<Item = Tick> {
+        std::iter::repeat_n(tick, n as usize)
+    }
+
+    fn reaped_with_failures(ticks: impl IntoIterator<Item = Tick>) -> Option<u64> {
+        simulate(ticks).0
+    }
+
+    /// The idle reap over `ticks`, through the runner's own steps on [`Owned`]. The launch
+    /// transport's peer answered before the first tick. Returns the second the session is
+    /// reaped at and how many ICE failures were logged.
+    fn simulate(ticks: impl IntoIterator<Item = Tick>) -> (Option<u64>, usize) {
+        let (t0, mut own) = (Instant::now(), Owned::default());
+        assert!(own.webrtc_applied(0, own.epoch(), true));
+        let (mut video, mut generation, mut client) = (Negotiation::default(), 0u64, 0u64);
+        let mut transport_since = None::<u64>;
+        let (mut logged, mut last) = (0, at(Ice::New));
+        let routed = |k: &Tick| video_routed(k.ice, k.dtls, k.video_kept, k.sending);
+        // `SessionTransports::note`, for the video PC.
+        let note = |own: &mut Owned, video: &mut Negotiation, gen, k: &Tick, now| {
+            if own.owner != Owner::WebRtc(gen) {
+                return 0;
+            }
+            let failed = video.observe_ice(k.ice, routed(k));
+            if routed(k) {
+                own.end_failure();
+            } else if video.ice_failed {
+                own.failure.get_or_insert(now);
+            }
+            usize::from(failed)
+        };
+        for (t, k) in (0u64..).zip(ticks) {
+            let now = t0 + Duration::from_secs(t);
+            if k.hello {
+                client += 1;
+                own.wt_accepted(client);
+            }
+            if !k.wt {
+                own.wt_left(client, now);
+            }
+            if k.replaced {
+                let was = Tick {
+                    ice: k.retired_reads.unwrap_or(last.ice),
+                    ..last
+                };
+                logged += note(&mut own, &mut video, generation, &was, now);
+                video.replaced();
+                generation += 1;
+                own.new_transport();
+                transport_since = Some(t);
+            }
+            if k.answered || k.in_place {
+                own.webrtc_applied(generation, own.epoch(), k.answered);
+            }
+            if k.adopted {
+                transport_since = Some(t);
+                own.adopted();
+                video.ice_failed = false;
+            }
+            logged += note(&mut own, &mut video, generation, &k, now);
+            last = k;
+            if !k.watched {
+                continue;
+            }
+            let link = own.link(generation, client_link(k.ice, own.ever_connected));
+            own.fold(link, now);
+            let unhealthy_for = own.lost_since.map(|s| now - s);
+            let running_for = Duration::from_secs(t - transport_since.unwrap_or(0));
+            if idle_reap_reason(
+                WINDOW,
+                running_for,
+                own.ever_connected,
+                unhealthy_for,
+                false,
+                own.failure.is_some(),
+            )
+            .is_some()
+            {
+                return (Some(t), logged);
+            }
+        }
+        (None, logged)
+    }
+
+    /// #1781: a failed video transport starts the idle window, and a restart offer moving its
+    /// ICE off `failed` does not renew it; the session ends at it.
+    #[test]
+    fn a_failed_video_transport_is_reaped_at_the_idle_window() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// A failure inside a window already running (ICE disconnected first) keeps its deadline.
+    #[test]
+    fn a_failure_inside_a_running_window_keeps_its_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// (a) A rebuild after the failure whose new transport does not come up keeps the original
+    /// deadline: the replacement, its offer and answer neither end nor renew it.
+    #[test]
+    fn a_failed_rebuild_keeps_the_original_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// A session whose first transport failed before ever connecting is reaped a window
+    /// after the failure, through a rebuild; with no failure, a window after its start.
+    #[test]
+    fn a_failed_first_connection_keeps_its_window_through_a_rebuild() {
+        let t = run(30, at(Ice::Checking))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(30 + 120));
+        assert_eq!(reaped_with_failures(run(600, at(Ice::Checking))), Some(120));
+    }
+
+    /// Must 1: a failure-held deadline is the failure's, never connected or booting.
+    #[test]
+    fn a_failure_held_deadline_ignores_the_startup_reap_and_the_boot_exemption() {
+        let reap = |running: u64, connected, lost: u64, booting| {
+            idle_reap_reason(
+                WINDOW,
+                Duration::from_secs(running),
+                connected,
+                Some(Duration::from_secs(lost)),
+                booting,
+                true,
+            )
+        };
+        assert_eq!(reap(9999, false, 119, false), None, "the startup window");
+        assert_eq!(
+            reap(0, false, 120, true),
+            Some("idle: transport never established"),
+            "booting"
+        );
+        assert_eq!(reap(0, true, 120, false), Some("idle: transport lost"));
+    }
+
+    /// Must 1: an adopting viewer whose answer lands on the transport it found (same
+    /// certificate, never connected) holds the session: its failure starts the deadline.
+    #[test]
+    fn an_adopting_answer_in_place_selects_the_transport() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Checking).adopted()))
+            .chain(run(1, at(Ice::Checking).answered_in_place()))
+            .chain(run(27, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(simulate(t), (Some(120 + 120), 2));
+    }
+
+    /// Without an adoption an in-place answer selects nothing: a WebTransport client holds.
+    #[test]
+    fn an_in_place_answer_after_a_webtransport_takeover_selects_nothing() {
+        let t = run(1, at(Ice::New).wt().hello())
+            .chain(run(1, at(Ice::Checking).wt().answered_in_place()))
+            .chain(run(600, at(Ice::Failed).wt()));
+        assert_eq!(simulate(t), (None, 0));
+    }
+
+    /// A deadline for a loss other than an ICE failure behaves as before: a replacement gets
+    /// the whole window from its own start.
+    #[test]
+    fn a_replacement_during_a_non_failure_loss_gets_a_fresh_window() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(1, at(Ice::Checking).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(70 + 120));
+    }
+
+    /// A Disconnected blip followed by an ICE restart still gets a fresh clock.
+    #[test]
+    fn a_disconnected_blip_then_an_ice_restart_gets_a_fresh_clock() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(50, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Disconnected)));
+        assert_eq!(reaped_with_failures(t), Some(120 + 120));
+    }
+
+    /// A non-failure deadline still clears at ICE connected, DTLS or not.
+    #[test]
+    fn a_non_failure_deadline_still_clears_at_ice_connected() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(50, at(Ice::Connected).dtls_pending()))
+            .chain(run(600, at(Ice::Disconnected)));
+        assert_eq!(reaped_with_failures(t), Some(120 + 120));
+    }
+
+    /// With no deadline running, a replacement transport gets the whole window from its own
+    /// start, as before.
+    #[test]
+    fn a_replacement_with_no_deadline_running_gets_a_fresh_window() {
+        let t = run(100, at(Ice::Connected))
+            .chain(run(1, at(Ice::Checking).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(100 + 120));
+    }
+
+    /// (b) Recovery clears the deadline once the current video transport is routed, not at
+    /// ICE alone; a later restart then starts clean.
+    #[test]
+    fn recovery_clears_the_deadline_at_dtls_and_routing() {
+        let ice_only = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Connected).dtls_pending()));
+        assert_eq!(reaped_with_failures(ice_only), Some(60 + 120));
+
+        let recovered = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(10, at(Ice::Connected)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(recovered), None);
+    }
+
+    /// M1: a failure between ticks is taken from the transport a replacement queued on the
+    /// same tick retires, so the deadline already running is kept, not renewed.
+    #[test]
+    fn a_failure_seen_only_by_the_replacement_keeps_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(1, at(Ice::Checking).replaced_after(Ice::Failed)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// M2: a replacement whose ICE and DTLS come up without a video route (its answer refused
+    /// the video m-line, or the tail has not opened for it) is no recovery.
+    #[test]
+    fn a_connected_replacement_without_a_video_route_lets_the_deadline_expire() {
+        for unrouted in [
+            at(Ice::Connected).video_refused(),
+            at(Ice::Connected).not_sending(),
+        ] {
+            let t = run(60, at(Ice::Connected))
+                .chain(run(1, at(Ice::Failed)))
+                .chain(run(10, at(Ice::Checking)))
+                .chain(run(1, at(Ice::New).replaced()))
+                .chain(run(600, unrouted));
+            assert_eq!(reaped_with_failures(t), Some(60 + 120));
+        }
+    }
+
+    /// M3: a WebTransport client that took the session and left between two ticks still
+    /// ended the deadline; the window runs again from its leaving.
+    #[test]
+    fn a_webtransport_takeover_between_ticks_ends_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed).hello()))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(reaped_with_failures(t), Some(91 + 120));
+    }
+
+    /// M3: the WebRTC tail a WebTransport client displaced failing after that client left is
+    /// not the session's transport: the fallback peer's replacement gets a fresh window.
+    #[test]
+    fn a_displaced_tail_failing_before_fallback_starts_no_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Connected).not_sending().wt().hello()))
+            .chain(run(99, at(Ice::Connected).not_sending().wt()))
+            .chain(run(5, at(Ice::Connected).not_sending()))
+            .chain(run(35, at(Ice::Failed)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(200 + 120));
+    }
+
+    /// M4: a failure first seen inside amendment 92's grace starts the deadline then; a rejoin
+    /// just before the grace ends keeps it.
+    #[test]
+    fn a_failure_first_seen_during_the_rejoin_grace_starts_the_deadline_then() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(5, at(Ice::Disconnected).in_grace()))
+            .chain(run(5, at(Ice::Failed).in_grace()))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(65 + 120));
+    }
+
+    /// M5: a runtime adopted without a restream keeps the previous viewer's transport until
+    /// the new viewer's answer replaces it; that transport's failure is not the new session's.
+    #[test]
+    fn an_adoption_ends_the_previous_viewers_failure() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed).adopted()))
+            .chain(run(19, at(Ice::Failed)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(111 + 120));
+    }
+
+    /// M6: each transport that fails is logged once, and a replacement that fails too shares
+    /// the original deadline.
+    #[test]
+    fn two_failing_transports_log_one_failure_each_and_share_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(simulate(t), (Some(60 + 120), 2));
+    }
+
+    /// (d) An unused WebRTC tail failing while WebTransport carries the media is not the
+    /// session's transport: it records nothing and never starts the deadline.
+    #[test]
+    fn an_idle_webtransport_tail_never_starts_the_deadline() {
+        let streaming = run(1, at(Ice::New).wt().hello()).chain(run(600, at(Ice::Failed).wt()));
+        assert_eq!(simulate(streaming), (None, 0));
+        let left = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(simulate(left), (Some(300 + 120), 0));
+    }
+
+    /// An accepted WebTransport takeover ends the deadline.
+    #[test]
+    fn an_accepted_webtransport_takeover_ends_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed).wt().hello()))
+            .chain(run(600, at(Ice::Failed).wt()));
+        assert_eq!(reaped_with_failures(t), None);
+    }
+
+    /// (e) After a fallback from WebTransport the failure rule applies from the WebRTC peer's
+    /// first answer, and the deadline it starts survives a rebuild after it.
+    #[test]
+    fn the_deadline_survives_a_fallback_handoff() {
+        let t = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(10, at(Ice::New).answered()))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(330 + 120));
+    }
+
+    /// (f) A rejoin inside amendment 92's grace keeps the original deadline until the video
+    /// recovers.
+    #[test]
+    fn a_rejoin_keeps_the_original_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(5, at(Ice::Failed).in_grace()))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// A failure is recorded once, and again after the media path was routed.
+    #[test]
+    fn a_failure_is_recorded_once_per_failure() {
+        let mut negotiation = Negotiation::default();
+        assert!(!negotiation.observe_ice(Ice::Checking, false));
+        assert!(negotiation.observe_ice(Ice::Failed, false));
+        assert!(!negotiation.observe_ice(Ice::Failed, false), "once");
+        assert!(!negotiation.observe_ice(Ice::Connected, false));
+        assert!(negotiation.ice_failed, "ICE alone is no recovery");
+        assert!(!negotiation.observe_ice(Ice::Connected, true));
+        assert!(negotiation.observe_ice(Ice::Failed, false), "a new failure");
     }
 
     // ── #484 app-boot visibility ──────────────────────────────────────────────
@@ -6616,7 +7257,8 @@ mod tests {
         // The boot window is not idleness: no age of it may reap.
         for secs in [0u64, 60, 119, 120, 300, 9999] {
             assert!(
-                idle_reap_reason(WINDOW, Duration::from_secs(secs), false, None, true).is_none(),
+                idle_reap_reason(WINDOW, Duration::from_secs(secs), false, None, true, false)
+                    .is_none(),
                 "booting session reaped after {secs}s"
             );
         }
@@ -6625,9 +7267,15 @@ mod tests {
     #[test]
     fn booting_does_not_defer_the_lost_transport_reap() {
         // A durably dead transport is reclaimed on the same rule, boot flag or not.
-        assert!(
-            idle_reap_reason(WINDOW, Duration::from_secs(9999), true, Some(WINDOW), true).is_some()
-        );
+        assert!(idle_reap_reason(
+            WINDOW,
+            Duration::from_secs(9999),
+            true,
+            Some(WINDOW),
+            true,
+            false
+        )
+        .is_some());
     }
 
     #[test]
@@ -7392,19 +8040,17 @@ mod tests {
         assert_eq!(negotiation.replaced(), Some("aaaa".to_string()));
     }
 
-    /// A WebRTC peer the host accepts takes the session from a WebTransport client
-    /// (`SessionTransports::webrtc_attached`): only a transport's first answer is one.
+    /// A transport's first answer is the one applied while it holds none
+    /// (`SessionTransports::on_confirmed`); one naming no peer is not recorded.
     #[test]
     fn only_a_transports_first_answer_is_a_peer_the_host_accepts() {
         let mut negotiation = Negotiation::default();
-        assert!(!negotiation.applied(String::new()), "it names no peer");
-        assert!(negotiation.applied(answer_sdp("aaaa", "AA:01")));
-        assert!(
-            !negotiation.applied(answer_sdp("bbbb", "AA:01")),
-            "the same peer correcting"
-        );
+        negotiation.applied(String::new());
+        assert!(negotiation.answer.is_none(), "it names no peer");
+        negotiation.applied(answer_sdp("aaaa", "AA:01"));
+        assert!(negotiation.answer.is_some(), "the next is not a first");
         negotiation.replaced();
-        assert!(negotiation.applied(answer_sdp("cccc", "CC:03")));
+        assert!(negotiation.answer.is_none(), "a new transport's is");
     }
 
     #[test]

@@ -60,7 +60,13 @@ fn ready_media() -> Arc<Media> {
 fn ready_media_with(input: Input) -> Arc<Media> {
     gst::init().unwrap();
     let encoder = gst::ElementFactory::make("identity").build().unwrap();
-    let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+    let media = Media::new(
+        &encoder,
+        input,
+        Audio::new(audio::Plan::default()),
+        None,
+        Arc::default(),
+    );
     let caps = gst::Caps::builder("video/x-h264")
         .field("stream-format", "avc")
         .field("width", 64)
@@ -627,6 +633,7 @@ async fn agent_built(
         plan,
         None,
         rate(&encoder),
+        Arc::default(),
     );
     assert!(tap.is_some(), "an assigned session takes the tap");
     pipeline.set_state(gst::State::Playing).unwrap();
@@ -5955,6 +5962,7 @@ fn a_tap_dropped_after_its_session_was_assigned_again_ends_its_own_media() {
         audio::Plan::default(),
         None,
         None,
+        Arc::default(),
     )
     .unwrap();
     tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -5992,6 +6000,7 @@ fn a_rebuilds_tap_takes_over_the_session_id_and_the_old_taps_drop_leaves_it() {
             audio::Plan::default(),
             None,
             None,
+            Arc::default(),
         )
         .unwrap();
         tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -6056,6 +6065,7 @@ fn releasing_the_tap_stops_its_pyrowave_encoder_and_keeps_the_tap() {
         audio::Plan::default(),
         None,
         None,
+        Arc::default(),
     )
     .unwrap();
     tap.release(); // no encoder yet: nothing to do

@@ -87,9 +87,10 @@ mod webrtc;
 use ice_interfaces::restrict_ice_gathering;
 pub(crate) use webrtc::restart_ice;
 pub(crate) use webrtc::{
-    answer_from, apply_remote_description, build_answerer_pipeline, dtls_started, has_offered,
-    ice_ufrag, names_a_peer, remote_description_failure_reason, AnswerFrom,
-    RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx, SrdOkTx,
+    answer_from, apply_remote_description, build_answerer_pipeline, committed_refuses_video,
+    dtls_started, has_offered, ice_ufrag, names_a_peer, remote_description_failure_reason,
+    AnswerFrom, OnConfirmed, RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx,
+    SrdOkTx,
 };
 use webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,
@@ -711,6 +712,7 @@ pub fn build_encode_pipeline<T: Transport>(
     trace_tx: TraceTx,
     session_id: String,
     encoder_factory: &str,
+    ownership: Arc<crate::session::owner::Ownership>,
 ) -> Result<EncodePipeline<T>> {
     // `cfg.encoder` is already the effective encoder (the runner ran
     // `resolve_effective_encoder` first), so every arm below keys on it, and
@@ -858,6 +860,7 @@ pub fn build_encode_pipeline<T: Transport>(
         session_id,
         observe: !diag_no_obs,
         pyrowave_feed,
+        ownership,
     })?;
 
     Ok(EncodePipeline {

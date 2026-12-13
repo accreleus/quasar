@@ -958,6 +958,22 @@ fn answer_is_duplicate(state_nick: Option<&str>) -> bool {
     matches!(state_nick, Some("stable"))
 }
 
+/// The description webrtcbin holds from `webrtc`'s peer refuses the video m-line: port 0 or
+/// `a=inactive`, as `sdp_answer::parse_answer` reads one (#1781). What the runner was
+/// handed is not that: a duplicate answer never reaches webrtcbin.
+pub(crate) fn committed_refuses_video(webrtc: &gst::Element) -> bool {
+    webrtc
+        .property::<Option<gstreamer_webrtc::WebRTCSessionDescription>>("remote-description")
+        .is_some_and(|d| refuses_video(d.sdp()))
+}
+
+fn refuses_video(sdp: &gstreamer_sdp::SDPMessageRef) -> bool {
+    sdp.medias().any(|m| {
+        m.media() == Some("video")
+            && (m.port() == 0 || m.attributes().any(|a| a.key() == "inactive"))
+    })
+}
+
 /// Does this webrtcbin message mean "you already answered this negotiation"?
 ///
 /// The state read and the `set-remote-description` emit are not atomic, so a duplicate can
@@ -1149,6 +1165,11 @@ pub(crate) fn ice_ufrag(sdp: &str) -> Option<&str> {
 /// #503: a refusal is reported on `on_failure` rather than swallowed. Passing no promise
 /// left the rejection existing only as a webrtcbin WARN.
 #[allow(clippy::too_many_arguments)]
+/// Run on webrtcbin's thread once it applied a remote description: never for one the
+/// duplicate-answer gate dropped or webrtcbin refused.
+pub(crate) type OnConfirmed = Box<dyn FnOnce() + Send + 'static>;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_remote_description(
     webrtc: &gst::Element,
     sdp_text: &str,
@@ -1157,6 +1178,7 @@ pub(crate) fn apply_remote_description(
     pc: PcId,
     on_failure: Option<SrdFailTx>,
     on_applied: Option<SrdOkTx>,
+    on_confirmed: Option<OnConfirmed>,
 ) -> Result<()> {
     if sdp_type == gstreamer_webrtc::WebRTCSDPType::Answer {
         tracing::info!(
@@ -1227,6 +1249,9 @@ pub(crate) fn apply_remote_description(
             }
             return;
         }
+        if let Some(confirmed) = on_confirmed {
+            confirmed();
+        }
         // Applied. Hand the text to the runner; parsing is its job, not this GStreamer
         // thread's.
         if let (Some(tx), Some(sdp)) = (on_applied, applied_sdp) {
@@ -1244,8 +1269,9 @@ pub(crate) fn apply_remote_description(
 mod tests {
     use super::{
         answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer, make_webrtcbin,
-        munge_offer_sdp, remote_description_error, remote_description_failure_reason,
-        set_audio_receive_latency, signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
+        munge_offer_sdp, refuses_video, remote_description_error,
+        remote_description_failure_reason, set_audio_receive_latency, signaling_state_nick,
+        AnswerFrom, PcId, SrdFailureKind,
     };
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -1273,6 +1299,40 @@ mod tests {
                 &[&0i32],
             )
             .expect("video transceiver (index 0) not found")
+    }
+
+    /// #1781: the committed description is read as the runner reads an answer it was handed.
+    #[test]
+    fn a_refused_video_m_line_reads_as_parse_answer_reads_it() {
+        init();
+        let sdp = |video: &str, audio: &str| {
+            format!(
+                "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n\
+                 {video}a=mid:video0\r\na=rtpmap:96 H264/90000\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n{audio}\
+                 a=mid:audio1\r\na=rtpmap:111 OPUS/48000/2\r\n"
+            )
+        };
+        let m = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n";
+        let port0 = "m=video 0 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n";
+        for (text, refused) in [
+            (sdp(&format!("{m}a=recvonly\r\n"), "a=recvonly\r\n"), false),
+            (sdp(&format!("{m}a=inactive\r\n"), "a=recvonly\r\n"), true),
+            (
+                sdp(&format!("{port0}a=recvonly\r\n"), "a=recvonly\r\n"),
+                true,
+            ),
+            (sdp(&format!("{m}a=recvonly\r\n"), "a=inactive\r\n"), false),
+        ] {
+            let parsed = gstreamer_sdp::SDPMessage::parse_buffer(text.as_bytes()).unwrap();
+            let answer = crate::session::sdp_answer::parse_answer(&text);
+            let read = answer
+                .m_lines
+                .iter()
+                .any(|m| m.kind == "video" && m.rejected);
+            assert_eq!(read, refused, "parse_answer: {text}");
+            assert_eq!(refuses_video(&parsed), refused, "{text}");
+        }
     }
 
     #[test]
