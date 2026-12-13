@@ -9,11 +9,13 @@ import { check as holdCheck, judge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stre
 
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
+/** The one symbolic shape check (a level name, never a command), shared by this scenario, run.mjs and post.mjs. */
+export const isShapeLevel = (v) => typeof v === "string" && SHAPE_LEVEL.test(v);
 export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s"];
 export const TRANSITION_TOLERANCE_MS = 2000;
-export const STATS_WINDOW_MS = 1000;
 export const COUNTER_EDGE_TOLERANCE_MS = 2000;
-export const STATS_FLUSH_WAIT_MS = 6500;
+// The browser polls /stats every 1 s and posts every 5 s: a sample at or past the hold end is posted within ~6 s.
+export const STATS_FLUSH_WAIT_MS = 8000;
 
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
@@ -44,6 +46,8 @@ export const MEDIAN_KEYS = [
   "present_beat_fraction",
   "present_interval_p95_ms",
 ];
+// Medians only the WebRTC client measures: the WebTransport client posts none of them (web/src/webtransport/telemetry.ts).
+export const WEBRTC_ONLY_MEDIAN_KEYS = ["jitter_buffer_ms", "stage_assembly_mean_ms", "stage_jb_target_mean_ms"];
 
 /** Projects the manifest browser keys for `stream-shaped` from a `/stats` POST body. */
 export function statsSamples(postData) {
@@ -85,13 +89,13 @@ function dedupStatsRows(entries, sid) {
 
 /** The hook required for an entry's `shape` level. */
 export function hooks(p) {
-  return typeof p?.shape === "string" && SHAPE_LEVEL.test(p.shape) ? [`shape:${p.shape}`] : [];
+  return isShapeLevel(p?.shape) ? [`shape:${p.shape}`] : [];
 }
 
 /** Why `p` cannot be run, or null. */
 export function check(p) {
   const { shape, shape_at_s, shape_for_s, ...rest } = p;
-  if (typeof shape !== "string" || !SHAPE_LEVEL.test(shape)) {
+  if (!isShapeLevel(shape)) {
     return `shape must be a level matching ${SHAPE_LEVEL} (e.g. c2), got ${shown(shape)}`;
   }
   if (!finite(shape_at_s) || shape_at_s < 0) {
@@ -161,6 +165,8 @@ export function checkTransitionTiming({
  *
  * - Windowed gauges (`MEDIAN_KEYS`) are bucketed by BOTH window bounds (`start >= from && end <= to`),
  *   excluding straddlers so a window ending exactly at `shapeAppliedMs` is clean (`pre`), not `impaired`.
+ *   A /stats sample covers the time since the session's previous sample (the client's previous poll), so
+ *   its start is that sample's `ts_unix_ms`; the first sample has no measured start and is not windowed.
  * - Cumulative counters (`DELTA_KEYS`) require bounded coverage (`<= counterEdgeToleranceMs`) at both
  *   edges of the phase; sparse edges yield `null` rather than an under- or over-attributed delta.
  * - Absent keys or empty phases stay `null`, never 0.
@@ -174,22 +180,20 @@ export function summarizeWindows({
   holdEndMs = null,
   counterEdgeToleranceMs = COUNTER_EDGE_TOLERANCE_MS,
 }) {
-  const counterPoints = [];
+  const counterPoints = statsRows
+    .filter((row) => row && finite(row.ts_unix_ms) && row.metrics && typeof row.metrics === "object")
+    .map((row) => ({ ts: row.ts_unix_ms, metrics: row.metrics }))
+    .sort((a, b) => a.ts - b.ts);
   const windowedSamples = [];
-  for (const row of statsRows) {
-    if (row && finite(row.ts_unix_ms) && row.metrics && typeof row.metrics === "object") {
-      counterPoints.push({ ts: row.ts_unix_ms, metrics: row.metrics });
-      const start = finite(row.t_start_ms) ? row.t_start_ms : row.ts_unix_ms - STATS_WINDOW_MS;
-      const end = row.ts_unix_ms;
-      if (end > start) windowedSamples.push({ start, end, metrics: row.metrics });
-    }
-  }
+  counterPoints.forEach((pt, i) => {
+    const start = i > 0 ? counterPoints[i - 1].ts : null;
+    if (start !== null && pt.ts > start) windowedSamples.push({ start, end: pt.ts, metrics: pt.metrics });
+  });
   for (const w of benchWindows) {
     if (w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms > w.t_start_ms) {
       windowedSamples.push({ start: w.t_start_ms, end: w.t_end_ms, metrics: w });
     }
   }
-  counterPoints.sort((a, b) => a.ts - b.ts);
 
   const phases = [
     ["pre", firstFrameMs, shapeAppliedMs],
@@ -252,13 +256,15 @@ export function summarizeWindows({
  * Lists any deciding shaped-window metrics missing (`null` / non-finite) across the active phases.
  * A non-empty list invalidates the A/B run (no pass).
  */
-export function missingWindowMetrics(summary, { pre = true, impaired = true, post = true, expectMarker = true } = {}) {
+export function missingWindowMetrics(summary, { pre = true, impaired = true, post = true, expectMarker = true, transport = "webrtc" } = {}) {
   const active = [
     ...(pre ? ["pre"] : []),
     ...(impaired ? ["impaired"] : []),
     ...(post ? ["post"] : []),
   ];
-  const medianKeys = expectMarker ? MEDIAN_KEYS : MEDIAN_KEYS.filter((k) => k !== "g2g_p50_ms");
+  const medianKeys = MEDIAN_KEYS.filter(
+    (k) => (expectMarker || k !== "g2g_p50_ms") && (transport !== "webtransport" || !WEBRTC_ONLY_MEDIAN_KEYS.includes(k)),
+  );
   const missing = [];
   for (const phase of active) {
     const p = summary?.[phase];
@@ -429,21 +435,24 @@ export default {
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
       await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
-      // Wait for the browser's final 5 s /stats batch covering the end of the measured hold
-      // without extending holdEndBrowserMs or pulling extra bench frames/windows.
-      if (holdEndBrowserMs !== null) {
-        const flushDeadline = now() + STATS_FLUSH_WAIT_MS;
-        const needTs = holdEndBrowserMs - STATS_WINDOW_MS;
-        while (now() < flushDeadline && latestStatsTs(postedStats, sid) < needTs) {
-          await sleep(Math.min(250, flushDeadline - now()));
-        }
+      // Wait for a /stats sample at or past the hold end: it proves every sample before the boundary
+      // was posted (batches post in order). The cutoff below stays at holdEndBrowserMs.
+      let flushed = holdEndBrowserMs === null;
+      const flushDeadline = now() + STATS_FLUSH_WAIT_MS;
+      while (!flushed) {
+        flushed = latestStatsTs(postedStats, sid) >= holdEndBrowserMs;
+        if (flushed || now() >= flushDeadline) break;
+        await sleep(Math.min(250, flushDeadline - now()));
       }
       const statsRows = dedupStatsRows(postedStats, sid).filter(
         (row) => holdEndBrowserMs === null || row.ts_unix_ms <= holdEndBrowserMs,
       );
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
-      rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...statsRows]);
+      // One clock (#1286): marks and /stats rows are on the browser clock, so the bench rows are too
+      // (benchRows prefers a window's host stamps); collect.mjs moves the host's rows onto it by clock_offset_ms.
+      const onBrowserClock = (w) => (w && typeof w === "object" ? { ...w, last_host_time_ms: null, t_end_host_ms: null } : w);
+      rec.jsonl("metrics.jsonl", [...benchRows(windows.map(onBrowserClock), 0), ...statsRows]);
       if (marks.length) rec.jsonl("marks.jsonl", marks);
 
       const row = await api.session(sid);
@@ -476,16 +485,21 @@ export default {
           holdEndAt,
           postMs,
         });
-        const missing = timingProblem
+        const problem =
+          timingProblem ??
+          (flushed ? null : `no /stats sample reached the hold end within ${STATS_FLUSH_WAIT_MS} ms (flush timeout): the post window's coverage is unknown`) ??
+          (known ? null : "the browser-to-host clock offset was never measured: the host's series cannot be put on the marks' clock");
+        const missing = problem
           ? []
           : missingWindowMetrics(windowSummary, {
               pre: params.shape_at_s > 0,
               impaired: true,
               post: postMs > 0,
               expectMarker: params.expect_marker !== false,
+              transport: params.transport,
             });
-        if (timingProblem) {
-          result = { ...result, status: "error", reason: timingProblem };
+        if (problem) {
+          result = { ...result, status: "error", reason: problem };
         } else if (missing.length) {
           const shownMissing = missing.slice(0, 6).join(", ");
           const extra = missing.length > 6 ? ` (+${missing.length - 6} more)` : "";

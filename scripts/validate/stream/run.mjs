@@ -27,6 +27,7 @@ import { FORMAT, parseWebBuild, validateBundle } from "./bundle.mjs";
 import { declaredHooks, Hooks, LEDGER } from "./hooks.mjs";
 import { Recorder, ScenarioRecorder } from "./record.mjs";
 import { errorReason } from "./scenarios/stream-common.mjs";
+import { isShapeLevel } from "./scenarios/stream-shaped.mjs";
 import { loadWebDist, serveWebDist, webBuild } from "./webdist.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -421,7 +422,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       }
       counts[["pass", "fail", "skipped"].includes(out.status) ? out.status : "error"] += 1;
       const reason = typeof out.reason === "string" && out.reason.trim() ? out.reason : out.status === "error" ? "error with no message" : null;
-      if (typeof out.shaping === "string" && /^[a-z0-9-]{1,40}$/.test(out.shaping)) shapes.add(out.shaping);
+      if (isShapeLevel(out.shaping)) shapes.add(out.shaping);
       rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [], ...(out.windows ? { windows: out.windows } : {}) });
       if (out.status === "skipped") rec.step("skipped", { reason: out.reason });
     }

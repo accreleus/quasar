@@ -393,6 +393,23 @@ test("S1 metrics.jsonl is built from the raw samples: every key, strings too, or
   assert.deepEqual(validateBundle(dir), []);
 });
 
+test("#1286 a scenario with marks.jsonl gets the host's rows on the browser clock its marks and series use; others keep host time", async () => {
+  const dir = clientBundle();
+  fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
+  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000 })); // host = browser + 7 s
+  await run(dir);
+  const metrics = rows(dir, `${SC}/metrics.jsonl`);
+  assert.ok(metrics.some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000 - 7000 && r.metrics.encode_ms === 2.4), "the agent's row moves onto the browser clock");
+  assert.ok(!metrics.some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000), "and is not left at host time");
+  assert.ok(metrics.some((r) => r.source === "browser" && r.ts_unix_ms === 1786940001000 && r.metrics.decode_ms === 3.1), "a browser row keeps its own clock");
+  assert.deepEqual(validateBundle(dir), []);
+
+  const plain = clientBundle(); // no marks: unchanged, whatever the offset
+  edit(plain, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000 }));
+  await run(plain);
+  assert.ok(rows(plain, `${SC}/metrics.jsonl`).some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000));
+});
+
 test("S2 a host sample joins the client's row per key: the client wins a key both have", async () => {
   const dir = clientBundle();
   await run(dir);

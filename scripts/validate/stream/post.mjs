@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateBundle } from "./bundle.mjs";
 import { EFFECTIVE_UNKNOWN, SHAPES } from "./collect.mjs";
+import { isShapeLevel } from "./scenarios/stream-shaped.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 export const SUBMIT = path.join(ROOT, "scripts/dx/bench_submit.py");
@@ -181,10 +182,9 @@ function sessionProblem(file, sc) {
  * as the run's validity and its free-text reason, the caps as the tags `codec`,
  * `codec_profile` and `encoder_negotiated`, the steps as events, the report as an artifact —
  * so a bundle that carries one is refused, and the file is named. (`marks.jsonl` IS written
- * by `stream-shaped` and validated strictly in `filesProblem` below.)
+ * by `stream-shaped`, and only by it, and validated strictly in `filesProblem` below.)
  */
 const FOREIGN_FILES = ["caps-negotiated.json", "verdict.json", "steps.jsonl"];
-const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
 // A name a reason may echo: a file the bundle wrote may be called anything.
 const PLAIN_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -219,10 +219,11 @@ const NEGOTIATED_SHAPES = new Map([
  * The other files `bench_submit.py` reads from the scenario directory, checked where a field
  * reaches the run's tags or `conditions`: `trace.json` (events), `conditions.json` (`effective`
  * and `negotiated`, which the service compares against the tags) and `summary.json` (the run's
- * summary and, with no `--verdict`, its verdict). `metrics.jsonl` is the bundle validator's.
- * Null when the directory may be posted.
+ * summary and, with no `--verdict`, its verdict), and `marks.jsonl` (the impaired window: one
+ * impair then one clear of the scenario's own `shape`, written by stream-shaped only and required
+ * there). `metrics.jsonl` is the bundle validator's. Null when the directory may be posted.
  */
-function filesProblem(sdir) {
+function filesProblem(sdir, sc) {
   const present = (f) => fs.existsSync(path.join(sdir, f));
   if (present("trace.json")) {
     const trace = readJson(path.join(sdir, "trace.json"));
@@ -256,12 +257,17 @@ function filesProblem(sdir) {
       }
     }
   }
-  if (present("marks.jsonl")) {
+  const shaped = sc.scenario === "stream-shaped";
+  if (!present("marks.jsonl")) {
+    if (shaped) return "a stream-shaped run has no marks.jsonl (its shaping edges)";
+  } else {
+    if (!shaped) return "marks.jsonl is written by stream-shaped only (bench_submit.py would open an impaired window on this run)";
     const lines = fs
       .readFileSync(path.join(sdir, "marks.jsonl"), "utf8")
       .split("\n")
       .filter((l) => l.trim());
     if (!lines.length) return "marks.jsonl is empty (expected impair/clear mark rows)";
+    const rows = [];
     for (const line of lines) {
       let row;
       try {
@@ -279,10 +285,15 @@ function filesProblem(sdir) {
       if (row.mark !== "impair" && row.mark !== "clear") {
         return "marks.jsonl mark must be impair or clear";
       }
-      if (!fits(SHAPE_LEVEL, row.level)) {
+      if (!isShapeLevel(row.level)) {
         return "marks.jsonl level must be a symbolic shape name";
       }
+      rows.push(row);
     }
+    if (rows.length !== 2 || rows[0].mark !== "impair" || rows[1].mark !== "clear" || !(rows[0].ts_unix_ms < rows[1].ts_unix_ms)) {
+      return "marks.jsonl is not one impair followed by one later clear";
+    }
+    if (rows.some((r) => r.level !== sc.params?.shape)) return "marks.jsonl's level is not the scenario's shape param";
   }
   if (present("summary.json") && !isObj(readJson(path.join(sdir, "summary.json")))) return "summary.json is not an object";
   return null;
@@ -374,6 +385,13 @@ export function postBundle(
         out.skipped += 1;
         continue;
       }
+      // A stream-shaped run in error (timing, coverage, clock) has no trustworthy impaired window, and
+      // bench_submit.py cannot mark a run invalid: posting it would fold its samples into window=impaired.
+      if (sc.scenario === "stream-shaped" && sc.status === "error") {
+        console.error(`${name}: a stream-shaped run in error is not posted (its windows are not a measurement)`);
+        out.skipped += 1;
+        continue;
+      }
       // The run's name and identity are the bundle's own words or nothing: no stand-in is posted.
       // A scenario name that reads as an option would reach bench_submit.py's parser as one, and
       // a name in no shape is no name; both are refused here, before anything runs.
@@ -383,7 +401,7 @@ export function postBundle(
       } else if (sc.scenario.startsWith("-")) {
         problem = "its scenario name begins with '-' (bench_submit.py would read it as an option)";
       } else {
-        problem = sessionProblem(path.join(dir, name, "session.json"), sc) ?? filesProblem(path.join(dir, name)) ?? foreignFileProblem(path.join(dir, name));
+        problem = sessionProblem(path.join(dir, name, "session.json"), sc) ?? filesProblem(path.join(dir, name), sc) ?? foreignFileProblem(path.join(dir, name));
       }
       // The name and its tags are the bundle's own words or nothing: a param in no shape refuses
       // the scenario (two cases that differ in it would otherwise share one name), and a name over

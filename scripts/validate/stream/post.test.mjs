@@ -45,6 +45,17 @@ const edit = (dir, rel, fn) => {
   const file = path.join(dir, rel);
   fs.writeFileSync(file, JSON.stringify(fn(JSON.parse(fs.readFileSync(file, "utf8")))));
 };
+// The fixture as a stream-shaped run (#1286): c2 from 25 s for 60 s, with `marks` written as given.
+const SHAPED = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 115, shape: "c2", shape_at_s: 25, shape_for_s: 60 };
+const markRows = (rows) => rows.map(([ts_unix_ms, mark, level = "c2"]) => JSON.stringify({ ts_unix_ms, mark, level })).join("\n") + "\n";
+function shapedBundle(marks = [[1786940025000, "impair"], [1786940085000, "clear"]]) {
+  const dir = bundle();
+  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, scenario: "stream-shaped", params: SHAPED }));
+  edit(dir, "manifest.json", (m) => ({ ...m, plan: { ...m.plan, scenarios: [{ id: SC, scenario: "stream-shaped", params: SHAPED }] } }));
+  edit(dir, "network.json", (n) => ({ ...n, shaping: "c2" }));
+  if (marks) fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), typeof marks === "string" ? marks : markRows(marks));
+  return dir;
+}
 
 /** A spawn that records every argv and answers `status`; nothing is run. */
 function recorder(status = 0) {
@@ -477,18 +488,33 @@ test("marks.jsonl is accepted only in stream-shaped's strict sanitized shape and
     ["bad mark", '{"ts_unix_ms": 1, "mark": "toggle", "level": "c2"}\n'],
     ["bad level", '{"ts_unix_ms": 1, "mark": "impair", "level": "C2 ; rm -rf /"}\n'],
     ["non-numeric ts", '{"ts_unix_ms": "1", "mark": "impair", "level": "c2"}\n'],
+    // #1286: exactly one impair then one later clear, both of the scenario's own shape.
+    ["a lone impair", markRows([[1, "impair"]])],
+    ["clear before impair", markRows([[2, "clear"], [1, "impair"]])],
+    ["clear at the impair's time", markRows([[1, "impair"], [1, "clear"]])],
+    ["two impair/clear pairs", markRows([[1, "impair"], [2, "clear"], [3, "impair"], [4, "clear"]])],
+    ["another level than params.shape", markRows([[1, "impair", "c3"], [2, "clear", "c3"]])],
+    ["no marks.jsonl on a stream-shaped run", null],
   ]) {
-    const dir = bundle();
-    fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), body);
+    const dir = shapedBundle(body);
     const rec = recorder();
     const out = postBundle(dir, { host: HOST, spawn: rec.spawn });
     assert.deepEqual([out.status, out.posted, out.failed], ["failed", 0, 1], why);
     assert.equal(rec.calls.length, 0, why);
   }
+  // A valid pair on any other scenario is refused: bench_submit.py would open an impaired window on a stream-hold run.
+  for (const marks of [markRows([[1, "impair"]]), markRows([[1, "impair"], [2, "clear"]])]) {
+    const dir = bundle();
+    fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), marks);
+    const rec = recorder();
+    const { out, said } = postCapturingStderr(dir, { host: HOST, spawn: rec.spawn });
+    assert.deepEqual([out.status, out.posted, out.failed, rec.calls.length], ["failed", 0, 1, 0]);
+    assert.match(said, /marks\.jsonl is written by stream-shaped only/);
+  }
 
-  // Valid marks.jsonl on the same clock as metrics.jsonl passes postBundle and gives bench_submit.py
-  // netem.impair/netem.clear events, conditions.netem.level, and impaired phase windows.
-  const dir = bundle();
+  // Valid marks.jsonl on a stream-shaped run, on the same clock as metrics.jsonl, passes postBundle and gives
+  // bench_submit.py netem.impair/netem.clear events, conditions.netem.level, and impaired phase windows.
+  const dir = shapedBundle(null);
   const metricRows = fs
     .readFileSync(path.join(dir, SC, "metrics.jsonl"), "utf8")
     .trim()
@@ -506,8 +532,9 @@ test("marks.jsonl is accepted only in stream-shaped's strict sanitized shape and
       JSON.stringify({ ts_unix_ms: clearTs, mark: "clear", level: "c2" }),
     ].join("\n") + "\n",
   );
-  edit(dir, "network.json", (n) => ({ ...n, shaping: "c2" }));
-  assert.equal(postBundle(dir, { host: HOST, spawn: recorder().spawn }).posted, 1);
+  const posted = recorder();
+  assert.equal(postBundle(dir, { host: HOST, spawn: posted.spawn }).posted, 1);
+  assert.match(after(posted.submitted()[0].args, "--scenario"), /^stream-shaped\/.*\/shape=c2/);
 
   if (spawnSync("python3", ["--version"], { encoding: "utf8" }).error) {
     t.skip("python3 is not installed; cannot inspect bench_submit.py payload");
@@ -554,6 +581,19 @@ print(json.dumps({
   assert.ok(built.phases.includes("impaired_secs"), `expected impaired phase rollup, got ${JSON.stringify(built.phases)}`);
   assert.ok(!built.events.some((e) => e.type === "harness.mark" && ["warmup", "observe"].includes(e.payload?.phase)));
   assert.ok(built.artifacts.includes("marks.jsonl"));
+});
+
+test("a stream-shaped run in error is not posted: bench cannot mark it invalid and would fold it into window=impaired (#1286)", () => {
+  const dir = shapedBundle();
+  edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, status: "error", reason: "shaping clear transition outside timing tolerance" }));
+  const rec = recorder();
+  const { out, said } = postCapturingStderr(dir, { host: HOST, spawn: rec.spawn });
+  assert.deepEqual([out.status, out.exit, out.posted, out.skipped, out.failed], ["ok", 0, 0, 1, 0]);
+  assert.equal(rec.submitted().length, 0, "bench_submit.py is never run for it");
+  assert.match(said, /a stream-shaped run in error is not posted/);
+  // The same run passing is posted.
+  edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, status: "pass" }));
+  assert.equal(postBundle(dir, { host: HOST, spawn: recorder().spawn }).posted, 1);
 });
 
 test("a folder named like a Markdown file is refused too: bench_submit.py would try to upload it", () => {
