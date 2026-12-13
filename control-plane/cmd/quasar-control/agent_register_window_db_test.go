@@ -58,23 +58,22 @@ func TestARaisedRegisterWindowOutlastsTheRegisterDBBudget(t *testing.T) {
 		mux.ServeHTTP(w, r)
 	}))
 
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/agent/ws", nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
+	var conn *websocket.Conn
 	defer func() {
-		_ = conn.Close()
-		done := make(chan struct{})
-		go func() { handlers.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(30 * time.Second):
-			t.Errorf("the /agent/ws handler did not return after the client closed")
+		if conn != nil {
+			_ = conn.Close()
 		}
+		// Unbounded on purpose: a handler stuck in DB work hits the go test -timeout,
+		// which kills the binary, instead of leaking into the next test.
+		handlers.Wait()
 		svc.agentHandler.Close()
 		svc.Stop()
 		srv.Close()
 	}()
+	conn, _, err = websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/agent/ws", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
 	time.Sleep(16 * time.Second) // past the 15 s DB budget, inside the 20 s window
 	if err := conn.WriteJSON(map[string]any{
 		"type": "register", "node_name": "register-window-host", "agent_version": "dev",
