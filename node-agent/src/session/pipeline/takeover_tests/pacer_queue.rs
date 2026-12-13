@@ -953,19 +953,17 @@ fn parse_pacer_tick_trace(msg: &str) -> Option<PacerTick> {
     })
 }
 
-/// Captures `rtpgccbwe` `TRACE` lines for one `bwe` instance and restores the debug threshold on
-/// drop (including unwind).
+/// Captures `rtpgccbwe` `TRACE` lines for one `bwe` instance. The log function is removed on
+/// drop (including unwind); `gst_debug_set_active` and thresholds are never touched here because
+/// they are process-wide and not thread-safe, so the test runs in its own process with
+/// `GST_DEBUG` set before GStreamer initializes.
 struct PacerTraceCapture {
     log_fn: Option<gst::log::DebugLogFunction>,
-    prev_active: bool,
-    prev_threshold: Option<gst::DebugLevel>,
     lines: Arc<Mutex<Vec<String>>>,
 }
 
 impl PacerTraceCapture {
     fn start(bwe: &gst::Element) -> Self {
-        let prev_active = gst::log::is_active();
-        let prev_threshold = gst::DebugCategory::get("rtpgccbwe").map(|c| c.threshold());
         let bwe_addr = bwe.as_ptr() as usize;
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = lines.clone();
@@ -980,12 +978,8 @@ impl PacerTraceCapture {
                 }
             }
         });
-        gst::log::set_active(true);
-        gst::log::set_threshold_for_name("rtpgccbwe", gst::DebugLevel::Trace);
         Self {
             log_fn: Some(log_fn),
-            prev_active,
-            prev_threshold,
             lines,
         }
     }
@@ -998,18 +992,6 @@ impl PacerTraceCapture {
     fn restore(&mut self) {
         if let Some(log_fn) = self.log_fn.take() {
             gst::log::remove_log_function(log_fn);
-            match self.prev_threshold {
-                Some(prev) => gst::log::set_threshold_for_name("rtpgccbwe", prev),
-                None => {
-                    gst::log::unset_threshold_for_name("rtpgccbwe");
-                    if let Some(cat) = gst::DebugCategory::get("rtpgccbwe") {
-                        cat.reset_threshold();
-                    }
-                }
-            }
-            if !self.prev_active {
-                gst::log::set_active(false);
-            }
         }
     }
 }
@@ -1053,6 +1035,29 @@ fn parse_pacer_tick_trace_handles_signed_budget_and_compound_durations() {
 ///    negative whole-packet debt rather than carrying positive credit).
 #[test]
 fn pacer_carries_zero_allowance_after_exhausted_tick() {
+    const CHILD_ENV: &str = "QUASAR_PACER_TRACE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let name = format!(
+            "{}::pacer_carries_zero_allowance_after_exhausted_tick",
+            module_path!().split_once("::").unwrap().1
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env("GST_DEBUG", "rtpgccbwe:7")
+            .env("GST_DEBUG_FILE", "/dev/null")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "trace child failed ({}):\n{stdout}\n{stderr}",
+            out.status
+        );
+        eprint!("{stderr}");
+        return;
+    }
     if !live_webrtc_available() {
         return;
     }
