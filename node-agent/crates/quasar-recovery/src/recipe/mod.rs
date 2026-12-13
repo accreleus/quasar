@@ -1136,6 +1136,7 @@ pub const AGENT_VARIABLES: &[&str] = &[
     "QUASAR_VULKAN_HEVC",
     "QUASAR_VULKAN_MAX_SESSIONS",
     "QUASAR_VULKAN_RING",
+    "QUASAR_WEBRTC_PACER",
     "QUASAR_WT_AUDIO_PACING",
     "QUASAR_WT_CAPACITY",
     "QUASAR_WT_PORT",
@@ -1519,6 +1520,7 @@ mod tests {
     #[test]
     fn the_non_reference_p_knob_is_an_agent_variable() {
         assert!(is_agent_variable("QUASAR_NON_REF_P"));
+        assert!(is_agent_variable("QUASAR_WEBRTC_PACER"));
     }
 
     #[test]

@@ -827,6 +827,33 @@ fn emit_ladder_step(
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
 /// `QUASAR_ABR`, `QUASAR_ABR_MODE`.
 ///
+/// Applies the configured `QUASAR_WEBRTC_PACER` properties to `rtpgccbwe`, guarded in case
+/// an older plugin image predates the patch.
+pub(super) fn apply_webrtc_pacer(bwe: &gst::Element, pacer: crate::session::settings::WebRtcPacer) {
+    if bwe.find_property("pacing-factor").is_some() {
+        bwe.set_property("pacing-factor", pacer.pacing_factor);
+    }
+    if bwe.find_property("max-carry-ticks").is_some() {
+        bwe.set_property("max-carry-ticks", pacer.max_carry_ticks);
+    }
+    if bwe.find_property("max-queue-ms").is_some() {
+        bwe.set_property("max-queue-ms", pacer.max_queue_ms);
+    }
+    if bwe.find_property("rtx-lead").is_some() {
+        bwe.set_property("rtx-lead", pacer.rtx_lead);
+    }
+    if pacer != crate::session::settings::WebRtcPacer::default() {
+        tracing::info!(
+            token = "abr-webrtc-pacer",
+            pacing_factor = pacer.pacing_factor,
+            max_carry_ticks = pacer.max_carry_ticks,
+            max_queue_ms = pacer.max_queue_ms,
+            rtx_lead = pacer.rtx_lead,
+            "AS-03: applying QUASAR_WEBRTC_PACER override"
+        );
+    }
+}
+
 /// No-op (static CBR) when the mode selects disarm, when `rtpgccbwe` is absent from the
 /// image, or when the encoder won't take live bitrate+CPB writes — each disarm logs once.
 /// Otherwise `request-aux-sender` hands webrtcbin a per-session `rtpgccbwe` bound to
@@ -923,6 +950,7 @@ pub(super) fn enable_abr(
                 return None;
             }
         };
+        apply_webrtc_pacer(&bwe, crate::session::settings::webrtc_pacer());
         // Keep the estimator's own search within the tier bounds (bps); guarded in case a
         // future plugin rev renames these.
         if bwe.find_property("min-bitrate").is_some() {

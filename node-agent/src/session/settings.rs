@@ -268,6 +268,7 @@ impl RuntimeSettings {
         wt_capacity();
         wt_ref_recovery();
         wt_audio_pacing();
+        webrtc_pacer();
         Self::baseline_with(&|k| std::env::var(k).ok())
     }
 
@@ -644,6 +645,120 @@ pub fn wt_audio_pacing() -> WtAudioPacing {
     })
 }
 
+/// `QUASAR_WEBRTC_PACER` (#1755, `docs/configuration.md`): element properties for
+/// `rtpgccbwe`'s leaky-bucket pacer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WebRtcPacer {
+    pub pacing_factor: f64,
+    pub max_carry_ticks: i32,
+    pub max_queue_ms: u32,
+    pub rtx_lead: bool,
+}
+
+impl Default for WebRtcPacer {
+    fn default() -> Self {
+        Self {
+            pacing_factor: 1.25,
+            max_carry_ticks: 1,
+            max_queue_ms: 30,
+            rtx_lead: true,
+        }
+    }
+}
+
+impl WebRtcPacer {
+    /// Unpatched gst-plugins-rs `rtpgccbwe` (0.6.6 behaviour): 1.0x pacing, unbounded
+    /// carry-over credit, 30 ms leak ceiling, single FIFO (no RTX lead).
+    pub const UPSTREAM: Self = Self {
+        pacing_factor: 1.0,
+        max_carry_ticks: -1,
+        max_queue_ms: 30,
+        rtx_lead: false,
+    };
+}
+
+/// Unset or empty -> defaults (`1.25 / 1 / 30 / true`); `upstream` -> 0.6.6 behaviour
+/// (`1.0 / -1 / 30 / false`); `k=v,...` overrides individual properties
+/// (`pacing-factor`, `max-carry-ticks`, `max-queue-ms`, `rtx-lead`), optionally after a
+/// preset name (`default` or `upstream`). Unrecognised entries warn and are ignored.
+pub fn parse_webrtc_pacer(raw: Option<&str>) -> WebRtcPacer {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return WebRtcPacer::default();
+    };
+    let mut cfg = WebRtcPacer::default();
+    for part in s.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            tracing::warn!(
+                token = "webrtc-pacer-unrecognised",
+                "QUASAR_WEBRTC_PACER={s:?} contains an empty item; ignoring it"
+            );
+            continue;
+        }
+        match token {
+            "default" => cfg = WebRtcPacer::default(),
+            "upstream" => cfg = WebRtcPacer::UPSTREAM,
+            _ => match token.split_once('=') {
+                Some((k, v)) => {
+                    let (k, v) = (k.trim(), v.trim());
+                    match k {
+                        "pacing-factor" | "pacing_factor" => match v.parse::<f64>() {
+                            Ok(f) if f.is_finite() && (0.5..=10.0).contains(&f) => {
+                                cfg.pacing_factor = f;
+                            }
+                            _ => tracing::warn!(
+                                token = "webrtc-pacer-unrecognised",
+                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected 0.5..=10.0); keeping {}",
+                                cfg.pacing_factor
+                            ),
+                        },
+                        "max-carry-ticks" | "max_carry_ticks" => match v.parse::<i32>() {
+                            Ok(n) if n >= -1 => cfg.max_carry_ticks = n,
+                            _ => tracing::warn!(
+                                token = "webrtc-pacer-unrecognised",
+                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected >= -1); keeping {}",
+                                cfg.max_carry_ticks
+                            ),
+                        },
+                        "max-queue-ms" | "max_queue_ms" => match v.parse::<u32>() {
+                            Ok(ms) if ms <= 10_000 => cfg.max_queue_ms = ms,
+                            _ => tracing::warn!(
+                                token = "webrtc-pacer-unrecognised",
+                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected 0..=10000); keeping {}",
+                                cfg.max_queue_ms
+                            ),
+                        },
+                        "rtx-lead" | "rtx_lead" => match v {
+                            "1" | "true" | "on" => cfg.rtx_lead = true,
+                            "0" | "false" | "off" => cfg.rtx_lead = false,
+                            _ => tracing::warn!(
+                                token = "webrtc-pacer-unrecognised",
+                                "QUASAR_WEBRTC_PACER: invalid {k}={v:?} (expected true|false|1|0|on|off); keeping {}",
+                                cfg.rtx_lead
+                            ),
+                        },
+                        _ => tracing::warn!(
+                            token = "webrtc-pacer-unrecognised",
+                            "QUASAR_WEBRTC_PACER: unknown key {k:?}; ignoring it"
+                        ),
+                    }
+                }
+                None => tracing::warn!(
+                    token = "webrtc-pacer-unrecognised",
+                    "QUASAR_WEBRTC_PACER: unrecognised token {token:?} (expected default|upstream|k=v); ignoring it"
+                ),
+            },
+        }
+    }
+    cfg
+}
+
+/// The agent's `QUASAR_WEBRTC_PACER`, read once for the life of the process.
+pub fn webrtc_pacer() -> WebRtcPacer {
+    static PACER: std::sync::OnceLock<WebRtcPacer> = std::sync::OnceLock::new();
+    *PACER.get_or_init(|| parse_webrtc_pacer(std::env::var("QUASAR_WEBRTC_PACER").ok().as_deref()))
+}
+
 fn env_bool(var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     matches!(
         lookup(var).as_deref(),
@@ -742,6 +857,67 @@ mod tests {
         ] {
             assert_eq!(parse_wt_audio_pacing(raw), want, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn webrtc_pacer_knob_parses_presets_and_overrides() {
+        let def = WebRtcPacer::default();
+        let lines = crate::test_log::logged(|| {
+            for raw in [None, Some(""), Some("  "), Some("default")] {
+                assert_eq!(parse_webrtc_pacer(raw), def, "{raw:?}");
+            }
+            assert_eq!(
+                parse_webrtc_pacer(Some(" upstream ")),
+                WebRtcPacer::UPSTREAM
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("max-queue-ms=10")),
+                WebRtcPacer {
+                    max_queue_ms: 10,
+                    ..def
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("max-carry-ticks=4")),
+                WebRtcPacer {
+                    max_carry_ticks: 4,
+                    ..def
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some(
+                    "pacing-factor=1.5, max-carry-ticks=0, max-queue-ms=15, rtx-lead=false"
+                )),
+                WebRtcPacer {
+                    pacing_factor: 1.5,
+                    max_carry_ticks: 0,
+                    max_queue_ms: 15,
+                    rtx_lead: false,
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("upstream,max-queue-ms=10")),
+                WebRtcPacer {
+                    max_queue_ms: 10,
+                    ..WebRtcPacer::UPSTREAM
+                }
+            );
+        });
+        assert!(lines.is_empty(), "valid values should not warn: {lines:?}");
+
+        let warn_lines = crate::test_log::logged(|| {
+            assert_eq!(
+                parse_webrtc_pacer(Some("bogus,pacing-factor=0,max-carry-ticks=-2,max-queue-ms=99999,rtx-lead=maybe,unknown=1")),
+                def
+            );
+        });
+        assert!(
+            warn_lines
+                .iter()
+                .all(|l| l.contains("webrtc-pacer-unrecognised"))
+                && warn_lines.len() == 6,
+            "{warn_lines:?}"
+        );
     }
 
     #[test]

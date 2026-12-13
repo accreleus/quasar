@@ -47,7 +47,18 @@ multi-frame credit hoarding.
 
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
-@@ -747,6 +747,13 @@ struct State {
+@@ -36,6 +36,10 @@ type BufferList = SmallVec<[gst::Buffer; 10]>;
+ const DEFAULT_MIN_BITRATE: Bitrate = 1000;
+ const DEFAULT_ESTIMATED_BITRATE: Bitrate = 2_048_000;
+ const DEFAULT_MAX_BITRATE: Bitrate = 8_192_000;
++const DEFAULT_PACING_FACTOR: f64 = 1.25;
++const DEFAULT_MAX_CARRY_TICKS: i32 = 1;
++const DEFAULT_MAX_QUEUE_MS: u32 = 30;
++const DEFAULT_RTX_LEAD: bool = true;
+ 
+ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
+     gst::DebugCategory::new(
+@@ -747,6 +751,18 @@ struct State {
  
      // Implemented like a leaky bucket
      buffers: VecDeque<gst::Buffer>,
@@ -58,19 +69,28 @@ multi-frame credit hoarding.
 +    // Their allowance while media waits: half the pacing rate, at most half a tick ahead,
 +    // carried across ticks (a debt included) so the split holds at any rate.
 +    rtx_budget: i64,
++    // Pacer knobs (element properties). Defaults preserve #1715/#1755 behaviour.
++    pacing_factor: f64,
++    max_carry_ticks: i32,
++    max_queue_ms: u32,
++    rtx_lead: bool,
      // Number of bits remaining from previous burst
      budget_offset: i64,
  
-@@ -770,6 +777,8 @@ impl Default for State {
+@@ -770,6 +786,12 @@ impl Default for State {
              estimator,
              detector: Detector::new(estimator),
              buffers: Default::default(),
 +            rtx: Default::default(),
 +            rtx_budget: 0,
++            pacing_factor: DEFAULT_PACING_FACTOR,
++            max_carry_ticks: DEFAULT_MAX_CARRY_TICKS,
++            max_queue_ms: DEFAULT_MAX_QUEUE_MS,
++            rtx_lead: DEFAULT_RTX_LEAD,
              estimated_bitrate: DEFAULT_ESTIMATED_BITRATE,
              last_control_op: BandwidthEstimationOp::Increase("Initial increase".into()),
              flow_return: Err(gst::FlowError::Flushing),
-@@ -780,30 +789,66 @@ impl Default for State {
+@@ -780,30 +802,68 @@ impl Default for State {
      }
  }
  
@@ -87,11 +107,13 @@ multi-frame credit hoarding.
          let now = Instant::now();
          let elapsed = Duration::try_from(now - self.last_push).unwrap();
 -        let mut budget = (elapsed.whole_nanoseconds() as i64)
-+        // Pace at 1.25x estimated_bitrate (cf. libwebrtc PacingController
-+        // pacing_factor) so CBR+RTP overhead (~10%) and 5 ms tick quantization
-+        // drain within one frame at every bitrate while leaving BWE's
++        // Pace at pacing_factor * estimated_bitrate (default 1.25x, cf. libwebrtc
++        // PacingController pacing_factor) so CBR+RTP overhead (~10%) and 5 ms tick
++        // quantization drain within one frame at every bitrate while leaving BWE's
 +        // estimated_bitrate and max_bitrate untouched.
-+        let pacing_bitrate = (self.estimated_bitrate as i64).saturating_mul(5) / 4;
++        let pacing_bitrate = ((self.estimated_bitrate as f64) * self.pacing_factor)
++            .round()
++            .max(1.0) as i64;
 +        let tick_budget = (BURST_TIME.whole_nanoseconds() as i64)
              .mul_div_round(
 -                self.estimated_bitrate as i64,
@@ -123,9 +145,10 @@ multi-frame credit hoarding.
          let mut list_size = 0;
          let mut list = BufferList::new();
  
-         // Leak the bucket so it can hold at most 30ms of data
+-        // Leak the bucket so it can hold at most 30ms of data
 -        let maximum_remaining_bits = 30. * self.estimated_bitrate as f64 / 1000.;
-+        let maximum_remaining_bits = 30. * pacing_bitrate as f64 / 1000.;
++        // Leak the bucket so it can hold at most max_queue_ms of data
++        let maximum_remaining_bits = self.max_queue_ms as f64 * pacing_bitrate as f64 / 1000.;
          let mut leaked = false;
 -        while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
 -            let buf = self.buffers.pop_back().unwrap();
@@ -135,7 +158,7 @@ multi-frame credit hoarding.
 +            // Only a repair that goes ahead of waiting media is charged to the allowance.
 +            let buf = if self.buffers.is_empty() {
 +                self.rtx.pop_front().unwrap()
-+            } else if self.rtx_budget > 0 && !self.rtx.is_empty() {
++            } else if self.rtx_lead && self.rtx_budget > 0 && !self.rtx.is_empty() {
 +                let buf = self.rtx.pop_front().unwrap();
 +                self.rtx_budget -= buf.size() as i64 * 8;
 +                buf
@@ -145,30 +168,31 @@ multi-frame credit hoarding.
              let n_bits = buf.size() * 8;
  
              leaked = budget <= 0 && remaining > maximum_remaining_bits;
-@@ -827,7 +872,16 @@ impl State {
+@@ -827,7 +887,17 @@ impl State {
          );
  
          self.last_push = now;
 -        self.budget_offset = if !leaked { budget } else { 0 };
-+        // Cap positive carry-over credit at one pacing tick (BURST_TIME = 5 ms):
-+        // prevents idle gaps from hoarding multi-frame credit and bypassing
-+        // pacing, preserves negative debt from whole-packet sends, and leaves
-+        // 1 tick of immediate credit so NACK RTX packets do not stall behind
-+        // multi-tick frame queues under packet loss.
-+        self.budget_offset = if !leaked {
-+            budget.min(tick_budget)
-+        } else {
++        // Cap positive carry-over credit at max_carry_ticks pacing ticks (BURST_TIME = 5 ms;
++        // default 1, negative = unbounded upstream behaviour): prevents idle gaps from hoarding
++        // multi-frame credit and bypassing pacing, while preserving negative debt from
++        // whole-packet sends.
++        self.budget_offset = if leaked {
 +            0
++        } else if self.max_carry_ticks < 0 {
++            budget
++        } else {
++            budget.min(tick_budget.saturating_mul(self.max_carry_ticks as i64))
 +        };
  
          list
      }
-@@ -1198,7 +1252,11 @@ impl ObjectSubclass for BandwidthEstimator {
+@@ -1198,7 +1268,11 @@ impl ObjectSubclass for BandwidthEstimator {
                      || Err(gst::FlowError::Error),
                      |this| {
                          let mut state = this.state.lock().unwrap();
 -                        state.buffers.push_front(buffer);
-+                        if is_rtx(&buffer) {
++                        if state.rtx_lead && is_rtx(&buffer) {
 +                            state.rtx.push_back(buffer);
 +                        } else {
 +                            state.buffers.push_front(buffer);
@@ -176,3 +200,86 @@ multi-frame credit hoarding.
  
                          state.flow_return
                      },
+@@ -1341,6 +1415,36 @@ impl ObjectImpl for BandwidthEstimator {
+                     .blurb("How to calculate the delay estimate that will be compared against the dynamic delay threshold.")
+                     .mutable_ready()
+                     .build(),
++                glib::ParamSpecDouble::builder("pacing-factor")
++                    .nick("Pacing Factor")
++                    .blurb("Multiplier applied to estimated-bitrate when pacing the leaky bucket")
++                    .minimum(0.5)
++                    .maximum(10.0)
++                    .default_value(DEFAULT_PACING_FACTOR)
++                    .mutable_playing()
++                    .build(),
++                glib::ParamSpecInt::builder("max-carry-ticks")
++                    .nick("Maximum Carry Ticks")
++                    .blurb("Maximum number of 5 ms pacing ticks of positive budget carried across ticks (-1 = unbounded)")
++                    .minimum(-1)
++                    .maximum(i32::MAX)
++                    .default_value(DEFAULT_MAX_CARRY_TICKS)
++                    .mutable_playing()
++                    .build(),
++                glib::ParamSpecUInt::builder("max-queue-ms")
++                    .nick("Maximum Queue (ms)")
++                    .blurb("Leaky-bucket queue ceiling in milliseconds of paced data before leaking")
++                    .minimum(0)
++                    .maximum(10_000)
++                    .default_value(DEFAULT_MAX_QUEUE_MS)
++                    .mutable_playing()
++                    .build(),
++                glib::ParamSpecBoolean::builder("rtx-lead")
++                    .nick("RTX Lead")
++                    .blurb("Route retransmissions into a separate FIFO that leads queued media while allowance lasts")
++                    .default_value(DEFAULT_RTX_LEAD)
++                    .mutable_playing()
++                    .build(),
+             ]
+         });
+ 
+@@ -1369,6 +1473,22 @@ impl ObjectImpl for BandwidthEstimator {
+                 state.estimator = value.get().unwrap();
+                 state.detector.estimator_impl = state.estimator.to_impl()
+             }
++            "pacing-factor" => {
++                let mut state = self.state.lock().unwrap();
++                state.pacing_factor = value.get::<f64>().expect("type checked upstream");
++            }
++            "max-carry-ticks" => {
++                let mut state = self.state.lock().unwrap();
++                state.max_carry_ticks = value.get::<i32>().expect("type checked upstream");
++            }
++            "max-queue-ms" => {
++                let mut state = self.state.lock().unwrap();
++                state.max_queue_ms = value.get::<u32>().expect("type checked upstream");
++            }
++            "rtx-lead" => {
++                let mut state = self.state.lock().unwrap();
++                state.rtx_lead = value.get::<bool>().expect("type checked upstream");
++            }
+             _ => unimplemented!(),
+         }
+     }
+@@ -1391,6 +1511,22 @@ impl ObjectImpl for BandwidthEstimator {
+                 let state = self.state.lock().unwrap();
+                 state.estimator.to_value()
+             }
++            "pacing-factor" => {
++                let state = self.state.lock().unwrap();
++                state.pacing_factor.to_value()
++            }
++            "max-carry-ticks" => {
++                let state = self.state.lock().unwrap();
++                state.max_carry_ticks.to_value()
++            }
++            "max-queue-ms" => {
++                let state = self.state.lock().unwrap();
++                state.max_queue_ms.to_value()
++            }
++            "rtx-lead" => {
++                let state = self.state.lock().unwrap();
++                state.rtx_lead.to_value()
++            }
+             _ => unimplemented!(),
+         }
+     }
