@@ -893,6 +893,14 @@ def build_payload(rundir: str, root: str, args) -> dict:
     events += phase_marks(samples, marks, args.settle_secs, args.warmup_secs)
 
     tags = derive_tags(session, root)
+    # A run that fell back part-way says so, so `make bench-check` never judges it
+    # against one that stayed on its transport (bench_pairs.py). Tag only:
+    # external_id and conditions do not read it.
+    fb = next((e for e in events if e["type"] == "transport.fallback"), None)
+    if fb:
+        reason = str(fb["payload"].get("reason") or "")
+        plain = re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", reason) and reason.lower() not in ("no", "none", "false", "0")
+        tags["fallback"] = reason if plain else "yes"
     # C11 #4: what actually ran, from caps.negotiated — only fills a tag
     # derive_tags left unset (session.json's own `codec`, when present, is
     # already good; caps.negotiated is the fallback/enhancement for the common

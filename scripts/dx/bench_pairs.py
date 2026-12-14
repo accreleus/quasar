@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""scripts/dx/bench_pairs.py — refuse a `qbench check` verdict that compared unlike runs.
+"""scripts/dx/bench_pairs.py — print a `qbench check` and refuse it when it compared unlike runs.
 
-    qbench check … --json | bench_pairs.py
+    qbench check … --json > out.json; rc=$?; bench_pairs.py "$rc" < out.json
 
-The server pairs runs by suite, scenario and host only, and judges whole-run
-numbers; it never looks at how a run was made. This reads each judged pair's two
-runs (`compare.scenarios[].base_run` / `head_run`) and compares the facts below.
-A pair that differs in any of them is printed, naming both runs and the fact.
+bench_check.sh reads the check ONCE, as JSON, so the verdict printed and the
+pairs judged here are the same pairs. This prints the check the way qbench's
+own human view does, then, on a qbench rc of 0 or 3, compares each judged
+pair's two runs (`compare.scenarios[].base_run` / `head_run`). The server pairs
+by suite, scenario and host only, so a pair differing in any fact below is
+printed, naming both runs and the fact:
 
   transport   tag `transport` (absent = unset): the transport the run asked for
-  fell_back   yes when the run fell back part-way: tag `fallback` set, or a
-              number in summary `fb_at_s` (what the lab kits post); else no
+  fell_back   yes when the run fell back part-way: tag `fallback` set to anything
+              but no/none/false/0 (bench_submit.py derives it from a
+              transport.fallback event), or summary `fb_at_s` holding a number
+              (what the lab kits post); else no
   clear       tag `clear` (absent = unset): how the impairment was cleared
 
-Exit: 0 every pair is like for like (or there are none), 6 at least one pair is
-not, 1 the input is not a `qbench check --json` result.
+Exit: the qbench rc when it is not 0 or 3; else 6 when a pair is unlike, 1 when
+the JSON is not the shape a 0 or 3 always has (a non-empty `compare.scenarios`,
+each with `base_run` and `head_run` objects carrying an `id` and `tags`), so a
+renamed field is never read as "no pairs" or "nothing set"; else the qbench rc.
 """
 
 from __future__ import annotations
@@ -23,42 +29,102 @@ import json
 import sys
 
 EXIT_UNLIKE = 6
+NOT_A_FALLBACK = {"", "no", "none", "false", "0"}
+
+
+class Drift(Exception):
+    pass
+
+
+def where(s: dict) -> str:
+    return f"{s.get('suite')}/{s.get('scenario')}" + (f" @{s['host']}" if s.get("host") else "")
 
 
 def facts(run: dict) -> dict:
-    tags = run.get("tags") or {}
-    fb = (run.get("summary") or {}).get("fb_at_s")
-    fell = bool(tags.get("fallback")) or (isinstance(fb, (int, float)) and not isinstance(fb, bool))
+    tags = run["tags"] or {}
+    summary = run.get("summary") or {}
+    if not isinstance(tags, dict) or not isinstance(summary, dict):
+        raise Drift(f"run {run['id']}: tags or summary is not an object")
+    fb = summary.get("fb_at_s")
+    try:
+        fb_set = fb is not None and not isinstance(fb, bool) and float(fb) == float(fb)
+    except (TypeError, ValueError):
+        fb_set = False
+    fell = str(tags.get("fallback") or "").strip().lower() not in NOT_A_FALLBACK or fb_set
     return {"transport": tags.get("transport") or "unset",
             "fell_back": "yes" if fell else "no",
             "clear": tags.get("clear") or "unset"}
 
 
 def unlike(compare: dict) -> list[str]:
+    scenarios = compare.get("scenarios")
+    if not isinstance(scenarios, list) or not scenarios:
+        raise Drift("compare.scenarios is missing or empty")
     out = []
-    for s in compare.get("scenarios") or []:
-        b, h = s.get("base_run") or {}, s.get("head_run") or {}
-        fb, fh = facts(b), facts(h)
+    for s in scenarios:
+        if not isinstance(s, dict):
+            raise Drift("a scenario is not an object")
+        runs = [s.get("base_run"), s.get("head_run")]
+        if not all(isinstance(r, dict) and r.get("id") and "tags" in r for r in runs):
+            raise Drift(f"{where(s)}: base_run / head_run with an id and tags is missing")
+        fb, fh = facts(runs[0]), facts(runs[1])
         diff = [f"{k} {fb[k]} (base) vs {fh[k]} (head)" for k in fb if fb[k] != fh[k]]
         if diff:
-            where = f"{s.get('suite')}/{s.get('scenario')}" + (f" @{s['host']}" if s.get("host") else "")
-            out.append(f"UNLIKE {where}: base run {b.get('id')} vs head run {h.get('id')}: " + "; ".join(diff))
+            out.append(f"UNLIKE {where(s)}: base run {runs[0]['id']} vs head run {runs[1]['id']}: "
+                       + "; ".join(diff))
     return out
 
 
+def human(d: dict) -> None:
+    """qbench's own human view of a check (vendor/qbench cmd_check / print_commit_compare)."""
+    if isinstance(d.get("error"), dict):
+        print(f"error: {d['error'].get('message')}", file=sys.stderr)
+        return
+    c = d.get("compare")
+    if not isinstance(c, dict):
+        print(d.get("message") or "(no message)")
+        return
+    print(f"{d.get('repo')} {str(d.get('base'))[:12]} (base, via {d.get('base_source')}) -> "
+          f"{str(d.get('head'))[:12]} (head)")
+    print((c.get("verdict") or {}).get("text") or "(no verdict text)")
+    for s in c.get("scenarios") or []:
+        if isinstance(s, dict) and s.get("verdict") != "unchanged":
+            print(f"  {str(s.get('verdict')):<10} {where(s)}: {s.get('text', '')}")
+    for label, key in (("only at base", "only_base"), ("only at head", "only_head")):
+        if c.get(key):
+            print(f"  {label}: " + ", ".join(where(i) for i in c[key]))
+    for x in c.get("excluded_invalid") or []:
+        print(f"  excluded ({x.get('which')}): run {str(x.get('run_id'))[:8]} {where(x)} is {x.get('validity')}")
+    print(f"result: {d.get('result')}  {d.get('url')}")
+
+
 def main() -> int:
+    rc = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    raw = sys.stdin.read()
     try:
-        data = json.load(sys.stdin)
-        compare = data.get("compare") or {}
-        if not isinstance(compare, dict):
-            raise ValueError("compare is not an object")
-        lines = unlike(compare)
-    except (ValueError, AttributeError, TypeError) as e:
-        print(f"bench_pairs: cannot read the check's pairs ({e})", file=sys.stderr)
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        sys.stdout.write(raw)
+        if rc in (0, 3):
+            print("bench_pairs: the check is not JSON, so its pairs cannot be read", file=sys.stderr)
+            return 1
+        return rc
+    human(data)
+    if rc not in (0, 3):
+        return rc
+    try:
+        if not isinstance(data.get("compare"), dict):
+            raise Drift("compare is missing")
+        lines = unlike(data["compare"])
+    except Drift as e:
+        print(f"bench_pairs: the check's JSON is not the shape a verdict has ({e}); qbench and "
+              "this reader disagree, so no pair can be vouched for", file=sys.stderr)
         return 1
     for line in lines:
         print(line)
-    return EXIT_UNLIKE if lines else 0
+    return EXIT_UNLIKE if lines else rc
 
 
 if __name__ == "__main__":
