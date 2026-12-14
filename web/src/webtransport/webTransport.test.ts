@@ -1846,7 +1846,7 @@ describe("createWebTransportRuntime fallback", () => {
       await pushLateBurst(1, 7_500, 35, 8);
       await pushLateBurst(1, 8_500, 35, 8);
       // One delayed callback at 21000 ms drains windows 6..20. Votes 6..8 are older than the
-      // 10-window history counted from the current window (20), so they must not fall back.
+      // 10-window history ending at the latest closed window (20, keeping 11..20), so they must not fall back.
       // Pictures keep arriving (so no silence fallback), but no once-a-second callback runs.
       for (let t = 9_500; t <= 21_000; t += 500) {
         await vi.advanceTimersByTimeAsync(t - performance.now());
@@ -1856,6 +1856,217 @@ describe("createWebTransportRuntime fallback", () => {
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
+    });
+
+    async function runReorderWindowSchedule(opts: {
+      severeWindows: number[];
+      drainAtMs: number;
+      onTime?: boolean;
+      freezeMediaNowAtMs?: number;
+    }) {
+      vi.useRealTimers();
+      vi.useFakeTimers();
+      let secondTick: () => void = () => {};
+      let feedbackTick: () => void = () => {};
+      let frozenNow: number | null = null;
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const s = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            now: () => frozenNow ?? performance.now(),
+            ticker: (ms, onTick) => {
+              if (ms === 1_000) secondTick = onTick;
+              else if (ms === 50) feedbackTick = onTick;
+              return () => {};
+            },
+          }),
+      });
+      const from = { seq: 0, pkt: { n: 0 } };
+      const pushClean = (configId: number, keyframe: boolean) => {
+        const d = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe, data: bytes(10, from.seq) }, from.pkt);
+        from.seq++;
+        agent.last.datagrams(d);
+      };
+      const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        const delayed: Uint8Array[][] = [];
+        for (let k = 0; k < count; k++) {
+          const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          const d1 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          delayed.push(d0);
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + k - performance.now()));
+          agent.last.datagrams(d1);
+        }
+        for (let k = 0; k < count; k++) {
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + lateMs + k - performance.now()));
+          agent.last.datagrams(delayed[k]);
+        }
+      };
+
+      s.rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      agent.last.control({ type: "pong", id: 1, tc: performance.now() - 20, ts: 0, tw: 0 });
+      for (let sec = 1; sec <= 6; sec++) {
+        pushClean(0, sec === 1);
+        await vi.advanceTimersByTimeAsync(sec * 1_000 - performance.now());
+        feedbackTick();
+        secondTick();
+      }
+      // Step to 540p (half launch height) at t = 6000 ms.
+      agent.last.control(helloAck(1, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      pushClean(1, true);
+
+      const severe = new Set(opts.severeWindows);
+      const lastSec = Math.floor(opts.drainAtMs / 1_000);
+      for (let sec = 7; sec <= lastSec; sec++) {
+        const win = sec - 1;
+        if (severe.has(win)) {
+          await pushLateBurst(1, win * 1_000 + 500, 35, 8);
+        } else {
+          await vi.advanceTimersByTimeAsync(Math.max(0, win * 1_000 + 500 - performance.now()));
+          pushClean(1, false);
+        }
+        await vi.advanceTimersByTimeAsync(Math.max(0, sec * 1_000 - performance.now()));
+        if (opts.onTime && sec < lastSec) {
+          feedbackTick();
+          secondTick();
+        }
+      }
+      if (opts.freezeMediaNowAtMs !== undefined) {
+        frozenNow = opts.freezeMediaNowAtMs;
+        // Advance performance.now() across the next second boundary while WebTransportMedia's
+        // drain pass still holds `freezeMediaNowAtMs`, simulating a boundary between clock reads.
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      secondTick();
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      const onFallback = s.callbacks.onFallback;
+      s.rt.destroy();
+      return onFallback;
+    }
+
+    it("pins both sides of the 10-completed-window cutoff at 21 000 ms (10,11,12 expires 10; 11,12,20 falls back) (#1446)", async () => {
+      // At t = 21 000 ms (closedThrough = 20), the 10 completed windows are 11..20 (cutoff = 10):
+      // (a) severe windows 10, 11 and 12 -> window 10 has expired, only 2 count, so no fallback.
+      const expired = await runReorderWindowSchedule({ severeWindows: [10, 11, 12], drainAtMs: 21_000 });
+      expect(expired).not.toHaveBeenCalled();
+
+      // (b) severe windows 11, 12 and 20 -> all 3 are inside 11..20, so it falls back.
+      const included = await runReorderWindowSchedule({ severeWindows: [11, 12, 20], drainAtMs: 21_000 });
+      expect(included).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+    });
+
+    it("falls back when on-time ticks drain severe windows 10, 14 and 19 ending at 20 000 ms (#1446)", async () => {
+      // At t = 20 000 ms (closedThrough = 19), the 10 completed windows are 10..19 (cutoff = 9),
+      // so severe windows 10, 14 and 19 all count and fall back.
+      const onFallback = await runReorderWindowSchedule({
+        severeWindows: [10, 14, 19],
+        drainAtMs: 20_000,
+        onTime: true,
+      });
+      expect(onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+    });
+
+    it("uses the drain pass clock reading so a second boundary before judgeReordering cannot shift the cutoff (#1446)", async () => {
+      // WebTransportMedia drains at 20 000 ms (closedThrough = 19, keeping 10..19), even if
+      // performance.now() crosses into 21 000 ms before judgeReordering runs.
+      const onFallback = await runReorderWindowSchedule({
+        severeWindows: [10, 14, 19],
+        drainAtMs: 20_000,
+        onTime: true,
+        freezeMediaNowAtMs: 20_000,
+      });
+      expect(onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+    });
+
+    it("expires severe-reorder carry-forward on the keyframe leg after 10 completed windows (#1446)", async () => {
+      async function runKeyframeCarryForward(askWindows: number[]) {
+        vi.useRealTimers();
+        vi.useFakeTimers();
+        let sink!: MediaSink;
+        const callbacks = {
+          onDisconnectSuspected: vi.fn(),
+          onSessionTakenOver: vi.fn(),
+          onTransportFailed: vi.fn(),
+          onFallback: vi.fn(),
+        };
+        const fake: MediaTransport = {
+          connect: async (s) => void (sink = s),
+          requestKeyframe: () => {},
+          sendMic: () => false,
+          codecFallback: () => {},
+          input: { reliable: () => {}, datagram: () => false },
+          close: () => {},
+        };
+        const rt = createWebTransportRuntime({
+          sessionId: "s1",
+          authToken: "auth",
+          coords: COORDS,
+          canvas: document.createElement("canvas"),
+          launchHeight: 1080,
+          callbacks,
+          deps: {
+            createTransport: () => fake,
+            createPresenter: async () => ({ present: (f) => (f.close(), true), destroy: () => {} }),
+            decoder: {
+              createDecoder: (init) => new FakeDecoder(init) as unknown as VideoDecoder,
+              isConfigSupported: async (c) => ({ supported: true, config: c }),
+            },
+            createTracer: () => ({ start() {}, stop() {}, emitBenchWindow() {} }),
+            telemetry: { fetch: async () => new Response("{}") },
+          },
+        });
+        rt.start();
+        await vi.advanceTimersByTimeAsync(10);
+        let frameSeq = 0;
+        const pushUnit = (keyframe: boolean) => {
+          sink.videoDatagram?.();
+          sink.unit({
+            configId: 0,
+            frameSeq: frameSeq++,
+            keyframe,
+            ts90k: frameSeq * 1500,
+            captureUs: frameSeq * 16_667,
+            data: bytes(10, frameSeq),
+          });
+        };
+        sink.config({ configId: 0, codec: "h264", description: avcC(), width: 1920, height: 1080, fps: 60 });
+        await vi.advanceTimersByTimeAsync(0);
+        for (let sec = 1; sec <= 6; sec++) {
+          pushUnit(sec === 1);
+          await vi.advanceTimersByTimeAsync(sec * 1_000 - performance.now());
+        }
+        // Window 6 sets severeWindow = 6 with no keyframe ask.
+        await vi.advanceTimersByTimeAsync(7_000 - performance.now());
+        sink.second?.({ window: 6, samples: 20, p99Ms: 20 }, 7_000);
+        const asks = new Set(askWindows);
+        const lastWin = Math.max(...askWindows);
+        for (let win = 7; win <= lastWin; win++) {
+          await vi.advanceTimersByTimeAsync(win * 1_000 + 500 - performance.now());
+          pushUnit(false);
+          if (asks.has(win)) sink.keyframeRequested?.("loss");
+          const endMs = (win + 1) * 1_000;
+          await vi.advanceTimersByTimeAsync(endMs - performance.now());
+          sink.second?.({ window: win, samples: 0, p99Ms: null }, endMs);
+        }
+        await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+        rt.destroy();
+        return callbacks.onFallback;
+      }
+
+      // Window 16 is 10 windows after severeWindow = 6 (outside the 10-window span 7..16): only 14 and 15 count.
+      expect(await runKeyframeCarryForward([14, 15, 16])).not.toHaveBeenCalled();
+      // Window 15 is 9 windows after severeWindow = 6 (inside the 10-window span 6..15): 13, 14 and 15 all count.
+      expect(await runKeyframeCarryForward([13, 14, 15])).toHaveBeenCalledWith(
+        "stream_lost",
+        expect.stringMatching(/^stream_lost: reorder: /),
+      );
     });
 
     it("delivers both observation and ping when a 1000 ms callback lands at 1100 ms and the next lands on time at 2000 ms (#1446)", async () => {

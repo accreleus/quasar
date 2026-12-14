@@ -568,8 +568,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  Every late-fill sample, keyframe ask, and shrink belongs to a single monotonic one-second
    *  window (`latenessWindow`), and each window votes at most once. Not before this connection has
    *  shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. */
-  function judgeReordering(late: Lateness): void {
-    const now = performance.now();
+  function judgeReordering(late: Lateness, nowMs?: number): void {
+    const now = nowMs ?? performance.now();
     const win = late.window ?? latenessWindow(now);
     // Monotonic one-second window boundary: each window is judged and votes at most once (#1446).
     if (lastReorderWindow !== null && win <= lastReorderWindow) return;
@@ -582,7 +582,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     pruneHeights(win);
     const currentSevere = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
     if (late.p99Ms !== null) severeWindow = currentSevere ? win : null;
-    const severe = severeWindow !== null && win - severeWindow <= REORDER_WINDOW_S;
+    const severe = severeWindow !== null && win - severeWindow < REORDER_WINDOW_S;
     const collapsed =
       shrank || (height !== null && launchHeight !== null && height * 2 <= launchHeight);
     const winEnd = late.window !== undefined ? (win + 1) * REORDER_HISTORY_MS : now;
@@ -591,9 +591,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       winEnd - shownAt >= MEDIA_SILENCE_MS &&
       document.visibilityState === "visible" &&
       ((severe && asks > 0) || (currentSevere && collapsed));
-    // Votes expire against the current window, not the replayed one: a late callback that drains
-    // several old windows must not fall back on evidence already older than REORDER_WINDOW_S.
-    const cutoff = Math.max(win, latenessWindow(now)) - REORDER_WINDOW_S;
+    // Votes expire against the latest closed window, not the still-open one or a replayed older
+    // window, keeping exactly the REORDER_WINDOW_S completed windows [closedThrough - 9, closedThrough].
+    const closedThrough = latenessWindow(now) - 1;
+    const cutoff = Math.max(win, closedThrough) - REORDER_WINDOW_S;
     reorderDamage = reorderDamage.filter((d) => d.win > cutoff);
     if (counts && win > cutoff) {
       const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
@@ -712,8 +713,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             keyAsksByWindow.set(w, (keyAsksByWindow.get(w) ?? 0) + 1);
           }
         },
-        second: (late) => {
-          if (t === transport) judgeReordering(late);
+        second: (late, now) => {
+          if (t === transport) judgeReordering(late, now);
         },
         lost: (fragments) => {
           // The count is this connection's own, from 0: a reconnect's must add, not replace.

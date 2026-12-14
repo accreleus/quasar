@@ -526,7 +526,7 @@ export class WebTransportMedia implements MediaTransport {
       ping();
       for (const late of feedback.drainLateness(now)) {
         if (!live.on) break;
-        sink.second?.(late);
+        sink.second?.(late, now);
       }
     };
     this.stopTickers.push(ticker(PING_MS, second), ticker(FEEDBACK_MS, report));

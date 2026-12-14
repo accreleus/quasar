@@ -73,8 +73,8 @@ export interface MediaSink {
   unit(unit: AccessUnit): void;
   /** A video datagram arrived, whether or not its frame will complete. */
   videoDatagram?(): void;
-  /** Once per completed monotonic one-second window while connected: how late datagrams filled gaps (`FeedbackRecorder.drainLateness`). */
-  second?(late: Lateness): void;
+  /** Once per completed monotonic one-second window while connected: how late datagrams filled gaps (`FeedbackRecorder.drainLateness`), with the drain pass's monotonic clock reading `now` ms. */
+  second?(late: Lateness, now?: number): void;
   /** PyroWave frames, complete or at their deadline, in frame_seq order. */
   pyrowave(frame: PyroWaveFrame): void;
   /** Called once, after connect resolved, when the transport is gone. */
