@@ -603,8 +603,9 @@ fn check_vulkan_encode_driver(env: &ProbeEnv) -> ReadinessCheck {
                  corrupts memory and aborts at teardown on it (#1783). The automatic encoder on \
                  this driver is NVENC; a host explicitly set to vulkan fails its media probe."
             ),
-            "Leave the host encoder automatic or set it to nvenc, or install a driver without \
-             this fault (615.78.08 streamed on Vulkan), then recreate the agent."
+            "Leave QUASAR_ENCODER unset with no encoder override, or set the encoder to nvenc \
+             (the console's Automatic choice still picks vulkan on this driver), or install a \
+             driver without this fault (615.78.08 streamed on Vulkan), then recreate the agent."
                 .into(),
         ),
         None => skip(

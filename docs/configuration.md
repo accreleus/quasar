@@ -592,7 +592,11 @@ What this means in practice:
   `nvidia_vulkan_encode_compatibility` warns while it applies, and the agent logs
   `token=encoder-vulkan-driver-excluded`. An explicit `vulkan` (in `QUASAR_ENCODER`
   or an admin host override) is never replaced: on that driver it still fails the
-  media probe. 615.78.08 streamed on Vulkan; recreate the agent after a driver change.
+  media probe. The admin console's **Automatic choice** encoder setting also still
+  resolves NVIDIA to `vulkan` on this driver, so set `nvenc` there instead (#1793).
+  The readiness check warns when an NVIDIA render node is visible to the agent, so a
+  host found only through `/dev/nvidia*` gets the NVENC default without the warning.
+  615.78.08 streamed on Vulkan; recreate the agent after a driver change.
 - **`QUASAR_NVENC_DEFER_TEARDOWN` keys on the session's *effective* encoder**, so
   a session that fell back to NVENC keeps the #489 protection.
 - **The NVENC fallback needs NVRTC, fetched at run time.** `quasar-node-agent` is
