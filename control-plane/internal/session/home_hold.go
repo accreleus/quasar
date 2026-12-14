@@ -35,6 +35,13 @@ func (s *Store) ClearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	return err
 }
 
+// stopReasonProofUnapplied marks a terminal adopted runtime row whose qualified
+// cleanup proof arrived on the wire but failed to apply in the DB, persisted on
+// the next DB write for its live adopter so even a control-plane restart before
+// ReconcilePendingHomes finishes cannot repark a smaller fresh build with the
+// old runtime's dimensions. Cleared once the retried proof applies.
+const stopReasonProofUnapplied = "proof_unapplied"
+
 // clearQualifiedHomeHolds is ClearQualifiedHomeHolds reporting how many holds
 // it released. stopInFlight (nil: never) says whether a row adopting sessionID is
 // a failed adopter whose stop is still in flight (Coordinator.adopterStops).
@@ -86,6 +93,12 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 			return 0, fmt.Errorf("clear declined adoption: %w", err)
 		}
 	}
+	// Clear any unapplied-proof durability marker now that the proof is committing.
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET stop_reason = NULL
+		WHERE id = $1::uuid AND host_id = $2::uuid AND stop_reason = $3`,
+		sessionID, hostID, stopReasonProofUnapplied); err != nil {
+		return 0, fmt.Errorf("clear proof-unapplied marker: %w", err)
+	}
 	rows, err := tx.Query(ctx, `SELECT user_id::text,canonical_app_id::text
 		FROM managed_home_claims WHERE pending_home_session_id=$1::uuid
 		ORDER BY user_id,canonical_app_id FOR UPDATE`, sessionID)
@@ -134,20 +147,69 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	return cleared, nil
 }
 
+// markUnappliedAdoptProof durably records on the terminal adopted runtime row
+// that its qualified cleanup proof already arrived from hostID (but failed to
+// apply in the DB) when its adopter reports state. Runs before the adopter's
+// own transaction so lock order stays single-row on the runtime id.
+func (s *Store) markUnappliedAdoptProof(ctx context.Context, hostID, adopterID string, unapplied []string) (string, error) {
+	if !isValidUUID(hostID) || !isValidUUID(adopterID) || len(unapplied) == 0 {
+		return "", nil
+	}
+	var adopts *string
+	err := s.pool.QueryRow(ctx, `SELECT adopt_session_id::text FROM sessions
+		WHERE id = $1::uuid AND host_id = $2::uuid`, adopterID, hostID).Scan(&adopts)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && adopts == nil {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read adopter runtime id: %w", err)
+	}
+	matched := false
+	for _, id := range unapplied {
+		if id == *adopts {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return "", nil
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE sessions SET stop_reason = COALESCE(stop_reason, $3)
+		WHERE id = $1::uuid AND host_id = $2::uuid AND state IN ('stopped','failed')`,
+		*adopts, hostID, stopReasonProofUnapplied); err != nil {
+		return "", fmt.Errorf("persist unapplied proof marker: %w", err)
+	}
+	return *adopts, nil
+}
+
 // HeldTerminalSessionIDsOnHost is the recovery scan after a capable register
 // and on each capped retry tick. A lost terminal may have been followed by
 // heartbeat reaping on the same connection, so this cannot be register-only.
-// A runtime a live row is adopting is skipped: stopping it would cold-start
-// that row.
+// A runtime a live row is adopting is skipped while the adopter is still
+// pending/assigned (stopping it would cold-start that row); once the adopter
+// reaches starting/running/stopping, an unapplied declined-runtime proof may
+// have left adopt_session_id pointing at a terminal or missing row after the
+// home hold already moved, so that runtime id is included too (contract-safe
+// no-op if the runtime was actually adopted, agent-api.md:1297-1300).
 func (s *Store) HeldTerminalSessionIDsOnHost(ctx context.Context, hostID string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT c.pending_home_session_id::text
+	rows, err := s.pool.Query(ctx, `SELECT id FROM (
+		SELECT c.pending_home_session_id::text AS id
 		FROM managed_home_claims c
 		LEFT JOIN sessions s ON s.id=c.pending_home_session_id
 		WHERE c.host_id=$1::uuid AND c.pending_home_session_id IS NOT NULL
 		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
 		  AND NOT EXISTS (SELECT 1 FROM sessions a WHERE a.adopt_session_id=c.pending_home_session_id
 		        AND a.state NOT IN ('stopped','failed'))
-		ORDER BY c.pending_home_session_id::text`, hostID)
+		UNION
+		SELECT a.adopt_session_id::text AS id
+		FROM sessions a
+		LEFT JOIN sessions s ON s.id=a.adopt_session_id
+		WHERE a.host_id=$1::uuid
+		  AND a.adopt_session_id IS NOT NULL
+		  AND a.state IN ('starting','running','stopping')
+		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
+	) t
+	ORDER BY id`, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("scan pending home cleanup: %w", err)
 	}

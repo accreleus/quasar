@@ -441,3 +441,134 @@ func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
 		}
 	}
 }
+
+// #1214 round 4 (I-c / F4): if k1's declined-runtime proof fails to apply in
+// the DB and p1 then reports `starting`, the home hold moves to p1 while
+// adopt_session_id still names k1. ReconcilePendingHomes must still stop k1,
+// k1's retried proof must clear the link, and reparking p1 must use p1's size.
+func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setRestream(true)
+	tile := seedTile(t, f.pool, f.steam, "Celeste", "504230")
+	k1 := f.park(t)
+	built := readStream(t, f.pool, k1)
+	half := func(v int32) *int32 { h := v / 2; return &h }
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{
+		AppID: tile, DeviceID: f.deviceID, Mic: true, IsAdmin: true,
+		Override: StreamOverride{Width: half(built.Width), Height: half(built.Height)},
+	})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	p1 := res.Session.ID
+	f.disp.waitFor(t, "start")
+
+	// Fail k1's qualified terminal proof apply with a cancelled context.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	f.coord.AgentState(canceledCtx, f.hostID, agentws.SessionStateMsg{
+		SessionID: k1, State: "stopped", HomeCleanupQualified: true,
+	})
+
+	// p1 builds fresh and reports `starting`: hold moves to p1 while adopt_session_id still names k1.
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+	if got := readRow(t, f.pool, p1); got.State != string(StateStarting) {
+		t.Fatalf("p1 state = %q, want starting", got.State)
+	}
+	if got := f.holder(t); got != p1 {
+		t.Fatalf("hold = %q, want moved to p1 %s", got, p1)
+	}
+	var adopts *string
+	must(t, f.pool.QueryRow(ctx, `SELECT adopt_session_id::text FROM sessions WHERE id = $1::uuid`, p1).Scan(&adopts))
+	if adopts == nil || *adopts != k1 {
+		t.Fatalf("p1 adopt_session_id = %v, want %s before reconcile", adopts, k1)
+	}
+
+	// ReconcilePendingHomes keys on the live adopter's terminal adopt_session_id and stops k1.
+	f.coord.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{f.disp})
+	if got := f.disp.stopReason(k1); got == "" {
+		t.Fatalf("ReconcilePendingHomes did not send session_stop for k1 %s", k1)
+	}
+
+	// k1's retried proof clears the adopt_session_id link.
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{
+		SessionID: k1, State: "stopped", HomeCleanupQualified: true,
+	})
+	adopts = nil
+	must(t, f.pool.QueryRow(ctx, `SELECT adopt_session_id::text FROM sessions WHERE id = $1::uuid`, p1).Scan(&adopts))
+	if adopts != nil {
+		t.Fatalf("k1 proof did not clear p1 adopt_session_id: still %s", *adopts)
+	}
+
+	// p1 reaches running and exits held: repark must use p1's smaller size, not k1's.
+	f.running(t, p1)
+	f.coord.AgentState(ctx, f.hostID, heldStop(p1))
+	k2 := f.parkedID(t)
+	if k2 == "" {
+		t.Fatal("no repark on exit")
+	}
+	small := readStream(t, f.pool, p1)
+	if got := readStream(t, f.pool, k2); got.Width != small.Width || got.Height != small.Height || got.FPS != small.FPS {
+		t.Fatalf("repark stream %+v, want p1's %dx%d@%d (not k1's %dx%d@%d)",
+			got, small.Width, small.Height, small.FPS, built.Width, built.Height, built.FPS)
+	}
+}
+
+// #1214 round 4 (I-c / F4, restart durability): after k1's proof apply fails and
+// p1 reaches starting/running, a control-plane restart wipes all in-memory state.
+// Both ReconcilePendingHomes (stopping k1) AND the endHeldPlay guard (reparking
+// with p1's size even if p1 exits BEFORE k1's retried proof returns) must survive
+// the restart from Postgres alone.
+func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setRestream(true)
+	tile := seedTile(t, f.pool, f.steam, "Hollow Knight", "367520")
+	k1 := f.park(t)
+	built := readStream(t, f.pool, k1)
+	half := func(v int32) *int32 { h := v / 2; return &h }
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{
+		AppID: tile, DeviceID: f.deviceID, Mic: true, IsAdmin: true,
+		Override: StreamOverride{Width: half(built.Width), Height: half(built.Height)},
+	})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	p1 := res.Session.ID
+	f.disp.waitFor(t, "start")
+
+	// Fail k1's proof apply, then advance p1 to running on the original coordinator.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	f.coord.AgentState(canceledCtx, f.hostID, agentws.SessionStateMsg{
+		SessionID: k1, State: "stopped", HomeCleanupQualified: true,
+	})
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+	f.running(t, p1)
+
+	// Simulate a control-plane restart: brand-new Coordinator and Store against the same DB.
+	disp2 := newWarmDispatcher(true)
+	disp2.setRestream(true)
+	restarted := newTestCoordinator(t, NewStore(f.pool), disp2, testLogger(),
+		WithHomeProvider(storage.NewLocal(f.pool, testHomeRoot)))
+
+	// 1. After restart, reconcile still finds and stops k1 from Postgres.
+	restarted.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{disp2})
+	if got := disp2.stopReason(k1); got == "" {
+		t.Fatalf("restarted ReconcilePendingHomes did not stop k1 %s", k1)
+	}
+
+	// 2. Even if p1 exits held BEFORE k1's retried proof returns, the persisted
+	// DB marker keeps endHeldPlay from reparking with k1's larger dimensions.
+	restarted.AgentState(ctx, f.hostID, heldStop(p1))
+	k2 := f.parkedID(t)
+	if k2 == "" {
+		t.Fatal("restarted coordinator did not repark p1")
+	}
+	small := readStream(t, f.pool, p1)
+	if got := readStream(t, f.pool, k2); got.Width != small.Width || got.Height != small.Height || got.FPS != small.FPS {
+		t.Fatalf("post-restart repark stream %+v, want p1's %dx%d@%d (not k1's %dx%d@%d)",
+			got, small.Width, small.Height, small.FPS, built.Width, built.Height, built.FPS)
+	}
+}

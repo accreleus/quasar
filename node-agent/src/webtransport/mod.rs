@@ -618,9 +618,28 @@ impl Registry {
     }
 
     /// The adoption won its deadline: its staged sender, if any, is served from now on.
+    #[cfg(test)]
     pub(crate) fn commit_adoption(&self, session_id: &str) {
-        if let Some(entry) = self
-            .lock()
+        let _ = self.commit_adoption_if(session_id, || true);
+    }
+
+    /// Authorize and publish a staged adoption sender atomically under the registry lock
+    /// (lock order: registry, then decision). If `authorize` returns `false` (deadline passed
+    /// or runner left), the staged sender is dropped and nothing is served.
+    pub(crate) fn commit_adoption_if(
+        &self,
+        session_id: &str,
+        authorize: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut sessions = self.lock();
+        if !authorize() {
+            if let Some(entry) = sessions.get_mut(session_id) {
+                entry.adopting = false;
+                entry.staged = None;
+            }
+            return false;
+        }
+        if let Some(entry) = sessions
             .get_mut(session_id)
             .filter(|e| e.ended_at.is_none())
         {
@@ -629,6 +648,7 @@ impl Registry {
                 entry.media = Some(media);
             }
         }
+        true
     }
 
     /// The adoption was given up (its deadline, a failure, a stop): nothing it staged or

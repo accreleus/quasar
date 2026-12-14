@@ -63,6 +63,10 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// releases it, and a release keeps the claim and holds until the agent's
 	// qualified `stopped` for the id, which takes the path below.
 	if to == StateStopped && m.RuntimeHeld {
+		if err := c.flushUnappliedAdoptProof(ctx, hostID, m.SessionID); err != nil {
+			c.log.Error("persist unapplied proof marker failed", "session_id", m.SessionID, "err", err)
+			return
+		}
 		c.endHeldRuntime(ctx, hostID, m)
 		return
 	}
@@ -74,8 +78,10 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		c.adopterProven(m.SessionID)
 		n, err := c.store.clearQualifiedHomeHolds(ctx, hostID, m.SessionID, c.adopterStopMarked(m.SessionID))
 		if err != nil {
+			c.recordUnappliedProof(hostID, m.SessionID)
 			c.log.Error("apply home cleanup proof failed", "err", err)
 		} else {
+			c.clearUnappliedProof(hostID, m.SessionID)
 			c.dropAdopterStop(m.SessionID)
 		}
 		cleared = n
@@ -121,6 +127,13 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	}
 	if m.Error != nil && *m.Error != "" {
 		errMsg = m.Error
+	}
+
+	if !to.IsTerminal() {
+		if err := c.flushUnappliedAdoptProof(ctx, hostID, m.SessionID); err != nil {
+			c.log.Error("persist unapplied proof marker failed", "session_id", m.SessionID, "err", err)
+			return
+		}
 	}
 
 	sess, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))

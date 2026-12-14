@@ -123,6 +123,11 @@ type Coordinator struct {
 	// nothing restores a hold that already cleared: heartbeat and reconcile only
 	// resend stops (shortcut: in memory like stopRequested, #1615).
 	adopterStops map[string]adopterStop
+	// unappliedProofs buffers runtime ids whose qualified terminal proof failed
+	// to apply in the DB (hostID -> set of runtime sessionIDs) ONLY until the
+	// next DB write for its adopter persists stopReasonProofUnapplied in
+	// Postgres or a retry proof succeeds (under stopMu).
+	unappliedProofs map[string]map[string]struct{}
 
 	// forgetters hold per-session in-memory state to drop when a session goes
 	// terminal (#402). Written once at construction, read-only after, so no lock
@@ -146,6 +151,7 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 		startToRunningTimeout: defaultStartToRunningTimeout,
 		stopRequested:         make(map[string]time.Time),
 		adopterStops:          make(map[string]adopterStop),
+		unappliedProofs:       make(map[string]map[string]struct{}),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	for _, o := range opts {
@@ -241,6 +247,60 @@ func (c *Coordinator) adopterProven(adopter string) {
 		}
 	}
 	c.stopMu.Unlock()
+}
+
+func (c *Coordinator) recordUnappliedProof(hostID, runtimeID string) {
+	c.stopMu.Lock()
+	set := c.unappliedProofs[hostID]
+	if set == nil {
+		set = make(map[string]struct{})
+		c.unappliedProofs[hostID] = set
+	}
+	set[runtimeID] = struct{}{}
+	c.stopMu.Unlock()
+}
+
+func (c *Coordinator) clearUnappliedProof(hostID, runtimeID string) {
+	c.stopMu.Lock()
+	if set := c.unappliedProofs[hostID]; set != nil {
+		delete(set, runtimeID)
+		if len(set) == 0 {
+			delete(c.unappliedProofs, hostID)
+		}
+	}
+	c.stopMu.Unlock()
+}
+
+func (c *Coordinator) unappliedProofsForHost(hostID string) []string {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	set := c.unappliedProofs[hostID]
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	return out
+}
+
+// flushUnappliedAdoptProof persists the durable stopReasonProofUnapplied marker
+// on an adopter's declined runtime row in Postgres before the adopter advances
+// or reparks, so the guard survives a control-plane restart.
+func (c *Coordinator) flushUnappliedAdoptProof(ctx context.Context, hostID, sessionID string) error {
+	pending := c.unappliedProofsForHost(hostID)
+	if len(pending) == 0 {
+		return nil
+	}
+	marked, err := c.store.markUnappliedAdoptProof(ctx, hostID, sessionID, pending)
+	if err != nil {
+		return err
+	}
+	if marked != "" {
+		c.clearUnappliedProof(hostID, marked)
+	}
+	return nil
 }
 
 // noteStopRequested keeps the first time only: a repeated stop must not restart

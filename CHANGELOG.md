@@ -39,7 +39,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Changed
 - **Hot Loading, with `QUASAR_HOTLOAD_CROSS_TRANSPORT` off too (#1214):**
-  - A GPU-global drain fails a play whose adoption restream it interrupts at once (`end_reason: launch_failed` on `session_lifecycle_v1` connections). Before, the play was rebuilt fresh, but a drain follows only a GPU-global Vulkan fault and the agent restarts 15 s after it sends the drain's reports, so that build ended as host lost or agent restarted anyway.
+  - A GPU-global drain fails a play whose adoption restream it interrupts at once (`end_reason: launch_failed` on `session_lifecycle_v1` connections). Before, the play was rebuilt fresh, but a drain follows only a GPU-global Vulkan fault and the agent restarts 15 s after the drain begins (independent of whether the drain reports are delivered, while refusing new assignments across any reconnect in that window), so that build ended as host lost or agent restarted anyway.
   - An adoption restream in flight (WebRTC-only included) is cancelled when the control-plane connection drops, not at reconnect. Nothing is built for its play either way.
   - An agent with home cleanup sends a terminal proof whose send failed again, first on its next connection, for every session.
   - After any declined adoption (WebRTC to WebRTC included), an agent with home cleanup starts the fresh build only once the old runtime's cleanup is verified, its id retired and its terminal proof sent; before, it waited for the old runtime's thread to exit. Every decline takes longer by that much. A fresh build that gives up on this wait (90 s, or a stop) reports after the proof, and one still waiting when the connection drops is stopped and never built.

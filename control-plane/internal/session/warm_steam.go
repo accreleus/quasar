@@ -1124,6 +1124,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		JOIN apps root ON root.id = COALESCE(a.parent_app_id, a.id)
 		JOIN hosts h ON h.id = p.host_id
 		LEFT JOIN sessions src ON src.id = p.adopt_session_id AND $3::boolean
+		  AND src.stop_reason IS DISTINCT FROM $4
 		WHERE p.id = $1::uuid
 		  AND root.enabled AND root.library_provider = 'steam'
 		  AND EXISTS (SELECT 1 FROM entitlements e WHERE e.app_id = root.id
@@ -1133,7 +1134,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		        AND o.state NOT IN ('stopped','failed'))
 		  AND h.status = 'online' AND h.agent_disconnected_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM host_admission_restrictions ar WHERE ar.host_id = h.id)
-		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream))
+		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream, stopReasonProofUnapplied))
 	if err == nil {
 		err = adoptRuntime(ctx, sp, sessionID, k.ID)
 	}
