@@ -610,7 +610,8 @@ fn check_vulkan_encode_driver(env: &ProbeEnv) -> ReadinessCheck {
         ),
         None => skip(
             ID,
-            "No recorded Vulkan encode exclusion for this NVIDIA driver",
+            "Vulkan encode is not excluded here: this container sees no NVIDIA render node, \
+             or its NVIDIA driver has no recorded Vulkan encode fault",
         ),
     }
 }
