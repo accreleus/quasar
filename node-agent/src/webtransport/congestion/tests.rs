@@ -80,8 +80,10 @@ struct Sim {
     /// datagram went within it; and when each keyframe's first datagram went.
     past_hold: usize,
     key_first: std::collections::HashMap<Instant, Duration>,
-    /// (seconds, the ABR's setpoint, the ABR's rate) after each message.
+    /// (seconds, the ABR's setpoint, the ABR's rate) after each message, and every individual
+    /// encoder setpoint write (including multiple writes within one feedback report).
     setpoints: Vec<(f64, u32)>,
+    writes: Vec<(f64, u32)>,
     rates: Vec<(f64, f64)>,
     /// Seeded one-way jitter, ±µs per datagram, first in first out (xorshift, `rng`).
     jitter_us: u64,
@@ -722,6 +724,7 @@ impl Sim {
             past_hold: 0,
             key_first: std::collections::HashMap::new(),
             setpoints: Vec::new(),
+            writes: Vec::new(),
             rates: Vec::new(),
             jitter_us: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -859,6 +862,7 @@ impl Sim {
         (s.audio_bytes, s.audio_us, s.wire_overhead) =
             (2 * (super::super::audio::AUDIO_HEADER + 80) + 4, 10_000, 63);
         s.client.as_mut().unwrap().web_clients_age = true;
+        s.est.fec_probes = true;
         s.keyed(true);
         s
     }
@@ -1654,6 +1658,8 @@ impl Sim {
                 self.fec_share = policy.overhead().min(room);
             }
             let legacy = self.est.legacy;
+            let now_s = now as f64 / 1e6;
+            let mut any_write = false;
             if let Some(abr) = self.abr.as_mut() {
                 let share = 1.0 + self.fec_share;
                 // `Control::feed`: the line under the FEC its loss called for, then
@@ -1668,9 +1674,14 @@ impl Sim {
                     .map(|l| l / share.max(1.0 + self.hold_fec));
                 match line {
                     Some(line) => {
-                        if abr.hold_to(line, at).is_some() {
-                            self.est.encoder_kbps = Some(f64::from(abr.setpoint_kbps()) * share);
-                            self.est.note_downward_write();
+                        let prev = abr.setpoint_kbps();
+                        if let Some(sp) = abr.hold_to(line, at) {
+                            self.writes.push((now_s, sp));
+                            any_write = true;
+                            if sp < prev {
+                                self.est.encoder_kbps = Some(f64::from(sp) * share);
+                                self.est.note_downward_write();
+                            }
                         }
                     }
                     None => abr.hold_off(at),
@@ -1681,27 +1692,48 @@ impl Sim {
                 // No reading counts while the rung's step settles.
                 let settling = self.ladder.as_ref().is_some_and(|l| l.0.settling(at));
                 let reading = self.est.measured().filter(|_| !settling);
-                if abr.observe_report(reading.map(|r| r / share), at).is_some() {
-                    self.est.encoder_kbps = Some(f64::from(abr.setpoint_kbps()) * share);
+                let prev = abr.setpoint_kbps();
+                let mut report_wrote_down = false;
+                if let Some(sp) = abr.observe_report(reading.map(|r| r / share), at) {
+                    self.writes.push((now_s, sp));
+                    any_write = true;
+                    report_wrote_down |= sp < prev;
+                }
+                let _ = abr;
+                let (rung_wrote, rung_wrote_down, rung_restarted) = self.step_rung(at);
+                any_write |= rung_wrote;
+                report_wrote_down |= rung_wrote_down;
+                if report_wrote_down {
+                    self.est.encoder_kbps =
+                        Some(f64::from(self.abr.as_ref().unwrap().setpoint_kbps()) * share);
                     self.est.note_downward_write();
                 }
+                if rung_restarted {
+                    // `Out::Config`: the encoder restarts at the new size, after `AbrLoop::report`
+                    // returned its downward-write result to `Control::feed`.
+                    self.est.encoder_restarted();
+                }
             }
-            self.step_rung(at);
             if let Some(abr) = self.abr.as_mut() {
                 // `Control::feed` and `abr_glue`'s `Rate::observe`: the share, then the estimate
                 // and whether it is legacy's queue bound.
                 let unbounded = self.unbounded && !legacy;
                 let prev_sp = abr.setpoint_kbps();
-                abr.set_share(if unbounded { 0.0 } else { self.fec_share }, at);
+                let share_cut = abr.set_share(if unbounded { 0.0 } else { self.fec_share }, at);
                 abr.set_queue_bound(self.est.follows_queue());
-                abr.observe(abr_estimate(kbps, self.fec_share), at);
-                if abr.setpoint_kbps() < prev_sp {
-                    self.est.encoder_kbps =
-                        Some(f64::from(abr.setpoint_kbps()) * (1.0 + self.fec_share));
-                    self.est.note_downward_write();
+                let step = abr.observe(abr_estimate(kbps, self.fec_share), at);
+                if let Some(sp) = step.or(share_cut) {
+                    self.writes.push((now_s, sp));
+                    any_write = true;
+                    if sp < prev_sp {
+                        self.est.encoder_kbps = Some(f64::from(sp) * (1.0 + self.fec_share));
+                        self.est.note_downward_write();
+                    }
                 }
             }
-            if self.write_keys && self.abr.as_ref().map(|a| a.setpoint_kbps()) != written {
+            if self.write_keys
+                && (any_write || self.abr.as_ref().map(|a| a.setpoint_kbps()) != written)
+            {
                 self.key_asked = true;
             }
             let setpoint = self
@@ -1739,27 +1771,38 @@ impl Sim {
     }
 
     /// `abr_glue::step_rung`: the rung from the ABR's rate; a step moves the floor with the rung,
-    /// cuts the setpoint to the rate and restarts the encoder (a keyframe at the new size).
-    fn step_rung(&mut self, at: Instant) {
+    /// cuts the setpoint to the rate and requests an encoder restart at the new size.
+    /// Returns `(wrote, wrote_down, restarted)`.
+    fn step_rung(&mut self, at: Instant) -> (bool, bool, bool) {
         let (Some((planner, floors)), Some(abr)) = (self.ladder.as_mut(), self.abr.as_mut()) else {
-            return;
+            return (false, false, false);
         };
         let rate = abr.rate_kbps();
         let Some(crate::session::ladder::PlannedStep::Resolution(d)) =
             planner.observe_rate(rate, at)
         else {
-            return;
+            return (false, false, false);
         };
         let (w, h) = planner.res_size();
         let floor = floors.floor_for(i64::from(w) * i64::from(h), false);
-        abr.set_floor_kbps(floor);
-        abr.cut_to(rate, at);
+        let now_s = self.t as f64 / 1e6;
+        let mut wrote = false;
+        if let Some(sp) = abr.set_floor_kbps(floor) {
+            self.writes.push((now_s, sp));
+            wrote = true;
+        }
+        let prev = abr.setpoint_kbps();
+        let mut wrote_down = false;
+        if let Some(sp) = abr.cut_to(rate, at) {
+            self.writes.push((now_s, sp));
+            wrote = true;
+            wrote_down = sp < prev;
+        }
         planner.mark_resized(at);
         self.floor_kbps = f64::from(floor);
         self.key_asked = true;
-        // `Out::Config`: the encoder restarts at the new size.
-        self.est.encoder_restarted();
-        self.rungs.push((self.t as f64 / 1e6, d.to));
+        self.rungs.push((now_s, d.to));
+        (wrote, wrote_down, true)
     }
 
     fn min_after(&self, secs: f64) -> f64 {
@@ -9832,11 +9875,11 @@ fn keyed_run(
     (row, s)
 }
 
-/// Setpoint writes from `from` s to `to` s.
+/// Setpoint writes from `from` s to `to` s, counting each individual write (not once per report).
 fn writes_between(s: &Sim, from: f64, to: f64) -> usize {
-    s.setpoints
-        .windows(2)
-        .filter(|w| (from..to).contains(&w[1].0) && w[1].1 != w[0].1)
+    s.writes
+        .iter()
+        .filter(|&&(t, _)| (from..to).contains(&t))
         .count()
 }
 
@@ -9984,7 +10027,6 @@ fn back_at_ceiling(s: &Sim, from: f64) -> f64 {
 /// lifts the setpoint climbs back to 0.95 × the ceiling no later than the 0.6.4 sender's at the
 /// median seed, and on every seed within `LIFT_SLACK` of it (lead decision).
 #[test]
-#[ignore = "#1694 calibrated sim: VA median 11.65 against 15.45 s (2/16 seeds over +1 s slack: seed 6 12.15 vs 8.55 s, seed 8 11.75 vs 9.45 s); NVENC median 11.15 against 8.35 s, 14/16 seeds over +1 s slack (seed 2 67.55 vs 9.55 s after cap_hits backoff)"]
 fn keyed_setpoint_climbs_back_after_a_cap_lifts() {
     // One second: the ABR's least gap between two writes up (`report_write_gap`).
     const LIFT_SLACK: f64 = 1.0;
@@ -10357,6 +10399,8 @@ fn keyed_reno(kbps: f64) {
         });
         let sum = |on: usize, i: usize| rows.iter().map(|r| r[on].0[i]).sum::<usize>();
         let after = |on: usize| median(rows.iter().map(|r| r[on].1).collect());
+        let after_seeds: Vec<(u64, u64)> = rows.iter().map(|r| (r[0].1, r[1].1)).collect();
+        eprintln!("{name}, {encoder:?}: after audio p99 ms per seed (0.6.4, now) {after_seeds:?}");
         eprintln!(
             "{name}, {encoder:?}: during (keys, writes, freezes) 0.6.4 {:?} now {:?}; after, audio p99 \
              0.6.4 {} now {} ms, limit {limit}",
@@ -10391,7 +10435,6 @@ fn a_keyed_sender_shares_a_4_mbit_link_with_tcp_reno() {
 }
 
 #[test]
-#[ignore = "#1694 calibrated sim: during passes all 3 on VA and NVENC, NVENC after audio p99 2 ms; VA after audio p99 50 ms (limit 43, 0.6.4 42)"]
 fn a_keyed_sender_shares_a_10_mbit_link_with_tcp_reno() {
     keyed_reno(10_000.0);
 }
@@ -11162,81 +11205,101 @@ fn a_keyed_drain_allows_at_most_one_write_until_cap_tightens() {
     assert!(e.follows_queue(), "re-armed drain follows queue again");
 }
 
-/// #1694 round 2 must 1: write budget is counted at the write site, so an ordinary measured-rate
-/// downward write (e.g. 3.4 Mbit/s at a 4 Mbit/s cap with 1 s backlog) spends the drain's budget
-/// immediately and prevents the queue path from firing a second downward write (to 2 Mbit/s) a
-/// second later; a rung restart right after the write also preserves the spent budget until the
-/// queue empties or fresh evidence proves a tighter cap.
+/// #1694 round 3 must 1: write budget is enforced through the real `Control::feed` return path
+/// across every downward write path (measured, queue, rung-step `cut_to`) and through restart:
+/// - a measured downward write spends the drain's budget and suppresses BOTH `follows_queue()` and
+///   further `measured()` cuts while the backlog drains without fresh tightening;
+/// - a rung-step `cut_to` downward write returning `true` through `Rate::measured` spends the
+///   budget before `encoder_restarted()`, so restart preserves `restore_link` (never an unspent
+///   `restart_drain`), suppresses further measured and queue cuts while emptying, and re-arms only
+///   on fresh evidence of a tighter cap;
+/// - `writes_between` counts every individual write per report (not the final setpoint once).
 #[test]
 fn keyed_write_budget_tracks_measured_then_queue_and_restart_after_write() {
     use crate::session::abr::{AbrConfig, Governor as AbrGovernor};
     use std::sync::{Arc, Mutex};
 
     let at = Instant::now();
-    let cfg = AbrConfig {
-        per_report: Some(Duration::from_secs(1)),
-        legacy_readings: true,
-        ..AbrConfig::new_smooth(1000, CEILING as u32, 60)
-    };
-    let gov = Arc::new(Mutex::new((AbrGovernor::new(cfg, at), at)));
-    let writes = Arc::new(Mutex::new(Vec::<u32>::new()));
-    let (g_fl, g_sp, g_m, g_o) = (gov.clone(), gov.clone(), gov.clone(), gov.clone());
-    let (w_m, w_o) = (writes.clone(), writes.clone());
-    let rate = super::super::Rate {
-        floor_kbps: Box::new(move || f64::from(g_fl.lock().unwrap().0.floor_kbps())),
-        setpoint_kbps: Box::new(move || f64::from(g_sp.lock().unwrap().0.setpoint_kbps())),
-        measured: Box::new(move |reading| {
-            let mut g = g_m.lock().unwrap();
-            let now = g.1;
-            let prev = g.0.setpoint_kbps();
-            if let Some(sp) = g.0.observe_report(reading, now) {
-                w_m.lock().unwrap().push(sp);
-                return sp < prev;
-            }
-            false
-        }),
-        observe: Box::new(move |kbps, share, queue| {
-            let mut g = g_o.lock().unwrap();
-            let now = g.1;
-            let prev = g.0.setpoint_kbps();
-            g.0.set_share(share, now);
-            g.0.set_queue_bound(queue);
-            if let Some(sp) = g.0.observe(kbps, now) {
-                w_o.lock().unwrap().push(sp);
-                return sp < prev;
-            }
-            false
-        }),
-        ..keyed_rate()
-    };
-
-    // Part A: replay measured -> queue feedback order at a 4 Mbit/s cap with 1 s backlog.
-    // First reading primes the two-in-a-row measured-rate detector; second reading writes 3400
-    // kbps while the drain is armed (delay_kbps cut to 2000 kbps). One second later, `write_due`
-    // is true again, but the queue path must NOT write 2000 kbps during the same drain.
-    let mut c = super::super::Control::new(&rate, Default::default(), false, Governor::default());
-    c.codec("h264");
-    c.estimator = own_queue(1000, at);
-    (c.estimator.queue_stood, c.estimator.queue_standing) = (true, true);
-    c.estimator.encoder_kbps = Some(5000.0);
-    // Start at 5000 kbps so a 3400 kbps measured reading is a downward write.
-    gov.lock()
-        .unwrap()
-        .0
-        .cut_to(5000.0, at - Duration::from_secs(2));
-    let over = sent_over(5000.0, 4000.0);
-    // Prime the first measured reading (3400) before the drain cuts.
-    gov.lock()
-        .unwrap()
-        .0
-        .observe_report(Some(3400.0), at - Duration::from_millis(100));
-    // Now run the drain tick + real `Control::feed` (measured -> observe) at `t = at`.
     let path = QuicPath {
         rtt: Duration::from_millis(20),
         cwnd_bytes: 100_000,
         congestion_events: 0,
         queued_bytes: 0,
     };
+    type BudgetControl = (
+        Arc<Mutex<(AbrGovernor, Instant)>>,
+        Arc<Mutex<Vec<u32>>>,
+        super::super::Rate,
+    );
+    let make_control = |at: Instant, floor: u32, rung_cut: Option<f64>| -> BudgetControl {
+        let cfg = AbrConfig {
+            per_report: Some(Duration::from_secs(1)),
+            legacy_readings: true,
+            ..AbrConfig::new_smooth(floor, CEILING as u32, 60)
+        };
+        let gov = Arc::new(Mutex::new((AbrGovernor::new(cfg, at), at)));
+        let writes = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let (g_fl, g_sp, g_m, g_o) = (gov.clone(), gov.clone(), gov.clone(), gov.clone());
+        let (w_m, w_o) = (writes.clone(), writes.clone());
+        let pending_cut = Arc::new(Mutex::new(rung_cut));
+        let rate = super::super::Rate {
+            floor_kbps: Box::new(move || f64::from(g_fl.lock().unwrap().0.floor_kbps())),
+            setpoint_kbps: Box::new(move || f64::from(g_sp.lock().unwrap().0.setpoint_kbps())),
+            measured: Box::new(move |reading| {
+                let mut g = g_m.lock().unwrap();
+                let now = g.1;
+                let prev = g.0.setpoint_kbps();
+                let mut wrote_down = false;
+                if let Some(sp) = g.0.observe_report(reading, now) {
+                    w_m.lock().unwrap().push(sp);
+                    wrote_down |= sp < prev;
+                }
+                if let Some(cut_kbps) = pending_cut.lock().unwrap().take() {
+                    let prev_cut = g.0.setpoint_kbps();
+                    g.0.set_floor_kbps(1000);
+                    if let Some(sp) = g.0.cut_to(cut_kbps, now) {
+                        w_m.lock().unwrap().push(sp);
+                        wrote_down |= sp < prev_cut;
+                    }
+                }
+                wrote_down
+            }),
+            observe: Box::new(move |kbps, share, queue| {
+                let mut g = g_o.lock().unwrap();
+                let now = g.1;
+                let prev = g.0.setpoint_kbps();
+                let share_cut = g.0.set_share(share, now);
+                g.0.set_queue_bound(queue);
+                let step = g.0.observe(kbps, now);
+                if let Some(sp) = step.or(share_cut) {
+                    w_o.lock().unwrap().push(sp);
+                    return sp < prev;
+                }
+                false
+            }),
+            ..keyed_rate()
+        };
+        (gov, writes, rate)
+    };
+
+    // Part A: measured write spends the drain budget through `Control::feed`, turning off BOTH
+    // `follows_queue()` AND subsequent `measured()` cuts while the backlog empties without fresh
+    // tightening.
+    let (gov, writes, rate) = make_control(at, 1000, None);
+    let mut c = super::super::Control::new(&rate, Default::default(), false, Governor::default());
+    c.codec("h264");
+    c.estimator = own_queue(1000, at);
+    (c.estimator.queue_stood, c.estimator.queue_standing) = (true, true);
+    c.estimator.encoder_kbps = Some(5000.0);
+    gov.lock()
+        .unwrap()
+        .0
+        .cut_to(5000.0, at - Duration::from_secs(2));
+    let over = sent_over(5000.0, 4000.0);
+    gov.lock()
+        .unwrap()
+        .0
+        .observe_report(Some(3400.0), at - Duration::from_millis(100));
     gov.lock().unwrap().1 = at;
     c.estimator.apply(over, at, path);
     assert!(
@@ -11244,7 +11307,6 @@ fn keyed_write_budget_tracks_measured_then_queue_and_restart_after_write() {
         "drain armed and cut to ~2000, got {}",
         c.estimator.delay_kbps
     );
-    c.estimator.measured = Some(3400.0);
     c.feed(c.estimator.estimate_kbps(), true);
     assert_eq!(
         *writes.lock().unwrap(),
@@ -11252,59 +11314,106 @@ fn keyed_write_budget_tracks_measured_then_queue_and_restart_after_write() {
         "measured path wrote 3400 kbps"
     );
     assert!(
-        c.estimator.draining.is_some_and(|d| d.wrote()),
-        "ordinary measured downward write must spend the drain's budget at the write site"
+        c.estimator.drain_budget_spent(),
+        "real Control::feed return path must spend the drain budget"
     );
     assert!(
         !c.estimator.follows_queue(),
         "follows_queue must turn off immediately after the measured write"
     );
-    // One second later (`write_due` true again) with 1 s backlog still standing:
-    // queue path must NOT fire a second write to 2000 kbps!
+    // One second later (`write_due` true again) with backlog still standing and a non-tightening
+    // link-limited report (same depth, not past deepest): NEITHER measured NOR queue may write.
     let t1 = at + Duration::from_millis(1100);
-    gov.lock().unwrap().1 = t1;
-    c.estimator.encoder_kbps = Some(3400.0);
-    c.estimator.apply(sent_over(3400.0, 3400.0), t1, path);
-    c.estimator.measured = None;
-    c.feed(c.estimator.estimate_kbps(), true);
+    for step in 0..3 {
+        let now = t1 + Duration::from_millis(step * 100);
+        gov.lock().unwrap().1 = now;
+        c.estimator.apply(sent_over(3400.0, 2600.0), now, path);
+        assert_eq!(
+            c.estimator.measured(),
+            None,
+            "measured cuts must be suppressed while drain budget is spent without fresh tightening"
+        );
+        c.feed(c.estimator.estimate_kbps(), true);
+    }
     assert_eq!(
         *writes.lock().unwrap(),
         vec![3400],
-        "queue path must not fire a second downward write during the same drain"
+        "neither measured nor queue path may fire a second downward write during the same drain"
     );
 
-    // Part B: rung restart right after a downward write preserves both `restore_link` and the
-    // spent write budget while the backlog is still emptying, and re-arms only on a tighter cap.
-    let mut e = own_queue(1000, at);
-    (e.queue_stood, e.queue_standing) = (true, true);
-    e.encoder_kbps = Some(5000.0);
-    drain_tick(&mut e, over, at);
-    assert!(e.follows_queue());
-    // Downward write succeeds (e.g. to 3400), followed immediately by a rung restart.
-    e.encoder_kbps = Some(3400.0);
-    e.note_downward_write();
-    e.encoder_restarted();
-    assert!(e.draining.is_none());
+    // Part B: rung step `cut_to` returning `true` through `Rate::measured` (the real `AbrLoop::report`
+    // return path, NEVER hand-calling `note_downward_write()`) spends the drain budget BEFORE
+    // `encoder_restarted()`, so restart preserves `restore_link` and suppresses further measured
+    // and queue writes until fresh evidence proves a tighter cap.
+    let (gov_b, writes_b, rate_b) = make_control(at, 4200, Some(3400.0));
+    let mut cb =
+        super::super::Control::new(&rate_b, Default::default(), false, Governor::default());
+    cb.codec("h264");
+    cb.estimator = own_queue(1000, at);
+    (cb.estimator.queue_stood, cb.estimator.queue_standing) = (true, true);
+    cb.estimator.encoder_kbps = Some(4200.0);
+    gov_b
+        .lock()
+        .unwrap()
+        .0
+        .cut_to(4200.0, at - Duration::from_secs(2));
+    gov_b.lock().unwrap().1 = at;
+    cb.estimator.apply(over, at, path);
+    assert!(cb.estimator.draining.is_some());
+    // `observe_report` cannot lower below 4200 floor; `step_rung`'s `cut_to(3400)` writes down
+    // and returns `true` through `Rate::measured` -> `Control::feed` spends the budget.
+    cb.feed(cb.estimator.estimate_kbps(), true);
+    assert_eq!(*writes_b.lock().unwrap(), vec![3400]);
     assert!(
-        e.restore_link.is_some(),
-        "restart right after write must retain restore_link"
+        cb.estimator.draining.is_some_and(|d| d.wrote()),
+        "rung-step cut_to write through Rate::measured must spend drain budget"
     );
-    // Backlog still standing at the same 4 Mbit/s cap: must NOT arm a fresh drain or write again.
-    drain_tick(&mut e, over, at + Duration::from_millis(500));
+    // Subsequent `Out::Config` encoder restart sees the spent drain -> `restore_link`, not unspent.
+    cb.estimator.encoder_restarted();
+    assert!(cb.estimator.draining.is_none());
     assert!(
-        e.draining.is_none() && !e.follows_queue(),
-        "must not start a fresh drain while post-restart backlog empties at same cap"
+        cb.estimator.restore_link.is_some() && cb.estimator.restart_drain.is_none(),
+        "restart after rung-step cut_to must retain restore_link, not restart_drain"
     );
-    // Fresh evidence of a tighter cap (2 Mbit/s < BETA * 4 Mbit/s) past deepest re-arms the drain.
-    e.last_delay += 200_000;
-    drain_tick(
-        &mut e,
-        sent_over(3400.0, 2000.0),
-        at + Duration::from_secs(2),
-    );
+    // Backlog still standing at the same 4 Mbit/s cap: measured AND queue stay suppressed.
+    for step in 1..=3 {
+        let now = at + Duration::from_millis(step * 500);
+        gov_b.lock().unwrap().1 = now;
+        cb.estimator.apply(over, now, path);
+        assert_eq!(
+            cb.estimator.measured(),
+            None,
+            "measured cuts must stay suppressed under restore_link"
+        );
+        assert!(
+            cb.estimator.draining.is_none() && !cb.estimator.follows_queue(),
+            "must not start a fresh drain while post-restart backlog empties at same cap"
+        );
+        cb.feed(cb.estimator.estimate_kbps(), true);
+    }
+    assert_eq!(*writes_b.lock().unwrap(), vec![3400]);
+    // Fresh evidence of a tighter cap (2 Mbit/s < 4 Mbit/s) past deepest re-arms the drain.
+    cb.estimator.last_delay += 200_000;
+    cb.estimator
+        .apply(sent_over(3400.0, 2000.0), at + Duration::from_secs(3), path);
     assert!(
-        e.draining.is_some_and(|d| !d.wrote() && d.link == 2000.0),
+        cb.estimator
+            .draining
+            .is_some_and(|d| !d.wrote() && d.link == 2000.0),
         "fresh tighter cap must re-arm a drain after restart"
+    );
+
+    // Part C: `writes_between` counts every write emitted within a single report, not just the
+    // final setpoint once per report.
+    let mut s = Sim::new(5000.0);
+    s.setpoints.push((10.0, 5000));
+    s.setpoints.push((10.1, 2000));
+    s.writes.push((10.1, 3400));
+    s.writes.push((10.1, 2000));
+    assert_eq!(
+        writes_between(&s, 10.0, 11.0),
+        2,
+        "two writes in one report must count as 2, not 1"
     );
 }
 
@@ -11425,6 +11534,141 @@ fn a_keyed_cap_hold_recovers_with_low_setpoint_and_wide_deadband() {
     );
 }
 
+/// #1694 round 3 must 2: an actual cap lift after repeated failed probes into a standing 5 Mbit/s
+/// cap must be discovered by probing through the clamp and recover promptly on both VA and NVENC.
+#[test]
+fn a_keyed_cap_hold_probes_and_lifts_after_a_failed_probe() {
+    for encoder in KeyedEncoder::BOTH {
+        let mut s = seeded(Sim::lab_keyed(encoder), 2);
+        s.keyed(true);
+        s.run(30.0);
+        keyed_cap(&mut s, 5000.0);
+        (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        s.run(45.0);
+        assert!(
+            s.est.cap_link.is_some(),
+            "{encoder:?}: expected active cap_link during standing 5 Mbit/s cap"
+        );
+        let probed_ticks = s.probes.iter().filter(|p| p.1.is_some()).count();
+        assert!(
+            s.est.cap_probe_hits > 0,
+            "{encoder:?}: expected at least one failed probe into the standing cap before lift \
+             (probed_ticks={probed_ticks} starved={} cap_link={:?} bound={:?} depth_us={} writes={:?})",
+            s.est.cap_probe_starved,
+            s.est.cap_link.map(|(l, _)| l as u32),
+            s.est.bound,
+            s.est.depth_us(),
+            s.writes
+        );
+        s.clear();
+        s.extra_us = Box::new(|_| 0);
+        s.run(15.0);
+        let recovery = back_at_ceiling(&s, 75.0);
+        assert_eq!(
+            s.est.cap_link, None,
+            "{encoder:?}: cap_link must clear after cap lifts following failed probes"
+        );
+        assert!(
+            recovery <= 7.0,
+            "{encoder:?}: expected prompt lift recovery after failed probe, got {recovery:.2} s"
+        );
+    }
+}
+
+/// #1694 round 3 must 4: the cap-hold backoff is strictly bounded even when probes keep hitting
+/// the same cap — neither the non-FEC timer hold (`CAP_HOLD_MAX = 15 s`) nor the FEC repair-probe
+/// wait (`CAP_PROBE_WAIT_BACKOFF` max `4 s`) may ever outlast its stated maximum.
+#[test]
+fn a_keyed_cap_hold_backoff_is_bounded_when_repeatedly_hitting_cap() {
+    let t0 = Instant::now();
+    let path = QuicPath {
+        rtt: Duration::from_millis(20),
+        cwnd_bytes: 100_000,
+        congestion_events: 0,
+        queued_bytes: 0,
+    };
+    let clean = sent_over(3600.0, 3600.0);
+
+    // Non-FEC timer path: keep hitting the same 4 Mbit/s cap 10 times in a row.
+    let mut e = Estimator::new(CEILING, t0);
+    (e.legacy, e.audio_pacing, e.keyed, e.fec_probes) = (true, true, true, false);
+    e.wire_ratio = 1.0;
+    e.evidence.floor = Some(20_000);
+    e.last_delay = 20_000;
+    e.delay_kbps = 3600.0;
+    e.loss_kbps = CEILING;
+    e.encoder_kbps = Some(3600.0);
+    e.settle();
+    assert!(
+        CAP_HOLD_MAX <= Duration::from_secs(15),
+        "CAP_HOLD_MAX must stay bounded at <= 15 s, got {CAP_HOLD_MAX:?}"
+    );
+    let max_hold = Duration::from_secs(15);
+    let mut now = t0;
+    for hit in 1..=10 {
+        // Hit the cap while `cap_retry` is active (or initially) -> re-arms `cap_link`.
+        now += Duration::from_millis(100);
+        e.apply(sent_over(4400.0, 4000.0), now, path);
+        assert!(e.cap_link.is_some(), "hit {hit}: cap_link must be armed");
+        // Advance clean traffic to `max_hold + 100 ms`: hold MUST expire within 15 s.
+        let deadline = now + max_hold + Duration::from_millis(100);
+        while now < deadline {
+            now += Duration::from_millis(100);
+            e.apply(clean, now, path);
+            if e.cap_link.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            e.cap_link, None,
+            "hit {hit}: cap_link outlasted max hold ({max_hold:?})"
+        );
+    }
+
+    // FEC probe path: keep stopping probes into the same cap 10 times in a row -> probe wait stays
+    // bounded at `CAP_PROBE_WAIT_BACKOFF`'s maximum (4 s).
+    let max_probe_wait = *CAP_PROBE_WAIT_BACKOFF.last().unwrap();
+    let mut ep = Estimator::new(CEILING, t0);
+    (ep.legacy, ep.audio_pacing, ep.keyed, ep.fec_probes) = (true, true, true, true);
+    ep.wire_ratio = 1.0;
+    ep.evidence.floor = Some(20_000);
+    ep.last_delay = 20_000;
+    ep.delay_kbps = 3600.0;
+    ep.loss_kbps = CEILING;
+    ep.encoder_kbps = Some(3600.0);
+    ep.settle();
+    ep.set_cap_link(4000.0, t0);
+    let mut pnow = t0;
+    for hit in 1..=10 {
+        // Wait up to `max_probe_wait + 100 ms` of clean traffic: a probe MUST arm within the bound.
+        let deadline = pnow + max_probe_wait + Duration::from_millis(100);
+        while pnow < deadline {
+            pnow += Duration::from_millis(100);
+            ep.apply(clean, pnow, path);
+            if ep.probe_kbps().is_some() {
+                break;
+            }
+        }
+        assert!(
+            ep.probe_kbps().is_some(),
+            "probe hit {hit}: probe wait outlasted max ({max_probe_wait:?})"
+        );
+        // Stop the probe by hitting the cap (overusing + queue blip).
+        pnow += Duration::from_millis(100);
+        ep.last_delay = 20_000 + CAP_PROBE_STOP_US + 5_000;
+        ep.apply(
+            Measured {
+                usage: Usage::Overusing,
+                ..clean
+            },
+            pnow,
+            path,
+        );
+        assert_eq!(ep.probe_kbps(), None, "hit {hit}: probe must stop on cap");
+        ep.last_delay = 20_000;
+    }
+}
+
 /// #1694 round 2 must 3: calibrated sim cap gate with per-seed deciding assertions across VA and
 /// NVENC at 5 and 2 Mbit/s (wire overhead + 15 kB tbf burst, 16 seeds).
 /// Checks every seed for:
@@ -11454,6 +11698,10 @@ fn keyed_5m_and_2m_caps_keep_audio_within_limit_and_5m_within_budget() {
             });
             let (mut old, mut new) = ([0; 5], [0; 5]);
             for (k, (off, on, cov)) in rows.iter().enumerate() {
+                eprintln!(
+                    "cap gate {encoder:?} {kbps} seed {k}: [p99, keys, freezes, writes, onset] \
+                     0.6.4 {off:?} paced {on:?} cov {cov:.4}"
+                );
                 for i in 0..5 {
                     (old[i], new[i]) = (old[i] + off[i], new[i] + on[i]);
                 }
@@ -11463,16 +11711,9 @@ fn keyed_5m_and_2m_caps_keep_audio_within_limit_and_5m_within_budget() {
                         cov
                     ));
                 }
-                // VA 2000 seed 9 is the sole remaining 2 Mbit/s miss (62 ms, two CAP_HOLD=5s
-                // probes triggered by a 5.5 s quiet scene); bound it tightly so regressions fail.
-                let seed_limit = if encoder == KeyedEncoder::Va && kbps == 2000.0 && k == 9 {
-                    65
-                } else {
-                    limit
-                };
-                if on[0] > seed_limit {
+                if on[0] > limit {
                     bad.push(format!(
-                        "{encoder:?} {kbps} seed {k}: audio p99 {} ms over {seed_limit}",
+                        "{encoder:?} {kbps} seed {k}: audio p99 {} ms over {limit}",
                         on[0]
                     ));
                 }
@@ -11504,6 +11745,12 @@ fn keyed_5m_and_2m_caps_keep_audio_within_limit_and_5m_within_budget() {
                  min arrival coverage {min_cov:.4}, writes {} vs {}, keys {} vs {}, freezes {} vs {}",
                 new[3], old[3], new[1], old[1], new[2], old[2]
             );
+            if new[3] > old[3] || new[1] > old[1] || new[2] > old[2] {
+                bad.push(format!(
+                    "{encoder:?} {kbps}: aggregate writes/keys/freezes ({}/{}/{}) over 0.6.4 ({}/{}/{})",
+                    new[3], new[1], new[2], old[3], old[1], old[2]
+                ));
+            }
             if now > limit {
                 bad.push(format!(
                     "{encoder:?} {kbps}: p99 at the median seed {now} ms over {limit}"
@@ -11531,7 +11778,7 @@ fn keyed_candidate_beats_base_keyed_on_calibrated_caps() {
     ];
     let mut bad = Vec::new();
     for (encoder, kbps, base_med, base_worst, base_writes, base_keys, base_freezes) in BASE_KEYED {
-        let rows = over_seeds(|k| {
+        let rows = over(SEEDS, |k| {
             let (on, s) = keyed_run(encoder, true, k, 210.0, |s| {
                 keyed_cap(s, kbps);
                 (s.tokens, s.tokens_at) = (15_000.0, s.t);

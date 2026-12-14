@@ -59,14 +59,31 @@ const AT_FLOOR_MS: f64 = 30.0;
 const QUEUE_STANDING: Duration = Duration::from_secs(1);
 /// How long a keyed sender holds upward AIMD growth at a proven link rate after the last sign
 /// of congestion (overuse, sending over what arrived, a fresh queue off the floor, or a keyframe
-/// queue blip while sending over arrivals), before probing again. A first hold expires in 5 s so
-/// a lifted cap climbs back promptly; once a probe hits the same cap again, subsequent holds back
-/// off (60 s, 120 s), resetting immediately when the cap lifts or changes.
+/// queue blip while sending over arrivals) before probing with the encoder rate when FEC repair
+/// probing is unavailable or starved. Repeated probes into the same standing cap back off along
+/// `CAP_HOLD_BACKOFF` and are strictly bounded at `CAP_HOLD_MAX` (15 s).
 const CAP_HOLD: Duration = Duration::from_secs(5);
 const CAP_HOLD_BACKOFF: [Duration; 3] =
-    [CAP_HOLD, Duration::from_secs(60), Duration::from_secs(120)];
+    [CAP_HOLD, Duration::from_secs(10), Duration::from_secs(15)];
+const CAP_HOLD_MAX: Duration = CAP_HOLD_BACKOFF[CAP_HOLD_BACKOFF.len() - 1];
 const CAP_RETRY_WINDOW: Duration = Duration::from_secs(15);
 const CAP_BLIP_US: i64 = 2_000;
+/// Keyed repair-datagram probe through a held `cap_link`: waits `CAP_PROBE_WAIT_BACKOFF` of clean
+/// delivery (2/3/4 s, bounded at 4 s), fills the wire past the lifted threshold without touching
+/// the encoder bitrate, and stops on the first report showing queue (`CAP_PROBE_STOP_US`),
+/// overuse, shortfall, or probe loss. A clean run past `CAP_PROBE_CONFIRM` with `PROBE_MIN` probe
+/// datagrams proves the cap lifted and releases `cap_link`; a starved probe falls back to the
+/// bounded `CAP_HOLD_BACKOFF`.
+const CAP_HEADROOM: f64 = 0.77;
+const CAP_PROBE_WAIT_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+];
+const CAP_PROBE_START_US: i64 = 1_500;
+const CAP_PROBE_STOP_US: i64 = 1_500;
+const CAP_PROBE_CONFIRM: Duration = Duration::from_millis(650);
+const CAP_PROBE_MAX_RUN: Duration = Duration::from_millis(1_200);
 /// [`Estimator::own_drain`]: a queue this deep (µs over the floor) is drained.
 const DRAIN_ABOVE_US: i64 = 100_000;
 /// [`Estimator::own_drain`] starts once every video arrival has been off the floor this long, and
@@ -881,15 +898,24 @@ pub(crate) struct Estimator {
     drained: Option<f64>,
     /// The keyed sender's proven link rate `(wire_kbps, last_congested)` from an emptied drain or
     /// link-limited reading: bounds upward AIMD growth while congestion signals keep refreshing it,
-    /// and clears immediately when delivery exceeds it or after `CAP_HOLD << cap_hits` without
-    /// congestion. `cap_retry` remembers the just-expired cap so repeated probes into the same
-    /// standing cap back off without stalling recovery when the cap lifts.
+    /// probes through the clamp with FEC repair datagrams when available (`cap_probe`), and clears
+    /// immediately when clean delivery exceeds it or after `CAP_HOLD_BACKOFF` (5/10/15 s, bounded
+    /// at `CAP_HOLD_MAX`) without congestion. `cap_retry` remembers the just-expired cap so
+    /// repeated timer probes into the same standing cap back off within `CAP_HOLD_MAX`.
     cap_link: Option<(f64, Instant)>,
     cap_hits: u32,
     cap_enc: f64,
     cap_retry: Option<(f64, Instant, u32, Option<Instant>)>,
     cap_proven: Option<f64>,
     cap_tightened: bool,
+    cap_probe: Option<CapProbe>,
+    cap_probe_at: Option<Instant>,
+    cap_probe_hits: u32,
+    cap_probe_starved: bool,
+    cap_lifted: Option<Instant>,
+    /// The connection negotiated XOR FEC, so the keyed sender can probe through a held `cap_link`
+    /// with repair datagrams without raising the encoder bitrate.
+    pub(crate) fec_probes: bool,
     /// Link rate from a keyed drain that already spent its write budget before a rung restart or
     /// brief loss bound ended it: holds the budget until the backlog empties (restoring `delay_kbps`
     /// and `loss_kbps`), `DRAIN_MAX` passes, or fresh evidence proves a tighter cap.
@@ -952,6 +978,17 @@ struct RestoreDrain {
     link: f64,
     at: Instant,
     deepest: i64,
+}
+
+/// Active repair-datagram probe through a keyed sender's held `cap_link`: tests whether the link
+/// now delivers above the remembered cap without raising the encoder bitrate.
+#[derive(Debug, Clone, Copy)]
+struct CapProbe {
+    kbps: f64,
+    since: Instant,
+    base_delay: i64,
+    probes: i64,
+    probe_lost: i64,
 }
 
 /// v2's hold (`HOLD`).
@@ -1202,6 +1239,12 @@ impl Estimator {
             cap_retry: None,
             cap_proven: None,
             cap_tightened: false,
+            cap_probe: None,
+            cap_probe_at: None,
+            cap_probe_hits: 0,
+            cap_probe_starved: false,
+            cap_lifted: None,
+            fec_probes: false,
             restore_link: None,
             restart_drain: None,
             off_floor: None,
@@ -1241,18 +1284,22 @@ impl Estimator {
         self.legacy && self.audio_pacing && self.bound == Bound::Delay && self.queue_stood
     }
 
+    /// Whether an active keyed drain (or one preserved across a rung restart or brief loss bound)
+    /// has already spent its downward-write budget without fresh evidence of a tighter cap.
+    pub(crate) fn drain_budget_spent(&self) -> bool {
+        self.keyed && (self.draining.is_some_and(|d| d.wrote()) || self.restore_link.is_some())
+    }
+
     /// [`Self::legacy_queue`] and the queue stands now: a setpoint over the estimate follows it
     /// down (`abr::Governor::set_queue_bound`).
     /// A keyed encoder pays a keyframe per write, so it follows only its own drain while that is
-    /// slow ([`Self::own_drain`]).
+    /// slow ([`Self::own_drain`]) and its downward-write budget is still unspent.
     pub(crate) fn follows_queue(&self) -> bool {
         self.legacy_queue()
             && self.queue_standing
             && (!self.keyed
-                || self
-                    .draining
-                    .as_ref()
-                    .is_some_and(|d| !d.wrote() && self.drain_slow(d)))
+                || (!self.drain_budget_spent()
+                    && self.draining.as_ref().is_some_and(|d| self.drain_slow(d))))
     }
 
     /// How far the latest arrival sat over the path's floor (µs).
@@ -1309,18 +1356,24 @@ impl Estimator {
 
     fn set_cap_link(&mut self, link: f64, now: Instant) {
         if self.cap_link.is_none() {
+            let max_hits = (CAP_HOLD_BACKOFF.len() - 1) as u32;
             self.cap_hits = match self.cap_retry {
                 Some((prev, at, hits, _))
                     if now.saturating_duration_since(at) < CAP_RETRY_WINDOW
                         && link >= BETA * prev
                         && link <= prev / BETA =>
                 {
-                    (hits + 1).min(3)
+                    (hits + 1).min(max_hits)
                 }
                 _ => 0,
             };
             self.cap_retry = None;
+            self.cap_probe = None;
+            self.cap_probe_at = Some(now);
+            self.cap_probe_hits = 0;
+            self.cap_probe_starved = false;
         }
+        self.cap_lifted = None;
         self.cap_enc = self.encoder_kbps.unwrap_or(0.0);
         self.cap_link = Some((link, now));
     }
@@ -1333,7 +1386,11 @@ impl Estimator {
             self.cap_retry,
             self.cap_proven,
             self.cap_tightened,
-        ) = (None, 0, 0.0, None, None, false);
+            self.cap_probe,
+            self.cap_probe_at,
+            self.cap_probe_hits,
+            self.cap_probe_starved,
+        ) = (None, 0, 0.0, None, None, false, None, None, 0, false);
     }
 
     /// The keyed sender's drain: a queue of the sender's own stood `DRAIN_ABOVE_US` deep while it
@@ -1376,15 +1433,23 @@ impl Estimator {
         let lasted = |since: Option<Instant>, d| {
             since.is_some_and(|at| now.saturating_duration_since(at) >= d)
         };
+        let probed = if self.legacy {
+            std::mem::take(&mut self.probe_counted)
+        } else {
+            (0, 0)
+        };
         if let Some((link, at)) = self.cap_link {
-            let clean = m.usage != Usage::Overusing && self.off_floor.is_none() && !sending_over;
+            let clean = m.usage != Usage::Overusing
+                && self.off_floor.is_none()
+                && !sending_over
+                && m.loss.is_none_or(|l| l < LOSS_LOW);
             let lifted = (link / LINK_LIMITED).max(link + 280.0);
             let brief_queue = self
                 .off_floor
                 .is_some_and(|since| now.saturating_duration_since(since) < DRAIN_JUDGE);
             // Renew while the encoder is actively stepping up toward the proven cap (strictly
             // increasing, bounded by `link_cap`, so a static low setpoint can never stall).
-            let link_cap = 0.90 * link / self.wire_ratio;
+            let link_cap = CAP_HEADROOM * link / self.wire_ratio;
             let mut stepped_up = false;
             if let Some(enc) = self.encoder_kbps {
                 if enc < self.cap_enc {
@@ -1394,21 +1459,22 @@ impl Estimator {
                     stepped_up = true;
                 }
             }
-            let cap_blip = (CAP_BLIP_US..DRAIN_ABOVE_US).contains(&depth)
+            let probe_depth = self
+                .evidence
+                .floor
+                .map_or(depth, |f| self.last_delay.saturating_sub(f).max(0));
+            let cap_blip = (CAP_BLIP_US..DRAIN_ABOVE_US).contains(&probe_depth)
                 && m.sent_kbps.zip(m.rate_kbps).is_some_and(|(s, r)| s > r);
-            let hold_for =
-                CAP_HOLD_BACKOFF[(self.cap_hits as usize).min(CAP_HOLD_BACKOFF.len() - 1)];
-            if self.foreign.is_some()
-                || (clean && m.fresh && m.rate_kbps.is_some_and(|r| r > lifted))
-            {
-                self.clear_cap_link();
-            } else if m.usage == Usage::Overusing
-                || sending_over
-                || brief_queue
-                || stepped_up
-                || cap_blip
-            {
-                let next = reading
+            let total_sent = m.sent_kbps.map(|s| s + m.probe_sent_kbps);
+            let probe_shortfall = m.probe_sent_kbps > 0.0
+                && m.rate_kbps
+                    .zip(total_sent)
+                    .is_some_and(|(r, s)| r < LINK_LIMITED * s);
+            let hold_for = CAP_HOLD_BACKOFF
+                [(self.cap_hits as usize).min(CAP_HOLD_BACKOFF.len() - 1)]
+            .min(CAP_HOLD_MAX);
+            let next_link = || {
+                reading
                     .filter(|&r| {
                         sending_over
                             && eligible
@@ -1419,14 +1485,125 @@ impl Estimator {
                                 .encoder_kbps
                                 .is_none_or(|enc| enc * self.wire_ratio > r)
                     })
-                    .unwrap_or(link);
+                    .unwrap_or(link)
+            };
+            if let Some(mut p) = self.cap_probe.take() {
+                p.probes += probed.0 + probed.1;
+                p.probe_lost += probed.1;
+                let probe_bar = (link * 1.09)
+                    .max(link + 170.0)
+                    .min(0.92 * self.ceiling_kbps);
+                let probe_stopped = !eligible
+                    || self.foreign.is_some()
+                    || self.draining.is_some()
+                    || self.restore_link.is_some()
+                    || m.usage == Usage::Overusing
+                    || sending_over
+                    || self.last_delay.saturating_sub(p.base_delay) >= CAP_PROBE_STOP_US
+                    || p.probe_lost > 0
+                    || probe_shortfall
+                    || m.loss.is_some_and(|l| l >= LOSS_LOW);
+                let probe_lifted = !probe_stopped
+                    && clean
+                    && m.fresh
+                    && p.probes >= PROBE_MIN
+                    && now.saturating_duration_since(p.since) >= CAP_PROBE_CONFIRM
+                    && m.rate_kbps.is_some_and(|r| r >= probe_bar);
+                if self.foreign.is_some() {
+                    self.clear_cap_link();
+                } else if probe_lifted {
+                    let delivered = m.rate_kbps.unwrap_or(probe_bar).min(self.ceiling_kbps);
+                    self.clear_cap_link();
+                    self.delay_kbps = self.delay_kbps.max(delivered);
+                    self.cap_lifted = Some(now + RECOVERY_HOLD);
+                } else if probe_stopped {
+                    let next = next_link();
+                    if self.cap_proven.is_some_and(|pr| next < 0.75 * pr) {
+                        self.cap_tightened = true;
+                    }
+                    self.cap_probe_at = Some(now);
+                    self.cap_probe_hits =
+                        (self.cap_probe_hits + 1).min((CAP_PROBE_WAIT_BACKOFF.len() - 1) as u32);
+                    self.cap_link = Some((next, now));
+                } else if now.saturating_duration_since(p.since) >= CAP_PROBE_MAX_RUN {
+                    self.cap_probe_at = Some(now);
+                    if p.probes < PROBE_MIN {
+                        self.cap_probe_starved = true;
+                    } else {
+                        self.cap_probe_hits = (self.cap_probe_hits + 1)
+                            .min((CAP_PROBE_WAIT_BACKOFF.len() - 1) as u32);
+                        self.cap_link = Some((link, now));
+                    }
+                } else {
+                    self.cap_probe = Some(p);
+                }
+            } else if self.foreign.is_some()
+                || (clean
+                    && m.fresh
+                    && m.probe_sent_kbps == 0.0
+                    && m.rate_kbps.is_some_and(|r| {
+                        let bar = if self.fec_probes && !self.cap_probe_starved {
+                            (link * 1.09)
+                                .max(link + 170.0)
+                                .min(0.92 * self.ceiling_kbps)
+                        } else {
+                            lifted
+                        };
+                        r > bar
+                    }))
+            {
+                self.clear_cap_link();
+            } else if m.usage == Usage::Overusing
+                || sending_over
+                || brief_queue
+                || stepped_up
+                || cap_blip
+            {
+                let next = next_link();
                 if self.cap_proven.is_some_and(|p| next < 0.75 * p) {
                     self.cap_tightened = true;
                 }
+                self.cap_probe_at = Some(now);
                 self.cap_link = Some((next, now));
-            } else if now.saturating_duration_since(at) >= hold_for {
-                self.cap_retry = Some((link, now, self.cap_hits, None));
-                self.cap_link = None;
+            } else {
+                let fec_active = self.fec_probes && !self.cap_probe_starved;
+                let probe_blocked =
+                    !fec_active || !clean || m.sent_kbps.is_some_and(|s| s > LINK_LIMITED * link);
+                if !probe_blocked {
+                    let wait_since = self.cap_probe_at.unwrap_or(at);
+                    let wait = CAP_PROBE_WAIT_BACKOFF
+                        [(self.cap_probe_hits as usize).min(CAP_PROBE_WAIT_BACKOFF.len() - 1)];
+                    if eligible
+                        && self.draining.is_none()
+                        && self.restore_link.is_none()
+                        && !self.key_sent
+                        && probe_depth < CAP_PROBE_START_US
+                        && now.saturating_duration_since(wait_since) >= wait
+                    {
+                        let kbps = (link * 1.12).max(link + 220.0).min(self.ceiling_kbps);
+                        if kbps > link {
+                            let base_delay = self
+                                .evidence
+                                .floor
+                                .map_or(self.last_delay, |f| f.min(self.last_delay));
+                            self.cap_probe = Some(CapProbe {
+                                kbps,
+                                since: now,
+                                base_delay,
+                                probes: 0,
+                                probe_lost: 0,
+                            });
+                        } else {
+                            self.clear_cap_link();
+                        }
+                    }
+                } else {
+                    let expire = if fec_active { CAP_HOLD_MAX } else { hold_for };
+                    if now.saturating_duration_since(at) >= expire {
+                        self.cap_retry = Some((link, now, self.cap_hits, None));
+                        self.cap_link = None;
+                    }
+                }
             }
         } else if eligible && self.foreign.is_none() && m.loss.is_none_or(|l| l < LOSS_LOW) {
             if sending_over {
@@ -1450,10 +1627,12 @@ impl Estimator {
                     self.cap_tightened = false;
                     self.foreign_run = (0, None);
                     self.set_cap_link(rest.link, now);
-                    let back = 0.90 * (rest.link / self.wire_ratio);
+                    let back = CAP_HEADROOM * (rest.link / self.wire_ratio);
                     self.delay_kbps = self.delay_kbps.max(back);
                     if m.loss.is_none_or(|l| l < LOSS_LOW) {
                         self.loss_kbps = self.loss_kbps.max(back);
+                    } else {
+                        self.drained = Some(rest.link);
                     }
                     return;
                 }
@@ -1587,12 +1766,16 @@ impl Estimator {
             self.set_cap_link(drain.link, now);
             let link = drain.link / self.wire_ratio.max(1.0);
             let back = match drain.wrote() {
-                true => 0.90 * (drain.link / self.wire_ratio),
+                true => CAP_HEADROOM * (drain.link / self.wire_ratio),
                 false => link,
             };
             self.delay_kbps = self.delay_kbps.max(back);
-            if drain.wrote() && m.loss.is_none_or(|l| l < LOSS_LOW) {
-                self.loss_kbps = self.loss_kbps.max(back);
+            if drain.wrote() {
+                if m.loss.is_none_or(|l| l < LOSS_LOW) {
+                    self.loss_kbps = self.loss_kbps.max(back);
+                } else {
+                    self.drained = Some(drain.link);
+                }
             }
             return;
         }
@@ -1698,9 +1881,18 @@ impl Estimator {
     /// drain read. The drain asks the encoder for less; a window under what it already makes holds a
     /// keyframe behind it (sim, 10 Mbit/s shared: a freeze a seed, none with this).
     pub(crate) fn drain_window_kbps(&self) -> Option<f64> {
-        let link = self.draining.map(|d| d.link).or(self.drained)?;
+        let link = self
+            .draining
+            .map(|d| d.link)
+            .or_else(|| self.restore_link.map(|r| r.link))
+            .or(self.drained)?;
         let enc = self.encoder_kbps.unwrap_or(0.0);
-        Some(link.min(enc.max(0.5 * link)))
+        let floor = if self.restore_link.is_some() {
+            (enc * 1.25).max(0.5 * link)
+        } else {
+            enc.max(0.5 * link)
+        };
+        Some(link.min(floor))
     }
 
     /// The encoder's room under the link would not empty the queue within `DRAIN_WITHIN`: a queue of
@@ -1758,9 +1950,13 @@ impl Estimator {
         self.probes && !self.held.is_some_and(|h| h.starved)
     }
 
-    /// The total the repair-datagram probe fills the wire to (`PROBE_GAIN`), kbit/s, while one runs.
+    /// The total the repair-datagram probe fills the wire to (`PROBE_GAIN` on v2, or
+    /// [`CapProbe`] through a keyed sender's held `cap_link`), kbit/s, while one runs.
     pub(crate) fn probe_kbps(&self) -> Option<f64> {
-        self.held.and_then(|h| h.probe).map(|p| p.kbps)
+        self.held
+            .and_then(|h| h.probe)
+            .map(|p| p.kbps)
+            .or_else(|| self.keyed.then(|| self.cap_probe.map(|p| p.kbps)).flatten())
     }
 
     /// One report into the repair-datagram probe (`PROBE_GAIN`): what it counted of video and policy
@@ -2089,6 +2285,9 @@ impl Estimator {
         if self.recover_to.is_some_and(|(_, until)| now > until) {
             self.stop_regrow("expired");
         }
+        if self.cap_lifted.is_some_and(|until| now > until) {
+            self.cap_lifted = None;
+        }
         // Under what the link carried before a silence decay: grow back toward it at
         // `RECOVERY_GROWTH_PER_S`, and no further than it (#1417).
         let recover = self
@@ -2154,6 +2353,7 @@ impl Estimator {
                         cut_by.push("delay");
                         // The link no longer carries what it did before the outage.
                         self.stop_regrow("delay cut");
+                        self.cap_lifted = None;
                     }
                     self.last_decrease = Some(now);
                 }
@@ -2161,7 +2361,16 @@ impl Estimator {
             Usage::Underusing => {}
             Usage::Normal if self.draining.is_some() || self.restore_link.is_some() => {}
             Usage::Normal => {
-                let mut grown = self.delay_kbps * growth;
+                let delay_growth = if self.keyed
+                    && self.cap_link.is_none()
+                    && self.cap_lifted.is_some()
+                    && recover.is_none()
+                {
+                    RECOVERY_GROWTH_PER_S.powf(dt)
+                } else {
+                    growth
+                };
+                let mut grown = self.delay_kbps * delay_growth;
                 if let Some(to) = recover {
                     grown = grown.min(to.max(self.delay_kbps));
                 }
@@ -2172,7 +2381,7 @@ impl Estimator {
                 }
                 if self.keyed {
                     if let Some((link, _)) = self.cap_link {
-                        let link_cap = 0.90 * link / self.wire_ratio;
+                        let link_cap = CAP_HEADROOM * link / self.wire_ratio;
                         let hold = match self.encoder_kbps {
                             Some(enc)
                                 if enc >= BETA * link_cap && enc <= link / self.wire_ratio =>
@@ -2195,10 +2404,9 @@ impl Estimator {
                         if clean && m.fresh && m.rate_kbps.is_some_and(|r| r > lifted) {
                             self.cap_retry = None;
                         } else if now.saturating_duration_since(at) < CAP_RETRY_WINDOW {
-                            if let Some(enc) = self
-                                .encoder_kbps
-                                .filter(|&enc| enc * self.wire_ratio.max(1.0) >= 0.90 * prev)
-                            {
+                            if let Some(enc) = self.encoder_kbps.filter(|&enc| {
+                                enc * self.wire_ratio.max(1.0) >= CAP_HEADROOM * prev
+                            }) {
                                 let started = probe_at.unwrap_or(now);
                                 self.cap_retry = Some((prev, at, hits, Some(started)));
                                 if now.saturating_duration_since(started) < DRAIN_JUDGE {
@@ -2233,6 +2441,7 @@ impl Estimator {
                         cut_by.push("loss");
                         // The link no longer carries what it did before the outage.
                         self.stop_regrow("loss cut");
+                        self.cap_lifted = None;
                         // These losses are spent; the next decision reads new ones.
                         self.losses.clear();
                     }
@@ -2505,15 +2714,22 @@ impl Estimator {
             self.stop_regrow("reached");
         }
         // After `settle`: legacy's reading is at least this report's estimate, as 0.6.3's.
+        // On a keyed sender whose drain already spent its downward-write budget (active or
+        // preserved across a restart), suppress measured cuts until the backlog empties or fresh
+        // evidence proves a tighter cap.
         self.measured = match self.legacy {
             false => read,
+            true if self.drain_budget_spent() => None,
             true => m
                 .rate_kbps
                 .zip(m.sent_kbps)
                 .filter(|&(r, s)| m.fresh && !app_limited && r < LINK_LIMITED * s)
                 .map(|(r, _)| {
                     match self.keyed
-                        && (self.cap_hits > 0 || self.cap_retry.is_some() || self.cap_tightened)
+                        && (self.draining.is_some()
+                            || self.cap_hits > 0
+                            || self.cap_retry.is_some()
+                            || self.cap_tightened)
                     {
                         true => (BETA * r).min(self.estimate_kbps),
                         false => self.estimate_kbps.max(BETA * r),
@@ -2701,6 +2917,7 @@ impl Estimator {
         (self.queue_standing, self.queue_stood) = (false, false);
         (self.draining, self.drained, self.foreign) = (None, None, None);
         self.clear_cap_link();
+        self.cap_lifted = None;
         self.restore_link = None;
         self.restart_drain = None;
         (self.foreign_run, self.over_since) = ((0, None), None);

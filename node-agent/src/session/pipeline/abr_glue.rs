@@ -342,7 +342,7 @@ impl AbrLoop {
                 wrote_down = true;
             }
         }
-        self.step_rung(now);
+        wrote_down |= self.step_rung(now);
         wrote_down
     }
 
@@ -3573,6 +3573,44 @@ mod tests {
             wt.events("abr.retarget")
         );
         assert!(wt.events("abr.ladder.step").is_empty());
+    }
+
+    /// #1694 round 3 must 1: when a receiver report does not write via `observe_report` (e.g.
+    /// setpoint already clamped at the launch floor) but triggers `step_rung`, which lowers the
+    /// floor and cuts the setpoint via `cut_to`, `AbrLoop::report` must return `true` so
+    /// `Control::feed` spends the active drain's write budget before the subsequent encoder
+    /// restart.
+    #[test]
+    fn abr_report_returns_true_when_step_rung_cuts_down() {
+        let mut wt = Wt::new(true);
+        wt.link(0, 5000, |_| 20_000.0);
+        // Drop link below 1440p's 3000 kbps floor: `observe_report` clamps setpoint at 3000.
+        wt.link(5000, 6000, |_| 1500.0);
+        assert_eq!(wt.size(), (2560, 1440));
+        assert_eq!(wt.setpoint(), 3000);
+        // Feed reports with `reading = None` (so `observe_report` cannot write) until `step_rung`
+        // steps down, lowers the floor, and cuts setpoint via `cut_to`.
+        let mut saw_step_write_down = false;
+        for ms in (6000..7000).step_by(100) {
+            let before_sp = wt.setpoint();
+            let before_size = wt.size();
+            let now = wt.t0 + std::time::Duration::from_millis(ms);
+            let wrote_down = wt.abr_loop.report(None, now);
+            if wt.size() != before_size {
+                assert!(
+                    wt.setpoint() < before_sp,
+                    "step_rung must lower setpoint via cut_to (before {before_sp}, after {})",
+                    wt.setpoint()
+                );
+                assert!(
+                    wrote_down,
+                    "AbrLoop::report must return true when step_rung cuts the setpoint down"
+                );
+                saw_step_write_down = true;
+                break;
+            }
+        }
+        assert!(saw_step_write_down, "expected rung step down with cut_to");
     }
 
     // ---- ResolutionLever ----

@@ -242,6 +242,7 @@ impl<'a> Control<'a> {
         let mut estimator = congestion::Estimator::new(rate.ceiling_kbps, now);
         estimator.legacy = legacy;
         estimator.probes = !legacy;
+        estimator.fec_probes = fec;
         let mut control = Self {
             rate,
             estimator,
