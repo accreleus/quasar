@@ -2949,7 +2949,9 @@ mod tests {
     #[test]
     fn vulkan_encode_driver_exclusion_is_explained_on_620_70_06_only() {
         let root = FakeRoot::new("vulkan-encode-driver");
-        root.file("sys/module/nvidia/version", "620.70.06\n");
+        root.file("sys/module/nvidia/version", "620.70.06\n")
+            .file("sys/class/drm/renderD128/device/vendor", "0x10de\n")
+            .file("dev/dri/renderD128", "");
         let env = root.env(true, "");
         let check = get(
             &probe(&env),
@@ -2967,6 +2969,25 @@ mod tests {
         }
         std::fs::remove_file(root.dir.join("sys/module/nvidia/version")).unwrap();
         assert_eq!(check_vulkan_encode_driver(&env).status, SKIP);
+    }
+
+    /// #1783 S1: `/sys/module/nvidia/version` belongs to the host kernel, so an AMD
+    /// host sharing a kernel with NVIDIA 620.70.06 (even if sysfs also lists an
+    /// unexposed host NVIDIA render node) must not warn about NVENC.
+    #[test]
+    fn vulkan_encode_driver_exclusion_skips_amd_host_seeing_nvidia_module() {
+        let root = FakeRoot::new("vulkan-encode-driver-amd");
+        root.file("sys/module/nvidia/version", "620.70.06\n")
+            .file("sys/class/drm/renderD128/device/vendor", "0x1002\n")
+            .file("dev/dri/renderD128", "")
+            .file("sys/class/drm/renderD129/device/vendor", "0x10de\n");
+        let env = root.env(false, "");
+        let checks = probe(&env);
+        let check = get(
+            &checks,
+            crate::encoder_compatibility::VULKAN_ENCODE_CHECK_ID,
+        );
+        assert_eq!(check.status, SKIP, "{}", check.summary);
     }
 
     /// Codec advertisements are host-wide: an unknown GPU cannot hide an
