@@ -485,4 +485,50 @@ describe("WtTelemetry", () => {
     await h.t.flush();
     expect(h.posts).toHaveLength(1);
   });
+
+  it("posts the most recently closed reorder window once, omits p99 under 8 samples, and omits both when no window closed", async () => {
+    const h = harness();
+    // No reorder window closed before tick 1: both keys absent.
+    h.t.tick();
+    // Window closed with fewer than 8 fills: samples posted, p99 absent.
+    h.t.reorderLateness({ samples: 5, p99Ms: null });
+    h.t.tick();
+    // Two windows closed before tick 3: most recently closed wins.
+    h.t.reorderLateness({ samples: 10, p99Ms: 25 });
+    h.t.reorderLateness({ samples: 12, p99Ms: 45 });
+    h.t.tick();
+    // Tick 4 without another window: previous window is not re-posted.
+    h.t.tick();
+    // Defensive guard: even if caller passed a non-null p99Ms with < 8 samples, p99 is omitted.
+    h.t.reorderLateness({ samples: 7, p99Ms: 30 });
+    h.t.tick();
+
+    await h.t.flush();
+    const samples = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    expect(samples[0]).not.toHaveProperty("wt_reorder_late_samples");
+    expect(samples[0]).not.toHaveProperty("wt_reorder_late_p99_ms");
+    expect(samples[1].wt_reorder_late_samples).toBe(5);
+    expect(samples[1]).not.toHaveProperty("wt_reorder_late_p99_ms");
+    expect(samples[2].wt_reorder_late_samples).toBe(12);
+    expect(samples[2].wt_reorder_late_p99_ms).toBe(45);
+    expect(samples[3]).not.toHaveProperty("wt_reorder_late_samples");
+    expect(samples[3]).not.toHaveProperty("wt_reorder_late_p99_ms");
+    expect(samples[4].wt_reorder_late_samples).toBe(7);
+    expect(samples[4]).not.toHaveProperty("wt_reorder_late_p99_ms");
+  });
+
+  it("posts wt_audio_arrival_p99_ms when set for the window and omits it when absent", async () => {
+    const h = harness();
+    h.t.tick();
+    h.t.setAudioArrivalP99(125.5);
+    h.t.tick();
+    // Next tick with no fresh audio measurement omits the key.
+    h.t.tick();
+
+    await h.t.flush();
+    const samples = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    expect(samples[0]).not.toHaveProperty("wt_audio_arrival_p99_ms");
+    expect(samples[1].wt_audio_arrival_p99_ms).toBe(125.5);
+    expect(samples[2]).not.toHaveProperty("wt_audio_arrival_p99_ms");
+  });
 });

@@ -3,6 +3,7 @@
 // protocol/transport-webtransport.md §Audio. Audio never ends the session: every failure
 // here is logged and leaves video running.
 
+import { percentile } from "../lib/stats";
 import type { AudioPacket } from "./framing";
 import { AudioSync } from "./audioSync";
 import type { RingStats } from "./audioRing";
@@ -42,6 +43,10 @@ export interface AudioOutStats {
   /** The playout ring's buffer, for the client.wt_audio_* series; null until the ring has
    *  played audio, so a session with none posts nothing. */
   buffer: AudioBufferStats | null;
+  /** Amendment 113: 99th percentile, over the audio packets that first arrived since the last
+   *  stats() call, of (arrival - capture_us) above this connection's lowest such difference, ms.
+   *  Null when no audio packet arrived in the window. */
+  arrivalP99Ms: number | null;
 }
 
 /** What the playout ring's buffer was, and aimed to be, in the window since the last stats() (#1346). */
@@ -150,6 +155,15 @@ export class AudioOut {
   /** The least the worklet has had queued since the previous stats(): the telemetry posts once a
    *  tick and the worklet reports about eight times a tick, so this spans its reports. */
   private bufferMin = Infinity;
+  /** Amendment 113: lowest (arrivalMs - captureUs / 1000) seen on this connection; never reset
+   *  across windows so a standing queue stays visible. A reconnect creates a new AudioOut. */
+  private arrivalFloorMs: number | null = null;
+  /** Raw (arrivalMs - captureUs / 1000) values for packets that first arrived in this window. */
+  private arrivalOwds: number[] = [];
+  /** Recent packetSeqs already counted (first copy only: 0x02 or 0x06), FIFO-bounded so u16
+   *  wraparound (~11 min at 10 ms/packet) never collides. */
+  private readonly seenArrivalSeqs = new Set<number>();
+  private readonly seenArrivalOrder: number[] = [];
   private readonly sync: AudioSync;
   private readonly now: () => number;
 
@@ -223,12 +237,14 @@ export class AudioOut {
 
   /** The packet as it arrived. Audio is realtime: nothing is held for a late or lost one. */
   packet(p: AudioPacket): void {
+    const now = this.now();
+    this.recordArrival(p.packetSeq, p.captureUs, now);
     const gap = this.sequence(p.packetSeq);
     if (gap === null) {
       this.stale += 1;
       return;
     }
-    this.sync.noteAudio(p.captureUs, this.now());
+    this.sync.noteAudio(p.captureUs, now);
     const decoder = this.decoder;
     // A suspended context's clock is not moving: what it was given now would play stale later.
     if (!decoder || decoder.state !== "configured" || this.ctx?.state !== "running") {
@@ -243,6 +259,23 @@ export class AudioOut {
     } catch {
       this.restart();
     }
+  }
+
+  /** Amendment 113: record a packet's arrival-minus-capture on its first copy (0x02 or 0x06)
+   *  and maintain this connection's floor so standing audio queues show in wt_audio_arrival_p99_ms. */
+  private recordArrival(seq: number, captureUs: number, arrivalMs: number): void {
+    if (this.seenArrivalSeqs.has(seq)) return;
+    this.seenArrivalSeqs.add(seq);
+    this.seenArrivalOrder.push(seq);
+    if (this.seenArrivalOrder.length > 512) {
+      this.seenArrivalSeqs.delete(this.seenArrivalOrder.shift()!);
+    }
+    const owd = arrivalMs - captureUs / 1000;
+    if (this.arrivalFloorMs === null || owd < this.arrivalFloorMs) {
+      this.arrivalFloorMs = owd;
+    }
+    if (this.arrivalOwds.length >= 2_000) this.arrivalOwds.shift();
+    this.arrivalOwds.push(owd);
   }
 
   /** Takes `seq` into the order: the packets lost before it (0 for the next in line), or null
@@ -280,6 +313,15 @@ export class AudioOut {
     // one of these a tick. No report since the last read means no audio is playing to measure.
     const queued = this.bufferMin;
     this.bufferMin = Infinity;
+    const owds = this.arrivalOwds;
+    this.arrivalOwds = [];
+    const arrivalP99Ms =
+      owds.length > 0 && this.arrivalFloorMs !== null
+        ? percentile(
+            owds.map((owd) => owd - this.arrivalFloorMs!),
+            99,
+          )
+        : null;
     const targetDelayMs = this.sync.targetDelayMs(this.minDelayMs());
     return {
       targetDelayMs,
@@ -292,6 +334,7 @@ export class AudioOut {
       buffer: Number.isFinite(queued)
         ? { minMs: (queued / rate) * 1000, targetMs: targetDelayMs, underruns: this.worklet.silenceRuns }
         : null,
+      arrivalP99Ms,
       dropped: this.worklet.dropped,
       decoded: this.decoded,
       stale: this.stale,

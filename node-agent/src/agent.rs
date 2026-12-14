@@ -2423,7 +2423,7 @@ async fn connect_and_run(
         gpu_detection: cap.gpu_detection,
         gpu_detection_reason: cap.gpu_detection_reason,
         console_capabilities: Some(cap.console),
-        effective_settings: Some(first_settings.effective_map()),
+        effective_settings: Some(capacity_effective_settings(&first_settings)),
         codecs: first_codecs,
         codec_throughput: advertised_codec_throughput(&host_codec_report),
         readiness: Some(sessions.mgr.readiness.merged()),
@@ -2837,7 +2837,7 @@ async fn connect_and_run(
                                 gpu_detection: cap.gpu_detection,
                                 gpu_detection_reason: cap.gpu_detection_reason,
                                 console_capabilities: Some(cap.console),
-                                effective_settings: Some(mgr.runtime_settings.effective_map()),
+                                effective_settings: Some(capacity_effective_settings(&mgr.runtime_settings)),
                                 codecs: Some(host_codecs_from_sets(&gpu_sets)),
                                 codec_throughput: advertised_codec_throughput(&mgr.host_codec_report),
                                 readiness: Some(mgr.readiness.merged()),
@@ -2897,7 +2897,7 @@ async fn connect_and_run(
                         gpu_detection: cap.gpu_detection,
                         gpu_detection_reason: cap.gpu_detection_reason,
                         console_capabilities: Some(cap.console),
-                        effective_settings: Some(mgr.runtime_settings.effective_map()),
+                        effective_settings: Some(capacity_effective_settings(&mgr.runtime_settings)),
                         codecs: Some(host_codecs_from_sets(&gpu_sets)),
                         codec_throughput: advertised_codec_throughput(&mgr.host_codec_report),
                         readiness: Some(mgr.readiness.merged()),
@@ -7173,6 +7173,35 @@ fn persist_node_secret(path: &str, secret: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `RuntimeSettings::effective_map()` plus the env-only WebTransport sender
+/// settings latched at agent start (`agent-api.md §capacity`, amendment 113).
+/// Assembled here — never inside `RuntimeSettings::effective_map()` — because
+/// `effective_map()` feeds `deployment_settings` (`deployment_map()`), which
+/// expects only catalog keys and parses non-string catalog values as JSON.
+fn capacity_effective_settings(
+    settings: &crate::session::settings::RuntimeSettings,
+) -> std::collections::BTreeMap<String, String> {
+    capacity_effective_settings_with(
+        settings,
+        crate::session::settings::wt_audio_pacing(),
+        crate::session::settings::wt_capacity(),
+    )
+}
+
+fn capacity_effective_settings_with(
+    settings: &crate::session::settings::RuntimeSettings,
+    wt_audio_pacing: crate::session::settings::WtAudioPacing,
+    wt_capacity: crate::session::settings::WtCapacity,
+) -> std::collections::BTreeMap<String, String> {
+    let mut map = settings.effective_map();
+    map.insert(
+        "wt_audio_pacing".to_string(),
+        wt_audio_pacing.as_str().to_string(),
+    );
+    map.insert("wt_capacity".to_string(), wt_capacity.as_str().to_string());
+    map
+}
+
 async fn send_fresh_capacity<S>(sink: &mut S, mgr: &mut SessionManager) -> anyhow::Result<()>
 where
     S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
@@ -7201,7 +7230,7 @@ where
         gpu_detection: cap.gpu_detection,
         gpu_detection_reason: cap.gpu_detection_reason,
         console_capabilities: Some(cap.console),
-        effective_settings: Some(mgr.runtime_settings.effective_map()),
+        effective_settings: Some(capacity_effective_settings(&mgr.runtime_settings)),
         codecs: Some(host_codecs_from_sets(&gpu_sets)),
         codec_throughput: advertised_codec_throughput(&mgr.host_codec_report),
         readiness: Some(mgr.readiness.merged()),
@@ -14389,5 +14418,89 @@ mod tests {
         let (runner, req) = warm.adopted.recv_timeout(WAIT).unwrap();
         assert_eq!((runner.as_str(), req.kind), ("k1", None));
         assert_eq!(mgr.running["p1"].kind, None);
+    }
+
+    #[test]
+    fn capacity_effective_settings_carries_wt_sender_knobs_and_deployment_settings_omits_them() {
+        use crate::session::settings::{RuntimeSettings, WtAudioPacing, WtCapacity};
+
+        let settings = RuntimeSettings::baseline_with(&|_| None);
+        // deployment_map() reads effective_map() and parses non-string catalog values as JSON:
+        // it must not panic and must not contain either env-only WT sender key.
+        let deployment = settings.deployment_map();
+        assert!(
+            !deployment.contains_key("wt_audio_pacing"),
+            "deployment_settings must not carry wt_audio_pacing"
+        );
+        assert!(
+            !deployment.contains_key("wt_capacity"),
+            "deployment_settings must not carry wt_capacity"
+        );
+        assert!(!settings.effective_map().contains_key("wt_audio_pacing"));
+        assert!(!settings.effective_map().contains_key("wt_capacity"));
+
+        for (pacing, want_pacing) in [
+            (WtAudioPacing::On, "on"),
+            (WtAudioPacing::Keyed, "keyed"),
+            (WtAudioPacing::Off, "off"),
+        ] {
+            for (cap, want_cap) in [(WtCapacity::Legacy, "legacy"), (WtCapacity::V2, "v2")] {
+                let eff = capacity_effective_settings_with(&settings, pacing, cap);
+                assert_eq!(
+                    eff.get("wt_audio_pacing").map(String::as_str),
+                    Some(want_pacing)
+                );
+                assert_eq!(eff.get("wt_capacity").map(String::as_str), Some(want_cap));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn send_fresh_capacity_includes_wt_sender_settings_and_omits_them_from_deployment() {
+        use futures_util::sink;
+
+        let live_refs =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut mgr = SessionManager::new(
+            live_refs,
+            HealthState::new(),
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            test_image_mgr(),
+            test_release_mgr(),
+        );
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_buf = sent.clone();
+        let mut ws = Box::pin(sink::unfold((), move |(), msg: Message| {
+            let sink_buf = sink_buf.clone();
+            async move {
+                if let Message::Text(t) = msg {
+                    sink_buf.lock().unwrap().push(t.to_string());
+                }
+                Ok::<(), tokio_tungstenite::tungstenite::Error>(())
+            }
+        }));
+        send_fresh_capacity(&mut ws, &mut mgr).await.unwrap();
+        let texts = sent.lock().unwrap();
+        assert_eq!(texts.len(), 1);
+        let json: serde_json::Value = serde_json::from_str(&texts[0]).unwrap();
+        assert_eq!(json["type"], "capacity");
+        let eff = json["effective_settings"]
+            .as_object()
+            .expect("capacity report carries effective_settings");
+        assert_eq!(
+            eff.get("wt_audio_pacing").and_then(|v| v.as_str()),
+            Some(crate::session::settings::wt_audio_pacing().as_str())
+        );
+        assert_eq!(
+            eff.get("wt_capacity").and_then(|v| v.as_str()),
+            Some(crate::session::settings::wt_capacity().as_str())
+        );
+        let dep = json["deployment_settings"]
+            .as_object()
+            .expect("capacity report carries deployment_settings");
+        assert!(!dep.contains_key("wt_audio_pacing"));
+        assert!(!dep.contains_key("wt_capacity"));
     }
 }

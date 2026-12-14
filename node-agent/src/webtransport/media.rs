@@ -146,6 +146,9 @@ struct State {
     switches: Vec<serde_json::Value>,
     /// The last switch reported was on to PyroWave.
     on_pyrowave: bool,
+    /// Weak handle to the session's metrics so PyroWave activation suppresses
+    /// `encoder_forced_keyframes` (`agent-api.md §session_metrics`, amendment 113).
+    metrics: Option<std::sync::Weak<crate::session::metrics::SessionMetrics>>,
     client: Option<Client>,
     next_client: u64,
     /// Skip delta units until a keyframe: a client joined, its queue overflowed, or the
@@ -557,6 +560,9 @@ impl Media {
             from.unwrap_or("none")
         );
         st.on_pyrowave = to == "pyrowave";
+        if let Some(m) = st.metrics.as_ref().and_then(std::sync::Weak::upgrade) {
+            m.set_pyrowave_active(st.on_pyrowave);
+        }
         st.switches.push(serde_json::json!({
             "from": from, "to": to, "reason": reason,
             "config_id": config_id, "target_kbps": kbps,
@@ -571,6 +577,20 @@ impl Media {
             return Vec::new();
         }
         std::mem::take(&mut self.lock().switches)
+    }
+
+    /// Bind the session's metrics so PyroWave codec transitions toggle
+    /// `SessionMetrics::set_pyrowave_active` (amendment 113). Syncs immediately under the
+    /// state lock so a client that attached ahead of this call is never missed.
+    pub(crate) fn set_metrics(
+        &self,
+        metrics: std::sync::Weak<crate::session::metrics::SessionMetrics>,
+    ) {
+        let mut st = self.lock();
+        if let Some(m) = metrics.upgrade() {
+            m.set_pyrowave_active(st.on_pyrowave);
+        }
+        st.metrics = Some(metrics);
     }
 
     /// A PyroWave client is attached: the encode branch has work.
@@ -3117,6 +3137,43 @@ mod tests {
         assert!(
             media.attached() && client.gone.get().is_none(),
             "the standard stream is not this client's"
+        );
+    }
+
+    #[test]
+    fn pyrowave_session_suppresses_encoder_forced_keyframes_in_metrics() {
+        let (media, _encoder, _) = granted();
+        let metrics = Arc::new(crate::session::metrics::SessionMetrics::new("off", 60));
+        metrics.set_forced_keyframes_measured(true);
+        media.set_metrics(Arc::downgrade(&metrics));
+
+        // Before PyroWave attaches, standard encoder forced keyframes are reported.
+        assert_eq!(
+            metrics
+                .drain_window(Instant::now())
+                .encoder_forced_keyframes,
+            Some(0)
+        );
+
+        // Client attaches in PyroWave: encoder_forced_keyframes becomes absent.
+        let client = media.attach(true, LAN).unwrap();
+        assert_eq!(client.config.codec, "pyrowave");
+        metrics.record_forced_keyframe();
+        assert_eq!(
+            metrics
+                .drain_window(Instant::now())
+                .encoder_forced_keyframes,
+            None
+        );
+
+        // Switching off PyroWave back to the standard codec restores reporting.
+        media.switch_off(Some(client.id), "client_decode_error");
+        metrics.record_forced_keyframe();
+        assert_eq!(
+            metrics
+                .drain_window(Instant::now())
+                .encoder_forced_keyframes,
+            Some(1)
         );
     }
 }

@@ -298,6 +298,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       };
     }
     telemetry.setAudioBuffer(audio?.buffer?.minMs ?? null, audio?.buffer?.targetMs ?? null);
+    telemetry.setAudioArrivalP99(audio?.arrivalP99Ms ?? null);
     return audio;
   };
 
@@ -642,7 +643,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           if (t === transport) keyAsks++;
         },
         second: (late) => {
-          if (t === transport) judgeReordering(late);
+          if (t === transport) {
+            telemetry.reorderLateness(late);
+            judgeReordering(late);
+          }
         },
         lost: (fragments) => {
           // The count is this connection's own, from 0: a reconnect's must add, not replace.

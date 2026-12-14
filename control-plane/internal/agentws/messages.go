@@ -368,6 +368,9 @@ type SessionMetricsMsg struct {
 	// and as a rate (amendment 85). Present only while FEC is negotiated.
 	WTFecOverheadPct *float64 `json:"wt_fec_overhead_pct"`
 	WTFecKbps        *float64 `json:"wt_fec_kbps"`
+	// Cumulative keyframes the encoder produced off its GOP schedule (amendment 113).
+	// Absent on PyroWave and on encoders that cannot tell forced from scheduled apart.
+	EncoderForcedKeyframes *int64 `json:"encoder_forced_keyframes,omitempty"`
 	// "protective" | "off"; empty from old agents, for which the diagnostic
 	// bundle falls back to the setpoint-presence heuristic.
 	AbrMode string `json:"abr_mode"`

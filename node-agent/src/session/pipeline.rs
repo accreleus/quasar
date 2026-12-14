@@ -44,7 +44,7 @@ mod mtu_shrink;
 mod probes;
 use probes::{
     attach_bitstream_capture, attach_encode_probes, attach_encoder_pts_trace, attach_queue_probes,
-    attach_vulkan_parent_meta_probe,
+    attach_vulkan_parent_meta_probe, forced_keyframe_gop_for,
 };
 mod encoders;
 pub use encoders::preload_encoder_plugins;
@@ -796,7 +796,17 @@ pub fn build_encode_pipeline<T: Transport>(
         .map(|v| v == "1")
         .unwrap_or(false);
     if !diag_no_obs {
-        attach_encode_probes(&encoder, session_metrics.clone(), cfg.latency_probe);
+        let forced_gop = forced_keyframe_gop_for(
+            cfg.encoder,
+            encoders::effective_gop(cfg.gop, cfg.stream.fps as u32),
+            &encoder,
+        );
+        attach_encode_probes(
+            &encoder,
+            session_metrics.clone(),
+            cfg.latency_probe,
+            forced_gop,
+        );
         attach_queue_probes(&queue, session_metrics.clone());
     }
 
