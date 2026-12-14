@@ -123,10 +123,11 @@ type Coordinator struct {
 	// nothing restores a hold that already cleared: heartbeat and reconcile only
 	// resend stops (shortcut: in memory like stopRequested, #1615).
 	adopterStops map[string]adopterStop
-	// unappliedProofs buffers runtime ids whose qualified terminal proof failed
-	// to apply in the DB (hostID -> set of runtime sessionIDs) ONLY until the
-	// next DB write for its adopter persists stopReasonProofUnapplied in
-	// Postgres or a retry proof succeeds (under stopMu).
+	// unappliedProofs tracks runtime ids whose qualified terminal proof failed
+	// to apply in the DB (hostID -> set of runtime sessionIDs) for the live
+	// process, guarding endHeldPlay against reparking a smaller fresh build at
+	// the declined runtime's dimensions until a retried proof succeeds (under
+	// stopMu).
 	unappliedProofs map[string]map[string]struct{}
 
 	// forgetters hold per-session in-memory state to drop when a session goes
@@ -283,24 +284,6 @@ func (c *Coordinator) unappliedProofsForHost(hostID string) []string {
 		out = append(out, id)
 	}
 	return out
-}
-
-// flushUnappliedAdoptProof persists the durable stopReasonProofUnapplied marker
-// on an adopter's declined runtime row in Postgres before the adopter advances
-// or reparks, so the guard survives a control-plane restart.
-func (c *Coordinator) flushUnappliedAdoptProof(ctx context.Context, hostID, sessionID string) error {
-	pending := c.unappliedProofsForHost(hostID)
-	if len(pending) == 0 {
-		return nil
-	}
-	marked, err := c.store.markUnappliedAdoptProof(ctx, hostID, sessionID, pending)
-	if err != nil {
-		return err
-	}
-	if marked != "" {
-		c.clearUnappliedProof(hostID, marked)
-	}
-	return nil
 }
 
 // noteStopRequested keeps the first time only: a repeated stop must not restart

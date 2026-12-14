@@ -490,18 +490,48 @@ pub async fn run(cfg: Config) {
         }
     }
 
-    let mut backoff = Duration::from_secs(1);
+    run_connection_loop(
+        &cfg,
+        &health,
+        &nvidia_lib32_probed,
+        &agent_image_identity,
+        &image_mgr,
+        &release_mgr,
+        &mut sessions,
+        grace,
+        Duration::from_secs(1),
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connection_loop(
+    cfg: &Config,
+    health: &Arc<HealthState>,
+    nvidia_lib32_probed: &str,
+    agent_image_identity: &str,
+    image_mgr: &Arc<ImageManager>,
+    release_mgr: &Arc<ReleaseManager>,
+    sessions: &mut HostSessions,
+    grace: Duration,
+    base_backoff: Duration,
+    max_attempts: Option<usize>,
+) {
+    let mut backoff = base_backoff;
     // #199: see `EnrollmentFallback` — one token attempt per stale-secret reject.
     let mut enrollment_fallback = EnrollmentFallback::default();
+    let mut attempts = 0usize;
     loop {
+        attempts += 1;
         match connect_and_run(
-            &cfg,
-            &health,
-            &nvidia_lib32_probed,
-            &agent_image_identity,
-            &image_mgr,
-            &release_mgr,
-            &mut sessions,
+            cfg,
+            health,
+            nvidia_lib32_probed,
+            agent_image_identity,
+            image_mgr,
+            release_mgr,
+            sessions,
             enrollment_fallback.take_for_attempt(),
         )
         .await
@@ -525,11 +555,17 @@ pub async fn run(cfg: Config) {
                 if e.downcast_ref::<PolicySeedReconnect>().is_some() {
                     sessions.registered_this_connection = false;
                     info!(token = "policy-seed-reconnect", "durable legacy seed applied; reconnecting once to negotiate typed ownership");
+                    if max_attempts.is_some_and(|max| attempts >= max) {
+                        return;
+                    }
                     sleep(Duration::from_millis(250)).await;
                     continue;
                 }
                 if e.downcast_ref::<ActorIdentityReconnect>().is_some() {
                     sessions.registered_this_connection = false;
+                    if max_attempts.is_some_and(|max| attempts >= max) {
+                        return;
+                    }
                     sleep(Duration::from_millis(250)).await;
                     continue;
                 }
@@ -615,7 +651,10 @@ pub async fn run(cfg: Config) {
                 // from some earlier outage.
                 if sessions.registered_this_connection {
                     sessions.registered_this_connection = false;
-                    backoff = Duration::from_secs(1);
+                    backoff = base_backoff;
+                }
+                if max_attempts.is_some_and(|max| attempts >= max) {
+                    return;
                 }
                 // The tight cap exists to reach a returning control plane before the
                 // grace expires. Once it HAS expired there is nothing left to save,
@@ -16572,10 +16611,17 @@ mod tests {
         assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, play);
     }
 
-    // #1214 round 4 (I-b / F2, F3): real `connect_and_run` integration test with a fake control
-    // plane in the real order — the control plane reaps p1 BEFORE `capacity`, then receives the
-    // replayed k1 proof, then p1's `stopped` (never ahead of the proof, and no `session_lifecycle`
-    // for p1), then launches p2 on the same home. p1 is never built; p2 mounts the home alone.
+    // #1214 round 5 (I-b / F2, F3, S3): real `run_connection_loop` two-connection integration
+    // test with a fake control plane exercising the REAL disconnect wiring (`drop_restreams` +
+    // `stop_gated_builds`) without the test calling either helper itself.
+    //
+    // Connection 1 assigns and starts p1 adopting k1 at a larger size (declined; p1 is gated on
+    // k1's proof), then drops before k1's proof arrives. `run_connection_loop` runs its real
+    // disconnect handler and reconnects on Connection 2, where the fake control plane reaps
+    // assigned sessions from its live state map BEFORE reading `capacity`, then receives k1's
+    // proof, then p1's `stopped` (never ahead of k1's proof, and no `session_lifecycle` for p1),
+    // clears the home hold, and launches p2. Reverting `stop_gated_builds()` in the real
+    // disconnect path lets p1 build fresh on Connection 2 and turns this test red.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_gated_fresh_build_never_runs_and_reports_after_replayed_proof() {
         let _facts = crate::buildinfo::INSTALL_FACTS_TEST_LOCK.lock().await;
@@ -16590,73 +16636,208 @@ mod tests {
             ..test_cfg(secret.to_str().unwrap(), Some("enrollment-token"))
         };
 
-        let (mut mgr, warm) = warm_manager();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<(String, Option<SessionKind>)>();
+        let ws1_dropped = Arc::new(AtomicBool::new(false));
+        let ws1_dropped_runner = ws1_dropped.clone();
+        let runner: RunnerFn = Arc::new(
+            move |sid,
+                  cfg,
+                  evt,
+                  _diag,
+                  stop,
+                  _sig,
+                  _swap_rx,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt_rx| {
+                let _ = started_tx.send((sid.clone(), cfg.kind));
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if sid == "k1" {
+                    // Hold k1's Stopped event until Connection 1 has dropped so k1's proof
+                    // cannot be delivered on Connection 1.
+                    while !ws1_dropped_runner.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = evt.try_send((
+                        sid.clone(),
+                        SessionEvent::Stopped {
+                            bytes_used: None,
+                            detail: None,
+                        },
+                    ));
+                }
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, evt_rx) = mpsc::channel(64);
         mgr.gpu_inventory = vec![gpu(0, "software", None)];
         mgr.keep_gpu_inventory = true;
         let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
             dir.path().join("ledger"),
         )
         .unwrap();
-        for id in ["k1", "p1"] {
-            assert!(ledger.record_active(id).unwrap());
-        }
+        // Only k1 is pre-recorded; p1 and p2 are recorded via real `session_assign` frames.
+        assert!(ledger.record_active("k1").unwrap());
         mgr.home_cleanup = Some(ledger);
         mgr.home_source_retire = Some(Arc::new(|_: &str| true));
-        parked(&mut mgr, &warm, "k1", (1920, 1080));
-        // Larger than k1 was built: declined, and p1 is gated on k1's proof delivery.
-        let bigger = steam_cfg(SessionKind::Play, "-applaunch 730", (2560, 1440));
-        assert!(acked(start(&mut mgr, &warm, "p1", bigger, Some("k1"))));
-        wait_for_finished_thread(&mgr, "k1");
-        let proof = mgr.relay(
-            "k1",
-            SessionEvent::Stopped {
-                bytes_used: None,
-                detail: None,
+
+        // Park k1 at 1920x1080 before Connection 1 opens.
+        mgr.pending.insert(
+            "k1".to_string(),
+            PendingAssignment {
+                cfg: steam_cfg(SessionKind::Parked, "-silent", (1920, 1080)),
+                assigned_at: Instant::now(),
+                preparation: None,
+                gpu_index: 0,
+                adopt: None,
             },
         );
-        assert!(proof.iter().any(|m| matches!(m,
-            AgentMsg::SessionState { session_id, state, .. }
-            if session_id == "k1" && state == "stopped")));
-
-        // Connection drops before k1's proof is delivered: run the real disconnect path.
-        mgr.drop_restreams("disconnected");
-        mgr.stop_gated_builds();
-        wait_for_finished_thread(&mgr, "p1");
+        assert!(acked(mgr.handle_control(
+            ControlMsg::SessionStart {
+                id: "start-k1".to_string(),
+                session_id: "k1".to_string(),
+            },
+            &evt_tx,
+            &diagnostic_sender(),
+        )));
+        assert_eq!(
+            started_rx.recv_timeout(WAIT).unwrap(),
+            ("k1".into(), Some(SessionKind::Parked))
+        );
+        mgr.on_event("k1", SessionEvent::Running);
+        mgr.running["k1"].metrics.set_launch_helper_connected();
 
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let ws1_dropped_cp = ws1_dropped.clone();
         std::thread::spawn(move || {
             fn next_json(
                 ws: &mut tungstenite::WebSocket<std::net::TcpStream>,
-            ) -> serde_json::Value {
+            ) -> Result<serde_json::Value, tungstenite::Error> {
                 loop {
-                    if let Message::Text(t) = ws.read().expect("agent stays connected") {
-                        return serde_json::from_str(&t).unwrap();
+                    match ws.read()? {
+                        Message::Text(t) => return Ok(serde_json::from_str(&t).unwrap()),
+                        Message::Ping(p) => {
+                            let _ = ws.send(Message::Pong(p));
+                        }
+                        Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                        Message::Close(_) => return Err(tungstenite::Error::ConnectionClosed),
                     }
                 }
             }
-            let (stream, _) = cp.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(60)))
+
+            // Real fake-CP session table and home hold state across both connections.
+            let mut cp_sessions: std::collections::BTreeMap<String, &'static str> =
+                std::collections::BTreeMap::from([("k1".to_string(), "running")]);
+            let mut home_holder: Option<String> = Some("k1".to_string());
+
+            // --- Connection 1: register, receive capacity, claim k1 with larger p1, then drop ---
+            let (stream1, _) = cp.accept().unwrap();
+            stream1
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            let mut ws = tungstenite::accept(stream).unwrap();
-            assert_eq!(next_json(&mut ws)["type"], "register");
-            ws.send(Message::Text(
+            let mut ws1 = tungstenite::accept(stream1).unwrap();
+            assert_eq!(next_json(&mut ws1).unwrap()["type"], "register");
+            ws1.send(Message::Text(
                 r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":60000,"session_lifecycle_v1":true}"#
                     .into(),
             ))
             .unwrap();
-            // Real order: control plane reaps p1 on reconnect BEFORE `capacity`.
-            let p1_reaped_before_capacity = true;
+            assert_eq!(next_json(&mut ws1).unwrap()["type"], "capacity");
+
+            // Claim k1 with p1 at 2560x1440 (larger than k1 -> agent declines and gates p1).
+            cp_sessions.insert("k1".to_string(), "stopped");
+            cp_sessions.insert("p1".to_string(), "assigned");
+            ws1.send(Message::Text(
+                serde_json::json!({
+                    "type": "session_assign", "id": "assign-p1", "session_id": "p1",
+                    "gpu_index": 0, "kind": "play", "adopt_session_id": "k1",
+                    "stream": {"width": 2560, "height": 1440, "fps": 60,
+                        "bitrate_kbps": 15000, "h264_profile": "constrained-baseline"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            loop {
+                let v = next_json(&mut ws1).unwrap();
+                if v["type"] == "ack" && v["id"] == "assign-p1" {
+                    assert_eq!(v["ok"], true, "p1 assign ack: {v}");
+                    break;
+                }
+            }
+            ws1.send(Message::Text(
+                serde_json::json!({
+                    "type": "session_start", "id": "start-p1", "session_id": "p1"
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            loop {
+                let v = next_json(&mut ws1).unwrap();
+                if v["type"] == "ack" && v["id"] == "start-p1" {
+                    assert_eq!(v["ok"], true, "p1 start ack: {v}");
+                    break;
+                }
+            }
+            // Drop Connection 1 before k1's proof arrives, then release k1's runner exit.
+            drop(ws1);
+            ws1_dropped_cp.store(true, Ordering::Release);
+
+            // --- Connection 2: register, reap assigned sessions BEFORE capacity, collect frames ---
+            let (stream2, _) = cp.accept().unwrap();
+            stream2
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws2 = tungstenite::accept(stream2).unwrap();
+            assert_eq!(next_json(&mut ws2).unwrap()["type"], "register");
+            ws2.send(Message::Text(
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":60000,"session_lifecycle_v1":true}"#
+                    .into(),
+            ))
+            .unwrap();
+
+            // Real CP reconnect order (AgentReconnected runs BEFORE handleCapacity):
+            // reap every stale `assigned` session from the live state table.
+            let mut reaped_before_capacity = Vec::new();
+            for (sid, state) in cp_sessions.iter_mut() {
+                if *state == "assigned" {
+                    *state = "failed";
+                    reaped_before_capacity.push(sid.clone());
+                }
+            }
+
             let mut frames = Vec::new();
             let mut saw_k1_proof = false;
             let mut saw_p1_stopped = false;
+            let mut p1_state_at_capacity = None;
             while !(saw_k1_proof && saw_p1_stopped) {
-                let v = next_json(&mut ws);
+                let v = match next_json(&mut ws2) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = seen_tx.send(Err(format!(
+                            "connection 2 ended before k1 proof and p1 stopped (saw_k1={saw_k1_proof}, saw_p1={saw_p1_stopped}): {err}; frames={frames:?}"
+                        )));
+                        return;
+                    }
+                };
+                if v["type"] == "capacity" {
+                    p1_state_at_capacity = cp_sessions.get("p1").copied();
+                }
                 if v["type"] == "session_state"
                     && v["session_id"] == "k1"
                     && v["state"] == "stopped"
                 {
                     saw_k1_proof = true;
+                    // Reaped p1 is no longer live, so k1's proof clears the home hold.
+                    if cp_sessions.get("p1") == Some(&"failed")
+                        && home_holder.as_deref() == Some("k1")
+                    {
+                        home_holder = None;
+                    }
                 }
                 if v["type"] == "session_state"
                     && v["session_id"] == "p1"
@@ -16666,8 +16847,13 @@ mod tests {
                 }
                 frames.push(v);
             }
+            assert!(
+                home_holder.is_none(),
+                "k1 proof must clear the home hold before p2 launches: {home_holder:?}"
+            );
+
             // Quick relaunch on the same home: assign + start p2.
-            ws.send(Message::Text(
+            ws2.send(Message::Text(
                 serde_json::json!({
                     "type": "session_assign", "id": "assign-p2", "session_id": "p2",
                     "gpu_index": 0,
@@ -16679,13 +16865,13 @@ mod tests {
             ))
             .unwrap();
             loop {
-                let v = next_json(&mut ws);
+                let v = next_json(&mut ws2).unwrap();
                 if v["type"] == "ack" && v["id"] == "assign-p2" {
                     assert_eq!(v["ok"], true, "p2 assign ack: {v}");
                     break;
                 }
             }
-            ws.send(Message::Text(
+            ws2.send(Message::Text(
                 serde_json::json!({
                     "type": "session_start", "id": "start-p2", "session_id": "p2"
                 })
@@ -16694,14 +16880,14 @@ mod tests {
             ))
             .unwrap();
             loop {
-                let v = next_json(&mut ws);
+                let v = next_json(&mut ws2).unwrap();
                 if v["type"] == "ack" && v["id"] == "start-p2" {
                     assert_eq!(v["ok"], true, "p2 start ack: {v}");
                     break;
                 }
             }
-            let _ = seen_tx.send((p1_reaped_before_capacity, frames));
-            // Drop `ws` to end `connect_and_run`.
+            let _ = seen_tx.send(Ok((reaped_before_capacity, p1_state_at_capacity, frames)));
+            // Drop `ws2` to end Connection 2.
         });
 
         let health = HealthState::new();
@@ -16714,10 +16900,10 @@ mod tests {
             release_mgr.clone(),
         );
         sessions.mgr = mgr;
-        sessions.evt_tx = warm.evt_tx;
-        sessions.evt_rx = Some(warm._evt_rx);
+        sessions.evt_tx = evt_tx;
+        sessions.evt_rx = Some(evt_rx);
 
-        let attempt = connect_and_run(
+        let loop_fut = run_connection_loop(
             &cfg,
             &health,
             "",
@@ -16725,14 +16911,26 @@ mod tests {
             &image_mgr,
             &release_mgr,
             &mut sessions,
-            false,
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            Some(2),
         );
-        let _ = tokio::time::timeout(Duration::from_secs(60), attempt).await;
+        let _ = tokio::time::timeout(Duration::from_secs(20), loop_fut).await;
 
-        let (reaped, frames) = seen_rx
+        let (reaped, p1_at_cap, frames) = seen_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("fake control plane completed exchange");
-        assert!(reaped);
+            .expect("fake control plane completed exchange")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            reaped,
+            vec!["p1".to_string()],
+            "fake CP must reap assigned p1 before capacity"
+        );
+        assert_eq!(
+            p1_at_cap,
+            Some("failed"),
+            "p1 must already be failed when capacity arrives"
+        );
         let cap_pos = frames.iter().position(|v| v["type"] == "capacity");
         let k1_pos = frames.iter().position(|v| {
             v["type"] == "session_state" && v["session_id"] == "k1" && v["state"] == "stopped"
@@ -16758,8 +16956,8 @@ mod tests {
         );
         // p2 is the ONLY fresh build that ever mounts the home; reaped p1 is never built.
         let mut started_ids = Vec::new();
-        started_ids.push(warm.started.recv_timeout(WAIT).unwrap().0);
-        while let Ok((sid, _)) = warm.started.recv_timeout(Duration::from_millis(150)) {
+        started_ids.push(started_rx.recv_timeout(WAIT).unwrap().0);
+        while let Ok((sid, _)) = started_rx.recv_timeout(Duration::from_millis(150)) {
             started_ids.push(sid);
         }
         assert_eq!(

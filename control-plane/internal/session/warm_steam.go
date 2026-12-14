@@ -980,7 +980,7 @@ func (c *Coordinator) endHeldRuntime(ctx context.Context, hostID string, m agent
 		detail = &m.Detail
 	}
 	ended, parked, err := c.store.endHeldPlay(ctx, hostID, m.SessionID, detail, agentEndReason(m.EndReason),
-		c.hostParks(hostID), c.hostRestreams(hostID), c.hostRestreamsTransport(hostID))
+		c.hostParks(hostID), c.hostRestreams(hostID), c.hostRestreamsTransport(hostID), c.unappliedProofsForHost(hostID))
 	if errors.Is(err, ErrNotFound) {
 		c.log.Warn("ignoring session state from non-owner host", "session_id", m.SessionID)
 		return
@@ -1032,9 +1032,12 @@ func (c *Coordinator) dispatchParked(k Session) {
 // With restream (adopt_restream_v1) the parked
 // row keeps the size and fps of the row the ended session adopted, the size
 // the runtime was built with (amendment 59).
-func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detail, endReason *string, hostParks, restream, restreamTransport bool) (ended, parked *Session, err error) {
+func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detail, endReason *string, hostParks, restream, restreamTransport bool, unappliedProofs []string) (ended, parked *Session, err error) {
 	if !isValidUUID(sessionID) {
 		return nil, nil, ErrNotFound
+	}
+	if unappliedProofs == nil {
+		unappliedProofs = []string{}
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1104,6 +1107,20 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// A savepoint, so a failed park still stores the stop. The parent must be a
 	// visible Steam parent, the user must hold nothing else live, and the host
 	// must be online and uncordoned.
+	//
+	// The src join excludes runtime ids in unappliedProofs (live-process in-memory
+	// set) so a declined adoption whose proof failed to apply cannot repark a
+	// smaller fresh build at the old runtime's size.
+	//
+	// Residual risk (wrong size only): if the control plane restarts between a
+	// failed proof apply and the adopter's first report, and the adopter then
+	// runs and exits held within one agent round trip (before the immediate
+	// session_stop{k} returns k's proof), endHeldPlay reparks at the adopted
+	// runtime's size. The agent's fits check then refuses to adopt the smaller
+	// warm runtime, tears it down, and builds the park fresh at k's size — one
+	// cold Steam start at the wrong display size (or, if k was no larger than p,
+	// a park row that understates what p was built at). Neither two runtimes on
+	// one home nor an unheld home is reachable.
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin park: %w", err)
@@ -1124,7 +1141,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		JOIN apps root ON root.id = COALESCE(a.parent_app_id, a.id)
 		JOIN hosts h ON h.id = p.host_id
 		LEFT JOIN sessions src ON src.id = p.adopt_session_id AND $3::boolean
-		  AND src.stop_reason IS DISTINCT FROM $4
+		  AND NOT (src.id::text = ANY($4::text[]))
 		WHERE p.id = $1::uuid
 		  AND root.enabled AND root.library_provider = 'steam'
 		  AND EXISTS (SELECT 1 FROM entitlements e WHERE e.app_id = root.id
@@ -1134,7 +1151,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		        AND o.state NOT IN ('stopped','failed'))
 		  AND h.status = 'online' AND h.agent_disconnected_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM host_admission_restrictions ar WHERE ar.host_id = h.id)
-		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream, stopReasonProofUnapplied))
+		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream, unappliedProofs))
 	if err == nil {
 		err = adoptRuntime(ctx, sp, sessionID, k.ID)
 	}

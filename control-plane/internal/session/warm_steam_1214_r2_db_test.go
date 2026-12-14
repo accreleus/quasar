@@ -442,10 +442,28 @@ func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
 	}
 }
 
-// #1214 round 4 (I-c / F4): if k1's declined-runtime proof fails to apply in
-// the DB and p1 then reports `starting`, the home hold moves to p1 while
-// adopt_session_id still names k1. ReconcilePendingHomes must still stop k1,
-// k1's retried proof must clear the link, and reparking p1 must use p1's size.
+// hookedWarmDispatcher wraps warmDispatcher to observe ack-less sends (e.g. to
+// verify that transitionFromHost has already committed before session_stop is sent).
+type hookedWarmDispatcher struct {
+	*warmDispatcher
+	onSend func(v any)
+}
+
+func (d *hookedWarmDispatcher) Send(hostID string, v any) error {
+	if d.onSend != nil {
+		d.onSend(v)
+	}
+	return d.warmDispatcher.Send(hostID, v)
+}
+
+// #1214 round 5 (M1, M2, S1): if k1's declined-runtime proof fails to apply in
+// the DB and p1 then reports `starting`:
+//   - no `proof_unapplied` marker is written to sessions.stop_reason (M1);
+//   - the hold moves to p1, and strictly after commit the CP sends session_stop{k1}
+//     once on the current epoch (M2);
+//   - the 30 s tick (ReconcilePendingHomes) does NOT repeat session_stop{k1} (S1);
+//   - the register fallback (ReconcilePendingHomesAtRegister) DOES stop k1 once;
+//   - k1's retried proof clears adopt_session_id and reparking p1 uses p1's size.
 func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testing.T) {
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
@@ -471,7 +489,21 @@ func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testin
 		SessionID: k1, State: "stopped", HomeCleanupQualified: true,
 	})
 
-	// p1 builds fresh and reports `starting`: hold moves to p1 while adopt_session_id still names k1.
+	// Verify session_stop{k1} is sent ONLY AFTER transitionFromHost commits.
+	var sawCommittedAtStop bool
+	f.coord.dispatcher = &hookedWarmDispatcher{
+		warmDispatcher: f.disp,
+		onSend: func(v any) {
+			if cmd, ok := v.(agentws.SessionStopCmd); ok && cmd.SessionID == k1 {
+				if readRow(t, f.pool, p1).State == string(StateStarting) && f.holder(t) == p1 {
+					sawCommittedAtStop = true
+				}
+			}
+		},
+	}
+
+	// p1 builds fresh and reports `starting`: hold moves to p1 and session_stop{k1}
+	// is dispatched immediately after commit, while adopt_session_id still names k1.
 	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
 	if got := readRow(t, f.pool, p1); got.State != string(StateStarting) {
 		t.Fatalf("p1 state = %q, want starting", got.State)
@@ -479,16 +511,34 @@ func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testin
 	if got := f.holder(t); got != p1 {
 		t.Fatalf("hold = %q, want moved to p1 %s", got, p1)
 	}
+	if got := f.disp.stopsFor(k1); got != 1 {
+		t.Fatalf("immediate session_stop count for k1 = %d, want 1", got)
+	}
+	if !sawCommittedAtStop {
+		t.Fatal("session_stop{k1} was not dispatched after transitionFromHost committed")
+	}
+	// M1: no stop_reason marker is ever written on k1.
+	var k1StopReason *string
+	must(t, f.pool.QueryRow(ctx, `SELECT stop_reason FROM sessions WHERE id = $1::uuid`, k1).Scan(&k1StopReason))
+	if k1StopReason != nil {
+		t.Fatalf("k1 stop_reason = %q, want nil (no proof_unapplied marker)", *k1StopReason)
+	}
 	var adopts *string
 	must(t, f.pool.QueryRow(ctx, `SELECT adopt_session_id::text FROM sessions WHERE id = $1::uuid`, p1).Scan(&adopts))
 	if adopts == nil || *adopts != k1 {
-		t.Fatalf("p1 adopt_session_id = %v, want %s before reconcile", adopts, k1)
+		t.Fatalf("p1 adopt_session_id = %v, want %s before retried proof", adopts, k1)
 	}
 
-	// ReconcilePendingHomes keys on the live adopter's terminal adopt_session_id and stops k1.
+	// S1: the 30 s tick (ReconcilePendingHomes) does NOT send session_stop{k1}.
 	f.coord.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{f.disp})
-	if got := f.disp.stopReason(k1); got == "" {
-		t.Fatalf("ReconcilePendingHomes did not send session_stop for k1 %s", k1)
+	if got := f.disp.stopsFor(k1); got != 1 {
+		t.Fatalf("30 s tick sent session_stop for k1: count = %d, want 1", got)
+	}
+
+	// Durable fallback: ReconcilePendingHomesAtRegister DOES find and stop k1.
+	f.coord.ReconcilePendingHomesAtRegister(ctx, f.hostID, warmEpoch{f.disp})
+	if got := f.disp.stopsFor(k1); got != 2 {
+		t.Fatalf("ReconcilePendingHomesAtRegister did not stop k1: count = %d, want 2", got)
 	}
 
 	// k1's retried proof clears the adopt_session_id link.
@@ -515,11 +565,62 @@ func TestUnappliedDeclineProofRecoversViaReconcileAndReparksAtPlaySize(t *testin
 	}
 }
 
-// #1214 round 4 (I-c / F4, restart durability): after k1's proof apply fails and
-// p1 reaches starting/running, a control-plane restart wipes all in-memory state.
-// Both ReconcilePendingHomes (stopping k1) AND the endHeldPlay guard (reparking
-// with p1's size even if p1 exits BEFORE k1's retried proof returns) must survive
-// the restart from Postgres alone.
+// #1214 round 5 (M1): in the live process (no restart), the in-memory
+// unappliedProofs set guards endHeldPlay from reparking at k1's size even if
+// p1 exits held before k1's retried proof arrives, with no DB stop_reason marker.
+func TestLiveProcessUnappliedProofGuardsReparkWithoutStopReasonMarker(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setRestream(true)
+	tile := seedTile(t, f.pool, f.steam, "Dead Cells", "588650")
+	k1 := f.park(t)
+	built := readStream(t, f.pool, k1)
+	half := func(v int32) *int32 { h := v / 2; return &h }
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{
+		AppID: tile, DeviceID: f.deviceID, Mic: true, IsAdmin: true,
+		Override: StreamOverride{Width: half(built.Width), Height: half(built.Height)},
+	})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	p1 := res.Session.ID
+	f.disp.waitFor(t, "start")
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	f.coord.AgentState(canceledCtx, f.hostID, agentws.SessionStateMsg{
+		SessionID: k1, State: "stopped", HomeCleanupQualified: true,
+	})
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+	f.running(t, p1)
+
+	var k1StopReason *string
+	must(t, f.pool.QueryRow(ctx, `SELECT stop_reason FROM sessions WHERE id = $1::uuid`, k1).Scan(&k1StopReason))
+	if k1StopReason != nil {
+		t.Fatalf("k1 stop_reason = %q, want nil", *k1StopReason)
+	}
+
+	// p1 exits held before k1's retried proof returns.
+	f.coord.AgentState(ctx, f.hostID, heldStop(p1))
+	k2 := f.parkedID(t)
+	if k2 == "" {
+		t.Fatal("no repark on exit")
+	}
+	small := readStream(t, f.pool, p1)
+	if got := readStream(t, f.pool, k2); got.Width != small.Width || got.Height != small.Height || got.FPS != small.FPS {
+		t.Fatalf("live-process repark stream %+v, want p1's %dx%d@%d (not k1's %dx%d@%d)",
+			got, small.Width, small.Height, small.FPS, built.Width, built.Height, built.FPS)
+	}
+}
+
+// #1214 round 5 (M2 / condition b): restart the control plane INSIDE the first
+// window — after k1's proof apply fails and BEFORE p1's first report. All
+// in-memory state is lost and k1 has no stop_reason marker. When p1 then
+// reports `starting`, transitionFromHost moves the hold k1 -> p1 and
+// immediately sends session_stop{k1}; the agent (which declined/retired k1)
+// answers with k1's proof, clearing adopt_session_id, so p1 reparks at p1's
+// size instead of k1's. Reverting the immediate stop leaves adopt_session_id
+// pointing at k1 and makes p1 repark at k1's size (failing this test).
 func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.T) {
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
@@ -538,29 +639,46 @@ func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.
 	p1 := res.Session.ID
 	f.disp.waitFor(t, "start")
 
-	// Fail k1's proof apply, then advance p1 to running on the original coordinator.
+	// Fail k1's proof apply on the original coordinator while p1 is still `assigned`.
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	f.coord.AgentState(canceledCtx, f.hostID, agentws.SessionStateMsg{
 		SessionID: k1, State: "stopped", HomeCleanupQualified: true,
 	})
-	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
-	f.running(t, p1)
 
-	// Simulate a control-plane restart: brand-new Coordinator and Store against the same DB.
+	// Simulate a control-plane restart INSIDE the first window (BEFORE p1's first report):
+	// brand-new Coordinator and Store against the same DB. All in-memory state is gone.
 	disp2 := newWarmDispatcher(true)
 	disp2.setRestream(true)
 	restarted := newTestCoordinator(t, NewStore(f.pool), disp2, testLogger(),
 		WithHomeProvider(storage.NewLocal(f.pool, testHomeRoot)))
 
-	// 1. After restart, reconcile still finds and stops k1 from Postgres.
-	restarted.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{disp2})
-	if got := disp2.stopReason(k1); got == "" {
-		t.Fatalf("restarted ReconcilePendingHomes did not stop k1 %s", k1)
+	// No DB stop_reason marker exists on k1.
+	var k1StopReason *string
+	must(t, f.pool.QueryRow(ctx, `SELECT stop_reason FROM sessions WHERE id = $1::uuid`, k1).Scan(&k1StopReason))
+	if k1StopReason != nil {
+		t.Fatalf("k1 stop_reason = %q, want nil", *k1StopReason)
 	}
 
-	// 2. Even if p1 exits held BEFORE k1's retried proof returns, the persisted
-	// DB marker keeps endHeldPlay from reparking with k1's larger dimensions.
+	// Agent reconnects while p1 is still `assigned`: register scan must skip k1
+	// because stopping it while p1 is assigned would cold-start a healthy claim.
+	restarted.ReconcilePendingHomesAtRegister(ctx, f.hostID, warmEpoch{disp2})
+	if got := disp2.stopsFor(k1); got != 0 {
+		t.Fatalf("register scan stopped k1 while p1 was still assigned: %d", got)
+	}
+
+	// p1's first report arrives on the restarted coordinator: transitionFromHost
+	// moves the home hold k1 -> p1 and immediately sends session_stop{k1}.
+	restarted.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+	if disp2.stopsFor(k1) > 0 {
+		// The agent declined and retired k1, so it answers session_stop{k1} with k1's proof.
+		restarted.AgentState(ctx, f.hostID, agentws.SessionStateMsg{
+			SessionID: k1, State: "stopped", HomeCleanupQualified: true,
+		})
+	}
+
+	// p1 reaches running and exits held: must repark at p1's size, NOT k1's.
+	restarted.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "running"})
 	restarted.AgentState(ctx, f.hostID, heldStop(p1))
 	k2 := f.parkedID(t)
 	if k2 == "" {
@@ -570,5 +688,204 @@ func TestUnappliedDeclineProofReparkGuardSurvivesControlPlaneRestart(t *testing.
 	if got := readStream(t, f.pool, k2); got.Width != small.Width || got.Height != small.Height || got.FPS != small.FPS {
 		t.Fatalf("post-restart repark stream %+v, want p1's %dx%d@%d (not k1's %dx%d@%d)",
 			got, small.Width, small.Height, small.FPS, built.Width, built.Height, built.FPS)
+	}
+}
+
+// #1214 round 5 (condition d / S1 & S2): on a healthy adopter:
+//   - transitionFromHost sends session_stop{k1} ONLY when the hold UPDATE actually
+//     moves rows (RowsAffected > 0), never on later non-terminal reports (S2);
+//   - the 30 s tick (ReconcilePendingHomes) never sends session_stop{k1} for a
+//     healthy adopter, while still stopping Branch 1 (unadopted terminal holds) (S1);
+//   - register (ReconcilePendingHomesAtRegister) sends session_stop{k1} at most once.
+func TestHealthyAdopterNoPeriodicStopAndMovedHoldSentOnce(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setRestream(true)
+	tile := seedTile(t, f.pool, f.steam, "Slay the Spire", "646570")
+	k1 := f.park(t)
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{
+		AppID: tile, DeviceID: f.deviceID, Mic: true, IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	p1 := res.Session.ID
+	f.disp.waitFor(t, "start")
+
+	// First non-terminal report moves the hold k1 -> p1 (RowsAffected = 1): sends 1 stop.
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "starting"})
+	if got := f.disp.stopsFor(k1); got != 1 {
+		t.Fatalf("after first report (hold moved): stops for k1 = %d, want 1", got)
+	}
+
+	// Subsequent non-terminal reports move 0 hold rows (RowsAffected = 0): no extra stop (S2).
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "running"})
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: p1, State: "running", Detail: appDetailPresented})
+	if got := f.disp.stopsFor(k1); got != 1 {
+		t.Fatalf("after subsequent reports (0 hold rows moved): stops for k1 = %d, want 1", got)
+	}
+
+	// Periodic 30 s ticks must NOT send session_stop{k1} for the healthy adopter (S1).
+	for i := 0; i < 3; i++ {
+		f.coord.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{f.disp})
+	}
+	if got := f.disp.stopsFor(k1); got != 1 {
+		t.Fatalf("periodic 30 s ticks stopped healthy adopter's k1: count = %d, want 1", got)
+	}
+
+	// Branch 1 still runs on the 30 s tick: an unadopted terminal hold on a second
+	// user's home IS stopped by ReconcilePendingHomes.
+	var u2 string
+	must(t, f.pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash, role)
+		VALUES ('branch1@test.local', 'branch1', 'x', 'user') RETURNING id::text`).Scan(&u2))
+	provisionHome(t, f.pool, u2, f.steam, f.hostID)
+	var orphanTerm string
+	must(t, f.pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, h264_profile, codec,
+		 playout0_ms, reserved_encode_slots, kind, ended_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'stopped', 1920, 1080, 60, 10000, 'constrained-baseline', 'h264',
+		 20, 1, 'play', now()) RETURNING id::text`, u2, f.steam, f.hostID, f.gpuID).Scan(&orphanTerm))
+	must(t, exec(t, f.pool, `INSERT INTO managed_home_claims
+		(user_id, canonical_app_id, host_id, state, materialized_at, pending_home_session_id, pending_home_token, pending_home_started_at)
+		VALUES ($2::uuid, $3::uuid, $4::uuid, 'materialized', now(), $1::uuid, gen_random_uuid(), now())
+		ON CONFLICT (user_id, canonical_app_id) DO UPDATE SET
+			host_id = EXCLUDED.host_id,
+			pending_home_session_id = EXCLUDED.pending_home_session_id,
+			pending_home_token = EXCLUDED.pending_home_token,
+			pending_home_started_at = EXCLUDED.pending_home_started_at`, orphanTerm, u2, f.steam, f.hostID))
+	f.coord.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{f.disp})
+	if got := f.disp.stopsFor(orphanTerm); got != 1 {
+		t.Fatalf("Branch 1 on 30 s tick did not stop unadopted terminal hold %s: count = %d, want 1", orphanTerm, got)
+	}
+	if got := f.disp.stopsFor(k1); got != 1 {
+		t.Fatalf("Branch 1 tick also stopped healthy adopter's k1: count = %d, want 1", got)
+	}
+
+	// Register scan sends session_stop{k1} at most once (deduplicated UNION).
+	f.coord.ReconcilePendingHomesAtRegister(ctx, f.hostID, warmEpoch{f.disp})
+	if got := f.disp.stopsFor(k1); got != 2 {
+		t.Fatalf("register scan stops for k1 = %d, want 2 (1 from hold move + 1 from register)", got)
+	}
+
+	// S2: if an adopting row starts when its hold is NOT on adopt_session_id (0 rows
+	// affected by the hold-move UPDATE), transitionFromHost sends 0 stops.
+	var kOther, pOther string
+	must(t, f.pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, h264_profile, codec,
+		 playout0_ms, reserved_encode_slots, kind, ended_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'stopped', 1920, 1080, 60, 10000, 'constrained-baseline', 'h264',
+		 20, 1, 'parked', now()) RETURNING id::text`, u2, f.steam, f.hostID, f.gpuID).Scan(&kOther))
+	must(t, f.pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, h264_profile, codec,
+		 playout0_ms, reserved_encode_slots, kind, adopt_session_id)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'assigned', 1920, 1080, 60, 10000, 'constrained-baseline', 'h264',
+		 20, 1, 'play', $5::uuid) RETURNING id::text`, u2, f.steam, f.hostID, f.gpuID, kOther).Scan(&pOther))
+	f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: pOther, State: "starting"})
+	if got := f.disp.stopsFor(kOther); got != 0 {
+		t.Fatalf("0-row hold move still sent session_stop for %s: count = %d, want 0", kOther, got)
+	}
+}
+
+// #1214 round 5 (M2): verify sendMovedAdoptHoldStop runs inside a real
+// agentws.Handler session_state callback (holding Registry.withCurrent) without
+// deadlocking and delivers session_stop{k1} on the reporting connection.
+func TestMovedAdoptHoldStopOverRealRegistryDoesNotDeadlock(t *testing.T) {
+	pool := testDB(t)
+	clearHoldsAtEnd(t, pool)
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := agentws.NewRegistry(log)
+	store := NewStore(pool)
+	coord := newTestCoordinator(t, store, reg, log)
+	wsHandler := agentws.NewHandler(pool, log, reg, coord, nil, nil, nil)
+	t.Cleanup(wsHandler.Close)
+	wsSrv := httptest.NewServer(wsHandler)
+	t.Cleanup(wsSrv.Close)
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	var adminID string
+	must(t, pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash, role)
+		VALUES ('move-admin@test.local', 'move-admin', 'x', 'admin') RETURNING id::text`).Scan(&adminID))
+	_, enrollTok, err := hostenroll.NewStore(pool).Mint(ctx, hostenroll.MintParams{CreatedBy: adminID})
+	if err != nil {
+		t.Fatalf("mint enrollment token: %v", err)
+	}
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial agent ws: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.WriteJSON(map[string]any{
+		"type":                     "register",
+		"node_name":                "move-host",
+		"agent_version":            "test",
+		"auth":                     map[string]string{"enrollment_token": enrollTok},
+		"terminal_home_cleanup_v1": true,
+		"parked_sessions_v1":       true,
+		"adopt_restream_v1":        true,
+	}); err != nil {
+		t.Fatalf("write register: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var reply map[string]any
+	if err := conn.ReadJSON(&reply); err != nil {
+		t.Fatalf("read registered: %v", err)
+	}
+	hostID, _ := reply["host_id"].(string)
+	if err := conn.WriteJSON(map[string]any{
+		"type": "capacity",
+		"host": map[string]any{"cpu_cores": 8, "mem_mb": 32000},
+		"gpus": []any{},
+	}); err != nil {
+		t.Fatalf("write capacity: %v", err)
+	}
+	waitFor(t, func() bool { return reg.IsConnected(hostID) })
+
+	var userID, gpuID, appID, k1, p1 string
+	must(t, pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash, role)
+		VALUES ('move@test.local', 'move', 'x', 'user') RETURNING id::text`).Scan(&userID))
+	must(t, pool.QueryRow(ctx, `INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total)
+		VALUES ($1::uuid, 0, 8192, 4) RETURNING id::text`, hostID).Scan(&gpuID))
+	must(t, pool.QueryRow(ctx, `INSERT INTO apps (name, default_encode_slots, library_provider)
+		VALUES ('Steam', 1, 'steam') RETURNING id::text`).Scan(&appID))
+	provisionHome(t, pool, userID, appID, hostID)
+	must(t, pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, h264_profile, codec,
+		 playout0_ms, reserved_encode_slots, kind, ended_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'stopped', 1920, 1080, 60, 10000, 'constrained-baseline', 'h264',
+		 20, 1, 'parked', now()) RETURNING id::text`, userID, appID, hostID, gpuID).Scan(&k1))
+	must(t, exec(t, pool, `INSERT INTO managed_home_claims
+		(user_id, canonical_app_id, host_id, state, materialized_at, pending_home_session_id, pending_home_token, pending_home_started_at)
+		VALUES ($2::uuid, $3::uuid, $4::uuid, 'materialized', now(), $1::uuid, gen_random_uuid(), now())
+		ON CONFLICT (user_id, canonical_app_id) DO UPDATE SET
+			host_id = EXCLUDED.host_id,
+			pending_home_session_id = EXCLUDED.pending_home_session_id,
+			pending_home_token = EXCLUDED.pending_home_token,
+			pending_home_started_at = EXCLUDED.pending_home_started_at`, k1, userID, appID, hostID))
+	must(t, pool.QueryRow(ctx, `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, h264_profile, codec,
+		 playout0_ms, reserved_encode_slots, kind, adopt_session_id)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'assigned', 960, 540, 60, 10000, 'constrained-baseline', 'h264',
+		 20, 1, 'play', $5::uuid) RETURNING id::text`, userID, appID, hostID, gpuID, k1).Scan(&p1))
+
+	// Report p1 starting over the real WS; Handler invokes AgentState inside Registry.withCurrent.
+	if err := conn.WriteJSON(map[string]any{
+		"type":       "session_state",
+		"session_id": p1,
+		"state":      "starting",
+	}); err != nil {
+		t.Fatalf("write session_state: %v", err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		var msg map[string]any
+		if err := conn.ReadJSON(&msg); err != nil {
+			t.Fatalf("waiting for session_stop{k1} over real WS: %v", err)
+		}
+		if msg["type"] == "session_stop" && msg["session_id"] == k1 {
+			break
+		}
 	}
 }
