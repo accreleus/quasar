@@ -561,6 +561,14 @@ pub enum WtCapacity {
 }
 
 impl WtCapacity {
+    /// The wire/effective_settings name (`agent-api.md §capacity`, amendment 113).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::V2 => "v2",
+        }
+    }
+
     /// Anything but `v2` or `legacy` warns and takes the default.
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
@@ -617,6 +625,17 @@ pub enum WtAudioPacing {
     On,
     /// On, and on NVENC and VA their own sender (opt-in: worse on long and shared links).
     Keyed,
+}
+
+impl WtAudioPacing {
+    /// The wire/effective_settings name (`agent-api.md §capacity`, amendment 113).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Keyed => "keyed",
+        }
+    }
 }
 
 /// On by default; `0`, `false` or `off` puts `QUASAR_WT_CAPACITY=legacy` back to 0.6.4's sender.
