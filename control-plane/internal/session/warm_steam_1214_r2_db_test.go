@@ -215,8 +215,15 @@ func TestEndReasonHeldStopAndClaimedPark(t *testing.T) {
 	}
 
 	// 4. #1214 round 3 (must 6): a held stop with no end_reason stores `other`, the value
-	//    GET and SSE serve, never SQL NULL.
-	bare, err := coord.LaunchByProfile(ctx, u.ID, LaunchParams{AppID: steam, DeviceID: devID})
+	//    GET and SSE serve, never SQL NULL. Its own user: the first one's runtime is still stopping.
+	u2, err := authSvc.Register(ctx, "endreason2@test.local", "endreason2", "quasar-fixture-pw-07")
+	if err != nil {
+		t.Fatalf("register second user: %v", err)
+	}
+	tok = loginTok(t, authSvc, "endreason2@test.local", "quasar-fixture-pw-07")
+	provisionHome(t, pool, u2.ID, steam, s.hostID)
+	dev2 := seedDevice(t, pool, u2.ID, "warm-dev-2")
+	bare, err := coord.LaunchByProfile(ctx, u2.ID, LaunchParams{AppID: steam, DeviceID: dev2})
 	if err != nil {
 		t.Fatalf("launch bare play: %v", err)
 	}

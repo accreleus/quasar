@@ -13197,6 +13197,7 @@ mod tests {
     // play that later adopts the runtime has it released.
     #[test]
     fn a_webtransport_claim_moves_the_runtime_to_its_transport_under_the_play_id() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
         let (mut mgr, warm) = warm_manager();
         mgr.hotload_cross_transport = true;
         parked(&mut mgr, &warm, "k1", (1920, 1080));
@@ -13235,6 +13236,7 @@ mod tests {
     // is never entered.
     #[test]
     fn cross_transport_adoption_is_declined_when_flag_is_off() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
         // WebRTC park -> WebTransport play: declined, built fresh.
         let (mut mgr, warm) = warm_manager();
         assert!(!mgr.hotload_cross_transport, "default must be off");
@@ -13272,6 +13274,7 @@ mod tests {
     // and its own reveal state, whatever swaps the runtime saw under an earlier id.
     #[test]
     fn cross_transport_adoption_resets_lifecycle_tracker_for_play_id() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
         let (mut mgr, warm) = warm_manager();
         mgr.hotload_cross_transport = true;
         mgr.lifecycle_connected(true);
@@ -13558,6 +13561,7 @@ mod tests {
     // A WebRTC claim on a WebRTC park with the same stream is today's plain adoption.
     #[test]
     fn a_webrtc_claim_on_a_webrtc_park_needs_no_transport_move() {
+        let _serial = crate::session::pipeline::takeover_tests::serial();
         let (mut mgr, warm) = warm_manager();
         parked(&mut mgr, &warm, "k1", (1920, 1080));
         let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
@@ -15314,6 +15318,52 @@ mod tests {
         assert_eq!(out[0]["state"], "stopped");
     }
 
+    // #1214 round 3, flag off: the one wire change is that a terminal proof whose send failed
+    // is sent again first on the next connection; before, it was lost with that connection.
+    #[test]
+    fn with_the_flag_off_an_unsent_terminal_proof_is_replayed_on_reconnect() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut mgr, warm) = warm_manager();
+        assert!(!mgr.hotload_cross_transport);
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            directory.path().join("ledger"),
+        )
+        .unwrap();
+        ledger.record_active("p0").unwrap();
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+        held(&mut mgr, &warm, "p0");
+        let released = mgr.running["p0"].home_released.clone();
+        mgr.running["p0"].stop.store(true, Ordering::Relaxed);
+        wait_finished(&mgr, "p0");
+        let now = Instant::now();
+        let mut proof = mgr.reconcile(
+            now,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        proof.extend(mgr.reconcile(
+            now + RUNNER_REAP_GRACE,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        ));
+        assert_eq!(proof.len(), 1);
+        assert!(!released.load(Ordering::Acquire), "produced is not sent");
+        mgr.begin_connection(Vec::new(), Vec::new());
+        let replay = as_wire(mgr.undelivered_proofs());
+        assert_eq!(replay, as_wire(proof), "the same message, unchanged");
+        mgr.proof_delivered(&mgr.undelivered_proofs()[0]);
+        assert!(released.load(Ordering::Acquire));
+        assert!(
+            mgr.undelivered_proofs().is_empty(),
+            "sent once, never again"
+        );
+    }
+
     #[test]
     fn a_stop_for_an_adopted_runtimes_old_id_stops_nothing_and_proves_nothing() {
         let directory = tempfile::tempdir().unwrap();
@@ -15678,6 +15728,8 @@ mod tests {
     // not merely runner thread exit.
     #[test]
     fn pyrowave_decline_waits_for_home_terminal_proof_before_fresh_build_starts() {
+        // The WebTransport registry is process-global: another test's play id must not settle here.
+        let _serial = crate::session::pipeline::takeover_tests::serial();
         let dir = tempfile::tempdir().unwrap();
         let (mut mgr, warm) = warm_manager();
         mgr.hotload_cross_transport = true;
@@ -15944,6 +15996,8 @@ mod tests {
     fn drained_play_sets_typed_end_reason_only_when_lifecycle_v1_negotiated() {
         for negotiated in [false, true] {
             let (mut mgr, warm) = warm_manager();
+            // A flag-off wire change, pinned: before, a drain left this play to a fresh build.
+            assert!(!mgr.hotload_cross_transport);
             mgr.lifecycle_v1 = negotiated;
             restream_claim(&mut mgr, &warm);
             warm.adopted.recv_timeout(WAIT).unwrap();
