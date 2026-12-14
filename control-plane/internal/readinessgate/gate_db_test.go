@@ -452,6 +452,28 @@ func TestOverridesListedWithInertAndAuthor(t *testing.T) {
 	}
 }
 
+// A report must never need a host-row lock stronger than its own UPDATE's: an FK
+// insert's KEY SHARE fits between the two, and a capacity report raced an
+// idle-apply approval insert into 40P01 that way.
+func TestReportDoesNotWaitOnAChildRowInsert(t *testing.T) {
+	f := setup(t)
+	ctx := ctx10(t)
+	child, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Rollback(ctx) //nolint:errcheck
+	if _, err := child.Exec(ctx, `INSERT INTO gpus (host_id, index, vram_mb_total, encode_slots_total)
+		VALUES ($1, 2, 16384, 4)`, f.hostID); err != nil {
+		t.Fatal(err)
+	}
+	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := f.gate.StoreReport(bounded, f.hostID, report(check("audio_probe", "pass", hostCP))); err != nil {
+		t.Fatalf("store report while a child-row insert holds KEY SHARE on the host: %v", err)
+	}
+}
+
 // TestOverrideRacingAReport: whichever order the two transactions take, the
 // derived column ends describing the stored report and the stored overrides.
 func TestOverrideRacingAReport(t *testing.T) {

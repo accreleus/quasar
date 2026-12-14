@@ -11,6 +11,7 @@ import { classifyClientHealth } from "../webrtc/clientHealth";
 import { estimateClockOffset, shouldPostClock, type ClockSample, type PostedClock } from "../webrtc/clockOffset";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
 import { addAudioDropouts, addAudioUnderruns, EMPTY_SNAPSHOT, newPostedCounters, type PostedCounters, type TelemetrySnapshot } from "../webrtc/telemetry";
+import { REORDER_MIN_SAMPLES, type Lateness } from "./feedback";
 import { CLOCK_REPOST_DELTA_MS, CLOCK_REPOST_INTERVAL_S, PRESENT_MIN_SAMPLES } from "../webrtc/thresholds";
 
 /** capture→present samples kept for the median and p95 (webrtc/telemetry.ts keeps 600 too). */
@@ -101,6 +102,10 @@ export class WtTelemetry {
   private arrivalJitterMs: number | null = null;
   private audioBufferMs: number | null = null;
   private audioTargetMs: number | null = null;
+  /** Amendment 113: most recently closed 1 s reorder window, consumed once on the next tick(). */
+  private lastReorder: Lateness | null = null;
+  /** Amendment 113: audio arrival p99 above the connection floor for this window, ms. */
+  private audioArrivalP99Ms: number | null = null;
 
   private pending: Record<string, unknown>[] = [];
   private posted: PostedClock = { offsetMs: null, atMs: 0 };
@@ -159,6 +164,16 @@ export class WtTelemetry {
   setAudioBuffer(bufferMs: number | null, targetMs: number | null): void {
     this.audioBufferMs = bufferMs;
     this.audioTargetMs = bufferMs === null ? null : targetMs;
+  }
+
+  /** Amendment 113: the most recently closed 1 s reorder window; posted at most once on the next tick. */
+  reorderLateness(late: Lateness): void {
+    this.lastReorder = late;
+  }
+
+  /** Amendment 113: audio arrival p99 above the connection floor for the current tick (null: no audio packet). */
+  setAudioArrivalP99(p99Ms: number | null): void {
+    this.audioArrivalP99Ms = p99Ms;
   }
 
   /** Media bytes off the wire (access units, after reassembly). */
@@ -374,6 +389,19 @@ export class WtTelemetry {
     put("wt_fec_repaired", this.fecOn ? this.fecRepaired : null);
     // Amendment 100: absent on a PyroWave-only session, which never ran a WebCodecs decoder.
     put("wt_decode_errors", this.webCodecs ? this.decodeErrors : null);
+    // Amendment 113: most recently closed 1 s reorder window, posted at most once; p99 omitted
+    // below REORDER_MIN_SAMPLES, and both omitted when no window closed since the previous sample.
+    const reorder = this.lastReorder;
+    this.lastReorder = null;
+    if (reorder !== null) {
+      m["wt_reorder_late_samples"] = reorder.samples;
+      if (reorder.samples >= REORDER_MIN_SAMPLES && reorder.p99Ms !== null) {
+        m["wt_reorder_late_p99_ms"] = reorder.p99Ms;
+      }
+    }
+    // Amendment 113: audio arrival p99 above this connection's floor; absent when no audio arrived.
+    put("wt_audio_arrival_p99_ms", this.audioArrivalP99Ms);
+    this.audioArrivalP99Ms = null;
     // A thin window has no σ: "smooth" there is unmeasured, and posting it would record a pass.
     // Bench mode never posts a class: its readback costs presentations (see the WebRTC twin).
     const unmeasured = health.health === "smooth" && cadence.n < PRESENT_MIN_SAMPLES;

@@ -933,7 +933,7 @@ fn a_revision_the_book_does_not_carry_is_recipe_unsupported() {
         (Role::NodeAgent, 6),
         (Role::RecoveryActor, 2),
         (Role::ControlPlane, 0),
-        (Role::ControlPlane, 6),
+        (Role::ControlPlane, 7),
         (Role::Postgres, 2),
     ] {
         assert_eq!(
@@ -1079,6 +1079,7 @@ pub fn combined(database: DatabaseInputs) -> Inputs {
         trusted_proxies: None,
         hsts_max_age: None,
         play_document: None,
+        agent_register_timeout_s: None,
         http_port: 8080,
         tls_port: 8443,
         public_host: Some("quasar.example.invalid".into()),
@@ -1306,6 +1307,41 @@ fn the_combined_and_control_only_recipes_render_their_golden_specifications() {
         assert!(
             matches!(
                 render(Role::ControlPlane, 5, &i, &cp, &control_secrets(true)),
+                Err(RenderError::Invalid(_))
+            ),
+            "{bad:?}"
+        );
+    }
+
+    // Revision 6 (#674): QUASAR_AGENT_REGISTER_TIMEOUT_S, empty unless the operator set it.
+    let mut window = play.clone();
+    window.control.as_mut().unwrap().agent_register_timeout_s = Some("11".into());
+    let spec = render(Role::ControlPlane, 6, &window, &cp, &control_secrets(true)).unwrap();
+    check("control-plane-r6-combined-register-window.json", &spec);
+    assert_eq!(spec.env["QUASAR_AGENT_REGISTER_TIMEOUT_S"], "11");
+    let spec = render(Role::ControlPlane, 6, &play, &cp, &control_secrets(true)).unwrap();
+    assert_eq!(spec.env["QUASAR_AGENT_REGISTER_TIMEOUT_S"], "");
+    // A restore back to revision 5 renders what it did.
+    assert_eq!(
+        render(Role::ControlPlane, 5, &window, &cp, &control_secrets(true)).unwrap(),
+        render(Role::ControlPlane, 5, &play, &cp, &control_secrets(true)).unwrap()
+    );
+    for (raw, rendered) in [("5", "5"), (" 30 ", "30")] {
+        let mut i = window.clone();
+        i.control.as_mut().unwrap().agent_register_timeout_s = Some(raw.into());
+        let spec = render(Role::ControlPlane, 6, &i, &cp, &control_secrets(true)).unwrap();
+        assert_eq!(
+            spec.env["QUASAR_AGENT_REGISTER_TIMEOUT_S"], rendered,
+            "{raw:?}"
+        );
+    }
+    // Never 0 or unbounded: the window is how long an unauthenticated socket holds a slot.
+    for bad in ["", "0", "4", "31", "-1", "10s", "7.5", "4294967296"] {
+        let mut i = window.clone();
+        i.control.as_mut().unwrap().agent_register_timeout_s = Some(bad.into());
+        assert!(
+            matches!(
+                render(Role::ControlPlane, 6, &i, &cp, &control_secrets(true)),
                 Err(RenderError::Invalid(_))
             ),
             "{bad:?}"

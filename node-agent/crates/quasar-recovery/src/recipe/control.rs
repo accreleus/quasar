@@ -95,6 +95,9 @@ pub(super) fn validate(control: &ControlInputs) -> Result<(), RenderError> {
     if let Some(switch) = &control.play_document {
         play_document(switch)?;
     }
+    if let Some(secs) = &control.agent_register_timeout_s {
+        agent_register_timeout_s(secs)?;
+    }
     if let Some(hosts) = &control.tls_hosts {
         for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
             host_like("a TLS host", host)?;
@@ -133,6 +136,9 @@ pub const HSTS_REVISION: u32 = 4;
 /// The first control-plane revision that renders `QUASAR_PLAY_DOCUMENT`.
 pub const PLAY_DOCUMENT_REVISION: u32 = 5;
 
+/// The first control-plane revision that renders `QUASAR_AGENT_REGISTER_TIMEOUT_S`.
+pub const AGENT_REGISTER_TIMEOUT_REVISION: u32 = 6;
+
 /// Why an input the operator set (and `asked` for now) cannot be applied to a control plane
 /// of `revision`. Asked where the operator sets it (the install, a reconfigure), never in
 /// `render`.
@@ -151,6 +157,11 @@ pub fn needs_newer_image(
             "QUASAR_PLAY_DOCUMENT",
             PLAY_DOCUMENT_REVISION,
             control.play_document.is_some(),
+        ),
+        (
+            "QUASAR_AGENT_REGISTER_TIMEOUT_S",
+            AGENT_REGISTER_TIMEOUT_REVISION,
+            control.agent_register_timeout_s.is_some(),
         ),
     ]
     .into_iter()
@@ -172,6 +183,21 @@ pub fn play_document(raw: &str) -> Result<bool, RenderError> {
             "QUASAR_PLAY_DOCUMENT {raw:?} must be a boolean (1/0, true/false)"
         ))),
     }
+}
+
+/// The control plane's bounds for `QUASAR_AGENT_REGISTER_TIMEOUT_S` (`internal/config`):
+/// whole seconds, 5 to 30. The control plane warns and uses 5 on anything else; the actor
+/// refuses it, so the operator learns at once.
+pub fn agent_register_timeout_s(raw: &str) -> Result<u32, RenderError> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (5..=30).contains(n))
+        .ok_or_else(|| {
+            RenderError::Invalid(format!(
+                "QUASAR_AGENT_REGISTER_TIMEOUT_S {raw:?} must be whole seconds, 5 to 30"
+            ))
+        })
 }
 
 /// The control plane's rules for `QUASAR_HSTS_MAX_AGE` (`internal/config` `envInt32`):
@@ -312,7 +338,8 @@ pub(super) fn postgres_r1(
 /// Revision 3 (#543) carries the healthcheck a control plane must pass to be verified:
 /// Podman keeps none from an OCI image, so one left to the image never reports there.
 /// Revision 4 (#874) passes `QUASAR_HSTS_MAX_AGE` (empty unless the operator set it); earlier
-/// revisions ignore it. Revision 5 (#1768) does the same for `QUASAR_PLAY_DOCUMENT`.
+/// revisions ignore it. Revision 5 (#1768) does the same for `QUASAR_PLAY_DOCUMENT`, and
+/// revision 6 (#674) for `QUASAR_AGENT_REGISTER_TIMEOUT_S`.
 pub(super) fn control_plane(
     revision: u32,
     inputs: &Inputs,
@@ -420,6 +447,16 @@ pub(super) fn control_plane(
                 .transpose()?
                 .map(|b| b.to_string())
                 .unwrap_or_default(),
+        );
+    }
+    if revision >= AGENT_REGISTER_TIMEOUT_REVISION {
+        let secs = control
+            .agent_register_timeout_s
+            .as_deref()
+            .map(agent_register_timeout_s);
+        env.insert(
+            "QUASAR_AGENT_REGISTER_TIMEOUT_S".into(),
+            secs.transpose()?.map(|n| n.to_string()).unwrap_or_default(),
         );
     }
     let reference = |i: Option<&ImageRef>| i.map(ImageRef::reference).unwrap_or_default();

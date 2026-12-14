@@ -1020,6 +1020,50 @@ fn the_play_document_switch_is_a_seed_input_for_a_revision_5_control_plane() {
     }
 }
 
+/// `QUASAR_AGENT_REGISTER_TIMEOUT_S` is a seed input (#674): a revision-6 control plane gets
+/// it, a revision-5 image stops the install before the control plane is created.
+#[test]
+fn the_agent_register_window_is_a_seed_input_for_a_revision_6_control_plane() {
+    for revision in ["6", "5"] {
+        let mut env = combined_env();
+        env.insert("QUASAR_AGENT_REGISTER_TIMEOUT_S".into(), "11".into());
+        let mut state = control_host(env);
+        let id = "sha256:c0c0000000000000000000000000000000000000000000000000000000000000";
+        state.registry.insert(
+            CONTROL_IMAGE.into(),
+            image(id, CONTROL_IMAGE, Some(revision)),
+        );
+        let engine = Arc::new(FakeEngine::new(state));
+        let dir = tempfile::tempdir().unwrap();
+        let created = seed(&engine, dir.path(), SEED_ID).step();
+        assert!(matches!(created, Outcome::Created { .. }), "{created:?}");
+        let actor_id = engine
+            .state()
+            .container_named(names::RECOVERY_ACTOR)
+            .unwrap()
+            .id
+            .clone();
+        let installed = start(&engine, dir.path(), &actor_id).resume();
+        let state = engine.state();
+        let cp = state.container_named(names::CONTROL_PLANE);
+        if revision == "6" {
+            installed.unwrap();
+            assert_eq!(
+                cp.unwrap().spec.env["QUASAR_AGENT_REGISTER_TIMEOUT_S"],
+                "11"
+            );
+        } else {
+            let why = installed.expect_err("revision 5 renders no QUASAR_AGENT_REGISTER_TIMEOUT_S");
+            assert!(format!("{why:?}").contains("revision 6"), "{why:?}");
+            assert!(cp.is_none());
+            // Refused before anything durable: no machine state, no database.
+            assert!(!dir.path().join("machine.json").exists());
+            assert!(state.container_named(names::POSTGRES).is_none());
+            assert!(!state.volumes.contains_key(names::POSTGRES_DATA_VOLUME));
+        }
+    }
+}
+
 /// An actor put back by a revert reads machine state a newer actor wrote.
 #[test]
 fn machine_state_with_inputs_this_actor_does_not_know_still_loads() {

@@ -214,6 +214,11 @@ pub struct MetricsWindow {
     /// sent no repair); absent otherwise, meaning "no FEC", never zero.
     pub wt_fec_overhead_pct: Option<f64>,
     pub wt_fec_kbps: Option<f64>,
+    /// Amendment 113: cumulative keyframes the encoder produced off its GOP schedule
+    /// (counted from its last keyframe at the encoder output), whatever asked for them.
+    /// Absent on PyroWave (every frame is intra) and on encoders that cannot tell forced
+    /// from scheduled keyframes apart.
+    pub encoder_forced_keyframes: Option<u64>,
     /// Amendment 79: the governor's unclamped link rate (kbit/s) — what the reports say
     /// the link carries, before the floor clamps it into the setpoint. Present only while
     /// the per-report loop runs (a WebTransport session in `smooth`); absent means "not
@@ -268,6 +273,47 @@ pub struct MetricsWindow {
     pub probe_pts_unmatched: Option<f64>,
 }
 
+/// Amendment 113: counts keyframes emitted off an encoder's GOP schedule, measured from
+/// its last keyframe at the encoder output. The first keyframe starts the GOP and is never
+/// counted; any subsequent keyframe arriving fewer than `gop` frames after the previous
+/// keyframe is forced and restarts the GOP schedule.
+#[derive(Debug, Clone)]
+pub(crate) struct ForcedKeyframeTracker {
+    gop: u32,
+    seen_first_key: bool,
+    frames_since_key: u32,
+}
+
+impl ForcedKeyframeTracker {
+    /// Returns `None` when `gop <= 1` (all-intra: forced and scheduled cannot be told apart).
+    pub(crate) fn new(gop: u32) -> Option<Self> {
+        (gop > 1).then_some(Self {
+            gop,
+            seen_first_key: false,
+            frames_since_key: 0,
+        })
+    }
+
+    /// Observe one encoded frame leaving the encoder. Returns `true` iff it is a keyframe
+    /// produced off the encoder's GOP schedule.
+    pub(crate) fn observe(&mut self, keyframe: bool) -> bool {
+        if !self.seen_first_key {
+            if keyframe {
+                self.seen_first_key = true;
+                self.frames_since_key = 0;
+            }
+            return false;
+        }
+        self.frames_since_key = self.frames_since_key.saturating_add(1);
+        if keyframe {
+            let forced = self.frames_since_key < self.gop;
+            self.frames_since_key = 0;
+            return forced;
+        }
+        false
+    }
+}
+
 // ── Live per-session state ──────────────────────────────────────────────────────
 
 /// Shared, thread-safe per-session telemetry state. Lives behind an `Arc`: written by
@@ -286,6 +332,12 @@ pub struct SessionMetrics {
     /// Amendment 85: lifetime video and repair datagram PAYLOAD bytes, diffed by the drain.
     fec_video_bytes: AtomicU64,
     fec_repair_bytes: AtomicU64,
+    /// Amendment 113: whether the active encoder tracks forced keyframes off its GOP
+    /// schedule, whether PyroWave is currently active (suppresses reporting), and the
+    /// session's cumulative count of forced keyframes.
+    forced_keyframes_measured: AtomicBool,
+    pyrowave_active: AtomicBool,
+    encoder_forced_keyframes: AtomicU64,
     /// Amendment 79: the governor's unclamped link rate in kbit/s, published once per
     /// receiver report, with the id of the ABR loop that wrote it (`(0, 0.0)` ⇒ none).
     /// The rate belongs to that loop: the drain reports it only while that loop still owns
@@ -483,6 +535,9 @@ impl SessionMetrics {
             fec_client: AtomicU64::new(NO_FEC_CLIENT),
             fec_video_bytes: AtomicU64::new(0),
             fec_repair_bytes: AtomicU64::new(0),
+            forced_keyframes_measured: AtomicBool::new(false),
+            pyrowave_active: AtomicBool::new(false),
+            encoder_forced_keyframes: AtomicU64::new(0),
             abr_link_rate: Mutex::new((0, 0.0)),
             gcc_estimate_kbps_bits: AtomicU64::new(0),
             abr_mode,
@@ -872,6 +927,28 @@ impl SessionMetrics {
     pub fn record_fec_bytes(&self, video: u64, repair: u64) {
         self.fec_video_bytes.fetch_add(video, Ordering::Relaxed);
         self.fec_repair_bytes.fetch_add(repair, Ordering::Relaxed);
+    }
+
+    /// Amendment 113: mark whether the active encoder can tell forced keyframes from
+    /// scheduled ones. Updated on every encode-probe attach (including rebuilds).
+    pub fn set_forced_keyframes_measured(&self, measured: bool) {
+        self.forced_keyframes_measured
+            .store(measured, Ordering::Relaxed);
+    }
+
+    /// Amendment 113: mark whether the session is currently streaming PyroWave (every
+    /// frame is intra, so `encoder_forced_keyframes` is omitted while active).
+    pub fn set_pyrowave_active(&self, active: bool) {
+        self.pyrowave_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Amendment 113: record one forced keyframe produced off the encoder's GOP schedule.
+    /// Ignored while PyroWave is active (the standard encoder is not what the client sees).
+    pub fn record_forced_keyframe(&self) {
+        if !self.pyrowave_active.load(Ordering::Relaxed) {
+            self.encoder_forced_keyframes
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Amendment 79: publish the unclamped link rate (kbit/s) of ABR loop `owner`, from
@@ -1407,6 +1484,9 @@ impl SessionMetrics {
             abr_floor_kbps,
             wt_fec_overhead_pct,
             wt_fec_kbps,
+            encoder_forced_keyframes: (self.forced_keyframes_measured.load(Ordering::Relaxed)
+                && !self.pyrowave_active.load(Ordering::Relaxed))
+            .then(|| self.encoder_forced_keyframes.load(Ordering::Relaxed)),
             abr_link_rate_kbps,
             render_width: echo.render_width.reported(),
             render_height: echo.render_height.reported(),
@@ -2247,5 +2327,86 @@ mod tests {
         let w = s.drain_window(now);
         // mean of {3.0, 4.0} = 3.5
         assert!((w.encode_ms.unwrap() - 3.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn forced_keyframe_tracker_counts_only_off_schedule_and_restarts_gop() {
+        // gop <= 1 cannot distinguish forced from scheduled.
+        assert!(ForcedKeyframeTracker::new(0).is_none());
+        assert!(ForcedKeyframeTracker::new(1).is_none());
+
+        let mut t = ForcedKeyframeTracker::new(5).unwrap();
+        // Initial keyframe starts the GOP: never counted as forced.
+        assert!(!t.observe(true));
+        // Frames 1..=4 are delta, frame 5 is due on schedule: not forced.
+        for _ in 0..4 {
+            assert!(!t.observe(false));
+        }
+        assert!(!t.observe(true));
+
+        // Forced keyframe after only 2 frames (frame 2 of GOP): counted, and restarts GOP.
+        assert!(!t.observe(false));
+        assert!(t.observe(true));
+        // Next scheduled keyframe is 5 frames after the forced one, not 3 frames later.
+        for _ in 0..4 {
+            assert!(!t.observe(false));
+        }
+        assert!(!t.observe(true));
+
+        // Back-to-back forced keyframe (1 frame after previous keyframe): counted.
+        assert!(t.observe(true));
+    }
+
+    #[test]
+    fn encoder_forced_keyframes_is_cumulative_and_absent_when_unmeasured_or_pyrowave() {
+        let s = SessionMetrics::new("off", 60);
+        let t0 = s.last.lock().unwrap().at;
+        // Unmeasured by default: absent, never zero.
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(1))
+                .encoder_forced_keyframes,
+            None
+        );
+
+        s.set_forced_keyframes_measured(true);
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(2))
+                .encoder_forced_keyframes,
+            Some(0)
+        );
+        s.record_forced_keyframe();
+        s.record_forced_keyframe();
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(3))
+                .encoder_forced_keyframes,
+            Some(2)
+        );
+        // Cumulative across windows: a quiet window still reports 2, then 3 after one more.
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(4))
+                .encoder_forced_keyframes,
+            Some(2)
+        );
+        s.record_forced_keyframe();
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(5))
+                .encoder_forced_keyframes,
+            Some(3)
+        );
+
+        // PyroWave active: absent (never zero) and does not count standard encoder keyframes.
+        s.set_pyrowave_active(true);
+        s.record_forced_keyframe();
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(6))
+                .encoder_forced_keyframes,
+            None
+        );
+        s.set_pyrowave_active(false);
+        assert_eq!(
+            s.drain_window(t0 + Duration::from_secs(7))
+                .encoder_forced_keyframes,
+            Some(3)
+        );
     }
 }

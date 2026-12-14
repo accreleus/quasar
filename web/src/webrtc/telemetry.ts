@@ -203,6 +203,12 @@ export interface PostedCounters {
   /** Silence runs in the WebTransport audio ring (wt_audio_underruns); null until it has played
    *  audio, and always on WebRTC, whose browser counts one event per dropout itself. */
   audioUnderruns: number | null;
+  /** Amendment 113 (WebRTC only): cumulative video freeze duration (ms), NACK feedback packets
+   *  sent, and video retransmissions received across the page view's peer connections; null when
+   *  the browser lacks the stat. */
+  totalFreezesDurationMs: number | null;
+  nackCount: number | null;
+  retransmittedPacketsReceived: number | null;
 }
 export const newPostedCounters = (): PostedCounters => ({
   packetsLost: 0,
@@ -211,6 +217,9 @@ export const newPostedCounters = (): PostedCounters => ({
   audioConcealedSamples: null,
   audioConcealmentEvents: null,
   audioUnderruns: null,
+  totalFreezesDurationMs: null,
+  nackCount: null,
+  retransmittedPacketsReceived: null,
 });
 
 /** Adds one transport's audio dropout increments to the page view's totals; the first call starts them at 0. */
@@ -297,6 +306,9 @@ export class SessionTelemetry {
   private prevFreezeCount = 0;
   private prevConcealedSamples = 0;
   private prevConcealmentEvents = 0;
+  private prevTotalFreezesDurationMs = 0;
+  private prevNackCount = 0;
+  private prevRetransmittedPacketsReceived = 0;
 
   // Clock sync (ping/pong over the input DataChannel)
   private pingSeq = 0;
@@ -644,6 +656,28 @@ export class SessionTelemetry {
     this.posted.framesDropped += this.framesDropped;
     this.posted.freezeCount += this.freezeCount;
 
+    // Amendment 113: cumulative WebRTC video freeze duration (s -> ms), NACK count, and
+    // retransmitted packets received, summed across replaced peer connections; absent when
+    // the browser does not expose the stat.
+    const rawFreezeDur = rtp["totalFreezesDuration"];
+    if (typeof rawFreezeDur === "number" && Number.isFinite(rawFreezeDur)) {
+      const totalFreezeMs = rawFreezeDur * 1000;
+      this.posted.totalFreezesDurationMs =
+        (this.posted.totalFreezesDurationMs ?? 0) + Math.max(0, totalFreezeMs - this.prevTotalFreezesDurationMs);
+      this.prevTotalFreezesDurationMs = totalFreezeMs;
+    }
+    const rawNack = rtp["nackCount"];
+    if (typeof rawNack === "number" && Number.isFinite(rawNack)) {
+      this.posted.nackCount = (this.posted.nackCount ?? 0) + Math.max(0, rawNack - this.prevNackCount);
+      this.prevNackCount = rawNack;
+    }
+    const rawRetx = rtp["retransmittedPacketsReceived"];
+    if (typeof rawRetx === "number" && Number.isFinite(rawRetx)) {
+      this.posted.retransmittedPacketsReceived =
+        (this.posted.retransmittedPacketsReceived ?? 0) + Math.max(0, rawRetx - this.prevRetransmittedPacketsReceived);
+      this.prevRetransmittedPacketsReceived = rawRetx;
+    }
+
     // The browser's own concealment of lost or late audio, as increments of its cumulative counters.
     if (audioRtp && typeof audioRtp["concealedSamples"] === "number") {
       const samples = audioRtp["concealedSamples"] as number;
@@ -741,6 +775,9 @@ export class SessionTelemetry {
     m["packets_lost"] = this.posted.packetsLost;
     m["frames_dropped"] = this.posted.framesDropped;
     m["freeze_count"] = this.posted.freezeCount;
+    if (this.posted.totalFreezesDurationMs !== null) m["total_freezes_duration_ms"] = this.posted.totalFreezesDurationMs;
+    if (this.posted.nackCount !== null) m["nack_count"] = this.posted.nackCount;
+    if (this.posted.retransmittedPacketsReceived !== null) m["retransmitted_packets_received"] = this.posted.retransmittedPacketsReceived;
     if (this.posted.audioConcealedSamples !== null) m["audio_concealed_samples"] = this.posted.audioConcealedSamples;
     if (this.posted.audioConcealmentEvents !== null) m["audio_concealment_events"] = this.posted.audioConcealmentEvents;
     if (this.displayRefreshHz != null) m["display_refresh_hz"] = this.displayRefreshHz;

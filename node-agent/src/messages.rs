@@ -362,6 +362,10 @@ pub enum AgentMsg {
         wt_fec_overhead_pct: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         wt_fec_kbps: Option<f64>,
+        /// Amendment 113: cumulative keyframes produced off the encoder's GOP schedule.
+        /// Absent on PyroWave and on encoders that cannot tell forced from scheduled apart.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encoder_forced_keyframes: Option<u64>,
         /// Amendment 79: the governor's UNCLAMPED link rate (kbit/s), present only while
         /// the per-report loop runs (WebTransport in `smooth`). Absent ⇒ not measured.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -541,6 +545,7 @@ impl AgentMsg {
             abr_floor_kbps: w.abr_floor_kbps,
             wt_fec_overhead_pct: w.wt_fec_overhead_pct,
             wt_fec_kbps: w.wt_fec_kbps,
+            encoder_forced_keyframes: w.encoder_forced_keyframes,
             abr_link_rate_kbps: w.abr_link_rate_kbps,
             gcc_estimate_kbps: w.gcc_estimate_kbps,
             abr_mode: w.abr_mode,
@@ -1565,6 +1570,7 @@ mod tests {
             abr_floor_kbps: None,
             wt_fec_overhead_pct: None,
             wt_fec_kbps: None,
+            encoder_forced_keyframes: None,
             abr_link_rate_kbps: None,
             gcc_estimate_kbps: None,
             abr_mode: "off",
@@ -2576,6 +2582,7 @@ mod tests {
             abr_floor_kbps: Some(3000.0),
             wt_fec_overhead_pct: Some(5.0),
             wt_fec_kbps: Some(320.0),
+            encoder_forced_keyframes: Some(4),
             abr_link_rate_kbps: Some(2400.0),
             gcc_estimate_kbps: Some(11800.0),
             render_width: Some(1280),
@@ -2619,6 +2626,7 @@ mod tests {
                 "encode_ms_max",
                 "encode_ms_p50",
                 "encode_ms_p95",
+                "encoder_forced_keyframes",
                 "external_owner",
                 "external_resize_supported",
                 "fps",
@@ -2673,6 +2681,7 @@ mod tests {
         assert_eq!(v["ladder_res_rung"], 1);
         assert_eq!(v["ladder_fps"], 60);
         assert_eq!(v["external_owner"], "auto");
+        assert_eq!(v["encoder_forced_keyframes"], 4);
         assert_eq!(v["app_launch_state"], "game_running");
     }
 
