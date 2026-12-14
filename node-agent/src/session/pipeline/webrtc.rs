@@ -157,7 +157,7 @@ pub(crate) fn build_answerer_pipeline(out_tx: OutTx) -> Result<(gst::Pipeline, g
 
     connect_ice_candidate(&webrtc, out_tx, PcId::Video);
     // A loopback test peer: no virtual input devices, no control-plane WS.
-    connect_state_logging(&webrtc, None, None, None, String::new());
+    connect_state_logging(&webrtc, None, None, None, None, String::new());
 
     // Consume incoming media so the transport negotiates and the pipeline doesn't stall on
     // an unlinked pad.
@@ -642,6 +642,7 @@ pub(super) fn connect_state_logging(
     webrtc: &gst::Element,
     devices: Option<Arc<VirtualDevices>>,
     webtransport: Option<crate::webtransport::WebRtcSide>,
+    ice_owner: Option<(Arc<crate::session::owner::Ownership>, PcId, u64)>,
     trace_tx: Option<TraceTx>,
     session_id: String,
 ) {
@@ -653,6 +654,13 @@ pub(super) fn connect_state_logging(
         let state =
             webrtc.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
         tracing::info!("ICE connection state: {state:?}");
+        if state == gstreamer_webrtc::WebRTCICEConnectionState::Failed {
+            if let Some((ref ownership, pc, transport)) = ice_owner {
+                ownership
+                    .lock()
+                    .record_ice_failed(pc, transport, std::time::Instant::now());
+            }
+        }
         // RH-07 #403: a real session's settled ICE is the media-path evidence (the demo and
         // test pipelines carry no trace channel and are not).
         if ice_trace.is_some() {
@@ -1169,6 +1177,87 @@ pub(crate) fn ice_ufrag(sdp: &str) -> Option<&str> {
 /// duplicate-answer gate dropped or webrtcbin refused.
 pub(crate) type OnConfirmed = Box<dyn FnOnce() + Send + 'static>;
 
+/// Outcome of a `set-remote-description` promise reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteDescriptionOutcome {
+    /// webrtcbin accepted and applied the description.
+    Applied,
+    /// Promise cancelled (teardown, swap, renegotiation): neither a rejection nor applied.
+    Interrupted,
+    /// webrtcbin refused the description or the promise expired.
+    Failed(String),
+}
+
+fn remote_description_outcome(
+    reply: Result<Option<&gst::StructureRef>, gst::PromiseError>,
+) -> RemoteDescriptionOutcome {
+    if matches!(reply, Err(gst::PromiseError::Interrupted)) {
+        tracing::debug!(
+            "set-remote-description promise interrupted (cancelled by teardown or \
+             renegotiation) — not a rejection and not applied"
+        );
+        return RemoteDescriptionOutcome::Interrupted;
+    }
+    match remote_description_error(reply) {
+        Some(message) => RemoteDescriptionOutcome::Failed(message),
+        None => RemoteDescriptionOutcome::Applied,
+    }
+}
+
+/// Complete the `set-remote-description` promise callback for `reply`.
+/// Extracted so `Interrupted` (which must skip confirmation, `on_applied` and `then_answer`
+/// without reporting a failure) can be tested directly.
+fn finish_remote_description(
+    reply: Result<Option<&gst::StructureRef>, gst::PromiseError>,
+    pc: PcId,
+    on_failure: Option<SrdFailTx>,
+    on_confirmed: Option<OnConfirmed>,
+    on_applied: Option<SrdOkTx>,
+    applied_sdp: Option<String>,
+) -> bool {
+    match remote_description_outcome(reply) {
+        RemoteDescriptionOutcome::Interrupted => return false,
+        RemoteDescriptionOutcome::Failed(message) => {
+            let kind = if error_is_stale_answer(&message) {
+                SrdFailureKind::DuplicateAnswer
+            } else {
+                SrdFailureKind::Rejected
+            };
+            if kind.is_benign() {
+                tracing::warn!(
+                    token = "webrtc-duplicate-answer",
+                    "set-remote-description on the {pc} PeerConnection was a duplicate \
+                     answer, ignored: {message}"
+                );
+            } else if on_failure.is_none() {
+                // With a receiver, it decides what the refusal costs and says so.
+                tracing::error!(
+                    token = "webrtc-set-remote-failed",
+                    "set-remote-description failed on the {pc} PeerConnection: {message}"
+                );
+            }
+            if let Some(tx) = on_failure {
+                let _ = tx.send(RemoteDescriptionFailure {
+                    pc,
+                    reason: message,
+                    kind,
+                });
+            }
+            return false;
+        }
+        RemoteDescriptionOutcome::Applied => {}
+    }
+    if let Some(confirmed) = on_confirmed {
+        confirmed();
+    }
+    // Applied. Hand the text to the runner; parsing is its job, not this GStreamer
+    // thread's.
+    if let (Some(tx), Some(sdp)) = (on_applied, applied_sdp) {
+        let _ = tx.send(RemoteDescriptionApplied { pc, sdp });
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_remote_description(
     webrtc: &gst::Element,
@@ -1221,44 +1310,10 @@ pub(crate) fn apply_remote_description(
         .filter(|_| sdp_type == gstreamer_webrtc::WebRTCSDPType::Answer)
         .map(|_| sdp_text.to_string());
     let promise = gst::Promise::with_change_func(move |reply| {
-        if let Some(message) = remote_description_error(reply) {
-            let kind = if error_is_stale_answer(&message) {
-                SrdFailureKind::DuplicateAnswer
-            } else {
-                SrdFailureKind::Rejected
-            };
-            if kind.is_benign() {
-                tracing::warn!(
-                    token = "webrtc-duplicate-answer",
-                    "set-remote-description on the {pc} PeerConnection was a duplicate \
-                     answer, ignored: {message}"
-                );
-            } else if on_failure.is_none() {
-                // With a receiver, it decides what the refusal costs and says so.
-                tracing::error!(
-                    token = "webrtc-set-remote-failed",
-                    "set-remote-description failed on the {pc} PeerConnection: {message}"
-                );
+        if finish_remote_description(reply, pc, on_failure, on_confirmed, on_applied, applied_sdp) {
+            if let Some(out_tx) = then_answer {
+                create_answer(&webrtc2, out_tx);
             }
-            if let Some(tx) = on_failure {
-                let _ = tx.send(RemoteDescriptionFailure {
-                    pc,
-                    reason: message,
-                    kind,
-                });
-            }
-            return;
-        }
-        if let Some(confirmed) = on_confirmed {
-            confirmed();
-        }
-        // Applied. Hand the text to the runner; parsing is its job, not this GStreamer
-        // thread's.
-        if let (Some(tx), Some(sdp)) = (on_applied, applied_sdp) {
-            let _ = tx.send(RemoteDescriptionApplied { pc, sdp });
-        }
-        if let Some(out_tx) = then_answer {
-            create_answer(&webrtc2, out_tx);
         }
     });
     webrtc.emit_by_name::<()>("set-remote-description", &[&desc, &promise]);
@@ -1268,10 +1323,10 @@ pub(crate) fn apply_remote_description(
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer, make_webrtcbin,
-        munge_offer_sdp, refuses_video, remote_description_error,
-        remote_description_failure_reason, set_audio_receive_latency, signaling_state_nick,
-        AnswerFrom, PcId, SrdFailureKind,
+        answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer,
+        finish_remote_description, make_webrtcbin, munge_offer_sdp, refuses_video,
+        remote_description_error, remote_description_failure_reason, set_audio_receive_latency,
+        signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
     };
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -1714,6 +1769,42 @@ mod tests {
         assert!(!SrdFailureKind::Rejected.is_benign());
         assert_eq!(SrdFailureKind::DuplicateAnswer.as_str(), "duplicate_answer");
         assert_eq!(SrdFailureKind::Rejected.as_str(), "rejected");
+    }
+
+    /// #1781 Must 3: an Interrupted promise was cancelled (teardown/renegotiation), not
+    /// applied — it must return before on_confirmed, on_applied, and then_answer without
+    /// reporting a rejection.
+    #[test]
+    fn an_interrupted_promise_skips_confirmation_and_applied() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ok_tx, mut ok_rx) = tokio::sync::mpsc::unbounded_channel();
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let flag = confirmed.clone();
+        let applied = finish_remote_description(
+            Err(gst::PromiseError::Interrupted),
+            PcId::Video,
+            Some(fail_tx),
+            Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            Some(ok_tx),
+            Some("v=0\r\n".to_string()),
+        );
+        assert!(!applied, "interrupted promise must not report applied");
+        assert!(
+            !confirmed.load(Ordering::SeqCst),
+            "interrupted promise must not invoke on_confirmed"
+        );
+        assert!(
+            ok_rx.try_recv().is_err(),
+            "interrupted promise must not emit RemoteDescriptionApplied"
+        );
+        assert!(
+            fail_rx.try_recv().is_err(),
+            "interrupted promise is cancellation, not a rejection"
+        );
     }
 
     /// The nicks `answer_is_duplicate` matches are webrtcbin's own, asserted against a REAL

@@ -147,7 +147,6 @@ struct State {
     /// The last switch reported was on to PyroWave.
     on_pyrowave: bool,
     client: Option<Client>,
-    next_client: u64,
     /// Skip delta units until a keyframe: a client joined, its queue overflowed, or the
     /// configuration changed.
     want_key: bool,
@@ -677,8 +676,7 @@ impl Media {
             Some(Err(reason)) => (standard, None, Some(reason)),
             None => (standard, None, None),
         };
-        st.next_client += 1;
-        let id = st.next_client;
+        let id = own.next_wt_client();
         let displaced = st.client.replace(Client {
             id,
             tx,
@@ -3137,5 +3135,51 @@ mod tests {
             media.attached() && client.gone.get().is_none(),
             "the standard stream is not this client's"
         );
+    }
+
+    /// #1781 Should 6: WebTransport client ids come from the shared Ownership so a rebuilt
+    /// tap never reuses an old tap's client id and a late detach from the old tap cannot
+    /// mark the new client as gone.
+    #[test]
+    fn a_late_detach_from_a_rebuilt_tap_cannot_mark_the_new_client_gone() {
+        gst::init().unwrap();
+        let ownership = Arc::new(crate::session::owner::Ownership::default());
+        let mk_tap = || {
+            let encoder = gst::ElementFactory::make("identity").build().unwrap();
+            encoder.set_state(gst::State::Paused).unwrap();
+            let media = Media::new(
+                &encoder,
+                crate::webtransport::tests::no_input(),
+                Audio::new(audio::Plan::default()),
+                None,
+                ownership.clone(),
+            );
+            media.on_caps(&streams::av1_caps(640), "s");
+            (media, encoder)
+        };
+        let (tap1, _enc1) = mk_tap();
+        let c1 = tap1.attach(false, LAN).unwrap();
+        tap1.hand_over();
+
+        let (tap2, _enc2) = mk_tap();
+        let c2 = tap2.attach(false, LAN).unwrap();
+        assert_ne!(
+            c1.id, c2.id,
+            "rebuilt tap must not restart client ids at {}",
+            c1.id
+        );
+
+        // Late detach from the retired tap must not touch c2's ownership or idle clock.
+        tap1.detach(c1.id);
+        let own = ownership.lock();
+        assert_eq!(
+            own.owner,
+            crate::session::owner::Owner::Wt {
+                client: c2.id,
+                left: false,
+            }
+        );
+        assert_eq!(own.lost_since, None);
+        assert_eq!(own.deadline, None);
     }
 }
