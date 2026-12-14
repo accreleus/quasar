@@ -28,7 +28,9 @@ use super::{pipeline, SessionConfig};
 
 mod direct_display;
 use super::launch_helper::{HelperCommand, LaunchReports, STEAM_CLIENT_APPID};
-use super::owner::{ice_is_connected, Owned, Owner, Ownership, VideoReading, PEER_REJOIN_GRACE};
+use super::owner::{
+    ice_is_connected, Owned, Owner, Ownership, VideoReading, VideoStatsReading, PEER_REJOIN_GRACE,
+};
 use crate::messages::{AppExitPolicy, SessionKind, VideoTopology};
 
 const SCTP_STOP_RACE_GRACE: Duration = Duration::from_secs(1);
@@ -1702,12 +1704,59 @@ impl Negotiation {
     }
 }
 
+/// Minimum interval between `webrtcbin` `get-stats` reads on the runner's ~100 ms loop
+/// (#1781 S2 / Seat A F4): at most 1 Hz per session.
+const VIDEO_STATS_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Per-transport 1 Hz cache for video `get-stats` readings and the once-per-transport
+/// `configured_rtcp_interval` lookup (#1781 S2 / Seat A F4).
+#[derive(Debug, Default)]
+struct VideoStatsCache {
+    transport_id: Option<u64>,
+    configured_rtcp_interval: Option<Duration>,
+    last_read_at: Option<Instant>,
+    last_stats: Option<VideoStatsReading>,
+}
+
+impl VideoStatsCache {
+    /// Return the cached reading when less than [`VIDEO_STATS_MIN_INTERVAL`] has elapsed
+    /// since the last read for `transport_id`; otherwise refresh via `read_stats`, reading
+    /// `configured_rtcp_interval` at most once per transport.
+    fn read_or_cached(
+        &mut self,
+        transport_id: u64,
+        now: Instant,
+        read_interval: impl FnOnce() -> Duration,
+        read_stats: impl FnOnce(Duration) -> Option<VideoStatsReading>,
+    ) -> Option<VideoStatsReading> {
+        if self.transport_id != Some(transport_id) {
+            self.transport_id = Some(transport_id);
+            self.configured_rtcp_interval = None;
+            self.last_read_at = None;
+            self.last_stats = None;
+        }
+        if let Some(prev_at) = self.last_read_at {
+            if now.saturating_duration_since(prev_at) < VIDEO_STATS_MIN_INTERVAL {
+                return self.last_stats.clone();
+            }
+        }
+        let configured = *self
+            .configured_rtcp_interval
+            .get_or_insert_with(read_interval);
+        let reading = read_stats(configured);
+        self.last_read_at = Some(now);
+        self.last_stats = reading.clone();
+        reading
+    }
+}
+
 /// The session's WebRTC transports: the WebRTC implementation of the transport slot
 /// (`pipeline::Transport`). Each is replaced, under the running encoder, when a peer
 /// other than the one it negotiated with answers on it (#535).
 pub(crate) struct SessionTransports {
     slot: Arc<pipeline::WebRtcSlot>,
     pub(crate) video: pipeline::VideoTransport,
+    video_stats_cache: VideoStatsCache,
     audio_id: Option<u64>,
     pub(crate) audio_webrtc: Option<gst::Element>,
     pub(crate) audio_pipeline: AudioPipelineGuard,
@@ -1812,6 +1861,7 @@ impl SessionTransports {
         Self {
             slot: Arc::new(slot),
             video,
+            video_stats_cache: VideoStatsCache::default(),
             audio_id,
             audio_webrtc,
             // #408: owned by a Drop-to-NULL guard from the moment the pipeline exists.
@@ -1937,16 +1987,21 @@ impl SessionTransports {
     }
 
     /// Video transport reading gathered outside the `Ownership` lock: ICE/PC state, whether
-    /// video was kept, sending state, and a single synchronous `get-stats` read for peer RR
-    /// evidence and selected candidate pair (#1781).
-    fn video_reading(&self) -> VideoReading {
+    /// video was kept, sending state, and a rate-limited (≤ 1 Hz) bounded `get-stats` read
+    /// for peer RR evidence and selected candidate pair (#1781 S2 / Seat A F4).
+    fn video_reading(&mut self, now: Instant) -> VideoReading {
         let webrtc = &self.video.webrtc;
         let ice =
             webrtc.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
         let connected = established(webrtc);
         let video_kept = !pipeline::committed_refuses_video(webrtc);
         let sending = self.video.sending();
-        let stats = pipeline::read_video_stats(webrtc);
+        let stats = self.video_stats_cache.read_or_cached(
+            self.video.id,
+            now,
+            || pipeline::configured_rtcp_interval(webrtc),
+            |configured| pipeline::read_video_stats_with_interval(webrtc, configured),
+        );
         VideoReading {
             ice,
             connected,
@@ -1971,12 +2026,13 @@ impl SessionTransports {
     /// [`Self::on_confirmed`] holding its own lock, which a property read or `get-stats`
     /// promise takes (deadlock — lock order is `webrtcbin` → `Ownership`).
     pub(crate) fn readings(
-        &self,
+        &mut self,
+        now: Instant,
     ) -> (
         VideoReading,
         (gstreamer_webrtc::WebRTCICEConnectionState, bool),
     ) {
-        (self.video_reading(), self.audio_reading())
+        (self.video_reading(now), self.audio_reading())
     }
 
     /// Reconcile each transport's polled reading against the owner (#1781): logs ICE
@@ -2043,8 +2099,48 @@ impl SessionTransports {
     /// The runner's failure note, now.
     #[cfg(test)]
     pub(crate) fn note_failures(&mut self) {
-        let (ownership, readings) = (self.ownership.clone(), self.readings());
-        self.note_failed_transports(&mut ownership.lock(), &readings, Instant::now());
+        let now = Instant::now();
+        let (ownership, readings) = (self.ownership.clone(), self.readings(now));
+        self.note_failed_transports(&mut ownership.lock(), &readings, now);
+    }
+
+    /// Run one runner reap tick against `readings` at `now` (identical to the main loop's
+    /// reap block), returning `Some(reason)` when the session is reaped.
+    #[cfg(test)]
+    pub(crate) fn apply_reap_tick(
+        &mut self,
+        readings: &(
+            VideoReading,
+            (gstreamer_webrtc::WebRTCICEConnectionState, bool),
+        ),
+        now: Instant,
+        running_for: Duration,
+        window: Duration,
+    ) -> Option<&'static str> {
+        let ownership = self.ownership.clone();
+        let mut own = ownership.lock();
+        self.note_failed_transports(&mut own, readings, now);
+        let link = own.link(
+            self.video.id,
+            client_link(readings.0.ice, own.ever_connected),
+        );
+        own.fold(link, now);
+        let unhealthy_for = own.lost_since.map(|u| now.saturating_duration_since(u));
+        let reason = idle_reap_reason(
+            window,
+            running_for,
+            own.ever_connected,
+            unhealthy_for,
+            false,
+            own.deadline.is_some(),
+        )?;
+        let age = own
+            .deadline
+            .map(|d| now.saturating_duration_since(d))
+            .or(unhealthy_for)
+            .unwrap_or(running_for);
+        own.fire_idle_reap(age, "idle_timeout", reason);
+        Some(reason)
     }
 
     /// When the held idle deadline started, while it holds.
@@ -2224,9 +2320,10 @@ impl SessionTransports {
                 // Its last reading first, so a failure since the last tick is not lost with it.
                 match pc {
                     PcId::Video => {
-                        let reading = self.video_reading();
+                        let now = Instant::now();
+                        let reading = self.video_reading(now);
                         let ownership = self.ownership.clone();
-                        self.note_video(&mut ownership.lock(), &reading, Instant::now());
+                        self.note_video(&mut ownership.lock(), &reading, now);
                     }
                     PcId::Audio => {
                         let (ice, routed) = self.audio_reading();
@@ -4578,7 +4675,7 @@ pub fn run_blocking(
         // its own deadline.
         let reaped = held_since.is_none().then(|| {
             let now = Instant::now();
-            let readings = transports.readings();
+            let readings = transports.readings(now);
             let ownership = transports.ownership.clone();
             let mut own = ownership.lock();
             transports.note_failed_transports(&mut own, &readings, now);
@@ -7582,6 +7679,11 @@ mod tests {
                 configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
             }),
         };
+        // Establish transport 1 as a class (a) reporting transport before failing.
+        assert!(
+            !own.observe_video_poll(1, &poll(Ice::Connected, true, Some(5)), t0)
+                .log_ice_failed
+        );
         assert!(
             !own.observe_video_poll(1, &poll(Ice::Checking, false, None), t0)
                 .log_ice_failed
@@ -7606,7 +7708,7 @@ mod tests {
         );
         assert!(
             own.deadline.is_some(),
-            "ICE + DTLS + sending without RR is no recovery"
+            "on a reporting transport, ICE + DTLS + sending without RR is no recovery"
         );
         assert!(
             !own.observe_video_poll(1, &poll(Ice::Connected, true, Some(10)), t0)
@@ -7614,7 +7716,7 @@ mod tests {
         );
         assert!(
             own.deadline.is_none(),
-            "routed video with RR clears the deadline"
+            "routed video with advancing RR clears the deadline"
         );
         assert!(
             own.observe_video_poll(1, &poll(Ice::Failed, false, Some(10)), t0)
@@ -7700,34 +7802,48 @@ mod tests {
         );
     }
 
-    /// #1781 R4 T3: routed with RR (reporting every 5 s), then RR stops while ICE stays
-    /// Completed — re-armed from the last evidence time and fires 120 s after that.
+    /// #1781 R5 T3 (Item 4 + Item 11): routed with RR (reporting every 5 s), then RR stops
+    /// while ICE stays Completed — armed at DETECTION (last RR + 30 s floor, no backdating)
+    /// and reaped 120 s after detection (`last_rr + window + 120`), logging both
+    /// `detected_at` and `last_evidence_at` as RFC 3339 UTC wall clock.
     #[test]
-    fn t3_rr_stopping_while_ice_stays_completed_rearms_from_last_evidence_time() {
+    fn t3_rr_stopping_while_ice_stays_completed_rearms_at_detection() {
+        use super::super::owner::VIDEO_RR_EVIDENCE_FLOOR;
         let mut outcome = None;
         let lines = crate::test_log::logged(|| {
             // Last RR advance lands at t=50 (0, 5, 10, ..., 50); from t=51 onward RR is frozen
-            // while ICE stays Completed.
+            // while ICE stays Completed. Detection fires at t = 50 + 30 + 1 = 81.
             let ticks = run(51, at(Ice::Completed).rr_every(5))
                 .chain(run(600, at(Ice::Completed).rr_frozen()));
             outcome = Some(simulate_detail(true, ticks));
         });
         let out = outcome.unwrap();
+        let detected_at = 50 + VIDEO_RR_EVIDENCE_FLOOR.as_secs() + 1;
         assert_eq!(
             out.reaped_at,
-            Some(50 + 120),
-            "must reap 120 s after the last RR evidence time (t=50)"
+            Some(detected_at + 120),
+            "must reap 120 s after detection (t={detected_at}, last RR at t=50 + 30 s floor)"
         );
         assert_eq!(out.reason, Some("idle: transport lost"));
         assert_eq!(out.evidence_lost_logs, 1, "evidence loss logged once");
+        let started: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost"))
+            .collect();
         assert_eq!(
-            lines
-                .iter()
-                .filter(|l| l.contains("idle-deadline-started")
-                    && l.contains("media_evidence_lost"))
-                .count(),
+            started.len(),
             1,
             "expected one media_evidence_lost start line: {lines:?}"
+        );
+        assert!(
+            started[0].contains("detected_at=") && started[0].contains("last_evidence_at="),
+            "expected detected_at and last_evidence_at wall-clock fields: {}",
+            started[0]
+        );
+        assert!(
+            !started[0].contains("last_evidence_at=none"),
+            "media_evidence_lost must carry the real RFC 3339 UTC last_evidence_at: {}",
+            started[0]
         );
     }
 
@@ -7752,7 +7868,7 @@ mod tests {
         }
     }
 
-    /// #1781 R4 M1: a healthy peer reporting RTCP receiver reports every 5 s stays routed
+    /// #1781 R4/R5 M1: a healthy peer reporting RTCP receiver reports every 5 s stays routed
     /// indefinitely with no false deadline start.
     #[test]
     fn a_peer_reporting_every_5s_stays_routed() {
@@ -7769,6 +7885,559 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.contains("idle-deadline-started")),
             "5 s RR cadence must never arm a deadline: {lines:?}"
+        );
+    }
+
+    /// Helper: drive `Owned` over arbitrary millisecond-spaced RR advance timestamps for
+    /// 10 minutes (600 s), returning `(reaped_at_ms, evidence_lost_logs, deadline_arm_count,
+    /// log_lines)`.
+    fn simulate_rr_schedule(
+        duration_ms: u64,
+        step_ms: u64,
+        rr_times_ms: &[u64],
+    ) -> (Option<u64>, usize, usize, Vec<String>) {
+        use super::super::media_evidence::SelectedPair;
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        let mut rr_idx = 0usize;
+        let mut packets = 0u64;
+        let mut evidence_lost_logs = 0usize;
+        let mut arm_transitions = 0usize;
+        let mut reaped_at_ms = None;
+        let pair = Some(SelectedPair {
+            local: "192.0.2.10:50000".into(),
+            remote: "198.51.100.7:41234".into(),
+        });
+
+        let lines = crate::test_log::logged(|| {
+            let mut t_ms = 0u64;
+            while t_ms <= duration_ms {
+                while rr_idx < rr_times_ms.len() && rr_times_ms[rr_idx] <= t_ms {
+                    packets += 60;
+                    rr_idx += 1;
+                }
+                let now = t0 + Duration::from_millis(t_ms);
+                let reading = VideoReading {
+                    ice: Ice::Completed,
+                    connected: true,
+                    video_kept: true,
+                    sending: true,
+                    stats: Some(VideoStatsReading {
+                        rr: (packets > 0).then_some(VideoRrSample {
+                            video_ssrc: 0x1111_2222,
+                            remote_ssrc: 0x3333_4444,
+                            packets_received: Some(packets),
+                            ext_highest_seq: None,
+                            rr_timestamp: None,
+                        }),
+                        selected_pair: pair.clone(),
+                        configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    }),
+                };
+                let was_armed = own.deadline.is_some();
+                let out = own.observe_video_poll(1, &reading, now);
+                if !was_armed && own.deadline.is_some() {
+                    arm_transitions += 1;
+                }
+                evidence_lost_logs += usize::from(out.log_media_evidence_lost);
+                let link = own.link(1, client_link(Ice::Completed, own.ever_connected));
+                own.fold(link, now);
+                let unhealthy_for = own.lost_since.map(|s| now.saturating_duration_since(s));
+                if idle_reap_reason(
+                    WINDOW,
+                    Duration::from_millis(t_ms),
+                    own.ever_connected,
+                    unhealthy_for,
+                    false,
+                    own.deadline.is_some(),
+                )
+                .is_some()
+                {
+                    reaped_at_ms = Some(t_ms);
+                    break;
+                }
+                t_ms += step_ms;
+            }
+        });
+        (reaped_at_ms, evidence_lost_logs, arm_transitions, lines)
+    }
+
+    /// #1781 R5 S1: a slow reporter learns its interval (> current window), logs each of
+    /// `evidence-lost` / `started` / `cleared` at most once per episode, and is never
+    /// reaped while reports keep arriving; a peer that stops sending RRs after a drop is
+    /// reaped ~120 s after detection / ICE failure.
+    #[test]
+    fn s1_slow_reporter_learns_interval_and_logs_once_per_episode() {
+        // (1) 12 s reporter for 10 minutes: at most one evidence-lost/started/cleared, not reaped.
+        let mut outcome_12 = None;
+        let lines_12 = crate::test_log::logged(|| {
+            outcome_12 = Some(simulate_detail(
+                true,
+                run(600, at(Ice::Completed).rr_every(12)),
+            ));
+        });
+        let out_12 = outcome_12.unwrap();
+        assert_eq!(out_12.reaped_at, None, "12 s reporter must never be reaped");
+        assert!(out_12.evidence_lost_logs <= 1);
+        assert!(
+            lines_12
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count()
+                <= 1
+        );
+        assert!(
+            lines_12
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count()
+                <= 1
+        );
+
+        // (2) 35 s reporter (> 30 s floor) for 10 minutes: arms ONCE at t=31, learns 35 s at
+        // t=35 (window widens to 70 s), and never arms again for the rest of the 10 minutes.
+        let schedule_35: Vec<u64> = (0..=600).step_by(35).map(|s| s * 1000).collect();
+        let (reaped_35, lost_35, arms_35, lines_35) =
+            simulate_rr_schedule(600_000, 1000, &schedule_35);
+        assert_eq!(reaped_35, None, "35 s reporter must never be reaped");
+        assert_eq!(
+            arms_35, 1,
+            "after learning 35 s -> 70 s window at t=35, deadline must never re-arm"
+        );
+        assert_eq!(lost_35, 1, "evidence-lost logged once");
+        assert_eq!(
+            lines_35
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines_35
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1
+        );
+
+        // (3) Escalating slow reporter (0 s, 35 s, 115 s [gap 80 s > learned 70 s], then every
+        // 35 s): triggers TWO arm/clear cycles before steady evidence completes a full window,
+        // yet evidence-lost, started, and cleared still log AT MOST ONCE for the episode.
+        let mut schedule_esc = vec![0, 35_000, 115_000];
+        let mut t = 150_000;
+        while t <= 600_000 {
+            schedule_esc.push(t);
+            t += 35_000;
+        }
+        let (reaped_esc, lost_esc, arms_esc, lines_esc) =
+            simulate_rr_schedule(600_000, 1000, &schedule_esc);
+        assert_eq!(
+            reaped_esc, None,
+            "escalating slow reporter must not be reaped"
+        );
+        assert_eq!(
+            arms_esc, 2,
+            "sanity: escalating cadence must exercise two arm/clear cycles in one episode"
+        );
+        assert_eq!(
+            lost_esc, 1,
+            "evidence-lost must log once per episode across arm/clear cycles"
+        );
+        assert_eq!(
+            lines_esc
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1,
+            "idle-deadline-started must log once per episode: {lines_esc:?}"
+        );
+        assert_eq!(
+            lines_esc
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1,
+            "idle-deadline-cleared must log once per episode: {lines_esc:?}"
+        );
+
+        // (4) Peer that sends NO RR after the drop is reaped 120 s after ICE failure.
+        let dropped = run(25, at(Ice::Connected).rr_every(5))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Completed).no_rr()));
+        let out_drop = simulate_detail(true, dropped);
+        assert_eq!(
+            out_drop.reaped_at,
+            Some(25 + 120),
+            "peer sending no RR after drop must be reaped at 120 s"
+        );
+    }
+
+    /// #1781 R5 S2 / Seat A F4: stats reads are throttled to at most 1 Hz per session (≤ 11
+    /// reads over 10 s of 100 ms ticks), and `configured_rtcp_interval` is read once per
+    /// transport.
+    #[test]
+    fn s2_video_stats_cache_throttles_to_1hz_and_reads_interval_once_per_transport() {
+        use super::{VideoStatsCache, VideoStatsReading};
+        let t0 = Instant::now();
+        let mut cache = VideoStatsCache::default();
+        let mut stats_reads = 0usize;
+        let mut interval_reads = 0usize;
+        for step in 0..=100u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            let got = cache.read_or_cached(
+                1,
+                now,
+                || {
+                    interval_reads += 1;
+                    Duration::from_secs(5)
+                },
+                |interval| {
+                    stats_reads += 1;
+                    Some(VideoStatsReading {
+                        rr: None,
+                        selected_pair: None,
+                        configured_rtcp_interval: interval,
+                    })
+                },
+            );
+            assert!(got.is_some());
+        }
+        assert!(
+            stats_reads <= 11,
+            "10 s of 100 ms ticks must read get-stats at most 11 times, got {stats_reads}"
+        );
+        assert_eq!(
+            interval_reads, 1,
+            "configured_rtcp_interval must be read once per transport"
+        );
+
+        // Switching transport id resets the cache immediately.
+        let _ = cache.read_or_cached(
+            2,
+            t0 + Duration::from_millis(10_050),
+            || {
+                interval_reads += 1;
+                Duration::from_secs(5)
+            },
+            |interval| {
+                stats_reads += 1;
+                Some(VideoStatsReading {
+                    rr: None,
+                    selected_pair: None,
+                    configured_rtcp_interval: interval,
+                })
+            },
+        );
+        assert_eq!(stats_reads, 12, "new transport must read immediately");
+        assert_eq!(
+            interval_reads, 2,
+            "new transport must read its own configured_rtcp_interval once"
+        );
+    }
+
+    /// #1781 R5 S3b + Item 4:
+    /// - RFC 3550 randomized intervals in [2.5 s, 7.5 s] (T=5 s) stay routed for 10 min with
+    ///   zero `idle-deadline-started`.
+    /// - Photon lab pattern (first gap 12 s, then steady 5–7.5 s gaps) stays routed for
+    ///   10 min with zero `idle-deadline-started` (goes red if floor reverts to 10 s).
+    /// - A 20 s peer whose randomized gaps reach 35 s stays routed after learning 20 s ->
+    ///   40 s (goes red if the 2× factor in `rr_evidence_window` is removed).
+    #[test]
+    fn s3_randomized_rfc3550_cadence_and_photon_first_gap_stay_routed() {
+        // Deterministic LCG producing gaps in [min_ms, max_ms].
+        let gen_schedule = |first_gap_ms: Option<u64>, min_ms: u64, max_ms: u64, seed: u64| {
+            let mut state = seed;
+            let mut times = vec![0u64];
+            let mut t = 0u64;
+            if let Some(first) = first_gap_ms {
+                t += first;
+                times.push(t);
+            }
+            let span = max_ms - min_ms + 1;
+            while t < 600_000 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let gap = min_ms + ((state >> 32) % span);
+                t += gap;
+                times.push(t);
+            }
+            times
+        };
+
+        // (1) RFC 3550 [2.5 s, 7.5 s] for T=5 s over 10 min.
+        let rfc_times = gen_schedule(None, 2_500, 7_500, 0x1781_0001);
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(600_000, 500, &rfc_times);
+        assert_eq!(reaped, None);
+        assert_eq!(lost, 0);
+        assert_eq!(arms, 0);
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "RFC 3550 [2.5s, 7.5s] cadence must log zero started: {lines:?}"
+        );
+
+        // (2) Item 4: Photon lab pattern — first gap 12 s, then steady 5–7.5 s for 10 min.
+        let photon_times = gen_schedule(Some(12_000), 5_000, 7_500, 0x1781_0002);
+        let (reaped_p, lost_p, arms_p, lines_p) = simulate_rr_schedule(600_000, 500, &photon_times);
+        assert_eq!(reaped_p, None);
+        assert_eq!(lost_p, 0);
+        assert_eq!(arms_p, 0);
+        assert!(
+            !lines_p.iter().any(|l| l.contains("idle-deadline-started")),
+            "12 s first gap + 5-7.5 s steady gaps must log zero started under 30 s floor: {lines_p:?}"
+        );
+
+        // (3) S3b 2× factor proof above the 30 s floor: first gap 20 s (learns 20 s ->
+        // window 2 × 20 s = 40 s), then a 35 s gap, alternating 20 s / 35 s for 10 min.
+        // Without the 2× factor, window = max(30 s, 20 s) = 30 s, so the 35 s gap arms!
+        let mut two_x_times = vec![0u64, 20_000];
+        let mut t = 20_000u64;
+        let mut long_next = true;
+        while t < 600_000 {
+            t += if long_next { 35_000 } else { 20_000 };
+            long_next = !long_next;
+            two_x_times.push(t);
+        }
+        let (reaped_2x, lost_2x, arms_2x, lines_2x) =
+            simulate_rr_schedule(600_000, 1000, &two_x_times);
+        assert_eq!(reaped_2x, None);
+        assert_eq!(lost_2x, 0);
+        assert_eq!(
+            arms_2x, 0,
+            "2× learned interval (40 s) must cover 35 s randomized gap with zero starts"
+        );
+        assert!(
+            !lines_2x.iter().any(|l| l.contains("idle-deadline-started")),
+            "2× cadence must log zero started: {lines_2x:?}"
+        );
+    }
+
+    /// #1781 R5 Item 11: whichever indication comes first (evidence loss at detection, or ICE
+    /// failure) sets the deadline, and a later indication never moves it.
+    #[test]
+    fn item11_first_indication_sets_deadline_and_later_one_never_moves_it() {
+        use super::super::owner::VIDEO_RR_EVIDENCE_FLOOR;
+        let floor = VIDEO_RR_EVIDENCE_FLOOR.as_secs();
+
+        // Case 1: Evidence loss detected FIRST at t = 50 + 30 + 1 = 81, then ICE fails at
+        // t = 100. Deadline stays at 81 (reaps at 81 + 120 = 201), NOT moved to 100 or 50.
+        let mut out1 = None;
+        let lines1 = crate::test_log::logged(|| {
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(49, at(Ice::Completed).rr_frozen()))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(600, at(Ice::Checking).rr_frozen()));
+            out1 = Some(simulate_detail(true, ticks));
+        });
+        let out1 = out1.unwrap();
+        let detected = 50 + floor + 1;
+        assert_eq!(
+            out1.reaped_at,
+            Some(detected + 120),
+            "later ICE failure must not move deadline armed at evidence-loss detection"
+        );
+        assert_eq!(out1.evidence_lost_logs, 1);
+        assert_eq!(out1.ice_failed_logs, 1);
+        assert_eq!(
+            lines1
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1,
+            "later ICE failure must not log a second idle-deadline-started: {lines1:?}"
+        );
+
+        // Case 2: ICE fails FIRST at t = 55 (before the 30 s evidence window expires at t = 81),
+        // then ICE flips to Completed with frozen RR past t = 81. Deadline stays at 55 (reaps
+        // at 55 + 120 = 175), and later evidence-window expiry does not move it.
+        let mut out2 = None;
+        let lines2 = crate::test_log::logged(|| {
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(4, at(Ice::Completed).rr_frozen()))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(600, at(Ice::Completed).rr_frozen()));
+            out2 = Some(simulate_detail(true, ticks));
+        });
+        let out2 = out2.unwrap();
+        assert_eq!(
+            out2.reaped_at,
+            Some(55 + 120),
+            "later evidence-window expiry must not move deadline armed at ICE failure (t=55)"
+        );
+        assert_eq!(out2.ice_failed_logs, 1);
+        assert_eq!(out2.evidence_lost_logs, 0);
+        assert_eq!(
+            lines2
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1,
+            "later evidence-window expiry must not log a second idle-deadline-started: {lines2:?}"
+        );
+    }
+
+    /// #1781 R5 Item 13 (amendment 111 r11 H12/D2/D3) — class (a): evidence loss arms the
+    /// deadline at detection, then returning RR evidence clears it and the session survives.
+    #[test]
+    fn item13_class_a_evidence_loss_then_evidence_returns_clears_deadline() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            // Last RR at t=50; frozen for 40 s (arms at detection t=81), then RR resumes.
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(40, at(Ice::Completed).rr_frozen()))
+                .chain(run(200, at(Ice::Completed).rr_every(5)));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "returning RR evidence must clear the deadline"
+        );
+        assert_eq!(out.evidence_lost_logs, 1);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared") && l.contains("video_received"))
+                .count(),
+            1
+        );
+    }
+
+    /// #1781 R5 Item 13 — class (a): ICE failure followed by false Completed with no new
+    /// receiver report does NOT clear the deadline and reaps one idle window after failure.
+    #[test]
+    fn item13_class_a_ice_failure_then_false_completed_without_rr_does_not_clear() {
+        let ticks = run(25, at(Ice::Completed).rr_every(5))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Completed).rr_frozen()));
+        let out = simulate_detail(true, ticks);
+        assert_eq!(out.reaped_at, Some(25 + 120));
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+    }
+
+    /// #1781 R5 Item 13 — class (a): after receipt evidence clears `failed` and the
+    /// deadline, a new ICE failure on the SAME transport re-arms and fires one window later.
+    #[test]
+    fn item13_class_a_cleared_deadline_then_new_failure_rearms_and_fires() {
+        let ticks = run(20, at(Ice::Completed).rr_every(5))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(5, at(Ice::Completed).rr_every(1)))
+            .chain(run(14, at(Ice::Checking).rr_frozen()))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Checking).rr_frozen()));
+        let out = simulate_detail(true, ticks);
+        assert_eq!(
+            out.ice_failed_logs, 2,
+            "receipt evidence must clear `failed` so a new ICE failure on the same transport records again"
+        );
+        assert_eq!(
+            out.reaped_at,
+            Some(40 + 120),
+            "second ICE failure must arm a new deadline firing one idle window later (t=160)"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+    }
+
+    /// #1781 R5 Item 13 — class (b): once a non-reporting transport's ICE fails, it never
+    /// leaves `failed` on a Completed in place; the deadline does NOT clear and fires one
+    /// idle window after the failure.
+    #[test]
+    fn item13_class_b_ice_failure_then_completed_in_place_does_not_clear_and_fires() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Completed).no_rr())
+                .chain(run(1, at(Ice::Failed).no_rr()))
+                .chain(run(600, at(Ice::Completed).no_rr()));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at,
+            Some(25 + 120),
+            "a failed class (b) transport must not clear its deadline on in-place Completed"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-cleared")),
+            "in-place Completed on a failed class (b) transport must never log cleared: {lines:?}"
+        );
+    }
+
+    /// #1781 R5 Item 13 — class (b): after an ICE failure on a non-reporting transport, a
+    /// successor transport (which has never failed) routed under the pre-r4 test clears the
+    /// deadline and play continues.
+    #[test]
+    fn item13_class_b_ice_failure_then_successor_transport_routed_clears_deadline() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Completed).no_rr())
+                .chain(run(1, at(Ice::Failed).no_rr()))
+                .chain(run(10, at(Ice::Checking).no_rr()))
+                .chain(run(1, at(Ice::New).replaced().no_rr()))
+                .chain(run(200, at(Ice::Completed).no_rr()));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "a never-failed class (b) successor transport must clear the deadline"
+        );
+        assert_eq!(out.ice_failed_logs, 1);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1,
+            "successor transport routing must clear the deadline once: {lines:?}"
+        );
+    }
+
+    /// #1781 R5 Item 13 — class (b) promotion: after an ICE failure on a non-reporting
+    /// transport, a first receiver report on the SAME transport promotes it to class (a)
+    /// and evidence clears `failed` and the deadline.
+    #[test]
+    fn item13_class_b_ice_failure_then_first_rr_promotes_to_class_a_and_clears() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Completed).no_rr())
+                .chain(run(1, at(Ice::Failed).no_rr()))
+                .chain(run(10, at(Ice::Completed).no_rr()))
+                .chain(run(200, at(Ice::Completed).rr_every(5)));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "first RR after ICE failure promotes class (b) to class (a) and clears the deadline"
+        );
+        assert_eq!(out.ice_failed_logs, 1);
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "promotion to class (a) must log idle-evidence-rule rule=rr: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1,
+            "promoted transport with evidence must clear the deadline: {lines:?}"
         );
     }
 

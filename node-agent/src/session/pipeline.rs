@@ -85,12 +85,14 @@ pub use abr_glue::{trigger, EncodeResolutionLever, ResolutionLever};
 mod ice_interfaces;
 mod webrtc;
 use ice_interfaces::restrict_ice_gathering;
+#[cfg(test)]
+pub(crate) use webrtc::read_video_stats;
 pub(crate) use webrtc::restart_ice;
 pub(crate) use webrtc::{
     answer_from, apply_remote_description, build_answerer_pipeline, committed_refuses_video,
-    dtls_started, has_offered, ice_ufrag, names_a_peer, read_video_stats,
-    remote_description_failure_reason, AnswerFrom, OnConfirmed, RemoteDescriptionApplied,
-    RemoteDescriptionFailure, SrdFailTx, SrdOkTx,
+    configured_rtcp_interval, dtls_started, has_offered, ice_ufrag, names_a_peer,
+    read_video_stats_with_interval, remote_description_failure_reason, AnswerFrom, OnConfirmed,
+    RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx, SrdOkTx,
 };
 use webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,

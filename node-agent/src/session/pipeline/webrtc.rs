@@ -603,23 +603,67 @@ pub(crate) fn extract_video_stats(
     }
 }
 
+/// Maximum time to wait for a video `webrtcbin` `get-stats` reply before treating stats as
+/// unreadable (not routed), so a stalled `webrtcbin` task thread cannot block the
+/// idle-reap loop (#1781 S2 / Seat A F4).
+pub(crate) const VIDEO_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn wait_stats_promise(
+    rx: std::sync::mpsc::Receiver<Option<crate::session::owner::VideoStatsReading>>,
+    promise: &gst::Promise,
+    timeout: std::time::Duration,
+) -> Option<crate::session::owner::VideoStatsReading> {
+    match rx.recv_timeout(timeout) {
+        Ok(reading) => reading,
+        Err(_) => {
+            promise.interrupt();
+            None
+        }
+    }
+}
+
 /// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
-/// pair from the video `webrtcbin` via `get-stats` (#1781).
+/// pair from the video `webrtcbin` via `get-stats` with a bounded wait (#1781).
 ///
-/// Never call under the `Ownership` lock: lock order is `webrtcbin` → `Ownership`.
-/// Returns `None` when `get-stats` cannot be read (promise interrupted/expired or missing
-/// reply), which the caller treats as not routed.
+/// Uses the caller-supplied `configured_rtcp_interval` (read once per transport) so the
+/// runner never walks `rtpbin` on every tick. Never call under the `Ownership` lock: lock
+/// order is `webrtcbin` → `Ownership`. Returns `None` on timeout, interruption, expiry, or
+/// missing reply, which the caller treats as unreadable (not routed).
+pub(crate) fn read_video_stats_with_timeout(
+    webrtc: &gst::Element,
+    configured_rtcp_interval: std::time::Duration,
+    timeout: std::time::Duration,
+) -> Option<crate::session::owner::VideoStatsReading> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let promise = gst::Promise::with_change_func(move |reply| {
+        let reading = match reply {
+            Ok(Some(structure)) => Some(extract_video_stats(structure, configured_rtcp_interval)),
+            _ => None,
+        };
+        let _ = tx.send(reading);
+    });
+    webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+    wait_stats_promise(rx, &promise, timeout)
+}
+
+/// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
+/// pair from the video `webrtcbin` via `get-stats` using [`VIDEO_STATS_TIMEOUT`] and a
+/// pre-read `configured_rtcp_interval` (#1781).
+pub(crate) fn read_video_stats_with_interval(
+    webrtc: &gst::Element,
+    configured_rtcp_interval: std::time::Duration,
+) -> Option<crate::session::owner::VideoStatsReading> {
+    read_video_stats_with_timeout(webrtc, configured_rtcp_interval, VIDEO_STATS_TIMEOUT)
+}
+
+/// Convenience wrapper reading `configured_rtcp_interval` and `get-stats` in one call
+/// (for tests and one-off callers).
+#[cfg(test)]
 pub(crate) fn read_video_stats(
     webrtc: &gst::Element,
 ) -> Option<crate::session::owner::VideoStatsReading> {
-    let promise = gst::Promise::new();
-    webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
-    if promise.wait() != gst::PromiseResult::Replied {
-        return None;
-    }
-    let reply = promise.get_reply()?;
     let configured = configured_rtcp_interval(webrtc);
-    Some(extract_video_stats(reply, configured))
+    read_video_stats_with_interval(webrtc, configured)
 }
 
 /// Spawn the auto-FEC controller: a `window_s` (default 5 s) poll thread reading the
@@ -2191,5 +2235,29 @@ mod tests {
 
         let reading = super::extract_video_stats(&reply, DEFAULT_RTCP_INTERVAL);
         assert_eq!(reading.rr, None);
+    }
+
+    /// #1781 R5 S2 / Seat A F4: a stalled `get-stats` promise times out instead of blocking
+    /// the runner forever, interrupts the promise, and returns `None` (unreadable / not routed).
+    #[test]
+    fn wait_stats_promise_times_out_and_interrupts_stalled_promise() {
+        init();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let promise = gst::Promise::with_change_func(move |_reply| {
+            let _ = tx.send(None);
+        });
+        let started = std::time::Instant::now();
+        let got = super::wait_stats_promise(rx, &promise, std::time::Duration::from_millis(50));
+        assert_eq!(got, None, "stalled promise must read as None (unreadable)");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "wait must bound on timeout, elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            promise.wait(),
+            gst::PromiseResult::Interrupted,
+            "timed-out promise should be interrupted"
+        );
     }
 }

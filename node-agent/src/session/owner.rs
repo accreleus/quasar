@@ -9,9 +9,10 @@
 //! is seen. Lock order: this lock, then `webtransport::Media`'s.
 
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gstreamer_webrtc::WebRTCICEConnectionState;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use super::media_evidence::SelectedPair;
 use super::signaling::PcId;
@@ -24,10 +25,21 @@ pub(crate) const PEER_REJOIN_GRACE: Duration = Duration::from_secs(10);
 /// `rtcp-min-interval` property cannot be read.
 pub(crate) const DEFAULT_RTCP_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Minimum RTCP receiver-report evidence window (#1781): two RFC 3550 default 5 s RTCP
-/// intervals so a peer reporting every 5 s (up to 7.5 s with RFC 3550 randomization)
-/// stays routed even when the host's own RTCP interval is configured shorter.
-pub(crate) const VIDEO_RR_EVIDENCE_FLOOR: Duration = Duration::from_secs(10);
+/// Minimum RTCP receiver-report evidence window (#1781): 30 s.
+///
+/// Lab evidence on a clean Photon session: the first RR gap after connect was 11.35 s
+/// (which falsely started the idle deadline under the earlier 10 s floor), and
+/// steady-state spacing was 5.0 s median / 7.4 s p95 (RFC 3550 randomisation).
+///
+/// Cost: because the evidence-loss deadline starts at detection (no backdating), a dead
+/// session whose ICE stays connected is held up to one evidence window longer before
+/// reaping. The coordinator accepts that trade-off to eliminate false starts on clean
+/// sessions.
+///
+/// Note (Seat A F6): GStreamer's `rtpsession` ignores `rtcp-min-interval` under (S)AVPF
+/// (which `webrtcbin` always uses), so the `configured_rtcp_interval` term is effectively
+/// always the 5 s RFC 3550 default (2 × 5 s = 10 s), well below this 30 s floor.
+pub(crate) const VIDEO_RR_EVIDENCE_FLOOR: Duration = Duration::from_secs(30);
 
 /// Evidence window for peer RTCP receiver reports on the current video transport:
 /// `max(floor, 2 × max(last_observed_rr_interval, configured_rtcp_interval))`.
@@ -91,9 +103,11 @@ impl VideoRrSample {
     }
 
     /// True when `self` proves a newer RTCP receiver report arrived than `prev` for the
-    /// same `(video_ssrc, remote_ssrc)` pair.
+    /// same outbound `video_ssrc`. Keyed on `video_ssrc` only (Seat A F5): GStreamer 1.28
+    /// can report either the local or peer SSRC as `remote_ssrc`, and a flip must not cost
+    /// an advance.
     pub(crate) fn advanced_from(&self, prev: &Self) -> bool {
-        if self.video_ssrc != prev.video_ssrc || self.remote_ssrc != prev.remote_ssrc {
+        if self.video_ssrc != prev.video_ssrc {
             return false;
         }
         let packets_advanced = match (self.packets_received, prev.packets_received) {
@@ -207,6 +221,60 @@ fn pair_endpoints(pair: Option<&SelectedPair>) -> (&str, &str) {
     }
 }
 
+fn format_wall_rfc3339(wall_now: SystemTime, now: Instant, target: Instant) -> String {
+    let wall = if target <= now {
+        wall_now
+            .checked_sub(now.saturating_duration_since(target))
+            .unwrap_or(wall_now)
+    } else {
+        wall_now
+            .checked_add(target.saturating_duration_since(now))
+            .unwrap_or(wall_now)
+    };
+    OffsetDateTime::from(wall)
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// Which routing-evidence rule applies to a video transport (#1781 Item 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceRule {
+    /// Class (a): at least one video receiver report has been seen on this transport.
+    Rr,
+    /// Class (b): no receiver report has ever been seen on this transport (legacy check).
+    Legacy,
+}
+
+impl EvidenceRule {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rr => "rr",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// Once-per-episode log suppression for deadline and evidence-loss tokens (#1781 S1).
+///
+/// An episode begins when a deadline arms and ends only when evidence has been steady
+/// again for a full evidence window (or on an ownership change: `wt_accepted` / `adopted`).
+#[derive(Debug, Default)]
+struct DeadlineEpisode {
+    started_logged: bool,
+    kept_logged: bool,
+    cleared_logged: bool,
+    evidence_lost_logged: bool,
+    /// Monotonic instant when the episode's deadline cleared via `VideoReceived` and
+    /// steady routed ticks began; `None` while armed or outside an episode.
+    steady_since: Option<Instant>,
+}
+
+impl DeadlineEpisode {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Owner {
     /// Nobody yet in this session (its start, or an adoption).
@@ -236,18 +304,21 @@ struct VideoRrState {
     last_rr: Option<VideoRrSample>,
     /// Monotonic instant when the latest RR advance was observed on the current transport.
     last_evidence_at: Option<Instant>,
-    /// Interval between the two most recent healthy consecutive RR advances.
+    /// Interval between the two most recent consecutive RR advances (learned even when
+    /// longer than the previous window so a slow reporter's window widens to 2×).
     last_rr_interval: Option<Duration>,
+    /// True once at least one receiver report with evidence has been seen on this
+    /// transport (class (a): reporting transport). One-way switch per transport.
+    ever_reported: bool,
+    /// Evidence rule last logged for this transport via `token = "idle-evidence-rule"`.
+    logged_rule: Option<EvidenceRule>,
     /// True once video was routed (including fresh RR evidence) on this transport while
     /// the deadline was clear; enables re-arming when RR stops while ICE stays connected.
     was_routed: bool,
     /// True once a deadline is armed (or an ICE failure occurred) on this transport:
-    /// requires a new RR advance after the failure before this transport can count as
-    /// routed again, so stale pre-failure RR within the window cannot clear the deadline.
+    /// requires a new RR advance after the failure before a reporting transport can count
+    /// as routed again, so stale pre-failure RR within the window cannot clear the deadline.
     need_fresh_rr: bool,
-    /// Suppresses duplicate `transport-video-evidence-lost` warnings until video routes
-    /// again or the transport changes.
-    evidence_lost_logged: bool,
 }
 
 #[derive(Debug, Default)]
@@ -269,13 +340,15 @@ pub(crate) struct Owned {
     next_wt_client: u64,
     /// Amendment 92's grace, since the owner's association ended.
     pub(crate) grace: Option<Instant>,
-    /// A held idle deadline: started when the owner's video ICE failed, video RR evidence
-    /// stopped while ICE stayed connected, or a WebTransport client departed; survives
-    /// handoffs until video is proven received again, a WebTransport client is accepted,
-    /// or an adoption resets the session.
+    /// A held idle deadline: started at detection when the owner's video ICE failed, video
+    /// RR evidence stopped while ICE stayed connected, or a WebTransport client departed;
+    /// survives handoffs until video is proven received again, a WebTransport client is
+    /// accepted, or an adoption resets the session.
     pub(crate) deadline: Option<Instant>,
-    /// Logged `idle-deadline-kept` once for the current armed deadline episode.
-    deadline_kept_logged: bool,
+    /// Cause that first armed the currently held deadline, if any.
+    deadline_cause: Option<DeadlineStartCause>,
+    /// Once-per-episode log suppression for `started`, `kept`, `cleared`, and `evidence-lost`.
+    episode: DeadlineEpisode,
     /// The idle clock: the owner ever connected, and since when it has been gone.
     pub(crate) ever_connected: bool,
     pub(crate) lost_since: Option<Instant>,
@@ -325,68 +398,120 @@ impl Owned {
         self.audio_ice.failed = false;
     }
 
-    /// Arm (or preserve an earlier) held idle deadline at `at`, carrying the original
-    /// departure/failure time across handoffs until video is received again. Logs
-    /// `idle-deadline-started` once when the deadline transitions from clear to armed.
+    /// Arm a held idle deadline at `at` (whichever indication comes first sets the deadline;
+    /// a later indication never moves it). On the evidence-loss branch, `at` is the
+    /// detection instant with no backdating; on the ICE-failure / WT-departure branches, an
+    /// already-running `lost_since` (e.g. from ICE `Disconnected`) is preserved.
+    ///
+    /// Logs `idle-deadline-started` at most once per episode, carrying both `detected_at`
+    /// and `last_evidence_at` as RFC 3339 UTC wall-clock timestamps.
     pub(crate) fn arm_deadline(
         &mut self,
         at: Instant,
+        now: Instant,
         cause: DeadlineStartCause,
         pair: Option<&SelectedPair>,
     ) {
-        let origin = self.lost_since.map_or(at, |s| s.min(at));
+        let origin = match cause {
+            DeadlineStartCause::MediaEvidenceLost => at,
+            DeadlineStartCause::IceFailed | DeadlineStartCause::WtLeft => {
+                self.lost_since.map_or(at, |s| s.min(at))
+            }
+        };
         let was_armed = self.deadline.is_some();
-        let d = self.deadline.get_or_insert(origin);
-        if origin < *d {
-            *d = origin;
-        }
-        let armed_at = *d;
+        let armed_at = *self.deadline.get_or_insert(origin);
         self.lost_since = Some(armed_at);
         self.video_rr.need_fresh_rr = true;
+        self.episode.steady_since = None;
         if !was_armed {
-            self.deadline_kept_logged = false;
-            let (local, remote) = pair_endpoints(pair);
-            tracing::info!(
-                token = "idle-deadline-started",
-                cause = cause.as_str(),
-                at = ?armed_at,
-                local = local,
-                remote = remote,
-                "idle deadline started (cause={}, local={local}, remote={remote})",
-                cause.as_str()
-            );
+            self.deadline_cause = Some(cause);
+            if !self.episode.started_logged {
+                self.episode.started_logged = true;
+                let wall_now = SystemTime::now();
+                let detected_at = format_wall_rfc3339(wall_now, now, armed_at);
+                let last_evidence_at = self.video_rr.last_evidence_at.map_or_else(
+                    || "none".to_string(),
+                    |ev| format_wall_rfc3339(wall_now, now, ev),
+                );
+                let (local, remote) = pair_endpoints(pair);
+                tracing::info!(
+                    token = "idle-deadline-started",
+                    cause = cause.as_str(),
+                    at = ?armed_at,
+                    detected_at = %detected_at,
+                    last_evidence_at = %last_evidence_at,
+                    local = local,
+                    remote = remote,
+                    "idle deadline started (cause={}, detected_at={detected_at}, last_evidence_at={last_evidence_at}, local={local}, remote={remote})",
+                    cause.as_str()
+                );
+            }
         }
     }
 
     /// The held idle deadline ends; the idle clock starts clean. Logs
-    /// `idle-deadline-cleared` once when an armed deadline clears.
-    pub(crate) fn end_deadline(&mut self, cause: DeadlineClearCause, pair: Option<&SelectedPair>) {
+    /// `idle-deadline-cleared` at most once per episode.
+    pub(crate) fn end_deadline(
+        &mut self,
+        cause: DeadlineClearCause,
+        now: Instant,
+        pair: Option<&SelectedPair>,
+    ) {
         if self.deadline.take().is_some() {
             self.lost_since = None;
-            self.deadline_kept_logged = false;
-            let (local, remote) = pair_endpoints(pair);
-            tracing::info!(
-                token = "idle-deadline-cleared",
-                cause = cause.as_str(),
-                local = local,
-                remote = remote,
-                "idle deadline cleared (cause={}, local={local}, remote={remote})",
-                cause.as_str()
-            );
+            self.deadline_cause = None;
+            if !self.episode.cleared_logged {
+                self.episode.cleared_logged = true;
+                let (local, remote) = pair_endpoints(pair);
+                tracing::info!(
+                    token = "idle-deadline-cleared",
+                    cause = cause.as_str(),
+                    local = local,
+                    remote = remote,
+                    "idle deadline cleared (cause={}, local={local}, remote={remote})",
+                    cause.as_str()
+                );
+            }
+            match cause {
+                DeadlineClearCause::VideoReceived => {
+                    self.episode.steady_since = Some(now);
+                }
+                DeadlineClearCause::WtAccepted | DeadlineClearCause::Adopted => {
+                    self.episode.reset();
+                }
+            }
         }
     }
 
-    /// Log `idle-deadline-kept` once per armed deadline episode when a handoff or rebuild
-    /// preserves the running deadline.
+    /// Log `idle-deadline-kept` once per episode when a handoff or rebuild preserves the
+    /// running deadline.
     fn log_deadline_kept_once(&mut self, reason: &'static str) {
-        if self.deadline.is_some() && !self.deadline_kept_logged {
-            self.deadline_kept_logged = true;
+        if self.deadline.is_some() && !self.episode.kept_logged {
+            self.episode.kept_logged = true;
             tracing::info!(
                 token = "idle-deadline-kept",
                 reason = reason,
                 "idle deadline kept across {reason}"
             );
         }
+    }
+
+    /// Log `idle-evidence-rule` once per transport (one-way: `legacy` → `rr` when a first
+    /// receiver report promotes a transport to class (a)).
+    fn log_evidence_rule(&mut self, transport: u64, rule: EvidenceRule) {
+        if self.video_rr.logged_rule == Some(rule)
+            || self.video_rr.logged_rule == Some(EvidenceRule::Rr)
+        {
+            return;
+        }
+        self.video_rr.logged_rule = Some(rule);
+        tracing::info!(
+            token = "idle-evidence-rule",
+            transport = transport,
+            rule = rule.as_str(),
+            "video transport {transport} idle evidence rule: {}",
+            rule.as_str()
+        );
     }
 
     /// An expiry was decided: the session is ending, and nothing takes it any more.
@@ -401,18 +526,19 @@ impl Owned {
             left: false,
         };
         self.grace = None;
-        self.end_deadline(DeadlineClearCause::WtAccepted, None);
+        self.end_deadline(DeadlineClearCause::WtAccepted, Instant::now(), None);
+        self.episode.reset();
         self.ever_connected = true;
         self.lost_since = None;
         self.video_ice.failed = false;
         self.audio_ice.failed = false;
-        // Keep `video_rr.last_rr` so a stale pre-takeover RR on the same video transport
-        // cannot look like a fresh initial RR if the session later falls back in place.
+        // Keep `video_rr.last_rr` and `ever_reported` so a stale pre-takeover RR on the
+        // same video transport cannot look like a fresh initial RR or downgrade a reporting
+        // transport if the session later falls back in place.
         self.video_rr.was_routed = false;
         self.video_rr.last_evidence_at = None;
         self.video_rr.last_rr_interval = None;
         self.video_rr.need_fresh_rr = false;
-        self.video_rr.evidence_lost_logged = false;
     }
 
     /// WebTransport client `client` is gone: if it owns the session, the loss runs from now
@@ -425,7 +551,7 @@ impl Owned {
             })
         {
             self.owner = Owner::Wt { client, left: true };
-            self.arm_deadline(now, DeadlineStartCause::WtLeft, None);
+            self.arm_deadline(now, now, DeadlineStartCause::WtLeft, None);
         }
     }
 
@@ -453,18 +579,21 @@ impl Owned {
         self.epoch += 1;
         self.owner = Owner::None;
         self.grace = None;
-        self.end_deadline(DeadlineClearCause::Adopted, None);
+        self.end_deadline(DeadlineClearCause::Adopted, Instant::now(), None);
+        self.episode.reset();
         self.ever_connected = false;
         self.lost_since = None;
         self.video_ice = IceFailureState::default();
         self.audio_ice = IceFailureState::default();
         // Keep `video_rr.last_rr` on the underlying transport when adoption keeps it without
-        // a restream, so the previous viewer's stale RR cannot look like a fresh initial RR.
+        // a restream, so the previous viewer's stale RR cannot look like a fresh initial RR,
+        // while resetting the transport class for the new viewer.
+        self.video_rr.ever_reported = false;
+        self.video_rr.logged_rule = None;
         self.video_rr.was_routed = false;
         self.video_rr.last_evidence_at = None;
         self.video_rr.last_rr_interval = None;
         self.video_rr.need_fresh_rr = false;
-        self.video_rr.evidence_lost_logged = false;
     }
 
     /// A new peer's answer replaced the video transport: its clock starts afresh, unless a
@@ -576,10 +705,8 @@ impl Owned {
         let stats = reading.stats.as_ref();
         let selected_pair = stats.and_then(|s| s.selected_pair.as_ref());
         let configured_rtcp = stats.map_or(DEFAULT_RTCP_INTERVAL, |s| s.configured_rtcp_interval);
-        let prev_window = rr_evidence_window(self.video_rr.last_rr_interval, configured_rtcp);
 
-        // Unreadable stats (`None`) or absent `remote-inbound-rtp` (`rr: None`) never count
-        // as routed.
+        // Unreadable stats (`None`) never count as routed.
         let (rr_advanced, rr_present) = match stats.and_then(|s| s.rr.as_ref()) {
             None => (false, false),
             Some(sample) => {
@@ -592,12 +719,10 @@ impl Owned {
                             false
                         }
                     }
-                    Some(prev)
-                        if prev.video_ssrc != sample.video_ssrc
-                            || prev.remote_ssrc != sample.remote_ssrc =>
-                    {
-                        // Different SSRC on the same transport: reset baseline without
-                        // counting the switch itself as an advance.
+                    Some(prev) if prev.video_ssrc != sample.video_ssrc => {
+                        // Different outbound video SSRC on the same transport: reset
+                        // baseline without counting the switch itself as an advance.
+                        // Keyed on `video_ssrc` only (Seat A F5).
                         self.video_rr.last_rr = Some(sample.clone());
                         false
                     }
@@ -615,11 +740,17 @@ impl Owned {
         };
 
         if rr_advanced {
+            // One-way switch (Item 10): the first receiver report with evidence moves this
+            // transport to class (a) (reporting) for good.
+            self.video_rr.ever_reported = true;
             if let Some(prev_at) = self.video_rr.last_evidence_at {
                 let gap = now.saturating_duration_since(prev_at);
-                // Measure steady-state RR cadence only while healthy and unarmed so an
-                // outage gap cannot inflate the evidence window.
-                if self.deadline.is_none() && gap <= prev_window {
+                // Learn the peer's RR cadence even when `gap` exceeded the previous window
+                // (S1: slow reporter), excluding ICE-failure outage gaps so a network drop
+                // does not inflate the evidence window.
+                if self.deadline_cause != Some(DeadlineStartCause::IceFailed)
+                    && !self.video_ice.failed
+                {
                     self.video_rr.last_rr_interval = Some(gap);
                 }
             }
@@ -637,48 +768,102 @@ impl Owned {
             .video_rr
             .last_evidence_at
             .is_some_and(|at| now.saturating_duration_since(at) <= window);
-        let rr_fresh = rr_present && rr_within_window && !self.video_rr.need_fresh_rr;
-        let routed = video_routed(
-            reading.ice,
-            reading.connected,
-            reading.video_kept,
-            reading.sending,
-            rr_fresh,
-        );
+
+        let routed = if self.video_rr.ever_reported {
+            // Class (a) — reporting transport: full RTCP RR evidence rule. `failed` and
+            // the deadline clear ONLY on receipt evidence.
+            self.log_evidence_rule(transport, EvidenceRule::Rr);
+            let rr_fresh = rr_present && rr_within_window && !self.video_rr.need_fresh_rr;
+            video_routed(
+                reading.ice,
+                reading.connected,
+                reading.video_kept,
+                reading.sending,
+                rr_fresh,
+            )
+        } else {
+            // Class (b) — non-reporting transport: pre-r4 ICE/DTLS/video_kept/sending test,
+            // requiring readable stats (`stats.is_some()`), ONLY while this transport's ICE
+            // has never failed (`!self.video_ice.failed && pending_at.is_none()`). Once its
+            // ICE has failed, it never leaves `failed` under class (b) — only a successor
+            // transport, a WebTransport takeover (H9), adoption (H10), or a first receiver
+            // report promoting it to class (a) clears the deadline.
+            //
+            // The host cannot tell a rebuild's new transport from another viewer's takeover,
+            // so a never-reporting successor transport that becomes the selected owner's
+            // current transport clears the deadline under the pre-r4 test (known limit: a
+            // rebuilt transport that reads connected, carries no video and never reports
+            // keeps the pre-0.6.8 behaviour).
+            //
+            // Known limit (Item 13): a peer that never sends reports and whose ICE truly
+            // recovers in place is ended one idle window later (acceptable: amendment 110
+            // measured that a failed transport does not carry video again in place, so this
+            // fails safe and clients rebuild onto a successor transport anyway).
+            let legacy_routed = stats.is_some()
+                && !self.video_ice.failed
+                && pending_at.is_none()
+                && ice_is_connected(reading.ice)
+                && reading.connected
+                && reading.video_kept
+                && reading.sending;
+            if legacy_routed
+                || pending_at.is_some()
+                || reading.ice == WebRTCICEConnectionState::Failed
+            {
+                self.log_evidence_rule(transport, EvidenceRule::Legacy);
+            }
+            legacy_routed
+        };
 
         if routed {
-            self.video_ice.failed = false;
-            self.video_rr.was_routed = true;
-            self.video_rr.evidence_lost_logged = false;
-            self.end_deadline(DeadlineClearCause::VideoReceived, selected_pair);
+            if self.video_rr.ever_reported {
+                // Only class (a) receipt evidence clears `failed` on a transport.
+                self.video_ice.failed = false;
+                self.video_rr.was_routed = true;
+            }
+            if self.deadline.is_some() {
+                self.end_deadline(DeadlineClearCause::VideoReceived, now, selected_pair);
+            } else if let Some(since) = self.episode.steady_since {
+                let steady_confirmed = if self.video_rr.ever_reported {
+                    self.video_rr.last_evidence_at.is_some_and(|at| at > since)
+                } else {
+                    true
+                };
+                if now.saturating_duration_since(since) >= window && steady_confirmed {
+                    self.episode.reset();
+                }
+            }
             return outcome;
         }
 
         if let Some(edge_at) = pending_at {
-            self.arm_deadline(edge_at, DeadlineStartCause::IceFailed, selected_pair);
+            self.arm_deadline(edge_at, now, DeadlineStartCause::IceFailed, selected_pair);
         } else if reading.ice == WebRTCICEConnectionState::Failed && !self.video_ice.failed {
             self.video_ice.failed = true;
             outcome.log_ice_failed = true;
-            self.arm_deadline(now, DeadlineStartCause::IceFailed, selected_pair);
+            self.arm_deadline(now, now, DeadlineStartCause::IceFailed, selected_pair);
         } else if self.deadline.is_none()
+            && self.video_rr.ever_reported
             && self.video_rr.was_routed
             && ice_is_connected(reading.ice)
+            && reading.sending
+            && reading.video_kept
             && !rr_within_window
         {
-            // M2: video was routed, ICE still reads Connected/Completed, and peer RR
-            // evidence stopped for longer than the evidence window: re-arm from the last
-            // evidence time and log once.
-            if let Some(last_at) = self.video_rr.last_evidence_at {
-                if !self.video_rr.evidence_lost_logged {
-                    self.video_rr.evidence_lost_logged = true;
-                    outcome.log_media_evidence_lost = true;
-                }
-                self.arm_deadline(
-                    last_at,
-                    DeadlineStartCause::MediaEvidenceLost,
-                    selected_pair,
-                );
+            // M2 (class (a) reporting transport only, and only while the host is sending
+            // video — Seat A F3): ICE still reads Connected/Completed and peer RR evidence
+            // stopped for longer than the evidence window. Arm at detection time (Item 11,
+            // no backdating) and log once per episode (S1).
+            if !self.episode.evidence_lost_logged {
+                self.episode.evidence_lost_logged = true;
+                outcome.log_media_evidence_lost = true;
             }
+            self.arm_deadline(
+                now,
+                now,
+                DeadlineStartCause::MediaEvidenceLost,
+                selected_pair,
+            );
         }
         outcome
     }
@@ -968,40 +1153,44 @@ mod tests {
 
     #[test]
     fn rr_evidence_window_respects_floor_and_scales_with_intervals() {
-        // Default 5 s RTCP interval: 2 × 5 s = 10 s (matches floor, covers 5 s peer).
+        // Default 5 s RTCP interval and short observed intervals hold the 30 s floor.
         assert_eq!(
             rr_evidence_window(None, DEFAULT_RTCP_INTERVAL),
-            Duration::from_secs(10)
+            VIDEO_RR_EVIDENCE_FLOOR
         );
         assert_eq!(
             rr_evidence_window(Some(Duration::from_secs(5)), DEFAULT_RTCP_INTERVAL),
-            Duration::from_secs(10)
+            VIDEO_RR_EVIDENCE_FLOOR
         );
-        // Short configured + short observed interval still holds the floor.
+        assert_eq!(
+            rr_evidence_window(Some(Duration::from_secs(12)), DEFAULT_RTCP_INTERVAL),
+            VIDEO_RR_EVIDENCE_FLOOR
+        );
+        // Short configured + short observed interval still holds the 30 s floor.
         assert_eq!(
             rr_evidence_window(Some(Duration::from_secs(1)), Duration::from_secs(1)),
             VIDEO_RR_EVIDENCE_FLOOR
         );
-        // Larger observed RR interval scales 2× above the floor.
+        // Larger observed RR interval scales 2× above the 30 s floor.
         assert_eq!(
-            rr_evidence_window(Some(Duration::from_secs(8)), DEFAULT_RTCP_INTERVAL),
-            Duration::from_secs(16)
+            rr_evidence_window(Some(Duration::from_secs(20)), DEFAULT_RTCP_INTERVAL),
+            Duration::from_secs(40)
         );
-        // Larger configured RTCP interval scales 2× above the floor.
+        // Larger configured RTCP interval scales 2× above the 30 s floor.
         assert_eq!(
-            rr_evidence_window(Some(Duration::from_secs(2)), Duration::from_secs(9)),
-            Duration::from_secs(18)
+            rr_evidence_window(Some(Duration::from_secs(2)), Duration::from_secs(20)),
+            Duration::from_secs(40)
         );
     }
 
     #[test]
-    fn retired_transport_and_different_remote_ssrc_never_clear_the_deadline() {
+    fn retired_transport_and_different_video_ssrc_never_clear_the_deadline() {
         let t0 = Instant::now();
         let mut own = Owned::default();
         own.set_video_transport(1);
         assert!(own.webrtc_applied(1, 0));
 
-        // Routed on transport 1 with remote SSRC 0x3333_4444.
+        // Routed on transport 1 with outbound video SSRC 0x1111_2222.
         own.observe_video_poll(
             1,
             &video_reading(WebRTCICEConnectionState::Connected, true, Some(100)),
@@ -1016,17 +1205,17 @@ mod tests {
         );
         assert_eq!(own.deadline, Some(t_fail));
 
-        // A report from a DIFFERENT remote SSRC does not count as advancing the current
-        // remote SSRC's counter on its first sight.
-        let other_ssrc = VideoReading {
+        // A report for a DIFFERENT outbound video SSRC resets the baseline without
+        // counting as an advance on first sight.
+        let other_video_ssrc = VideoReading {
             ice: WebRTCICEConnectionState::Completed,
             connected: true,
             video_kept: true,
             sending: true,
             stats: Some(VideoStatsReading {
                 rr: Some(VideoRrSample {
-                    video_ssrc: 0x1111_2222,
-                    remote_ssrc: 0x9999_8888,
+                    video_ssrc: 0x5555_6666,
+                    remote_ssrc: 0x3333_4444,
                     packets_received: Some(9999),
                     ext_highest_seq: None,
                     rr_timestamp: None,
@@ -1035,11 +1224,11 @@ mod tests {
                 configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
             }),
         };
-        own.observe_video_poll(1, &other_ssrc, t_fail + Duration::from_secs(1));
+        own.observe_video_poll(1, &other_video_ssrc, t_fail + Duration::from_secs(1));
         assert_eq!(
             own.deadline,
             Some(t_fail),
-            "switching remote SSRC without advancing must not clear the deadline"
+            "switching outbound video SSRC without advancing must not clear the deadline"
         );
 
         // Replace transport 1 with transport 2; late advancing RR on retired transport 1
@@ -1057,6 +1246,238 @@ mod tests {
             own.deadline,
             Some(t_fail),
             "retired transport's late RR must never clear the deadline"
+        );
+    }
+
+    /// #1781 R5 Seat A F5: RR baseline is keyed on `video_ssrc` only, so a `remote_ssrc`
+    /// flip in GStreamer 1.28 does not cost an advance or block clearing the deadline.
+    #[test]
+    fn remote_ssrc_flip_on_same_video_ssrc_counts_as_advance() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(100)),
+            t0,
+        );
+        let t_fail = t0 + Duration::from_secs(5);
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Failed, false, Some(100)),
+            t_fail,
+        );
+        assert_eq!(own.deadline, Some(t_fail));
+
+        // Same outbound video_ssrc, flipped remote_ssrc, advancing counter -> counts as
+        // an advance and clears the deadline.
+        let flipped_remote = VideoReading {
+            ice: WebRTCICEConnectionState::Completed,
+            connected: true,
+            video_kept: true,
+            sending: true,
+            stats: Some(VideoStatsReading {
+                rr: Some(VideoRrSample {
+                    video_ssrc: 0x1111_2222,
+                    remote_ssrc: 0x9999_8888,
+                    packets_received: Some(200),
+                    ext_highest_seq: None,
+                    rr_timestamp: None,
+                }),
+                selected_pair: Some(sample_pair()),
+                configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+            }),
+        };
+        own.observe_video_poll(1, &flipped_remote, t_fail + Duration::from_secs(2));
+        assert_eq!(
+            own.deadline, None,
+            "remote_ssrc flip with advancing counter on same video_ssrc must clear the deadline"
+        );
+    }
+
+    /// #1781 R5 Seat A F3: M2 re-arms only when the host is sending video and video_kept is
+    /// true. When `sending=false` or `video_kept=false` with frozen RR, no deadline arms.
+    #[test]
+    fn m2_does_not_arm_when_host_is_not_sending_or_video_not_kept() {
+        for (sending, video_kept) in [(false, true), (true, false)] {
+            let t0 = Instant::now();
+            let mut own = Owned::default();
+            own.set_video_transport(1);
+            assert!(own.webrtc_applied(1, 0));
+
+            // Establish class (a) reporting transport with initial RR.
+            own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Completed, true, Some(100)),
+                t0,
+            );
+            assert_eq!(own.deadline, None);
+
+            // Frozen RR well past the 30 s floor while not sending (or video not kept).
+            let paused = VideoReading {
+                ice: WebRTCICEConnectionState::Completed,
+                connected: true,
+                video_kept,
+                sending,
+                stats: Some(VideoStatsReading {
+                    rr: Some(VideoRrSample {
+                        video_ssrc: 0x1111_2222,
+                        remote_ssrc: 0x3333_4444,
+                        packets_received: Some(100),
+                        ext_highest_seq: None,
+                        rr_timestamp: None,
+                    }),
+                    selected_pair: Some(sample_pair()),
+                    configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                }),
+            };
+            let out = own.observe_video_poll(1, &paused, t0 + Duration::from_secs(60));
+            assert!(
+                !out.log_media_evidence_lost,
+                "sending={sending} video_kept={video_kept}: must not log evidence lost"
+            );
+            assert_eq!(
+                own.deadline, None,
+                "sending={sending} video_kept={video_kept}: M2 must not arm when not sending video"
+            );
+        }
+    }
+
+    /// #1781 R5 S3a: a second ICE failure while the deadline is already armed logs no
+    /// second `idle-deadline-started` and does not move the deadline.
+    #[test]
+    fn second_ice_failure_while_armed_logs_no_second_started_and_keeps_deadline() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        let lines = crate::test_log::logged(|| {
+            // First ICE failure on transport 1 arms deadline at t0.
+            own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Failed, false, None),
+                t0,
+            );
+            assert_eq!(own.deadline, Some(t0));
+
+            // Rebuild onto transport 2 (resets video_ice.failed = false); transport 2 then
+            // hits a second ICE failure edge while the deadline is still armed.
+            own.retire_video_transport(1);
+            own.set_video_transport(2);
+            own.new_transport();
+            assert!(own.webrtc_applied(2, 0));
+            let t_fail2 = t0 + Duration::from_secs(15);
+            assert!(own.record_ice_failed(PcId::Video, 2, t_fail2));
+            let out = own.observe_video_poll(
+                2,
+                &video_reading(WebRTCICEConnectionState::Failed, false, None),
+                t_fail2,
+            );
+            assert!(out.log_ice_failed);
+            assert_eq!(
+                own.deadline,
+                Some(t0),
+                "second ICE failure must not move the running deadline"
+            );
+        });
+
+        let started: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("idle-deadline-started"))
+            .collect();
+        assert_eq!(
+            started.len(),
+            1,
+            "second ICE failure while armed must not log a second idle-deadline-started: {started:?}"
+        );
+    }
+
+    /// #1781 R5 Item 10: `idle-evidence-rule` logs once per transport (`rule=legacy` on a
+    /// non-reporting transport, promoting one-way to `rule=rr` when the first RR arrives).
+    #[test]
+    fn evidence_rule_logs_once_per_transport_and_promotes_one_way() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        let lines = crate::test_log::logged(|| {
+            // Transport 1 reports RR immediately -> class (a), logs rule=rr once.
+            own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Completed, true, Some(100)),
+                t0,
+            );
+            own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Completed, true, Some(120)),
+                t0 + Duration::from_secs(5),
+            );
+
+            // Switch to transport 2 (no RR yet) -> class (b), logs rule=legacy once.
+            own.retire_video_transport(1);
+            own.set_video_transport(2);
+            own.new_transport();
+            assert!(own.webrtc_applied(2, 0));
+            own.observe_video_poll(
+                2,
+                &video_reading(WebRTCICEConnectionState::Completed, true, None),
+                t0 + Duration::from_secs(10),
+            );
+            own.observe_video_poll(
+                2,
+                &video_reading(WebRTCICEConnectionState::Completed, true, None),
+                t0 + Duration::from_secs(12),
+            );
+            // First RR on transport 2 promotes it one-way to class (a) (rule=rr once).
+            own.observe_video_poll(
+                2,
+                &video_reading(WebRTCICEConnectionState::Completed, true, Some(50)),
+                t0 + Duration::from_secs(14),
+            );
+            own.observe_video_poll(
+                2,
+                &video_reading(WebRTCICEConnectionState::Completed, true, Some(60)),
+                t0 + Duration::from_secs(16),
+            );
+            // Subsequent poll without RR never downgrades back to legacy.
+            own.observe_video_poll(
+                2,
+                &video_reading(WebRTCICEConnectionState::Completed, true, None),
+                t0 + Duration::from_secs(18),
+            );
+        });
+
+        let rule_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("idle-evidence-rule"))
+            .collect();
+        let has_rule = |l: &&String, rule: &str| {
+            l.contains(&format!("rule={rule}")) || l.contains(&format!("rule=\"{rule}\""))
+        };
+        let t1_rr = rule_lines
+            .iter()
+            .filter(|l| l.contains("transport=1") && has_rule(l, "rr"))
+            .count();
+        let t2_legacy = rule_lines
+            .iter()
+            .filter(|l| l.contains("transport=2") && has_rule(l, "legacy"))
+            .count();
+        let t2_rr = rule_lines
+            .iter()
+            .filter(|l| l.contains("transport=2") && has_rule(l, "rr"))
+            .count();
+        assert_eq!(t1_rr, 1, "transport 1 logs rule=rr once: {rule_lines:?}");
+        assert_eq!(
+            t2_legacy, 1,
+            "transport 2 logs rule=legacy once before first RR: {rule_lines:?}"
+        );
+        assert_eq!(
+            t2_rr, 1,
+            "transport 2 logs rule=rr once on promotion: {rule_lines:?}"
         );
     }
 
@@ -1137,6 +1558,30 @@ mod tests {
         assert_eq!(started.len(), 3, "started lines: {started:?}");
         assert!(
             started[0].contains("cause=ice_failed") || started[0].contains("cause=\"ice_failed\"")
+        );
+        assert!(
+            started[0].contains("detected_at="),
+            "started line must carry RFC 3339 UTC detected_at: {}",
+            started[0]
+        );
+        assert!(
+            started[0].contains("last_evidence_at=none"),
+            "started line without prior evidence must carry last_evidence_at=none: {}",
+            started[0]
+        );
+        // Extract and parse the RFC 3339 UTC timestamp from `detected_at=...`.
+        let det_tok = started[0]
+            .split("detected_at=")
+            .nth(1)
+            .and_then(|s| {
+                s.split(|c: char| c.is_whitespace() || c == ',' || c == ')')
+                    .next()
+            })
+            .expect("detected_at token");
+        assert!(
+            det_tok.ends_with('Z') && OffsetDateTime::parse(det_tok, &Rfc3339).is_ok(),
+            "detected_at must be RFC 3339 UTC, got {det_tok:?} in {}",
+            started[0]
         );
         assert!(started[0].contains("192.0.2.10:50000"));
         assert!(started[0].contains("198.51.100.7:41234"));

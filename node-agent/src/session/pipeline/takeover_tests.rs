@@ -4218,6 +4218,348 @@ fn live_video_stats_reads_advancing_rr_and_selected_pair() {
     );
 }
 
+/// Drop outgoing RTCP packets on the peer's video `rtpsession` `send_rtcp_src` pad(s) while
+/// keeping ICE connectivity checks and video RTP untouched.
+fn drop_peer_video_rtcp(peer: &Peer) -> usize {
+    let mut hooked = 0;
+    if let Some(rtpbin) = peer
+        .video
+        .webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    {
+        let mut iter = rtpbin.iterate_elements();
+        while let Ok(Some(elem)) = iter.next() {
+            if elem.factory().is_some_and(|f| f.name() == "rtpsession") {
+                for pad in elem.src_pads() {
+                    if pad.name().starts_with("send_rtcp_src") {
+                        pad.add_probe(
+                            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                            |_pad, _info| gst::PadProbeReturn::Drop,
+                        );
+                        hooked += 1;
+                    }
+                }
+            }
+        }
+    }
+    hooked
+}
+
+/// #1781 R5 Item 10 live test 1: an UNTUNED GStreamer `webrtcbin` peer sends no RTCP
+/// receiver reports on this harness's stream (class (b) non-reporting transport). Playing
+/// for 5 minutes starts no idle deadline and never reaps the session; logs
+/// `idle-evidence-rule` `rule=legacy` once.
+#[test]
+fn live_untuned_peer_plays_5_min_without_starting_deadline() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-untuned-5min");
+    let mut a = first_attach(&mut host);
+
+    // Confirm the untuned peer really produces no video RR on the live webrtcbin.
+    pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
+    let initial = super::read_video_stats(&host.transports.video.webrtc)
+        .expect("connected live webrtcbin must yield readable get-stats");
+    assert_eq!(
+        initial.rr, None,
+        "untuned GStreamer peer is expected to produce no video RR block on the harness stream"
+    );
+
+    let rtp_before = rtp(&a.video);
+    let t0 = Instant::now();
+    let idle_window = Duration::from_secs(120);
+    let mut reaped = None;
+    let lines = crate::test_log::logged(|| {
+        // Drive 5 minutes (300 s) of runner reap ticks using real live webrtcbin readings,
+        // refreshing live stats every 30 s of simulated time while pumping real media.
+        let mut readings = host.transports.readings(t0);
+        for secs in 0..=300u64 {
+            let now = t0 + Duration::from_secs(secs);
+            if secs > 0 && secs.is_multiple_of(60) {
+                pump(&mut host, &mut a, Duration::from_millis(250), |_, _| false);
+                readings = host.transports.readings(now);
+                assert_eq!(
+                    readings.0.stats.as_ref().and_then(|s| s.rr.as_ref()),
+                    None,
+                    "untuned peer stayed non-reporting at +{secs}s"
+                );
+            }
+            if let Some(reason) = host.transports.apply_reap_tick(
+                &readings,
+                now,
+                Duration::from_secs(secs),
+                idle_window,
+            ) {
+                reaped = Some((secs, reason));
+                break;
+            }
+            assert_eq!(
+                host.transports.failure_since(),
+                None,
+                "untuned peer must not start an idle deadline at +{secs}s"
+            );
+        }
+    });
+
+    assert_eq!(reaped, None, "untuned peer must never be reaped over 5 min");
+    assert!(
+        rtp(&a.video) > rtp_before + 20,
+        "untuned peer must keep receiving live video"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("idle-deadline-started")),
+        "untuned peer must start zero deadlines over 5 min: {lines:?}"
+    );
+    let legacy_rules = lines
+        .iter()
+        .filter(|l| {
+            l.contains("idle-evidence-rule")
+                && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+        })
+        .count();
+    assert_eq!(
+        legacy_rules, 1,
+        "idle-evidence-rule rule=legacy must log once for the untuned transport: {lines:?}"
+    );
+}
+
+/// #1781 R5 Item 10 live test 2: an UNTUNED peer has a real ICE failure and a successful
+/// rebuild onto a new untuned peer — the deadline arms on the failure, clears once the
+/// rebuilt transport is routed (without waiting for an RR it will never send), and play
+/// continues.
+#[test]
+fn live_untuned_peer_recovers_from_ice_failure_via_rebuild() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-untuned-rebuild");
+    let a = first_attach(&mut host);
+    host.transports.note_failures();
+    assert_eq!(host.transports.failure_since(), None);
+
+    // Drop peer A and wait for real webrtcbin ICE Failed.
+    a.stop();
+    assert!(video_ice_fails(&host), "host video ICE never failed");
+
+    let mut cleared_lines = Vec::new();
+    let lines = crate::test_log::logged(|| {
+        host.transports.note_failures();
+        assert!(
+            host.transports.failure_since().is_some(),
+            "ICE failure on untuned peer must arm the idle deadline"
+        );
+
+        // Rebuild onto a fresh untuned peer (another browser certificate triggers replace).
+        let mut b = attach_as(&mut host, Peer::another_browser());
+        let stats_b = super::read_video_stats(&host.transports.video.webrtc)
+            .expect("rebuilt webrtcbin must yield readable get-stats");
+        assert_eq!(
+            stats_b.rr, None,
+            "rebuilt untuned peer produces no video RR block"
+        );
+        // Advance past the 1 Hz stats cache so the poll reads fresh stats on transport B.
+        let now = Instant::now() + Duration::from_secs(2);
+        let readings = host.transports.readings(now);
+        let reaped = host.transports.apply_reap_tick(
+            &readings,
+            now,
+            Duration::from_secs(2),
+            Duration::from_secs(120),
+        );
+        assert_eq!(reaped, None);
+        assert_eq!(
+            host.transports.failure_since(),
+            None,
+            "rebuilt untuned transport (class b) must clear the deadline"
+        );
+        assert!(
+            receives_media(&mut host, &mut b),
+            "rebuilt untuned peer must continue playing: {}",
+            describe(&b)
+        );
+        b.stop();
+    });
+    cleared_lines.extend(
+        lines
+            .iter()
+            .filter(|l| l.contains("idle-deadline-cleared"))
+            .cloned(),
+    );
+    assert_eq!(
+        cleared_lines.len(),
+        1,
+        "expected one idle-deadline-cleared line on rebuild recovery: {lines:?}"
+    );
+}
+
+/// #1781 R5 Item 10 live test 3 + Item 11: a TUNED peer reports advancing video RRs (moves
+/// to class (a), `rule=rr`), then its outgoing RTCP is blocked while ICE stays Connected —
+/// M2 detects the loss after the 30 s floor and reaps 120 s after detection.
+#[test]
+fn live_tuned_peer_stops_reporting_and_is_reaped_after_detection_plus_window() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-tuned-stop-rr");
+    let mut a = Peer::new();
+    if let Some(rtpbin) = a
+        .video
+        .webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    {
+        rtpbin.connect_element_added(|_, element| {
+            if element.factory().is_some_and(|f| f.name() == "rtpsession") {
+                element.set_property("bandwidth", 2_000_000.0f64);
+                element.set_property("rtcp-min-interval", 500_000_000u64);
+            }
+        });
+    }
+    assert!(
+        pump(&mut host, &mut a, Duration::from_secs(20), |_, p| {
+            streaming(p)
+        }),
+        "tuned peer never streamed: {}",
+        describe(&a)
+    );
+
+    // Wait for two advancing real RRs observed through SessionTransports so the transport
+    // moves permanently to class (a) (`rule=rr`) with a measured ~1 s RR cadence.
+    let mut clock = Instant::now();
+    let mut last_rr_sample = None;
+    let mut advances = 0usize;
+    let idle_window = Duration::from_secs(120);
+    let mut reaped: Option<(u64, &'static str)> = None;
+    let mut detected_sec: Option<u64> = None;
+
+    let lines = crate::test_log::logged(|| {
+        let rr_deadline = Instant::now() + Duration::from_secs(15);
+        while advances < 2 && Instant::now() < rr_deadline {
+            pump(&mut host, &mut a, Duration::from_millis(200), |_, _| false);
+            clock += Duration::from_secs(1);
+            let readings = host.transports.readings(clock);
+            let rr_now = readings.0.stats.as_ref().and_then(|s| s.rr.clone());
+            let _ = host.transports.apply_reap_tick(
+                &readings,
+                clock,
+                Duration::from_secs(10),
+                idle_window,
+            );
+            if let Some(rr) = rr_now {
+                let advanced = match last_rr_sample.as_ref() {
+                    None => rr.has_initial_evidence(),
+                    Some(prev) => rr.advanced_from(prev),
+                };
+                if advanced {
+                    last_rr_sample = Some(rr);
+                    advances += 1;
+                }
+            }
+        }
+        assert!(
+            advances >= 2,
+            "tuned live peer never produced two advancing RRs (got {advances})"
+        );
+        assert_eq!(host.transports.failure_since(), None);
+
+        // Now drop all outgoing RTCP from the peer while keeping ICE + RTP alive.
+        assert!(
+            drop_peer_video_rtcp(&a) > 0,
+            "peer rtpsession send_rtcp_src pad must exist"
+        );
+        pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
+
+        // Take a fresh live reading: ICE must still be connected and RR frozen.
+        clock += Duration::from_secs(1);
+        let frozen_readings = host.transports.readings(clock);
+        assert!(
+            crate::session::owner::ice_is_connected(frozen_readings.0.ice),
+            "ICE must remain connected when only RTCP is dropped, got {:?}",
+            frozen_readings.0.ice
+        );
+        let baseline_rr = last_rr_sample.as_ref().unwrap();
+        let after_drop_rr = frozen_readings
+            .0
+            .stats
+            .as_ref()
+            .and_then(|s| s.rr.as_ref())
+            .expect("remote-inbound-rtp entry remains present with frozen counters");
+        // One in-flight RR may have landed before the drop probe settled; feed it once so
+        // `last_rr` matches the exact frozen counter.
+        if after_drop_rr.advanced_from(baseline_rr) {
+            let _ = host.transports.apply_reap_tick(
+                &frozen_readings,
+                clock,
+                Duration::from_secs(12),
+                idle_window,
+            );
+        }
+        // Confirm a second live read 1.5 s later shows zero further advance.
+        pump(&mut host, &mut a, Duration::from_millis(1500), |_, _| false);
+        clock += Duration::from_secs(1);
+        let still_frozen = host.transports.readings(clock);
+        assert!(
+            !still_frozen
+                .0
+                .stats
+                .as_ref()
+                .and_then(|s| s.rr.as_ref())
+                .is_some_and(|rr| rr.advanced_from(after_drop_rr)),
+            "RR must be frozen once peer RTCP is dropped"
+        );
+
+        // Step the real runner reap tick forward 1 s at a time using the frozen live reading.
+        let t_drop = clock;
+        for secs in 1..=240u64 {
+            let now = t_drop + Duration::from_secs(secs);
+            if let Some(reason) = host.transports.apply_reap_tick(
+                &still_frozen,
+                now,
+                Duration::from_secs(15 + secs),
+                idle_window,
+            ) {
+                reaped = Some((secs, reason));
+                break;
+            }
+            if detected_sec.is_none() && host.transports.failure_since().is_some() {
+                detected_sec = Some(secs);
+            }
+        }
+    });
+
+    let det = detected_sec.expect("M2 must arm the deadline once evidence window elapses");
+    let floor = crate::session::owner::VIDEO_RR_EVIDENCE_FLOOR.as_secs();
+    assert!(
+        det >= floor - 2 && det <= floor + 2,
+        "detection must fire after the ~{floor}s evidence floor, fired at +{det}s"
+    );
+    assert_eq!(
+        reaped,
+        Some((det + 120, "idle: transport lost")),
+        "tuned peer whose reports stop must be reaped 120 s after detection (+{det}s)"
+    );
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("idle-evidence-rule") && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+        }),
+        "tuned peer must log idle-evidence-rule rule=rr: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("transport-video-evidence-lost")),
+        "expected transport-video-evidence-lost warning: {lines:?}"
+    );
+    a.stop();
+}
+
 /// #1781 finding 2: a `hello` and the grace's expiry are ordered under the owner lock. One
 /// accepted before the runner checks the expiry ends the grace; one after it decided is
 /// refused.
