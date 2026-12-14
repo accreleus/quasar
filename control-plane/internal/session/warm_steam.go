@@ -1114,9 +1114,13 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	//
 	// Residual risk (wrong size only): if the control plane restarts between a
 	// failed proof apply and the adopter's first report, and the adopter then
-	// runs and exits held within one agent round trip (before the immediate
-	// session_stop{k} returns k's proof), endHeldPlay reparks at the adopted
-	// runtime's size. The agent's fits check then refuses to adopt the smaller
+	// runs and exits held before k's proof is applied again, endHeldPlay reparks
+	// at the adopted runtime's size. With a managed-home claim the window is one
+	// agent round trip (the immediate session_stop{k}). Without one (a Steam app
+	// with managed_home = false) no immediate stop is sent and the window lasts
+	// until the next agent register (#1794). Reports the agent queued during a
+	// control-plane outage can also reach endHeldPlay before the register scan's
+	// stop is answered (#1794). The agent's fits check then refuses to adopt the smaller
 	// warm runtime, tears it down, and builds the park fresh at k's size — one
 	// cold Steam start at the wrong display size (or, if k was no larger than p,
 	// a park row that understates what p was built at). Neither two runtimes on
