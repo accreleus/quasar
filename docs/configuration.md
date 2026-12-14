@@ -599,7 +599,9 @@ What this means in practice:
   CUDA-built; the one library it lacks, `libnvrtc`, is provisioned by
   `node-agent/src/cuda_runtime.rs` into the driver volume (see `QUASAR_CUDA_RUNTIME`).
   Without it the `cuda*` elements are absent, the NVENC fallback is unavailable, and
-  Vulkan encode is unaffected.
+  Vulkan encode is unaffected, except on driver 620.70.06, where the default is
+  NVENC (#1783): there NVRTC is required, and a host that cannot fetch it fails its
+  media probe.
 - **H.264 is the floor and cannot be removed.** Disabling it on a host with no
   vendor H.264 encoder logs an error and keeps `vulkanh264enc`.
 - **Opting back into NVENC** is `QUASAR_ENCODER=nvenc` in `deploy/.env`, or an admin
