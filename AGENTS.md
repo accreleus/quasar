@@ -167,6 +167,9 @@ This section is WHEN.
   `WINDOW=impaired` for an impairment experiment, `BASE=<sha>` to pick the base).
   Exit 3 (regressed) blocks landing until each regressed metric is explained or
   fixed. Exit 4 (nothing comparable) is not a pass: say so in the summary.
+  Exit 6 (not like for like) is not a verdict either: a paired base and head run
+  differ in the transport asked, a fallback part-way or the clear method. Re-run the
+  unlike side the same way, or pass `BASE=<sha>`.
 - **Every harness run carries `--repo accreleus/quasar --commit <sha>`**, the sha
   the host actually ran. `bench_submit.py` and everything built on it (`bench-run`,
   `bench-suite`, `bench-retro`, the nightly job) send both; a run without them is
@@ -216,7 +219,7 @@ there for exactly this, and a filter that changes neither did not apply.
 
 | Target | Script | What it does |
 |---|---|---|
-| `bench-check` / `bench-status` | `scripts/dx/bench_check.sh` | `bench-check` runs `qbench check --repo accreleus/quasar` from the repo root (`BASE=<sha>`, `WINDOW=<phase>`, extra flags via `ARGS`) and passes its exit code through: 0 clean, 3 regressed, 4 nothing comparable (**not a pass**; the message says so), 5 key missing/rejected (run `qbench doctor`), 1 error. `make` itself exits 2 on any of the non-zero codes; the `RESULT` line's `result=` / `rc=` say which. `bench-status` is `qbench sprint status` with `SPRINT=<slug>`, else the repo's recent sprint reports plus every commit report at `changes_requested`. Both are read-only. The CLI is an installed `qbench` (`command -v qbench`), else the vendored `scripts/dx/vendor/qbench`. |
+| `bench-check` / `bench-status` | `scripts/dx/bench_check.sh` | `bench-check` runs `qbench check --repo accreleus/quasar` from the repo root (`BASE=<sha>`, `WINDOW=<phase>`, extra flags via `ARGS`) and passes its exit code through: 0 clean, 3 regressed, 4 nothing comparable (**not a pass**; the message says so), 5 key missing/rejected (run `qbench doctor`), 1 error. It reads the check once as JSON and prints it through `scripts/dx/bench_pairs.py`; on a 0 or 3 it exits 6 (not like for like, **not a verdict**) when a paired base and head run differ in transport asked, fallback part-way or clear method, naming both runs and the fact. `make` itself exits 2 on any of the non-zero codes; the `RESULT` line's `result=` / `rc=` say which. `bench-status` is `qbench sprint status` with `SPRINT=<slug>`, else the repo's recent sprint reports plus every commit report at `changes_requested`. Both are read-only. The CLI is an installed `qbench` (`command -v qbench`), else the vendored `scripts/dx/vendor/qbench`. |
 | `bench-submit` | `scripts/dx/bench_submit.py` | posts ONE soak/observe run directory (the shape `session_soak.sh` writes) as a quasar-bench run: samples from `metrics.jsonl`, events from `trace.json` + `marks.jsonl` + `steps.jsonl` + `harness.mark` phase boundaries, artifacts, `summary.json` as the run summary, and `conditions` (`--conditions FILE`, default `<DIR>/conditions.json`). Tags are derived from `session.json` + the worktree's git shas and overridden by `--tag k=v`. The run is created with `repo` (`--repo`, default `accreleus/quasar`) and `commit` (`--commit`, else the `git_quasar` tag, else HEAD; the full sha when this checkout knows it), the same body `qbench run new` posts, so `qbench check` can find it. **Idempotent** — a deterministic first-class `external_id` makes the service upsert onto the same run (200) instead of creating a second (201). **Exit 3** = posted but MISLABELLED (see mismatches below). |
 | `bench-run` | `scripts/dx/bench_run.sh` | ONE live iteration (`--commit <sha>` = the commit the HOST runs, when it is not this worktree's HEAD): self-launch a session at a **pinned** `--profile` with the headless peer attached, observe for `--secs` (optionally under `--netem <level>`, which delegates to `abr_ladder_netem.sh`), optionally pull app-side files out of the managed home, then submit. Captures the host's `effective` settings **at launch** into `<out>/conditions.json`. Stops its own session on every exit path. |
 | `bench-suite` | `scripts/dx/bench_suite.sh` | the matrix: profiles × abr_mode × ladder × netem × `--iterations`, one run per cell. PATCHes the host's ABR settings per cell and **restores the original overrides on every exit path** (snapshot kept at `<out>/host-settings-before.json`). Tags each cell's INTENT so the mismatch check is not vacuous. Resumable via a state file; `--only` filters cells; `--baseline` pins each ok cell as its scenario's baseline afterwards (default OFF); `--dry-run` prints the plan. |
@@ -321,7 +324,8 @@ Landing a branch into `develop`, in order:
 1. The verification level above is green, and `CHANGELOG.md` `## Unreleased` has its line.
 2. **Streaming-path change:** runs for the branch head are posted, then `make bench-check`.
    Exit 0: quote the verdict. Exit 3: stop, explain or fix each regressed metric. Exit 4:
-   you may land, but the summary says "qbench check: nothing comparable".
+   you may land, but the summary says "qbench check: nothing comparable". Exit 6: no verdict;
+   re-run the unlike side the same way (or pick `BASE=`) and check again.
 3. Merge into `develop` and push.
 4. Close out: publish or update the report — `make report-publish` for this landing, or
    `qbench sprint put` at sprint end — and cite it by report path in the issue.

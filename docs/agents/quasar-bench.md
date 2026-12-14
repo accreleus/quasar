@@ -34,7 +34,9 @@ code 5, ask Michael for a key.
 
 - **Did my change regress anything?** Run `qbench check` in the Quasar
   checkout (add `--window impaired` for impairment experiments). Exit 0 means
-  clean, 3 regressed, 4 nothing comparable (not a pass). For each regressed
+  clean, 3 regressed, 4 nothing comparable (not a pass). `make bench-check`
+  adds 6: a paired base and head run differ in transport asked, fallback
+  part-way or clear method, so there is no verdict. For each regressed
   scenario, read `qbench runs summary RUN` for validity and intended-vs-actual
   mismatches before you blame the code.
 - **Sprint report:** write the `sections` JSON (goals, changes, decisions,
