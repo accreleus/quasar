@@ -766,7 +766,9 @@ and `medians` of the deciding metrics. `null` is never `0`.
   `window=impaired`.
 - **Posting.** `marks.jsonl` is allowed on `stream-shaped` only, and required there: one `impair`,
   then one later `clear`, both with the scenario's `shape`, in whole milliseconds. A
-  `stream-shaped` run with no measured `clock_offset_ms` is not posted.
+  `stream-shaped` run with no measured `clock_offset_ms` is not posted. A `stream-shaped` scenario
+  whose manifest lacks `shaped_rows: 2` came from an older runner: `e2e-collect` and `e2e-post`
+  refuse it, before any request or file change, and say to re-run it with the current runner.
 
 ### The pack for a remote tester
 
@@ -820,7 +822,7 @@ A directory, zipped when it is handed between machines.
 
 | file | holds |
 |---|---|
-| `manifest.json` | `format: 1`, `suite_run_id`, the `plan` as run, `started_at_ms` and `ended_at_ms`, the runner's commit (`runner.dirty: true` when tracked files differ from it), which `halves` are present (`client`, `host`), the scenario directories in order, `not_recorded` (each fact with why), what was `redacted` |
+| `manifest.json` | `format: 1`, `suite_run_id`, the `plan` as run, `started_at_ms` and `ended_at_ms`, the runner's commit (`runner.dirty: true` when tracked files differ from it), which `halves` are present (`client`, `host`), the scenario directories in order, `shaped_rows` (`2` from a runner whose stream-shaped rows post in phase), `not_recorded` (each fact with why), what was `redacted` |
 | `client.json` | the test client: `kind` (`web` or `native`), browser, operating system, CPU, GPU adapter, displays, decode support per codec, power source |
 | `builds.json` | `components`: the exact build of each part (control plane, node agent, web client, app image, reference app, GPU driver, ...). A part that cannot say is `null` and `unknown` gives the reason |
 | `network.json` | `path` facts, and `shaping` (`null` when none was applied) |

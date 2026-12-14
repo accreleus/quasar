@@ -15,7 +15,7 @@ export const FORMAT = 1;
 // manifest.json's shaped_rows: a marked (stream-shaped) run's metrics.jsonl holds only rows inside the phase the scenario judged
 // them in (#1286). A runner before it wrote every raw /stats poll, which the collector's in-phase copies would count twice.
 export const SHAPED_ROWS = 2;
-export const OLD_SHAPED_RUNNER = `it was recorded by a runner from before #1286's in-phase posting (manifest.json has no shaped_rows ${SHAPED_ROWS}), so its raw /stats polls would be counted twice; re-run the scenario with the current runner`;
+export const OLD_SHAPED_RUNNER = `it was recorded by a runner that does not write shaped_rows ${SHAPED_ROWS} to manifest.json, and an older runner's raw /stats polls would be counted twice; re-run the scenario with the current runner`;
 export const STATUSES = ["pass", "fail", "error", "skipped"];
 // What quasar-bench accepts as a sample source; a scenario directory is posted as it is.
 export const SOURCES = ["agent", "browser", "app", "netem", "harness"];

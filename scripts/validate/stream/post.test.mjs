@@ -843,7 +843,7 @@ test("DRY_RUN=1 with a bench address and no key fails", (t) => {
   assert.match(r.stderr, /no API key/);
 });
 
-test("a stream-shaped run from a runner before #1286's in-phase posting is refused with what to do; the current runner's is posted", () => {
+test("a stream-shaped run from a runner without shaped_rows 2 is refused with what to do; the current runner's is posted", () => {
   const dir = shapedBundle();
   edit(dir, "manifest.json", ({ shaped_rows, ...m }) => m); // what the runner before 556c62bfc wrote
   const rec = recorder();
