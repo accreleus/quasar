@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { validateBundle } from "./bundle.mjs";
+import { OLD_SHAPED_RUNNER, validateBundle } from "./bundle.mjs";
 import { EXIT, collect, main, redact } from "./collect.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1571,4 +1571,30 @@ test("A23 a failure code is never copied, whatever it looks like: the row says o
   const none = clientBundle();
   await run(none, world({ start: null, rowExtra: { state: "failed" } }));
   assert.equal(readJson(none, `${SC}/session.json`).has_failure_code, false);
+});
+
+test("#1286 a marked scenario from a runner before in-phase posting is refused before any request, with what to do; the current runner's is collected", async () => {
+  const windows = { pre: { from_ms: 1786940000000, to_ms: 1786940020000 }, impaired: { from_ms: 1786940020000, to_ms: 1786940040000 }, post: { from_ms: 1786940040000, to_ms: 1786940094500 } };
+  const shaped = (current) => {
+    const dir = clientBundle();
+    fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
+    edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000, windows }));
+    if (!current) edit(dir, "manifest.json", ({ shaped_rows, ...m }) => m); // what the runner before 556c62bfc wrote
+    return dir;
+  };
+  const old = shaped(false);
+  const before = read(old, `${SC}/metrics.jsonl`);
+  const r = await run(old);
+  assert.equal(r.refusedBefore, true);
+  assert.deepEqual(r.problems, [`${SC}: ${OLD_SHAPED_RUNNER}`]);
+  assert.match(r.problems[0], /re-run the scenario with the current runner/);
+  assert.equal(r.f.calls.length, 0, "nothing was requested");
+  assert.equal(read(old, `${SC}/metrics.jsonl`), before, "its raw polls are not merged with in-phase copies (they would be counted twice)");
+
+  const cur = await run(shaped(true));
+  assert.equal(cur.complete, true, cur.problems.join("; "));
+  // An unmarked scenario from the older runner is unaffected.
+  const plain = clientBundle();
+  edit(plain, "manifest.json", ({ shaped_rows, ...m }) => m);
+  assert.equal((await run(plain)).complete, true);
 });

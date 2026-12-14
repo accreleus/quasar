@@ -20,7 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateBundle } from "./bundle.mjs";
+import { OLD_SHAPED_RUNNER, SHAPED_ROWS, validateBundle } from "./bundle.mjs";
 import { EFFECTIVE_UNKNOWN, SHAPES } from "./collect.mjs";
 import { isShapeLevel } from "./scenarios/stream-shaped.mjs";
 
@@ -223,7 +223,7 @@ const NEGOTIATED_SHAPES = new Map([
  * impair then one clear of the scenario's own `shape`, written by stream-shaped only and required
  * there). `metrics.jsonl` is the bundle validator's. Null when the directory may be posted.
  */
-function filesProblem(sdir, sc) {
+function filesProblem(sdir, sc, manifest) {
   const present = (f) => fs.existsSync(path.join(sdir, f));
   if (present("trace.json")) {
     const trace = readJson(path.join(sdir, "trace.json"));
@@ -262,6 +262,7 @@ function filesProblem(sdir, sc) {
   if (shaped && !(typeof sc.clock_offset_ms === "number" && Number.isFinite(sc.clock_offset_ms))) {
     return "a stream-shaped run has no measured clock_offset_ms (its host rows cannot be put on the marks' clock)";
   }
+  if (present("marks.jsonl") && manifest.shaped_rows !== SHAPED_ROWS) return OLD_SHAPED_RUNNER;
   if (!present("marks.jsonl")) {
     if (shaped) return "a stream-shaped run has no marks.jsonl (its shaping edges)";
   } else {
@@ -406,7 +407,7 @@ export function postBundle(
       } else if (sc.scenario.startsWith("-")) {
         problem = "its scenario name begins with '-' (bench_submit.py would read it as an option)";
       } else {
-        problem = sessionProblem(path.join(dir, name, "session.json"), sc) ?? filesProblem(path.join(dir, name), sc) ?? foreignFileProblem(path.join(dir, name));
+        problem = sessionProblem(path.join(dir, name, "session.json"), sc) ?? filesProblem(path.join(dir, name), sc, manifest) ?? foreignFileProblem(path.join(dir, name));
       }
       // The name and its tags are the bundle's own words or nothing: a param in no shape refuses
       // the scenario (two cases that differ in it would otherwise share one name), and a name over

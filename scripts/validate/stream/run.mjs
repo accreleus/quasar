@@ -23,7 +23,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "../lib/args.mjs";
 import { attachEvidenceListeners } from "../lib/listeners.mjs";
-import { FORMAT, parseWebBuild, validateBundle } from "./bundle.mjs";
+import { FORMAT, parseWebBuild, SHAPED_ROWS, validateBundle } from "./bundle.mjs";
 import { declaredHooks, Hooks, LEDGER } from "./hooks.mjs";
 import { Recorder, ScenarioRecorder } from "./record.mjs";
 import { errorReason } from "./scenarios/stream-common.mjs";
@@ -450,6 +450,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     bundle.json("network.json", { path: { rtt_ms: null }, shaping, tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
     bundle.json("manifest.json", {
       format: FORMAT,
+      shaped_rows: SHAPED_ROWS,
       suite_run_id: suiteRunId,
       plan: { name: plan.name ?? "plan", scenarios: entries.map(({ id, scenario, params }) => ({ id, scenario: String(scenario), params })) },
       started_at_ms: startedAt,

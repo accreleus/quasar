@@ -24,7 +24,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SECRETS, SOURCES, isCredentialName, isEncoder, manifestKeys, validateBundle } from "./bundle.mjs";
+import { OLD_SHAPED_RUNNER, SECRETS, SHAPED_ROWS, SOURCES, isCredentialName, isEncoder, manifestKeys, validateBundle } from "./bundle.mjs";
 import { postedPolls } from "./scenarios/stream-shaped.mjs";
 
 export const EXIT = { ok: 0, invalid: 1, error: 2, incomplete: 3 };
@@ -768,6 +768,7 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
     // the host-clock rows move onto it by the measured offset (host = browser + clock_offset_ms), and
     // nothing after its measured hold end (windows.post.to_ms) is added back.
     const marked = fs.existsSync(path.join(scDir, "marks.jsonl"));
+    if (marked && manifest.shaped_rows !== SHAPED_ROWS) problems.push(`${name}: ${OLD_SHAPED_RUNNER}`);
     const clockShift = marked && num(scJson.clock_offset_ms) ? scJson.clock_offset_ms : 0;
     const holdEnd = marked && num(scJson.windows?.post?.to_ms) ? scJson.windows.post.to_ms : Infinity;
     // Its browser polls go through the scenario's own posting rule, so a raw copy never lands in another bench phase.

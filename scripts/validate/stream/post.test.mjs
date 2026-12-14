@@ -10,6 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { main, postBundle as post } from "./post.mjs";
+import { OLD_SHAPED_RUNNER } from "./bundle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../../..");
@@ -840,4 +841,20 @@ test("DRY_RUN=1 with a bench address and no key fails", (t) => {
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stdout, /RESULT status=failed target=e2e-post posted=0 skipped=0 failed=1 dry_run=1/);
   assert.match(r.stderr, /no API key/);
+});
+
+test("a stream-shaped run from a runner before #1286's in-phase posting is refused with what to do; the current runner's is posted", () => {
+  const dir = shapedBundle();
+  edit(dir, "manifest.json", ({ shaped_rows, ...m }) => m); // what the runner before 556c62bfc wrote
+  const rec = recorder();
+  const { out, said } = postCapturingStderr(dir, { host: HOST, spawn: rec.spawn });
+  assert.deepEqual([out.status, out.posted, out.failed, rec.calls.length], ["failed", 0, 1, 0], "its raw /stats polls would be posted beside the collector's in-phase copies");
+  assert.ok(said.includes(`${SC}: ${OLD_SHAPED_RUNNER}; nothing posted for it`), said);
+  assert.match(said, /re-run the scenario with the current runner/);
+  // An unshaped run from the same older runner is unaffected: it has no marks and nothing was moved.
+  const plain = bundle();
+  edit(plain, "manifest.json", ({ shaped_rows, ...m }) => m);
+  assert.equal(postBundle(plain, { host: HOST, spawn: recorder().spawn }).posted, 1);
+  // The current runner's shaped run is posted.
+  assert.equal(postBundle(shapedBundle(), { host: HOST, spawn: recorder().spawn }).posted, 1);
 });
