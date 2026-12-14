@@ -1112,19 +1112,20 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// set) so a declined adoption whose proof failed to apply cannot repark a
 	// smaller fresh build at the old runtime's size.
 	//
-	// Residual risk (wrong size only): if the control plane restarts between a
-	// failed proof apply and the adopter's first report, and the adopter then
-	// runs and exits held before k's proof is applied again, endHeldPlay reparks
-	// at the adopted runtime's size. With a managed-home claim the window is one
-	// agent round trip (the immediate session_stop{k}). Without one (a Steam app
-	// with managed_home = false) no immediate stop is sent and the window lasts
-	// until the next agent register (#1794). Reports the agent queued during a
-	// control-plane outage can also reach endHeldPlay before the register scan's
-	// stop is answered (#1794). The agent's fits check then refuses to adopt the smaller
-	// warm runtime, tears it down, and builds the park fresh at k's size — one
-	// cold Steam start at the wrong display size (or, if k was no larger than p,
-	// a park row that understates what p was built at). Neither two runtimes on
-	// one home nor an unheld home is reachable.
+	// Residual risk (wrong size only): if the control plane restarts after a
+	// failed proof apply and the adopter runs and exits held before k's proof is
+	// applied again, endHeldPlay reparks at k's size. Two narrow windows remain:
+	// (1) an adopter still pending/assigned at restart gets an immediate
+	// session_stop{k} on its first non-terminal report (with or without a managed
+	// home, #1794), bounding the window to one agent round trip; (2) the register
+	// scan runs alongside the read loop, so reports the agent queued during a
+	// control-plane outage can reach endHeldPlay before the register scan's
+	// session_stop{k} is answered (bounded to queued reports plus one agent round
+	// trip after reconnect, #1794 A2). The agent's fits check then refuses to
+	// adopt the smaller warm runtime, tears it down, and builds the park fresh at
+	// k's size — one cold Steam start at the wrong display size (or, if k was no
+	// larger than p, a park row that understates what p was built at). Neither
+	// two runtimes on one home nor an unheld home is reachable.
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin park: %w", err)

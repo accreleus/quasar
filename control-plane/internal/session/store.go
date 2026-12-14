@@ -732,21 +732,21 @@ func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to St
 }
 
 // transitionFromHost also records the agent's end_reason, first writer wins.
-// movedHoldFrom is the ended (or missing) adopted runtime session id whose
-// managed-home hold moved onto id in this committed transaction (empty when no
-// hold moved).
+// probeAdopted is the ended (or missing) adopted runtime session id to probe
+// with a one-shot session_stop after commit, fired on the adopter's first
+// non-terminal transition or when its managed-home hold moves (empty otherwise).
 func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string) (Session, string, error) {
 	var sess Session
-	var movedHoldFrom string
+	var probeAdopted string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		sess, movedHoldFrom, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
+		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
-			return sess, movedHoldFrom, err
+			return sess, probeAdopted, err
 		}
 	}
-	return sess, movedHoldFrom, err
+	return sess, probeAdopted, err
 }
 
 // rowGuard is the row state a caller decided a transition on, re-checked under
@@ -870,18 +870,22 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	// The agent reports under an adopting id only once the runtime is adopted
 	// or the old one has exited, so the hold moves here and not at the assign
 	// (control-api.md §Warm Steam). A terminal first report proves neither.
-	var movedHoldFrom string
+	// Key the immediate adopted-runtime stop on the adopter's first non-terminal
+	// transition (or a hold move) so apps without a managed home get the same
+	// one-shot stop without repeating on later reports (#1794).
+	var probeAdopted string
 	if reportHostID != "" && adopts != nil && !to.IsTerminal() {
 		tag, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id = $1::uuid
 			WHERE pending_home_session_id = $2::uuid AND host_id = $3::uuid`, id, *adopts, reportHostID)
 		if err != nil {
 			return Session{}, "", fmt.Errorf("move adopted home hold: %w", err)
 		}
-		if tag.RowsAffected() > 0 {
+		firstNonTerminal := (cur == StatePending || cur == StateAssigned) && to != cur && to != StateAssigned
+		if firstNonTerminal || tag.RowsAffected() > 0 {
 			var adoptedState State
 			err := tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id = $1::uuid`, *adopts).Scan(&adoptedState)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && adoptedState.IsTerminal()) {
-				movedHoldFrom = *adopts
+				probeAdopted = *adopts
 			} else if err != nil {
 				return Session{}, "", fmt.Errorf("check adopted session state: %w", err)
 			}
@@ -901,7 +905,7 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 		return Session{}, "", fmt.Errorf("commit: %w", err)
 	}
 	s.notifyWake(sess.ID)
-	return sess, movedHoldFrom, nil
+	return sess, probeAdopted, nil
 }
 
 func isExpectedSCTPTeardown(message string) bool {
