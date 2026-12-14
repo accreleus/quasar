@@ -591,9 +591,11 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       winEnd - shownAt >= MEDIA_SILENCE_MS &&
       document.visibilityState === "visible" &&
       ((severe && asks > 0) || (currentSevere && collapsed));
-    const cutoff = win - REORDER_WINDOW_S;
+    // Votes expire against the current window, not the replayed one: a late callback that drains
+    // several old windows must not fall back on evidence already older than REORDER_WINDOW_S.
+    const cutoff = Math.max(win, latenessWindow(now)) - REORDER_WINDOW_S;
     reorderDamage = reorderDamage.filter((d) => d.win > cutoff);
-    if (counts) {
+    if (counts && win > cutoff) {
       const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
       const detail = `${asks} kf${currentSevere && collapsed && height !== null ? ` ${height}p` : ""}`;
       reorderDamage.push({ win, note: `${late.samples} late p99 ${p99} ms ${detail}` });

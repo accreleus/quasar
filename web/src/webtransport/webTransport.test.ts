@@ -1785,6 +1785,79 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
+    it("a late callback that drains three old severe windows does not fall back on expired votes (#1446)", async () => {
+      vi.useFakeTimers();
+      let secondTick: () => void = () => {};
+      let feedbackTick: () => void = () => {};
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const s = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            ticker: (ms, onTick) => {
+              if (ms === 1_000) secondTick = onTick;
+              else if (ms === 50) feedbackTick = onTick;
+              return () => {};
+            },
+          }),
+      });
+      const from = { seq: 0, pkt: { n: 0 } };
+      const pushClean = (configId: number, keyframe: boolean) => {
+        const d = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe, data: bytes(10, from.seq) }, from.pkt);
+        from.seq++;
+        agent.last.datagrams(d);
+      };
+      const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        const delayed: Uint8Array[][] = [];
+        for (let k = 0; k < count; k++) {
+          const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          const d1 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
+          from.seq++;
+          delayed.push(d0);
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + k - performance.now()));
+          agent.last.datagrams(d1);
+        }
+        for (let k = 0; k < count; k++) {
+          await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs + lateMs + k - performance.now()));
+          agent.last.datagrams(delayed[k]);
+        }
+      };
+
+      s.rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      agent.last.control({ type: "pong", id: 1, tc: performance.now() - 20, ts: 0, tw: 0 });
+      for (let sec = 1; sec <= 6; sec++) {
+        pushClean(0, sec === 1);
+        await vi.advanceTimersByTimeAsync(sec * 1_000 - performance.now());
+        feedbackTick();
+        secondTick();
+      }
+      // Step to 540p (half launch height) at t = 6000 ms.
+      agent.last.control(helloAck(1, avcC(), 960, 540));
+      await vi.advanceTimersByTimeAsync(0);
+      pushClean(1, true);
+
+      // Three severe windows (6, 7, 8), each its own vote, but no callback runs until 21000 ms.
+      await pushLateBurst(1, 6_500, 35, 8);
+      await pushLateBurst(1, 7_500, 35, 8);
+      await pushLateBurst(1, 8_500, 35, 8);
+      // One delayed callback at 21000 ms drains windows 6..20. Votes 6..8 are older than the
+      // 10-window history counted from the current window (20), so they must not fall back.
+      // Pictures keep arriving (so no silence fallback), but no once-a-second callback runs.
+      for (let t = 9_500; t <= 21_000; t += 500) {
+        await vi.advanceTimersByTimeAsync(t - performance.now());
+        pushClean(1, false);
+      }
+      secondTick();
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
     it("delivers both observation and ping when a 1000 ms callback lands at 1100 ms and the next lands on time at 2000 ms (#1446)", async () => {
       vi.useFakeTimers();
       let secondTick: () => void = () => {};
