@@ -4219,8 +4219,32 @@ fn live_video_stats_reads_advancing_rr_and_selected_pair() {
 }
 
 /// Drop outgoing RTCP packets on the peer's video `rtpsession` `send_rtcp_src` pad(s) while
-/// keeping ICE connectivity checks and video RTP untouched.
+/// keeping ICE connectivity checks and video RTP untouched. Also hooks `rtpbin`
+/// `element-added` and `rtpsession` `pad-added` so calling this on a fresh `Peer::new()`
+/// before negotiation drops outgoing RTCP from the very first packet (#1781 R6 S3 / A4).
 fn drop_peer_video_rtcp(peer: &Peer) -> usize {
+    fn hook_rtpsession(elem: &gst::Element) -> usize {
+        let mut hooked = 0;
+        for pad in elem.src_pads() {
+            if pad.name().starts_with("send_rtcp_src") {
+                pad.add_probe(
+                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                    |_pad, _info| gst::PadProbeReturn::Drop,
+                );
+                hooked += 1;
+            }
+        }
+        elem.connect_pad_added(|_, pad| {
+            if pad.name().starts_with("send_rtcp_src") {
+                pad.add_probe(
+                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                    |_pad, _info| gst::PadProbeReturn::Drop,
+                );
+            }
+        });
+        hooked
+    }
+
     let mut hooked = 0;
     if let Some(rtpbin) = peer
         .video
@@ -4232,25 +4256,22 @@ fn drop_peer_video_rtcp(peer: &Peer) -> usize {
         let mut iter = rtpbin.iterate_elements();
         while let Ok(Some(elem)) = iter.next() {
             if elem.factory().is_some_and(|f| f.name() == "rtpsession") {
-                for pad in elem.src_pads() {
-                    if pad.name().starts_with("send_rtcp_src") {
-                        pad.add_probe(
-                            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-                            |_pad, _info| gst::PadProbeReturn::Drop,
-                        );
-                        hooked += 1;
-                    }
-                }
+                hooked += hook_rtpsession(&elem);
             }
         }
+        rtpbin.connect_element_added(|_, elem| {
+            if elem.factory().is_some_and(|f| f.name() == "rtpsession") {
+                let _ = hook_rtpsession(elem);
+            }
+        });
     }
     hooked
 }
 
-/// #1781 R5 Item 10 live test 1: an UNTUNED GStreamer `webrtcbin` peer sends no RTCP
-/// receiver reports on this harness's stream (class (b) non-reporting transport). Playing
-/// for 5 minutes starts no idle deadline and never reaps the session; logs
-/// `idle-evidence-rule` `rule=legacy` once.
+/// #1781 R5 Item 10 live test 1 / R6 S3 / A4: a non-reporting GStreamer `webrtcbin` peer
+/// (outgoing video RTCP dropped from the start via `drop_peer_video_rtcp`, class (b) by
+/// construction). Playing for 5 minutes starts no idle deadline and never reaps the session;
+/// logs `idle-evidence-rule` `rule=legacy` once.
 #[test]
 fn live_untuned_peer_plays_5_min_without_starting_deadline() {
     if !live_webrtc_available() {
@@ -4258,7 +4279,21 @@ fn live_untuned_peer_plays_5_min_without_starting_deadline() {
     }
     let _serial = serial();
     let mut host = Host::start("live-untuned-5min");
-    let mut a = first_attach(&mut host);
+    let mut a = Peer::new();
+    // Hook outgoing video RTCP drop before negotiation so the peer is class (b) by
+    // construction and never sends a stray RTCP receiver report.
+    drop_peer_video_rtcp(&a);
+    assert!(
+        pump(&mut host, &mut a, Duration::from_secs(20), |_, p| {
+            streaming(p)
+        }),
+        "the first peer never received media: {}",
+        describe(&a)
+    );
+    assert!(
+        drop_peer_video_rtcp(&a) > 0,
+        "peer rtpsession send_rtcp_src pad must exist"
+    );
 
     // Confirm the untuned peer really produces no video RR on the live webrtcbin.
     pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
@@ -4477,7 +4512,7 @@ fn live_tuned_peer_stops_reporting_and_is_reaped_after_detection_plus_window() {
         pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
 
         // Take a fresh live reading: ICE must still be connected and RR frozen.
-        clock += Duration::from_secs(1);
+        clock += Duration::from_millis(1100);
         let frozen_readings = host.transports.readings(clock);
         assert!(
             crate::session::owner::ice_is_connected(frozen_readings.0.ice),
@@ -4503,7 +4538,7 @@ fn live_tuned_peer_stops_reporting_and_is_reaped_after_detection_plus_window() {
         }
         // Confirm a second live read 1.5 s later shows zero further advance.
         pump(&mut host, &mut a, Duration::from_millis(1500), |_, _| false);
-        clock += Duration::from_secs(1);
+        clock += Duration::from_millis(1100);
         let still_frozen = host.transports.readings(clock);
         assert!(
             !still_frozen

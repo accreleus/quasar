@@ -600,6 +600,7 @@ pub(crate) fn extract_video_stats(
         rr,
         selected_pair,
         configured_rtcp_interval,
+        read_started_at: None,
     }
 }
 
@@ -608,16 +609,38 @@ pub(crate) fn extract_video_stats(
 /// idle-reap loop (#1781 S2 / Seat A F4).
 pub(crate) const VIDEO_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Result of a bounded video `webrtcbin` `get-stats` read (#1781 S2 / R6 S5 / N3).
+pub(crate) enum VideoStatsRead {
+    /// The promise completed within the timeout; `None` means unreadable.
+    Completed(Option<crate::session::owner::VideoStatsReading>),
+    /// The wait timed out and the promise was interrupted; holding it lets the caller tell
+    /// whether `webrtcbin`'s task queue still holds a ref ([`promise_still_in_flight`]) so no
+    /// new `get-stats` is started while one is still in flight.
+    TimedOut(gst::Promise),
+}
+
+/// True while another owner (such as `webrtcbin`'s pending task queue) still holds a ref
+/// to `promise`, i.e. its mini-object refcount is > 1 (#1781 R6 S5 / N3).
+pub(crate) fn promise_still_in_flight(promise: &gst::Promise) -> bool {
+    use gst::glib::translate::ToGlibPtr;
+    let stash: gst::glib::translate::Stash<'_, *mut gst::ffi::GstPromise, _> =
+        promise.to_glib_none();
+    let ptr = stash.0 as *const gst::ffi::GstMiniObject;
+    // SAFETY: `promise` is a valid, live `GstPromise` (a `GstMiniObject` subclass) owned by
+    // the caller for the duration of this read-only refcount/lockstate query.
+    unsafe { gst::ffi::gst_mini_object_is_writable(ptr) == 0 }
+}
+
 fn wait_stats_promise(
     rx: std::sync::mpsc::Receiver<Option<crate::session::owner::VideoStatsReading>>,
-    promise: &gst::Promise,
+    promise: gst::Promise,
     timeout: std::time::Duration,
-) -> Option<crate::session::owner::VideoStatsReading> {
+) -> VideoStatsRead {
     match rx.recv_timeout(timeout) {
-        Ok(reading) => reading,
+        Ok(reading) => VideoStatsRead::Completed(reading),
         Err(_) => {
             promise.interrupt();
-            None
+            VideoStatsRead::TimedOut(promise)
         }
     }
 }
@@ -627,13 +650,14 @@ fn wait_stats_promise(
 ///
 /// Uses the caller-supplied `configured_rtcp_interval` (read once per transport) so the
 /// runner never walks `rtpbin` on every tick. Never call under the `Ownership` lock: lock
-/// order is `webrtcbin` → `Ownership`. Returns `None` on timeout, interruption, expiry, or
-/// missing reply, which the caller treats as unreadable (not routed).
-pub(crate) fn read_video_stats_with_timeout(
+/// order is `webrtcbin` → `Ownership`. Returns [`VideoStatsRead::TimedOut`] with the
+/// interrupted promise on timeout so the caller can avoid starting another `get-stats`
+/// while this one is still queued on `webrtcbin`.
+pub(crate) fn read_video_stats_checked_with_timeout(
     webrtc: &gst::Element,
     configured_rtcp_interval: std::time::Duration,
     timeout: std::time::Duration,
-) -> Option<crate::session::owner::VideoStatsReading> {
+) -> VideoStatsRead {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let promise = gst::Promise::with_change_func(move |reply| {
         let reading = match reply {
@@ -643,17 +667,31 @@ pub(crate) fn read_video_stats_with_timeout(
         let _ = tx.send(reading);
     });
     webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
-    wait_stats_promise(rx, &promise, timeout)
+    wait_stats_promise(rx, promise, timeout)
+}
+
+/// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
+/// pair from the video `webrtcbin` via `get-stats` using [`VIDEO_STATS_TIMEOUT`] and a
+/// pre-read `configured_rtcp_interval` (#1781 R6 S5 / N3).
+pub(crate) fn read_video_stats_checked(
+    webrtc: &gst::Element,
+    configured_rtcp_interval: std::time::Duration,
+) -> VideoStatsRead {
+    read_video_stats_checked_with_timeout(webrtc, configured_rtcp_interval, VIDEO_STATS_TIMEOUT)
 }
 
 /// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
 /// pair from the video `webrtcbin` via `get-stats` using [`VIDEO_STATS_TIMEOUT`] and a
 /// pre-read `configured_rtcp_interval` (#1781).
+#[cfg(test)]
 pub(crate) fn read_video_stats_with_interval(
     webrtc: &gst::Element,
     configured_rtcp_interval: std::time::Duration,
 ) -> Option<crate::session::owner::VideoStatsReading> {
-    read_video_stats_with_timeout(webrtc, configured_rtcp_interval, VIDEO_STATS_TIMEOUT)
+    match read_video_stats_checked(webrtc, configured_rtcp_interval) {
+        VideoStatsRead::Completed(reading) => reading,
+        VideoStatsRead::TimedOut(_) => None,
+    }
 }
 
 /// Convenience wrapper reading `configured_rtcp_interval` and `get-stats` in one call
@@ -2237,27 +2275,60 @@ mod tests {
         assert_eq!(reading.rr, None);
     }
 
-    /// #1781 R5 S2 / Seat A F4: a stalled `get-stats` promise times out instead of blocking
-    /// the runner forever, interrupts the promise, and returns `None` (unreadable / not routed).
+    /// #1781 R5 S2 / Seat A F4 / R6 S2 / A5: a stalled `get-stats` promise times out instead
+    /// of blocking the runner forever, interrupts the promise (verified via an `AtomicBool` in
+    /// the change func rather than an unbounded `promise.wait()`, so reverting the interrupt
+    /// fails promptly instead of hanging), and returns `TimedOut`.
     #[test]
     fn wait_stats_promise_times_out_and_interrupts_stalled_promise() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
         init();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let promise = gst::Promise::with_change_func(move |_reply| {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let interrupted_cb = Arc::clone(&interrupted);
+        let promise = gst::Promise::with_change_func(move |reply| {
+            if matches!(reply, Err(gst::PromiseError::Interrupted)) {
+                interrupted_cb.store(true, Ordering::SeqCst);
+            }
             let _ = tx.send(None);
         });
         let started = std::time::Instant::now();
-        let got = super::wait_stats_promise(rx, &promise, std::time::Duration::from_millis(50));
-        assert_eq!(got, None, "stalled promise must read as None (unreadable)");
+        let got = super::wait_stats_promise(rx, promise, std::time::Duration::from_millis(50));
+        assert!(
+            matches!(got, super::VideoStatsRead::TimedOut(_)),
+            "stalled promise must time out"
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "wait must bound on timeout, elapsed {:?}",
             started.elapsed()
         );
-        assert_eq!(
-            promise.wait(),
-            gst::PromiseResult::Interrupted,
-            "timed-out promise should be interrupted"
+        assert!(
+            interrupted.load(Ordering::SeqCst),
+            "timed-out promise change func must run with PromiseError::Interrupted"
+        );
+    }
+
+    #[test]
+    fn promise_still_in_flight_tracks_shared_refs() {
+        init();
+        let promise = gst::Promise::new();
+        assert!(
+            !super::promise_still_in_flight(&promise),
+            "sole owner must not read as in flight"
+        );
+        let queued_ref = promise.clone();
+        assert!(
+            super::promise_still_in_flight(&promise),
+            "shared ref (simulating webrtcbin's task queue) must read as in flight"
+        );
+        drop(queued_ref);
+        assert!(
+            !super::promise_still_in_flight(&promise),
+            "once extra ref drops, promise is no longer in flight"
         );
     }
 }

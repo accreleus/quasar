@@ -1708,32 +1708,72 @@ impl Negotiation {
 /// (#1781 S2 / Seat A F4): at most 1 Hz per session.
 const VIDEO_STATS_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Tracks a timed-out `get-stats` read that may still be queued on `webrtcbin` (#1781 R6
+/// S5 / N3): while `is_in_flight()` is true, no new `get-stats` is started.
+enum InFlightStats {
+    /// Backed by the interrupted `gst::Promise`: `webrtcbin` holds a ref while the task is
+    /// still queued, so `!promise.is_writable()` (`refcount > 1`) means still in flight.
+    Promise(gst::Promise),
+    #[cfg(test)]
+    Flag(Arc<AtomicBool>),
+}
+
+impl InFlightStats {
+    fn is_in_flight(&self) -> bool {
+        match self {
+            Self::Promise(p) => pipeline::promise_still_in_flight(p),
+            #[cfg(test)]
+            Self::Flag(f) => f.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Outcome of a single `VideoStatsCache` refresh.
+enum StatsReadOutcome {
+    Completed(Option<VideoStatsReading>),
+    TimedOut(InFlightStats),
+}
+
 /// Per-transport 1 Hz cache for video `get-stats` readings and the once-per-transport
-/// `configured_rtcp_interval` lookup (#1781 S2 / Seat A F4).
-#[derive(Debug, Default)]
+/// `configured_rtcp_interval` lookup (#1781 S2 / Seat A F4 / R6 S5 / N3).
+#[derive(Default)]
 struct VideoStatsCache {
     transport_id: Option<u64>,
     configured_rtcp_interval: Option<Duration>,
     last_read_at: Option<Instant>,
     last_stats: Option<VideoStatsReading>,
+    in_flight: Option<InFlightStats>,
 }
 
 impl VideoStatsCache {
     /// Return the cached reading when less than [`VIDEO_STATS_MIN_INTERVAL`] has elapsed
-    /// since the last read for `transport_id`; otherwise refresh via `read_stats`, reading
-    /// `configured_rtcp_interval` at most once per transport.
+    /// since the last read finished for `transport_id`, skip starting a new `get-stats`
+    /// while a prior timed-out read is still in flight on `webrtcbin`, and otherwise refresh
+    /// via `read_stats`, reading `configured_rtcp_interval` at most once per transport.
+    ///
+    /// Stamps `last_read_at` AFTER the read completes or times out (`now_after()`) and tags
+    /// any returned snapshot with `read_started_at = Some(now)` so pre-edge reads cannot
+    /// satisfy `need_fresh_rr`.
     fn read_or_cached(
         &mut self,
         transport_id: u64,
         now: Instant,
+        now_after: impl FnOnce() -> Instant,
         read_interval: impl FnOnce() -> Duration,
-        read_stats: impl FnOnce(Duration) -> Option<VideoStatsReading>,
+        read_stats: impl FnOnce(Duration) -> StatsReadOutcome,
     ) -> Option<VideoStatsReading> {
         if self.transport_id != Some(transport_id) {
             self.transport_id = Some(transport_id);
             self.configured_rtcp_interval = None;
             self.last_read_at = None;
             self.last_stats = None;
+            self.in_flight = None;
+        }
+        if let Some(ref pending) = self.in_flight {
+            if pending.is_in_flight() {
+                return None;
+            }
+            self.in_flight = None;
         }
         if let Some(prev_at) = self.last_read_at {
             if now.saturating_duration_since(prev_at) < VIDEO_STATS_MIN_INTERVAL {
@@ -1743,10 +1783,24 @@ impl VideoStatsCache {
         let configured = *self
             .configured_rtcp_interval
             .get_or_insert_with(read_interval);
-        let reading = read_stats(configured);
-        self.last_read_at = Some(now);
-        self.last_stats = reading.clone();
-        reading
+        let outcome = read_stats(configured);
+        self.last_read_at = Some(now_after());
+        match outcome {
+            StatsReadOutcome::Completed(mut reading) => {
+                if let Some(ref mut r) = reading {
+                    r.read_started_at = Some(now);
+                }
+                self.last_stats = reading.clone();
+                reading
+            }
+            StatsReadOutcome::TimedOut(pending) => {
+                self.last_stats = None;
+                if pending.is_in_flight() {
+                    self.in_flight = Some(pending);
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1996,11 +2050,18 @@ impl SessionTransports {
         let connected = established(webrtc);
         let video_kept = !pipeline::committed_refuses_video(webrtc);
         let sending = self.video.sending();
+        let real_start = Instant::now();
         let stats = self.video_stats_cache.read_or_cached(
             self.video.id,
             now,
+            || now + real_start.elapsed(),
             || pipeline::configured_rtcp_interval(webrtc),
-            |configured| pipeline::read_video_stats_with_interval(webrtc, configured),
+            |configured| match pipeline::read_video_stats_checked(webrtc, configured) {
+                pipeline::VideoStatsRead::Completed(r) => StatsReadOutcome::Completed(r),
+                pipeline::VideoStatsRead::TimedOut(p) => {
+                    StatsReadOutcome::TimedOut(InFlightStats::Promise(p))
+                }
+            },
         );
         VideoReading {
             ice,
@@ -2037,9 +2098,10 @@ impl SessionTransports {
 
     /// Reconcile each transport's polled reading against the owner (#1781): logs ICE
     /// failures once per failure and lost video RR evidence once per episode; video failure
-    /// or lost RR evidence starts or keeps the held idle deadline, and routing video with
-    /// fresh peer RR evidence ends it. Only the current video transport's owner records
-    /// anything. The transport stays.
+    /// or lost RR evidence starts or keeps the held idle deadline (when the idle window is
+    /// non-zero), and a connection the host counts as routed (fresh peer RR evidence for
+    /// class (a), or a never-failed class (b) transport with readable stats) ends it. Only
+    /// the current video transport's owner records anything. The transport stays.
     pub(crate) fn note_failed_transports(
         &mut self,
         own: &mut Owned,
@@ -2119,6 +2181,7 @@ impl SessionTransports {
     ) -> Option<&'static str> {
         let ownership = self.ownership.clone();
         let mut own = ownership.lock();
+        own.set_idle_enabled(!window.is_zero());
         self.note_failed_transports(&mut own, readings, now);
         let link = own.link(
             self.video.id,
@@ -3672,6 +3735,10 @@ pub fn run_blocking(
     // Bound after the lease so it drops first: on every return below, the audio pipeline
     // goes to NULL (#408) before the lease drains parked NVENC pipelines (#489).
     let mut transports = transport;
+    transports
+        .ownership
+        .lock()
+        .set_idle_enabled(!cfg.idle_timeout.is_zero());
     if let Err(reason) = start_encode_pipeline(
         &encode_pipe,
         &cfg,
@@ -3962,6 +4029,10 @@ pub fn run_blocking(
             active_session_id = req.session_id;
             kind = req.kind;
             cfg.idle_timeout = req.idle_timeout;
+            transports
+                .ownership
+                .lock()
+                .set_idle_enabled(!cfg.idle_timeout.is_zero());
             cfg.app_boot_timeout = req.app_boot_timeout;
             app_boot_budget = req.app_boot_timeout;
             reveal_cap = cap_for(&res, app_boot_budget);
@@ -6882,6 +6953,7 @@ mod tests {
                     }),
                     selected_pair: None,
                     configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    read_started_at: None,
                 }),
             };
             own.observe_video_poll(0, &reading, now);
@@ -7186,6 +7258,7 @@ mod tests {
                     rr: None,
                     selected_pair: pair(),
                     configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    read_started_at: None,
                 }),
                 RrMode::Frozen => Some(VideoStatsReading {
                     rr: (*packets > 0).then_some(VideoRrSample {
@@ -7197,6 +7270,7 @@ mod tests {
                     }),
                     selected_pair: pair(),
                     configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    read_started_at: None,
                 }),
                 RrMode::Advancing { period } => {
                     if *packets == 0 || (period > 0 && t.is_multiple_of(period)) {
@@ -7212,6 +7286,7 @@ mod tests {
                         }),
                         selected_pair: pair(),
                         configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                        read_started_at: None,
                     })
                 }
             };
@@ -7308,14 +7383,34 @@ mod tests {
         assert_eq!(reaped_with_failures(t), Some(60 + 120));
     }
 
-    /// A failure inside a window already running (ICE disconnected first) keeps its deadline.
+    /// #1781 R6 Item 1 (B M1 / A A1): an ICE failure after `Disconnected` starts the
+    /// failure-held deadline at the failure instant (no backdating to `Disconnected`) and
+    /// reaps one idle window after the failure.
     #[test]
     fn a_failure_inside_a_running_window_keeps_its_deadline() {
         let t = run(60, at(Ice::Connected))
             .chain(run(10, at(Ice::Disconnected)))
             .chain(run(1, at(Ice::Failed)))
             .chain(run(600, at(Ice::Checking)));
-        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+        assert_eq!(reaped_with_failures(t), Some(70 + 120));
+    }
+
+    /// #1781 R6 Item 1 (B M1 / A A1): `Disconnected` at t, `Failed` at t+20 s gives deadline
+    /// origin = the failure, and a reap at failure + 120 s (not t + 120).
+    #[test]
+    fn r6_item1_disconnected_then_failed_reaps_at_failure_plus_120s() {
+        let ticks = run(20, at(Ice::Completed).rr_every(5))
+            .chain(run(20, at(Ice::Disconnected).rr_frozen()))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Checking).rr_frozen()));
+        let out = simulate_detail(true, ticks);
+        assert_eq!(
+            out.reaped_at,
+            Some(40 + 120),
+            "Disconnected at t=20 then Failed at t=40 must reap at failure + 120 s (160), not 20 + 120 (140)"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
     }
 
     /// (a) A rebuild after the failure whose new transport does not come up keeps the original
@@ -7448,14 +7543,20 @@ mod tests {
     }
 
     /// M1: a failure between ticks is taken from the transport a replacement queued on the
-    /// same tick retires, so the deadline already running is kept, not renewed.
+    /// same tick retires, so the failure deadline starts at the failure (no backdating to
+    /// `Disconnected`) and is kept across later replacements rather than renewed.
     #[test]
     fn a_failure_seen_only_by_the_replacement_keeps_the_deadline() {
         let t = run(60, at(Ice::Connected))
             .chain(run(10, at(Ice::Disconnected)))
             .chain(run(1, at(Ice::Checking).replaced_after(Ice::Failed)))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
             .chain(run(600, at(Ice::Checking)));
-        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+        let out = simulate_detail(true, t);
+        assert_eq!(out.reaped_at, Some(70 + 120));
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
     }
 
     /// M2: a replacement whose ICE and DTLS come up without a video route (its answer refused
@@ -7677,50 +7778,88 @@ mod tests {
                 }),
                 selected_pair: None,
                 configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                read_started_at: None,
             }),
         };
-        // Establish transport 1 as a class (a) reporting transport before failing.
+        // Establish transport 1 as a class (a) reporting transport via two advancing RRs
+        // (Item 9) before failing.
         assert!(
             !own.observe_video_poll(1, &poll(Ice::Connected, true, Some(5)), t0)
                 .log_ice_failed
         );
         assert!(
-            !own.observe_video_poll(1, &poll(Ice::Checking, false, None), t0)
-                .log_ice_failed
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, Some(8)),
+                t0 + Duration::from_millis(500)
+            )
+            .log_ice_failed
         );
         assert!(
-            own.observe_video_poll(1, &poll(Ice::Failed, false, None), t0)
-                .log_ice_failed
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Checking, false, None),
+                t0 + Duration::from_secs(1)
+            )
+            .log_ice_failed
         );
         assert!(
-            !own.observe_video_poll(1, &poll(Ice::Failed, false, None), t0)
-                .log_ice_failed,
+            own.observe_video_poll(
+                1,
+                &poll(Ice::Failed, false, None),
+                t0 + Duration::from_secs(2)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Failed, false, None),
+                t0 + Duration::from_secs(3)
+            )
+            .log_ice_failed,
             "once"
         );
         assert!(
-            !own.observe_video_poll(1, &poll(Ice::Connected, false, None), t0)
-                .log_ice_failed
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, false, None),
+                t0 + Duration::from_secs(4)
+            )
+            .log_ice_failed
         );
         assert!(own.deadline.is_some(), "ICE alone is no recovery");
         assert!(
-            !own.observe_video_poll(1, &poll(Ice::Connected, true, None), t0)
-                .log_ice_failed
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, None),
+                t0 + Duration::from_secs(5)
+            )
+            .log_ice_failed
         );
         assert!(
             own.deadline.is_some(),
             "on a reporting transport, ICE + DTLS + sending without RR is no recovery"
         );
         assert!(
-            !own.observe_video_poll(1, &poll(Ice::Connected, true, Some(10)), t0)
-                .log_ice_failed
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, Some(10)),
+                t0 + Duration::from_secs(6)
+            )
+            .log_ice_failed
         );
         assert!(
             own.deadline.is_none(),
             "routed video with advancing RR clears the deadline"
         );
         assert!(
-            own.observe_video_poll(1, &poll(Ice::Failed, false, Some(10)), t0)
-                .log_ice_failed,
+            own.observe_video_poll(
+                1,
+                &poll(Ice::Failed, false, Some(10)),
+                t0 + Duration::from_secs(7)
+            )
+            .log_ice_failed,
             "a new failure"
         );
     }
@@ -7935,6 +8074,7 @@ mod tests {
                         }),
                         selected_pair: pair.clone(),
                         configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                        read_started_at: None,
                     }),
                 };
                 let was_armed = own.deadline.is_some();
@@ -7946,16 +8086,20 @@ mod tests {
                 let link = own.link(1, client_link(Ice::Completed, own.ever_connected));
                 own.fold(link, now);
                 let unhealthy_for = own.lost_since.map(|s| now.saturating_duration_since(s));
-                if idle_reap_reason(
+                if let Some(reason) = idle_reap_reason(
                     WINDOW,
                     Duration::from_millis(t_ms),
                     own.ever_connected,
                     unhealthy_for,
                     false,
                     own.deadline.is_some(),
-                )
-                .is_some()
-                {
+                ) {
+                    let age = own
+                        .deadline
+                        .map(|d| now.saturating_duration_since(d))
+                        .or(unhealthy_for)
+                        .unwrap_or(Duration::from_millis(t_ms));
+                    own.fire_idle_reap(age, "idle_timeout", reason);
                     reaped_at_ms = Some(t_ms);
                     break;
                 }
@@ -7997,15 +8141,21 @@ mod tests {
                 <= 1
         );
 
-        // (2) 35 s reporter (> 30 s floor) for 10 minutes: arms ONCE at t=31, learns 35 s at
-        // t=35 (window widens to 70 s), and never arms again for the rest of the 10 minutes.
-        let schedule_35: Vec<u64> = (0..=600).step_by(35).map(|s| s * 1000).collect();
+        // (2) Slow reporter after promotion: promotes on two initial 5 s reports (window
+        // 30 s), then slows to 35 s gaps (> 30 s floor) for 10 minutes — arms ONCE at t=36,
+        // learns 35 s at t=40 (window widens to 70 s), and never arms again.
+        let mut schedule_35 = vec![0u64, 5_000];
+        let mut t35 = 40_000u64;
+        while t35 <= 600_000 {
+            schedule_35.push(t35);
+            t35 += 35_000;
+        }
         let (reaped_35, lost_35, arms_35, lines_35) =
             simulate_rr_schedule(600_000, 1000, &schedule_35);
         assert_eq!(reaped_35, None, "35 s reporter must never be reaped");
         assert_eq!(
             arms_35, 1,
-            "after learning 35 s -> 70 s window at t=35, deadline must never re-arm"
+            "after learning 35 s -> 70 s window at t=40, deadline must never re-arm"
         );
         assert_eq!(lost_35, 1, "evidence-lost logged once");
         assert_eq!(
@@ -8023,11 +8173,12 @@ mod tests {
             1
         );
 
-        // (3) Escalating slow reporter (0 s, 35 s, 115 s [gap 80 s > learned 70 s], then every
-        // 35 s): triggers TWO arm/clear cycles before steady evidence completes a full window,
-        // yet evidence-lost, started, and cleared still log AT MOST ONCE for the episode.
-        let mut schedule_esc = vec![0, 35_000, 115_000];
-        let mut t = 150_000;
+        // (3) Escalating slow reporter after promotion (0 s, 5 s, 40 s [gap 35 s > 30 s],
+        // 120 s [gap 80 s > learned 70 s], then every 35 s): triggers TWO arm/clear cycles
+        // before steady evidence completes a full window, yet evidence-lost, started, and
+        // cleared still log AT MOST ONCE for the episode.
+        let mut schedule_esc = vec![0, 5_000, 40_000, 120_000];
+        let mut t = 155_000;
         while t <= 600_000 {
             schedule_esc.push(t);
             t += 35_000;
@@ -8080,7 +8231,7 @@ mod tests {
     /// transport.
     #[test]
     fn s2_video_stats_cache_throttles_to_1hz_and_reads_interval_once_per_transport() {
-        use super::{VideoStatsCache, VideoStatsReading};
+        use super::{StatsReadOutcome, VideoStatsCache, VideoStatsReading};
         let t0 = Instant::now();
         let mut cache = VideoStatsCache::default();
         let mut stats_reads = 0usize;
@@ -8090,17 +8241,19 @@ mod tests {
             let got = cache.read_or_cached(
                 1,
                 now,
+                || now,
                 || {
                     interval_reads += 1;
                     Duration::from_secs(5)
                 },
                 |interval| {
                     stats_reads += 1;
-                    Some(VideoStatsReading {
+                    StatsReadOutcome::Completed(Some(VideoStatsReading {
                         rr: None,
                         selected_pair: None,
                         configured_rtcp_interval: interval,
-                    })
+                        read_started_at: None,
+                    }))
                 },
             );
             assert!(got.is_some());
@@ -8115,26 +8268,139 @@ mod tests {
         );
 
         // Switching transport id resets the cache immediately.
+        let switch_at = t0 + Duration::from_millis(10_050);
         let _ = cache.read_or_cached(
             2,
-            t0 + Duration::from_millis(10_050),
+            switch_at,
+            || switch_at,
             || {
                 interval_reads += 1;
                 Duration::from_secs(5)
             },
             |interval| {
                 stats_reads += 1;
-                Some(VideoStatsReading {
+                StatsReadOutcome::Completed(Some(VideoStatsReading {
                     rr: None,
                     selected_pair: None,
                     configured_rtcp_interval: interval,
-                })
+                    read_started_at: None,
+                }))
             },
         );
         assert_eq!(stats_reads, 12, "new transport must read immediately");
         assert_eq!(
             interval_reads, 2,
             "new transport must read its own configured_rtcp_interval once"
+        );
+    }
+
+    /// #1781 R6 Item 6 (B S5 / A N3): `last_read_at` is stamped AFTER the read completes or
+    /// times out, and no new `get-stats` starts while an earlier timed-out read is still in
+    /// flight.
+    #[test]
+    fn r6_item6_video_stats_cache_stamps_after_read_and_skips_while_in_flight() {
+        use super::{InFlightStats, StatsReadOutcome, VideoStatsCache, VideoStatsReading};
+        use std::sync::atomic::AtomicBool;
+        let t0 = Instant::now();
+        let mut cache = VideoStatsCache::default();
+        let mut reads = 0usize;
+
+        // (1) Read starts at t=0 and times out at t=1.0 s, with the queued task no longer in
+        // flight: `last_read_at` is stamped at t=1.0 s (after timeout), so a tick at t=1.1 s
+        // or t=1.9 s must NOT immediately start another read.
+        let cleared_flag = Arc::new(AtomicBool::new(false));
+        let got = cache.read_or_cached(
+            1,
+            t0,
+            || t0 + Duration::from_secs(1),
+            || Duration::from_secs(5),
+            |_| {
+                reads += 1;
+                StatsReadOutcome::TimedOut(InFlightStats::Flag(Arc::clone(&cleared_flag)))
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(reads, 1);
+
+        for ms in [1_100u64, 1_500, 1_900] {
+            let now = t0 + Duration::from_millis(ms);
+            let got = cache.read_or_cached(
+                1,
+                now,
+                || now,
+                || Duration::from_secs(5),
+                |_| {
+                    reads += 1;
+                    StatsReadOutcome::Completed(None)
+                },
+            );
+            assert_eq!(got, None);
+            assert_eq!(
+                reads, 1,
+                "cooldown must run from post-timeout completion (t=1.0s), not start (t=0): ms={ms}"
+            );
+        }
+
+        // (2) At t=2.0 s, a new read starts and times out while STILL in flight on webrtcbin.
+        let in_flight = Arc::new(AtomicBool::new(true));
+        let got = cache.read_or_cached(
+            1,
+            t0 + Duration::from_secs(2),
+            || t0 + Duration::from_secs(3),
+            || Duration::from_secs(5),
+            |_| {
+                reads += 1;
+                StatsReadOutcome::TimedOut(InFlightStats::Flag(Arc::clone(&in_flight)))
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(reads, 2);
+
+        // Even well past the 1 s cooldown (t=5 s, t=10 s), no new get-stats starts while the
+        // previous one is still in flight.
+        for s in [4u64, 5, 10] {
+            let now = t0 + Duration::from_secs(s);
+            let got = cache.read_or_cached(
+                1,
+                now,
+                || now,
+                || Duration::from_secs(5),
+                |_| {
+                    reads += 1;
+                    StatsReadOutcome::Completed(None)
+                },
+            );
+            assert_eq!(got, None);
+            assert_eq!(
+                reads, 2,
+                "must not start a new get-stats while one is still in flight at t={s}s"
+            );
+        }
+
+        // Once the stalled read finishes in webrtcbin, the next tick starts a fresh read and
+        // stamps `read_started_at`.
+        in_flight.store(false, Ordering::Release);
+        let t_ok = t0 + Duration::from_secs(11);
+        let got = cache.read_or_cached(
+            1,
+            t_ok,
+            || t_ok + Duration::from_millis(5),
+            || Duration::from_secs(5),
+            |interval| {
+                reads += 1;
+                StatsReadOutcome::Completed(Some(VideoStatsReading {
+                    rr: None,
+                    selected_pair: None,
+                    configured_rtcp_interval: interval,
+                    read_started_at: None,
+                }))
+            },
+        );
+        assert_eq!(reads, 3);
+        assert_eq!(
+            got.as_ref().and_then(|r| r.read_started_at),
+            Some(t_ok),
+            "fresh read must carry read_started_at"
         );
     }
 
@@ -8405,9 +8671,9 @@ mod tests {
         );
     }
 
-    /// #1781 R5 Item 13 — class (b) promotion: after an ICE failure on a non-reporting
-    /// transport, a first receiver report on the SAME transport promotes it to class (a)
-    /// and evidence clears `failed` and the deadline.
+    /// #1781 R5 Item 13 / R6 Item 9 — class (b) promotion: after an ICE failure on a
+    /// non-reporting transport, advancing receiver reports on the SAME transport promote it to
+    /// class (a) on the second report and clear `failed` and the deadline.
     #[test]
     fn item13_class_b_ice_failure_then_first_rr_promotes_to_class_a_and_clears() {
         let mut outcome = None;
@@ -8421,7 +8687,7 @@ mod tests {
         let out = outcome.unwrap();
         assert_eq!(
             out.reaped_at, None,
-            "first RR after ICE failure promotes class (b) to class (a) and clears the deadline"
+            "advancing RR after ICE failure promotes class (b) to class (a) on the second report and clears the deadline"
         );
         assert_eq!(out.ice_failed_logs, 1);
         assert!(
@@ -8438,6 +8704,222 @@ mod tests {
                 .count(),
             1,
             "promoted transport with evidence must clear the deadline: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9a: one stray receiver report followed by 10 minutes of silence while
+    /// playing keeps the transport in class (b) — never reaped, zero `idle-deadline-started`,
+    /// and `idle-evidence-rule` stays `rule=legacy`.
+    #[test]
+    fn r6_item9a_one_stray_report_then_silence_10_min_stays_class_b_not_reaped() {
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(600_000, 1000, &[0]);
+        assert_eq!(
+            reaped, None,
+            "one stray report followed by 10 min silence must stay class (b) and never reap"
+        );
+        assert_eq!(lost, 0, "no transport-video-evidence-lost on one report");
+        assert_eq!(arms, 0, "zero deadline arms on one stray report");
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "zero idle-deadline-started expected: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+            }),
+            "transport with one report must log rule=legacy: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "transport with one report must NOT promote to rule=rr: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9b: two reports 60 s apart, then regular 60 s reports for 10 minutes —
+    /// transport stays class (b) until report #2 at 60 s, then promotes to class (a) with
+    /// the learned 60 s interval (120 s window), so it is never reaped and arms zero times.
+    #[test]
+    fn r6_item9b_two_reports_60s_apart_then_regular_60s_for_10_min_not_reaped() {
+        let schedule: Vec<u64> = (0..=600).step_by(60).map(|s| s * 1000).collect();
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(600_000, 1000, &schedule);
+        assert_eq!(
+            reaped, None,
+            "60 s reporter must never be reaped over 10 minutes"
+        );
+        assert_eq!(
+            arms, 0,
+            "promoting on the second report learns the 60 s interval immediately with zero false arms"
+        );
+        assert_eq!(lost, 0, "zero transport-video-evidence-lost expected");
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "zero idle-deadline-started expected: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+            }),
+            "transport must start in rule=legacy before report #2: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "transport must promote to rule=rr on report #2: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9c: two reports, then silence while ICE stays connected — stays class (b)
+    /// (`rule=legacy`) on report #1, promotes to class (a) (`rule=rr`) on report #2, then
+    /// reaps as class (a): `transport-video-evidence-lost` at detection window, fired at
+    /// detection window + 120 s after the last report.
+    #[test]
+    fn r6_item9c_two_reports_then_silence_reaps_as_class_a_at_window_plus_120s() {
+        use super::super::owner::VIDEO_RR_EVIDENCE_FLOOR;
+        let floor_ms = VIDEO_RR_EVIDENCE_FLOOR.as_millis() as u64;
+        // Report #1 at t=0 (stays class (b)), report #2 at t=5 s (promotes to class (a),
+        // observed interval 5 s -> 30 s floor), then silence while ICE stays Completed.
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(300_000, 1000, &[0, 5_000]);
+        assert_eq!(lost, 1, "expected transport-video-evidence-lost once");
+        assert_eq!(arms, 1, "expected one M2 deadline arm");
+        let detected_ms = 5_000 + floor_ms + 1_000;
+        assert_eq!(
+            reaped,
+            Some(detected_ms + 120_000),
+            "must reap at detection window + 120 s after the second (last) report"
+        );
+        // Must have logged `rule=legacy` on report #1 before promoting to `rule=rr` on #2.
+        let legacy_idx = lines.iter().position(|l| {
+            l.contains("idle-evidence-rule")
+                && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+        });
+        let rr_idx = lines.iter().position(|l| {
+            l.contains("idle-evidence-rule") && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+        });
+        assert!(
+            matches!((legacy_idx, rr_idx), (Some(l), Some(r)) if l < r),
+            "must log rule=legacy on report #1 before promoting to rule=rr on report #2: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost"))
+                .count(),
+            1,
+            "expected one media_evidence_lost idle-deadline-started: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-fired") && l.contains("idle_timeout"))
+                .count(),
+            1,
+            "expected one idle-deadline-fired: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9d: a repeated/duplicated receiver report (same extended highest
+    /// sequence, packets, and RR timestamp — no advance) does NOT promote to class (a) and
+    /// does not count as the second report; followed by 10 minutes without any advance while
+    /// playing, the session is not reaped and stays class (b) (`rule=legacy`).
+    #[test]
+    fn r6_item9d_duplicate_report_does_not_promote_stays_class_b_10_min() {
+        use super::super::media_evidence::SelectedPair;
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        let dup_sample = VideoRrSample {
+            video_ssrc: 0x1111_2222,
+            remote_ssrc: 0x3333_4444,
+            packets_received: Some(60),
+            ext_highest_seq: Some(1000),
+            rr_timestamp: Some(5000),
+        };
+        let pair = Some(SelectedPair {
+            local: "192.0.2.10:50000".into(),
+            remote: "198.51.100.7:41234".into(),
+        });
+
+        let mut reaped_at = None;
+        let mut evidence_lost = 0usize;
+        let mut arms = 0usize;
+        let lines = crate::test_log::logged(|| {
+            for secs in 0..=600u64 {
+                let now = t0 + Duration::from_secs(secs);
+                // First report at t=0, identical duplicate report at t=5 s (and still the
+                // same unadvanced report across the remaining 10 minutes).
+                let reading = VideoReading {
+                    ice: Ice::Completed,
+                    connected: true,
+                    video_kept: true,
+                    sending: true,
+                    stats: Some(VideoStatsReading {
+                        rr: Some(dup_sample.clone()),
+                        selected_pair: pair.clone(),
+                        configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                        read_started_at: Some(now),
+                    }),
+                };
+                let was_armed = own.deadline.is_some();
+                let out = own.observe_video_poll(1, &reading, now);
+                if !was_armed && own.deadline.is_some() {
+                    arms += 1;
+                }
+                evidence_lost += usize::from(out.log_media_evidence_lost);
+                let link = own.link(1, client_link(Ice::Completed, own.ever_connected));
+                own.fold(link, now);
+                let unhealthy_for = own.lost_since.map(|s| now.saturating_duration_since(s));
+                if idle_reap_reason(
+                    WINDOW,
+                    Duration::from_secs(secs),
+                    own.ever_connected,
+                    unhealthy_for,
+                    false,
+                    own.deadline.is_some(),
+                )
+                .is_some()
+                {
+                    reaped_at = Some(secs);
+                    break;
+                }
+            }
+        });
+
+        assert_eq!(
+            reaped_at, None,
+            "duplicate non-advancing report followed by 10 min silence must not reap"
+        );
+        assert_eq!(arms, 0, "duplicate report must arm zero deadlines");
+        assert_eq!(
+            evidence_lost, 0,
+            "duplicate report must log zero transport-video-evidence-lost"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "duplicate report must log zero idle-deadline-started: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+            }),
+            "transport must stay class (b) (rule=legacy): {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "duplicate non-advancing report must NOT promote to class (a) (rule=rr): {lines:?}"
         );
     }
 
