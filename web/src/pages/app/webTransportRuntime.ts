@@ -60,6 +60,20 @@ export function transportFailureDetail(code: string): string {
   return code === "session_ended" ? "The session ended." : "The WebTransport connection failed.";
 }
 
+/**
+ * Epoch ms of the display frame after the one the picture is drawn in (two rAFs after submit):
+ * the counterpart of RVFC's expectedDisplayTime, so WebTransport bench g2g includes
+ * present-to-display (#1791).
+ */
+export function nextDisplayEpochMs(
+  raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
+  timeOrigin: number = performance.timeOrigin,
+): Promise<number> {
+  return new Promise((resolve) => {
+    raf(() => raf((t) => resolve(timeOrigin + t)));
+  });
+}
+
 export interface WebTransportRuntimeDeps {
   createTransport(opts: {
     sessionId: string;
@@ -307,6 +321,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       };
     }
     telemetry.setAudioBuffer(audio?.buffer?.minMs ?? null, audio?.buffer?.targetMs ?? null);
+    telemetry.setAudioArrivalP99(audio?.arrivalP99Ms ?? null);
     return audio;
   };
 
@@ -609,10 +624,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   }
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before
-   *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame.
-   *  The window's present_ms is therefore the presenter's submit, where a WebRTC session's is
-   *  RVFC's expectedDisplayTime: an A/B between the two must say so (#1035). The stats' present
-   *  cadence is not: telemetry stamps it at the display frame (#1328), the marker cannot wait for it. */
+   *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame. */
   function readBench(frame: VideoFrame): void {
     if (!bench) return;
     benchFrame = frame;
@@ -715,7 +727,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           }
         },
         second: (late, now) => {
-          if (t === transport) judgeReordering(late, now);
+          if (t === transport) {
+            telemetry.reorderLateness(late);
+            judgeReordering(late, now);
+          }
         },
         lost: (fragments) => {
           // The count is this connection's own, from 0: a reconnect's must add, not replace.
@@ -794,6 +809,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           sendInput: (msg) => inputSender?.send(msg),
           emitWindow: (payload) => tracer.emitBenchWindow(payload as unknown as Record<string, unknown>),
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
+          // The canvas is drawn in the next rendering update (first rAF) and on screen by the one after
+          // it: the counterpart of RVFC's expectedDisplayTime, so g2g includes present-to-display (#1791).
+          displayTime: () => nextDisplayEpochMs(),
           extraWindowFields: () => {
             const drops = telemetry.pyroWaveDrops();
             if (!drops) return null;

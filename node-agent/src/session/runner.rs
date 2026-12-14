@@ -1780,6 +1780,9 @@ impl pipeline::Transport for SessionTransports {
                     ),
                 )
             });
+        if let Some(tap) = &webtransport {
+            tap.media().set_metrics(Arc::downgrade(&session.metrics));
+        }
         let mut slot = pipeline::WebRtcSlot::new(session)?;
         if let Some(tap) = &webtransport {
             slot.share_input(tap.media().clone());

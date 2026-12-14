@@ -11,7 +11,13 @@ import {
 import type { InputMsg } from "../input/inputSender";
 import type { Presenter } from "./presenter";
 import { TransportError, type MediaSink, type MediaTransport, type TransportEnd } from "./transport";
-import { createWebTransportRuntime as createRuntime, MEDIA_SILENCE_MS, REORDER_WINDOW_S, type WebTransportRuntimeDeps } from "../pages/app/webTransportRuntime";
+import {
+  createWebTransportRuntime as createRuntime,
+  MEDIA_SILENCE_MS,
+  nextDisplayEpochMs,
+  REORDER_WINDOW_S,
+  type WebTransportRuntimeDeps,
+} from "../pages/app/webTransportRuntime";
 import type { BenchDeps } from "../bench/benchController";
 import { ApiError } from "../api/client";
 import { getSession, mintTransportToken } from "../api/library";
@@ -770,6 +776,32 @@ describe("WebTransportMedia receiver feedback", () => {
 
 // ── The runtime, end to end against the fake agent ─────────────────────────
 
+describe("nextDisplayEpochMs", () => {
+  it("resolves on the second rAF at timeOrigin + t, never at submit or the first rAF (#1791)", async () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb);
+    const origin = 1_700_000_000_000;
+
+    let resolved: number | null = null;
+    const p = nextDisplayEpochMs(raf, origin).then((v) => {
+      resolved = v;
+      return v;
+    });
+
+    await flush();
+    expect(resolved).toBeNull();
+    expect(queue).toHaveLength(1);
+
+    queue.shift()!(100.5);
+    await flush();
+    expect(resolved).toBeNull();
+    expect(queue).toHaveLength(1);
+
+    queue.shift()!(117.2);
+    await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
+  });
+});
+
 describe("createWebTransportRuntime", () => {
   function setup(opts: { draws?: boolean; noWebGpu?: boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
     const agent = new FakeAgent();
@@ -853,6 +885,61 @@ describe("createWebTransportRuntime", () => {
     rt.destroy();
     expect(windows).toEqual([{ n: 2 }]);
     expect(tracer.stop).toHaveBeenCalledTimes(1);
+    delete (window as unknown as Record<string, unknown>).__qBench;
+  });
+
+  it("in bench mode stamps displayTime on the second rAF after submit (#1791)", async () => {
+    let benchDeps: BenchDeps | null = null;
+    class FakeBench {
+      constructor(deps: BenchDeps) {
+        benchDeps = deps;
+      }
+      start() {}
+      stop() {}
+      handle() {
+        return { enabled: true };
+      }
+    }
+    const { rt } = setup({
+      deps: {
+        isBenchModeEnabled: () => true,
+        loadBench: async () => ({ BenchController: FakeBench as never }),
+        // Avoid setupCapture's gamepad rAF loop sharing the stubbed global requestAnimationFrame.
+        setupCapture: (() => ({ cleanup: vi.fn(), getMetrics: () => null })) as never,
+      },
+    });
+    rt.start();
+    await vi.waitFor(() => expect(benchDeps).not.toBeNull());
+
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => rafQueue.push(cb)),
+    );
+
+    expect(benchDeps!.displayTime).toBeDefined();
+    let resolved: number | null = null;
+    const p = benchDeps!.displayTime!().then((v) => {
+      resolved = v;
+      return v;
+    });
+
+    // Never at submit.
+    await flush();
+    expect(resolved).toBeNull();
+    expect(rafQueue).toHaveLength(1);
+
+    // Never at the first rAF (the frame the picture is drawn in).
+    rafQueue.shift()!(200.25);
+    await flush();
+    expect(resolved).toBeNull();
+    expect(rafQueue).toHaveLength(1);
+
+    // Resolves at the start of the display frame after the draw frame (second rAF).
+    rafQueue.shift()!(216.95);
+    await expect(p).resolves.toBeCloseTo(performance.timeOrigin + 216.95, 6);
+
+    rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
   });
 

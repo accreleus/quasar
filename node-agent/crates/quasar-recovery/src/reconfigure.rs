@@ -149,6 +149,7 @@ const CONTROL_ONLY: &[&str] = &[
     var::TRUSTED_PROXIES,
     var::HSTS_MAX_AGE,
     var::PLAY_DOCUMENT,
+    var::AGENT_REGISTER_TIMEOUT_S,
     var::HTTP_PORT,
     var::TLS_PORT,
     ENROLL_SEED_IMAGE,
@@ -270,6 +271,7 @@ fn apply_fields(
                     var::TRUSTED_PROXIES => control.trusted_proxies = opt(value),
                     var::HSTS_MAX_AGE => control.hsts_max_age = opt(value),
                     var::PLAY_DOCUMENT => control.play_document = opt(value),
+                    var::AGENT_REGISTER_TIMEOUT_S => control.agent_register_timeout_s = opt(value),
                     var::HTTP_PORT | var::TLS_PORT => {
                         let port = value
                             .trim()

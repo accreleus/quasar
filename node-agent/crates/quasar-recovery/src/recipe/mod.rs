@@ -549,6 +549,10 @@ pub struct ControlInputs {
     /// The `/play` off switch (`QUASAR_PLAY_DOCUMENT`); needs recipe revision 5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_document: Option<String>,
+    /// The pre-auth agent register window (`QUASAR_AGENT_REGISTER_TIMEOUT_S`); needs recipe
+    /// revision 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_register_timeout_s: Option<String>,
     pub database: DatabaseInputs,
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -732,7 +736,8 @@ impl Book {
             // from an OCI image.
             // Revision 4 (#874): `QUASAR_HSTS_MAX_AGE` is an input.
             // Revision 5 (#1768): `QUASAR_PLAY_DOCUMENT` is an input.
-            Role::ControlPlane => Some(1..=5),
+            // Revision 6 (#674): `QUASAR_AGENT_REGISTER_TIMEOUT_S` is an input.
+            Role::ControlPlane => Some(1..=6),
             // The Postgres image carries no recipe label: its revision is this actor's own
             // (`control::POSTGRES_REVISION`).
             Role::Postgres => Some(1..=1),

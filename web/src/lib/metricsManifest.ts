@@ -21,7 +21,7 @@ export type MetricClock =
 export type MetricWindow =
   | "heartbeat(~5s)" | "1s" | "rolling_600" | "cumulative" | "snapshot" | "event";
 export type MetricEstimator =
-  | "mean" | "median" | "p50" | "p95" | "p10" | "max" | "min"
+  | "mean" | "median" | "p50" | "p95" | "p99" | "p10" | "max" | "min"
   | "sum" | "count" | "delta" | "last" | "raw";
 
 export interface MetricInfo {

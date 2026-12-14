@@ -806,3 +806,38 @@ describe("BenchController — settle deadline (#1575)", () => {
     });
   });
 });
+
+describe("BenchController on WebTransport: present_ms at display, not submit (#1791)", () => {
+  it("stamps a submitted frame at its display time, as RVFC's expectedDisplayTime is on WebRTC", async () => {
+    const now = BASE.host_time_ms + 40;
+    let shown: (ms: number) => void = () => {};
+    const ctl = new BenchController({
+      sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => now,
+      grabFrame: () => markerImage({ frame_index: 4 }),
+      displayTime: () => new Promise((r) => (shown = r)),
+    });
+    ctl.start();
+    ctl.onFrame();
+    expect(ctl.handle().stats().frames).toBe(0);
+    shown(now + 30);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctl.handle().dump().frames.map((f) => [f.frame_index, f.present_ms, f.g2g_ms])).toEqual([[4, now + 30, 70]]);
+    ctl.stop();
+  });
+
+  it("counts a frame never displayed (a hidden tab) as no_image and keeps the chain moving", async () => {
+    let display = (): Promise<number> => new Promise(() => {});
+    const ctl = new BenchController({
+      sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms + 40,
+      grabFrame: () => markerImage({ frame_index: 5 }),
+      displayTime: () => display(),
+    });
+    ctl.start();
+    ctl.onFrame();
+    display = () => Promise.resolve(BASE.host_time_ms + 60);
+    ctl.onFrame();
+    await new Promise((r) => setTimeout(r, READBACK_SETTLE_MS + 20));
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: 1 });
+    ctl.stop();
+  });
+});

@@ -10,7 +10,13 @@ import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
+/** The one symbolic shape check (a level name, never a command), shared by this scenario, run.mjs and post.mjs. */
+export const isShapeLevel = (v) => typeof v === "string" && SHAPE_LEVEL.test(v);
 export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s", "expect_fallback", "fallback_within_s"];
+export const TRANSITION_TOLERANCE_MS = 2000;
+export const COUNTER_EDGE_TOLERANCE_MS = 2000;
+// The browser polls /stats every 1 s and posts every 5 s: a sample at or past the hold end is posted within ~6 s.
+export const STATS_FLUSH_WAIT_MS = 8000;
 
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
@@ -43,6 +49,8 @@ export const MEDIAN_KEYS = [
   "present_beat_fraction",
   "present_interval_p95_ms",
 ];
+// Medians only the WebRTC client measures: the WebTransport client posts none of them (web/src/webtransport/telemetry.ts).
+export const WEBRTC_ONLY_MEDIAN_KEYS = ["jitter_buffer_ms", "stage_assembly_mean_ms", "stage_jb_target_mean_ms"];
 
 /** Projects the manifest browser keys for `stream-shaped` from a `/stats` POST body. */
 export function statsSamples(postData) {
@@ -84,13 +92,13 @@ function dedupStatsRows(entries, sid) {
 
 /** The hook required for an entry's `shape` level. */
 export function hooks(p) {
-  return typeof p?.shape === "string" && SHAPE_LEVEL.test(p.shape) ? [`shape:${p.shape}`] : [];
+  return isShapeLevel(p?.shape) ? [`shape:${p.shape}`] : [];
 }
 
 /** Why `p` cannot be run, or null. */
 export function check(p) {
   const { shape, shape_at_s, shape_for_s, expect_fallback, fallback_within_s, ...rest } = p;
-  if (typeof shape !== "string" || !SHAPE_LEVEL.test(shape)) {
+  if (!isShapeLevel(shape)) {
     return `shape must be a level matching ${SHAPE_LEVEL} (e.g. c2), got ${shown(shape)}`;
   }
   if (!finite(shape_at_s) || shape_at_s < 0) {
@@ -130,33 +138,91 @@ function median(values) {
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
+function latestStatsTs(entries, sid) {
+  const want = sid.toLowerCase();
+  let latest = -Infinity;
+  for (const { session, row } of entries) {
+    if (session === want && finite(row?.ts_unix_ms) && row.ts_unix_ms > latest) latest = row.ts_unix_ms;
+  }
+  return latest;
+}
+
+/**
+ * Checks that shaping apply/clear transitions and post-window duration stayed within
+ * `toleranceMs` of the scheduled edges. Returns a failure reason string, or null when valid.
+ */
+export function checkTransitionTiming({
+  plannedApplyAt = null,
+  appliedAt = null,
+  plannedClearAt = null,
+  clearedAt = null,
+  holdEndAt = null,
+  postMs = 0,
+  toleranceMs = TRANSITION_TOLERANCE_MS,
+} = {}) {
+  if (!finite(appliedAt) || !finite(clearedAt)) {
+    return `shaping transitions did not complete (applied=${finite(appliedAt)}, cleared=${finite(clearedAt)})`;
+  }
+  if (!finite(plannedApplyAt) || Math.abs(appliedAt - plannedApplyAt) > toleranceMs) {
+    const drift = finite(plannedApplyAt) ? Math.round(appliedAt - plannedApplyAt) : "unknown";
+    return `shaping apply transition outside timing tolerance (drift ${drift} ms, tolerance ${toleranceMs} ms)`;
+  }
+  if (!finite(plannedClearAt) || Math.abs(clearedAt - plannedClearAt) > toleranceMs) {
+    const drift = finite(plannedClearAt) ? Math.round(clearedAt - plannedClearAt) : "unknown";
+    return `shaping clear transition outside timing tolerance (drift ${drift} ms, tolerance ${toleranceMs} ms)`;
+  }
+  if (postMs > 0 && (!finite(holdEndAt) || holdEndAt - clearedAt < postMs - toleranceMs)) {
+    const got = finite(holdEndAt) ? Math.round(holdEndAt - clearedAt) : "unknown";
+    return `post-shaping window truncated outside timing tolerance (got ${got} ms, want >= ${postMs - toleranceMs} ms)`;
+  }
+  return null;
+}
+
 /**
  * Summarises the deciding cumulative deltas and per-second medians over the three shaping phases
- * (`pre`, `impaired`, `post`) on the browser clock. Absent keys or empty phases stay `null`, never 0.
+ * (`pre`, `impaired`, `post`) on the browser clock.
+ *
+ * - Windowed gauges (`MEDIAN_KEYS`) are bucketed by BOTH window bounds (`start >= from && end <= to`),
+ *   excluding straddlers so a window ending exactly at `shapeAppliedMs` is clean (`pre`), not `impaired`.
+ *   A /stats sample covers the time since the session's previous sample (the client's previous poll), so
+ *   its start is that sample's `ts_unix_ms`; the first sample has no measured start and is not windowed.
+ * - Cumulative counters (`DELTA_KEYS`) require bounded coverage (`<= counterEdgeToleranceMs`) at both
+ *   edges of the phase; sparse edges yield `null` rather than an under- or over-attributed delta.
+ * - Absent keys or empty phases stay `null`, never 0.
  */
-export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrameMs = null, shapeAppliedMs = null, shapeClearedMs = null, holdEndMs = null }) {
-  const points = [];
-  for (const row of statsRows) {
-    if (row && finite(row.ts_unix_ms) && row.metrics && typeof row.metrics === "object") {
-      points.push({ ts: row.ts_unix_ms, metrics: row.metrics });
-    }
-  }
+export function summarizeWindows({
+  statsRows = [],
+  benchWindows = [],
+  firstFrameMs = null,
+  shapeAppliedMs = null,
+  shapeClearedMs = null,
+  holdEndMs = null,
+  counterEdgeToleranceMs = COUNTER_EDGE_TOLERANCE_MS,
+}) {
+  const counterPoints = statsRows
+    .filter((row) => row && finite(row.ts_unix_ms) && row.metrics && typeof row.metrics === "object")
+    .map((row) => ({ ts: row.ts_unix_ms, metrics: row.metrics }))
+    .sort((a, b) => a.ts - b.ts);
+  const windowedSamples = [];
+  counterPoints.forEach((pt, i) => {
+    const start = i > 0 ? counterPoints[i - 1].ts : null;
+    if (start !== null && pt.ts > start) windowedSamples.push({ start, end: pt.ts, metrics: pt.metrics });
+  });
   for (const w of benchWindows) {
-    if (w && typeof w === "object" && finite(w.t_end_ms)) {
-      points.push({ ts: w.t_end_ms, metrics: w });
+    if (w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms > w.t_start_ms) {
+      windowedSamples.push({ start: w.t_start_ms, end: w.t_end_ms, metrics: w });
     }
   }
-  points.sort((a, b) => a.ts - b.ts);
 
   const phases = [
-    ["pre", firstFrameMs, shapeAppliedMs, false],
-    ["impaired", shapeAppliedMs, shapeClearedMs, false],
-    ["post", shapeClearedMs, holdEndMs, true],
+    ["pre", firstFrameMs, shapeAppliedMs],
+    ["impaired", shapeAppliedMs, shapeClearedMs],
+    ["post", shapeClearedMs, holdEndMs],
   ];
 
   const out = {};
-  for (const [phase, from, to, inclusiveEnd] of phases) {
-    if (!finite(from) || !finite(to) || to < from) {
+  for (const [phase, from, to] of phases) {
+    if (!finite(from) || !finite(to) || to <= from) {
       out[phase] = {
         from_ms: finite(from) ? from : null,
         to_ms: finite(to) ? to : null,
@@ -165,23 +231,27 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
       };
       continue;
     }
-    const inPhase = (ts) => ts >= from && (inclusiveEnd ? ts <= to : ts < to);
     const deltas = {};
     for (const k of DELTA_KEYS) {
       let before = null;
-      const vals = [];
-      for (const pt of points) {
+      let afterStart = null;
+      let endPt = null;
+      const endLo = Math.max(from, to - counterEdgeToleranceMs);
+      for (const pt of counterPoints) {
         if (!Object.hasOwn(pt.metrics, k) || !finite(pt.metrics[k])) continue;
-        if (pt.ts < from) before = pt.metrics[k];
-        else if (inPhase(pt.ts)) vals.push(pt.metrics[k]);
+        const val = pt.metrics[k];
+        if (pt.ts >= from - counterEdgeToleranceMs && pt.ts <= from) {
+          before = { ts: pt.ts, val };
+        } else if (afterStart === null && pt.ts > from && pt.ts <= Math.min(to, from + counterEdgeToleranceMs)) {
+          afterStart = { ts: pt.ts, val };
+        }
+        if (pt.ts >= endLo && pt.ts <= to) {
+          endPt = { ts: pt.ts, val };
+        }
       }
-      if (!vals.length) {
-        deltas[k] = null;
-      } else if (before !== null) {
-        const d = vals.at(-1) - before;
-        deltas[k] = d >= 0 ? d : null;
-      } else if (vals.length >= 2) {
-        const d = vals.at(-1) - vals[0];
+      const startPt = before ?? (from === firstFrameMs ? afterStart : null);
+      if (startPt && endPt && endPt.ts > startPt.ts) {
+        const d = endPt.val - startPt.val;
         deltas[k] = d >= 0 ? d : null;
       } else {
         deltas[k] = null;
@@ -190,15 +260,70 @@ export function summarizeWindows({ statsRows = [], benchWindows = [], firstFrame
     const medians = {};
     for (const k of MEDIAN_KEYS) {
       const vals = [];
-      for (const pt of points) {
-        if (!inPhase(pt.ts)) continue;
-        if (Object.hasOwn(pt.metrics, k) && finite(pt.metrics[k])) vals.push(pt.metrics[k]);
+      for (const sample of windowedSamples) {
+        if (sample.start < from || sample.end > to) continue;
+        if (Object.hasOwn(sample.metrics, k) && finite(sample.metrics[k])) vals.push(sample.metrics[k]);
       }
       medians[k] = median(vals);
     }
     out[phase] = { from_ms: from, to_ms: to, deltas, medians };
   }
   return out;
+}
+
+/**
+ * The bench windows to post, so bench files each in the phase this scenario judged it in (#1286):
+ * only windows wholly inside one phase (`edges` = first frame, apply, clear, hold end), on the browser
+ * clock of the marks and /stats rows (host stamps dropped), stamped 1 ms before their end so bench's
+ * half-open [impair, clear) split agrees with the scenario's whole-window rule at both edges.
+ */
+export function postedWindows(windows, edges) {
+  return windows
+    .filter((w) => w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms - w.t_start_ms >= 1 && inPhase(w.t_start_ms, w.t_end_ms, edges))
+    .map((w) => ({ ...w, last_host_time_ms: null, t_end_host_ms: null, t_end_ms: w.t_end_ms - 1 }));
+}
+
+/** Is [start, end] wholly inside one judged phase (`edges` = first frame, apply, clear, hold end)? */
+const inPhase = (start, end, edges) => [0, 1, 2].some((i) => finite(edges[i]) && finite(edges[i + 1]) && start >= edges[i] && end <= edges[i + 1]);
+
+/**
+ * The /stats rows to post, by the same rule as `postedWindows` (#1286): a poll covers the time since
+ * the previous poll, so one with no previous poll, or across an edge, is in no judged phase and is
+ * not posted; the rest are stamped 1 ms before their end. The collector applies it to the control
+ * plane's raw copies too, so both land on the same stamps. Counters for the scenario's own deltas
+ * are read from the raw polls, not from these.
+ */
+export function postedPolls(rows, edges) {
+  const polls = rows.filter((r) => r && finite(r.ts_unix_ms)).sort((a, b) => a.ts_unix_ms - b.ts_unix_ms);
+  return polls.flatMap((r, i) =>
+    i > 0 && r.ts_unix_ms - polls[i - 1].ts_unix_ms >= 1 && inPhase(polls[i - 1].ts_unix_ms, r.ts_unix_ms, edges) ? [{ ...r, ts_unix_ms: r.ts_unix_ms - 1 }] : [],
+  );
+}
+
+/**
+ * Lists any deciding shaped-window metrics missing (`null` / non-finite) across the active phases.
+ * A non-empty list invalidates the A/B run (no pass).
+ */
+export function missingWindowMetrics(summary, { pre = true, impaired = true, post = true, expectMarker = true, transport = "webrtc" } = {}) {
+  const active = [
+    ...(pre ? ["pre"] : []),
+    ...(impaired ? ["impaired"] : []),
+    ...(post ? ["post"] : []),
+  ];
+  const medianKeys = MEDIAN_KEYS.filter(
+    (k) => (expectMarker || k !== "g2g_p50_ms") && (transport !== "webtransport" || !WEBRTC_ONLY_MEDIAN_KEYS.includes(k)),
+  );
+  const missing = [];
+  for (const phase of active) {
+    const p = summary?.[phase];
+    for (const k of DELTA_KEYS) {
+      if (!finite(p?.deltas?.[k])) missing.push(`${phase}.deltas.${k}`);
+    }
+    for (const k of medianKeys) {
+      if (!finite(p?.medians?.[k])) missing.push(`${phase}.medians.${k}`);
+    }
+  }
+  return missing;
 }
 
 /**
@@ -531,9 +656,12 @@ export default {
       rec.step("first-frame", { first_frame_s: firstFrameS });
 
       const shapeHook = `shape:${params.shape}`;
-      const holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
-      const applyAt = firstFrameAt === null ? Infinity : firstFrameAt + params.shape_at_s * 1000;
-      const clearAt = firstFrameAt === null ? Infinity : applyAt + params.shape_for_s * 1000;
+      const postMs = Math.max(0, (params.hold_s - params.shape_at_s - params.shape_for_s) * 1000);
+      let holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
+      const plannedApplyAt = firstFrameAt === null ? Infinity : firstFrameAt + params.shape_at_s * 1000;
+      let clearAt = Infinity;
+      let appliedAt = null;
+      let clearedAt = null;
       let shapeHookStartMs = null;
       let shapeHookEndMs = null;
       let shapeAppliedMs = null;
@@ -542,9 +670,10 @@ export default {
       let beforeShape = null;
       let applied = false;
       let cleared = false;
+      const marks = [];
 
       const applyIfDue = async () => {
-        if (!applied && firstFrameAt !== null && now() >= applyAt) {
+        if (!applied && firstFrameAt !== null && now() >= plannedApplyAt) {
           const preRow = await api.session(sid);
           beforeShape = {
             row: preRow ? { transport: preRow.transport, transport_fallback_reason: preRow.transport_fallback_reason } : null,
@@ -559,10 +688,14 @@ export default {
           applied = true;
           const activatedRunnerMs = parseHookActivatedMs(hookResult, hookStartRunnerMs, hookEndRunnerMs);
           shapeAppliedReported = activatedRunnerMs !== null;
-          shapeAppliedMs = tb(activatedRunnerMs ?? hookEndRunnerMs);
+          appliedAt = activatedRunnerMs ?? hookEndRunnerMs;
+          shapeAppliedMs = Math.trunc(tb(appliedAt)); // the edge judged here is the mark posted
+          clearAt = appliedAt + params.shape_for_s * 1000;
+          holdUntil = Math.max(holdUntil, clearAt + postMs);
+          marks.push({ ts_unix_ms: shapeAppliedMs, mark: "impair", level: params.shape });
           rec.step("shape-applied", {
             shape: params.shape,
-            ms: (activatedRunnerMs ?? hookEndRunnerMs) - firstFrameAt,
+            ms: appliedAt - firstFrameAt,
             ...(shapeAppliedReported ? { source: "hook" } : {}),
           });
         }
@@ -571,8 +704,11 @@ export default {
         if (applied && !cleared && now() >= clearAt) {
           await ctx.hook(shapeHook, "clear");
           cleared = true;
-          shapeClearedMs = tb();
-          rec.step("shape-cleared", { shape: params.shape, ms: now() - firstFrameAt });
+          clearedAt = now();
+          shapeClearedMs = Math.trunc(tb(clearedAt));
+          holdUntil = Math.max(holdUntil, clearedAt + postMs);
+          marks.push({ ts_unix_ms: shapeClearedMs, mark: "clear", level: params.shape });
+          rec.step("shape-cleared", { shape: params.shape, ms: clearedAt - firstFrameAt });
         }
       };
 
@@ -581,7 +717,7 @@ export default {
       while (now() < holdUntil) {
         const nextEdge = Math.min(
           holdUntil,
-          !applied ? applyAt : Infinity,
+          !applied ? plannedApplyAt : Infinity,
           applied && !cleared ? clearAt : Infinity,
           now() + 1000,
         );
@@ -597,15 +733,29 @@ export default {
         }
       }
       await clearIfDue();
+      const holdEndAt = firstFrameAt === null ? null : now();
       const holdEndBrowserMs = firstFrameAt === null ? null : tb();
 
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
       await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
-      const statsRows = dedupStatsRows(postedStats, sid);
+      // Wait for a /stats sample at or past the hold end: it proves every sample before the boundary
+      // was posted (batches post in order). The cutoff below stays at holdEndBrowserMs.
+      let flushed = holdEndBrowserMs === null;
+      const flushDeadline = now() + STATS_FLUSH_WAIT_MS;
+      while (!flushed) {
+        flushed = latestStatsTs(postedStats, sid) >= holdEndBrowserMs;
+        if (flushed || now() >= flushDeadline) break;
+        await sleep(Math.min(250, flushDeadline - now()));
+      }
+      const statsRows = dedupStatsRows(postedStats, sid).filter(
+        (row) => holdEndBrowserMs === null || row.ts_unix_ms <= holdEndBrowserMs,
+      );
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
-      rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...statsRows]);
+      const edges = [firstFrameBrowserMs, shapeAppliedMs, shapeClearedMs, holdEndBrowserMs];
+      rec.jsonl("metrics.jsonl", [...benchRows(postedWindows(windows, edges), 0), ...postedPolls(statsRows, edges)]);
+      if (marks.length) rec.jsonl("marks.jsonl", marks);
 
       const row = await api.session(sid);
       if (!row || row.id !== sid) throw new Error("the API no longer returns the session this run started");
@@ -618,6 +768,14 @@ export default {
         hookEndMs: shapeHookEndMs,
         hookReported: shapeAppliedReported,
         limitS: params.expect_fallback === true ? params.fallback_within_s : null,
+      });
+      const windowSummary = summarizeWindows({
+        statsRows,
+        benchWindows: windows,
+        firstFrameMs: firstFrameBrowserMs,
+        shapeAppliedMs,
+        shapeClearedMs,
+        holdEndMs: holdEndBrowserMs,
       });
       result = {
         criteria: judgeShaped({
@@ -638,16 +796,49 @@ export default {
         }),
         clock_offset_ms: known ? known.offset_ms : null,
         fallback_after_shape_s: fallback.afterS,
-        windows: summarizeWindows({
-          statsRows,
-          benchWindows: windows,
-          firstFrameMs: firstFrameBrowserMs,
-          shapeAppliedMs,
-          shapeClearedMs,
-          holdEndMs: holdEndBrowserMs,
-        }),
+        windows: windowSummary,
+        ...(applied ? { shaping: params.shape } : {}),
       };
-      if (TERMINAL.includes(row.state)) result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };
+      if (TERMINAL.includes(row.state)) {
+        result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };
+      } else if (firstFrameAt !== null) {
+        // Expecting a mid-stream fallback (#1287) judges fallback timing via fallback_within_limit
+        // (including bounded slow/unannotated hooks) and switches transports mid-hold, so A/B
+        // transition-tolerance and steady-state phase-window coverage checks apply only when no
+        // mid-stream fallback is expected.
+        const expectFallback = params.expect_fallback === true;
+        const timingProblem = expectFallback
+          ? null
+          : checkTransitionTiming({
+              plannedApplyAt,
+              appliedAt,
+              plannedClearAt: clearAt,
+              clearedAt,
+              holdEndAt,
+              postMs,
+            });
+        const problem =
+          timingProblem ??
+          (expectFallback || flushed ? null : `no /stats sample reached the hold end within ${STATS_FLUSH_WAIT_MS} ms (flush timeout): the post window's coverage is unknown`) ??
+          (known ? null : "the browser-to-host clock offset was never measured: the host's series cannot be put on the marks' clock");
+        const missing =
+          problem || expectFallback
+            ? []
+            : missingWindowMetrics(windowSummary, {
+                pre: params.shape_at_s > 0,
+                impaired: true,
+                post: postMs > 0,
+                expectMarker: params.expect_marker !== false,
+                transport: params.transport,
+              });
+        if (problem) {
+          result = { ...result, status: "error", reason: problem };
+        } else if (missing.length) {
+          const shownMissing = missing.slice(0, 6).join(", ");
+          const extra = missing.length > 6 ? ` (+${missing.length - 6} more)` : "";
+          result = { ...result, status: "error", reason: `missing deciding shaped-window metrics: ${shownMissing}${extra}` };
+        }
+      }
       rec.step("hold-done");
       await shot(firstFrameAt === null ? "no-frame" : "end");
     } catch (err) {

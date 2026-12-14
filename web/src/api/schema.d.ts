@@ -13145,6 +13145,8 @@ export interface components {
             render_height?: number;
             /** @description The compositor's CURRENT app-facing wl_output logical width. Present only when it differs from the session's pinned stream size. With render_height and ui_scale this is the ONLY authoritative readback of live render resolution; the Session resource carries a cached copy (Session.stream.render_width, amendment 84). */
             render_width?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. CUMULATIVE for the session: keyframes the encoder produced off its GOP schedule (counted from its last keyframe), whatever asked (agent-api.md session_metrics). Absent on PyroWave. Absent means not measured, never zero. */
+            encoder_forced_keyframes?: number;
             /** @description RTP packet bitrate before WebRTC transport overhead (SRTP, RTX, FEC). Always a little above bitrate_kbps; a large gap is retransmission. */
             rtp_bitrate_kbps?: number;
             /** @description RTP access units completed per second, counted on marker packets — the last host-side rate before the wire. */
@@ -13216,6 +13218,18 @@ export interface components {
             wt_audio_underruns?: number;
             /** @description Amendment 85 (accreleus/quasar#1302), additive. CUMULATIVE for the page view, accumulated like packets_lost (each connection's count is added, so a reconnect never resets it): video fragments a WebTransport client rebuilt from FEC repair datagrams. A rebuilt fragment is never NACKed, so it is not in packets_lost; packets_lost + wt_fec_repaired is the video fragments the path lost. Posted only while FEC is negotiated; never posted by a WebRTC session. */
             wt_fec_repaired?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. Not limited by the NACK hold budget, but at most 150 ms; up to 5 ms under the true value. Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample (control-api.md). */
+            wt_reorder_late_p99_ms?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: datagrams that filled a gap in the client's last closed one-second reorder window (the one wt_reorder_late_p99_ms describes); posted with it, at most once per window. */
+            wt_reorder_late_samples?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the window's audio packets (each once, at its first copy's arrival), of arrival minus capture_us above the lowest that difference has been on this connection, ms. A standing queue shows. Absent for a window with no audio packet (control-api.md). */
+            wt_audio_arrival_p99_ms?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebRTC only: CUMULATIVE ms of video freeze for the page view, inbound-rtp totalFreezesDuration × 1000, summed over the page view's peer connections. */
+            total_freezes_duration_ms?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebRTC only: CUMULATIVE video NACK feedback packets sent (each may ask for several media packets), inbound-rtp nackCount, summed over the page view's peer connections. */
+            nack_count?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebRTC only: CUMULATIVE video retransmissions received, inbound-rtp retransmittedPacketsReceived, summed over the page view's peer connections; reported only while RTX is negotiated. */
+            retransmitted_packets_received?: number;
             /** @description Amendment 100 (accreleus/quasar#1674), additive. CUMULATIVE for the page view: video decoder failures a WebTransport client recovered from (by replacing the decoder) or ended on, each decoder counted once however many errors it raised. Absent on a PyroWave-only session and never posted by a WebRTC session. */
             wt_decode_errors?: number;
             /** @description Accepted by the browser ingest allow-list and declared here, but no client has ever posted it — the browser cannot observe host encode time. Kept declared so the ingest contract does not change. */

@@ -660,6 +660,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 		WithTrustedProxies(cfg.TrustedProxies)
 	agentHandler := agentws.NewHandler(pool, log, agentRegistry, coordinator, relayBus, cfgStore, consoleStore, idleBoot).
 		WithTrustedProxies(cfg.TrustedProxies).
+		WithRegisterTimeout(cfg.AgentRegisterTimeout).
 		WithAuditor(auditStore)
 	if cfg.ConsoleDisconnectGraceSet {
 		agentHandler.WithConsoleDisconnectGrace(cfg.ConsoleDisconnectGrace)

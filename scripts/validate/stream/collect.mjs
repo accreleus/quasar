@@ -24,7 +24,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SECRETS, SOURCES, isCredentialName, isEncoder, manifestKeys, validateBundle } from "./bundle.mjs";
+import { OLD_SHAPED_RUNNER, SECRETS, SHAPED_ROWS, SOURCES, isCredentialName, isEncoder, manifestKeys, validateBundle } from "./bundle.mjs";
+import { postedPolls } from "./scenarios/stream-shaped.mjs";
 
 export const EXIT = { ok: 0, invalid: 1, error: 2, incomplete: 3 };
 
@@ -746,7 +747,8 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
   const claims = manifest.halves?.host === true ? ["manifest.json"] : [];
   for (const name of manifest.scenarios) {
     const scDir = path.join(dir, name);
-    const given = readJson(path.join(scDir, "scenario.json")).sessions;
+    const scJson = readJson(path.join(scDir, "scenario.json"));
+    const given = scJson.sessions;
     for (const id of given) {
       if (!isId(id)) throw usage(`${name}/scenario.json: '${clip(id)}' is not a session id (a session id is a UUID); nothing was requested`);
     }
@@ -762,7 +764,17 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
     } catch (e) {
       problems.push(`${name}/host-half.json: ${e.message.replace(/^.*: /, "")}`);
     }
-    const item = { name, scDir, ids, prior, outs: ids.map((id, i) => ({ id, out: i === 0 ? scDir : path.join(scDir, "sessions", id) })) };
+    // A scenario with marks.jsonl (stream-shaped, #1286) keeps its marks and series on the browser clock:
+    // the host-clock rows move onto it by the measured offset (host = browser + clock_offset_ms), and
+    // nothing after its measured hold end (windows.post.to_ms) is added back.
+    const marked = fs.existsSync(path.join(scDir, "marks.jsonl"));
+    if (marked && manifest.shaped_rows !== SHAPED_ROWS) problems.push(`${name}: ${OLD_SHAPED_RUNNER}`);
+    const clockShift = marked && num(scJson.clock_offset_ms) ? scJson.clock_offset_ms : 0;
+    const holdEnd = marked && num(scJson.windows?.post?.to_ms) ? scJson.windows.post.to_ms : Infinity;
+    // Its browser polls go through the scenario's own posting rule, so a raw copy never lands in another bench phase.
+    const w = scJson.windows;
+    const edges = marked ? [w?.pre?.from_ms, w?.impaired?.from_ms, w?.impaired?.to_ms, w?.post?.to_ms] : null;
+    const item = { name, scDir, ids, prior, clockShift, holdEnd, edges, outs: ids.map((id, i) => ({ id, out: i === 0 ? scDir : path.join(scDir, "sessions", id) })) };
     item.done = resume && intact(item);
     if (!item.done && ids.length) {
       try {
@@ -865,7 +877,9 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
           events: mergeEvents(...(i === 0 ? [p.trace.events ?? []] : []), ...d.reads.map((r) => r.events)),
           series: (i === 0 ? p.trace.series : undefined) ?? {},
         });
-        metricFiles.push([path.join(out, "metrics.jsonl"), mergeMetrics(metrics, hostRows(d.samples, keys, dropped))]);
+        const added = hostRows(d.samples.map((smp) => (p.clockShift && smp.source !== "browser" ? { ...smp, ts_unix_ms: smp.ts_unix_ms - p.clockShift } : smp)).filter((smp) => smp.ts_unix_ms <= p.holdEnd), keys, dropped);
+        const shaped = p.edges ? [...added.filter((r) => r.source !== "browser"), ...postedPolls(added.filter((r) => r.source === "browser"), p.edges)] : added;
+        metricFiles.push([path.join(out, "metrics.jsonl"), mergeMetrics(metrics, shaped)]);
       });
       for (const [file, rows] of metricFiles) write(file, rows);
       const agents = new Set(docs.map((d) => JSON.stringify(d.agent)));
