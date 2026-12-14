@@ -2689,6 +2689,8 @@ async fn connect_and_run(
     let (readiness_tx, mut readiness_rx) = tokio::sync::mpsc::channel(1);
     let mut readiness_busy = false;
 
+    let runner_exit_wake = mgr.runner_exit_wake.clone();
+
     loop {
         if policy_identity.is_some()
             && !mgr.policy_seed_reconnect_used
@@ -2705,9 +2707,22 @@ async fn connect_and_run(
             return Err(PolicySeedReconnect.into());
         }
         let restream_due = mgr.next_restream_deadline();
+        let home_terminal_due = mgr.next_pending_home_terminal_retry();
         tokio::select! {
             _ = restream_timer(restream_due) => {
                 mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
+            }
+            _ = runner_exit_wake.notified() => {
+                for proof in mgr.flush_pending_home_terminals() {
+                    send(&mut tx, &proof).await?;
+                    mgr.proof_delivered(&proof, evt_tx);
+                }
+            }
+            _ = pending_home_terminal_timer(home_terminal_due) => {
+                for proof in mgr.flush_pending_home_terminals_due(Instant::now()) {
+                    send(&mut tx, &proof).await?;
+                    mgr.proof_delivered(&proof, evt_tx);
+                }
             }
             _ = readiness_timer.tick(), if !readiness_busy => {
                 readiness_busy = true;
@@ -3521,6 +3536,19 @@ struct SessionManager {
     /// Connection-scoped source policy shared with workers and session seeding.
     /// Its authorization is invalidated on disconnect even if sessions retain an Arc.
     source_policy: Option<Arc<crate::source_policy::SourcePolicy>>,
+    /// Primary wake signalled as each runner thread's last act after its locals unwind,
+    /// so `pending_home_terminal` proofs run immediately instead of waiting for the 5 s
+    /// heartbeat tick. Lives on `SessionManager` so it survives reconnects alongside
+    /// surviving runner threads.
+    runner_exit_wake: Arc<tokio::sync::Notify>,
+    /// Test override for the bounded backstop retry cadence (`None` disables the backstop
+    /// so the primary runner-exit wake can be exercised in isolation).
+    #[cfg(test)]
+    pending_home_terminal_backstop: Option<Duration>,
+    /// Test fault-injection: drop the runner thread's last-act wake signal so the bounded
+    /// backstop retry can be exercised in isolation.
+    #[cfg(test)]
+    drop_runner_exit_signal: bool,
     /// Process-lifetime host-probe orchestrator handle. `None` only in tests
     /// that build a `SessionManager` directly — every send on it is a non-blocking
     /// unbounded-channel push, so nothing on the launch path can be delayed by it.
@@ -3563,6 +3591,38 @@ const HELD_RUNTIME_TTL: Duration = Duration::from_secs(30);
 /// How long a fresh build waits for the runtime it did not adopt to finish its teardown,
 /// which includes the Steam container's stop window.
 const ADOPT_RELEASE_WAIT: Duration = Duration::from_secs(90);
+
+/// Short backstop retry cadence for `pending_home_terminal` if a runner thread's last-act
+/// exit wake signal is missed. Bounded by [`PENDING_HOME_TERMINAL_RETRY_WINDOW`], after
+/// which the 5 s heartbeat reconcile remains the last resort.
+const PENDING_HOME_TERMINAL_RETRY_INTERVAL: Duration = Duration::from_millis(30);
+
+/// Maximum duration the fast backstop retries a `pending_home_terminal` while waiting for
+/// its runner thread to finish before handing off to the 5 s heartbeat tick.
+const PENDING_HOME_TERMINAL_RETRY_WINDOW: Duration = Duration::from_secs(5);
+
+/// Bounded fast-retry schedule for a `pending_home_terminal` waiting on runner exit.
+#[derive(Debug, Clone, Copy)]
+struct PendingHomeTerminalRetry {
+    next_at: Instant,
+    deadline: Instant,
+}
+
+/// Marks the runner thread exited and wakes the agent loop as the thread closure's last
+/// act, after `catch_unwind` and every runner local have unwound and dropped.
+struct RunnerExitGuard {
+    exited: Arc<AtomicBool>,
+    wake: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Drop for RunnerExitGuard {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
+    }
+}
 
 /// What `session_start` does with an `adopt_session_id`.
 enum Adoption {
@@ -3781,6 +3841,9 @@ struct RunningHandle {
     /// A runner-reported terminal (and its raw swap_id if swap-caused) waits here until its
     /// thread has exited and every source generation has been retired and verified absent.
     pending_home_terminal: Option<(SessionEvent, Option<String>)>,
+    /// Bounded fast backstop schedule while `pending_home_terminal` waits for the runner
+    /// thread to finish (cleared once the runner exits or the retry window expires).
+    pending_home_terminal_retry: Option<PendingHomeTerminalRetry>,
     /// Amendment 39: the adoption channel into the runner.
     adopt: std::sync::mpsc::Sender<AdoptRequest>,
     kind: Option<SessionKind>,
@@ -3833,6 +3896,12 @@ impl RunningHandle {
         self.proof_gate
             .as_ref()
             .is_some_and(|g| !g.load(Ordering::Acquire))
+    }
+
+    /// True once the runner thread has unwound its body (all locals dropped) or its
+    /// `JoinHandle` reports finished.
+    fn runner_finished(&self) -> bool {
+        self.exited.load(Ordering::Acquire) || self.thread.as_ref().is_some_and(|t| t.is_finished())
     }
 
     /// Whether `stream` may run on this runtime (amendment 59): the same mic, and no larger
@@ -3956,6 +4025,11 @@ async fn restream_timer(due: Option<Instant>) {
         Some(due) => tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await,
         None => std::future::pending().await,
     }
+}
+
+/// Fires at the earliest pending-home-terminal backstop retry; never with none armed.
+async fn pending_home_terminal_timer(due: Option<Instant>) {
+    restream_timer(due).await;
 }
 
 /// The failed report of a play session a GPU-global drain dropped mid-adoption.
@@ -4133,6 +4207,11 @@ impl SessionManager {
             undelivered_proofs: Vec::new(),
             home_source_retire: None,
             source_policy: None,
+            runner_exit_wake: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            pending_home_terminal_backstop: Some(PENDING_HOME_TERMINAL_RETRY_INTERVAL),
+            #[cfg(test)]
+            drop_runner_exit_signal: false,
             probe_handle: None,
             probe_runner: None,
         }
@@ -5020,11 +5099,28 @@ impl SessionManager {
                     let runner = self.runner.clone();
                     let panic_tx = evt_tx.clone();
                     let panic_sid = session_id.clone();
+                    let exit_wake = {
+                        #[cfg(test)]
+                        {
+                            (!self.drop_runner_exit_signal).then(|| self.runner_exit_wake.clone())
+                        }
+                        #[cfg(not(test))]
+                        {
+                            Some(self.runner_exit_wake.clone())
+                        }
+                    };
                     // Named: an unnamed thread keeps its creator's name, and a crash in
                     // the runner then reads as a tokio worker's.
                     let thread = std::thread::Builder::new()
                         .name("quasar-session".into())
                         .spawn(move || {
+                        // Declared first so it drops last — after `catch_unwind` and every
+                        // captured local below have unwound and dropped.
+                        let _exit_guard = RunnerExitGuard {
+                            exited: exited_flag,
+                            wake: exit_wake,
+                        };
+                        let (panic_tx, panic_sid) = (panic_tx, panic_sid);
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || {
                                 // The runtime it was to adopt shares its managed home: it
@@ -5099,7 +5195,6 @@ impl SessionManager {
                                 );
                             },
                         ));
-                        exited_flag.store(true, Ordering::Release);
                         if let Err(payload) = outcome {
                             let text = panic_payload_text(payload.as_ref());
                             error!(
@@ -5142,6 +5237,7 @@ impl SessionManager {
                             codec,
                             reached_running: false,
                             pending_home_terminal: None,
+                            pending_home_terminal_retry: None,
                             adopt: adopt_tx,
                             kind,
                             held: None,
@@ -5851,7 +5947,7 @@ impl SessionManager {
                 }
                 continue;
             }
-            let finished = h.thread.as_ref().map(|t| t.is_finished()).unwrap_or(false);
+            let finished = h.runner_finished();
             if !finished {
                 // A thread cannot un-finish, but clearing keeps the field honest.
                 h.finished_seen_at = None;
@@ -6742,6 +6838,97 @@ impl SessionManager {
         }
     }
 
+    fn pending_home_terminal_backstop_interval(&self) -> Option<Duration> {
+        #[cfg(test)]
+        {
+            self.pending_home_terminal_backstop
+        }
+        #[cfg(not(test))]
+        {
+            Some(PENDING_HOME_TERMINAL_RETRY_INTERVAL)
+        }
+    }
+
+    /// Earliest scheduled backstop retry for any `pending_home_terminal` waiting on its
+    /// runner thread to finish.
+    fn next_pending_home_terminal_retry(&self) -> Option<Instant> {
+        self.home_cleanup.as_ref()?;
+        self.running
+            .values()
+            .filter(|h| !h.proof_blocked() && h.pending_home_terminal.is_some())
+            .filter_map(|h| h.pending_home_terminal_retry.map(|r| r.next_at))
+            .min()
+    }
+
+    /// Primary wake handler: prove every `pending_home_terminal` whose runner thread has
+    /// now finished, without waiting for the 5 s heartbeat tick.
+    fn flush_pending_home_terminals(&mut self) -> Vec<AgentMsg> {
+        if self.home_cleanup.is_none() {
+            return Vec::new();
+        }
+        let ready: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, h)| {
+                !h.proof_blocked() && h.pending_home_terminal.is_some() && h.runner_finished()
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        self.prove_ready_home_terminals(ready)
+    }
+
+    /// Bounded backstop timer handler: for every due `pending_home_terminal`, prove it if
+    /// its runner thread has finished, or advance its retry schedule up to its deadline
+    /// (after which the 5 s heartbeat reconcile remains the last resort).
+    fn flush_pending_home_terminals_due(&mut self, now: Instant) -> Vec<AgentMsg> {
+        if self.home_cleanup.is_none() {
+            return Vec::new();
+        }
+        let interval = self.pending_home_terminal_backstop_interval();
+        let mut ready = Vec::new();
+        for (sid, h) in self.running.iter_mut() {
+            if h.proof_blocked() || h.pending_home_terminal.is_none() {
+                continue;
+            }
+            let Some(retry) = h.pending_home_terminal_retry else {
+                continue;
+            };
+            if retry.next_at > now {
+                continue;
+            }
+            if h.runner_finished() {
+                ready.push(sid.clone());
+            } else {
+                h.pending_home_terminal_retry = interval.and_then(|step| {
+                    let next_at = now + step;
+                    (next_at <= retry.deadline).then_some(PendingHomeTerminalRetry {
+                        next_at,
+                        deadline: retry.deadline,
+                    })
+                });
+            }
+        }
+        self.prove_ready_home_terminals(ready)
+    }
+
+    fn prove_ready_home_terminals(&mut self, ready: Vec<String>) -> Vec<AgentMsg> {
+        let mut out = Vec::with_capacity(ready.len());
+        for sid in ready {
+            end_webtransport(&sid);
+            let Some((event, raw_swap_id)) = self
+                .running
+                .get_mut(&sid)
+                .and_then(|h| h.pending_home_terminal.take())
+            else {
+                continue;
+            };
+            if let Some(message) = self.prove_home_terminal(&sid, event, raw_swap_id) {
+                out.push(message);
+            }
+        }
+        out
+    }
+
     /// A cleanup-capable terminal waits for its runner to finish, then uses
     /// the runtime's durable operation journals to stop/remove every source
     /// generation and verify absence. On any uncertainty the terminal stays
@@ -6755,15 +6942,31 @@ impl SessionManager {
         if self.home_cleanup.is_none() {
             return Some(self.on_event(session_id, event));
         }
+        let backstop = self.pending_home_terminal_backstop_interval();
         let handle = self.running.get_mut(session_id)?;
-        if !handle
-            .thread
-            .as_ref()
-            .is_some_and(|thread| thread.is_finished())
-        {
+        // Once the runner has unwound its body (all locals dropped), join it here so the
+        // primary wake never loses a microsecond race against `JoinHandle::is_finished()`.
+        if handle.exited.load(Ordering::Acquire) {
+            if let Some(thread) = handle.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        if !handle.runner_finished() {
             handle.pending_home_terminal = Some((event, raw_swap_id));
+            if handle.pending_home_terminal_retry.is_none() {
+                if let Some(interval) = backstop {
+                    let now = Instant::now();
+                    handle.pending_home_terminal_retry = Some(PendingHomeTerminalRetry {
+                        next_at: now + interval,
+                        deadline: now + PENDING_HOME_TERMINAL_RETRY_WINDOW,
+                    });
+                }
+            }
             return None;
         }
+        // The runner is finished: disarm the fast backstop so any runtime/ledger retry
+        // below rides on the 5 s heartbeat instead of polling Docker/disk every 30 ms.
+        handle.pending_home_terminal_retry = None;
         // Every container the runtime made carries the id it was built under.
         let runtime_id = handle.runtime_id.clone();
         let cleaned = self.home_source_retire.as_ref().map_or_else(
@@ -11034,6 +11237,7 @@ mod tests {
                 codec: crate::session::Codec::H264,
                 reached_running: true,
                 pending_home_terminal: None,
+                pending_home_terminal_retry: None,
                 adopt: std::sync::mpsc::channel().0,
                 kind: None,
                 held: None,
@@ -11103,6 +11307,7 @@ mod tests {
                 codec: crate::session::Codec::H264,
                 reached_running: true,
                 pending_home_terminal: None,
+                pending_home_terminal_retry: None,
                 adopt: std::sync::mpsc::channel().0,
                 kind: None,
                 held: None,
@@ -12246,6 +12451,7 @@ mod tests {
                 codec: crate::session::Codec::H264,
                 reached_running: true,
                 pending_home_terminal: None,
+                pending_home_terminal_retry: None,
                 adopt: std::sync::mpsc::channel().0,
                 kind: None,
                 held: None,
@@ -17149,5 +17355,374 @@ mod tests {
             "non-lifecycle connection must omit end_reason: {:?}",
             replay_plain[0]
         );
+    }
+
+    /// Drives a real `run_connection_loop` declined-adoption teardown with a 60 s heartbeat
+    /// (so no heartbeat tick fires) where `k1` emits `Stopped` BEFORE unwinding its body,
+    /// forcing `prove_home_terminal` onto `pending_home_terminal`. Returns the elapsed time
+    /// from `k1` finishing its runner body to the control plane receiving `k1`'s proof.
+    async fn run_declined_pending_terminal_delivery(
+        backstop: Option<Duration>,
+        drop_signal: bool,
+    ) -> Duration {
+        let _facts = crate::buildinfo::INSTALL_FACTS_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let actor = dir.path().join("actor.sock");
+        let _actor = std::os::unix::net::UnixListener::bind(&actor).unwrap();
+        let release_mgr = ReleaseManager::owned(&actor);
+        let cp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let secret = dir.path().join("secret");
+        let cfg = Config {
+            control_plane_url: format!("ws://{}", cp.local_addr().unwrap()),
+            ..test_cfg(secret.to_str().unwrap(), Some("enrollment-token"))
+        };
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+        let k1_finished_at = Arc::new(Mutex::new(None::<Instant>));
+        let k1_finished_runner = k1_finished_at.clone();
+        let runner: RunnerFn = Arc::new(
+            move |sid,
+                  _cfg,
+                  evt,
+                  _diag,
+                  stop,
+                  _sig,
+                  _swap_rx,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt_rx| {
+                let _ = started_tx.send(sid.clone());
+                if sid == "p1" {
+                    let _ = evt.try_send((sid.clone(), SessionEvent::Starting));
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if sid == "k1" {
+                    // Emit `Stopped` BEFORE unwinding locals, reproducing the real runner's
+                    // `emit(Stopped); return;` order so `evt_rx` always hits `!runner_finished()`
+                    // and parks the proof in `pending_home_terminal`.
+                    let _ = evt.try_send((
+                        sid.clone(),
+                        SessionEvent::Stopped {
+                            bytes_used: None,
+                            detail: None,
+                        },
+                    ));
+                    // Wait until `evt_rx` has dequeued `Stopped`, plus a short unwind pause so
+                    // `prove_home_terminal` has stashed `pending_home_terminal` before exit.
+                    let drain_deadline = Instant::now() + Duration::from_secs(2);
+                    while evt.capacity() < evt.max_capacity() && Instant::now() < drain_deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                    *k1_finished_runner.lock().unwrap() = Some(Instant::now());
+                }
+            },
+        );
+
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, evt_rx) = mpsc::channel(64);
+        mgr.gpu_inventory = vec![gpu(0, "software", None)];
+        mgr.keep_gpu_inventory = true;
+        mgr.pending_home_terminal_backstop = backstop;
+        mgr.drop_runner_exit_signal = drop_signal;
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            dir.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("k1").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        let retire_calls = Arc::new(Mutex::new(Vec::<(String, Instant)>::new()));
+        let retire_calls_cb = retire_calls.clone();
+        mgr.home_source_retire = Some(Arc::new(move |id: &str| {
+            retire_calls_cb
+                .lock()
+                .unwrap()
+                .push((id.to_string(), Instant::now()));
+            true
+        }));
+
+        // Park k1 at 1920x1080 before the connection opens.
+        mgr.pending.insert(
+            "k1".to_string(),
+            PendingAssignment {
+                cfg: steam_cfg(SessionKind::Parked, "-silent", (1920, 1080)),
+                assigned_at: Instant::now(),
+                preparation: None,
+                gpu_index: 0,
+                adopt: None,
+            },
+        );
+        assert!(acked(mgr.handle_control(
+            ControlMsg::SessionStart {
+                id: "start-k1".to_string(),
+                session_id: "k1".to_string(),
+            },
+            &evt_tx,
+            &diagnostic_sender(),
+        )));
+        assert_eq!(started_rx.recv_timeout(WAIT).unwrap(), "k1");
+        mgr.on_event("k1", SessionEvent::Running);
+        mgr.running["k1"].metrics.set_launch_helper_connected();
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            fn next_json(
+                ws: &mut tungstenite::WebSocket<std::net::TcpStream>,
+            ) -> Result<serde_json::Value, tungstenite::Error> {
+                loop {
+                    match ws.read()? {
+                        Message::Text(t) => return Ok(serde_json::from_str(&t).unwrap()),
+                        Message::Ping(p) => {
+                            let _ = ws.send(Message::Pong(p));
+                        }
+                        Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                        Message::Close(_) => return Err(tungstenite::Error::ConnectionClosed),
+                    }
+                }
+            }
+
+            let (stream, _) = cp.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            assert_eq!(next_json(&mut ws).unwrap()["type"], "register");
+            // 60 s heartbeat so no heartbeat tick fires during the test.
+            ws.send(Message::Text(
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":60000,"session_lifecycle_v1":true}"#
+                    .into(),
+            ))
+            .unwrap();
+            assert_eq!(next_json(&mut ws).unwrap()["type"], "capacity");
+
+            // Claim k1 with p1 at 2560x1440 (larger -> declined; p1 gated on k1's proof).
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "session_assign", "id": "assign-p1", "session_id": "p1",
+                    "gpu_index": 0, "kind": "play", "adopt_session_id": "k1",
+                    "stream": {"width": 2560, "height": 1440, "fps": 60,
+                        "bitrate_kbps": 15000, "h264_profile": "constrained-baseline"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            loop {
+                let v = next_json(&mut ws).unwrap();
+                if v["type"] == "ack" && v["id"] == "assign-p1" {
+                    assert_eq!(v["ok"], true, "p1 assign ack: {v}");
+                    break;
+                }
+            }
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "session_start", "id": "start-p1", "session_id": "p1"
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            loop {
+                let v = next_json(&mut ws).unwrap();
+                if v["type"] == "ack" && v["id"] == "start-p1" {
+                    assert_eq!(v["ok"], true, "p1 start ack: {v}");
+                    break;
+                }
+            }
+
+            // Now wait for k1's terminal proof and p1's `starting` with a tight 2 s read
+            // timeout (30x shorter than the 60 s heartbeat).
+            ws.get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut frames = Vec::new();
+            let mut proof_received_at = None;
+            let mut saw_p1_starting = false;
+            while !(proof_received_at.is_some() && saw_p1_starting) {
+                let v = match next_json(&mut ws) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = seen_tx.send(Err(format!(
+                            "timed out waiting for k1 proof / p1 starting without heartbeat (proof={}, p1_starting={saw_p1_starting}): {err}; frames={frames:?}",
+                            proof_received_at.is_some()
+                        )));
+                        return;
+                    }
+                };
+                if v["type"] == "session_state"
+                    && v["session_id"] == "k1"
+                    && v["state"] == "stopped"
+                {
+                    proof_received_at = Some(Instant::now());
+                }
+                if v["type"] == "session_state"
+                    && v["session_id"] == "p1"
+                    && v["state"] == "starting"
+                {
+                    saw_p1_starting = true;
+                }
+                frames.push(v);
+            }
+            let _ = seen_tx.send(Ok((proof_received_at.unwrap(), frames)));
+        });
+
+        let health = HealthState::new();
+        let image_mgr = test_image_mgr();
+        let mut sessions = HostSessions::new(
+            LiveRefs::default(),
+            health.clone(),
+            String::new(),
+            image_mgr.clone(),
+            release_mgr.clone(),
+        );
+        sessions.mgr = mgr;
+        sessions.evt_tx = evt_tx;
+        sessions.evt_rx = Some(evt_rx);
+
+        let loop_fut = run_connection_loop(
+            &cfg,
+            &health,
+            "",
+            "test",
+            &image_mgr,
+            &release_mgr,
+            &mut sessions,
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            Some(1),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(10), loop_fut).await;
+
+        let (proof_received_at, frames) = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fake control plane completed exchange")
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        assert!(
+            !frames.iter().any(|v| v["type"] == "heartbeat"),
+            "no heartbeat tick may fire during the test: {frames:?}"
+        );
+        let k1_pos = frames.iter().position(|v| {
+            v["type"] == "session_state" && v["session_id"] == "k1" && v["state"] == "stopped"
+        });
+        let p1_pos = frames.iter().position(|v| {
+            v["type"] == "session_state" && v["session_id"] == "p1" && v["state"] == "starting"
+        });
+        assert!(
+            k1_pos.is_some() && p1_pos.is_some() && k1_pos < p1_pos,
+            "k1 proof must precede p1 starting on the wire: {frames:?}"
+        );
+        assert!(
+            !frames[..k1_pos.unwrap()]
+                .iter()
+                .any(|v| v["session_id"] == "p1"),
+            "no message under p1 may precede k1's proof: {frames:?}"
+        );
+        assert_eq!(
+            sessions.mgr.home_cleanup.as_ref().unwrap().state("k1"),
+            Some(crate::home_cleanup::TerminalKind::Stopped),
+            "k1 must be durably retired in the ledger"
+        );
+        let finished_at = k1_finished_at
+            .lock()
+            .unwrap()
+            .expect("k1 runner must have finished");
+        let retires = retire_calls.lock().unwrap();
+        assert_eq!(
+            retires.len(),
+            1,
+            "k1 sources must be retired once: {retires:?}"
+        );
+        assert_eq!(retires[0].0, "k1");
+        assert!(
+            retires[0].1 >= finished_at,
+            "verified retire must run only after k1 finished unwinding"
+        );
+        let latency = proof_received_at.saturating_duration_since(finished_at);
+        assert!(
+            latency < Duration::from_millis(200),
+            "k1 terminal proof took {latency:?} after runner exit (expected < 200ms)"
+        );
+        assert_eq!(started_rx.recv_timeout(WAIT).unwrap(), "p1");
+        sessions.mgr.stop_all();
+        latency
+    }
+
+    // #1214 U1 (a) Primary path: when `prove_home_terminal` defers on `!runner_finished()`,
+    // the runner thread's last-act exit wake delivers the proof within 200 ms after runner
+    // exit with NO heartbeat tick and with the backstop timer disabled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_home_terminal_primary_wake_delivers_proof_without_heartbeat_or_backstop() {
+        let _ = run_declined_pending_terminal_delivery(None, false).await;
+    }
+
+    // #1214 U1 (b) Missed signal: if the runner thread's last-act wake signal is dropped,
+    // the short bounded backstop retry still delivers the proof within 200 ms after runner
+    // exit with NO heartbeat tick.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_home_terminal_backstop_delivers_proof_when_exit_signal_is_dropped() {
+        let _ = run_declined_pending_terminal_delivery(
+            Some(PENDING_HOME_TERMINAL_RETRY_INTERVAL),
+            true,
+        )
+        .await;
+    }
+
+    // #1214 U1: the fast backstop retry for `pending_home_terminal` is bounded and disarms
+    // once its window expires, leaving the 5 s heartbeat reconcile as the last resort.
+    #[test]
+    fn pending_home_terminal_backstop_is_bounded_and_hands_off_to_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            dir.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("p0").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+
+        // Runner is still live -> `prove_home_terminal` defers and arms the backstop.
+        assert!(mgr
+            .prove_home_terminal(
+                "p0",
+                SessionEvent::Stopped {
+                    bytes_used: None,
+                    detail: None,
+                },
+                None,
+            )
+            .is_none());
+        let first_due = mgr
+            .next_pending_home_terminal_retry()
+            .expect("backstop retry must be armed");
+
+        // While inside the window, a due tick advances `next_at` by one backstop step.
+        assert!(mgr.flush_pending_home_terminals_due(first_due).is_empty());
+        let second_due = mgr
+            .next_pending_home_terminal_retry()
+            .expect("backstop retry stays armed inside window");
+        assert!(second_due > first_due);
+
+        // Past the retry window, the backstop disarms so the 5 s heartbeat takes over.
+        let past_window = first_due + PENDING_HOME_TERMINAL_RETRY_WINDOW + Duration::from_secs(1);
+        assert!(mgr.flush_pending_home_terminals_due(past_window).is_empty());
+        assert_eq!(
+            mgr.next_pending_home_terminal_retry(),
+            None,
+            "backstop must disarm after its bounded window"
+        );
+        assert!(
+            mgr.running["p0"].pending_home_terminal.is_some(),
+            "pending terminal remains queued for the 5 s heartbeat last resort"
+        );
+        mgr.stop_all();
     }
 }

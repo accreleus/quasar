@@ -3742,7 +3742,12 @@ pub fn run_blocking(
             super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
             transports.audio_pipeline.finish();
             emit(SessionEvent::Stopped {
-                bytes_used: compute_bytes_used(&cfg),
+                // Held runtimes already ended their session (`release_terminal` discards
+                // `bytes_used`), so skip the home-directory walk on their teardown.
+                bytes_used: held_since
+                    .is_none()
+                    .then(|| compute_bytes_used(&cfg))
+                    .flatten(),
                 detail: None,
             });
             return;
@@ -5019,7 +5024,10 @@ pub fn run_blocking(
                         super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
                         transports.audio_pipeline.finish();
                         emit(SessionEvent::Stopped {
-                            bytes_used: compute_bytes_used(&cfg),
+                            bytes_used: held_since
+                                .is_none()
+                                .then(|| compute_bytes_used(&cfg))
+                                .flatten(),
                             detail: None,
                         });
                         return;
@@ -5098,7 +5106,10 @@ pub fn run_blocking(
                     transports.audio_pipeline.finish();
                     report_switches(&transports, running, &emit);
                     emit(SessionEvent::Stopped {
-                        bytes_used: compute_bytes_used(&cfg),
+                        bytes_used: held_since
+                            .is_none()
+                            .then(|| compute_bytes_used(&cfg))
+                            .flatten(),
                         detail: None,
                     });
                     return;
