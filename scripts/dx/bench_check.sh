@@ -19,6 +19,13 @@
 #   4  nothing comparable — NOT a pass. HEAD has no runs, no earlier commit has
 #                  any, or no scenario ran at both. The landing summary must say so.
 #   5  key missing or rejected — run `qbench doctor`
+#   6  not like for like — NOT a verdict. The server pairs runs by suite, scenario
+#      and host only. On a 0 or 3 this re-reads the check as JSON (scripts/dx/
+#      bench_pairs.py), and a judged pair whose two runs differ in the transport
+#      they asked for, in whether they fell back part-way (tag `fallback`, or
+#      summary `fb_at_s`), or in clear method (tag `clear`) refuses the verdict.
+#      Each such pair is printed with both run ids and the differing fact. Re-run
+#      the unlike side, or pass BASE=<sha> for a base made the same way
 #   1  any other error (the message names the HTTP status and the server's reason)
 #
 # `make bench-check` fails on every non-zero exit (make itself then exits 2); the
@@ -70,6 +77,9 @@ case "$VERB" in
     dx_info "qbench ${args[*]}   (HEAD $(git rev-parse --short=12 HEAD 2>/dev/null || echo '?'))"
     rc=0
     "${DX_QBENCH[@]}" "${args[@]}" || rc=$?
+    if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then
+      "${DX_QBENCH[@]}" "${args[@]}" --json | python3 "$DX_DIR/bench_pairs.py" || rc=$?
+    fi
     printf '\n'
     case "$rc" in
       0) dx_pass bench-check "clean — quote the verdict text above in the landing summary, with its scope (which scenarios ran at both commits)"
@@ -84,6 +94,8 @@ case "$VERB" in
            "WARN bench-check — \"qbench check: nothing comparable\" rather than implying it passed." \
            "WARN bench-check — ======================================================================" >&2
          result=nothing_comparable ;;
+      6) dx_fail bench-check "NOT LIKE FOR LIKE — the UNLIKE pairs above compared runs made differently, so the verdict means nothing; re-run the unlike side the same way, or pass BASE=<sha>"
+         result=unlike ;;
       5) dx_fail bench-check "the bench key is missing or rejected — run \`qbench doctor\`; on a rejected key, ask the operator for one (never retry blindly)"
          result=key ;;
       *) dx_fail bench-check "qbench check failed (rc $rc) — the message above names the HTTP status and the server's reason"

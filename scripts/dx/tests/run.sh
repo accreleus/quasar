@@ -2784,12 +2784,17 @@ QB_STUB="$WORK/qbench-stub"
 cat > "$QB_STUB" <<'EOF'
 #!/usr/bin/env bash
 # records its argv, answers like qbench: `report url` prints a URL, `check`
-# exits with $QB_STUB_RC, everything else prints a line and exits 0.
+# exits with $QB_STUB_RC (`check --json` prints $QB_STUB_JSON, else {}),
+# everything else prints a line and exits 0.
 printf '%s\n' "$*" >> "${QB_STUB_LOG:-/dev/null}"
 case "$1 $2" in
   "report url") printf 'http://127.0.0.1:1/reports/stub\n' ;;
   "report put") printf 'http://127.0.0.1:1/reports/stub\n' ;;
-  check*) printf 'stub verdict text\n'; exit "${QB_STUB_RC:-0}" ;;
+  check*) case " $* " in
+            *" --json "*) if [ -n "${QB_STUB_JSON:-}" ]; then cat "$QB_STUB_JSON"; else printf '{}\n'; fi ;;
+            *) printf 'stub verdict text\n' ;;
+          esac
+          exit "${QB_STUB_RC:-0}" ;;
   *) printf 'stub %s\n' "$*" ;;
 esac
 EOF
@@ -2856,6 +2861,39 @@ if grep -qx 'check --repo accreleus/quasar --base abc1234 --window impaired' "$W
 else
   fail "benchcheck:knobs-forwarded" "$(tr '\n' ' ' < "$WORK/qb-stub.log")"
 fi
+# Like for like (#1446): the server pairs by suite/scenario/host only, so a pair whose
+# two runs were made differently must refuse the verdict (rc 6), naming both runs.
+bc_pair() {  # <file> <base tags json> <base summary json> <head tags json> <head summary json>
+  printf '{"compare":{"scenarios":[{"suite":"lab-reorder","scenario":"wt-reord5","host":"lab-amd","base_run":{"id":"run-base-1","tags":%s,"summary":%s},"head_run":{"id":"run-head-2","tags":%s,"summary":%s},"verdict":"regressed"}]}}\n' \
+    "$2" "$3" "$4" "$5" > "$1"
+}
+WT='{"transport":"webtransport"}'
+bc_pair "$WORK/bc-fallback.json" "$WT" '{"fb_at_s":null}' "$WT" '{"fb_at_s":6.9}'
+bc_pair "$WORK/bc-clear.json" '{"transport":"webtransport","clear":"safe-hold"}' '{}' "$WT" '{}'
+bc_pair "$WORK/bc-like.json" '{"transport":"webtransport","clear":"safe-hold"}' '{"fb_at_s":4.1}' \
+  '{"transport":"webtransport","clear":"safe-hold"}' '{"fb_at_s":7.2}'
+for case_ in "fallback:fell_back no (base) vs yes (head)" "clear:clear safe-hold (base) vs unset (head)"; do
+  name="${case_%%:*}"; want="${case_#*:}"
+  bc_rc=0
+  bc_out="$(env QBENCH="$QB_STUB" QB_STUB_RC=3 QB_STUB_JSON="$WORK/bc-$name.json" bash "$DX/bench_check.sh" check 2>&1)" || bc_rc=$?
+  if [ "$bc_rc" = 6 ] && printf '%s' "$bc_out" | grep -q "RESULT .*result=unlike rc=6" \
+     && printf '%s' "$bc_out" | grep -qF "UNLIKE lab-reorder/wt-reord5 @lab-amd: base run run-base-1 vs head run run-head-2: $want"; then
+    pass "benchcheck:unlike-$name-refused" "a $name-differing pair turns rc 3 into rc 6, naming both runs and the fact"
+  else
+    fail "benchcheck:unlike-$name-refused" "rc=$bc_rc $(printf '%s' "$bc_out" | tail -n 3 | tr '\n' ' ')"
+  fi
+done
+for want_rc in 3 0; do
+  bc_rc=0
+  bc_out="$(env QBENCH="$QB_STUB" QB_STUB_RC="$want_rc" QB_STUB_JSON="$WORK/bc-like.json" bash "$DX/bench_check.sh" check 2>&1)" || bc_rc=$?
+  if [ "$bc_rc" = "$want_rc" ] && ! printf '%s' "$bc_out" | grep -q UNLIKE; then
+    pass "benchcheck:like-pair-keeps-rc-$want_rc" "both runs fell back, same clear: qbench's rc $want_rc stands"
+  else
+    fail "benchcheck:like-pair-keeps-rc-$want_rc" "rc=$bc_rc $(printf '%s' "$bc_out" | tail -n 3 | tr '\n' ' ')"
+  fi
+done
+printf 'not json\n' > "$WORK/bc-garbage.json"
+rc_of 1 "benchcheck:unreadable-pairs-is-error" -- env QBENCH="$QB_STUB" QB_STUB_RC=0 QB_STUB_JSON="$WORK/bc-garbage.json" bash "$DX/bench_check.sh" check
 rc_of 2 "benchcheck:bad-window-refused" -- env QBENCH="$QB_STUB" WINDOW='impaired;id' bash "$DX/bench_check.sh" check
 rc_of 2 "benchcheck:bad-base-refused" -- env QBENCH="$QB_STUB" BASE='$(id)' bash "$DX/bench_check.sh" check
 : > "$WORK/qb-stub.log"
