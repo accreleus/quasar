@@ -309,7 +309,8 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	if err != nil {
 		return nil, err
 	}
-	if preview.ContentSHA256 != "" && calculated != preview.ContentSHA256 {
+	// Automatic groups save desired_digest=NULL so any prior value is an earlier Approve binding; ApproveIdleApply rebinds it and NextIdleOffer checks approved_digest itself.
+	if len(automaticKeys) == 0 && preview.ContentSHA256 != "" && calculated != preview.ContentSHA256 {
 		return nil, nil
 	}
 	preview.ContentSHA256 = calculated
