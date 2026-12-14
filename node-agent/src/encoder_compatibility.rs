@@ -11,6 +11,20 @@ pub(crate) const CHECK_ID: &str = "nvidia_vulkan_av1_compatibility";
 pub(crate) const SUMMARY: &str = "AV1 is disabled on RTX 5090 with NVIDIA 595.99.02 because Vulkan AV1 produces corrupted video. Quasar negotiates HEVC or H.264 when the profile and client support them.";
 pub(crate) const REMEDIATION: &str = "NVIDIA 610.57.04 has been validated for Vulkan AV1 on RTX 5090; this is not a universal minimum version. Install a compatible driver with the open kernel module required by Blackwell, then recreate the agent to refresh driver libraries and codec discovery. Quasar does not substitute NVENC AV1 because that path has a separate teardown fault.";
 
+pub(crate) const VULKAN_ENCODE_CHECK_ID: &str = "nvidia_vulkan_encode_compatibility";
+
+/// NVIDIA driver 620.70.06 corrupts the heap under every Vulkan video encoder and the
+/// process aborts at encoder teardown (#1783). Exact version only: the lab reproduced
+/// this one build, so no range.
+pub(crate) fn vulkan_encode_blocked(nvidia_driver: &str) -> bool {
+    nvidia_driver.trim() == "620.70.06"
+}
+
+/// The loaded NVIDIA driver under `root`, when [`vulkan_encode_blocked`] excludes it.
+pub(crate) fn vulkan_encode_blocked_driver(root: &Path) -> Option<String> {
+    crate::nvidia_volume::kernel_driver_version(root).filter(|d| vulkan_encode_blocked(d))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Av1Compatibility {
     KnownCorrupt,
