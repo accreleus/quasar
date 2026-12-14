@@ -3507,4 +3507,12 @@ test("stream-shaped unannotated hook bounds delay by hook start and finish and n
   assert.equal(boundedFail.sc().status, "fail");
   assert.equal(boundedFail.sc().fallback_after_shape_s, 16);
   assert.equal(boundedFail.by().fallback_within_limit.pass, false);
+
+  // (e) Hook start, finish and fallback in the same millisecond: nothing shows the fallback
+  // followed activation -> timing-uncertain, never a 0 s pass (#1446 r3 review).
+  const sameMs = await runReal(boundedWorld({ hookDurationMs: 0, fbAfterHookStartMs: 0 }), entry, { hooksDir: slowHooks });
+  assert.deepEqual(sameMs.result.errors, [], `bundle errors: ${sameMs.result.errors}`);
+  assert.equal(sameMs.sc().status, "error", JSON.stringify(sameMs.sc().criteria));
+  assert.equal(sameMs.sc().fallback_after_shape_s, "timing-uncertain");
+  assert.equal(sameMs.by().fallback_within_limit.pass, null);
 });

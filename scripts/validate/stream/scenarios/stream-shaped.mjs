@@ -267,10 +267,11 @@ export function fallbackAfterShape(
   if (!hit) return none;
   const minS = (hit.ts_unix_ms - end) / 1000;
   const maxS = (hit.ts_unix_ms - start) / 1000;
-  if (end > start && hit.ts_unix_ms <= end) {
+  // Unannotated: only an event strictly after the hook finished is known to follow activation.
+  if (hit.ts_unix_ms <= end) {
     return { afterS: "timing-uncertain", minS, maxS, timingUncertain: true, event: hit };
   }
-  if (end > start && finite(limitS)) {
+  if (finite(limitS)) {
     if (maxS <= limitS) return { afterS: maxS, minS, maxS, timingUncertain: false, event: hit };
     if (minS > limitS) return { afterS: minS, minS, maxS, timingUncertain: false, event: hit };
     return { afterS: "timing-uncertain", minS, maxS, timingUncertain: true, event: hit };
