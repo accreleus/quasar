@@ -1048,6 +1048,7 @@ fn gpu(index: i32, slots: i32) -> crate::messages::GpuCapacity {
         device_path: None,
         driver_identity: None,
         codecs: None,
+        vulkan_encode_excluded: false,
     }
 }
 

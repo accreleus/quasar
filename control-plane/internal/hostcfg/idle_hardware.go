@@ -24,19 +24,21 @@ type mediaProbe struct {
 }
 
 type hardwareGPU struct {
-	Index          int
-	Vendor         string
-	RenderNode     string
-	DriverIdentity string
-	Probe          mediaProbe
+	Index                int
+	Vendor               string
+	RenderNode           string
+	DriverIdentity       string
+	VulkanEncodeExcluded bool
+	Probe                mediaProbe
 }
 
 type hardwareReportGPU struct {
-	Index            int    `json:"index"`
-	Vendor           string `json:"vendor"`
-	RenderNode       string `json:"render_node"`
-	DriverIdentity   string `json:"driver_identity"`
-	EncodeSlotsTotal int    `json:"encode_slots_total"`
+	Index                int    `json:"index"`
+	Vendor               string `json:"vendor"`
+	RenderNode           string `json:"render_node"`
+	DriverIdentity       string `json:"driver_identity"`
+	EncodeSlotsTotal     int    `json:"encode_slots_total"`
+	VulkanEncodeExcluded bool   `json:"vulkan_encode_excluded"`
 }
 
 // automaticHardwareEvidence uses reports received after this host registered.
@@ -74,8 +76,13 @@ func automaticHardwareEvidence(ctx context.Context, db idleQueryDB, hostID strin
 		if report.Index < 0 || report.EncodeSlotsTotal <= 0 || report.RenderNode == "" || report.DriverIdentity == "" {
 			continue
 		}
-		gpu := hardwareGPU{Index: report.Index, Vendor: report.Vendor,
-			RenderNode: report.RenderNode, DriverIdentity: report.DriverIdentity}
+		gpu := hardwareGPU{
+			Index:                report.Index,
+			Vendor:               report.Vendor,
+			RenderNode:           report.RenderNode,
+			DriverIdentity:       report.DriverIdentity,
+			VulkanEncodeExcluded: report.VulkanEncodeExcluded,
+		}
 		if selectedNode != "" && gpu.RenderNode != selectedNode {
 			continue
 		}
@@ -119,9 +126,17 @@ func asciiRFC3339(value string) bool {
 	return err == nil
 }
 
-func automaticEncoder(vendor string) string {
+func automaticEncoder(vendor string, vulkanEncodeExcluded bool) string {
 	switch strings.ToLower(strings.TrimSpace(vendor)) {
-	case "nvidia", "amd":
+	case "nvidia":
+		if vulkanEncodeExcluded {
+			return "nvenc"
+		}
+		return "vulkan"
+	case "amd":
+		if vulkanEncodeExcluded {
+			return "va"
+		}
 		return "vulkan"
 	case "intel":
 		return "va"
@@ -247,7 +262,8 @@ func hardwareEvidenceSignature(gpuRaw, readinessRaw []byte) string {
 			}
 		}
 		proof = append(proof, []any{gpu.Index, gpu.Vendor, gpu.RenderNode,
-			gpu.DriverIdentity, gpu.EncodeSlotsTotal > 0, probe.Status, probe.Source})
+			gpu.DriverIdentity, gpu.EncodeSlotsTotal > 0, gpu.VulkanEncodeExcluded,
+			probe.Status, probe.Source})
 	}
 	digest, err := digestJSON(proof)
 	if err != nil {

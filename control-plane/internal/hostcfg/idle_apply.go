@@ -276,7 +276,7 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 		for _, key := range automaticKeys {
 			switch key {
 			case "encoder":
-				value := automaticEncoder(gpu.Vendor)
+				value := automaticEncoder(gpu.Vendor, gpu.VulkanEncodeExcluded)
 				if value == "" {
 					return nil, nil
 				}

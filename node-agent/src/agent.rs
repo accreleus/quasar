@@ -7374,6 +7374,7 @@ mod tests {
             device_path: Some(path.into()),
             driver_identity: Some("driver:test".into()),
             codecs: None,
+            vulkan_encode_excluded: false,
         };
         let inventory = [gpu];
         assert!(verify_boot_device_with(&settings, &inventory, |_| async { true }).await);
@@ -8687,6 +8688,7 @@ mod tests {
             device_path: render_node.map(crate::session::settings::canonicalize_render_node),
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         }
     }
 
@@ -11871,6 +11873,7 @@ mod tests {
             device_path: None,
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         }];
         let (handle, mut rx) = ProbeHandle::detached();
         mgr.probe_handle = Some(handle);
@@ -11911,6 +11914,7 @@ mod tests {
                 device_path: None,
                 driver_identity: Some("amd:1.2.3".into()),
                 codecs: None,
+                vulkan_encode_excluded: false,
             },
             crate::messages::GpuCapacity {
                 index: 1,
@@ -11922,6 +11926,7 @@ mod tests {
                 device_path: None,
                 driver_identity: Some("amd:1.2.3".into()),
                 codecs: None,
+                vulkan_encode_excluded: false,
             },
         ];
         mgr.agent_image_identity = "sha256:agent".into();

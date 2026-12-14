@@ -21,15 +21,27 @@ pub(crate) fn vulkan_encode_blocked(nvidia_driver: &str) -> bool {
     nvidia_driver.trim() == "620.70.06"
 }
 
+/// Per-GPU Vulkan encode exclusion (#1793, amendment 112): true when this GPU's
+/// vendor and loaded driver match [`vulkan_encode_blocked`].
+pub(crate) fn vulkan_encode_excluded_for_gpu(
+    vendor: GpuVendor,
+    nvidia_driver: Option<&str>,
+) -> bool {
+    match vendor {
+        GpuVendor::Nvidia => nvidia_driver.is_some_and(vulkan_encode_blocked),
+        GpuVendor::Amd | GpuVendor::Intel => false,
+    }
+}
+
 /// The loaded NVIDIA driver under `root`, when an accessible render node has vendor
 /// `0x10de` and [`vulkan_encode_blocked`] excludes that driver.
 pub(crate) fn vulkan_encode_blocked_driver(root: &Path) -> Option<String> {
-    let driver =
-        crate::nvidia_volume::kernel_driver_version(root).filter(|d| vulkan_encode_blocked(d))?;
-    let has_nvidia = accessible_render_nodes(root).iter().any(|name| {
-        parse_pci_vendor(&read_render_node_attr(root, name, "vendor")) == Some(GpuVendor::Nvidia)
+    let driver = crate::nvidia_volume::kernel_driver_version(root)?;
+    let excluded = accessible_render_nodes(root).iter().any(|name| {
+        parse_pci_vendor(&read_render_node_attr(root, name, "vendor"))
+            .is_some_and(|v| vulkan_encode_excluded_for_gpu(v, Some(&driver)))
     });
-    has_nvidia.then_some(driver)
+    excluded.then_some(driver)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

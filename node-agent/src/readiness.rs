@@ -603,9 +603,9 @@ fn check_vulkan_encode_driver(env: &ProbeEnv) -> ReadinessCheck {
                  corrupts memory and aborts at teardown on it (#1783). The automatic encoder on \
                  this driver is NVENC; a host explicitly set to vulkan fails its media probe."
             ),
-            "Leave QUASAR_ENCODER unset with no encoder override, or set the encoder to nvenc \
-             (the console's Automatic choice still picks vulkan on this driver), or install a \
-             driver without this fault (615.78.08 streamed on Vulkan), then recreate the agent."
+            "Leave QUASAR_ENCODER unset, use the console's Automatic choice (Automatic now picks \
+             nvenc on an excluded driver), or set the encoder to nvenc, or install a driver \
+             without this fault (615.78.08 streamed on Vulkan), then recreate the agent."
                 .into(),
         ),
         None => skip(
@@ -2964,7 +2964,13 @@ mod tests {
         assert!(check.summary.contains("620.70.06"), "{}", check.summary);
         assert!(check.summary.contains("#1783"), "{}", check.summary);
         assert!(check.summary.contains("NVENC"), "{}", check.summary);
-        assert!(check.remediation.contains("nvenc"));
+        assert!(check.remediation.contains("nvenc"), "{}", check.remediation);
+        assert!(
+            check.remediation.contains("Automatic")
+                && !check.remediation.contains("still picks vulkan"),
+            "{}",
+            check.remediation
+        );
         for other in ["615.78.08\n", "620.70.07\n", "620.70.05\n"] {
             root.file("sys/module/nvidia/version", other);
             assert_eq!(check_vulkan_encode_driver(&env).status, SKIP, "{other}");
