@@ -108,11 +108,16 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
   // after that must still reach the runtime, once.
   it("reports a takeover that arrives after recovery already failed", () => {
     const { states, ws, pc } = startSession();
+    pc.iceConnectionState = "connected";
+    (pc.oniceconnectionstatechange as () => void)();
     pc.connectionState = "failed";
     (pc.onconnectionstatechange as () => void)();
     ws.onclose!({ code: WS_CLOSE_TAKEN_OVER });
 
-    expect(states.map((s) => s.phase).filter((p) => p !== "connecting")).toEqual(["failed", "superseded"]);
+    expect(states.map((s) => s.phase).filter((p) => p !== "connecting" && p !== "connected")).toEqual([
+      "failed",
+      "superseded",
+    ]);
   });
 
   // #128: an ordinary close is a SIGNALLING fault, not a session fault. `failed`
@@ -156,14 +161,19 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
     expect(states.at(-1)?.message).toContain("ICE failed");
   });
 
-  it("terminalises a DTLS failure, which an ICE restart cannot fix", () => {
-    const { states, pc } = startSession();
-    pc.connectionState = "failed"; // ICE is NOT failed
-    (pc.onconnectionstatechange as () => void)();
+  it.each(["connected", "completed"] as const)(
+    "terminalises a DTLS failure while ICE is %s with no restart pending",
+    (iceState) => {
+      const { states, pc } = startSession();
+      pc.iceConnectionState = iceState;
+      (pc.oniceconnectionstatechange as () => void)();
+      pc.connectionState = "failed";
+      (pc.onconnectionstatechange as () => void)();
 
-    expect(states.at(-1)?.phase).toBe("failed");
-    expect(states.at(-1)?.message).toContain("DTLS");
-  });
+      expect(states.at(-1)?.phase).toBe("failed");
+      expect(states.at(-1)?.message).toContain("DTLS");
+    },
+  );
 
   // Media health is independent: ICE reporting connected must not paper over an
   // outstanding signalling outage.

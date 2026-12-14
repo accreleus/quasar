@@ -88,6 +88,9 @@ const REBIND_OPEN_TIMEOUT_MS = 10_000;
 /** Which PeerConnection a signaling message belongs to (#304). */
 type PcId = "video" | "audio";
 
+/** #1776 / #1789 (amendment 110): terminal message for ICE/path loss that triggers a rebuild. */
+const ICE_PATH_LOST_MESSAGE = "ICE failed — reconnecting with a new connection";
+
 /** Structural minimum of an RTCRtpTransceiver needed to pick the mic slot. */
 interface MidBearing {
   mid: string | null;
@@ -214,7 +217,7 @@ export class QuasarSession {
         // #1776, amendment 110: the host never restarts ICE and cannot stand a new
         // transport in under our kept DTLS, so `restart_ice` cannot recover this.
         // `failed` makes the runtime rebuild the peer connections at once.
-        this.recovery.terminal("ICE failed — reconnecting with a new connection");
+        this.recovery.terminal(ICE_PATH_LOST_MESSAGE);
       } else if (s === "disconnected") {
         this.recovery.interrupted("Connection degraded — media path interrupted");
       } else {
@@ -229,14 +232,22 @@ export class QuasarSession {
       const s = this.pcVideo.connectionState;
       this.onWebRtcStateChange?.("connection", prevConnectionState, s);
       prevConnectionState = s;
-      // #128: `connectionState` goes `failed` when ANY transport fails, ICE
-      // included; an ICE failure is handled above (#1776: rebuild at once). What
-      // is left once ICE is excluded is a DTLS failure, which an ICE restart
-      // does not reset, so it is reported rather than retried.
-      // Previously it went to the tracer and nowhere else, leaving the user on
-      // a dead stream with no verdict at all.
-      if (s === "failed" && this.pcVideo.iceConnectionState !== "failed") {
-        this.recovery.terminal("Peer connection failed (DTLS) — the media path cannot be recovered");
+      // #128 / #1776 / #1789: `connectionState` goes `failed` when ANY transport
+      // fails, ICE included. An explicit ICE `failed` is handled above; Chrome
+      // also reports a path loss as `connectionState: "failed"` while
+      // `iceConnectionState` stays `disconnected` or `checking` (or while an
+      // ICE restart is pending), never emitting ICE `failed`. Both are
+      // ICE/path loss (amendment 110: rebuild at once). Only a `failed` while
+      // ICE is `connected` or `completed` with no restart pending reads as a
+      // DTLS failure.
+      const ice = this.pcVideo.iceConnectionState;
+      if (s === "failed" && ice !== "failed") {
+        const restartPending = this.restartPending.video || this.recovery.mediaRecoveryPending();
+        if ((ice === "connected" || ice === "completed") && !restartPending) {
+          this.recovery.terminal("Peer connection failed (DTLS) — the media path cannot be recovered");
+        } else {
+          this.recovery.terminal(ICE_PATH_LOST_MESSAGE);
+        }
       }
     };
 

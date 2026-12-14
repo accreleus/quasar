@@ -144,6 +144,14 @@ export class RecoveryController {
     return this.timer != null || this.attempt > 0;
   }
 
+  /**
+   * True while any media recovery (`restart_ice` ladder) is active or deferred
+   * waiting on signalling (#1789).
+   */
+  mediaRecoveryPending(): boolean {
+    return this.timer != null || this.attempt > 0 || this.mediaRetryDeferred;
+  }
+
   /** True while the signalling socket is known to be down (#128). */
   isSignalingDown(): boolean {
     return this.signalingDown;
