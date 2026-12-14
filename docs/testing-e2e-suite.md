@@ -752,6 +752,10 @@ and `medians` of the deciding metrics. `null` is never `0`.
   host's rows of a scenario with `marks.jsonl` onto that clock by `clock_offset_ms`.
 - **Windows.** A `/stats` sample covers the time since the previous one. The first has no start
   and is not windowed. A window across an edge counts in neither phase.
+- **Upload.** `metrics.jsonl` holds only the bench windows and `/stats` polls that sit wholly inside
+  one phase, each stamped 1 ms before its end, so bench files each row in the phase the scenario
+  judged it in. The collector applies the same rule to the control plane's copies, and adds
+  nothing after the hold end.
 - **Flush.** After the hold, the scenario waits up to 8 s for a `/stats` sample at or past the
   hold end. Samples after the hold end are cut.
 - **Deciding metrics.** `jitter_buffer_ms`, `stage_assembly_mean_ms` and `stage_jb_target_mean_ms`
@@ -761,7 +765,8 @@ and `medians` of the deciding metrics. `null` is never `0`.
   error: bench_submit.py cannot mark a run invalid, and its samples would land in
   `window=impaired`.
 - **Posting.** `marks.jsonl` is allowed on `stream-shaped` only, and required there: one `impair`,
-  then one later `clear`, both with the scenario's `shape`.
+  then one later `clear`, both with the scenario's `shape`, in whole milliseconds. A
+  `stream-shaped` run with no measured `clock_offset_ms` is not posted.
 
 ### The pack for a remote tester
 

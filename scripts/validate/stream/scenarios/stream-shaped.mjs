@@ -259,10 +259,26 @@ export function summarizeWindows({
  * half-open [impair, clear) split agrees with the scenario's whole-window rule at both edges.
  */
 export function postedWindows(windows, edges) {
-  const inPhase = (w) => [0, 1, 2].some((i) => finite(edges[i]) && finite(edges[i + 1]) && w.t_start_ms >= edges[i] && w.t_end_ms <= edges[i + 1]);
   return windows
-    .filter((w) => w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms - w.t_start_ms >= 1 && inPhase(w))
+    .filter((w) => w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms - w.t_start_ms >= 1 && inPhase(w.t_start_ms, w.t_end_ms, edges))
     .map((w) => ({ ...w, last_host_time_ms: null, t_end_host_ms: null, t_end_ms: w.t_end_ms - 1 }));
+}
+
+/** Is [start, end] wholly inside one judged phase (`edges` = first frame, apply, clear, hold end)? */
+const inPhase = (start, end, edges) => [0, 1, 2].some((i) => finite(edges[i]) && finite(edges[i + 1]) && start >= edges[i] && end <= edges[i + 1]);
+
+/**
+ * The /stats rows to post, by the same rule as `postedWindows` (#1286): a poll covers the time since
+ * the previous poll, so one with no previous poll, or across an edge, is in no judged phase and is
+ * not posted; the rest are stamped 1 ms before their end. The collector applies it to the control
+ * plane's raw copies too, so both land on the same stamps. Counters for the scenario's own deltas
+ * are read from the raw polls, not from these.
+ */
+export function postedPolls(rows, edges) {
+  const polls = rows.filter((r) => r && finite(r.ts_unix_ms)).sort((a, b) => a.ts_unix_ms - b.ts_unix_ms);
+  return polls.flatMap((r, i) =>
+    i > 0 && r.ts_unix_ms - polls[i - 1].ts_unix_ms >= 1 && inPhase(polls[i - 1].ts_unix_ms, r.ts_unix_ms, edges) ? [{ ...r, ts_unix_ms: r.ts_unix_ms - 1 }] : [],
+  );
 }
 
 /**
@@ -462,7 +478,8 @@ export default {
       );
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
-      rec.jsonl("metrics.jsonl", [...benchRows(postedWindows(windows, [firstFrameBrowserMs, shapeAppliedMs, shapeClearedMs, holdEndBrowserMs]), 0), ...statsRows]);
+      const edges = [firstFrameBrowserMs, shapeAppliedMs, shapeClearedMs, holdEndBrowserMs];
+      rec.jsonl("metrics.jsonl", [...benchRows(postedWindows(windows, edges), 0), ...postedPolls(statsRows, edges)]);
       if (marks.length) rec.jsonl("marks.jsonl", marks);
 
       const row = await api.session(sid);

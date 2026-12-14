@@ -25,6 +25,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SECRETS, SOURCES, isCredentialName, isEncoder, manifestKeys, validateBundle } from "./bundle.mjs";
+import { postedPolls } from "./scenarios/stream-shaped.mjs";
 
 export const EXIT = { ok: 0, invalid: 1, error: 2, incomplete: 3 };
 
@@ -769,7 +770,10 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
     const marked = fs.existsSync(path.join(scDir, "marks.jsonl"));
     const clockShift = marked && num(scJson.clock_offset_ms) ? scJson.clock_offset_ms : 0;
     const holdEnd = marked && num(scJson.windows?.post?.to_ms) ? scJson.windows.post.to_ms : Infinity;
-    const item = { name, scDir, ids, prior, clockShift, holdEnd, outs: ids.map((id, i) => ({ id, out: i === 0 ? scDir : path.join(scDir, "sessions", id) })) };
+    // Its browser polls go through the scenario's own posting rule, so a raw copy never lands in another bench phase.
+    const w = scJson.windows;
+    const edges = marked ? [w?.pre?.from_ms, w?.impaired?.from_ms, w?.impaired?.to_ms, w?.post?.to_ms] : null;
+    const item = { name, scDir, ids, prior, clockShift, holdEnd, edges, outs: ids.map((id, i) => ({ id, out: i === 0 ? scDir : path.join(scDir, "sessions", id) })) };
     item.done = resume && intact(item);
     if (!item.done && ids.length) {
       try {
@@ -872,7 +876,9 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
           events: mergeEvents(...(i === 0 ? [p.trace.events ?? []] : []), ...d.reads.map((r) => r.events)),
           series: (i === 0 ? p.trace.series : undefined) ?? {},
         });
-        metricFiles.push([path.join(out, "metrics.jsonl"), mergeMetrics(metrics, hostRows(d.samples.map((smp) => (p.clockShift && smp.source !== "browser" ? { ...smp, ts_unix_ms: smp.ts_unix_ms - p.clockShift } : smp)).filter((smp) => smp.ts_unix_ms <= p.holdEnd), keys, dropped))]);
+        const added = hostRows(d.samples.map((smp) => (p.clockShift && smp.source !== "browser" ? { ...smp, ts_unix_ms: smp.ts_unix_ms - p.clockShift } : smp)).filter((smp) => smp.ts_unix_ms <= p.holdEnd), keys, dropped);
+        const shaped = p.edges ? [...added.filter((r) => r.source !== "browser"), ...postedPolls(added.filter((r) => r.source === "browser"), p.edges)] : added;
+        metricFiles.push([path.join(out, "metrics.jsonl"), mergeMetrics(metrics, shaped)]);
       });
       for (const [file, rows] of metricFiles) write(file, rows);
       const agents = new Set(docs.map((d) => JSON.stringify(d.agent)));

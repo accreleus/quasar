@@ -3604,3 +3604,54 @@ test("stream-shaped with complete evidence but no measured clock offset is an er
   assert.equal(r.sc().clock_offset_ms, null);
   assert.match(r.sc().reason, /clock offset was never measured/);
 });
+
+test("a shaped run's /stats gauges land in the bench phase the scenario judged them in, through collection and bench_submit.py's payload (#1286)", async (t) => {
+  const HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  // Polls at T0 + i s + 500: poll 0 has no previous poll, polls 20 and 40 cross apply and clear (70 ms there, 20 ms inside the impairment).
+  const polls = shapedSamples(61).map((s, i) => ({ ...s, metrics: { ...s.metrics, jitter_buffer_ms: i === 20 || i === 40 ? 70 : impairedSecond(i) ? 20 : 10 } }));
+  const r = await runReal(world({ wins: Array.from({ length: 60 }, (_, i) => shapedWin(i)), onPlay: (ws) => ws.emit("request", statsPost(polls)) }), shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+  assert.equal(r.sc().status, "pass", JSON.stringify(r.sc()));
+  assert.equal(r.sc().windows.impaired.medians.jitter_buffer_ms, 20);
+
+  // The control plane holds the same polls raw, with a key the scenario does not project.
+  const raw = polls.map((s) => ({ source: "browser", ts_unix_ms: s.ts_unix_ms, metrics: { ...s.metrics, fps: 60 } }));
+  const iso = (ms) => new Date(ms).toISOString();
+  const answers = {
+    [`/v1/sessions/${SID}`]: { session: { id: SID, app_id: "app-1", host_id: HOST_ID, state: "stopped", profile_id: "1080p60-h264", stream: { width: 1920, height: 1080, fps: 60, bitrate_kbps: 12000, codec: "h264", rungs: [[1920, 1080]] }, negotiated_codec: "h264", transport: "webrtc", created_at: iso(T0), started_at: iso(T0), ended_at: iso(T0 + 70_000) } },
+    [`/v1/admin/sessions/${SID}/metrics`]: { items: [...raw].reverse(), next_cursor: null },
+    [`/v1/admin/sessions/${SID}/trace/events`]: { window: { from_ms: T0, to_ms: T0 + 70_000 }, events: [] },
+    [`/v1/admin/sessions/${SID}/diagnostic-bundle`]: { trace: { session_id: SID, host_id: HOST_ID, profile_id: "1080p60-h264", started_at: iso(T0), ended_at: iso(T0 + 70_000) }, window: { from_ms: T0, to_ms: T0 + 70_000 }, clock: { client_offset_ms: 0, uncertainty_ms: 1, measured_at: iso(T0 + 5000) }, abr_mode: "smooth", series: {}, events: [], derived_windows: { hitches: [], abr_downshifts: [], encoder_saturation: [], likely_network_congestion: [] }, agent_adaptation: [], classifier: { verdict: "healthy" }, captures: [] },
+    [`/v1/admin/hosts/${HOST_ID}/settings`]: { effective: { abr_mode: "smooth" } },
+    [`/v1/hosts/${HOST_ID}`]: { host: { id: HOST_ID, agent_version: "0.6.8-dev", source_commit: "abc1234", built_at: "2026-12-01T00:00:00Z" } },
+    "/v1/admin/platform/identity": { identity: { version: "0.6.8-dev", source_commit: "def5678", built_at: "2026-12-01T00:00:00Z" } },
+  };
+  const fetch = async (url) => {
+    const body = answers[new URL(url).pathname];
+    return { status: body ? 200 : 404, json: async () => body ?? {} };
+  };
+  const collected = await collect(r.dir, { baseUrl: "https://stack.invalid", token: "admintoken-9f3c2b7a41", fetch, now: () => T0 + 80_000 });
+  assert.deepEqual(collected.problems, [], JSON.stringify(collected));
+
+  // The scenario's rule: a poll covers [previous poll, poll]; only polls wholly inside one phase, stamped 1 ms before their end.
+  const phase = (i) => (i >= 1 && i <= 19 ? "baseline" : i >= 21 && i <= 39 ? "impaired" : i >= 41 && i <= 59 ? "recovery" : null);
+  const want = polls.flatMap((s, i) => (phase(i) ? [[s.ts_unix_ms - 1, phase(i)]] : []));
+  assert.equal(want.length, 57);
+  const gauges = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l)).filter((x) => "jitter_buffer_ms" in x.metrics);
+  assert.deepEqual(gauges.map((x) => x.ts_unix_ms), want.map(([ts]) => ts), "collection restores no raw poll: one gauge row per judged poll, at its posted stamp");
+  assert.ok(gauges.every((x) => x.metrics.fps === 60 && x.metrics.jitter_buffer_ms !== 70), "the control plane's copy joins the posted row; the edge polls are gone");
+
+  if (spawnSync("python3", ["--version"]).error) return t.skip("python3 is not installed; cannot build bench_submit.py's payload");
+  const py = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+args = types.SimpleNamespace(suite="e2e", scenario="stream-shaped/shape=c2", host="gpu-test", repo="accreleus/quasar", commit="9e3c207f",
+    tags={}, ext_id_salt="", conditions=None, verdict="PASS", settle_secs=0.0, warmup_secs=20.0, extra_artifacts=[])
+p = mod.build_payload(sys.argv[2], sys.argv[3], args)
+w = mod.phase_windows(mod.read_jsonl(sys.argv[2] + "/marks.jsonl"), p["samples"], 0.0, 0.0)
+ph = lambda ts: next((k for k in ("baseline", "impaired", "recovery") if mod._in_spans(ts, w.get(k, []))), None)
+print(json.dumps([[s["ts_unix_ms"], ph(s["ts_unix_ms"])] for s in p["samples"] if s["source"] == "browser" and "jitter_buffer_ms" in s["metrics"]]))
+`;
+  const out = spawnSync("python3", ["-c", py, path.resolve(HERE, "../../dx/bench_submit.py"), path.join(r.dir, "01-stream-shaped"), path.resolve(HERE, "../../..")], { encoding: "utf8" });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout), want, "bench files every posted /stats gauge in the phase the scenario judged it in");
+});

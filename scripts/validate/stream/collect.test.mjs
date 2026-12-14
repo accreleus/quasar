@@ -402,7 +402,7 @@ test("#1286 a scenario with marks.jsonl gets the host's rows on the browser cloc
   const metrics = rows(dir, `${SC}/metrics.jsonl`);
   assert.ok(metrics.some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000 - 7000 && r.metrics.encode_ms === 2.4), "the agent's row moves onto the browser clock");
   assert.ok(!metrics.some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000), "and is not left at host time");
-  assert.ok(metrics.some((r) => r.source === "browser" && r.ts_unix_ms === 1786940001000 && r.metrics.decode_ms === 3.1), "a browser row keeps its own clock");
+  assert.ok(!metrics.some((r) => r.source === "browser" && r.metrics.decode_ms === 3.1), "a raw poll with no previous poll is in no judged phase and is not added back");
   assert.deepEqual(validateBundle(dir), []);
 
   const plain = clientBundle(); // no marks: unchanged, whatever the offset
@@ -415,9 +415,11 @@ test("#1286 a marked scenario's collected and posted series stop at its measured
   const holdEnd = 1786940094500; // windows.post.to_ms, browser clock; host = browser + 7 s
   const dir = clientBundle();
   fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
-  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000, windows: { post: { from_ms: 1786940040000, to_ms: holdEnd } } }));
+  const windows = { pre: { from_ms: 1786940000000, to_ms: 1786940020000 }, impaired: { from_ms: 1786940020000, to_ms: 1786940040000 }, post: { from_ms: 1786940040000, to_ms: holdEnd } };
+  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000, windows }));
   const late = [
-    { source: "browser", ts_unix_ms: holdEnd, metrics: { decode_ms: 9.9 } }, // exactly at the boundary: kept
+    { source: "browser", ts_unix_ms: holdEnd - 1000, metrics: { decode_ms: 1.1 } }, // a poll across apply and clear: not added back
+    { source: "browser", ts_unix_ms: holdEnd, metrics: { decode_ms: 9.9 } }, // a poll ending exactly at the boundary: kept, at its posted stamp
     { source: "agent", ts_unix_ms: holdEnd + 7000, metrics: { encode_ms: 6.6 } }, // aligned onto the boundary: kept
     { source: "browser", ts_unix_ms: holdEnd + 700, metrics: { decode_ms: 8.8, freeze_count: 9 } }, // after it: dropped
     { source: "agent", ts_unix_ms: holdEnd + 7000 + 700, metrics: { encode_ms: 7.7 } }, // aligned after it: dropped
@@ -426,6 +428,8 @@ test("#1286 a marked scenario's collected and posted series stop at its measured
   const metrics = rows(dir, `${SC}/metrics.jsonl`);
   const has = (src, key, v) => metrics.some((r) => r.source === src && r.metrics[key] === v);
   assert.ok(has("browser", "decode_ms", 9.9) && has("agent", "encode_ms", 6.6), "the boundary samples are kept");
+  assert.ok(metrics.some((r) => r.source === "browser" && r.ts_unix_ms === holdEnd - 1 && r.metrics.decode_ms === 9.9), "the boundary poll at end - 1 ms, as the scenario posts it");
+  assert.ok(!has("browser", "decode_ms", 1.1), "a poll across the edges is not restored");
   assert.ok(metrics.some((r) => r.source === "agent" && r.ts_unix_ms === holdEnd), "the agent's sample sits at the boundary on the browser clock");
   assert.ok(!has("browser", "decode_ms", 8.8) && !has("agent", "encode_ms", 7.7), "nothing after the hold end is added back");
 
