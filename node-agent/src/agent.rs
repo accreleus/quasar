@@ -541,6 +541,7 @@ pub async fn run(cfg: Config) {
                 // A restream in flight answers nobody now: its play id is the control plane's to
                 // re-drive.
                 sessions.mgr.drop_restreams("disconnected");
+                sessions.mgr.stop_gated_builds();
                 let held = sessions.running_count();
                 if held > 0 {
                     if grace.is_zero() {
@@ -2463,7 +2464,7 @@ async fn connect_and_run(
     // Amendment 59 via 106: ahead of any report a fresh build waiting on them makes.
     for proof in sessions.mgr.undelivered_proofs() {
         send(&mut tx, &proof).await?;
-        sessions.mgr.proof_delivered(&proof);
+        sessions.mgr.proof_delivered(&proof, &sessions.evt_tx);
     }
     for msg in lifecycle_resend {
         send(&mut tx, &msg).await?;
@@ -2733,7 +2734,7 @@ async fn connect_and_run(
                     diagnostic_tx,
                 ) {
                     send(&mut tx, &reaped).await?;
-                    mgr.proof_delivered(&reaped);
+                    mgr.proof_delivered(&reaped, evt_tx);
                 }
                 mgr.expire_restreams(Instant::now(), evt_tx, diagnostic_tx);
                 let running = mgr.running_ids();
@@ -2827,7 +2828,7 @@ async fn connect_and_run(
                         }
                         for report in std::mem::take(&mut mgr.home_cleanup_reports) {
                             send(&mut tx, &report).await?;
-                            mgr.proof_delivered(&report);
+                            mgr.proof_delivered(&report, evt_tx);
                         }
                         if was_config_update {
                             // The overlay may have flipped the effective encoder live, so
@@ -3028,7 +3029,7 @@ async fn connect_and_run(
                 let msgs = mgr.relay(&session_id, event);
                 for msg in &msgs {
                     send(&mut tx, msg).await?;
-                    mgr.proof_delivered(msg);
+                    mgr.proof_delivered(msg, evt_tx);
                 }
                 if terminal && msgs.iter().any(|m| matches!(m, AgentMsg::SessionState { .. })) {
                     // Console auto-start is level-triggered by capacity.
@@ -3653,6 +3654,10 @@ struct RunningHandle {
     /// Set once `prove_home_terminal` has verified source removal, persisted durable
     /// retirement, and produced the qualified terminal proof (amendment 59 via 106).
     home_released: Arc<AtomicBool>,
+    /// A fresh build's wait on the declined runtime's proof being sent (amendment 59 via 106):
+    /// until then its report is parked, so none precedes that proof.
+    proof_gate: Option<Arc<AtomicBool>>,
+    parked_report: Option<SessionEvent>,
     /// The `session_lifecycle` snapshot (#1763).
     lifecycle: crate::session::lifecycle::Tracker,
 }
@@ -4198,7 +4203,7 @@ impl SessionManager {
     fn running_ids(&self) -> Vec<String> {
         self.running
             .iter()
-            .filter(|(_, h)| h.live())
+            .filter(|(_, h)| h.live() && h.parked_report.is_none())
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -4746,6 +4751,7 @@ impl SessionManager {
                             Adoption::Fresh { after: exited } => after = exited,
                         }
                     }
+                    let proof_gate = after.clone().filter(|_| self.home_cleanup.is_some());
                     let stop = Arc::new(AtomicBool::new(false));
                     let (adopt_tx, adopt_rx) = std::sync::mpsc::channel::<AdoptRequest>();
                     let exited = Arc::new(AtomicBool::new(false));
@@ -4933,6 +4939,8 @@ impl SessionManager {
                             compat_tools: runtime_compat_tools,
                             exited,
                             home_released: Arc::new(AtomicBool::new(false)),
+                            proof_gate,
+                            parked_report: None,
                             built,
                             restreaming: None,
                             lifecycle: crate::session::lifecycle::Tracker::new(app_boot_timeout),
@@ -5615,6 +5623,13 @@ impl SessionManager {
                     HELD_RUNTIME_TTL.as_secs()
                 );
             }
+            if h.proof_gate
+                .as_ref()
+                .is_some_and(|g| !g.load(Ordering::Acquire))
+            {
+                // Its report waits for the proof; a reap would send one ahead of it.
+                continue;
+            }
             let finished = h.thread.as_ref().map(|t| t.is_finished()).unwrap_or(false);
             if !finished {
                 // A thread cannot un-finish, but clearing keeps the field honest.
@@ -6214,6 +6229,15 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
+        if let Some(h) = self.running.get_mut(session_id) {
+            if h.proof_gate
+                .as_ref()
+                .is_some_and(|g| !g.load(Ordering::Acquire))
+            {
+                h.parked_report = Some(event);
+                return Vec::new();
+            }
+        }
         // A WebTransport registration ends as soon as the session begins stopping (agent-
         // initiated `StoppingFor`/`StoppingWith`/`Stopping`) as well as on every terminal or
         // held `stopped` report, so a client reads `session_ended` at once rather than while
@@ -6497,8 +6521,9 @@ impl SessionManager {
         Some(msg)
     }
 
-    /// `msg` was sent: a terminal proof it carries releases whatever waits on it.
-    fn proof_delivered(&mut self, msg: &AgentMsg) {
+    /// `msg` was sent: a terminal proof it carries releases whatever waits on it, and a report
+    /// parked behind it is queued again.
+    fn proof_delivered(&mut self, msg: &AgentMsg, evt_tx: &mpsc::Sender<(String, SessionEvent)>) {
         let AgentMsg::SessionState {
             session_id, state, ..
         } = msg
@@ -6513,6 +6538,29 @@ impl SessionManager {
             }
             !same
         });
+        for (id, h) in self.running.iter_mut() {
+            if h.proof_gate
+                .as_ref()
+                .is_some_and(|g| g.load(Ordering::Acquire))
+            {
+                if let Some(event) = h.parked_report.take() {
+                    let _ = evt_tx.try_send((id.clone(), event));
+                }
+            }
+        }
+    }
+
+    /// The connection is gone: the control plane reaps a play still waiting on an unsent proof,
+    /// so that build must never start once a replay releases it. It reports `stopped` instead.
+    fn stop_gated_builds(&mut self) {
+        for h in self.running.values() {
+            if h.proof_gate
+                .as_ref()
+                .is_some_and(|g| !g.load(Ordering::Acquire))
+            {
+                h.stop.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Proofs a lost connection never carried, for the next one to send before any report.
@@ -6802,30 +6850,28 @@ fn ack(id: String, ok: bool, error: Option<String>) -> AgentMsg {
 }
 
 /// A fresh build's wait for the runtime it was to adopt (amendment 59): `None` once released,
-/// else the session's end. Past `deadline`, or once stopped, the session gives up, but its
-/// report still waits for the release: no report under its id precedes the runtime's proof.
+/// else the session's end, once stopped or past `deadline`. The manager parks that report until
+/// the runtime's proof is sent ([`SessionManager::relay`]).
 fn await_adopted_release(
     released: &AtomicBool,
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Option<SessionEvent> {
-    let mut gave_up = None;
     while !released.load(Ordering::Acquire) {
-        if gave_up.is_none() {
-            if stop.load(Ordering::Relaxed) {
-                gave_up = Some(SessionEvent::Stopped {
-                    bytes_used: None,
-                    detail: None,
-                });
-            } else if Instant::now() >= deadline {
-                gave_up = Some(SessionEvent::Failed(
-                    "the runtime it was to adopt did not shut down".to_string(),
-                ));
-            }
+        if stop.load(Ordering::Relaxed) {
+            return Some(SessionEvent::Stopped {
+                bytes_used: None,
+                detail: None,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Some(SessionEvent::Failed(
+                "the runtime it was to adopt did not shut down".to_string(),
+            ));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    gave_up
+    None
 }
 
 /// `session_state.error` for a session the previous agent process was still running when it
@@ -10701,6 +10747,8 @@ mod tests {
                 webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
                 home_released: Arc::new(AtomicBool::new(false)),
+                proof_gate: None,
+                parked_report: None,
                 lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
             stop,
@@ -10768,6 +10816,8 @@ mod tests {
                 webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
                 home_released: Arc::new(AtomicBool::new(false)),
+                proof_gate: None,
+                parked_report: None,
                 lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
             display_rx,
@@ -11909,6 +11959,8 @@ mod tests {
                 webtransport: false,
                 exited: Arc::new(AtomicBool::new(false)),
                 home_released: Arc::new(AtomicBool::new(false)),
+                proof_gate: None,
+                parked_report: None,
                 lifecycle: crate::session::lifecycle::Tracker::new(None),
             },
             capture_rx,
@@ -15356,7 +15408,7 @@ mod tests {
         mgr.begin_connection(Vec::new(), Vec::new());
         let replay = as_wire(mgr.undelivered_proofs());
         assert_eq!(replay, as_wire(proof), "the same message, unchanged");
-        mgr.proof_delivered(&mgr.undelivered_proofs()[0]);
+        mgr.proof_delivered(&mgr.undelivered_proofs()[0], &warm.evt_tx);
         assert!(released.load(Ordering::Acquire));
         assert!(
             mgr.undelivered_proofs().is_empty(),
@@ -15549,7 +15601,7 @@ mod tests {
     fn hello_across_adoption_commit_boundary_waits_for_relabel_and_helper_auth_is_last() {
         let _serial = crate::session::pipeline::takeover_tests::serial();
         let _guard = TestRegistry;
-        let play = "p1";
+        let play = "p1-commit-boundary";
         let play_token = "commit-boundary-token";
         let registry = Arc::new(crate::webtransport::Registry::default());
         registry.assign(
@@ -15617,7 +15669,7 @@ mod tests {
     fn late_restream_ok_queued_alongside_timer_is_rejected_by_deadline() {
         let _serial = crate::session::pipeline::takeover_tests::serial();
         let _guard = TestRegistry;
-        let play = "p1";
+        let play = "p1-late-ok";
         let play_token = "late-ok-token";
         let registry = Arc::new(crate::webtransport::Registry::default());
         registry.assign(
@@ -15675,7 +15727,7 @@ mod tests {
     fn a_stalled_manager_cannot_commit_after_the_runner_left_the_gate() {
         let _serial = crate::session::pipeline::takeover_tests::serial();
         let _guard = TestRegistry;
-        let play = "p1";
+        let play = "p1-stalled-manager";
         let play_token = "stalled-manager-token";
         let registry = Arc::new(crate::webtransport::Registry::default());
         registry.assign(
@@ -15845,16 +15897,14 @@ mod tests {
                 .is_err(),
             "fresh build started on a proof that was never sent"
         );
-        // The next connection replays it ahead of everything else; its send releases p1.
-        let replay = mgr.undelivered_proofs();
+        // On a connection that stays up, its send releases p1.
+        let sent = mgr.undelivered_proofs();
         assert!(
-            matches!(replay.as_slice(), [AgentMsg::SessionState { session_id, state, .. }]
+            matches!(sent.as_slice(), [AgentMsg::SessionState { session_id, state, .. }]
                 if session_id == "k1" && state == "stopped"),
-            "the lost proof is replayed on reconnect: {replay:?}"
+            "{sent:?}"
         );
-        mgr.begin_connection(Vec::new(), Vec::new());
-        assert_eq!(mgr.undelivered_proofs().len(), 1, "a reconnect keeps it");
-        mgr.proof_delivered(&replay[0]);
+        mgr.proof_delivered(&sent[0], &warm.evt_tx);
         assert!(mgr.undelivered_proofs().is_empty());
         assert_eq!(
             warm.started.recv_timeout(WAIT).unwrap().0,
@@ -15863,35 +15913,123 @@ mod tests {
         );
     }
 
-    // #1214 round 3 (must 3): a fresh build that gives up on the runtime it was to adopt
-    // (the 90 s wait, or a stop) reports only once that runtime's proof is out.
-    #[test]
-    fn a_fresh_build_that_gives_up_reports_after_the_old_proof() {
-        for stopped in [false, true] {
-            let released = Arc::new(AtomicBool::new(false));
-            let stop = Arc::new(AtomicBool::new(stopped));
-            let (r, st) = (released.clone(), stop.clone());
-            let waiting = std::thread::spawn(move || {
-                await_adopted_release(&r, &st, Instant::now() - Duration::from_millis(1))
-            });
-            std::thread::sleep(Duration::from_millis(120));
-            assert!(
-                !waiting.is_finished(),
-                "the play reported before the old runtime's proof (stopped={stopped})"
-            );
-            released.store(true, Ordering::Release);
-            let event = waiting.join().unwrap();
-            assert!(
-                matches!(
-                    (&event, stopped),
-                    (Some(SessionEvent::Failed(_)), false)
-                        | (Some(SessionEvent::Stopped { .. }), true)
-                ),
-                "{event:?}"
-            );
+    /// The next event the manager's runners queued, as the event loop would take it.
+    fn next_event(warm: &mut Warm) -> (String, SessionEvent) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Ok(event) = warm._evt_rx.try_recv() {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "no event queued");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let released = AtomicBool::new(true);
+    }
+
+    // #1214 round 4 (R3-1): k1's proof is produced but its send fails, and the connection
+    // drops. The control plane reaps p1 meanwhile, so the replay on the next connection must
+    // not build it: p1 reports `stopped` after the proof and never starts, and a relaunch on
+    // the same home is the only build that mounts it.
+    #[test]
+    fn a_replayed_proof_never_builds_the_play_the_control_plane_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, mut warm) = warm_manager();
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            dir.path().join("ledger"),
+        )
+        .unwrap();
+        for id in ["k1", "p1", "p2"] {
+            assert!(ledger.record_active(id).unwrap());
+        }
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+        parked(&mut mgr, &warm, "k1", (1920, 1080));
+        // Larger than k1 was built: declined, and p1 is built fresh once k1's proof is out.
+        let bigger = steam_cfg(SessionKind::Play, "-applaunch 730", (2560, 1440));
+        assert!(acked(start(
+            &mut mgr,
+            &warm,
+            "p1",
+            bigger.clone(),
+            Some("k1")
+        )));
+        wait_for_finished_thread(&mgr, "k1");
+        let proof = mgr.relay(
+            "k1",
+            SessionEvent::Stopped {
+                bytes_used: None,
+                detail: None,
+            },
+        );
+        assert!(proof.iter().any(|m| matches!(m,
+            AgentMsg::SessionState { session_id, state, .. } if session_id == "k1" && state == "stopped")));
+        // Its send fails: the connection is gone.
+        mgr.drop_restreams("disconnected");
+        mgr.stop_gated_builds();
+        let (sid, gave_up) = next_event(&mut warm);
+        assert_eq!(sid, "p1");
+        assert!(
+            mgr.relay(&sid, gave_up).is_empty(),
+            "no report under p1 before k1's proof"
+        );
+        assert!(
+            !mgr.running_ids().contains(&"p1".to_string()),
+            "p1 has ended"
+        );
+        let reaped = mgr.reconcile(
+            Instant::now() + RUNNER_REAP_GRACE * 2,
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        assert!(
+            reaped.is_empty(),
+            "a reap must not report ahead of the proof: {reaped:?}"
+        );
+
+        wait_for_finished_thread(&mgr, "p1");
+        // The next connection: the replayed proof first, then p1's `stopped`.
+        mgr.begin_connection(Vec::new(), Vec::new());
+        let replay = mgr.undelivered_proofs();
+        assert_eq!(replay.len(), 1);
+        mgr.proof_delivered(&replay[0], &warm.evt_tx);
+        let (sid, event) = next_event(&mut warm);
+        let out = as_wire(mgr.relay(&sid, event));
+        assert!(
+            out.iter()
+                .any(|m| m["session_id"] == "p1" && m["state"] == "stopped"),
+            "{out:?}"
+        );
+        assert!(!mgr.running.contains_key("p1"));
+
+        // A quick relaunch on the same home: the only build that ever mounts it.
+        assert!(acked(start(&mut mgr, &warm, "p2", bigger, None)));
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "p2");
+        assert!(
+            warm.started
+                .recv_timeout(Duration::from_millis(150))
+                .is_err(),
+            "the reaped p1 was built: the home is mounted twice"
+        );
+    }
+
+    // #1214 round 4 (R3-2): a fresh build that gives up (the 90 s wait, or a stop) ends its
+    // thread at once; the manager holds its report behind the old proof
+    // (`a_replayed_proof_never_builds_the_play_the_control_plane_reaped`).
+    #[test]
+    fn a_fresh_build_that_gives_up_ends_without_waiting_for_the_proof() {
+        let released = AtomicBool::new(false);
+        let past = Instant::now() - Duration::from_millis(1);
+        assert!(matches!(
+            await_adopted_release(&released, &AtomicBool::new(false), past),
+            Some(SessionEvent::Failed(_))
+        ));
         let later = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(
+            await_adopted_release(&released, &AtomicBool::new(true), later),
+            Some(SessionEvent::Stopped { .. })
+        ));
+        released.store(true, Ordering::Release);
         assert!(await_adopted_release(&released, &AtomicBool::new(false), later).is_none());
     }
 
