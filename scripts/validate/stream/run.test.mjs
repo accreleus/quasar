@@ -3013,3 +3013,645 @@ test("stream-hold drains only what the page recorded since the last drain, and t
   assert.equal(new Set(frameRows.map((f) => f.present_ms)).size, frameRows.length, "no frame twice");
   assert.ok(frameRows.length >= (holdS - 12) * 60, `${frameRows.length} frames kept`);
 });
+
+// ── stream-shaped (#1286): timed shaping hook + per-window summary ──────────
+import {
+  check as checkShaped,
+  checkTransitionTiming,
+  COUNTER_EDGE_TOLERANCE_MS,
+  hooks as shapedHooks,
+  missingWindowMetrics,
+  STATS_FLUSH_WAIT_MS,
+  summarizeWindows,
+  TRANSITION_TOLERANCE_MS,
+} from "./scenarios/stream-shaped.mjs";
+
+test("declaredHooks accepts a function of the entry's params and still rejects malformed names (#1286)", () => {
+  const dyn = { hooks: (p) => [`shape:${p.shape}`] };
+  assert.deepEqual(declaredHooks(dyn, { shape: "c2" }), ["shape:c2"]);
+  assert.deepEqual(declaredHooks({ hooks: [BLOCK] }, {}), [BLOCK]);
+  assert.throws(() => declaredHooks({ hooks: () => ["not-a-hook"] }, {}), /list of distinct names/);
+  assert.throws(() => declaredHooks({ hooks: () => ["shape:c2", "shape:c2"] }, {}), /list of distinct names/);
+  assert.deepEqual(shapedHooks({ shape: "c2" }), ["shape:c2"]);
+});
+
+test("plans/c2.json loads and stream-shaped validates shape, shape_at_s and shape_for_s (#1286)", () => {
+  const plan = loadPlan("c2");
+  assert.equal(plan.name, "c2");
+  assert.equal(plan.scenarios.length, 1);
+  const entry = plan.scenarios[0];
+  assert.equal(entry.scenario, "stream-shaped");
+  assert.deepEqual(entry.params, {
+    transport: "webrtc",
+    codec: "h264",
+    profile: "1080p60",
+    hold_s: 115,
+    shape: "c2",
+    shape_at_s: 25,
+    shape_for_s: 60,
+  });
+  assert.equal(checkShaped({ ...entry.params, app: "Quasar Benchapp" }), null);
+
+  const base = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 115, app: "Quasar Benchapp", shape: "c2", shape_at_s: 25, shape_for_s: 60 };
+  assert.match(checkShaped({ ...base, shape: "C2!" }), /shape must be/);
+  assert.match(checkShaped({ ...base, shape_at_s: -1 }), /shape_at_s/);
+  assert.match(checkShaped({ ...base, shape_for_s: 0 }), /shape_for_s/);
+  assert.match(checkShaped({ ...base, shape_at_s: 80, shape_for_s: 40 }), /exceeds hold_s/);
+});
+
+test("stream-shaped applies shape:<level> after first frame, clears it, records timeline ms and per-window deltas/medians in scenario.json (#1286)", async () => {
+  const hooksDir = mkHooks("", ["shape-c2"]);
+  // Hold 60 s: pre 0..20 s, impaired 20..40 s, post 40..60 s.
+  const holdS = 60;
+  const shapeAtS = 20;
+  const shapeForS = 20;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => {
+    const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+    return {
+      t_start_ms: T0 + i * 1000,
+      t_end_ms: T0 + (i + 1) * 1000,
+      n: 60,
+      decoded: 60,
+      missing_indices: 0,
+      no_image: 0,
+      g2g_p50_ms: inImp ? 140 : 105,
+      stage_assembly_mean_ms: inImp ? 28.5 : 6.7,
+      stage_jb_target_mean_ms: inImp ? 54 : 41,
+      offset_ms: 0,
+      offset_unknown: false,
+    };
+  });
+  const w = world({
+    wins: shapedWins,
+    onPlay: (worldState) => {
+      // Emit browser /stats samples covering pre, impaired, and post phases.
+      const samples = [];
+      let freezes = 0;
+      let lost = 0;
+      for (let i = 0; i <= holdS; i += 1) { // one sample past the hold end, as the client keeps polling
+        const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+        if (inImp && (i === shapeAtS + 2 || i === shapeAtS + 10)) freezes += 1;
+        if (inImp) lost += 5;
+        samples.push({
+          ts_unix_ms: T0 + i * 1000 + 500,
+          metrics: {
+            present_interval_sd_ms: 1.8,
+            present_interval_p95_ms: inImp ? 22.0 : 17.1,
+            present_beat_fraction: inImp ? 0.03 : 0.005,
+            is_hidden: 0,
+            freeze_count: freezes,
+            jitter_buffer_ms: inImp ? 68.0 : 42.0,
+            playout_target_ms: inImp ? 60.0 : 50.0,
+            packets_lost: lost,
+          },
+        });
+      }
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples }),
+      });
+    },
+  });
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "c2", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+  };
+  const r = await runReal(w, entry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  assert.equal(r.sc().status, "pass");
+  assert.deepEqual(logOf(hooksDir), [`apply 01-stream-shaped ${SID} webrtc`, `clear 01-stream-shaped ${SID} webrtc`]);
+
+  const tl = r.timeline();
+  const applied = tl.find((x) => x.ev === "shape-applied");
+  const cleared = tl.find((x) => x.ev === "shape-cleared");
+  assert.ok(applied && cleared, "shape-applied and shape-cleared steps must be recorded");
+  assert.equal(applied.shape, "c2");
+  assert.equal(cleared.shape, "c2");
+  assert.equal(applied.ms, shapeAtS * 1000);
+  assert.equal(cleared.ms, (shapeAtS + shapeForS) * 1000);
+
+  const sc = r.sc();
+  assert.ok(sc.windows && sc.windows.pre && sc.windows.impaired && sc.windows.post, "scenario.json records pre/impaired/post windows");
+  assert.equal(sc.windows.pre.deltas.freeze_count, 0);
+  assert.equal(sc.windows.pre.deltas.packets_lost, 0);
+  assert.equal(sc.windows.impaired.deltas.freeze_count, 2);
+  assert.equal(sc.windows.impaired.deltas.packets_lost, shapeForS * 5);
+  assert.equal(sc.windows.post.deltas.freeze_count, 0);
+  assert.equal(sc.windows.post.deltas.packets_lost, 0);
+  assert.equal(sc.windows.pre.medians.stage_assembly_mean_ms, 6.7);
+  assert.equal(sc.windows.impaired.medians.stage_assembly_mean_ms, 28.5);
+  assert.equal(sc.windows.impaired.medians.stage_jb_target_mean_ms, 54);
+  assert.equal(sc.windows.impaired.medians.jitter_buffer_ms, 68);
+  assert.equal(sc.windows.impaired.medians.playout_target_ms, 60);
+  assert.equal(sc.windows.impaired.medians.g2g_p50_ms, 140);
+  assert.equal(sc.windows.pre.medians.present_beat_fraction, 0.005);
+  assert.equal(sc.windows.pre.medians.present_interval_p95_ms, 17.1);
+  assert.equal(sc.windows.pre.medians.g2g_p50_ms, 105);
+
+  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
+  for (const k of ["freeze_count", "stage_assembly_mean_ms", "stage_jb_target_mean_ms", "jitter_buffer_ms", "playout_target_ms", "g2g_p50_ms", "packets_lost", "present_beat_fraction", "present_interval_p95_ms"]) {
+    assert.ok(metricKeys.has(k), `metrics.jsonl missing deciding key ${k}`);
+  }
+
+  // Sanitized shaping metadata in network.json (symbolic name only) and phase edges in marks.jsonl on sample clock.
+  assert.equal(JSON.parse(read(r.dir, "network.json")).shaping, "c2");
+  const marks = read(r.dir, "01-stream-shaped/marks.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(marks, [
+    { ts_unix_ms: T0 + shapeAtS * 1000, mark: "impair", level: "c2" },
+    { ts_unix_ms: T0 + (shapeAtS + shapeForS) * 1000, mark: "clear", level: "c2" },
+  ]);
+
+  // Review runs cleanly on the stream-shaped bundle.
+  const rev = review(r.dir);
+  assert.equal(rev.result.status, "ok", `review failed: ${JSON.stringify(rev)}`);
+
+  // Without a matching shape-c2 hook script, the scenario is skipped before opening a page.
+  const skippedRun = await runReal(world(), entry, { hooksDir: mkHooks("", ["fault-webtransport-block"]) });
+  assert.equal(skippedRun.sc().status, "skipped");
+  assert.match(skippedRun.sc().reason, /shape:c2/);
+  assert.equal(JSON.parse(read(skippedRun.dir, "network.json")).shaping, null);
+
+  // Unit sanity: empty summarizeWindows leaves every field null, never 0.
+  const empty = summarizeWindows({});
+  assert.equal(empty.impaired.deltas.freeze_count, null);
+  assert.equal(empty.impaired.medians.stage_assembly_mean_ms, null);
+});
+
+test("stream-shaped schedules clear from confirmed apply, preserves post window, and rejects delayed hooks outside tolerance (#1286)", async () => {
+  const makeStats = (baseMs, totalS, impStartMs, impEndMs) => {
+    const samples = [];
+    let freezes = 0;
+    let lost = 0;
+    for (let i = 0; i < totalS; i += 1) {
+      const ts = baseMs + i * 1000 + 500;
+      const inImp = ts > impStartMs && ts <= impEndMs;
+      if (inImp) lost += 5;
+      if (inImp && Math.abs(ts - (impStartMs + 5500)) < 500) freezes += 1;
+      samples.push({
+        ts_unix_ms: ts,
+        metrics: {
+          present_interval_sd_ms: 1.8,
+          present_interval_p95_ms: inImp ? 22.0 : 17.1,
+          present_beat_fraction: inImp ? 0.03 : 0.005,
+          is_hidden: 0,
+          freeze_count: freezes,
+          jitter_buffer_ms: inImp ? 68.0 : 42.0,
+          playout_target_ms: inImp ? 60.0 : 50.0,
+          packets_lost: lost,
+        },
+      });
+    }
+    return samples;
+  };
+  const makeWins = (baseMs, totalS, impStartMs, impEndMs) =>
+    Array.from({ length: totalS }, (_, i) => {
+      const start = baseMs + i * 1000;
+      const end = baseMs + (i + 1) * 1000;
+      const inImp = start >= impStartMs && end <= impEndMs;
+      return {
+        t_start_ms: start,
+        t_end_ms: end,
+        n: 60,
+        decoded: 60,
+        missing_indices: 0,
+        no_image: 0,
+        g2g_p50_ms: inImp ? 140 : 105,
+        stage_assembly_mean_ms: inImp ? 28.5 : 6.7,
+        stage_jb_target_mean_ms: inImp ? 54 : 41,
+        offset_ms: 0,
+        offset_unknown: false,
+      };
+    });
+
+  // Helper: intercept hook script calls via a small wrapper on `w.now` that advances fake time
+  // when the hook writes its apply/clear line to the hook directory's log file.
+  const runWithHookDelay = async ({ applyDelayMs = 0, clearDelayMs = 0 }) => {
+    const hooksDir = mkHooks("", ["shape-c2"]);
+    const holdS = 60;
+    const shapeAtS = 20;
+    const shapeForS = 20;
+    const totalS = holdS + Math.ceil((applyDelayMs + clearDelayMs) / 1000) + 5;
+    const impStartMs = T0 + shapeAtS * 1000 + applyDelayMs;
+    const impEndMs = impStartMs + shapeForS * 1000 + clearDelayMs;
+    const w = world({
+      wins: makeWins(T0, totalS, impStartMs, impEndMs),
+      onPlay: (worldState) => {
+        worldState.emit("request", {
+          url: () => `${BASE}/v1/sessions/${SID}/stats`,
+          method: () => "POST",
+          postData: () => JSON.stringify({ samples: makeStats(T0, totalS, impStartMs, impEndMs) }),
+        });
+      },
+    });
+    let seenLines = 0;
+    const origNow = w.now;
+    w.now = () => {
+      const lines = logOf(hooksDir);
+      while (seenLines < lines.length) {
+        const phase = lines[seenLines].split(" ")[0];
+        seenLines += 1;
+        if (phase === "apply" && applyDelayMs) w.t += applyDelayMs;
+        if (phase === "clear" && clearDelayMs) w.t += clearDelayMs;
+      }
+      return origNow();
+    };
+    const entry = {
+      scenario: "stream-shaped",
+      params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "c2", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+    };
+    return runReal(w, entry, { hooksDir });
+  };
+
+  // Within tolerance (1000 ms <= 2000 ms): clear is scheduled from confirmed apply (full 20 s impaired)
+  // and post window keeps its full 20 s duration.
+  const okDelay = await runWithHookDelay({ applyDelayMs: 1000 });
+  assert.deepEqual(okDelay.result.errors, []);
+  assert.equal(okDelay.sc().status, "pass", JSON.stringify(okDelay.sc()));
+  assert.equal(okDelay.sc().windows.impaired.from_ms, T0 + 21_000);
+  assert.equal(okDelay.sc().windows.impaired.to_ms, T0 + 41_000, "clear scheduled from confirmed apply, not planned apply");
+  assert.equal(okDelay.sc().windows.post.from_ms, T0 + 41_000);
+  assert.equal(okDelay.sc().windows.post.to_ms, T0 + 61_000, "post window preserved after delayed apply");
+
+  // Outside tolerance on apply (5000 ms > 2000 ms): still schedules clear + post cleanly, but invalidates the run.
+  const slowApply = await runWithHookDelay({ applyDelayMs: TRANSITION_TOLERANCE_MS + 3000 });
+  assert.deepEqual(slowApply.result.errors, []);
+  assert.equal(slowApply.sc().status, "error");
+  assert.match(slowApply.sc().reason, /apply transition outside timing tolerance/);
+  assert.equal(slowApply.sc().windows.impaired.to_ms - slowApply.sc().windows.impaired.from_ms, 20_000);
+  assert.equal(slowApply.sc().windows.post.to_ms - slowApply.sc().windows.post.from_ms, 20_000);
+
+  // Outside tolerance on clear (5000 ms > 2000 ms): invalidates the run.
+  const slowClear = await runWithHookDelay({ clearDelayMs: TRANSITION_TOLERANCE_MS + 3000 });
+  assert.deepEqual(slowClear.result.errors, []);
+  assert.equal(slowClear.sc().status, "error");
+  assert.match(slowClear.sc().reason, /clear transition outside timing tolerance/);
+
+  // Unit check: truncated post window is rejected too.
+  assert.match(
+    checkTransitionTiming({ plannedApplyAt: 20_000, appliedAt: 20_000, plannedClearAt: 40_000, clearedAt: 40_000, holdEndAt: 55_000, postMs: 20_000 }),
+    /post-shaping window truncated/,
+  );
+});
+
+test("stream-shaped window attribution buckets by both bounds, excludes straddlers, and requires bounded counter coverage (#1286)", () => {
+  const t0 = T0;
+  const apply = t0 + 20_000;
+  const clear = t0 + 40_000;
+  const end = t0 + 60_000;
+
+  // Exact-edge and straddler bench windows:
+  // - [apply - 1000, apply] ends EXACTLY at apply -> pre (clean), NOT impaired.
+  // - [apply - 500, apply + 500] straddles apply -> excluded from BOTH pre and impaired.
+  // - [apply, apply + 1000] starts EXACTLY at apply -> impaired, NOT pre.
+  // - [clear - 1000, clear] ends EXACTLY at clear -> impaired, NOT post.
+  // - [clear - 500, clear + 500] straddles clear -> excluded from BOTH impaired and post.
+  // - [clear, clear + 1000] starts EXACTLY at clear -> post, NOT impaired.
+  const benchWindows = [
+    { t_start_ms: apply - 1000, t_end_ms: apply, stage_assembly_mean_ms: 5, stage_jb_target_mean_ms: 40, g2g_p50_ms: 100 },
+    { t_start_ms: apply - 500, t_end_ms: apply + 500, stage_assembly_mean_ms: 999, stage_jb_target_mean_ms: 999, g2g_p50_ms: 999 },
+    { t_start_ms: apply, t_end_ms: apply + 1000, stage_assembly_mean_ms: 30, stage_jb_target_mean_ms: 60, g2g_p50_ms: 150 },
+    { t_start_ms: clear - 1000, t_end_ms: clear, stage_assembly_mean_ms: 32, stage_jb_target_mean_ms: 62, g2g_p50_ms: 152 },
+    { t_start_ms: clear - 500, t_end_ms: clear + 500, stage_assembly_mean_ms: 888, stage_jb_target_mean_ms: 888, g2g_p50_ms: 888 },
+    { t_start_ms: clear, t_end_ms: clear + 1000, stage_assembly_mean_ms: 7, stage_jb_target_mean_ms: 42, g2g_p50_ms: 102 },
+  ];
+  // /stats rows: each covers the time since the previous poll, [previous ts, ts] (#1286):
+  // - the first row (t0 + 1000) has no measured start -> no gauge anywhere (its 999s must not show); a counter anchor.
+  // - apply - 500 -> [t0 + 1000, apply - 500] is a pre gauge.
+  // - apply + 1200 -> [apply - 500, apply + 1200]: a 1.7 s poll across apply straddles it -> excluded from gauges.
+  // - clear -> [apply + 1200, clear] is an impaired gauge AND the exact clear counter anchor.
+  // - end -> [clear, end] is a post gauge AND the exact end counter anchor.
+  const statsRows = [
+    { ts_unix_ms: t0 + 1000, metrics: { freeze_count: 0, packets_lost: 0, jitter_buffer_ms: 999, playout_target_ms: 999, present_beat_fraction: 0.99, present_interval_p95_ms: 999 } },
+    { ts_unix_ms: apply - 500, metrics: { freeze_count: 1, packets_lost: 2, jitter_buffer_ms: 40, playout_target_ms: 50, present_beat_fraction: 0.001, present_interval_p95_ms: 17 } },
+    { ts_unix_ms: apply + 1200, metrics: { freeze_count: 1, packets_lost: 5, jitter_buffer_ms: 777, playout_target_ms: 777, present_beat_fraction: 0.77, present_interval_p95_ms: 777 } },
+    { ts_unix_ms: clear, metrics: { freeze_count: 4, packets_lost: 52, jitter_buffer_ms: 70, playout_target_ms: 60, present_beat_fraction: 0.04, present_interval_p95_ms: 24 } },
+    { ts_unix_ms: end, metrics: { freeze_count: 4, packets_lost: 52, jitter_buffer_ms: 41, playout_target_ms: 50, present_beat_fraction: 0.002, present_interval_p95_ms: 17.2 } },
+  ];
+
+  const s = summarizeWindows({ statsRows, benchWindows, firstFrameMs: t0, shapeAppliedMs: apply, shapeClearedMs: clear, holdEndMs: end });
+  assert.equal(s.pre.medians.stage_assembly_mean_ms, 5, "window ending at apply stays in pre");
+  assert.equal(s.impaired.medians.stage_assembly_mean_ms, 31, "only [apply, apply+1000] and [clear-1000, clear]; straddlers excluded");
+  assert.equal(s.post.medians.stage_assembly_mean_ms, 7, "window starting at clear stays in post");
+  assert.equal(s.pre.medians.jitter_buffer_ms, 40, "the first /stats row has no measured start and is not windowed");
+  assert.equal(s.impaired.medians.jitter_buffer_ms, 70, "a poll from apply-500 to apply+1200 straddles apply and is excluded");
+  assert.equal(s.post.medians.jitter_buffer_ms, 41);
+  // Exact boundary deltas telescope cleanly with zero double-counting or drops.
+  assert.equal(s.pre.deltas.freeze_count, 1);
+  assert.equal(s.pre.deltas.packets_lost, 2);
+  assert.equal(s.impaired.deltas.freeze_count, 3);
+  assert.equal(s.impaired.deltas.packets_lost, 50);
+  assert.equal(s.post.deltas.freeze_count, 0);
+  assert.equal(s.post.deltas.packets_lost, 0);
+  assert.deepEqual(missingWindowMetrics(s), []);
+
+  // Sparse counters: missing coverage beyond COUNTER_EDGE_TOLERANCE_MS at either start or end edge -> null delta.
+  const sparseStart = summarizeWindows({
+    statsRows: [
+      { ts_unix_ms: apply - COUNTER_EDGE_TOLERANCE_MS - 3000, metrics: { freeze_count: 0, packets_lost: 0 } },
+      { ts_unix_ms: apply + 5000, metrics: { freeze_count: 1, packets_lost: 10 } },
+      { ts_unix_ms: clear, metrics: { freeze_count: 2, packets_lost: 20 } },
+    ],
+    firstFrameMs: t0,
+    shapeAppliedMs: apply,
+    shapeClearedMs: clear,
+    holdEndMs: end,
+  });
+  assert.equal(sparseStart.impaired.deltas.freeze_count, null, "sparse start edge must not invent a delta");
+  assert.equal(sparseStart.impaired.deltas.packets_lost, null);
+
+  const sparseEnd = summarizeWindows({
+    statsRows: [
+      { ts_unix_ms: apply, metrics: { freeze_count: 0, packets_lost: 0 } },
+      { ts_unix_ms: clear - COUNTER_EDGE_TOLERANCE_MS - 3000, metrics: { freeze_count: 2, packets_lost: 20 } },
+    ],
+    firstFrameMs: t0,
+    shapeAppliedMs: apply,
+    shapeClearedMs: clear,
+    holdEndMs: end,
+  });
+  assert.equal(sparseEnd.impaired.deltas.freeze_count, null, "sparse end edge must not invent a delta");
+  assert.equal(sparseEnd.impaired.deltas.packets_lost, null);
+  assert.ok(missingWindowMetrics(sparseEnd).includes("impaired.deltas.freeze_count"));
+});
+
+test("stream-shaped waits for the final 5 s /stats batch without extending the measured interval, and invalidates missing metrics (#1286)", async () => {
+  const hooksDir = mkHooks("", ["shape-c2"]);
+  const holdS = 60;
+  const shapeAtS = 20;
+  const shapeForS = 20;
+  const skew = 7000; // non-zero browser-minus-runner skew to prove marks.jsonl matches sample clock
+  const b0 = T0 + skew;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => {
+    const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+    return {
+      t_start_ms: b0 + i * 1000,
+      t_end_ms: b0 + (i + 1) * 1000,
+      n: 60,
+      decoded: 60,
+      missing_indices: 0,
+      no_image: 0,
+      g2g_p50_ms: inImp ? 140 : 105,
+      stage_assembly_mean_ms: inImp ? 28.5 : 6.7,
+      stage_jb_target_mean_ms: inImp ? 54 : 41,
+      offset_ms: 0,
+      offset_unknown: false,
+    };
+  });
+
+  // Deliver /stats in 5 s batches, with the final batch covering [55..60 s] delayed 3 s past hold end
+  // (plus extra post-hold poison samples at +500 ms / +1500 ms after hold end that MUST be excluded).
+  const allBatches = [];
+  let freezes = 0;
+  let lost = 0;
+  for (let start = 0; start < holdS; start += 5) {
+    const batch = [];
+    for (let i = start; i < start + 5; i += 1) {
+      const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+      if (inImp && (i === shapeAtS + 2 || i === shapeAtS + 10)) freezes += 1;
+      if (inImp) lost += 5;
+      batch.push({
+        ts_unix_ms: b0 + i * 1000 + 500,
+        metrics: {
+          present_interval_sd_ms: 1.8,
+          present_interval_p95_ms: inImp ? 22.0 : 17.1,
+          present_beat_fraction: inImp ? 0.03 : 0.005,
+          is_hidden: 0,
+          freeze_count: freezes,
+          jitter_buffer_ms: inImp ? 68.0 : 42.0,
+          playout_target_ms: inImp ? 60.0 : 50.0,
+          packets_lost: lost,
+        },
+      });
+    }
+    const deliverAt = start === holdS - 5 ? T0 + (holdS + 3) * 1000 : T0 + (start + 5) * 1000;
+    if (start === holdS - 5) {
+      // Poison samples generated AFTER holdEnd during the flush wait: must NOT enter post summary.
+      batch.push({
+        ts_unix_ms: b0 + holdS * 1000 + 500,
+        metrics: {
+          present_interval_sd_ms: 99,
+          present_interval_p95_ms: 999,
+          present_beat_fraction: 0.99,
+          is_hidden: 0,
+          freeze_count: freezes + 50,
+          jitter_buffer_ms: 999,
+          playout_target_ms: 999,
+          packets_lost: lost + 500,
+        },
+      });
+    }
+    allBatches.push({ deliverAt, batch, sent: false });
+  }
+
+  const w = world({ wins: shapedWins, skew });
+  const origSleep = w.sleep;
+  w.sleep = async (ms) => {
+    await origSleep(ms);
+    for (const b of allBatches) {
+      if (!b.sent && w.t >= b.deliverAt) {
+        b.sent = true;
+        w.emit("request", {
+          url: () => `${BASE}/v1/sessions/${SID}/stats`,
+          method: () => "POST",
+          postData: () => JSON.stringify({ samples: b.batch }),
+        });
+      }
+    }
+  };
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "c2", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+  };
+  const r = await runReal(w, entry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  assert.equal(r.sc().status, "pass", JSON.stringify(r.sc()));
+  assert.equal(r.sc().windows.post.to_ms, b0 + holdS * 1000, "waiting for final /stats batch must not extend measured interval");
+  assert.equal(r.sc().windows.post.deltas.freeze_count, 0, "delayed batch captured and post-hold poison excluded");
+  assert.equal(r.sc().windows.post.deltas.packets_lost, 0);
+  assert.equal(r.sc().windows.post.medians.jitter_buffer_ms, 42);
+  // Marks written on the browser sample clock (shifted by `skew`, matching metrics.jsonl).
+  const marks = read(r.dir, "01-stream-shaped/marks.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(marks, [
+    { ts_unix_ms: b0 + shapeAtS * 1000, mark: "impair", level: "c2" },
+    { ts_unix_ms: b0 + (shapeAtS + shapeForS) * 1000, mark: "clear", level: "c2" },
+  ]);
+
+  // No /stats sample at all: coverage of the post window cannot be established, so the run is invalid (never pass).
+  const missingRun = await runReal(world({ wins: shapedWins, skew }), entry, { hooksDir });
+  assert.deepEqual(missingRun.result.errors, []);
+  assert.equal(missingRun.sc().status, "error");
+  assert.match(missingRun.sc().reason, /no \/stats sample reached the hold end .* \(flush timeout\)/);
+});
+
+// ── stream-shaped (#1286) round 3: one clock, measured bounds, flush to the boundary, per-transport metrics ──
+const shapedEntry = (transport = "webrtc") => ({
+  scenario: "stream-shaped",
+  params: { transport, codec: "h264", profile: "1080p60", hold_s: 60, shape: "c2", shape_at_s: 20, shape_for_s: 20 },
+});
+const impairedSecond = (i) => i >= 20 && i < 40;
+/** Second i's bench window on the browser clock (`extra` adds host stamps or drops keys). */
+function shapedWin(i, extra = {}) {
+  const imp = impairedSecond(i);
+  return { t_start_ms: T0 + i * 1000, t_end_ms: T0 + (i + 1) * 1000, n: 60, decoded: 60, missing_indices: 0, no_image: 0, g2g_p50_ms: imp ? 140 : 105, stage_assembly_mean_ms: imp ? 28.5 : 6.7, stage_jb_target_mean_ms: imp ? 54 : 41, offset_ms: 0, offset_unknown: false, ...extra };
+}
+/** /stats samples for seconds 0..n-1 at T0 + i s + `at`; `webrtc: false` is the WebTransport client's key set (no jitter_buffer_ms). */
+function shapedSamples(n, { at = 500, webrtc = true, freezeAt = [] } = {}) {
+  let freezes = 0;
+  let lost = 0;
+  return Array.from({ length: n }, (_, i) => {
+    const imp = impairedSecond(i);
+    if ((imp && (i === 22 || i === 30)) || freezeAt.includes(i)) freezes += 1;
+    if (imp) lost += 5;
+    const metrics = { present_interval_sd_ms: 1.8, present_interval_p95_ms: imp ? 22 : 17.1, present_beat_fraction: imp ? 0.03 : 0.005, is_hidden: 0, freeze_count: freezes, playout_target_ms: imp ? 60 : 50, packets_lost: lost };
+    if (webrtc) metrics.jitter_buffer_ms = imp ? 68 : 42;
+    else Object.assign(metrics, { wt_arrival_jitter_ms: imp ? 9 : 2, wt_capture_to_present_ms: imp ? 140 : 105, wt_keyframe_requests: 0 });
+    return { ts_unix_ms: T0 + i * 1000 + at, metrics };
+  });
+}
+const statsPost = (samples) => ({ url: () => `${BASE}/v1/sessions/${SID}/stats`, method: () => "POST", postData: () => JSON.stringify({ samples }) });
+
+test("stream-shaped posts each bench window into the bench phase it judged it in: both edges, straddlers and a host clock 7 s ahead (#1286)", async (t) => {
+  const hostAhead = 7000;
+  const apply = T0 + 20_000;
+  const clear = T0 + 40_000;
+  const end = T0 + 60_000;
+  // Bench's own phase for every posted bench row, from bench_submit.py's real split over these marks and rows.
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+samples = mod.read_jsonl(sys.argv[2] + "/metrics.jsonl"); marks = mod.read_jsonl(sys.argv[2] + "/marks.jsonl")
+w = mod.phase_windows(marks, samples, 0.0, 0.0)
+ph = lambda ts: next((p for p in ("baseline", "impaired", "recovery") if mod._in_spans(ts, w.get(p, []))), None)
+print(json.dumps([[s["ts_unix_ms"], ph(s["ts_unix_ms"])] for s in samples if "bench_n" in s["metrics"]]))
+`;
+  const havePython = !spawnSync("python3", ["--version"]).error;
+  // The scenario's own rule: a window wholly inside one phase is that phase's; any other is in none and is not posted.
+  const judged = (x) => (x.t_start_ms >= T0 && x.t_end_ms <= apply ? "baseline" : x.t_start_ms >= apply && x.t_end_ms <= clear ? "impaired" : x.t_start_ms >= clear && x.t_end_ms <= end ? "recovery" : null);
+  for (const [label, shiftMs] of [["windows ending exactly at apply and clear", 0], ["windows straddling apply, clear and the hold end", 500]]) {
+    const wins = Array.from({ length: 60 }, (_, i) => {
+      const [s0, e0] = [T0 + i * 1000 + shiftMs, T0 + (i + 1) * 1000 + shiftMs];
+      return { ...shapedWin(i), t_start_ms: s0, t_end_ms: e0, t_end_host_ms: e0 + hostAhead, last_host_time_ms: e0 + hostAhead - 5, offset_ms: hostAhead };
+    });
+    const r = await runReal(world({ wins, onPlay: (ws) => ws.emit("request", statsPost(shapedSamples(61))) }), shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+    assert.equal(r.sc().clock_offset_ms, hostAhead, `${label}: the host offset collect.mjs uses is recorded`);
+    const want = wins.filter(judged).map((x) => [x.t_end_ms - 1, judged(x)]);
+    assert.equal(want.length, shiftMs ? 57 : 60, `${label}: the fixture has the edges it says`);
+    const rows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(rows.filter((x) => "bench_n" in x.metrics).map((x) => x.ts_unix_ms), want.map(([ts]) => ts), `${label}: judged windows only, on the browser clock, 1 ms before their end`);
+    if (!havePython) continue;
+    const out = spawnSync("python3", ["-c", py, path.resolve(HERE, "../../dx/bench_submit.py"), path.join(r.dir, "01-stream-shaped")], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    assert.deepEqual(JSON.parse(out.stdout), want, `${label}: bench files every posted window in the phase the scenario judged it in`);
+  }
+  if (!havePython) t.skip("python3 is not installed; bench_submit.py's phase split was not run");
+});
+
+test("stream-shaped waits for a /stats sample at the hold end: a freeze posted in the next batch is counted, and no such sample is a flush timeout (#1286)", async () => {
+  const run = async (late) => {
+    // Integer-second samples: 0..59 posted by the hold end; `late` (60 = the hold end, 61) arrives 2 s after it.
+    const all = shapedSamples(62, { at: 0, freezeAt: [60] });
+    const w = world({ wins: Array.from({ length: 60 }, (_, i) => shapedWin(i)), onPlay: (ws) => ws.emit("request", statsPost(all.slice(0, 60))) });
+    const origSleep = w.sleep;
+    let sent = false;
+    w.sleep = async (ms) => {
+      await origSleep(ms);
+      if (late && !sent && w.t >= T0 + 62_000) {
+        sent = true;
+        w.emit("request", statsPost(all.slice(60)));
+      }
+    };
+    return runReal(w, shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+  };
+  const r = await run(true);
+  assert.equal(r.sc().status, "pass", JSON.stringify(r.sc()));
+  assert.equal(r.sc().windows.post.to_ms, T0 + 60_000, "the cutoff stays at the hold end");
+  assert.equal(r.sc().windows.post.deltas.freeze_count, 1, "the freeze in the sample at the hold end is counted");
+
+  const timedOut = await run(false);
+  assert.equal(timedOut.sc().status, "error");
+  assert.equal(timedOut.sc().reason, `no /stats sample reached the hold end within ${STATS_FLUSH_WAIT_MS} ms (flush timeout): the post window's coverage is unknown`);
+});
+
+test("stream-shaped judges WebTransport on the WebTransport client's telemetry; the WebRTC-only medians stay deciding for WebRTC (#1286)", async () => {
+  // web/src/webtransport/telemetry.ts posts no jitter_buffer_ms, and WebTransport bench windows carry no stage_* keys.
+  const wins = Array.from({ length: 60 }, (_, i) => {
+    const { stage_assembly_mean_ms, stage_jb_target_mean_ms, ...w } = shapedWin(i);
+    return w;
+  });
+  const wt = (transport) => world({ wins, session: { transport }, onPlay: (ws) => ws.emit("request", statsPost(shapedSamples(61, { webrtc: false }))) });
+  const wtRun = await runReal(wt("webtransport"), shapedEntry("webtransport"), { hooksDir: mkHooks("", ["shape-c2"]) });
+  assert.equal(wtRun.sc().status, "pass", JSON.stringify(wtRun.sc()));
+  assert.equal(wtRun.sc().windows.impaired.deltas.freeze_count, 2);
+  assert.equal(wtRun.sc().windows.impaired.medians.playout_target_ms, 60);
+  assert.equal(wtRun.sc().windows.impaired.medians.jitter_buffer_ms, null, "absent, never 0");
+
+  const rtcRun = await runReal(wt("webrtc"), shapedEntry("webrtc"), { hooksDir: mkHooks("", ["shape-c2"]) });
+  assert.equal(rtcRun.sc().status, "error");
+  assert.match(rtcRun.sc().reason, /missing deciding shaped-window metrics: pre\.medians\.stage_assembly_mean_ms/);
+
+  const s = summarizeWindows({});
+  assert.ok(missingWindowMetrics(s).includes("impaired.medians.jitter_buffer_ms"));
+  assert.ok(!missingWindowMetrics(s, { transport: "webtransport" }).some((k) => /jitter_buffer_ms|stage_/.test(k)));
+  assert.ok(missingWindowMetrics(s, { transport: "webtransport" }).includes("impaired.medians.playout_target_ms"));
+});
+
+test("stream-shaped with complete evidence but no measured clock offset is an error, never a pass (#1286)", async () => {
+  const wins = Array.from({ length: 60 }, (_, i) => shapedWin(i, { offset_ms: null, offset_unknown: true }));
+  const r = await runReal(world({ wins, onPlay: (ws) => ws.emit("request", statsPost(shapedSamples(61))) }), shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+  assert.equal(r.sc().status, "error");
+  assert.equal(r.sc().clock_offset_ms, null);
+  assert.match(r.sc().reason, /clock offset was never measured/);
+});
+
+test("a shaped run's /stats gauges land in the bench phase the scenario judged them in, through collection and bench_submit.py's payload (#1286)", async (t) => {
+  const HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  // Polls at T0 + i s + 500: poll 0 has no previous poll, polls 20 and 40 cross apply and clear (70 ms there, 20 ms inside the impairment).
+  const polls = shapedSamples(61).map((s, i) => ({ ...s, metrics: { ...s.metrics, jitter_buffer_ms: i === 20 || i === 40 ? 70 : impairedSecond(i) ? 20 : 10 } }));
+  const r = await runReal(world({ wins: Array.from({ length: 60 }, (_, i) => shapedWin(i)), onPlay: (ws) => ws.emit("request", statsPost(polls)) }), shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+  assert.equal(r.sc().status, "pass", JSON.stringify(r.sc()));
+  assert.equal(r.sc().windows.impaired.medians.jitter_buffer_ms, 20);
+
+  // The control plane holds the same polls raw, with a key the scenario does not project.
+  const raw = polls.map((s) => ({ source: "browser", ts_unix_ms: s.ts_unix_ms, metrics: { ...s.metrics, fps: 60 } }));
+  const iso = (ms) => new Date(ms).toISOString();
+  const answers = {
+    [`/v1/sessions/${SID}`]: { session: { id: SID, app_id: "app-1", host_id: HOST_ID, state: "stopped", profile_id: "1080p60-h264", stream: { width: 1920, height: 1080, fps: 60, bitrate_kbps: 12000, codec: "h264", rungs: [[1920, 1080]] }, negotiated_codec: "h264", transport: "webrtc", created_at: iso(T0), started_at: iso(T0), ended_at: iso(T0 + 70_000) } },
+    [`/v1/admin/sessions/${SID}/metrics`]: { items: [...raw].reverse(), next_cursor: null },
+    [`/v1/admin/sessions/${SID}/trace/events`]: { window: { from_ms: T0, to_ms: T0 + 70_000 }, events: [] },
+    [`/v1/admin/sessions/${SID}/diagnostic-bundle`]: { trace: { session_id: SID, host_id: HOST_ID, profile_id: "1080p60-h264", started_at: iso(T0), ended_at: iso(T0 + 70_000) }, window: { from_ms: T0, to_ms: T0 + 70_000 }, clock: { client_offset_ms: 0, uncertainty_ms: 1, measured_at: iso(T0 + 5000) }, abr_mode: "smooth", series: {}, events: [], derived_windows: { hitches: [], abr_downshifts: [], encoder_saturation: [], likely_network_congestion: [] }, agent_adaptation: [], classifier: { verdict: "healthy" }, captures: [] },
+    [`/v1/admin/hosts/${HOST_ID}/settings`]: { effective: { abr_mode: "smooth" } },
+    [`/v1/hosts/${HOST_ID}`]: { host: { id: HOST_ID, agent_version: "0.6.8-dev", source_commit: "abc1234", built_at: "2026-12-01T00:00:00Z" } },
+    "/v1/admin/platform/identity": { identity: { version: "0.6.8-dev", source_commit: "def5678", built_at: "2026-12-01T00:00:00Z" } },
+  };
+  const fetch = async (url) => {
+    const body = answers[new URL(url).pathname];
+    return { status: body ? 200 : 404, json: async () => body ?? {} };
+  };
+  const collected = await collect(r.dir, { baseUrl: "https://stack.invalid", token: "admintoken-9f3c2b7a41", fetch, now: () => T0 + 80_000 });
+  assert.deepEqual(collected.problems, [], JSON.stringify(collected));
+
+  // The scenario's rule: a poll covers [previous poll, poll]; only polls wholly inside one phase, stamped 1 ms before their end.
+  const phase = (i) => (i >= 1 && i <= 19 ? "baseline" : i >= 21 && i <= 39 ? "impaired" : i >= 41 && i <= 59 ? "recovery" : null);
+  const want = polls.flatMap((s, i) => (phase(i) ? [[s.ts_unix_ms - 1, phase(i)]] : []));
+  assert.equal(want.length, 57);
+  const gauges = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l)).filter((x) => "jitter_buffer_ms" in x.metrics);
+  assert.deepEqual(gauges.map((x) => x.ts_unix_ms), want.map(([ts]) => ts), "collection restores no raw poll: one gauge row per judged poll, at its posted stamp");
+  assert.ok(gauges.every((x) => x.metrics.fps === 60 && x.metrics.jitter_buffer_ms !== 70), "the control plane's copy joins the posted row; the edge polls are gone");
+
+  if (spawnSync("python3", ["--version"]).error) return t.skip("python3 is not installed; cannot build bench_submit.py's payload");
+  const py = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+args = types.SimpleNamespace(suite="e2e", scenario="stream-shaped/shape=c2", host="gpu-test", repo="accreleus/quasar", commit="9e3c207f",
+    tags={}, ext_id_salt="", conditions=None, verdict="PASS", settle_secs=0.0, warmup_secs=20.0, extra_artifacts=[])
+p = mod.build_payload(sys.argv[2], sys.argv[3], args)
+w = mod.phase_windows(mod.read_jsonl(sys.argv[2] + "/marks.jsonl"), p["samples"], 0.0, 0.0)
+ph = lambda ts: next((k for k in ("baseline", "impaired", "recovery") if mod._in_spans(ts, w.get(k, []))), None)
+print(json.dumps([[s["ts_unix_ms"], ph(s["ts_unix_ms"])] for s in p["samples"] if s["source"] == "browser" and "jitter_buffer_ms" in s["metrics"]]))
+`;
+  const out = spawnSync("python3", ["-c", py, path.resolve(HERE, "../../dx/bench_submit.py"), path.join(r.dir, "01-stream-shaped"), path.resolve(HERE, "../../..")], { encoding: "utf8" });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout), want, "bench files every posted /stats gauge in the phase the scenario judged it in");
+});

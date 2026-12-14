@@ -23,10 +23,11 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "../lib/args.mjs";
 import { attachEvidenceListeners } from "../lib/listeners.mjs";
-import { FORMAT, parseWebBuild, validateBundle } from "./bundle.mjs";
+import { FORMAT, parseWebBuild, SHAPED_ROWS, validateBundle } from "./bundle.mjs";
 import { declaredHooks, Hooks, LEDGER } from "./hooks.mjs";
 import { Recorder, ScenarioRecorder } from "./record.mjs";
 import { errorReason } from "./scenarios/stream-common.mjs";
+import { isShapeLevel } from "./scenarios/stream-shaped.mjs";
 import { loadWebDist, serveWebDist, webBuild } from "./webdist.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -341,6 +342,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     const counts = { pass: 0, fail: 0, error: 0, skipped: 0 };
     const dirs = [];
     const reportedWeb = new Set(); // the web builds the scenarios' pages reported through bench mode, as JSON
+    const shapes = new Set(); // sanitized symbolic shaping names applied during the run (e.g. "c2")
     let interrupted = false;
     abort.then(() => { interrupted = true; });
     for (const e of entries) {
@@ -363,7 +365,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
           const scenario = await load(e.scenario);
           const bad = scenario.check?.(e.params);
           if (bad) throw new Error(`the plan cannot be run: ${bad}`);
-          const names = declaredHooks(scenario);
+          const names = declaredHooks(scenario, e.params);
           const missing = names.filter((n) => !hooks?.has(n));
           // A hook an earlier scenario could not clear is tried again; while it stays applied nothing runs on its faulted path.
           stuck = hooks ? await hooks.clearAll((ev, d) => rec.step(ev, d)) : [];
@@ -420,7 +422,8 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       }
       counts[["pass", "fail", "skipped"].includes(out.status) ? out.status : "error"] += 1;
       const reason = typeof out.reason === "string" && out.reason.trim() ? out.reason : out.status === "error" ? "error with no message" : null;
-      rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [] });
+      if (isShapeLevel(out.shaping)) shapes.add(out.shaping);
+      rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [], ...(out.windows ? { windows: out.windows } : {}) });
       if (out.status === "skipped") rec.step("skipped", { reason: out.reason });
     }
 
@@ -443,9 +446,11 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       components: { browser: client.browser, os: client.os, web, control_plane: null, node_agent: null, encoder: null, reference_app: null, gpu_driver: null },
       unknown: Object.fromEntries(Object.keys(why).filter((k) => !(k === "web" && web)).map((k) => [k, info[k] ?? why[k]])),
     });
-    bundle.json("network.json", { path: { rtt_ms: null }, shaping: null, tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
+    const shaping = shapes.size === 0 ? null : shapes.size === 1 ? [...shapes][0] : [...shapes].sort();
+    bundle.json("network.json", { path: { rtt_ms: null }, shaping, tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
     bundle.json("manifest.json", {
       format: FORMAT,
+      shaped_rows: SHAPED_ROWS,
       suite_run_id: suiteRunId,
       plan: { name: plan.name ?? "plan", scenarios: entries.map(({ id, scenario, params }) => ({ id, scenario: String(scenario), params })) },
       started_at_ms: startedAt,
