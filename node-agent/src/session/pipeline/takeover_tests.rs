@@ -4107,10 +4107,16 @@ fn an_ice_failure_is_timestamped_at_the_notify_edge_and_logs_even_if_cleared_bef
     let poll_at = Instant::now();
     host.transports.note_failed_transports(
         &mut ownership.lock(),
-        [
+        &(
+            crate::session::owner::VideoReading {
+                ice: gstreamer_webrtc::WebRTCICEConnectionState::Checking,
+                connected: false,
+                video_kept: false,
+                sending: false,
+                stats: None,
+            },
             (gstreamer_webrtc::WebRTCICEConnectionState::Checking, false),
-            (gstreamer_webrtc::WebRTCICEConnectionState::Checking, false),
-        ],
+        ),
         poll_at,
     );
     assert_eq!(
@@ -4126,6 +4132,89 @@ fn an_ice_failure_is_timestamped_at_the_notify_edge_and_logs_even_if_cleared_bef
         recorded <= edge_observed_at,
         "failure deadline was stamped at poll time instead of the ICE notify edge ({:?} later)",
         recorded.saturating_duration_since(edge_observed_at)
+    );
+}
+
+/// #1781 R4 live check: a real streaming `webrtcbin` exposes an advancing video
+/// `remote-inbound-rtp` receiver report and a selected candidate pair (`local` and `remote`
+/// `address:port`) through `pipeline::read_video_stats`.
+#[test]
+fn live_video_stats_reads_advancing_rr_and_selected_pair() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-rr-stats");
+    // Give the in-process test peer realistic video-session RTCP bandwidth and a short
+    // regular RR cadence so the test observes two advancing receiver reports in ~2 s
+    // rather than waiting on RFC 3550's default 64 kbps bandwidth throttle.
+    let mut a = Peer::new();
+    if let Some(rtpbin) = a
+        .video
+        .webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    {
+        rtpbin.connect_element_added(|_, element| {
+            if element.factory().is_some_and(|f| f.name() == "rtpsession") {
+                element.set_property("bandwidth", 2_000_000.0f64);
+                element.set_property("rtcp-min-interval", 500_000_000u64);
+            }
+        });
+    }
+    assert!(
+        pump(&mut host, &mut a, Duration::from_secs(20), |_, p| {
+            streaming(p)
+        }),
+        "peer never streamed: {}",
+        describe(&a)
+    );
+
+    // Wait for the first RR sample on the live video webrtcbin.
+    let mut first = None;
+    let got_first = pump(&mut host, &mut a, Duration::from_secs(15), |h, _| {
+        if let Some(stats) = super::read_video_stats(&h.transports.video.webrtc) {
+            if let Some(rr) = stats.rr {
+                assert!(
+                    stats.selected_pair.is_some(),
+                    "connected webrtcbin should expose a selected candidate pair"
+                );
+                let pair = stats.selected_pair.unwrap();
+                assert!(
+                    pair.local.contains(':') && pair.remote.contains(':'),
+                    "expected address:port endpoints, got {pair:?}"
+                );
+                first = Some(rr);
+                return true;
+            }
+        }
+        false
+    });
+    let first = first.filter(|_| got_first).expect(
+        "live streaming video webrtcbin never reported a remote-inbound-rtp receiver report",
+    );
+    assert!(
+        first.has_initial_evidence(),
+        "initial RR sample must carry receipt evidence: {first:?}"
+    );
+
+    // Wait for a subsequent RR that strictly advances past the first.
+    let mut second = None;
+    let got_second = pump(&mut host, &mut a, Duration::from_secs(15), |h, _| {
+        if let Some(stats) = super::read_video_stats(&h.transports.video.webrtc) {
+            if let Some(rr) = stats.rr {
+                if rr.advanced_from(&first) {
+                    second = Some(rr);
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    assert!(
+        got_second && second.is_some(),
+        "live streaming video webrtcbin RR never advanced past {first:?}"
     );
 }
 

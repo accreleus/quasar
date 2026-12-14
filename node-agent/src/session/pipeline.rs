@@ -88,9 +88,9 @@ use ice_interfaces::restrict_ice_gathering;
 pub(crate) use webrtc::restart_ice;
 pub(crate) use webrtc::{
     answer_from, apply_remote_description, build_answerer_pipeline, committed_refuses_video,
-    dtls_started, has_offered, ice_ufrag, names_a_peer, remote_description_failure_reason,
-    AnswerFrom, OnConfirmed, RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx,
-    SrdOkTx,
+    dtls_started, has_offered, ice_ufrag, names_a_peer, read_video_stats,
+    remote_description_failure_reason, AnswerFrom, OnConfirmed, RemoteDescriptionApplied,
+    RemoteDescriptionFailure, SrdFailTx, SrdOkTx,
 };
 use webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,

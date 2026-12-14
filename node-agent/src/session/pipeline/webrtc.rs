@@ -415,6 +415,213 @@ fn poll_video_loss(webrtc: &gst::Element) -> Option<(i64, u64)> {
     }
 }
 
+/// Read the configured minimum regular RTCP interval (`rtcp-min-interval`, ns) from
+/// `webrtcbin`'s internal `rtpsession`, defaulting to RFC 3550's 5 s.
+pub(crate) fn configured_rtcp_interval(webrtc: &gst::Element) -> std::time::Duration {
+    let Some(rtpbin) = webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    else {
+        return crate::session::owner::DEFAULT_RTCP_INTERVAL;
+    };
+    let mut iter = rtpbin.iterate_elements();
+    while let Ok(Some(elem)) = iter.next() {
+        if elem.factory().is_some_and(|f| f.name() == "rtpsession")
+            && elem.find_property("rtcp-min-interval").is_some()
+        {
+            let ns = elem.property::<u64>("rtcp-min-interval");
+            if ns > 0 {
+                return std::time::Duration::from_nanos(ns);
+            }
+        }
+    }
+    crate::session::owner::DEFAULT_RTCP_INTERVAL
+}
+
+fn read_u32_field(s: &gst::StructureRef, name: &str) -> Option<u32> {
+    s.get::<u32>(name)
+        .ok()
+        .or_else(|| s.get::<i32>(name).ok().and_then(|v| u32::try_from(v).ok()))
+        .or_else(|| s.get::<u64>(name).ok().and_then(|v| u32::try_from(v).ok()))
+}
+
+fn read_u64_field(s: &gst::StructureRef, name: &str) -> Option<u64> {
+    s.get::<u64>(name)
+        .ok()
+        .or_else(|| s.get::<u32>(name).ok().map(u64::from))
+        .or_else(|| s.get::<i64>(name).ok().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| s.get::<i32>(name).ok().and_then(|v| u64::try_from(v).ok()))
+}
+
+fn read_rr_timestamp_field(s: &gst::StructureRef, name: &str) -> Option<u64> {
+    read_u64_field(s, name).or_else(|| {
+        s.get::<f64>(name)
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1_000.0).round() as u64)
+    })
+}
+
+/// Extract peer-receipt RTCP receiver-report evidence and the selected ICE candidate pair
+/// from a video `webrtcbin` `get-stats` reply (#1781).
+///
+/// Matches `remote-inbound-rtp` strictly to the current non-RTX outbound video SSRC when
+/// `outbound-rtp` entries are present, rejects `kind == "audio"` and `have-rb == false`,
+/// and never uses the local `get-stats` query `timestamp` as RR evidence.
+pub(crate) fn extract_video_stats(
+    reply: &gst::StructureRef,
+    configured_rtcp_interval: std::time::Duration,
+) -> crate::session::owner::VideoStatsReading {
+    use crate::session::media_evidence::selected_pair;
+    use crate::session::owner::{VideoRrSample, VideoStatsReading};
+    use std::collections::HashMap;
+
+    let selected_pair = selected_pair(reply);
+
+    let mut codecs: HashMap<String, String> = HashMap::new();
+    let mut outbound_entries: Vec<(u32, u64, bool, Option<String>)> = Vec::new();
+    let mut has_any_outbound = false;
+
+    for (id, value) in reply.iter() {
+        let Ok(stat) = value.get::<gst::Structure>() else {
+            continue;
+        };
+        let ty = stat
+            .value("type")
+            .ok()
+            .and_then(|v| v.serialize().ok())
+            .map(|s| s.to_string());
+        match ty.as_deref() {
+            Some("codec") => {
+                if let Ok(mime) = stat.get::<String>("mime-type") {
+                    codecs.insert(id.to_string(), mime.to_ascii_lowercase());
+                }
+            }
+            Some("outbound-rtp") => {
+                has_any_outbound = true;
+                let kind = stat.get::<String>("kind").ok();
+                if kind.as_deref() == Some("audio") {
+                    continue;
+                }
+                if let Some(ssrc) = read_u32_field(&stat, "ssrc") {
+                    let packets_sent = read_u64_field(&stat, "packets-sent").unwrap_or(0);
+                    let codec_id = stat.get::<String>("codec-id").ok();
+                    outbound_entries.push((
+                        ssrc,
+                        packets_sent,
+                        kind.as_deref() == Some("video"),
+                        codec_id,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let current_video_ssrc = outbound_entries
+        .into_iter()
+        .filter(|(_, _, _, codec_id)| {
+            !codec_id
+                .as_deref()
+                .and_then(|cid| codecs.get(cid))
+                .is_some_and(|mime| {
+                    mime.contains("/rtx") || mime.contains("/red") || mime.contains("/ulpfec")
+                })
+        })
+        .max_by_key(|(_, packets_sent, is_video, _)| (*is_video, *packets_sent))
+        .map(|(ssrc, _, _, _)| ssrc);
+
+    let mut rr: Option<VideoRrSample> = None;
+    for (_id, value) in reply.iter() {
+        let Ok(stat) = value.get::<gst::Structure>() else {
+            continue;
+        };
+        let ty = stat
+            .value("type")
+            .ok()
+            .and_then(|v| v.serialize().ok())
+            .map(|s| s.to_string());
+        if ty.as_deref() != Some("remote-inbound-rtp") {
+            continue;
+        }
+        let kind = stat.get::<String>("kind").ok();
+        if kind.as_deref() == Some("audio") {
+            continue;
+        }
+        let rtp_source = stat.get::<gst::Structure>("gst-rtpsource-stats").ok();
+        if let Some(src) = rtp_source.as_ref() {
+            if src.get::<bool>("have-rb") == Ok(false) {
+                continue;
+            }
+        }
+        let Some(video_ssrc) = read_u32_field(&stat, "ssrc").or_else(|| {
+            rtp_source
+                .as_ref()
+                .and_then(|s| read_u32_field(s, "rb-ssrc"))
+        }) else {
+            continue;
+        };
+        if has_any_outbound && Some(video_ssrc) != current_video_ssrc {
+            continue;
+        }
+        let remote_ssrc = rtp_source
+            .as_ref()
+            .and_then(|s| read_u32_field(s, "ssrc"))
+            .or_else(|| read_u32_field(&stat, "remote-ssrc"))
+            .unwrap_or(video_ssrc);
+        let packets_received = read_u64_field(&stat, "packets-received");
+        let ext_highest_seq = rtp_source
+            .as_ref()
+            .and_then(|s| read_u32_field(s, "rb-exthighestseq"));
+        let rr_timestamp = read_rr_timestamp_field(&stat, "rr-timestamp")
+            .or_else(|| read_rr_timestamp_field(&stat, "remote-timestamp"))
+            .or_else(|| {
+                rtp_source
+                    .as_ref()
+                    .and_then(|s| read_u32_field(s, "rb-lsr"))
+                    .filter(|&v| v > 0)
+                    .map(u64::from)
+            });
+        if packets_received.is_none() && ext_highest_seq.is_none() && rr_timestamp.is_none() {
+            continue;
+        }
+        rr = Some(VideoRrSample {
+            video_ssrc,
+            remote_ssrc,
+            packets_received,
+            ext_highest_seq,
+            rr_timestamp,
+        });
+        break;
+    }
+
+    VideoStatsReading {
+        rr,
+        selected_pair,
+        configured_rtcp_interval,
+    }
+}
+
+/// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
+/// pair from the video `webrtcbin` via `get-stats` (#1781).
+///
+/// Never call under the `Ownership` lock: lock order is `webrtcbin` → `Ownership`.
+/// Returns `None` when `get-stats` cannot be read (promise interrupted/expired or missing
+/// reply), which the caller treats as not routed.
+pub(crate) fn read_video_stats(
+    webrtc: &gst::Element,
+) -> Option<crate::session::owner::VideoStatsReading> {
+    let promise = gst::Promise::new();
+    webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+    if promise.wait() != gst::PromiseResult::Replied {
+        return None;
+    }
+    let reply = promise.get_reply()?;
+    let configured = configured_rtcp_interval(webrtc);
+    Some(extract_video_stats(reply, configured))
+}
+
 /// Spawn the auto-FEC controller: a `window_s` (default 5 s) poll thread reading the
 /// agent-local loss signal off `get-stats`, feeding the pure hysteresis [`FecController`],
 /// and writing `fec-percentage` on each transition — 0→N in one step on sustained loss,
@@ -1819,5 +2026,170 @@ mod tests {
             "a fresh webrtcbin starts in `stable`, and that nick is what the \
              duplicate-answer gate matches on"
         );
+    }
+
+    #[test]
+    fn extract_video_stats_reads_gstreamer_rtpsource_rr_and_filters_rtx_and_audio() {
+        use crate::session::media_evidence::SelectedPair;
+        use crate::session::owner::{VideoRrSample, DEFAULT_RTCP_INTERVAL};
+        use gstreamer_webrtc::WebRTCStatsType as T;
+        init();
+
+        let video_ssrc = 0x1234_5678u32;
+        let rtx_ssrc = 0x9999_0001u32;
+        let peer_ssrc = 0xABCD_EF01u32;
+
+        let rtp_source_stats = gst::Structure::builder("application/x-rtp-source-stats")
+            .field("ssrc", peer_ssrc)
+            .field("have-rb", true)
+            .field("rb-ssrc", video_ssrc)
+            .field("rb-exthighestseq", 42_100u32)
+            .field("rb-lsr", 0x5566_7788u32)
+            .build();
+
+        let reply = gst::Structure::builder("application/x-webrtc-stats")
+            .field(
+                "codec-video",
+                gst::Structure::builder("codec")
+                    .field("type", T::Codec)
+                    .field("mime-type", "video/H264")
+                    .build(),
+            )
+            .field(
+                "codec-rtx",
+                gst::Structure::builder("codec")
+                    .field("type", T::Codec)
+                    .field("mime-type", "video/rtx")
+                    .build(),
+            )
+            .field(
+                "rtp-outbound-stream-stats_video",
+                gst::Structure::builder("outbound-rtp")
+                    .field("type", T::OutboundRtp)
+                    .field("ssrc", video_ssrc)
+                    .field("kind", "video")
+                    .field("codec-id", "codec-video")
+                    .field("packets-sent", 5000u64)
+                    .build(),
+            )
+            .field(
+                "rtp-outbound-stream-stats_rtx",
+                gst::Structure::builder("outbound-rtp")
+                    .field("type", T::OutboundRtp)
+                    .field("ssrc", rtx_ssrc)
+                    .field("kind", "video")
+                    .field("codec-id", "codec-rtx")
+                    .field("packets-sent", 9000u64)
+                    .build(),
+            )
+            .field(
+                "rtp-remote-inbound-stream-stats_rtx",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", rtx_ssrc)
+                    .field("kind", "video")
+                    .field("packets-received", 9000u64)
+                    .build(),
+            )
+            .field(
+                "rtp-remote-inbound-stream-stats_video",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", video_ssrc)
+                    .field("kind", "video")
+                    .field("timestamp", 1_700_000_000.0f64)
+                    .field("gst-rtpsource-stats", rtp_source_stats)
+                    .build(),
+            )
+            .field(
+                "ice-candidate-pair_0",
+                gst::Structure::builder("candidate-pair")
+                    .field("type", T::CandidatePair)
+                    .field("local-candidate-id", "lc_1")
+                    .field("remote-candidate-id", "rc_1")
+                    .build(),
+            )
+            .field(
+                "lc_1",
+                gst::Structure::builder("local-candidate")
+                    .field("type", T::LocalCandidate)
+                    .field("address", "192.0.2.10")
+                    .field("port", 50000u32)
+                    .build(),
+            )
+            .field(
+                "rc_1",
+                gst::Structure::builder("remote-candidate")
+                    .field("type", T::RemoteCandidate)
+                    .field("address", "198.51.100.7")
+                    .field("port", 41234u32)
+                    .build(),
+            )
+            .build();
+
+        let reading = super::extract_video_stats(&reply, DEFAULT_RTCP_INTERVAL);
+        assert_eq!(
+            reading.rr,
+            Some(VideoRrSample {
+                video_ssrc,
+                remote_ssrc: peer_ssrc,
+                packets_received: None,
+                ext_highest_seq: Some(42_100),
+                rr_timestamp: Some(0x5566_7788),
+            })
+        );
+        assert_eq!(
+            reading.selected_pair,
+            Some(SelectedPair {
+                local: "192.0.2.10:50000".into(),
+                remote: "198.51.100.7:41234".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn extract_video_stats_ignores_audio_missing_rb_and_query_timestamp_only() {
+        use crate::session::owner::DEFAULT_RTCP_INTERVAL;
+        use gstreamer_webrtc::WebRTCStatsType as T;
+        init();
+
+        let no_rb = gst::Structure::builder("application/x-rtp-source-stats")
+            .field("ssrc", 0xABCDu32)
+            .field("have-rb", false)
+            .field("rb-exthighestseq", 99u32)
+            .build();
+
+        let reply = gst::Structure::builder("application/x-webrtc-stats")
+            .field(
+                "audio_rr",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", 1u32)
+                    .field("kind", "audio")
+                    .field("packets-received", 500u64)
+                    .build(),
+            )
+            .field(
+                "video_no_rb",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", 2u32)
+                    .field("kind", "video")
+                    .field("gst-rtpsource-stats", no_rb)
+                    .build(),
+            )
+            .field(
+                "video_query_ts_only",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", 3u32)
+                    .field("kind", "video")
+                    .field("timestamp", 1_700_000_000.0f64)
+                    .build(),
+            )
+            .build();
+
+        let reading = super::extract_video_stats(&reply, DEFAULT_RTCP_INTERVAL);
+        assert_eq!(reading.rr, None);
     }
 }
