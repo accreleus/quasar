@@ -1603,6 +1603,41 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
+    it("never falls back when a clean rate-capped link settles at 720p for 60 s with no severe reordering (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      // Startup grace passes cleanly at 1080p.
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // Rate cap steps the ladder down to 720p (two-thirds launch height) and holds there for 65 s with no reordering.
+      s.agent.last.control(helloAck(1, avcC(), 1280, 720));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 65_000, { swap: false, lose: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(65_000);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back within 15 s when a 10 ms-style severe reordering link sits at 720p with no keyframe asks (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      // Startup grace passes cleanly at 1080p.
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // Severe reordering (p99 >= 15 ms, zero keyframe asks): 4 s at 1080p before the ladder steps to 720p.
+      const beforeShrink = await streamFor(s, 4_000, { swap: 18, lose: false }, from);
+      expect(beforeShrink).toBeGreaterThanOrEqual(4_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      // Step to 720p and stay at 720p (never reaching 540p) under continuous severe reordering.
+      s.agent.last.control(helloAck(1, avcC(), 1280, 720));
+      await vi.advanceTimersByTimeAsync(0);
+      const afterShrink = await streamFor(s, 11_000, { swap: 18, lose: false, configId: 1, keyFirst: true }, from);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(beforeShrink + afterShrink).toBeLessThan(15_000);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      expect(s.agent.sent("hello")).toHaveLength(1);
+      s.rt.destroy();
+    });
+
     it("never falls back on collapse when one severe second is followed by clean in-order seconds at half height (#1446)", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };

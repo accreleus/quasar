@@ -8657,8 +8657,8 @@ const REORDER_MIN_SAMPLES: usize = 8;
 ///   percentile, or too few to judge with the last verdict severe and under 10 s old).
 /// - Collapse leg: THIS second has current severe reorder evidence (`n >= REORDER_MIN_SAMPLES` and
 ///   p99 >= `REORDER_SEVERE_MS`; a sparse/clean second never carries forward a prior severe
-///   verdict) and the decoded picture got smaller in that second or is at or under half the launch
-///   height.
+///   verdict) and the decoded picture got smaller in that second or is at or under two-thirds of
+///   the launch height.
 ///
 /// It fires at 3 counted seconds of the last 10.
 fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
@@ -8705,7 +8705,7 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
         let collapsed = shrank
             || height_at(k as f64)
                 .zip(launch_h)
-                .is_some_and(|(h, l)| h * 2 <= l);
+                .is_some_and(|(h, l)| h * 3 <= l * 2);
         counted.push_back((severe && asked) || (current_severe && collapsed));
         if counted.len() > 10 {
             counted.pop_front();
@@ -8950,6 +8950,77 @@ fn a_severe_second_followed_by_clean_in_order_collapse_never_falls_back() {
         reorder_fallback_at(&s, 30.0),
         None,
         "stale severe verdict must not trigger collapse-only fallback on subsequent in-order seconds"
+    );
+}
+
+/// #1446 r5 must 2: a clean link with a rate cap that settles at 720p (two-thirds launch height)
+/// for at least 60 s with no severe reordering must never fall back.
+#[test]
+fn a_clean_capped_link_at_720p_for_60s_never_falls_back() {
+    let mut s = Sim::lab_hw(true);
+    as_lab(&mut s, 0, false);
+    s.run(30.0);
+    // Cap to 3200 kbit/s with no reordering so the ladder steps down to 720p (rung 2) and stays there.
+    s.cap_kbps = 3200.0;
+    s.queue_bytes = 1_250_000.0;
+    (s.tokens, s.tokens_at) = (15_000.0, s.t);
+    s.run(120.0);
+    let heights: Vec<i32> = crate::session::rungs::available_rungs(1920, 1080)
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let mut rungs = s.rungs.clone();
+    rungs.push((150.0, 0));
+    let secs_at_720p: f64 = rungs
+        .windows(2)
+        .filter(|w| heights.get(w[0].1).copied() == Some(720))
+        .map(|w| (w[1].0.min(150.0) - w[0].0.max(30.0)).max(0.0))
+        .sum();
+    assert!(
+        secs_at_720p >= 60.0,
+        "expected >= 60 s settled at 720p under clean rate cap, got {secs_at_720p:.1} s (rungs={:?})",
+        s.rungs
+    );
+    assert_eq!(
+        reorder_fallback_at(&s, 30.0),
+        None,
+        "clean rate-capped link settled at 720p must never fall back"
+    );
+}
+
+/// #1446 r5 must 3 (red on reversion): a 10 ms reordering link sitting at 720p (never reaching
+/// 540p) with zero keyframe asks falls back within 15 s under the two-thirds sustained-collapse
+/// predicate, and does NOT fall back under the old half-height predicate.
+#[test]
+fn a_10ms_reordering_link_sitting_at_720p_falls_back_within_15s() {
+    let mut s = seeded(Sim::lab_hw(true), 0);
+    as_lab(&mut s, 0, false);
+    s.run(30.0);
+    let span = 2 * 10 * 1000;
+    s.reorder_us = Box::new(move |seq| netem_us(seq, 0, span));
+    s.hold_us = span + 5_000;
+    s.run(20.0);
+    // Strip keyframe asks so only the collapse leg can vote, and clamp the ladder at 720p (rung 2)
+    // so the stream sits at 720p without ever reaching 540p.
+    s.client_asks.clear();
+    let reached_720 = s
+        .rungs
+        .iter()
+        .any(|&(t, r)| (30.0..=45.0).contains(&t) && r >= 2);
+    assert!(
+        reached_720,
+        "expected 10 ms reordering to reach at least 720p within 15 s, rungs={:?}",
+        s.rungs
+    );
+    for (_, r) in &mut s.rungs {
+        if *r > 2 {
+            *r = 2;
+        }
+    }
+    let fb = reorder_fallback_at(&s, 30.0).map(|t| t - 30.0);
+    assert!(
+        fb.is_some_and(|t| t <= 15.0),
+        "expected fallback within 15 s while sitting at 720p under 10 ms reordering, got {fb:?}"
     );
 }
 

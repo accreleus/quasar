@@ -562,9 +562,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *    in that window (loss NACK or FEC repaired asks for none).
    *  - Collapse leg: THIS window has current severe reorder evidence (p99 >= REORDER_SEVERE_MS; a
    *    null p99 from clean in-order delivery never carries forward a prior severe verdict) and the
-   *    decoded picture got smaller in that window or is at or under half the launch height (at 360p
-   *    a frame is a datagram or two, so keyframe asks stop accruing even while the ladder sits
-   *    collapsed).
+   *    decoded picture got smaller in that window or is at or under two-thirds of the launch height
+   *    (720p for a 1080p stream: at 720p and below a reordering link can stall before stepping down
+   *    further, and at 360p a frame is a datagram or two, so keyframe asks stop accruing even while
+   *    the ladder sits collapsed).
    *  Every late-fill sample, keyframe ask, and shrink belongs to a single monotonic one-second
    *  window (`latenessWindow`), and each window votes at most once. Not before this connection has
    *  shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. */
@@ -584,7 +585,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     if (late.p99Ms !== null) severeWindow = currentSevere ? win : null;
     const severe = severeWindow !== null && win - severeWindow < REORDER_WINDOW_S;
     const collapsed =
-      shrank || (height !== null && launchHeight !== null && height * 2 <= launchHeight);
+      shrank || (height !== null && launchHeight !== null && height * 3 <= launchHeight * 2);
     const winEnd = late.window !== undefined ? (win + 1) * REORDER_HISTORY_MS : now;
     const counts =
       shownAt !== null &&
