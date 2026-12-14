@@ -22,11 +22,20 @@ export type RecoveryPhase =
    */
   | "signaling-lost";
 
+/**
+ * Why recovery reached `phase: "failed"`, when the runtime must distinguish
+ * non-rebuildable client failures from path/signaling losses without matching
+ * prose (#1789, amendment 110 / 111 C15b).
+ */
+export type RecoveryFailureKind = "dtls";
+
 export interface RecoveryState {
   phase: RecoveryPhase;
   attempt: number;
   maxAttempts: number;
   message: string;
+  /** Set on `phase: "failed"` for a non-rebuildable client-side failure. */
+  failureKind?: RecoveryFailureKind;
 }
 
 export interface RecoveryControllerOptions {
@@ -141,15 +150,15 @@ export class RecoveryController {
    * wire before either was answered.
    */
   mediaRetryInFlight(): boolean {
-    return this.timer != null || this.attempt > 0;
+    return !this.stopped && (this.timer != null || this.attempt > 0);
   }
 
   /**
    * True while any media recovery (`restart_ice` ladder) is active or deferred
-   * waiting on signalling (#1789).
+   * waiting on signalling (#1789). False once the ladder has stopped or given up.
    */
   mediaRecoveryPending(): boolean {
-    return this.timer != null || this.attempt > 0 || this.mediaRetryDeferred;
+    return !this.stopped && (this.timer != null || this.attempt > 0 || this.mediaRetryDeferred);
   }
 
   /** True while the signalling socket is known to be down (#128). */
@@ -172,11 +181,14 @@ export class RecoveryController {
     this.scheduleNext();
   }
 
-  terminal(message: string): void {
+  terminal(message: string, failureKind?: RecoveryFailureKind): void {
     if (this.stopped) return;
-    this.clearPending();
-    this.emit("failed", message);
+    // Latch before emit so a synchronous callback (e.g. abandonReconnect ->
+    // signalingUnrecoverable) cannot re-enter and overwrite the terminal state.
     this.stopped = true;
+    this.clearPending();
+    this.mediaRetryDeferred = false;
+    this.emit("failed", message, failureKind);
   }
 
   /**
@@ -188,9 +200,10 @@ export class RecoveryController {
   superseded(message: string): void {
     if (this.takenOver || this.closed) return;
     this.takenOver = true;
-    this.clearPending();
-    this.emit("superseded", message);
     this.stopped = true;
+    this.clearPending();
+    this.mediaRetryDeferred = false;
+    this.emit("superseded", message);
   }
 
   cancel(): void {
@@ -201,6 +214,7 @@ export class RecoveryController {
     this.closed = true;
     this.stopped = true;
     this.clearPending();
+    this.mediaRetryDeferred = false;
   }
 
   private scheduleNext(): void {
@@ -236,8 +250,11 @@ export class RecoveryController {
     this.timer = null;
   }
 
-  private emit(phase: RecoveryPhase, message: string): void {
+  private emit(phase: RecoveryPhase, message: string, failureKind?: RecoveryFailureKind): void {
     this.lastPhase = phase;
-    this.options.onState({ phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message });
+    const state: RecoveryState = failureKind
+      ? { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message, failureKind }
+      : { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message };
+    this.options.onState(state);
   }
 }

@@ -286,5 +286,59 @@ describe("RecoveryController", () => {
 
       expect(states.at(-1)?.phase).toBe("failed");
     });
+
+    it("clears mediaRecoveryPending once a ladder gives up, is cancelled, superseded, or closed (#1789)", () => {
+      vi.useFakeTimers();
+      // Exhausted ladder (`attempt === maxAttempts > 0`).
+      const exhausted = build();
+      exhausted.recovery.interrupted();
+      vi.runAllTimers();
+      expect(exhausted.states.at(-1)).toMatchObject({ phase: "failed", attempt: 3 });
+      expect(exhausted.recovery.mediaRecoveryPending()).toBe(false);
+      expect(exhausted.recovery.mediaRetryInFlight()).toBe(false);
+
+      // Deferred ladder that is then terminalised.
+      const deferred = build();
+      deferred.recovery.signalingLost("down");
+      deferred.recovery.interrupted("media wobbled");
+      expect(deferred.recovery.mediaRecoveryPending()).toBe(true);
+      deferred.recovery.terminal("Peer connection failed (DTLS)", "dtls");
+      expect(deferred.recovery.mediaRecoveryPending()).toBe(false);
+
+      // Deferred ladder superseded or closed.
+      const taken = build();
+      taken.recovery.signalingLost("down");
+      taken.recovery.interrupted("media wobbled");
+      taken.recovery.superseded("taken over");
+      expect(taken.recovery.mediaRecoveryPending()).toBe(false);
+
+      const closed = build();
+      closed.recovery.signalingLost("down");
+      closed.recovery.interrupted("media wobbled");
+      closed.recovery.close();
+      expect(closed.recovery.mediaRecoveryPending()).toBe(false);
+    });
+
+    it("emits failureKind on terminal() and ignores synchronous re-entrant terminal() calls (#1789)", () => {
+      const states: RecoveryState[] = [];
+      let recovery!: RecoveryController;
+      recovery = new RecoveryController({
+        onRetry: vi.fn(),
+        onState: (state) => {
+          states.push(state);
+          // Simulates sessionRuntime.abandonReconnect -> transport.signalingUnrecoverable
+          // calling terminal() synchronously during the DTLS callback.
+          if (state.phase === "failed" && state.failureKind === "dtls") {
+            recovery.terminal(state.message);
+          }
+        },
+      });
+
+      recovery.terminal("Peer connection failed (DTLS)", "dtls");
+
+      const failed = states.filter((s) => s.phase === "failed");
+      expect(failed).toHaveLength(1);
+      expect(failed[0]?.failureKind).toBe("dtls");
+    });
   });
 });

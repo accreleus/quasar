@@ -91,6 +91,12 @@ type PcId = "video" | "audio";
 /** #1776 / #1789 (amendment 110): terminal message for ICE/path loss that triggers a rebuild. */
 const ICE_PATH_LOST_MESSAGE = "ICE failed — reconnecting with a new connection";
 
+/** #1789 (amendment 110 / 111 C15b): terminal message for a non-rebuildable DTLS failure. */
+const DTLS_FAILED_MESSAGE = "Peer connection failed (DTLS) — the media path cannot be recovered";
+
+/** Amendment 111 C4l / G7: an unanswered `restart_ice` lapses after 15 s (independent timer). */
+const RESTART_ICE_LAPSE_MS = 15_000;
+
 /** Structural minimum of an RTCRtpTransceiver needed to pick the mic slot. */
 interface MidBearing {
   mid: string | null;
@@ -147,6 +153,13 @@ export class QuasarSession {
    * can re-target playout over the session's lifetime. */
   videoReceiver: RTCRtpReceiver | null = null;
   private readonly recovery: RecoveryController;
+  /**
+   * #1789 (amendment 111 C15 / C15b / C17): true for a rebuild/replacement
+   * session until replacement media flows (`mediaPathFlowing`). While true,
+   * neither the replacement's own recovery ladder nor any `restart_ice` it sent
+   * counts as pending for C15 DTLS classification.
+   */
+  private replacementPending: boolean;
 
   constructor(
     /** ws(s)://host/v1/signal URL from the launch response; token appended here. */
@@ -169,6 +182,7 @@ export class QuasarSession {
      */
     private readonly iceServers: RTCIceServer[] = [],
   ) {
+    this.replacementPending = requestOfferOnOpen;
     this.pcVideo = new RTCPeerConnection({
       iceServers: this.iceServers,
     });
@@ -232,19 +246,24 @@ export class QuasarSession {
       const s = this.pcVideo.connectionState;
       this.onWebRtcStateChange?.("connection", prevConnectionState, s);
       prevConnectionState = s;
-      // #128 / #1776 / #1789: `connectionState` goes `failed` when ANY transport
-      // fails, ICE included. An explicit ICE `failed` is handled above; Chrome
-      // also reports a path loss as `connectionState: "failed"` while
-      // `iceConnectionState` stays `disconnected` or `checking` (or while an
-      // ICE restart is pending), never emitting ICE `failed`. Both are
-      // ICE/path loss (amendment 110: rebuild at once). Only a `failed` while
-      // ICE is `connected` or `completed` with no restart pending reads as a
-      // DTLS failure.
+      // #128 / #1776 / #1789 (amendment 110 / 111 C15, C15b): `connectionState`
+      // goes `failed` when ANY transport fails, ICE included. An explicit ICE
+      // `failed` is handled above; Chrome also reports a path loss as
+      // `connectionState: "failed"` while `iceConnectionState` stays
+      // `disconnected` or `checking` (or while an ICE restart is pending), never
+      // emitting ICE `failed`. Both are ICE/path loss (rebuild at once). Only a
+      // `failed` while ICE is `connected` or `completed` with no restart pending
+      // reads as a DTLS failure (reported as client failure, no rebuild).
+      // Neither a replacement's own ladder nor any `restart_ice` it sent on that
+      // replacement counts as pending for C15.
       const ice = this.pcVideo.iceConnectionState;
       if (s === "failed" && ice !== "failed") {
-        const restartPending = this.restartPending.video || this.recovery.mediaRecoveryPending();
+        const restartPending =
+          !this.replacementPending &&
+          (this.restartPending.video || this.recovery.mediaRecoveryPending());
         if ((ice === "connected" || ice === "completed") && !restartPending) {
-          this.recovery.terminal("Peer connection failed (DTLS) — the media path cannot be recovered");
+          this.clearAllRestartPending();
+          this.recovery.terminal(DTLS_FAILED_MESSAGE, "dtls");
         } else {
           this.recovery.terminal(ICE_PATH_LOST_MESSAGE);
         }
@@ -262,7 +281,7 @@ export class QuasarSession {
    */
   private attachSocket(signalingUrl: string, token: string, requestOfferOnOpen: boolean): void {
     const wsUrl = `${signalingUrl}?token=${encodeURIComponent(token)}`;
-    this.restartPending = { video: false, audio: false };
+    this.clearAllRestartPending();
     this.ws = new WebSocket(wsUrl);
 
     this.ws.onopen = () => {
@@ -358,7 +377,7 @@ export class QuasarSession {
 
       const pc = (msg.pc ?? "video") as PcId;
       if (msg.type === "offer" && msg.sdp) {
-        this.restartPending[pc] = false;
+        this.clearRestartPending(pc);
         const sdp = msg.sdp;
         const epoch = ++this.offerEpoch[pc];
         this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch));
@@ -374,6 +393,9 @@ export class QuasarSession {
           }
         });
       } else if (msg.type === "error") {
+        // Amendment 111 C5: an error for this pc (absent pc defaults to "video")
+        // ends any pending `restart_ice` so it is no longer pending for C15.
+        this.clearRestartPending(pc);
         this.onStatus(`host error: ${msg.message ?? ""}`);
         // Amendment 42: the refusal is for the pc it names; a failed audio answer leaves video streaming.
         const refusal = (msg.pc ?? "video") === "video" ? takeoverRefusal(msg.code) : undefined;
@@ -519,16 +541,40 @@ export class QuasarSession {
   /** The host will send this page no media: its takeover was refused (amendment 42). */
   onTakeoverRefused: ((refusal: TakeoverRefusal) => void) | null = null;
 
-  /** #1776 / #1774: per pc, a `restart_ice` sent on the current socket that no
-   *  offer has answered yet. A new socket starts clean. */
+  /** #1776 / #1774 / #1789: per pc, a `restart_ice` sent on the current socket
+   *  that no offer/error has answered and that has not lapsed (C4l, 15 s). */
   private restartPending: Record<PcId, boolean> = { video: false, audio: false };
+  private restartLapseTimers: Record<PcId, ReturnType<typeof setTimeout> | null> = {
+    video: null,
+    audio: null,
+  };
+
+  private clearRestartPending(pc: PcId): void {
+    if (pc !== "video" && pc !== "audio") return;
+    this.restartPending[pc] = false;
+    const timer = this.restartLapseTimers[pc];
+    if (timer !== null) {
+      clearTimeout(timer);
+      this.restartLapseTimers[pc] = null;
+    }
+  }
+
+  private clearAllRestartPending(): void {
+    this.clearRestartPending("video");
+    this.clearRestartPending("audio");
+  }
 
   /** Ask the host for an offer on `pc`, at most once while one is unanswered on
-   *  this socket: repeats were the burst in #1774. */
+   *  this socket: repeats were the burst in #1774. Lapses independently after
+   *  15 s with no offer or error (amendment 111 C4l / G7). */
   private requestRestart(pc: PcId): void {
-    if (this.restartPending[pc] || this.ws.readyState !== WebSocket.OPEN) return;
-    this.restartPending[pc] = true;
+    if (this.closed || this.restartPending[pc] || this.ws.readyState !== WebSocket.OPEN) return;
     this.wsSend({ type: "restart_ice", pc });
+    this.restartPending[pc] = true;
+    this.restartLapseTimers[pc] = setTimeout(() => {
+      this.restartLapseTimers[pc] = null;
+      this.restartPending[pc] = false;
+    }, RESTART_ICE_LAPSE_MS);
   }
 
   private wsSend(obj: unknown): void {
@@ -573,8 +619,10 @@ export class QuasarSession {
   }
 
   /** Telemetry-level recovery signal for outages shorter than the browser's
-   * ICE state transition threshold. */
+   * ICE state transition threshold. Also ends a replacement's startup episode
+   * once media arrives (amendment 111 C13). */
   mediaPathFlowing(): void {
+    this.replacementPending = false;
     this.recovery.connected();
   }
 
@@ -639,6 +687,7 @@ export class QuasarSession {
   close(notifyPeer = true): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearAllRestartPending();
     this.pendingRebind?.("terminal");
     this.recovery.close();
     if (notifyPeer) this.wsSend({ type: "bye" });

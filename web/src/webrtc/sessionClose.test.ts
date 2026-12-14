@@ -159,6 +159,7 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
 
     expect(states.filter((s) => s.phase === "failed")).toHaveLength(1);
     expect(states.at(-1)?.message).toContain("ICE failed");
+    expect(states.at(-1)?.failureKind).toBeUndefined();
   });
 
   it.each(["connected", "completed"] as const)(
@@ -171,6 +172,7 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
       (pc.onconnectionstatechange as () => void)();
 
       expect(states.at(-1)?.phase).toBe("failed");
+      expect(states.at(-1)?.failureKind).toBe("dtls");
       expect(states.at(-1)?.message).toContain("DTLS");
     },
   );

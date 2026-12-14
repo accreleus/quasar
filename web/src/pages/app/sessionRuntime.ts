@@ -776,6 +776,13 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     }
 
     if (next.phase !== "failed") return;
+    if (next.failureKind === "dtls") {
+      // #1789 (amendment 110 / 111 C15b): DTLS failure is the client's own
+      // failure — report it and end reconnection with no rebuild.
+      cancelMintRetryWait();
+      abandonReconnect(next.message, next.message);
+      return;
+    }
     // The media path is gone — only a fresh peer connection fixes that, so this
     // upgrades any in-flight rebind.
     reconnectIntent = "reseat";
@@ -807,7 +814,13 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // First decoded frame. `loadeddata` is the portable signal; rVFC fires on
       // the first presented frame and is preferred where it exists. Both are
       // one-shot, and `set` is a no-op after destroy (L5).
-      const onFirstFrame = () => set({ firstFrame: true });
+      const onFirstFrame = () => {
+        const wasFirstFrame = snapshot.firstFrame;
+        set({ firstFrame: true });
+        if (!wasFirstFrame && cfg.signaling.replacement) {
+          transport?.mediaPathFlowing();
+        }
+      };
       cfg.videoEl.addEventListener("loadeddata", onFirstFrame, { once: true });
       const video = cfg.videoEl as HTMLVideoElement & {
         requestVideoFrameCallback?: (cb: () => void) => number;
