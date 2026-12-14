@@ -1354,6 +1354,22 @@ impl Estimator {
         }
     }
 
+    /// Upward ceiling while `cap_link` holds: `CAP_HEADROOM * link / wire_ratio`, kept inside the
+    /// ABR deadband of the current encoder rate when already near the hold level (`>= BETA² ×
+    /// link_cap`) so holding a standing cap never triggers a corrective upward write (and off-GOP
+    /// keyframe on VA) after a drain cut, while still allowing recovery from a deep multi-second
+    /// backlog drain cut.
+    fn cap_hold_kbps(&self, link: f64) -> f64 {
+        let link_cap = CAP_HEADROOM * link / self.wire_ratio;
+        match self.encoder_kbps {
+            Some(enc) if enc >= BETA * BETA * link_cap && enc <= link / self.wire_ratio => {
+                (enc * 1.13).min(link_cap)
+            }
+            _ => link_cap,
+        }
+        .min(self.ceiling_kbps)
+    }
+
     fn set_cap_link(&mut self, link: f64, now: Instant) {
         if self.cap_link.is_none() {
             let max_hits = (CAP_HOLD_BACKOFF.len() - 1) as u32;
@@ -1567,19 +1583,19 @@ impl Estimator {
                 self.cap_link = Some((next, now));
             } else {
                 let fec_active = self.fec_probes && !self.cap_probe_starved;
-                let probe_blocked =
-                    !fec_active || !clean || m.sent_kbps.is_some_and(|s| s > LINK_LIMITED * link);
-                if !probe_blocked {
+                let can_probe = fec_active
+                    && clean
+                    && eligible
+                    && self.draining.is_none()
+                    && self.restore_link.is_none()
+                    && !self.key_sent
+                    && probe_depth < CAP_PROBE_START_US
+                    && m.sent_kbps.is_none_or(|s| s <= LINK_LIMITED * link);
+                if can_probe {
                     let wait_since = self.cap_probe_at.unwrap_or(at);
                     let wait = CAP_PROBE_WAIT_BACKOFF
                         [(self.cap_probe_hits as usize).min(CAP_PROBE_WAIT_BACKOFF.len() - 1)];
-                    if eligible
-                        && self.draining.is_none()
-                        && self.restore_link.is_none()
-                        && !self.key_sent
-                        && probe_depth < CAP_PROBE_START_US
-                        && now.saturating_duration_since(wait_since) >= wait
-                    {
+                    if now.saturating_duration_since(wait_since) >= wait {
                         let kbps = (link * 1.12).max(link + 220.0).min(self.ceiling_kbps);
                         if kbps > link {
                             let base_delay = self
@@ -1597,7 +1613,8 @@ impl Estimator {
                             self.clear_cap_link();
                         }
                     }
-                } else {
+                }
+                if self.cap_link.is_some() && self.cap_probe.is_none() {
                     let expire = if fec_active { CAP_HOLD_MAX } else { hold_for };
                     if now.saturating_duration_since(at) >= expire {
                         self.cap_retry = Some((link, now, self.cap_hits, None));
@@ -1627,7 +1644,7 @@ impl Estimator {
                     self.cap_tightened = false;
                     self.foreign_run = (0, None);
                     self.set_cap_link(rest.link, now);
-                    let back = CAP_HEADROOM * (rest.link / self.wire_ratio);
+                    let back = self.cap_hold_kbps(rest.link);
                     self.delay_kbps = self.delay_kbps.max(back);
                     if m.loss.is_none_or(|l| l < LOSS_LOW) {
                         self.loss_kbps = self.loss_kbps.max(back);
@@ -1766,7 +1783,7 @@ impl Estimator {
             self.set_cap_link(drain.link, now);
             let link = drain.link / self.wire_ratio.max(1.0);
             let back = match drain.wrote() {
-                true => CAP_HEADROOM * (drain.link / self.wire_ratio),
+                true => self.cap_hold_kbps(drain.link),
                 false => link,
             };
             self.delay_kbps = self.delay_kbps.max(back);
@@ -2381,16 +2398,7 @@ impl Estimator {
                 }
                 if self.keyed {
                     if let Some((link, _)) = self.cap_link {
-                        let link_cap = CAP_HEADROOM * link / self.wire_ratio;
-                        let hold = match self.encoder_kbps {
-                            Some(enc)
-                                if enc >= BETA * link_cap && enc <= link / self.wire_ratio =>
-                            {
-                                (enc * 1.13).min(link_cap)
-                            }
-                            _ => link_cap,
-                        }
-                        .min(self.ceiling_kbps);
+                        let hold = self.cap_hold_kbps(link);
                         if grown > hold {
                             grown = self.delay_kbps.max(hold);
                         }

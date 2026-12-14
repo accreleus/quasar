@@ -11575,9 +11575,10 @@ fn a_keyed_cap_hold_probes_and_lifts_after_a_failed_probe() {
     }
 }
 
-/// #1694 round 3 must 4: the cap-hold backoff is strictly bounded even when probes keep hitting
-/// the same cap — neither the non-FEC timer hold (`CAP_HOLD_MAX = 15 s`) nor the FEC repair-probe
-/// wait (`CAP_PROBE_WAIT_BACKOFF` max `4 s`) may ever outlast its stated maximum.
+/// #1694 round 3 must 4 + round 4 must (b): the cap-hold backoff is strictly bounded even when
+/// probes keep hitting the same cap, and a held cap always clears within `CAP_HOLD_MAX` (15 s) on
+/// clean reports whenever no probe is running — across all four FEC x reorder combinations and
+/// persistent probe-start blockers (`key_sent`, `probe_depth >= CAP_PROBE_START_US`).
 #[test]
 fn a_keyed_cap_hold_backoff_is_bounded_when_repeatedly_hitting_cap() {
     let t0 = Instant::now();
@@ -11599,10 +11600,6 @@ fn a_keyed_cap_hold_backoff_is_bounded_when_repeatedly_hitting_cap() {
     e.loss_kbps = CEILING;
     e.encoder_kbps = Some(3600.0);
     e.settle();
-    assert!(
-        CAP_HOLD_MAX <= Duration::from_secs(15),
-        "CAP_HOLD_MAX must stay bounded at <= 15 s, got {CAP_HOLD_MAX:?}"
-    );
     let max_hold = Duration::from_secs(15);
     let mut now = t0;
     for hit in 1..=10 {
@@ -11667,17 +11664,122 @@ fn a_keyed_cap_hold_backoff_is_bounded_when_repeatedly_hitting_cap() {
         assert_eq!(ep.probe_kbps(), None, "hit {hit}: probe must stop on cap");
         ep.last_delay = 20_000;
     }
+
+    // Round 4 must (b): clean reports for 120 s must clear a held cap within `max_hold` (15 s)
+    // across all four FEC x reorder combinations plus persistent probe-start blockers (`key_sent`
+    // and `probe_depth >= CAP_PROBE_START_US`).
+    let clean_low = sent_over(3000.0, 3000.0);
+    let cases: [(&str, bool, bool, bool, i64); 6] = [
+        ("fec=0, reorder=0", false, false, false, 0),
+        ("fec=0, reorder=1", false, true, false, 0),
+        ("fec=1, reorder=0", true, false, false, 0),
+        ("fec=1, reorder=1", true, true, false, 0),
+        ("fec=1, key_sent=1", true, false, true, 0),
+        (
+            "fec=1, probe_depth>=CAP_PROBE_START_US",
+            true,
+            false,
+            false,
+            CAP_PROBE_START_US + 500,
+        ),
+    ];
+    for (label, fec_probes, reordering, key_sent, depth_us) in cases {
+        let mut eb = Estimator::new(CEILING, t0);
+        (eb.legacy, eb.audio_pacing, eb.keyed, eb.fec_probes) = (true, true, true, fec_probes);
+        eb.wire_ratio = 1.0;
+        eb.evidence.floor = Some(20_000);
+        eb.last_delay = 20_000 + depth_us;
+        eb.delay_kbps = 3000.0;
+        eb.loss_kbps = CEILING;
+        eb.encoder_kbps = Some(3000.0);
+        eb.key_sent = key_sent;
+        if reordering {
+            eb.reordered = vec![t0; REORDERING_REPORTS].into();
+        }
+        eb.settle();
+        eb.set_cap_link(4000.0, t0);
+        let mut cleared_at = None;
+        for step in 1..=1200 {
+            let now = t0 + Duration::from_millis(step * 100);
+            eb.apply(clean_low, now, path);
+            if eb.cap_link.is_none() {
+                cleared_at = Some(now.saturating_duration_since(t0));
+                break;
+            }
+        }
+        assert!(
+            cleared_at.is_some_and(|d| d <= max_hold),
+            "{label}: cap_link did not clear within {max_hold:?} over 120 s of clean reports \
+             (cleared_at={cleared_at:?}, cap_probe={:?}, starved={})",
+            eb.cap_probe,
+            eb.cap_probe_starved
+        );
+    }
 }
 
-/// #1694 round 2 must 3: calibrated sim cap gate with per-seed deciding assertions across VA and
-/// NVENC at 5 and 2 Mbit/s (wire overhead + 15 kB tbf burst, 16 seeds).
-/// Checks every seed for:
+/// #1694 round 4 must (a): calibrated 64-seed VA 5 Mbit/s sim gate.
+/// Counts forced keyframes (frames taking a key request while the GOP is not due) and requires
+/// every seed to stay <= 0.6.4's forced keyframes, plus aggregate <= 0.6.4's aggregate.
+#[test]
+fn keyed_va_5m_never_forces_more_keyframes_than_0_6_4_over_64_seeds() {
+    let rows = over(0..64, |k| {
+        let (off, s_off) = keyed_run(KeyedEncoder::Va, false, k, 210.0, |s| {
+            keyed_cap(s, 5000.0);
+            (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        });
+        let (on, s_on) = keyed_run(KeyedEncoder::Va, true, k, 210.0, |s| {
+            keyed_cap(s, 5000.0);
+            (s.tokens, s.tokens_at) = (15_000.0, s.t);
+        });
+        let mean_sp = |s: &Sim| {
+            let v: Vec<f64> = s
+                .setpoints
+                .iter()
+                .filter(|&&(t, _)| (60.0..=240.0).contains(&t))
+                .map(|&(_, sp)| f64::from(sp))
+                .collect();
+            v.iter().sum::<f64>() / v.len().max(1) as f64
+        };
+        (off[1], on[1], mean_sp(&s_off), mean_sp(&s_on))
+    });
+    let mut bad = Vec::new();
+    let (mut old_sum, mut new_sum) = (0u64, 0u64);
+    let (mut old_sp_sum, mut new_sp_sum) = (0.0, 0.0);
+    for (k, &(old_keys, new_keys, old_sp, new_sp)) in rows.iter().enumerate() {
+        eprintln!(
+            "va5m64 seed {k:2}: 0.6.4 keys {old_keys:2} (sp {old_sp:.0}) | paced keys {new_keys:2} (sp {new_sp:.0})"
+        );
+        old_sum += old_keys;
+        new_sum += new_keys;
+        old_sp_sum += old_sp;
+        new_sp_sum += new_sp;
+        if new_keys > old_keys {
+            bad.push(format!(
+                "Va 5000 seed {k}: paced forced keys {new_keys} > 0.6.4 {old_keys}"
+            ));
+        }
+    }
+    eprintln!(
+        "va5m64 aggregate: forced keys paced {new_sum} vs 0.6.4 {old_sum}; \
+         mean video setpoint (cap+30..+210s) paced {:.0} vs 0.6.4 {:.0}",
+        new_sp_sum / 64.0,
+        old_sp_sum / 64.0
+    );
+    if new_sum > old_sum {
+        bad.push(format!(
+            "Va 5000 aggregate forced keys {new_sum} > 0.6.4 {old_sum}"
+        ));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// #1694 round 2/3 must 3: calibrated sim cap gate with per-seed deciding assertions across VA and
+/// NVENC at 5 and 2 Mbit/s (wire overhead + 15 kB tbf burst, over `SEEDS` / `SIM_SEEDS`).
+/// Checks every seed with no per-seed exception for:
 /// - audio arrival coverage >= 99 % beside audio p99 (guards against drops hiding lateness),
-/// - audio p99 <= clean + 40 ms on 63/64 seeds (16/16 VA5M, 16/16 NVENC5M, 16/16 NVENC2M, 15/16
-///   VA2M; VA2M seed 9 is the single known 2 Mbit/s miss at 62 ms after two `CAP_HOLD` expiries
-///   during a 5.5 s quiet scene, explicitly bounded <= 65 ms here so any regression fails),
+/// - audio p99 <= clean + 40 ms on every seed across all four VA/NVENC x 5/2 Mbit/s rows,
 /// - per-seed write & forced-keyframe budgets on all 4 rows (5M: <= 0.6.4 + 4 writes / + 3 keys;
-///   2M: <= 0.6.4 writes / keys),
+///   2M: <= 0.6.4 writes / keys) and aggregate writes/keys/freezes <= 0.6.4,
 /// - per-seed freezes <= 0.6.4 and onset audio max <= 0.6.4.
 #[test]
 fn keyed_5m_and_2m_caps_keep_audio_within_limit_and_5m_within_budget() {
