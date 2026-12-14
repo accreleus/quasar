@@ -60,6 +60,20 @@ export function transportFailureDetail(code: string): string {
   return code === "session_ended" ? "The session ended." : "The WebTransport connection failed.";
 }
 
+/**
+ * Epoch ms of the display frame after the one the picture is drawn in (two rAFs after submit):
+ * the counterpart of RVFC's expectedDisplayTime, so WebTransport bench g2g includes
+ * present-to-display (#1791).
+ */
+export function nextDisplayEpochMs(
+  raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
+  timeOrigin: number = performance.timeOrigin,
+): Promise<number> {
+  return new Promise((resolve) => {
+    raf(() => raf((t) => resolve(timeOrigin + t)));
+  });
+}
+
 export interface WebTransportRuntimeDeps {
   createTransport(opts: {
     sessionId: string;
@@ -716,7 +730,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
           // The canvas is drawn in the next rendering update (first rAF) and on screen by the one after
           // it: the counterpart of RVFC's expectedDisplayTime, so g2g includes present-to-display (#1791).
-          displayTime: () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame((t) => resolve(performance.timeOrigin + t)))),
+          displayTime: () => nextDisplayEpochMs(),
           extraWindowFields: () => {
             const drops = telemetry.pyroWaveDrops();
             if (!drops) return null;
