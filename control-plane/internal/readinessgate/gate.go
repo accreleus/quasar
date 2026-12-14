@@ -5,10 +5,13 @@
 // recompute — so an override and a report can never leave the derived columns
 // describing a state older than either write.
 //
-// Lock order, everywhere in this package: the host row first (SELECT ... FOR
-// UPDATE, or an UPDATE that takes the same lock), then host_readiness_overrides,
-// then gpus. Every entry point takes that same first lock before touching
-// anything else, so any two of them serialize on it instead of deadlocking.
+// Lock order, everywhere in this package: the host row first (SELECT ... FOR NO
+// KEY UPDATE, or an UPDATE of non-key columns, which takes the same lock), then
+// host_readiness_overrides, then gpus. Every entry point takes that same first
+// lock before touching anything else, so any two of them serialize on it instead
+// of deadlocking. Never FOR UPDATE: after an UPDATE it is a lock upgrade, which
+// can deadlock (40P01) with a concurrent FK check that took KEY SHARE on the host
+// row in between and then waits while rechecking the updated tuple.
 //
 // Imports only internal/readiness (the pure decision) and pgx — never agentws,
 // crud or session, which is what makes it reachable from both.
@@ -94,7 +97,7 @@ func (g *Gate) StoreReport(ctx context.Context, hostID string, raw json.RawMessa
 func (g *Gate) Recompute(ctx context.Context, tx pgx.Tx, hostID string) error {
 	var nodeName string
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT node_name, readiness FROM hosts WHERE id = $1 FOR UPDATE`, hostID).
+	err := tx.QueryRow(ctx, `SELECT node_name, readiness FROM hosts WHERE id = $1 FOR NO KEY UPDATE`, hostID).
 		Scan(&nodeName, &raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // the host was deleted under us; nothing to derive
@@ -177,7 +180,7 @@ func (g *Gate) SetOverride(ctx context.Context, hostID, checkID, actorUserID str
 	// id::text: hostID is caller-supplied over HTTP and need not be a well-formed
 	// uuid, which a bare uuid-column comparison would reject with an error
 	// instead of the "no such host" this path means to report.
-	err = tx.QueryRow(ctx, `SELECT node_name, readiness FROM hosts WHERE id::text = $1 FOR UPDATE`, hostID).
+	err = tx.QueryRow(ctx, `SELECT node_name, readiness FROM hosts WHERE id::text = $1 FOR NO KEY UPDATE`, hostID).
 		Scan(&nodeName, &raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Override{}, false, ErrHostNotFound
@@ -247,7 +250,7 @@ func (g *Gate) ClearOverride(ctx context.Context, hostID, checkID, actorUserID s
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	var nodeName string
-	err = tx.QueryRow(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, hostID).Scan(&nodeName)
+	err = tx.QueryRow(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR NO KEY UPDATE`, hostID).Scan(&nodeName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrHostNotFound
 	}
