@@ -764,9 +764,12 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
       problems.push(`${name}/host-half.json: ${e.message.replace(/^.*: /, "")}`);
     }
     // A scenario with marks.jsonl (stream-shaped, #1286) keeps its marks and series on the browser clock:
-    // the host-clock rows move onto it by the measured offset (host = browser + clock_offset_ms).
-    const clockShift = fs.existsSync(path.join(scDir, "marks.jsonl")) && num(scJson.clock_offset_ms) ? scJson.clock_offset_ms : 0;
-    const item = { name, scDir, ids, prior, clockShift, outs: ids.map((id, i) => ({ id, out: i === 0 ? scDir : path.join(scDir, "sessions", id) })) };
+    // the host-clock rows move onto it by the measured offset (host = browser + clock_offset_ms), and
+    // nothing after its measured hold end (windows.post.to_ms) is added back.
+    const marked = fs.existsSync(path.join(scDir, "marks.jsonl"));
+    const clockShift = marked && num(scJson.clock_offset_ms) ? scJson.clock_offset_ms : 0;
+    const holdEnd = marked && num(scJson.windows?.post?.to_ms) ? scJson.windows.post.to_ms : Infinity;
+    const item = { name, scDir, ids, prior, clockShift, holdEnd, outs: ids.map((id, i) => ({ id, out: i === 0 ? scDir : path.join(scDir, "sessions", id) })) };
     item.done = resume && intact(item);
     if (!item.done && ids.length) {
       try {
@@ -869,7 +872,7 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
           events: mergeEvents(...(i === 0 ? [p.trace.events ?? []] : []), ...d.reads.map((r) => r.events)),
           series: (i === 0 ? p.trace.series : undefined) ?? {},
         });
-        metricFiles.push([path.join(out, "metrics.jsonl"), mergeMetrics(metrics, hostRows(d.samples.map((smp) => (p.clockShift && smp.source !== "browser" ? { ...smp, ts_unix_ms: smp.ts_unix_ms - p.clockShift } : smp)), keys, dropped))]);
+        metricFiles.push([path.join(out, "metrics.jsonl"), mergeMetrics(metrics, hostRows(d.samples.map((smp) => (p.clockShift && smp.source !== "browser" ? { ...smp, ts_unix_ms: smp.ts_unix_ms - p.clockShift } : smp)).filter((smp) => smp.ts_unix_ms <= p.holdEnd), keys, dropped))]);
       });
       for (const [file, rows] of metricFiles) write(file, rows);
       const agents = new Set(docs.map((d) => JSON.stringify(d.agent)));

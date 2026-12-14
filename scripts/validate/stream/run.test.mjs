@@ -3512,31 +3512,40 @@ function shapedSamples(n, { at = 500, webrtc = true, freezeAt = [] } = {}) {
 }
 const statsPost = (samples) => ({ url: () => `${BASE}/v1/sessions/${SID}/stats`, method: () => "POST", postData: () => JSON.stringify({ samples }) });
 
-test("stream-shaped puts bench rows, /stats rows and marks on the browser clock: a host clock 7 s ahead moves no clean window into bench's impaired phase (#1286)", async (t) => {
+test("stream-shaped posts each bench window into the bench phase it judged it in: both edges, straddlers and a host clock 7 s ahead (#1286)", async (t) => {
   const hostAhead = 7000;
-  const wins = Array.from({ length: 60 }, (_, i) => shapedWin(i, { t_end_host_ms: T0 + (i + 1) * 1000 + hostAhead, last_host_time_ms: T0 + (i + 1) * 1000 + hostAhead - 5, offset_ms: hostAhead }));
-  const w = world({ wins, onPlay: (ws) => ws.emit("request", statsPost(shapedSamples(61))) });
-  const r = await runReal(w, shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
-  assert.equal(r.sc().status, "pass", JSON.stringify(r.sc()));
-  assert.equal(r.sc().clock_offset_ms, hostAhead, "the host offset collect.mjs uses is recorded");
-  const scDir = path.join(r.dir, "01-stream-shaped");
-  const rows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
-  assert.deepEqual(rows.filter((x) => "bench_n" in x.metrics).map((x) => x.ts_unix_ms), wins.map((x) => x.t_end_ms), "bench rows are stamped on the browser clock, not the host's");
-
-  if (spawnSync("python3", ["--version"]).error) return t.skip("python3 is not installed; cannot run bench_submit.py's phase split");
-  // The impaired phase bench_submit.py and the service derive from these marks, over these rows.
+  const apply = T0 + 20_000;
+  const clear = T0 + 40_000;
+  const end = T0 + 60_000;
+  // Bench's own phase for every posted bench row, from bench_submit.py's real split over these marks and rows.
   const py = `
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
 samples = mod.read_jsonl(sys.argv[2] + "/metrics.jsonl"); marks = mod.read_jsonl(sys.argv[2] + "/marks.jsonl")
-spans = mod.phase_windows(marks, samples, 0.0, 0.0)["impaired"]
-print(json.dumps([s["ts_unix_ms"] for s in samples if "bench_n" in s["metrics"] and mod._in_spans(s["ts_unix_ms"], spans)]))
+w = mod.phase_windows(marks, samples, 0.0, 0.0)
+ph = lambda ts: next((p for p in ("baseline", "impaired", "recovery") if mod._in_spans(ts, w.get(p, []))), None)
+print(json.dumps([[s["ts_unix_ms"], ph(s["ts_unix_ms"])] for s in samples if "bench_n" in s["metrics"]]))
 `;
-  const out = spawnSync("python3", ["-c", py, path.resolve(HERE, "../../dx/bench_submit.py"), scDir], { encoding: "utf8" });
-  assert.equal(out.status, 0, out.stderr);
-  const seconds = JSON.parse(out.stdout).map((ts) => (ts - T0) / 1000 - 1);
-  // Windows 20..39 are impaired; 19 ends exactly at the impair mark, which bench's [impair, clear) holds.
-  assert.deepEqual(seconds, Array.from({ length: 20 }, (_, k) => 19 + k), "only windows touching [impair, clear] are in the impaired phase");
+  const havePython = !spawnSync("python3", ["--version"]).error;
+  // The scenario's own rule: a window wholly inside one phase is that phase's; any other is in none and is not posted.
+  const judged = (x) => (x.t_start_ms >= T0 && x.t_end_ms <= apply ? "baseline" : x.t_start_ms >= apply && x.t_end_ms <= clear ? "impaired" : x.t_start_ms >= clear && x.t_end_ms <= end ? "recovery" : null);
+  for (const [label, shiftMs] of [["windows ending exactly at apply and clear", 0], ["windows straddling apply, clear and the hold end", 500]]) {
+    const wins = Array.from({ length: 60 }, (_, i) => {
+      const [s0, e0] = [T0 + i * 1000 + shiftMs, T0 + (i + 1) * 1000 + shiftMs];
+      return { ...shapedWin(i), t_start_ms: s0, t_end_ms: e0, t_end_host_ms: e0 + hostAhead, last_host_time_ms: e0 + hostAhead - 5, offset_ms: hostAhead };
+    });
+    const r = await runReal(world({ wins, onPlay: (ws) => ws.emit("request", statsPost(shapedSamples(61))) }), shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+    assert.equal(r.sc().clock_offset_ms, hostAhead, `${label}: the host offset collect.mjs uses is recorded`);
+    const want = wins.filter(judged).map((x) => [x.t_end_ms - 1, judged(x)]);
+    assert.equal(want.length, shiftMs ? 57 : 60, `${label}: the fixture has the edges it says`);
+    const rows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(rows.filter((x) => "bench_n" in x.metrics).map((x) => x.ts_unix_ms), want.map(([ts]) => ts), `${label}: judged windows only, on the browser clock, 1 ms before their end`);
+    if (!havePython) continue;
+    const out = spawnSync("python3", ["-c", py, path.resolve(HERE, "../../dx/bench_submit.py"), path.join(r.dir, "01-stream-shaped")], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    assert.deepEqual(JSON.parse(out.stdout), want, `${label}: bench files every posted window in the phase the scenario judged it in`);
+  }
+  if (!havePython) t.skip("python3 is not installed; bench_submit.py's phase split was not run");
 });
 
 test("stream-shaped waits for a /stats sample at the hold end: a freeze posted in the next batch is counted, and no such sample is a flush timeout (#1286)", async () => {
@@ -3586,4 +3595,12 @@ test("stream-shaped judges WebTransport on the WebTransport client's telemetry; 
   assert.ok(missingWindowMetrics(s).includes("impaired.medians.jitter_buffer_ms"));
   assert.ok(!missingWindowMetrics(s, { transport: "webtransport" }).some((k) => /jitter_buffer_ms|stage_/.test(k)));
   assert.ok(missingWindowMetrics(s, { transport: "webtransport" }).includes("impaired.medians.playout_target_ms"));
+});
+
+test("stream-shaped with complete evidence but no measured clock offset is an error, never a pass (#1286)", async () => {
+  const wins = Array.from({ length: 60 }, (_, i) => shapedWin(i, { offset_ms: null, offset_unknown: true }));
+  const r = await runReal(world({ wins, onPlay: (ws) => ws.emit("request", statsPost(shapedSamples(61))) }), shapedEntry(), { hooksDir: mkHooks("", ["shape-c2"]) });
+  assert.equal(r.sc().status, "error");
+  assert.equal(r.sc().clock_offset_ms, null);
+  assert.match(r.sc().reason, /clock offset was never measured/);
 });

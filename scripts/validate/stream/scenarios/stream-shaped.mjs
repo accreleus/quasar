@@ -253,6 +253,19 @@ export function summarizeWindows({
 }
 
 /**
+ * The bench windows to post, so bench files each in the phase this scenario judged it in (#1286):
+ * only windows wholly inside one phase (`edges` = first frame, apply, clear, hold end), on the browser
+ * clock of the marks and /stats rows (host stamps dropped), stamped 1 ms before their end so bench's
+ * half-open [impair, clear) split agrees with the scenario's whole-window rule at both edges.
+ */
+export function postedWindows(windows, edges) {
+  const inPhase = (w) => [0, 1, 2].some((i) => finite(edges[i]) && finite(edges[i + 1]) && w.t_start_ms >= edges[i] && w.t_end_ms <= edges[i + 1]);
+  return windows
+    .filter((w) => w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms - w.t_start_ms >= 1 && inPhase(w))
+    .map((w) => ({ ...w, last_host_time_ms: null, t_end_host_ms: null, t_end_ms: w.t_end_ms - 1 }));
+}
+
+/**
  * Lists any deciding shaped-window metrics missing (`null` / non-finite) across the active phases.
  * A non-empty list invalidates the A/B run (no pass).
  */
@@ -389,10 +402,10 @@ export default {
           await ctx.hook(shapeHook, "apply");
           applied = true;
           appliedAt = now();
-          shapeAppliedMs = tb();
+          shapeAppliedMs = Math.trunc(tb()); // the edge judged here is the mark posted
           clearAt = appliedAt + params.shape_for_s * 1000;
           holdUntil = Math.max(holdUntil, clearAt + postMs);
-          marks.push({ ts_unix_ms: Math.trunc(shapeAppliedMs), mark: "impair", level: params.shape });
+          marks.push({ ts_unix_ms: shapeAppliedMs, mark: "impair", level: params.shape });
           rec.step("shape-applied", { shape: params.shape, ms: appliedAt - firstFrameAt });
         }
       };
@@ -401,9 +414,9 @@ export default {
           await ctx.hook(shapeHook, "clear");
           cleared = true;
           clearedAt = now();
-          shapeClearedMs = tb();
+          shapeClearedMs = Math.trunc(tb());
           holdUntil = Math.max(holdUntil, clearedAt + postMs);
-          marks.push({ ts_unix_ms: Math.trunc(shapeClearedMs), mark: "clear", level: params.shape });
+          marks.push({ ts_unix_ms: shapeClearedMs, mark: "clear", level: params.shape });
           rec.step("shape-cleared", { shape: params.shape, ms: clearedAt - firstFrameAt });
         }
       };
@@ -449,10 +462,7 @@ export default {
       );
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
-      // One clock (#1286): marks and /stats rows are on the browser clock, so the bench rows are too
-      // (benchRows prefers a window's host stamps); collect.mjs moves the host's rows onto it by clock_offset_ms.
-      const onBrowserClock = (w) => (w && typeof w === "object" ? { ...w, last_host_time_ms: null, t_end_host_ms: null } : w);
-      rec.jsonl("metrics.jsonl", [...benchRows(windows.map(onBrowserClock), 0), ...statsRows]);
+      rec.jsonl("metrics.jsonl", [...benchRows(postedWindows(windows, [firstFrameBrowserMs, shapeAppliedMs, shapeClearedMs, holdEndBrowserMs]), 0), ...statsRows]);
       if (marks.length) rec.jsonl("marks.jsonl", marks);
 
       const row = await api.session(sid);

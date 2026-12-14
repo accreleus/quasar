@@ -5,6 +5,7 @@
 // synthetic). It honours `from`/`to` as resolveWindow does, answers empty once telemetry has
 // been deleted, and records every URL it was asked for.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -408,6 +409,41 @@ test("#1286 a scenario with marks.jsonl gets the host's rows on the browser cloc
   edit(plain, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000 }));
   await run(plain);
   assert.ok(rows(plain, `${SC}/metrics.jsonl`).some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000));
+});
+
+test("#1286 a marked scenario's collected and posted series stop at its measured hold end, after clock alignment", async (t) => {
+  const holdEnd = 1786940094500; // windows.post.to_ms, browser clock; host = browser + 7 s
+  const dir = clientBundle();
+  fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
+  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000, windows: { post: { from_ms: 1786940040000, to_ms: holdEnd } } }));
+  const late = [
+    { source: "browser", ts_unix_ms: holdEnd, metrics: { decode_ms: 9.9 } }, // exactly at the boundary: kept
+    { source: "agent", ts_unix_ms: holdEnd + 7000, metrics: { encode_ms: 6.6 } }, // aligned onto the boundary: kept
+    { source: "browser", ts_unix_ms: holdEnd + 700, metrics: { decode_ms: 8.8, freeze_count: 9 } }, // after it: dropped
+    { source: "agent", ts_unix_ms: holdEnd + 7000 + 700, metrics: { encode_ms: 7.7 } }, // aligned after it: dropped
+  ];
+  await run(dir, world({ samples: [...world().samples, ...late] }));
+  const metrics = rows(dir, `${SC}/metrics.jsonl`);
+  const has = (src, key, v) => metrics.some((r) => r.source === src && r.metrics[key] === v);
+  assert.ok(has("browser", "decode_ms", 9.9) && has("agent", "encode_ms", 6.6), "the boundary samples are kept");
+  assert.ok(metrics.some((r) => r.source === "agent" && r.ts_unix_ms === holdEnd), "the agent's sample sits at the boundary on the browser clock");
+  assert.ok(!has("browser", "decode_ms", 8.8) && !has("agent", "encode_ms", 7.7), "nothing after the hold end is added back");
+
+  if (spawnSync("python3", ["--version"]).error) return t.skip("python3 is not installed; cannot build bench_submit.py's payload");
+  const py = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+args = types.SimpleNamespace(suite="e2e", scenario="stream-shaped/shape=c2", host="gpu-test", repo="accreleus/quasar", commit="9e3c207f",
+    tags={}, ext_id_salt="", conditions=None, verdict="PASS", settle_secs=0.0, warmup_secs=20.0, extra_artifacts=[])
+p = mod.build_payload(sys.argv[2], sys.argv[3], args)
+print(json.dumps([[s["source"], s["ts_unix_ms"], s["metrics"]] for s in p["samples"]]))
+`;
+  const out = spawnSync("python3", ["-c", py, path.join(DX, "bench_submit.py"), path.join(dir, SC), ROOT], { encoding: "utf8" });
+  assert.equal(out.status, 0, out.stderr);
+  const posted = JSON.parse(out.stdout);
+  const sent = (src, key, v) => posted.some(([s, , m]) => s === src && m[key] === v);
+  assert.ok(sent("browser", "decode_ms", 9.9) && sent("agent", "encode_ms", 6.6), "the posted series keeps the boundary samples");
+  assert.ok(!sent("browser", "decode_ms", 8.8) && !sent("agent", "encode_ms", 7.7), "and posts nothing after the hold end");
 });
 
 test("S2 a host sample joins the client's row per key: the client wins a key both have", async () => {

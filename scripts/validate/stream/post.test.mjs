@@ -495,6 +495,8 @@ test("marks.jsonl is accepted only in stream-shaped's strict sanitized shape and
     ["two impair/clear pairs", markRows([[1, "impair"], [2, "clear"], [3, "impair"], [4, "clear"]])],
     ["another level than params.shape", markRows([[1, "impair", "c3"], [2, "clear", "c3"]])],
     ["no marks.jsonl on a stream-shaped run", null],
+    ["two fractional marks in one millisecond", markRows([[1786940025000.2, "impair"], [1786940025000.7, "clear"]])],
+    ["a fractional mark", markRows([[1786940025000.5, "impair"], [1786940085000, "clear"]])],
   ]) {
     const dir = shapedBundle(body);
     const rec = recorder();
@@ -594,6 +596,15 @@ test("a stream-shaped run in error is not posted: bench cannot mark it invalid a
   // The same run passing is posted.
   edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, status: "pass" }));
   assert.equal(postBundle(dir, { host: HOST, spawn: recorder().spawn }).posted, 1);
+});
+
+test("a stream-shaped run with no measured clock_offset_ms is refused, whichever runner wrote it (#1286)", () => {
+  const dir = shapedBundle();
+  edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, clock_offset_ms: null }));
+  const rec = recorder();
+  const { out, said } = postCapturingStderr(dir, { host: HOST, spawn: rec.spawn });
+  assert.deepEqual([out.status, out.posted, out.failed, rec.calls.length], ["failed", 0, 1, 0]);
+  assert.match(said, /no measured clock_offset_ms/);
 });
 
 test("a folder named like a Markdown file is refused too: bench_submit.py would try to upload it", () => {

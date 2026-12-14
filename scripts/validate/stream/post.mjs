@@ -258,6 +258,10 @@ function filesProblem(sdir, sc) {
     }
   }
   const shaped = sc.scenario === "stream-shaped";
+  // Without a measured offset collect.mjs leaves the host's rows on the host clock, off the marks' clock (a runner before #1286 round 3).
+  if (shaped && !(typeof sc.clock_offset_ms === "number" && Number.isFinite(sc.clock_offset_ms))) {
+    return "a stream-shaped run has no measured clock_offset_ms (its host rows cannot be put on the marks' clock)";
+  }
   if (!present("marks.jsonl")) {
     if (shaped) return "a stream-shaped run has no marks.jsonl (its shaping edges)";
   } else {
@@ -279,8 +283,9 @@ function filesProblem(sdir, sc) {
       if (Object.keys(row).sort().join(",") !== "level,mark,ts_unix_ms") {
         return "marks.jsonl holds a row with unexpected or missing fields (expected ts_unix_ms, mark, level)";
       }
-      if (!(typeof row.ts_unix_ms === "number" && Number.isFinite(row.ts_unix_ms))) {
-        return "marks.jsonl ts_unix_ms must be a finite number";
+      // bench_submit.py posts whole milliseconds: two fractional marks in one millisecond would be an empty window.
+      if (!Number.isSafeInteger(row.ts_unix_ms)) {
+        return "marks.jsonl ts_unix_ms must be a whole number of milliseconds";
       }
       if (row.mark !== "impair" && row.mark !== "clear") {
         return "marks.jsonl mark must be impair or clear";
