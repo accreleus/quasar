@@ -988,34 +988,22 @@ export class SessionTelemetry {
     // pollStats drains this array every second, so at any plausible refresh
     // rate it holds a couple hundred entries at most — no bound needed.
     //
-    // #552: presentation pacing is read from RVFC frame metadata — presented
-    // frames from the UA's presentedFrames delta, intervals from the display
-    // times (expectedDisplayTime, else presentationTime) — not from when this
-    // callback runs. A delta <= 0 is a tick for an already-presented frame: no
-    // sample.
-    //
-    // One sample per PRESENTED frame, not per callback (#552): a coalesced
-    // callback's frames share its averaged per-frame interval (elapsed / frames),
-    // each counted once, so `present_n` counts presented frames and the mean is
-    // weighted per frame. LIMIT: inside one coalesced callback the frames share
-    // that average, so a long frame covered by that callback cannot be seen.
-    //
-    // Without RVFC metadata (the requestAnimationFrame fallback, or metadata
-    // with no presentedFrames) there is no display clock: fall back to the
-    // callback cadence, labelled presentSource = "callback".
+    // #552: presentation pacing is read from RVFC frame metadata (presentedFrames
+    // deltas, display times), one sample per presented frame; feedPresentedFrames
+    // has how a coalesced callback is split (#1791). Without metadata there is no
+    // display clock: callback cadence, labelled presentSource = "callback".
     const presented = metadata?.presentedFrames;
     const displayMs = presentedDisplayMs(metadata);
     if (typeof presented === "number" && Number.isFinite(presented) && displayMs != null) {
-      const { frames, intervalMs, nextState } = feedPresentedFrames(
+      const { intervalsMs, nextState } = feedPresentedFrames(
         this.presentMetadataState,
         presented,
         displayMs,
+        this.presentCadence.medianMs,
       );
       this.presentMetadataState = nextState;
       this.presentSource = "rvfc";
-      if (intervalMs != null) {
-        for (let i = 0; i < frames; i++) this.presentIntervals.push(intervalMs);
-      }
+      this.presentIntervals.push(...intervalsMs);
     } else {
       const { intervalMs, nextState } = feedPresentedFrame(
         this.frameDedupState,

@@ -2099,10 +2099,12 @@ PY
 
   # Assert on what the SERVER received, not on what the client printed.
   HEAD_FULL="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-  check="$(python3 - "$BENCH_LOG" "$HEAD_FULL" <<'PY'
+  MANIFEST_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/docs/session-trace/metrics.json")"
+  check="$(python3 - "$BENCH_LOG" "$HEAD_FULL" "$MANIFEST_VER" <<'PY'
 import json, sys
 posts = [json.loads(l) for l in open(sys.argv[1])]
 head_full = sys.argv[2]
+manifest_ver = sys.argv[3]
 by = {}
 for p in posts:
     by.setdefault(p["path"].split("/")[-1], []).append(p)
@@ -2115,7 +2117,8 @@ else:
     create = runs[0]["body"]
     tags = create["tags"]
     for k, v in (("encoder", "nvenc"), ("app", "fixture"),
-                 ("codec", "h264"), ("profile", "1080p120")):
+                 ("codec", "h264"), ("profile", "1080p120"),
+                 ("metrics_manifest", manifest_ver)):
         if tags.get(k) != v:
             problems.append("tag %s=%r, want %r" % (k, tags.get(k), v))
     # 1.1: the idempotency key is a FIRST-CLASS field, not a tag the client has
