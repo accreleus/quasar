@@ -125,7 +125,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		errMsg = m.Error
 	}
 
-	sess, movedHoldFrom, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))
+	sess, probeAdopted, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))
 	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Warn("agent reported illegal transition", "session_id", m.SessionID, "to", to, "err", err)
 		return
@@ -134,8 +134,8 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		c.log.Error("apply agent state failed", "session_id", m.SessionID, "to", to, "err", err)
 		return
 	}
-	if movedHoldFrom != "" {
-		c.sendMovedAdoptHoldStop(hostID, movedHoldFrom, m.HomeCleanupQualified)
+	if probeAdopted != "" {
+		c.sendAdoptedRuntimeStop(hostID, probeAdopted, m.HomeCleanupQualified)
 	}
 	c.log.Info("session state", "session_id", sess.ID, "state", sess.State)
 	if len(m.LaunchProgress) != 0 && sess.State == StateRunning && deref(sess.StateDetail) == appDetailBooting {
@@ -181,16 +181,13 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	}
 }
 
-// sendMovedAdoptHoldStop sends session_stop for an ended adopted runtime whose
-// home hold just moved to its adopter on the current cleanup-capable agent
-// epoch, strictly after the transitionFromHost transaction has committed. If
-// the agent declined the runtime (id retired), it answers with the cleanup
-// proof so adopt_session_id clears; if it adopted the runtime, it sends
-// nothing (agent-api.md:1297-1300). Called on the agent read loop (inside
-// Registry.withCurrent), so it reads capability without re-entering
-// withCurrent and sends best-effort; register's fallback scan covers a lost
-// send.
-func (c *Coordinator) sendMovedAdoptHoldStop(hostID, runtimeID string, msgQualified bool) {
+// sendAdoptedRuntimeStop sends one session_stop for an ended adopted runtime on
+// the current cleanup-capable agent epoch, strictly after transitionFromHost
+// commits. A declined (retired) id answers with its cleanup proof so
+// adopt_session_id clears; an adopted id is a no-op (agent-api.md:1297-1300).
+// Runs inside Registry.withCurrent, so it reads capability without re-entering
+// withCurrent; register's fallback scan covers a lost send.
+func (c *Coordinator) sendAdoptedRuntimeStop(hostID, runtimeID string, msgQualified bool) {
 	capable := msgQualified
 	if provider, ok := c.dispatcher.(interface {
 		CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
@@ -206,7 +203,7 @@ func (c *Coordinator) sendMovedAdoptHoldStop(hostID, runtimeID string, msgQualif
 	}
 	cmd := agentws.SessionStopCmd{Type: "session_stop", ID: newCmdID(), SessionID: runtimeID, Reason: "error"}
 	if err := c.dispatcher.Send(hostID, cmd); err != nil {
-		c.log.Warn("moved adopt-hold stop dispatch failed", "host_id", hostID, "session_id", runtimeID, "err", err)
+		c.log.Warn("adopted runtime stop dispatch failed", "host_id", hostID, "session_id", runtimeID, "err", err)
 	}
 }
 
