@@ -4115,7 +4115,9 @@ const T2: u64 = 102;
 
 fn webrtc(agent: &Agent, transport: u64) -> WebRtcSide {
     WebRtcSide {
-        media: agent.tap.as_ref().unwrap().media().clone(),
+        cell: Arc::new(Mutex::new(Some(
+            agent.tap.as_ref().unwrap().media().clone(),
+        ))),
         transport: Some(transport),
     }
 }
@@ -4356,6 +4358,80 @@ async fn a_handover_ends_the_client_stream_with_no_bye_and_close_zero() {
         Some(CLOSE_NORMAL),
         "a normal close is a lost connection; 4404 would end the view"
     );
+}
+
+/// A rebuild or a session end removes the client (`hand_over`, `end`) while its socket task,
+/// paused here, still has an event queued and its detach to come. Its hold ends with the
+/// removal: the queued event reaches nothing and the late detach lifts nothing a successor holds.
+#[tokio::test]
+async fn a_removed_clients_queued_input_and_late_detach_reach_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for remove in [Media::hand_over as fn(&Media), Media::end] {
+        let agent = agent().await;
+        let media = agent.tap.as_ref().unwrap().media().clone();
+        let old = media.attach(false, Duration::ZERO).unwrap();
+        let key = |code: u32| json!({"t": "k", "code": code, "pressed": true}).to_string();
+        media.input_event(old.id, &key(30), false);
+        assert_eq!(codes_seen(&agent), [30]);
+        remove(&media);
+        assert_eq!(
+            agent.released.load(SeqCst),
+            1,
+            "its key lifted at the removal"
+        );
+        media.input_event(old.id, &key(31), false);
+        media.detach(old.id);
+        assert_eq!(
+            codes_seen(&agent),
+            [30],
+            "the queued event reached the devices"
+        );
+        assert_eq!(
+            agent.released.load(SeqCst),
+            1,
+            "the late detach released what the successor holds"
+        );
+    }
+}
+
+/// #1214 council round 2, G-5: a removal releases whoever holds input, a WebRTC fallback peer
+/// too, so no key it holds stays pressed in the game the runtime parks with.
+#[tokio::test]
+async fn a_removal_releases_a_key_held_over_webrtc() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for remove in [Media::hand_over as fn(&Media), Media::end] {
+        let agent = agent().await;
+        let media = agent.tap.as_ref().unwrap().media().clone();
+        media.webrtc_attached(T1);
+        webrtc_key(&agent, T1, 30);
+        assert_eq!(codes_seen(&agent), [30]);
+        remove(&media);
+        assert_eq!(agent.released.load(SeqCst), 1, "the WebRTC key stayed held");
+    }
+}
+
+/// #1214 council round 3, R2-4: an adopted tap dropped before the commit takes only its
+/// staging, under the same lock the commit takes: the commit then serves nothing, and the
+/// session's entry stays for the fresh build.
+#[test]
+fn an_adopted_tap_dropped_before_the_commit_is_never_served() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &pipeline, true).unwrap();
+    assert!(
+        !registry.drop_adopted(SESSION, adopted.media()),
+        "ended the session"
+    );
+    registry.commit_adoption(SESSION);
+    assert!(
+        registry.media_of(SESSION).is_none(),
+        "the dropped sender is served"
+    );
+    assert!(registry.add_token(SESSION, &token_hash("fresh"), expires));
 }
 
 /// #1193: the host missed the WebTransport close on a fallback. The WebRTC attach displaces the
@@ -7040,4 +7116,336 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
         ),
         None
     );
+}
+
+/// Amendment 106 (d), #1214 review: the registration belongs to the play session. A tap an
+/// adoption staged, dropped with its runtime (a declined adoption), lets its client go to
+/// reconnect and leaves the session's entry and tokens for the fresh build; it never ends them.
+#[test]
+fn an_uncommitted_adoptions_tap_dropped_leaves_the_sessions_registration() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let (declined, fresh) = (synthetic(Stream::Av1), synthetic(Stream::Av1));
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &declined, true).unwrap();
+    let client = adopted.media().attach(false, Duration::ZERO).unwrap();
+
+    drop(adopted);
+    assert_eq!(
+        client.gone.get(),
+        Some(&Gone::Rebuilt),
+        "a lost link, not the end"
+    );
+    assert_eq!(registry.adoption_of(SESSION), (true, false), "unstaged");
+    registry.abandon_adoption(SESSION);
+    assert!(
+        registry.add_token(SESSION, &token_hash("reconnect"), expires),
+        "the runtime's tap ended the play session's registration"
+    );
+
+    // The fresh build registers under the same id and the reconnect attaches to it.
+    let built = synthetic_tap(&registry, &fresh, false).unwrap();
+    built
+        .media()
+        .attach(false, Duration::ZERO)
+        .expect("the reconnect attaches to the fresh build");
+}
+
+/// #1214 council round 2, G-1: once the adoption committed the runtime is the session's, so
+/// its tap's drop (the runner ending, whatever the agent has not yet heard) ends the session
+/// as its own tap's would: `session_ended`, not a lost link, and the registration with it.
+#[test]
+fn a_committed_adoptions_tap_dropped_ends_the_session() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &pipeline, true).unwrap();
+    registry.commit_adoption(SESSION);
+    let client = adopted.media().attach(false, Duration::ZERO).unwrap();
+    assert!(
+        registry.add_token(SESSION, &token_hash("live"), expires),
+        "live before the drop"
+    );
+
+    drop(adopted);
+    assert_eq!(client.gone.get(), Some(&Gone::SessionEnded));
+    assert!(
+        !registry.add_token(SESSION, &token_hash("after"), expires),
+        "the session's registration outlived its runtime"
+    );
+}
+
+/// #1214 council round 2, G-3: ending a session ends an adoption in flight with it, and a
+/// commit that comes after serves nothing.
+#[test]
+fn an_ended_session_ends_its_adoption_and_a_late_commit_serves_nothing() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    registry.assign(SESSION, &token_hash(TOKEN), SystemTime::now() + TOKEN_TTL);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let staged = synthetic_tap(&registry, &pipeline, true).unwrap();
+    registry.end(SESSION);
+    assert_eq!(registry.adoption_of(SESSION), (false, false));
+    registry.commit_adoption(SESSION);
+    assert!(registry.media_of(SESSION).is_none(), "served after its end");
+    assert!(
+        staged.media().attach(false, Duration::ZERO).is_err(),
+        "the staged sender outlived the session's end"
+    );
+}
+
+/// A tap on a `synthetic` pipeline, its caps seen; `adopted` as amendment 106 (d) attaches one.
+fn synthetic_tap(registry: &Arc<Registry>, pipeline: &gst::Pipeline, adopted: bool) -> Option<Tap> {
+    let video = pipeline
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = pipeline.by_name("enc").unwrap();
+    let tap = if adopted {
+        Tap::attach_adopted(
+            registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+        )
+        .unwrap()
+    } else {
+        Tap::attach(
+            registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+        )
+    }?;
+    tap.media().on_caps(&streams::av1_caps(640), SESSION);
+    Some(tap)
+}
+
+/// Amendment 106 (d), #1214 council S-3: a `hello` while an adoption's sender is wired but the
+/// adoption has not committed waits (`session_not_ready`, token kept), so it can never reach a
+/// runtime the deadline then discards. Given up, a late (d) serves nothing, and the same token
+/// redeems on the fresh build.
+#[tokio::test]
+async fn a_hello_before_an_adoption_commits_waits_and_redeems_on_the_fresh_build() {
+    let agent = agent().await;
+    let registry = agent.listener.registry().clone();
+    let play_token = "play-token";
+    registry.assign(
+        SESSION,
+        &token_hash(play_token),
+        SystemTime::now() + TOKEN_TTL,
+    );
+    assert!(registry.begin_adoption(SESSION));
+    let declined = synthetic(Stream::Av1);
+    let adopted = synthetic_tap(&registry, &declined, true).expect("staged");
+
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(
+        reply["code"], "session_not_ready",
+        "a hello reached the adoption's sender before it committed: {reply}"
+    );
+
+    registry.abandon_adoption(SESSION);
+    let late = synthetic(Stream::Av1);
+    assert!(
+        synthetic_tap(&registry, &late, true).is_none(),
+        "a (d) finishing after the adoption was given up staged a sender"
+    );
+    drop(adopted);
+    let fresh = synthetic(Stream::Av1);
+    let _built = synthetic_tap(&registry, &fresh, false).expect("the fresh build registers");
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(reply["type"], "hello_ack", "{reply}");
+}
+
+/// #1214 council S-5: PyroWave encodes the raw frames ahead of the scale stage, so a restream
+/// that moved the stream (here to 320x192@60) leaves them at the compositor's size. The grant,
+/// which `hello_ack` announces, takes the feed's size, never the stream's.
+#[test]
+fn a_pyrowave_grant_announces_the_feeds_size_not_the_restreamed_one() {
+    use crate::session::settings::RuntimeSettings;
+    gst::init().unwrap();
+    let pipeline = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=30/1 \
+         ! queue name=q ! fakesink sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let pad = pipeline.by_name("q").unwrap().static_pad("src").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pad.current_caps().is_none() {
+        assert!(Instant::now() < deadline, "no caps on the queue");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stream = crate::session::StreamParams {
+        width: 320,
+        height: 192,
+        fps: 60,
+        bitrate_kbps: 4000,
+        h264_profile: "constrained-baseline".to_string(),
+        codec: crate::session::Codec::H264,
+        abr_floor_kbps: 0,
+        mic: false,
+    };
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 320i32)
+        .field("height", 192i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw).unwrap();
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        stream,
+        None,
+    );
+    let media = ready_media();
+    let grant = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let _encoder = pyrowave_branch(&cfg, grant, Some(feed), &media);
+    assert_eq!(media.pyrowave_size(), Some((640, 360, 30)));
+    let _ = pipeline.set_state(gst::State::Null);
+}
+
+/// #1214 round 2 (must 2): synchronous PyroWave branch construction failure with a valid feed
+/// must NOT commit a wanted warm adoption (`attach_adopted` returns `Err` and stages nothing);
+/// `wanted: false` retains its grant without building a branch; launch-path `Tap::attach`
+/// keeps its encoder fallback; and after abandoning the failed adoption, the same play token
+/// reaches the fresh build.
+#[tokio::test]
+async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_build() {
+    use crate::session::settings::RuntimeSettings;
+    let agent = agent().await;
+    let registry = agent.listener.registry().clone();
+    let play_token = "pyro-fallback-play-token";
+    registry.assign(
+        SESSION,
+        &token_hash(play_token),
+        SystemTime::now() + TOKEN_TTL,
+    );
+    assert!(registry.begin_adoption(SESSION));
+
+    let raw_pipe = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=60/1 \
+         ! queue name=q ! fakesink sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 640i32)
+        .field("height", 360i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let pad = raw_pipe.by_name("q").unwrap().static_pad("src").unwrap();
+    // Valid feed with a valid size(), whose synchronous encoder branch build fails because
+    // the download element is absent.
+    let failing_feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw)
+        .unwrap()
+        .with_download_for_test(Some("quasar_nonexistent_download_element"));
+    assert_eq!(failing_feed.size(), Some((640, 360, 60)));
+
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        crate::session::StreamParams::default(),
+        None,
+    );
+    let wanted = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let enc_pipe = synthetic(Stream::Av1);
+    let video_pad = enc_pipe
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = enc_pipe.by_name("enc").unwrap();
+
+    // 1. Wanted warm adoption with synchronous branch failure propagates Err and stages nothing.
+    let err = Tap::attach_adopted(
+        &registry,
+        &video_pad,
+        &enc,
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, wanted, Some(failing_feed.clone()))),
+        None,
+    );
+    assert!(
+        err.is_err(),
+        "synchronous PyroWave branch failure must fail wanted warm adoption"
+    );
+    assert_eq!(
+        registry.adoption_of(SESSION),
+        (true, false),
+        "failed adoption must not leave a staged sender"
+    );
+
+    // 2. Unwanted grant (`wanted: false`) retains the grant without building a branch.
+    let unwanted = PyroWaveGrant {
+        wanted: false,
+        ..wanted
+    };
+    let unwanted_tap = Tap::attach_adopted(
+        &registry,
+        &video_pad,
+        &enc,
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, unwanted, Some(failing_feed.clone()))),
+        None,
+    )
+    .expect("wanted:false must not fail on branch build")
+    .expect("staged");
+    assert_eq!(unwanted_tap.media().pyrowave_grant(), Some(unwanted));
+    drop(unwanted_tap);
+
+    // 3. After abandoning the adoption, the fresh build (`Tap::attach`, launch path) keeps its
+    //    encoder fallback and the SAME play token redeems on the fresh build.
+    registry.abandon_adoption(SESSION);
+    let fresh = synthetic(Stream::Av1);
+    let fresh_tap = Tap::attach(
+        &registry,
+        &fresh.by_name("parse").unwrap().static_pad("src").unwrap(),
+        &fresh.by_name("enc").unwrap(),
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, wanted, Some(failing_feed))),
+        None,
+    )
+    .expect("launch path must keep standard-stream fallback on PyroWave branch error");
+    fresh_tap.media().on_caps(&streams::av1_caps(640), SESSION);
+
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(
+        reply["type"], "hello_ack",
+        "same play token must reach the fresh build: {reply}"
+    );
+    let _ = raw_pipe.set_state(gst::State::Null);
 }

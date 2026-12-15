@@ -86,7 +86,7 @@ impl LaunchProgress {
 // Ack/SessionState) are written for the wire but never read back by Rust,
 // which rustc's dead_code lint flags even though serde serializes them.
 #[allow(dead_code)]
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMsg {
     Register {
@@ -146,6 +146,9 @@ pub enum AgentMsg {
         /// Amendment 59: an adoption moves the runtime to the new stream.
         #[serde(skip_serializing_if = "Option::is_none")]
         adopt_restream_v1: Option<bool>,
+        /// Amendment 106: an adoption also moves the runtime to the play session's transport.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        adopt_restream_transport_v1: Option<bool>,
         /// Amendment 56: the agent applies `session_assign.compat_tools`.
         #[serde(skip_serializing_if = "Option::is_none")]
         compat_tools_v1: Option<bool>,
@@ -713,7 +716,7 @@ impl ReadinessCheck {
 }
 
 /// The auth credential in a `register` message.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum Auth {
     Enrollment { enrollment_token: String },
@@ -2235,6 +2238,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2273,6 +2277,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2318,6 +2323,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2360,6 +2366,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),

@@ -943,6 +943,127 @@ fn forced_game_exit(_: &str) -> bool {
     false
 }
 
+/// The single commit decision for an adoption restream/retransport (amendments 59, 106). One
+/// deadline is shared by both sides and the first to reach the state wins: the manager claims
+/// it before the deadline, then relabels, publishes any staged WebTransport sender and
+/// authorizes; or the runner rejects it at the deadline, however stalled the manager is. A
+/// manager that loses the claim never publishes the sender.
+#[derive(Debug, Clone)]
+pub struct AdoptDecision(Arc<AdoptGate>);
+
+#[derive(Debug)]
+struct AdoptGate {
+    state: std::sync::Mutex<Decision>,
+    decided: std::sync::Condvar,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Open,
+    /// The manager won; it is committing synchronously and authorizes next.
+    Claimed,
+    Authorized,
+    Rejected,
+}
+
+impl AdoptDecision {
+    pub(crate) fn new(deadline: Instant) -> Self {
+        Self(Arc::new(AdoptGate {
+            state: std::sync::Mutex::new(Decision::Open),
+            decided: std::sync::Condvar::new(),
+            deadline,
+        }))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Decision> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The manager's claim, before it commits anything: `false` once the deadline has passed
+    /// or the runner left, and the adoption is then a failure.
+    pub(crate) fn claim(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        if *state == Decision::Open {
+            *state = if now < self.0.deadline {
+                Decision::Claimed
+            } else {
+                Decision::Rejected
+            };
+            self.0.decided.notify_all();
+        }
+        *state == Decision::Claimed
+    }
+
+    /// After a won [`Self::claim`]: the runner may emit adopting reports and launch the helper,
+    /// only while still claimed and before the shared deadline.
+    pub(crate) fn authorize(&self) -> bool {
+        self.authorize_at(Instant::now())
+    }
+
+    pub(crate) fn authorize_at(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        if *state == Decision::Claimed && now < self.0.deadline {
+            *state = Decision::Authorized;
+            self.0.decided.notify_all();
+            return true;
+        }
+        if matches!(*state, Decision::Open | Decision::Claimed) {
+            *state = Decision::Rejected;
+            self.0.decided.notify_all();
+        }
+        false
+    }
+
+    pub(crate) fn reject(&self) {
+        let mut state = self.state();
+        if matches!(*state, Decision::Open | Decision::Claimed) {
+            *state = Decision::Rejected;
+            self.0.decided.notify_all();
+        }
+    }
+
+    /// The runner's wait: bounded by the shared deadline (whether Open or Claimed), never by
+    /// the manager's progress.
+    pub(crate) fn wait(&self, stop: &AtomicBool) -> bool {
+        let mut state = self.state();
+        loop {
+            match *state {
+                Decision::Authorized => return !stop.load(Ordering::Relaxed),
+                Decision::Rejected => return false,
+                Decision::Open | Decision::Claimed => {
+                    let now = Instant::now();
+                    if stop.load(Ordering::Relaxed) || now >= self.0.deadline {
+                        *state = Decision::Rejected;
+                        self.0.decided.notify_all();
+                        return false;
+                    }
+                    let wait = self
+                        .0
+                        .deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(20));
+                    let (guard, _) = self
+                        .0
+                        .decided
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decided(&self) -> Option<bool> {
+        match *self.state() {
+            Decision::Open | Decision::Claimed => None,
+            Decision::Authorized => Some(true),
+            Decision::Rejected => Some(false),
+        }
+    }
+}
+
 /// A `session_assign` that adopts this runner's runtime (amendment 39, `adopt_session_id`).
 /// The agent has already checked that it may, and re-labels the runtime's reports.
 #[derive(Debug, Clone)]
@@ -960,6 +1081,22 @@ pub struct AdoptRequest {
     /// runtime to it and answers [`SessionEvent::Restreamed`] before anything else of the
     /// adoption; the agent re-labels only on `Ok`.
     pub restream: Option<super::StreamParams>,
+    /// Amendment 106 (d): move the runtime to the adopting session's transport, after any
+    /// restream and answered by the same [`SessionEvent::Restreamed`].
+    pub retransport: bool,
+    /// The adopting session's WebTransport, when the agent serves it: `None` is WebRTC only.
+    pub webtransport: Option<WtAdopt>,
+    /// The manager's authorization gate for a restream/retransport adoption; `None` when
+    /// already committed synchronously (non-restream adoption or direct runner tests).
+    pub commit: Option<AdoptDecision>,
+}
+
+/// Amendment 106 (d): the WebTransport sender an adoption attaches.
+#[derive(Debug, Clone)]
+pub struct WtAdopt {
+    /// The id its client presents in `hello`: the play session's, never the runtime's (#1197).
+    pub session_id: String,
+    pub pyrowave: Option<crate::webtransport::PyroWaveGrant>,
 }
 
 /// `to` runs in `from`'s container with only `STEAM_STARTUP_FLAGS` changed (amendment 39).
@@ -1746,10 +1883,14 @@ pub(crate) struct SessionTransports {
     budget: [ReplacementBudget; 2],
     /// The session's WebTransport client, beside its WebRTC fallback (amendment 54).
     webtransport: Option<crate::webtransport::Tap>,
+    /// Where an adoption attaches a WebTransport sender (amendment 106 (d)): the encoded
+    /// video, and the PyroWave feed of an encode chain built for a grant.
+    wt_source: Option<(gst::Pad, Option<pipeline::pyrowave_branch::Feed>)>,
 }
 
 impl pipeline::Transport for SessionTransports {
     fn attach(mut session: pipeline::EncodedSession) -> anyhow::Result<Self> {
+        let wt_source = (session.video.clone(), session.pyrowave_feed.clone());
         let webtransport = crate::webtransport::registry()
             .filter(|_| session.cfg.webtransport)
             .and_then(|registry| {
@@ -1785,14 +1926,15 @@ impl pipeline::Transport for SessionTransports {
         }
         let mut slot = pipeline::WebRtcSlot::new(session)?;
         if let Some(tap) = &webtransport {
-            slot.share_input(tap.media().clone());
-            slot.tap_audio_for_stream(tap.audio());
+            slot.share_input(Some(tap.media().clone()));
+            slot.tap_audio_for_stream(Some(tap.audio()));
         }
         // Audio first: `attach_video` takes the encode pipeline to READY.
         let (audio_webrtc, audio_pipeline) = slot.build_audio()?;
         let video = slot.attach_video(false, None)?;
         let mut transports = Self::new(slot, video, audio_webrtc, audio_pipeline);
         transports.webtransport = webtransport;
+        transports.wt_source = Some(wt_source);
         Ok(transports)
     }
 
@@ -1828,7 +1970,67 @@ impl SessionTransports {
                 ReplacementBudget::new(MAX_REPLACEMENTS_PER_WINDOW),
             ],
             webtransport: None,
+            wt_source: None,
         }
+    }
+
+    /// Amendment 106 (d): the runtime moves to the adopting session's transport. A sender an
+    /// earlier session left is released; a WebTransport session gets one on the live encode
+    /// chain, registered under the id its client presents (#1197). Neither the encoder nor
+    /// the WebRTC tail is touched. A session this agent cannot serve WebTransport now gets
+    /// no sender, and its client falls back (amendment 54).
+    /// `Err` (step `transport`) for a wanted PyroWave grant this encode chain cannot serve, and
+    /// for a sender the listener could take that did not attach (the adoption was given up).
+    pub(crate) fn retransport(&mut self, to: Option<&WtAdopt>) -> Result<(), RestreamFailure> {
+        if let Some(old) = self.webtransport.take() {
+            self.slot.share_input(None);
+            self.slot.tap_audio_for_stream(None);
+            drop(old);
+        }
+        let (Some(to), Some((video, feed))) = (to, &self.wt_source) else {
+            return Ok(());
+        };
+        if to.pyrowave.is_some_and(|g| g.wanted) {
+            match feed {
+                None => {
+                    return Err(RestreamFailure::new(
+                        "transport",
+                        "feed-missing: this encode chain has no PyroWave feed",
+                    ))
+                }
+                Some(f) if f.size().is_none() => {
+                    return Err(RestreamFailure::new(
+                        "transport",
+                        "config-unproducible: the PyroWave feed states no size",
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        let pyrowave = to.pyrowave.map(|grant| (grant, feed.clone()));
+        let tap = self
+            .slot
+            .attach_webtransport(video, &to.session_id, pyrowave)
+            .map_err(|e| RestreamFailure::new("transport", format!("{e:#}")))?;
+        if tap.is_none() && crate::webtransport::registry().is_some() {
+            return Err(RestreamFailure::new(
+                "transport",
+                "the sender did not attach: the adoption is no longer in flight",
+            ));
+        }
+        if let Some(tap) = &tap {
+            // Later audio pipelines are tapped as they are built (`build_audio`).
+            if let Some(opus) = self
+                .audio_pipeline
+                .pipeline
+                .as_ref()
+                .and_then(|p| p.by_name(pipeline::audio_branch::OPUS_ENC_NAME))
+            {
+                tap.audio().tap(&opus);
+            }
+        }
+        self.webtransport = tap;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2860,6 +3062,22 @@ fn rebuild_config(
     next
 }
 
+/// Amendment 106 (d): a PyroWave adoption is done warm only on a runtime whose compositor was
+/// built for a PyroWave grant (on the Vulkan path it converts with BT.709 for PyroWave's zero
+/// copy); otherwise the failure branch, step `transport`, without trying. A grant with
+/// `wanted: false` needs no branch.
+fn pyrowave_refused(cfg: &SessionConfig, to: Option<&WtAdopt>) -> Result<(), RestreamFailure> {
+    let wanted = to.and_then(|wt| wt.pyrowave).is_some_and(|g| g.wanted);
+    if wanted && !(cfg.webtransport && cfg.pyrowave.is_some()) {
+        return Err(RestreamFailure::new(
+            "transport",
+            "compositor-incompatible: a PyroWave adoption needs a runtime built for a \
+             PyroWave grant",
+        ));
+    }
+    Ok(())
+}
+
 /// The rebuilds amendment 59 (c) refuses before anything is touched: what the compositor
 /// emits is fixed by the encoder family it was built for. A WebTransport tap is no longer a
 /// refusal: it is expected to survive the rebuild, its client reconnecting onto the new
@@ -2887,6 +3105,7 @@ fn rebuild_refused(
 fn rebuild_encode(
     cfg: &SessionConfig,
     to: &super::StreamParams,
+    webtransport: Option<&WtAdopt>,
     old_pipe: &gst::Pipeline,
     old_transports: &SessionTransports,
     sink: &str,
@@ -2913,6 +3132,11 @@ fn rebuild_encode(
 > {
     let (vulkan_contexts, cuda_ctx, va_ctx) = contexts;
     let mut next = rebuild_config(cfg, to, old_pipe);
+    // The new tail carries no WebTransport sender: the adoption attaches the play session's
+    // under its own id after, (d) (#1197). A PyroWave grant still builds its feed.
+    next.webtransport = false;
+    // A compositor built for a grant keeps its feed, so a later PyroWave adoption has one.
+    next.pyrowave = webtransport.and_then(|wt| wt.pyrowave).or(cfg.pyrowave);
     let resolved = pipeline::resolve_effective_encoder(&mut next)
         .map_err(|e| RestreamFailure::hardware("encoder", format!("{e:#}")))?;
     if let Some((step, why)) = rebuild_refused(cfg.encoder, next.encoder) {
@@ -2978,6 +3202,18 @@ fn rebuild_encode(
             "no encoder in the new pipeline",
         ));
     };
+    // (d) attaches its sender to the running encoder, which reads `num-anchors` only up to
+    // READY: written here so the adoption's client gets reference recovery.
+    if webtransport.is_some()
+        && encoder
+            .find_property(pipeline::ref_recovery::NUM_ANCHORS)
+            .is_some()
+    {
+        let k = encoder.factory().map_or(0, |f| {
+            pipeline::ref_recovery::anchors_for(&f.name(), super::settings::wt_ref_recovery())
+        });
+        encoder.set_property(pipeline::ref_recovery::NUM_ANCHORS, k);
+    }
     #[cfg(test)]
     if REBUILD_BREAK_CAPS.load(Ordering::Relaxed) {
         if let Some(filter) = encoder
@@ -3509,7 +3745,12 @@ pub fn run_blocking(
             super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
             transports.audio_pipeline.finish();
             emit(SessionEvent::Stopped {
-                bytes_used: compute_bytes_used(&cfg),
+                // Held runtimes already ended their session (`release_terminal` discards
+                // `bytes_used`), so skip the home-directory walk on their teardown.
+                bytes_used: held_since
+                    .is_none()
+                    .then(|| compute_bytes_used(&cfg))
+                    .flatten(),
                 detail: None,
             });
             return;
@@ -3590,62 +3831,87 @@ pub fn run_blocking(
             let rebuilt = req.restream.as_ref().is_some_and(|to| {
                 to.codec != cfg.stream.codec || to.h264_profile != cfg.stream.h264_profile
             });
-            if let Some(to) = &req.restream {
+            if restreamed || req.retransport {
                 let began = Instant::now();
                 #[cfg(test)]
                 {
                     let pause = RESTREAM_PAUSE_MS.load(Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(pause));
                 }
-                let moved = if rebuilt {
-                    let sink = interpipesrc.property::<String>("listen-to");
-                    rebuild_encode(
-                        &cfg,
-                        to,
-                        &encode_pipe,
-                        &transports,
-                        &sink,
-                        defer_encode_teardown,
-                        &stop,
-                        sig_tx.clone(),
-                        &res,
-                        &session_metrics,
-                        (vulkan_contexts.as_ref(), cuda_ctx.as_ref(), va_ctx.as_ref()),
-                        &diagnostic_tx,
-                        &session_id,
-                        (&shared_clock, shared_base),
-                    )
-                    .map(|(next, built, bus)| {
-                        cfg = next;
-                        encode_pipe = built.pipeline;
-                        let mut fresh = built.transport;
-                        fresh.inherit(&mut transports);
-                        transports = fresh;
-                        interpipesrc = built.interpipesrc;
-                        resolution_lever = built.resolution_lever;
-                        encode_bus = bus;
-                        capture_encoder = encode_pipe
-                            .by_name(pipeline::VIDEO_ENCODER_NAME)
-                            .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
-                    })
-                } else {
-                    transports
-                        .restream(to)
-                        .map_err(|(step, e)| RestreamFailure::new(step, format!("{e:#}")))
-                };
+                // What the compositor emits was fixed when it was built: a rebuild keeps the
+                // source's transport fields, which `caps::source_caps` reads on a swap.
+                let source = (cfg.webtransport, cfg.pyrowave);
+                let mut moved = pyrowave_refused(&cfg, req.webtransport.as_ref());
+                if let (Ok(()), Some(to)) = (&moved, &req.restream) {
+                    moved = if rebuilt {
+                        let sink = interpipesrc.property::<String>("listen-to");
+                        rebuild_encode(
+                            &cfg,
+                            to,
+                            req.webtransport.as_ref(),
+                            &encode_pipe,
+                            &transports,
+                            &sink,
+                            defer_encode_teardown,
+                            &stop,
+                            sig_tx.clone(),
+                            &res,
+                            &session_metrics,
+                            (vulkan_contexts.as_ref(), cuda_ctx.as_ref(), va_ctx.as_ref()),
+                            &diagnostic_tx,
+                            &session_id,
+                            (&shared_clock, shared_base),
+                        )
+                        .map(|(next, built, bus)| {
+                            cfg = next;
+                            (cfg.webtransport, cfg.pyrowave) = source;
+                            encode_pipe = built.pipeline;
+                            let mut fresh = built.transport;
+                            fresh.inherit(&mut transports);
+                            transports = fresh;
+                            interpipesrc = built.interpipesrc;
+                            resolution_lever = built.resolution_lever;
+                            encode_bus = bus;
+                            capture_encoder = encode_pipe
+                                .by_name(pipeline::VIDEO_ENCODER_NAME)
+                                .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
+                        })
+                    } else {
+                        transports
+                            .restream(to)
+                            .map_err(|(step, e)| RestreamFailure::new(step, format!("{e:#}")))
+                    };
+                }
+                // Amendment 106 (d), after (a)–(c): on a rebuild, the new tail's. Not once the
+                // runtime is stopping (the agent gave up, a drain): it attaches nothing under the
+                // play id, and the adoption fails rather than commit with no sender.
+                if moved.is_ok() && req.retransport {
+                    moved = if stop.load(Ordering::Relaxed) {
+                        Err(RestreamFailure::new(
+                            "deadline",
+                            "stopped before the transport move",
+                        ))
+                    } else {
+                        transports.retransport(req.webtransport.as_ref())
+                    };
+                }
                 match moved {
                     Ok(()) => {
                         // Size and fps stay as built: a swap builds its compositor, and
                         // the interpipe caps, from them. The lever and the display update
                         // move what is encoded.
-                        cfg.stream.bitrate_kbps = to.bitrate_kbps;
-                        cfg.stream.codec = to.codec;
-                        cfg.stream.h264_profile = to.h264_profile.clone();
+                        if let Some(to) = &req.restream {
+                            cfg.stream.bitrate_kbps = to.bitrate_kbps;
+                            cfg.stream.codec = to.codec;
+                            cfg.stream.h264_profile = to.h264_profile.clone();
+                        }
                         let elapsed = began.elapsed();
+                        let to = req.restream.as_ref().unwrap_or(&cfg.stream);
                         tracing::info!(
                             token = "runtime-adopt-restreamed",
                             elapsed_ms = elapsed.as_millis() as u64,
                             rebuild = rebuilt,
+                            webtransport = req.webtransport.is_some(),
                             "adopted runtime moved to {:?} {}x{}@{} at {} kbit/s",
                             to.codec,
                             to.width,
@@ -3654,13 +3920,21 @@ pub fn run_blocking(
                             to.bitrate_kbps
                         );
                         emit(SessionEvent::Restreamed(Ok(elapsed)));
+                        // Wait for the manager's single commit decision (deadline -> relabel ->
+                        // publish sender -> authorize) before emitting adopting reports or
+                        // launching the helper.
+                        let authorized = match &req.commit {
+                            Some(decision) => decision.wait(&stop),
+                            None => !stop.load(Ordering::Relaxed),
+                        };
+                        if !authorized {
+                            stop.store(true, Ordering::Relaxed);
+                            continue 'tick;
+                        }
                         // A new video transport: the old viewer's is gone, and this one's
                         // peer leaving is the session's peer leaving.
-                        stale_transport = false;
-                        // The agent gave up meanwhile (its deadline): no game is launched
-                        // into a home that is being torn down.
-                        if stop.load(Ordering::Relaxed) {
-                            continue 'tick;
+                        if restreamed {
+                            stale_transport = false;
                         }
                     }
                     Err(failure) => {
@@ -4753,7 +5027,10 @@ pub fn run_blocking(
                         super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
                         transports.audio_pipeline.finish();
                         emit(SessionEvent::Stopped {
-                            bytes_used: compute_bytes_used(&cfg),
+                            bytes_used: held_since
+                                .is_none()
+                                .then(|| compute_bytes_used(&cfg))
+                                .flatten(),
                             detail: None,
                         });
                         return;
@@ -4832,7 +5109,10 @@ pub fn run_blocking(
                     transports.audio_pipeline.finish();
                     report_switches(&transports, running, &emit);
                     emit(SessionEvent::Stopped {
-                        bytes_used: compute_bytes_used(&cfg),
+                        bytes_used: held_since
+                            .is_none()
+                            .then(|| compute_bytes_used(&cfg))
+                            .flatten(),
                         detail: None,
                     });
                     return;
@@ -5398,6 +5678,89 @@ mod tests {
         in_place_plan, inherit_session_tools, InPlaceAction, InPlaceStep, ProgressThrottle,
         SwapRequest, IN_PLACE_LAUNCH_BOUND, IN_PLACE_QUIT_BOUND,
     };
+
+    // #1214 round 3: a manager that never answers (blocked on a backpressured WebSocket
+    // write) cannot hold the runner past the shared deadline, and loses the claim after it.
+    #[test]
+    fn adopt_decision_wait_ends_at_the_deadline_without_the_manager() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let decision = super::AdoptDecision::new(Instant::now() + Duration::from_millis(60));
+        let runner = decision.clone();
+        let started = Instant::now();
+        let waited = std::thread::spawn(move || runner.wait(&AtomicBool::new(false)));
+        assert!(
+            !waited.join().unwrap(),
+            "the runner must leave the gate rejected"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !decision.claim(Instant::now() - Duration::from_secs(1)),
+            "a late manager must not win the decision the runner already took"
+        );
+        assert!(!decision.authorize());
+        assert_eq!(decision.decided(), Some(false));
+    }
+
+    #[test]
+    fn adopt_decision_claim_then_authorize_releases_the_runner() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let decision = super::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
+        assert!(decision.claim(Instant::now()));
+        assert_eq!(decision.decided(), None, "claimed is not yet authorized");
+        decision.reject();
+        assert!(!decision.wait(&AtomicBool::new(false)));
+        let decision = super::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
+        assert!(decision.claim(Instant::now()));
+        assert!(decision.authorize());
+        assert!(decision.wait(&AtomicBool::new(false)));
+        let past = super::AdoptDecision::new(Instant::now());
+        assert!(!past.claim(Instant::now()), "a claim at the deadline loses");
+    }
+
+    // #1214 round 4 (I-a / F1): once claimed, both the runner's wait and `authorize` stay
+    // bounded by the single adoption deadline.
+    #[test]
+    fn adopt_decision_wait_and_authorize_are_bounded_after_claim() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let decision = super::AdoptDecision::new(deadline);
+        assert!(decision.claim(Instant::now()));
+        let runner = decision.clone();
+        let started = Instant::now();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waited = std::thread::spawn(move || {
+            let _ = done_tx.send(runner.wait(&AtomicBool::new(false)));
+        });
+        let authorized = match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                decision.reject();
+                let _ = waited.join();
+                panic!("wait hung in Claimed past the deadline");
+            }
+        };
+        waited.join().unwrap();
+        assert!(!authorized, "the runner must leave the gate rejected");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            !decision.authorize(),
+            "authorize after deadline/rejection must return false"
+        );
+        assert_eq!(decision.decided(), Some(false));
+
+        // Even with no runner waiting yet, authorize itself checks the deadline as state.
+        let decision2 = super::AdoptDecision::new(Instant::now() + Duration::from_millis(40));
+        assert!(decision2.claim(Instant::now()));
+        assert!(
+            !decision2.authorize_at(Instant::now() + Duration::from_secs(1)),
+            "authorize past the deadline must reject even if no waiter ran"
+        );
+        assert_eq!(decision2.decided(), Some(false));
+        assert!(!decision2.wait(&AtomicBool::new(false)));
+    }
     use gstreamer::prelude::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 

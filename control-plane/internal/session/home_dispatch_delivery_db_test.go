@@ -84,7 +84,8 @@ func TestManagedHomeAssignDeliveryKeepsOnlyUncertainHold(t *testing.T) {
 			must(t, pool.QueryRow(ctx, `SELECT ref FROM user_homes WHERE user_id=$1::uuid AND app_id=$2::uuid`, s.userID, appID).Scan(&ref))
 			d := &homeEpochDispatcher{fakeDispatcher: newFakeDispatcher(true), epochs: tc.epochs}
 			coord := newTestCoordinator(t, store, d, testLogger())
-			ok := coord.sendHomeBoundAssign(s.hostID, sess.ID, []byte(`{"mounts":["`+ref+`:/home/quasar:rw"]}`), agentws.SessionAssignCmd{Type: "session_assign", ID: "test-command", SessionID: sess.ID}, &expected)
+			assign := agentws.SessionAssignCmd{Type: "session_assign", ID: "test-command", SessionID: sess.ID}
+			ok := coord.sendHomeBoundAssign(s.hostID, sess.ID, []byte(`{"mounts":["`+ref+`:/home/quasar:rw"]}`), assign, &expected, adoptCrossesTransport(sess, assign.Transport))
 			if ok != (tc.name == "epoch replaced before queue") {
 				t.Fatalf("assign accepted = %t", ok)
 			}

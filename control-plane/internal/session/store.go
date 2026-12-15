@@ -264,6 +264,9 @@ type Session struct {
 	// AdoptSessionID is the runtime a dispatch asks the agent to adopt (a claim
 	// or a park on exit). Not persisted.
 	AdoptSessionID string
+	// AdoptTransport is the assigned transport of the session AdoptSessionID
+	// names (amendment 106). Not persisted.
+	AdoptTransport string
 	Width          int32
 	Height         int32
 	FPS            int32
@@ -724,21 +727,26 @@ func (s *Store) Transition(ctx context.Context, id string, to State, detail, err
 // supply lifecycle or managed-home materialization evidence for this session.
 // failureCode is written with a `failed` transition, never after it.
 func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode *string) (Session, error) {
-	return s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil)
+	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil)
+	return sess, err
 }
 
 // transitionFromHost also records the agent's end_reason, first writer wins.
-func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string) (Session, error) {
+// movedHoldFrom is the ended (or missing) adopted runtime session id whose
+// managed-home hold moved onto id in this committed transaction (empty when no
+// hold moved).
+func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string) (Session, string, error) {
 	var sess Session
+	var movedHoldFrom string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		sess, err = s.transition(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
+		sess, movedHoldFrom, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
-			return sess, err
+			return sess, movedHoldFrom, err
 		}
 	}
-	return sess, err
+	return sess, movedHoldFrom, err
 }
 
 // rowGuard is the row state a caller decided a transition on, re-checked under
@@ -767,12 +775,17 @@ var errSessionMoved = errors.New("session no longer in the state the transition 
 // change and never rewritten: a repeated stop keeps the first reason. endReason
 // is recorded the same way, once the row is stopping or terminal.
 func (s *Store) transition(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, error) {
+	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason)
+	return sess, err
+}
+
+func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, string, error) {
 	if !isValidUUID(id) {
-		return Session{}, ErrNotFound
+		return Session{}, "", ErrNotFound
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Session{}, fmt.Errorf("begin tx: %w", err)
+		return Session{}, "", fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
@@ -786,16 +799,16 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
 		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Session{}, ErrNotFound
+		return Session{}, "", ErrNotFound
 	}
 	if err != nil {
-		return Session{}, fmt.Errorf("lock session: %w", err)
+		return Session{}, "", fmt.Errorf("lock session: %w", err)
 	}
 	if reportHostID != "" && (assignedHost == nil || *assignedHost != reportHostID) {
-		return Session{}, ErrNotFound
+		return Session{}, "", ErrNotFound
 	}
 	if only != nil && !only(lockedRow{state: cur, hostID: assignedHost, appID: sessionApp, stateDetail: curDetail}) {
-		return Session{}, errSessionMoved
+		return Session{}, "", errSessionMoved
 	}
 	// A restart loses swapper.pendingSwaps but not this durable guard. A stop
 	// request or any nonterminal agent detail cannot clear it: the target may
@@ -819,7 +832,7 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 	}
 
 	if !CanTransition(cur, to) {
-		return Session{}, fmt.Errorf("%w: %s → %s", ErrInvalidTransition, cur, to)
+		return Session{}, "", fmt.Errorf("%w: %s → %s", ErrInvalidTransition, cur, to)
 	}
 
 	// Same-state reports update detail without churning lifecycle timestamps,
@@ -831,7 +844,7 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 			end_reason = CASE WHEN state IN ('stopping','stopped','failed') THEN COALESCE(end_reason, $3) ELSE end_reason END
 			WHERE id = $1::uuid`, id, detail, endReason)
 		if err != nil {
-			return Session{}, fmt.Errorf("update state detail: %w", err)
+			return Session{}, "", fmt.Errorf("update state detail: %w", err)
 		}
 	} else if cur != to {
 		_, err = tx.Exec(ctx, `
@@ -851,33 +864,44 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 			WHERE id = $1::uuid
 		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds())
 		if err != nil {
-			return Session{}, fmt.Errorf("update state: %w", err)
+			return Session{}, "", fmt.Errorf("update state: %w", err)
 		}
 	}
 	// The agent reports under an adopting id only once the runtime is adopted
 	// or the old one has exited, so the hold moves here and not at the assign
 	// (control-api.md §Warm Steam). A terminal first report proves neither.
+	var movedHoldFrom string
 	if reportHostID != "" && adopts != nil && !to.IsTerminal() {
-		if _, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id = $1::uuid
-			WHERE pending_home_session_id = $2::uuid AND host_id = $3::uuid`, id, *adopts, reportHostID); err != nil {
-			return Session{}, fmt.Errorf("move adopted home hold: %w", err)
+		tag, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id = $1::uuid
+			WHERE pending_home_session_id = $2::uuid AND host_id = $3::uuid`, id, *adopts, reportHostID)
+		if err != nil {
+			return Session{}, "", fmt.Errorf("move adopted home hold: %w", err)
+		}
+		if tag.RowsAffected() > 0 {
+			var adoptedState State
+			err := tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id = $1::uuid`, *adopts).Scan(&adoptedState)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && adoptedState.IsTerminal()) {
+				movedHoldFrom = *adopts
+			} else if err != nil {
+				return Session{}, "", fmt.Errorf("check adopted session state: %w", err)
+			}
 		}
 	}
 	if reportHostID != "" && cur != StateRunning && to == StateRunning {
 		if err := materializeRunningHome(ctx, tx, sessionUser, sessionApp, reportHostID, boundHome, boundDigest); err != nil {
-			return Session{}, err
+			return Session{}, "", err
 		}
 	}
 
 	sess, err := scanSession(tx.QueryRow(ctx, selectSessionSQL+` WHERE id = $1::uuid`, id))
 	if err != nil {
-		return Session{}, err
+		return Session{}, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Session{}, fmt.Errorf("commit: %w", err)
+		return Session{}, "", fmt.Errorf("commit: %w", err)
 	}
 	s.notifyWake(sess.ID)
-	return sess, nil
+	return sess, movedHoldFrom, nil
 }
 
 func isExpectedSCTPTeardown(message string) bool {

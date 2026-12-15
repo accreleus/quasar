@@ -26,7 +26,15 @@ type warmDispatcher struct {
 	parks    bool
 	compat   bool // answers compat_tools_v1
 	restream bool // adopt_restream_v1
-	noEpoch  bool // the agent's socket is gone: no command epoch to send on
+	// acrossTransports answers adopt_restream_transport_v1 (amendment 106).
+	acrossTransports bool
+	// epochWithoutTransport is a command epoch whose connection lacks
+	// adopt_restream_transport_v1 while the registry still reads the old one's.
+	epochWithoutTransport bool
+	// dropTransportAfterAssign marks the command epoch incapable right after
+	// the next session_assign acks, exercising the session_start dispatch guard.
+	dropTransportAfterAssign bool
+	noEpoch                  bool // the agent's socket is gone: no command epoch to send on
 	// incapable is a connection that did not report terminal_home_cleanup_v1.
 	incapable bool
 	// downgradeSwap answers the FIRST swap ack as a lost frame and marks the
@@ -37,6 +45,7 @@ type warmDispatcher struct {
 	// or "start-ack" queued with its ack lost, or "swap" refused.
 	reject  string
 	assigns []agentws.SessionAssignCmd
+	starts  []agentws.SessionStartCmd
 	stops   []agentws.SessionStopCmd
 	swaps   []agentws.SessionSwapAppCmd
 	saw     chan string
@@ -56,6 +65,20 @@ func (d *warmDispatcher) SupportsAdoptRestream(string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.parks && d.restream
+}
+
+func (d *warmDispatcher) SupportsAdoptRestreamTransport(string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.parks && d.restream && d.acrossTransports
+}
+
+// setAcrossTransports makes the connection advertise adopt_restream_v1 and
+// adopt_restream_transport_v1 (amendment 106).
+func (d *warmDispatcher) setAcrossTransports() {
+	d.mu.Lock()
+	d.restream, d.acrossTransports = true, true
+	d.mu.Unlock()
 }
 
 func (d *warmDispatcher) setRestream(v bool) {
@@ -106,6 +129,7 @@ func (d *warmDispatcher) record(v any) {
 		d.assigns = append(d.assigns, c)
 	case agentws.SessionStartCmd:
 		kind = "start"
+		d.starts = append(d.starts, c)
 	case agentws.SessionStopCmd:
 		kind = "stop"
 		d.stops = append(d.stops, c)
@@ -147,8 +171,14 @@ func (e warmEpoch) SupportsHomeCleanup() bool {
 	return !e.d.incapable
 }
 func (e warmEpoch) SupportsParkedSessions() bool { return e.d.SupportsParkedSessions("") }
-func (e warmEpoch) SupportsCompatTools() bool    { return e.d.compat }
-func (e warmEpoch) Send(v any) (bool, error)     { e.d.record(v); return true, nil }
+func (e warmEpoch) SupportsAdoptRestreamTransport() bool {
+	ok := e.d.SupportsAdoptRestreamTransport("")
+	e.d.mu.Lock()
+	defer e.d.mu.Unlock()
+	return ok && !e.d.epochWithoutTransport
+}
+func (e warmEpoch) SupportsCompatTools() bool { return e.d.compat }
+func (e warmEpoch) Send(v any) (bool, error)  { e.d.record(v); return true, nil }
 func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckResult, bool, error) {
 	e.d.record(v)
 	switch v.(type) {
@@ -157,6 +187,19 @@ func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckR
 		case "assign":
 			return agentws.AckResult{OK: false, Error: "refused"}, true, nil
 		case "assign-ack":
+			return agentws.AckResult{}, true, errors.New("ack timeout")
+		}
+		e.d.mu.Lock()
+		if e.d.dropTransportAfterAssign {
+			e.d.dropTransportAfterAssign = false
+			e.d.epochWithoutTransport = true
+		}
+		e.d.mu.Unlock()
+	case agentws.SessionStartCmd:
+		switch e.d.rejecting() {
+		case "start":
+			return agentws.AckResult{OK: false, Error: "refused"}, true, nil
+		case "start-ack":
 			return agentws.AckResult{}, true, errors.New("ack timeout")
 		}
 	case agentws.SessionSwapAppCmd:
@@ -786,6 +829,227 @@ func TestAWebTransportClaimOnAWebRTCParkLaunchesCold(t *testing.T) {
 	}
 }
 
+// Amendment 106: on a host whose agent moves an adopted runtime between transports, the same
+// WebTransport claim adopts the WebRTC park warm, and the log names the transport as restreamed.
+func TestAWebTransportClaimAdoptsAWebRTCParkAcrossTransports(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setAcrossTransports()
+	caps := `{"bandwidth_kbps":50000,"rtt_ms":5,"max_decode_height":2160,"measured_at":"` +
+		time.Now().UTC().Format(time.RFC3339) + `","codecs":{"h264":true},
+		"webtransport":{"available":true,"datagrams":true},"webgpu":{"available":true},
+		"webcodecs":{"h264":true,"opus_decode":true,"opus_encode":true}}`
+	must(t, exec(t, f.pool, `UPDATE user_devices SET capabilities = $2::jsonb WHERE id = $1::uuid`, f.deviceID, caps))
+	k := f.park(t)
+	f.enableWebTransport(t)
+
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if res.Session.Transport != transportWebTransport {
+		t.Errorf("claim transport %q, want webtransport", res.Session.Transport)
+	}
+	a := f.disp.assignFor(t, res.Session.ID)
+	if a.AdoptSessionID != k {
+		t.Errorf("claim adopts %q, want the park %s", a.AdoptSessionID, k)
+	}
+	if a.Transport != transportWebTransport || a.WTTokenHash == "" {
+		t.Errorf("assign transport %q token %q, want webtransport with its first token", a.Transport, a.WTTokenHash)
+	}
+	if r := f.disp.stopReason(k); r != "" {
+		t.Errorf("park stopped with %q, want it adopted", r)
+	}
+}
+
+// #1214 council S-7: the claim read adopt_restream_transport_v1 on the host's connection,
+// and the epoch that queues the assign is a downgraded agent's without it. The assign is not
+// sent: that agent would adopt with no transport move.
+func TestAWebTransportAdoptionIsNotSentOnAnEpochWithoutTheTransportCapability(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	f.disp.setAcrossTransports()
+	caps := `{"bandwidth_kbps":50000,"rtt_ms":5,"max_decode_height":2160,"measured_at":"` +
+		time.Now().UTC().Format(time.RFC3339) + `","codecs":{"h264":true},
+		"webtransport":{"available":true,"datagrams":true},"webgpu":{"available":true},
+		"webcodecs":{"h264":true,"opus_decode":true,"opus_encode":true}}`
+	must(t, exec(t, f.pool, `UPDATE user_devices SET capabilities = $2::jsonb WHERE id = $1::uuid`, f.deviceID, caps))
+	k := f.park(t)
+	f.enableWebTransport(t)
+	f.disp.mu.Lock()
+	f.disp.epochWithoutTransport = true
+	f.disp.mu.Unlock()
+
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	waitState(t, f, res.Session.ID, "failed")
+	f.disp.mu.Lock()
+	defer f.disp.mu.Unlock()
+	for _, a := range f.disp.assigns {
+		if a.SessionID == res.Session.ID {
+			t.Fatalf("the assign adopting %s went out on an epoch that cannot move it", k)
+		}
+	}
+}
+
+// #1214 / amendment 106 dispatch guard: cross-transport adoption in BOTH
+// directions (WebRTC park -> WebTransport claim, WebTransport park -> WebRTC
+// claim, and WebTransport play -> WebRTC park on exit) is withheld at both
+// session_assign and session_start when the dispatch connection lacks
+// adopt_restream_transport_v1, and succeeds when the connection has it.
+func TestCrossTransportAdoptDispatchGuard(t *testing.T) {
+	ctx := context.Background()
+	hasAssign := func(d *warmDispatcher, sid string) bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, a := range d.assigns {
+			if a.SessionID == sid {
+				return true
+			}
+		}
+		return false
+	}
+	hasStart := func(d *warmDispatcher, sid string) bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, s := range d.starts {
+			if s.SessionID == sid {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("WebRTC park -> WebTransport claim withheld at session_start on downgraded epoch", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		caps := `{"bandwidth_kbps":50000,"rtt_ms":5,"max_decode_height":2160,"measured_at":"` +
+			time.Now().UTC().Format(time.RFC3339) + `","codecs":{"h264":true},
+			"webtransport":{"available":true,"datagrams":true},"webgpu":{"available":true},
+			"webcodecs":{"h264":true,"opus_decode":true,"opus_encode":true}}`
+		must(t, exec(t, f.pool, `UPDATE user_devices SET capabilities = $2::jsonb WHERE id = $1::uuid`, f.deviceID, caps))
+		k := f.park(t)
+		f.enableWebTransport(t)
+		f.disp.mu.Lock()
+		f.disp.dropTransportAfterAssign = true
+		f.disp.mu.Unlock()
+
+		res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		waitState(t, f, res.Session.ID, "failed")
+		if !hasAssign(f.disp, res.Session.ID) {
+			t.Fatalf("expected session_assign on the capable epoch before downgrade")
+		}
+		if hasStart(f.disp, res.Session.ID) {
+			t.Fatalf("session_start for cross-transport claim adopting %s went out on an epoch without adopt_restream_transport_v1", k)
+		}
+	})
+
+	t.Run("WebTransport play -> WebRTC park withheld at session_assign on downgraded epoch", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		play := f.runningWebTransportTile(t)
+		f.disp.mu.Lock()
+		f.disp.epochWithoutTransport = true
+		f.disp.mu.Unlock()
+
+		f.coord.AgentState(ctx, f.hostID, heldStop(play))
+		var parkID string
+		must(t, f.pool.QueryRow(ctx, `SELECT id::text FROM sessions WHERE kind = 'parked' ORDER BY created_at DESC LIMIT 1`).Scan(&parkID))
+		waitState(t, f, parkID, "failed")
+		if hasAssign(f.disp, parkID) {
+			t.Fatalf("park session_assign adopting WebTransport play %s went out on an epoch without adopt_restream_transport_v1", play)
+		}
+		if hasStart(f.disp, parkID) {
+			t.Fatalf("park session_start went out after assign was withheld")
+		}
+		if r := f.disp.stopReason(play); r != "error" {
+			t.Errorf("unadopted held play stop reason = %q, want error", r)
+		}
+	})
+
+	t.Run("WebTransport play -> WebRTC park withheld at session_start on downgraded epoch", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		play := f.runningWebTransportTile(t)
+		f.disp.mu.Lock()
+		f.disp.dropTransportAfterAssign = true
+		f.disp.mu.Unlock()
+
+		f.coord.AgentState(ctx, f.hostID, heldStop(play))
+		var parkID string
+		must(t, f.pool.QueryRow(ctx, `SELECT id::text FROM sessions WHERE kind = 'parked' ORDER BY created_at DESC LIMIT 1`).Scan(&parkID))
+		waitState(t, f, parkID, "failed")
+		if !hasAssign(f.disp, parkID) {
+			t.Fatalf("expected park session_assign before downgrade")
+		}
+		if hasStart(f.disp, parkID) {
+			t.Fatalf("park session_start adopting WebTransport play %s went out on an epoch without adopt_restream_transport_v1", play)
+		}
+	})
+
+	t.Run("WebTransport park -> WebRTC claim supersedes without capability", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		k := f.park(t)
+		must(t, exec(t, f.pool, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, k))
+		_, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+		var refused *ParkedClaimRefusedError
+		if !errors.As(err, &refused) || refused.Cause != causeTransportDiffers {
+			t.Fatalf("incapable err = %v, want ParkedClaimRefusedError(transport_differs)", err)
+		}
+		f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: k, State: "stopped", HomeCleanupQualified: true})
+		cold, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+		if err != nil {
+			t.Fatalf("cold retry: %v", err)
+		}
+		if a := f.disp.assignFor(t, cold.Session.ID); a.AdoptSessionID != "" {
+			t.Fatalf("cold retry adopted %q, want fresh launch", a.AdoptSessionID)
+		}
+		f.disp.waitFor(t, "start")
+	})
+
+	t.Run("WebTransport park -> WebRTC claim adopts with capability", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		k := f.park(t)
+		must(t, exec(t, f.pool, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, k))
+		warm, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+		if err != nil {
+			t.Fatalf("capable claim: %v", err)
+		}
+		if a := f.disp.assignFor(t, warm.Session.ID); a.AdoptSessionID != k {
+			t.Fatalf("capable claim adopted %q, want %s", a.AdoptSessionID, k)
+		}
+		f.disp.waitFor(t, "start")
+		if !hasStart(f.disp, warm.Session.ID) {
+			t.Fatalf("expected session_start for capable cross-transport claim")
+		}
+	})
+
+	t.Run("WebTransport park -> WebRTC claim withheld at session_assign on downgraded epoch", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		k := f.park(t)
+		must(t, exec(t, f.pool, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, k))
+		f.disp.mu.Lock()
+		f.disp.epochWithoutTransport = true
+		f.disp.mu.Unlock()
+
+		res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		waitState(t, f, res.Session.ID, "failed")
+		if hasAssign(f.disp, res.Session.ID) {
+			t.Fatalf("WebRTC claim session_assign adopting WebTransport park %s went out on an epoch without adopt_restream_transport_v1", k)
+		}
+	})
+}
+
 // Only a parked row a racing launch claimed reads as a lost claim (409 home_in_use);
 // one stopped by expiry or eviction in the window is a Steam restart (503).
 func TestAParkStoppedByExpiryInTheWindowIsASteamRestartNotHomeInUse(t *testing.T) {
@@ -1014,6 +1278,22 @@ func TestParkOnExitIsWebRTCOnly(t *testing.T) {
 			t.Errorf("session_stop reason = %q, want user_requested (the runtime is released, Steam stops)", r)
 		}
 	})
+
+	t.Run("a WebTransport play parks on a host that adopts across transports", func(t *testing.T) {
+		f := newWarmFixture(t, 4)
+		f.disp.setAcrossTransports()
+		play := f.runningWebTransportTile(t)
+		f.coord.AgentState(context.Background(), f.hostID, heldStop(play))
+		k := f.parkedID(t)
+		if k == "" || f.disp.assignFor(t, k).AdoptSessionID != play {
+			t.Fatalf("park = %q, want a parked row adopting %s (amendment 106)", k, play)
+		}
+		var transport string
+		must(t, f.pool.QueryRow(context.Background(), `SELECT transport FROM sessions WHERE id = $1::uuid`, k).Scan(&transport))
+		if transport != transportWebRTC {
+			t.Errorf("park transport %q, want webrtc: every parked row is", transport)
+		}
+	})
 }
 
 // runningWebTransportTile launches the Steam app on a WebTransport profile and
@@ -1086,6 +1366,37 @@ func TestHeartbeatSkipsAUserWhoseLaunchWouldBeWebTransport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWarmFixture(t, 4)
+			f.enableWebTransport(t)
+			tc.setup(t, f)
+			f.coord.SteamWarmHeartbeat(ctx, f.userID, false, f.deviceID)
+			if n := countParked(t, f.pool); n != tc.parked {
+				t.Fatalf("parked rows = %d, want %d", n, tc.parked)
+			}
+		})
+	}
+}
+
+// Amendment 106: on a host whose agent adopts across transports the planned transport withholds
+// nothing; only a launch that would want PyroWave on every GPU is still withheld.
+func TestHeartbeatAcrossTransportsWithholdsOnlyPyroWave(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		setup  func(t *testing.T, f *warmFixture)
+		parked int
+	}{
+		{"a WebTransport-capable device on a webtransport profile parks", func(t *testing.T, f *warmFixture) {}, 1},
+		{"an opt-in profile on PyroWave prefer, with PyroWave eligible, parks nothing", func(t *testing.T, f *warmFixture) {
+			f.enablePyroWavePrefer(t)
+		}, 0},
+		{"the same with PyroWave off parks", func(t *testing.T, f *warmFixture) {
+			f.enablePyroWavePrefer(t)
+			must(t, exec(t, f.pool, `UPDATE launch_profiles SET pyrowave_mode = 'off'`))
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWarmFixture(t, 4)
+			f.disp.setAcrossTransports()
 			f.enableWebTransport(t)
 			tc.setup(t, f)
 			f.coord.SteamWarmHeartbeat(ctx, f.userID, false, f.deviceID)

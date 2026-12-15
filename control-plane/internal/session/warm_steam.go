@@ -107,6 +107,22 @@ func (c *Coordinator) hostRestreams(hostID string) bool {
 	return ok && r.SupportsAdoptRestream(hostID)
 }
 
+// hostRestreamsTransport is adopt_restream_transport_v1 on the host's current connection
+// (amendment 106): an adoption also moves the runtime to the play session's transport.
+func (c *Coordinator) hostRestreamsTransport(hostID string) bool {
+	return dispatcherRestreamsTransport(c.dispatcher, hostID, nil)
+}
+
+// dispatcherRestreamsTransport is adopt_restream_transport_v1 on one command epoch, or on
+// the host's current connection when there is no epoch that can say.
+func dispatcherRestreamsTransport(d Dispatcher, hostID string, epoch agentws.HomeCommandEpoch) bool {
+	if e, ok := epoch.(interface{ SupportsAdoptRestreamTransport() bool }); ok {
+		return e.SupportsAdoptRestreamTransport()
+	}
+	r, ok := d.(interface{ SupportsAdoptRestreamTransport(string) bool })
+	return ok && r.SupportsAdoptRestreamTransport(hostID)
+}
+
 func (c *Coordinator) epochParks(hostID string, epoch agentws.HomeCommandEpoch) bool {
 	return dispatcherParks(c.dispatcher, hostID, epoch)
 }
@@ -189,17 +205,24 @@ func (c *Coordinator) SteamWarmHeartbeat(ctx context.Context, userID string, isA
 // the park is unpinned and the scheduler places it on a GPU with room. Anything that fails to read
 // or plan is "no" (park, unpinned), so a park is only ever withheld on a positive answer. The
 // PyroWave slot is assumed free, as for a claim (claimCandidate).
+//
+// On a host whose connection advertised adopt_restream_transport_v1 (amendment 106) a launch adopts
+// across transports, so the planned transport withholds nothing: only a launch that would want
+// PyroWave (session_assign.pyrowave.wanted) is withheld and pinned as above, because a park is
+// never built for a PyroWave grant and the agent adopts it warm for one only then.
 // shortcut: the profile resolved is the Steam parent's default; a tile pinned to another profile
-// is not seen, and a WebTransport-planned user still gets no warm; on a mixed host with two or more
-// WebRTC GPUs the single PinGPUIndex takes the first even if it is full or blocked, so the park is
-// then not placed. The real fix is #1214 (transport-neutral parks).
+// is not seen, and a user withheld here still gets no warm; on a mixed host with two or more
+// adoptable GPUs the single PinGPUIndex takes the first even if it is full or blocked, so the park
+// is then not placed.
 func (c *Coordinator) launchWouldPlanWebTransport(ctx context.Context, p CreateParams, hostID string,
 	chain profile.LaunchProfile, lp LaunchParams, ov StreamOverride, env ProbeEnvelope, source string,
 ) (*int32, bool) {
-	// planTransport can only answer WebTransport for these two; skip the reads for the rest.
+	// planTransport can only answer WebTransport (and so PyroWave) for these two; skip the reads
+	// for the rest.
 	if chain.Transport != transportWebTransport && chain.Transport != transportOptIn {
 		return nil, false
 	}
+	acrossTransports := c.hostRestreamsTransport(hostID)
 	rows, err := c.store.pool.Query(ctx, `SELECT index FROM gpus WHERE host_id = $1::uuid ORDER BY index`, hostID)
 	if err != nil {
 		c.log.Warn("warm steam: gpu list read failed, parking without a transport check", "host_id", hostID, "err", err)
@@ -224,9 +247,9 @@ func (c *Coordinator) launchWouldPlanWebTransport(ctx context.Context, p CreateP
 	// so a host where every GPU plans WebRTC parks unpinned, as before the pin,
 	// and a host where every GPU plans WebTransport still withholds the park.
 	var (
-		hasWebTransport bool
-		webRTCIdx       int32
-		haveWebRTC      bool
+		hasUnadoptable bool
+		adoptableIdx   int32
+		haveAdoptable  bool
 	)
 	for _, idx := range gpus {
 		prov := Session{
@@ -242,19 +265,24 @@ func (c *Coordinator) launchWouldPlanWebTransport(ctx context.Context, p CreateP
 		if err != nil {
 			return nil, false
 		}
-		if plan.Update.Transport == transportWebTransport {
-			hasWebTransport = true
+		unadoptable := plan.Update.Transport == transportWebTransport
+		if acrossTransports {
+			g := plan.PyroWave.grant()
+			unadoptable = unadoptable && g != nil && g.Wanted
+		}
+		if unadoptable {
+			hasUnadoptable = true
 			continue
 		}
-		if !haveWebRTC {
-			webRTCIdx = idx
-			haveWebRTC = true
+		if !haveAdoptable {
+			adoptableIdx = idx
+			haveAdoptable = true
 		}
 	}
 	switch {
-	case haveWebRTC && hasWebTransport:
-		return &webRTCIdx, false
-	case haveWebRTC:
+	case haveAdoptable && hasUnadoptable:
+		return &adoptableIdx, false
+	case haveAdoptable:
 		return nil, false
 	default:
 		return nil, true
@@ -394,6 +422,8 @@ type claimedParked struct {
 	// restream names what the play stream changes on the adopted runtime
 	// (amendment 59), for the "claim adopted" log.
 	restream []string
+	// transport is the claimed parked row's assigned transport (amendment 106).
+	transport string
 }
 
 // Claim causes, logged with a superseded claim and never served
@@ -430,6 +460,8 @@ type parkedFacts struct {
 	InDeadline bool
 	HostUp     bool // check 3, parked_sessions_v1 included
 	Restream   bool // adopt_restream_v1 on that connection
+	// RestreamTransport: adopt_restream_transport_v1 on that connection (amendment 106).
+	RestreamTransport bool
 	// CodecGated: that GPU cannot encode the launch's codec (part of check 4).
 	CodecGated bool
 	// ToolMissing: check 6 fails, the launch's mapped GE tool is not mounted in the parked
@@ -460,7 +492,7 @@ func decideClaim(k parkedFacts, launch claimStream) claimVerdict {
 	if k.State.IsTerminal() && k.Claimed {
 		return claimVerdict{Outcome: claimLost}
 	}
-	cause4, restream := claimCheck4(k.Stream, launch, k.Restream, k.CodecGated)
+	cause4, restream := claimCheck4(k.Stream, launch, k.Restream, k.RestreamTransport, k.CodecGated)
 	warmingState := k.State == StatePending || k.State == StateAssigned || k.State == StateStarting
 	switch {
 	case !k.Family:
@@ -484,8 +516,9 @@ func decideClaim(k parkedFacts, launch claimStream) claimVerdict {
 
 // claimCheck4 compares the launch's stream with the parked one. Without
 // adopt_restream_v1 only the size may be smaller; with it codec, H.264 profile,
-// bitrate and a lower fps follow the launch too (amendment 59).
-func claimCheck4(parked, launch claimStream, restream, codecGated bool) (cause string, changed []string) {
+// bitrate and a lower fps follow the launch too (amendment 59). With
+// adopt_restream_transport_v1 the transport follows too (amendment 106).
+func claimCheck4(parked, launch claimStream, restream, transport, codecGated bool) (cause string, changed []string) {
 	switch {
 	case launch.Mic != parked.Mic:
 		return causeMicDiffers, nil
@@ -495,8 +528,8 @@ func claimCheck4(parked, launch claimStream, restream, codecGated bool) (cause s
 		return causeFPSHigher, nil
 	case codecGated:
 		return causeCodecUnsupported, nil
-	// No restream moves a runtime between transports (#1161).
-	case launch.Transport != parked.Transport:
+	// Without amendment 106 no restream moves a runtime between transports (#1161).
+	case launch.Transport != parked.Transport && !transport:
 		return causeTransportDiffers, nil
 	}
 	for _, d := range []struct {
@@ -508,6 +541,7 @@ func claimCheck4(parked, launch claimStream, restream, codecGated bool) (cause s
 		{"bitrate", launch.BitrateKbps != parked.BitrateKbps},
 		{"codec", launch.Codec != parked.Codec},
 		{"h264_profile", launch.H264Profile != parked.H264Profile},
+		{"transport", launch.Transport != parked.Transport},
 	} {
 		if d.diff {
 			changed = append(changed, d.name)
@@ -542,7 +576,7 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 		return nil, fmt.Errorf("lock parked session: %w", err)
 	}
 	f.HostUp = f.HostUp && p.claim.hostParks
-	f.Restream, f.ToolMissing = p.claim.restream, toolMissing
+	f.Restream, f.RestreamTransport, f.ToolMissing = p.claim.restream, p.claim.restreamTransport, toolMissing
 	v := decideClaim(f, launchClaimStream(p))
 	switch v.Outcome {
 	case claimLost:
@@ -553,10 +587,12 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 		return nil, &ParkedClaimRefusedError{HolderID: k.id, Cause: v.Cause}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE sessions SET state = 'stopped', state_detail = $2,
-		ended_at = now(), launch_progress = NULL WHERE id = $1::uuid`, k.id, claimedDetail); err != nil {
+		ended_at = now(), launch_progress = NULL,
+		end_reason = COALESCE(end_reason, $3) WHERE id = $1::uuid`, k.id, claimedDetail, EndReasonOther); err != nil {
 		return nil, fmt.Errorf("claim parked session: %w", err)
 	}
 	k.restream = v.Restream
+	k.transport = f.Stream.Transport
 	return &k, nil
 }
 
@@ -943,7 +979,8 @@ func (c *Coordinator) endHeldRuntime(ctx context.Context, hostID string, m agent
 	if m.Detail != "" {
 		detail = &m.Detail
 	}
-	ended, parked, err := c.store.endHeldPlay(ctx, hostID, m.SessionID, detail, c.hostParks(hostID), c.hostRestreams(hostID))
+	ended, parked, err := c.store.endHeldPlay(ctx, hostID, m.SessionID, detail, agentEndReason(m.EndReason),
+		c.hostParks(hostID), c.hostRestreams(hostID), c.hostRestreamsTransport(hostID), c.unappliedProofsForHost(hostID))
 	if errors.Is(err, ErrNotFound) {
 		c.log.Warn("ignoring session state from non-owner host", "session_id", m.SessionID)
 		return
@@ -964,6 +1001,9 @@ func (c *Coordinator) endHeldRuntime(ctx context.Context, hostID string, m agent
 	}
 	c.log.Info("session parked", "session_id", parked.ID, "adopts", m.SessionID, "host_id", hostID)
 	parked.AdoptSessionID = m.SessionID
+	if ended != nil {
+		parked.AdoptTransport = ended.Transport
+	}
 	go c.dispatchParked(*parked)
 }
 
@@ -987,13 +1027,17 @@ func (c *Coordinator) dispatchParked(k Session) {
 // transaction: a parked row for the Steam parent on the same GPU, taking the
 // ended session's reservation and home binding (the hold follows at its first
 // report, adoptRuntime). ended is nil when the row was already terminal;
-// parked is nil for a release, including every WebTransport play (a park is
-// WebRTC-only). With restream (adopt_restream_v1) the parked
+// parked is nil for a release, including every WebTransport play on a host
+// without adopt_restream_transport_v1 (a park is WebRTC-only, amendment 106).
+// With restream (adopt_restream_v1) the parked
 // row keeps the size and fps of the row the ended session adopted, the size
 // the runtime was built with (amendment 59).
-func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detail *string, hostParks, restream bool) (ended, parked *Session, err error) {
+func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detail, endReason *string, hostParks, restream, restreamTransport bool, unappliedProofs []string) (ended, parked *Session, err error) {
 	if !isValidUUID(sessionID) {
 		return nil, nil, ErrNotFound
+	}
+	if unappliedProofs == nil {
+		unappliedProofs = []string{}
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1030,8 +1074,9 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	}
 	end, err := scanSession(tx.QueryRow(ctx, `UPDATE sessions SET state = 'stopped',
 		    state_detail = COALESCE($2, state_detail), launch_progress = NULL,
-		    ended_at = COALESCE(ended_at, now())
-		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail))
+		    ended_at = COALESCE(ended_at, now()),
+		    end_reason = COALESCE(end_reason, $3, $4)
+		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail, endReason, EndReasonOther))
 	if err != nil {
 		return nil, nil, fmt.Errorf("stop held session: %w", err)
 	}
@@ -1043,11 +1088,12 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// A stopping row was stopped by the control plane: never parked. The agent sends no stopping
 	// before a held stop (agent-api.md §session_state). park_on_end is cleared by SupersedeParked.
 	//
-	// A WebTransport play never parks: every park is inserted with the transport column's WebRTC
-	// default and no restream moves a runtime between transports (#1161), so no WebTransport
-	// launch could ever adopt it (#1163). The runtime is released and Steam stops with it.
+	// A WebTransport play parks only on a host with adopt_restream_transport_v1 (amendment 106):
+	// every park is inserted with the transport column's WebRTC default, and without it no
+	// restream moves a runtime between transports (#1161), so no WebTransport launch could ever
+	// adopt it (#1163). The runtime is released and Steam stops with it.
 	parkable := w.Enabled && hostParks && cur == StateRunning && kind == KindPlay && parkOnEnd
-	if parkable && transport == transportWebTransport {
+	if parkable && transport == transportWebTransport && !restreamTransport {
 		slog.Info("warm steam: not parking a WebTransport play; no WebTransport launch can adopt a WebRTC-only park",
 			"session_id", sessionID)
 		parkable = false
@@ -1061,6 +1107,24 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// A savepoint, so a failed park still stores the stop. The parent must be a
 	// visible Steam parent, the user must hold nothing else live, and the host
 	// must be online and uncordoned.
+	//
+	// The src join excludes runtime ids in unappliedProofs (live-process in-memory
+	// set) so a declined adoption whose proof failed to apply cannot repark a
+	// smaller fresh build at the old runtime's size.
+	//
+	// Residual risk (wrong size only): if the control plane restarts between a
+	// failed proof apply and the adopter's first report, and the adopter then
+	// runs and exits held before k's proof is applied again, endHeldPlay reparks
+	// at the adopted runtime's size. With a managed-home claim the window is one
+	// agent round trip (the immediate session_stop{k}). Without one (a Steam app
+	// with managed_home = false) no immediate stop is sent and the window lasts
+	// until the next agent register (#1794). Reports the agent queued during a
+	// control-plane outage can also reach endHeldPlay before the register scan's
+	// stop is answered (#1794). The agent's fits check then refuses to adopt the smaller
+	// warm runtime, tears it down, and builds the park fresh at k's size — one
+	// cold Steam start at the wrong display size (or, if k was no larger than p,
+	// a park row that understates what p was built at). Neither two runtimes on
+	// one home nor an unheld home is reachable.
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin park: %w", err)
@@ -1081,6 +1145,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		JOIN apps root ON root.id = COALESCE(a.parent_app_id, a.id)
 		JOIN hosts h ON h.id = p.host_id
 		LEFT JOIN sessions src ON src.id = p.adopt_session_id AND $3::boolean
+		  AND NOT (src.id::text = ANY($4::text[]))
 		WHERE p.id = $1::uuid
 		  AND root.enabled AND root.library_provider = 'steam'
 		  AND EXISTS (SELECT 1 FROM entitlements e WHERE e.app_id = root.id
@@ -1090,7 +1155,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		        AND o.state NOT IN ('stopped','failed'))
 		  AND h.status = 'online' AND h.agent_disconnected_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM host_admission_restrictions ar WHERE ar.host_id = h.id)
-		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream))
+		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream, unappliedProofs))
 	if err == nil {
 		err = adoptRuntime(ctx, sp, sessionID, k.ID)
 	}
