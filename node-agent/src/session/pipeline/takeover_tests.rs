@@ -4390,7 +4390,15 @@ fn live_untuned_peer_recovers_from_ice_failure_via_rebuild() {
         );
 
         // Rebuild onto a fresh untuned peer (another browser certificate triggers replace).
-        let mut b = attach_as(&mut host, Peer::another_browser());
+        // Hook outgoing video RTCP drop before negotiation so `b` is class (b) by
+        // construction and never sends a stray RTCP receiver report (#1781 R7 A8).
+        let peer_b = Peer::another_browser();
+        drop_peer_video_rtcp(&peer_b);
+        let mut b = attach_as(&mut host, peer_b);
+        assert!(
+            drop_peer_video_rtcp(&b) > 0,
+            "rebuilt peer rtpsession send_rtcp_src pad must exist"
+        );
         let stats_b = super::read_video_stats(&host.transports.video.webrtc)
             .expect("rebuilt webrtcbin must yield readable get-stats");
         assert_eq!(

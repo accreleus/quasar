@@ -322,38 +322,37 @@ struct VideoRrState {
     ever_reported: bool,
     /// Evidence rule last logged for this transport via `token = "idle-evidence-rule"`.
     logged_rule: Option<EvidenceRule>,
-    /// True once video was routed (including fresh RR evidence) on this transport while
-    /// the deadline was clear; enables re-arming when RR stops while ICE stays connected.
-    was_routed: bool,
     /// True once a deadline is armed (or an ICE failure occurred) on this transport:
     /// requires a new RR advance after the detection before a reporting transport can count
     /// as routed again, so stale pre-failure RR within the window cannot clear the deadline.
     need_fresh_rr: bool,
-    /// When `Some(detected_at)`, the first readable stats snapshot whose read began strictly
-    /// after `detected_at` becomes a fresh post-detection RR baseline without counting as an
-    /// advance; only an advance past that baseline routes class (a) again (#1781 R6 S1 / A2).
+    /// When `Some(detected_at)`, the first readable stats snapshot carrying a video receiver
+    /// report whose read began strictly after `detected_at` becomes a fresh post-detection RR
+    /// baseline without counting as an advance; only an advance past that baseline routes
+    /// class (a) again (#1781 R6 S1 / A2, R7 A6).
     rebaseline_after: Option<Instant>,
 }
 
 impl VideoRrState {
     fn apply_rebaseline(&mut self, sample: Option<&VideoRrSample>, now: Instant) {
-        if let Some(sample) = sample.filter(|s| s.has_initial_evidence()) {
-            let promoted = self
+        let Some(sample) = sample.filter(|s| s.has_initial_evidence()) else {
+            return;
+        };
+        let promoted = self
+            .last_rr
+            .as_ref()
+            .is_some_and(|prev| sample.advanced_from(prev));
+        if promoted {
+            self.ever_reported = true;
+        } else if self.last_rr.is_none()
+            || self
                 .last_rr
                 .as_ref()
-                .is_some_and(|prev| sample.advanced_from(prev));
-            if promoted {
-                self.ever_reported = true;
-            } else if self.last_rr.is_none()
-                || self
-                    .last_rr
-                    .as_ref()
-                    .is_some_and(|prev| prev.video_ssrc != sample.video_ssrc)
-            {
-                self.last_evidence_at = Some(now);
-            }
-            self.last_rr = Some(sample.clone());
+                .is_some_and(|prev| prev.video_ssrc != sample.video_ssrc)
+        {
+            self.last_evidence_at = Some(now);
         }
+        self.last_rr = Some(sample.clone());
         self.rebaseline_after = None;
     }
 }
@@ -446,7 +445,8 @@ impl Owned {
     /// Arm a held idle deadline at `at` — the detection instant (the ICE failure, the
     /// evidence loss, or the WebTransport departure) with no backdating on any branch
     /// (whichever indication comes first sets the deadline; a later indication never moves
-    /// it). No-op when the idle window is 0 (D8).
+    /// it). A `Disconnected` runs the pre-0.6.8 idle clock, not this deadline. No-op when
+    /// the idle window is 0 (D8).
     ///
     /// Logs `idle-deadline-started` at most once per episode, carrying both `detected_at`
     /// and `last_evidence_at` as RFC 3339 UTC wall-clock timestamps.
@@ -578,7 +578,6 @@ impl Owned {
         // Keep `video_rr.last_rr` and `ever_reported` so a stale pre-takeover RR on the
         // same video transport cannot look like a fresh initial RR or downgrade a reporting
         // transport if the session later falls back in place.
-        self.video_rr.was_routed = false;
         self.video_rr.last_evidence_at = None;
         self.video_rr.last_rr_interval = None;
         self.video_rr.need_fresh_rr = false;
@@ -634,7 +633,6 @@ impl Owned {
         // while resetting the transport class for the new viewer.
         self.video_rr.ever_reported = false;
         self.video_rr.logged_rule = None;
-        self.video_rr.was_routed = false;
         self.video_rr.last_evidence_at = None;
         self.video_rr.last_rr_interval = None;
         self.video_rr.need_fresh_rr = false;
@@ -751,11 +749,12 @@ impl Owned {
         let selected_pair = stats.and_then(|s| s.selected_pair.as_ref());
         let configured_rtcp = stats.map_or(DEFAULT_RTCP_INTERVAL, |s| s.configured_rtcp_interval);
 
-        // Refinement (a) at the edge (#1781 R6 S1 / A2): a report read in the same poll as a
-        // failure edge, or in a read that began at or before the detection instant, must not
-        // satisfy `need_fresh_rr`. After a detection, the first readable stats snapshot whose
-        // read began strictly after detection becomes a new baseline without counting as an
-        // advance; only a subsequent advance past that baseline routes class (a) again.
+        // Refinement (a) at the edge (#1781 R6 S1 / A2, R7 A6): a report read in the same poll
+        // as a failure edge, or in a read that began at or before the detection instant, must
+        // not satisfy `need_fresh_rr`. After a detection, the first readable stats snapshot
+        // carrying a video receiver report whose read began strictly after detection becomes a
+        // new baseline without counting as an advance; only a subsequent advance past that
+        // baseline routes class (a) again.
         let polled_ice_failed = pending_at.is_none()
             && reading.ice == WebRTCICEConnectionState::Failed
             && !self.video_ice.failed;
@@ -855,6 +854,9 @@ impl Owned {
         let routed = if self.video_rr.ever_reported {
             // Class (a) — reporting transport: full RTCP RR evidence rule. `failed` and
             // the deadline clear ONLY on receipt evidence.
+            //
+            // Known limit (3): a class (a) peer that stops reporting while still receiving
+            // video is ended one detection window plus one idle window after its last report.
             self.log_evidence_rule(transport, EvidenceRule::Rr);
             let rr_fresh = rr_present && rr_within_window && !self.video_rr.need_fresh_rr;
             video_routed(
@@ -865,13 +867,16 @@ impl Owned {
                 rr_fresh,
             )
         } else {
-            // Class (b) — non-reporting transport (zero or one receiver report seen so far):
-            // pre-r4 ICE/DTLS/video_kept/sending test, requiring readable stats
-            // (`stats.is_some()`), ONLY while this transport's ICE has never failed
+            // Class (b) — non-reporting transport (zero, one, or only non-advancing receiver
+            // reports seen so far): pre-r4 ICE/DTLS/video_kept/sending test, requiring readable
+            // stats (`stats.is_some()`), ONLY while this transport's ICE has never failed
             // (`!self.video_ice.failed && pending_at.is_none()`). Once its ICE has failed,
             // it never leaves `failed` under class (b) — only a successor transport, a
             // WebTransport takeover (H9), adoption (H10), or a second receiver report
             // advancing on an earlier one (promoting it to class (a)) clears the deadline.
+            //
+            // Unreadable stats (`stats.is_none()`) mean not routed in either class, and this
+            // alone starts and clears no deadline (111 r19 D3, normative).
             //
             // The host cannot tell a rebuild's new transport from another viewer's takeover,
             // so a never-reporting successor transport that becomes the selected owner's
@@ -906,7 +911,6 @@ impl Owned {
                 // while with a positive idle window Item 2 ensures every failure edge arms a
                 // deadline before `routed` can be true).
                 self.video_ice.failed = false;
-                self.video_rr.was_routed = true;
             }
             if self.deadline.is_some() {
                 self.end_deadline(DeadlineClearCause::VideoReceived, now, selected_pair);
@@ -932,7 +936,6 @@ impl Owned {
         } else if !self.idle_disabled
             && self.deadline.is_none()
             && self.video_rr.ever_reported
-            && self.video_rr.was_routed
             && ice_is_connected(reading.ice)
             && reading.sending
             && reading.video_kept
@@ -2159,5 +2162,363 @@ mod tests {
             t_fail2,
         );
         assert!(out2.log_ice_failed);
+    }
+
+    /// #1781 R7 A6: after detection, a readable stats snapshot carrying no
+    /// `remote-inbound-rtp` video entry (`rr == None`) must leave `rebaseline_after` set,
+    /// so a later read showing a report received before detection becomes the post-detection
+    /// baseline without routing class (a) or clearing `failed` / the deadline. A later report
+    /// received after detection (advancing past that baseline) then routes class (a) and
+    /// clears both.
+    #[test]
+    fn r7_a6_rr_less_read_after_detection_keeps_rebaseline_so_pre_detection_rr_cannot_route() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        let reading_at = |ice: WebRTCICEConnectionState,
+                          routed_local: bool,
+                          packets: Option<u64>,
+                          started_at: Instant| VideoReading {
+            ice,
+            connected: routed_local,
+            video_kept: routed_local,
+            sending: routed_local,
+            stats: Some(VideoStatsReading {
+                rr: packets.map(|p| VideoRrSample {
+                    video_ssrc: 0x1111_2222,
+                    remote_ssrc: 0x3333_4444,
+                    packets_received: Some(p),
+                    ext_highest_seq: None,
+                    rr_timestamp: None,
+                }),
+                selected_pair: Some(sample_pair()),
+                configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                read_started_at: Some(started_at),
+            }),
+        };
+
+        // Reports every 1 s up to t=9 s (last read: 600 packets).
+        for secs in 0..=9u64 {
+            let now = t0 + Duration::from_secs(secs);
+            own.observe_video_poll(
+                1,
+                &reading_at(
+                    WebRTCICEConnectionState::Completed,
+                    true,
+                    Some((secs + 1) * 60),
+                    now,
+                ),
+                now,
+            );
+        }
+        assert!(own.video_rr.ever_reported, "precondition: class (a)");
+        assert_eq!(own.deadline, None);
+
+        // Detection at 10.0 s (a report of 660 packets arrived at 9.6 s before detection,
+        // not yet read). Cached pre-edge read lands at 10.1 s.
+        let t_edge = t0 + Duration::from_secs(10);
+        let t_poll = t0 + Duration::from_millis(10_100);
+        assert!(own.record_ice_failed(PcId::Video, 1, t_edge));
+        let out = own.observe_video_poll(
+            1,
+            &reading_at(
+                WebRTCICEConnectionState::Failed,
+                false,
+                Some(600),
+                t0 + Duration::from_secs(9),
+            ),
+            t_poll,
+        );
+        assert!(out.log_ice_failed);
+        assert_eq!(own.deadline, Some(t_edge));
+        assert!(own.video_ice.failed);
+
+        // First read after detection (11.0 s) has no `remote-inbound-rtp` video entry:
+        // must leave `rebaseline_after` set.
+        let t_no_rr = t0 + Duration::from_secs(11);
+        own.observe_video_poll(
+            1,
+            &reading_at(WebRTCICEConnectionState::Completed, true, None, t_no_rr),
+            t_no_rr,
+        );
+        assert_eq!(own.deadline, Some(t_edge));
+        assert!(own.video_ice.failed);
+
+        // Next read (12.0 s) shows the report received before detection (660): must become
+        // the post-detection baseline without routing class (a) or clearing `failed`/deadline.
+        let t_pre_det_rr = t0 + Duration::from_secs(12);
+        own.observe_video_poll(
+            1,
+            &reading_at(
+                WebRTCICEConnectionState::Completed,
+                true,
+                Some(660),
+                t_pre_det_rr,
+            ),
+            t_pre_det_rr,
+        );
+        assert_eq!(
+            own.deadline,
+            Some(t_edge),
+            "pre-detection report after an rr-less read must not clear the deadline"
+        );
+        assert!(
+            own.video_ice.failed,
+            "pre-detection report after an rr-less read must not clear failed"
+        );
+
+        // Later report received after detection (13.0 s, 720 > 660) advances past the
+        // post-detection baseline -> routes class (a) and clears both `failed` and deadline.
+        let t_post_det_rr = t0 + Duration::from_secs(13);
+        own.observe_video_poll(
+            1,
+            &reading_at(
+                WebRTCICEConnectionState::Completed,
+                true,
+                Some(720),
+                t_post_det_rr,
+            ),
+            t_post_det_rr,
+        );
+        assert_eq!(
+            own.deadline, None,
+            "post-detection advancing report must clear the deadline"
+        );
+        assert!(
+            !own.video_ice.failed,
+            "post-detection advancing report must clear failed"
+        );
+    }
+
+    /// #1781 R7 A7: a transport promoted to class (a) on a tick where ICE is not connected
+    /// (`Disconnected`), staying `Disconnected` (never `Failed`) for longer than the
+    /// detection window, then returning to `Connected` with a silent peer while the host
+    /// sends video, must arm D1's `media_evidence_lost` deadline on reconnect (measured
+    /// from detection, per D1).
+    #[test]
+    fn r7_a7_promoted_while_disconnected_arms_m2_on_reconnect_after_window() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        // Report #1 at t=0 s with ICE Connected (stays class (b); baseline 60).
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(60)),
+            t0,
+        );
+        assert!(!own.video_rr.ever_reported);
+        assert_eq!(own.deadline, None);
+
+        // Report #2 (promoting report) at t=1 s while ICE is Disconnected (not routed).
+        let t_promote = t0 + Duration::from_secs(1);
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Disconnected, false, Some(120)),
+            t_promote,
+        );
+        assert!(
+            own.video_rr.ever_reported,
+            "second advancing report must promote to class (a) even while Disconnected"
+        );
+        assert_eq!(own.deadline, None);
+
+        // ICE stays Disconnected (never Failed) for longer than the 30 s detection window
+        // (up to t=44 s) with a silent peer -> no deadline arms while Disconnected.
+        for secs in 2..=44u64 {
+            let now = t0 + Duration::from_secs(secs);
+            let out = own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Disconnected, false, Some(120)),
+                now,
+            );
+            assert!(!out.log_ice_failed);
+            assert!(!out.log_media_evidence_lost);
+            assert_eq!(
+                own.deadline, None,
+                "Disconnected alone must not arm deadline at +{secs}s"
+            );
+        }
+
+        // At t=45 s ICE returns to Connected with a silent peer while the host sends video:
+        // the detection window (30 s from t=1 s) has passed, so D1's evidence-loss branch
+        // arms at detection (t=45 s).
+        let t_reconnect = t0 + Duration::from_secs(45);
+        let out = own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(120)),
+            t_reconnect,
+        );
+        assert!(
+            out.log_media_evidence_lost,
+            "reconnect after expired evidence window must log transport-video-evidence-lost"
+        );
+        assert_eq!(
+            own.deadline,
+            Some(t_reconnect),
+            "D1 evidence-loss deadline must arm at detection (t_reconnect)"
+        );
+        assert_eq!(
+            own.deadline_cause,
+            Some(DeadlineStartCause::MediaEvidenceLost)
+        );
+        assert_eq!(own.lost_since, Some(t_reconnect));
+    }
+
+    /// #1781 R7 Item 4(i) (111 r19 D1/D3 normative): a routed class (a) transport whose
+    /// stats become unreadable (`stats == None`) for longer than the detection window while
+    /// ICE stays connected and the host sends video arms a `media_evidence_lost` deadline
+    /// when the window passes, measured from the last evidence.
+    #[test]
+    fn r7_d1_class_a_unreadable_stats_arms_media_evidence_lost_after_window() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        // Establish routed class (a) transport via two advancing RRs (last evidence at t0+1s).
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(60)),
+            t0,
+        );
+        let t_last_evidence = t0 + Duration::from_secs(1);
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(120)),
+            t_last_evidence,
+        );
+        assert!(own.video_rr.ever_reported);
+        assert_eq!(own.deadline, None);
+
+        let unreadable = VideoReading {
+            ice: WebRTCICEConnectionState::Connected,
+            connected: true,
+            video_kept: true,
+            sending: true,
+            stats: None,
+        };
+
+        let floor_secs = VIDEO_RR_EVIDENCE_FLOOR.as_secs();
+        // Up to and including `t_last_evidence + floor`, the window has not yet passed.
+        for delta in 1..=floor_secs {
+            let now = t_last_evidence + Duration::from_secs(delta);
+            let out = own.observe_video_poll(1, &unreadable, now);
+            assert!(!out.log_media_evidence_lost);
+            assert_eq!(
+                own.deadline, None,
+                "window measured from last evidence has not passed at +{delta}s"
+            );
+        }
+
+        // First tick strictly past `t_last_evidence + floor`: arms `media_evidence_lost`
+        // at detection (`t_detect`).
+        let t_detect = t_last_evidence + Duration::from_secs(floor_secs + 1);
+        let lines = crate::test_log::logged(|| {
+            let out = own.observe_video_poll(1, &unreadable, t_detect);
+            assert!(
+                out.log_media_evidence_lost,
+                "unreadable stats past detection window must emit transport-video-evidence-lost"
+            );
+        });
+        assert_eq!(
+            own.deadline,
+            Some(t_detect),
+            "media_evidence_lost deadline must arm at detection when the window passes"
+        );
+        assert_eq!(
+            own.deadline_cause,
+            Some(DeadlineStartCause::MediaEvidenceLost)
+        );
+        assert_eq!(own.lost_since, Some(t_detect));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost")),
+            "expected idle-deadline-started with cause=media_evidence_lost: {lines:?}"
+        );
+    }
+
+    /// #1781 R7 Item 4(ii) (111 r19 D3 normative): a class (b) transport (never promoted)
+    /// with unreadable stats (`stats == None`) for 10 simulated minutes while ICE is
+    /// connected and the host sends video arms no deadline, and clears no running deadline.
+    #[test]
+    fn r7_d3_class_b_unreadable_stats_10_min_arms_no_deadline_and_clears_none() {
+        let unreadable = VideoReading {
+            ice: WebRTCICEConnectionState::Connected,
+            connected: true,
+            video_kept: true,
+            sending: true,
+            stats: None,
+        };
+
+        // Part 1: no deadline running -> 10 simulated minutes of unreadable stats arms none.
+        let t0 = Instant::now();
+        let mut own_fresh = Owned::default();
+        own_fresh.set_video_transport(1);
+        assert!(own_fresh.webrtc_applied(1, 0));
+        let lines_fresh = crate::test_log::logged(|| {
+            for secs in 0..=600u64 {
+                let now = t0 + Duration::from_secs(secs);
+                let out = own_fresh.observe_video_poll(1, &unreadable, now);
+                assert!(!out.log_ice_failed);
+                assert!(!out.log_media_evidence_lost);
+                assert_eq!(
+                    own_fresh.deadline, None,
+                    "class (b) with unreadable stats must never arm a deadline (at +{secs}s)"
+                );
+            }
+        });
+        assert!(!own_fresh.video_rr.ever_reported);
+        assert!(
+            !lines_fresh
+                .iter()
+                .any(|l| l.contains("idle-deadline-started")),
+            "zero idle-deadline-started expected: {lines_fresh:?}"
+        );
+
+        // Part 2: a deadline is already running (inherited by a never-promoted class (b)
+        // successor transport whose own ICE never failed) -> 10 simulated minutes of
+        // unreadable stats clears no deadline (nor moves it).
+        let t_fail = Instant::now();
+        let mut own_armed = Owned::default();
+        own_armed.set_video_transport(1);
+        assert!(own_armed.webrtc_applied(1, 0));
+        own_armed.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Failed, false, None),
+            t_fail,
+        );
+        assert_eq!(own_armed.deadline, Some(t_fail));
+
+        // Rebuild onto fresh class (b) successor transport 2 (its own ICE never failed).
+        own_armed.retire_video_transport(1);
+        own_armed.set_video_transport(2);
+        own_armed.new_transport();
+        assert!(own_armed.webrtc_applied(2, 0));
+
+        let lines_armed = crate::test_log::logged(|| {
+            for secs in 1..=600u64 {
+                let now = t_fail + Duration::from_secs(secs);
+                let out = own_armed.observe_video_poll(2, &unreadable, now);
+                assert!(!out.log_ice_failed);
+                assert!(!out.log_media_evidence_lost);
+                assert_eq!(
+                    own_armed.deadline,
+                    Some(t_fail),
+                    "class (b) with unreadable stats must not clear or move a running deadline (at +{secs}s)"
+                );
+            }
+        });
+        assert!(!own_armed.video_rr.ever_reported);
+        assert!(
+            !lines_armed
+                .iter()
+                .any(|l| l.contains("idle-deadline-cleared")),
+            "zero idle-deadline-cleared expected: {lines_armed:?}"
+        );
     }
 }

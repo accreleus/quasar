@@ -7841,11 +7841,26 @@ mod tests {
             own.deadline.is_some(),
             "on a reporting transport, ICE + DTLS + sending without RR is no recovery"
         );
+        // First reading carrying an RR after the failure establishes the post-failure
+        // baseline without clearing the deadline (#1781 R7 A6: prior rr-less polls keep
+        // `rebaseline_after` set).
         assert!(
             !own.observe_video_poll(
                 1,
                 &poll(Ice::Connected, true, Some(10)),
                 t0 + Duration::from_secs(6)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            own.deadline.is_some(),
+            "first RR after failure is the post-failure baseline and does not clear yet"
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, Some(12)),
+                t0 + Duration::from_secs(7)
             )
             .log_ice_failed
         );
@@ -7856,8 +7871,8 @@ mod tests {
         assert!(
             own.observe_video_poll(
                 1,
-                &poll(Ice::Failed, false, Some(10)),
-                t0 + Duration::from_secs(7)
+                &poll(Ice::Failed, false, Some(12)),
+                t0 + Duration::from_secs(8)
             )
             .log_ice_failed,
             "a new failure"
