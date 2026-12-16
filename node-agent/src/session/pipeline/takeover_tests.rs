@@ -3451,6 +3451,57 @@ fn an_inactive_video_answer_leaves_owner_and_webtransport_untouched() {
     assert_refused_video_answer_leaves_owner_and_webtransport_untouched("inactive", video_inactive);
 }
 
+/// #1781 (amendment 111 H13, "the first answer that does not refuse"): a refused answer
+/// does not use up the selection, so the same peer's later accepting answer on the same
+/// transport selects the owner and takes the session from the WebTransport client.
+#[test]
+fn the_same_peers_accepting_answer_after_a_refused_one_selects_the_owner() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("port0", video_at_port_zero as fn(&str) -> String),
+        ("inactive", video_inactive),
+    ] {
+        let (mut host, media, _wt) = start_webtransport(&format!("refused-then-accepted-{tag}"));
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        let mut peer = Peer::new();
+        let answer = capture_video_answer(&mut host, &mut peer);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        assert!(
+            matches!(host.transports.owner(), Owner::Wt { left: false, .. }),
+            "{tag}: the refused answer must leave the WT owner"
+        );
+        let transport = host.transports.video.id;
+
+        // The same peer asks again and answers the new offer without refusing video.
+        let peer = attach_as(&mut host, peer);
+        assert!(streaming(&peer), "{tag}");
+        assert_eq!(
+            host.replaced,
+            [],
+            "{tag}: the same peer must keep its transport"
+        );
+        assert_eq!(
+            host.transports.video.id, transport,
+            "{tag}: the same transport answers"
+        );
+        assert_eq!(
+            host.transports.owner(),
+            Owner::WebRtc(transport),
+            "{tag}: the accepting answer after a refused one must select the owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            Some(&crate::webtransport::Gone::TakenOver),
+            "{tag}: the accepting answer must take the session from the WT client"
+        );
+    }
+}
+
 /// Amendments 42 and 43 together: a peer-less answer on a transport that replaced another
 /// and has a peer is dropped without a word, not reported as an abandoned takeover.
 #[test]
