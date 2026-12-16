@@ -48,16 +48,27 @@ type ApprovalFact struct {
 	ID   string `json:"id"`
 }
 
+// ApprovalReviewWarning is advisory server output on an approval preview
+// (control-api.md amendment 114). It is derived per read and never alters
+// candidate availability, digests, prerequisites, or review identity.
+type ApprovalReviewWarning struct {
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	GPUIndex    *int   `json:"gpu_index,omitempty"`
+	Recommended string `json:"recommended,omitempty"`
+}
+
 type ApprovalPreview struct {
-	Available               bool           `json:"available"`
-	Revision                string         `json:"revision"`
-	ContentSHA256           string         `json:"content_sha256"`
-	Resolved                map[string]any `json:"resolved"`
-	PrerequisitesSHA256     string         `json:"prerequisites_sha256"`
-	Prerequisites           []ApprovalFact `json:"prerequisites"`
-	ApprovalBootIncarnation string         `json:"approval_boot_incarnation"`
-	ApprovalReviewID        string         `json:"approval_review_id"`
-	Remedy                  *string        `json:"remedy"`
+	Available               bool                    `json:"available"`
+	Revision                string                  `json:"revision"`
+	ContentSHA256           string                  `json:"content_sha256"`
+	Resolved                map[string]any          `json:"resolved"`
+	PrerequisitesSHA256     string                  `json:"prerequisites_sha256"`
+	Prerequisites           []ApprovalFact          `json:"prerequisites"`
+	ApprovalBootIncarnation string                  `json:"approval_boot_incarnation"`
+	ApprovalReviewID        string                  `json:"approval_review_id"`
+	Remedy                  *string                 `json:"remedy"`
+	Warnings                []ApprovalReviewWarning `json:"warnings,omitempty"`
 }
 
 type ApprovalReview struct {
@@ -315,6 +326,13 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	}
 	preview.ContentSHA256 = calculated
 	preview.Available = true
+	if group == "hardware" {
+		warnings, err := hardwareReviewWarnings(ctx, db, hostID, settings, preview.Resolved)
+		if err != nil {
+			return nil, err
+		}
+		preview.Warnings = warnings
+	}
 	return preview, nil
 }
 

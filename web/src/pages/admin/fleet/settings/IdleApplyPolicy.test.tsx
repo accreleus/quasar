@@ -202,4 +202,84 @@ describe("idle apply policy", () => {
     finishOldRead(view());
     await waitFor(() => expect(screen.getByText(/Approval: waiting/)).toBeTruthy());
   });
+
+  it("renders review warnings beside approve with the GPU name and index, and keeps approve enabled", async () => {
+    const warnedPreview = {
+      ...preview,
+      resolved: { encoder: "vulkan", render_node: "/dev/dri/by-path/pci-0000:01:00.0-render" },
+      warnings: [{
+        code: "vulkan_encode_excluded",
+        message: "GPU 0 will be used for Vulkan encode, and its driver excludes Vulkan encode. Use nvenc or Automatic instead.",
+        gpu_index: 0,
+        recommended: "nvenc" as const,
+      }],
+    };
+    const warnedView = {
+      ...view(),
+      choices: { encoder: { source: "explicit", value: "vulkan" } },
+      groups: { hardware: { ...view().groups.hardware, approval_preview: warnedPreview } },
+    };
+    vi.mocked(api.getHostPolicy).mockResolvedValue(warnedView as never);
+    vi.mocked(api.approveHostIdleApply).mockResolvedValue(waiting as never);
+    const gpus = [{ gpu_index: 0, vendor: "nvidia", model: "NVIDIA GeForce RTX 5090" }];
+    render(<IdleApplyPolicy hostId="host-1" gpus={gpus as never} />);
+
+    const label = await screen.findByText(/GPU 0 \(GeForce RTX 5090\)/);
+    const notice = label.closest(".note.warn");
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain("Use nvenc or Automatic instead.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Review this configuration" }));
+    const approve = screen.getByRole("button", { name: "Approve idle apply" }) as HTMLButtonElement;
+    expect(approve.disabled).toBe(false);
+    fireEvent.click(approve);
+    await waitFor(() => expect(api.approveHostIdleApply).toHaveBeenCalledWith(
+      "admin-token", "host-1", "hardware", warnedPreview, expect.any(String),
+    ));
+  });
+
+  it("renders no warning notice when warnings are absent or empty", async () => {
+    const { container, unmount } = render(<IdleApplyPolicy hostId="host-1" />);
+    expect(await screen.findByText(/Approval never ends a running session/)).toBeTruthy();
+    expect(container.querySelector(".note.warn")).toBeNull();
+    unmount();
+
+    const emptyWarningsView = {
+      ...view(),
+      groups: { hardware: { ...view().groups.hardware, approval_preview: { ...preview, warnings: [] } } },
+    };
+    vi.mocked(api.getHostPolicy).mockResolvedValue(emptyWarningsView as never);
+    const { container: container2 } = render(<IdleApplyPolicy hostId="host-1" />);
+    expect(await screen.findByText(/Approval never ends a running session/)).toBeTruthy();
+    expect(container2.querySelector(".note.warn")).toBeNull();
+  });
+
+  it("renders only message for an unknown warning code and does not stale review when warnings change", async () => {
+    const unknownWarningView = {
+      ...view(),
+      groups: {
+        hardware: {
+          ...view().groups.hardware,
+          approval_preview: {
+            ...preview,
+            warnings: [{ code: "future_notice", message: "Future server advice.", gpu_index: 0, extra: "ignored" }],
+          },
+        },
+      },
+    };
+    vi.mocked(api.getHostPolicy)
+      .mockResolvedValueOnce(view() as never)
+      .mockResolvedValueOnce(unknownWarningView as never);
+    render(<IdleApplyPolicy hostId="host-1" gpus={[{ gpu_index: 0, vendor: "nvidia", model: "RTX 5090" }] as never} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Review this configuration" }));
+    expect((screen.getByRole("button", { name: "Approve idle apply" }) as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+    const notice = await screen.findByText("Future server advice.");
+    expect(notice.className).toContain("note warn");
+    expect(notice.textContent).toBe("Future server advice.");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((screen.getByRole("button", { name: "Approve idle apply" }) as HTMLButtonElement).disabled).toBe(false);
+  });
 });
