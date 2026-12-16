@@ -4482,6 +4482,15 @@ mod tests {
         }
     }
 
+    // #1805: the band's edges are exact. Both are inclusive; one past either edge re-centres to 1.4 x cpb.
+    #[test]
+    fn nvenc_vbv_band_edges_are_exact() {
+        assert_eq!(nvenc_vbv_for_retarget(166, 166), None);
+        assert_eq!(nvenc_vbv_for_retarget(332, 166), None);
+        assert_eq!(nvenc_vbv_for_retarget(165, 166), Some(232));
+        assert_eq!(nvenc_vbv_for_retarget(333, 166), Some(232));
+    }
+
     // #1805: with `QUASAR_NVENC_SOFT_RETARGET` on, NVENC ABR retargets within `[cpb, 2 * cpb]`
     // write `bitrate` only and never touch `vbv-buffer-size` (so nvcodec takes
     // `RECONFIGURE_BITRATE` instead of `RECONFIGURE_FULL` + IDR).
