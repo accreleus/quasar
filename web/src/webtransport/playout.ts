@@ -1,28 +1,45 @@
 // The display cushion for WebTransport video: decoded frames are shown at their capture time plus
-// the fastest path delay of the last 1.5 s plus a cushion that follows measured arrival jitter, instead of the
-// moment the decoder returns them. On a clean link the cushion is 0 and a frame is shown on
+// the fastest path delay of the last 1.5 s plus a cushion sized from the rolling p98 of transit
+// excess, dequeued on requestAnimationFrame so presents align to vsync and the cushion tracks the
+// real excess rather than a mean. On a clean link the cushion is 0 and a frame is shown on
 // arrival, as before. Not used by PyroWave, whose stage presents its own textures.
+
+import { percentile } from "../lib/stats";
 
 /** The cushion is this many frame intervals at most: 3 absorbs a late frame or two without
  *  adding the latency a viewer would notice before the stream stutters. */
 const MAX_CUSHION_FRAMES = 3;
 /** ... and never more than this, whatever the frame rate: 3 intervals at 30 fps is 100 ms. */
 const MAX_CUSHION_MS = 50;
-/** Cushion = GAIN × jitter − DEADBAND: the smoothed jitter is a mean, a late frame is a few times it. */
-const JITTER_GAIN = 3;
-/** The first 2 ms of that are ignored, so a clean link stays at 0 (capture-to-present unchanged). */
+/** Transit-excess p98 at or below this stays 0, so a clean link pays no cushion (capture-to-present unchanged). */
 const DEADBAND_MS = 2;
 /** The cushion grows at once and shrinks this much per frame (about 6 ms/s at 120 fps). */
 const SHRINK_MS_PER_FRAME = 0.05;
-/** Frames waiting at once; a decoder holds few output frames, so more are dropped oldest first. */
+/** Frames waiting at once; a decoder holds few output frames, so more are dropped oldest first.
+ *  Also bounds queued frames while a hidden tab pauses requestAnimationFrame. */
 const MAX_QUEUED = 6;
 /** The fastest path delay is the minimum over this window, so a delay that rises and stays up
  *  (bufferbloat, a route change) becomes the new base within it, and clock drift cannot pin it low. */
 const BASE_WINDOW_MS = 1500;
+/** Rolling window for the transit-excess p98 (2× BASE_WINDOW_MS: 180 frames at 60 fps, 360 at
+ *  120 fps), wide enough for a stable 98th percentile (~3–7 tail samples) yet short enough to
+ *  release the cushion within a few seconds once jitter clears. */
+const EXCESS_WINDOW_MS = 3000;
+/** Hard cap on kept excess samples so a burst at one timestamp stays bounded in memory. */
+const MAX_EXCESS_SAMPLES = 600;
+/** Percentile of transit excess that sizes the cushion: leaves at most ~2 % of frames late. */
+const EXCESS_PERCENTILE = 98;
 /** A frame due within this is shown now: a timer cannot land closer, and would only add its own jitter. */
 const TIMER_SLACK_MS = 1;
-/** RFC 3550 jitter smoothing. */
+/** RFC 3550 jitter smoothing (kept for arrivalJitterMs telemetry). */
 const JITTER_SMOOTHING = 16;
+
+const defaultRequestFrame = (fn: () => void): unknown =>
+  typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => fn()) : setTimeout(fn, 16);
+const defaultCancelFrame = (id: unknown): void => {
+  if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id as number);
+  else clearTimeout(id as ReturnType<typeof setTimeout>);
+};
 
 export interface PlayoutOptions {
   /** Shows the frame (and closes it). */
@@ -30,6 +47,10 @@ export interface PlayoutOptions {
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (id: unknown) => void;
+  /** Schedules a vsync-aligned dequeue when a cushion is in force; defaults to `requestAnimationFrame`. */
+  requestFrame?: (fn: () => void) => unknown;
+  /** Cancels a pending frame from `requestFrame`; defaults to `cancelAnimationFrame`. */
+  cancelFrame?: (id: unknown) => void;
 }
 
 interface Queued {
@@ -44,14 +65,21 @@ export class Playout {
   private cushionMs = 0;
   /** Offsets (arrival − capture) over the base window, ascending: the head is the minimum. */
   private offsets: { atMs: number; offsetMs: number }[] = [];
+  /** Transit excess (offset − fastest path offset) over the excess window, for the rolling p98. */
+  private excess: { atMs: number; excessMs: number }[] = [];
   private measured = false;
   private last: { arrivalMs: number; captureMs: number } | null = null;
   private timer: unknown = null;
+  private frame: unknown = null;
   private maxCushionMs = MAX_CUSHION_MS;
   private readonly now: () => number;
+  private readonly requestFrame: (fn: () => void) => unknown;
+  private readonly cancelFrame: (id: unknown) => void;
 
   constructor(private readonly opts: PlayoutOptions) {
     this.now = opts.now ?? (() => performance.now());
+    this.requestFrame = opts.requestFrame ?? defaultRequestFrame;
+    this.cancelFrame = opts.cancelFrame ?? defaultCancelFrame;
   }
 
   /** The stream's frame rate, for the cushion's bound; unknown (0) keeps the absolute bound. */
@@ -76,17 +104,22 @@ export class Playout {
     const arrival = this.now();
     const captureMs = captureUs / 1000;
     this.update(arrival, captureMs);
-    // No cushion, nothing waiting: shown on arrival, with no timer in the path (a clean link).
+    // No cushion, nothing waiting: shown on arrival, with no timer or rAF in the path (a clean link).
     if (this.cushionMs === 0 && this.queue.length === 0) return this.opts.show(frame, captureUs);
     this.queue.push({ frame, captureUs, dueMs: captureMs + this.offsets[0].offsetMs + this.cushionMs });
     while (this.queue.length > MAX_QUEUED) this.queue.shift()?.frame.close();
-    this.pump();
+    if (this.cushionMs > 0) {
+      this.scheduleFrame();
+    } else {
+      this.pump();
+    }
   }
 
   /** Drops what is waiting and forgets the path: after a reconnect, a hidden tab or a new configuration. */
   reset(): void {
     this.clear();
     this.offsets = [];
+    this.excess = [];
     this.measured = false;
     this.last = null;
     this.jitterMs = 0;
@@ -100,6 +133,8 @@ export class Playout {
   private clear(): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
+    if (this.frame !== null) this.cancelFrame(this.frame);
+    this.frame = null;
     for (const q of this.queue) q.frame.close();
     this.queue = [];
   }
@@ -115,14 +150,36 @@ export class Playout {
       this.jitterMs += (Math.abs(d) - this.jitterMs) / JITTER_SMOOTHING;
     }
     this.last = { arrivalMs: arrival, captureMs };
-    const target = Math.min(this.maxCushionMs, Math.max(0, JITTER_GAIN * this.jitterMs - DEADBAND_MS));
+    const excessMs = offset - this.offsets[0].offsetMs;
+    this.excess.push({ atMs: arrival, excessMs });
+    while (this.excess.length > MAX_EXCESS_SAMPLES || this.excess[0].atMs < arrival - EXCESS_WINDOW_MS) {
+      this.excess.shift();
+    }
+    const p98 = percentile(this.excess.map((e) => e.excessMs), EXCESS_PERCENTILE) ?? 0;
+    const target = p98 <= DEADBAND_MS ? 0 : Math.min(this.maxCushionMs, p98);
     this.cushionMs = target > this.cushionMs ? target : Math.max(target, this.cushionMs - SHRINK_MS_PER_FRAME);
+  }
+
+  private scheduleFrame(): void {
+    if (this.frame !== null) return;
+    if (this.timer !== null) {
+      (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
+      this.timer = null;
+    }
+    this.frame = this.requestFrame(() => {
+      this.frame = null;
+      this.pump();
+    });
   }
 
   /** Shows the newest frame that is due (older due ones were superseded), then waits for the next. */
   private pump(): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
+    if (this.frame !== null) {
+      this.cancelFrame(this.frame);
+      this.frame = null;
+    }
     const now = this.now() + TIMER_SLACK_MS;
     let newest = -1;
     for (let i = 0; i < this.queue.length; i++) if (this.queue[i].dueMs <= now) newest = i;
@@ -133,8 +190,12 @@ export class Playout {
       this.opts.show(shown.frame, shown.captureUs);
     }
     if (this.queue.length > 0) {
-      const wait = Math.max(0, this.queue[0].dueMs - now);
-      this.timer = (this.opts.setTimer ?? setTimeout)(() => this.pump(), wait);
+      if (this.cushionMs > 0) {
+        this.scheduleFrame();
+      } else {
+        const wait = Math.max(0, this.queue[0].dueMs - now);
+        this.timer = (this.opts.setTimer ?? setTimeout)(() => this.pump(), wait);
+      }
     }
   }
 }

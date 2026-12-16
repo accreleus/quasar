@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { median } from "../lib/stats";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
 import { Playout } from "./playout";
 
 const FRAME_MS = 1000 / 120;
+const FRAME_60_MS = 1000 / 60;
 
 /** A fake frame; `closes` counts the playout giving it up without showing it, `shows` its being shown. */
 type FakeFrame = VideoFrame & { closed: boolean; closes: number; shows: number; shownAt: number };
@@ -14,63 +16,101 @@ const fakeFrame = (): FakeFrame => {
 const exactlyOnce = (frames: FakeFrame[]) =>
   expect(frames.filter((f) => f.shows + f.closes !== 1 || f.shows > 1 || f.closes > 1)).toHaveLength(0);
 
+interface RunOptions {
+  /** Display refresh period in ms (defaults to 1000 / fps). */
+  rafPeriodMs?: number;
+  /** Origin of the display vsync grid in ms (defaults to the first frame's arrival). */
+  rafOriginMs?: number;
+}
+
 /**
  * Runs a stream through a Playout on a fake clock. `arrivals` are (wall ms, capture ms) pairs in
- * arrival order; returns when each frame was shown. Timers fire in order between arrivals.
+ * arrival order; returns when each frame was shown. Timers and display rAF ticks fire in order
+ * between arrivals.
  */
-function run(arrivals: [number, number][], fps = 120) {
+function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   let clock = 0;
-  const timers: { at: number; fn: () => void; id: number }[] = [];
+  const rafPeriod = opts.rafPeriodMs ?? (fps > 0 ? 1000 / fps : 1000 / 60);
+  const rafOrigin = opts.rafOriginMs ?? arrivals[0]?.[0] ?? 0;
+  const events: { at: number; fn: () => void; id: number; kind: "timer" | "raf"; tick?: number }[] = [];
   let nextId = 1;
+  let timerCalls = 0;
+  let rafCalls = 0;
+  let currentRafTick: number | null = null;
   const shown: number[] = [];
+  const shownInRaf: boolean[] = [];
+  const shownTick: (number | null)[] = [];
   const frames: FakeFrame[] = [];
   const p = new Playout({
     show: (f) => {
       (f as FakeFrame).shows++;
       (f as FakeFrame).shownAt = clock;
       shown.push(clock);
+      shownInRaf.push(currentRafTick !== null);
+      shownTick.push(currentRafTick);
     },
     now: () => clock,
     setTimer: (fn, ms) => {
+      timerCalls++;
       const id = nextId++;
-      timers.push({ at: clock + ms, fn, id });
+      events.push({ at: clock + ms, fn, id, kind: "timer" });
       return id;
     },
     clearTimer: (id) => {
-      const i = timers.findIndex((t) => t.id === id);
-      if (i >= 0) timers.splice(i, 1);
+      const i = events.findIndex((t) => t.id === id && t.kind === "timer");
+      if (i >= 0) events.splice(i, 1);
+    },
+    requestFrame: (fn) => {
+      rafCalls++;
+      const id = nextId++;
+      // Next vsync strictly after `clock` (with 1e-9 epsilon so a tick at `k * period` advances to `k + 1`).
+      const k = Math.floor((clock - rafOrigin) / rafPeriod + 1e-9) + 1;
+      events.push({ at: rafOrigin + k * rafPeriod, fn, id, kind: "raf", tick: k });
+      return id;
+    },
+    cancelFrame: (id) => {
+      const i = events.findIndex((t) => t.id === id && t.kind === "raf");
+      if (i >= 0) events.splice(i, 1);
     },
   });
   p.setFps(fps);
   const fire = (until: number) => {
     for (;;) {
-      timers.sort((a, b) => a.at - b.at);
-      const t = timers[0];
+      events.sort((a, b) => a.at - b.at);
+      const t = events[0];
       if (!t || t.at > until) return;
-      timers.shift();
+      events.shift();
       clock = Math.max(clock, t.at);
-      t.fn();
+      currentRafTick = t.kind === "raf" ? (t.tick ?? null) : null;
+      try {
+        t.fn();
+      } finally {
+        currentRafTick = null;
+      }
     }
   };
   let maxCushion = 0;
+  const cushions: number[] = [];
   for (const [at, captureMs] of arrivals) {
     fire(at);
     clock = at;
     const f = fakeFrame();
     frames.push(f);
     p.push(f, captureMs * 1000);
-    maxCushion = Math.max(maxCushion, p.cushion());
+    const c = p.cushion();
+    cushions.push(c);
+    maxCushion = Math.max(maxCushion, c);
   }
   fire(Infinity);
-  return { shown, frames, p, maxCushion, endClock: () => clock };
+  return { shown, shownInRaf, shownTick, frames, p, maxCushion, cushions, timerCalls, rafCalls, endClock: () => clock };
 }
 
-/** Frames captured every 1/120 s, arriving after a transit time from `transit(i)`, in capture order. */
-function stream(n: number, transit: (i: number) => number, from = 0): [number, number][] {
+/** Frames captured every `frameMs`, arriving after a transit time from `transit(i)`, in capture order. */
+function stream(n: number, transit: (i: number) => number, from = 0, frameMs = FRAME_MS): [number, number][] {
   const out: [number, number][] = [];
   let lastArrival = 0;
   for (let i = 0; i < n; i++) {
-    const capture = 1_000_000 + (from + i) * FRAME_MS;
+    const capture = 1_000_000 + (from + i) * frameMs;
     const arrival = Math.max(lastArrival, capture + transit(from + i));
     out.push([arrival, capture]);
     lastArrival = arrival;
@@ -84,6 +124,43 @@ const noise = (i: number) => {
   return x - Math.floor(x);
 };
 
+/** Deterministic standard normal sample via Box-Muller from `noise`. */
+const normal = (i: number) => {
+  const u1 = Math.max(1e-7, noise(i * 2 + 1));
+  const u2 = noise(i * 2 + 2);
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+};
+
+/**
+ * Synthetic RTT 50 ms + 10 ms jitter (60 fps): correlated normal transit around 50 ms (σ = 5 ms,
+ * ±2σ = ±10 ms, ρ = 0.45), matching the lab shape where RFC 3550 (3 × jitter − 2) yields ~12 ms
+ * and leaves ~43–50 % of frames arriving after their due time.
+ */
+function rtt50J10Stream(n: number): [number, number][] {
+  const transits: number[] = [];
+  const rho = 0.45;
+  const sigma = 5;
+  const scale = Math.sqrt(1 - rho * rho);
+  let state = 0;
+  for (let i = 0; i < n; i++) {
+    state = rho * state + scale * normal(i + 17);
+    transits.push(Math.max(25, 50 + sigma * state));
+  }
+  return stream(n, (i) => transits[i], 0, FRAME_60_MS);
+}
+
+/** Computes each frame's transit excess against the 1.5 s rolling minimum, matching playout.ts. */
+function transitExcesses(arrivals: [number, number][]): number[] {
+  const offsets: { atMs: number; offsetMs: number }[] = [];
+  return arrivals.map(([at, captureMs]) => {
+    const offset = at - captureMs;
+    while (offsets.length > 0 && offsets[offsets.length - 1].offsetMs >= offset) offsets.pop();
+    offsets.push({ atMs: at, offsetMs: offset });
+    while (offsets[0].atMs < at - 1500) offsets.shift();
+    return offset - offsets[0].offsetMs;
+  });
+}
+
 /** One frame in six is held up 10 to 20 ms: a bumpy link. */
 const bumpy = (i: number) => 20 + noise(i) * 2 + (noise(i + 7919) < 1 / 6 ? 10 + noise(i + 104729) * 10 : 0);
 
@@ -93,25 +170,43 @@ const longFrames = (times: number[]) => summarizePresentWindow(intervals(times),
 describe("Playout", () => {
   it("shows every frame the moment it arrives on a clean link", () => {
     const a = stream(600, (i) => 20 + noise(i) * 0.3);
-    const { shown, maxCushion } = run(a);
+    const { shown, maxCushion, timerCalls, rafCalls } = run(a);
     expect(maxCushion).toBe(0);
+    expect(timerCalls).toBe(0);
+    expect(rafCalls).toBe(0);
     expect(shown).toEqual(a.map(([at]) => at));
   });
 
-  it("uses no timer on a clean link with ordinary sub-millisecond noise", () => {
+  it("uses no timer or rAF on a clean link with ordinary sub-millisecond noise", () => {
     let clock = 0;
     let timers = 0;
+    let rafs = 0;
     let shown = 0;
-    const p = new Playout({ show: () => shown++, now: () => clock, setTimer: () => ++timers, clearTimer: () => {} });
+    const shownAt: number[] = [];
+    const expectedAt: number[] = [];
+    const p = new Playout({
+      show: () => {
+        shown++;
+        shownAt.push(clock);
+      },
+      now: () => clock,
+      setTimer: () => ++timers,
+      clearTimer: () => {},
+      requestFrame: () => ++rafs,
+      cancelFrame: () => {},
+    });
     p.setFps(120);
     for (let i = 0; i < 600; i++) {
       // The fastest frame first, so every later one is a little after its due time's base.
       clock = 20 + i * FRAME_MS + (i === 0 ? 0 : 0.2 + 0.3 * Math.sin(i));
+      expectedAt.push(clock);
       p.push(fakeFrame(), i * FRAME_MS * 1000);
     }
     expect(shown).toBe(600);
     expect(timers).toBe(0);
+    expect(rafs).toBe(0);
     expect(p.cushion()).toBe(0);
+    expect(shownAt).toEqual(expectedAt);
   });
 
   it("gives a bumpy link fewer long frames than showing frames as they arrive, within a bound", () => {
@@ -174,20 +269,42 @@ describe("Playout", () => {
     const a = stream(1500, (i) => (i >= 300 && i < 336 ? 20 + (336 - i) * FRAME_MS : 20 + noise(i) * 0.3));
     const { frames } = run(a);
     exactlyOnce(frames);
-    // The burst is drained, not dropped: each frame is shown. Those already overdue on arrival are
-    // shown at that instant (the presenter keeps the last), the newest few when their cushion is up.
+    // Under rAF pacing the overdue burst frames are closed rather than coalesced into one instant,
+    // and every burst frame that is shown — including the newest — lands within the cushion bound.
     const at = a[335][0];
-    expect(frames.slice(300, 336).every((f) => f.shows === 1)).toBe(true);
-    expect(frames.slice(300, 320).every((f) => f.shownAt === at)).toBe(true);
-    expect(frames.slice(300, 336).every((f) => f.shownAt - at <= 3 * FRAME_MS + 1e-6)).toBe(true);
+    const burst = frames.slice(300, 336);
+    expect(burst[burst.length - 1].shows).toBe(1);
+    expect(burst.some((f) => f.closes === 1)).toBe(true);
+    expect(burst.filter((f) => f.shows === 1).every((f) => f.shownAt - at <= 3 * FRAME_MS + 1e-6)).toBe(true);
     // After it, the delay is the path's plus a cushion no larger than its bound, and shrinks to nothing.
-    for (let i = 336; i < 1500; i++) expect(frames[i].shownAt - a[i][1]).toBeLessThanOrEqual(20.3 + 3 * FRAME_MS + 1e-6);
+    // Returning 3 frame intervals of cushion on a 120 Hz vsync grid supersedes at most ~3 frames.
+    for (let i = 336; i < 1500; i++) {
+      if (frames[i].shows) expect(frames[i].shownAt - a[i][1]).toBeLessThanOrEqual(20.3 + 3 * FRAME_MS + 1e-6);
+    }
+    expect(frames.slice(336).filter((f) => f.shows === 1).length).toBeGreaterThanOrEqual(1160);
     expect(frames[1499].shownAt - a[1499][1]).toBeLessThan(21);
   });
 
   it("counts a frame superseded by a later due one as closed, not shown", () => {
     let clock = 0;
-    const p = new Playout({ show: (f) => void (f as FakeFrame).shows++, now: () => clock, setTimer: () => 1, clearTimer: () => {} });
+    const rafQueue: (() => void)[] = [];
+    const fireRaf = () => {
+      const fn = rafQueue.shift();
+      if (fn) fn();
+    };
+    const p = new Playout({
+      show: (f) => void (f as FakeFrame).shows++,
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      requestFrame: (fn) => {
+        rafQueue.push(fn);
+        return rafQueue.length;
+      },
+      cancelFrame: () => {
+        rafQueue.length = 0;
+      },
+    });
     p.setFps(120);
     const fs: FakeFrame[] = [];
     // Teach it a bumpy link so a cushion is in force, then push two frames that fall due together.
@@ -196,6 +313,7 @@ describe("Playout", () => {
       const f = fakeFrame();
       fs.push(f);
       p.push(f, c * 1000);
+      fireRaf();
     }
     exactlyOnce(fs.filter((f) => f.shows + f.closes > 0));
     const a = fakeFrame();
@@ -203,9 +321,11 @@ describe("Playout", () => {
     clock += 1;
     p.push(a, (clock - 20) * 1000 + 1_000); // not yet due
     p.push(b, (clock - 20) * 1000 + 2_000); // due a ms later than a
-    clock += 100; // both overdue, the timer being the thing that never fired
+    clock += 100; // both overdue, the rAF tick arriving late
     const c = fakeFrame();
     p.push(c, (clock - 20) * 1000);
+    expect(rafQueue).toHaveLength(1);
+    fireRaf();
     expect([a.shows, a.closes, b.shows, b.closes]).toEqual([0, 1, 1, 0]);
     expect([c.shows, c.closes]).toEqual([0, 0]); // not due yet
     p.close();
@@ -214,7 +334,14 @@ describe("Playout", () => {
 
   it("closes the oldest when more are waiting than it holds, and every one still waiting on close", () => {
     let clock = 0;
-    const p = new Playout({ show: (f) => void (f as FakeFrame).shows++, now: () => clock, setTimer: () => 1, clearTimer: () => {} });
+    const p = new Playout({
+      show: (f) => void (f as FakeFrame).shows++,
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      requestFrame: () => 1,
+      cancelFrame: () => {},
+    });
     p.setFps(120);
     for (const [at, c] of stream(120, bumpy)) {
       clock = at;
@@ -248,8 +375,15 @@ describe("Playout", () => {
   it("closes every frame it did not show, on reset and on close", () => {
     let clock = 0;
     const shown = new Set<unknown>();
-    // Timers never fire: whatever is not due when it arrives stays queued.
-    const p = new Playout({ show: (f) => shown.add(f), now: () => clock, setTimer: () => 1, clearTimer: () => {} });
+    // rAF never fires: whatever is queued stays queued until reset/close.
+    const p = new Playout({
+      show: (f) => shown.add(f),
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      requestFrame: () => 1,
+      cancelFrame: () => {},
+    });
     p.setFps(120);
     const frames = stream(120, bumpy).map(([at, captureMs]) => {
       clock = at;
@@ -263,5 +397,171 @@ describe("Playout", () => {
     expect(held.every((f) => f.closed)).toBe(true);
     expect(p.cushion()).toBe(0);
     p.close();
+  });
+
+  it("under RTT 50 ms + 10 ms jitter, rolling p98 cushion cuts late frames to <= 2 %", () => {
+    const arrivals = rtt50J10Stream(1200); // 20 s at 60 fps: 5 s warmup + 15 s steady state
+    const { frames, cushions } = run(arrivals, 60, { rafPeriodMs: FRAME_60_MS, rafOriginMs: arrivals[0][0] });
+    exactlyOnce(frames);
+    const excesses = transitExcesses(arrivals);
+    const steady = arrivals.slice(300);
+    let late = 0;
+    for (let i = 300; i < arrivals.length; i++) {
+      if (excesses[i] > cushions[i]) late++;
+    }
+    const lateRatio = late / steady.length;
+    expect(lateRatio).toBeLessThanOrEqual(0.02);
+  });
+
+  it("under RTT 50 ms + 10 ms jitter, rAF pacing lands presents one per rAF tick with no coalescing (+19.4 ms mean added latency across display phases)", () => {
+    const arrivals = rtt50J10Stream(1200);
+    const directMed = median(arrivals.slice(300).map(([at, captureMs]) => at - captureMs))!;
+    const steadyStart = arrivals[300][0];
+    const addedByPhase: number[] = [];
+
+    for (const phaseFrac of [0, 0.25, 0.5, 0.75]) {
+      const { shown, shownInRaf, shownTick, frames, timerCalls, rafCalls } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals[0][0] + phaseFrac * FRAME_60_MS,
+      });
+      exactlyOnce(frames);
+      expect(rafCalls).toBeGreaterThan(800);
+      expect(timerCalls).toBe(0);
+
+      // Every steady-state present runs inside a rAF callback, at most one per display tick.
+      const steadyTicks: number[] = [];
+      for (let i = 0; i < shown.length; i++) {
+        if (shown[i] < steadyStart) continue;
+        expect(shownInRaf[i]).toBe(true);
+        expect(shownTick[i]).not.toBeNull();
+        steadyTicks.push(shownTick[i]!);
+      }
+      expect(steadyTicks.length).toBeGreaterThan(800);
+      // Strict monotonicity of display tick indices proves zero coalescing (no two presents in one rAF tick).
+      expect(new Set(steadyTicks).size).toBe(steadyTicks.length);
+      for (let i = 1; i < steadyTicks.length; i++) {
+        expect(steadyTicks[i]).toBeGreaterThan(steadyTicks[i - 1]);
+      }
+
+      const pacedLatencies = frames
+        .slice(300)
+        .map((f, idx) => (f.shows === 1 ? f.shownAt - arrivals[300 + idx][1] : null))
+        .filter((v): v is number => v !== null);
+      addedByPhase.push(median(pacedLatencies)! - directMed);
+    }
+
+    const meanAddedMs = addedByPhase.reduce((a, b) => a + b, 0) / addedByPhase.length;
+    expect(meanAddedMs, `mean added median latency ${meanAddedMs.toFixed(1)} ms`).toBeGreaterThanOrEqual(14);
+    expect(meanAddedMs, `mean added median latency ${meanAddedMs.toFixed(1)} ms`).toBeLessThanOrEqual(29);
+  });
+
+  it("bounds queued frames while a hidden tab pauses rAF and recovers on return (with reset and without)", () => {
+    const arrivals = rtt50J10Stream(400);
+    let clock = 0;
+    const pending: { id: number; fn: () => void }[] = [];
+    let nextRafId = 1;
+    let cancels = 0;
+    const fireRaf = () => {
+      const next = pending.shift();
+      if (next) next.fn();
+    };
+    const shown: number[] = [];
+    const p = new Playout({
+      show: (f) => {
+        (f as FakeFrame).shows++;
+        (f as FakeFrame).shownAt = clock;
+        shown.push(clock);
+      },
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      requestFrame: (fn) => {
+        const id = nextRafId++;
+        pending.push({ id, fn });
+        return id;
+      },
+      cancelFrame: (id) => {
+        const idx = pending.findIndex((entry) => entry.id === id);
+        if (idx >= 0) {
+          pending.splice(idx, 1);
+          cancels++;
+        }
+      },
+    });
+    p.setFps(60);
+
+    // 1. Warm up on a visible tab so a cushion is active and rAF is pacing.
+    const warmup: FakeFrame[] = [];
+    for (let i = 0; i < 120; i++) {
+      const [at, captureMs] = arrivals[i];
+      clock = at;
+      const f = fakeFrame();
+      warmup.push(f);
+      p.push(f, captureMs * 1000);
+      fireRaf();
+    }
+    expect(p.cushion()).toBeGreaterThan(0);
+
+    // 2. Tab hides: rAF stops firing while 120 frames (2 s) arrive.
+    const shownBeforeHide = shown.length;
+    const hiddenFrames: FakeFrame[] = [];
+    for (let i = 120; i < 240; i++) {
+      const [at, captureMs] = arrivals[i];
+      clock = at;
+      const f = fakeFrame();
+      hiddenFrames.push(f);
+      p.push(f, captureMs * 1000);
+    }
+    // Nothing drawn while hidden; queue never grows past MAX_QUEUED (6); at most one rAF pending.
+    expect(shown.length).toBe(shownBeforeHide);
+    expect(pending).toHaveLength(1);
+    const stillHeld = hiddenFrames.filter((f) => f.shows === 0 && f.closes === 0);
+    expect(stillHeld.length).toBeLessThanOrEqual(6);
+    expect(hiddenFrames.filter((f) => f.closes === 1).length).toBeGreaterThanOrEqual(114);
+
+    // 3. Return without reset: first rAF tick drains superseded overdue frames and resumes playout.
+    clock += FRAME_60_MS;
+    fireRaf();
+    expect(shown.length).toBe(shownBeforeHide + 1);
+    const afterResume: FakeFrame[] = [];
+    for (let i = 240; i < 300; i++) {
+      const [at, captureMs] = arrivals[i];
+      clock = at;
+      const f = fakeFrame();
+      afterResume.push(f);
+      p.push(f, captureMs * 1000);
+      fireRaf();
+    }
+    expect(shown.length).toBeGreaterThan(shownBeforeHide + 40);
+
+    // 4. Hide again, then return via reset() (matching webTransportRuntime's visibilitychange handler).
+    const hiddenAgain: FakeFrame[] = [];
+    for (let i = 300; i < 360; i++) {
+      const [at, captureMs] = arrivals[i];
+      clock = at;
+      const f = fakeFrame();
+      hiddenAgain.push(f);
+      p.push(f, captureMs * 1000);
+    }
+    const cancelsBeforeReset = cancels;
+    p.reset();
+    expect(cancels).toBe(cancelsBeforeReset + 1);
+    expect(pending).toHaveLength(0);
+    expect(p.cushion()).toBe(0);
+    expect(hiddenAgain.every((f) => f.closes === 1 && f.shows === 0)).toBe(true);
+
+    // Fresh frames after reset present cleanly.
+    const postReset: FakeFrame[] = [];
+    for (let i = 360; i < 400; i++) {
+      const [at, captureMs] = arrivals[i];
+      clock = at;
+      const f = fakeFrame();
+      postReset.push(f);
+      p.push(f, captureMs * 1000);
+      fireRaf();
+    }
+    p.close();
+    expect(postReset.some((f) => f.shows === 1)).toBe(true);
+    exactlyOnce([...warmup, ...hiddenFrames, ...afterResume, ...hiddenAgain, ...postReset]);
   });
 });
