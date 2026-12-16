@@ -3263,6 +3263,194 @@ fn a_takeover_answer_that_refuses_video_is_told_it_is_abandoned() {
     }
 }
 
+/// Wait for `host`'s next video offer, hand it to `peer`, and return `peer`'s answer SDP
+/// without applying it to `host` yet.
+fn capture_video_answer(host: &mut Host, peer: &mut Peer) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got_offer = false;
+    while Instant::now() < deadline {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            if let SignalMsg::Offer { pc, sdp } = &msg {
+                let id = pc.unwrap_or_default();
+                host.transports.offer_sent(id, sdp);
+                host.wire.push(("offer", id, sdp.clone()));
+                if id == PcId::Video && !got_offer {
+                    got_offer = true;
+                    peer.pc(*pc).inbound(msg);
+                }
+            }
+        }
+        while let Some(msg) = peer.video.outbound() {
+            if let SignalMsg::Answer { sdp, .. } = msg {
+                return sdp;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("peer never produced a video answer (got_offer={got_offer})");
+}
+
+/// Apply `sdp` as a video answer on `host` and wait for webrtcbin's `set-remote-description`
+/// promise to confirm it was applied (which runs AFTER `on_confirmed` would have fired).
+fn apply_refused_video_answer(host: &mut Host, sdp: String, tag: &str) {
+    let (srd_ok_tx, mut srd_ok_rx) = mpsc::unbounded_channel();
+    let replaced = host
+        .transports
+        .inbound(
+            SignalMsg::Answer {
+                sdp,
+                pc: Some(PcId::Video),
+            },
+            &host.sig_tx,
+            None,
+            Some(&srd_ok_tx),
+        )
+        .expect("inbound refused video answer");
+    assert!(
+        replaced.is_none(),
+        "{tag}: first answer must not replace the launch transport"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let applied = loop {
+        if let Ok(applied) = srd_ok_rx.try_recv() {
+            break applied;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{tag}: webrtcbin never applied the refused video answer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(applied.pc, PcId::Video, "{tag}");
+    let parsed = crate::session::sdp_answer::parse_answer(&applied.sdp);
+    assert!(
+        parsed
+            .m_lines
+            .iter()
+            .any(|m| m.kind == "video" && m.rejected),
+        "{tag}: applied answer did not refuse video: {}",
+        applied.sdp
+    );
+}
+
+fn assert_refused_video_answer_leaves_owner_and_webtransport_untouched(
+    tag: &str,
+    refuse: fn(&str) -> String,
+) {
+    // 1. Fresh session with no owner yet: a refused video answer leaves the owner unselected
+    //    (and ICE failure on that transport starts no idle deadline).
+    {
+        let mut host = Host::start(&format!("refused-none-{tag}"));
+        assert_eq!(host.transports.owner(), Owner::None);
+        let mut peer = Peer::new();
+        let answer = capture_video_answer(&mut host, &mut peer);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        assert_eq!(
+            host.transports.owner(),
+            Owner::None,
+            "{tag}: a refused video answer must not select the session owner"
+        );
+        let video_id = host.transports.video.id;
+        let mut own = host.transports.ownership.lock();
+        assert!(
+            !own.record_ice_failed(PcId::Video, video_id, Instant::now()),
+            "{tag}: unowned transport's ICE failure must not be recorded"
+        );
+        assert_eq!(
+            own.deadline, None,
+            "{tag}: unowned transport's ICE failure must not start an idle deadline"
+        );
+    }
+
+    // 2. WebTransport client owns the session: a refused video answer leaves ownership on the
+    //    WT client and does NOT displace or close it (no 4410 / Gone::TakenOver, no
+    //    `webrtc_attached`). A subsequent accepted video answer still takes over normally.
+    {
+        let (mut host, media, _wt) = start_webtransport(&format!("refused-wt-{tag}"));
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        let wt_owner = host.transports.owner();
+        assert!(
+            matches!(wt_owner, Owner::Wt { left: false, .. }),
+            "{tag}: expected WT owner, got {wt_owner:?}"
+        );
+        assert!(media.attached(), "{tag}: WT client must be attached");
+        assert_eq!(wt.gone.get(), None, "{tag}: WT client must not be closed");
+
+        let mut peer = Peer::new();
+        let answer = capture_video_answer(&mut host, &mut peer);
+        let lines = crate::test_log::logged(|| {
+            apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        });
+
+        assert_eq!(
+            host.transports.owner(),
+            wt_owner,
+            "{tag}: a refused video answer must leave ownership on the WT client"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            None,
+            "{tag}: a refused video answer must not close the WT client with 4410"
+        );
+        assert!(
+            media.attached(),
+            "{tag}: webrtc_attached must not run for a refused video answer"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("webtransport-taken-over-by-webrtc")),
+            "{tag}: unexpected WT takeover log: {lines:?}"
+        );
+
+        // Positive control: a subsequent peer whose answer accepts video DOES take ownership
+        // and closes the WT client with 4410 (Gone::TakenOver).
+        let _valid = attach_as(&mut host, Peer::another_browser());
+        assert_eq!(
+            host.transports.owner(),
+            Owner::WebRtc(host.transports.video.id),
+            "{tag}: accepted video answer must select the new WebRTC owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            Some(&crate::webtransport::Gone::TakenOver),
+            "{tag}: accepted video answer must displace the WT client with 4410"
+        );
+        assert!(
+            !media.attached(),
+            "{tag}: accepted video answer must detach the WT client"
+        );
+    }
+}
+
+/// #1781 (amendment 111 §0 / H13): a video answer that refuses the video m-line with port 0
+/// must not select the session owner or displace an attached WebTransport client (no 4410).
+#[test]
+fn a_refused_video_answer_at_port_zero_leaves_owner_and_webtransport_untouched() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    assert_refused_video_answer_leaves_owner_and_webtransport_untouched(
+        "port0",
+        video_at_port_zero,
+    );
+}
+
+/// #1781 (amendment 111 §0 / H13): a video answer that refuses the video m-line with
+/// `a=inactive` must not select the session owner or displace an attached WebTransport
+/// client (no 4410).
+#[test]
+fn an_inactive_video_answer_leaves_owner_and_webtransport_untouched() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    assert_refused_video_answer_leaves_owner_and_webtransport_untouched("inactive", video_inactive);
+}
+
 /// Amendments 42 and 43 together: a peer-less answer on a transport that replaced another
 /// and has a peer is dropped without a word, not reported as an abandoned takeover.
 #[test]

@@ -1315,6 +1315,16 @@ pub(crate) fn names_a_peer(sdp: &str) -> bool {
     matches!(peer_identity(sdp), (Some(_), Some(_)))
 }
 
+/// Does `sdp` accept a video m-line? An answer whose video m-line is refused (port 0 or
+/// `a=inactive`, per `sdp_answer::parse_answer`) — or that carries no video m-line — does
+/// not select the session owner or displace a WebTransport client (#1781, amendment 111 H13).
+pub(crate) fn accepts_video(sdp: &str) -> bool {
+    crate::session::sdp_answer::parse_answer(sdp)
+        .m_lines
+        .iter()
+        .any(|m| m.kind == "video" && !m.rejected)
+}
+
 /// Who wrote an answer, relative to the peer its transport negotiated with (#535).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnswerFrom {
@@ -1677,6 +1687,56 @@ mod tests {
             assert_eq!(read, refused, "parse_answer: {text}");
             assert_eq!(refuses_video(&parsed), refused, "{text}");
         }
+    }
+
+    /// #1781 (amendment 111 H13): an answer accepts video only when it carries a video
+    /// m-line that is neither port 0 nor `a=inactive`.
+    #[test]
+    fn accepts_video_rejects_port_zero_and_inactive_and_accepts_active_directions() {
+        let with_video = |port: u16, dir: &str, audio: &str| {
+            format!(
+                "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n\
+                 m=video {port} UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n{dir}\
+                 a=mid:video0\r\na=rtpmap:96 H264/90000\r\n{audio}"
+            )
+        };
+        assert!(!super::accepts_video(&with_video(0, "", "")), "port 0");
+        assert!(
+            !super::accepts_video(&with_video(0, "a=recvonly\r\n", "")),
+            "port 0 with recvonly"
+        );
+        assert!(
+            !super::accepts_video(&with_video(0, "a=inactive\r\n", "")),
+            "port 0 with inactive"
+        );
+        assert!(
+            !super::accepts_video(&with_video(9, "a=inactive\r\n", "")),
+            "a=inactive"
+        );
+        assert!(
+            super::accepts_video(&with_video(9, "a=sendrecv\r\n", "")),
+            "a=sendrecv"
+        );
+        assert!(
+            super::accepts_video(&with_video(9, "a=recvonly\r\n", "")),
+            "a=recvonly"
+        );
+        assert!(
+            super::accepts_video(&with_video(9, "", "")),
+            "default RFC sendrecv"
+        );
+        assert!(
+            super::accepts_video(&with_video(
+                9,
+                "a=recvonly\r\n",
+                "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n"
+            )),
+            "refused audio m-line does not refuse video"
+        );
+        assert!(
+            !super::accepts_video("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n"),
+            "no video m-line"
+        );
     }
 
     #[test]

@@ -2522,4 +2522,90 @@ mod tests {
             "zero idle-deadline-cleared expected: {lines_armed:?}"
         );
     }
+
+    /// #1781 (amendment 111 D7): when only the selected owner's AUDIO transport fails
+    /// (ICE failed on audio while video stays healthy), no idle deadline starts — neither
+    /// via the ICE notify edge nor via `observe_audio_poll`.
+    #[test]
+    fn d7_audio_only_ice_failure_arms_no_idle_deadline() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        own.set_audio_transport(Some(2));
+        assert!(own.webrtc_applied(1, 0));
+
+        // Establish a healthy, routed video transport.
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(60)),
+            t0,
+        );
+        own.observe_video_poll(
+            1,
+            &video_reading(WebRTCICEConnectionState::Connected, true, Some(120)),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(own.deadline, None);
+
+        // Path 1: audio ICE failure via notify edge + poll while video remains healthy.
+        let t_fail1 = t0 + Duration::from_secs(2);
+        let lines_edge = crate::test_log::logged(|| {
+            assert!(
+                own.record_ice_failed(PcId::Audio, 2, t_fail1),
+                "owned audio transport failure edge must be recorded"
+            );
+            assert!(
+                own.observe_audio_poll(2, WebRTCICEConnectionState::Failed, false),
+                "audio failure must still report should_log"
+            );
+            assert_eq!(
+                own.deadline, None,
+                "D7: audio-only ICE failure (notify edge) must not start an idle deadline"
+            );
+            assert_eq!(own.deadline_cause, None);
+            assert_eq!(own.lost_since, None);
+            assert_eq!(own.link(1, Some(true)), Some(true));
+            own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Connected, true, Some(180)),
+                t_fail1 + Duration::from_secs(1),
+            );
+        });
+        assert_eq!(own.deadline, None);
+        assert!(
+            !lines_edge
+                .iter()
+                .any(|l| l.contains("idle-deadline-started")),
+            "D7: zero idle-deadline-started expected on audio notify edge: {lines_edge:?}"
+        );
+
+        // Audio recovers, then fails again on the poll-only branch (no prior notify edge).
+        assert!(!own.observe_audio_poll(2, WebRTCICEConnectionState::Connected, true));
+        let t_fail2 = t0 + Duration::from_secs(5);
+        let lines_poll = crate::test_log::logged(|| {
+            assert!(
+                own.observe_audio_poll(2, WebRTCICEConnectionState::Failed, false),
+                "poll-only audio failure must still report should_log"
+            );
+            assert_eq!(
+                own.deadline, None,
+                "D7: audio-only ICE failure (poll-only) must not start an idle deadline"
+            );
+            assert_eq!(own.deadline_cause, None);
+            assert_eq!(own.lost_since, None);
+            assert_eq!(own.link(1, Some(true)), Some(true));
+            own.observe_video_poll(
+                1,
+                &video_reading(WebRTCICEConnectionState::Connected, true, Some(240)),
+                t_fail2,
+            );
+        });
+        assert_eq!(own.deadline, None);
+        assert!(
+            !lines_poll
+                .iter()
+                .any(|l| l.contains("idle-deadline-started")),
+            "D7: zero idle-deadline-started expected on poll-only audio failure: {lines_poll:?}"
+        );
+    }
 }

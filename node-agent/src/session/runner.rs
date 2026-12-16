@@ -2697,7 +2697,9 @@ impl SessionTransports {
         };
         let confirm = answer
             .as_deref()
-            .filter(|sdp| pc == PcId::Video && pipeline::names_a_peer(sdp))
+            .filter(|sdp| {
+                pc == PcId::Video && pipeline::names_a_peer(sdp) && pipeline::accepts_video(sdp)
+            })
             .map(|_| self.on_confirmed());
         match server::apply_inbound_as_offerer(
             msg,
@@ -2723,12 +2725,12 @@ impl SessionTransports {
         Ok(None)
     }
 
-    /// What runs once webrtcbin applied a video answer naming a peer: the peer owns the
-    /// session if [`Owned::webrtc_applied`] says so (the first confirmed answer for this
-    /// transport in this adoption epoch), and then takes it from a WebTransport client
-    /// (`transport-webtransport.md` §Takeover) at once, so that client's delayed silence
-    /// release cannot lift what the peer holds (#1193). Read against this adoption: an answer
-    /// applied after the next is the previous viewer's.
+    /// What runs once webrtcbin applied a video answer naming a peer and accepting video
+    /// (amendment 111 H13): the peer owns the session if [`Owned::webrtc_applied`] says so
+    /// (the first confirmed answer for this transport in this adoption epoch), and then takes
+    /// it from a WebTransport client (`transport-webtransport.md` §Takeover) at once, so that
+    /// client's delayed silence release cannot lift what the peer holds (#1193). Read against
+    /// this adoption: an answer applied after the next is the previous viewer's.
     fn on_confirmed(&self) -> pipeline::OnConfirmed {
         let ownership = self.ownership.clone();
         let epoch = ownership.lock().epoch();
