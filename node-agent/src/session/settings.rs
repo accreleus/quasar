@@ -297,6 +297,7 @@ impl RuntimeSettings {
         wt_ref_recovery();
         wt_audio_pacing();
         webrtc_pacer();
+        nvenc_soft_retarget();
         Self::baseline_with(&|k| std::env::var(k).ok())
     }
 
@@ -839,6 +840,33 @@ pub fn webrtc_pacer() -> WebRtcPacer {
     *PACER.get_or_init(|| parse_webrtc_pacer(std::env::var("QUASAR_WEBRTC_PACER").ok().as_deref()))
 }
 
+/// `QUASAR_NVENC_SOFT_RETARGET` (#1805, `docs/configuration.md`): `1`, `true` or `on` keeps
+/// NVENC's `vbv-buffer-size` untouched while it stays within `[cpb, 2 * cpb]` so small ABR
+/// moves take `NvEncReconfigureEncoder` without restarting the session; anything else keeps
+/// today's write on every retarget, and anything but `0`, `false`, `off` or empty warns.
+pub fn parse_nvenc_soft_retarget(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        None | Some("" | "0" | "false" | "off") => false,
+        Some(other) => {
+            tracing::warn!(
+                token = "nvenc-soft-retarget-unrecognised",
+                "QUASAR_NVENC_SOFT_RETARGET={other:?} is not 1|true|on|0|false|off; \
+                 NVENC soft retarget stays off"
+            );
+            false
+        }
+    }
+}
+
+/// The agent's `QUASAR_NVENC_SOFT_RETARGET`, read once for the life of the process.
+pub fn nvenc_soft_retarget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_nvenc_soft_retarget(std::env::var("QUASAR_NVENC_SOFT_RETARGET").ok().as_deref())
+    })
+}
+
 fn env_bool(var: &str, lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     matches!(
         lookup(var).as_deref(),
@@ -955,6 +983,33 @@ mod tests {
         ] {
             assert_eq!(parse_wt_audio_pacing(raw), want, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn nvenc_soft_retarget_knob_is_off_unless_turned_on() {
+        for (raw, want) in [
+            (None, false),
+            (Some(""), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("yes"), false),
+            (Some("ON"), false),
+            (Some(" on "), true),
+            (Some("1"), true),
+            (Some("true"), true),
+        ] {
+            assert_eq!(parse_nvenc_soft_retarget(raw), want, "{raw:?}");
+        }
+        let lines = crate::test_log::logged(|| {
+            assert!(!parse_nvenc_soft_retarget(Some("bogus")));
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("nvenc-soft-retarget-unrecognised")),
+            "{lines:?}"
+        );
     }
 
     #[test]
