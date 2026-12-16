@@ -2138,6 +2138,7 @@ fn a_webtransport_client_served_between_publish_and_the_runners_reset_keeps_the_
     for (label, restream) in cases {
         let (registry, _wt) = play_assigned_webtransport();
         let (_runtime, mut session, mut helper) = parked_runtime(label);
+        session.mute = true;
         let decision =
             crate::session::runner::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
         let at = adopt_committed(&mut session, restream, &decision, Duration::from_secs(60));
@@ -2195,6 +2196,7 @@ fn an_adopted_taps_ownership_is_the_runners() {
         let rebuild = restream.is_some();
         let (registry, _wt) = play_assigned_webtransport();
         let (_runtime, mut session, mut helper) = parked_runtime("adopted-tap-ownership");
+        session.mute = true;
         let decision =
             crate::session::runner::AdoptDecision::new(Instant::now() + Duration::from_secs(60));
         let at = adopt_committed(&mut session, restream, &decision, Duration::from_secs(60));
