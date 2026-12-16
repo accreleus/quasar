@@ -184,6 +184,8 @@ func (s *Store) ObserveHardwareReport(ctx context.Context, hostID, connectionID 
 	}
 	oldSignature := hardwareEvidenceSignature(oldGPUs, oldReadiness)
 	newSignature := hardwareEvidenceSignature(gpuRaw, readinessRaw)
+	oldCore := hardwareEvidenceSignatureCore(oldGPUs, oldReadiness)
+	newCore := hardwareEvidenceSignatureCore(gpuRaw, readinessRaw)
 	if newSignature == "" {
 		if _, err := tx.Exec(ctx, `DELETE FROM host_hardware_evidence WHERE host_id=$1::uuid AND connection_incarnation=$2::uuid`, hostID, connectionID); err != nil {
 			return err
@@ -197,9 +199,16 @@ func (s *Store) ObserveHardwareReport(ctx context.Context, hostID, connectionID 
 		}
 	}
 	if oldSignature != newSignature {
+		// Amendment 114: vulkan_encode_excluded flipping alone only affects an
+		// Automatic encoder choice, never an Automatic render_node with an
+		// explicit/deployment encoder.
+		keys := []string{"encoder", "render_node"}
+		if oldCore == newCore {
+			keys = []string{"encoder"}
+		}
 		var automatic bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_setting_choices
-			WHERE host_id=$1::uuid AND source='automatic' AND key IN ('encoder','render_node'))`, hostID).Scan(&automatic); err != nil {
+			WHERE host_id=$1::uuid AND source='automatic' AND key=ANY($2::text[]))`, hostID, keys).Scan(&automatic); err != nil {
 			return err
 		}
 		if automatic {
@@ -211,7 +220,7 @@ func (s *Store) ObserveHardwareReport(ctx context.Context, hostID, connectionID 
 		err := tx.QueryRow(ctx, `SELECT a.id::text,a.state FROM host_config_approvals a
 			WHERE a.host_id=$1::uuid AND a.group_key='hardware' AND a.state IN ('approved','offered')
 			AND EXISTS(SELECT 1 FROM host_setting_choices c WHERE c.host_id=a.host_id
-			AND c.source='automatic' AND c.key IN ('encoder','render_node'))`, hostID).Scan(&liveID, &state)
+			AND c.source='automatic' AND c.key=ANY($2::text[]))`, hostID, keys).Scan(&liveID, &state)
 		if err != nil && err != pgx.ErrNoRows {
 			return err
 		}
@@ -245,6 +254,14 @@ func (s *Store) ObserveHardwareReport(ctx context.Context, hostID, connectionID 
 // pass on the same device does not churn a waiting approval. It does include
 // failures, identity and access-relevant GPU details.
 func hardwareEvidenceSignature(gpuRaw, readinessRaw []byte) string {
+	return hardwareEvidenceSignatureWithExclusion(gpuRaw, readinessRaw, true)
+}
+
+func hardwareEvidenceSignatureCore(gpuRaw, readinessRaw []byte) string {
+	return hardwareEvidenceSignatureWithExclusion(gpuRaw, readinessRaw, false)
+}
+
+func hardwareEvidenceSignatureWithExclusion(gpuRaw, readinessRaw []byte, includeExclusion bool) string {
 	var gpus []hardwareReportGPU
 	var checks []mediaProbe
 	if len(gpuRaw) == 0 || len(readinessRaw) == 0 ||
@@ -261,8 +278,9 @@ func hardwareEvidenceSignature(gpuRaw, readinessRaw []byte) string {
 				break
 			}
 		}
+		excluded := includeExclusion && gpu.VulkanEncodeExcluded
 		proof = append(proof, []any{gpu.Index, gpu.Vendor, gpu.RenderNode,
-			gpu.DriverIdentity, gpu.EncodeSlotsTotal > 0, gpu.VulkanEncodeExcluded,
+			gpu.DriverIdentity, gpu.EncodeSlotsTotal > 0, excluded,
 			probe.Status, probe.Source})
 	}
 	digest, err := digestJSON(proof)
@@ -270,6 +288,106 @@ func hardwareEvidenceSignature(gpuRaw, readinessRaw []byte) string {
 		return ""
 	}
 	return digest
+}
+
+// reportedHardwareGPUs reads the current connection's GPU array from the same
+// host_hardware_evidence projection that Automatic resolution trusts.
+func reportedHardwareGPUs(ctx context.Context, db idleQueryDB, hostID string) ([]hardwareReportGPU, error) {
+	var gpuRaw []byte
+	err := db.QueryRow(ctx, `SELECT e.gpus
+		FROM host_hardware_evidence e JOIN hosts h ON h.id=e.host_id
+		JOIN host_journal_reconciliation j ON j.host_id=e.host_id
+		WHERE e.host_id=$1::uuid AND j.state='complete'
+		AND e.connection_incarnation=j.connection_incarnation
+		AND e.received_at>=h.last_registered_at`, hostID).Scan(&gpuRaw)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var reported []hardwareReportGPU
+	if err := json.Unmarshal(gpuRaw, &reported); err != nil {
+		return nil, nil
+	}
+	return reported, nil
+}
+
+// semantics: control-api.md "Review warnings" (amendment 114, #1808).
+func hardwareReviewWarnings(ctx context.Context, db idleQueryDB, hostID string, settings map[string]PolicyChoice, resolved map[string]any) ([]ApprovalReviewWarning, error) {
+	encoderChoice, ok := settings["encoder"]
+	if !ok || (encoderChoice.Source != "explicit" && encoderChoice.Source != "deployment") {
+		return nil, nil
+	}
+	encoder, ok := resolved["encoder"].(string)
+	if !ok || encoder != "vulkan" {
+		return nil, nil
+	}
+	renderNode, ok := resolved["render_node"].(string)
+	if !ok || renderNode == "software" {
+		return nil, nil
+	}
+	reported, err := reportedHardwareGPUs(ctx, db, hostID)
+	if err != nil || len(reported) == 0 {
+		return nil, err
+	}
+	return vulkanEncodeExcludedWarnings(reported, renderNode), nil
+}
+
+func vulkanEncodeExcludedWarnings(reported []hardwareReportGPU, renderNode string) []ApprovalReviewWarning {
+	if renderNode == "software" || len(reported) == 0 {
+		return nil
+	}
+	var targets []hardwareReportGPU
+	exactMatch := false
+	if renderNode != "" {
+		for _, gpu := range reported {
+			if gpu.RenderNode != "" && gpu.RenderNode == renderNode {
+				targets = append(targets, gpu)
+			}
+		}
+		exactMatch = len(targets) > 0
+	}
+	if !exactMatch {
+		for _, gpu := range reported {
+			if gpu.EncodeSlotsTotal > 0 {
+				targets = append(targets, gpu)
+			}
+		}
+	}
+	var excluded []hardwareReportGPU
+	for _, gpu := range targets {
+		if gpu.Index >= 0 && gpu.VulkanEncodeExcluded {
+			excluded = append(excluded, gpu)
+		}
+	}
+	if len(excluded) == 0 {
+		return nil
+	}
+	sort.Slice(excluded, func(i, j int) bool { return excluded[i].Index < excluded[j].Index })
+	warnings := make([]ApprovalReviewWarning, 0, len(excluded))
+	for _, gpu := range excluded {
+		idx := gpu.Index
+		recommended := automaticEncoder(gpu.Vendor, true)
+		warnings = append(warnings, ApprovalReviewWarning{
+			Code:        "vulkan_encode_excluded",
+			Message:     vulkanEncodeExcludedMessage(idx, recommended, exactMatch),
+			GPUIndex:    &idx,
+			Recommended: recommended,
+		})
+	}
+	return warnings
+}
+
+func vulkanEncodeExcludedMessage(gpuIndex int, recommended string, exactMatch bool) string {
+	usePhrase := "may be used"
+	if exactMatch {
+		usePhrase = "will be used"
+	}
+	if recommended != "" {
+		return fmt.Sprintf("GPU %d %s for Vulkan encode, and its driver excludes Vulkan encode. Use %s or Automatic instead.", gpuIndex, usePhrase, recommended)
+	}
+	return fmt.Sprintf("GPU %d %s for Vulkan encode, and its driver excludes Vulkan encode.", gpuIndex, usePhrase)
 }
 
 func isJSONNull(raw json.RawMessage) bool {
