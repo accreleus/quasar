@@ -129,15 +129,19 @@ enum EncoderReason {
     Env,
     EnvUnrecognized,
     Detected(GpuVendor, DetectSource),
+    /// NVIDIA detected, but its driver is excluded from Vulkan encode (#1783).
+    VulkanDriverExcluded(DetectSource),
     NoGpu,
 }
 
 /// Pure resolution: explicit `QUASAR_ENCODER` wins (unrecognized non-empty values
 /// keep the historical openh264 fallback); empty/unset maps the injected detection
-/// result through `encoder_default_for_vendor`.
+/// result through `encoder_default_for_vendor`, except that an NVIDIA driver excluded
+/// from Vulkan encode defaults to NVENC. An explicit value is never replaced.
 fn resolve_encoder_from(
     raw: &str,
     detected: Option<(GpuVendor, DetectSource)>,
+    nvidia_driver: Option<&str>,
 ) -> (EncoderChoice, EncoderReason) {
     let raw = raw.trim();
     if !raw.is_empty() {
@@ -147,6 +151,14 @@ fn resolve_encoder_from(
         };
     }
     match detected {
+        Some((GpuVendor::Nvidia, source))
+            if nvidia_driver.is_some_and(crate::encoder_compatibility::vulkan_encode_blocked) =>
+        {
+            (
+                EncoderChoice::Nvenc,
+                EncoderReason::VulkanDriverExcluded(source),
+            )
+        }
         Some((vendor, source)) => (
             encoder_default_for_vendor(Some(vendor)),
             EncoderReason::Detected(vendor, source),
@@ -175,7 +187,13 @@ pub(crate) fn resolve_encoder_choice_with(
     } else {
         None
     };
-    let (choice, reason) = resolve_encoder_from(&raw, detected);
+    let nvidia_driver = match detected {
+        Some((GpuVendor::Nvidia, _)) => {
+            crate::nvidia_volume::kernel_driver_version(std::path::Path::new("/"))
+        }
+        _ => None,
+    };
+    let (choice, reason) = resolve_encoder_from(&raw, detected, nvidia_driver.as_deref());
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         if reason == EncoderReason::EnvUnrecognized {
@@ -185,9 +203,19 @@ pub(crate) fn resolve_encoder_choice_with(
                  using openh264"
             );
         }
+        if let EncoderReason::VulkanDriverExcluded(_) = reason {
+            tracing::warn!(
+                token = "encoder-vulkan-driver-excluded",
+                driver = nvidia_driver.as_deref().unwrap_or_default(),
+                "NVIDIA driver excludes Vulkan encode (#1783); the automatic encoder is nvenc"
+            );
+        }
         let (vendor, source) = match reason {
             EncoderReason::Env | EncoderReason::EnvUnrecognized => (None, "env"),
             EncoderReason::Detected(v, s) => (Some(v.as_str()), s.as_str()),
+            EncoderReason::VulkanDriverExcluded(s) => {
+                (Some(GpuVendor::Nvidia.as_str()), s.as_str())
+            }
             EncoderReason::NoGpu => (None, "none"),
         };
         tracing::info!(
@@ -823,7 +851,7 @@ mod tests {
             ("openh264", EncoderChoice::Openh264),
         ] {
             assert_eq!(
-                resolve_encoder_from(raw, detected),
+                resolve_encoder_from(raw, detected, None),
                 (want, EncoderReason::Env),
                 "raw={raw}"
             );
@@ -833,12 +861,12 @@ mod tests {
     #[test]
     fn resolve_unrecognized_env_keeps_openh264_fallback() {
         assert_eq!(
-            resolve_encoder_from("quicksync", None),
+            resolve_encoder_from("quicksync", None, None),
             (EncoderChoice::Openh264, EncoderReason::EnvUnrecognized)
         );
         // Detection must not override an explicit (if bogus) value.
         assert_eq!(
-            resolve_encoder_from("bogus", Some((GpuVendor::Amd, DetectSource::DriScan))),
+            resolve_encoder_from("bogus", Some((GpuVendor::Amd, DetectSource::DriScan)), None),
             (EncoderChoice::Openh264, EncoderReason::EnvUnrecognized)
         );
     }
@@ -847,7 +875,11 @@ mod tests {
     fn resolve_empty_env_maps_detected_vendor() {
         for raw in ["", "  "] {
             assert_eq!(
-                resolve_encoder_from(raw, Some((GpuVendor::Nvidia, DetectSource::NvidiaDev))),
+                resolve_encoder_from(
+                    raw,
+                    Some((GpuVendor::Nvidia, DetectSource::NvidiaDev)),
+                    None
+                ),
                 (
                     EncoderChoice::Vulkan,
                     EncoderReason::Detected(GpuVendor::Nvidia, DetectSource::NvidiaDev)
@@ -855,16 +887,53 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_encoder_from("", Some((GpuVendor::Amd, DetectSource::DriScan))).0,
+            resolve_encoder_from("", Some((GpuVendor::Amd, DetectSource::DriScan)), None).0,
             AMD_AUTO_DEFAULT
         );
         assert_eq!(
-            resolve_encoder_from("", Some((GpuVendor::Intel, DetectSource::RenderNode))).0,
+            resolve_encoder_from("", Some((GpuVendor::Intel, DetectSource::RenderNode)), None).0,
             EncoderChoice::Va
         );
         assert_eq!(
-            resolve_encoder_from("", None),
+            resolve_encoder_from("", None, None),
             (EncoderChoice::Openh264, EncoderReason::NoGpu)
+        );
+    }
+
+    /// #1783: the automatic default on NVIDIA 620.70.06 is NVENC; every other driver
+    /// keeps Vulkan, and an explicit vulkan setting is never replaced (the probe refuses it).
+    #[test]
+    fn excluded_nvidia_driver_defaults_to_nvenc_and_keeps_explicit_vulkan() {
+        let nvidia = Some((GpuVendor::Nvidia, DetectSource::NvidiaDev));
+        assert_eq!(
+            resolve_encoder_from("", nvidia, Some("620.70.06\n")),
+            (
+                EncoderChoice::Nvenc,
+                EncoderReason::VulkanDriverExcluded(DetectSource::NvidiaDev)
+            )
+        );
+        for driver in [Some("615.78.08"), Some("620.70.07"), Some("620.70"), None] {
+            assert_eq!(
+                resolve_encoder_from("", nvidia, driver).0,
+                EncoderChoice::Vulkan,
+                "{driver:?}"
+            );
+        }
+        for raw in ["vulkan", "VULKAN"] {
+            assert_eq!(
+                resolve_encoder_from(raw, nvidia, Some("620.70.06")),
+                (EncoderChoice::Vulkan, EncoderReason::Env)
+            );
+        }
+        // An AMD host whose container also sees the NVIDIA module keeps its own default.
+        assert_eq!(
+            resolve_encoder_from(
+                "",
+                Some((GpuVendor::Amd, DetectSource::DriScan)),
+                Some("620.70.06")
+            )
+            .0,
+            AMD_AUTO_DEFAULT
         );
     }
 
