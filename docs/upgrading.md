@@ -231,6 +231,9 @@ plane's floor. **The control plane is never revertible from the console, at any 
 only way back is a restore of a pre-update dump. Agents never move above the control plane's own
 release (`release_above_control_plane`).
 
+**Before reverting a host to 0.6.7 or older,** unset `QUASAR_WEBRTC_PACER` on that host if you set it
+(0.6.8 added it), the same way as below.
+
 **Before reverting a host to 0.6.4 or older,** unset any of the settings 0.6.4 and 0.6.5 added
 (`QUASAR_WT_CAPACITY`, `QUASAR_WT_REF_RECOVERY`, `QUASAR_NON_REF_P`, `QUASAR_WT_AUDIO_PACING`) on that
 host:

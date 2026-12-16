@@ -36,8 +36,8 @@ pub use cert::CertReport;
 use cert::{Cert, CertSet};
 pub(crate) use media::Gone;
 pub use media::PyroWaveGrant;
-use media::{Attached, Out, Refused};
-pub(crate) use media::{Media, MediaCell, WebRtcSide};
+use media::{Attached, Out};
+pub(crate) use media::{Media, MediaCell, Refused, WebRtcSide};
 
 const WT_PROTO: u32 = 1;
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
@@ -169,16 +169,19 @@ pub(crate) struct Rate {
     pub(crate) displaced: Box<dyn Fn() + Send + Sync>,
     /// Every estimate, in kbit/s of video, with the FEC share charged on top of it
     /// (`abr::Governor::set_share`), and whether it is legacy's queue bound
-    /// (`abr::Governor::set_queue_bound`; always false on v2).
-    pub(crate) observe: Box<dyn Fn(f64, f64, bool) + Send + Sync>,
-    /// After `observe`, for every estimate that came from a receiver report, never for the
+    /// (`abr::Governor::set_queue_bound`; always false on v2). Returns `true` when a bitrate
+    /// write lowered the encoder's setpoint.
+    pub(crate) observe: Box<dyn Fn(f64, f64, bool) -> bool + Send + Sync>,
+    /// Before `observe`, for every estimate that came from a receiver report, never for the
     /// silence decay: what the report showed the link carrying when the link held the
-    /// sender back (`congestion::Estimator::measured`), `None` when it did not.
-    pub(crate) measured: Box<dyn Fn(Option<f64>) + Send + Sync>,
+    /// sender back (`congestion::Estimator::measured`), `None` when it did not. Returns `true`
+    /// when a bitrate write lowered the encoder's setpoint.
+    pub(crate) measured: Box<dyn Fn(Option<f64>) -> bool + Send + Sync>,
     /// Before `measured`, for every receiver report's estimate: the hold's line in kbit/s of video
     /// (`congestion::HOLD`), `None` while it is off. The ABR's rate and setpoint never go over it,
-    /// and the resolution rung never steps up while it is on.
-    pub(crate) held: Box<dyn Fn(Option<f64>) + Send + Sync>,
+    /// and the resolution rung never steps up while it is on. Returns `true` when a bitrate write
+    /// lowered the encoder's setpoint.
+    pub(crate) held: Box<dyn Fn(Option<f64>) -> bool + Send + Sync>,
     /// Amendment 85: FEC telemetry — whether this connection's `hello_ack.fec` named a
     /// scheme, and per protected frame the video and repair datagram payload bytes sent.
     /// FEC exists only where this estimate writes the encoder, so it is reported here.
@@ -240,6 +243,7 @@ impl<'a> Control<'a> {
         let mut estimator = congestion::Estimator::new(rate.ceiling_kbps, now);
         estimator.legacy = legacy;
         estimator.probes = !legacy;
+        estimator.fec_probes = fec;
         let mut control = Self {
             rate,
             estimator,
@@ -378,19 +382,30 @@ impl<'a> Control<'a> {
             let line = self.estimator.held_kbps();
             let fec = self.fec.as_ref().map_or(0.0, fec::Policy::overhead);
             self.hold_fec = line.map_or(0.0, |_| self.hold_fec.max(fec));
-            (self.rate.held)(line.map(|line| line / (1.0 + self.hold_fec.max(self.charged))));
-            (self.rate.measured)(
+            if (self.rate.held)(line.map(|line| line / (1.0 + self.hold_fec.max(self.charged)))) {
+                self.estimator.encoder_kbps =
+                    Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+                self.estimator.note_downward_write();
+            }
+            if (self.rate.measured)(
                 self.estimator
                     .measured()
                     .map(|link| link / (1.0 + self.charged)),
-            );
+            ) {
+                self.estimator.encoder_kbps =
+                    Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+                self.estimator.note_downward_write();
+            }
         }
         let queue = report && self.estimator.follows_queue();
-        (self.rate.observe)(
+        if (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
             queue,
-        );
+        ) {
+            self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+            self.estimator.note_downward_write();
+        }
     }
 
     /// The repair datagrams that follow one frame's video datagrams. A PyroWave frame gets
@@ -667,6 +682,11 @@ impl Registry {
         self.lock().get(session_id).and_then(|e| e.media.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn staged_of(&self, session_id: &str) -> Option<Arc<Media>> {
+        self.lock().get(session_id).and_then(|e| e.staged.clone())
+    }
+
     /// An adopted tap's drop, decided under one lock against a racing commit (amendment 106).
     /// Served (the adoption committed): the session ends with its runtime, true. Staged: only
     /// that staging goes, and the session's entry, tokens and end stay its own.
@@ -704,7 +724,13 @@ impl Registry {
             event: Arc::new(|_| {}),
             release_all: Arc::new(|| {}),
         };
-        let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+        let media = Media::new(
+            &encoder,
+            input,
+            Audio::new(audio::Plan::default()),
+            None,
+            Arc::default(),
+        );
         self.stage(session_id, media)
     }
 
@@ -718,7 +744,13 @@ impl Registry {
             event: Arc::new(|_| {}),
             release_all: Arc::new(|| {}),
         };
-        let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+        let media = Media::new(
+            &encoder,
+            input,
+            Audio::new(audio::Plan::default()),
+            None,
+            Arc::default(),
+        );
         let caps = gst::Caps::builder("video/x-av1")
             .field("stream-format", "obu-stream")
             .field("alignment", "tu")
@@ -888,10 +920,11 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> Option<Self> {
         // Launch path keeps its encoder fallback (never returns Err for !adopted).
         Self::attach_as(
-            false, registry, video, encoder, session_id, input, audio, pyrowave, rate,
+            false, registry, video, encoder, session_id, input, audio, pyrowave, rate, ownership,
         )
         .ok()
         .flatten()
@@ -915,9 +948,10 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> anyhow::Result<Option<Self>> {
         Self::attach_as(
-            true, registry, video, encoder, session_id, input, audio, pyrowave, rate,
+            true, registry, video, encoder, session_id, input, audio, pyrowave, rate, ownership,
         )
     }
 
@@ -936,8 +970,9 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> anyhow::Result<Option<Self>> {
-        let media = Media::new(encoder, input, Audio::new(audio), rate);
+        let media = Media::new(encoder, input, Audio::new(audio), rate, ownership);
         let registered = if adopted {
             registry.stage(session_id, media.clone())
         } else {
@@ -981,7 +1016,8 @@ impl Tap {
         audio::Plan::for_session(cfg)
     }
 
-    /// A client is attached and being sent video: the session's idle reap counts it.
+    /// A client is attached and being sent video.
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.media.attached()
     }

@@ -3162,7 +3162,6 @@ test("stream-shaped applies shape:<level> after first frame, clears it, records 
     { ts_unix_ms: T0 + shapeAtS * 1000, mark: "impair", level: "c2" },
     { ts_unix_ms: T0 + (shapeAtS + shapeForS) * 1000, mark: "clear", level: "c2" },
   ]);
-
   // Review runs cleanly on the stream-shaped bundle.
   const rev = review(r.dir);
   assert.equal(rev.result.status, "ok", `review failed: ${JSON.stringify(rev)}`);
@@ -3177,6 +3176,286 @@ test("stream-shaped applies shape:<level> after first frame, clears it, records 
   const empty = summarizeWindows({});
   assert.equal(empty.impaired.deltas.freeze_count, null);
   assert.equal(empty.impaired.medians.stage_assembly_mean_ms, null);
+});
+
+test("plans/reorder.json loads with reorder5/reorder10/reorder20 WT entries and stream-shaped records fallback_after_shape_s (#1286)", async () => {
+  const plan = loadPlan("reorder");
+  assert.equal(plan.name, "reorder");
+  assert.equal(plan.scenarios.length, 3);
+  assert.deepEqual(
+    plan.scenarios.map((e) => e.params),
+    ["reorder5", "reorder10", "reorder20"].map((shape) => ({
+      transport: "webtransport",
+      codec: "h264",
+      profile: "1080p60",
+      hold_s: 200,
+      shape,
+      shape_at_s: 30,
+      shape_for_s: 120,
+    })),
+  );
+  for (const e of plan.scenarios) {
+    assert.equal(e.scenario, "stream-shaped");
+    assert.equal(checkShaped({ ...e.params, app: "Quasar Benchapp" }), null);
+  }
+
+  // Run stream-shaped with a transport.fallback trace event posted 6.5 s after shape-applied.
+  const hooksDir = mkHooks("", ["shape-reorder10"]);
+  const holdS = 60;
+  const shapeAtS = 20;
+  const shapeForS = 20;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => ({
+    t_start_ms: T0 + i * 1000,
+    t_end_ms: T0 + (i + 1) * 1000,
+    n: 60,
+    decoded: 60,
+    missing_indices: 0,
+    no_image: 0,
+    reordered: i >= shapeAtS && i < shapeAtS + 7 ? 3 : 0,
+    g2g_p50_ms: 85,
+    offset_ms: 0,
+    offset_unknown: false,
+  }));
+  const wtReorderStats = (withKeyframes) =>
+    Array.from({ length: holdS + 1 }, (_, i) => ({
+      ts_unix_ms: T0 + i * 1000 + 500,
+      metrics: {
+        freeze_count: withKeyframes && i >= shapeAtS + 1 ? 1 : 0,
+        packets_lost: 0,
+        playout_target_ms: 50,
+        present_beat_fraction: 0.005,
+        wt_keyframe_requests: withKeyframes && i === shapeAtS + 1 ? 2 : 0,
+        present_interval_sd_ms: 2.0,
+        present_interval_p95_ms: 17.0,
+        is_hidden: 0,
+      },
+    }));
+  const w = world({
+    wins: shapedWins,
+    session: { transport: "webtransport", transport_fallback_reason: "stream_lost" },
+    onPlay: (worldState) => {
+      // Pre-shape and other-session events must be ignored; the post-shape event for SID decides.
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${OTHER}/trace/events`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ client: "browser", events: [{ ts_unix_ms: T0 + (shapeAtS + 2) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } }] }),
+      });
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/trace/events`,
+        method: () => "POST",
+        postData: () => JSON.stringify({
+          client: "browser",
+          events: [
+            { ts_unix_ms: T0 + (shapeAtS - 5) * 1000, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } },
+            { ts_unix_ms: T0 + shapeAtS * 1000 + 6500, type: "transport.fallback", payload: { from: "webtransport", to: "webrtc", reason: "stream_lost" } },
+          ],
+        }),
+      });
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples: wtReorderStats(true) }),
+      });
+    },
+  });
+  const entry = {
+    scenario: "stream-shaped",
+    params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder10", shape_at_s: shapeAtS, shape_for_s: shapeForS },
+  };
+  const r = await runReal(w, entry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  assert.equal(r.sc().fallback_after_shape_s, 6.5);
+  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
+  assert.ok(metricKeys.has("wt_keyframe_requests"), "metrics.jsonl captures wt_keyframe_requests");
+  assert.ok(metricKeys.has("reordered"), "metrics.jsonl captures reordered");
+
+  // Without a fallback event, fallback_after_shape_s is recorded as null.
+  const noFb = await runReal(
+    world({
+      wins: shapedWins,
+      session: { transport: "webtransport" },
+      onPlay: (worldState) => {
+        worldState.emit("request", {
+          url: () => `${BASE}/v1/sessions/${SID}/stats`,
+          method: () => "POST",
+          postData: () => JSON.stringify({ samples: wtReorderStats(false) }),
+        });
+      },
+    }),
+    { scenario: "stream-shaped", params: { transport: "webtransport", codec: "h264", profile: "1080p60", hold_s: holdS, shape: "reorder5", shape_at_s: shapeAtS, shape_for_s: shapeForS } },
+    { hooksDir: mkHooks("", ["shape-reorder5"]) },
+  );
+  assert.deepEqual(noFb.result.errors, [], `bundle errors: ${noFb.result.errors}`);
+  assert.equal(noFb.sc().status, "pass");
+  assert.equal(noFb.sc().fallback_after_shape_s, null);
+});
+
+test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and keyed verdict withholds pass on underruns or missing evidence (#1286, #1287)", async () => {
+  const plan = loadPlan("keyed");
+  assert.equal(plan.name, "keyed");
+  assert.equal(plan.scenarios.length, 4);
+  assert.deepEqual(
+    plan.scenarios.map((e) => e.params),
+    [
+      ["m5", 270, 210],
+      ["m2", 270, 210],
+      ["tighten", 255, 195],
+      ["sh4", 255, 195],
+    ].map(([shape, hold_s, shape_for_s]) => ({
+      app: "Steam",
+      expect_marker: false,
+      transport: "webtransport",
+      codec: "h264",
+      profile: "1080p60",
+      hold_s,
+      shape,
+      shape_at_s: 30,
+      shape_for_s,
+      verdict: "keyed",
+    })),
+  );
+  for (const e of plan.scenarios) {
+    assert.equal(e.scenario, "stream-shaped");
+    assert.equal(checkShaped(e.params), null);
+    assert.deepEqual(shapedHooks(e.params), [`shape:${e.params.shape}`]);
+  }
+  assert.match(checkShaped({ ...plan.scenarios[0].params, verdict: "bogus" }), /verdict must be "keyed"/);
+  assert.match(checkShaped({ ...plan.scenarios[0].params, onset_s: 210 }), /onset_s must be/);
+
+  const holdS = 60;
+  const shapeAtS = 15;
+  const shapeForS = 30;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => ({
+    t_start_ms: T0 + i * 1000,
+    t_end_ms: T0 + (i + 1) * 1000,
+    n: 60,
+    decoded: 0,
+    missing_indices: 0,
+    no_image: 0,
+    offset_ms: 0,
+    offset_unknown: false,
+  }));
+
+  // 1. High-underrun fixture (6 underruns over 30 s impaired = 12/min overall, 4 over 15 s settled = 16/min):
+  //    keyed verdict MUST withhold a pass rather than passing silently.
+  const hooksDir = mkHooks("", ["shape-m5"]);
+  const highUnderrunWorld = world({
+    wins: shapedWins,
+    session: { transport: "webtransport" },
+    onPlay: (worldState) => {
+      const samples = [];
+      let underruns = 0;
+      for (let i = 0; i <= holdS; i++) {
+        const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+        if (inImp && (i === shapeAtS + 5 || i === shapeAtS + 15 || i === shapeAtS + 25)) underruns += 2;
+        samples.push({
+          ts_unix_ms: T0 + i * 1000 + 500,
+          metrics: {
+            present_interval_sd_ms: 1.5,
+            present_interval_p95_ms: 17.0,
+            present_beat_fraction: 0.005,
+            playout_target_ms: 50,
+            packets_lost: 0,
+            is_hidden: 0,
+            freeze_count: 0,
+            wt_audio_underruns: underruns,
+            wt_audio_buffer_ms: inImp ? 22.0 : 48.0,
+            wt_keyframe_requests: inImp && (i === shapeAtS + 1 || i === shapeAtS + 10) ? 2 : 0,
+          },
+        });
+      }
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples }),
+      });
+    },
+  });
+  const keyedEntry = {
+    scenario: "stream-shaped",
+    params: {
+      expect_marker: false,
+      transport: "webtransport",
+      codec: "h264",
+      profile: "1080p60",
+      hold_s: holdS,
+      shape: "m5",
+      shape_at_s: shapeAtS,
+      shape_for_s: shapeForS,
+      verdict: "keyed",
+    },
+  };
+  const r = await runReal(highUnderrunWorld, keyedEntry, { hooksDir });
+  assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+  const sc = r.sc();
+  assert.equal(sc.status, "fail", "12 underruns/min keyed fixture must withhold a pass");
+  const byId = Object.fromEntries(sc.criteria.map((c) => [c.id, c]));
+  assert.equal(byId.keyed_audio_evidence?.pass, true);
+  assert.equal(byId.keyed_audio_underruns_settled?.pass, false);
+  assert.equal(byId.keyed_audio_underruns_settled?.observed, 16);
+  assert.equal(byId.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(byId.keyed_host_evidence?.pass, false);
+
+  assert.equal(sc.windows.pre.deltas.wt_audio_underruns, 0);
+  assert.equal(sc.windows.pre.rates.wt_audio_underruns_per_min, 0);
+  assert.equal(sc.windows.pre.medians.wt_audio_buffer_ms, 48);
+  assert.equal(sc.windows.pre.sums.wt_keyframe_requests, 0);
+  assert.equal(sc.windows.impaired.deltas.wt_audio_underruns, 6);
+  // 6 underruns over a 30 s impaired window = 12 / min; split into 15 s onset (+2 = 8/min) and 15 s settled (+4 = 16/min).
+  assert.equal(sc.windows.impaired.rates.wt_audio_underruns_per_min, 12);
+  assert.equal(sc.windows.impaired_onset.deltas.wt_audio_underruns, 2);
+  assert.equal(sc.windows.impaired_onset.rates.wt_audio_underruns_per_min, 8);
+  assert.equal(sc.windows.impaired_settled.deltas.wt_audio_underruns, 4);
+  assert.equal(sc.windows.impaired_settled.rates.wt_audio_underruns_per_min, 16);
+  assert.equal(sc.windows.impaired.medians.wt_audio_buffer_ms, 22);
+  assert.equal(sc.windows.impaired.sums.wt_keyframe_requests, 4);
+  assert.equal(sc.windows.post.deltas.wt_audio_underruns, 0);
+  assert.equal(sc.windows.post.medians.wt_audio_buffer_ms, 48);
+  assert.equal(sc.windows.post.sums.wt_keyframe_requests, 0);
+
+  const metricsRows = read(r.dir, "01-stream-shaped/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const metricKeys = new Set(metricsRows.flatMap((row) => Object.keys(row.metrics)));
+  for (const k of ["wt_audio_underruns", "wt_audio_buffer_ms", "wt_keyframe_requests"]) {
+    assert.ok(metricKeys.has(k), `metrics.jsonl missing ${k}`);
+  }
+
+  // 2. Missing-evidence fixture (no wt_audio_* stats posted): keyed verdict MUST withhold a pass.
+  const missingWorld = world({
+    wins: shapedWins,
+    session: { transport: "webtransport" },
+    onPlay: (worldState) => {
+      const samples = Array.from({ length: holdS + 1 }, (_, i) => ({
+        ts_unix_ms: T0 + i * 1000 + 500,
+        metrics: { present_interval_sd_ms: 1.5, present_interval_p95_ms: 17.0, present_beat_fraction: 0.005, playout_target_ms: 50, packets_lost: 0, is_hidden: 0, freeze_count: 0 },
+      }));
+      worldState.emit("request", {
+        url: () => `${BASE}/v1/sessions/${SID}/stats`,
+        method: () => "POST",
+        postData: () => JSON.stringify({ samples }),
+      });
+    },
+  });
+  const missingRun = await runReal(missingWorld, keyedEntry, { hooksDir });
+  assert.deepEqual(missingRun.result.errors, [], `bundle errors: ${missingRun.result.errors}`);
+  const missingSc = missingRun.sc();
+  assert.equal(missingSc.status, "fail", "missing-evidence keyed fixture must withhold a pass");
+  const missingById = Object.fromEntries(missingSc.criteria.map((c) => [c.id, c]));
+  assert.equal(missingById.keyed_audio_evidence?.pass, false);
+  assert.equal(missingById.keyed_audio_underruns_settled?.pass, false);
+  assert.equal(missingById.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(missingById.keyed_host_evidence?.pass, false);
+  assert.equal(missingSc.windows.impaired_settled.deltas.wt_audio_underruns, null);
+  assert.equal(missingSc.windows.impaired_settled.medians.wt_audio_buffer_ms, null);
+
+  // Absent WT audio/keyframe fields stay null, never 0.
+  const empty = summarizeWindows({});
+  assert.equal(empty.impaired.deltas.wt_audio_underruns, null);
+  assert.equal(empty.impaired.rates.wt_audio_underruns_per_min, null);
+  assert.equal(empty.impaired.medians.wt_audio_buffer_ms, null);
+  assert.equal(empty.impaired.sums.wt_keyframe_requests, null);
+  assert.equal(empty.impaired_onset.deltas.wt_audio_underruns, null);
+  assert.equal(empty.impaired_settled.deltas.wt_audio_underruns, null);
 });
 
 test("stream-shaped schedules clear from confirmed apply, preserves post window, and rejects delayed hooks outside tolerance (#1286)", async () => {

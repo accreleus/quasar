@@ -60,7 +60,13 @@ fn ready_media() -> Arc<Media> {
 fn ready_media_with(input: Input) -> Arc<Media> {
     gst::init().unwrap();
     let encoder = gst::ElementFactory::make("identity").build().unwrap();
-    let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+    let media = Media::new(
+        &encoder,
+        input,
+        Audio::new(audio::Plan::default()),
+        None,
+        Arc::default(),
+    );
     let caps = gst::Caps::builder("video/x-h264")
         .field("stream-format", "avc")
         .field("width", 64)
@@ -627,6 +633,7 @@ async fn agent_built(
         plan,
         None,
         rate(&encoder),
+        Arc::default(),
     );
     assert!(tap.is_some(), "an assigned session takes the tap");
     pipeline.set_state(gst::State::Playing).unwrap();
@@ -1728,7 +1735,7 @@ async fn governed_agent(stream: Stream) -> Agent {
         "snow",
         |_| {
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 8000.0,
                 floor_kbps: Box::new(|| 4000.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -1739,8 +1746,8 @@ async fn governed_agent(stream: Stream) -> Agent {
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
-                observe: Box::new(|_, _, _| {}),
-                held: Box::new(|_| {}),
+                observe: Box::new(|_, _, _| false),
+                held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
             })
         },
@@ -2272,7 +2279,7 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
         "ball",
         move |_| {
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 4000.0,
                 floor_kbps: Box::new(|| 500.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -2285,8 +2292,9 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
                 displaced: Box::new(|| {}),
                 observe: Box::new(move |_, _, _| {
                     count.fetch_add(1, Ordering::SeqCst);
+                    false
                 }),
-                held: Box::new(|_| {}),
+                held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
             })
         },
@@ -2429,7 +2437,7 @@ async fn audio_alone_never_moves_the_video_estimate() {
     };
     let mut agent = agent_built(Stream::H264, Limits::default(), plan, "ball", move |_| {
         Some(Rate {
-            measured: Box::new(|_| {}),
+            measured: Box::new(|_| false),
             ceiling_kbps: 4000.0,
             floor_kbps: Box::new(|| 500.0),
             setpoint_kbps: Box::new(|| 0.0),
@@ -2440,8 +2448,11 @@ async fn audio_alone_never_moves_the_video_estimate() {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
-            observe: Box::new(move |kbps, _, _| seen.lock().unwrap().push(kbps)),
-            held: Box::new(|_| {}),
+            observe: Box::new(move |kbps, _, _| {
+                seen.lock().unwrap().push(kbps);
+                false
+            }),
+            held: Box::new(|_| false),
             fec: Box::new(|_| {}),
         })
     })
@@ -2479,7 +2490,7 @@ async fn audio_alone_never_moves_the_video_estimate() {
 
 fn rate(retargets: bool) -> Rate {
     Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(|| 4000.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2490,8 +2501,8 @@ fn rate(retargets: bool) -> Rate {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(|_, _, _| {}),
-        held: Box::new(|_| {}),
+        observe: Box::new(|_, _, _| false),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     }
 }
@@ -2615,7 +2626,10 @@ fn the_hold_line_reaches_the_abr_under_the_fec_its_loss_called_for() {
     let log = lines.clone();
     let rate = Rate {
         floor_kbps: Box::new(|| 6000.0),
-        held: Box::new(move |line| log.lock().unwrap().push(line)),
+        held: Box::new(move |line| {
+            log.lock().unwrap().push(line);
+            false
+        }),
         ..rate(true)
     };
     let mut control = Control::new(&rate, Arc::default(), true, congestion::Governor::default());
@@ -2661,17 +2675,22 @@ fn a_v2_hold_with_fec_keeps_video_plus_repairs_under_the_ceiling() {
         held: Box::new(move |line| {
             let mut g = g2.lock().unwrap();
             match line {
-                Some(line) => drop(g.hold_to(line, now())),
-                None => g.hold_off(now()),
+                Some(line) => g.hold_to(line, now()).is_some(),
+                None => {
+                    g.hold_off(now());
+                    false
+                }
             }
         }),
         measured: Box::new(move |reading| {
-            g3.lock().unwrap().observe_report(reading, now());
+            g3.lock().unwrap().observe_report(reading, now()).is_some()
         }),
         observe: Box::new(move |kbps, share, _| {
             let mut g = g4.lock().unwrap();
+            let prev = g.setpoint_kbps();
             g.set_share(share, now());
             g.observe(kbps, now());
+            g.setpoint_kbps() < prev
         }),
         ..rate(true)
     };
@@ -2748,6 +2767,7 @@ fn the_silence_decay_is_never_fed_to_the_collapse_as_a_measured_link() {
     let rate = Rate {
         measured: Box::new(move |_| {
             m.fetch_add(1, SeqCst);
+            false
         }),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(|| 4000.0),
@@ -2761,8 +2781,9 @@ fn the_silence_decay_is_never_fed_to_the_collapse_as_a_measured_link() {
         displaced: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             f.fetch_add(1, SeqCst);
+            false
         }),
-        held: Box::new(|_| {}),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), false, Default::default());
@@ -2799,7 +2820,10 @@ fn a_report_gives_the_abr_its_reading_before_its_estimate() {
     let order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (o, m) = (order.clone(), order.clone());
     let rate = Rate {
-        measured: Box::new(move |_| m.lock().unwrap().push("measured")),
+        measured: Box::new(move |_| {
+            m.lock().unwrap().push("measured");
+            false
+        }),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(|| 4000.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2810,8 +2834,11 @@ fn a_report_gives_the_abr_its_reading_before_its_estimate() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(move |_, _, _| o.lock().unwrap().push("observe")),
-        held: Box::new(|_| {}),
+        observe: Box::new(move |_, _, _| {
+            o.lock().unwrap().push("observe");
+            false
+        }),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), false, Default::default());
@@ -2828,7 +2855,7 @@ fn a_client_that_is_gone_neither_starts_nor_feeds_the_abr() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (started, fed) = (calls.clone(), calls.clone());
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 4000.0,
         floor_kbps: Box::new(|| 500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2843,8 +2870,9 @@ fn a_client_that_is_gone_neither_starts_nor_feeds_the_abr() {
         displaced: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             fed.fetch_add(1, SeqCst);
+            false
         }),
-        held: Box::new(|_| {}),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let gone = Arc::new(OnceLock::new());
@@ -2896,7 +2924,7 @@ fn the_abr_is_fed_the_estimate_less_the_fec_share() {
     let fed = Arc::new(Mutex::new(Vec::new()));
     let seen = fed.clone();
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 6000.0,
         floor_kbps: Box::new(|| 500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2907,8 +2935,11 @@ fn the_abr_is_fed_the_estimate_less_the_fec_share() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(move |kbps: f64, _, _| seen.lock().unwrap().push(kbps.round())),
-        held: Box::new(|_| {}),
+        observe: Box::new(move |kbps: f64, _, _| {
+            seen.lock().unwrap().push(kbps.round());
+            false
+        }),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -2934,7 +2965,7 @@ async fn lossy_session(retargets: bool) -> (Agent, Arc<crate::session::metrics::
         move |_| {
             let m = fec_metrics.clone();
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 4000.0,
                 floor_kbps: Box::new(|| 500.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -2945,8 +2976,8 @@ async fn lossy_session(retargets: bool) -> (Agent, Arc<crate::session::metrics::
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
-                observe: Box::new(|_, _, _| {}),
-                held: Box::new(|_| {}),
+                observe: Box::new(|_, _, _| false),
+                held: Box::new(|_| false),
                 fec: Box::new(move |event| match event {
                     crate::webtransport::FecEvent::Attached { client, fec } => {
                         m.attach_fec(client, fec);
@@ -3190,7 +3221,7 @@ fn repairs_spend_only_what_the_estimate_leaves_above_the_abr_floor() {
     let fed = Arc::new(Mutex::new(Vec::new()));
     let seen = fed.clone();
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 6000.0,
         floor_kbps: Box::new(|| 2500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -3201,8 +3232,11 @@ fn repairs_spend_only_what_the_estimate_leaves_above_the_abr_floor() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(move |kbps: f64, _, _| seen.lock().unwrap().push(kbps.round())),
-        held: Box::new(|_| {}),
+        observe: Box::new(move |kbps: f64, _, _| {
+            seen.lock().unwrap().push(kbps.round());
+            false
+        }),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -3256,7 +3290,7 @@ fn governed_by(
     let governor = Arc::new(Mutex::new((Governor::new(cfg, base), base)));
     let (floor, setpoint, observed) = (governor.clone(), governor.clone(), governor.clone());
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(move || f64::from(floor.lock().unwrap().0.floor_kbps())),
         setpoint_kbps: Box::new(move || f64::from(setpoint.lock().unwrap().0.setpoint_kbps())),
@@ -3271,10 +3305,12 @@ fn governed_by(
         observe: Box::new(move |kbps, share, _| {
             let mut governor = observed.lock().unwrap();
             let now = governor.1;
+            let prev = governor.0.setpoint_kbps();
             governor.0.set_share(share, now);
             governor.0.observe(kbps, now);
+            governor.0.setpoint_kbps() < prev
         }),
-        held: Box::new(|_| {}),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -3341,7 +3377,7 @@ fn governed_after_a_report(capacity: crate::session::settings::WtCapacity) -> (f
     assert_eq!(abr.lock().unwrap().setpoint_kbps(), 4500);
     let setpoint = abr.clone();
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 4500.0,
         floor_kbps: Box::new(|| 1000.0),
         setpoint_kbps: Box::new(move || f64::from(setpoint.lock().unwrap().setpoint_kbps())),
@@ -3352,8 +3388,8 @@ fn governed_after_a_report(capacity: crate::session::settings::WtCapacity) -> (f
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(|_, _, _| {}),
-        held: Box::new(|_| {}),
+        observe: Box::new(|_, _, _| false),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let governor = congestion::Governor::default();
@@ -3491,7 +3527,7 @@ fn on_a_constrained_link_video_plus_fec_settles_inside_the_governors_bound() {
 #[test]
 fn a_pyrowave_frame_gets_no_repair_at_any_overhead() {
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 6000.0,
         floor_kbps: Box::new(|| 500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -3502,8 +3538,8 @@ fn a_pyrowave_frame_gets_no_repair_at_any_overhead() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(|_, _, _| {}),
-        held: Box::new(|_| {}),
+        observe: Box::new(|_, _, _| false),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -5876,7 +5912,7 @@ async fn pyrowave_feedback_under_the_floor_for_1_s_steps_down_for_congestion() {
         "ball",
         move |_| {
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 1_000_000.0,
                 floor_kbps: Box::new(|| 500.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -5891,9 +5927,10 @@ async fn pyrowave_feedback_under_the_floor_for_1_s_steps_down_for_congestion() {
                     if active.get().is_some_and(|m| m.pyrowave_active()) {
                         pyro_fed.lock().unwrap().push(kbps);
                     }
-                    observed.lock().unwrap().push(kbps)
+                    observed.lock().unwrap().push(kbps);
+                    false
                 }),
-                held: Box::new(|_| {}),
+                held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
             })
         },
@@ -6031,6 +6068,7 @@ fn a_tap_dropped_after_its_session_was_assigned_again_ends_its_own_media() {
         audio::Plan::default(),
         None,
         None,
+        Arc::default(),
     )
     .unwrap();
     tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -6068,6 +6106,7 @@ fn a_rebuilds_tap_takes_over_the_session_id_and_the_old_taps_drop_leaves_it() {
             audio::Plan::default(),
             None,
             None,
+            Arc::default(),
         )
         .unwrap();
         tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -6132,6 +6171,7 @@ fn releasing_the_tap_stops_its_pyrowave_encoder_and_keeps_the_tap() {
         audio::Plan::default(),
         None,
         None,
+        Arc::default(),
     )
     .unwrap();
     tap.release(); // no encoder yet: nothing to do
@@ -7218,6 +7258,7 @@ fn synthetic_tap(registry: &Arc<Registry>, pipeline: &gst::Pipeline, adopted: bo
             audio::Plan::default(),
             None,
             None,
+            Arc::default(),
         )
         .unwrap()
     } else {
@@ -7230,6 +7271,7 @@ fn synthetic_tap(registry: &Arc<Registry>, pipeline: &gst::Pipeline, adopted: bo
             audio::Plan::default(),
             None,
             None,
+            Arc::default(),
         )
     }?;
     tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -7394,6 +7436,7 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
         audio::Plan::default(),
         Some((&cfg, wanted, Some(failing_feed.clone()))),
         None,
+        Arc::default(),
     );
     assert!(
         err.is_err(),
@@ -7419,6 +7462,7 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
         audio::Plan::default(),
         Some((&cfg, unwanted, Some(failing_feed.clone()))),
         None,
+        Arc::default(),
     )
     .expect("wanted:false must not fail on branch build")
     .expect("staged");
@@ -7438,6 +7482,7 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
         audio::Plan::default(),
         Some((&cfg, wanted, Some(failing_feed))),
         None,
+        Arc::default(),
     )
     .expect("launch path must keep standard-stream fallback on PyroWave branch error");
     fresh_tap.media().on_caps(&streams::av1_caps(640), SESSION);

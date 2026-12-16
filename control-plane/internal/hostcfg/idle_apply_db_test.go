@@ -1185,3 +1185,432 @@ func TestIdleCancelProjectsTheHostFromItsRecordedDisconnect(t *testing.T) {
 		}
 	}
 }
+
+// Amendment 112 (#1793): an excluded GPU resolves Automatic to NVIDIA->nvenc
+// and AMD->va, an explicit vulkan is never rewritten, and flipping the flag
+// supersedes a waiting approval.
+func TestAutomaticEncoderVulkanEncodeExcludedResolutionAndSupersede(t *testing.T) {
+	pool := testPool(t)
+	store := NewStore(pool)
+	hostID := seedHost(t, pool)
+	confirmPolicyGroups(t, pool, hostID, "hardware")
+	ctx := context.Background()
+	if _, err := store.SavePolicy(ctx, hostID, "0", map[string]PolicyChoice{
+		"encoder": {Source: "automatic"}, "render_node": {Source: "automatic"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartRH05Boot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	completeEmptyHostJournal(t, store, hostID)
+	if _, err := pool.Exec(ctx, `UPDATE hosts SET last_registered_at=now()-interval '1 minute' WHERE id=$1::uuid`, hostID); err != nil {
+		t.Fatal(err)
+	}
+	connection := "00000000-0000-4000-8000-000000000338"
+	if err := store.ObserveDeploymentSettings(ctx, hostID, connection, json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	passing := json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}]`)
+
+	// 1. Excluded NVIDIA GPU resolves Automatic -> nvenc.
+	excludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":true}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, excludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "nvenc" {
+		t.Fatalf("excluded NVIDIA GPU preview = %+v, err=%v (want encoder=nvenc)", preview, err)
+	}
+
+	// 2. Unexcluded NVIDIA GPU resolves Automatic -> vulkan.
+	notExcludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":false}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, notExcludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "vulkan" {
+		t.Fatalf("unexcluded NVIDIA GPU preview = %+v, err=%v (want encoder=vulkan)", preview, err)
+	}
+
+	// 3. Excluded AMD GPU resolves Automatic -> va.
+	excludedAMD := json.RawMessage(`[{"index":0,"vendor":"amd","render_node":"/dev/dri/by-path/pci-0000:04:00.0-render","driver_identity":"vk:radv:Mesa 26.0.0","encode_slots_total":2,"vulkan_encode_excluded":true}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, excludedAMD, passing); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "va" {
+		t.Fatalf("excluded AMD GPU preview = %+v, err=%v (want encoder=va)", preview, err)
+	}
+
+	// 4. Approve on excluded NVIDIA GPU, then flip vulkan_encode_excluded to false
+	// with the same driver_identity -> supersedes the waiting approval.
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, excludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "nvenc" {
+		t.Fatalf("re-observed excluded NVIDIA GPU preview = %+v, err=%v (want encoder=nvenc)", preview, err)
+	}
+	approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, notExcludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.GetIdleApply(ctx, hostID, approved.AttemptID)
+	if err != nil || current.Phase != "revoked_unstarted" || current.AdmissionRestricted {
+		t.Fatalf("vulkan_encode_excluded flip did not supersede waiting approval: %+v %v", current, err)
+	}
+
+	// 5. Explicit vulkan on an excluded NVIDIA GPU is never rewritten.
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, excludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SavePolicy(ctx, hostID, "1", map[string]PolicyChoice{
+		"encoder": {Source: "explicit", Value: "vulkan"}, "render_node": {Source: "automatic"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	preview, err = store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "vulkan" {
+		t.Fatalf("explicit vulkan on excluded NVIDIA GPU was rewritten: %+v %v", preview, err)
+	}
+}
+
+// Mixed version (old agent + new control plane, #1793 / amendment 112):
+// an older agent omits vulkan_encode_excluded; absent reads false and the
+// control plane resolves Automatic to vulkan (never deriving exclusion from
+// driver_identity), leaving the old rule unchanged.
+func TestOldAgentAbsentVulkanEncodeExcludedResolvesVulkan(t *testing.T) {
+	pool := testPool(t)
+	store := NewStore(pool)
+	hostID := seedHost(t, pool)
+	confirmPolicyGroups(t, pool, hostID, "hardware")
+	ctx := context.Background()
+	if _, err := store.SavePolicy(ctx, hostID, "0", map[string]PolicyChoice{
+		"encoder": {Source: "automatic"}, "render_node": {Source: "automatic"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartRH05Boot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	completeEmptyHostJournal(t, store, hostID)
+	if _, err := pool.Exec(ctx, `UPDATE hosts SET last_registered_at=now()-interval '1 minute' WHERE id=$1::uuid`, hostID); err != nil {
+		t.Fatal(err)
+	}
+	connection := "00000000-0000-4000-8000-000000000338"
+	if err := store.ObserveDeploymentSettings(ctx, hostID, connection, json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	oldAgentGPUs := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"/dev/dri/by-path/pci-0000:01:00.0-render","driver_identity":"nvidia:620.70.06","encode_slots_total":3}]`)
+	passing := json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, connection, oldAgentGPUs, passing); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "vulkan" {
+		t.Fatalf("old agent (absent vulkan_encode_excluded) preview = %+v, err=%v (want encoder=vulkan)", preview, err)
+	}
+	if len(preview.Warnings) != 0 {
+		t.Fatalf("Automatic preview must carry no warnings: %+v", preview.Warnings)
+	}
+}
+
+func setupHardwareReviewHost(t *testing.T, choices map[string]PolicyChoice, baseline json.RawMessage) (*Store, string, string) {
+	t.Helper()
+	ctx := context.Background()
+	pool := testPool(t)
+	store := NewStore(pool)
+	hostID := seedHost(t, pool)
+	confirmPolicyGroups(t, pool, hostID, "hardware")
+	if _, err := store.SavePolicy(ctx, hostID, "0", choices, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartRH05Boot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	connection := "00000000-0000-4000-8000-000000000338"
+	if err := store.BeginJournalReconciliation(ctx, hostID, connection); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteJournalReconciliation(ctx, hostID, connection, nil,
+		map[string]PolicySnapshot{"hardware": {Kind: "seeded", Digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE hosts SET last_registered_at=now()-interval '1 minute' WHERE id=$1::uuid`, hostID); err != nil {
+		t.Fatal(err)
+	}
+	if baseline != nil {
+		if err := store.ObserveDeploymentSettings(ctx, hostID, connection, baseline); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return store, hostID, connection
+}
+
+// Amendment 114 (#1808): explicit vulkan on an excluded GPU warns without
+// altering availability, digests, prerequisites, remedy, or review identity,
+// and approval stays possible; Automatic and non-excluded GPUs carry no warning.
+func TestReviewWarningExplicitVulkanAndInvariants(t *testing.T) {
+	ctx := context.Background()
+	nvNode := "/dev/dri/by-path/pci-0000:01:00.0-render"
+	store, hostID, conn := setupHardwareReviewHost(t, map[string]PolicyChoice{
+		"encoder":     {Source: "explicit", Value: "vulkan"},
+		"render_node": {Source: "explicit", Value: nvNode},
+		"cuda_device": {Source: "explicit", Value: float64(0)},
+	}, json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`))
+	passing := json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}]`)
+
+	// Non-excluded GPU -> baseline candidate with no warning.
+	notExcludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":false}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, conn, notExcludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || clean == nil || !clean.Available {
+		t.Fatalf("clean preview = %+v, err=%v", clean, err)
+	}
+	if len(clean.Warnings) != 0 {
+		t.Fatalf("non-excluded GPU must not warn: %+v", clean.Warnings)
+	}
+
+	// Same candidate with vulkan_encode_excluded=true -> warns, invariants identical.
+	excludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":true}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, conn, excludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	warned, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || warned == nil || !warned.Available {
+		t.Fatalf("warned preview = %+v, err=%v", warned, err)
+	}
+	if warned.Resolved["encoder"] != "vulkan" {
+		t.Fatalf("explicit vulkan was rewritten: %+v", warned.Resolved)
+	}
+	if warned.Available != clean.Available || warned.ContentSHA256 != clean.ContentSHA256 ||
+		warned.PrerequisitesSHA256 != clean.PrerequisitesSHA256 || warned.ApprovalReviewID != clean.ApprovalReviewID ||
+		warned.Remedy != clean.Remedy {
+		t.Fatalf("warning mutated candidate invariants: clean=%+v warned=%+v", clean, warned)
+	}
+	if len(warned.Warnings) != 1 {
+		t.Fatalf("warned.Warnings = %+v, want 1 warning", warned.Warnings)
+	}
+	w := warned.Warnings[0]
+	if w.Code != "vulkan_encode_excluded" || w.GPUIndex == nil || *w.GPUIndex != 0 || w.Recommended != "nvenc" {
+		t.Fatalf("unexpected warning: %+v", w)
+	}
+	if !strings.Contains(w.Message, "will be used") {
+		t.Fatalf("expected 'will be used' in message: %q", w.Message)
+	}
+	// Approval still succeeds with a warning present.
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(warned)); err != nil {
+		t.Fatalf("approval with warning failed: %v", err)
+	}
+
+	// Automatic on excluded AMD GPU -> resolves to va, no warning.
+	amdNode := "/dev/dri/by-path/pci-0000:04:00.0-render"
+	autoStore, autoHost, autoConn := setupHardwareReviewHost(t, map[string]PolicyChoice{
+		"encoder":     {Source: "automatic"},
+		"render_node": {Source: "automatic"},
+	}, json.RawMessage(`{"encoder":"vulkan","render_node":"","cuda_device":0}`))
+	excludedAMD := json.RawMessage(`[{"index":0,"vendor":"amd","render_node":"` + amdNode + `","driver_identity":"vk:radv:Mesa 26.0.0","encode_slots_total":2,"vulkan_encode_excluded":true}]`)
+	if err := autoStore.ObserveHardwareReport(ctx, autoHost, autoConn, excludedAMD, passing); err != nil {
+		t.Fatal(err)
+	}
+	autoPreview, err := autoStore.PreviewIdleApply(ctx, autoHost, "hardware")
+	if err != nil || autoPreview == nil || !autoPreview.Available || autoPreview.Resolved["encoder"] != "va" {
+		t.Fatalf("automatic AMD preview = %+v, err=%v", autoPreview, err)
+	}
+	if len(autoPreview.Warnings) != 0 {
+		t.Fatalf("automatic choice must carry no warnings: %+v", autoPreview.Warnings)
+	}
+}
+
+// Amendment 114 (#1808): deployment-source vulkan on an excluded GPU warns.
+func TestReviewWarningDeploymentSourceVulkan(t *testing.T) {
+	ctx := context.Background()
+	nvNode := "/dev/dri/by-path/pci-0000:01:00.0-render"
+	// Save cuda_device explicitly so encoder & render_node stay deployment-source.
+	store, hostID, conn := setupHardwareReviewHost(t, map[string]PolicyChoice{
+		"cuda_device": {Source: "explicit", Value: float64(0)},
+	}, json.RawMessage(`{"encoder":"vulkan","render_node":"`+nvNode+`","cuda_device":0}`))
+	passing := json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}]`)
+	excludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":true}]`)
+	if err := store.ObserveHardwareReport(ctx, hostID, conn, excludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+	if err != nil || preview == nil || !preview.Available || preview.Resolved["encoder"] != "vulkan" {
+		t.Fatalf("deployment vulkan preview = %+v, err=%v", preview, err)
+	}
+	if len(preview.Warnings) != 1 || preview.Warnings[0].Code != "vulkan_encode_excluded" ||
+		preview.Warnings[0].GPUIndex == nil || *preview.Warnings[0].GPUIndex != 0 || preview.Warnings[0].Recommended != "nvenc" {
+		t.Fatalf("deployment vulkan warnings = %+v, want 1 vulkan_encode_excluded for GPU 0 (nvenc)", preview.Warnings)
+	}
+	if !strings.Contains(preview.Warnings[0].Message, "will be used") {
+		t.Fatalf("expected 'will be used' for matched deployment render_node: %q", preview.Warnings[0].Message)
+	}
+}
+
+// Amendment 114 (#1808): render_node matching on a two-GPU host.
+func TestReviewWarningRenderNodeSelection(t *testing.T) {
+	ctx := context.Background()
+	nvNode := "/dev/dri/by-path/pci-0000:01:00.0-render"
+	amdNode := "/dev/dri/by-path/pci-0000:04:00.0-render"
+	twoGPUs := json.RawMessage(`[
+		{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":true},
+		{"index":1,"vendor":"amd","render_node":"` + amdNode + `","driver_identity":"vk:radv:Mesa 26.0.0","encode_slots_total":2,"vulkan_encode_excluded":false}
+	]`)
+	passing := json.RawMessage(`[
+		{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"},
+		{"id":"media_probe_gpu1","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}
+	]`)
+	baseline := json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`)
+
+	cases := []struct {
+		name       string
+		renderNode string
+		wantCount  int
+		wantPhrase string
+	}{
+		{"excluded_gpu_exact", nvNode, 1, "will be used"},
+		{"other_gpu_exact", amdNode, 0, ""},
+		{"unmatched_renderD", "/dev/dri/renderD128", 1, "may be used"},
+		{"empty_render_node", "", 1, "may be used"},
+		{"software", "software", 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, hostID, conn := setupHardwareReviewHost(t, map[string]PolicyChoice{
+				"encoder":     {Source: "explicit", Value: "vulkan"},
+				"render_node": {Source: "explicit", Value: tc.renderNode},
+				"cuda_device": {Source: "explicit", Value: float64(0)},
+			}, baseline)
+			if err := store.ObserveHardwareReport(ctx, hostID, conn, twoGPUs, passing); err != nil {
+				t.Fatal(err)
+			}
+			preview, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+			if err != nil || preview == nil || !preview.Available {
+				t.Fatalf("preview = %+v, err=%v", preview, err)
+			}
+			if len(preview.Warnings) != tc.wantCount {
+				t.Fatalf("warnings = %+v, want %d", preview.Warnings, tc.wantCount)
+			}
+			if tc.wantCount == 1 {
+				w := preview.Warnings[0]
+				if w.Code != "vulkan_encode_excluded" || w.GPUIndex == nil || *w.GPUIndex != 0 || w.Recommended != "nvenc" {
+					t.Fatalf("unexpected warning: %+v", w)
+				}
+				if !strings.Contains(w.Message, tc.wantPhrase) {
+					t.Fatalf("message %q does not contain %q", w.Message, tc.wantPhrase)
+				}
+			}
+		})
+	}
+}
+
+// Amendment 114 (#1808): an unresolved candidate (baseline_unavailable) and a
+// host with no hardware evidence both carry no warning.
+func TestReviewWarningUnresolvedAndNoEvidence(t *testing.T) {
+	ctx := context.Background()
+	nvNode := "/dev/dri/by-path/pci-0000:01:00.0-render"
+	passing := json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}]`)
+	excludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":true}]`)
+
+	// Unresolved candidate (baseline_unavailable): deployment render_node without baseline.
+	unresolvedStore, unresolvedHost, unresolvedConn := setupHardwareReviewHost(t, map[string]PolicyChoice{
+		"encoder": {Source: "explicit", Value: "vulkan"},
+	}, nil)
+	if err := unresolvedStore.ObserveHardwareReport(ctx, unresolvedHost, unresolvedConn, excludedNV, passing); err != nil {
+		t.Fatal(err)
+	}
+	if preview, err := unresolvedStore.PreviewIdleApply(ctx, unresolvedHost, "hardware"); err != nil || preview != nil {
+		t.Fatalf("unresolved candidate preview = %+v, err=%v (want nil)", preview, err)
+	}
+
+	// No hardware evidence: preview is available for explicit choices, with no warning.
+	noEvidenceStore, noEvidenceHost, _ := setupHardwareReviewHost(t, map[string]PolicyChoice{
+		"encoder":     {Source: "explicit", Value: "vulkan"},
+		"render_node": {Source: "explicit", Value: nvNode},
+		"cuda_device": {Source: "explicit", Value: float64(0)},
+	}, json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`))
+	preview, err := noEvidenceStore.PreviewIdleApply(ctx, noEvidenceHost, "hardware")
+	if err != nil || preview == nil || !preview.Available {
+		t.Fatalf("no-evidence preview = %+v, err=%v", preview, err)
+	}
+	if len(preview.Warnings) != 0 {
+		t.Fatalf("no-evidence preview must carry no warnings: %+v", preview.Warnings)
+	}
+}
+
+// Amendment 114 (#1808): a warning appearing or disappearing does not rotate
+// the review ID or supersede a waiting approval, for both explicit render_node
+// and automatic render_node with explicit vulkan.
+func TestReviewWarningNoSupersedeOrReviewRotation(t *testing.T) {
+	ctx := context.Background()
+	nvNode := "/dev/dri/by-path/pci-0000:01:00.0-render"
+	passing := json.RawMessage(`[{"id":"media_probe_gpu0","status":"pass","source":"host_probe","observed_at":"2026-09-23T16:00:00Z"}]`)
+	notExcludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":false}]`)
+	excludedNV := json.RawMessage(`[{"index":0,"vendor":"nvidia","render_node":"` + nvNode + `","driver_identity":"nvidia:620.70.06","encode_slots_total":3,"vulkan_encode_excluded":true}]`)
+	baseline := json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`)
+
+	for _, tc := range []struct {
+		name    string
+		choices map[string]PolicyChoice
+	}{
+		{
+			name: "explicit_render_node",
+			choices: map[string]PolicyChoice{
+				"encoder":     {Source: "explicit", Value: "vulkan"},
+				"render_node": {Source: "explicit", Value: nvNode},
+				"cuda_device": {Source: "explicit", Value: float64(0)},
+			},
+		},
+		{
+			name: "automatic_render_node_explicit_vulkan",
+			choices: map[string]PolicyChoice{
+				"encoder":     {Source: "explicit", Value: "vulkan"},
+				"render_node": {Source: "automatic"},
+				"cuda_device": {Source: "explicit", Value: float64(0)},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, hostID, conn := setupHardwareReviewHost(t, tc.choices, baseline)
+			if err := store.ObserveHardwareReport(ctx, hostID, conn, notExcludedNV, passing); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+			if err != nil || before == nil || !before.Available || len(before.Warnings) != 0 {
+				t.Fatalf("before preview = %+v, err=%v", before, err)
+			}
+
+			// Warning appears -> review ID does not rotate.
+			if err := store.ObserveHardwareReport(ctx, hostID, conn, excludedNV, passing); err != nil {
+				t.Fatal(err)
+			}
+			afterAppear, err := store.PreviewIdleApply(ctx, hostID, "hardware")
+			if err != nil || afterAppear == nil || len(afterAppear.Warnings) != 1 {
+				t.Fatalf("afterAppear preview = %+v, err=%v", afterAppear, err)
+			}
+			if afterAppear.ApprovalReviewID != before.ApprovalReviewID {
+				t.Fatalf("review ID rotated when warning appeared: %s -> %s", before.ApprovalReviewID, afterAppear.ApprovalReviewID)
+			}
+
+			// Approve, then warning disappears -> waiting approval is NOT superseded.
+			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(afterAppear))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.ObserveHardwareReport(ctx, hostID, conn, notExcludedNV, passing); err != nil {
+				t.Fatal(err)
+			}
+			current, err := store.GetIdleApply(ctx, hostID, approved.AttemptID)
+			if err != nil || current.Phase != "waiting" || !current.AdmissionRestricted {
+				t.Fatalf("warning disappearing superseded waiting approval: %+v, err=%v", current, err)
+			}
+		})
+	}
+}

@@ -287,6 +287,11 @@ type GPUCapacity struct {
 	// RenderNode/DriverIdentity it is wholesale-replaced with the gpus set, no
 	// keep-if-absent rule.
 	Codecs []string `json:"codecs"`
+	// VulkanEncodeExcluded (amendment 112, #1793, agent-api.md
+	// `capacity.gpus[].vulkan_encode_excluded`): true when the agent excludes
+	// Vulkan video encode on this GPU for the driver loaded now. Absent means
+	// false. Rides in `host_hardware_evidence.gpus` with no column or migration.
+	VulkanEncodeExcluded bool `json:"vulkan_encode_excluded,omitempty"`
 }
 
 // HeartbeatMsg is sent periodically by the agent.

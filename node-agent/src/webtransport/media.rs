@@ -150,7 +150,6 @@ struct State {
     /// `encoder_forced_keyframes` (`agent-api.md §session_metrics`, amendment 113).
     metrics: Option<std::sync::Weak<crate::session::metrics::SessionMetrics>>,
     client: Option<Client>,
-    next_client: u64,
     /// Skip delta units until a keyframe: a client joined, its queue overflowed, or the
     /// configuration changed.
     want_key: bool,
@@ -340,6 +339,8 @@ pub(crate) struct Media {
     hold: Mutex<Hold>,
     encoder: glib::WeakRef<gst::Element>,
     rate: Option<super::Rate>,
+    /// The session's media owner: taken before `hold` when both are.
+    ownership: Arc<crate::session::owner::Ownership>,
 }
 
 /// The client half `Media::attach` hands back.
@@ -427,6 +428,7 @@ impl Media {
         input: super::Input,
         audio: Arc<Audio>,
         rate: Option<super::Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> Arc<Self> {
         // Written before READY: the encoder reads it at stream start. A running encoder (an
         // adoption's live attach, amendment 106 (d)) holds what it started with, so that is read.
@@ -459,6 +461,7 @@ impl Media {
             hold: Mutex::default(),
             encoder: encoder.downgrade(),
             rate,
+            ownership,
         })
     }
 
@@ -670,9 +673,12 @@ impl Media {
     pub(crate) fn attach(&self, offer: bool, rtt: Duration) -> Result<Attached, Refused> {
         let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
         let gone = Arc::new(OnceLock::new());
+        // Under the owner lock: a hello the runner's expiry already ended the session for is
+        // refused, and one before it is the session's owner before that expiry is checked.
+        let mut own = self.ownership.lock();
         let mut hold = self.hold();
         let mut st = self.lock();
-        if st.ended {
+        if st.ended || own.closed() {
             return Err(Refused::Ended);
         }
         let standard = st.config.clone().ok_or(Refused::NotReady)?;
@@ -722,8 +728,7 @@ impl Media {
             Some(Err(reason)) => (standard, None, Some(reason)),
             None => (standard, None, None),
         };
-        st.next_client += 1;
-        let id = st.next_client;
+        let id = own.next_wt_client();
         let displaced = st.client.replace(Client {
             id,
             tx,
@@ -765,7 +770,9 @@ impl Media {
             }
         }
         hold.holder = Holder::Wt(id);
+        own.wt_accepted(id);
         drop(hold);
+        drop(own);
         if config.codec != "pyrowave" {
             self.keyframe();
         }
@@ -779,6 +786,12 @@ impl Media {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn ownership(&self) -> Arc<crate::session::owner::Ownership> {
+        self.ownership.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.lock().client.is_some()
     }
@@ -930,6 +943,8 @@ impl Media {
     /// ends; a displaced client's was lifted when its successor took over, and the successor's
     /// keys are not its to release.
     pub(crate) fn detach(&self, id: u64) {
+        let mut own = self.ownership.lock();
+        own.wt_left(id, Instant::now());
         let mut hold = self.hold();
         {
             let mut st = self.lock();
@@ -1728,6 +1743,7 @@ mod tests {
             audio: Audio::new(audio::Plan::default()),
             input: crate::webtransport::tests::no_input(),
             hold: Mutex::default(),
+            ownership: Arc::default(),
             encoder: glib::WeakRef::new(),
             rate: None,
         });
@@ -1802,6 +1818,7 @@ mod tests {
                 crate::webtransport::tests::no_input(),
                 Audio::new(audio::Plan::default()),
                 None,
+                Arc::default(),
             ),
             encoder,
             forced,
@@ -2154,6 +2171,7 @@ mod tests {
             crate::webtransport::tests::no_input(),
             Audio::new(audio::Plan::default()),
             None,
+            Arc::default(),
         );
         media.lock().refs.k = k;
         media.lock().eager = true;
@@ -2441,7 +2459,7 @@ mod tests {
         let published = Arc::new(Mutex::new(Vec::new()));
         let log = published.clone();
         let rate = crate::webtransport::Rate {
-            measured: Box::new(|_| {}),
+            measured: Box::new(|_| false),
             ceiling_kbps: 8000.0,
             floor_kbps: Box::new(|| 4000.0),
             setpoint_kbps: Box::new(|| 0.0),
@@ -2452,8 +2470,8 @@ mod tests {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
-            observe: Box::new(|_, _, _| {}),
-            held: Box::new(|_| {}),
+            observe: Box::new(|_, _, _| false),
+            held: Box::new(|_| false),
             fec: Box::new(move |event| {
                 if let crate::webtransport::FecEvent::Attached { client, fec } = event {
                     log.lock().unwrap().push((client, fec));
@@ -2466,6 +2484,7 @@ mod tests {
             crate::webtransport::tests::no_input(),
             Audio::new(audio::Plan::default()),
             Some(rate),
+            Arc::default(),
         );
         media.on_caps(&caps(1280), "s");
         let a = media.attach(false, Duration::ZERO).unwrap();
@@ -2665,6 +2684,7 @@ mod tests {
             audio: Audio::new(audio::Plan::default()),
             input: crate::webtransport::tests::no_input(),
             hold: Mutex::default(),
+            ownership: Arc::default(),
             encoder: glib::WeakRef::new(),
             rate: None,
         });
@@ -2705,6 +2725,7 @@ mod tests {
             crate::webtransport::tests::no_input(),
             Audio::new(audio::Plan::default()),
             None,
+            Arc::default(),
         );
         tap(&parse.static_pad("src").unwrap(), &media, "s");
         pipeline.set_state(gst::State::Playing).unwrap();
@@ -2830,6 +2851,7 @@ mod tests {
             audio: Audio::new(audio::Plan::default()),
             input: crate::webtransport::tests::no_input(),
             hold: Mutex::default(),
+            ownership: Arc::default(),
             encoder: glib::WeakRef::new(),
             rate: None,
         })
@@ -3237,5 +3259,51 @@ mod tests {
                 .encoder_forced_keyframes,
             Some(1)
         );
+    }
+
+    /// #1781 Should 6: WebTransport client ids come from the shared Ownership so a rebuilt
+    /// tap never reuses an old tap's client id and a late detach from the old tap cannot
+    /// mark the new client as gone.
+    #[test]
+    fn a_late_detach_from_a_rebuilt_tap_cannot_mark_the_new_client_gone() {
+        gst::init().unwrap();
+        let ownership = Arc::new(crate::session::owner::Ownership::default());
+        let mk_tap = || {
+            let encoder = gst::ElementFactory::make("identity").build().unwrap();
+            encoder.set_state(gst::State::Paused).unwrap();
+            let media = Media::new(
+                &encoder,
+                crate::webtransport::tests::no_input(),
+                Audio::new(audio::Plan::default()),
+                None,
+                ownership.clone(),
+            );
+            media.on_caps(&streams::av1_caps(640), "s");
+            (media, encoder)
+        };
+        let (tap1, _enc1) = mk_tap();
+        let c1 = tap1.attach(false, LAN).unwrap();
+        tap1.hand_over();
+
+        let (tap2, _enc2) = mk_tap();
+        let c2 = tap2.attach(false, LAN).unwrap();
+        assert_ne!(
+            c1.id, c2.id,
+            "rebuilt tap must not restart client ids at {}",
+            c1.id
+        );
+
+        // Late detach from the retired tap must not touch c2's ownership or idle clock.
+        tap1.detach(c1.id);
+        let own = ownership.lock();
+        assert_eq!(
+            own.owner,
+            crate::session::owner::Owner::Wt {
+                client: c2.id,
+                left: false,
+            }
+        );
+        assert_eq!(own.lost_since, None);
+        assert_eq!(own.deadline, None);
     }
 }

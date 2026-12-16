@@ -138,6 +138,14 @@ const flagSet = (value) => value === true || (typeof value === "number" && Numbe
 const sampleHidden = (metrics) => flagSet(metrics.is_hidden);
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const readJsonIfExists = (file) => {
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+};
 /** Every non-empty line of a JSONL file, parsed; [] when there is no file. */
 export const readJsonl = (file) =>
   fs.existsSync(file)
@@ -438,10 +446,94 @@ function filesToOpen(dir, name, passed) {
   return { list: ordered.slice(0, FILES_SHOWN), more: Math.max(0, ordered.length - FILES_SHOWN) };
 }
 
+const KEYED_ENCODERS = new Set(["va", "nvenc"]);
+
+/**
+ * Host-half and settled audio verification for `stream-shaped` with `verdict: "keyed"` (#1287, #1694).
+ * A keyed scenario never passes review without a collected host half, verified effective encoder
+ * (`va`/`nvenc`), `abr_mode=smooth`, effective keyed pacing mode, host ABR write events,
+ * encoder-forced keyframe telemetry, settled audio arrival p99, and zero settled audio underruns.
+ */
+function keyedReviewCriteria(dir, name, scenario, samples) {
+  if (scenario.scenario !== "stream-shaped" || scenario.params?.verdict !== "keyed") return [];
+  const base = path.join(dir, name);
+  const hostHalf = readJsonIfExists(path.join(base, "host-half.json"));
+  const conditions = readJsonIfExists(path.join(base, "conditions.json"));
+  const trace = readJsonIfExists(path.join(base, "trace.json"));
+  const effective = conditions && typeof conditions.effective === "object" && conditions.effective !== null ? conditions.effective : null;
+  const hostCollected = hostHalf?.collected === true;
+  const encoder = typeof effective?.encoder === "string" ? effective.encoder : null;
+  const abrMode = typeof effective?.abr_mode === "string" ? effective.abr_mode : null;
+  const pacingMode = typeof effective?.wt_audio_pacing === "string" ? effective.wt_audio_pacing : null;
+  const traceEvents = Array.isArray(trace?.events) ? trace.events : null;
+  const abrWrites = traceEvents ? traceEvents.filter((e) => e?.type === "abr.retarget").length : null;
+  const forcedKeySamples = samples.filter(
+    (s) => s.source === "agent" && s.metrics && Number.isFinite(s.metrics.encoder_forced_keyframes),
+  );
+  const forcedKeys = forcedKeySamples.length ? forcedKeySamples.at(-1).metrics.encoder_forced_keyframes : null;
+  const settled = scenario.windows?.impaired_settled ?? null;
+  const underrunsPerMin = settled?.rates?.wt_audio_underruns_per_min ?? null;
+  const arrivalP99Ms = settled?.medians?.wt_audio_arrival_p99_ms ?? null;
+  const arrivalLimit = encoder === "va" ? 43 : 42;
+  return [
+    {
+      id: "review.keyed_host_collected",
+      pass: hostCollected,
+      observed: hostCollected,
+      expected: true,
+    },
+    {
+      id: "review.keyed_effective_encoder",
+      pass: encoder !== null && KEYED_ENCODERS.has(encoder),
+      observed: encoder,
+      expected: "va or nvenc in conditions.json effective.encoder",
+    },
+    {
+      id: "review.keyed_effective_abr_mode",
+      pass: abrMode === "smooth",
+      observed: abrMode,
+      expected: "smooth",
+    },
+    {
+      id: "review.keyed_effective_pacing",
+      pass: pacingMode === "keyed",
+      observed: pacingMode,
+      expected: "keyed (#1287 wire telemetry draft)",
+    },
+    {
+      id: "review.keyed_abr_writes",
+      pass: hostCollected && abrWrites !== null,
+      observed: abrWrites,
+      expected: "abr.retarget trace events recorded in host trace.json",
+    },
+    {
+      id: "review.keyed_encoder_forced_keyframes",
+      pass: forcedKeys !== null,
+      observed: forcedKeys,
+      expected: "encoder_forced_keyframes recorded in agent metrics (#1287 wire telemetry draft)",
+    },
+    {
+      id: "review.keyed_audio_arrival_p99",
+      pass: Number.isFinite(arrivalP99Ms) && arrivalP99Ms <= arrivalLimit,
+      observed: arrivalP99Ms,
+      expected: `<= ${arrivalLimit} ms in impaired_settled (#1287 wire telemetry draft)`,
+    },
+    {
+      id: "review.keyed_audio_underruns_settled",
+      pass: Number.isFinite(underrunsPerMin) && underrunsPerMin === 0,
+      observed: underrunsPerMin,
+      expected: "0 / min in impaired_settled",
+    },
+  ];
+}
+
 function scenarioReview(dir, name, thresholds) {
   const scenario = readJson(path.join(dir, name, "scenario.json"));
   const samples = readJsonl(path.join(dir, name, "metrics.jsonl"));
-  const criteria = [...scenario.criteria]
+  const extra = keyedReviewCriteria(dir, name, scenario, samples);
+  const byId = new Map();
+  for (const c of [...scenario.criteria, ...extra]) byId.set(c.id, c);
+  const criteria = [...byId.values()]
     .sort((a, b) => criterionRank(a.pass) - criterionRank(b.pass) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     .map((c) => ({ id: c.id, pass: c.pass, observed: c.observed, expected: c.expected }));
   // A run passed when it says so AND no criterion says otherwise: the page's verdict is

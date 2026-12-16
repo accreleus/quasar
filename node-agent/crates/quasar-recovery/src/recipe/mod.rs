@@ -1116,6 +1116,7 @@ pub const AGENT_VARIABLES: &[&str] = &[
     "QUASAR_NON_REF_P",
     "QUASAR_NVENC_DEFER_TEARDOWN",
     "QUASAR_NVENC_MAX_SESSIONS",
+    "QUASAR_NVENC_SOFT_RETARGET",
     "QUASAR_NVIDIA_DRIVER_RUN",
     "QUASAR_NVIDIA_DRIVER_TRUST_ON_FIRST_USE",
     "QUASAR_NV_LIB32_PATH",
@@ -1142,6 +1143,7 @@ pub const AGENT_VARIABLES: &[&str] = &[
     "QUASAR_VULKAN_HEVC",
     "QUASAR_VULKAN_MAX_SESSIONS",
     "QUASAR_VULKAN_RING",
+    "QUASAR_WEBRTC_PACER",
     "QUASAR_WT_AUDIO_PACING",
     "QUASAR_WT_CAPACITY",
     "QUASAR_WT_PORT",
@@ -1525,6 +1527,12 @@ mod tests {
     #[test]
     fn the_non_reference_p_knob_is_an_agent_variable() {
         assert!(is_agent_variable("QUASAR_NON_REF_P"));
+    }
+
+    /// #1755: `reconfigure` accepts `QUASAR_WEBRTC_PACER` as an agent variable.
+    #[test]
+    fn the_webrtc_pacer_knob_is_an_agent_variable() {
+        assert!(is_agent_variable("QUASAR_WEBRTC_PACER"));
     }
 
     #[test]

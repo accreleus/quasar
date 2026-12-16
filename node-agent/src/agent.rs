@@ -36,7 +36,7 @@ use crate::session::metrics::SessionMetrics;
 use crate::session::mount_policy::MountPolicy;
 use crate::session::runner::{
     run_blocking, validate_display_update, AdoptDecision, AdoptRequest, DiagnosticEventTx,
-    DisplayUpdateRequest, RestreamFailure, SessionEvent, SwapRequest, WtAdopt,
+    DisplayUpdateRequest, RelaySignal, RestreamFailure, SessionEvent, SwapRequest, WtAdopt,
 };
 use crate::session::signaling::SignalMsg;
 use crate::session::vulkan_fault::{self, GpuGlobalFaultDetector};
@@ -66,7 +66,7 @@ type RunnerFn = Arc<
             mpsc::Sender<(String, SessionEvent)>,
             DiagnosticEventTx,
             Arc<AtomicBool>,
-            std::sync::mpsc::Receiver<SignalMsg>,
+            std::sync::mpsc::Receiver<RelaySignal>,
             std::sync::mpsc::Receiver<SwapRequest>,
             std::sync::mpsc::Receiver<DisplayUpdateRequest>,
             std::sync::mpsc::Receiver<CaptureRequest>,
@@ -3799,7 +3799,7 @@ fn await_image_preparation(
 /// The per-running-session handles the agent loop holds.
 struct RunningHandle {
     stop: Arc<AtomicBool>,
-    sig: std::sync::mpsc::Sender<SignalMsg>,
+    sig: std::sync::mpsc::Sender<RelaySignal>,
     swap: std::sync::mpsc::Sender<SwapRequest>,
     display: std::sync::mpsc::Sender<DisplayUpdateRequest>,
     /// Admitted capture requests. Paired with [`RunningHandle::capture_slot`]: the
@@ -5061,7 +5061,7 @@ impl SessionManager {
                         .map(|c| c.compat_tools.clone())
                         .unwrap_or_default();
                     let kind = cfg.kind;
-                    let (sig_in_tx, sig_in_rx) = std::sync::mpsc::channel::<SignalMsg>();
+                    let (sig_in_tx, sig_in_rx) = std::sync::mpsc::channel::<RelaySignal>();
                     let (swap_tx, swap_rx) = std::sync::mpsc::channel::<SwapRequest>();
                     let (display_tx, display_rx) =
                         std::sync::mpsc::channel::<DisplayUpdateRequest>();
@@ -5545,7 +5545,13 @@ impl SessionManager {
                     let raw = serde_json::to_string(&msg).unwrap_or_default();
                     match SignalMsg::from_json(&raw) {
                         Ok(sig) => {
-                            if h.sig.send(sig).is_err() {
+                            if h.sig
+                                .send(RelaySignal {
+                                    session_id: session_id.clone(),
+                                    msg: sig,
+                                })
+                                .is_err()
+                            {
                                 warn!(
                                     token = "signaling-channel-dropped",
                                     "session {session_id}: runner dropped sig channel"
@@ -6110,6 +6116,7 @@ impl SessionManager {
             declined = Some(TOOL_NOT_INSTALLED);
         }
         let request = AdoptRequest {
+            session_id: session_id.to_string(),
             kind: cfg.kind,
             container: cfg.container.clone(),
             idle_timeout: cfg.idle_timeout,
@@ -6196,6 +6203,7 @@ impl SessionManager {
         let deadline = Instant::now() + ADOPT_RESTREAM_DEADLINE;
         let commit = AdoptDecision::new(deadline);
         let request = AdoptRequest {
+            session_id: session_id.to_string(),
             kind: pa.cfg.kind,
             container: pa.cfg.container.clone(),
             idle_timeout: pa.cfg.idle_timeout,
@@ -8281,6 +8289,7 @@ mod tests {
             device_path: Some(path.into()),
             driver_identity: Some("driver:test".into()),
             codecs: None,
+            vulkan_encode_excluded: false,
         };
         let inventory = [gpu];
         assert!(verify_boot_device_with(&settings, &inventory, |_| async { true }).await);
@@ -9594,6 +9603,7 @@ mod tests {
             device_path: render_node.map(crate::session::settings::canonicalize_render_node),
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         }
     }
 
@@ -12829,6 +12839,7 @@ mod tests {
             device_path: None,
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         }];
         let (handle, mut rx) = ProbeHandle::detached();
         mgr.probe_handle = Some(handle);
@@ -12869,6 +12880,7 @@ mod tests {
                 device_path: None,
                 driver_identity: Some("amd:1.2.3".into()),
                 codecs: None,
+                vulkan_encode_excluded: false,
             },
             crate::messages::GpuCapacity {
                 index: 1,
@@ -12880,6 +12892,7 @@ mod tests {
                 device_path: None,
                 driver_identity: Some("amd:1.2.3".into()),
                 codecs: None,
+                vulkan_encode_excluded: false,
             },
         ];
         mgr.agent_image_identity = "sha256:agent".into();
@@ -13534,6 +13547,81 @@ mod tests {
         mgr.on_event(id, SessionEvent::Running);
         mgr.running[id].metrics.set_launch_helper_connected();
         serde_json::to_value(mgr.on_event(id, SessionEvent::Held)).unwrap()
+    }
+
+    #[test]
+    fn signaling_relay_carries_session_id_and_adopt_carries_adopting_session_id() {
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel();
+        let (adopted_tx, adopted_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let runner: RunnerFn = Arc::new(
+            move |sid,
+                  cfg,
+                  _evt,
+                  _diag,
+                  stop,
+                  sig_in_rx,
+                  _swap,
+                  _display,
+                  _capture,
+                  _metrics,
+                  adopt_rx| {
+                let _ = started_tx.send((sid.clone(), cfg.kind));
+                while !stop.load(Ordering::Relaxed) {
+                    while let Ok(sig) = sig_in_rx.try_recv() {
+                        let _ = sig_tx.send(sig);
+                    }
+                    while let Ok(req) = adopt_rx.try_recv() {
+                        let _ = adopted_tx.send(req);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let warm = Warm {
+            started: started_rx,
+            adopted: std::sync::mpsc::channel().1,
+            swaps: std::sync::mpsc::channel().1,
+            evt_tx,
+            _evt_rx,
+        };
+        parked(&mut mgr, &warm, "s1", (1920, 1080));
+
+        mgr.handle_control(
+            ControlMsg::Signaling {
+                session_id: "s1".into(),
+                msg: serde_json::json!({"type": "restart_ice", "pc": "video"}),
+            },
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let queued = sig_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(queued.session_id, "s1");
+
+        assert!(acked(start(
+            &mut mgr,
+            &warm,
+            "s2",
+            steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080)),
+            Some("s1"),
+        )));
+        let req = adopted_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(req.session_id, "s2");
+
+        mgr.handle_control(
+            ControlMsg::Signaling {
+                session_id: "s2".into(),
+                msg: serde_json::json!({"type": "restart_ice", "pc": "video"}),
+            },
+            &warm.evt_tx,
+            &diagnostic_sender(),
+        );
+        let queued2 = sig_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(queued2.session_id, "s2");
+
+        mgr.stop_all();
     }
 
     #[test]

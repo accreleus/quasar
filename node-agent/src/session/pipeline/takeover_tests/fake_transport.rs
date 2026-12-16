@@ -115,6 +115,7 @@ fn a_second_transport_takes_access_units_without_rtp_or_webrtc() {
         trace,
         "seam".to_string(),
         &resolved.factory,
+        Arc::default(),
     )
     .expect("encode pipeline");
 
