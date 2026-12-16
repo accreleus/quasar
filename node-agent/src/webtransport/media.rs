@@ -2459,7 +2459,7 @@ mod tests {
         let published = Arc::new(Mutex::new(Vec::new()));
         let log = published.clone();
         let rate = crate::webtransport::Rate {
-            measured: Box::new(|_| {}),
+            measured: Box::new(|_| false),
             ceiling_kbps: 8000.0,
             floor_kbps: Box::new(|| 4000.0),
             setpoint_kbps: Box::new(|| 0.0),
@@ -2470,8 +2470,8 @@ mod tests {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
-            observe: Box::new(|_, _, _| {}),
-            held: Box::new(|_| {}),
+            observe: Box::new(|_, _, _| false),
+            held: Box::new(|_| false),
             fec: Box::new(move |event| {
                 if let crate::webtransport::FecEvent::Attached { client, fec } = event {
                     log.lock().unwrap().push((client, fec));

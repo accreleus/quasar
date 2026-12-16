@@ -202,6 +202,7 @@ impl AbrLoop {
     /// and publish it. `from_notify` marks real-feedback observations vs tick re-observes.
     /// `share`: WebTransport FEC's repair share (`abr::Governor::set_share`), 0 on WebRTC;
     /// `queue`: the estimate is WebTransport legacy's queue bound (`abr::Governor::set_queue_bound`).
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
     fn observe(
         &self,
         est_kbps: f64,
@@ -209,9 +210,9 @@ impl AbrLoop {
         queue: bool,
         from_notify: bool,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         if !self.owns_encoder() {
-            return;
+            return false;
         }
         if from_notify
             && !self
@@ -245,8 +246,10 @@ impl AbrLoop {
         // In `Off` the governor still tracks, but its output is discarded. `Protective`
         // and `Smooth` both retarget; they differ only in the pure governor's down policy.
         if let Some(new_kbps) = retarget.filter(|_| self.mode != AbrMode::Off) {
-            self.retarget(prev_setpoint, new_kbps, est_kbps, fec_bound);
+            return self.retarget(prev_setpoint, new_kbps, est_kbps, fec_bound)
+                && new_kbps < prev_setpoint;
         }
+        false
     }
 
     /// Write a new setpoint to the encoder and publish it (log, metric, `abr.retarget`).
@@ -254,14 +257,15 @@ impl AbrLoop {
     /// write lock: an observe that passed `owns_encoder` before a takeover cleared it must
     /// not write after the reset put launch back (#1489).
     /// `fec_bound`: written only because the FEC share lowered the ceiling, not for the estimate.
-    fn retarget(&self, prev_setpoint: u32, new_kbps: u32, est_kbps: f64, fec_bound: bool) {
+    /// Returns `true` when the encoder bitrate write ran.
+    fn retarget(&self, prev_setpoint: u32, new_kbps: u32, est_kbps: f64, fec_bound: bool) -> bool {
         let Some(m) = self.metrics.upgrade() else {
-            return;
+            return false;
         };
         {
             let _guard = m.lock_abr_write();
             if m.abr_owner() != self.id {
-                return;
+                return false;
             }
             write_encoder_bitrate(&self.encoder, self.choice, new_kbps, self.fps());
             m.set_abr_setpoint(new_kbps);
@@ -300,6 +304,7 @@ impl AbrLoop {
                 },
             );
         }
+        true
     }
 
     /// Per-report loop (#1376), once per WebTransport receiver report, after its estimate
@@ -307,9 +312,10 @@ impl AbrLoop {
     /// path, then the resolution rung. A reading taken while a step is in flight or within
     /// `LadderPlanner::STEP_SETTLE` of a step or a manual resize is the encoder restart's
     /// pause and keyframe burst, not the link, so it counts as none.
-    fn report(&self, reading: Option<f64>, now: std::time::Instant) {
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
+    fn report(&self, reading: Option<f64>, now: std::time::Instant) -> bool {
         if !self.per_report || self.mode == AbrMode::Off || !self.owns_encoder() {
-            return;
+            return false;
         }
         let rungs = self.rungs.lock().unwrap().clone();
         let settling = rungs.is_some_and(|r| {
@@ -330,18 +336,23 @@ impl AbrLoop {
             start_pause::run(&self.session_id, start_pause::Step::BeforeRateStore);
             m.set_abr_link_rate(self.id, rate);
         }
+        let mut wrote_down = false;
         if let Some(kbps) = cut {
-            self.retarget(prev, kbps, reading.unwrap_or_default(), false);
+            if self.retarget(prev, kbps, reading.unwrap_or_default(), false) && kbps < prev {
+                wrote_down = true;
+            }
         }
-        self.step_rung(now);
+        wrote_down |= self.step_rung(now);
+        wrote_down
     }
 
     /// Per-report loop, once per WebTransport receiver report before its reading: the hold's line
     /// (`webtransport::Rate::held`) bounds the governor's rate and setpoint at once, settling or
     /// not, and holds the resolution rung (`LadderPlanner::set_held`).
-    fn hold(&self, line: Option<f64>, now: std::time::Instant) {
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
+    fn hold(&self, line: Option<f64>, now: std::time::Instant) -> bool {
         if !self.per_report || self.mode == AbrMode::Off || !self.owns_encoder() {
-            return;
+            return false;
         }
         // Lock order as `step_rung`'s: rungs, then the governor.
         if let Some(rungs) = self.rungs.lock().unwrap().clone() {
@@ -354,23 +365,25 @@ impl AbrLoop {
         }
         let Some(line) = line else {
             self.governor.lock().unwrap().hold_off(now);
-            return;
+            return false;
         };
         let (prev, cut) = {
             let mut gov = self.governor.lock().unwrap();
             (gov.setpoint_kbps(), gov.hold_to(line, now))
         };
         if let Some(kbps) = cut {
-            self.retarget(prev, kbps, line, false);
+            return self.retarget(prev, kbps, line, false) && kbps < prev;
         }
+        false
     }
 
     /// Per-report loop (#1376): the resolution rung from the governor's rate
     /// ([`ladder::LadderPlanner::observe_rate`]), with the floor, the setpoint and the
     /// encoder's bitrate moved in the same action. WebRTC never calls this.
-    fn step_rung(&self, now: std::time::Instant) {
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
+    fn step_rung(&self, now: std::time::Instant) -> bool {
         let Some(rungs) = self.rungs.lock().unwrap().clone() else {
-            return;
+            return false;
         };
         // Lock order as the window hook's: rungs, then the governor.
         let mut guard = rungs.state.lock().unwrap();
@@ -379,7 +392,7 @@ impl AbrLoop {
         if st.in_flight {
             // A step not negotiated yet: the encoder is restarting.
             if live != st.planner.res_size() {
-                return;
+                return false;
             }
             st.in_flight = false;
         }
@@ -395,7 +408,7 @@ impl AbrLoop {
         st.planner.set_pinned(rungs.lever.pinned());
         let rate = self.governor.lock().unwrap().rate_kbps();
         let Some(planned) = st.planner.observe_rate(rate, now) else {
-            return;
+            return false;
         };
         #[cfg(test)]
         start_pause::run(&self.session_id, start_pause::Step::BeforeRungWrite);
@@ -403,10 +416,10 @@ impl AbrLoop {
         // takeover that cleared the owner after `report`'s early check must not let this
         // step land on the launch point that takeover just wrote back.
         let Some(actuated) = self.as_owner(|| actuate(st, &*rungs.lever, planned)) else {
-            return;
+            return false;
         };
         let Some(ladder::PlannedStep::Resolution(d)) = actuated else {
-            return;
+            return false;
         };
         let (w, h) = st.planner.res_size();
         let floor_now = self.set_floor(
@@ -419,8 +432,11 @@ impl AbrLoop {
             let mut gov = self.governor.lock().unwrap();
             (gov.setpoint_kbps(), gov.cut_to(rate, now))
         };
+        let mut wrote_down = false;
         if let Some(kbps) = cut {
-            self.retarget(prev, kbps, rate, false);
+            if self.retarget(prev, kbps, rate, false) && kbps < prev {
+                wrote_down = true;
+            }
         }
         let setpoint = self.governor.lock().unwrap().setpoint_kbps();
         // #1599: a takeover that claimed the encoder between the rung write (as_owner, above)
@@ -461,6 +477,7 @@ impl AbrLoop {
                 },
             );
         }
+        wrote_down
     }
 }
 
@@ -1415,7 +1432,7 @@ fn start(
     if !m.set_on_drain(
         abr_loop.id,
         Box::new(move || {
-            tick_loop.observe(estimate(), 0.0, false, false, std::time::Instant::now())
+            tick_loop.observe(estimate(), 0.0, false, false, std::time::Instant::now());
         }),
     ) {
         // Refused only when a teardown (or another loop) took the encoder while this one was
@@ -1847,7 +1864,7 @@ fn feedback_abr_armed(
                 if observe_loop.orphaned() {
                     retake();
                 }
-                observe_loop.observe(kbps, share, queue, true, std::time::Instant::now());
+                observe_loop.observe(kbps, share, queue, true, std::time::Instant::now())
             }),
             measured: Box::new(move |reading| {
                 report_loop.report(reading, std::time::Instant::now())
@@ -3671,6 +3688,44 @@ mod tests {
             wt.events("abr.retarget")
         );
         assert!(wt.events("abr.ladder.step").is_empty());
+    }
+
+    /// #1694 round 3 must 1: when a receiver report does not write via `observe_report` (e.g.
+    /// setpoint already clamped at the launch floor) but triggers `step_rung`, which lowers the
+    /// floor and cuts the setpoint via `cut_to`, `AbrLoop::report` must return `true` so
+    /// `Control::feed` spends the active drain's write budget before the subsequent encoder
+    /// restart.
+    #[test]
+    fn abr_report_returns_true_when_step_rung_cuts_down() {
+        let mut wt = Wt::new(true);
+        wt.link(0, 5000, |_| 20_000.0);
+        // Drop link below 1440p's 3000 kbps floor: `observe_report` clamps setpoint at 3000.
+        wt.link(5000, 6000, |_| 1500.0);
+        assert_eq!(wt.size(), (2560, 1440));
+        assert_eq!(wt.setpoint(), 3000);
+        // Feed reports with `reading = None` (so `observe_report` cannot write) until `step_rung`
+        // steps down, lowers the floor, and cuts setpoint via `cut_to`.
+        let mut saw_step_write_down = false;
+        for ms in (6000..7000).step_by(100) {
+            let before_sp = wt.setpoint();
+            let before_size = wt.size();
+            let now = wt.t0 + std::time::Duration::from_millis(ms);
+            let wrote_down = wt.abr_loop.report(None, now);
+            if wt.size() != before_size {
+                assert!(
+                    wt.setpoint() < before_sp,
+                    "step_rung must lower setpoint via cut_to (before {before_sp}, after {})",
+                    wt.setpoint()
+                );
+                assert!(
+                    wrote_down,
+                    "AbrLoop::report must return true when step_rung cuts the setpoint down"
+                );
+                saw_step_write_down = true;
+                break;
+            }
+        }
+        assert!(saw_step_write_down, "expected rung step down with cut_to");
     }
 
     // ---- ResolutionLever ----

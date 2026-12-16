@@ -6,12 +6,14 @@
 import { benchRows } from "../benchfold.mjs";
 import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
 import { check as holdCheck, judge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
+import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
 export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
 /** The one symbolic shape check (a level name, never a command), shared by this scenario, run.mjs and post.mjs. */
 export const isShapeLevel = (v) => typeof v === "string" && SHAPE_LEVEL.test(v);
-export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s"];
+export const DEFAULT_ONSET_S = 15;
+export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s", "verdict", "onset_s"];
 export const TRANSITION_TOLERANCE_MS = 2000;
 export const COUNTER_EDGE_TOLERANCE_MS = 2000;
 // The browser polls /stats every 1 s and posts every 5 s: a sample at or past the hold end is posted within ~6 s.
@@ -20,6 +22,7 @@ export const STATS_FLUSH_WAIT_MS = 8000;
 const TERMINAL = ["stopped", "failed"];
 const FRAME_DRAIN_EVERY_S = 10;
 const STATS_POST = /^\/v1\/sessions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/stats$/i;
+const TRACE_POST = /^\/v1\/sessions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/trace\/events$/i;
 
 // Browser stats keys copied from POST /v1/sessions/{id}/stats: the review-checked cadence/visibility
 // keys plus the shaped-scenario deciding browser metrics (all defined in docs/session-trace/metrics.json).
@@ -32,10 +35,15 @@ export const STATS_KEYS = [
   "jitter_buffer_ms",
   "playout_target_ms",
   "packets_lost",
+  "wt_keyframe_requests",
+  "wt_audio_underruns",
+  "wt_audio_buffer_ms",
 ];
 
 // Cumulative counters summarised as deltas across each phase (pre / impaired / post).
-export const DELTA_KEYS = ["freeze_count", "packets_lost"];
+export const DELTA_KEYS = ["freeze_count", "packets_lost", "wt_audio_underruns"];
+// Per-second count gauges summarised as sums across each phase (pre / impaired / post).
+export const SUM_KEYS = ["wt_keyframe_requests"];
 // Per-window gauges/summaries summarised by median across each phase (pre / impaired / post).
 export const MEDIAN_KEYS = [
   "stage_assembly_mean_ms",
@@ -45,9 +53,13 @@ export const MEDIAN_KEYS = [
   "g2g_p50_ms",
   "present_beat_fraction",
   "present_interval_p95_ms",
+  "wt_audio_buffer_ms",
 ];
 // Medians only the WebRTC client measures: the WebTransport client posts none of them (web/src/webtransport/telemetry.ts).
 export const WEBRTC_ONLY_MEDIAN_KEYS = ["jitter_buffer_ms", "stage_assembly_mean_ms", "stage_jb_target_mean_ms"];
+// WebTransport audio-only keys: absent on WebRTC and silent apps, and enforced by judgeKeyed for verdict: "keyed".
+const OPTIONAL_AUDIO_DELTA_KEYS = ["wt_audio_underruns"];
+const OPTIONAL_AUDIO_MEDIAN_KEYS = ["wt_audio_buffer_ms"];
 
 /** Projects the manifest browser keys for `stream-shaped` from a `/stats` POST body. */
 export function statsSamples(postData) {
@@ -94,7 +106,7 @@ export function hooks(p) {
 
 /** Why `p` cannot be run, or null. */
 export function check(p) {
-  const { shape, shape_at_s, shape_for_s, ...rest } = p;
+  const { shape, shape_at_s, shape_for_s, verdict: mode, onset_s, ...rest } = p;
   if (!isShapeLevel(shape)) {
     return `shape must be a level matching ${SHAPE_LEVEL} (e.g. c2), got ${shown(shape)}`;
   }
@@ -103,6 +115,12 @@ export function check(p) {
   }
   if (!finite(shape_for_s) || shape_for_s <= 0) {
     return `shape_for_s must be a positive finite number of seconds, got ${shown(shape_for_s)}`;
+  }
+  if (mode !== undefined && mode !== "keyed") {
+    return `verdict must be "keyed" when set, got ${shown(mode)}`;
+  }
+  if (onset_s !== undefined && (!finite(onset_s) || onset_s <= 0 || onset_s >= shape_for_s)) {
+    return `onset_s must be a positive finite number of seconds less than shape_for_s (${shape_for_s}), got ${shown(onset_s)}`;
   }
   const base = holdCheck(rest);
   if (base) return base;
@@ -160,13 +178,14 @@ export function checkTransitionTiming({
 }
 
 /**
- * Summarises the deciding cumulative deltas and per-second medians over the three shaping phases
- * (`pre`, `impaired`, `post`) on the browser clock.
+ * Summarises the deciding cumulative deltas, per-second medians, sums and rates over the shaping
+ * phases (`pre`, `impaired`, `impaired_onset`, `impaired_settled`, `post`) on the browser clock.
  *
- * - Windowed gauges (`MEDIAN_KEYS`) are bucketed by BOTH window bounds (`start >= from && end <= to`),
- *   excluding straddlers so a window ending exactly at `shapeAppliedMs` is clean (`pre`), not `impaired`.
- *   A /stats sample covers the time since the session's previous sample (the client's previous poll), so
- *   its start is that sample's `ts_unix_ms`; the first sample has no measured start and is not windowed.
+ * - Windowed gauges (`MEDIAN_KEYS`) and per-second sums (`SUM_KEYS`) are bucketed by BOTH window
+ *   bounds (`start >= from && end <= to`), excluding straddlers so a window ending exactly at
+ *   `shapeAppliedMs` is clean (`pre`), not `impaired`. A /stats sample covers the time since the
+ *   session's previous sample (the client's previous poll), so its start is that sample's
+ *   `ts_unix_ms`; the first sample has no measured start and is not windowed.
  * - Cumulative counters (`DELTA_KEYS`) require bounded coverage (`<= counterEdgeToleranceMs`) at both
  *   edges of the phase; sparse edges yield `null` rather than an under- or over-attributed delta.
  * - Absent keys or empty phases stay `null`, never 0.
@@ -178,6 +197,7 @@ export function summarizeWindows({
   shapeAppliedMs = null,
   shapeClearedMs = null,
   holdEndMs = null,
+  onsetS = DEFAULT_ONSET_S,
   counterEdgeToleranceMs = COUNTER_EDGE_TOLERANCE_MS,
 }) {
   const counterPoints = statsRows
@@ -195,9 +215,19 @@ export function summarizeWindows({
     }
   }
 
+  const onsetMs = finite(onsetS) && onsetS > 0 ? onsetS * 1000 : DEFAULT_ONSET_S * 1000;
+  const onsetEnd =
+    finite(shapeAppliedMs) && finite(shapeClearedMs)
+      ? Math.min(shapeAppliedMs + onsetMs, shapeClearedMs)
+      : null;
+  const settledStart =
+    finite(onsetEnd) && finite(shapeClearedMs) && onsetEnd < shapeClearedMs ? onsetEnd : null;
+
   const phases = [
     ["pre", firstFrameMs, shapeAppliedMs],
     ["impaired", shapeAppliedMs, shapeClearedMs],
+    ["impaired_onset", shapeAppliedMs, onsetEnd],
+    ["impaired_settled", settledStart, shapeClearedMs],
     ["post", shapeClearedMs, holdEndMs],
   ];
 
@@ -209,6 +239,8 @@ export function summarizeWindows({
         to_ms: finite(to) ? to : null,
         deltas: Object.fromEntries(DELTA_KEYS.map((k) => [k, null])),
         medians: Object.fromEntries(MEDIAN_KEYS.map((k) => [k, null])),
+        sums: Object.fromEntries(SUM_KEYS.map((k) => [k, null])),
+        rates: { wt_audio_underruns_per_min: null },
       };
       continue;
     }
@@ -247,9 +279,86 @@ export function summarizeWindows({
       }
       medians[k] = median(vals);
     }
-    out[phase] = { from_ms: from, to_ms: to, deltas, medians };
+    const sums = {};
+    for (const k of SUM_KEYS) {
+      let sum = 0;
+      let seen = false;
+      for (const sample of windowedSamples) {
+        if (sample.start < from || sample.end > to) continue;
+        if (Object.hasOwn(sample.metrics, k) && finite(sample.metrics[k])) {
+          sum += sample.metrics[k];
+          seen = true;
+        }
+      }
+      sums[k] = seen ? sum : null;
+    }
+    const durMs = to - from;
+    const rates = {
+      wt_audio_underruns_per_min:
+        deltas.wt_audio_underruns !== null && durMs > 0
+          ? (deltas.wt_audio_underruns * 60_000) / durMs
+          : null,
+    };
+    out[phase] = { from_ms: from, to_ms: to, deltas, medians, sums, rates };
   }
   return out;
+}
+
+/**
+ * Seconds from `shape-applied` (on the browser clock) to the first `transport.fallback` trace
+ * event posted for `sid` at or after `shapeAppliedMs`, or null when none was posted or either
+ * timestamp is missing.
+ */
+export function fallbackAfterShapeS(events, sid, shapeAppliedMs) {
+  if (!sid || !finite(shapeAppliedMs) || !Array.isArray(events)) return null;
+  const want = sid.toLowerCase();
+  const hit = events
+    .filter((e) => e && e.session === want && finite(e.ts_unix_ms) && e.ts_unix_ms >= shapeAppliedMs)
+    .sort((a, b) => a.ts_unix_ms - b.ts_unix_ms)[0];
+  return hit ? (hit.ts_unix_ms - shapeAppliedMs) / 1000 : null;
+}
+
+/**
+ * Deciding criteria for `verdict: "keyed"` (#1287, #1694): a keyed run never passes without
+ * settled WebTransport audio evidence (zero underruns/min, recorded buffer depth, audio arrival
+ * p99) and verified host-half evidence (effective encoder, abr_mode=smooth, keyed pacing mode,
+ * ABR writes, and encoder-forced keyframes). Client-only runs and missing wire fields withhold
+ * a pass rather than passing silently.
+ */
+export function judgeKeyed({ windows, params }) {
+  if (params?.verdict !== "keyed") return [];
+  const settled = windows?.impaired_settled ?? null;
+  const underrunsDelta = settled?.deltas?.wt_audio_underruns ?? null;
+  const underrunsPerMin = settled?.rates?.wt_audio_underruns_per_min ?? null;
+  const bufferMs = settled?.medians?.wt_audio_buffer_ms ?? null;
+  const arrivalP99Ms = settled?.medians?.wt_audio_arrival_p99_ms ?? null;
+  const hasAudio = underrunsDelta !== null && bufferMs !== null;
+  return [
+    {
+      id: "keyed_audio_evidence",
+      pass: hasAudio,
+      observed: { wt_audio_underruns: underrunsDelta, wt_audio_buffer_ms: bufferMs },
+      expected: "settled wt_audio_underruns and wt_audio_buffer_ms recorded",
+    },
+    {
+      id: "keyed_audio_underruns_settled",
+      pass: underrunsPerMin !== null && underrunsPerMin === 0,
+      observed: underrunsPerMin,
+      expected: "0 / min in impaired_settled",
+    },
+    {
+      id: "keyed_audio_arrival_p99",
+      pass: false,
+      observed: arrivalP99Ms,
+      expected: "wt_audio_arrival_p99_ms recorded and within limit in impaired_settled (#1287)",
+    },
+    {
+      id: "keyed_host_evidence",
+      pass: false,
+      observed: "client half only",
+      expected: "host half verified (effective encoder, abr_mode=smooth, keyed pacing mode, ABR writes, encoder-forced keyframes; #1287)",
+    },
+  ];
 }
 
 /**
@@ -291,13 +400,14 @@ export function missingWindowMetrics(summary, { pre = true, impaired = true, pos
     ...(impaired ? ["impaired"] : []),
     ...(post ? ["post"] : []),
   ];
+  const deltaKeys = DELTA_KEYS.filter((k) => !OPTIONAL_AUDIO_DELTA_KEYS.includes(k));
   const medianKeys = MEDIAN_KEYS.filter(
-    (k) => (expectMarker || k !== "g2g_p50_ms") && (transport !== "webtransport" || !WEBRTC_ONLY_MEDIAN_KEYS.includes(k)),
+    (k) => !OPTIONAL_AUDIO_MEDIAN_KEYS.includes(k) && (expectMarker || k !== "g2g_p50_ms") && (transport !== "webtransport" || !WEBRTC_ONLY_MEDIAN_KEYS.includes(k)),
   );
   const missing = [];
   for (const phase of active) {
     const p = summary?.[phase];
-    for (const k of DELTA_KEYS) {
+    for (const k of deltaKeys) {
       if (!finite(p?.deltas?.[k])) missing.push(`${phase}.deltas.${k}`);
     }
     for (const k of medianKeys) {
@@ -326,13 +436,22 @@ export default {
     const pending = watchApiErrors(page, ctx);
     const origin = new URL(ctx.baseUrl).origin;
     const postedStats = [];
+    const postedFallbacks = [];
     page.on("request", (q) => {
       let u;
       try { u = new URL(q.url()); } catch { return; }
-      const m = u.origin === origin && q.method() === "POST" ? STATS_POST.exec(u.pathname) : null;
-      if (!m) return;
-      const session = m[1].toLowerCase();
-      for (const row of statsSamples(q.postData?.() ?? "")) postedStats.push({ session, row });
+      if (u.origin !== origin || q.method() !== "POST") return;
+      const sm = STATS_POST.exec(u.pathname);
+      if (sm) {
+        const session = sm[1].toLowerCase();
+        for (const row of statsSamples(q.postData?.() ?? "")) postedStats.push({ session, row });
+        return;
+      }
+      const tm = TRACE_POST.exec(u.pathname);
+      if (tm) {
+        const session = tm[1].toLowerCase();
+        for (const ev of fallbackEvents(q.postData?.() ?? "")) postedFallbacks.push({ session, ...ev });
+      }
     });
 
     let result;
@@ -494,10 +613,15 @@ export default {
         shapeAppliedMs,
         shapeClearedMs,
         holdEndMs: holdEndBrowserMs,
+        onsetS: params.onset_s ?? DEFAULT_ONSET_S,
       });
       result = {
-        criteria: judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
+        criteria: [
+          ...judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
+          ...judgeKeyed({ windows: windowSummary, params }),
+        ],
         clock_offset_ms: known ? known.offset_ms : null,
+        fallback_after_shape_s: fallbackAfterShapeS(postedFallbacks, sid, shapeAppliedMs),
         windows: windowSummary,
         ...(applied ? { shaping: params.shape } : {}),
       };
