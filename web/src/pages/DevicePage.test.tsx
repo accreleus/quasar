@@ -5,8 +5,8 @@
  */
 
 import { useState, type ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { BrowserRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthContext, type AuthContextValue } from "../auth/context";
 import { RequireAuth } from "../auth/RequireAuth";
@@ -54,12 +54,13 @@ function Auth({ signedIn, children }: { signedIn: boolean; children: ReactNode }
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
-function open(url: string, signedIn = true) {
+function open(url: string, signedIn = true, extra?: ReactNode) {
   window.history.replaceState(null, "", url);
   render(
     <ThemeProvider>
       <Auth signedIn={signedIn}>
         <BrowserRouter>
+          {extra}
           <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route element={<RequireAuth />}>
@@ -261,5 +262,57 @@ describe("DevicePage", () => {
 
     expect(await screen.findByText("Living-room TV")).toBeInTheDocument();
     expect(calls(fetch).at(-1)).toEqual(["/v1/auth/device/lookup", { user_code: "BCDF-GHJK" }]);
+  });
+
+  it("clears history state synchronously on commit before the outcome is observed in the DOM", async () => {
+    stubFetch(ok, noContent);
+    open("/app/device#code=BCDF-GHJK");
+    await screen.findByText("Living-room TV");
+
+    let usrAtCommit: unknown = "unobserved";
+    const observer = new MutationObserver(() => {
+      if (document.body.textContent?.includes("Device approved")) {
+        usrAtCommit = window.history.state?.usr;
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+    try {
+      fireEvent.click(button("Approve"));
+      expect(await screen.findByText(/Device approved/)).toBeInTheDocument();
+    } finally {
+      observer.disconnect();
+    }
+    expect(usrAtCommit).toBeNull();
+  });
+
+  it("keeps history clear when a late hash redirect arrives after the code is spent", async () => {
+    let redirect: (() => void) | undefined;
+    function RedirectTrigger() {
+      const nav = useNavigate();
+      redirect = () => {
+        void nav("/app/device#code=BCDF-GHJK", { replace: true });
+      };
+      return null;
+    }
+
+    stubFetch(ok, noContent);
+    open("/app/device#code=BCDF-GHJK", true, <RedirectTrigger />);
+    await screen.findByText("Living-room TV");
+
+    fireEvent.click(button("Approve"));
+    expect(await screen.findByText(/Device approved/)).toBeInTheDocument();
+    expect(window.history.state.usr).toBeNull();
+
+    // A duplicate/late redirect brings the same #code fragment back while the
+    // spent outcome view is mounted.
+    act(() => {
+      redirect?.();
+    });
+
+    await waitFor(() => expect(window.location.hash).toBe(""));
+    expect(window.history.state.usr).toBeNull();
+    expect(screen.getByText(/Device approved/)).toBeInTheDocument();
   });
 });
