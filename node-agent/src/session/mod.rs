@@ -524,6 +524,8 @@ pub struct SessionConfig {
     pub intra_refresh_period: u32,
     /// `QUASAR_NON_REF_P` ([`settings::RuntimeSettings::non_ref_p`]).
     pub non_ref_p: bool,
+    /// `QUASAR_WEBRTC_PACER` ([`settings::webrtc_pacer`]): `rtpgccbwe` pacer properties.
+    pub webrtc_pacer: settings::WebRtcPacer,
     /// Connection-scoped authorization for preparing and consuming Steam templates.
     pub source_policy: Option<std::sync::Arc<crate::source_policy::SourcePolicy>>,
     /// The `image_id` this session's container resolves to
@@ -624,6 +626,7 @@ impl SessionConfig {
             intra_refresh: env_bool("QUASAR_INTRA_REFRESH"),
             intra_refresh_period: env_u64("QUASAR_INTRA_REFRESH_PERIOD", 0) as u32,
             non_ref_p: env_bool("QUASAR_NON_REF_P"),
+            webrtc_pacer: settings::webrtc_pacer(),
             // No connection-level agent state to snapshot here; callers that want
             // seeding set these explicitly after construction.
             source_policy: None,
@@ -883,6 +886,7 @@ impl SessionConfig {
             intra_refresh: env_bool("QUASAR_INTRA_REFRESH"),
             intra_refresh_period: env_u64("QUASAR_INTRA_REFRESH_PERIOD", 0) as u32,
             non_ref_p: settings.non_ref_p,
+            webrtc_pacer: settings::webrtc_pacer(),
             // `agent.rs`'s SessionAssign handler sets these right after construction,
             // alongside `cfg.console_config` / `cfg.video_topology`.
             source_policy: None,
