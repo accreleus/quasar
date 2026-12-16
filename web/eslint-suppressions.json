@@ -179,11 +179,6 @@
       "count": 1
     }
   },
-  "src/pages/app/SessionPage.tsx": {
-    "react-hooks/exhaustive-deps": {
-      "count": 2
-    }
-  },
   "src/pages/app/account/onepage/TimezonePicker.tsx": {
     "react-hooks/exhaustive-deps": {
       "count": 1

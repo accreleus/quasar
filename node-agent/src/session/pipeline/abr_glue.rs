@@ -824,6 +824,58 @@ fn emit_ladder_step(
     );
 }
 
+const WEBRTC_PACER_PROPS: [&str; 4] = [
+    "pacing-factor",
+    "max-carry-ticks",
+    "max-queue-ms",
+    "rtx-lead",
+];
+
+/// Applies the configured `QUASAR_WEBRTC_PACER` properties to `rtpgccbwe`, checking that all
+/// four properties exist first so an older plugin image never gets a partial override or a
+/// false "applied" log. Returns `true` when all four properties were written.
+pub(super) fn apply_webrtc_pacer(
+    bwe: &gst::Element,
+    pacer: crate::session::settings::WebRtcPacer,
+    session_id: &str,
+) -> bool {
+    let missing: Vec<&str> = WEBRTC_PACER_PROPS
+        .into_iter()
+        .filter(|name| bwe.find_property(name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        if pacer != crate::session::settings::WebRtcPacer::default() {
+            tracing::warn!(
+                token = "abr-webrtc-pacer-unsupported",
+                session_id = %session_id,
+                missing = ?missing,
+                pacing_factor = pacer.pacing_factor,
+                max_carry_ticks = pacer.max_carry_ticks,
+                max_queue_ms = pacer.max_queue_ms,
+                rtx_lead = pacer.rtx_lead,
+                "AS-03: rtpgccbwe lacks pacer properties; skipping QUASAR_WEBRTC_PACER override"
+            );
+        }
+        return false;
+    }
+    bwe.set_property("pacing-factor", pacer.pacing_factor);
+    bwe.set_property("max-carry-ticks", pacer.max_carry_ticks);
+    bwe.set_property("max-queue-ms", pacer.max_queue_ms);
+    bwe.set_property("rtx-lead", pacer.rtx_lead);
+    if pacer != crate::session::settings::WebRtcPacer::default() {
+        tracing::info!(
+            token = "abr-webrtc-pacer",
+            session_id = %session_id,
+            pacing_factor = pacer.pacing_factor,
+            max_carry_ticks = pacer.max_carry_ticks,
+            max_queue_ms = pacer.max_queue_ms,
+            rtx_lead = pacer.rtx_lead,
+            "AS-03: applying QUASAR_WEBRTC_PACER override"
+        );
+    }
+    true
+}
+
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
 /// `QUASAR_ABR`, `QUASAR_ABR_MODE`.
 ///
@@ -890,6 +942,8 @@ pub(super) fn enable_abr(
         );
         return;
     }
+    let pacer = cfg.webrtc_pacer;
+    let pacer_session_id = session_id.clone();
     let Some((abr_loop, plan)) = arm(
         encoder,
         cfg,
@@ -923,6 +977,7 @@ pub(super) fn enable_abr(
                 return None;
             }
         };
+        apply_webrtc_pacer(&bwe, pacer, &pacer_session_id);
         // Keep the estimator's own search within the tier bounds (bps); guarded in case a
         // future plugin rev renames these.
         if bwe.find_property("min-bitrate").is_some() {
@@ -4317,5 +4372,158 @@ mod tests {
         write_encoder_speed_bias(&enc, EncoderChoice::Openh264, 2, 4); // inert
         write_encoder_speed_bias(&enc, EncoderChoice::Va, 2, 4); // target-usage absent → guarded
         write_encoder_speed_bias(&enc, EncoderChoice::Nvenc, 2, 4); // preset absent → guarded
+    }
+
+    /// Test-only element carrying only three of the four pacer properties (omitting `rtx-lead`)
+    /// so we can prove `apply_webrtc_pacer` refuses partial application atomically.
+    mod partial_pacer_elem {
+        use std::sync::{LazyLock, Mutex};
+
+        use glib::subclass::prelude::*;
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        #[derive(Debug)]
+        struct Props {
+            pacing_factor: f64,
+            max_carry_ticks: i32,
+            max_queue_ms: u32,
+        }
+
+        impl Default for Props {
+            fn default() -> Self {
+                Self {
+                    pacing_factor: 1.25,
+                    max_carry_ticks: 1,
+                    max_queue_ms: 30,
+                }
+            }
+        }
+
+        #[derive(Default)]
+        pub struct PartialPacerImp {
+            props: Mutex<Props>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for PartialPacerImp {
+            const NAME: &'static str = "QuasarTestPartialPacerElem";
+            type Type = PartialPacerElem;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for PartialPacerImp {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecDouble::builder("pacing-factor")
+                            .minimum(0.5)
+                            .maximum(10.0)
+                            .default_value(1.25)
+                            .build(),
+                        glib::ParamSpecInt::builder("max-carry-ticks")
+                            .minimum(-1)
+                            .maximum(i32::MAX)
+                            .default_value(1)
+                            .build(),
+                        glib::ParamSpecUInt::builder("max-queue-ms")
+                            .minimum(0)
+                            .maximum(10_000)
+                            .default_value(30)
+                            .build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                let mut props = self.props.lock().unwrap();
+                match pspec.name() {
+                    "pacing-factor" => props.pacing_factor = value.get().unwrap(),
+                    "max-carry-ticks" => props.max_carry_ticks = value.get().unwrap(),
+                    "max-queue-ms" => props.max_queue_ms = value.get().unwrap(),
+                    _ => unimplemented!(),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                let props = self.props.lock().unwrap();
+                match pspec.name() {
+                    "pacing-factor" => props.pacing_factor.to_value(),
+                    "max-carry-ticks" => props.max_carry_ticks.to_value(),
+                    "max-queue-ms" => props.max_queue_ms.to_value(),
+                    _ => unimplemented!(),
+                }
+            }
+        }
+
+        impl GstObjectImpl for PartialPacerImp {}
+        impl ElementImpl for PartialPacerImp {}
+
+        glib::wrapper! {
+            pub struct PartialPacerElem(ObjectSubclass<PartialPacerImp>) @extends gst::Element, gst::Object;
+        }
+
+        pub fn new_element() -> gst::Element {
+            glib::Object::new::<PartialPacerElem>().upcast()
+        }
+    }
+
+    #[test]
+    fn apply_webrtc_pacer_skips_all_and_warns_with_session_id_when_any_property_is_missing() {
+        init();
+        let elem = partial_pacer_elem::new_element();
+        let override_cfg = crate::session::settings::WebRtcPacer {
+            pacing_factor: 1.5,
+            max_carry_ticks: 4,
+            max_queue_ms: 10,
+            rtx_lead: false,
+        };
+        let lines = crate::test_log::logged(|| {
+            assert!(
+                !apply_webrtc_pacer(&elem, override_cfg, "sess-partial-pacer"),
+                "partial element must refuse override"
+            );
+        });
+        assert_eq!(
+            elem.property::<f64>("pacing-factor"),
+            1.25,
+            "pacing-factor must remain untouched when another pacer property is missing"
+        );
+        assert_eq!(
+            elem.property::<i32>("max-carry-ticks"),
+            1,
+            "max-carry-ticks must remain untouched when another pacer property is missing"
+        );
+        assert_eq!(
+            elem.property::<u32>("max-queue-ms"),
+            30,
+            "max-queue-ms must remain untouched when another pacer property is missing"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("abr-webrtc-pacer-unsupported") && l.contains("sess-partial-pacer")
+            }),
+            "expected warn with token and session_id, got {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("applying QUASAR_WEBRTC_PACER override")),
+            "must not log override as applied when properties are missing: {lines:?}"
+        );
+
+        let default_lines = crate::test_log::logged(|| {
+            assert!(!apply_webrtc_pacer(
+                &elem,
+                crate::session::settings::WebRtcPacer::default(),
+                "sess-default-pacer"
+            ));
+        });
+        assert!(
+            default_lines.is_empty(),
+            "default pacer with no override must stay quiet on an older image: {default_lines:?}"
+        );
     }
 }

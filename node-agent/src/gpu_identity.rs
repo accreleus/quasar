@@ -90,6 +90,11 @@ impl DriverIdentities {
         }
     }
 
+    /// Loaded NVIDIA kernel-module version (rung 1 source), when readable.
+    pub fn nvidia_driver(&self) -> Option<&str> {
+        self.nvidia_driver.as_deref()
+    }
+
     /// This GPU's identity, or `None` when no rung of the ladder can name one — in which
     /// case the field is omitted from the report and matching fails open.
     ///

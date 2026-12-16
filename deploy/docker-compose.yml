@@ -382,7 +382,8 @@ services:
       # Port 0 turns it off; per-source = unauthenticated connections one source may hold.
       QUASAR_WT_PORT: ${QUASAR_WT_PORT:-4433}
       QUASAR_WT_UNAUTH_PER_SOURCE: ${QUASAR_WT_UNAUTH_PER_SOURCE:-4}
-      # Opt-in sender features (docs/configuration.md): v2 capacity, reference recovery, non-reference P.
+      # Opt-in sender features (docs/configuration.md): v2 capacity, reference recovery, non-reference P, WebRTC pacer.
+      QUASAR_WEBRTC_PACER: ${QUASAR_WEBRTC_PACER:-}
       QUASAR_WT_AUDIO_PACING: ${QUASAR_WT_AUDIO_PACING:-on}
       QUASAR_WT_CAPACITY: ${QUASAR_WT_CAPACITY:-legacy}
       QUASAR_WT_REF_RECOVERY: ${QUASAR_WT_REF_RECOVERY:-off}

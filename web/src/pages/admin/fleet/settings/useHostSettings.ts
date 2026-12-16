@@ -294,7 +294,7 @@ export function useHostSettings(id: string | undefined) {
   };
 
   return {
-    host, knobs, resolved, effective, overrides,
+    host, gpus, knobs, resolved, effective, overrides,
     pendingRestart, loading, saving, error, setError,
     confirmRestart, restarting, restartConfirmPending,
     restartLiveSessions, showAdvanced, setShowAdvanced,

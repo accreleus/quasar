@@ -230,6 +230,11 @@ function SessionPageBody() {
   const [remembered] = useState(() => rememberedFallback(sessionId));
   const [fallbackReason, setFallbackReason] = useState<string | null>(remembered);
   const [fallbackCause, setFallbackCause] = useState(() => rememberedFallbackCause(sessionId));
+  // Latest-value refs for the one-shot resume effect: neither must trigger a re-run.
+  const rememberedRef = useRef(remembered);
+  rememberedRef.current = remembered;
+  const fallbackCauseRef = useRef(fallbackCause);
+  fallbackCauseRef.current = fallbackCause;
   // The status line from the moment WebTransport gives up until WebRTC's signaling is open.
   const [switching, setSwitching] = useState(false);
   // The launch's WebTransport coordinates arrive in router state; a resume (#1415)
@@ -405,7 +410,7 @@ function SessionPageBody() {
         // #1415: a session whose plan is WebTransport resumes on it. Minting only
         // WebRTC's token here silently moved every reloaded WebTransport session
         // (PyroWave included) onto WebRTC with nothing said about it.
-        if (!remembered && session.transport === "webtransport") {
+        if (!rememberedRef.current && session.transport === "webtransport") {
           /**
            * The resume's transport token. The contract's `503 agent_not_connected` is retryable
            * (control-api.md §transport-token: the host agent is reconnecting, or did not ack
@@ -480,7 +485,8 @@ function SessionPageBody() {
           fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused), session.app_id);
           return;
         }
-        if (remembered) {
+        const rememberedReason = rememberedRef.current;
+        if (rememberedReason) {
           // Reload of a session that already fell back to WebRTC: keep it on the same
           // state gate (amendment 106) so a reload while `assigned`/`starting` waits
           // for `running` instead of minting at once.
@@ -489,8 +495,8 @@ function SessionPageBody() {
             setSwitching(true);
           }
           setPendingFallback({
-            reason: remembered,
-            cause: fallbackCause ?? "",
+            reason: rememberedReason,
+            cause: fallbackCauseRef.current ?? "",
             alreadyRemembered: true,
             appId: session.app_id,
           });
@@ -578,6 +584,8 @@ function SessionPageBody() {
     sessionRunning,
     pollEndReason,
   } = useSessionStatus(authToken, sessionId, stopping, revealStartedRef);
+  const statusCallbacksRef = useRef({ noteFailure, pollEndReason });
+  statusCallbacksRef.current = { noteFailure, pollEndReason };
 
   // The server's app_id is the truth for the current app: router state survives a
   // reload and a swap's own poll can end unseen.
@@ -690,7 +698,7 @@ function SessionPageBody() {
       if (verdict === "abandon" || isAbandoned()) {
         setPendingFallback(null);
         setSwitching(false);
-        void pollEndReason();
+        void statusCallbacksRef.current.pollEndReason();
         return;
       }
       if (!pendingFallback.alreadyRemembered) {
@@ -704,7 +712,7 @@ function SessionPageBody() {
         if (isAbandoned()) {
           setPendingFallback(null);
           setSwitching(false);
-          void pollEndReason();
+          void statusCallbacksRef.current.pollEndReason();
           return;
         }
         if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
@@ -724,11 +732,13 @@ function SessionPageBody() {
         setPendingFallback(null);
         setSwitching(false);
         if (isAbandoned()) {
-          void pollEndReason();
+          void statusCallbacksRef.current.pollEndReason();
           return;
         }
-        noteFailure(unreachableFailure(err instanceof ApiError ? err.message : undefined));
-        void pollEndReason();
+        statusCallbacksRef.current.noteFailure(
+          unreachableFailure(err instanceof ApiError ? err.message : undefined),
+        );
+        void statusCallbacksRef.current.pollEndReason();
       }
     })();
 
@@ -739,11 +749,18 @@ function SessionPageBody() {
     };
   }, [pendingFallback, sessionObserver, authToken, sessionId, stopping]);
 
+  // Latest non-triggering setup values for the runtime effect: changes to
+  // authToken, router state, or toast callbacks must not tear down a live transport.
+  const runtimeSetupRef = useRef({ addToast, authToken, sessionId, state });
+  runtimeSetupRef.current = { addToast, authToken, sessionId, state };
+
   useEffect(() => {
     // A WebTransport view needs no signaling coordinates: a resume (#1415) seats
     // only the transport token, and the <video> stays empty until a fallback mints one.
     if (!webtransport && (!signalCoords.url || !signalCoords.token)) return;
     if (!videoRef.current) return;
+
+    const { authToken: token, sessionId: sid, state: launchState } = runtimeSetupRef.current;
 
     const inputCallbacks: Pick<
       SessionRuntimeCallbacks,
@@ -759,7 +776,7 @@ function SessionPageBody() {
       onKeyboardLockRefused: (error) => {
         reportBestEffortFailure("silent-debug", "session: keyboard.lock", error);
         setKbLockRefused(true);
-        addToast({
+        runtimeSetupRef.current.addToast({
           variant: "danger",
           title: "Esc will leave the game",
           body:
@@ -776,7 +793,7 @@ function SessionPageBody() {
       // button order is going out as if it were the standard layout. Say so
       // once per pad; the Controller & input pane repeats it under the pad.
       onNonStandardGamepad: (pad) => {
-        addToast({
+        runtimeSetupRef.current.addToast({
           variant: "info",
           title: "Controller not recognised by your browser",
           body: `${shortGamepadLabel(pad.id)}: ${NON_STANDARD_PAD_ADVICE}`,
@@ -785,55 +802,59 @@ function SessionPageBody() {
       },
       // #1058: PyroWave stepped down for the rest of the session; say why once.
       onCodecSwitched: (_codec, reason) => {
-        addToast({ variant: "info", title: CODEC_SWITCH_COPY[reason] ?? CODEC_SWITCH_FALLBACK });
+        runtimeSetupRef.current.addToast({
+          variant: "info",
+          title: CODEC_SWITCH_COPY[reason] ?? CODEC_SWITCH_FALLBACK,
+        });
       },
     };
 
     // A replacement re-seat is WebRTC's recovery; it never comes back here as WebTransport.
     const rt = webtransport && canvasRef.current && !signalCoords.replacement
       ? createWebTransportRuntime({
-          sessionId: sessionId ?? "",
-          authToken: authToken ?? "",
+          sessionId: sid ?? "",
+          authToken: token ?? "",
           coords: webtransport,
           canvas: canvasRef.current,
-          pyrowave: state?.pyrowave === true || resumedPyrowave,
-          tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+          pyrowave: launchState?.pyrowave === true || resumedPyrowave,
+          tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           counters: postedCountersRef.current,
           callbacks: {
             ...inputCallbacks,
-            onDisconnectSuspected: () => void pollEndReason(),
-            onSessionTakenOver: () => noteFailure(takenOverFailure()),
+            onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
+            onSessionTakenOver: () => statusCallbacksRef.current.noteFailure(takenOverFailure()),
             // A poll verdict about the session's end outranks this one (settleFailure).
-            onTransportFailed: (detail) => noteFailure(unreachableFailure(detail)),
+            onTransportFailed: (detail) =>
+              statusCallbacksRef.current.noteFailure(unreachableFailure(detail)),
             onFallback: (reason, cause) => void fallBackToWebRtc(reason, cause),
           },
         })
       : createSessionRuntime({
-      sessionId: sessionId ?? "",
-      authToken: authToken ?? "",
+      sessionId: sid ?? "",
+      authToken: token ?? "",
       signaling: signalCoords,
       videoEl: videoRef.current,
-      playout0Ms: state?.playout0Ms,
+      playout0Ms: launchState?.playout0Ms,
       // `?playout=` pins the buffer and keeps the adaptive controller off.
-      playoutOverrideMs: state?.playoutOverride ?? playoutOverride(),
+      playoutOverrideMs: launchState?.playoutOverride ?? playoutOverride(),
       // Parsed from tier "W×H@fps"; undefined falls back to an absolute decode ceiling.
-      tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+      tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
       counters: postedCountersRef.current,
       callbacks: {
         ...inputCallbacks,
-        onDisconnectSuspected: () => void pollEndReason(),
+        onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
         onReplacementSignaling: ({ url, token, iceServers }) =>
           setSignalCoords({ url, token, replacement: true, iceServers }),
         // A refused mint (409) is how a session the control plane stopped
         // looks from here, so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          noteFailure(unreachableFailure(detail));
-          void pollEndReason();
+          statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
+          void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the
         // session and the app are still running, in the tab that took it. The
         // page states it and stops; it must not re-mint (sessionRuntime L6).
-        onSessionTakenOver: () => noteFailure(takenOverFailure()),
+        onSessionTakenOver: () => statusCallbacksRef.current.noteFailure(takenOverFailure()),
       },
     });
     runtimeRef.current = rt;
