@@ -114,7 +114,7 @@ export function latenessWindow(at: number): number {
  *  exactly one monotonic window `latenessWindow(at)` and each completed window is drained at most
  *  once, so overlapping callbacks can never double-count a burst (#1446). */
 class WindowedLateness {
-  private readonly windows = new Map<number, { samples: number; buckets: number[] }>();
+  private readonly windows = new Map<number, { samples: number; buckets: number[]; expired: number }>();
   private lastDrained: number;
   private readonly bucketCount = Math.ceil(MAX_REORDER_MS / BUCKET_MS);
 
@@ -122,22 +122,36 @@ class WindowedLateness {
     this.lastDrained = latenessWindow(startAt) - 1;
   }
 
-  add(bucket: number, n: number, at: number): void {
-    const win = latenessWindow(at);
-    if (win <= this.lastDrained) return;
+  private getOrCreate(win: number): { samples: number; buckets: number[]; expired: number } | null {
+    if (win <= this.lastDrained) return null;
     let entry = this.windows.get(win);
     if (!entry) {
-      entry = { samples: 0, buckets: new Array<number>(this.bucketCount).fill(0) };
+      entry = { samples: 0, buckets: new Array<number>(this.bucketCount).fill(0), expired: 0 };
       this.windows.set(win, entry);
     }
-    entry.buckets[bucket] += n;
-    entry.samples += n;
     if (this.windows.size > MAX_RETAINED_LATENESS_WINDOWS) {
       const oldest = win - MAX_RETAINED_LATENESS_WINDOWS;
       for (const k of this.windows.keys()) {
         if (k < oldest) this.windows.delete(k);
       }
     }
+    return entry;
+  }
+
+  add(bucket: number, n: number, at: number): void {
+    const entry = this.getOrCreate(latenessWindow(at));
+    if (!entry) return;
+    entry.buckets[bucket] += n;
+    entry.samples += n;
+  }
+
+  /** Records `n` counted media datagrams whose `pkt_seq` gap expired past {@link MAX_REORDER_MS}
+   *  (or was evicted) without arriving in the monotonic window containing `at` (#1446). */
+  addExpired(n: number, at: number): void {
+    if (n <= 0) return;
+    const entry = this.getOrCreate(latenessWindow(at));
+    if (!entry) return;
+    entry.expired += n;
   }
 
   /** Drains every monotonic one-second window strictly before `latenessWindow(now)` that has not
@@ -150,13 +164,14 @@ class WindowedLateness {
     for (let win = first; win <= closedThrough; win++) {
       const entry = this.windows.get(win);
       this.windows.delete(win);
+      const expired = entry?.expired ?? 0;
       if (!entry || entry.samples < REORDER_MIN_SAMPLES) {
-        out.push({ window: win, samples: entry?.samples ?? 0, p99Ms: null });
+        out.push({ window: win, samples: entry?.samples ?? 0, p99Ms: null, expired });
         continue;
       }
       let b = 0;
       for (let k = Math.ceil(REORDER_PERCENTILE * entry.samples); (k -= entry.buckets[b]) > 0; b++);
-      out.push({ window: win, samples: entry.samples, p99Ms: b * BUCKET_MS });
+      out.push({ window: win, samples: entry.samples, p99Ms: b * BUCKET_MS, expired });
     }
     for (const k of this.windows.keys()) {
       if (k <= closedThrough) this.windows.delete(k);
@@ -171,6 +186,10 @@ export interface Lateness {
   window?: number;
   samples: number;
   p99Ms: number | null;
+  /** Counted media datagrams whose `pkt_seq` gap expired past {@link MAX_REORDER_MS} (or was
+   *  evicted) without arriving in this window — direct evidence of undelivered / Chrome-discarded
+   *  datagrams (#1446). */
+  expired?: number;
 }
 
 export interface FeedbackMessage {
@@ -265,7 +284,7 @@ export class FeedbackRecorder {
     // Expire first: a fill past the bound is not reordering.
     let old = 0;
     while (old < this.gaps.length && at - this.gaps[old].gap.at > MAX_REORDER_MS) old++;
-    this.drop(old);
+    this.drop(old, at);
     const quietMs = at - (this.lastAt ?? at);
     this.lastAt = at;
     if (this.highest === null || after(pktSeq, this.highest)) {
@@ -281,7 +300,7 @@ export class FeedbackRecorder {
         const state: Gap["state"] = fromOpen ? "reorder" : this.perMs === 0 || quietMs > cap ? "outage" : "pending";
         const gap: Gap = { at, state, fromOpen, late: null, width, ranges: 1 };
         this.gaps.push({ from: (this.highest + 1) >>> 0, to: pktSeq, gap });
-        this.drop(this.gaps.length - MAX_GAPS);
+        this.drop(this.gaps.length - MAX_GAPS, at);
       }
       this.highest = pktSeq;
       return;
@@ -312,19 +331,22 @@ export class FeedbackRecorder {
       this.gaps.splice(lo, 0, { from: (pktSeq + 1) >>> 0, to: m.to, gap });
       m.to = pktSeq;
       gap.ranges++;
-      this.drop(this.gaps.length - MAX_GAPS);
+      this.drop(this.gaps.length - MAX_GAPS, at);
     }
   }
 
   /** Stops tracking the `n` oldest ranges: what they hold is read as lost, and their gaps are
    *  outages, so what is left of them is never held and measures nothing. */
-  private drop(n: number): void {
+  private drop(n: number, at: number): void {
     if (n <= 0) return;
+    let expired = 0;
     for (const m of this.gaps.slice(0, n)) {
+      expired += (m.to - m.from) >>> 0;
       m.gap.ranges--;
       m.gap.state = "outage";
       m.gap.late = null;
     }
+    this.rawWin.addExpired(expired, at);
     this.gaps = this.gaps.slice(n);
   }
 

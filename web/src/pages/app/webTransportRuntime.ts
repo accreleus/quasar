@@ -31,6 +31,7 @@ import {
   type SessionRuntimeCallbacks,
   type SessionRuntimeSnapshot,
 } from "./sessionRuntime";
+import { fallbackStreamRungs } from "./StreamResolutionControl";
 import type { SessionSummaryAccumulator } from "./telemetrySink";
 
 const CLOSE_ENDED = 4404;
@@ -105,6 +106,9 @@ export interface WebTransportRuntimeConfig {
   tierFps?: number;
   /** The launched stream's height in pixels, for the reorder collapse check; falls back to the first video config. */
   launchHeight?: number;
+  /** The session's external resolution ladder (`session.stream.rungs`, descending `[w, h]` pairs
+   *  starting at launch), or a getter reading the latest server-polled list (#1446). */
+  streamRungs?: ReadonlyArray<readonly [number, number]> | (() => ReadonlyArray<readonly [number, number]>);
   /** The page view's posted cumulative counters; a WebRTC fallback continues them. */
   counters?: PostedCounters;
   /** The session wants PyroWave (`session.pyrowave.wanted`): offer it in `hello` if this browser can decode it. */
@@ -217,6 +221,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  windows within the last REORDER_WINDOW_S (all keyed by the shared monotonic one-second
    *  window boundary `latenessWindow`). */
   const keyAsksByWindow = new Map<number, number>();
+  let launchWidth: number | null = null;
   let launchHeight: number | null = cfg.launchHeight && cfg.launchHeight > 0 ? cfg.launchHeight : null;
   let lastHeight: number | null = null;
   const heightChanges: { win: number; height: number }[] = [];
@@ -526,7 +531,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       ...deps.decoder,
       onFrame: (frame) => {
         const captureUs = frame.timestamp;
+        const wPx = frame.displayWidth;
         const h = frame.displayHeight;
+        if (wPx > 0) launchWidth ??= wPx;
         if (h > 0) {
           const w = latenessWindow(performance.now());
           launchHeight ??= h;
@@ -567,23 +574,55 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     if (keep > 0) heightChanges.splice(0, keep);
   }
 
-  /** #1330, #1446, #1759: Chrome discards the datagrams a reordering path delivers late, so there
-   *  frames are lost for good. The view leaves WebTransport, without the reconnect (the same path
-   *  loses the same way), when REORDER_DAMAGE_S damaged seconds accumulate within REORDER_WINDOW_S
-   *  monotonic one-second windows. A window counts when either leg holds:
+  /** Height of the ladder rung two distinct steps below launch (e.g. 720p for 1080p, 1080p for
+   *  2160p), read from `cfg.streamRungs` (`session.stream.rungs` via `SessionPage`) or, before the
+   *  first poll / in unit tests, `fallbackStreamRungs` (`StreamResolutionControl.tsx`). Null when
+   *  the ladder has fewer than two rungs below launch. */
+  function collapseHeight(): number | null {
+    const provided = typeof cfg.streamRungs === "function" ? cfg.streamRungs() : cfg.streamRungs;
+    const rungs =
+      provided && provided.length > 0
+        ? provided
+        : launchWidth !== null && launchHeight !== null
+          ? fallbackStreamRungs({ w: launchWidth, h: launchHeight })
+          : [];
+    if (rungs.length === 0) return null;
+    const launchH = launchHeight ?? rungs[0][1];
+    const start = rungs.findIndex(([, rh]) => rh <= launchH);
+    if (start < 0) return null;
+    let steps = 0;
+    let prevH = launchH;
+    for (let i = start; i < rungs.length; i++) {
+      const rh = rungs[i][1];
+      if (rh < prevH) {
+        steps += 1;
+        prevH = rh;
+        if (steps >= 2) return rh;
+      }
+    }
+    return null;
+  }
+
+  /** #1330, #1446, #1759: Leave WebTransport when reordering damages the picture, not when
+   *  lateness is measured on an intact one. Chrome discards the datagrams a reordering path
+   *  delivers late, so there packets are lost for good. The view leaves WebTransport, without the
+   *  reconnect (the same path loses the same way), when REORDER_DAMAGE_S damaged seconds accumulate
+   *  within REORDER_WINDOW_S monotonic one-second windows. A window counts only when reordering is
+   *  judged severe AND carries direct damage evidence:
    *  - Keyframe leg: reordering is severe (this window's uncapped p99 lateness >= REORDER_SEVERE_MS,
    *    or the last verdict from enough fills was severe and is within REORDER_WINDOW_S windows when
-   *    this window has too few fills to judge) and a frame was given up and a keyframe was asked for
-   *    in that window (loss NACK or FEC repaired asks for none).
+   *    this window has too few fills to judge) AND damage evidence = a keyframe was requested in
+   *    that window (`asks > 0`: a frame was given up as incomplete/late).
    *  - Collapse leg: THIS window has current severe reorder evidence (p99 >= REORDER_SEVERE_MS; a
-   *    null p99 from clean in-order delivery never carries forward a prior severe verdict) and the
-   *    decoded picture got smaller in that window or is at or under two-thirds of the launch height
-   *    (720p for a 1080p stream: at 720p and below a reordering link can stall before stepping down
-   *    further, and at 360p a frame is a datagram or two, so keyframe asks stop accruing even while
-   *    the ladder sits collapsed).
-   *  Every late-fill sample, keyframe ask, and shrink belongs to a single monotonic one-second
-   *  window (`latenessWindow`), and each window votes at most once. Not before this connection has
-   *  shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. */
+   *    null p99 from clean in-order delivery never carries forward a prior severe verdict), the
+   *    decoded picture shrank in that window or sits at least two ladder rungs below the launch
+   *    rung (720p at a 1080p launch, 1080p at a 2160p launch), AND damage evidence = at least one
+   *    counted media datagram's `pkt_seq` gap expired past MAX_REORDER_MS (150 ms) without arriving
+   *    in that window (`expired > 0`: Chrome discarded late datagrams rather than a rate cap merely
+   *    stretching lateness on an intact stream).
+   *  Every late-fill sample, expired datagram, keyframe ask, and shrink belongs to a single
+   *  monotonic one-second window (`latenessWindow`), and each window votes at most once. Not before
+   *  this connection has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. */
   function judgeReordering(late: Lateness, nowMs?: number): void {
     const now = nowMs ?? performance.now();
     const win = late.window ?? latenessWindow(now);
@@ -599,14 +638,16 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     const currentSevere = late.p99Ms !== null && late.p99Ms >= REORDER_SEVERE_MS;
     if (late.p99Ms !== null) severeWindow = currentSevere ? win : null;
     const severe = severeWindow !== null && win - severeWindow < REORDER_WINDOW_S;
-    const collapsed =
-      shrank || (height !== null && launchHeight !== null && height * 3 <= launchHeight * 2);
+    const expired = late.expired ?? 0;
+    const collapseH = collapseHeight();
+    const collapsed = shrank || (height !== null && collapseH !== null && height <= collapseH);
+    const collapseVote = currentSevere && collapsed && expired > 0;
     const winEnd = late.window !== undefined ? (win + 1) * REORDER_HISTORY_MS : now;
     const counts =
       shownAt !== null &&
       winEnd - shownAt >= MEDIA_SILENCE_MS &&
       document.visibilityState === "visible" &&
-      ((severe && asks > 0) || (currentSevere && collapsed));
+      ((severe && asks > 0) || collapseVote);
     // Votes expire against the latest closed window, not the still-open one or a replayed older
     // window, keeping exactly the REORDER_WINDOW_S completed windows [closedThrough - 9, closedThrough].
     const closedThrough = latenessWindow(now) - 1;
@@ -614,7 +655,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     reorderDamage = reorderDamage.filter((d) => d.win > cutoff);
     if (counts && win > cutoff) {
       const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
-      const detail = `${asks} kf${currentSevere && collapsed && height !== null ? ` ${height}p` : ""}`;
+      const detail = `${asks} kf${collapseVote && height !== null ? ` ${height}p ${expired} lost` : ""}`;
       reorderDamage.push({ win, note: `${late.samples} late p99 ${p99} ms ${detail}` });
     }
     // The per-second numbers go into the cause, which fail() logs once.
@@ -686,6 +727,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           // capture.ts scales the mouse by the stream size, which a canvas does not know.
           cfg.canvas.dataset.streamW = String(c.width);
           cfg.canvas.dataset.streamH = String(c.height);
+          if (c.width > 0) launchWidth ??= c.width;
           if (c.height > 0) launchHeight ??= c.height;
           presenter?.setFps?.(c.fps);
           if (c.codec !== "pyrowave") {

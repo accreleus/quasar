@@ -16,6 +16,7 @@ import {
   MEDIA_SILENCE_MS,
   nextDisplayEpochMs,
   REORDER_WINDOW_S,
+  type WebTransportRuntimeConfig,
   type WebTransportRuntimeDeps,
 } from "../pages/app/webTransportRuntime";
 import type { BenchDeps } from "../bench/benchController";
@@ -1443,7 +1444,10 @@ describe("WebTransportMedia unreachable agent", () => {
 });
 
 describe("createWebTransportRuntime fallback", () => {
-  function setup(deps: Partial<WebTransportRuntimeDeps> = {}) {
+  function setup(
+    deps: Partial<WebTransportRuntimeDeps> = {},
+    extraCfg: Partial<Pick<WebTransportRuntimeConfig, "launchHeight" | "streamRungs">> = {},
+  ) {
     /** One per connection the runtime brought up; `sendInput` is what that capture sends with. */
     const captures: { sendInput: (m: InputMsg) => void; cleanup: ReturnType<typeof vi.fn>; engage: ReturnType<typeof vi.fn> }[] = [];
     const agent = new FakeAgent();
@@ -1455,6 +1459,7 @@ describe("createWebTransportRuntime fallback", () => {
       authToken: "auth",
       coords: COORDS,
       canvas: document.createElement("canvas"),
+      ...extraCfg,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -1569,15 +1574,18 @@ describe("createWebTransportRuntime fallback", () => {
      *  60 fps, a keyframe every `gop` frames (30): `swap` sends each pair of frames second one first, the first
      *  that many ms later (`true`: 25 ms, as a 20 ms spread; a function of the time: per pair, `false`
      *  in order); `lose` drops one delta in ten, which the
-     *  client gives up and asks a keyframe for. Runs `ms` or until the connection closes; returns how
-     *  long it ran. */
-    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number; configId?: number; keyFirst?: boolean }, from = { seq: 0, pkt: { n: 0 } }) {
+     *  client gives up and asks a keyframe for; `discard` skips a `pkt_seq` without dropping the
+     *  frame (modeling Chrome discarding a late datagram that NACK repaired under a fresh `pkt_seq`,
+     *  so the gap expires past MAX_REORDER_MS with 0 keyframe requests). Runs `ms` or until the
+     *  connection closes; returns how long it ran. */
+    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); discard?: boolean; gop?: number; configId?: number; keyFirst?: boolean }, from = { seq: 0, pkt: { n: 0 } }) {
       let ran = 0;
       const configId = o.configId ?? 0;
       for (; ran < ms && s.rt.getSnapshot().channelOpen; ran += 33) {
         const lose = typeof o.lose === "function" ? o.lose(ran) : o.lose;
         const swap = typeof o.swap === "function" ? o.swap(ran) : o.swap;
         const lateMs = swap === true ? 25 : Number(swap);
+        if (o.discard && from.seq % 10 === 2) from.pkt.n++;
         const pair = [from.seq, from.seq + 1].filter((q) => !(lose && q % 10 === 3));
         from.seq += 2;
         const d = pair.map((q, i) => packetize({ configId, frameSeq: q & 0xffff, keyframe: (o.keyFirst && ran === 0 && i === 0) || q % (o.gop ?? 30) === 0, data: bytes(10, q) }, from.pkt));
@@ -1594,10 +1602,13 @@ describe("createWebTransportRuntime fallback", () => {
       }
       return ran;
     }
-    async function up(rttMs = 20) {
+    async function up(
+      rttMs = 20,
+      init?: { width: number; height: number; streamRungs?: ReadonlyArray<readonly [number, number]> },
+    ) {
       vi.useFakeTimers();
-      const s = setup();
-      s.agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const s = setup({}, init?.streamRungs ? { streamRungs: init.streamRungs, launchHeight: init.height } : {});
+      s.agent.replies = [[{ ...helloAck(0, avcC(), init?.width ?? 1920, init?.height ?? 1080), retransmit_window_ms: 250 }]];
       s.rt.start();
       await vi.advanceTimersByTimeAsync(10);
       s.agent.last.control({ type: "pong", id: 1, tc: performance.now() - rttMs, ts: 0, tw: 0 });
@@ -1643,18 +1654,18 @@ describe("createWebTransportRuntime fallback", () => {
       const from = { seq: 0, pkt: { n: 0 } };
       // Clean for 6 s so the startup grace (MEDIA_SILENCE_MS) has passed at 1080p.
       expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      // Severe reordering (p99 20 ms), zero frame loss / keyframe asks: step 1080 -> 720 (damaged #1).
+      // Severe reordering (p99 20 ms) with Chrome datagram discards, zero keyframe asks: step 1080 -> 720 (damaged #1).
       s.agent.last.control(helloAck(1, avcC(), 1280, 720));
       await vi.advanceTimersByTimeAsync(0);
-      expect(await streamFor(s, 1_000, { swap: 20, lose: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      expect(await streamFor(s, 1_000, { swap: 20, lose: false, discard: true, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
-      // Step 720 -> 540 (damaged #2: shrank and at half launch height).
+      // Step 720 -> 540 (damaged #2: shrank and >= 2 rungs below launch).
       s.agent.last.control(helloAck(2, avcC(), 960, 540));
       await vi.advanceTimersByTimeAsync(0);
-      expect(await streamFor(s, 1_000, { swap: 20, lose: false, configId: 2, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      expect(await streamFor(s, 1_000, { swap: 20, lose: false, discard: true, configId: 2, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
-      // Hold at 540 (damaged #3: still at half launch height -> falls back).
-      await streamFor(s, 1_500, { swap: 20, lose: false, configId: 2 }, from);
+      // Hold at 540 (damaged #3: still >= 2 rungs below launch -> falls back).
+      await streamFor(s, 1_500, { swap: 20, lose: false, discard: true, configId: 2 }, from);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.agent.sent("keyframe_request")).toHaveLength(0);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
@@ -1669,9 +1680,9 @@ describe("createWebTransportRuntime fallback", () => {
       for (const [id, w, h] of [[1, 1280, 720], [2, 960, 540], [3, 640, 360]] as const) {
         s.agent.last.control(helloAck(id, avcC(), w, h));
         await vi.advanceTimersByTimeAsync(0);
-        expect(await streamFor(s, 1_000, { swap: 10, lose: false, configId: id, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+        expect(await streamFor(s, 1_000, { swap: 10, lose: false, discard: true, configId: id, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
       }
-      expect(await streamFor(s, 10_000, { swap: 10, lose: false, configId: 3 }, from)).toBeGreaterThanOrEqual(10_000);
+      expect(await streamFor(s, 10_000, { swap: 10, lose: false, discard: true, configId: 3 }, from)).toBeGreaterThanOrEqual(10_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
@@ -1695,7 +1706,7 @@ describe("createWebTransportRuntime fallback", () => {
       const from = { seq: 0, pkt: { n: 0 } };
       // Startup grace passes cleanly at 1080p.
       expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      // Rate cap steps the ladder down to 720p (two-thirds launch height) and holds there for 65 s with no reordering.
+      // Rate cap steps the ladder down to 720p (two rungs below 1080p) and holds there for 65 s with no reordering.
       s.agent.last.control(helloAck(1, avcC(), 1280, 720));
       await vi.advanceTimersByTimeAsync(0);
       expect(await streamFor(s, 65_000, { swap: false, lose: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(65_000);
@@ -1704,19 +1715,68 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
+    it("never falls back on a CREORD-style capped link with 15-60 ms late p99 and an intact picture at 720p (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      // Startup grace passes cleanly at 1080p.
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // Capped link + mild 5 ms reordering: cap queue stretches late p99 to 25-30 ms (>= 15 ms),
+      // ladder steps 1080p -> 900p -> 720p, but every datagram arrives (0 expired, 0 keyframe asks).
+      s.agent.last.control(helloAck(1, avcC(), 1600, 900));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 3_000, { swap: 25, lose: false, discard: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(3_000);
+      s.agent.last.control(helloAck(2, avcC(), 1280, 720));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 20_000, { swap: 30, lose: false, discard: false, configId: 2, keyFirst: true }, from)).toBeGreaterThanOrEqual(20_000);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("at 4K (2160p), stepping one rung to 1440p under severe reordering does not count as collapse; two rungs down (1080p) does (#1446)", async () => {
+      const rungs4k: [number, number][] = [
+        [3840, 2160],
+        [2560, 1440],
+        [1920, 1080],
+        [1600, 900],
+        [1280, 720],
+        [960, 540],
+        [640, 360],
+      ];
+      const s = await up(20, { width: 3840, height: 2160, streamRungs: rungs4k });
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // Step one rung down (2160 -> 1440) and hold for 12 s under severe reordering + Chrome discards.
+      // 1440p is only one rung below 2160p (not sustained collapse), so it must not fall back.
+      s.agent.last.control(helloAck(1, avcC(), 2560, 1440));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await streamFor(s, 12_000, { swap: 20, lose: false, discard: true, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(12_000);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      // Step two rungs below launch (1440 -> 1080) under the same severe reordering + discards -> falls back within 15 s.
+      s.agent.last.control(helloAck(2, avcC(), 1920, 1080));
+      await vi.advanceTimersByTimeAsync(0);
+      const afterTwoRungs = await streamFor(s, 15_000, { swap: 20, lose: false, discard: true, configId: 2, keyFirst: true }, from);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(afterTwoRungs).toBeLessThan(15_000);
+      expect(s.agent.sent("keyframe_request")).toHaveLength(0);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
     it("falls back within 15 s when a 10 ms-style severe reordering link sits at 720p with no keyframe asks (#1446)", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };
       // Startup grace passes cleanly at 1080p.
       expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      // Severe reordering (p99 >= 15 ms, zero keyframe asks): 4 s at 1080p before the ladder steps to 720p.
-      const beforeShrink = await streamFor(s, 4_000, { swap: 18, lose: false }, from);
+      // Severe reordering (p99 >= 15 ms) with Chrome datagram discards, zero keyframe asks: 4 s at 1080p before the ladder steps to 720p.
+      const beforeShrink = await streamFor(s, 4_000, { swap: 18, lose: false, discard: true }, from);
       expect(beforeShrink).toBeGreaterThanOrEqual(4_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
-      // Step to 720p and stay at 720p (never reaching 540p) under continuous severe reordering.
+      // Step to 720p (two rungs below 1080p) and stay at 720p (never reaching 540p) under continuous severe reordering + discards.
       s.agent.last.control(helloAck(1, avcC(), 1280, 720));
       await vi.advanceTimersByTimeAsync(0);
-      const afterShrink = await streamFor(s, 11_000, { swap: 18, lose: false, configId: 1, keyFirst: true }, from);
+      const afterShrink = await streamFor(s, 11_000, { swap: 18, lose: false, discard: true, configId: 1, keyFirst: true }, from);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(beforeShrink + afterShrink).toBeLessThan(15_000);
       expect(s.agent.sent("keyframe_request")).toHaveLength(0);
@@ -1730,10 +1790,10 @@ describe("createWebTransportRuntime fallback", () => {
       const from = { seq: 0, pkt: { n: 0 } };
       // Startup grace passes at 1080p.
       expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
-      // Step to 540p (half launch height) and inject one severe second with zero keyframe asks.
+      // Step to 540p (three rungs below launch) and inject one severe second with discards and zero keyframe asks.
       s.agent.last.control(helloAck(1, avcC(), 960, 540));
       await vi.advanceTimersByTimeAsync(0);
-      expect(await streamFor(s, 1_000, { swap: 20, lose: false, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
+      expect(await streamFor(s, 1_000, { swap: 20, lose: false, discard: true, configId: 1, keyFirst: true }, from)).toBeGreaterThanOrEqual(1_000);
       // Reordering ends: 10 s of completely in-order delivery (p99 === null) while still at 540p.
       expect(await streamFor(s, 10_000, { swap: false, lose: false, configId: 1 }, from)).toBeGreaterThanOrEqual(10_000);
       expect(s.agent.sent("keyframe_request")).toHaveLength(0);
@@ -1775,10 +1835,11 @@ describe("createWebTransportRuntime fallback", () => {
         }
         secondTick();
       }
-      // Step down to 540p and produce 1 s (~1023 ms) of severe reordering (p99 = 20 ms) in the rolling window.
+      // Step down to 540p and produce 1 s (~1023 ms) of severe reordering (p99 = 20 ms) + datagram discard in the rolling window.
       agent.last.control(helloAck(1, avcC(), 960, 540));
       await vi.advanceTimersByTimeAsync(0);
       for (let k = 0; k < 31; k++) {
+        if (k === 1) from.pkt.n++;
         const d0 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: k === 0, data: bytes(10, from.seq) }, from.pkt);
         from.seq++;
         const d1 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
@@ -1801,9 +1862,10 @@ describe("createWebTransportRuntime fallback", () => {
       expect(agent.sent("ping")).toHaveLength(pingsBefore + 3);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
 
-      // Two more genuine elapsed one-second windows with severe reordering reach 3 and fall back.
+      // Two more genuine elapsed one-second windows with severe reordering + datagram discards reach 3 and fall back.
       for (let extra = 0; extra < 2; extra++) {
         for (let k = 0; k < 31; k++) {
+          if (k === 1) from.pkt.n++;
           const d0 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
           from.seq++;
           const d1 = packetize({ configId: 1, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
@@ -1846,6 +1908,10 @@ describe("createWebTransportRuntime fallback", () => {
         agent.last.datagrams(d);
       };
       const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        // Open one discarded `pkt_seq` gap 200 ms earlier so it expires (> MAX_REORDER_MS) inside this window.
+        await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs - 200 - performance.now()));
+        from.pkt.n++;
+        pushClean(configId, false);
         const delayed: Uint8Array[][] = [];
         for (let k = 0; k < count; k++) {
           const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
@@ -1933,6 +1999,10 @@ describe("createWebTransportRuntime fallback", () => {
         agent.last.datagrams(d);
       };
       const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        // Open one discarded `pkt_seq` gap 200 ms earlier so it expires (> MAX_REORDER_MS) inside this window.
+        await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs - 200 - performance.now()));
+        from.pkt.n++;
+        pushClean(configId, false);
         const delayed: Uint8Array[][] = [];
         for (let k = 0; k < count; k++) {
           const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
@@ -2014,6 +2084,10 @@ describe("createWebTransportRuntime fallback", () => {
         agent.last.datagrams(d);
       };
       const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        // Open one discarded `pkt_seq` gap 200 ms earlier so it expires (> MAX_REORDER_MS) inside this window.
+        await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs - 200 - performance.now()));
+        from.pkt.n++;
+        pushClean(configId, false);
         const delayed: Uint8Array[][] = [];
         for (let k = 0; k < count; k++) {
           const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
@@ -2217,6 +2291,10 @@ describe("createWebTransportRuntime fallback", () => {
         agent.last.datagrams(d);
       };
       const pushLateBurst = async (configId: number, openBaseMs: number, lateMs: number, count: number) => {
+        // Open one discarded `pkt_seq` gap 200 ms earlier so it expires (> MAX_REORDER_MS) inside this window.
+        await vi.advanceTimersByTimeAsync(Math.max(0, openBaseMs - 200 - performance.now()));
+        from.pkt.n++;
+        pushClean(configId, false);
         const delayed: Uint8Array[][] = [];
         for (let k = 0; k < count; k++) {
           const d0 = packetize({ configId, frameSeq: from.seq & 0xffff, keyframe: false, data: bytes(10, from.seq) }, from.pkt);
@@ -2326,18 +2404,18 @@ describe("createWebTransportRuntime fallback", () => {
       await vi.advanceTimersByTimeAsync(20);
 
       // Burst of 3 callbacks 2 ms apart counts as 1 damaged second, not 3.
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(2);
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(2);
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(20);
       expect(callbacks.onFallback).not.toHaveBeenCalled();
 
       // A second genuine damaged window 1 s later reaches 2 (still under 3).
       await vi.advanceTimersByTimeAsync(1_000);
       pushUnit(1, false);
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(20);
       expect(callbacks.onFallback).not.toHaveBeenCalled();
 
@@ -2347,17 +2425,17 @@ describe("createWebTransportRuntime fallback", () => {
         await vi.advanceTimersByTimeAsync(1_000);
         pushUnit(1, false);
       }
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(20);
       expect(callbacks.onFallback).not.toHaveBeenCalled();
 
       // Two more genuine seconds (3 total in the fresh window) now trigger fallback.
       await vi.advanceTimersByTimeAsync(1_000);
       pushUnit(1, false);
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(1_000);
       pushUnit(1, false);
-      sink.second?.({ samples: 20, p99Ms: 20 });
+      sink.second?.({ samples: 20, p99Ms: 20, expired: 1 });
       await vi.advanceTimersByTimeAsync(20);
       expect(callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       rt.destroy();

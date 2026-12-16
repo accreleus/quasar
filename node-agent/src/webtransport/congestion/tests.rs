@@ -290,9 +290,12 @@ struct Horizon {
     ack_due: bool,
     ack_only_in: u32,
     /// The page: each agent packet missing behind a later one that reached it, and since when (agent
-    /// µs); and each fill of one, (when, how late, µs): `FeedbackRecorder`'s raw lateness.
+    /// µs); each fill of one, (when, how late, µs); and each packet whose gap expired past
+    /// `MAX_REORDER_MS` (150 ms) without arriving, (when, µs): `FeedbackRecorder`'s raw lateness
+    /// and expired-datagram damage evidence.
     missing: std::collections::BTreeMap<u64, u64>,
     fills: Vec<(u64, u64)>,
+    expired: Vec<u64>,
     /// Packets the client discarded that QUIC has not yet read as unacknowledged.
     refused: std::collections::HashSet<u64>,
 }
@@ -1123,8 +1126,13 @@ impl Sim {
             }
         }
         // `MAX_REORDER_MS`: a gap is lost past 150 ms, and a fill after that is no lateness.
-        h.missing
-            .retain(|_, open| now.saturating_sub(*open) <= 150_000);
+        h.missing.retain(|_, open| {
+            let keep = now.saturating_sub(*open) <= 150_000;
+            if !keep {
+                h.expired.push(now);
+            }
+            keep
+        });
         h.data_until(now);
         for (seq, of) in gone {
             if let Some(p) = self.pending.iter_mut().find(|p| p.0 == seq) {
@@ -8649,25 +8657,48 @@ const REORDER_SEVERE_MS: u64 = 15;
 const REORDER_MIN_SAMPLES: usize = 8;
 
 /// The second the client's reorder fallback fires, from `from` on: the browser's rule
-/// (`webTransportRuntime.ts judgeReordering`) on the fills that reached the page (`Horizon::fills`),
-/// its keyframe requests, and the ladder's picture height (`Sim::rungs`), judged once a second.
-/// A second counts when either leg holds:
-/// - Keyframe leg: a frame was given up and a keyframe was asked for in that second while
-///   reordering is severe (this second's fills are at least `REORDER_SEVERE_MS` late at the 99th
-///   percentile, or too few to judge with the last verdict severe and under 10 s old).
+/// (`webTransportRuntime.ts judgeReordering`) on the fills and expired gaps that reached the page
+/// (`Horizon::fills`, `Horizon::expired`), its keyframe requests, and the ladder's picture height
+/// (`Sim::rungs`), judged once a second.
+///
+/// Purpose: Leave WebTransport when reordering damages the picture, not when lateness is measured
+/// on an intact one. A second counts only when reordering is judged severe AND carries direct
+/// damage evidence:
+/// - Keyframe leg: reordering is severe (this second's fills are at least `REORDER_SEVERE_MS` late
+///   at the 99th percentile, or too few to judge with the last verdict severe and under 10 s old)
+///   AND a frame was given up and a keyframe was asked for in that second.
 /// - Collapse leg: THIS second has current severe reorder evidence (`n >= REORDER_MIN_SAMPLES` and
 ///   p99 >= `REORDER_SEVERE_MS`; a sparse/clean second never carries forward a prior severe
-///   verdict) and the decoded picture got smaller in that second or is at or under two-thirds of
-///   the launch height.
+///   verdict), the decoded picture got smaller in that second or sits at least two ladder rungs
+///   below the launch rung (720p at 1080p, 1080p at 2160p), AND at least one missing datagram's
+///   gap expired past `MAX_REORDER_MS` (150 ms) without arriving in that second (`Horizon::expired`).
 ///
 /// It fires at 3 counted seconds of the last 10.
 fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
-    let fills = &s.horizon.as_ref()?.fills;
-    let heights: Vec<i32> = crate::session::rungs::available_rungs(1920, 1080)
-        .into_iter()
-        .map(|(_, h)| h)
-        .collect();
+    let rungs = crate::session::rungs::available_rungs(1920, 1080);
+    reorder_fallback_at_rungs(s, from, &rungs)
+}
+
+fn reorder_fallback_at_rungs(s: &Sim, from: f64, rungs: &[(i32, i32)]) -> Option<f64> {
+    let horizon = s.horizon.as_ref()?;
+    let fills = &horizon.fills;
+    let heights: Vec<i32> = rungs.iter().map(|&(_, h)| h).collect();
     let launch_h = s.rungs.first().and_then(|&(_, r)| heights.get(r).copied());
+    // Two distinct ladder steps below the launch rung (720p at 1080p, 1080p at 2160p).
+    let collapse_h = launch_h.and_then(|lh| {
+        let mut steps = 0usize;
+        let mut prev = lh;
+        for &rh in heights.iter().skip_while(|&&rh| rh > lh) {
+            if rh < prev {
+                steps += 1;
+                prev = rh;
+                if steps >= 2 {
+                    return Some(rh);
+                }
+            }
+        }
+        None
+    });
     let height_at = |t: f64| -> Option<i32> {
         let (_, r) = s.rungs.iter().rev().find(|&&(rt, _)| rt <= t)?;
         heights.get(*r).copied()
@@ -8697,6 +8728,7 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
             .client_asks
             .iter()
             .any(|&t| t > (k - 1) as f64 && t <= k as f64);
+        let expired = horizon.expired.iter().any(|&at| at > lo && at <= hi);
         let shrank = s.rungs.windows(2).any(|w| {
             w[1].0 > (k - 1) as f64
                 && w[1].0 <= k as f64
@@ -8704,9 +8736,9 @@ fn reorder_fallback_at(s: &Sim, from: f64) -> Option<f64> {
         });
         let collapsed = shrank
             || height_at(k as f64)
-                .zip(launch_h)
-                .is_some_and(|(h, l)| h * 3 <= l * 2);
-        counted.push_back((severe && asked) || (current_severe && collapsed));
+                .zip(collapse_h)
+                .is_some_and(|(h, ch)| h <= ch);
+        counted.push_back((severe && asked) || (current_severe && collapsed && expired));
         if counted.len() > 10 {
             counted.pop_front();
         }
@@ -9021,6 +9053,83 @@ fn a_10ms_reordering_link_sitting_at_720p_falls_back_within_15s() {
     assert!(
         fb.is_some_and(|t| t <= 15.0),
         "expected fallback within 15 s while sitting at 720p under 10 ms reordering, got {fb:?}"
+    );
+}
+
+/// #1446 r6 (red on reversion of the damage gate): a CREORD-style capped link with mild 5 ms
+/// reordering where the cap queue stretches late p99 into 15-60 ms while the picture stays intact
+/// (0 expired/discarded datagrams, 0 keyframe requests) and the ladder steps to 720p never falls
+/// back.
+#[test]
+fn a_creord_capped_link_with_intact_picture_at_720p_never_falls_back() {
+    let mut s = Sim::lab_hw(true);
+    as_lab(&mut s, 0, false);
+    s.run(30.0);
+    // Cap to 3200 kbit/s so the ladder steps to 720p (rung 2); synthesize CREORD-like cap-stretched
+    // late fills (p99 30 ms, n = 100/s) with zero discarded/expired datagrams and zero keyframe asks.
+    s.cap_kbps = 3200.0;
+    s.queue_bytes = 1_250_000.0;
+    (s.tokens, s.tokens_at) = (15_000.0, s.t);
+    s.run(30.0);
+    let reached_720 = s.rungs.iter().any(|&(t, r)| t >= 30.0 && r >= 2);
+    assert!(
+        reached_720,
+        "expected 3200 kbit/s cap to step to at least 720p, rungs={:?}",
+        s.rungs
+    );
+    s.client_asks.clear();
+    let h = s.horizon.as_mut().expect("horizon enabled");
+    h.expired.clear();
+    for sec in 31u64..=60 {
+        for i in 0..100u64 {
+            // 15-45 ms cap-stretched late fills (every packet arrives intact; none expire at 150 ms).
+            h.fills.push((
+                sec * 1_000_000 - 500_000 + i * 1_000,
+                15_000 + (i % 31) * 1_000,
+            ));
+        }
+    }
+    assert_eq!(
+        reorder_fallback_at(&s, 30.0),
+        None,
+        "CREORD-style intact picture (p99 15-45 ms, 0 expired datagrams, 0 keyframe asks) at 720p must never fall back"
+    );
+}
+
+/// #1446 r6 (red on reversion of rung-based collapse): at a 4K (2160p) launch, stepping one rung
+/// down to 1440p under severe reordering with damage evidence does NOT count as collapse (never
+/// falls back while sitting at 1440p), whereas stepping two rungs down to 1080p DOES count and
+/// falls back within 15 s.
+#[test]
+fn at_4k_launch_one_rung_down_1440p_is_not_collapse_but_two_rungs_down_1080p_is() {
+    let rungs_4k = crate::session::rungs::available_rungs(3840, 2160);
+    assert_eq!(rungs_4k[0], (3840, 2160));
+    assert_eq!(rungs_4k[1], (2560, 1440));
+    assert_eq!(rungs_4k[2], (1920, 1080));
+
+    let mut s = seeded(Sim::lab_hw(true), 0);
+    as_lab(&mut s, 0, false);
+    s.run(30.0);
+    let span = 2 * 10 * 1000;
+    s.reorder_us = Box::new(move |seq| netem_us(seq, 0, span));
+    s.hold_us = span + 5_000;
+    s.run(20.0);
+    s.client_asks.clear();
+
+    // Stepping 1 rung down (2160p -> 1440p) and holding at 1440p must not count as sustained collapse.
+    s.rungs = vec![(0.0, 0), (34.0, 1)];
+    assert_eq!(
+        reorder_fallback_at_rungs(&s, 30.0, &rungs_4k),
+        None,
+        "4K launch sitting 1 rung down at 1440p must not count as collapse"
+    );
+
+    // Stepping 2 rungs down (2160p -> 1440p -> 1080p) counts as collapse and falls back within 15 s.
+    s.rungs = vec![(0.0, 0), (34.0, 1), (36.0, 2)];
+    let fb = reorder_fallback_at_rungs(&s, 30.0, &rungs_4k).map(|t| t - 30.0);
+    assert!(
+        fb.is_some_and(|t| t <= 15.0),
+        "4K launch two rungs down at 1080p under severe reordering with discards must fall back within 15 s, got {fb:?}"
     );
 }
 

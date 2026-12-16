@@ -220,9 +220,15 @@ plan chooses it once, at launch, after the codec. _Avoid_: "protocol" and "conne
 type" for this meaning.
 
 **Transport fallback** — a session on WebTransport moving to WebRTC on its own because
-the WebTransport connect failed, was refused, or the stream died. It keeps the session's standard codec
-(a PyroWave session switches to it, since PyroWave runs only on WebTransport), and the session's
-details say that it happened and why. _Avoid_:
+the WebTransport connect failed, was refused, or the stream died. For packet reordering,
+the rule is to **leave WebTransport when reordering damages the picture, not when lateness
+is measured on an intact one**: a severe reordering second (p99 lateness ≥ 15 ms) counts
+toward the 3-of-10-second fallback only when it also carries direct damage evidence —
+either a keyframe request (a frame was given up) or ladder collapse (a resolution shrink
+or sitting at least two ladder rungs below the launch rung) paired with undelivered
+datagrams whose `pkt_seq` gap expired past 150 ms without arriving. It keeps the session's
+standard codec (a PyroWave session switches to it, since PyroWave runs only on WebTransport),
+and the session's details say that it happened and why. _Avoid_:
 "downgrade" (that is a rung or codec step).
 
 **WebTransport endpoint** — the one opaque URL through which a browser reaches a host's

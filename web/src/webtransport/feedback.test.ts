@@ -238,9 +238,9 @@ describe("FeedbackRecorder", () => {
       for (let k = 0; k < 8; k++) {
         r.record(dgram(2 * k + 1), 970 + k);
       }
-      expect(r.drainLateness(1_000)).toEqual([{ window: 0, samples: 8, p99Ms: 35 }]);
+      expect(r.drainLateness(1_000)).toEqual([{ window: 0, samples: 8, p99Ms: 35, expired: 0 }]);
       expect(r.drainLateness(1_950)).toEqual([]);
-      expect(r.drainLateness(2_000)).toEqual([{ window: 1, samples: 0, p99Ms: null }]);
+      expect(r.drainLateness(2_000)).toEqual([{ window: 1, samples: 0, p99Ms: null, expired: 0 }]);
     });
 
     it("keeps a late 1100 ms drain and an on-time 2000 ms drain disjoint without dropping the second window", () => {
@@ -253,10 +253,20 @@ describe("FeedbackRecorder", () => {
       // and 4 more after (at 1545..1548 ms), all 35 ms late.
       for (let k = 8; k < 12; k++) r.record(dgram(2 * k + 2), 1_010 + (k - 8));
       for (let k = 8; k < 12; k++) r.record(dgram(2 * k + 1), 1_045 + (k - 8));
-      expect(r.drainLateness(1_100)).toEqual([{ window: 0, samples: 8, p99Ms: 35 }]);
+      expect(r.drainLateness(1_100)).toEqual([{ window: 0, samples: 8, p99Ms: 35, expired: 0 }]);
       for (let k = 12; k < 16; k++) r.record(dgram(2 * k + 2), 1_510 + (k - 12));
       for (let k = 12; k < 16; k++) r.record(dgram(2 * k + 1), 1_545 + (k - 12));
-      expect(r.drainLateness(2_000)).toEqual([{ window: 1, samples: 8, p99Ms: 35 }]);
+      expect(r.drainLateness(2_000)).toEqual([{ window: 1, samples: 8, p99Ms: 35, expired: 0 }]);
+    });
+
+    it("counts datagrams whose gap expired past MAX_REORDER_MS without arriving, and 0 when every gap fills", () => {
+      const r = new FeedbackRecorder(0);
+      r.record(dgram(0), 100);
+      // Seq 1 and 2 never arrive (gap of 2 opened at 105 ms); seq 3 arrives at 105 ms.
+      r.record(dgram(3), 105);
+      // Seq 4 arrives 151 ms later at 256 ms -> gap [1, 3) expires in window 0 (expired = 2).
+      r.record(dgram(4), 256);
+      expect(r.drainLateness(1_000)).toEqual([{ window: 0, samples: 0, p99Ms: null, expired: 2 }]);
     });
   });
 });

@@ -575,6 +575,11 @@ function SessionPageBody() {
     runtimeRef.current?.setMouse(mouse);
   }, [mouse]);
 
+  // Ref mirror of the session's server-owned external resolution ladder (`session.stream.rungs`,
+  // falling back to `fallbackStreamRungs` before the first poll), read by WebTransport's reorder
+  // collapse check without recreating the transport when the poll lands (#1446).
+  const effectiveRungsRef = useRef<ReadonlyArray<readonly [number, number]>>([]);
+
   // The runtime has already closed WebTransport (control-api.md §Transport fallback, "Close first").
   // The launch's signaling token may have expired, so a fresh one is minted.
   const fallBackToWebRtc = async (reason: string, cause: string) => {
@@ -659,6 +664,7 @@ function SessionPageBody() {
           pyrowave: state?.pyrowave === true || resumedPyrowave,
           tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           launchHeight: parseTierSize(state?.tier)?.h ?? resumedLaunchHeight,
+          streamRungs: () => effectiveRungsRef.current,
           counters: postedCountersRef.current,
           callbacks: {
             ...inputCallbacks,
@@ -1265,6 +1271,7 @@ function SessionPageBody() {
   // first poll answers (or for a control plane older than the amendment).
   const effectiveRungs =
     streamRungs ?? (streamSize ? fallbackStreamRungs(streamSize) : []);
+  effectiveRungsRef.current = effectiveRungs;
   // Badge is about divergence from launch size; at launch the tier already says it.
   const badgeExternalSize =
     externalSize && streamSize && (externalSize.w !== streamSize.w || externalSize.h !== streamSize.h)
