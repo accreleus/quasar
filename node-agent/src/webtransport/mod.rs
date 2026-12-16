@@ -36,8 +36,8 @@ pub use cert::CertReport;
 use cert::{Cert, CertSet};
 pub(crate) use media::Gone;
 pub use media::PyroWaveGrant;
-use media::{Attached, Out, Refused};
-pub(crate) use media::{Media, MediaCell, WebRtcSide};
+use media::{Attached, Out};
+pub(crate) use media::{Media, MediaCell, Refused, WebRtcSide};
 
 const WT_PROTO: u32 = 1;
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
@@ -704,7 +704,13 @@ impl Registry {
             event: Arc::new(|_| {}),
             release_all: Arc::new(|| {}),
         };
-        let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+        let media = Media::new(
+            &encoder,
+            input,
+            Audio::new(audio::Plan::default()),
+            None,
+            Arc::default(),
+        );
         self.stage(session_id, media)
     }
 
@@ -718,7 +724,13 @@ impl Registry {
             event: Arc::new(|_| {}),
             release_all: Arc::new(|| {}),
         };
-        let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+        let media = Media::new(
+            &encoder,
+            input,
+            Audio::new(audio::Plan::default()),
+            None,
+            Arc::default(),
+        );
         let caps = gst::Caps::builder("video/x-av1")
             .field("stream-format", "obu-stream")
             .field("alignment", "tu")
@@ -888,10 +900,11 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> Option<Self> {
         // Launch path keeps its encoder fallback (never returns Err for !adopted).
         Self::attach_as(
-            false, registry, video, encoder, session_id, input, audio, pyrowave, rate,
+            false, registry, video, encoder, session_id, input, audio, pyrowave, rate, ownership,
         )
         .ok()
         .flatten()
@@ -915,9 +928,10 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> anyhow::Result<Option<Self>> {
         Self::attach_as(
-            true, registry, video, encoder, session_id, input, audio, pyrowave, rate,
+            true, registry, video, encoder, session_id, input, audio, pyrowave, rate, ownership,
         )
     }
 
@@ -936,8 +950,9 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> anyhow::Result<Option<Self>> {
-        let media = Media::new(encoder, input, Audio::new(audio), rate);
+        let media = Media::new(encoder, input, Audio::new(audio), rate, ownership);
         let registered = if adopted {
             registry.stage(session_id, media.clone())
         } else {
@@ -981,7 +996,8 @@ impl Tap {
         audio::Plan::for_session(cfg)
     }
 
-    /// A client is attached and being sent video: the session's idle reap counts it.
+    /// A client is attached and being sent video.
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.media.attached()
     }

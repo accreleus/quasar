@@ -47,6 +47,12 @@ use crate::session::SessionConfig;
 /// Ids for video transports, unique in the process: the session's holder names one.
 static NEXT_TRANSPORT: AtomicU64 = AtomicU64::new(1);
 
+/// One audio transport: its unique id and `webrtcbin` element.
+pub struct AudioTransport {
+    pub id: u64,
+    pub webrtc: gst::Element,
+}
+
 /// One video transport: the `webrtcbin` carrying video and the `"input"` DataChannel.
 pub struct VideoTransport {
     pub id: u64,
@@ -96,6 +102,8 @@ pub struct WebRtcSlot {
     /// The session's WebTransport audio: every audio pipeline this slot builds is tapped
     /// at its Opus encoder (`build_audio`), the first and each replacement.
     stream_audio: Mutex<Option<Arc<crate::webtransport::Audio>>>,
+    /// The session's media owner, so ICE notify handlers record failure edges at the edge.
+    ownership: Arc<crate::session::owner::Ownership>,
 }
 
 /// Give a `webrtcbin` sink pad the MediaStream id this PC always uses. Left unset,
@@ -220,6 +228,12 @@ impl VideoTransport {
         let _ = self.webrtc.set_state(gst::State::Null);
     }
 
+    /// The host sends this transport the stream: the tail opened for its peer and no
+    /// WebTransport client has taken the session from it. Routing state, not frames.
+    pub(crate) fn sending(&self) -> bool {
+        self.gate.lock().unwrap().is_none() && self.muted.lock().unwrap().is_none()
+    }
+
     /// Tear the transport down under a live encode chain. The caller holds RTP at `tail`.
     fn retire(&self, tail: &gst::Pad, pipeline: &gst::Pipeline) {
         self.retired.store(true, Ordering::SeqCst);
@@ -259,6 +273,7 @@ impl WebRtcSlot {
             session_id,
             observe,
             pyrowave_feed: _,
+            ownership,
         } = session;
         let codec = cfg.stream.codec;
         let pay = build_video_payloader(codec, cfg.rtp_mtu)?;
@@ -346,6 +361,7 @@ impl WebRtcSlot {
             observe,
             webtransport: Arc::default(),
             stream_audio: Mutex::new(None),
+            ownership,
         })
     }
 
@@ -396,6 +412,7 @@ impl WebRtcSlot {
             crate::webtransport::Tap::plan(&cfg),
             pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
             rate,
+            self.ownership.clone(),
         )?
         else {
             return Ok(None);
@@ -509,6 +526,7 @@ impl WebRtcSlot {
             &webrtc,
             self.devices.clone(),
             side.clone(),
+            Some((self.ownership.clone(), PcId::Video, id)),
             Some(self.trace_tx.clone()),
             self.session_id.clone(),
         );
@@ -703,7 +721,7 @@ impl WebRtcSlot {
     /// #304: the audio webrtcbin MUST live in its own gst::Pipeline. Two webrtcbins in one
     /// pipeline never reach PLAYING (the aggregate state transition stalls), and the split
     /// also stops the browser's A/V sync from inflating video playout.
-    pub fn build_audio(&self) -> Result<(Option<gst::Element>, Option<gst::Pipeline>)> {
+    pub fn build_audio(&self) -> Result<(Option<AudioTransport>, Option<gst::Pipeline>)> {
         #[cfg(test)]
         AUDIO_BUILDS.lock().unwrap().push(self.session_id.clone());
         let cfg = &self.cfg.lock().unwrap().clone();
@@ -780,6 +798,7 @@ impl WebRtcSlot {
         if cfg.mic_enabled() {
             add_mic_branch(&audio_pipe, &audio_webrtc, cfg.pulse_server.as_deref())?;
         }
+        let audio_id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
         // The audio webrtcbin gets its own negotiation/ICE/state callbacks (PcId::Audio).
         connect_ice_candidate(&audio_webrtc, self.out_tx.clone(), PcId::Audio);
         // Pass devices so release_all fires on audio-PC disconnect too.
@@ -790,6 +809,7 @@ impl WebRtcSlot {
                 cell: self.webtransport.clone(),
                 transport: None,
             }),
+            Some((self.ownership.clone(), PcId::Audio, audio_id)),
             None,
             String::new(),
         );
@@ -806,7 +826,13 @@ impl WebRtcSlot {
         audio_pipe
             .set_state(gst::State::Ready)
             .context("audio pipeline failed to reach READY")?;
-        Ok((Some(audio_webrtc), Some(audio_pipe)))
+        Ok((
+            Some(AudioTransport {
+                id: audio_id,
+                webrtc: audio_webrtc,
+            }),
+            Some(audio_pipe),
+        ))
     }
 }
 

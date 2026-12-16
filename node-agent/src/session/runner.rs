@@ -28,16 +28,20 @@ use super::{pipeline, SessionConfig};
 
 mod direct_display;
 use super::launch_helper::{HelperCommand, LaunchReports, STEAM_CLIENT_APPID};
+use super::owner::{
+    ice_is_connected, Owned, Owner, Ownership, VideoReading, VideoStatsReading, PEER_REJOIN_GRACE,
+};
 use crate::messages::{AppExitPolicy, SessionKind, VideoTopology};
 
 const SCTP_STOP_RACE_GRACE: Duration = Duration::from_secs(1);
 
 const SCTP_STOP_RACE_POLL: Duration = Duration::from_millis(20);
 
-/// Amendment 92 (#1005): a reload rejoins its own live session inside this peer-rejoin
-/// grace, counted from after the one-second stop-race grace above. The contract names ten
-/// seconds; no env knob.
-const PEER_REJOIN_GRACE: Duration = Duration::from_secs(10);
+/// Test hook: fired once `stop_requested_for_transport_error` enters the 1 s stop-race wait,
+/// so a test can race a WebTransport `hello` deterministically inside that window (#1781).
+#[cfg(test)]
+pub(crate) static SCTP_STOP_RACE_HOOK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
 
 /// Case-insensitive substring signatures of a WebRTC DataChannel / SCTP association
 /// failure on the encode bus. gst reports it as a generic `RESOURCE/WRITE` GError
@@ -91,6 +95,14 @@ fn stop_requested_for_transport_error(stop: &AtomicBool, message: &str) -> bool 
     }
 
     let deadline = Instant::now() + SCTP_STOP_RACE_GRACE;
+    #[cfg(test)]
+    if let Some(tx) = SCTP_STOP_RACE_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = tx.send(());
+    }
     while Instant::now() < deadline {
         std::thread::sleep(SCTP_STOP_RACE_POLL);
         if stop.load(Ordering::Relaxed) {
@@ -98,53 +110,6 @@ fn stop_requested_for_transport_error(stop: &AtomicBool, message: &str) -> bool 
         }
     }
     false
-}
-
-/// Amendment 92 (#1005): what the peer-rejoin grace decides on a tick.
-#[derive(Debug, PartialEq, Eq)]
-enum PeerRejoinStep {
-    /// Inside the grace: keep encoding to nobody and drain signaling, so a reload can
-    /// attach a new peer and the session continues.
-    Hold,
-    /// The grace passed with no rejoin: end the session on the peer-disconnect path.
-    End,
-}
-
-/// Amendment 92 (#1005): holds a session whose `"input"` DataChannel association ended,
-/// with no stop in flight, for [`PEER_REJOIN_GRACE`]. Pure apart from the `now` it is
-/// given, so the disposition is unit tested.
-#[derive(Debug, Default)]
-struct PeerRejoinGrace {
-    /// The instant the grace started, once the stop-race grace above was waited out.
-    since: Option<Instant>,
-}
-
-impl PeerRejoinGrace {
-    /// The association of the session's peer ended: start the grace. A second error from
-    /// the same transport does not restart the clock.
-    fn start(&mut self, now: Instant) {
-        self.since.get_or_insert(now);
-    }
-
-    /// A reload attached a peer's new transport: the session continues, so the grace ends.
-    fn clear(&mut self) {
-        self.since = None;
-    }
-
-    fn holding(&self) -> bool {
-        self.since.is_some()
-    }
-
-    /// What this tick does: [`PeerRejoinStep::Hold`] inside the grace, and [`PeerRejoinStep::End`]
-    /// at its deadline.
-    fn step(&self, now: Instant) -> PeerRejoinStep {
-        match self.since {
-            Some(since) if now.saturating_duration_since(since) >= PEER_REJOIN_GRACE => {
-                PeerRejoinStep::End
-            }
-            _ => PeerRejoinStep::Hold,
-        }
-    }
 }
 
 /// #378: fail closed on a detected renderer degradation rather than stream a silently
@@ -1064,10 +1029,21 @@ impl AdoptDecision {
     }
 }
 
+/// One relay signaling message queued from the agent loop to the runner, carrying the
+/// control-plane session id it was addressed to (#1781) so a stale viewer's queued answer
+/// drained after an adoption is dropped rather than applied to the adopting session.
+#[derive(Debug, Clone)]
+pub struct RelaySignal {
+    pub session_id: String,
+    pub msg: SignalMsg,
+}
+
 /// A `session_assign` that adopts this runner's runtime (amendment 39, `adopt_session_id`).
 /// The agent has already checked that it may, and re-labels the runtime's reports.
 #[derive(Debug, Clone)]
 pub struct AdoptRequest {
+    /// The adopting session's control-plane id (#1781): inbound signaling must match it.
+    pub session_id: String,
     /// As on the adopting assign: `Play`, `Parked`, or `None` from a control plane that sends
     /// no `kind` (the switch off), whose session is then never held.
     pub kind: Option<SessionKind>,
@@ -1832,14 +1808,12 @@ impl Negotiation {
     }
 
     /// `answer` was handed to the transport. One that names no peer is not what the next
-    /// answer is read against: the transport has negotiated with nobody through it. True
-    /// when it is the transport's first: a peer the host has just accepted.
-    fn applied(&mut self, answer: String) -> bool {
-        if !pipeline::names_a_peer(&answer) {
-            return false;
+    /// answer is read against: the transport has negotiated with nobody through it.
+    fn applied(&mut self, answer: String) {
+        if pipeline::names_a_peer(&answer) {
+            self.reoffered = false;
+            self.answer = Some(answer);
         }
-        self.reoffered = false;
-        self.answer.replace(answer).is_none()
     }
 
     fn offer_sent(&mut self, sdp: &str) {
@@ -1867,12 +1841,114 @@ impl Negotiation {
     }
 }
 
+/// Minimum interval between `webrtcbin` `get-stats` reads on the runner's ~100 ms loop
+/// (#1781 S2 / Seat A F4): at most 1 Hz per session.
+const VIDEO_STATS_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Tracks a timed-out `get-stats` read that may still be queued on `webrtcbin` (#1781 R6
+/// S5 / N3): while `is_in_flight()` is true, no new `get-stats` is started.
+enum InFlightStats {
+    /// Backed by the interrupted `gst::Promise`: `webrtcbin` holds a ref while the task is
+    /// still queued, so `!promise.is_writable()` (`refcount > 1`) means still in flight.
+    Promise(gst::Promise),
+    #[cfg(test)]
+    Flag(Arc<AtomicBool>),
+}
+
+impl InFlightStats {
+    fn is_in_flight(&self) -> bool {
+        match self {
+            Self::Promise(p) => pipeline::promise_still_in_flight(p),
+            #[cfg(test)]
+            Self::Flag(f) => f.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Outcome of a single `VideoStatsCache` refresh.
+enum StatsReadOutcome {
+    Completed(Option<VideoStatsReading>),
+    TimedOut(InFlightStats),
+}
+
+/// Per-transport 1 Hz cache for video `get-stats` readings and the once-per-transport
+/// `configured_rtcp_interval` lookup (#1781 S2 / Seat A F4 / R6 S5 / N3).
+#[derive(Default)]
+struct VideoStatsCache {
+    transport_id: Option<u64>,
+    configured_rtcp_interval: Option<Duration>,
+    last_read_at: Option<Instant>,
+    last_stats: Option<VideoStatsReading>,
+    in_flight: Option<InFlightStats>,
+}
+
+impl VideoStatsCache {
+    /// Return the cached reading when less than [`VIDEO_STATS_MIN_INTERVAL`] has elapsed
+    /// since the last read finished for `transport_id`, skip starting a new `get-stats`
+    /// while a prior timed-out read is still in flight on `webrtcbin`, and otherwise refresh
+    /// via `read_stats`, reading `configured_rtcp_interval` at most once per transport.
+    ///
+    /// Stamps `last_read_at` AFTER the read completes or times out (`now_after()`) and tags
+    /// any returned snapshot with `read_started_at = Some(now)` so pre-edge reads cannot
+    /// satisfy `need_fresh_rr`.
+    fn read_or_cached(
+        &mut self,
+        transport_id: u64,
+        now: Instant,
+        now_after: impl FnOnce() -> Instant,
+        read_interval: impl FnOnce() -> Duration,
+        read_stats: impl FnOnce(Duration) -> StatsReadOutcome,
+    ) -> Option<VideoStatsReading> {
+        if self.transport_id != Some(transport_id) {
+            self.transport_id = Some(transport_id);
+            self.configured_rtcp_interval = None;
+            self.last_read_at = None;
+            self.last_stats = None;
+            self.in_flight = None;
+        }
+        if let Some(ref pending) = self.in_flight {
+            if pending.is_in_flight() {
+                return None;
+            }
+            self.in_flight = None;
+        }
+        if let Some(prev_at) = self.last_read_at {
+            if now.saturating_duration_since(prev_at) < VIDEO_STATS_MIN_INTERVAL {
+                return self.last_stats.clone();
+            }
+        }
+        let configured = *self
+            .configured_rtcp_interval
+            .get_or_insert_with(read_interval);
+        let outcome = read_stats(configured);
+        self.last_read_at = Some(now_after());
+        match outcome {
+            StatsReadOutcome::Completed(mut reading) => {
+                if let Some(ref mut r) = reading {
+                    r.read_started_at = Some(now);
+                }
+                self.last_stats = reading.clone();
+                reading
+            }
+            StatsReadOutcome::TimedOut(pending) => {
+                self.last_stats = None;
+                if pending.is_in_flight() {
+                    self.in_flight = Some(pending);
+                }
+                None
+            }
+        }
+    }
+}
+
 /// The session's WebRTC transports: the WebRTC implementation of the transport slot
 /// (`pipeline::Transport`). Each is replaced, under the running encoder, when a peer
 /// other than the one it negotiated with answers on it (#535).
 pub(crate) struct SessionTransports {
     slot: Arc<pipeline::WebRtcSlot>,
     pub(crate) video: pipeline::VideoTransport,
+    video_stats_cache: VideoStatsCache,
+    audio_id: Option<u64>,
     pub(crate) audio_webrtc: Option<gst::Element>,
     pub(crate) audio_pipeline: AudioPipelineGuard,
     /// Per PC (video, audio): replaced, and that offer not answered yet.
@@ -1886,11 +1962,16 @@ pub(crate) struct SessionTransports {
     /// Where an adoption attaches a WebTransport sender (amendment 106 (d)): the encoded
     /// video, and the PyroWave feed of an encode chain built for a grant.
     wt_source: Option<(gst::Pad, Option<pipeline::pyrowave_branch::Feed>)>,
+    /// The session's media owner, the grace and the idle clock (#1781).
+    pub(crate) ownership: Arc<Ownership>,
+    session_id: String,
 }
 
 impl pipeline::Transport for SessionTransports {
     fn attach(mut session: pipeline::EncodedSession) -> anyhow::Result<Self> {
         let wt_source = (session.video.clone(), session.pyrowave_feed.clone());
+        let ownership = session.ownership.clone();
+        let session_id = session.session_id.clone();
         let webtransport = crate::webtransport::registry()
             .filter(|_| session.cfg.webtransport)
             .and_then(|registry| {
@@ -1919,6 +2000,7 @@ impl pipeline::Transport for SessionTransports {
                         session.session_id.clone(),
                         Some(session.lever.clone()),
                     ),
+                    ownership.clone(),
                 )
             });
         if let Some(tap) = &webtransport {
@@ -1930,11 +2012,23 @@ impl pipeline::Transport for SessionTransports {
             slot.tap_audio_for_stream(Some(tap.audio()));
         }
         // Audio first: `attach_video` takes the encode pipeline to READY.
-        let (audio_webrtc, audio_pipeline) = slot.build_audio()?;
+        let (audio, audio_pipeline) = slot.build_audio()?;
+        let (audio_id, audio_webrtc) = match audio {
+            Some(a) => (Some(a.id), Some(a.webrtc)),
+            None => (None, None),
+        };
         let video = slot.attach_video(false, None)?;
-        let mut transports = Self::new(slot, video, audio_webrtc, audio_pipeline);
+        let mut transports = Self::new(
+            slot,
+            video,
+            audio_id,
+            audio_webrtc,
+            audio_pipeline,
+            ownership,
+        );
         transports.webtransport = webtransport;
         transports.wt_source = Some(wt_source);
+        transports.session_id = session_id;
         Ok(transports)
     }
 
@@ -1953,12 +2047,21 @@ impl SessionTransports {
     fn new(
         slot: pipeline::WebRtcSlot,
         video: pipeline::VideoTransport,
+        audio_id: Option<u64>,
         audio_webrtc: Option<gst::Element>,
         audio_pipeline: Option<gst::Pipeline>,
+        ownership: Arc<Ownership>,
     ) -> Self {
+        {
+            let mut own = ownership.lock();
+            own.set_video_transport(video.id);
+            own.set_audio_transport(audio_id);
+        }
         Self {
             slot: Arc::new(slot),
             video,
+            video_stats_cache: VideoStatsCache::default(),
+            audio_id,
             audio_webrtc,
             // #408: owned by a Drop-to-NULL guard from the moment the pipeline exists.
             audio_pipeline: AudioPipelineGuard::new(audio_pipeline),
@@ -1971,6 +2074,8 @@ impl SessionTransports {
             ],
             webtransport: None,
             wt_source: None,
+            ownership,
+            session_id: String::new(),
         }
     }
 
@@ -2133,6 +2238,203 @@ impl SessionTransports {
         self.negotiation[pc as usize].offer_sent(sdp);
     }
 
+    fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
+        match pc {
+            PcId::Video => Some(&self.video.webrtc),
+            PcId::Audio => self.audio_webrtc.as_ref(),
+        }
+    }
+
+    /// Video transport reading gathered outside the `Ownership` lock: ICE/PC state, whether
+    /// video was kept, sending state, and a rate-limited (≤ 1 Hz) bounded `get-stats` read
+    /// for peer RR evidence and selected candidate pair (#1781 S2 / Seat A F4).
+    fn video_reading(&mut self, now: Instant) -> VideoReading {
+        let webrtc = &self.video.webrtc;
+        let ice =
+            webrtc.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
+        let connected = established(webrtc);
+        let video_kept = !pipeline::committed_refuses_video(webrtc);
+        let sending = self.video.sending();
+        let real_start = Instant::now();
+        let stats = self.video_stats_cache.read_or_cached(
+            self.video.id,
+            now,
+            || now + real_start.elapsed(),
+            || pipeline::configured_rtcp_interval(webrtc),
+            |configured| match pipeline::read_video_stats_checked(webrtc, configured) {
+                pipeline::VideoStatsRead::Completed(r) => StatsReadOutcome::Completed(r),
+                pipeline::VideoStatsRead::TimedOut(p) => {
+                    StatsReadOutcome::TimedOut(InFlightStats::Promise(p))
+                }
+            },
+        );
+        VideoReading {
+            ice,
+            connected,
+            video_kept,
+            sending,
+            stats,
+        }
+    }
+
+    /// Audio transport reading: ICE and DTLS up (unchanged).
+    fn audio_reading(&self) -> (gstreamer_webrtc::WebRTCICEConnectionState, bool) {
+        let Some(webrtc) = self.webrtc(PcId::Audio) else {
+            return (gstreamer_webrtc::WebRTCICEConnectionState::New, false);
+        };
+        let ice =
+            webrtc.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
+        let routed = established(webrtc) && ice_is_connected(ice);
+        (ice, routed)
+    }
+
+    /// Both PCs' transport readings. Never taken under the owner lock: webrtcbin may run
+    /// [`Self::on_confirmed`] holding its own lock, which a property read or `get-stats`
+    /// promise takes (deadlock — lock order is `webrtcbin` → `Ownership`).
+    pub(crate) fn readings(
+        &mut self,
+        now: Instant,
+    ) -> (
+        VideoReading,
+        (gstreamer_webrtc::WebRTCICEConnectionState, bool),
+    ) {
+        (self.video_reading(now), self.audio_reading())
+    }
+
+    /// Reconcile each transport's polled reading against the owner (#1781): logs ICE
+    /// failures once per failure and lost video RR evidence once per episode; video failure
+    /// or lost RR evidence starts or keeps the held idle deadline (when the idle window is
+    /// non-zero), and a connection the host counts as routed (fresh peer RR evidence for
+    /// class (a), or a never-failed class (b) transport with readable stats) ends it. Only
+    /// the current video transport's owner records anything. The transport stays.
+    pub(crate) fn note_failed_transports(
+        &mut self,
+        own: &mut Owned,
+        readings: &(
+            VideoReading,
+            (gstreamer_webrtc::WebRTCICEConnectionState, bool),
+        ),
+        now: Instant,
+    ) {
+        self.note_video(own, &readings.0, now);
+        self.note_audio(own, readings.1 .0, readings.1 .1);
+    }
+
+    fn warn_ice_failed(pc: PcId) {
+        tracing::warn!(
+            token = "transport-ice-failed",
+            "{pc} PC: the transport's ICE failed"
+        );
+    }
+
+    fn note_video(&mut self, own: &mut Owned, reading: &VideoReading, now: Instant) {
+        let outcome = own.observe_video_poll(self.video.id, reading, now);
+        if outcome.log_ice_failed {
+            Self::warn_ice_failed(PcId::Video);
+        }
+        if outcome.log_media_evidence_lost {
+            let (local, remote) = reading
+                .stats
+                .as_ref()
+                .and_then(|s| s.selected_pair.as_ref())
+                .map_or(("none", "none"), |p| (p.local.as_str(), p.remote.as_str()));
+            tracing::warn!(
+                token = "transport-video-evidence-lost",
+                local = local,
+                remote = remote,
+                "{} PC: peer RTCP receiver reports stopped while ICE stayed connected \
+                 (local={local}, remote={remote})",
+                PcId::Video
+            );
+        }
+    }
+
+    fn note_audio(
+        &mut self,
+        own: &mut Owned,
+        ice: gstreamer_webrtc::WebRTCICEConnectionState,
+        routed: bool,
+    ) {
+        let Some(id) = self.audio_id else {
+            return;
+        };
+        if own.observe_audio_poll(id, ice, routed) {
+            Self::warn_ice_failed(PcId::Audio);
+        }
+    }
+
+    /// The runner's failure note, now.
+    #[cfg(test)]
+    pub(crate) fn note_failures(&mut self) {
+        let now = Instant::now();
+        let (ownership, readings) = (self.ownership.clone(), self.readings(now));
+        self.note_failed_transports(&mut ownership.lock(), &readings, now);
+    }
+
+    /// Run one runner reap tick against `readings` at `now` (identical to the main loop's
+    /// reap block), returning `Some(reason)` when the session is reaped.
+    #[cfg(test)]
+    pub(crate) fn apply_reap_tick(
+        &mut self,
+        readings: &(
+            VideoReading,
+            (gstreamer_webrtc::WebRTCICEConnectionState, bool),
+        ),
+        now: Instant,
+        running_for: Duration,
+        window: Duration,
+    ) -> Option<&'static str> {
+        let ownership = self.ownership.clone();
+        let mut own = ownership.lock();
+        own.set_idle_enabled(!window.is_zero());
+        self.note_failed_transports(&mut own, readings, now);
+        let link = own.link(
+            self.video.id,
+            client_link(readings.0.ice, own.ever_connected),
+        );
+        own.fold(link, now);
+        let unhealthy_for = own.lost_since.map(|u| now.saturating_duration_since(u));
+        let reason = idle_reap_reason(
+            window,
+            running_for,
+            own.ever_connected,
+            unhealthy_for,
+            false,
+            own.deadline.is_some(),
+        )?;
+        let age = own
+            .deadline
+            .map(|d| now.saturating_duration_since(d))
+            .or(unhealthy_for)
+            .unwrap_or(running_for);
+        own.fire_idle_reap(age, "idle_timeout", reason);
+        Some(reason)
+    }
+
+    /// When the held idle deadline started, while it holds.
+    #[cfg(test)]
+    pub(crate) fn failure_since(&self) -> Option<Instant> {
+        self.ownership.lock().deadline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> Owner {
+        self.ownership.lock().owner
+    }
+
+    /// The current video transport's peer holds the session, outside a grace: its data
+    /// channel ending is the session's peer leaving.
+    pub(crate) fn video_peer_holds(&self) -> bool {
+        let own = self.ownership.lock();
+        own.owner == Owner::WebRtc(self.video.id) && own.grace.is_none()
+    }
+
+    /// A runtime was adopted (amendment 39): the previous viewer owns nothing, its transports
+    /// record nothing for the new session, and a failure-held deadline ends.
+    pub(crate) fn adopted(&mut self) {
+        self.ownership.lock().adopted();
+    }
+
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
     /// replaces that PC's transport instead, and the new transport offers: `Ok(Some(pc))`.
     /// `Err` only when the video transport could not be replaced, which leaves the
@@ -2185,7 +2487,9 @@ impl SessionTransports {
         if let Some(tap) = &self.webtransport {
             tap.media().webrtc_retired(self.video.id);
         }
+        self.ownership.lock().retire_video_transport(self.video.id);
         self.slot.restream(&mut self.video, to)?;
+        self.ownership.lock().set_video_transport(self.video.id);
         self.unanswered[i] = true;
         Ok(())
     }
@@ -2281,6 +2585,20 @@ impl SessionTransports {
                     "{pc} PC: the answer is from a peer this transport has not negotiated \
                      with — replacing the transport"
                 );
+                // Its last reading first, so a failure since the last tick is not lost with it.
+                match pc {
+                    PcId::Video => {
+                        let now = Instant::now();
+                        let reading = self.video_reading(now);
+                        let ownership = self.ownership.clone();
+                        self.note_video(&mut ownership.lock(), &reading, now);
+                    }
+                    PcId::Audio => {
+                        let (ice, routed) = self.audio_reading();
+                        let ownership = self.ownership.clone();
+                        self.note_audio(&mut ownership.lock(), ice, routed);
+                    }
+                }
                 if let Some(gone) = self.negotiation[i].replaced() {
                     let displaced = &mut self.displaced[i];
                     displaced.push(gone);
@@ -2289,13 +2607,24 @@ impl SessionTransports {
                     }
                 }
                 match pc {
-                    PcId::Video => self.slot.replace_video(&mut self.video)?,
+                    PcId::Video => {
+                        self.ownership.lock().retire_video_transport(self.video.id);
+                        self.slot.replace_video(&mut self.video)?;
+                        self.ownership.lock().set_video_transport(self.video.id);
+                    }
                     PcId::Audio => {
+                        self.ownership.lock().set_audio_transport(None);
                         let old = std::mem::replace(
                             &mut self.audio_pipeline,
                             AudioPipelineGuard::new(None),
                         );
-                        (self.audio_webrtc, self.audio_pipeline) = replace_audio(&self.slot, old);
+                        let (audio, pipe) = replace_audio(&self.slot, old);
+                        (self.audio_id, self.audio_webrtc) = match audio {
+                            Some(a) => (Some(a.id), Some(a.webrtc)),
+                            None => (None, None),
+                        };
+                        self.audio_pipeline = pipe;
+                        self.ownership.lock().set_audio_transport(self.audio_id);
                         self.audio_pipeline.play();
                     }
                 }
@@ -2360,6 +2689,10 @@ impl SessionTransports {
             SignalMsg::Answer { sdp, .. } => Some(sdp.clone()),
             _ => None,
         };
+        let confirm = answer
+            .as_deref()
+            .filter(|sdp| pc == PcId::Video && pipeline::names_a_peer(sdp))
+            .map(|_| self.on_confirmed());
         match server::apply_inbound_as_offerer(
             msg,
             &self.video.webrtc,
@@ -2367,13 +2700,13 @@ impl SessionTransports {
             out_tx,
             srd_fail_tx,
             srd_ok_tx,
+            confirm,
         ) {
             // Recorded only now: an answer that does not parse was handed to nothing, and
             // must not stand for the peer the next answer is read against.
             Ok(()) => {
-                let accepted = answer.is_some_and(|a| self.negotiation[i].applied(a));
-                if accepted && matches!(pc, PcId::Video) {
-                    self.webrtc_attached();
+                if let Some(answer) = answer {
+                    self.negotiation[i].applied(answer);
                 }
             }
             Err(e) => tracing::warn!(
@@ -2384,26 +2717,37 @@ impl SessionTransports {
         Ok(None)
     }
 
-    /// A WebRTC peer's first answer was applied: it takes the session from a WebTransport
-    /// client (`transport-webtransport.md` §Takeover), at once, so that client's delayed
-    /// silence release cannot lift what the peer holds (#1193).
-    fn webrtc_attached(&self) {
-        let Some(tap) = &self.webtransport else {
-            return;
-        };
-        if tap.media().webrtc_attached(self.video.id) {
-            tracing::info!(
-                token = "webtransport-taken-over-by-webrtc",
-                "a WebRTC peer took the session from its WebTransport client: that client is \
-                 closed 4410 and its keys and buttons are released"
-            );
-        }
+    /// What runs once webrtcbin applied a video answer naming a peer: the peer owns the
+    /// session if [`Owned::webrtc_applied`] says so (the first confirmed answer for this
+    /// transport in this adoption epoch), and then takes it from a WebTransport client
+    /// (`transport-webtransport.md` §Takeover) at once, so that client's delayed silence
+    /// release cannot lift what the peer holds (#1193). Read against this adoption: an answer
+    /// applied after the next is the previous viewer's.
+    fn on_confirmed(&self) -> pipeline::OnConfirmed {
+        let ownership = self.ownership.clone();
+        let epoch = ownership.lock().epoch();
+        let transport = self.video.id;
+        let media = self.webtransport.as_ref().map(|tap| tap.media().clone());
+        let session_id = self.session_id.clone();
+        Box::new(move || {
+            let mut own = ownership.lock();
+            if !own.webrtc_applied(transport, epoch) {
+                return;
+            }
+            if media.is_some_and(|media| media.webrtc_attached(transport)) {
+                tracing::info!(
+                    token = "webtransport-taken-over-by-webrtc",
+                    session_id = %session_id,
+                    "a WebRTC peer took the session from its WebTransport client: that client \
+                     is closed 4410 and its keys and buttons are released"
+                );
+            }
+        })
     }
 
     /// A WebTransport client took the session from the peer of the current video transport
     /// since the last call: that peer's media stops, and the client holding signaling is told
-    /// `taken_over` (`transport-webtransport.md` §Takeover). True when it happened, so the
-    /// caller treats that transport as one whose viewer left.
+    /// `taken_over` (`transport-webtransport.md` §Takeover). True when it happened.
     pub(crate) fn take_from_webrtc(&self, out_tx: &pipeline::OutTx) -> bool {
         let displaced = self
             .webtransport
@@ -2448,7 +2792,7 @@ fn abandon_takeover(out_tx: &pipeline::OutTx, pc: PcId) {
 fn replace_audio(
     slot: &Arc<pipeline::WebRtcSlot>,
     old: AudioPipelineGuard,
-) -> (Option<gst::Element>, AudioPipelineGuard) {
+) -> (Option<pipeline::AudioTransport>, AudioPipelineGuard) {
     // What the old capture posts on its way down is no fault, and a session end can no
     // longer reach its bus once the worker has it (#588).
     old.stop_reporting();
@@ -2573,15 +2917,27 @@ pub(crate) fn stop_for_game_exit(
 /// is starting, not idle. The caller measures `running_for` from the app-presented instant
 /// (falling back to `running_since` for an appless session) and pairs this with a bounded
 /// boot watchdog, so deferring here cannot make a session unkillable.
+///
+/// `failure_held` (`Owned::failure`, #1781): the deadline is the failure's, `unhealthy_for`,
+/// whether or not the transport ever established, booting or not.
 fn idle_reap_reason(
     window: Duration,
     running_for: Duration,
     ever_connected: bool,
     unhealthy_for: Option<Duration>,
     booting: bool,
+    failure_held: bool,
 ) -> Option<&'static str> {
     if window.is_zero() {
         return None;
+    }
+    if failure_held {
+        let reason = if ever_connected {
+            "idle: transport lost"
+        } else {
+            "idle: transport never established"
+        };
+        return unhealthy_for.is_some_and(|d| d >= window).then_some(reason);
     }
     if !ever_connected {
         if booting {
@@ -2595,21 +2951,23 @@ fn idle_reap_reason(
     }
 }
 
-/// The session's media client this tick, for the idle reap: `Some(true)` connected,
-/// `Some(false)` gone, `None` still connecting. A WebTransport client counts while it is
-/// attached; it is detached once its connection closes or goes silent
-/// (`transport-webtransport.md` §Bye and error). A session that streamed only on
-/// WebTransport never had a WebRTC peer, so its ICE stays `New` after that client leaves.
+/// A WebRTC owner's link this tick, for the idle reap (`Owned::link`): `Some(true)`
+/// connected, `Some(false)` gone, `None` still connecting.
 fn client_link(
     ice: gstreamer_webrtc::WebRTCICEConnectionState,
-    wt_attached: bool,
     ever_connected: bool,
 ) -> Option<bool> {
     use gstreamer_webrtc::WebRTCICEConnectionState as S;
-    if wt_attached || ice_is_connected(ice) {
+    if ice_is_connected(ice) {
         return Some(true);
     }
     (ice_is_dead(ice) || (ever_connected && ice == S::New)).then_some(false)
+}
+
+/// `webrtc`'s aggregate connection state is connected: ICE and DTLS up.
+fn established(webrtc: &gst::Element) -> bool {
+    webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+        == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
 }
 
 /// Was `msg` posted by an element that is still in `pipeline`?
@@ -2617,12 +2975,6 @@ fn posted_by_live_graph(msg: &gst::Message, pipeline: &gst::Pipeline) -> bool {
     msg.src().is_none_or(|src| {
         src == pipeline.upcast_ref::<gst::Object>() || src.has_as_ancestor(pipeline)
     })
-}
-
-/// Whether an ICE connection state counts as "transport established".
-fn ice_is_connected(state: gstreamer_webrtc::WebRTCICEConnectionState) -> bool {
-    use gstreamer_webrtc::WebRTCICEConnectionState as S;
-    matches!(state, S::Connected | S::Completed)
 }
 
 /// Whether an ICE connection state counts as "transport durably gone" (as opposed
@@ -3180,6 +3532,7 @@ fn rebuild_encode(
         diagnostic_tx.clone(),
         session_id.to_string(),
         &resolved.factory,
+        old_transports.ownership.clone(),
     )
     .map_err(|e| RestreamFailure::hardware("encoder", format!("{e:#}")))?;
     // Every way out after this tears the new pipeline down as the old one went.
@@ -3331,7 +3684,7 @@ pub fn run_blocking(
     evt_tx: mpsc::Sender<(String, SessionEvent)>,
     diagnostic_tx: DiagnosticEventTx,
     stop: Arc<AtomicBool>,
-    sig_in_rx: std::sync::mpsc::Receiver<SignalMsg>,
+    sig_in_rx: std::sync::mpsc::Receiver<RelaySignal>,
     swap_rx: std::sync::mpsc::Receiver<SwapRequest>,
     display_rx: std::sync::mpsc::Receiver<DisplayUpdateRequest>,
     // `session_capture` requests; the agent loop has already admitted each one and
@@ -3572,6 +3925,7 @@ pub fn run_blocking(
         diagnostic_tx.clone(),
         session_id.clone(),
         &resolved_encoder.factory,
+        Arc::default(),
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -3620,6 +3974,10 @@ pub fn run_blocking(
     // Bound after the lease so it drops first: on every return below, the audio pipeline
     // goes to NULL (#408) before the lease drains parked NVENC pipelines (#489).
     let mut transports = transport;
+    transports
+        .ownership
+        .lock()
+        .set_idle_enabled(!cfg.idle_timeout.is_zero());
     if let Err(reason) = start_encode_pipeline(
         &encode_pipe,
         &cfg,
@@ -3662,11 +4020,9 @@ pub fn run_blocking(
         .by_name(pipeline::VIDEO_ENCODER_NAME)
         .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
     let mut running_since: Option<Instant> = None;
-    let mut ever_connected = false;
-    // The session has streamed on some transport; `ever_connected` is the current one's.
+    // The session has streamed on some transport; `Owned::ever_connected` is the owner's.
     let mut streamed = false;
-    let mut unhealthy_since: Option<Instant> = None;
-    // When the video transport was last replaced for a new peer (#535).
+    // When the video transport was last replaced for a new peer (#535), or adopted.
     let mut transport_since: Option<Instant> = None;
     // One debounce tracker for the session's lifetime, so a repeat marker across separate
     // bus-pump iterations is what trips the fail-closed path.
@@ -3699,17 +4055,11 @@ pub fn run_blocking(
     emit(budgets(app_boot_budget, reveal_cap));
     let mut app_boot = AppBootGate::new(reveal_cap, app_boot_budget);
     // Amendment 39 (#759): what this runtime is now and what it is doing.
+    let mut active_session_id = session_id.clone();
     let mut kind = cfg.kind;
     let mut current_app = cfg.container.clone();
     // A play session's game exited and the session ended; the runtime waits for adoption.
     let mut held_since: Option<Instant> = None;
-    // Amendment 92 (#1005): the session's peer-rejoin grace, started when the `"input"`
-    // DataChannel's association ends with no stop in flight. While holding it stays
-    // `running`, encoding to nobody, and a reload's new peer clears it.
-    let mut peer_rejoin = PeerRejoinGrace::default();
-    // The video transport last served a viewer who left. Its SCTP association dying is
-    // not this session's peer leaving, until a new peer's answer replaces it.
-    let mut stale_transport = false;
     let mut in_place: Option<(InPlaceStep, Option<super::container::ContainerSpec>)> = None;
     let mut progress = ProgressThrottle::default();
     let mut app_boot_counter_warned = false;
@@ -3760,7 +4110,9 @@ pub fn run_blocking(
         // `"input"` DataChannel association ended. A reload inside it clears the grace (a
         // new peer's transport replaces the old one); with no rejoin, the deadline ends
         // the session on the same clean peer-disconnect path as before.
-        if peer_rejoin.step(Instant::now()) == PeerRejoinStep::End {
+        // Decided under the owner lock: a `hello` accepted before it clears the grace, and
+        // one after it is refused.
+        if transports.ownership.lock().grace_ends(Instant::now()) {
             tracing::warn!(
                 token = "peer-rejoin-grace-expired",
                 session_id = %session_id,
@@ -3802,8 +4154,7 @@ pub fn run_blocking(
             held_since = Some(Instant::now());
             // The runtime is held for adoption: the peer-rejoin grace's deadline must never
             // tear it down (a new session that adopted it inside the grace would be killed).
-            peer_rejoin.clear();
-            stale_transport = true;
+            transports.ownership.lock().grace = None;
             app_boot_started_at = None;
             app_presented_at = None;
             if let Some(launch) = res.launch() {
@@ -3931,11 +4282,6 @@ pub fn run_blocking(
                             stop.store(true, Ordering::Relaxed);
                             continue 'tick;
                         }
-                        // A new video transport: the old viewer's is gone, and this one's
-                        // peer leaving is the session's peer leaving.
-                        if restreamed {
-                            stale_transport = false;
-                        }
                     }
                     Err(failure) => {
                         emit(SessionEvent::Restreamed(Err(failure)));
@@ -3955,8 +4301,13 @@ pub fn run_blocking(
                     "an in-place swap was still pending on the adopted runtime; dropped"
                 );
             }
+            active_session_id = req.session_id;
             kind = req.kind;
             cfg.idle_timeout = req.idle_timeout;
+            transports
+                .ownership
+                .lock()
+                .set_idle_enabled(!cfg.idle_timeout.is_zero());
             cfg.app_boot_timeout = req.app_boot_timeout;
             app_boot_budget = req.app_boot_timeout;
             reveal_cap = cap_for(&res, app_boot_budget);
@@ -3984,9 +4335,8 @@ pub fn run_blocking(
             running = true;
             effective_media_sent = true;
             running_since = Some(now);
-            ever_connected = false;
-            unhealthy_since = None;
             transport_since = Some(now);
+            transports.adopted();
             app_boot_started_at = None;
             app_presented_at = None;
             if req.kind == Some(SessionKind::Parked) {
@@ -4254,30 +4604,36 @@ pub fn run_blocking(
 
         // Before the inbound answers: a WebRTC peer accepted after the WebTransport client
         // must not have its new transport muted.
-        if transports.take_from_webrtc(&sig_tx) {
-            stale_transport = true;
-            // Amendment 92 (#1005): a WebTransport `hello` during the peer-rejoin grace is a
-            // new peer, so the session continues on its same id (the grace must not end it).
-            peer_rejoin.clear();
-        }
+        transports.take_from_webrtc(&sig_tx);
 
         // Inbound relay signaling (answer/ICE from the browser). A held runtime has no
-        // viewer: what its old one still sends is dropped.
-        while let Ok(msg) = sig_in_rx.try_recv() {
+        // viewer, and any queued message addressed to a previous session on this runtime is
+        // dropped before apply (#1781).
+        while let Ok(RelaySignal {
+            session_id: relay_sid,
+            msg,
+        }) = sig_in_rx.try_recv()
+        {
             if held_since.is_some() {
+                continue;
+            }
+            if relay_sid != active_session_id {
+                tracing::info!(
+                    token = "signaling-stale-session-dropped",
+                    relay_session_id = %relay_sid,
+                    active_session_id = %active_session_id,
+                    "dropped queued signaling from a previous session on this runtime"
+                );
                 continue;
             }
             match transports.inbound(msg, &sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx)) {
                 Ok(None) => {}
                 // The idle reap watches the new video transport, which has yet to connect.
                 Ok(Some(PcId::Video)) => {
-                    ever_connected = false;
-                    unhealthy_since = None;
-                    transport_since = Some(Instant::now());
-                    stale_transport = false;
                     // Amendment 92 (#1005): a reload inside the peer-rejoin grace attached
                     // a new peer, so the session continues on the same id and stream.
-                    peer_rejoin.clear();
+                    transports.ownership.lock().new_transport();
+                    transport_since = Some(Instant::now());
                 }
                 Ok(Some(PcId::Audio)) => {}
                 Err(e) => {
@@ -4659,80 +5015,80 @@ pub fn run_blocking(
             }
         }
 
-        // Idle reap: watch the media client on either transport. A parked or held
-        // runtime has no viewer to wait for, and neither does a session inside its
-        // peer-rejoin grace (amendment 92): that grace owns its own deadline.
-        let watched =
-            held_since.is_none() && !peer_rejoin.holding() && kind != Some(SessionKind::Parked);
-        if let Some(since) = running_since.filter(|_| watched) {
-            let ice = transports
-                .video
-                .webrtc
-                .property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
-            let wt_attached = transports
-                .webtransport
-                .as_ref()
-                .is_some_and(|tap| tap.attached());
-            match client_link(ice, wt_attached, ever_connected) {
-                Some(true) => {
-                    ever_connected = true;
-                    streamed = true;
-                    unhealthy_since = None;
-                }
-                Some(false) => {
-                    unhealthy_since.get_or_insert_with(Instant::now);
-                }
-                None => unhealthy_since = None,
-            }
-            let reap_window = cfg.idle_timeout;
+        // The failure note and the idle reap, decided under the owner lock against the owner
+        // as it is now (#1781). A parked or held runtime has no viewer to wait for, and
+        // neither does a session inside its peer-rejoin grace (amendment 92): that grace owns
+        // its own deadline.
+        let reaped = held_since.is_none().then(|| {
+            let now = Instant::now();
+            let readings = transports.readings(now);
+            let ownership = transports.ownership.clone();
+            let mut own = ownership.lock();
+            transports.note_failed_transports(&mut own, &readings, now);
+            let since = running_since
+                .filter(|_| own.grace.is_none() && kind != Some(SessionKind::Parked))?;
+            let ice = readings.0.ice;
+            let link = own.link(transports.video.id, client_link(ice, own.ever_connected));
+            own.fold(link, now);
+            streamed |= own.ever_connected;
             // #484: charge the never-connected window from the app-presented instant, not
             // the first offer — a cold app boot is 30–50 s. Appless sessions keep the old
-            // clock.
-            // A replaced transport gets the whole window to connect, from its own start.
+            // clock. A replaced transport gets the whole window to connect, from its own
+            // start, unless the video transport failed.
             let running_for = app_presented_at
                 .unwrap_or(since)
                 .max(transport_since.unwrap_or(since))
                 .elapsed();
             let booting = app_boot_started_at.is_some() && app_presented_at.is_none();
-            if let Some(reason) = idle_reap_reason(
-                reap_window,
+            let unhealthy_for = own.lost_since.map(|u| now.saturating_duration_since(u));
+            let reason = idle_reap_reason(
+                cfg.idle_timeout,
                 running_for,
-                ever_connected,
-                unhealthy_since.map(|u| u.elapsed()),
+                own.ever_connected,
+                unhealthy_for,
                 booting,
-            ) {
+                own.deadline.is_some(),
+            )?;
+            let age = own
+                .deadline
+                .map(|d| now.saturating_duration_since(d))
+                .or(unhealthy_for)
+                .unwrap_or(running_for);
+            own.fire_idle_reap(age, "idle_timeout", reason);
+            Some((reason, own.ever_connected, running_for))
+        });
+        if let Some((reason, ever_connected, running_for)) = reaped.flatten() {
+            tracing::warn!(
+                token = "session-teardown-summary",
+                session_id = %session_id,
+                "session teardown: reason={reason} ever_connected={streamed} \
+                 transport_connected={ever_connected} running_for={}s app_presented={}",
+                running_for.as_secs(),
+                app_presented_at.is_some()
+            );
+            report_switches(&transports, running, &emit);
+            emit(SessionEvent::StoppingFor("idle_timeout"));
+            stop_source(&mut current_source, &transports, res.launch());
+            super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
+            transports.audio_pipeline.finish();
+            // A session that streamed and then went idle is an ended session (the
+            // takeover-abandoned path leaves it to this reap), not a fault.
+            if streamed {
                 tracing::warn!(
-                    token = "session-teardown-summary",
-                    session_id = %session_id,
-                    "session teardown: reason={reason} ever_connected={streamed} \
-                     transport_connected={ever_connected} running_for={}s app_presented={}",
-                    running_for.as_secs(),
-                    app_presented_at.is_some()
+                    token = "runner-idle-reap-after-stream",
+                    reason = %reason,
+                    "session ended via idle reap (it had streamed)"
                 );
-                report_switches(&transports, running, &emit);
-                emit(SessionEvent::StoppingFor("idle_timeout"));
-                stop_source(&mut current_source, &transports, res.launch());
-                super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
-                transports.audio_pipeline.finish();
-                // A session that streamed and then went idle is an ended session (the
-                // takeover-abandoned path leaves it to this reap), not a fault.
-                if streamed {
-                    tracing::warn!(
-                        token = "runner-idle-reap-after-stream",
-                        reason = %reason,
-                        "session ended via idle reap (it had streamed)"
-                    );
-                } else {
-                    tracing::error!(
-                        token = "runner-idle-reap-failed",
-                        reason = %reason,
-                        "session ended via idle reap (it never streamed)"
-                    );
-                }
-                report_switches(&transports, running, &emit);
-                emit(SessionEvent::Failed(reason.to_string()));
-                return;
+            } else {
+                tracing::error!(
+                    token = "runner-idle-reap-failed",
+                    reason = %reason,
+                    "session ended via idle reap (it never streamed)"
+                );
             }
+            report_switches(&transports, running, &emit);
+            emit(SessionEvent::Failed(reason.to_string()));
+            return;
         }
 
         // Pump the current source's bus (non-blocking): launch its container on the
@@ -4980,10 +5336,10 @@ pub fn run_blocking(
         // Pump the encode bus (the transport); this paces the loop at ~POLL ms.
         if let Some(m) = encode_bus.timed_pop(gst::ClockTime::from_mseconds(POLL)) {
             match m.view() {
-                // The viewer of an ended session left (amendment 39): its association dying
-                // ends nothing.
+                // The viewer of an ended session left (amendment 39), or the transport's peer
+                // does not hold the session: its association dying ends nothing.
                 gst::MessageView::Error(err)
-                    if (held_since.is_some() || stale_transport || peer_rejoin.holding())
+                    if (held_since.is_some() || !transports.video_peer_holds())
                         && is_sctp_association_error(&format!(
                             "{} {:?}",
                             err.error(),
@@ -5005,6 +5361,7 @@ pub fn run_blocking(
                     );
                 }
                 gst::MessageView::Error(err) => {
+                    let event_transport = transports.video.id;
                     // The SCTP signature lives in the DEBUG text, not the GError message
                     // (SCTP_ASSOCIATION_SIGNATURES): classify on both, concatenated.
                     let debug_text = format!("{:?}", err.debug());
@@ -5045,31 +5402,47 @@ pub fn run_blocking(
                     // device-lost check: an SCTP error is never a GPU fault, and mis-tagging
                     // it would feed the GPU-global fault detector.
                     if is_sctp_association_error(&classify_text) {
-                        tracing::warn!(
-                            token = "peer-transport-gone",
-                            session_id = %session_id,
-                            "peer transport gone (SCTP association error); holding this session \
-                             for the {}s peer-rejoin grace (amendment 92): {} ({:?})",
-                            PEER_REJOIN_GRACE.as_secs(),
-                            err.error(),
-                            err.debug()
-                        );
-                        diagnostic_tx.try_emit(
-                            session_id.clone(),
-                            TraceEvent {
-                                ts_unix_ms: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0),
-                                event: "transport.peer_disconnected",
-                                payload: serde_json::json!({
-                                    "error": error_text,
-                                    "debug": debug_text,
-                                }),
-                            },
-                        );
-                        peer_rejoin.start(Instant::now());
-                        transports.release_restarts(&sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx));
+                        // Checked and armed in one Ownership acquisition after the 1 s wait
+                        // so a WebTransport hello accepted during the wait is never reaped.
+                        if transports
+                            .ownership
+                            .lock()
+                            .arm_grace_if_owner(event_transport, Instant::now())
+                        {
+                            tracing::warn!(
+                                token = "peer-transport-gone",
+                                session_id = %session_id,
+                                "peer transport gone (SCTP association error); holding this session \
+                                 for the {}s peer-rejoin grace (amendment 92): {} ({:?})",
+                                PEER_REJOIN_GRACE.as_secs(),
+                                err.error(),
+                                err.debug()
+                            );
+                            diagnostic_tx.try_emit(
+                                session_id.clone(),
+                                TraceEvent {
+                                    ts_unix_ms: std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0),
+                                    event: "transport.peer_disconnected",
+                                    payload: serde_json::json!({
+                                        "error": error_text,
+                                        "debug": debug_text,
+                                    }),
+                                },
+                            );
+                            transports.release_restarts(
+                                &sig_tx,
+                                Some(&srd_fail_tx),
+                                Some(&srd_ok_tx),
+                            );
+                        } else {
+                            tracing::info!(
+                                token = "peer-transport-gone-left-viewer",
+                                "the transport of a viewer who left closed; nothing ends"
+                            );
+                        }
                     } else {
                         // A VK_ERROR_DEVICE_LOST on the encode bus fails only THIS session
                         // closed; dropping its element retires that per-element device and the
@@ -5666,12 +6039,12 @@ fn roll_back_stopped_app(
 mod tests {
     use super::{
         app_exit_event, audio_path_label, client_link, context_object_identity,
-        effective_encoder_device_path, fold_display_update, idle_reap_reason,
+        effective_encoder_device_path, fold_display_update, ice_is_connected, idle_reap_reason,
         is_sctp_association_error, mic_state_label, running_report,
         stop_requested_for_transport_error, swap_reveal, swap_source_ready,
         validate_display_update, AppBootGate, AppBootStep, AppExitStatus, AudioPipelineGuard,
-        DiagnosticEventTx, DisplayUpdateRequest, Negotiation, PeerRejoinGrace, PeerRejoinStep,
-        RestartAction, RestartExpiry, RestartGate, SessionEvent, TraceEvent, VulkanContextBridge,
+        DiagnosticEventTx, DisplayUpdateRequest, Negotiation, Owned, Owner, RestartAction,
+        RestartExpiry, RestartGate, SessionEvent, TraceEvent, VideoReading, VulkanContextBridge,
         PEER_REJOIN_GRACE, REASON_APP_EXITED_EARLY, RESTART_ANSWER_BOUND, VULKAN_DEVICE_CONTEXT,
     };
     use super::{
@@ -6706,35 +7079,31 @@ mod tests {
     #[test]
     fn the_peer_rejoin_grace_holds_until_its_deadline_then_ends_with_the_exact_detail() {
         assert_eq!(PEER_REJOIN_GRACE, Duration::from_secs(10));
-        let mut grace = PeerRejoinGrace::default();
-        assert!(!grace.holding());
-        assert_eq!(grace.step(Instant::now()), PeerRejoinStep::Hold);
-
+        let mut own = Owned::default();
         let started = Instant::now();
-        grace.start(started);
-        assert!(grace.holding());
+        assert!(!own.grace_ends(started + PEER_REJOIN_GRACE), "no grace");
+
+        own.grace.get_or_insert(started);
         // A second association error from the same transport does not restart the clock.
-        grace.start(started + Duration::from_secs(3));
-        assert_eq!(grace.step(started), PeerRejoinStep::Hold);
-        assert_eq!(
-            grace.step(started + Duration::from_secs(9)),
-            PeerRejoinStep::Hold,
+        own.grace.get_or_insert(started + Duration::from_secs(3));
+        assert!(!own.grace_ends(started));
+        assert!(
+            !own.grace_ends(started + Duration::from_secs(9)),
             "the grace holds the session before its deadline"
-        );
-        assert_eq!(
-            grace.step(started + PEER_REJOIN_GRACE),
-            PeerRejoinStep::End,
-            "the deadline ends the session"
         );
 
         // A reload's new peer clears the grace: the session continues, so nothing ends.
-        grace.clear();
-        assert!(!grace.holding());
-        assert_eq!(
-            grace.step(started + PEER_REJOIN_GRACE),
-            PeerRejoinStep::Hold,
+        own.new_transport();
+        assert!(
+            !own.grace_ends(started + PEER_REJOIN_GRACE),
             "a cleared grace cannot end the session"
         );
+        own.grace = Some(started);
+        assert!(
+            own.grace_ends(started + PEER_REJOIN_GRACE),
+            "the deadline ends the session"
+        );
+        assert!(own.closed());
     }
 
     /// A game exit tells the browser why on the `stopping` row too, before the container
@@ -6853,6 +7222,7 @@ mod tests {
             Duration::from_secs(9999),
             false,
             None,
+            false,
             false
         )
         .is_none());
@@ -6861,14 +7231,20 @@ mod tests {
     #[test]
     fn never_connected_reaps_after_window() {
         // Before the window, ICE may still be negotiating.
-        assert!(idle_reap_reason(WINDOW, Duration::from_secs(60), false, None, false).is_none());
-        assert!(idle_reap_reason(WINDOW, WINDOW, false, None, false).is_some());
-        assert!(idle_reap_reason(WINDOW, Duration::from_secs(200), false, None, false).is_some());
+        assert!(
+            idle_reap_reason(WINDOW, Duration::from_secs(60), false, None, false, false).is_none()
+        );
+        assert!(idle_reap_reason(WINDOW, WINDOW, false, None, false, false).is_some());
+        assert!(
+            idle_reap_reason(WINDOW, Duration::from_secs(200), false, None, false, false).is_some()
+        );
     }
 
     #[test]
     fn connected_then_healthy_is_kept() {
-        assert!(idle_reap_reason(WINDOW, Duration::from_secs(9999), true, None, false).is_none());
+        assert!(
+            idle_reap_reason(WINDOW, Duration::from_secs(9999), true, None, false, false).is_none()
+        );
     }
 
     #[test]
@@ -6880,6 +7256,7 @@ mod tests {
             Duration::from_secs(9999),
             true,
             Some(Duration::from_secs(5)),
+            false,
             false
         )
         .is_none());
@@ -6887,33 +7264,75 @@ mod tests {
 
     #[test]
     fn connected_then_durably_gone_reaps() {
-        assert!(
-            idle_reap_reason(WINDOW, Duration::from_secs(9999), true, Some(WINDOW), false)
-                .is_some()
-        );
+        assert!(idle_reap_reason(
+            WINDOW,
+            Duration::from_secs(9999),
+            true,
+            Some(WINDOW),
+            false,
+            false
+        )
+        .is_some());
     }
 
     // ── #1179 the client on either transport ───────────────────────────────────
     use gstreamer_webrtc::WebRTCICEConnectionState as Ice;
 
     /// The runner's idle-reap bookkeeping over 1 s ticks of (ICE state, WebTransport client
-    /// attached): the second it reaps at, if any.
+    /// attached): the second it reaps at, if any. A WebTransport client is accepted when it
+    /// attaches; a WebRTC peer whose ICE moves off `New` had its first answer applied.
     fn reaped_at(ticks: impl IntoIterator<Item = (Ice, bool)>) -> Option<u64> {
-        let (mut ever_connected, mut lost_since) = (false, None::<u64>);
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let (t0, mut own, mut client) = (Instant::now(), Owned::default(), 0);
+        own.set_video_transport(0);
+        let mut packets = 0u64;
         for (t, (ice, wt_attached)) in (0u64..).zip(ticks) {
-            match client_link(ice, wt_attached, ever_connected) {
-                Some(true) => {
-                    ever_connected = true;
-                    lost_since = None;
-                }
-                Some(false) => {
-                    lost_since.get_or_insert(t);
-                }
-                None => lost_since = None,
+            let now = t0 + Duration::from_secs(t);
+            let holds = matches!(own.owner, Owner::Wt { left: false, .. });
+            if wt_attached && !holds {
+                client += 1;
+                own.wt_accepted(client);
+            } else if !wt_attached && holds {
+                own.wt_left(client, now);
             }
-            let unhealthy_for = lost_since.map(|s| Duration::from_secs(t - s));
+            if ice != Ice::New && !wt_attached && !matches!(own.owner, Owner::WebRtc(_)) {
+                assert!(own.webrtc_applied(0, own.epoch()));
+            }
+            let connected = ice_is_connected(ice);
+            if connected {
+                packets += 60;
+            }
+            let reading = VideoReading {
+                ice,
+                connected,
+                video_kept: connected,
+                sending: connected,
+                stats: Some(VideoStatsReading {
+                    rr: (packets > 0).then_some(VideoRrSample {
+                        video_ssrc: 0x1111_2222,
+                        remote_ssrc: 0x3333_4444,
+                        packets_received: Some(packets),
+                        ext_highest_seq: None,
+                        rr_timestamp: None,
+                    }),
+                    selected_pair: None,
+                    configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    read_started_at: None,
+                }),
+            };
+            own.observe_video_poll(0, &reading, now);
+            own.fold(own.link(0, client_link(ice, own.ever_connected)), now);
+            let unhealthy_for = own.lost_since.map(|s| now - s);
             let running_for = Duration::from_secs(t);
-            if idle_reap_reason(WINDOW, running_for, ever_connected, unhealthy_for, false).is_some()
+            if idle_reap_reason(
+                WINDOW,
+                running_for,
+                own.ever_connected,
+                unhealthy_for,
+                false,
+                own.deadline.is_some(),
+            )
+            .is_some()
             {
                 return Some(t);
             }
@@ -6962,15 +7381,1925 @@ mod tests {
 
     #[test]
     fn webrtc_links_read_as_before() {
-        assert_eq!(client_link(Ice::Connected, false, false), Some(true));
-        assert_eq!(client_link(Ice::Completed, false, true), Some(true));
-        assert_eq!(client_link(Ice::Disconnected, false, true), Some(false));
-        assert_eq!(client_link(Ice::Failed, false, false), Some(false));
-        assert_eq!(client_link(Ice::New, false, false), None);
+        assert_eq!(client_link(Ice::Connected, false), Some(true));
+        assert_eq!(client_link(Ice::Completed, true), Some(true));
+        assert_eq!(client_link(Ice::Disconnected, true), Some(false));
+        assert_eq!(client_link(Ice::Failed, false), Some(false));
+        assert_eq!(client_link(Ice::New, false), None);
         // An ICE restart after a connection gets a fresh clock, as it always did.
-        assert_eq!(client_link(Ice::Checking, false, true), None);
+        assert_eq!(client_link(Ice::Checking, true), None);
+        let mut own = Owned::default();
+        own.set_video_transport(7);
+        assert!(own.webrtc_applied(7, 0));
         // A WebTransport client attached is connected whatever ICE says.
-        assert_eq!(client_link(Ice::Failed, true, true), Some(true));
+        own.wt_accepted(1);
+        assert_eq!(own.link(7, Some(false)), Some(true));
+        // A failed transport stays gone through a restart and at ICE alone (#1781).
+        own.set_video_transport(8);
+        assert!(own.webrtc_applied(8, 0));
+        own.deadline = Some(Instant::now());
+        assert_eq!(own.link(8, Some(true)), Some(false));
+        // Only the owner's transport is read: another's ICE is nobody's link.
+        own.deadline = None;
+        assert_eq!(own.link(9, Some(false)), None);
+    }
+
+    /// One second of the idle-reap simulation. The current video transport reads `ice`, its
+    /// aggregate state (`dtls`), whether its answer kept the video m-line and whether the host
+    /// sends to it; a WebTransport client is attached (`wt`). Events, in the runner's order: a
+    /// WebTransport client accepted since the last tick (`hello`), a new peer's answer
+    /// replacing the video transport (whose last reading is `retired_reads`, or the previous
+    /// tick's), the current transport's first answer applied, a runtime adopted. Then the
+    /// tick's reading, and the reap unless inside amendment 92's grace.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RrMode {
+        /// Peer sends advancing RTCP receiver reports every `period` seconds.
+        Advancing { period: u64 },
+        /// `get-stats` succeeds with the stale previous RR sample (no advance).
+        Frozen,
+        /// `get-stats` succeeds with no `remote-inbound-rtp` entry yet.
+        Absent,
+        /// `get-stats` cannot be read (no element / promise error).
+        Unreadable,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Tick {
+        ice: Ice,
+        dtls: bool,
+        video_kept: bool,
+        sending: bool,
+        rr: RrMode,
+        wt: bool,
+        hello: bool,
+        replaced: bool,
+        retired_reads: Option<Ice>,
+        answered: bool,
+        in_place: bool,
+        adopted: bool,
+        watched: bool,
+    }
+
+    fn at(ice: Ice) -> Tick {
+        Tick {
+            ice,
+            dtls: ice_is_connected(ice),
+            video_kept: true,
+            sending: true,
+            rr: if ice_is_connected(ice) {
+                RrMode::Advancing { period: 1 }
+            } else {
+                RrMode::Frozen
+            },
+            wt: false,
+            hello: false,
+            replaced: false,
+            retired_reads: None,
+            answered: false,
+            in_place: false,
+            adopted: false,
+            watched: true,
+        }
+    }
+
+    impl Tick {
+        fn wt(self) -> Self {
+            Self { wt: true, ..self }
+        }
+        fn hello(self) -> Self {
+            Self {
+                hello: true,
+                ..self
+            }
+        }
+        /// A new peer's answer replaced the transport, and its first answer was applied.
+        fn replaced(self) -> Self {
+            Self {
+                replaced: true,
+                answered: true,
+                ..self
+            }
+        }
+        /// A new peer's answer replaced the transport, and the replacement goes unanswered.
+        fn replaced_unanswered(self) -> Self {
+            Self {
+                replaced: true,
+                answered: false,
+                ..self
+            }
+        }
+        /// The same, the old transport having read `ice` since the last tick.
+        fn replaced_after(self, ice: Ice) -> Self {
+            Self {
+                retired_reads: Some(ice),
+                ..self.replaced()
+            }
+        }
+        /// The transport's first answer.
+        fn answered(self) -> Self {
+            Self {
+                answered: true,
+                ..self
+            }
+        }
+        /// An answer after the transport's first, applied in place.
+        fn answered_in_place(self) -> Self {
+            Self {
+                in_place: true,
+                ..self
+            }
+        }
+        fn adopted(self) -> Self {
+            Self {
+                adopted: true,
+                ..self
+            }
+        }
+        fn in_grace(self) -> Self {
+            Self {
+                watched: false,
+                ..self
+            }
+        }
+        fn dtls_pending(self) -> Self {
+            Self {
+                dtls: false,
+                ..self
+            }
+        }
+        fn video_refused(self) -> Self {
+            Self {
+                video_kept: false,
+                ..self
+            }
+        }
+        fn not_sending(self) -> Self {
+            Self {
+                sending: false,
+                ..self
+            }
+        }
+        fn rr_every(self, period: u64) -> Self {
+            Self {
+                rr: RrMode::Advancing { period },
+                ..self
+            }
+        }
+        fn rr_frozen(self) -> Self {
+            Self {
+                rr: RrMode::Frozen,
+                ..self
+            }
+        }
+        fn no_rr(self) -> Self {
+            Self {
+                rr: RrMode::Absent,
+                ..self
+            }
+        }
+        fn unreadable_stats(self) -> Self {
+            Self {
+                rr: RrMode::Unreadable,
+                ..self
+            }
+        }
+    }
+
+    fn run(n: u64, tick: Tick) -> impl Iterator<Item = Tick> {
+        std::iter::repeat_n(tick, n as usize)
+    }
+
+    fn reaped_with_failures(ticks: impl IntoIterator<Item = Tick>) -> Option<u64> {
+        simulate(ticks).0
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SimOutcome {
+        reaped_at: Option<u64>,
+        reason: Option<&'static str>,
+        ice_failed_logs: usize,
+        evidence_lost_logs: usize,
+    }
+
+    /// The idle reap over `ticks`, through the runner's own steps on [`Owned`]. The launch
+    /// transport's peer answered before the first tick. Returns the second the session is
+    /// reaped at and how many ICE failures were logged.
+    fn simulate(ticks: impl IntoIterator<Item = Tick>) -> (Option<u64>, usize) {
+        let out = simulate_detail(true, ticks);
+        (out.reaped_at, out.ice_failed_logs)
+    }
+
+    fn simulate_from_launch(
+        launch_answered: bool,
+        ticks: impl IntoIterator<Item = Tick>,
+    ) -> (Option<u64>, usize) {
+        let out = simulate_detail(launch_answered, ticks);
+        (out.reaped_at, out.ice_failed_logs)
+    }
+
+    fn simulate_detail(launch_answered: bool, ticks: impl IntoIterator<Item = Tick>) -> SimOutcome {
+        use super::super::media_evidence::SelectedPair;
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let (t0, mut own) = (Instant::now(), Owned::default());
+        own.set_video_transport(0);
+        if launch_answered {
+            assert!(own.webrtc_applied(0, own.epoch()));
+        }
+        let (mut generation, mut client) = (0u64, 0u64);
+        let mut transport_since = None::<u64>;
+        let (mut ice_failed_logs, mut evidence_lost_logs, mut last) = (0, 0, at(Ice::New));
+        let mut packets_by_gen: u64 = 0;
+        let pair = || {
+            Some(SelectedPair {
+                local: "192.0.2.10:50000".into(),
+                remote: "198.51.100.7:41234".into(),
+            })
+        };
+        let build_reading = |k: &Tick, t: u64, packets: &mut u64| -> VideoReading {
+            let stats = match k.rr {
+                RrMode::Unreadable => None,
+                RrMode::Absent => Some(VideoStatsReading {
+                    rr: None,
+                    selected_pair: pair(),
+                    configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    read_started_at: None,
+                }),
+                RrMode::Frozen => Some(VideoStatsReading {
+                    rr: (*packets > 0).then_some(VideoRrSample {
+                        video_ssrc: 0x1111_2222,
+                        remote_ssrc: 0x3333_4444,
+                        packets_received: Some(*packets),
+                        ext_highest_seq: None,
+                        rr_timestamp: None,
+                    }),
+                    selected_pair: pair(),
+                    configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                    read_started_at: None,
+                }),
+                RrMode::Advancing { period } => {
+                    if *packets == 0 || (period > 0 && t.is_multiple_of(period)) {
+                        *packets += 60;
+                    }
+                    Some(VideoStatsReading {
+                        rr: Some(VideoRrSample {
+                            video_ssrc: 0x1111_2222,
+                            remote_ssrc: 0x3333_4444,
+                            packets_received: Some(*packets),
+                            ext_highest_seq: None,
+                            rr_timestamp: None,
+                        }),
+                        selected_pair: pair(),
+                        configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                        read_started_at: None,
+                    })
+                }
+            };
+            VideoReading {
+                ice: k.ice,
+                connected: k.dtls,
+                video_kept: k.video_kept,
+                sending: k.sending,
+                stats,
+            }
+        };
+        for (t, k) in (0u64..).zip(ticks) {
+            let now = t0 + Duration::from_secs(t);
+            if k.hello {
+                client += 1;
+                own.wt_accepted(client);
+            }
+            if !k.wt {
+                own.wt_left(client, now);
+            }
+            if k.replaced {
+                let was = Tick {
+                    ice: k.retired_reads.unwrap_or(last.ice),
+                    rr: RrMode::Frozen,
+                    ..last
+                };
+                let was_reading = build_reading(&was, t, &mut packets_by_gen);
+                let out = own.observe_video_poll(generation, &was_reading, now);
+                ice_failed_logs += usize::from(out.log_ice_failed);
+                evidence_lost_logs += usize::from(out.log_media_evidence_lost);
+                own.retire_video_transport(generation);
+                generation += 1;
+                packets_by_gen = 0;
+                own.set_video_transport(generation);
+                own.new_transport();
+                transport_since = Some(t);
+            }
+            if k.answered || k.in_place {
+                own.webrtc_applied(generation, own.epoch());
+            }
+            if k.adopted {
+                transport_since = Some(t);
+                own.adopted();
+            }
+            let reading = build_reading(&k, t, &mut packets_by_gen);
+            let out = own.observe_video_poll(generation, &reading, now);
+            ice_failed_logs += usize::from(out.log_ice_failed);
+            evidence_lost_logs += usize::from(out.log_media_evidence_lost);
+            last = k;
+            if !k.watched {
+                continue;
+            }
+            let link = own.link(generation, client_link(k.ice, own.ever_connected));
+            own.fold(link, now);
+            let unhealthy_for = own.lost_since.map(|s| now - s);
+            let running_for = Duration::from_secs(t - transport_since.unwrap_or(0));
+            if let Some(reason) = idle_reap_reason(
+                WINDOW,
+                running_for,
+                own.ever_connected,
+                unhealthy_for,
+                false,
+                own.deadline.is_some(),
+            ) {
+                let age = own
+                    .deadline
+                    .map(|d| now.saturating_duration_since(d))
+                    .or(unhealthy_for)
+                    .unwrap_or(running_for);
+                own.fire_idle_reap(age, "idle_timeout", reason);
+                return SimOutcome {
+                    reaped_at: Some(t),
+                    reason: Some(reason),
+                    ice_failed_logs,
+                    evidence_lost_logs,
+                };
+            }
+        }
+        SimOutcome {
+            reaped_at: None,
+            reason: None,
+            ice_failed_logs,
+            evidence_lost_logs,
+        }
+    }
+
+    /// #1781: a failed video transport starts the idle window, and a restart offer moving its
+    /// ICE off `failed` does not renew it; the session ends at it.
+    #[test]
+    fn a_failed_video_transport_is_reaped_at_the_idle_window() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// #1781 R6 Item 1 (B M1 / A A1): an ICE failure after `Disconnected` starts the
+    /// failure-held deadline at the failure instant (no backdating to `Disconnected`) and
+    /// reaps one idle window after the failure.
+    #[test]
+    fn a_failure_inside_a_running_window_keeps_its_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(70 + 120));
+    }
+
+    /// #1781 R6 Item 1 (B M1 / A A1): `Disconnected` at t, `Failed` at t+20 s gives deadline
+    /// origin = the failure, and a reap at failure + 120 s (not t + 120).
+    #[test]
+    fn r6_item1_disconnected_then_failed_reaps_at_failure_plus_120s() {
+        let ticks = run(20, at(Ice::Completed).rr_every(5))
+            .chain(run(20, at(Ice::Disconnected).rr_frozen()))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Checking).rr_frozen()));
+        let out = simulate_detail(true, ticks);
+        assert_eq!(
+            out.reaped_at,
+            Some(40 + 120),
+            "Disconnected at t=20 then Failed at t=40 must reap at failure + 120 s (160), not 20 + 120 (140)"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+    }
+
+    /// (a) A rebuild after the failure whose new transport does not come up keeps the original
+    /// deadline: the replacement, its offer and answer neither end nor renew it.
+    #[test]
+    fn a_failed_rebuild_keeps_the_original_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// A session whose first transport failed before ever connecting is reaped a window
+    /// after the failure, through a rebuild; with no failure, a window after its start.
+    #[test]
+    fn a_failed_first_connection_keeps_its_window_through_a_rebuild() {
+        let t = run(30, at(Ice::Checking))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(30 + 120));
+        assert_eq!(reaped_with_failures(run(600, at(Ice::Checking))), Some(120));
+    }
+
+    /// Must 1: a failure-held deadline is the failure's, never connected or booting.
+    #[test]
+    fn a_failure_held_deadline_ignores_the_startup_reap_and_the_boot_exemption() {
+        let reap = |running: u64, connected, lost: u64, booting| {
+            idle_reap_reason(
+                WINDOW,
+                Duration::from_secs(running),
+                connected,
+                Some(Duration::from_secs(lost)),
+                booting,
+                true,
+            )
+        };
+        assert_eq!(reap(9999, false, 119, false), None, "the startup window");
+        assert_eq!(
+            reap(0, false, 120, true),
+            Some("idle: transport never established"),
+            "booting"
+        );
+        assert_eq!(reap(0, true, 120, false), Some("idle: transport lost"));
+    }
+
+    /// Must 1: an adopting viewer whose answer lands on the transport it found (same
+    /// certificate, never connected) holds the session: its failure starts the deadline.
+    #[test]
+    fn an_adopting_answer_in_place_selects_the_transport() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Checking).adopted()))
+            .chain(run(1, at(Ice::Checking).answered_in_place()))
+            .chain(run(27, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(simulate(t), (Some(120 + 120), 2));
+    }
+
+    /// Without an adoption an in-place answer selects nothing: a WebTransport client holds.
+    #[test]
+    fn an_in_place_answer_after_a_webtransport_takeover_selects_nothing() {
+        let t = run(1, at(Ice::New).wt().hello())
+            .chain(run(1, at(Ice::Checking).wt().answered_in_place()))
+            .chain(run(600, at(Ice::Failed).wt()));
+        assert_eq!(simulate(t), (None, 0));
+    }
+
+    /// A deadline for a loss other than an ICE failure behaves as before: a replacement gets
+    /// the whole window from its own start.
+    #[test]
+    fn a_replacement_during_a_non_failure_loss_gets_a_fresh_window() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(1, at(Ice::Checking).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(70 + 120));
+    }
+
+    /// A Disconnected blip followed by an ICE restart still gets a fresh clock.
+    #[test]
+    fn a_disconnected_blip_then_an_ice_restart_gets_a_fresh_clock() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(50, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Disconnected)));
+        assert_eq!(reaped_with_failures(t), Some(120 + 120));
+    }
+
+    /// A non-failure deadline still clears at ICE connected, DTLS or not.
+    #[test]
+    fn a_non_failure_deadline_still_clears_at_ice_connected() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(50, at(Ice::Connected).dtls_pending()))
+            .chain(run(600, at(Ice::Disconnected)));
+        assert_eq!(reaped_with_failures(t), Some(120 + 120));
+    }
+
+    /// With no deadline running, a replacement transport gets the whole window from its own
+    /// start, as before.
+    #[test]
+    fn a_replacement_with_no_deadline_running_gets_a_fresh_window() {
+        let t = run(100, at(Ice::Connected))
+            .chain(run(1, at(Ice::Checking).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(100 + 120));
+    }
+
+    /// (b) Recovery clears the deadline once the current video transport is routed, not at
+    /// ICE alone; a later restart then starts clean.
+    #[test]
+    fn recovery_clears_the_deadline_at_dtls_and_routing() {
+        let ice_only = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Connected).dtls_pending()));
+        assert_eq!(reaped_with_failures(ice_only), Some(60 + 120));
+
+        let recovered = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(10, at(Ice::Connected)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(recovered), None);
+    }
+
+    /// M1: a failure between ticks is taken from the transport a replacement queued on the
+    /// same tick retires, so the failure deadline starts at the failure (no backdating to
+    /// `Disconnected`) and is kept across later replacements rather than renewed.
+    #[test]
+    fn a_failure_seen_only_by_the_replacement_keeps_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(10, at(Ice::Disconnected)))
+            .chain(run(1, at(Ice::Checking).replaced_after(Ice::Failed)))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        let out = simulate_detail(true, t);
+        assert_eq!(out.reaped_at, Some(70 + 120));
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+    }
+
+    /// M2: a replacement whose ICE and DTLS come up without a video route (its answer refused
+    /// the video m-line, or the tail has not opened for it) is no recovery.
+    #[test]
+    fn a_connected_replacement_without_a_video_route_lets_the_deadline_expire() {
+        for unrouted in [
+            at(Ice::Connected).video_refused(),
+            at(Ice::Connected).not_sending(),
+        ] {
+            let t = run(60, at(Ice::Connected))
+                .chain(run(1, at(Ice::Failed)))
+                .chain(run(10, at(Ice::Checking)))
+                .chain(run(1, at(Ice::New).replaced()))
+                .chain(run(600, unrouted));
+            assert_eq!(reaped_with_failures(t), Some(60 + 120));
+        }
+    }
+
+    /// M3: a WebTransport client that took the session and left between two ticks still
+    /// ended the deadline; the window runs again from its leaving.
+    #[test]
+    fn a_webtransport_takeover_between_ticks_ends_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed).hello()))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(reaped_with_failures(t), Some(91 + 120));
+    }
+
+    /// M3: the WebRTC tail a WebTransport client displaced failing (while WT streams or
+    /// after WT leaves) is not the session's transport: it logs nothing and starts no
+    /// deadline of its own; the idle deadline runs from WT's departure and survives the
+    /// fallback replacement until video is routed again.
+    #[test]
+    fn a_displaced_tail_failing_before_fallback_starts_no_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Connected).not_sending().wt().hello()))
+            .chain(run(19, at(Ice::Connected).not_sending().wt()))
+            .chain(run(80, at(Ice::Failed).not_sending().wt()))
+            .chain(run(5, at(Ice::Connected).not_sending()))
+            .chain(run(35, at(Ice::Failed)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(simulate(t), (Some(160 + 120), 0));
+    }
+
+    /// M4: a failure first seen inside amendment 92's grace starts the deadline then; a rejoin
+    /// just before the grace ends keeps it.
+    #[test]
+    fn a_failure_first_seen_during_the_rejoin_grace_starts_the_deadline_then() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(5, at(Ice::Disconnected).in_grace()))
+            .chain(run(5, at(Ice::Failed).in_grace()))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(65 + 120));
+    }
+
+    /// M5: a runtime adopted without a restream keeps the previous viewer's transport until
+    /// the new viewer's answer replaces it; that transport's failure is not the new session's.
+    #[test]
+    fn an_adoption_ends_the_previous_viewers_failure() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed).adopted()))
+            .chain(run(19, at(Ice::Failed)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(111 + 120));
+    }
+
+    /// M6: each transport that fails is logged once, and a replacement that fails too shares
+    /// the original deadline.
+    #[test]
+    fn two_failing_transports_log_one_failure_each_and_share_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(simulate(t), (Some(60 + 120), 2));
+    }
+
+    /// (d) An unused WebRTC tail failing while WebTransport carries the media is not the
+    /// session's transport: it records nothing and never starts the deadline.
+    #[test]
+    fn an_idle_webtransport_tail_never_starts_the_deadline() {
+        let streaming = run(1, at(Ice::New).wt().hello()).chain(run(600, at(Ice::Failed).wt()));
+        assert_eq!(simulate(streaming), (None, 0));
+        let left = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(600, at(Ice::Failed)));
+        assert_eq!(simulate(left), (Some(300 + 120), 0));
+    }
+
+    /// An accepted WebTransport takeover ends the deadline.
+    #[test]
+    fn an_accepted_webtransport_takeover_ends_the_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(30, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed).wt().hello()))
+            .chain(run(600, at(Ice::Failed).wt()));
+        assert_eq!(reaped_with_failures(t), None);
+    }
+
+    /// (e) After a fallback from WebTransport, the running idle deadline from WT's departure
+    /// survives the handoff (in-place at ICE Checking, across a later ICE failure and
+    /// rebuild) until video is routed again (#1781).
+    #[test]
+    fn the_deadline_survives_a_fallback_handoff() {
+        let t = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(10, at(Ice::New).answered()))
+            .chain(run(20, at(Ice::Checking)))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(simulate_from_launch(false, t), (Some(300 + 120), 1));
+    }
+
+    /// #1781 Must 2: WT departure starts a running idle deadline that survives both an
+    /// unanswered WebRTC replacement and an in-place WebRTC fallback sitting at ICE Checking
+    /// (or ICE Connected without routed video), and clears only when video is routed again.
+    #[test]
+    fn wt_departure_deadline_survives_unanswered_replacement_and_in_place_checking() {
+        // Unanswered WebRTC replacement after WT left at t=300.
+        let unanswered_replacement = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(10, at(Ice::New)))
+            .chain(run(1, at(Ice::New).replaced_unanswered()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(
+            simulate_from_launch(false, unanswered_replacement),
+            (Some(300 + 120), 0),
+            "unanswered replacement must not drop the WT departure deadline"
+        );
+
+        // In-place fallback after WT left at t=300, staying in ICE Checking (never failing).
+        let in_place_checking = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(1, at(Ice::New).answered()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(
+            simulate_from_launch(false, in_place_checking),
+            (Some(300 + 120), 0),
+            "in-place fallback must not drop the WT departure deadline at ICE Checking"
+        );
+
+        // In-place fallback reaching ICE Connected without routed video does not clear it.
+        for unrouted in [
+            at(Ice::Connected).dtls_pending(),
+            at(Ice::Connected).video_refused(),
+            at(Ice::Connected).not_sending(),
+        ] {
+            let t = run(1, at(Ice::New).wt().hello())
+                .chain(run(299, at(Ice::New).wt()))
+                .chain(run(1, at(Ice::New).answered()))
+                .chain(run(600, unrouted));
+            assert_eq!(
+                simulate_from_launch(false, t),
+                (Some(300 + 120), 0),
+                "unrouted video must not clear the WT departure deadline"
+            );
+        }
+
+        // Routed video clears the WT departure deadline.
+        let recovered = run(1, at(Ice::New).wt().hello())
+            .chain(run(299, at(Ice::New).wt()))
+            .chain(run(1, at(Ice::New).answered()))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(10, at(Ice::Connected)))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(
+            simulate_from_launch(false, recovered),
+            (None, 0),
+            "routed video must clear the WT departure deadline"
+        );
+    }
+
+    /// (f) A rejoin inside amendment 92's grace keeps the original deadline until the video
+    /// recovers.
+    #[test]
+    fn a_rejoin_keeps_the_original_deadline() {
+        let t = run(60, at(Ice::Connected))
+            .chain(run(1, at(Ice::Failed)))
+            .chain(run(10, at(Ice::Checking)))
+            .chain(run(5, at(Ice::Failed).in_grace()))
+            .chain(run(1, at(Ice::New).replaced()))
+            .chain(run(600, at(Ice::Checking)));
+        assert_eq!(reaped_with_failures(t), Some(60 + 120));
+    }
+
+    /// A failure is recorded once, and again after the media path was routed.
+    #[test]
+    fn a_failure_is_recorded_once_per_failure() {
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        let poll = |ice, local, packets: Option<u64>| VideoReading {
+            ice,
+            connected: local,
+            video_kept: local,
+            sending: local,
+            stats: Some(VideoStatsReading {
+                rr: packets.map(|p| VideoRrSample {
+                    video_ssrc: 1,
+                    remote_ssrc: 2,
+                    packets_received: Some(p),
+                    ext_highest_seq: None,
+                    rr_timestamp: None,
+                }),
+                selected_pair: None,
+                configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                read_started_at: None,
+            }),
+        };
+        // Establish transport 1 as a class (a) reporting transport via two advancing RRs
+        // (Item 9) before failing.
+        assert!(
+            !own.observe_video_poll(1, &poll(Ice::Connected, true, Some(5)), t0)
+                .log_ice_failed
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, Some(8)),
+                t0 + Duration::from_millis(500)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Checking, false, None),
+                t0 + Duration::from_secs(1)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            own.observe_video_poll(
+                1,
+                &poll(Ice::Failed, false, None),
+                t0 + Duration::from_secs(2)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Failed, false, None),
+                t0 + Duration::from_secs(3)
+            )
+            .log_ice_failed,
+            "once"
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, false, None),
+                t0 + Duration::from_secs(4)
+            )
+            .log_ice_failed
+        );
+        assert!(own.deadline.is_some(), "ICE alone is no recovery");
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, None),
+                t0 + Duration::from_secs(5)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            own.deadline.is_some(),
+            "on a reporting transport, ICE + DTLS + sending without RR is no recovery"
+        );
+        // First reading carrying an RR after the failure establishes the post-failure
+        // baseline without clearing the deadline (#1781 R7 A6: prior rr-less polls keep
+        // `rebaseline_after` set).
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, Some(10)),
+                t0 + Duration::from_secs(6)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            own.deadline.is_some(),
+            "first RR after failure is the post-failure baseline and does not clear yet"
+        );
+        assert!(
+            !own.observe_video_poll(
+                1,
+                &poll(Ice::Connected, true, Some(12)),
+                t0 + Duration::from_secs(7)
+            )
+            .log_ice_failed
+        );
+        assert!(
+            own.deadline.is_none(),
+            "routed video with advancing RR clears the deadline"
+        );
+        assert!(
+            own.observe_video_poll(
+                1,
+                &poll(Ice::Failed, false, Some(12)),
+                t0 + Duration::from_secs(8)
+            )
+            .log_ice_failed,
+            "a new failure"
+        );
+    }
+
+    /// #1781 R4 T1: the +25.2 s lab case — ICE fails at +25 s, then flips to Completed +
+    /// Connected + video_kept + sending on another pair with NO RTCP RR advance. The
+    /// deadline must stay armed and fire 120 s after the failure with the peer-loss reason.
+    #[test]
+    fn t1_false_completed_without_rr_advance_keeps_deadline_and_reaps_at_120s() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Connected).rr_every(5))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(600, at(Ice::Completed).rr_frozen()));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(out.reaped_at, Some(25 + 120));
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-cleared")),
+            "false Completed without RR advance must never clear the deadline: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started") && l.contains("ice_failed"))
+                .count(),
+            1,
+            "expected one idle-deadline-started line: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-fired") && l.contains("idle_timeout"))
+                .count(),
+            1,
+            "expected one idle-deadline-fired line: {lines:?}"
+        );
+    }
+
+    /// #1781 R4 T2: same +25.2 s case, WITH RTCP RR advancing — the deadline clears and
+    /// `idle-deadline-cleared` cause=`video_received` is logged exactly once.
+    #[test]
+    fn t2_completed_with_rr_advance_clears_deadline_and_logs_once() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Connected).rr_every(5))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(5, at(Ice::Completed).rr_frozen()))
+                .chain(run(200, at(Ice::Completed).rr_every(5)));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "peer receiving every 5 s must stay routed"
+        );
+        assert_eq!(out.ice_failed_logs, 1);
+        let cleared: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("idle-deadline-cleared"))
+            .collect();
+        assert_eq!(
+            cleared.len(),
+            1,
+            "idle-deadline-cleared must log exactly once: {cleared:?}"
+        );
+        assert!(
+            cleared[0].contains("video_received"),
+            "expected cause=video_received: {}",
+            cleared[0]
+        );
+        assert!(
+            cleared[0].contains("192.0.2.10:50000") && cleared[0].contains("198.51.100.7:41234"),
+            "expected selected candidate pair on cleared log: {}",
+            cleared[0]
+        );
+    }
+
+    /// #1781 R5 T3 (Item 4 + Item 11): routed with RR (reporting every 5 s), then RR stops
+    /// while ICE stays Completed — armed at DETECTION (last RR + 30 s floor, no backdating)
+    /// and reaped 120 s after detection (`last_rr + window + 120`), logging both
+    /// `detected_at` and `last_evidence_at` as RFC 3339 UTC wall clock.
+    #[test]
+    fn t3_rr_stopping_while_ice_stays_completed_rearms_at_detection() {
+        use super::super::owner::VIDEO_RR_EVIDENCE_FLOOR;
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            // Last RR advance lands at t=50 (0, 5, 10, ..., 50); from t=51 onward RR is frozen
+            // while ICE stays Completed. Detection fires at t = 50 + 30 + 1 = 81.
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(600, at(Ice::Completed).rr_frozen()));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        let detected_at = 50 + VIDEO_RR_EVIDENCE_FLOOR.as_secs() + 1;
+        assert_eq!(
+            out.reaped_at,
+            Some(detected_at + 120),
+            "must reap 120 s after detection (t={detected_at}, last RR at t=50 + 30 s floor)"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.evidence_lost_logs, 1, "evidence loss logged once");
+        let started: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost"))
+            .collect();
+        assert_eq!(
+            started.len(),
+            1,
+            "expected one media_evidence_lost start line: {lines:?}"
+        );
+        assert!(
+            started[0].contains("detected_at=") && started[0].contains("last_evidence_at="),
+            "expected detected_at and last_evidence_at wall-clock fields: {}",
+            started[0]
+        );
+        assert!(
+            !started[0].contains("last_evidence_at=none"),
+            "media_evidence_lost must carry the real RFC 3339 UTC last_evidence_at: {}",
+            started[0]
+        );
+    }
+
+    /// #1781 R4 T4: unreadable stats (no element / promise error) and missing
+    /// `remote-inbound-rtp` are treated as not routed and never clear the deadline.
+    #[test]
+    fn t4_unreadable_stats_are_treated_as_not_routed() {
+        for unreadable in [
+            at(Ice::Completed).unreadable_stats(),
+            at(Ice::Completed).no_rr(),
+        ] {
+            let ticks = run(25, at(Ice::Connected).rr_every(5))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(600, unreadable));
+            let out = simulate_detail(true, ticks);
+            assert_eq!(
+                out.reaped_at,
+                Some(25 + 120),
+                "unreadable or empty stats must not clear the deadline"
+            );
+            assert_eq!(out.reason, Some("idle: transport lost"));
+        }
+    }
+
+    /// #1781 R4/R5 M1: a healthy peer reporting RTCP receiver reports every 5 s stays routed
+    /// indefinitely with no false deadline start.
+    #[test]
+    fn a_peer_reporting_every_5s_stays_routed() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            outcome = Some(simulate_detail(
+                true,
+                run(600, at(Ice::Completed).rr_every(5)),
+            ));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(out.reaped_at, None);
+        assert_eq!(out.evidence_lost_logs, 0);
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "5 s RR cadence must never arm a deadline: {lines:?}"
+        );
+    }
+
+    /// Helper: drive `Owned` over arbitrary millisecond-spaced RR advance timestamps for
+    /// 10 minutes (600 s), returning `(reaped_at_ms, evidence_lost_logs, deadline_arm_count,
+    /// log_lines)`.
+    fn simulate_rr_schedule(
+        duration_ms: u64,
+        step_ms: u64,
+        rr_times_ms: &[u64],
+    ) -> (Option<u64>, usize, usize, Vec<String>) {
+        use super::super::media_evidence::SelectedPair;
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        let mut rr_idx = 0usize;
+        let mut packets = 0u64;
+        let mut evidence_lost_logs = 0usize;
+        let mut arm_transitions = 0usize;
+        let mut reaped_at_ms = None;
+        let pair = Some(SelectedPair {
+            local: "192.0.2.10:50000".into(),
+            remote: "198.51.100.7:41234".into(),
+        });
+
+        let lines = crate::test_log::logged(|| {
+            let mut t_ms = 0u64;
+            while t_ms <= duration_ms {
+                while rr_idx < rr_times_ms.len() && rr_times_ms[rr_idx] <= t_ms {
+                    packets += 60;
+                    rr_idx += 1;
+                }
+                let now = t0 + Duration::from_millis(t_ms);
+                let reading = VideoReading {
+                    ice: Ice::Completed,
+                    connected: true,
+                    video_kept: true,
+                    sending: true,
+                    stats: Some(VideoStatsReading {
+                        rr: (packets > 0).then_some(VideoRrSample {
+                            video_ssrc: 0x1111_2222,
+                            remote_ssrc: 0x3333_4444,
+                            packets_received: Some(packets),
+                            ext_highest_seq: None,
+                            rr_timestamp: None,
+                        }),
+                        selected_pair: pair.clone(),
+                        configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                        read_started_at: None,
+                    }),
+                };
+                let was_armed = own.deadline.is_some();
+                let out = own.observe_video_poll(1, &reading, now);
+                if !was_armed && own.deadline.is_some() {
+                    arm_transitions += 1;
+                }
+                evidence_lost_logs += usize::from(out.log_media_evidence_lost);
+                let link = own.link(1, client_link(Ice::Completed, own.ever_connected));
+                own.fold(link, now);
+                let unhealthy_for = own.lost_since.map(|s| now.saturating_duration_since(s));
+                if let Some(reason) = idle_reap_reason(
+                    WINDOW,
+                    Duration::from_millis(t_ms),
+                    own.ever_connected,
+                    unhealthy_for,
+                    false,
+                    own.deadline.is_some(),
+                ) {
+                    let age = own
+                        .deadline
+                        .map(|d| now.saturating_duration_since(d))
+                        .or(unhealthy_for)
+                        .unwrap_or(Duration::from_millis(t_ms));
+                    own.fire_idle_reap(age, "idle_timeout", reason);
+                    reaped_at_ms = Some(t_ms);
+                    break;
+                }
+                t_ms += step_ms;
+            }
+        });
+        (reaped_at_ms, evidence_lost_logs, arm_transitions, lines)
+    }
+
+    /// #1781 R5 S1: a slow reporter learns its interval (> current window), logs each of
+    /// `evidence-lost` / `started` / `cleared` at most once per episode, and is never
+    /// reaped while reports keep arriving; a peer that stops sending RRs after a drop is
+    /// reaped ~120 s after detection / ICE failure.
+    #[test]
+    fn s1_slow_reporter_learns_interval_and_logs_once_per_episode() {
+        // (1) 12 s reporter for 10 minutes: at most one evidence-lost/started/cleared, not reaped.
+        let mut outcome_12 = None;
+        let lines_12 = crate::test_log::logged(|| {
+            outcome_12 = Some(simulate_detail(
+                true,
+                run(600, at(Ice::Completed).rr_every(12)),
+            ));
+        });
+        let out_12 = outcome_12.unwrap();
+        assert_eq!(out_12.reaped_at, None, "12 s reporter must never be reaped");
+        assert!(out_12.evidence_lost_logs <= 1);
+        assert!(
+            lines_12
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count()
+                <= 1
+        );
+        assert!(
+            lines_12
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count()
+                <= 1
+        );
+
+        // (2) Slow reporter after promotion: promotes on two initial 5 s reports (window
+        // 30 s), then slows to 35 s gaps (> 30 s floor) for 10 minutes — arms ONCE at t=36,
+        // learns 35 s at t=40 (window widens to 70 s), and never arms again.
+        let mut schedule_35 = vec![0u64, 5_000];
+        let mut t35 = 40_000u64;
+        while t35 <= 600_000 {
+            schedule_35.push(t35);
+            t35 += 35_000;
+        }
+        let (reaped_35, lost_35, arms_35, lines_35) =
+            simulate_rr_schedule(600_000, 1000, &schedule_35);
+        assert_eq!(reaped_35, None, "35 s reporter must never be reaped");
+        assert_eq!(
+            arms_35, 1,
+            "after learning 35 s -> 70 s window at t=40, deadline must never re-arm"
+        );
+        assert_eq!(lost_35, 1, "evidence-lost logged once");
+        assert_eq!(
+            lines_35
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines_35
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1
+        );
+
+        // (3) Escalating slow reporter after promotion (0 s, 5 s, 40 s [gap 35 s > 30 s],
+        // 120 s [gap 80 s > learned 70 s], then every 35 s): triggers TWO arm/clear cycles
+        // before steady evidence completes a full window, yet evidence-lost, started, and
+        // cleared still log AT MOST ONCE for the episode.
+        let mut schedule_esc = vec![0, 5_000, 40_000, 120_000];
+        let mut t = 155_000;
+        while t <= 600_000 {
+            schedule_esc.push(t);
+            t += 35_000;
+        }
+        let (reaped_esc, lost_esc, arms_esc, lines_esc) =
+            simulate_rr_schedule(600_000, 1000, &schedule_esc);
+        assert_eq!(
+            reaped_esc, None,
+            "escalating slow reporter must not be reaped"
+        );
+        assert_eq!(
+            arms_esc, 2,
+            "sanity: escalating cadence must exercise two arm/clear cycles in one episode"
+        );
+        assert_eq!(
+            lost_esc, 1,
+            "evidence-lost must log once per episode across arm/clear cycles"
+        );
+        assert_eq!(
+            lines_esc
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1,
+            "idle-deadline-started must log once per episode: {lines_esc:?}"
+        );
+        assert_eq!(
+            lines_esc
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1,
+            "idle-deadline-cleared must log once per episode: {lines_esc:?}"
+        );
+
+        // (4) Peer that sends NO RR after the drop is reaped 120 s after ICE failure.
+        let dropped = run(25, at(Ice::Connected).rr_every(5))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Completed).no_rr()));
+        let out_drop = simulate_detail(true, dropped);
+        assert_eq!(
+            out_drop.reaped_at,
+            Some(25 + 120),
+            "peer sending no RR after drop must be reaped at 120 s"
+        );
+    }
+
+    /// #1781 R5 S2 / Seat A F4: stats reads are throttled to at most 1 Hz per session (≤ 11
+    /// reads over 10 s of 100 ms ticks), and `configured_rtcp_interval` is read once per
+    /// transport.
+    #[test]
+    fn s2_video_stats_cache_throttles_to_1hz_and_reads_interval_once_per_transport() {
+        use super::{StatsReadOutcome, VideoStatsCache, VideoStatsReading};
+        let t0 = Instant::now();
+        let mut cache = VideoStatsCache::default();
+        let mut stats_reads = 0usize;
+        let mut interval_reads = 0usize;
+        for step in 0..=100u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            let got = cache.read_or_cached(
+                1,
+                now,
+                || now,
+                || {
+                    interval_reads += 1;
+                    Duration::from_secs(5)
+                },
+                |interval| {
+                    stats_reads += 1;
+                    StatsReadOutcome::Completed(Some(VideoStatsReading {
+                        rr: None,
+                        selected_pair: None,
+                        configured_rtcp_interval: interval,
+                        read_started_at: None,
+                    }))
+                },
+            );
+            assert!(got.is_some());
+        }
+        assert!(
+            stats_reads <= 11,
+            "10 s of 100 ms ticks must read get-stats at most 11 times, got {stats_reads}"
+        );
+        assert_eq!(
+            interval_reads, 1,
+            "configured_rtcp_interval must be read once per transport"
+        );
+
+        // Switching transport id resets the cache immediately.
+        let switch_at = t0 + Duration::from_millis(10_050);
+        let _ = cache.read_or_cached(
+            2,
+            switch_at,
+            || switch_at,
+            || {
+                interval_reads += 1;
+                Duration::from_secs(5)
+            },
+            |interval| {
+                stats_reads += 1;
+                StatsReadOutcome::Completed(Some(VideoStatsReading {
+                    rr: None,
+                    selected_pair: None,
+                    configured_rtcp_interval: interval,
+                    read_started_at: None,
+                }))
+            },
+        );
+        assert_eq!(stats_reads, 12, "new transport must read immediately");
+        assert_eq!(
+            interval_reads, 2,
+            "new transport must read its own configured_rtcp_interval once"
+        );
+    }
+
+    /// #1781 R6 Item 6 (B S5 / A N3): `last_read_at` is stamped AFTER the read completes or
+    /// times out, and no new `get-stats` starts while an earlier timed-out read is still in
+    /// flight.
+    #[test]
+    fn r6_item6_video_stats_cache_stamps_after_read_and_skips_while_in_flight() {
+        use super::{InFlightStats, StatsReadOutcome, VideoStatsCache, VideoStatsReading};
+        use std::sync::atomic::AtomicBool;
+        let t0 = Instant::now();
+        let mut cache = VideoStatsCache::default();
+        let mut reads = 0usize;
+
+        // (1) Read starts at t=0 and times out at t=1.0 s, with the queued task no longer in
+        // flight: `last_read_at` is stamped at t=1.0 s (after timeout), so a tick at t=1.1 s
+        // or t=1.9 s must NOT immediately start another read.
+        let cleared_flag = Arc::new(AtomicBool::new(false));
+        let got = cache.read_or_cached(
+            1,
+            t0,
+            || t0 + Duration::from_secs(1),
+            || Duration::from_secs(5),
+            |_| {
+                reads += 1;
+                StatsReadOutcome::TimedOut(InFlightStats::Flag(Arc::clone(&cleared_flag)))
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(reads, 1);
+
+        for ms in [1_100u64, 1_500, 1_900] {
+            let now = t0 + Duration::from_millis(ms);
+            let got = cache.read_or_cached(
+                1,
+                now,
+                || now,
+                || Duration::from_secs(5),
+                |_| {
+                    reads += 1;
+                    StatsReadOutcome::Completed(None)
+                },
+            );
+            assert_eq!(got, None);
+            assert_eq!(
+                reads, 1,
+                "cooldown must run from post-timeout completion (t=1.0s), not start (t=0): ms={ms}"
+            );
+        }
+
+        // (2) At t=2.0 s, a new read starts and times out while STILL in flight on webrtcbin.
+        let in_flight = Arc::new(AtomicBool::new(true));
+        let got = cache.read_or_cached(
+            1,
+            t0 + Duration::from_secs(2),
+            || t0 + Duration::from_secs(3),
+            || Duration::from_secs(5),
+            |_| {
+                reads += 1;
+                StatsReadOutcome::TimedOut(InFlightStats::Flag(Arc::clone(&in_flight)))
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(reads, 2);
+
+        // Even well past the 1 s cooldown (t=5 s, t=10 s), no new get-stats starts while the
+        // previous one is still in flight.
+        for s in [4u64, 5, 10] {
+            let now = t0 + Duration::from_secs(s);
+            let got = cache.read_or_cached(
+                1,
+                now,
+                || now,
+                || Duration::from_secs(5),
+                |_| {
+                    reads += 1;
+                    StatsReadOutcome::Completed(None)
+                },
+            );
+            assert_eq!(got, None);
+            assert_eq!(
+                reads, 2,
+                "must not start a new get-stats while one is still in flight at t={s}s"
+            );
+        }
+
+        // Once the stalled read finishes in webrtcbin, the next tick starts a fresh read and
+        // stamps `read_started_at`.
+        in_flight.store(false, Ordering::Release);
+        let t_ok = t0 + Duration::from_secs(11);
+        let got = cache.read_or_cached(
+            1,
+            t_ok,
+            || t_ok + Duration::from_millis(5),
+            || Duration::from_secs(5),
+            |interval| {
+                reads += 1;
+                StatsReadOutcome::Completed(Some(VideoStatsReading {
+                    rr: None,
+                    selected_pair: None,
+                    configured_rtcp_interval: interval,
+                    read_started_at: None,
+                }))
+            },
+        );
+        assert_eq!(reads, 3);
+        assert_eq!(
+            got.as_ref().and_then(|r| r.read_started_at),
+            Some(t_ok),
+            "fresh read must carry read_started_at"
+        );
+    }
+
+    /// #1781 R5 S3b + Item 4:
+    /// - RFC 3550 randomized intervals in [2.5 s, 7.5 s] (T=5 s) stay routed for 10 min with
+    ///   zero `idle-deadline-started`.
+    /// - Photon lab pattern (first gap 12 s, then steady 5–7.5 s gaps) stays routed for
+    ///   10 min with zero `idle-deadline-started` (goes red if floor reverts to 10 s).
+    /// - A 20 s peer whose randomized gaps reach 35 s stays routed after learning 20 s ->
+    ///   40 s (goes red if the 2× factor in `rr_evidence_window` is removed).
+    #[test]
+    fn s3_randomized_rfc3550_cadence_and_photon_first_gap_stay_routed() {
+        // Deterministic LCG producing gaps in [min_ms, max_ms].
+        let gen_schedule = |first_gap_ms: Option<u64>, min_ms: u64, max_ms: u64, seed: u64| {
+            let mut state = seed;
+            let mut times = vec![0u64];
+            let mut t = 0u64;
+            if let Some(first) = first_gap_ms {
+                t += first;
+                times.push(t);
+            }
+            let span = max_ms - min_ms + 1;
+            while t < 600_000 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let gap = min_ms + ((state >> 32) % span);
+                t += gap;
+                times.push(t);
+            }
+            times
+        };
+
+        // (1) RFC 3550 [2.5 s, 7.5 s] for T=5 s over 10 min.
+        let rfc_times = gen_schedule(None, 2_500, 7_500, 0x1781_0001);
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(600_000, 500, &rfc_times);
+        assert_eq!(reaped, None);
+        assert_eq!(lost, 0);
+        assert_eq!(arms, 0);
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "RFC 3550 [2.5s, 7.5s] cadence must log zero started: {lines:?}"
+        );
+
+        // (2) Item 4: Photon lab pattern — first gap 12 s, then steady 5–7.5 s for 10 min.
+        let photon_times = gen_schedule(Some(12_000), 5_000, 7_500, 0x1781_0002);
+        let (reaped_p, lost_p, arms_p, lines_p) = simulate_rr_schedule(600_000, 500, &photon_times);
+        assert_eq!(reaped_p, None);
+        assert_eq!(lost_p, 0);
+        assert_eq!(arms_p, 0);
+        assert!(
+            !lines_p.iter().any(|l| l.contains("idle-deadline-started")),
+            "12 s first gap + 5-7.5 s steady gaps must log zero started under 30 s floor: {lines_p:?}"
+        );
+
+        // (3) S3b 2× factor proof above the 30 s floor: first gap 20 s (learns 20 s ->
+        // window 2 × 20 s = 40 s), then a 35 s gap, alternating 20 s / 35 s for 10 min.
+        // Without the 2× factor, window = max(30 s, 20 s) = 30 s, so the 35 s gap arms!
+        let mut two_x_times = vec![0u64, 20_000];
+        let mut t = 20_000u64;
+        let mut long_next = true;
+        while t < 600_000 {
+            t += if long_next { 35_000 } else { 20_000 };
+            long_next = !long_next;
+            two_x_times.push(t);
+        }
+        let (reaped_2x, lost_2x, arms_2x, lines_2x) =
+            simulate_rr_schedule(600_000, 1000, &two_x_times);
+        assert_eq!(reaped_2x, None);
+        assert_eq!(lost_2x, 0);
+        assert_eq!(
+            arms_2x, 0,
+            "2× learned interval (40 s) must cover 35 s randomized gap with zero starts"
+        );
+        assert!(
+            !lines_2x.iter().any(|l| l.contains("idle-deadline-started")),
+            "2× cadence must log zero started: {lines_2x:?}"
+        );
+    }
+
+    /// #1781 R5 Item 11: whichever indication comes first (evidence loss at detection, or ICE
+    /// failure) sets the deadline, and a later indication never moves it.
+    #[test]
+    fn item11_first_indication_sets_deadline_and_later_one_never_moves_it() {
+        use super::super::owner::VIDEO_RR_EVIDENCE_FLOOR;
+        let floor = VIDEO_RR_EVIDENCE_FLOOR.as_secs();
+
+        // Case 1: Evidence loss detected FIRST at t = 50 + 30 + 1 = 81, then ICE fails at
+        // t = 100. Deadline stays at 81 (reaps at 81 + 120 = 201), NOT moved to 100 or 50.
+        let mut out1 = None;
+        let lines1 = crate::test_log::logged(|| {
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(49, at(Ice::Completed).rr_frozen()))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(600, at(Ice::Checking).rr_frozen()));
+            out1 = Some(simulate_detail(true, ticks));
+        });
+        let out1 = out1.unwrap();
+        let detected = 50 + floor + 1;
+        assert_eq!(
+            out1.reaped_at,
+            Some(detected + 120),
+            "later ICE failure must not move deadline armed at evidence-loss detection"
+        );
+        assert_eq!(out1.evidence_lost_logs, 1);
+        assert_eq!(out1.ice_failed_logs, 1);
+        assert_eq!(
+            lines1
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1,
+            "later ICE failure must not log a second idle-deadline-started: {lines1:?}"
+        );
+
+        // Case 2: ICE fails FIRST at t = 55 (before the 30 s evidence window expires at t = 81),
+        // then ICE flips to Completed with frozen RR past t = 81. Deadline stays at 55 (reaps
+        // at 55 + 120 = 175), and later evidence-window expiry does not move it.
+        let mut out2 = None;
+        let lines2 = crate::test_log::logged(|| {
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(4, at(Ice::Completed).rr_frozen()))
+                .chain(run(1, at(Ice::Failed).rr_frozen()))
+                .chain(run(600, at(Ice::Completed).rr_frozen()));
+            out2 = Some(simulate_detail(true, ticks));
+        });
+        let out2 = out2.unwrap();
+        assert_eq!(
+            out2.reaped_at,
+            Some(55 + 120),
+            "later evidence-window expiry must not move deadline armed at ICE failure (t=55)"
+        );
+        assert_eq!(out2.ice_failed_logs, 1);
+        assert_eq!(out2.evidence_lost_logs, 0);
+        assert_eq!(
+            lines2
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started"))
+                .count(),
+            1,
+            "later evidence-window expiry must not log a second idle-deadline-started: {lines2:?}"
+        );
+    }
+
+    /// #1781 R5 Item 13 (amendment 111 r11 H12/D2/D3) — class (a): evidence loss arms the
+    /// deadline at detection, then returning RR evidence clears it and the session survives.
+    #[test]
+    fn item13_class_a_evidence_loss_then_evidence_returns_clears_deadline() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            // Last RR at t=50; frozen for 40 s (arms at detection t=81), then RR resumes.
+            let ticks = run(51, at(Ice::Completed).rr_every(5))
+                .chain(run(40, at(Ice::Completed).rr_frozen()))
+                .chain(run(200, at(Ice::Completed).rr_every(5)));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "returning RR evidence must clear the deadline"
+        );
+        assert_eq!(out.evidence_lost_logs, 1);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared") && l.contains("video_received"))
+                .count(),
+            1
+        );
+    }
+
+    /// #1781 R5 Item 13 — class (a): ICE failure followed by false Completed with no new
+    /// receiver report does NOT clear the deadline and reaps one idle window after failure.
+    #[test]
+    fn item13_class_a_ice_failure_then_false_completed_without_rr_does_not_clear() {
+        let ticks = run(25, at(Ice::Completed).rr_every(5))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Completed).rr_frozen()));
+        let out = simulate_detail(true, ticks);
+        assert_eq!(out.reaped_at, Some(25 + 120));
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+    }
+
+    /// #1781 R5 Item 13 — class (a): after receipt evidence clears `failed` and the
+    /// deadline, a new ICE failure on the SAME transport re-arms and fires one window later.
+    #[test]
+    fn item13_class_a_cleared_deadline_then_new_failure_rearms_and_fires() {
+        let ticks = run(20, at(Ice::Completed).rr_every(5))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(5, at(Ice::Completed).rr_every(1)))
+            .chain(run(14, at(Ice::Checking).rr_frozen()))
+            .chain(run(1, at(Ice::Failed).rr_frozen()))
+            .chain(run(600, at(Ice::Checking).rr_frozen()));
+        let out = simulate_detail(true, ticks);
+        assert_eq!(
+            out.ice_failed_logs, 2,
+            "receipt evidence must clear `failed` so a new ICE failure on the same transport records again"
+        );
+        assert_eq!(
+            out.reaped_at,
+            Some(40 + 120),
+            "second ICE failure must arm a new deadline firing one idle window later (t=160)"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+    }
+
+    /// #1781 R5 Item 13 — class (b): once a non-reporting transport's ICE fails, it never
+    /// leaves `failed` on a Completed in place; the deadline does NOT clear and fires one
+    /// idle window after the failure.
+    #[test]
+    fn item13_class_b_ice_failure_then_completed_in_place_does_not_clear_and_fires() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Completed).no_rr())
+                .chain(run(1, at(Ice::Failed).no_rr()))
+                .chain(run(600, at(Ice::Completed).no_rr()));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at,
+            Some(25 + 120),
+            "a failed class (b) transport must not clear its deadline on in-place Completed"
+        );
+        assert_eq!(out.reason, Some("idle: transport lost"));
+        assert_eq!(out.ice_failed_logs, 1);
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-cleared")),
+            "in-place Completed on a failed class (b) transport must never log cleared: {lines:?}"
+        );
+    }
+
+    /// #1781 R5 Item 13 — class (b): after an ICE failure on a non-reporting transport, a
+    /// successor transport (which has never failed) routed under the pre-r4 test clears the
+    /// deadline and play continues.
+    #[test]
+    fn item13_class_b_ice_failure_then_successor_transport_routed_clears_deadline() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Completed).no_rr())
+                .chain(run(1, at(Ice::Failed).no_rr()))
+                .chain(run(10, at(Ice::Checking).no_rr()))
+                .chain(run(1, at(Ice::New).replaced().no_rr()))
+                .chain(run(200, at(Ice::Completed).no_rr()));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "a never-failed class (b) successor transport must clear the deadline"
+        );
+        assert_eq!(out.ice_failed_logs, 1);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1,
+            "successor transport routing must clear the deadline once: {lines:?}"
+        );
+    }
+
+    /// #1781 R5 Item 13 / R6 Item 9 — class (b) promotion: after an ICE failure on a
+    /// non-reporting transport, advancing receiver reports on the SAME transport promote it to
+    /// class (a) on the second report and clear `failed` and the deadline.
+    #[test]
+    fn item13_class_b_ice_failure_then_first_rr_promotes_to_class_a_and_clears() {
+        let mut outcome = None;
+        let lines = crate::test_log::logged(|| {
+            let ticks = run(25, at(Ice::Completed).no_rr())
+                .chain(run(1, at(Ice::Failed).no_rr()))
+                .chain(run(10, at(Ice::Completed).no_rr()))
+                .chain(run(200, at(Ice::Completed).rr_every(5)));
+            outcome = Some(simulate_detail(true, ticks));
+        });
+        let out = outcome.unwrap();
+        assert_eq!(
+            out.reaped_at, None,
+            "advancing RR after ICE failure promotes class (b) to class (a) on the second report and clears the deadline"
+        );
+        assert_eq!(out.ice_failed_logs, 1);
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "promotion to class (a) must log idle-evidence-rule rule=rr: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-cleared"))
+                .count(),
+            1,
+            "promoted transport with evidence must clear the deadline: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9a: one stray receiver report followed by 10 minutes of silence while
+    /// playing keeps the transport in class (b) — never reaped, zero `idle-deadline-started`,
+    /// and `idle-evidence-rule` stays `rule=legacy`.
+    #[test]
+    fn r6_item9a_one_stray_report_then_silence_10_min_stays_class_b_not_reaped() {
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(600_000, 1000, &[0]);
+        assert_eq!(
+            reaped, None,
+            "one stray report followed by 10 min silence must stay class (b) and never reap"
+        );
+        assert_eq!(lost, 0, "no transport-video-evidence-lost on one report");
+        assert_eq!(arms, 0, "zero deadline arms on one stray report");
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "zero idle-deadline-started expected: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+            }),
+            "transport with one report must log rule=legacy: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "transport with one report must NOT promote to rule=rr: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9b: two reports 60 s apart, then regular 60 s reports for 10 minutes —
+    /// transport stays class (b) until report #2 at 60 s, then promotes to class (a) with
+    /// the learned 60 s interval (120 s window), so it is never reaped and arms zero times.
+    #[test]
+    fn r6_item9b_two_reports_60s_apart_then_regular_60s_for_10_min_not_reaped() {
+        let schedule: Vec<u64> = (0..=600).step_by(60).map(|s| s * 1000).collect();
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(600_000, 1000, &schedule);
+        assert_eq!(
+            reaped, None,
+            "60 s reporter must never be reaped over 10 minutes"
+        );
+        assert_eq!(
+            arms, 0,
+            "promoting on the second report learns the 60 s interval immediately with zero false arms"
+        );
+        assert_eq!(lost, 0, "zero transport-video-evidence-lost expected");
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "zero idle-deadline-started expected: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+            }),
+            "transport must start in rule=legacy before report #2: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "transport must promote to rule=rr on report #2: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9c: two reports, then silence while ICE stays connected — stays class (b)
+    /// (`rule=legacy`) on report #1, promotes to class (a) (`rule=rr`) on report #2, then
+    /// reaps as class (a): `transport-video-evidence-lost` at detection window, fired at
+    /// detection window + 120 s after the last report.
+    #[test]
+    fn r6_item9c_two_reports_then_silence_reaps_as_class_a_at_window_plus_120s() {
+        use super::super::owner::VIDEO_RR_EVIDENCE_FLOOR;
+        let floor_ms = VIDEO_RR_EVIDENCE_FLOOR.as_millis() as u64;
+        // Report #1 at t=0 (stays class (b)), report #2 at t=5 s (promotes to class (a),
+        // observed interval 5 s -> 30 s floor), then silence while ICE stays Completed.
+        let (reaped, lost, arms, lines) = simulate_rr_schedule(300_000, 1000, &[0, 5_000]);
+        assert_eq!(lost, 1, "expected transport-video-evidence-lost once");
+        assert_eq!(arms, 1, "expected one M2 deadline arm");
+        let detected_ms = 5_000 + floor_ms + 1_000;
+        assert_eq!(
+            reaped,
+            Some(detected_ms + 120_000),
+            "must reap at detection window + 120 s after the second (last) report"
+        );
+        // Must have logged `rule=legacy` on report #1 before promoting to `rule=rr` on #2.
+        let legacy_idx = lines.iter().position(|l| {
+            l.contains("idle-evidence-rule")
+                && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+        });
+        let rr_idx = lines.iter().position(|l| {
+            l.contains("idle-evidence-rule") && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+        });
+        assert!(
+            matches!((legacy_idx, rr_idx), (Some(l), Some(r)) if l < r),
+            "must log rule=legacy on report #1 before promoting to rule=rr on report #2: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-started") && l.contains("media_evidence_lost"))
+                .count(),
+            1,
+            "expected one media_evidence_lost idle-deadline-started: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("idle-deadline-fired") && l.contains("idle_timeout"))
+                .count(),
+            1,
+            "expected one idle-deadline-fired: {lines:?}"
+        );
+    }
+
+    /// #1781 R6 Item 9d: a repeated/duplicated receiver report (same extended highest
+    /// sequence, packets, and RR timestamp — no advance) does NOT promote to class (a) and
+    /// does not count as the second report; followed by 10 minutes without any advance while
+    /// playing, the session is not reaped and stays class (b) (`rule=legacy`).
+    #[test]
+    fn r6_item9d_duplicate_report_does_not_promote_stays_class_b_10_min() {
+        use super::super::media_evidence::SelectedPair;
+        use super::super::owner::{VideoRrSample, VideoStatsReading, DEFAULT_RTCP_INTERVAL};
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+
+        let dup_sample = VideoRrSample {
+            video_ssrc: 0x1111_2222,
+            remote_ssrc: 0x3333_4444,
+            packets_received: Some(60),
+            ext_highest_seq: Some(1000),
+            rr_timestamp: Some(5000),
+        };
+        let pair = Some(SelectedPair {
+            local: "192.0.2.10:50000".into(),
+            remote: "198.51.100.7:41234".into(),
+        });
+
+        let mut reaped_at = None;
+        let mut evidence_lost = 0usize;
+        let mut arms = 0usize;
+        let lines = crate::test_log::logged(|| {
+            for secs in 0..=600u64 {
+                let now = t0 + Duration::from_secs(secs);
+                // First report at t=0, identical duplicate report at t=5 s (and still the
+                // same unadvanced report across the remaining 10 minutes).
+                let reading = VideoReading {
+                    ice: Ice::Completed,
+                    connected: true,
+                    video_kept: true,
+                    sending: true,
+                    stats: Some(VideoStatsReading {
+                        rr: Some(dup_sample.clone()),
+                        selected_pair: pair.clone(),
+                        configured_rtcp_interval: DEFAULT_RTCP_INTERVAL,
+                        read_started_at: Some(now),
+                    }),
+                };
+                let was_armed = own.deadline.is_some();
+                let out = own.observe_video_poll(1, &reading, now);
+                if !was_armed && own.deadline.is_some() {
+                    arms += 1;
+                }
+                evidence_lost += usize::from(out.log_media_evidence_lost);
+                let link = own.link(1, client_link(Ice::Completed, own.ever_connected));
+                own.fold(link, now);
+                let unhealthy_for = own.lost_since.map(|s| now.saturating_duration_since(s));
+                if idle_reap_reason(
+                    WINDOW,
+                    Duration::from_secs(secs),
+                    own.ever_connected,
+                    unhealthy_for,
+                    false,
+                    own.deadline.is_some(),
+                )
+                .is_some()
+                {
+                    reaped_at = Some(secs);
+                    break;
+                }
+            }
+        });
+
+        assert_eq!(
+            reaped_at, None,
+            "duplicate non-advancing report followed by 10 min silence must not reap"
+        );
+        assert_eq!(arms, 0, "duplicate report must arm zero deadlines");
+        assert_eq!(
+            evidence_lost, 0,
+            "duplicate report must log zero transport-video-evidence-lost"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("idle-deadline-started")),
+            "duplicate report must log zero idle-deadline-started: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+            }),
+            "transport must stay class (b) (rule=legacy): {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| {
+                l.contains("idle-evidence-rule")
+                    && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+            }),
+            "duplicate non-advancing report must NOT promote to class (a) (rule=rr): {lines:?}"
+        );
     }
 
     // ── #484 app-boot visibility ──────────────────────────────────────────────
@@ -6982,7 +9311,8 @@ mod tests {
         // The boot window is not idleness: no age of it may reap.
         for secs in [0u64, 60, 119, 120, 300, 9999] {
             assert!(
-                idle_reap_reason(WINDOW, Duration::from_secs(secs), false, None, true).is_none(),
+                idle_reap_reason(WINDOW, Duration::from_secs(secs), false, None, true, false)
+                    .is_none(),
                 "booting session reaped after {secs}s"
             );
         }
@@ -6991,9 +9321,15 @@ mod tests {
     #[test]
     fn booting_does_not_defer_the_lost_transport_reap() {
         // A durably dead transport is reclaimed on the same rule, boot flag or not.
-        assert!(
-            idle_reap_reason(WINDOW, Duration::from_secs(9999), true, Some(WINDOW), true).is_some()
-        );
+        assert!(idle_reap_reason(
+            WINDOW,
+            Duration::from_secs(9999),
+            true,
+            Some(WINDOW),
+            true,
+            false
+        )
+        .is_some());
     }
 
     #[test]
@@ -7758,19 +10094,17 @@ mod tests {
         assert_eq!(negotiation.replaced(), Some("aaaa".to_string()));
     }
 
-    /// A WebRTC peer the host accepts takes the session from a WebTransport client
-    /// (`SessionTransports::webrtc_attached`): only a transport's first answer is one.
+    /// A transport's first answer is the one applied while it holds none
+    /// (`SessionTransports::on_confirmed`); one naming no peer is not recorded.
     #[test]
     fn only_a_transports_first_answer_is_a_peer_the_host_accepts() {
         let mut negotiation = Negotiation::default();
-        assert!(!negotiation.applied(String::new()), "it names no peer");
-        assert!(negotiation.applied(answer_sdp("aaaa", "AA:01")));
-        assert!(
-            !negotiation.applied(answer_sdp("bbbb", "AA:01")),
-            "the same peer correcting"
-        );
+        negotiation.applied(String::new());
+        assert!(negotiation.answer.is_none(), "it names no peer");
+        negotiation.applied(answer_sdp("aaaa", "AA:01"));
+        assert!(negotiation.answer.is_some(), "the next is not a first");
         negotiation.replaced();
-        assert!(negotiation.applied(answer_sdp("cccc", "CC:03")));
+        assert!(negotiation.answer.is_none(), "a new transport's is");
     }
 
     #[test]

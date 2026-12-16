@@ -34,10 +34,9 @@ use crate::session::capture::CaptureRequest;
 use crate::session::container::{ContainerRuntime, ContainerSpec};
 use crate::session::metrics::SessionMetrics;
 use crate::session::runner::{
-    run_blocking, DiagnosticEventTx, DisplayUpdateRequest, SessionEvent, SwapRequest,
+    run_blocking, DiagnosticEventTx, DisplayUpdateRequest, RelaySignal, SessionEvent, SwapRequest,
 };
 use crate::session::settings::RuntimeSettings;
-use crate::session::signaling::SignalMsg;
 use crate::session::{SessionConfig, StreamParams};
 
 /// Bound on the lifecycle-event channel. A warm-up produces a handful of events;
@@ -204,7 +203,7 @@ impl WarmupHost for AgentWarmupHost {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
         );
-        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<SignalMsg>();
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<RelaySignal>();
         let (swap_tx, swap_rx) = std::sync::mpsc::channel::<SwapRequest>();
         // No control-plane session owns a warm-up, so it is never
         // display-updated; the sender drops immediately and the runner's
@@ -278,7 +277,7 @@ struct RunnerWarmupSession {
     state: WarmupSessionState,
     /// Held only so the runner's `Receiver`s never see a disconnect — nothing
     /// is ever sent: no peer to signal, no app to swap to.
-    _sig_tx: std::sync::mpsc::Sender<SignalMsg>,
+    _sig_tx: std::sync::mpsc::Sender<RelaySignal>,
     _swap_tx: std::sync::mpsc::Sender<SwapRequest>,
 }
 

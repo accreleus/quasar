@@ -157,7 +157,7 @@ pub(crate) fn build_answerer_pipeline(out_tx: OutTx) -> Result<(gst::Pipeline, g
 
     connect_ice_candidate(&webrtc, out_tx, PcId::Video);
     // A loopback test peer: no virtual input devices, no control-plane WS.
-    connect_state_logging(&webrtc, None, None, None, String::new());
+    connect_state_logging(&webrtc, None, None, None, None, String::new());
 
     // Consume incoming media so the transport negotiates and the pipeline doesn't stall on
     // an unlinked pad.
@@ -415,6 +415,295 @@ fn poll_video_loss(webrtc: &gst::Element) -> Option<(i64, u64)> {
     }
 }
 
+/// Read the configured minimum regular RTCP interval (`rtcp-min-interval`, ns) from
+/// `webrtcbin`'s internal `rtpsession`, defaulting to RFC 3550's 5 s.
+pub(crate) fn configured_rtcp_interval(webrtc: &gst::Element) -> std::time::Duration {
+    let Some(rtpbin) = webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    else {
+        return crate::session::owner::DEFAULT_RTCP_INTERVAL;
+    };
+    let mut iter = rtpbin.iterate_elements();
+    while let Ok(Some(elem)) = iter.next() {
+        if elem.factory().is_some_and(|f| f.name() == "rtpsession")
+            && elem.find_property("rtcp-min-interval").is_some()
+        {
+            let ns = elem.property::<u64>("rtcp-min-interval");
+            if ns > 0 {
+                return std::time::Duration::from_nanos(ns);
+            }
+        }
+    }
+    crate::session::owner::DEFAULT_RTCP_INTERVAL
+}
+
+fn read_u32_field(s: &gst::StructureRef, name: &str) -> Option<u32> {
+    s.get::<u32>(name)
+        .ok()
+        .or_else(|| s.get::<i32>(name).ok().and_then(|v| u32::try_from(v).ok()))
+        .or_else(|| s.get::<u64>(name).ok().and_then(|v| u32::try_from(v).ok()))
+}
+
+fn read_u64_field(s: &gst::StructureRef, name: &str) -> Option<u64> {
+    s.get::<u64>(name)
+        .ok()
+        .or_else(|| s.get::<u32>(name).ok().map(u64::from))
+        .or_else(|| s.get::<i64>(name).ok().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| s.get::<i32>(name).ok().and_then(|v| u64::try_from(v).ok()))
+}
+
+fn read_rr_timestamp_field(s: &gst::StructureRef, name: &str) -> Option<u64> {
+    read_u64_field(s, name).or_else(|| {
+        s.get::<f64>(name)
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 1_000.0).round() as u64)
+    })
+}
+
+/// Extract peer-receipt RTCP receiver-report evidence and the selected ICE candidate pair
+/// from a video `webrtcbin` `get-stats` reply (#1781).
+///
+/// Matches `remote-inbound-rtp` strictly to the current non-RTX outbound video SSRC when
+/// `outbound-rtp` entries are present, rejects `kind == "audio"` and `have-rb == false`,
+/// and never uses the local `get-stats` query `timestamp` as RR evidence.
+pub(crate) fn extract_video_stats(
+    reply: &gst::StructureRef,
+    configured_rtcp_interval: std::time::Duration,
+) -> crate::session::owner::VideoStatsReading {
+    use crate::session::media_evidence::selected_pair;
+    use crate::session::owner::{VideoRrSample, VideoStatsReading};
+    use std::collections::HashMap;
+
+    let selected_pair = selected_pair(reply);
+
+    let mut codecs: HashMap<String, String> = HashMap::new();
+    let mut outbound_entries: Vec<(u32, u64, bool, Option<String>)> = Vec::new();
+    let mut has_any_outbound = false;
+
+    for (id, value) in reply.iter() {
+        let Ok(stat) = value.get::<gst::Structure>() else {
+            continue;
+        };
+        let ty = stat
+            .value("type")
+            .ok()
+            .and_then(|v| v.serialize().ok())
+            .map(|s| s.to_string());
+        match ty.as_deref() {
+            Some("codec") => {
+                if let Ok(mime) = stat.get::<String>("mime-type") {
+                    codecs.insert(id.to_string(), mime.to_ascii_lowercase());
+                }
+            }
+            Some("outbound-rtp") => {
+                has_any_outbound = true;
+                let kind = stat.get::<String>("kind").ok();
+                if kind.as_deref() == Some("audio") {
+                    continue;
+                }
+                if let Some(ssrc) = read_u32_field(&stat, "ssrc") {
+                    let packets_sent = read_u64_field(&stat, "packets-sent").unwrap_or(0);
+                    let codec_id = stat.get::<String>("codec-id").ok();
+                    outbound_entries.push((
+                        ssrc,
+                        packets_sent,
+                        kind.as_deref() == Some("video"),
+                        codec_id,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let current_video_ssrc = outbound_entries
+        .into_iter()
+        .filter(|(_, _, _, codec_id)| {
+            !codec_id
+                .as_deref()
+                .and_then(|cid| codecs.get(cid))
+                .is_some_and(|mime| {
+                    mime.contains("/rtx") || mime.contains("/red") || mime.contains("/ulpfec")
+                })
+        })
+        .max_by_key(|(_, packets_sent, is_video, _)| (*is_video, *packets_sent))
+        .map(|(ssrc, _, _, _)| ssrc);
+
+    let mut rr: Option<VideoRrSample> = None;
+    for (_id, value) in reply.iter() {
+        let Ok(stat) = value.get::<gst::Structure>() else {
+            continue;
+        };
+        let ty = stat
+            .value("type")
+            .ok()
+            .and_then(|v| v.serialize().ok())
+            .map(|s| s.to_string());
+        if ty.as_deref() != Some("remote-inbound-rtp") {
+            continue;
+        }
+        let kind = stat.get::<String>("kind").ok();
+        if kind.as_deref() == Some("audio") {
+            continue;
+        }
+        let rtp_source = stat.get::<gst::Structure>("gst-rtpsource-stats").ok();
+        if let Some(src) = rtp_source.as_ref() {
+            if src.get::<bool>("have-rb") == Ok(false) {
+                continue;
+            }
+        }
+        let Some(video_ssrc) = read_u32_field(&stat, "ssrc").or_else(|| {
+            rtp_source
+                .as_ref()
+                .and_then(|s| read_u32_field(s, "rb-ssrc"))
+        }) else {
+            continue;
+        };
+        if has_any_outbound && Some(video_ssrc) != current_video_ssrc {
+            continue;
+        }
+        let remote_ssrc = rtp_source
+            .as_ref()
+            .and_then(|s| read_u32_field(s, "ssrc"))
+            .or_else(|| read_u32_field(&stat, "remote-ssrc"))
+            .unwrap_or(video_ssrc);
+        let packets_received = read_u64_field(&stat, "packets-received");
+        let ext_highest_seq = rtp_source
+            .as_ref()
+            .and_then(|s| read_u32_field(s, "rb-exthighestseq"));
+        let rr_timestamp = read_rr_timestamp_field(&stat, "rr-timestamp")
+            .or_else(|| read_rr_timestamp_field(&stat, "remote-timestamp"))
+            .or_else(|| {
+                rtp_source
+                    .as_ref()
+                    .and_then(|s| read_u32_field(s, "rb-lsr"))
+                    .filter(|&v| v > 0)
+                    .map(u64::from)
+            });
+        if packets_received.is_none() && ext_highest_seq.is_none() && rr_timestamp.is_none() {
+            continue;
+        }
+        rr = Some(VideoRrSample {
+            video_ssrc,
+            remote_ssrc,
+            packets_received,
+            ext_highest_seq,
+            rr_timestamp,
+        });
+        break;
+    }
+
+    VideoStatsReading {
+        rr,
+        selected_pair,
+        configured_rtcp_interval,
+        read_started_at: None,
+    }
+}
+
+/// Maximum time to wait for a video `webrtcbin` `get-stats` reply before treating stats as
+/// unreadable (not routed), so a stalled `webrtcbin` task thread cannot block the
+/// idle-reap loop (#1781 S2 / Seat A F4).
+pub(crate) const VIDEO_STATS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Result of a bounded video `webrtcbin` `get-stats` read (#1781 S2 / R6 S5 / N3).
+pub(crate) enum VideoStatsRead {
+    /// The promise completed within the timeout; `None` means unreadable.
+    Completed(Option<crate::session::owner::VideoStatsReading>),
+    /// The wait timed out and the promise was interrupted; holding it lets the caller tell
+    /// whether `webrtcbin`'s task queue still holds a ref ([`promise_still_in_flight`]) so no
+    /// new `get-stats` is started while one is still in flight.
+    TimedOut(gst::Promise),
+}
+
+/// True while another owner (such as `webrtcbin`'s pending task queue) still holds a ref
+/// to `promise`, i.e. its mini-object refcount is > 1 (#1781 R6 S5 / N3).
+pub(crate) fn promise_still_in_flight(promise: &gst::Promise) -> bool {
+    use gst::glib::translate::ToGlibPtr;
+    let stash: gst::glib::translate::Stash<'_, *mut gst::ffi::GstPromise, _> =
+        promise.to_glib_none();
+    let ptr = stash.0 as *const gst::ffi::GstMiniObject;
+    // SAFETY: `promise` is a valid, live `GstPromise` (a `GstMiniObject` subclass) owned by
+    // the caller for the duration of this read-only refcount/lockstate query.
+    unsafe { gst::ffi::gst_mini_object_is_writable(ptr) == 0 }
+}
+
+fn wait_stats_promise(
+    rx: std::sync::mpsc::Receiver<Option<crate::session::owner::VideoStatsReading>>,
+    promise: gst::Promise,
+    timeout: std::time::Duration,
+) -> VideoStatsRead {
+    match rx.recv_timeout(timeout) {
+        Ok(reading) => VideoStatsRead::Completed(reading),
+        Err(_) => {
+            promise.interrupt();
+            VideoStatsRead::TimedOut(promise)
+        }
+    }
+}
+
+/// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
+/// pair from the video `webrtcbin` via `get-stats` with a bounded wait (#1781).
+///
+/// Uses the caller-supplied `configured_rtcp_interval` (read once per transport) so the
+/// runner never walks `rtpbin` on every tick. Never call under the `Ownership` lock: lock
+/// order is `webrtcbin` → `Ownership`. Returns [`VideoStatsRead::TimedOut`] with the
+/// interrupted promise on timeout so the caller can avoid starting another `get-stats`
+/// while this one is still queued on `webrtcbin`.
+pub(crate) fn read_video_stats_checked_with_timeout(
+    webrtc: &gst::Element,
+    configured_rtcp_interval: std::time::Duration,
+    timeout: std::time::Duration,
+) -> VideoStatsRead {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let promise = gst::Promise::with_change_func(move |reply| {
+        let reading = match reply {
+            Ok(Some(structure)) => Some(extract_video_stats(structure, configured_rtcp_interval)),
+            _ => None,
+        };
+        let _ = tx.send(reading);
+    });
+    webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+    wait_stats_promise(rx, promise, timeout)
+}
+
+/// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
+/// pair from the video `webrtcbin` via `get-stats` using [`VIDEO_STATS_TIMEOUT`] and a
+/// pre-read `configured_rtcp_interval` (#1781 R6 S5 / N3).
+pub(crate) fn read_video_stats_checked(
+    webrtc: &gst::Element,
+    configured_rtcp_interval: std::time::Duration,
+) -> VideoStatsRead {
+    read_video_stats_checked_with_timeout(webrtc, configured_rtcp_interval, VIDEO_STATS_TIMEOUT)
+}
+
+/// Synchronously read peer RTCP receiver-report evidence and the selected ICE candidate
+/// pair from the video `webrtcbin` via `get-stats` using [`VIDEO_STATS_TIMEOUT`] and a
+/// pre-read `configured_rtcp_interval` (#1781).
+#[cfg(test)]
+pub(crate) fn read_video_stats_with_interval(
+    webrtc: &gst::Element,
+    configured_rtcp_interval: std::time::Duration,
+) -> Option<crate::session::owner::VideoStatsReading> {
+    match read_video_stats_checked(webrtc, configured_rtcp_interval) {
+        VideoStatsRead::Completed(reading) => reading,
+        VideoStatsRead::TimedOut(_) => None,
+    }
+}
+
+/// Convenience wrapper reading `configured_rtcp_interval` and `get-stats` in one call
+/// (for tests and one-off callers).
+#[cfg(test)]
+pub(crate) fn read_video_stats(
+    webrtc: &gst::Element,
+) -> Option<crate::session::owner::VideoStatsReading> {
+    let configured = configured_rtcp_interval(webrtc);
+    read_video_stats_with_interval(webrtc, configured)
+}
+
 /// Spawn the auto-FEC controller: a `window_s` (default 5 s) poll thread reading the
 /// agent-local loss signal off `get-stats`, feeding the pure hysteresis [`FecController`],
 /// and writing `fec-percentage` on each transition — 0→N in one step on sustained loss,
@@ -642,6 +931,7 @@ pub(super) fn connect_state_logging(
     webrtc: &gst::Element,
     devices: Option<Arc<VirtualDevices>>,
     webtransport: Option<crate::webtransport::WebRtcSide>,
+    ice_owner: Option<(Arc<crate::session::owner::Ownership>, PcId, u64)>,
     trace_tx: Option<TraceTx>,
     session_id: String,
 ) {
@@ -653,6 +943,13 @@ pub(super) fn connect_state_logging(
         let state =
             webrtc.property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state");
         tracing::info!("ICE connection state: {state:?}");
+        if state == gstreamer_webrtc::WebRTCICEConnectionState::Failed {
+            if let Some((ref ownership, pc, transport)) = ice_owner {
+                ownership
+                    .lock()
+                    .record_ice_failed(pc, transport, std::time::Instant::now());
+            }
+        }
         // RH-07 #403: a real session's settled ICE is the media-path evidence (the demo and
         // test pipelines carry no trace channel and are not).
         if ice_trace.is_some() {
@@ -958,6 +1255,22 @@ fn answer_is_duplicate(state_nick: Option<&str>) -> bool {
     matches!(state_nick, Some("stable"))
 }
 
+/// The description webrtcbin holds from `webrtc`'s peer refuses the video m-line: port 0 or
+/// `a=inactive`, as `sdp_answer::parse_answer` reads one (#1781). What the runner was
+/// handed is not that: a duplicate answer never reaches webrtcbin.
+pub(crate) fn committed_refuses_video(webrtc: &gst::Element) -> bool {
+    webrtc
+        .property::<Option<gstreamer_webrtc::WebRTCSessionDescription>>("remote-description")
+        .is_some_and(|d| refuses_video(d.sdp()))
+}
+
+fn refuses_video(sdp: &gstreamer_sdp::SDPMessageRef) -> bool {
+    sdp.medias().any(|m| {
+        m.media() == Some("video")
+            && (m.port() == 0 || m.attributes().any(|a| a.key() == "inactive"))
+    })
+}
+
 /// Does this webrtcbin message mean "you already answered this negotiation"?
 ///
 /// The state read and the `set-remote-description` emit are not atomic, so a duplicate can
@@ -1149,6 +1462,92 @@ pub(crate) fn ice_ufrag(sdp: &str) -> Option<&str> {
 /// #503: a refusal is reported on `on_failure` rather than swallowed. Passing no promise
 /// left the rejection existing only as a webrtcbin WARN.
 #[allow(clippy::too_many_arguments)]
+/// Run on webrtcbin's thread once it applied a remote description: never for one the
+/// duplicate-answer gate dropped or webrtcbin refused.
+pub(crate) type OnConfirmed = Box<dyn FnOnce() + Send + 'static>;
+
+/// Outcome of a `set-remote-description` promise reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteDescriptionOutcome {
+    /// webrtcbin accepted and applied the description.
+    Applied,
+    /// Promise cancelled (teardown, swap, renegotiation): neither a rejection nor applied.
+    Interrupted,
+    /// webrtcbin refused the description or the promise expired.
+    Failed(String),
+}
+
+fn remote_description_outcome(
+    reply: Result<Option<&gst::StructureRef>, gst::PromiseError>,
+) -> RemoteDescriptionOutcome {
+    if matches!(reply, Err(gst::PromiseError::Interrupted)) {
+        tracing::debug!(
+            "set-remote-description promise interrupted (cancelled by teardown or \
+             renegotiation) — not a rejection and not applied"
+        );
+        return RemoteDescriptionOutcome::Interrupted;
+    }
+    match remote_description_error(reply) {
+        Some(message) => RemoteDescriptionOutcome::Failed(message),
+        None => RemoteDescriptionOutcome::Applied,
+    }
+}
+
+/// Complete the `set-remote-description` promise callback for `reply`.
+/// Extracted so `Interrupted` (which must skip confirmation, `on_applied` and `then_answer`
+/// without reporting a failure) can be tested directly.
+fn finish_remote_description(
+    reply: Result<Option<&gst::StructureRef>, gst::PromiseError>,
+    pc: PcId,
+    on_failure: Option<SrdFailTx>,
+    on_confirmed: Option<OnConfirmed>,
+    on_applied: Option<SrdOkTx>,
+    applied_sdp: Option<String>,
+) -> bool {
+    match remote_description_outcome(reply) {
+        RemoteDescriptionOutcome::Interrupted => return false,
+        RemoteDescriptionOutcome::Failed(message) => {
+            let kind = if error_is_stale_answer(&message) {
+                SrdFailureKind::DuplicateAnswer
+            } else {
+                SrdFailureKind::Rejected
+            };
+            if kind.is_benign() {
+                tracing::warn!(
+                    token = "webrtc-duplicate-answer",
+                    "set-remote-description on the {pc} PeerConnection was a duplicate \
+                     answer, ignored: {message}"
+                );
+            } else if on_failure.is_none() {
+                // With a receiver, it decides what the refusal costs and says so.
+                tracing::error!(
+                    token = "webrtc-set-remote-failed",
+                    "set-remote-description failed on the {pc} PeerConnection: {message}"
+                );
+            }
+            if let Some(tx) = on_failure {
+                let _ = tx.send(RemoteDescriptionFailure {
+                    pc,
+                    reason: message,
+                    kind,
+                });
+            }
+            return false;
+        }
+        RemoteDescriptionOutcome::Applied => {}
+    }
+    if let Some(confirmed) = on_confirmed {
+        confirmed();
+    }
+    // Applied. Hand the text to the runner; parsing is its job, not this GStreamer
+    // thread's.
+    if let (Some(tx), Some(sdp)) = (on_applied, applied_sdp) {
+        let _ = tx.send(RemoteDescriptionApplied { pc, sdp });
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_remote_description(
     webrtc: &gst::Element,
     sdp_text: &str,
@@ -1157,6 +1556,7 @@ pub(crate) fn apply_remote_description(
     pc: PcId,
     on_failure: Option<SrdFailTx>,
     on_applied: Option<SrdOkTx>,
+    on_confirmed: Option<OnConfirmed>,
 ) -> Result<()> {
     if sdp_type == gstreamer_webrtc::WebRTCSDPType::Answer {
         tracing::info!(
@@ -1199,41 +1599,10 @@ pub(crate) fn apply_remote_description(
         .filter(|_| sdp_type == gstreamer_webrtc::WebRTCSDPType::Answer)
         .map(|_| sdp_text.to_string());
     let promise = gst::Promise::with_change_func(move |reply| {
-        if let Some(message) = remote_description_error(reply) {
-            let kind = if error_is_stale_answer(&message) {
-                SrdFailureKind::DuplicateAnswer
-            } else {
-                SrdFailureKind::Rejected
-            };
-            if kind.is_benign() {
-                tracing::warn!(
-                    token = "webrtc-duplicate-answer",
-                    "set-remote-description on the {pc} PeerConnection was a duplicate \
-                     answer, ignored: {message}"
-                );
-            } else if on_failure.is_none() {
-                // With a receiver, it decides what the refusal costs and says so.
-                tracing::error!(
-                    token = "webrtc-set-remote-failed",
-                    "set-remote-description failed on the {pc} PeerConnection: {message}"
-                );
+        if finish_remote_description(reply, pc, on_failure, on_confirmed, on_applied, applied_sdp) {
+            if let Some(out_tx) = then_answer {
+                create_answer(&webrtc2, out_tx);
             }
-            if let Some(tx) = on_failure {
-                let _ = tx.send(RemoteDescriptionFailure {
-                    pc,
-                    reason: message,
-                    kind,
-                });
-            }
-            return;
-        }
-        // Applied. Hand the text to the runner; parsing is its job, not this GStreamer
-        // thread's.
-        if let (Some(tx), Some(sdp)) = (on_applied, applied_sdp) {
-            let _ = tx.send(RemoteDescriptionApplied { pc, sdp });
-        }
-        if let Some(out_tx) = then_answer {
-            create_answer(&webrtc2, out_tx);
         }
     });
     webrtc.emit_by_name::<()>("set-remote-description", &[&desc, &promise]);
@@ -1243,9 +1612,10 @@ pub(crate) fn apply_remote_description(
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer, make_webrtcbin,
-        munge_offer_sdp, remote_description_error, remote_description_failure_reason,
-        set_audio_receive_latency, signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
+        answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer,
+        finish_remote_description, make_webrtcbin, munge_offer_sdp, refuses_video,
+        remote_description_error, remote_description_failure_reason, set_audio_receive_latency,
+        signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
     };
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -1273,6 +1643,40 @@ mod tests {
                 &[&0i32],
             )
             .expect("video transceiver (index 0) not found")
+    }
+
+    /// #1781: the committed description is read as the runner reads an answer it was handed.
+    #[test]
+    fn a_refused_video_m_line_reads_as_parse_answer_reads_it() {
+        init();
+        let sdp = |video: &str, audio: &str| {
+            format!(
+                "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n\
+                 {video}a=mid:video0\r\na=rtpmap:96 H264/90000\r\n\
+                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n{audio}\
+                 a=mid:audio1\r\na=rtpmap:111 OPUS/48000/2\r\n"
+            )
+        };
+        let m = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n";
+        let port0 = "m=video 0 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n";
+        for (text, refused) in [
+            (sdp(&format!("{m}a=recvonly\r\n"), "a=recvonly\r\n"), false),
+            (sdp(&format!("{m}a=inactive\r\n"), "a=recvonly\r\n"), true),
+            (
+                sdp(&format!("{port0}a=recvonly\r\n"), "a=recvonly\r\n"),
+                true,
+            ),
+            (sdp(&format!("{m}a=recvonly\r\n"), "a=inactive\r\n"), false),
+        ] {
+            let parsed = gstreamer_sdp::SDPMessage::parse_buffer(text.as_bytes()).unwrap();
+            let answer = crate::session::sdp_answer::parse_answer(&text);
+            let read = answer
+                .m_lines
+                .iter()
+                .any(|m| m.kind == "video" && m.rejected);
+            assert_eq!(read, refused, "parse_answer: {text}");
+            assert_eq!(refuses_video(&parsed), refused, "{text}");
+        }
     }
 
     #[test]
@@ -1656,6 +2060,42 @@ mod tests {
         assert_eq!(SrdFailureKind::Rejected.as_str(), "rejected");
     }
 
+    /// #1781 Must 3: an Interrupted promise was cancelled (teardown/renegotiation), not
+    /// applied — it must return before on_confirmed, on_applied, and then_answer without
+    /// reporting a rejection.
+    #[test]
+    fn an_interrupted_promise_skips_confirmation_and_applied() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ok_tx, mut ok_rx) = tokio::sync::mpsc::unbounded_channel();
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let flag = confirmed.clone();
+        let applied = finish_remote_description(
+            Err(gst::PromiseError::Interrupted),
+            PcId::Video,
+            Some(fail_tx),
+            Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            Some(ok_tx),
+            Some("v=0\r\n".to_string()),
+        );
+        assert!(!applied, "interrupted promise must not report applied");
+        assert!(
+            !confirmed.load(Ordering::SeqCst),
+            "interrupted promise must not invoke on_confirmed"
+        );
+        assert!(
+            ok_rx.try_recv().is_err(),
+            "interrupted promise must not emit RemoteDescriptionApplied"
+        );
+        assert!(
+            fail_rx.try_recv().is_err(),
+            "interrupted promise is cancellation, not a rejection"
+        );
+    }
+
     /// The nicks `answer_is_duplicate` matches are webrtcbin's own, asserted against a REAL
     /// element so a rename cannot silently turn every duplicate back into a session kill.
     #[test]
@@ -1667,6 +2107,228 @@ mod tests {
             Some("stable"),
             "a fresh webrtcbin starts in `stable`, and that nick is what the \
              duplicate-answer gate matches on"
+        );
+    }
+
+    #[test]
+    fn extract_video_stats_reads_gstreamer_rtpsource_rr_and_filters_rtx_and_audio() {
+        use crate::session::media_evidence::SelectedPair;
+        use crate::session::owner::{VideoRrSample, DEFAULT_RTCP_INTERVAL};
+        use gstreamer_webrtc::WebRTCStatsType as T;
+        init();
+
+        let video_ssrc = 0x1234_5678u32;
+        let rtx_ssrc = 0x9999_0001u32;
+        let peer_ssrc = 0xABCD_EF01u32;
+
+        let rtp_source_stats = gst::Structure::builder("application/x-rtp-source-stats")
+            .field("ssrc", peer_ssrc)
+            .field("have-rb", true)
+            .field("rb-ssrc", video_ssrc)
+            .field("rb-exthighestseq", 42_100u32)
+            .field("rb-lsr", 0x5566_7788u32)
+            .build();
+
+        let reply = gst::Structure::builder("application/x-webrtc-stats")
+            .field(
+                "codec-video",
+                gst::Structure::builder("codec")
+                    .field("type", T::Codec)
+                    .field("mime-type", "video/H264")
+                    .build(),
+            )
+            .field(
+                "codec-rtx",
+                gst::Structure::builder("codec")
+                    .field("type", T::Codec)
+                    .field("mime-type", "video/rtx")
+                    .build(),
+            )
+            .field(
+                "rtp-outbound-stream-stats_video",
+                gst::Structure::builder("outbound-rtp")
+                    .field("type", T::OutboundRtp)
+                    .field("ssrc", video_ssrc)
+                    .field("kind", "video")
+                    .field("codec-id", "codec-video")
+                    .field("packets-sent", 5000u64)
+                    .build(),
+            )
+            .field(
+                "rtp-outbound-stream-stats_rtx",
+                gst::Structure::builder("outbound-rtp")
+                    .field("type", T::OutboundRtp)
+                    .field("ssrc", rtx_ssrc)
+                    .field("kind", "video")
+                    .field("codec-id", "codec-rtx")
+                    .field("packets-sent", 9000u64)
+                    .build(),
+            )
+            .field(
+                "rtp-remote-inbound-stream-stats_rtx",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", rtx_ssrc)
+                    .field("kind", "video")
+                    .field("packets-received", 9000u64)
+                    .build(),
+            )
+            .field(
+                "rtp-remote-inbound-stream-stats_video",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", video_ssrc)
+                    .field("kind", "video")
+                    .field("timestamp", 1_700_000_000.0f64)
+                    .field("gst-rtpsource-stats", rtp_source_stats)
+                    .build(),
+            )
+            .field(
+                "ice-candidate-pair_0",
+                gst::Structure::builder("candidate-pair")
+                    .field("type", T::CandidatePair)
+                    .field("local-candidate-id", "lc_1")
+                    .field("remote-candidate-id", "rc_1")
+                    .build(),
+            )
+            .field(
+                "lc_1",
+                gst::Structure::builder("local-candidate")
+                    .field("type", T::LocalCandidate)
+                    .field("address", "192.0.2.10")
+                    .field("port", 50000u32)
+                    .build(),
+            )
+            .field(
+                "rc_1",
+                gst::Structure::builder("remote-candidate")
+                    .field("type", T::RemoteCandidate)
+                    .field("address", "198.51.100.7")
+                    .field("port", 41234u32)
+                    .build(),
+            )
+            .build();
+
+        let reading = super::extract_video_stats(&reply, DEFAULT_RTCP_INTERVAL);
+        assert_eq!(
+            reading.rr,
+            Some(VideoRrSample {
+                video_ssrc,
+                remote_ssrc: peer_ssrc,
+                packets_received: None,
+                ext_highest_seq: Some(42_100),
+                rr_timestamp: Some(0x5566_7788),
+            })
+        );
+        assert_eq!(
+            reading.selected_pair,
+            Some(SelectedPair {
+                local: "192.0.2.10:50000".into(),
+                remote: "198.51.100.7:41234".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn extract_video_stats_ignores_audio_missing_rb_and_query_timestamp_only() {
+        use crate::session::owner::DEFAULT_RTCP_INTERVAL;
+        use gstreamer_webrtc::WebRTCStatsType as T;
+        init();
+
+        let no_rb = gst::Structure::builder("application/x-rtp-source-stats")
+            .field("ssrc", 0xABCDu32)
+            .field("have-rb", false)
+            .field("rb-exthighestseq", 99u32)
+            .build();
+
+        let reply = gst::Structure::builder("application/x-webrtc-stats")
+            .field(
+                "audio_rr",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", 1u32)
+                    .field("kind", "audio")
+                    .field("packets-received", 500u64)
+                    .build(),
+            )
+            .field(
+                "video_no_rb",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", 2u32)
+                    .field("kind", "video")
+                    .field("gst-rtpsource-stats", no_rb)
+                    .build(),
+            )
+            .field(
+                "video_query_ts_only",
+                gst::Structure::builder("remote-inbound-rtp")
+                    .field("type", T::RemoteInboundRtp)
+                    .field("ssrc", 3u32)
+                    .field("kind", "video")
+                    .field("timestamp", 1_700_000_000.0f64)
+                    .build(),
+            )
+            .build();
+
+        let reading = super::extract_video_stats(&reply, DEFAULT_RTCP_INTERVAL);
+        assert_eq!(reading.rr, None);
+    }
+
+    /// #1781 R5 S2 / Seat A F4 / R6 S2 / A5: a stalled `get-stats` promise times out instead
+    /// of blocking the runner forever, interrupts the promise (verified via an `AtomicBool` in
+    /// the change func rather than an unbounded `promise.wait()`, so reverting the interrupt
+    /// fails promptly instead of hanging), and returns `TimedOut`.
+    #[test]
+    fn wait_stats_promise_times_out_and_interrupts_stalled_promise() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        init();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let interrupted_cb = Arc::clone(&interrupted);
+        let promise = gst::Promise::with_change_func(move |reply| {
+            if matches!(reply, Err(gst::PromiseError::Interrupted)) {
+                interrupted_cb.store(true, Ordering::SeqCst);
+            }
+            let _ = tx.send(None);
+        });
+        let started = std::time::Instant::now();
+        let got = super::wait_stats_promise(rx, promise, std::time::Duration::from_millis(50));
+        assert!(
+            matches!(got, super::VideoStatsRead::TimedOut(_)),
+            "stalled promise must time out"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "wait must bound on timeout, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            interrupted.load(Ordering::SeqCst),
+            "timed-out promise change func must run with PromiseError::Interrupted"
+        );
+    }
+
+    #[test]
+    fn promise_still_in_flight_tracks_shared_refs() {
+        init();
+        let promise = gst::Promise::new();
+        assert!(
+            !super::promise_still_in_flight(&promise),
+            "sole owner must not read as in flight"
+        );
+        let queued_ref = promise.clone();
+        assert!(
+            super::promise_still_in_flight(&promise),
+            "shared ref (simulating webrtcbin's task queue) must read as in flight"
+        );
+        drop(queued_ref);
+        assert!(
+            !super::promise_still_in_flight(&promise),
+            "once extra ref drops, promise is no longer in flight"
         );
     }
 }

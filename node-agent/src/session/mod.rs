@@ -59,6 +59,7 @@ pub mod metrics;
 pub mod mount_policy;
 // #489: deferred NVENC encode-pipeline teardown (QUASAR_NVENC_DEFER_TEARDOWN).
 pub mod nvenc_defer;
+pub mod owner;
 pub mod pipeline;
 /// `probe-encoder`: what the encode branch negotiates, through the production builders.
 pub mod probe_encoder;

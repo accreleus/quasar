@@ -253,9 +253,11 @@ fn adopt(session: &mut Session, flags: &str) -> usize {
 
 fn adopt_as(session: &mut Session, flags: &str, kind: Option<SessionKind>) -> usize {
     let at = session.log.len();
+    session.active_id = format!("{}-adopted-{at}", session.id);
     session
         .adopt
         .send(AdoptRequest {
+            session_id: session.active_id.clone(),
             kind,
             container: Some(app(flags)),
             idle_timeout: Duration::from_secs(60),
@@ -465,6 +467,221 @@ fn a_held_runtime_stopped_before_anyone_adopts_it_ends_with_its_runner() {
     end(session, &mut a);
 }
 
+/// #1781 Must 4: the previous viewer's ICE failure starts its deadline, the game exits and
+/// the runtime is held past that deadline, and a session adopts it with no restream: the old
+/// deadline and the old transport, which the adopting session keeps, never reap it.
+#[test]
+fn an_adoption_without_a_restream_is_not_reaped_by_the_previous_viewers_failure() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let window = Duration::from_secs(10);
+    let (runtime, mut session) =
+        steam_session("adopt-failed", SessionKind::Play, "-applaunch 620", window);
+    let mut a = Peer::new();
+    assert!(session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)));
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    let said = || {
+        crate::test_log::warnings()
+            .iter()
+            .filter(|l| l.contains("transport-ice-failed") && l.contains("video PC"))
+            .count()
+    };
+    let before = said();
+    a.stop();
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let failed = session.pump(&mut nobody, Duration::from_secs(45), |_, _| said() > before);
+    assert!(failed, "the runner never logged the failure");
+    let failed_at = Instant::now();
+    helper.launch_state("game_running");
+    helper.launch_state("game_exited");
+    assert!(session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Held))
+    }));
+    // Held past the failure's deadline.
+    let expired = failed_at + window + Duration::from_secs(2);
+    let left = expired.saturating_duration_since(Instant::now());
+    session.pump(&mut nobody, left, |s, _| s.ended.is_some());
+    assert!(session.ended.is_none(), "{:?}", session.ended);
+
+    let adopted_at = session.log.len();
+    session.active_id = format!("{}-adopted-{adopted_at}", session.id);
+    session
+        .adopt
+        .send(AdoptRequest {
+            session_id: session.active_id.clone(),
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: window,
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream: None,
+            retransport: false,
+            webtransport: None,
+            commit: None,
+        })
+        .unwrap();
+    assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    session.pump(&mut nobody, window * 2, |s, _| s.ended.is_some());
+    assert!(
+        !session
+            .log
+            .iter()
+            .skip(adopted_at)
+            .any(|e| matches!(e, SessionEvent::StoppingFor(_))),
+        "the adopting session was reaped: {:?}",
+        &session.log[adopted_at..]
+    );
+    assert!(session.ended.is_none(), "{:?}", session.ended);
+    end(session, &mut nobody);
+}
+
+/// #1781 finding 3: after an adoption without a restream the idle clock follows the session's
+/// owner, nobody until the adopter answers, never the previous viewer's transport. That
+/// viewer, connected when the runtime was adopted, leaves and its ICE fails while the game
+/// boots: the adopting session is not reaped for it.
+#[test]
+fn the_previous_viewers_transport_failing_after_an_adoption_reaps_nothing() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let window = Duration::from_secs(10);
+    let (runtime, mut session) = steam_session(
+        "adopt-then-fail",
+        SessionKind::Play,
+        "-applaunch 620",
+        window,
+    );
+    let mut a = Peer::new();
+    assert!(session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)));
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    helper.launch_state("game_running");
+    helper.launch_state("game_exited");
+    assert!(session.pump(&mut a, Duration::from_secs(5), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Held))
+    }));
+
+    // A is the previous viewer: nothing it says reaches the adopting session.
+    session.mute = true;
+    let adopted_at = session.log.len();
+    session.active_id = format!("{}-adopted-{adopted_at}", session.id);
+    session
+        .adopt
+        .send(AdoptRequest {
+            session_id: session.active_id.clone(),
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: window,
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream: None,
+            retransport: false,
+            webtransport: None,
+            commit: None,
+        })
+        .unwrap();
+    assert_eq!(helper.command(&mut session, &mut a), "launch 730");
+    // Still connected to the runtime's transport for a while after the adoption.
+    session.pump(&mut a, Duration::from_secs(2), |_, _| false);
+    a.stop();
+    let mut nobody = Peer::new();
+    // Its ICE fails about 30 s after it stopped; then a window and some.
+    session.pump(
+        &mut nobody,
+        Duration::from_secs(30) + window + Duration::from_secs(8),
+        |s, _| s.ended.is_some(),
+    );
+    assert!(
+        !session
+            .log
+            .iter()
+            .skip(adopted_at)
+            .any(|e| matches!(e, SessionEvent::StoppingFor(_))),
+        "the adopting session was reaped: {:?}",
+        &session.log[adopted_at..]
+    );
+    assert!(session.ended.is_none(), "{:?}", session.ended);
+    end(session, &mut nobody);
+}
+
+/// #1781 Must 4: queued signaling carries the relay's session id. An older session's answer
+/// already queued before an adoption and drained after it must be dropped rather than
+/// applied into the adopting session's new epoch.
+#[test]
+fn queued_signaling_from_a_previous_session_is_dropped_after_adoption() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (runtime, mut session) = steam_session(
+        "stale-sig-adopt",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    // Capture a valid answer to S1's launch offer without delivering it yet.
+    session.mute = true;
+    let mut old_viewer = Peer::new();
+    let got_answer = session.pump(&mut old_viewer, Duration::from_secs(20), |s, _| {
+        s.answers[crate::session::signaling::PcId::Video as usize].is_some()
+    });
+    assert!(got_answer, "old viewer never answered S1's offer");
+    let stale_sid = session.id.clone();
+    let stale_answer = session.answers[crate::session::signaling::PcId::Video as usize]
+        .clone()
+        .unwrap();
+
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+
+    // Queue S1's answer AND S2's adoption together: on the runner's next tick `adopt_rx`
+    // advances the active session id to S2 before `sig_in_rx` drains S1's queued answer.
+    session.send_signal_for(
+        &stale_sid,
+        SignalMsg::Answer {
+            sdp: stale_answer,
+            pc: Some(crate::session::signaling::PcId::Video),
+        },
+    );
+    let adopted_at = adopt(&mut session, "-applaunch 730");
+
+    let mut nobody = Peer::new();
+    assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    session.pump(&mut nobody, Duration::from_secs(2), |_, _| false);
+
+    let applied_stale = session.log.iter().skip(adopted_at).any(|e| {
+        matches!(
+            e,
+            SessionEvent::Trace {
+                event: "sdp.answer_applied",
+                ..
+            }
+        )
+    });
+    assert!(
+        !applied_stale,
+        "queued answer from previous session {stale_sid} was applied after adoption: {:?}",
+        &session.log[adopted_at..]
+    );
+
+    // Now the adopting session's own viewer connects and streams normally.
+    session.mute = false;
+    let mut new_viewer = Peer::new();
+    for pc in [
+        crate::session::signaling::PcId::Video,
+        crate::session::signaling::PcId::Audio,
+    ] {
+        session.send_signal(SignalMsg::RestartIce { pc: Some(pc) });
+    }
+    assert!(
+        session.pump(&mut new_viewer, Duration::from_secs(20), |_, p| streaming(
+            p
+        )),
+        "adopting session's own viewer never streamed"
+    );
+    end(session, &mut new_viewer);
+}
+
 /// A session on game 620 with its helper connected and the game running.
 fn running_620(tag: &str) -> (tempfile::TempDir, Session, Peer, FakeHelper) {
     let (runtime, mut session) = steam_session(
@@ -572,7 +789,7 @@ fn a_browser_stop_closes_its_peer_first_and_the_game_still_quits() {
     }
     let _serial = serial();
     let (_runtime, mut session, mut a, mut helper) = running_620("end-quit-browser");
-    let _ = session.to_host.send(SignalMsg::Bye);
+    session.send_signal(SignalMsg::Bye);
     close_as_a_browser(&mut session, &mut a);
     session.pump(&mut a, Duration::from_millis(300), |_, _| false);
     session.stop.store(true, Ordering::SeqCst);
@@ -1056,9 +1273,11 @@ fn a_restreamed_adoptions_viewer_leaving_ends_the_session() {
 /// Hand the runtime to a play session whose stream differs from it (amendment 59).
 fn adopt_restreamed(session: &mut Session, stream: crate::session::StreamParams) -> usize {
     let at = session.log.len();
+    session.active_id = format!("{}-adopted-{at}", session.id);
     session
         .adopt
         .send(AdoptRequest {
+            session_id: session.active_id.clone(),
             kind: Some(SessionKind::Play),
             container: Some(app("-applaunch 730")),
             idle_timeout: Duration::from_secs(60),
@@ -1419,13 +1638,10 @@ fn the_old_viewers_late_answer_after_a_rebuild_is_stale() {
     assert!(await_restreamed(&mut session, &mut b, at).is_some());
     assert!(session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p)));
     let offers = session.offers;
-    session
-        .to_host
-        .send(SignalMsg::Answer {
-            sdp: old_answer,
-            pc: Some(crate::session::signaling::PcId::Video),
-        })
-        .unwrap();
+    session.send_signal(SignalMsg::Answer {
+        sdp: old_answer,
+        pc: Some(crate::session::signaling::PcId::Video),
+    });
     session.pump(&mut b, Duration::from_secs(2), |_, _| false);
     assert_eq!(session.offers, offers, "the stale answer cost a transport");
     assert!(
@@ -1462,6 +1678,7 @@ fn adopt_onto(
     session
         .adopt
         .send(AdoptRequest {
+            session_id: session.active_id.clone(),
             kind: Some(SessionKind::Play),
             container: Some(app("-applaunch 730")),
             idle_timeout: Duration::from_secs(60),
@@ -1767,6 +1984,7 @@ fn a_grant_built_runtime_keeps_its_pyrowave_feed_through_a_standard_codec_rebuil
     session
         .adopt
         .send(AdoptRequest {
+            session_id: session.active_id.clone(),
             kind: Some(SessionKind::Play),
             container: Some(app("-applaunch 730")),
             idle_timeout: Duration::from_secs(60),
@@ -1808,6 +2026,7 @@ fn runner_waits_for_manager_authorization_before_launching_helper() {
         session
             .adopt
             .send(AdoptRequest {
+                session_id: session.active_id.clone(),
                 kind: Some(SessionKind::Play),
                 container: Some(app("-applaunch 730")),
                 idle_timeout: Duration::from_secs(60),
