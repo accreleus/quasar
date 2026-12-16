@@ -520,11 +520,57 @@ fn encoder_abr_writable(encoder: &gst::Element, choice: EncoderChoice) -> bool {
     }
 }
 
+/// #1805: NVENC VBV-update rule when `QUASAR_NVENC_SOFT_RETARGET` is on.
+///
+/// In GStreamer 1.28.8 nvcodec (`gstnv{h264,h265,av1}encoder.cpp`), writing
+/// `vbv-buffer-size` sets `rc_param_updated` (`RECONFIGURE_FULL`: drain + new session +
+/// IDR), whereas writing `bitrate` alone takes `RECONFIGURE_BITRATE`
+/// (`NvEncReconfigureEncoder`, no IDR).
+///
+/// Leave `current_vbv` untouched while it stays in `[target_cpb, 2 * target_cpb]`:
+/// - `current_vbv >= target_cpb`: never below one frame at the new rate (prevents VBV
+///   starvation on ramp-up and `NV_ENC_ERR_INVALID_PARAM`).
+/// - `current_vbv <= 2 * target_cpb`: worst-case step-down burst is capped at 2 frames
+///   (33.3 ms at 60 fps, 16.7 ms at 120 fps).
+///
+/// Outside that band (or when `current_vbv == 0`), re-center at `1.4 * target_cpb`
+/// (`target_cpb * 7 / 5`, geometric midpoint of `[1, 2]`), leaving +40% upward and −30%
+/// downward headroom so no single ABR wobble chatters VBV.
+fn nvenc_vbv_for_retarget(current_vbv: u32, target_cpb: u32) -> Option<u32> {
+    let target = target_cpb.max(1);
+    let cur = u64::from(current_vbv);
+    let tgt = u64::from(target);
+    if cur >= tgt && cur <= tgt * 2 {
+        return None;
+    }
+    let recentered = (tgt * 7 / 5).max(tgt).min(u64::from(u32::MAX)) as u32;
+    Some(recentered)
+}
+
 /// Apply a retarget: the new CBR `kbps` plus the single-frame VBV/CPB cap
 /// (`cpb = kbps / fps`, SO-02), in the encoder's native unit. Every write is
 /// writability-guarded so a read-only property never panics. The rate-control mode is
 /// never touched — CBR stays CBR.
 fn write_encoder_bitrate(encoder: &gst::Element, choice: EncoderChoice, kbps: u32, fps: u32) {
+    write_encoder_bitrate_with(
+        encoder,
+        choice,
+        kbps,
+        fps,
+        crate::session::settings::nvenc_soft_retarget(),
+    );
+}
+
+/// Pure-knob core of [`write_encoder_bitrate`]: `nvenc_soft_retarget` selects whether
+/// NVENC keeps `vbv-buffer-size` untouched within `[cpb, 2 * cpb]` (`QUASAR_NVENC_SOFT_RETARGET`,
+/// #1805).
+fn write_encoder_bitrate_with(
+    encoder: &gst::Element,
+    choice: EncoderChoice,
+    kbps: u32,
+    fps: u32,
+    nvenc_soft_retarget: bool,
+) {
     let set_u32 = |name: &str, v: u32| {
         if encoder
             .find_property(name)
@@ -553,7 +599,21 @@ fn write_encoder_bitrate(encoder: &gst::Element, choice: EncoderChoice, kbps: u3
         EncoderChoice::Nvenc => {
             // nvcudah264enc wants property_from_str, matching make_nvenc_encoder.
             set_str("bitrate", &kbps.to_string()); // kbit/s
-            set_str("vbv-buffer-size", &cpb.to_string()); // kbits — one-frame VBV
+            let vbv_write = if nvenc_soft_retarget {
+                let current_vbv = encoder
+                    .find_property("vbv-buffer-size")
+                    .filter(|p| p.flags().contains(glib::ParamFlags::READABLE))
+                    .and_then(|_| encoder.property_value("vbv-buffer-size").get::<u32>().ok());
+                match current_vbv {
+                    Some(cur) => nvenc_vbv_for_retarget(cur, cpb),
+                    None => Some(cpb),
+                }
+            } else {
+                Some(cpb)
+            };
+            if let Some(vbv) = vbv_write {
+                set_str("vbv-buffer-size", &vbv.to_string()); // kbits
+            }
         }
         // No VBV/CPB property to retune.
         EncoderChoice::Vulkan => set_u32("bitrate", kbps),
@@ -4317,5 +4377,205 @@ mod tests {
         write_encoder_speed_bias(&enc, EncoderChoice::Openh264, 2, 4); // inert
         write_encoder_speed_bias(&enc, EncoderChoice::Va, 2, 4); // target-usage absent → guarded
         write_encoder_speed_bias(&enc, EncoderChoice::Nvenc, 2, 4); // preset absent → guarded
+    }
+
+    // ---- #1805: NVENC soft retarget (vbv-buffer-size band) ----
+
+    /// Minimal `gst::Element` stand-in exposing writable+readable `bitrate`, `vbv-buffer-size`
+    /// and `cpb-size` (u32, matching GStreamer 1.28.8 nvcodec/va) and logging every property
+    /// write so tests assert exact property-write counts without a GPU.
+    mod prop_recorder {
+        use std::sync::{LazyLock, Mutex};
+
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        #[derive(Default)]
+        pub(super) struct Inner {
+            bitrate: Mutex<u32>,
+            vbv: Mutex<u32>,
+            cpb: Mutex<u32>,
+            writes: Mutex<Vec<(&'static str, u32)>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Inner {
+            const NAME: &'static str = "QuasarTestPropRecorderEncoder";
+            type Type = Recorder;
+            type ParentType = gst::Element;
+        }
+
+        glib::wrapper! {
+            pub(super) struct Recorder(ObjectSubclass<Inner>)
+                @extends gst::Element, gst::Object;
+        }
+
+        impl ObjectImpl for Inner {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecUInt::builder("bitrate").build(),
+                        glib::ParamSpecUInt::builder("vbv-buffer-size").build(),
+                        glib::ParamSpecUInt::builder("cpb-size").build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                let v: u32 = value.get().unwrap();
+                match pspec.name() {
+                    "bitrate" => {
+                        *self.bitrate.lock().unwrap() = v;
+                        self.writes.lock().unwrap().push(("bitrate", v));
+                    }
+                    "vbv-buffer-size" => {
+                        *self.vbv.lock().unwrap() = v;
+                        self.writes.lock().unwrap().push(("vbv-buffer-size", v));
+                    }
+                    "cpb-size" => {
+                        *self.cpb.lock().unwrap() = v;
+                        self.writes.lock().unwrap().push(("cpb-size", v));
+                    }
+                    other => unreachable!("unexpected property {other}"),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                match pspec.name() {
+                    "bitrate" => (*self.bitrate.lock().unwrap()).to_value(),
+                    "vbv-buffer-size" => (*self.vbv.lock().unwrap()).to_value(),
+                    "cpb-size" => (*self.cpb.lock().unwrap()).to_value(),
+                    other => unreachable!("unexpected property {other}"),
+                }
+            }
+        }
+
+        impl GstObjectImpl for Inner {}
+        impl ElementImpl for Inner {}
+
+        impl Recorder {
+            pub(super) fn new(launch_kbps: u32, launch_vbv: u32) -> Self {
+                let obj: Self = glib::Object::new();
+                obj.set_property("bitrate", launch_kbps);
+                obj.set_property("vbv-buffer-size", launch_vbv);
+                obj.set_property("cpb-size", launch_vbv);
+                obj.clear_writes();
+                obj
+            }
+
+            pub(super) fn clear_writes(&self) {
+                self.imp().writes.lock().unwrap().clear();
+            }
+
+            pub(super) fn writes(&self) -> Vec<(&'static str, u32)> {
+                self.imp().writes.lock().unwrap().clone()
+            }
+
+            pub(super) fn writes_for(&self, name: &str) -> Vec<u32> {
+                self.writes()
+                    .into_iter()
+                    .filter_map(|(k, v)| (k == name).then_some(v))
+                    .collect()
+            }
+        }
+    }
+
+    // #1805: with `QUASAR_NVENC_SOFT_RETARGET` on, NVENC ABR retargets within `[cpb, 2 * cpb]`
+    // write `bitrate` only and never touch `vbv-buffer-size` (so nvcodec takes
+    // `RECONFIGURE_BITRATE` instead of `RECONFIGURE_FULL` + IDR).
+    #[test]
+    fn nvenc_soft_retarget_skips_vbv_within_factor_band() {
+        init();
+        // Launch 20 Mbit/s @ 60 fps → launch 1-frame VBV = 333 kbit.
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+        assert!(encoder_abr_writable(&enc, EncoderChoice::Nvenc));
+
+        // Moves down to >50% of launch and back up stay inside `[cpb, 2 * cpb]`.
+        for kbps in [18_000, 15_000, 10_500, 14_000, 20_000] {
+            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, true);
+        }
+
+        assert_eq!(
+            rec.writes_for("bitrate"),
+            vec![18_000, 15_000, 10_500, 14_000, 20_000],
+            "every retarget still writes bitrate"
+        );
+        assert!(
+            rec.writes_for("vbv-buffer-size").is_empty(),
+            "soft NVENC retargets within 2x must not write vbv-buffer-size, got {:?}",
+            rec.writes_for("vbv-buffer-size")
+        );
+        assert_eq!(enc.property::<u32>("vbv-buffer-size"), 333);
+    }
+
+    // #1805: a step beyond the 2x factor writes `vbv-buffer-size` ONCE (re-centered to
+    // `1.4 * cpb`), stays silent across subsequent wobbles in the new band, and raises VBV
+    // once on ramp-up before `vbv < cpb` so the encoder is never VBV-starved.
+    #[test]
+    fn nvenc_soft_retarget_writes_vbv_once_beyond_factor_and_recovers_without_starvation() {
+        init();
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+
+        // 20 → 5 Mbit/s (4x drop, cpb = 83, 333 > 2 * 83): writes VBV once to 116 (1.4 * 83).
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 5_000, 60, true);
+        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![116]);
+
+        // Repeating 5 Mbit/s and wobbling within [3.5, 7.0] Mbit/s writes VBV zero more times.
+        for kbps in [5_000, 4_000, 6_500, 5_000, 6_250] {
+            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, true);
+        }
+        assert_eq!(
+            rec.writes_for("vbv-buffer-size"),
+            vec![116],
+            "wobbles inside the re-centered band must not write vbv-buffer-size again"
+        );
+
+        // Ramp-up to 7.8 Mbit/s (cpb = 130 > 116): raises VBV once to 182 so VBV >= 1 frame.
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 7_800, 60, true);
+        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![116, 182]);
+
+        // Next step to 9.8 Mbit/s (cpb = 163 <= 182) stays soft.
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 9_800, 60, true);
+        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![116, 182]);
+    }
+
+    // #1805: with `QUASAR_NVENC_SOFT_RETARGET` off (the default), NVENC keeps today's
+    // behaviour — writing both `bitrate` and 1-frame `vbv-buffer-size` on every retarget.
+    #[test]
+    fn nvenc_soft_retarget_off_writes_vbv_on_every_retarget() {
+        init();
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 18_000, 60, false);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 15_000, 60, false);
+
+        assert_eq!(rec.writes_for("bitrate"), vec![18_000, 15_000]);
+        assert_eq!(
+            rec.writes_for("vbv-buffer-size"),
+            vec![cpb_size_kbits(18_000, 60), cpb_size_kbits(15_000, 60)],
+            "default (knob off) keeps writing 1-frame VBV on every retarget"
+        );
+    }
+
+    // #1805: VA is untouched by the NVENC soft-retarget knob (cpb-size is still written).
+    #[test]
+    fn va_retarget_still_writes_cpb_size_regardless_of_nvenc_knob() {
+        init();
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+
+        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 18_000, 60, true);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 15_000, 60, false);
+
+        assert_eq!(rec.writes_for("bitrate"), vec![18_000, 15_000]);
+        assert_eq!(
+            rec.writes_for("cpb-size"),
+            vec![cpb_size_kbits(18_000, 60), cpb_size_kbits(15_000, 60)]
+        );
     }
 }
