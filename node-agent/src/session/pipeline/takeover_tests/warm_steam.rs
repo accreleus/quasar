@@ -1737,6 +1737,8 @@ fn a_grant_built_runtime_keeps_its_pyrowave_feed_through_a_standard_codec_rebuil
         return;
     }
     let _serial = serial();
+    // The CI toolchain image ships no pyrowaveenc; register the in-tree plugin like the webtransport tests do.
+    let _ = gstpyrowave::plugin_register_static();
     let (registry, _wt) = play_assigned_webtransport();
     let runtime = tempfile::tempdir().unwrap();
     std::fs::write(runtime.path().join("quasar-launch-helper"), b"").unwrap();
