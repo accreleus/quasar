@@ -883,6 +883,12 @@ pub(crate) static REBUILD_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static RESTREAM_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Test hook: how long an authorized adoption stands still after `decision.wait` returns
+/// `true` and before adoption bookkeeping runs, so a test can land a WebTransport `hello`
+/// between the manager's publish and the runner's post-wait steps.
+#[cfg(test)]
+pub(crate) static ADOPT_POST_AUTH_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Test hook: a swap's replacement is never taken as shown, as a held game's is not, so a
 /// test can stop the session while the swap waits.
 #[cfg(test)]
@@ -4270,6 +4276,14 @@ pub fn run_blocking(
                             to.fps,
                             to.bitrate_kbps
                         );
+                        // H10 before the manager can publish the adopting session's sender: a
+                        // client served from the publish on must not be reset by this adoption,
+                        // and its departure sees the adopting session's idle policy (D8).
+                        transports
+                            .ownership
+                            .lock()
+                            .set_idle_enabled(!req.idle_timeout.is_zero());
+                        transports.adopted();
                         emit(SessionEvent::Restreamed(Ok(elapsed)));
                         // Wait for the manager's single commit decision (deadline -> relabel ->
                         // publish sender -> authorize) before emitting adopting reports or
@@ -4281,6 +4295,13 @@ pub fn run_blocking(
                         if !authorized {
                             stop.store(true, Ordering::Relaxed);
                             continue 'tick;
+                        }
+                        #[cfg(test)]
+                        {
+                            let pause = ADOPT_POST_AUTH_PAUSE_MS.load(Ordering::Relaxed);
+                            if pause > 0 {
+                                std::thread::sleep(Duration::from_millis(pause));
+                            }
                         }
                     }
                     Err(failure) => {
@@ -4302,6 +4323,7 @@ pub fn run_blocking(
                 );
             }
             active_session_id = req.session_id;
+            transports.session_id.clone_from(&active_session_id);
             kind = req.kind;
             cfg.idle_timeout = req.idle_timeout;
             transports
@@ -4336,7 +4358,9 @@ pub fn run_blocking(
             effective_media_sent = true;
             running_since = Some(now);
             transport_since = Some(now);
-            transports.adopted();
+            if !(restreamed || req.retransport) {
+                transports.adopted();
+            }
             app_boot_started_at = None;
             app_presented_at = None;
             if req.kind == Some(SessionKind::Parked) {

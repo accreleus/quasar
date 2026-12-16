@@ -787,6 +787,11 @@ impl Media {
     }
 
     #[cfg(test)]
+    pub(crate) fn ownership(&self) -> Arc<crate::session::owner::Ownership> {
+        self.ownership.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.lock().client.is_some()
     }

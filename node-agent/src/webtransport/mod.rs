@@ -667,6 +667,11 @@ impl Registry {
         self.lock().get(session_id).and_then(|e| e.media.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn staged_of(&self, session_id: &str) -> Option<Arc<Media>> {
+        self.lock().get(session_id).and_then(|e| e.staged.clone())
+    }
+
     /// An adopted tap's drop, decided under one lock against a racing commit (amendment 106).
     /// Served (the adoption committed): the session ends with its runtime, true. Staged: only
     /// that staging goes, and the session's entry, tokens and end stay its own.
