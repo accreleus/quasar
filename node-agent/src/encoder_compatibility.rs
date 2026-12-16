@@ -5,11 +5,44 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::gpu_vendor::{parse_pci_vendor, GpuVendor};
 use crate::session::Codec;
 
 pub(crate) const CHECK_ID: &str = "nvidia_vulkan_av1_compatibility";
 pub(crate) const SUMMARY: &str = "AV1 is disabled on RTX 5090 with NVIDIA 595.99.02 because Vulkan AV1 produces corrupted video. Quasar negotiates HEVC or H.264 when the profile and client support them.";
 pub(crate) const REMEDIATION: &str = "NVIDIA 610.57.04 has been validated for Vulkan AV1 on RTX 5090; this is not a universal minimum version. Install a compatible driver with the open kernel module required by Blackwell, then recreate the agent to refresh driver libraries and codec discovery. Quasar does not substitute NVENC AV1 because that path has a separate teardown fault.";
+
+pub(crate) const VULKAN_ENCODE_CHECK_ID: &str = "nvidia_vulkan_encode_compatibility";
+
+/// NVIDIA driver 620.70.06 corrupts the heap under every Vulkan video encoder and the
+/// process aborts at encoder teardown (#1783). Exact version only: the lab reproduced
+/// this one build, so no range.
+pub(crate) fn vulkan_encode_blocked(nvidia_driver: &str) -> bool {
+    nvidia_driver.trim() == "620.70.06"
+}
+
+/// Per-GPU Vulkan encode exclusion (#1793, amendment 112): true when this GPU's
+/// vendor and loaded driver match [`vulkan_encode_blocked`].
+pub(crate) fn vulkan_encode_excluded_for_gpu(
+    vendor: GpuVendor,
+    nvidia_driver: Option<&str>,
+) -> bool {
+    match vendor {
+        GpuVendor::Nvidia => nvidia_driver.is_some_and(vulkan_encode_blocked),
+        GpuVendor::Amd | GpuVendor::Intel => false,
+    }
+}
+
+/// The loaded NVIDIA driver under `root`, when an accessible render node has vendor
+/// `0x10de` and [`vulkan_encode_blocked`] excludes that driver.
+pub(crate) fn vulkan_encode_blocked_driver(root: &Path) -> Option<String> {
+    let driver = crate::nvidia_volume::kernel_driver_version(root)?;
+    let excluded = accessible_render_nodes(root).iter().any(|name| {
+        parse_pci_vendor(&read_render_node_attr(root, name, "vendor"))
+            .is_some_and(|v| vulkan_encode_excluded_for_gpu(v, Some(&driver)))
+    });
+    excluded.then_some(driver)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Av1Compatibility {
@@ -23,7 +56,7 @@ fn classify(vendor: &str, device: &str, driver: &str) -> Av1Compatibility {
         let raw = raw.trim();
         u32::from_str_radix(raw.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
     };
-    if pci(vendor) != Some(0x10de) || pci(device) != Some(0x2b85) {
+    if parse_pci_vendor(vendor) != Some(GpuVendor::Nvidia) || pci(device) != Some(0x2b85) {
         return Av1Compatibility::Unknown;
     }
     match driver.trim() {
@@ -31,6 +64,27 @@ fn classify(vendor: &str, device: &str, driver: &str) -> Av1Compatibility {
         "610.57.04" => Av1Compatibility::Validated,
         _ => Av1Compatibility::Unknown,
     }
+}
+
+fn accessible_render_nodes(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root.join("sys/class/drm")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("renderD") && root.join("dev/dri").join(name).exists())
+        .collect()
+}
+
+fn read_render_node_attr(root: &Path, base: &str, file: &str) -> String {
+    std::fs::read_to_string(
+        root.join("sys/class/drm")
+            .join(base)
+            .join("device")
+            .join(file),
+    )
+    .unwrap_or_default()
 }
 
 /// Host-wide: exclude AV1 when any accessible render GPU matches the bad combination;
@@ -42,16 +96,8 @@ pub(crate) fn inspect(root: &Path) -> Av1Compatibility {
     let Some(driver) = crate::nvidia_volume::kernel_driver_version(root) else {
         return Av1Compatibility::Unknown;
     };
-    let Ok(entries) = std::fs::read_dir(root.join("sys/class/drm")) else {
-        return Av1Compatibility::Unknown;
-    };
     let mut result = Av1Compatibility::Unknown;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("renderD") {
-            continue;
-        }
+    for name in accessible_render_nodes(root) {
         match inspect_render_node(root, &name, &driver) {
             Av1Compatibility::KnownCorrupt => return Av1Compatibility::KnownCorrupt,
             Av1Compatibility::Validated => result = Av1Compatibility::Validated,
@@ -73,16 +119,11 @@ fn inspect_render_node(root: &Path, render_node: &str, driver: &str) -> Av1Compa
     if !base.starts_with("renderD") || !root.join("dev/dri").join(base).exists() {
         return Av1Compatibility::Unknown;
     }
-    let read = |file: &str| {
-        std::fs::read_to_string(
-            root.join("sys/class/drm")
-                .join(base)
-                .join("device")
-                .join(file),
-        )
-        .unwrap_or_default()
-    };
-    classify(&read("vendor"), &read("device"), driver)
+    classify(
+        &read_render_node_attr(root, base, "vendor"),
+        &read_render_node_attr(root, base, "device"),
+        driver,
+    )
 }
 
 /// Per-GPU classification (#301 layer 2) of `render_node` (`renderD*` or a full path),

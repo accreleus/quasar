@@ -60,6 +60,20 @@ export function transportFailureDetail(code: string): string {
   return code === "session_ended" ? "The session ended." : "The WebTransport connection failed.";
 }
 
+/**
+ * Epoch ms of the display frame after the one the picture is drawn in (two rAFs after submit):
+ * the counterpart of RVFC's expectedDisplayTime, so WebTransport bench g2g includes
+ * present-to-display (#1791).
+ */
+export function nextDisplayEpochMs(
+  raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
+  timeOrigin: number = performance.timeOrigin,
+): Promise<number> {
+  return new Promise((resolve) => {
+    raf(() => raf((t) => resolve(timeOrigin + t)));
+  });
+}
+
 export interface WebTransportRuntimeDeps {
   createTransport(opts: {
     sessionId: string;
@@ -541,10 +555,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   }
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before
-   *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame.
-   *  The window's present_ms is therefore the presenter's submit, where a WebRTC session's is
-   *  RVFC's expectedDisplayTime: an A/B between the two must say so (#1035). The stats' present
-   *  cadence is not: telemetry stamps it at the display frame (#1328), the marker cannot wait for it. */
+   *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame. */
   function readBench(frame: VideoFrame): void {
     if (!bench) return;
     benchFrame = frame;
@@ -721,6 +732,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           sendInput: (msg) => inputSender?.send(msg),
           emitWindow: (payload) => tracer.emitBenchWindow(payload as unknown as Record<string, unknown>),
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
+          // The canvas is drawn in the next rendering update (first rAF) and on screen by the one after
+          // it: the counterpart of RVFC's expectedDisplayTime, so g2g includes present-to-display (#1791).
+          displayTime: () => nextDisplayEpochMs(),
           extraWindowFields: () => {
             const drops = telemetry.pyroWaveDrops();
             if (!drops) return null;
@@ -798,7 +812,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     recovering = true;
     set({ status: "reconnecting over WebTransport…", channelOpen: false, inputCaptured: false, pointerLocked: false,
       recovery: { phase: "reconnecting", attempt: 0, maxAttempts: 1, message: "Connection lost. Reconnecting…" } });
-    recoveryDeadline = setTimeout(() => fail("stream_lost", true), 60_000);
+    let sessionLive = false;
+    recoveryDeadline = setTimeout(() => fail("stream_lost", !sessionLive, undefined, lostCause ?? "connect_timeout"), 60_000);
     let attempt = 0;
     let connectivityFailed = false;
     let endedAtOnce = 0;
@@ -812,6 +827,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             fail("session_ended");
             return;
           }
+          sessionLive = true;
           if (reconnected && !connectivityFailed) {
             fail("stream_lost", false, undefined, lostCause);
             return;
@@ -862,6 +878,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             }
           }
           if (destroyed || failed) return;
+          sessionLive = false;
           connectivityFailed = true;
           const t = transport;
           transport = null;

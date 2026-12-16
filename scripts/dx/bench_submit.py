@@ -746,6 +746,30 @@ def protocol_sha(root: str) -> str:
     return ""
 
 
+def metrics_manifest_version(root: str, commit: str = "") -> str:
+    """The `version` string from `docs/session-trace/metrics.json`.
+
+    When `commit` is given and differs from HEAD (for example, submitting a run
+    from an earlier commit), read the manifest at that commit so an older run
+    is never stamped with a newer checkout's metric definitions; return "" if
+    that commit predates the manifest or is not in this clone. Otherwise read
+    the working tree's file.
+    """
+    head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    if commit and head and commit != head:
+        raw = _git(root, "show", "%s:docs/session-trace/metrics.json" % commit)
+        if not raw:
+            return ""
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return ""
+    else:
+        doc = read_json(os.path.join(root, "docs", "session-trace", "metrics.json"))
+    v = doc.get("version") if isinstance(doc, dict) else None
+    return str(v) if isinstance(v, str) and v else ""
+
+
 def profile_slug(session: dict) -> str:
     launch = session.get("launch") or []
     fps = session.get("fps")
@@ -869,6 +893,14 @@ def build_payload(rundir: str, root: str, args) -> dict:
     events += phase_marks(samples, marks, args.settle_secs, args.warmup_secs)
 
     tags = derive_tags(session, root)
+    # A run that fell back part-way says so, so `make bench-check` never judges it
+    # against one that stayed on its transport (bench_pairs.py). Tag only:
+    # external_id and conditions do not read it.
+    fb = next((e for e in events if e["type"] == "transport.fallback"), None)
+    if fb:
+        reason = str(fb["payload"].get("reason") or "")
+        plain = re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", reason) and reason.lower() not in ("no", "none", "false", "0")
+        tags["fallback"] = reason if plain else "yes"
     # C11 #4: what actually ran, from caps.negotiated — only fills a tag
     # derive_tags left unset (session.json's own `codec`, when present, is
     # already good; caps.negotiated is the fallback/enhancement for the common
@@ -889,6 +921,11 @@ def build_payload(rundir: str, root: str, args) -> dict:
             tags.setdefault("encoder_negotiated", str(caps["encoder_factory"]))
     tags.update(args.tags)  # explicit --tag always wins over a derived value
     tags["source_dir"] = os.path.basename(os.path.normpath(rundir))
+    commit = run_commit(tags, root, args.commit)
+    if "metrics_manifest" not in tags:
+        mv = metrics_manifest_version(root, commit)
+        if mv:
+            tags["metrics_manifest"] = mv
     external_id = ext_id(args.suite, args.scenario, rundir,
                          args.ext_id_salt, session)
     conditions = build_conditions(rundir, session, marks, tags, root,
@@ -930,7 +967,7 @@ def build_payload(rundir: str, root: str, args) -> dict:
             "summary": final_summary, "artifacts": artifacts, "session": session,
             "external_id": external_id, "conditions": conditions,
             "repo": args.repo,
-            "commit": run_commit(tags, root, args.commit),
+            "commit": commit,
             "session_verdict": session_verdict,
             "session_verdict_evidence": session_verdict_evidence}
 

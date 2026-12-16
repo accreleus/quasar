@@ -123,7 +123,7 @@ export function HostSettings() {
           <div className="split rail-split mt4">
             <div>
               <SafeSettingsPolicy hostId={id} knobs={s.knobs} renderNodeOptions={s.renderNodeOptions} onOwnedKeys={onOwnedKeys} />
-              <IdleApplyPolicy hostId={id} />
+              <IdleApplyPolicy hostId={id} gpus={s.gpus} />
               <KnobPanel title="Runtime defaults" hint="Changes affect new sessions after the host applies them.">
                 {legacy.runtime.map(renderKnob)}
               </KnobPanel>

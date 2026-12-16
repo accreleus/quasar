@@ -129,15 +129,19 @@ enum EncoderReason {
     Env,
     EnvUnrecognized,
     Detected(GpuVendor, DetectSource),
+    /// NVIDIA detected, but its driver is excluded from Vulkan encode (#1783).
+    VulkanDriverExcluded(DetectSource),
     NoGpu,
 }
 
 /// Pure resolution: explicit `QUASAR_ENCODER` wins (unrecognized non-empty values
 /// keep the historical openh264 fallback); empty/unset maps the injected detection
-/// result through `encoder_default_for_vendor`.
+/// result through `encoder_default_for_vendor`, except that an NVIDIA driver excluded
+/// from Vulkan encode defaults to NVENC. An explicit value is never replaced.
 fn resolve_encoder_from(
     raw: &str,
     detected: Option<(GpuVendor, DetectSource)>,
+    nvidia_driver: Option<&str>,
 ) -> (EncoderChoice, EncoderReason) {
     let raw = raw.trim();
     if !raw.is_empty() {
@@ -147,6 +151,14 @@ fn resolve_encoder_from(
         };
     }
     match detected {
+        Some((GpuVendor::Nvidia, source))
+            if nvidia_driver.is_some_and(crate::encoder_compatibility::vulkan_encode_blocked) =>
+        {
+            (
+                EncoderChoice::Nvenc,
+                EncoderReason::VulkanDriverExcluded(source),
+            )
+        }
         Some((vendor, source)) => (
             encoder_default_for_vendor(Some(vendor)),
             EncoderReason::Detected(vendor, source),
@@ -175,7 +187,13 @@ pub(crate) fn resolve_encoder_choice_with(
     } else {
         None
     };
-    let (choice, reason) = resolve_encoder_from(&raw, detected);
+    let nvidia_driver = match detected {
+        Some((GpuVendor::Nvidia, _)) => {
+            crate::nvidia_volume::kernel_driver_version(std::path::Path::new("/"))
+        }
+        _ => None,
+    };
+    let (choice, reason) = resolve_encoder_from(&raw, detected, nvidia_driver.as_deref());
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         if reason == EncoderReason::EnvUnrecognized {
@@ -185,9 +203,19 @@ pub(crate) fn resolve_encoder_choice_with(
                  using openh264"
             );
         }
+        if let EncoderReason::VulkanDriverExcluded(_) = reason {
+            tracing::warn!(
+                token = "encoder-vulkan-driver-excluded",
+                driver = nvidia_driver.as_deref().unwrap_or_default(),
+                "NVIDIA driver excludes Vulkan encode (#1783); the automatic encoder is nvenc"
+            );
+        }
         let (vendor, source) = match reason {
             EncoderReason::Env | EncoderReason::EnvUnrecognized => (None, "env"),
             EncoderReason::Detected(v, s) => (Some(v.as_str()), s.as_str()),
+            EncoderReason::VulkanDriverExcluded(s) => {
+                (Some(GpuVendor::Nvidia.as_str()), s.as_str())
+            }
             EncoderReason::NoGpu => (None, "none"),
         };
         tracing::info!(
@@ -268,6 +296,8 @@ impl RuntimeSettings {
         wt_capacity();
         wt_ref_recovery();
         wt_audio_pacing();
+        webrtc_pacer();
+        nvenc_soft_retarget();
         Self::baseline_with(&|k| std::env::var(k).ok())
     }
 
@@ -617,6 +647,36 @@ pub fn wt_ref_recovery() -> bool {
     })
 }
 
+/// `QUASAR_HOTLOAD_CROSS_TRANSPORT` (#1214, `docs/configuration.md`): `1`, `true` or `on`
+/// advertises `adopt_restream_transport_v1` and enables cross-transport Hot Loading adoption;
+/// anything else is off, and anything but `0`, `false`, `off` or empty warns.
+pub fn parse_hotload_cross_transport(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        None | Some("" | "0" | "false" | "off") => false,
+        Some(other) => {
+            tracing::warn!(
+                token = "hotload-cross-transport-unrecognised",
+                "QUASAR_HOTLOAD_CROSS_TRANSPORT={other:?} is not 1|true|on|0|false|off; \
+                 cross-transport Hot Loading stays off"
+            );
+            false
+        }
+    }
+}
+
+/// The agent's `QUASAR_HOTLOAD_CROSS_TRANSPORT`, read once for the life of the process.
+pub fn hotload_cross_transport() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hotload_cross_transport(
+            std::env::var("QUASAR_HOTLOAD_CROSS_TRANSPORT")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// `QUASAR_WT_AUDIO_PACING` (#1321, #1694, `docs/configuration.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WtAudioPacing {
@@ -660,6 +720,150 @@ pub fn wt_audio_pacing() -> WtAudioPacing {
     static ON: std::sync::OnceLock<WtAudioPacing> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         parse_wt_audio_pacing(std::env::var("QUASAR_WT_AUDIO_PACING").ok().as_deref())
+    })
+}
+
+/// `QUASAR_WEBRTC_PACER` (#1755, `docs/configuration.md`): element properties for
+/// `rtpgccbwe`'s leaky-bucket pacer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WebRtcPacer {
+    pub pacing_factor: f64,
+    pub max_carry_ticks: i32,
+    pub max_queue_ms: u32,
+    pub rtx_lead: bool,
+}
+
+impl Default for WebRtcPacer {
+    fn default() -> Self {
+        Self {
+            pacing_factor: 1.25,
+            max_carry_ticks: 1,
+            max_queue_ms: 30,
+            rtx_lead: true,
+        }
+    }
+}
+
+impl WebRtcPacer {
+    /// Unpatched gst-plugins-rs `rtpgccbwe` (0.6.6 behaviour): 1.0x pacing, unbounded
+    /// carry-over credit, 30 ms leak ceiling, single FIFO (no RTX lead).
+    pub const UPSTREAM: Self = Self {
+        pacing_factor: 1.0,
+        max_carry_ticks: -1,
+        max_queue_ms: 30,
+        rtx_lead: false,
+    };
+}
+
+/// Unset or empty -> defaults (`1.25 / 1 / 30 / true`); `upstream` -> 0.6.6 behaviour
+/// (`1.0 / -1 / 30 / false`); `k=v,...` overrides individual properties
+/// (`pacing-factor`, `max-carry-ticks`, `max-queue-ms`, `rtx-lead`), optionally after a
+/// preset name (`default` or `upstream`). Unrecognised entries warn and are ignored.
+pub fn parse_webrtc_pacer(raw: Option<&str>) -> WebRtcPacer {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return WebRtcPacer::default();
+    };
+    let mut cfg = WebRtcPacer::default();
+    let warn = |detail: String| {
+        tracing::warn!(
+            token = "webrtc-pacer-unrecognised",
+            "QUASAR_WEBRTC_PACER: {detail}"
+        );
+    };
+    for (idx, part) in s.split(',').enumerate() {
+        let token = part.trim();
+        if token.is_empty() {
+            warn(format!("{s:?} contains an empty item; ignoring it"));
+            continue;
+        }
+        match token {
+            "default" | "upstream" if idx == 0 => {
+                cfg = if token == "upstream" {
+                    WebRtcPacer::UPSTREAM
+                } else {
+                    WebRtcPacer::default()
+                };
+            }
+            "default" | "upstream" => warn(format!(
+                "preset {token:?} must appear first; ignoring it to keep earlier overrides"
+            )),
+            _ => match token.split_once('=') {
+                Some((k, v)) => {
+                    let (k, v) = (k.trim(), v.trim());
+                    match k {
+                        "pacing-factor" | "pacing_factor" => match v.parse::<f64>() {
+                            Ok(f) if f.is_finite() && (0.5..=10.0).contains(&f) => {
+                                cfg.pacing_factor = f;
+                            }
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected 0.5..=10.0); keeping {}",
+                                cfg.pacing_factor
+                            )),
+                        },
+                        "max-carry-ticks" | "max_carry_ticks" => match v.parse::<i32>() {
+                            Ok(n) if n >= -1 => cfg.max_carry_ticks = n,
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected >= -1); keeping {}",
+                                cfg.max_carry_ticks
+                            )),
+                        },
+                        "max-queue-ms" | "max_queue_ms" => match v.parse::<u32>() {
+                            Ok(ms) if ms <= 10_000 => cfg.max_queue_ms = ms,
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected 0..=10000); keeping {}",
+                                cfg.max_queue_ms
+                            )),
+                        },
+                        "rtx-lead" | "rtx_lead" => match v {
+                            "1" | "true" | "on" => cfg.rtx_lead = true,
+                            "0" | "false" | "off" => cfg.rtx_lead = false,
+                            _ => warn(format!(
+                                "invalid {k}={v:?} (expected true|false|1|0|on|off); keeping {}",
+                                cfg.rtx_lead
+                            )),
+                        },
+                        _ => warn(format!("unknown key {k:?}; ignoring it")),
+                    }
+                }
+                None => warn(format!(
+                    "unrecognised token {token:?} (expected default|upstream|k=v); ignoring it"
+                )),
+            },
+        }
+    }
+    cfg
+}
+
+/// The agent's `QUASAR_WEBRTC_PACER`, read once for the life of the process.
+pub fn webrtc_pacer() -> WebRtcPacer {
+    static PACER: std::sync::OnceLock<WebRtcPacer> = std::sync::OnceLock::new();
+    *PACER.get_or_init(|| parse_webrtc_pacer(std::env::var("QUASAR_WEBRTC_PACER").ok().as_deref()))
+}
+
+/// `QUASAR_NVENC_SOFT_RETARGET` (#1805, `docs/configuration.md`): `1`, `true` or `on` keeps
+/// NVENC's `vbv-buffer-size` untouched while it stays within `[cpb, 2 * cpb]` so small ABR
+/// moves take `NvEncReconfigureEncoder` without restarting the session; anything else keeps
+/// today's write on every retarget, and anything but `0`, `false`, `off` or empty warns.
+pub fn parse_nvenc_soft_retarget(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "on") => true,
+        None | Some("" | "0" | "false" | "off") => false,
+        Some(other) => {
+            tracing::warn!(
+                token = "nvenc-soft-retarget-unrecognised",
+                "QUASAR_NVENC_SOFT_RETARGET={other:?} is not 1|true|on|0|false|off; \
+                 NVENC soft retarget stays off"
+            );
+            false
+        }
+    }
+}
+
+/// The agent's `QUASAR_NVENC_SOFT_RETARGET`, read once for the life of the process.
+pub fn nvenc_soft_retarget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_nvenc_soft_retarget(std::env::var("QUASAR_NVENC_SOFT_RETARGET").ok().as_deref())
     })
 }
 
@@ -744,6 +948,24 @@ mod tests {
     }
 
     #[test]
+    fn hotload_cross_transport_knob_is_off_unless_turned_on() {
+        for (raw, want) in [
+            (None, false),
+            (Some(""), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("yes"), false),
+            (Some("ON"), false),
+            (Some(" on "), true),
+            (Some("1"), true),
+            (Some("true"), true),
+        ] {
+            assert_eq!(parse_hotload_cross_transport(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn audio_pacing_knob_is_on_unless_turned_off() {
         use WtAudioPacing::{Keyed, Off, On};
         for (raw, want) in [
@@ -764,6 +986,115 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_soft_retarget_knob_is_off_unless_turned_on() {
+        for (raw, want) in [
+            (None, false),
+            (Some(""), false),
+            (Some("off"), false),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("yes"), false),
+            (Some("ON"), false),
+            (Some(" on "), true),
+            (Some("1"), true),
+            (Some("true"), true),
+        ] {
+            assert_eq!(parse_nvenc_soft_retarget(raw), want, "{raw:?}");
+        }
+        let lines = crate::test_log::logged(|| {
+            assert!(!parse_nvenc_soft_retarget(Some("bogus")));
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("nvenc-soft-retarget-unrecognised")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn webrtc_pacer_knob_parses_presets_and_overrides() {
+        let def = WebRtcPacer::default();
+        let lines = crate::test_log::logged(|| {
+            for raw in [None, Some(""), Some("  "), Some("default")] {
+                assert_eq!(parse_webrtc_pacer(raw), def, "{raw:?}");
+            }
+            assert_eq!(
+                parse_webrtc_pacer(Some(" upstream ")),
+                WebRtcPacer::UPSTREAM
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("max-queue-ms=10")),
+                WebRtcPacer {
+                    max_queue_ms: 10,
+                    ..def
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("max-carry-ticks=4")),
+                WebRtcPacer {
+                    max_carry_ticks: 4,
+                    ..def
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some(
+                    "pacing-factor=1.5, max-carry-ticks=0, max-queue-ms=15, rtx-lead=false"
+                )),
+                WebRtcPacer {
+                    pacing_factor: 1.5,
+                    max_carry_ticks: 0,
+                    max_queue_ms: 15,
+                    rtx_lead: false,
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("upstream,max-queue-ms=10")),
+                WebRtcPacer {
+                    max_queue_ms: 10,
+                    ..WebRtcPacer::UPSTREAM
+                }
+            );
+        });
+        assert!(lines.is_empty(), "valid values should not warn: {lines:?}");
+
+        let warn_lines = crate::test_log::logged(|| {
+            assert_eq!(
+                parse_webrtc_pacer(Some("bogus,pacing-factor=0,max-carry-ticks=-2,max-queue-ms=99999,rtx-lead=maybe,unknown=1")),
+                def
+            );
+        });
+        assert!(
+            warn_lines
+                .iter()
+                .all(|l| l.contains("webrtc-pacer-unrecognised"))
+                && warn_lines.len() == 6,
+            "{warn_lines:?}"
+        );
+
+        let late_preset_lines = crate::test_log::logged(|| {
+            assert_eq!(
+                parse_webrtc_pacer(Some("max-queue-ms=10,upstream")),
+                WebRtcPacer {
+                    max_queue_ms: 10,
+                    ..def
+                }
+            );
+            assert_eq!(
+                parse_webrtc_pacer(Some("upstream,default")),
+                WebRtcPacer::UPSTREAM
+            );
+        });
+        assert!(
+            late_preset_lines
+                .iter()
+                .all(|l| l.contains("webrtc-pacer-unrecognised"))
+                && late_preset_lines.len() == 2,
+            "{late_preset_lines:?}"
+        );
+    }
+
+    #[test]
     fn resolve_explicit_env_wins_over_detection() {
         let detected = Some((GpuVendor::Nvidia, DetectSource::NvidiaDev));
         for (raw, want) in [
@@ -775,7 +1106,7 @@ mod tests {
             ("openh264", EncoderChoice::Openh264),
         ] {
             assert_eq!(
-                resolve_encoder_from(raw, detected),
+                resolve_encoder_from(raw, detected, None),
                 (want, EncoderReason::Env),
                 "raw={raw}"
             );
@@ -785,12 +1116,12 @@ mod tests {
     #[test]
     fn resolve_unrecognized_env_keeps_openh264_fallback() {
         assert_eq!(
-            resolve_encoder_from("quicksync", None),
+            resolve_encoder_from("quicksync", None, None),
             (EncoderChoice::Openh264, EncoderReason::EnvUnrecognized)
         );
         // Detection must not override an explicit (if bogus) value.
         assert_eq!(
-            resolve_encoder_from("bogus", Some((GpuVendor::Amd, DetectSource::DriScan))),
+            resolve_encoder_from("bogus", Some((GpuVendor::Amd, DetectSource::DriScan)), None),
             (EncoderChoice::Openh264, EncoderReason::EnvUnrecognized)
         );
     }
@@ -799,7 +1130,11 @@ mod tests {
     fn resolve_empty_env_maps_detected_vendor() {
         for raw in ["", "  "] {
             assert_eq!(
-                resolve_encoder_from(raw, Some((GpuVendor::Nvidia, DetectSource::NvidiaDev))),
+                resolve_encoder_from(
+                    raw,
+                    Some((GpuVendor::Nvidia, DetectSource::NvidiaDev)),
+                    None
+                ),
                 (
                     EncoderChoice::Vulkan,
                     EncoderReason::Detected(GpuVendor::Nvidia, DetectSource::NvidiaDev)
@@ -807,16 +1142,53 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_encoder_from("", Some((GpuVendor::Amd, DetectSource::DriScan))).0,
+            resolve_encoder_from("", Some((GpuVendor::Amd, DetectSource::DriScan)), None).0,
             AMD_AUTO_DEFAULT
         );
         assert_eq!(
-            resolve_encoder_from("", Some((GpuVendor::Intel, DetectSource::RenderNode))).0,
+            resolve_encoder_from("", Some((GpuVendor::Intel, DetectSource::RenderNode)), None).0,
             EncoderChoice::Va
         );
         assert_eq!(
-            resolve_encoder_from("", None),
+            resolve_encoder_from("", None, None),
             (EncoderChoice::Openh264, EncoderReason::NoGpu)
+        );
+    }
+
+    /// #1783: the automatic default on NVIDIA 620.70.06 is NVENC; every other driver
+    /// keeps Vulkan, and an explicit vulkan setting is never replaced (the probe refuses it).
+    #[test]
+    fn excluded_nvidia_driver_defaults_to_nvenc_and_keeps_explicit_vulkan() {
+        let nvidia = Some((GpuVendor::Nvidia, DetectSource::NvidiaDev));
+        assert_eq!(
+            resolve_encoder_from("", nvidia, Some("620.70.06\n")),
+            (
+                EncoderChoice::Nvenc,
+                EncoderReason::VulkanDriverExcluded(DetectSource::NvidiaDev)
+            )
+        );
+        for driver in [Some("615.78.08"), Some("620.70.07"), Some("620.70"), None] {
+            assert_eq!(
+                resolve_encoder_from("", nvidia, driver).0,
+                EncoderChoice::Vulkan,
+                "{driver:?}"
+            );
+        }
+        for raw in ["vulkan", "VULKAN"] {
+            assert_eq!(
+                resolve_encoder_from(raw, nvidia, Some("620.70.06")),
+                (EncoderChoice::Vulkan, EncoderReason::Env)
+            );
+        }
+        // An AMD host whose container also sees the NVIDIA module keeps its own default.
+        assert_eq!(
+            resolve_encoder_from(
+                "",
+                Some((GpuVendor::Amd, DetectSource::DriScan)),
+                Some("620.70.06")
+            )
+            .0,
+            AMD_AUTO_DEFAULT
         );
     }
 

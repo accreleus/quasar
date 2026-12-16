@@ -85,11 +85,15 @@ pub use abr_glue::{trigger, EncodeResolutionLever, ResolutionLever};
 mod ice_interfaces;
 mod webrtc;
 use ice_interfaces::restrict_ice_gathering;
+#[cfg(test)]
+pub(crate) use webrtc::read_video_stats;
 pub(crate) use webrtc::restart_ice;
 pub(crate) use webrtc::{
-    answer_from, apply_remote_description, build_answerer_pipeline, dtls_started, has_offered,
-    ice_ufrag, names_a_peer, remote_description_failure_reason, AnswerFrom,
-    RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx, SrdOkTx,
+    accepts_video, answer_from, apply_remote_description, build_answerer_pipeline,
+    committed_refuses_video, configured_rtcp_interval, dtls_started, has_offered, ice_ufrag,
+    names_a_peer, promise_still_in_flight, read_video_stats_checked,
+    remote_description_failure_reason, AnswerFrom, OnConfirmed, RemoteDescriptionApplied,
+    RemoteDescriptionFailure, SrdFailTx, SrdOkTx, VideoStatsRead,
 };
 use webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,
@@ -99,7 +103,7 @@ pub(crate) mod pyrowave_branch;
 mod transport;
 pub use transport::{EncodedSession, Transport};
 mod webrtc_transport;
-pub use webrtc_transport::{VideoTransport, WebRtcSlot};
+pub use webrtc_transport::{AudioTransport, VideoTransport, WebRtcSlot};
 
 /// Outbound signaling messages produced by GStreamer callback threads, drained
 /// by whatever transport is driving this session (WS server / control relay).
@@ -528,7 +532,7 @@ pub fn build_session_pipeline(
     // Wire the video callbacks before any state change, or negotiation-needed is missed.
     connect_ice_candidate(&webrtc, out_tx.clone(), PcId::Video);
     // Demo path: no virtual devices and no trace_tx (no control-plane WS to relay to).
-    connect_state_logging(&webrtc, None, None, None, String::new());
+    connect_state_logging(&webrtc, None, None, None, None, String::new());
     connect_negotiation_needed(&webrtc, out_tx, PcId::Video, String::new());
 
     // webrtcbin must be at least READY before create-data-channel (it is "closed" in
@@ -711,6 +715,7 @@ pub fn build_encode_pipeline<T: Transport>(
     trace_tx: TraceTx,
     session_id: String,
     encoder_factory: &str,
+    ownership: Arc<crate::session::owner::Ownership>,
 ) -> Result<EncodePipeline<T>> {
     // `cfg.encoder` is already the effective encoder (the runner ran
     // `resolve_effective_encoder` first), so every arm below keys on it, and
@@ -842,18 +847,18 @@ pub fn build_encode_pipeline<T: Transport>(
     let resolution_lever = resolution_lever_with_echo(scale, encoder.clone(), &session_metrics);
     // A PyroWave grant takes the raw frames, at the launch stream size, off the queue ahead
     // of the scale stage, by a probe: the encode graph is the same with or without it.
-    let pyrowave_feed = (cfg.webtransport && cfg.pyrowave.is_some())
-        .then_some(())
-        .and_then(|()| {
-            pyrowave_branch::feed_at(queue.static_pad("src")?, &raw_caps)
-                .map_err(|e| {
-                    tracing::warn!(
-                        token = "pyrowave-feed-unavailable",
-                        "no PyroWave for this session on this encode path: {e:#}"
-                    )
-                })
-                .ok()
-        });
+    // A grant rides only a WebTransport assign; an adoption's rebuild keeps it without the
+    // sender, which the adoption attaches after (amendment 106 (d)).
+    let pyrowave_feed = cfg.pyrowave.is_some().then_some(()).and_then(|()| {
+        pyrowave_branch::feed_at(queue.static_pad("src")?, &raw_caps)
+            .map_err(|e| {
+                tracing::warn!(
+                    token = "pyrowave-feed-unavailable",
+                    "no PyroWave for this session on this encode path: {e:#}"
+                )
+            })
+            .ok()
+    });
     let transport = T::attach(EncodedSession {
         cfg: cfg.clone(),
         pipeline: pipeline.clone(),
@@ -868,6 +873,7 @@ pub fn build_encode_pipeline<T: Transport>(
         session_id,
         observe: !diag_no_obs,
         pyrowave_feed,
+        ownership,
     })?;
 
     Ok(EncodePipeline {

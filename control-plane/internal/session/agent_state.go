@@ -74,8 +74,10 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		c.adopterProven(m.SessionID)
 		n, err := c.store.clearQualifiedHomeHolds(ctx, hostID, m.SessionID, c.adopterStopMarked(m.SessionID))
 		if err != nil {
+			c.recordUnappliedProof(hostID, m.SessionID)
 			c.log.Error("apply home cleanup proof failed", "err", err)
 		} else {
+			c.clearUnappliedProof(hostID, m.SessionID)
 			c.dropAdopterStop(m.SessionID)
 		}
 		cleared = n
@@ -123,7 +125,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		errMsg = m.Error
 	}
 
-	sess, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))
+	sess, probeAdopted, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))
 	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Warn("agent reported illegal transition", "session_id", m.SessionID, "to", to, "err", err)
 		return
@@ -131,6 +133,9 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	if err != nil {
 		c.log.Error("apply agent state failed", "session_id", m.SessionID, "to", to, "err", err)
 		return
+	}
+	if probeAdopted != "" {
+		c.sendAdoptedRuntimeStop(hostID, probeAdopted, m.HomeCleanupQualified)
 	}
 	c.log.Info("session state", "session_id", sess.ID, "state", sess.State)
 	if len(m.LaunchProgress) != 0 && sess.State == StateRunning && deref(sess.StateDetail) == appDetailBooting {
@@ -173,6 +178,32 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 
 	if sess.State.IsTerminal() {
 		c.afterTerminal(sess, "agent")
+	}
+}
+
+// sendAdoptedRuntimeStop sends one session_stop for an ended adopted runtime on
+// the current cleanup-capable agent epoch, strictly after transitionFromHost
+// commits. A declined (retired) id answers with its cleanup proof so
+// adopt_session_id clears; an adopted id is a no-op (agent-api.md:1297-1300).
+// Runs inside Registry.withCurrent, so it reads capability without re-entering
+// withCurrent; register's fallback scan covers a lost send.
+func (c *Coordinator) sendAdoptedRuntimeStop(hostID, runtimeID string, msgQualified bool) {
+	capable := msgQualified
+	if provider, ok := c.dispatcher.(interface {
+		CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
+	}); ok {
+		epoch, connected := provider.CurrentHomeCommandEpoch(hostID)
+		if !connected || epoch == nil || !epoch.SupportsHomeCleanup() {
+			return
+		}
+		capable = true
+	}
+	if !capable {
+		return
+	}
+	cmd := agentws.SessionStopCmd{Type: "session_stop", ID: newCmdID(), SessionID: runtimeID, Reason: "error"}
+	if err := c.dispatcher.Send(hostID, cmd); err != nil {
+		c.log.Warn("adopted runtime stop dispatch failed", "host_id", hostID, "session_id", runtimeID, "err", err)
 	}
 }
 

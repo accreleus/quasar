@@ -236,6 +236,96 @@ fn candidate_from_line(line: &str) -> Option<Candidate> {
     })
 }
 
+/// Local and remote `address:port` endpoints of a peer connection's selected ICE
+/// candidate pair, read from a `webrtcbin` `get-stats` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedPair {
+    pub local: String,
+    pub remote: String,
+}
+
+fn format_endpoint(address: &str, port: Option<u32>) -> String {
+    match port {
+        Some(p) if address.contains(':') => format!("[{address}]:{p}"),
+        Some(p) => format!("{address}:{p}"),
+        None => address.to_string(),
+    }
+}
+
+fn candidate_port(stat: &gstreamer::StructureRef) -> Option<u32> {
+    stat.get::<u32>("port").ok().or_else(|| {
+        stat.get::<i32>("port")
+            .ok()
+            .and_then(|p| u32::try_from(p).ok())
+    })
+}
+
+/// Read the selected candidate pair's local and remote `address:port` from a webrtcbin
+/// `get-stats` reply. Prefers the pair named by `transport.selected-candidate-pair-id`
+/// when present, else the first `candidate-pair` entry (webrtcbin emits only selected
+/// pairs).
+pub fn selected_pair(reply: &gstreamer::StructureRef) -> Option<SelectedPair> {
+    let mut locals = std::collections::HashMap::new();
+    let mut remotes = std::collections::HashMap::new();
+    let mut pairs = std::collections::HashMap::new();
+    let mut first_pair_id: Option<String> = None;
+    let mut transport_selected_id: Option<String> = None;
+
+    for (id, value) in reply.iter() {
+        let Ok(stat) = value.get::<gstreamer::Structure>() else {
+            continue;
+        };
+        let kind = stat
+            .value("type")
+            .ok()
+            .and_then(|v| v.serialize().ok())
+            .map(|s| s.to_string());
+        match kind.as_deref() {
+            Some("local-candidate") => {
+                if let Ok(address) = stat.get::<String>("address") {
+                    locals.insert(
+                        id.to_string(),
+                        format_endpoint(&address, candidate_port(&stat)),
+                    );
+                }
+            }
+            Some("remote-candidate") => {
+                if let Ok(address) = stat.get::<String>("address") {
+                    remotes.insert(
+                        id.to_string(),
+                        format_endpoint(&address, candidate_port(&stat)),
+                    );
+                }
+            }
+            Some("candidate-pair") => {
+                let local_id = stat.get::<String>("local-candidate-id").ok();
+                let remote_id = stat.get::<String>("remote-candidate-id").ok();
+                if let (Some(l), Some(r)) = (local_id, remote_id) {
+                    if first_pair_id.is_none() {
+                        first_pair_id = Some(id.to_string());
+                    }
+                    pairs.insert(id.to_string(), (l, r));
+                }
+            }
+            Some("transport") => {
+                if transport_selected_id.is_none() {
+                    transport_selected_id = stat.get::<String>("selected-candidate-pair-id").ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pair_id = transport_selected_id
+        .filter(|id| pairs.contains_key(id))
+        .or(first_pair_id)?;
+    let (local_id, remote_id) = pairs.get(&pair_id)?;
+    Some(SelectedPair {
+        local: locals.get(local_id)?.clone(),
+        remote: remotes.get(remote_id)?.clone(),
+    })
+}
+
 /// Read a webrtcbin `get-stats` reply into the remote side of its ICE.
 pub fn ice_stats(reply: &gstreamer::StructureRef) -> IceStats {
     let mut remote = std::collections::HashMap::new();
@@ -532,6 +622,76 @@ mod tests {
         assert_eq!(
             stats.remote,
             vec![c("192.0.2.10", "host"), c("198.51.100.7", "prflx")]
+        );
+    }
+
+    #[test]
+    fn selected_pair_reads_local_and_remote_address_and_port() {
+        use gstreamer_webrtc::WebRTCStatsType as T;
+        gstreamer::init().unwrap();
+        let reply = gstreamer::Structure::builder("application/x-webrtc-stats")
+            .field(
+                "transport-stats_0",
+                gstreamer::Structure::builder("transport")
+                    .field("type", T::Transport)
+                    .field("selected-candidate-pair-id", "ice-candidate-pair_selected")
+                    .build(),
+            )
+            .field(
+                "ice-candidate-pair_other",
+                gstreamer::Structure::builder("candidate-pair")
+                    .field("type", T::CandidatePair)
+                    .field("local-candidate-id", "ice-candidate-local_a")
+                    .field("remote-candidate-id", "ice-candidate-remote_a")
+                    .build(),
+            )
+            .field(
+                "ice-candidate-pair_selected",
+                gstreamer::Structure::builder("candidate-pair")
+                    .field("type", T::CandidatePair)
+                    .field("local-candidate-id", "ice-candidate-local_b")
+                    .field("remote-candidate-id", "ice-candidate-remote_b")
+                    .build(),
+            )
+            .field(
+                "ice-candidate-local_a",
+                gstreamer::Structure::builder("local-candidate")
+                    .field("type", T::LocalCandidate)
+                    .field("address", "192.0.2.1")
+                    .field("port", 40000u32)
+                    .build(),
+            )
+            .field(
+                "ice-candidate-local_b",
+                gstreamer::Structure::builder("local-candidate")
+                    .field("type", T::LocalCandidate)
+                    .field("address", "192.0.2.10")
+                    .field("port", 51234u32)
+                    .build(),
+            )
+            .field(
+                "ice-candidate-remote_a",
+                gstreamer::Structure::builder("remote-candidate")
+                    .field("type", T::RemoteCandidate)
+                    .field("address", "198.51.100.1")
+                    .field("port", 41000u32)
+                    .build(),
+            )
+            .field(
+                "ice-candidate-remote_b",
+                gstreamer::Structure::builder("remote-candidate")
+                    .field("type", T::RemoteCandidate)
+                    .field("address", "2001:db8::7")
+                    .field("port", 62345u32)
+                    .build(),
+            )
+            .build();
+        assert_eq!(
+            selected_pair(&reply),
+            Some(SelectedPair {
+                local: "192.0.2.10:51234".into(),
+                remote: "[2001:db8::7]:62345".into(),
+            })
         );
     }
 

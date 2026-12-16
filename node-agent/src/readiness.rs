@@ -557,6 +557,7 @@ fn probe_all(env: &ProbeEnv) -> Vec<ReadinessCheck> {
         },
         check_encoder_codecs(env, distro),
         check_vulkan_av1_compatibility(env),
+        check_vulkan_encode_driver(env),
         check_xid_visibility(env),
         // Applies to every host, GPU or not — not part of the sanity family.
         check_media_reachability(env, distro),
@@ -587,6 +588,31 @@ fn check_vulkan_av1_compatibility(env: &ProbeEnv) -> ReadinessCheck {
             "RTX 5090 with NVIDIA 610.57.04: Vulkan AV1 was validated on this GPU/driver combination. Codec availability still depends on the configured encoder and installed elements.".into()),
         Av1Compatibility::Unknown => skip(compatibility::CHECK_ID,
             "No recorded Vulkan AV1 compatibility result for this GPU/driver combination; this is not a visual-quality certification"),
+    }
+}
+
+fn check_vulkan_encode_driver(env: &ProbeEnv) -> ReadinessCheck {
+    use crate::encoder_compatibility::{
+        vulkan_encode_blocked_driver, VULKAN_ENCODE_CHECK_ID as ID,
+    };
+    match vulkan_encode_blocked_driver(&env.root) {
+        Some(driver) => warn_check(
+            ID,
+            format!(
+                "Vulkan encode is disabled on NVIDIA driver {driver}: every Vulkan video encoder \
+                 corrupts memory and aborts at teardown on it (#1783). The automatic encoder on \
+                 this driver is NVENC; a host explicitly set to vulkan fails its media probe."
+            ),
+            "Leave QUASAR_ENCODER unset, use the console's Automatic choice (on a control plane \
+             with #1793; otherwise set nvenc), or set the encoder to nvenc, or install a driver \
+             without this fault (615.78.08 streamed on Vulkan), then recreate the agent."
+                .into(),
+        ),
+        None => skip(
+            ID,
+            "Vulkan encode is not excluded here: this container sees no NVIDIA render node, \
+             or its NVIDIA driver has no recorded Vulkan encode fault",
+        ),
     }
 }
 
@@ -2918,6 +2944,60 @@ mod tests {
         root.file("sys/module/nvidia/version", "595.99.02\n");
         std::fs::remove_file(root.dir.join("dev/dri/renderD128")).unwrap();
         assert_eq!(check_vulkan_av1_compatibility(&env).status, SKIP);
+    }
+
+    /// #1783: the readiness card names the excluded driver and the issue; one patch
+    /// level either side and a host with no NVIDIA module stay silent.
+    #[test]
+    fn vulkan_encode_driver_exclusion_is_explained_on_620_70_06_only() {
+        let root = FakeRoot::new("vulkan-encode-driver");
+        root.file("sys/module/nvidia/version", "620.70.06\n")
+            .file("sys/class/drm/renderD128/device/vendor", "0x10de\n")
+            .file("dev/dri/renderD128", "");
+        let env = root.env(true, "");
+        let check = get(
+            &probe(&env),
+            crate::encoder_compatibility::VULKAN_ENCODE_CHECK_ID,
+        )
+        .clone();
+        assert_eq!(check.status, WARN);
+        assert!(check.summary.contains("620.70.06"), "{}", check.summary);
+        assert!(check.summary.contains("#1783"), "{}", check.summary);
+        assert!(check.summary.contains("NVENC"), "{}", check.summary);
+        assert!(check.remediation.contains("nvenc"), "{}", check.remediation);
+        assert!(
+            check
+                .remediation
+                .contains("Automatic choice (on a control plane with #1793; otherwise set nvenc)")
+                && !check.remediation.contains("still picks vulkan"),
+            "{}",
+            check.remediation
+        );
+        for other in ["615.78.08\n", "620.70.07\n", "620.70.05\n"] {
+            root.file("sys/module/nvidia/version", other);
+            assert_eq!(check_vulkan_encode_driver(&env).status, SKIP, "{other}");
+        }
+        std::fs::remove_file(root.dir.join("sys/module/nvidia/version")).unwrap();
+        assert_eq!(check_vulkan_encode_driver(&env).status, SKIP);
+    }
+
+    /// #1783 S1: `/sys/module/nvidia/version` belongs to the host kernel, so an AMD
+    /// host sharing a kernel with NVIDIA 620.70.06 (even if sysfs also lists an
+    /// unexposed host NVIDIA render node) must not warn about NVENC.
+    #[test]
+    fn vulkan_encode_driver_exclusion_skips_amd_host_seeing_nvidia_module() {
+        let root = FakeRoot::new("vulkan-encode-driver-amd");
+        root.file("sys/module/nvidia/version", "620.70.06\n")
+            .file("sys/class/drm/renderD128/device/vendor", "0x1002\n")
+            .file("dev/dri/renderD128", "")
+            .file("sys/class/drm/renderD129/device/vendor", "0x10de\n");
+        let env = root.env(false, "");
+        let checks = probe(&env);
+        let check = get(
+            &checks,
+            crate::encoder_compatibility::VULKAN_ENCODE_CHECK_ID,
+        );
+        assert_eq!(check.status, SKIP, "{}", check.summary);
     }
 
     /// Codec advertisements are host-wide: an unknown GPU cannot hide an

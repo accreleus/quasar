@@ -8,6 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QuasarSession } from "./session";
+import type { RecoveryState } from "./recovery";
 
 /** Let the session's promise chains run up to their next pending step. */
 const settle = () => new Promise<void>((r) => setTimeout(r));
@@ -93,9 +94,10 @@ class StubWebSocket {
   }
 }
 
-function startSession() {
+function startSession(requestOfferOnOpen = false) {
   const statuses: string[] = [];
   const phases: string[] = [];
+  const states: RecoveryState[] = [];
   const session = new QuasarSession(
     "wss://cp.test/v1/signal",
     "tok",
@@ -103,9 +105,13 @@ function startSession() {
     (s) => statuses.push(s),
     () => {},
     undefined,
-    (state) => phases.push(state.phase),
+    (state) => {
+      phases.push(state.phase);
+      states.push(state);
+    },
+    requestOfferOnOpen,
   );
-  return { session, statuses, phases, ws: StubWebSocket.last!, video: StubPeerConnection.all[0] };
+  return { session, statuses, phases, states, ws: StubWebSocket.last!, video: StubPeerConnection.all[0] };
 }
 
 const offer = (sdp: string, pc = "video") => ({ type: "offer", pc, sdp });
@@ -342,16 +348,19 @@ describe("QuasarSession offers for one pc (#535)", () => {
   // the offers of a handoff keep it. (On the old transport's offer a taking page never
   // starts ICE, so DTLS cannot fail there: harness scenario `spa-refused`.)
   it("keeps a DTLS failure terminal after a later offer was applied", async () => {
-    const { ws, video, phases } = startSession();
+    const { ws, video, phases, states } = startSession();
     ws.deliver(offer("A"));
     await video.drain();
     ws.deliver(offer("B"));
     await video.drain();
 
+    video.iceConnectionState = "connected";
+    (video.oniceconnectionstatechange as () => void)();
     video.connectionState = "failed";
     (video.onconnectionstatechange as () => void)();
 
     expect(phases.at(-1)).toBe("failed");
+    expect(states.at(-1)?.message).toContain("DTLS");
   });
 
   it("drops what is still queued when the session closes", async () => {
@@ -461,5 +470,261 @@ describe("QuasarSession ICE recovery (#1776)", () => {
     expect(ws2).not.toBe(ws);
     ws2.onopen!();
     expect(restarts(ws2)).toEqual(["video"]);
+  });
+});
+
+// #1789: Chrome can report ICE/path loss as `connectionState: "failed"` while
+// `iceConnectionState` stays `disconnected` or `checking` (or while a restart
+// is pending) without emitting ICE `failed`. Only a failure while ICE is
+// `connected`/`completed` with no restart pending reads as DTLS.
+describe("QuasarSession connectionState failure classification (#1789)", () => {
+  const ice = (video: StubPeerConnection, s: string) => {
+    video.iceConnectionState = s;
+    (video.oniceconnectionstatechange as () => void)();
+  };
+  const conn = (video: StubPeerConnection, s: string) => {
+    video.connectionState = s;
+    (video.onconnectionstatechange as () => void)();
+  };
+  const restarts = (ws: StubWebSocket) => ws.sent.filter((m) => m.type === "restart_ice").map((m) => m.pc);
+
+  afterEach(() => vi.useRealTimers());
+
+  it("classifies restart_ice -> ICE disconnected -> connectionState failed (no ICE failed) as path loss, never DTLS", () => {
+    vi.useFakeTimers();
+    const { session, ws, video, states, statuses } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    // Lab sequence: stall triggers first restart_ice, host answers, ICE goes
+    // disconnected, ladder sends second restart_ice, then Chrome fires
+    // connectionState: failed while iceConnectionState stays disconnected.
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ws.deliver(offer("R1"));
+
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(5_000);
+    expect(restarts(ws)).toEqual(["video", "video"]);
+
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.message).toContain("ICE failed");
+    expect(states.at(-1)?.message).toContain("reconnecting with a new connection");
+    expect(states.map((s) => s.message).join("\n")).not.toContain("DTLS");
+    expect(statuses.join("\n")).not.toContain("DTLS");
+  });
+
+  it("classifies connectionState failed while ICE is checking as path loss, never DTLS", () => {
+    const { video, states, statuses } = startSession();
+    ice(video, "checking");
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.message).toContain("ICE failed");
+    expect(statuses.join("\n")).not.toContain("DTLS");
+  });
+
+  it("classifies connectionState failed while an ICE restart is pending as path loss even if ICE stays connected", () => {
+    vi.useFakeTimers();
+    const { session, ws, video, states, statuses } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+
+    // Even after the host answers the restart offer, media recovery is still pending
+    // until ICE/media settles.
+    ws.deliver(offer("R1"));
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.message).toContain("ICE failed");
+    expect(statuses.join("\n")).not.toContain("DTLS");
+  });
+
+  it("still reads connectionState failed as DTLS once ICE is connected and no restart is pending", () => {
+    vi.useFakeTimers();
+    const { session, ws, video, states } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    // A prior recovery that completed does not poison a later genuine DTLS failure.
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    ws.deliver(offer("R1"));
+    ice(video, "connected");
+
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBe("dtls");
+    expect(states.at(-1)?.message).toContain("DTLS");
+  });
+
+  // T4 (amendment 111 C5 / C15 / C15b): an error answer to `restart_ice` clears
+  // `restartPending[pc]`, so a subsequent `connectionState: failed` with ICE
+  // connected classifies as DTLS rather than path loss.
+  it("T4: restart_ice answered with an error, then failed with ICE connected classifies as DTLS", () => {
+    vi.useFakeTimers();
+    const { ws, video, states } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ice(video, "connected");
+
+    // An audio error must not clear video's pending restart; only video (or absent pc) does.
+    ws.deliver({ type: "error", pc: "audio", message: "audio error" });
+    ws.deliver({ type: "error", pc: "video", message: "restart_ice rejected" });
+
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBe("dtls");
+    expect(states.at(-1)?.message).toContain("DTLS");
+  });
+
+  it("T4b: error without pc defaults to video and clears video restartPending (signaling.md §pc / C5)", () => {
+    vi.useFakeTimers();
+    const { ws, video, states } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ice(video, "connected");
+
+    ws.deliver({ type: "error", message: "generic host error" });
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBe("dtls");
+    expect(states.at(-1)?.message).toContain("DTLS");
+  });
+
+  // T5 (amendment 111 C4l / C15 / C15b): an unanswered `restart_ice` lapses
+  // independently after 15 s, so a later `connectionState: failed` with ICE
+  // connected classifies as DTLS.
+  it("T5: restart_ice with no offer for 15 s lapses, then failed with ICE connected classifies as DTLS", () => {
+    vi.useFakeTimers();
+    const { ws, video, states } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ice(video, "connected");
+
+    vi.advanceTimersByTime(15_000);
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBe("dtls");
+    expect(states.at(-1)?.message).toContain("DTLS");
+  });
+
+  it("T5b: after the 15 s C4l lapse, a subsequent restart_ice is no longer blocked", () => {
+    vi.useFakeTimers();
+    const { session, ws, video } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ice(video, "connected");
+
+    // Still blocked before 15 s.
+    vi.advanceTimersByTime(14_999);
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ice(video, "connected");
+
+    // Once 15 s passes since the original write, the lapse clears it and a new request sends.
+    vi.advanceTimersByTime(1);
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video", "video"]);
+  });
+
+  // T6 (amendment 111 C4l / C15): while an unanswered `restart_ice` is still
+  // within its 15 s lapse, `connectionState: failed` with ICE connected still
+  // classifies as path loss.
+  it("T6: restart_ice still within its 15 s lapse, then failed with ICE connected classifies as path loss", () => {
+    vi.useFakeTimers();
+    const { ws, video, states, statuses } = startSession();
+    ice(video, "connected");
+    conn(video, "connected");
+
+    ice(video, "disconnected");
+    vi.advanceTimersByTime(0);
+    expect(restarts(ws)).toEqual(["video"]);
+    ice(video, "connected");
+
+    vi.advanceTimersByTime(14_999);
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBeUndefined();
+    expect(states.at(-1)?.message).toContain("ICE failed");
+    expect(statuses.join("\n")).not.toContain("DTLS");
+  });
+
+  // T7 (amendment 111 C15 / C15b / C17): on a rebuild/replacement session,
+  // neither the replacement's own recovery ladder nor any `restart_ice` it sent
+  // counts as pending for C15. A DTLS failure is reported and cancels the ladder.
+  it("T7 (session): replacement with active ladder and ICE connected classifies connectionState failed as DTLS and cancels ladder", () => {
+    vi.useFakeTimers();
+    const { session, ws, video, states } = startSession(true);
+    ws.onopen!();
+    expect(restarts(ws)).toEqual(["video", "audio"]);
+
+    ice(video, "connected");
+    // Replacement's own recovery ladder is active (waiting for replacement media).
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    const restartsBeforeFail = restarts(ws).length;
+    const statesBeforeFail = states.length;
+
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBe("dtls");
+    expect(states.at(-1)?.message).toContain("DTLS");
+
+    // Ladder must be cancelled: advancing past all retry delays sends no more
+    // restart_ice and emits no more recovery transitions.
+    vi.advanceTimersByTime(60_000);
+    expect(restarts(ws)).toHaveLength(restartsBeforeFail);
+    expect(states).toHaveLength(statesBeforeFail + 1);
+  });
+
+  it("after replacement media flows, a later recovery ladder counts as pending for C15 again", () => {
+    vi.useFakeTimers();
+    const { session, ws, video, states } = startSession(true);
+    ws.onopen!();
+    ws.deliver(offer("R1"));
+    ice(video, "connected");
+    conn(video, "connected");
+    session.mediaPathFlowing();
+
+    // Later mid-session media stall starts a normal media-recovery ladder.
+    session.recoverMediaPath();
+    vi.advanceTimersByTime(0);
+    conn(video, "failed");
+
+    expect(states.at(-1)?.phase).toBe("failed");
+    expect(states.at(-1)?.failureKind).toBeUndefined();
+    expect(states.at(-1)?.message).toContain("ICE failed");
   });
 });

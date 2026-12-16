@@ -84,6 +84,8 @@ func TestDecideClaim(t *testing.T) {
 	old := running
 	old.Restream = false
 	at := func(f func(*parkedFacts)) parkedFacts { k := running; f(&k); return k }
+	// Amendment 106: the agent also moves the runtime to the launch's transport.
+	across := at(func(k *parkedFacts) { k.RestreamTransport = true })
 
 	cases := []struct {
 		name     string
@@ -124,6 +126,10 @@ func TestDecideClaim(t *testing.T) {
 		{"compat tool missing", at(func(k *parkedFacts) { k.ToolMissing = true }), park, claimSupersede, causeCompatTool, ""},
 		{"compat tool missing after fps", at(func(k *parkedFacts) { k.ToolMissing = true }), with(func(s *claimStream) { s.FPS = 120 }), claimSupersede, causeFPSHigher, ""},
 		{"compat tool missing on a warming session", at(func(k *parkedFacts) { k.State, k.ToolMissing = StateStarting, true }), park, claimSupersede, causeNotRunning, ""},
+		{"webtransport launch, transport-capable agent (amendment 106)", across, with(wt), claimAdopt, "", "transport"},
+		{"webtransport launch with a codec change, transport-capable agent", across, with(func(s *claimStream) { wt(s); s.Codec = "h264" }), claimAdopt, "", "codec,transport"},
+		{"transport-capable agent, codec gated first", at(func(k *parkedFacts) { k.RestreamTransport, k.CodecGated = true, true }), with(wt), claimSupersede, causeCodecUnsupported, ""},
+		{"transport-capable agent, fps higher first", across, with(func(s *claimStream) { wt(s); s.FPS = 120 }), claimSupersede, causeFPSHigher, ""},
 		{"codec gated after expiry", at(func(k *parkedFacts) { k.CodecGated, k.InDeadline = true, false }), park, claimSupersede, causeExpired, ""},
 	}
 	for _, tc := range cases {

@@ -11,7 +11,7 @@
 //! and the same DTLS association. A new peer therefore gets a new `webrtcbin`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -46,6 +46,12 @@ use crate::session::SessionConfig;
 
 /// Ids for video transports, unique in the process: the session's holder names one.
 static NEXT_TRANSPORT: AtomicU64 = AtomicU64::new(1);
+
+/// One audio transport: its unique id and `webrtcbin` element.
+pub struct AudioTransport {
+    pub id: u64,
+    pub webrtc: gst::Element,
+}
 
 /// One video transport: the `webrtcbin` carrying video and the `"input"` DataChannel.
 pub struct VideoTransport {
@@ -91,10 +97,13 @@ pub struct WebRtcSlot {
     observe: bool,
     /// The session's WebTransport media client, when it has one: each WebRTC transport's
     /// input and releases go through it, keyed by that transport (§Takeover).
-    webtransport: Option<Arc<crate::webtransport::Media>>,
+    /// An adoption sets or clears it (amendment 106 (d)).
+    webtransport: crate::webtransport::MediaCell,
     /// The session's WebTransport audio: every audio pipeline this slot builds is tapped
     /// at its Opus encoder (`build_audio`), the first and each replacement.
-    stream_audio: OnceLock<Arc<crate::webtransport::Audio>>,
+    stream_audio: Mutex<Option<Arc<crate::webtransport::Audio>>>,
+    /// The session's media owner, so ICE notify handlers record failure edges at the edge.
+    ownership: Arc<crate::session::owner::Ownership>,
 }
 
 /// Give a `webrtcbin` sink pad the MediaStream id this PC always uses. Left unset,
@@ -219,6 +228,12 @@ impl VideoTransport {
         let _ = self.webrtc.set_state(gst::State::Null);
     }
 
+    /// The host sends this transport the stream: the tail opened for its peer and no
+    /// WebTransport client has taken the session from it. Routing state, not frames.
+    pub(crate) fn sending(&self) -> bool {
+        self.gate.lock().unwrap().is_none() && self.muted.lock().unwrap().is_none()
+    }
+
     /// Tear the transport down under a live encode chain. The caller holds RTP at `tail`.
     fn retire(&self, tail: &gst::Pad, pipeline: &gst::Pipeline) {
         self.retired.store(true, Ordering::SeqCst);
@@ -258,6 +273,7 @@ impl WebRtcSlot {
             session_id,
             observe,
             pyrowave_feed: _,
+            ownership,
         } = session;
         let codec = cfg.stream.codec;
         let pay = build_video_payloader(codec, cfg.rtp_mtu)?;
@@ -343,15 +359,67 @@ impl WebRtcSlot {
             capture_times,
             lever,
             observe,
-            webtransport: None,
-            stream_audio: OnceLock::new(),
+            webtransport: Arc::default(),
+            stream_audio: Mutex::new(None),
+            ownership,
         })
     }
 
-    /// Route this session's WebRTC input and releases through its WebTransport side. Set
-    /// before the first transport is attached.
-    pub(crate) fn share_input(&mut self, media: Arc<crate::webtransport::Media>) {
-        self.webtransport = Some(media);
+    /// Route this session's WebRTC input and releases through its WebTransport side, on every
+    /// transport, the ones already built included.
+    pub(crate) fn share_input(&self, media: Option<Arc<crate::webtransport::Media>>) {
+        *self.webtransport.lock().unwrap() = media;
+    }
+
+    /// Amendment 106 (d): a WebTransport sender for `session_id` on this live encode chain,
+    /// built as a launch builds one, with the session's input and audio shared through it.
+    /// `Ok(None)` when the session is not assigned WebTransport here; `Err` when a wanted
+    /// PyroWave branch fails to construct synchronously.
+    pub(crate) fn attach_webtransport(
+        &self,
+        video: &gst::Pad,
+        session_id: &str,
+        pyrowave: Option<(
+            crate::webtransport::PyroWaveGrant,
+            Option<super::pyrowave_branch::Feed>,
+        )>,
+    ) -> anyhow::Result<Option<crate::webtransport::Tap>> {
+        let Some(registry) = crate::webtransport::registry() else {
+            return Ok(None);
+        };
+        let mut cfg = self.cfg.lock().unwrap().clone();
+        cfg.webtransport = true;
+        cfg.pyrowave = pyrowave.as_ref().map(|(grant, _)| *grant);
+        let rate = abr_glue::feedback_abr(
+            &self.encoder,
+            &cfg,
+            self.metrics.clone(),
+            self.trace_tx.clone(),
+            self.session_id.clone(),
+            Some(self.lever.clone()),
+        );
+        let Some(tap) = crate::webtransport::Tap::attach_adopted(
+            &registry,
+            video,
+            &self.encoder,
+            session_id,
+            crate::webtransport::Input::devices(
+                self.devices.clone(),
+                self.input_state.clone(),
+                cfg.stream.width,
+                cfg.stream.height,
+            ),
+            crate::webtransport::Tap::plan(&cfg),
+            pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
+            rate,
+            self.ownership.clone(),
+        )?
+        else {
+            return Ok(None);
+        };
+        self.share_input(Some(tap.media().clone()));
+        self.tap_audio_for_stream(Some(tap.audio()));
+        Ok(Some(tap))
     }
 
     /// A WebTransport client took the session: `video`'s peer gets no more media. The
@@ -364,8 +432,8 @@ impl WebRtcSlot {
     }
 
     /// Tap the session's audio for its WebTransport client; before the first `build_audio`.
-    pub(crate) fn tap_audio_for_stream(&self, audio: Arc<crate::webtransport::Audio>) {
-        let _ = self.stream_audio.set(audio);
+    pub(crate) fn tap_audio_for_stream(&self, audio: Option<Arc<crate::webtransport::Audio>>) {
+        *self.stream_audio.lock().unwrap() = audio;
     }
 
     /// Build a video transport on the tail. `replacement` is false for the session's
@@ -381,13 +449,10 @@ impl WebRtcSlot {
         let cfg = &self.cfg.lock().unwrap().clone();
         let gate = Arc::new(Mutex::new(gate.or_else(|| self.hold_rtp())));
         let id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
-        let side = self
-            .webtransport
-            .clone()
-            .map(|media| crate::webtransport::WebRtcSide {
-                media,
-                transport: Some(id),
-            });
+        let side = Some(crate::webtransport::WebRtcSide {
+            cell: self.webtransport.clone(),
+            transport: Some(id),
+        });
         let webrtc = make_webrtcbin(cfg.stun.as_deref())?;
         restrict_ice_gathering(&webrtc, PcId::Video);
         // Signals webrtcbin emits while it builds its send session: connect them first.
@@ -461,6 +526,7 @@ impl WebRtcSlot {
             &webrtc,
             self.devices.clone(),
             side.clone(),
+            Some((self.ownership.clone(), PcId::Video, id)),
             Some(self.trace_tx.clone()),
             self.session_id.clone(),
         );
@@ -587,7 +653,7 @@ impl WebRtcSlot {
         if let Some(devices) = self
             .devices
             .as_ref()
-            .filter(|_| self.webtransport.is_none())
+            .filter(|_| self.webtransport.lock().unwrap().is_none())
         {
             match devices.release_all() {
                 Ok(()) => tracing::info!(
@@ -655,7 +721,7 @@ impl WebRtcSlot {
     /// #304: the audio webrtcbin MUST live in its own gst::Pipeline. Two webrtcbins in one
     /// pipeline never reach PLAYING (the aggregate state transition stalls), and the split
     /// also stops the browser's A/V sync from inflating video playout.
-    pub fn build_audio(&self) -> Result<(Option<gst::Element>, Option<gst::Pipeline>)> {
+    pub fn build_audio(&self) -> Result<(Option<AudioTransport>, Option<gst::Pipeline>)> {
         #[cfg(test)]
         AUDIO_BUILDS.lock().unwrap().push(self.session_id.clone());
         let cfg = &self.cfg.lock().unwrap().clone();
@@ -680,7 +746,7 @@ impl WebRtcSlot {
         let audio_pipe = gst::Pipeline::new();
         audio_health::watch_bus(&audio_pipe, &self.session_id);
         let audio_tail = add_audio_chain(&audio_pipe, cfg, &self.session_id)?;
-        if let Some(audio) = self.stream_audio.get() {
+        if let Some(audio) = self.stream_audio.lock().unwrap().clone() {
             if let Some(opus) = audio_pipe.by_name(super::audio_branch::OPUS_ENC_NAME) {
                 audio.tap(&opus);
             }
@@ -732,18 +798,18 @@ impl WebRtcSlot {
         if cfg.mic_enabled() {
             add_mic_branch(&audio_pipe, &audio_webrtc, cfg.pulse_server.as_deref())?;
         }
+        let audio_id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
         // The audio webrtcbin gets its own negotiation/ICE/state callbacks (PcId::Audio).
         connect_ice_candidate(&audio_webrtc, self.out_tx.clone(), PcId::Audio);
         // Pass devices so release_all fires on audio-PC disconnect too.
         connect_state_logging(
             &audio_webrtc,
             self.devices.clone(),
-            self.webtransport
-                .clone()
-                .map(|media| crate::webtransport::WebRtcSide {
-                    media,
-                    transport: None,
-                }),
+            Some(crate::webtransport::WebRtcSide {
+                cell: self.webtransport.clone(),
+                transport: None,
+            }),
+            Some((self.ownership.clone(), PcId::Audio, audio_id)),
             None,
             String::new(),
         );
@@ -760,7 +826,13 @@ impl WebRtcSlot {
         audio_pipe
             .set_state(gst::State::Ready)
             .context("audio pipeline failed to reach READY")?;
-        Ok((Some(audio_webrtc), Some(audio_pipe)))
+        Ok((
+            Some(AudioTransport {
+                id: audio_id,
+                webrtc: audio_webrtc,
+            }),
+            Some(audio_pipe),
+        ))
     }
 }
 

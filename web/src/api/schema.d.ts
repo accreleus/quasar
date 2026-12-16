@@ -11432,6 +11432,20 @@ export interface components {
              */
             approval_review_id: string;
             remedy: string | null;
+            /** @description Amendment 114, signed off 2026-12-16. Advice shown before approval. Absent or empty means no warning. A warning is never a failure and never changes available, remedy, the prerequisites, their digest or the review ID. */
+            warnings?: components["schemas"]["HostPolicyReviewWarning"][];
+        };
+        /** @description Amendment 114, signed off 2026-12-16. code is an open set: a client shows message for an unknown code and ignores its other fields. Code-specific fields appear only on their code. */
+        HostPolicyReviewWarning: {
+            /** @description Open set. Defined: vulkan_encode_excluded (an explicit or deployment vulkan that can encode on a GPU reported with vulkan_encode_excluded, amendment 112; one warning per such GPU). */
+            code: string;
+            message: string;
+            /** @description vulkan_encode_excluded only: the GPU's capacity.gpus[].index. */
+            gpu_index?: number;
+            /** @description vulkan_encode_excluded only: the encoder the automatic choice would use on that GPU. */
+            recommended?: components["schemas"]["Encoder"];
+        } & {
+            [key: string]: unknown;
         };
         IdleApplyRequest: {
             group: string;

@@ -298,8 +298,9 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		if owner == "" || !c.hostParks(owner) {
 			return LaunchResult{}, errParkRefused
 		}
-		// Every park is WebRTC-only (#1161): a launch that would plan WebTransport supersedes it
-		// and cold-starts Steam behind a 503, so park nothing for that user (#1163).
+		// Every park is WebRTC-only (#1161): where no adoption crosses transports (amendment 106),
+		// a launch that would plan WebTransport supersedes it and cold-starts Steam behind a 503,
+		// so park nothing for that user (#1163).
 		pin, withhold := c.launchWouldPlanWebTransport(ctx, p, owner, launchProfile, lp, ov, env, source)
 		if withhold {
 			return LaunchResult{}, errParkRefused
@@ -390,7 +391,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	placed := claimStream
 	if p.claim != nil {
 		// Planned as holding a PyroWave slot the INSERT found taken: plan it again as busy.
-		// PyroWave moves no standard-stream field claim check 4 compared.
+		// That can move the transport, a check-4 field, after the claim logged its restream;
+		// the agent moves the runtime to whichever is placed (amendment 106 (d)).
 		if ps := claimStream.plan; ps != nil && ps.Update.KeepPyroWaveSlot && !sess.PyroWaveSlot {
 			again, err := c.planPostPlacement(ctx, &sess, launchProfile, lp, ov, env, source)
 			if err != nil {
@@ -399,6 +401,10 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 			}
 			claimStream = claimWithoutSlot(claimStream, again, err)
 			placed = claimStream
+			if claimStream.plan != nil {
+				c.log.Info("warm steam: claim re-planned without a PyroWave slot",
+					"session_id", sess.ID, "transport", claimStream.plan.Update.Transport)
+			}
 		}
 		c.persistPlacedStream(ctx, &sess, claimStream)
 	} else if placed, err = c.applyPostPlacement(ctx, &sess, launchProfile, lp, ov, env, source); err != nil {
@@ -665,7 +671,7 @@ func (c *Coordinator) claimCandidate(ctx context.Context, p *CreateParams, k par
 	p.Width, p.Height, p.FPS, p.BitrateKbps = prov.Width, prov.Height, prov.FPS, prov.BitrateKbps
 	p.Codec, p.Playout0Ms = prov.Codec, prov.Playout0Ms
 	p.claim = &parkedClaim{id: k.ID, hostParks: c.hostParks(k.HostID), restream: c.hostRestreams(k.HostID),
-		transport: transportOrWebRTC(prov.Transport)}
+		restreamTransport: c.hostRestreamsTransport(k.HostID), transport: transportOrWebRTC(prov.Transport)}
 	return ps, nil
 }
 
@@ -1096,7 +1102,8 @@ func (c *Coordinator) dispatchAssignStartWithTopology(sess Session, runtimeSpec 
 		assign.Transport, assign.WTTokenHash, assign.WTTokenExpiresAt = transportWebTransport, sess.wt.Hash, &exp
 		assign.PyroWave = sess.PyroWave.grant()
 	}
-	if !c.sendHomeBoundAssign(hostID, sess.ID, runtimeSpec, assign, expected) {
+	crossTransport := adoptCrossesTransport(sess, assign.Transport)
+	if !c.sendHomeBoundAssign(hostID, sess.ID, runtimeSpec, assign, expected, crossTransport) {
 		return
 	}
 
@@ -1113,13 +1120,80 @@ func (c *Coordinator) dispatchAssignStartWithTopology(sess Session, runtimeSpec 
 		return
 	}
 
+	if !c.sendSessionStart(sess, hostID, crossTransport) {
+		return
+	}
+	c.log.Info("session start dispatched", "session_id", sess.ID)
+	// `running` arrives via the agent's session_state callback. Arm the
+	// stuck-start watchdog: the agent acked start, so it must reach running
+	// within the window or be reaped.
+	go c.watchStartToRunning(sess.ID, hostID)
+}
+
+// adoptCrossesTransport reports whether this adoption moves the runtime between
+// assigned transports in either direction (amendment 106).
+func adoptCrossesTransport(sess Session, wireTransport string) bool {
+	return sess.AdoptSessionID != "" &&
+		transportOrWebRTC(wireTransport) != transportOrWebRTC(sess.AdoptTransport)
+}
+
+// sendSessionStart dispatches session_start and checks the ack. For an adoption
+// across transports, the exact dispatch connection must advertise
+// adopt_restream_transport_v1 (amendment 106).
+func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTransport bool) bool {
 	start := agentws.SessionStartCmd{Type: "session_start", ID: newCmdID(), SessionID: sess.ID}
-	actx, cancel := context.WithTimeout(context.Background(), startAckTimeout)
-	res, err := c.dispatcher.SendWithAck(actx, hostID, start.ID, start)
-	cancel()
+	var res agentws.AckResult
+	var err error
+	if crossTransport {
+		provider, epochAware := c.dispatcher.(interface {
+			CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
+		})
+		if epochAware {
+			var sent bool
+			for attempt := 0; attempt < 3; attempt++ {
+				epoch, ok := provider.CurrentHomeCommandEpoch(hostID)
+				if !ok {
+					c.failStart(sess, hostID, "start dispatch failed: agent not connected")
+					return false
+				}
+				if !dispatcherRestreamsTransport(c.dispatcher, hostID, epoch) {
+					c.failStart(sess, hostID,
+						"start dispatch failed: the agent connection cannot adopt across transports")
+					return false
+				}
+				actx, cancel := context.WithTimeout(context.Background(), startAckTimeout)
+				var queued bool
+				res, queued, err = epoch.SendWithAck(actx, start.ID, start)
+				cancel()
+				if err != nil && !queued {
+					// Epoch vanished before enqueue; re-read the replacement epoch's capability.
+					continue
+				}
+				sent = true
+				break
+			}
+			if !sent {
+				c.failStart(sess, hostID, "start dispatch failed: connection changed")
+				return false
+			}
+		} else {
+			if !dispatcherRestreamsTransport(c.dispatcher, hostID, nil) {
+				c.failStart(sess, hostID,
+					"start dispatch failed: the agent connection cannot adopt across transports")
+				return false
+			}
+			actx, cancel := context.WithTimeout(context.Background(), startAckTimeout)
+			res, err = c.dispatcher.SendWithAck(actx, hostID, start.ID, start)
+			cancel()
+		}
+	} else {
+		actx, cancel := context.WithTimeout(context.Background(), startAckTimeout)
+		res, err = c.dispatcher.SendWithAck(actx, hostID, start.ID, start)
+		cancel()
+	}
 	if err != nil {
 		c.failStart(sess, hostID, fmt.Sprintf("start dispatch failed: %v", err))
-		return
+		return false
 	}
 	if !res.OK {
 		if c.stopInGrace(sess.ID) {
@@ -1128,16 +1202,12 @@ func (c *Coordinator) dispatchAssignStartWithTopology(sess Session, runtimeSpec 
 			c.log.Info("session start refused during a stop; ending the launch",
 				"session_id", sess.ID, "err", res.Error)
 			c.endUnsentStopOnHost(sess.ID, &hostID)
-			return
+			return false
 		}
 		c.failStart(sess, hostID, fmt.Sprintf("agent rejected start: %s", res.Error))
-		return
+		return false
 	}
-	c.log.Info("session start dispatched", "session_id", sess.ID)
-	// `running` arrives via the agent's session_state callback. Arm the
-	// stuck-start watchdog: the agent acked start, so it must reach running
-	// within the window or be reaped.
-	go c.watchStartToRunning(sess.ID, hostID)
+	return true
 }
 
 func (c *Coordinator) failStart(sess Session, hostID, reason string) {
@@ -1159,9 +1229,9 @@ func (c *Coordinator) failStart(sess Session, hostID, reason string) {
 }
 
 // sendHomeBoundAssign uses the exact authenticated command epoch for both the
-// cleanup-capability decision and socket queue handoff. An epoch replaced
+// cleanup/transport-capability decisions and socket queue handoff. An epoch replaced
 // before enqueue causes a fresh decision; an enqueued frame remains uncertain.
-func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, assign agentws.SessionAssignCmd, expected *homeDispatchExpectation) bool {
+func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, assign agentws.SessionAssignCmd, expected *homeDispatchExpectation, crossTransport bool) bool {
 	provider, epochAware := c.dispatcher.(interface {
 		CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
 	})
@@ -1179,6 +1249,13 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 		if !ok {
 			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID,
 				"assign dispatch failed: the agent connection cannot take a parked session or an adoption")
+			return false
+		}
+		// The claim or park read the capability on an earlier connection; this epoch may
+		// belong to an agent without adopt_restream_transport_v1 (amendment 106).
+		if crossTransport && !dispatcherRestreamsTransport(c.dispatcher, hostID, epoch) {
+			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID,
+				"assign dispatch failed: the agent connection cannot adopt across transports")
 			return false
 		}
 		wire, err := c.fitCompatTools(wire, epoch, hostID)

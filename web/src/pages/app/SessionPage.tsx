@@ -72,6 +72,7 @@ import { useMouseSettings } from "./useMouseSettings";
 import { OnScreenControls } from "./OnScreenControls";
 import type { VirtualPadState } from "../../input/virtualPad";
 import { useSessionStatus } from "./useSessionStatus";
+import type { SessionObserver } from "./sessionObserver";
 import { useDisplayPatch, type ServerDisplay } from "./useDisplayPatch";
 import { enterLaunchFullscreen, leaveLaunchFullscreen } from "../../input/launchFullscreen";
 import { sendEscComboEnabled } from "../../input/summonCombo";
@@ -89,6 +90,51 @@ import { useDarkLock } from "../../settings/ThemeContext";
 import { percentileFraction, recommendation } from "./sessionSummary";
 
 const SWITCHING_STATUS = "Switching to WebRTC…";
+
+/**
+ * Amendment 106 (transport-webtransport.md §Hello): a WebTransport fallback to
+ * WebRTC waits while the session is `assigned` or `starting` (e.g. a fresh build
+ * after a declined adoption), proceeds once `running`, and abandons on `stopping`
+ * or a terminal state.
+ */
+function fallbackAttachDecision(state: string): "proceed" | "abandon" | "wait" {
+  if (state === "running") return "proceed";
+  if (state === "stopping" || state === "stopped" || state === "failed") return "abandon";
+  return "wait";
+}
+
+function waitForFallbackAttachState(
+  observer: SessionObserver,
+  signal: AbortSignal,
+): Promise<"proceed" | "abandon"> {
+  const initial = observer.latest();
+  if (initial) {
+    const decision = fallbackAttachDecision(initial.state);
+    if (decision !== "wait") return Promise.resolve(decision);
+  }
+  if (signal.aborted) return Promise.resolve("abandon");
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (verdict: "proceed" | "abandon") => {
+      if (settled) return;
+      settled = true;
+      unsubscribe();
+      signal.removeEventListener("abort", onAbort);
+      resolve(verdict);
+    };
+    const onAbort = () => finish("abandon");
+    const unsubscribe = observer.subscribe((session) => {
+      const decision = fallbackAttachDecision(session.state);
+      if (decision !== "wait") finish(decision);
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    const latest = observer.latest();
+    if (latest) {
+      const decision = fallbackAttachDecision(latest.state);
+      if (decision !== "wait") finish(decision);
+    }
+  });
+}
 
 /**
  * Stream size out of the tier string ("1920×1080@60" → {w:1920,h:1080}).
@@ -184,6 +230,11 @@ function SessionPageBody() {
   const [remembered] = useState(() => rememberedFallback(sessionId));
   const [fallbackReason, setFallbackReason] = useState<string | null>(remembered);
   const [fallbackCause, setFallbackCause] = useState(() => rememberedFallbackCause(sessionId));
+  // Latest-value refs for the one-shot resume effect: neither must trigger a re-run.
+  const rememberedRef = useRef(remembered);
+  rememberedRef.current = remembered;
+  const fallbackCauseRef = useRef(fallbackCause);
+  fallbackCauseRef.current = fallbackCause;
   // The status line from the moment WebTransport gives up until WebRTC's signaling is open.
   const [switching, setSwitching] = useState(false);
   // The launch's WebTransport coordinates arrive in router state; a resume (#1415)
@@ -359,7 +410,7 @@ function SessionPageBody() {
         // #1415: a session whose plan is WebTransport resumes on it. Minting only
         // WebRTC's token here silently moved every reloaded WebTransport session
         // (PyroWave included) onto WebRTC with nothing said about it.
-        if (!remembered && session.transport === "webtransport") {
+        if (!rememberedRef.current && session.transport === "webtransport") {
           /**
            * The resume's transport token. The contract's `503 agent_not_connected` is retryable
            * (control-api.md §transport-token: the host agent is reconnecting, or did not ack
@@ -431,7 +482,24 @@ function SessionPageBody() {
               return;
             }
           }
-          await fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused));
+          fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused), session.app_id);
+          return;
+        }
+        const rememberedReason = rememberedRef.current;
+        if (rememberedReason) {
+          // Reload of a session that already fell back to WebRTC: keep it on the same
+          // state gate (amendment 106) so a reload while `assigned`/`starting` waits
+          // for `running` instead of minting at once.
+          setCurrentApp((prev) => (prev.id ? prev : { id: session.app_id, name: prev.name }));
+          if (fallbackAttachDecision(session.state) === "wait") {
+            setSwitching(true);
+          }
+          setPendingFallback({
+            reason: rememberedReason,
+            cause: fallbackCauseRef.current ?? "",
+            alreadyRemembered: true,
+            appId: session.app_id,
+          });
           return;
         }
         let res: Awaited<ReturnType<typeof mintSignalingToken>>;
@@ -516,6 +584,8 @@ function SessionPageBody() {
     sessionRunning,
     pollEndReason,
   } = useSessionStatus(authToken, sessionId, stopping, revealStartedRef);
+  const statusCallbacksRef = useRef({ noteFailure, pollEndReason });
+  statusCallbacksRef.current = { noteFailure, pollEndReason };
 
   // The server's app_id is the truth for the current app: router state survives a
   // reload and a swap's own poll can end unseen.
@@ -573,35 +643,124 @@ function SessionPageBody() {
     runtimeRef.current?.setMouse(mouse);
   }, [mouse]);
 
+  type PendingFallbackAttach = {
+    reason: string;
+    cause: string;
+    /** True when resuming a fallback already recorded in sessionStorage (reload):
+     *  do not emit a second transport.fallback trace or overwrite the stored marker. */
+    alreadyRemembered: boolean;
+    /** Optional app_id discovered during resume before installing signalCoords. */
+    appId?: string;
+  };
+  const [pendingFallback, setPendingFallback] = useState<PendingFallbackAttach | null>(null);
+
   // The runtime has already closed WebTransport (control-api.md §Transport fallback, "Close first").
-  // The launch's signaling token may have expired, so a fresh one is minted.
-  const fallBackToWebRtc = async (reason: string, cause: string) => {
+  // Every WebTransport fallback attach — live onFallback, early mount fallback before the
+  // observer reaches the component, resume 409/503 fallback, and reload of a remembered
+  // fallback — passes through this single state gate (amendment 106, transport-webtransport.md
+  // §Hello): wait while `assigned`/`starting`, persist + mint at `running`, abandon at
+  // `stopping` or a terminal state, and recheck state before installing in-flight coordinates.
+  const fallBackToWebRtc = (reason: string, cause: string, appId?: string) => {
     setSwitching(true);
     // Capture went with the WebTransport connection: ask for it again once WebRTC is up.
     // `||`: a first reveal still owed keeps its "Click to play".
     if (!autoArmedRef.current) resumeFullscreenRef.current = document.fullscreenElement !== null;
     autoArmedRef.current ||= "resume";
-    rememberFallback(sessionId ?? "", reason, cause);
-    new TraceEventEmitter(sessionId ?? "", authToken ?? "").emitTransportFallback(reason);
     // Before the mint: a mint that hangs or fails must not hide why WebTransport gave up.
     setFallbackCause(cause);
-    try {
-      const { signaling } = await mintSignalingToken(authToken ?? "", sessionId ?? "");
-      if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
-      setFallbackReason(reason);
-      setSignalCoords({ url: signaling.url, token: signaling.token, replacement: true, iceServers: signaling.ice_servers ?? [] });
-    } catch (err) {
-      setSwitching(false);
-      noteFailure(unreachableFailure(err instanceof ApiError ? err.message : undefined));
-      void pollEndReason();
-    }
+    setPendingFallback({ reason, cause, alreadyRemembered: false, appId });
   };
+
+  useEffect(() => {
+    if (stopping || !pendingFallback || !sessionObserver || !authToken || !sessionId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let abandonedByState = false;
+    const noteState = (state: string) => {
+      if (fallbackAttachDecision(state) === "abandon") {
+        abandonedByState = true;
+      }
+    };
+    const initial = sessionObserver.latest();
+    if (initial) noteState(initial.state);
+    sessionObserver.setFast("wt-fallback", true);
+    const unsubGuard = sessionObserver.subscribe((s) => noteState(s.state));
+
+    const isAbandoned = () => {
+      if (abandonedByState) return true;
+      const latest = sessionObserver.latest();
+      return latest != null && fallbackAttachDecision(latest.state) === "abandon";
+    };
+
+    void (async () => {
+      const verdict = await waitForFallbackAttachState(sessionObserver, signal);
+      if (signal.aborted) return;
+      if (verdict === "abandon" || isAbandoned()) {
+        setPendingFallback(null);
+        setSwitching(false);
+        void statusCallbacksRef.current.pollEndReason();
+        return;
+      }
+      if (!pendingFallback.alreadyRemembered) {
+        rememberFallback(sessionId, pendingFallback.reason, pendingFallback.cause);
+        new TraceEventEmitter(sessionId, authToken).emitTransportFallback(pendingFallback.reason);
+      }
+      try {
+        const { signaling } = await mintSignalingToken(authToken, sessionId);
+        if (signal.aborted) return;
+        // Recheck state before installing coordinates from an in-flight mint.
+        if (isAbandoned()) {
+          setPendingFallback(null);
+          setSwitching(false);
+          void statusCallbacksRef.current.pollEndReason();
+          return;
+        }
+        if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
+        setPendingFallback(null);
+        if (pendingFallback.appId) {
+          setCurrentApp((prev) => (prev.id ? prev : { id: pendingFallback.appId, name: prev.name }));
+        }
+        setFallbackReason(pendingFallback.reason);
+        setSignalCoords({
+          url: signaling.url,
+          token: signaling.token,
+          replacement: true,
+          iceServers: signaling.ice_servers ?? [],
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        setPendingFallback(null);
+        setSwitching(false);
+        if (isAbandoned()) {
+          void statusCallbacksRef.current.pollEndReason();
+          return;
+        }
+        statusCallbacksRef.current.noteFailure(
+          unreachableFailure(err instanceof ApiError ? err.message : undefined),
+        );
+        void statusCallbacksRef.current.pollEndReason();
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      unsubGuard();
+      sessionObserver.setFast("wt-fallback", false);
+    };
+  }, [pendingFallback, sessionObserver, authToken, sessionId, stopping]);
+
+  // Latest non-triggering setup values for the runtime effect: changes to
+  // authToken, router state, or toast callbacks must not tear down a live transport.
+  const runtimeSetupRef = useRef({ addToast, authToken, sessionId, state });
+  runtimeSetupRef.current = { addToast, authToken, sessionId, state };
 
   useEffect(() => {
     // A WebTransport view needs no signaling coordinates: a resume (#1415) seats
     // only the transport token, and the <video> stays empty until a fallback mints one.
     if (!webtransport && (!signalCoords.url || !signalCoords.token)) return;
     if (!videoRef.current) return;
+
+    const { authToken: token, sessionId: sid, state: launchState } = runtimeSetupRef.current;
 
     const inputCallbacks: Pick<
       SessionRuntimeCallbacks,
@@ -617,7 +776,7 @@ function SessionPageBody() {
       onKeyboardLockRefused: (error) => {
         reportBestEffortFailure("silent-debug", "session: keyboard.lock", error);
         setKbLockRefused(true);
-        addToast({
+        runtimeSetupRef.current.addToast({
           variant: "danger",
           title: "Esc will leave the game",
           body:
@@ -634,7 +793,7 @@ function SessionPageBody() {
       // button order is going out as if it were the standard layout. Say so
       // once per pad; the Controller & input pane repeats it under the pad.
       onNonStandardGamepad: (pad) => {
-        addToast({
+        runtimeSetupRef.current.addToast({
           variant: "info",
           title: "Controller not recognised by your browser",
           body: `${shortGamepadLabel(pad.id)}: ${NON_STANDARD_PAD_ADVICE}`,
@@ -643,55 +802,59 @@ function SessionPageBody() {
       },
       // #1058: PyroWave stepped down for the rest of the session; say why once.
       onCodecSwitched: (_codec, reason) => {
-        addToast({ variant: "info", title: CODEC_SWITCH_COPY[reason] ?? CODEC_SWITCH_FALLBACK });
+        runtimeSetupRef.current.addToast({
+          variant: "info",
+          title: CODEC_SWITCH_COPY[reason] ?? CODEC_SWITCH_FALLBACK,
+        });
       },
     };
 
     // A replacement re-seat is WebRTC's recovery; it never comes back here as WebTransport.
     const rt = webtransport && canvasRef.current && !signalCoords.replacement
       ? createWebTransportRuntime({
-          sessionId: sessionId ?? "",
-          authToken: authToken ?? "",
+          sessionId: sid ?? "",
+          authToken: token ?? "",
           coords: webtransport,
           canvas: canvasRef.current,
-          pyrowave: state?.pyrowave === true || resumedPyrowave,
-          tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+          pyrowave: launchState?.pyrowave === true || resumedPyrowave,
+          tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           counters: postedCountersRef.current,
           callbacks: {
             ...inputCallbacks,
-            onDisconnectSuspected: () => void pollEndReason(),
-            onSessionTakenOver: () => noteFailure(takenOverFailure()),
+            onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
+            onSessionTakenOver: () => statusCallbacksRef.current.noteFailure(takenOverFailure()),
             // A poll verdict about the session's end outranks this one (settleFailure).
-            onTransportFailed: (detail) => noteFailure(unreachableFailure(detail)),
+            onTransportFailed: (detail) =>
+              statusCallbacksRef.current.noteFailure(unreachableFailure(detail)),
             onFallback: (reason, cause) => void fallBackToWebRtc(reason, cause),
           },
         })
       : createSessionRuntime({
-      sessionId: sessionId ?? "",
-      authToken: authToken ?? "",
+      sessionId: sid ?? "",
+      authToken: token ?? "",
       signaling: signalCoords,
       videoEl: videoRef.current,
-      playout0Ms: state?.playout0Ms,
+      playout0Ms: launchState?.playout0Ms,
       // `?playout=` pins the buffer and keeps the adaptive controller off.
-      playoutOverrideMs: state?.playoutOverride ?? playoutOverride(),
+      playoutOverrideMs: launchState?.playoutOverride ?? playoutOverride(),
       // Parsed from tier "W×H@fps"; undefined falls back to an absolute decode ceiling.
-      tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+      tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
       counters: postedCountersRef.current,
       callbacks: {
         ...inputCallbacks,
-        onDisconnectSuspected: () => void pollEndReason(),
+        onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
         onReplacementSignaling: ({ url, token, iceServers }) =>
           setSignalCoords({ url, token, replacement: true, iceServers }),
         // A refused mint (409) is how a session the control plane stopped
         // looks from here, so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          noteFailure(unreachableFailure(detail));
-          void pollEndReason();
+          statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
+          void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the
         // session and the app are still running, in the tab that took it. The
         // page states it and stops; it must not re-mint (sessionRuntime L6).
-        onSessionTakenOver: () => noteFailure(takenOverFailure()),
+        onSessionTakenOver: () => statusCallbacksRef.current.noteFailure(takenOverFailure()),
       },
     });
     runtimeRef.current = rt;
