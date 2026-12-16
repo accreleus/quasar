@@ -307,10 +307,8 @@ pub fn selected_pair(reply: &gstreamer::StructureRef) -> Option<SelectedPair> {
                     pairs.insert(id.to_string(), (l, r));
                 }
             }
-            Some("transport") => {
-                if transport_selected_id.is_none() {
-                    transport_selected_id = stat.get::<String>("selected-candidate-pair-id").ok();
-                }
+            Some("transport") if transport_selected_id.is_none() => {
+                transport_selected_id = stat.get::<String>("selected-candidate-pair-id").ok();
             }
             _ => {}
         }
