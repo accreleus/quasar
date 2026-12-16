@@ -21,6 +21,8 @@ interface RunOptions {
   rafPeriodMs?: number;
   /** Origin of the display vsync grid in ms (defaults to the first frame's arrival). */
   rafOriginMs?: number;
+  /** Marks which frame indices are keyframes (defaults to none). */
+  isKeyframe?: (i: number) => boolean;
 }
 
 /**
@@ -39,14 +41,16 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   let currentRafTick: number | null = null;
   const shown: number[] = [];
   const shownInRaf: boolean[] = [];
+  const shownInRafArg: boolean[] = [];
   const shownTick: (number | null)[] = [];
   const frames: FakeFrame[] = [];
   const p = new Playout({
-    show: (f) => {
+    show: (f, _captureUs, inRaf) => {
       (f as FakeFrame).shows++;
       (f as FakeFrame).shownAt = clock;
       shown.push(clock);
       shownInRaf.push(currentRafTick !== null);
+      shownInRafArg.push(inRaf);
       shownTick.push(currentRafTick);
     },
     now: () => clock,
@@ -91,18 +95,31 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   };
   let maxCushion = 0;
   const cushions: number[] = [];
-  for (const [at, captureMs] of arrivals) {
+  for (let idx = 0; idx < arrivals.length; idx++) {
+    const [at, captureMs] = arrivals[idx];
     fire(at);
     clock = at;
     const f = fakeFrame();
     frames.push(f);
-    p.push(f, captureMs * 1000);
+    p.push(f, captureMs * 1000, opts.isKeyframe?.(idx) ?? false);
     const c = p.cushion();
     cushions.push(c);
     maxCushion = Math.max(maxCushion, c);
   }
   fire(Infinity);
-  return { shown, shownInRaf, shownTick, frames, p, maxCushion, cushions, timerCalls, rafCalls, endClock: () => clock };
+  return {
+    shown,
+    shownInRaf,
+    shownInRafArg,
+    shownTick,
+    frames,
+    p,
+    maxCushion,
+    cushions,
+    timerCalls,
+    rafCalls,
+    endClock: () => clock,
+  };
 }
 
 /** Frames captured every `frameMs`, arriving after a transit time from `transit(i)`, in capture order. */
@@ -134,9 +151,10 @@ const normal = (i: number) => {
 /**
  * Synthetic RTT 50 ms + 10 ms jitter (60 fps): correlated normal transit around 50 ms (σ = 5 ms,
  * ±2σ = ±10 ms, ρ = 0.45), matching the lab shape where RFC 3550 (3 × jitter − 2) yields ~12 ms
- * and leaves ~43–50 % of frames arriving after their due time.
+ * and leaves ~43–50 % of frames arriving after their due time. Optional 1 Hz keyframe excess
+ * (`kfMs`, `nextMs`) models IDR wire + decode time (AMD-like +3/+2.5 ms or NVIDIA-like +38 ms span).
  */
-function rtt50J10Stream(n: number): [number, number][] {
+function rtt50J10Stream(n: number, kfMs = 0, nextMs = 0): [number, number][] {
   const transits: number[] = [];
   const rho = 0.45;
   const sigma = 5;
@@ -144,7 +162,10 @@ function rtt50J10Stream(n: number): [number, number][] {
   let state = 0;
   for (let i = 0; i < n; i++) {
     state = rho * state + scale * normal(i + 17);
-    transits.push(Math.max(25, 50 + sigma * state));
+    let t = Math.max(25, 50 + sigma * state);
+    if (kfMs > 0 && i % 60 === 0) t += kfMs;
+    else if (nextMs > 0 && i % 60 === 1) t += nextMs;
+    transits.push(t);
   }
   return stream(n, (i) => transits[i], 0, FRAME_60_MS);
 }
@@ -413,16 +434,20 @@ describe("Playout", () => {
     expect(lateRatio).toBeLessThanOrEqual(0.02);
   });
 
-  it("under RTT 50 ms + 10 ms jitter, rAF pacing lands presents one per rAF tick with no coalescing (+19.4 ms mean added latency across display phases)", () => {
+  it("under RTT 50 ms + 10 ms jitter, rAF pacing lands presents one per rAF tick with no coalescing and steady cadence", () => {
     const arrivals = rtt50J10Stream(1200);
     const directMed = median(arrivals.slice(300).map(([at, captureMs]) => at - captureMs))!;
     const steadyStart = arrivals[300][0];
     const addedByPhase: number[] = [];
+    const shownCounts: number[] = [];
+    const oneTickShares: number[] = [];
+    const sds: number[] = [];
 
-    for (const phaseFrac of [0, 0.25, 0.5, 0.75]) {
-      const { shown, shownInRaf, shownTick, frames, timerCalls, rafCalls } = run(arrivals, 60, {
+    for (let pi = 0; pi < 8; pi++) {
+      const phaseFrac = pi / 8;
+      const { shown, shownInRaf, shownInRafArg, shownTick, frames, timerCalls, rafCalls } = run(arrivals, 60, {
         rafPeriodMs: FRAME_60_MS,
-        rafOriginMs: arrivals[0][0] + phaseFrac * FRAME_60_MS,
+        rafOriginMs: 1_000_000 + phaseFrac * FRAME_60_MS,
       });
       exactlyOnce(frames);
       expect(rafCalls).toBeGreaterThan(800);
@@ -430,18 +455,32 @@ describe("Playout", () => {
 
       // Every steady-state present runs inside a rAF callback, at most one per display tick.
       const steadyTicks: number[] = [];
+      const steadyShown: number[] = [];
       for (let i = 0; i < shown.length; i++) {
         if (shown[i] < steadyStart) continue;
         expect(shownInRaf[i]).toBe(true);
+        expect(shownInRafArg[i]).toBe(true);
         expect(shownTick[i]).not.toBeNull();
         steadyTicks.push(shownTick[i]!);
+        steadyShown.push(shown[i]);
       }
-      expect(steadyTicks.length).toBeGreaterThan(800);
-      // Strict monotonicity of display tick indices proves zero coalescing (no two presents in one rAF tick).
+      // Even on the worst-case vsync boundary phase, >= 880/900 frames show and present-σ < 2.5 ms.
+      expect(steadyTicks.length).toBeGreaterThanOrEqual(880);
       expect(new Set(steadyTicks).size).toBe(steadyTicks.length);
+      let oneTick = 0;
       for (let i = 1; i < steadyTicks.length; i++) {
-        expect(steadyTicks[i]).toBeGreaterThan(steadyTicks[i - 1]);
+        const dt = steadyTicks[i] - steadyTicks[i - 1];
+        expect(dt).toBeGreaterThan(0);
+        if (dt === 1) oneTick++;
       }
+      const oneTickShare = oneTick / (steadyTicks.length - 1);
+      expect(oneTickShare, `phase ${phaseFrac} one-tick share ${(oneTickShare * 100).toFixed(2)} %`).toBeGreaterThanOrEqual(0.98);
+      const sd = summarizePresentWindow(intervals(steadyShown), null, 60).sdMs ?? Infinity;
+      expect(sd, `phase ${phaseFrac} present-σ ${sd.toFixed(2)} ms`).toBeLessThan(2.5);
+
+      shownCounts.push(steadyTicks.length);
+      oneTickShares.push(oneTickShare);
+      sds.push(sd);
 
       const pacedLatencies = frames
         .slice(300)
@@ -450,9 +489,190 @@ describe("Playout", () => {
       addedByPhase.push(median(pacedLatencies)! - directMed);
     }
 
+    // Across display phases: >= 890/900 steady frames shown, >= 99 % one-tick intervals, present-σ < 1.5 ms.
+    const meanShown = shownCounts.reduce((a, b) => a + b, 0) / shownCounts.length;
+    const meanOneTick = oneTickShares.reduce((a, b) => a + b, 0) / oneTickShares.length;
+    const meanSd = sds.reduce((a, b) => a + b, 0) / sds.length;
+    expect(meanShown, `mean steady shown ${meanShown.toFixed(1)}/900`).toBeGreaterThanOrEqual(890);
+    expect(meanOneTick, `mean one-tick share ${(meanOneTick * 100).toFixed(2)} %`).toBeGreaterThanOrEqual(0.99);
+    expect(meanSd, `mean present-σ ${meanSd.toFixed(2)} ms`).toBeLessThan(1.5);
+
     const meanAddedMs = addedByPhase.reduce((a, b) => a + b, 0) / addedByPhase.length;
     expect(meanAddedMs, `mean added median latency ${meanAddedMs.toFixed(1)} ms`).toBeGreaterThanOrEqual(14);
     expect(meanAddedMs, `mean added median latency ${meanAddedMs.toFixed(1)} ms`).toBeLessThanOrEqual(29);
+  });
+
+  it("keeps cushion 0 and rAF off on a clean link with 1 Hz keyframes at 30, 60 and 120 fps (seat reproduction)", () => {
+    // Ported from review-1790-kit/h.ts: ±0.15 ms noise (0..0.3 ms) plus 1 Hz keyframes and
+    // the frame decoded right behind them.
+    const cases: [number, number, number][] = [
+      [30, 3, 0],
+      [30, 5, 0],
+      [60, 3, 2.5],
+      [60, 4, 2.5],
+      [60, 6, 3],
+      [120, 3, 2.5],
+      [120, 6, 4],
+    ];
+    for (const [fps, kfMs, nextMs] of cases) {
+      const fms = 1000 / fps;
+      const arrivals = stream(
+        1800,
+        (i) => 20 + noise(i) * 0.3 + (i % fps === 0 ? kfMs : i % fps === 1 ? nextMs : 0),
+        0,
+        fms,
+      );
+      const { shown, shownInRafArg, cushions, maxCushion, rafCalls, timerCalls, frames } = run(arrivals, fps, {
+        rafPeriodMs: fms,
+        rafOriginMs: arrivals[0][0] + 0.5 * fms,
+        isKeyframe: (i) => i % fps === 0,
+      });
+      exactlyOnce(frames);
+      const zeroShare = cushions.filter((c) => c === 0).length / cushions.length;
+      expect(zeroShare, `${fps} fps kf+${kfMs} next+${nextMs}`).toBeGreaterThanOrEqual(0.99);
+      expect(maxCushion, `${fps} fps kf+${kfMs} next+${nextMs}`).toBe(0);
+      expect(rafCalls, `${fps} fps kf+${kfMs} next+${nextMs}`).toBe(0);
+      expect(timerCalls, `${fps} fps kf+${kfMs} next+${nextMs}`).toBe(0);
+      expect(shown).toEqual(arrivals.map(([at]) => at));
+      expect(shownInRafArg.every((v) => v === false)).toBe(true);
+    }
+  });
+
+  it("keeps pacing engaged under RTT 50 ms + 10 ms jitter with 1 Hz keyframes (AMD-like and NVIDIA 38 ms span)", () => {
+    const measure = (kfMs: number, nextMs: number) => {
+      const arrivals = rtt50J10Stream(1200, kfMs, nextMs);
+      const directMed = median(arrivals.slice(300).map(([at, captureMs]) => at - captureMs))!;
+      const excesses = transitExcesses(arrivals);
+      const addedByPhase: number[] = [];
+      let lateAll = 0;
+      let lateDelta = 0;
+      let deltaCount = 0;
+      let rafCalls0 = 0;
+      let maxCushion0 = 0;
+      for (let pi = 0; pi < 8; pi++) {
+        const res = run(arrivals, 60, {
+          rafPeriodMs: FRAME_60_MS,
+          rafOriginMs: 1_000_000 + (pi / 8) * FRAME_60_MS,
+          isKeyframe: (i) => i % 60 === 0,
+        });
+        exactlyOnce(res.frames);
+        if (pi === 0) {
+          rafCalls0 = res.rafCalls;
+          maxCushion0 = res.maxCushion;
+          for (let i = 300; i < arrivals.length; i++) {
+            const isKfOrNext = i % 60 === 0 || i % 60 === 1;
+            if (excesses[i] > res.cushions[i]) lateAll++;
+            if (!isKfOrNext) {
+              deltaCount++;
+              if (excesses[i] > res.cushions[i]) lateDelta++;
+            }
+          }
+        }
+        const pacedLatencies = res.frames
+          .slice(300)
+          .map((f, idx) => (f.shows === 1 ? f.shownAt - arrivals[300 + idx][1] : null))
+          .filter((v): v is number => v !== null);
+        addedByPhase.push(median(pacedLatencies)! - directMed);
+      }
+      const meanAddedMs = addedByPhase.reduce((a, b) => a + b, 0) / addedByPhase.length;
+      return {
+        rafCalls: rafCalls0,
+        maxCushion: maxCushion0,
+        lateAllRatio: lateAll / 900,
+        lateDeltaRatio: lateDelta / deltaCount,
+        meanAddedMs,
+      };
+    };
+
+    const amd = measure(3, 2.5);
+    expect(amd.rafCalls).toBeGreaterThan(800);
+    expect(amd.maxCushion).toBeGreaterThan(15);
+    expect(amd.lateAllRatio, `AMD+1Hz kf late ${(amd.lateAllRatio * 100).toFixed(2)} %`).toBeLessThanOrEqual(0.02);
+    expect(amd.meanAddedMs, `AMD+1Hz kf mean added latency ${amd.meanAddedMs.toFixed(1)} ms`).toBeGreaterThan(10);
+
+    // NVIDIA-like: 38 ms keyframe span every second under RTT50J10 (reported latency, no bound on added ms).
+    const nvidia = measure(38, 0);
+    expect(nvidia.rafCalls).toBeGreaterThan(800);
+    expect(nvidia.maxCushion).toBeGreaterThan(15);
+    expect(nvidia.lateDeltaRatio, `NVIDIA+38ms kf delta late ${(nvidia.lateDeltaRatio * 100).toFixed(2)} %`).toBeLessThanOrEqual(0.02);
+    expect(
+      Number.isFinite(nvidia.meanAddedMs),
+      `NVIDIA+38ms kf mean added latency ${nvidia.meanAddedMs.toFixed(1)} ms, all late ${(nvidia.lateAllRatio * 100).toFixed(2)} %`,
+    ).toBe(true);
+  });
+
+  it("pins added latency and recovery time after a +20 ms delay step at 60 fps", () => {
+    // 3 s clean at 20 ms, then a permanent +20 ms step (40 ms) for 15 s.
+    const arrivals = stream(1080, (i) => (i < 180 ? 20 : 40) + noise(i) * 0.3, 0, FRAME_60_MS);
+    const { frames, cushions } = run(arrivals, 60, {
+      rafPeriodMs: FRAME_60_MS,
+      rafOriginMs: arrivals[0][0],
+      isKeyframe: (i) => i % 60 === 0,
+    });
+    exactlyOnce(frames);
+    // Before the step: clean link stays at cushion 0.
+    expect(cushions[179]).toBe(0);
+    // During base catch-up (1.5 s) + excess window (3 s): cushion peaks at the +20 ms step.
+    const peakCushion = Math.max(...cushions.slice(180));
+    expect(peakCushion, `peak cushion ${peakCushion.toFixed(1)} ms`).toBeGreaterThan(18);
+    expect(peakCushion, `peak cushion ${peakCushion.toFixed(1)} ms`).toBeLessThanOrEqual(21);
+    // After base catch-up (1.5 s) + 3 s window + ~6.7 s linear shrink at 0.05 ms/frame (~11.2 s),
+    // cushion returns to 0 and capture-to-present latency returns to the new 40 ms path delay.
+    const backAtZero = cushions.findIndex((c, i) => i >= 270 && c === 0);
+    expect(backAtZero).toBeGreaterThan(180);
+    const recoverySec = (backAtZero - 180) / 60;
+    expect(recoverySec, `step recovery ${recoverySec.toFixed(2)} s`).toBeLessThanOrEqual(12);
+    expect(frames[1079].shownAt - arrivals[1079][1]).toBeLessThan(41);
+  });
+
+  it("counts superseded and MAX_QUEUED overflow drops cumulatively without counting reset or close", () => {
+    let clock = 0;
+    const rafQueue: (() => void)[] = [];
+    const fireRaf = () => {
+      const fn = rafQueue.shift();
+      if (fn) fn();
+    };
+    const p = new Playout({
+      show: (f) => void (f as FakeFrame).shows++,
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      requestFrame: (fn) => {
+        rafQueue.push(fn);
+        return rafQueue.length;
+      },
+      cancelFrame: () => {
+        rafQueue.length = 0;
+      },
+    });
+    p.setFps(120);
+    expect(p.drops()).toEqual({ superseded: 0, overflow: 0 });
+    for (const [at, c] of stream(120, bumpy)) {
+      clock = at;
+      p.push(fakeFrame(), c * 1000);
+      fireRaf();
+    }
+    // Drain any frames left queued from the warmup before measuring exact drop deltas.
+    clock += 100;
+    fireRaf();
+    const baseDrops = p.drops();
+    // Push 2 frames that become overdue together -> 1 superseded drop on the next rAF tick.
+    clock += 1;
+    p.push(fakeFrame(), (clock - 20) * 1000 + 1_000);
+    p.push(fakeFrame(), (clock - 20) * 1000 + 2_000);
+    clock += 100;
+    fireRaf();
+    expect(p.drops()).toEqual({ superseded: baseDrops.superseded + 1, overflow: baseDrops.overflow });
+
+    // Push 10 not-yet-due frames with no rAF firing -> 4 overflow drops (10 - MAX_QUEUED 6).
+    for (let i = 0; i < 10; i++) p.push(fakeFrame(), (clock - 20) * 1000);
+    const afterOverflow = p.drops();
+    expect(afterOverflow).toEqual({ superseded: baseDrops.superseded + 1, overflow: baseDrops.overflow + 4 });
+
+    // reset() and close() close waiting frames but must not inflate either drop counter.
+    p.reset();
+    p.close();
+    expect(p.drops()).toEqual(afterOverflow);
   });
 
   it("bounds queued frames while a hidden tab pauses rAF and recovers on return (with reset and without)", () => {

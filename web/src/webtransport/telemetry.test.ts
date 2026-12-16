@@ -455,6 +455,26 @@ describe("WtTelemetry", () => {
     }
   });
 
+  it("exposes WebTransport playout superseded and overflow drops client-side only, never posting them (#1790)", async () => {
+    const h = harness();
+    expect(h.t.playoutDrops()).toBeNull();
+    const before = h.t.tick();
+    expect(before.wtPlayoutSupersededDrops).toBeUndefined();
+    expect(before.wtPlayoutOverflowDrops).toBeUndefined();
+
+    h.t.setPlayoutDrops(3, 2);
+    const s1 = h.t.tick();
+    expect(s1).toMatchObject({ wtPlayoutSupersededDrops: 3, wtPlayoutOverflowDrops: 2 });
+    expect(h.t.playoutDrops()).toEqual({ superseded: 3, overflow: 2 });
+
+    await h.t.flush();
+    const metrics = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    for (const m of metrics) {
+      expect(m).not.toHaveProperty("wt_playout_superseded_drops");
+      expect(m).not.toHaveProperty("wt_playout_overflow_drops");
+    }
+  });
+
   it("does not count the gap across a hidden tab or a reconnect as a freeze", () => {
     const h = harness();
     h.frames(30, 16);

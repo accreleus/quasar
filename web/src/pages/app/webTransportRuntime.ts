@@ -61,16 +61,20 @@ export function transportFailureDetail(code: string): string {
 }
 
 /**
- * Epoch ms of the display frame after the one the picture is drawn in (two rAFs after submit):
- * the counterpart of RVFC's expectedDisplayTime, so WebTransport bench g2g includes
- * present-to-display (#1791).
+ * Epoch ms of the display frame after the one the picture is drawn in: the counterpart of RVFC's
+ * expectedDisplayTime, so WebTransport bench g2g includes present-to-display (#1791).
+ * Outside a rAF callback (`inRaf = false`), the draw runs in the first rAF and is on screen by the
+ * second; inside Playout's rAF callback (`inRaf = true`, #1790), the draw is already in this
+ * rendering update, so one rAF reaches the display frame.
  */
 export function nextDisplayEpochMs(
   raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
   timeOrigin: number = performance.timeOrigin,
+  inRaf = false,
 ): Promise<number> {
   return new Promise((resolve) => {
-    raf(() => raf((t) => resolve(timeOrigin + t)));
+    if (inRaf) raf((t) => resolve(timeOrigin + t));
+    else raf(() => raf((t) => resolve(timeOrigin + t)));
   });
 }
 
@@ -183,6 +187,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let bench: BenchController | null = null;
   /** The decoded frame the bench marker reader reads, for the length of one `onFrame`. */
   let benchFrame: VideoFrame | null = null;
+  /** Whether the current `readBench` call is running inside Playout's rAF callback (#1790). */
+  let benchInRaf = false;
   let benchFaulted = false;
   let audioOut: AudioOut | null = null;
   /** The current AudioOut's dropout totals already given to telemetry; a new AudioOut counts from 0. */
@@ -423,6 +429,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     const audio = harvestAudio();
     telemetry.setPlayout(playout?.cushion() ?? 0, playout?.arrivalJitterMs() ?? null);
+    if (playout) {
+      const pd = playout.drops();
+      telemetry.setPlayoutDrops(pd.superseded, pd.overflow);
+    }
     const snap = telemetry.tick();
     presenter?.clientHealth?.(snap.clientHealth);
     if (audio?.avOffsetMs != null) {
@@ -435,6 +445,12 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     if (snap.pyrowaveDecodeDrops !== undefined) {
       cfg.canvas.dataset.pyrowaveDecodeDrops = String(snap.pyrowaveDecodeDrops);
+    }
+    if (snap.wtPlayoutSupersededDrops !== undefined) {
+      cfg.canvas.dataset.wtPlayoutSupersededDrops = String(snap.wtPlayoutSupersededDrops);
+    }
+    if (snap.wtPlayoutOverflowDrops !== undefined) {
+      cfg.canvas.dataset.wtPlayoutOverflowDrops = String(snap.wtPlayoutOverflowDrops);
     }
     fpsSeries.push(snap.fps);
     if (snap.g2gMs != null) latencySeries.push(snap.g2gMs);
@@ -507,18 +523,18 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       });
     }
     const pl = new Playout({
-      show: (frame, captureUs) => {
-        readBench(frame);
+      show: (frame, captureUs, inRaf) => {
+        readBench(frame, inRaf);
         if (p.present(frame)) presented(captureUs);
       },
     });
     playout = pl;
     const s = new DecodeStage({
       ...deps.decoder,
-      onFrame: (frame) => {
+      onFrame: (frame, keyframe) => {
         const captureUs = frame.timestamp;
         telemetry.decodeOut(captureUs);
-        pl.push(frame, captureUs);
+        pl.push(frame, captureUs, keyframe);
       },
       requestKeyframe: (reason) => transport?.requestKeyframe(reason),
       onFatal: (reason: DecodeFailure) => fail(reason),
@@ -556,9 +572,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before
    *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame. */
-  function readBench(frame: VideoFrame): void {
+  function readBench(frame: VideoFrame, inRaf: boolean): void {
     if (!bench) return;
     benchFrame = frame;
+    benchInRaf = inRaf;
     try {
       bench.onFrame();
     } catch (err) {
@@ -567,6 +584,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       benchFaulted = true;
     } finally {
       benchFrame = null;
+      benchInRaf = false;
     }
   }
 
@@ -727,21 +745,30 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
         if (destroyed || failed || bench !== null) return;
         // Every other bench.window counter is per-window, so diff the running totals per window.
         let lastBenchDrops = { pending: 0, decode: 0 };
+        let lastPlayoutDrops = { superseded: 0, overflow: 0 };
         const b = new Ctor({
           source: () => (benchFrame ? { image: benchFrame, width: benchFrame.displayWidth, height: benchFrame.displayHeight } : null),
           sendInput: (msg) => inputSender?.send(msg),
           emitWindow: (payload) => tracer.emitBenchWindow(payload as unknown as Record<string, unknown>),
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
-          // The canvas is drawn in the next rendering update (first rAF) and on screen by the one after
-          // it: the counterpart of RVFC's expectedDisplayTime, so g2g includes present-to-display (#1791).
-          displayTime: () => nextDisplayEpochMs(),
+          // Outside rAF: drawn in the first rAF, on screen by the second (#1791). Inside Playout's
+          // rAF callback: drawn in this rendering update, on screen by the next rAF (#1790).
+          displayTime: () => nextDisplayEpochMs(undefined, undefined, benchInRaf),
           extraWindowFields: () => {
+            const out: Record<string, number> = {};
             const drops = telemetry.pyroWaveDrops();
-            if (!drops) return null;
-            const pending = drops.pending - lastBenchDrops.pending;
-            const decode = drops.decode - lastBenchDrops.decode;
-            lastBenchDrops = drops;
-            return { pyrowave_pending_drops: pending, pyrowave_decode_drops: decode };
+            if (drops) {
+              out.pyrowave_pending_drops = drops.pending - lastBenchDrops.pending;
+              out.pyrowave_decode_drops = drops.decode - lastBenchDrops.decode;
+              lastBenchDrops = drops;
+            }
+            const pd = telemetry.playoutDrops();
+            if (pd) {
+              out.wt_playout_superseded_drops = pd.superseded - lastPlayoutDrops.superseded;
+              out.wt_playout_overflow_drops = pd.overflow - lastPlayoutDrops.overflow;
+              lastPlayoutDrops = pd;
+            }
+            return Object.keys(out).length > 0 ? out : null;
           },
         });
         b.start();

@@ -1066,7 +1066,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "0.6 (#1317)",
-      "why": "A WebTransport session's smoothed video frame arrival jitter (RFC 3550 style: the change in transit time between consecutive decoded frames, averaged over about 16 frames), the input the display cushion follows. Measured at decoder output, so decode time variation is in it. Absent on PyroWave, which has no cushion, and on WebRTC, which reports jitter_buffer_ms instead."
+      "why": "A WebTransport session's smoothed video frame arrival jitter (RFC 3550 style: the change in transit time between consecutive decoded frames, averaged over about 16 frames), reported for telemetry alongside playout_target_ms (which sizes the display cushion from recent transit excess above the fastest path delay). Measured at decoder output, so decode time variation is in it. Absent on PyroWave, which has no cushion, and on WebRTC, which reports jitter_buffer_ms instead."
     },
     {
       "key": "audio_concealed_samples",

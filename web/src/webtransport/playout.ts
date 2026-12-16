@@ -23,7 +23,11 @@ const MAX_QUEUED = 6;
 const BASE_WINDOW_MS = 1500;
 /** Rolling window for the transit-excess p98 (2× BASE_WINDOW_MS: 180 frames at 60 fps, 360 at
  *  120 fps), wide enough for a stable 98th percentile (~3–7 tail samples) yet short enough to
- *  release the cushion within a few seconds once jitter clears. */
+ *  release the cushion within a few seconds once jitter clears. Excess is recorded at arrival
+ *  against the current base; after a permanent +X ms delay step, the base catches up in 1.5 s,
+ *  transition samples age out of this 3 s window, and the cushion then shrinks linearly at
+ *  SHRINK_MS_PER_FRAME (~11 s total for a +20 ms step at 60 fps) — leaving delay drops at 0 ms
+ *  and keeping steady-state RTT50J10 late frames at <= 2 %. */
 const EXCESS_WINDOW_MS = 3000;
 /** Hard cap on kept excess samples so a burst at one timestamp stays bounded in memory. */
 const MAX_EXCESS_SAMPLES = 600;
@@ -42,8 +46,9 @@ const defaultCancelFrame = (id: unknown): void => {
 };
 
 export interface PlayoutOptions {
-  /** Shows the frame (and closes it). */
-  show(frame: VideoFrame, captureUs: number): void;
+  /** Shows the frame (and closes it). `inRaf` is true when called inside the playout's
+   *  requestAnimationFrame callback (so the draw lands in the current rendering update). */
+  show(frame: VideoFrame, captureUs: number, inRaf: boolean): void;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (id: unknown) => void;
@@ -67,6 +72,13 @@ export class Playout {
   private offsets: { atMs: number; offsetMs: number }[] = [];
   /** Transit excess (offset − fastest path offset) over the excess window, for the rolling p98. */
   private excess: { atMs: number; excessMs: number }[] = [];
+  /** True when the previous pushed frame was a keyframe: its immediate follower is decoded right
+   *  behind the larger IDR and excluded from the excess window too, so 1 Hz keyframes on a clean
+   *  link never trip the cushion (#1790). */
+  private afterKeyframe = false;
+  /** Cumulative frames closed without being shown: superseded by a newer due frame, or evicted at MAX_QUEUED. */
+  private supersededDrops = 0;
+  private overflowDrops = 0;
   private measured = false;
   private last: { arrivalMs: number; captureMs: number } | null = null;
   private timer: unknown = null;
@@ -99,19 +111,28 @@ export class Playout {
     return this.cushionMs;
   }
 
-  /** A decoded frame, captured at `captureUs` on the agent's clock; the playout owns and closes it. */
-  push(frame: VideoFrame, captureUs: number): void {
+  /** Cumulative client-side counts of frames closed without being shown (#1790). */
+  drops(): { superseded: number; overflow: number } {
+    return { superseded: this.supersededDrops, overflow: this.overflowDrops };
+  }
+
+  /** A decoded frame, captured at `captureUs` on the agent's clock; the playout owns and closes it.
+   *  `keyframe` marks an IDR frame so keyframe size and its immediate follower do not inflate the cushion. */
+  push(frame: VideoFrame, captureUs: number, keyframe = false): void {
     const arrival = this.now();
     const captureMs = captureUs / 1000;
-    this.update(arrival, captureMs);
+    this.update(arrival, captureMs, keyframe);
     // No cushion, nothing waiting: shown on arrival, with no timer or rAF in the path (a clean link).
-    if (this.cushionMs === 0 && this.queue.length === 0) return this.opts.show(frame, captureUs);
+    if (this.cushionMs === 0 && this.queue.length === 0) return this.opts.show(frame, captureUs, false);
     this.queue.push({ frame, captureUs, dueMs: captureMs + this.offsets[0].offsetMs + this.cushionMs });
-    while (this.queue.length > MAX_QUEUED) this.queue.shift()?.frame.close();
+    while (this.queue.length > MAX_QUEUED) {
+      this.queue.shift()?.frame.close();
+      this.overflowDrops++;
+    }
     if (this.cushionMs > 0) {
       this.scheduleFrame();
     } else {
-      this.pump();
+      this.pump(false);
     }
   }
 
@@ -120,6 +141,7 @@ export class Playout {
     this.clear();
     this.offsets = [];
     this.excess = [];
+    this.afterKeyframe = false;
     this.measured = false;
     this.last = null;
     this.jitterMs = 0;
@@ -139,7 +161,7 @@ export class Playout {
     this.queue = [];
   }
 
-  private update(arrival: number, captureMs: number): void {
+  private update(arrival: number, captureMs: number, keyframe: boolean): void {
     const offset = arrival - captureMs;
     while (this.offsets.length > 0 && this.offsets[this.offsets.length - 1].offsetMs >= offset) this.offsets.pop();
     this.offsets.push({ atMs: arrival, offsetMs: offset });
@@ -150,9 +172,13 @@ export class Playout {
       this.jitterMs += (Math.abs(d) - this.jitterMs) / JITTER_SMOOTHING;
     }
     this.last = { arrivalMs: arrival, captureMs };
-    const excessMs = offset - this.offsets[0].offsetMs;
-    this.excess.push({ atMs: arrival, excessMs });
-    while (this.excess.length > MAX_EXCESS_SAMPLES || this.excess[0].atMs < arrival - EXCESS_WINDOW_MS) {
+    const skipExcess = keyframe || this.afterKeyframe;
+    this.afterKeyframe = keyframe;
+    if (!skipExcess) {
+      const excessMs = offset - this.offsets[0].offsetMs;
+      this.excess.push({ atMs: arrival, excessMs });
+    }
+    while (this.excess.length > MAX_EXCESS_SAMPLES || (this.excess.length > 0 && this.excess[0].atMs < arrival - EXCESS_WINDOW_MS)) {
       this.excess.shift();
     }
     const p98 = percentile(this.excess.map((e) => e.excessMs), EXCESS_PERCENTILE) ?? 0;
@@ -168,12 +194,12 @@ export class Playout {
     }
     this.frame = this.requestFrame(() => {
       this.frame = null;
-      this.pump();
+      this.pump(true);
     });
   }
 
   /** Shows the newest frame that is due (older due ones were superseded), then waits for the next. */
-  private pump(): void {
+  private pump(inRaf: boolean): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
     if (this.frame !== null) {
@@ -185,16 +211,19 @@ export class Playout {
     for (let i = 0; i < this.queue.length; i++) if (this.queue[i].dueMs <= now) newest = i;
     if (newest >= 0) {
       const due = this.queue.splice(0, newest + 1);
-      for (const q of due.slice(0, -1)) q.frame.close();
+      for (const q of due.slice(0, -1)) {
+        q.frame.close();
+        this.supersededDrops++;
+      }
       const shown = due[due.length - 1];
-      this.opts.show(shown.frame, shown.captureUs);
+      this.opts.show(shown.frame, shown.captureUs, inRaf);
     }
     if (this.queue.length > 0) {
       if (this.cushionMs > 0) {
         this.scheduleFrame();
       } else {
         const wait = Math.max(0, this.queue[0].dueMs - now);
-        this.timer = (this.opts.setTimer ?? setTimeout)(() => this.pump(), wait);
+        this.timer = (this.opts.setTimer ?? setTimeout)(() => this.pump(false), wait);
       }
     }
   }
