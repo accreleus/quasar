@@ -43,6 +43,10 @@ const DEFAULT_FRAME_MS = 1000 / 60;
  *  more than TIMER_SLACK_MS at 60–120 fps) so sustained drift drops one frame at a time rather
  *  than waiting for a third due frame. */
 const MAX_SLIP_FRAMES = 1.75;
+/** Maximum wall-clock gap (in frame intervals) between consecutive rAF callbacks that still counts
+ *  as a matched-or-faster display: absorbs main-thread rAF callback delay while rejecting 2:1 rate
+ *  mismatches (e.g. 120 fps on 60 Hz) and missed-tick stalls. */
+const MAX_RAF_GAP_FRAMES = 1.5;
 /** RFC 3550 jitter smoothing (kept for arrivalJitterMs telemetry). */
 const JITTER_SMOOTHING = 16;
 
@@ -236,7 +240,7 @@ export class Playout {
         this.cushionMs > 0 &&
         newest === 1 &&
         prevRafMs !== null &&
-        rawNow - prevRafMs <= this.frameMs + TIMER_SLACK_MS &&
+        rawNow - prevRafMs <= MAX_RAF_GAP_FRAMES * this.frameMs &&
         oldest.dueMs <= now &&
         rawNow - oldest.dueMs <= MAX_SLIP_FRAMES * this.frameMs
       ) {

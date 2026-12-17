@@ -21,6 +21,8 @@ interface RunOptions {
   rafPeriodMs?: number;
   /** Origin of the display vsync grid in ms (defaults to the first frame's arrival). */
   rafOriginMs?: number;
+  /** Seeded uniform callback delay in [0, rafJitterMs) ms simulating main-thread rAF lateness. */
+  rafJitterMs?: number;
   /** Marks which frame indices are keyframes (defaults to none). */
   isKeyframe?: (i: number) => boolean;
 }
@@ -71,7 +73,8 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
       const id = nextId++;
       // Next vsync strictly after `clock` (with 1e-9 epsilon so a tick at `k * period` advances to `k + 1`).
       const k = Math.floor((clock - rafOrigin) / rafPeriod + 1e-9) + 1;
-      events.push({ at: rafOrigin + k * rafPeriod, fn, id, kind: "raf", tick: k });
+      const delay = opts.rafJitterMs ? noise(k + 911) * opts.rafJitterMs : 0;
+      events.push({ at: rafOrigin + k * rafPeriod + delay, fn, id, kind: "raf", tick: k });
       return id;
     },
     cancelFrame: (id) => {
@@ -963,5 +966,26 @@ describe("Playout", () => {
       maxLatenessMs = Math.max(maxLatenessMs, frames[i].shownAt - dueMs);
     }
     expect(maxLatenessMs).toBeLessThanOrEqual(1.75 * FRAME_60_MS + 1e-6);
+  });
+
+  it("keeps superseded drops near zero on 60 fps / 60 Hz when rAF callbacks fire 0–2 ms late", () => {
+    // 60 s at 60 fps under RTT 50 ms + 10 ms jitter with seeded U(0, 2) ms rAF callback lateness
+    // across 4 display phases (14,400 frames total): a 1 ms gap tolerance drops hundreds of frames,
+    // while MAX_RAF_GAP_FRAMES (1.5 F) keeps drops well under 0.1 % (<= 14 total).
+    const arrivals = rtt50J10Stream(3600);
+    let totalSuperseded = 0;
+    let totalOverflow = 0;
+    for (let pi = 0; pi < 4; pi++) {
+      const { frames, p } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: 1_000_000 + (pi / 4) * FRAME_60_MS,
+        rafJitterMs: 2,
+      });
+      exactlyOnce(frames);
+      totalSuperseded += p.drops().superseded;
+      totalOverflow += p.drops().overflow;
+    }
+    expect(totalOverflow).toBe(0);
+    expect(totalSuperseded, `total superseded ${totalSuperseded} / 14400`).toBeLessThanOrEqual(14);
   });
 });
