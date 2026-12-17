@@ -1430,4 +1430,132 @@ describe("Playout", () => {
       expect(r2.p.drops().supersededByReason.rate_gate).toBeGreaterThan(0);
     });
   });
+
+  describe("buffer-input diagnostics (#1790)", () => {
+    /** Drives `Playout.push` over 1 s windows (60 frames each at 60 fps) and returns each window's diagnostics. */
+    function driveWindows(
+      windows: number,
+      frameAt: (i: number) => { arrivalMs: number; captureMs: number; keyframe?: boolean },
+    ) {
+      let clock = 0;
+      const rafQueue: ((rafMs: number) => void)[] = [];
+      const p = new Playout({
+        show: (f) => void (f as FakeFrame).shows++,
+        now: () => clock,
+        setTimer: () => 1,
+        clearTimer: () => {},
+        requestFrame: (fn) => {
+          rafQueue.push(fn);
+          return rafQueue.length;
+        },
+        cancelFrame: () => {
+          rafQueue.length = 0;
+        },
+      });
+      p.setFps(60);
+      const out = [];
+      const framesPerWindow = 60;
+      for (let w = 0; w < windows; w++) {
+        for (let k = 0; k < framesPerWindow; k++) {
+          const i = w * framesPerWindow + k;
+          const { arrivalMs, captureMs, keyframe = false } = frameAt(i);
+          clock = arrivalMs;
+          p.push(fakeFrame(), captureMs * 1000, keyframe);
+          const fn = rafQueue.shift();
+          if (fn) fn(clock);
+        }
+        out.push(p.takeDiagnosticsWindow());
+      }
+      return { p, windows: out };
+    }
+
+    it("reports ~0 excess p98/p50, flat base offset, and steady inter-arrival gaps on a clean steady stream", () => {
+      const { p, windows } = driveWindows(3, (i) => ({
+        arrivalMs: 20 + i * FRAME_60_MS,
+        captureMs: i * FRAME_60_MS,
+      }));
+      expect(windows[0].baseOffsetDeltaMs).toBeNull();
+      for (const w of [windows[1], windows[2]]) {
+        expect(w.excessP98Ms).toBeCloseTo(0, 6);
+        expect(w.excessP50Ms).toBeCloseTo(0, 6);
+        expect(w.baseOffsetMs).toBeCloseTo(20, 6);
+        expect(w.baseOffsetDeltaMs).toBeCloseTo(0, 6);
+        expect(w.offsetMinMs).toBeCloseTo(20, 6);
+        expect(w.offsetMaxMs).toBeCloseTo(20, 6);
+        expect(w.excessOver20msCount).toBe(0);
+        expect(w.interArrivalMeanMs).toBeCloseTo(FRAME_60_MS, 2);
+        expect(w.interArrivalP95Ms).toBeCloseTo(FRAME_60_MS, 2);
+      }
+      expect(p.cushion()).toBe(0);
+      expect(p.diagnostics().excessOver20msCount).toBe(0);
+      p.close();
+    });
+
+    it("exposes ~30 ms/s base slope and >20 ms excess p98 under a 3 % capture/arrival clock skew", () => {
+      // Arrival clock runs 3 % faster than capture clock: offset grows by +30 ms per wall second,
+      // while per-frame RFC 3550 jitter is only 0.5 ms and inter-arrival cadence is completely steady.
+      const { p, windows } = driveWindows(4, (i) => {
+        const wallMs = i * FRAME_60_MS;
+        return { arrivalMs: 20 + wallMs, captureMs: wallMs * 0.97 };
+      });
+      // Once past the 1.5 s BASE_WINDOW_MS (windows 2 and 3), base advances by ~30 ms/window and
+      // every frame sits ~45 ms above the 1.5 s minimum.
+      for (const w of [windows[2], windows[3]]) {
+        expect(w.baseOffsetDeltaMs).not.toBeNull();
+        expect(w.baseOffsetDeltaMs!).toBeCloseTo(30, 0);
+        expect(w.excessP98Ms).not.toBeNull();
+        expect(w.excessP98Ms!).toBeGreaterThan(20);
+        expect(w.excessP98Ms!).toBeCloseTo(45, 0);
+        expect(w.excessP50Ms).not.toBeNull();
+        expect(w.excessP50Ms!).toBeGreaterThan(20);
+        expect(w.excessOver20msCount).toBe(60);
+        expect(w.offsetMaxMs! - w.offsetMinMs!).toBeCloseTo(29.5, 0);
+        expect(w.interArrivalMeanMs).toBeCloseTo(FRAME_60_MS, 2);
+        expect(w.interArrivalP95Ms).toBeCloseTo(FRAME_60_MS, 2);
+      }
+      // RFC 3550 jitter sees only the per-frame drift (~0.5 ms), yet excess p98 drives the cushion up.
+      expect(p.arrivalJitterMs()!).toBeLessThan(1);
+      const totalOver20 = windows.reduce((acc, w) => acc + w.excessOver20msCount, 0);
+      expect(p.diagnostics().excessOver20msCount).toBe(totalOver20);
+      p.close();
+    });
+
+    it("surfaces bursty paired arrivals in inter-arrival p95 while keeping mean near the frame interval", () => {
+      // Even frame 2k is held until 1 ms before odd frame 2k+1, producing alternating 1 ms and ~32.33 ms gaps.
+      const { p, windows } = driveWindows(3, (i) => {
+        const pairEndMs = (i % 2 === 0 ? i + 1 : i) * FRAME_60_MS;
+        const arrivalMs = 20 + pairEndMs - (i % 2 === 0 ? 1 : 0);
+        return { arrivalMs, captureMs: i * FRAME_60_MS };
+      });
+      const steady = windows[2];
+      expect(steady.interArrivalMeanMs).not.toBeNull();
+      expect(steady.interArrivalMeanMs!).toBeCloseTo(FRAME_60_MS, 0);
+      expect(steady.interArrivalP95Ms).not.toBeNull();
+      expect(steady.interArrivalP95Ms!).toBeCloseTo(2 * FRAME_60_MS - 1, 0);
+      expect(steady.interArrivalP95Ms!).toBeGreaterThan(1.8 * FRAME_60_MS);
+      expect(steady.offsetMinMs).toBeCloseTo(20, 2);
+      expect(steady.offsetMaxMs).toBeCloseTo(20 + FRAME_60_MS - 1, 2);
+      expect(steady.baseOffsetDeltaMs).toBeCloseTo(0, 6);
+      expect(steady.excessOver20msCount).toBe(0);
+
+      // A subsequent empty window resets per-window accumulators without losing current excess/base.
+      const empty = p.takeDiagnosticsWindow();
+      expect(empty.offsetMinMs).toBeNull();
+      expect(empty.offsetMaxMs).toBeNull();
+      expect(empty.interArrivalMeanMs).toBeNull();
+      expect(empty.interArrivalP95Ms).toBeNull();
+      expect(empty.excessOver20msCount).toBe(0);
+      expect(empty.baseOffsetDeltaMs).toBe(0);
+      expect(empty.baseOffsetMs).toBeCloseTo(20, 2);
+
+      // reset() clears current excess/base/delta while preserving cumulative excessOver20msCount.
+      p.reset();
+      const afterReset = p.diagnostics();
+      expect(afterReset.excessP98Ms).toBeNull();
+      expect(afterReset.excessP50Ms).toBeNull();
+      expect(afterReset.baseOffsetMs).toBeNull();
+      expect(afterReset.baseOffsetDeltaMs).toBeNull();
+      p.close();
+    });
+  });
 });

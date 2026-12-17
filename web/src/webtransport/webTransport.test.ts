@@ -1125,7 +1125,33 @@ describe("createWebTransportRuntime", () => {
       wt_playout_superseded_inversion: reasonDataset.inversion,
       wt_playout_overflow_drops: ovf,
     });
-    // Next window with no new drops reports 0 delta.
+    // Buffer-input diagnostics appear on canvas.dataset and in bench extraWindowFields (#1790).
+    for (const attr of [
+      "wtPlayoutExcessP98Ms",
+      "wtPlayoutExcessP50Ms",
+      "wtPlayoutBaseOffsetMs",
+      "wtPlayoutOffsetMinMs",
+      "wtPlayoutOffsetMaxMs",
+      "wtPlayoutExcessOver20msCount",
+      "wtPlayoutInterArrivalMeanMs",
+      "wtPlayoutInterArrivalP95Ms",
+    ] as const) {
+      expect(Number.isFinite(Number(canvas.dataset[attr])), `canvas.dataset.${attr}`).toBe(true);
+    }
+    for (const key of [
+      "wt_playout_excess_p98_ms",
+      "wt_playout_excess_p50_ms",
+      "wt_playout_base_offset_ms",
+      "wt_playout_offset_min_ms",
+      "wt_playout_offset_max_ms",
+      "wt_playout_excess_over_20ms_count",
+      "wt_playout_inter_arrival_mean_ms",
+      "wt_playout_inter_arrival_p95_ms",
+    ]) {
+      expect(Number.isFinite(extra1?.[key]), `extra1.${key}`).toBe(true);
+    }
+    expect(extra1).not.toHaveProperty("wt_playout_base_offset_delta_ms");
+    // Next window with no new drops reports 0 delta and resets per-window diag accumulators.
     const extra2 = depsBox.current?.extraWindowFields?.();
     expect(extra2).toMatchObject({
       wt_playout_superseded_drops: 0,
@@ -1135,7 +1161,16 @@ describe("createWebTransportRuntime", () => {
       wt_playout_superseded_not_in_raf: 0,
       wt_playout_superseded_inversion: 0,
       wt_playout_overflow_drops: 0,
+      wt_playout_base_offset_delta_ms: 0,
+      wt_playout_excess_over_20ms_count: 0,
     });
+    expect(extra2).not.toHaveProperty("wt_playout_offset_min_ms");
+    expect(extra2).not.toHaveProperty("wt_playout_offset_max_ms");
+    expect(extra2).not.toHaveProperty("wt_playout_inter_arrival_mean_ms");
+    expect(extra2).not.toHaveProperty("wt_playout_inter_arrival_p95_ms");
+    // A second 1 s telemetry tick populates canvas.dataset.wtPlayoutBaseOffsetDeltaMs.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(Number.isFinite(Number(canvas.dataset.wtPlayoutBaseOffsetDeltaMs))).toBe(true);
     rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
   });
