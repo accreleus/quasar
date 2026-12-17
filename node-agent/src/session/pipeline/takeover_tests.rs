@@ -3502,6 +3502,357 @@ fn the_same_peers_accepting_answer_after_a_refused_one_selects_the_owner() {
     }
 }
 
+/// Capture `peer`'s video answer while buffering ICE candidates from both sides so the
+/// caller can apply a munged (refused) video answer and still let ICE + DTLS reach
+/// `Connected` on the shared BUNDLE transport.
+fn capture_video_answer_with_ice(
+    host: &mut Host,
+    peer: &mut Peer,
+) -> (String, Vec<SignalMsg>, Vec<SignalMsg>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got_offer = false;
+    let mut host_ice = Vec::new();
+    let mut peer_ice = Vec::new();
+    while Instant::now() < deadline {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            match &msg {
+                SignalMsg::Offer { pc, sdp } => {
+                    let id = pc.unwrap_or_default();
+                    host.transports.offer_sent(id, sdp);
+                    host.wire.push(("offer", id, sdp.clone()));
+                    if id == PcId::Video && !got_offer {
+                        got_offer = true;
+                        peer.pc(*pc).inbound(msg);
+                    }
+                }
+                SignalMsg::Ice { pc, .. } if pc.unwrap_or_default() == PcId::Video => {
+                    host_ice.push(msg);
+                }
+                _ => {}
+            }
+        }
+        while let Some(msg) = peer.video.outbound() {
+            match msg {
+                SignalMsg::Answer { sdp, .. } => return (sdp, host_ice, peer_ice),
+                SignalMsg::Ice { candidate, .. } => {
+                    peer_ice.push(SignalMsg::Ice {
+                        candidate,
+                        pc: Some(PcId::Video),
+                    });
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("peer never produced a video answer (got_offer={got_offer})");
+}
+
+/// Replay buffered video ICE candidates and pump until `host`'s video PC reaches
+/// `Connected` (or return false at timeout).
+fn connect_video_pc(
+    host: &mut Host,
+    peer: &mut Peer,
+    host_ice: Vec<SignalMsg>,
+    peer_ice: Vec<SignalMsg>,
+) -> bool {
+    for msg in host_ice {
+        peer.video.inbound(msg);
+    }
+    for msg in peer_ice {
+        host.inbound(msg);
+    }
+    pump(host, peer, Duration::from_secs(10), |h, _| {
+        h.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+            == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+    })
+}
+
+/// Count `GstForceKeyUnit` upstream events (`resize::force_idr`) delivered to `encoder`'s
+/// src pad from any thread (including `webrtcbin`'s `connection-state` thread).
+fn count_forced_idrs(encoder: &gst::Element) -> Arc<AtomicU64> {
+    let count = Arc::new(AtomicU64::new(0));
+    let seen = count.clone();
+    encoder.static_pad("src").expect("encoder src").add_probe(
+        gst::PadProbeType::EVENT_UPSTREAM,
+        move |_, info| {
+            if info
+                .event()
+                .and_then(|e| e.structure())
+                .is_some_and(|s| s.name() == "GstForceKeyUnit")
+            {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    count
+}
+
+/// #1781 round 2 (amendment 111 §0 / H13): a WebRTC video transport whose peer refused the
+/// video m-line (port 0 or `a=inactive`) on the session's original offer while WebTransport
+/// owns the session must not touch the shared encoder — no ABR claim/take-over, no forced
+/// IDR, and no tail open even once ICE/DTLS reaches `Connected`. When the same peer later
+/// answers with video accepted, normal behaviour resumes on the same transport.
+#[test]
+fn a_refused_first_answer_never_touches_encoder_until_same_peer_accepts() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("port0", video_at_port_zero as fn(&str) -> String),
+        ("inactive", video_inactive),
+    ] {
+        let name = format!("refused-first-enc-{tag}");
+        let session_id = format!("takeover-{name}");
+        let (mut host, media, _wt) = start_webtransport(&name);
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        (media.rate().expect("WT ABR rate").start)();
+        let wt_owner = host.transports.owner();
+        let wt_abr_owner = host.metrics.abr_owner();
+        assert!(
+            matches!(wt_owner, Owner::Wt { left: false, .. }),
+            "{tag}: expected WT owner, got {wt_owner:?}"
+        );
+        assert_ne!(
+            wt_abr_owner, 0,
+            "{tag}: WT ABR loop must own the encoder before the refusing peer answers"
+        );
+
+        let forced_idrs = count_forced_idrs(&host.encoder);
+        let abr_claimed = Arc::new(AtomicBool::new(false));
+        let hit = abr_claimed.clone();
+        super::abr_glue::start_pause::arm(
+            &session_id,
+            super::abr_glue::start_pause::Step::BeforeClaim,
+            move || {
+                hit.store(true, Ordering::SeqCst);
+            },
+        );
+
+        let mut peer = Peer::new();
+        let (answer, host_ice, peer_ice) = capture_video_answer_with_ice(&mut host, &mut peer);
+        let transport = host.transports.video.id;
+        let idrs_before = forced_idrs.load(Ordering::SeqCst);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        let connected = connect_video_pc(&mut host, &mut peer, host_ice, peer_ice);
+        assert!(
+            connected,
+            "{tag}: refusing peer's PC must still reach Connected on its data-channel BUNDLE"
+        );
+        // Settle briefly so any deferred encoder probe or ABR callback would have fired.
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(
+            host.transports.owner(),
+            wt_owner,
+            "{tag}: refused first answer must leave WT as session owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            None,
+            "{tag}: refused first answer must not close the WT client"
+        );
+        assert!(
+            media.attached(),
+            "{tag}: WT client must stay attached after a refused first answer"
+        );
+        assert_eq!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: refused first answer must not claim/take over the encoder ABR from WT"
+        );
+        assert!(
+            !abr_claimed.load(Ordering::SeqCst),
+            "{tag}: abr_glue::start must not be entered for a refusing transport"
+        );
+        assert!(
+            !host.transports.video.sending(),
+            "{tag}: refused first answer must not open the RTP tail"
+        );
+        assert_eq!(
+            forced_idrs.load(Ordering::SeqCst),
+            idrs_before,
+            "{tag}: refused first answer must not force an IDR on the shared encoder"
+        );
+
+        // Same peer now answers a fresh offer accepting video: normal behaviour resumes
+        // on the same transport — claim ABR, force IDR, open tail, displace WT, stream.
+        let peer = attach_as(&mut host, peer);
+        assert!(streaming(&peer), "{tag}: peer must stream once accepted");
+        assert_eq!(
+            host.replaced,
+            [],
+            "{tag}: the same peer must keep its transport"
+        );
+        assert_eq!(
+            host.transports.video.id, transport,
+            "{tag}: the same transport must serve the accepting answer"
+        );
+        assert_eq!(
+            host.transports.owner(),
+            Owner::WebRtc(transport),
+            "{tag}: accepting answer must select WebRTC owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            Some(&crate::webtransport::Gone::TakenOver),
+            "{tag}: accepting answer must displace the WT client"
+        );
+        assert!(
+            abr_claimed.load(Ordering::SeqCst),
+            "{tag}: abr_glue::start must run once the same peer accepts video"
+        );
+        assert_ne!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: WebRTC ABR must own the encoder after accepting video"
+        );
+        assert_ne!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: WebRTC ABR must have taken the encoder from WT"
+        );
+        assert!(
+            host.transports.video.sending(),
+            "{tag}: RTP tail must open once the same peer accepts video"
+        );
+        assert!(
+            forced_idrs.load(Ordering::SeqCst) > idrs_before,
+            "{tag}: accepting answer on an already-connected transport must force an IDR"
+        );
+    }
+}
+
+/// #1781 round 2: the same encoder-access invariant covers REPLACEMENT transports too. A
+/// replacement PC whose peer refuses video (`a=inactive` or port 0) and reaches `Connected`
+/// must neither claim ABR, force an IDR, nor open its tail.
+#[test]
+fn a_refused_replacement_answer_never_opens_tail_forces_idr_or_claims_abr() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("inactive", video_inactive as fn(&str) -> String),
+        ("port0", video_at_port_zero),
+    ] {
+        let name = format!("refused-repl-enc-{tag}");
+        let session_id = format!("takeover-{name}");
+        let mut host = Host::start(&name);
+        let _first = first_attach(&mut host);
+        let first_id = host.transports.video.id;
+        assert!(host.transports.video.sending(), "{tag}: first peer sending");
+        assert_ne!(host.metrics.abr_owner(), 0, "{tag}: first peer claimed ABR");
+
+        // Second browser triggers replacement of the video transport.
+        let mut peer_b = Peer::another_browser();
+        request_offers(&mut host);
+        let trigger = capture_video_answer(&mut host, &mut peer_b);
+        let replaced = host
+            .transports
+            .inbound(
+                SignalMsg::Answer {
+                    sdp: trigger,
+                    pc: Some(PcId::Video),
+                },
+                &host.sig_tx,
+                None,
+                None,
+            )
+            .expect("new peer triggers replacement");
+        assert_eq!(
+            replaced,
+            Some(PcId::Video),
+            "{tag}: new peer must replace video transport"
+        );
+        let repl_id = host.transports.video.id;
+        assert_ne!(
+            repl_id, first_id,
+            "{tag}: replacement gets a new transport id"
+        );
+        assert_eq!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: replace_video resets ABR owner to 0 before the replacement peer accepts"
+        );
+
+        let forced_idrs = count_forced_idrs(&host.encoder);
+        let abr_claimed = Arc::new(AtomicBool::new(false));
+        let hit = abr_claimed.clone();
+        super::abr_glue::start_pause::arm(
+            &session_id,
+            super::abr_glue::start_pause::Step::BeforeClaim,
+            move || {
+                hit.store(true, Ordering::SeqCst);
+            },
+        );
+
+        // Fresh peer on the replacement transport answers refusing video and connects ICE.
+        let mut peer_b = Peer::another_browser();
+        let (answer, host_ice, peer_ice) = capture_video_answer_with_ice(&mut host, &mut peer_b);
+        let idrs_before = forced_idrs.load(Ordering::SeqCst);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        let connected = connect_video_pc(&mut host, &mut peer_b, host_ice, peer_ice);
+        assert!(
+            connected,
+            "{tag}: refusing replacement PC must reach Connected on its data-channel BUNDLE"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_ne!(
+            host.transports.owner(),
+            Owner::WebRtc(repl_id),
+            "{tag}: refusing replacement must not become session owner"
+        );
+        assert_eq!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: refusing replacement must not claim the encoder ABR"
+        );
+        assert!(
+            !abr_claimed.load(Ordering::SeqCst),
+            "{tag}: abr_glue::start must not be entered for a refusing replacement transport"
+        );
+        assert!(
+            !host.transports.video.sending(),
+            "{tag}: refusing replacement must not open the RTP tail"
+        );
+        assert_eq!(
+            forced_idrs.load(Ordering::SeqCst),
+            idrs_before,
+            "{tag}: refusing replacement must not force an IDR on the shared encoder"
+        );
+
+        // Positive control: a third browser accepting video replaces it, claims ABR, and streams.
+        let peer_c = attach_as(&mut host, Peer::another_browser());
+        assert!(streaming(&peer_c), "{tag}: third peer must stream");
+        assert!(
+            abr_claimed.load(Ordering::SeqCst),
+            "{tag}: accepting replacement must enter abr_glue::start"
+        );
+        assert_ne!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: accepting replacement must claim ABR"
+        );
+        assert!(
+            host.transports.video.sending(),
+            "{tag}: accepting replacement must open the tail"
+        );
+        assert!(
+            forced_idrs.load(Ordering::SeqCst) > idrs_before,
+            "{tag}: accepting replacement must force an IDR"
+        );
+    }
+}
+
 /// Amendments 42 and 43 together: a peer-less answer on a transport that replaced another
 /// and has a peer is dropped without a word, not reported as an abandoned takeover.
 #[test]

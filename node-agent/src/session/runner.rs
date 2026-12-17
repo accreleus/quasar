@@ -2735,21 +2735,25 @@ impl SessionTransports {
         let ownership = self.ownership.clone();
         let epoch = ownership.lock().epoch();
         let transport = self.video.id;
+        let gate = self.video.encoder_gate();
         let media = self.webtransport.as_ref().map(|tap| tap.media().clone());
         let session_id = self.session_id.clone();
         Box::new(move || {
-            let mut own = ownership.lock();
-            if !own.webrtc_applied(transport, epoch) {
-                return;
+            {
+                let mut own = ownership.lock();
+                if !own.webrtc_applied(transport, epoch) {
+                    return;
+                }
+                if media.is_some_and(|media| media.webrtc_attached(transport)) {
+                    tracing::info!(
+                        token = "webtransport-taken-over-by-webrtc",
+                        session_id = %session_id,
+                        "a WebRTC peer took the session from its WebTransport client: that client \
+                         is closed 4410 and its keys and buttons are released"
+                    );
+                }
             }
-            if media.is_some_and(|media| media.webrtc_attached(transport)) {
-                tracing::info!(
-                    token = "webtransport-taken-over-by-webrtc",
-                    session_id = %session_id,
-                    "a WebRTC peer took the session from its WebTransport client: that client \
-                     is closed 4410 and its keys and buttons are released"
-                );
-            }
+            gate.accept_video();
         })
     }
 

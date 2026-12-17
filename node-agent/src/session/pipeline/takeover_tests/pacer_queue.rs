@@ -471,6 +471,7 @@ fn run(arm: &Arm) -> Run<'_> {
         trace,
         "pacer".into(),
         None,
+        super::super::webrtc_transport::VideoEncoderGate::accepted_for_test(),
     );
     let bwe = webrtc
         .emit_by_name::<Option<gst::Element>>(
@@ -1499,6 +1500,7 @@ fn request_aux_sender_applies_all_four_pacer_properties() {
         trace,
         "pacer-props".into(),
         None,
+        super::super::webrtc_transport::VideoEncoderGate::accepted_for_test(),
     );
     let bwe = webrtc
         .emit_by_name::<Option<gst::Element>>(

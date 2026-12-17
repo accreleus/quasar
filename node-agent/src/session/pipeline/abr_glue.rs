@@ -960,6 +960,7 @@ pub(super) fn apply_webrtc_pacer(
 /// image, or when the encoder won't take live bitrate+CPB writes — each disarm logs once.
 /// Otherwise `request-aux-sender` hands webrtcbin a per-session `rtpgccbwe` bound to
 /// `[floor, ceiling]` and each `estimated-bitrate` notification runs the governor.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enable_abr(
     webrtc: &gst::Element,
     encoder: &gst::Element,
@@ -970,6 +971,7 @@ pub(super) fn enable_abr(
     // The session's external-resolution lever, or `None` when this encode path has no
     // live-resize (Vulkan) — then the resolution rung is inert and says so once.
     lever: Option<Arc<EncodeResolutionLever>>,
+    encoder_gate: Arc<super::webrtc_transport::VideoEncoderGate>,
 ) {
     let mode = cfg.abr_mode;
     // #502: a rung armed on this host that this session's mode cannot run is the last
@@ -1088,26 +1090,38 @@ pub(super) fn enable_abr(
                 std::time::Instant::now(),
             );
         });
-        let tick_bwe = bwe.clone();
-        let armed = start(
-            &abr_loop,
-            &plan,
-            Box::new(move || tick_bwe.property::<u32>("estimated-bitrate") as f64 / 1000.0),
-            Claim::Take,
-        );
-        // Only when it really took the encoder and registered its hooks: a start can be
-        // refused (a teardown won the race), and then no ABR exists to claim.
-        if armed {
-            tracing::info!(
-                "AS-03 ABR armed (mode={}): rtpgccbwe → {:?} encoder, codec={}, bounds [{}, {}] kbps @ {} fps",
-                mode.as_str(),
-                choice,
-                codec.as_str(),
-                floor_bps / 1000,
-                ceiling_bps / 1000,
-                fps
+        // Weak ref inside the deferred starter so holding it on `encoder_gate` before an
+        // answer accepts video never cycles with `webrtcbin` (its parent bin).
+        let tick_bwe = bwe.downgrade();
+        let abr_loop = abr_loop.clone();
+        let plan = plan.clone();
+        encoder_gate.arm_abr(move |gate| {
+            if gate.is_retired() {
+                return;
+            }
+            let Some(tick_bwe) = tick_bwe.upgrade() else {
+                return;
+            };
+            let armed = start(
+                &abr_loop,
+                &plan,
+                Box::new(move || tick_bwe.property::<u32>("estimated-bitrate") as f64 / 1000.0),
+                Claim::Take,
             );
-        }
+            // Only when it really took the encoder and registered its hooks: a start can be
+            // refused (a teardown won the race), and then no ABR exists to claim.
+            if armed {
+                tracing::info!(
+                    "AS-03 ABR armed (mode={}): rtpgccbwe → {:?} encoder, codec={}, bounds [{}, {}] kbps @ {} fps",
+                    mode.as_str(),
+                    choice,
+                    codec.as_str(),
+                    floor_bps / 1000,
+                    ceiling_bps / 1000,
+                    fps
+                );
+            }
+        });
         Some(bwe.to_value())
     });
 }
