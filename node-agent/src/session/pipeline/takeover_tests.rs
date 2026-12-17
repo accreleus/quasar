@@ -1173,10 +1173,11 @@ fn a_new_peer_answering_after_a_webtransport_takeover_gets_media() {
     assert!(host.errors.is_empty(), "{:?}", host.errors);
 }
 
-/// #1040: a new WebRTC peer's answer replaces the video transport under a streaming
-/// WebTransport client, which puts the encoder back at launch with no ABR owner, and that
-/// peer never connects. The client still holds the session: its next estimates drive the
-/// encoder again.
+/// #1040 + #1781 S1: a new WebRTC peer's answer replaces the video transport under a
+/// streaming WebTransport client, and that peer never connects. Because the retiring
+/// WebRTC transport does not own ABR, the replacement leaves the WebTransport client's
+/// encoder bitrate and ABR ownership alone, and the client's next estimates keep driving
+/// the encoder.
 #[test]
 fn a_webtransport_client_keeps_its_abr_through_an_abandoned_webrtc_takeover() {
     if !live_webrtc_available() {
@@ -1185,6 +1186,7 @@ fn a_webtransport_client_keeps_its_abr_through_an_abandoned_webrtc_takeover() {
     let _serial = serial();
     let mut cfg = host_cfg(false);
     cfg.abr_governor.min_interval_ms = 1;
+    cfg.abr_governor.down_dwell_ms = 1;
     let (mut host, media, _wt) = start_webtransport_cfg("orphan", cfg);
     let _a = first_attach(&mut host);
     let wt = media
@@ -1202,22 +1204,34 @@ fn a_webtransport_client_keeps_its_abr_through_an_abandoned_webrtc_takeover() {
     };
     (rate.start)();
     congested();
+    let before = bitrate(&host);
+    let wt_abr_owner = host.metrics.abr_owner();
     assert!(
-        bitrate(&host) < launch,
+        before < launch,
         "the client's estimate never moved the encoder"
     );
+    assert_ne!(wt_abr_owner, 0, "the WT client must own ABR");
 
     abandon_a_takeover(&mut host);
     assert!(
         wt.gone.get().is_none() && media.attached(),
         "the client still holds the session"
     );
-    assert_eq!(bitrate(&host), launch, "the replacement starts at launch");
+    assert_eq!(
+        host.metrics.abr_owner(),
+        wt_abr_owner,
+        "the abandoned replacement must leave WT as ABR owner (#1781 S1)"
+    );
+    assert_eq!(
+        bitrate(&host),
+        before,
+        "the abandoned replacement must not reset WT's encoder bitrate to launch (#1781 S1)"
+    );
 
     congested();
     assert!(
-        bitrate(&host) < launch,
-        "the abandoned takeover left the client with no ABR"
+        bitrate(&host) < before,
+        "the abandoned takeover left the client unable to keep driving the encoder"
     );
     assert_eq!(host.bus_errors, Vec::<String>::new());
 }
@@ -3851,6 +3865,211 @@ fn a_refused_replacement_answer_never_opens_tail_forces_idr_or_claims_abr() {
             "{tag}: accepting replacement must force an IDR"
         );
     }
+}
+
+/// #1781 S1: when a WebTransport viewer owns ABR, replacing the WebRTC video transport for
+/// a new (refusing) peer must not reset the shared encoder (`reset_to_launch`), drop WT's
+/// ABR ownership/hooks, or overwrite the encoder bitrate or published setpoint.
+#[test]
+fn a_refusing_replacement_while_wt_owns_abr_leaves_encoder_and_owner_untouched() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("inactive", video_inactive as fn(&str) -> String),
+        ("port0", video_at_port_zero),
+    ] {
+        let name = format!("refused-repl-wt-abr-{tag}");
+        let (mut host, media, _wt) = start_webtransport(&name);
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        (media.rate().expect("WT ABR rate").start)();
+        let wt_owner = host.transports.owner();
+        let wt_abr_owner = host.metrics.abr_owner();
+        assert!(
+            matches!(wt_owner, Owner::Wt { left: false, .. }),
+            "{tag}: expected WT owner, got {wt_owner:?}"
+        );
+        assert_ne!(wt_abr_owner, 0, "{tag}: WT must own ABR");
+        assert_eq!(
+            host.metrics.hooks_armed(),
+            (true, true),
+            "{tag}: WT drain and window hooks must be armed"
+        );
+
+        // Move the encoder and published setpoint off launch (2000 → 1000 kbps) so any
+        // `reset_to_launch` or `arm()` setpoint overwrite is immediately observable.
+        let adapted_kbps = 1_000u32;
+        let launch_kbps = host.cfg.stream.bitrate_kbps;
+        assert_ne!(adapted_kbps, launch_kbps, "{tag}: need distinct bitrate");
+        host.encoder.set_property("bitrate", adapted_kbps * 1000);
+        host.metrics.set_abr_setpoint(adapted_kbps);
+        assert_eq!(host.encoder.property::<u32>("bitrate"), adapted_kbps * 1000);
+
+        // First WebRTC peer refuses video on the original transport (records its identity
+        // in `negotiation[Video]` without displacing WT).
+        let mut peer_a = Peer::new();
+        let answer_a = capture_video_answer(&mut host, &mut peer_a);
+        apply_refused_video_answer(&mut host, refuse(&answer_a), tag);
+        let first_id = host.transports.video.id;
+
+        // Second browser sends an answer → triggers `NewPeer` → `replace_video`.
+        let mut peer_b_trigger = Peer::another_browser();
+        request_offers(&mut host);
+        let trigger = capture_video_answer(&mut host, &mut peer_b_trigger);
+        let replaced = host
+            .transports
+            .inbound(
+                SignalMsg::Answer {
+                    sdp: trigger,
+                    pc: Some(PcId::Video),
+                },
+                &host.sig_tx,
+                None,
+                None,
+            )
+            .expect("new peer triggers replacement");
+        assert_eq!(
+            replaced,
+            Some(PcId::Video),
+            "{tag}: second peer must trigger video transport replacement"
+        );
+        assert_ne!(
+            host.transports.video.id, first_id,
+            "{tag}: replacement must build a new video transport"
+        );
+
+        // Immediately after `replace_video` (before any answer on the replacement): WT's
+        // ABR ownership, hooks, encoder bitrate, and setpoint must all be untouched.
+        assert_eq!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: replace_video must leave WT as ABR owner"
+        );
+        assert_eq!(
+            host.metrics.hooks_armed(),
+            (true, true),
+            "{tag}: replace_video must not drop WT's ABR hooks"
+        );
+        assert_eq!(
+            host.encoder.property::<u32>("bitrate"),
+            adapted_kbps * 1000,
+            "{tag}: replace_video must not write the launch bitrate while WT owns ABR"
+        );
+        assert_eq!(
+            host.metrics.drain_window(Instant::now()).abr_setpoint_kbps,
+            Some(f64::from(adapted_kbps)),
+            "{tag}: replace_video must not overwrite WT's live abr_setpoint"
+        );
+
+        // The replacement peer now answers refusing video and connects ICE: still no
+        // encoder disturbance.
+        let forced_idrs = count_forced_idrs(&host.encoder);
+        let idrs_before = forced_idrs.load(Ordering::SeqCst);
+        let mut peer_b = Peer::another_browser();
+        let (answer_b, host_ice, peer_ice) = capture_video_answer_with_ice(&mut host, &mut peer_b);
+        apply_refused_video_answer(&mut host, refuse(&answer_b), tag);
+        assert!(
+            connect_video_pc(&mut host, &mut peer_b, host_ice, peer_ice),
+            "{tag}: refusing replacement PC must reach Connected"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(
+            host.transports.owner(),
+            wt_owner,
+            "{tag}: WT must remain session owner"
+        );
+        assert_eq!(wt.gone.get(), None, "{tag}: WT client must stay open");
+        assert_eq!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: refusing replacement must leave WT as ABR owner"
+        );
+        assert_eq!(
+            host.encoder.property::<u32>("bitrate"),
+            adapted_kbps * 1000,
+            "{tag}: refusing replacement must leave WT's encoder bitrate untouched"
+        );
+        assert!(!host.transports.video.sending(), "{tag}: tail stays gated");
+        assert_eq!(
+            forced_idrs.load(Ordering::SeqCst),
+            idrs_before,
+            "{tag}: refusing replacement must not force an IDR"
+        );
+    }
+}
+
+/// #1781 S1 positive control: when the retiring WebRTC transport's own ABR loop owns the
+/// encoder, `replace_video` still resets the encoder back to its launch operating point
+/// and clears ABR ownership/hooks.
+#[test]
+fn a_webrtc_owned_replacement_still_resets_the_encoder_to_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("webrtc-owned-reset");
+    let _first = first_attach(&mut host);
+    let first_abr_owner = host.metrics.abr_owner();
+    assert_ne!(first_abr_owner, 0, "first WebRTC peer must own ABR");
+    assert_eq!(host.metrics.hooks_armed(), (true, true));
+
+    // Move the encoder off launch (2000 → 1000 kbps) as if the retiring WebRTC ABR loop
+    // had stepped it down.
+    let adapted_kbps = 1_000u32;
+    let launch_kbps = host.cfg.stream.bitrate_kbps;
+    assert_ne!(adapted_kbps, launch_kbps);
+    host.encoder.set_property("bitrate", adapted_kbps * 1000);
+    host.metrics.set_abr_setpoint(adapted_kbps);
+    assert_eq!(host.encoder.property::<u32>("bitrate"), adapted_kbps * 1000);
+
+    // Second browser triggers `replace_video` while the retiring WebRTC loop owns ABR.
+    let mut peer_b = Peer::another_browser();
+    request_offers(&mut host);
+    let trigger = capture_video_answer(&mut host, &mut peer_b);
+    let replaced = host
+        .transports
+        .inbound(
+            SignalMsg::Answer {
+                sdp: trigger,
+                pc: Some(PcId::Video),
+            },
+            &host.sig_tx,
+            None,
+            None,
+        )
+        .expect("new peer triggers replacement");
+    assert_eq!(replaced, Some(PcId::Video));
+
+    assert_eq!(
+        host.metrics.abr_owner(),
+        0,
+        "WebRTC-owned replacement must clear ABR owner to 0"
+    );
+    assert_eq!(
+        host.metrics.hooks_armed(),
+        (false, false),
+        "WebRTC-owned replacement must clear the retiring loop's hooks"
+    );
+    assert_eq!(
+        host.encoder.property::<u32>("bitrate"),
+        launch_kbps * 1000,
+        "WebRTC-owned replacement must write the launch bitrate back to the encoder"
+    );
+    assert_eq!(
+        host.metrics.drain_window(Instant::now()).abr_setpoint_kbps,
+        Some(f64::from(launch_kbps)),
+        "WebRTC-owned replacement must publish the launch setpoint"
+    );
+
+    // Accepting peer on the replacement transport claims ABR and streams cleanly.
+    let peer_b = attach_as(&mut host, Peer::another_browser());
+    assert!(streaming(&peer_b));
+    assert_ne!(host.metrics.abr_owner(), 0);
+    assert_ne!(host.metrics.abr_owner(), first_abr_owner);
 }
 
 /// Amendments 42 and 43 together: a peer-less answer on a transport that replaced another

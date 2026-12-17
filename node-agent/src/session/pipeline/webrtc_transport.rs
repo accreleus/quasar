@@ -249,6 +249,10 @@ pub struct VideoTransport {
     /// forced IDR) — stays closed until `SessionTransports::on_confirmed` confirms a
     /// video-accepting answer (#1781).
     gate: Arc<VideoEncoderGate>,
+    /// This transport's ABR loop id (`abr_glue::enable_abr`), if ABR was armed. Checked
+    /// against `SessionMetrics::abr_owner()` on replacement so retiring this transport
+    /// resets the encoder only when its own loop owns it (#1781 S1).
+    abr_loop: Option<u64>,
     /// The probe dropping RTP at the tail since a WebTransport client took the session
     /// from this transport's peer. Kept apart from `gate`, which the peer reconnecting
     /// would lift.
@@ -707,7 +711,7 @@ impl WebRtcSlot {
         // Arm the in-session ABR governor on the send path. Must be wired before the
         // offer so rtpgccbwe is part of the negotiated send session. No-op only when
         // rtpgccbwe is absent or the encoder rejects live writes.
-        abr_glue::enable_abr(
+        let abr_loop = abr_glue::enable_abr(
             &webrtc,
             &self.encoder,
             cfg,
@@ -811,6 +815,7 @@ impl WebRtcSlot {
             bin,
             retired,
             gate,
+            abr_loop,
             muted: Mutex::new(None),
         })
     }
@@ -850,8 +855,17 @@ impl WebRtcSlot {
                 ),
             }
         }
-        let cfg = self.cfg.lock().unwrap().clone();
-        abr_glue::reset_to_launch(&self.encoder, &cfg, Some(&self.lever), &self.metrics);
+        // #1781 S1: reset the shared encoder only when the retiring transport's own ABR
+        // loop owns it. If a WebTransport viewer (or any other loop) owns the encoder,
+        // replacing the WebRTC tail before any answer accepts video must leave the encoder
+        // and its ABR owner alone.
+        if video
+            .abr_loop
+            .is_some_and(|owner| self.metrics.abr_owner() == owner)
+        {
+            let cfg = self.cfg.lock().unwrap().clone();
+            abr_glue::reset_to_launch(&self.encoder, &cfg, Some(&self.lever), &self.metrics);
+        }
         *video = self.attach_video(true, gate)?;
         // The pipeline handed its latency to the first transport on the way to PLAYING;
         // one added later has to be told.

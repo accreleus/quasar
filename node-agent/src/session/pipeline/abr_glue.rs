@@ -972,7 +972,7 @@ pub(super) fn enable_abr(
     // live-resize (Vulkan) — then the resolution rung is inert and says so once.
     lever: Option<Arc<EncodeResolutionLever>>,
     encoder_gate: Arc<super::webrtc_transport::VideoEncoderGate>,
-) {
+) -> Option<u64> {
     let mode = cfg.abr_mode;
     // #502: a rung armed on this host that this session's mode cannot run is the last
     // silent ladder gate — say it before any early return, in the log of the session that
@@ -1019,11 +1019,11 @@ pub(super) fn enable_abr(
              stays at static CBR",
             mode.as_str()
         );
-        return;
+        return None;
     }
     let pacer = cfg.webrtc_pacer;
     let pacer_session_id = session_id.clone();
-    let Some((abr_loop, plan)) = arm(
+    let (abr_loop, plan) = arm(
         encoder,
         cfg,
         session_metrics,
@@ -1031,9 +1031,8 @@ pub(super) fn enable_abr(
         session_id,
         lever,
         RTPGCCBWE,
-    ) else {
-        return;
-    };
+    )?;
+    let loop_id = abr_loop.id;
     let choice = cfg.encoder;
     let codec = cfg.stream.codec;
     let fps = abr_loop.fps();
@@ -1124,6 +1123,7 @@ pub(super) fn enable_abr(
         });
         Some(bwe.to_value())
     });
+    Some(loop_id)
 }
 
 /// The resolution/fps rungs' lever, config and sizes, when either rung is armed.
@@ -1263,9 +1263,12 @@ fn arm(
     // Cloned before `trace_tx` / `session_id` move into the `AbrLoop` below.
     let trace_tx_for_ladder = trace_tx.clone();
     let session_id_for_ladder = session_id.clone();
-    // Publish the ceiling as the initial setpoint so the admin chart shows ABR state from
-    // the first window, before any retarget.
-    session_metrics.set_abr_setpoint(abr_cfg.ceiling_kbps);
+    // Publish the ceiling as the initial setpoint when no other loop currently owns the
+    // encoder (launch or post-reset), so building a replacement WebRTC transport while
+    // WebTransport owns ABR does not overwrite the active owner's live setpoint (#1781 S1).
+    if session_metrics.abr_owner() == 0 {
+        session_metrics.set_abr_setpoint(abr_cfg.ceiling_kbps);
+    }
     let codec = cfg.stream.codec;
     let abr_loop = Arc::new(AbrLoop {
         governor: Mutex::new(abr::Governor::new(abr_cfg, std::time::Instant::now())),
