@@ -57,6 +57,34 @@ const defaultCancelFrame = (id: unknown): void => {
   else clearTimeout(id as ReturnType<typeof setTimeout>);
 };
 
+export const SUPERSEDED_DROP_REASONS = [
+  "three_or_more_due",
+  "rate_gate",
+  "age_bound",
+  "not_in_raf",
+  "inversion",
+] as const;
+
+export type SupersededDropReason = (typeof SUPERSEDED_DROP_REASONS)[number];
+
+export type SupersededDropReasons = Record<SupersededDropReason, number>;
+
+export interface PlayoutDrops {
+  superseded: number;
+  supersededByReason: SupersededDropReasons;
+  overflow: number;
+}
+
+export function emptySupersededDropReasons(): SupersededDropReasons {
+  return {
+    three_or_more_due: 0,
+    rate_gate: 0,
+    age_bound: 0,
+    not_in_raf: 0,
+    inversion: 0,
+  };
+}
+
 export interface PlayoutOptions {
   /** Shows the frame (and closes it). `inRaf` is true when called inside the playout's
    *  requestAnimationFrame callback (so the draw lands in the current rendering update). */
@@ -90,6 +118,7 @@ export class Playout {
   private afterKeyframe = false;
   /** Cumulative frames closed without being shown: superseded by a newer due frame, or evicted at MAX_QUEUED. */
   private supersededDrops = 0;
+  private supersededByReason: SupersededDropReasons = emptySupersededDropReasons();
   private overflowDrops = 0;
   private measured = false;
   private last: { arrivalMs: number; captureMs: number } | null = null;
@@ -128,8 +157,12 @@ export class Playout {
   }
 
   /** Cumulative client-side counts of frames closed without being shown (#1790). */
-  drops(): { superseded: number; overflow: number } {
-    return { superseded: this.supersededDrops, overflow: this.overflowDrops };
+  drops(): PlayoutDrops {
+    return {
+      superseded: this.supersededDrops,
+      supersededByReason: { ...this.supersededByReason },
+      overflow: this.overflowDrops,
+    };
   }
 
   /** A decoded frame, captured at `captureUs` on the agent's clock; the playout owns and closes it.
@@ -248,9 +281,12 @@ export class Playout {
         this.opts.show(oldest.frame, oldest.captureUs, inRaf);
       } else {
         const due = this.queue.splice(0, newest + 1);
-        for (const q of due.slice(0, -1)) {
-          q.frame.close();
-          this.supersededDrops++;
+        const superseded = due.length - 1;
+        if (superseded > 0) {
+          const reason = this.supersededReason(inRaf, newest, prevRafMs, rawNow, now, oldest.dueMs);
+          for (const q of due.slice(0, -1)) q.frame.close();
+          this.supersededDrops += superseded;
+          this.supersededByReason[reason] += superseded;
         }
         const shown = due[due.length - 1];
         this.opts.show(shown.frame, shown.captureUs, inRaf);
@@ -264,5 +300,21 @@ export class Playout {
         this.timer = (this.opts.setTimer ?? setTimeout)(() => this.pump(false), wait);
       }
     }
+  }
+
+  /** Classifies why `pump()` superseded `newest >= 1` frames instead of slipping the oldest. */
+  private supersededReason(
+    inRaf: boolean,
+    newest: number,
+    prevRafMs: number | null,
+    rawNow: number,
+    now: number,
+    oldestDueMs: number,
+  ): SupersededDropReason {
+    if (!inRaf || this.cushionMs <= 0) return "not_in_raf";
+    if (newest >= 2) return "three_or_more_due";
+    if (prevRafMs === null || rawNow - prevRafMs > MAX_RAF_GAP_FRAMES * this.frameMs) return "rate_gate";
+    if (oldestDueMs > now) return "inversion";
+    return "age_bound";
   }
 }

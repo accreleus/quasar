@@ -16,7 +16,7 @@ import { AudioOut, type AudioOutDeps } from "../../webtransport/audioOut";
 import { MicOut, type MicOutDeps } from "../../webtransport/micOut";
 import { DecodeStage, type DecodeFailure, type DecodeStageOptions } from "../../webtransport/decodeStage";
 import { fallbackCause, fallbackReason } from "../../webtransport/fallback";
-import { Playout } from "../../webtransport/playout";
+import { emptySupersededDropReasons, Playout, SUPERSEDED_DROP_REASONS, type PlayoutDrops } from "../../webtransport/playout";
 import { createWebGpuPresenter, type Presenter } from "../../webtransport/presenter";
 import { WtTelemetry, type WtTelemetryOptions } from "../../webtransport/telemetry";
 import { oldSharpenPreference } from "../../webtransport/transportSwitch";
@@ -430,8 +430,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     const audio = harvestAudio();
     telemetry.setPlayout(playout?.cushion() ?? 0, playout?.arrivalJitterMs() ?? null);
     if (playout) {
-      const pd = playout.drops();
-      telemetry.setPlayoutDrops(pd.superseded, pd.overflow);
+      telemetry.setPlayoutDrops(playout.drops());
     }
     const snap = telemetry.tick();
     presenter?.clientHealth?.(snap.clientHealth);
@@ -448,6 +447,14 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     if (snap.wtPlayoutSupersededDrops !== undefined) {
       cfg.canvas.dataset.wtPlayoutSupersededDrops = String(snap.wtPlayoutSupersededDrops);
+    }
+    if (snap.wtPlayoutSupersededByReason !== undefined) {
+      const r = snap.wtPlayoutSupersededByReason;
+      cfg.canvas.dataset.wtPlayoutSupersededThreeOrMoreDue = String(r.three_or_more_due);
+      cfg.canvas.dataset.wtPlayoutSupersededRateGate = String(r.rate_gate);
+      cfg.canvas.dataset.wtPlayoutSupersededAgeBound = String(r.age_bound);
+      cfg.canvas.dataset.wtPlayoutSupersededNotInRaf = String(r.not_in_raf);
+      cfg.canvas.dataset.wtPlayoutSupersededInversion = String(r.inversion);
     }
     if (snap.wtPlayoutOverflowDrops !== undefined) {
       cfg.canvas.dataset.wtPlayoutOverflowDrops = String(snap.wtPlayoutOverflowDrops);
@@ -745,7 +752,11 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
         if (destroyed || failed || bench !== null) return;
         // Every other bench.window counter is per-window, so diff the running totals per window.
         let lastBenchDrops = { pending: 0, decode: 0 };
-        let lastPlayoutDrops = { superseded: 0, overflow: 0 };
+        let lastPlayoutDrops: PlayoutDrops = {
+          superseded: 0,
+          supersededByReason: emptySupersededDropReasons(),
+          overflow: 0,
+        };
         const b = new Ctor({
           source: () => (benchFrame ? { image: benchFrame, width: benchFrame.displayWidth, height: benchFrame.displayHeight } : null),
           sendInput: (msg) => inputSender?.send(msg),
@@ -765,6 +776,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             const pd = telemetry.playoutDrops();
             if (pd) {
               out.wt_playout_superseded_drops = pd.superseded - lastPlayoutDrops.superseded;
+              for (const reason of SUPERSEDED_DROP_REASONS) {
+                out[`wt_playout_superseded_${reason}`] =
+                  pd.supersededByReason[reason] - lastPlayoutDrops.supersededByReason[reason];
+              }
               out.wt_playout_overflow_drops = pd.overflow - lastPlayoutDrops.overflow;
               lastPlayoutDrops = pd;
             }

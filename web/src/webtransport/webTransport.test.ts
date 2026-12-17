@@ -1099,13 +1099,43 @@ describe("createWebTransportRuntime", () => {
     await vi.advanceTimersByTimeAsync(1_100);
     const sup = Number(canvas.dataset.wtPlayoutSupersededDrops);
     const ovf = Number(canvas.dataset.wtPlayoutOverflowDrops);
+    const reasonDataset = {
+      three_or_more_due: Number(canvas.dataset.wtPlayoutSupersededThreeOrMoreDue),
+      rate_gate: Number(canvas.dataset.wtPlayoutSupersededRateGate),
+      age_bound: Number(canvas.dataset.wtPlayoutSupersededAgeBound),
+      not_in_raf: Number(canvas.dataset.wtPlayoutSupersededNotInRaf),
+      inversion: Number(canvas.dataset.wtPlayoutSupersededInversion),
+    };
     expect(Number.isFinite(sup)).toBe(true);
+    expect(
+      reasonDataset.three_or_more_due +
+        reasonDataset.rate_gate +
+        reasonDataset.age_bound +
+        reasonDataset.not_in_raf +
+        reasonDataset.inversion,
+    ).toBe(sup);
     expect(ovf).toBeGreaterThan(0);
     const extra1 = depsBox.current?.extraWindowFields?.();
-    expect(extra1).toMatchObject({ wt_playout_superseded_drops: sup, wt_playout_overflow_drops: ovf });
+    expect(extra1).toMatchObject({
+      wt_playout_superseded_drops: sup,
+      wt_playout_superseded_three_or_more_due: reasonDataset.three_or_more_due,
+      wt_playout_superseded_rate_gate: reasonDataset.rate_gate,
+      wt_playout_superseded_age_bound: reasonDataset.age_bound,
+      wt_playout_superseded_not_in_raf: reasonDataset.not_in_raf,
+      wt_playout_superseded_inversion: reasonDataset.inversion,
+      wt_playout_overflow_drops: ovf,
+    });
     // Next window with no new drops reports 0 delta.
     const extra2 = depsBox.current?.extraWindowFields?.();
-    expect(extra2).toMatchObject({ wt_playout_superseded_drops: 0, wt_playout_overflow_drops: 0 });
+    expect(extra2).toMatchObject({
+      wt_playout_superseded_drops: 0,
+      wt_playout_superseded_three_or_more_due: 0,
+      wt_playout_superseded_rate_gate: 0,
+      wt_playout_superseded_age_bound: 0,
+      wt_playout_superseded_not_in_raf: 0,
+      wt_playout_superseded_inversion: 0,
+      wt_playout_overflow_drops: 0,
+    });
     rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
   });

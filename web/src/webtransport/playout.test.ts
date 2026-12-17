@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { median } from "../lib/stats";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
-import { Playout } from "./playout";
+import {
+  emptySupersededDropReasons,
+  Playout,
+  SUPERSEDED_DROP_REASONS,
+  type SupersededDropReasons,
+} from "./playout";
+
+const sumSupersededReasons = (r: SupersededDropReasons): number =>
+  SUPERSEDED_DROP_REASONS.reduce((acc, key) => acc + r[key], 0);
 
 const FRAME_MS = 1000 / 120;
 const FRAME_60_MS = 1000 / 60;
@@ -652,7 +660,11 @@ describe("Playout", () => {
       },
     });
     p.setFps(120);
-    expect(p.drops()).toEqual({ superseded: 0, overflow: 0 });
+    expect(p.drops()).toEqual({
+      superseded: 0,
+      supersededByReason: emptySupersededDropReasons(),
+      overflow: 0,
+    });
     for (const [at, c] of stream(120, bumpy)) {
       clock = at;
       p.push(fakeFrame(), c * 1000);
@@ -662,18 +674,33 @@ describe("Playout", () => {
     clock += 100;
     fireRaf();
     const baseDrops = p.drops();
+    expect(sumSupersededReasons(baseDrops.supersededByReason)).toBe(baseDrops.superseded);
     // Push 2 frames that become overdue together -> 1 superseded drop on the next rAF tick.
     clock += 1;
     p.push(fakeFrame(), (clock - 20) * 1000 + 1_000);
     p.push(fakeFrame(), (clock - 20) * 1000 + 2_000);
     clock += 100;
     fireRaf();
-    expect(p.drops()).toEqual({ superseded: baseDrops.superseded + 1, overflow: baseDrops.overflow });
+    expect(p.drops()).toEqual({
+      superseded: baseDrops.superseded + 1,
+      supersededByReason: {
+        ...baseDrops.supersededByReason,
+        rate_gate: baseDrops.supersededByReason.rate_gate + 1,
+      },
+      overflow: baseDrops.overflow,
+    });
 
     // Push 10 not-yet-due frames with no rAF firing -> 4 overflow drops (10 - MAX_QUEUED 6).
     for (let i = 0; i < 10; i++) p.push(fakeFrame(), (clock - 20) * 1000);
     const afterOverflow = p.drops();
-    expect(afterOverflow).toEqual({ superseded: baseDrops.superseded + 1, overflow: baseDrops.overflow + 4 });
+    expect(afterOverflow).toEqual({
+      superseded: baseDrops.superseded + 1,
+      supersededByReason: {
+        ...baseDrops.supersededByReason,
+        rate_gate: baseDrops.supersededByReason.rate_gate + 1,
+      },
+      overflow: baseDrops.overflow + 4,
+    });
 
     // reset() and close() close waiting frames but must not inflate either drop counter.
     p.reset();
@@ -810,7 +837,11 @@ describe("Playout", () => {
       rafOriginMs: 1_000_060,
     });
     exactlyOnce(frames);
-    expect(p.drops()).toEqual({ superseded: 0, overflow: 0 });
+    expect(p.drops()).toEqual({
+      superseded: 0,
+      supersededByReason: emptySupersededDropReasons(),
+      overflow: 0,
+    });
     expect(shown).toHaveLength(count);
     expect(shownCaptureUs).toEqual(arrivals.map(([, c]) => c * 1000));
     expect(cushions[count - 1]).toBeGreaterThan(15);
@@ -987,5 +1018,269 @@ describe("Playout", () => {
     }
     expect(totalOverflow).toBe(0);
     expect(totalSuperseded, `total superseded ${totalSuperseded} / 14400`).toBeLessThanOrEqual(14);
+  });
+
+  describe("superseded drop reasons (#1790)", () => {
+    function manualHarness(fps = 60) {
+      let clock = 0;
+      const rafQueue: (() => void)[] = [];
+      const timerQueue: (() => void)[] = [];
+      const frames: FakeFrame[] = [];
+      const p = new Playout({
+        show: (f) => {
+          (f as FakeFrame).shows++;
+          (f as FakeFrame).shownAt = clock;
+        },
+        now: () => clock,
+        setTimer: (fn) => {
+          timerQueue.push(fn);
+          return timerQueue.length;
+        },
+        clearTimer: () => {
+          timerQueue.length = 0;
+        },
+        requestFrame: (fn) => {
+          rafQueue.push(fn);
+          return rafQueue.length;
+        },
+        cancelFrame: () => {
+          rafQueue.length = 0;
+        },
+      });
+      p.setFps(fps);
+      return {
+        p,
+        frames,
+        getClock: () => clock,
+        setClock: (ms: number) => {
+          clock = ms;
+        },
+        advance: (ms: number) => {
+          clock += ms;
+        },
+        push: (captureMs: number, keyframe = false) => {
+          const f = fakeFrame();
+          frames.push(f);
+          p.push(f, captureMs * 1000, keyframe);
+          return f;
+        },
+        fireRaf: () => {
+          const fn = rafQueue.shift();
+          if (fn) fn();
+        },
+        rafPending: () => rafQueue.length,
+      };
+    }
+
+    it("attributes newest >= 2 on a cushioned rAF tick to three_or_more_due", () => {
+      const h = manualHarness(60);
+      // Establish a 20 ms cushion and prime lastRafMs so the rate gate is satisfied.
+      h.setClock(20);
+      h.push(0); // offset 20, cushion 0 (shown immediately)
+      h.setClock(50);
+      h.push(10); // offset 40, excess 20 -> cushion 20, dueMs 50
+      h.fireRaf(); // drains queue, primes lastRafMs = 50
+
+      // Queue 3 frames that are all due by the next 60 Hz rAF tick (50 + 16.67).
+      h.setClock(51);
+      h.push(20); // dueMs 60
+      h.setClock(52);
+      h.push(22); // dueMs 62
+      h.setClock(53);
+      h.push(24); // dueMs 64
+      h.setClock(50 + FRAME_60_MS);
+      h.fireRaf();
+
+      const drops = h.p.drops();
+      expect(drops.superseded).toBe(2);
+      expect(drops.supersededByReason).toEqual({
+        ...emptySupersededDropReasons(),
+        three_or_more_due: 2,
+      });
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+      h.p.close();
+      exactlyOnce(h.frames);
+    });
+
+    it("attributes two due frames refused by the rAF gap gate (or with no prior rAF tick) to rate_gate", () => {
+      const h = manualHarness(60);
+      // Sub-case 1: prevRafMs === null (first rAF tick after start), two fresh due frames.
+      h.setClock(20);
+      h.push(0); // offset 20, cushion 0
+      h.setClock(50);
+      h.push(10); // offset 40, excess 20 -> cushion 20, dueMs 50
+      h.setClock(52);
+      h.push(12); // dueMs 52
+      h.setClock(53);
+      h.fireRaf(); // prevRafMs is null -> rate_gate (+1); lastRafMs becomes 53
+
+      let drops = h.p.drops();
+      expect(drops.superseded).toBe(1);
+      expect(drops.supersededByReason).toEqual({
+        ...emptySupersededDropReasons(),
+        rate_gate: 1,
+      });
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+
+      // Sub-case 2: rawNow - prevRafMs > MAX_RAF_GAP_FRAMES * frameMs (1.6 F > 1.5 F),
+      // while the oldest due frame is still fresh (well within MAX_SLIP_FRAMES).
+      h.setClock(74);
+      h.push(34); // dueMs 74
+      h.setClock(76);
+      h.push(36); // dueMs 76
+      h.setClock(53 + 1.6 * FRAME_60_MS); // ~79.67: gap 1.6 F > 1.5 F, oldest age ~5.67 ms < 1.75 F
+      h.fireRaf();
+
+      drops = h.p.drops();
+      expect(drops.superseded).toBe(2);
+      expect(drops.supersededByReason).toEqual({
+        ...emptySupersededDropReasons(),
+        rate_gate: 2,
+      });
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+      h.p.close();
+      exactlyOnce(h.frames);
+    });
+
+    it("attributes two due frames on a paced rAF tick whose oldest exceeds MAX_SLIP_FRAMES to age_bound", () => {
+      const h = manualHarness(60);
+      // Establish max cushion (50 ms at 60 fps) and prime lastRafMs.
+      h.setClock(100);
+      h.push(80); // offset 20, cushion 0
+      h.setClock(170);
+      h.push(100); // offset 70, excess 50 -> cushion 50, dueMs 170
+      h.fireRaf(); // drains queue, primes lastRafMs = 170
+
+      // Next rAF at 170 + 1.0 F (~186.67): rate gate passes (1.0 F <= 1.5 F), newest === 1,
+      // oldest is due at 146 (~40.67 ms late > 1.75 F ≈ 29.17 ms).
+      h.setClock(180);
+      h.push(76); // offset 104, cushion stays 50, dueMs = 76 + 20 + 50 = 146
+      h.setClock(185);
+      h.push(115); // offset 70, cushion 50, dueMs = 115 + 20 + 50 = 185
+      h.setClock(170 + FRAME_60_MS);
+      h.fireRaf();
+
+      const drops = h.p.drops();
+      expect(drops.superseded).toBe(1);
+      expect(drops.supersededByReason).toEqual({
+        ...emptySupersededDropReasons(),
+        age_bound: 1,
+      });
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+      h.p.close();
+      exactlyOnce(h.frames);
+    });
+
+    it("attributes superseded frames on the non-rAF/no-cushion pump(false) path to not_in_raf", () => {
+      const h = manualHarness(60);
+      // Establish a small cushion just above DEADBAND_MS (2 ms), then feed clean frames while
+      // draining each rAF until cushion shrinks into (0, 0.05] so the next clean push hits 0.
+      h.setClock(20);
+      h.push(0); // offset 20, cushion 0
+      h.setClock(20 + FRAME_60_MS + 2.1);
+      h.push(FRAME_60_MS); // offset 22.1, excess 2.1 -> cushion 2.1
+      h.fireRaf();
+      let capture = FRAME_60_MS;
+      for (let i = 0; i < 400 && h.p.cushion() > 0.1; i++) {
+        capture += FRAME_60_MS;
+        h.setClock(capture + 20);
+        h.push(capture);
+        h.setClock(capture + 20 + h.p.cushion());
+        h.fireRaf();
+      }
+      expect(h.p.cushion()).toBeGreaterThan(0.05);
+      expect(h.p.cushion()).toBeLessThanOrEqual(0.1);
+      expect(h.p.drops().superseded).toBe(0);
+
+      // Push frame A so cushion shrinks into (0, 0.05] (queued, rAF not fired), then advance one
+      // frame and push clean frame B so cushion hits 0 and push() calls pump(false) with [A, B] due.
+      capture += FRAME_60_MS;
+      h.setClock(capture + 20);
+      h.push(capture); // cushion > 0 -> queued
+      expect(h.p.cushion()).toBeGreaterThan(0);
+      expect(h.p.cushion()).toBeLessThanOrEqual(0.05);
+      capture += FRAME_60_MS;
+      h.setClock(capture + 20);
+      h.push(capture); // cushion shrinks to 0 -> pump(false) supersedes A with B
+
+      expect(h.p.cushion()).toBe(0);
+      const drops = h.p.drops();
+      expect(drops.superseded).toBe(1);
+      expect(drops.supersededByReason).toEqual({
+        ...emptySupersededDropReasons(),
+        not_in_raf: 1,
+      });
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+      h.p.close();
+      exactlyOnce(h.frames);
+    });
+
+    it("attributes two queued frames with oldest.dueMs > now (due-time inversion) to inversion", () => {
+      const h = manualHarness(60);
+      // Establish a 10 ms cushion, then feed 55 clean frames so p98 drops to 0 and the cushion
+      // is shrinking by 0.05 ms/frame while still > 0 and queue is empty after each rAF.
+      h.setClock(100);
+      h.push(60); // offset 40, cushion 0
+      h.setClock(120);
+      h.push(70); // offset 50, excess 10 -> cushion 10
+      h.fireRaf();
+      let capture = 70;
+      for (let i = 0; i < 55; i++) {
+        capture += FRAME_60_MS;
+        h.setClock(capture + 40);
+        h.push(capture);
+        h.setClock(capture + 40 + h.p.cushion());
+        h.fireRaf();
+      }
+      expect(h.p.cushion()).toBeGreaterThan(5);
+      expect(h.p.drops().superseded).toBe(0);
+
+      const prevRaf = h.getClock();
+      const cBefore = h.p.cushion();
+      // Frame A arrives at minOffset 40; cushion shrinks by 0.05 -> dueA = arrival + cA.
+      const arrival = prevRaf + 4;
+      h.setClock(arrival);
+      h.push(arrival - 40);
+      const cA = h.p.cushion();
+      expect(cA).toBeLessThan(cBefore);
+      const dueA = arrival + cA;
+
+      // Frame B arrives at the same instant after a delay drop (new minOffset = 40 - FRAME_60_MS);
+      // cushion shrinks another 0.05 -> dueB = arrival + cB = dueA - 0.05 < dueA.
+      h.push(arrival - 40 + FRAME_60_MS);
+      const cB = h.p.cushion();
+      expect(cB).toBeLessThan(cA);
+      const dueB = arrival + cB;
+      expect(dueB).toBeLessThan(dueA);
+
+      // Fire rAF at rawNow = dueB - 0.98 so now = rawNow + 1 = dueB + 0.02:
+      // queue[1].dueMs (dueB) <= now < queue[0].dueMs (dueA), and rawNow - prevRaf <= 1.5 F.
+      const rawNow = dueB - 0.98;
+      expect(rawNow - prevRaf).toBeLessThanOrEqual(1.5 * FRAME_60_MS);
+      h.setClock(rawNow);
+      h.fireRaf();
+
+      const drops = h.p.drops();
+      expect(drops.superseded).toBe(1);
+      expect(drops.supersededByReason).toEqual({
+        ...emptySupersededDropReasons(),
+        inversion: 1,
+      });
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+      h.p.close();
+      exactlyOnce(h.frames);
+    });
+
+    it("keeps per-reason counts summing to total superseded drops across mixed workloads", () => {
+      const a1 = rtt50J10Stream(1200);
+      const r1 = run(a1, 60, { rafPeriodMs: FRAME_60_MS, rafOriginMs: 1_000_000, rafJitterMs: 2 });
+      expect(sumSupersededReasons(r1.p.drops().supersededByReason)).toBe(r1.p.drops().superseded);
+
+      const a2 = stream(600, (i) => (i % 25 === 0 ? 20 : i % 25 === 5 ? 40 : 25), 0, FRAME_MS);
+      const r2 = run(a2, 120, { rafPeriodMs: FRAME_60_MS, rafOriginMs: 1_000_040 });
+      expect(r2.p.drops().superseded).toBeGreaterThan(100);
+      expect(sumSupersededReasons(r2.p.drops().supersededByReason)).toBe(r2.p.drops().superseded);
+      expect(r2.p.drops().supersededByReason.rate_gate).toBeGreaterThan(0);
+    });
   });
 });

@@ -24,6 +24,7 @@ import {
   type PresentFrameMetadataState,
 } from "./presentFrameDedup";
 import { median, percentile } from "../lib/stats";
+import type { SupersededDropReasons } from "../webtransport/playout";
 
 const SAMPLE_MAX = 600;
 
@@ -144,6 +145,9 @@ export interface TelemetrySnapshot {
   /** WebTransport playout frames closed as superseded by a newer due frame, cumulative for the
    *  page view. Client snapshot only: no wire or stored key (#1790). */
   wtPlayoutSupersededDrops?: number;
+  /** WebTransport playout superseded drops split by `pump()` branch reason, cumulative for the
+   *  page view. Client snapshot only: no wire or stored key (#1790). */
+  wtPlayoutSupersededByReason?: SupersededDropReasons;
   /** WebTransport playout frames evicted at MAX_QUEUED, cumulative for the page view. Client
    *  snapshot only: no wire or stored key (#1790). */
   wtPlayoutOverflowDrops?: number;

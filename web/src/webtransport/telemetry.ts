@@ -12,6 +12,7 @@ import { estimateClockOffset, shouldPostClock, type ClockSample, type PostedCloc
 import { summarizePresentWindow } from "../webrtc/presentCadence";
 import { addAudioDropouts, addAudioUnderruns, EMPTY_SNAPSHOT, newPostedCounters, type PostedCounters, type TelemetrySnapshot } from "../webrtc/telemetry";
 import { REORDER_MIN_SAMPLES, type Lateness } from "./feedback";
+import { emptySupersededDropReasons, type PlayoutDrops, type SupersededDropReasons } from "./playout";
 import { CLOCK_REPOST_DELTA_MS, CLOCK_REPOST_INTERVAL_S, PRESENT_MIN_SAMPLES } from "../webrtc/thresholds";
 
 /** capture→present samples kept for the median and p95 (webrtc/telemetry.ts keeps 600 too). */
@@ -92,6 +93,7 @@ export class WtTelemetry {
   /** WebTransport playout frame drops counted separately, cumulative for the page view (#1790).
    *  Client-side diagnostics only: no posted telemetry key or wire change. */
   private playoutSupersededDrops = 0;
+  private playoutSupersededByReason: SupersededDropReasons = emptySupersededDropReasons();
   private playoutOverflowDrops = 0;
   private playoutDropsMeasured = false;
   /** The last window's median interval: what a thin window's freezes are judged against. */
@@ -155,16 +157,21 @@ export class WtTelemetry {
   }
 
   /** Cumulative WebTransport playout drops for client-side diagnostics only (#1790). */
-  setPlayoutDrops(superseded: number, overflow: number): void {
+  setPlayoutDrops(drops: PlayoutDrops): void {
     this.playoutDropsMeasured = true;
-    this.playoutSupersededDrops = superseded;
-    this.playoutOverflowDrops = overflow;
+    this.playoutSupersededDrops = drops.superseded;
+    this.playoutSupersededByReason = { ...drops.supersededByReason };
+    this.playoutOverflowDrops = drops.overflow;
   }
 
   /** Separate cumulative WebTransport playout drop counts, or null before playout reports them (#1790). */
-  playoutDrops(): { superseded: number; overflow: number } | null {
+  playoutDrops(): PlayoutDrops | null {
     return this.playoutDropsMeasured
-      ? { superseded: this.playoutSupersededDrops, overflow: this.playoutOverflowDrops }
+      ? {
+          superseded: this.playoutSupersededDrops,
+          supersededByReason: { ...this.playoutSupersededByReason },
+          overflow: this.playoutOverflowDrops,
+        }
       : null;
   }
 
@@ -370,7 +377,11 @@ export class WtTelemetry {
       audioTargetMs: this.audioTargetMs,
       ...(this.pyroMeasured ? { pyrowavePendingDrops: this.pyroPendingDrops, pyrowaveDecodeDrops: this.pyroDecodeDrops } : {}),
       ...(this.playoutDropsMeasured
-        ? { wtPlayoutSupersededDrops: this.playoutSupersededDrops, wtPlayoutOverflowDrops: this.playoutOverflowDrops }
+        ? {
+            wtPlayoutSupersededDrops: this.playoutSupersededDrops,
+            wtPlayoutSupersededByReason: { ...this.playoutSupersededByReason },
+            wtPlayoutOverflowDrops: this.playoutOverflowDrops,
+          }
         : {}),
     };
 
