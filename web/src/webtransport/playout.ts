@@ -4,7 +4,7 @@
 // real excess rather than a mean. On a clean link the cushion is 0 and a frame is shown on
 // arrival, as before. Not used by PyroWave, whose stage presents its own textures.
 
-import { percentile } from "../lib/stats";
+import { median, percentile } from "../lib/stats";
 
 /** The cushion is this many frame intervals at most: 3 absorbs a late frame or two without
  *  adding the latency a viewer would notice before the stream stutters. */
@@ -43,15 +43,24 @@ const DEFAULT_FRAME_MS = 1000 / 60;
  *  more than TIMER_SLACK_MS at 60–120 fps) so sustained drift drops one frame at a time rather
  *  than waiting for a third due frame. */
 const MAX_SLIP_FRAMES = 1.75;
-/** Maximum wall-clock gap (in frame intervals) between consecutive rAF callbacks that still counts
- *  as a matched-or-faster display: absorbs main-thread rAF callback delay while rejecting 2:1 rate
- *  mismatches (e.g. 120 fps on 60 Hz) and missed-tick stalls. */
-const MAX_RAF_GAP_FRAMES = 1.5;
+/** Consecutive empty-queue rAF ticks to coast while a cushion is in force, keeping the
+ *  consecutive-tick rAF chain unbroken across routine 1–2 tick queue drains (e.g. a cushion just
+ *  under one refresh period) while still releasing rAF promptly when a stream stops. */
+const IDLE_RAF_TICKS = 8;
+/** Rolling window of consecutive rAF timestamp deltas (ms) for the median display refresh period. */
+const DISPLAY_PERIOD_WINDOW = 11;
+/** Plausible single-refresh interval bounds (ms): 1000 Hz down to >10 Hz. Deltas outside this
+ *  range (duplicate timestamps, stalls, hidden tabs) are ignored so they never corrupt the
+ *  display period estimate. */
+const MIN_DISPLAY_PERIOD_MS = 1;
+const MAX_DISPLAY_PERIOD_MS = 100;
 /** RFC 3550 jitter smoothing (kept for arrivalJitterMs telemetry). */
 const JITTER_SMOOTHING = 16;
 
-const defaultRequestFrame = (fn: () => void): unknown =>
-  typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => fn()) : setTimeout(fn, 16);
+const defaultRequestFrame = (fn: (rafMs: number) => void): unknown =>
+  typeof requestAnimationFrame === "function"
+    ? requestAnimationFrame(fn)
+    : setTimeout(() => fn(performance.now()), 16);
 const defaultCancelFrame = (id: unknown): void => {
   if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id as number);
   else clearTimeout(id as ReturnType<typeof setTimeout>);
@@ -92,8 +101,9 @@ export interface PlayoutOptions {
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (id: unknown) => void;
-  /** Schedules a vsync-aligned dequeue when a cushion is in force; defaults to `requestAnimationFrame`. */
-  requestFrame?: (fn: () => void) => unknown;
+  /** Schedules a vsync-aligned dequeue when a cushion is in force; defaults to `requestAnimationFrame`.
+   *  Passes the rAF callback's timestamp (`DOMHighResTimeStamp`, same clock as `now()`). */
+  requestFrame?: (fn: (rafMs: number) => void) => unknown;
   /** Cancels a pending frame from `requestFrame`; defaults to `cancelAnimationFrame`. */
   cancelFrame?: (id: unknown) => void;
 }
@@ -124,12 +134,20 @@ export class Playout {
   private last: { arrivalMs: number; captureMs: number } | null = null;
   private timer: unknown = null;
   private frame: unknown = null;
-  /** Wall time (`now()`) of the previous in-rAF `pump()` call, for verifying display rate >= content rate. */
-  private lastRafMs: number | null = null;
+  /** rAF timestamp of the immediately preceding tick in an unbroken rAF chain, or null when the
+   *  pending rAF was not scheduled directly from the prior rAF tick. */
+  private chainRafMs: number | null = null;
+  /** Consecutive empty-queue rAF ticks elapsed while coasting with an active cushion. */
+  private idleRafTicks = 0;
+  /** Recent consecutive-tick rAF timestamp deltas (ms), bounded to DISPLAY_PERIOD_WINDOW. */
+  private rafDeltas: number[] = [];
+  /** Cached median of `rafDeltas` (ms), or null until a consecutive rAF tick pair is observed. */
+  private estimatedDisplayPeriodMs: number | null = null;
+  private closed = false;
   private frameMs = DEFAULT_FRAME_MS;
   private maxCushionMs = MAX_CUSHION_MS;
   private readonly now: () => number;
-  private readonly requestFrame: (fn: () => void) => unknown;
+  private readonly requestFrame: (fn: (rafMs: number) => void) => unknown;
   private readonly cancelFrame: (id: unknown) => void;
 
   constructor(private readonly opts: PlayoutOptions) {
@@ -156,6 +174,11 @@ export class Playout {
     return this.cushionMs;
   }
 
+  /** Estimated display refresh period (ms) from consecutive rAF timestamps, or null until measured. */
+  displayPeriodMs(): number | null {
+    return this.estimatedDisplayPeriodMs;
+  }
+
   /** Cumulative client-side counts of frames closed without being shown (#1790). */
   drops(): PlayoutDrops {
     return {
@@ -172,14 +195,18 @@ export class Playout {
     const captureMs = captureUs / 1000;
     this.update(arrival, captureMs, keyframe);
     // No cushion, nothing waiting: shown on arrival, with no timer or rAF in the path (a clean link).
-    if (this.cushionMs === 0 && this.queue.length === 0) return this.opts.show(frame, captureUs, false);
+    if (this.cushionMs === 0 && this.queue.length === 0) {
+      this.cancelPendingFrame();
+      return this.opts.show(frame, captureUs, false);
+    }
     this.queue.push({ frame, captureUs, dueMs: captureMs + this.offsets[0].offsetMs + this.cushionMs });
     while (this.queue.length > MAX_QUEUED) {
       this.queue.shift()?.frame.close();
       this.overflowDrops++;
     }
+    this.idleRafTicks = 0;
     if (this.cushionMs > 0) {
-      this.scheduleFrame();
+      this.scheduleFrame(null);
     } else {
       this.pump(false);
     }
@@ -195,18 +222,28 @@ export class Playout {
     this.last = null;
     this.jitterMs = 0;
     this.cushionMs = 0;
+    this.rafDeltas = [];
+    this.estimatedDisplayPeriodMs = null;
   }
 
   close(): void {
+    this.closed = true;
     this.clear();
+  }
+
+  private cancelPendingFrame(): void {
+    if (this.frame !== null) {
+      this.cancelFrame(this.frame);
+      this.frame = null;
+    }
+    this.chainRafMs = null;
+    this.idleRafTicks = 0;
   }
 
   private clear(): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
-    if (this.frame !== null) this.cancelFrame(this.frame);
-    this.frame = null;
-    this.lastRafMs = null;
+    this.cancelPendingFrame();
     for (const q of this.queue) q.frame.close();
     this.queue = [];
   }
@@ -236,34 +273,46 @@ export class Playout {
     this.cushionMs = target > this.cushionMs ? target : Math.max(target, this.cushionMs - SHRINK_MS_PER_FRAME);
   }
 
-  private scheduleFrame(): void {
+  private recordDisplayPeriod(dt: number): void {
+    if (dt < MIN_DISPLAY_PERIOD_MS || dt >= MAX_DISPLAY_PERIOD_MS) return;
+    this.rafDeltas.push(dt);
+    if (this.rafDeltas.length > DISPLAY_PERIOD_WINDOW) this.rafDeltas.shift();
+    this.estimatedDisplayPeriodMs = median(this.rafDeltas);
+  }
+
+  private scheduleFrame(prevRafMs: number | null): void {
     if (this.frame !== null) return;
     if (this.timer !== null) {
       (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
       this.timer = null;
     }
-    this.frame = this.requestFrame(() => {
+    this.chainRafMs = prevRafMs;
+    this.frame = this.requestFrame((rafMs) => {
       this.frame = null;
-      this.pump(true);
+      const ts = typeof rafMs === "number" && Number.isFinite(rafMs) ? rafMs : this.now();
+      const prev = this.chainRafMs;
+      this.chainRafMs = null;
+      if (prev !== null) this.recordDisplayPeriod(ts - prev);
+      this.pump(true, ts);
     });
   }
 
-  /** Shows a due frame, then waits for the next. On rAF ticks when the display is at least as fast
-   *  as the content, a two-frame collision whose oldest frame is within MAX_SLIP_FRAMES shows the
-   *  oldest and leaves the second for the next tick (phase-boundary slip, not real lag); faster
-   *  content on a slower display, deeper backlogs, or overdue frames supersede to the newest due
-   *  frame so cadence stays even and latency returns to the cushion. */
-  private pump(inRaf: boolean): void {
+  /** Shows a due frame, then waits for the next. On rAF ticks when the measured display refresh
+   *  period is at least as fast as the content, a two-frame collision whose oldest frame is within
+   *  MAX_SLIP_FRAMES shows the oldest and leaves the second for the next tick (phase-boundary slip,
+   *  not real lag); faster content on a slower display, deeper backlogs, or overdue frames
+   *  supersede to the newest due frame so cadence stays even and latency returns to the cushion. */
+  private pump(inRaf: boolean, rafMs?: number): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
     if (this.frame !== null) {
-      this.cancelFrame(this.frame);
-      this.frame = null;
+      this.cancelPendingFrame();
     }
-    const rawNow = this.now();
+    const rawNow = inRaf && rafMs !== undefined ? rafMs : this.now();
     const now = rawNow + TIMER_SLACK_MS;
-    const prevRafMs = this.lastRafMs;
-    this.lastRafMs = inRaf ? rawNow : null;
+    const displayFastEnough =
+      this.estimatedDisplayPeriodMs !== null &&
+      this.estimatedDisplayPeriodMs <= this.frameMs + TIMER_SLACK_MS;
     let newest = -1;
     for (let i = 0; i < this.queue.length; i++) if (this.queue[i].dueMs <= now) newest = i;
     if (newest >= 0) {
@@ -272,8 +321,7 @@ export class Playout {
         inRaf &&
         this.cushionMs > 0 &&
         newest === 1 &&
-        prevRafMs !== null &&
-        rawNow - prevRafMs <= MAX_RAF_GAP_FRAMES * this.frameMs &&
+        displayFastEnough &&
         oldest.dueMs <= now &&
         rawNow - oldest.dueMs <= MAX_SLIP_FRAMES * this.frameMs
       ) {
@@ -283,7 +331,7 @@ export class Playout {
         const due = this.queue.splice(0, newest + 1);
         const superseded = due.length - 1;
         if (superseded > 0) {
-          const reason = this.supersededReason(inRaf, newest, prevRafMs, rawNow, now, oldest.dueMs);
+          const reason = this.supersededReason(inRaf, newest, displayFastEnough, now, oldest.dueMs);
           for (const q of due.slice(0, -1)) q.frame.close();
           this.supersededDrops += superseded;
           this.supersededByReason[reason] += superseded;
@@ -292,13 +340,18 @@ export class Playout {
         this.opts.show(shown.frame, shown.captureUs, inRaf);
       }
     }
+    if (this.closed) return;
     if (this.queue.length > 0) {
+      this.idleRafTicks = 0;
       if (this.cushionMs > 0) {
-        this.scheduleFrame();
+        this.scheduleFrame(inRaf ? rawNow : null);
       } else {
         const wait = Math.max(0, this.queue[0].dueMs - now);
         this.timer = (this.opts.setTimer ?? setTimeout)(() => this.pump(false), wait);
       }
+    } else if (inRaf && this.cushionMs > 0 && this.idleRafTicks < IDLE_RAF_TICKS) {
+      this.idleRafTicks++;
+      this.scheduleFrame(rawNow);
     }
   }
 
@@ -306,14 +359,13 @@ export class Playout {
   private supersededReason(
     inRaf: boolean,
     newest: number,
-    prevRafMs: number | null,
-    rawNow: number,
+    displayFastEnough: boolean,
     now: number,
     oldestDueMs: number,
   ): SupersededDropReason {
     if (!inRaf || this.cushionMs <= 0) return "not_in_raf";
     if (newest >= 2) return "three_or_more_due";
-    if (prevRafMs === null || rawNow - prevRafMs > MAX_RAF_GAP_FRAMES * this.frameMs) return "rate_gate";
+    if (!displayFastEnough) return "rate_gate";
     if (oldestDueMs > now) return "inversion";
     return "age_bound";
   }

@@ -44,7 +44,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   let clock = 0;
   const rafPeriod = opts.rafPeriodMs ?? (fps > 0 ? 1000 / fps : 1000 / 60);
   const rafOrigin = opts.rafOriginMs ?? arrivals[0]?.[0] ?? 0;
-  const events: { at: number; fn: () => void; id: number; kind: "timer" | "raf"; tick?: number }[] = [];
+  const events: { at: number; rafTs?: number; fn: (rafMs?: number) => void; id: number; kind: "timer" | "raf"; tick?: number }[] = [];
   let nextId = 1;
   let timerCalls = 0;
   let rafCalls = 0;
@@ -69,7 +69,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
     setTimer: (fn, ms) => {
       timerCalls++;
       const id = nextId++;
-      events.push({ at: clock + ms, fn, id, kind: "timer" });
+      events.push({ at: clock + ms, fn: () => fn(), id, kind: "timer" });
       return id;
     },
     clearTimer: (id) => {
@@ -81,8 +81,9 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
       const id = nextId++;
       // Next vsync strictly after `clock` (with 1e-9 epsilon so a tick at `k * period` advances to `k + 1`).
       const k = Math.floor((clock - rafOrigin) / rafPeriod + 1e-9) + 1;
+      const rafTs = rafOrigin + k * rafPeriod;
       const delay = opts.rafJitterMs ? noise(k + 911) * opts.rafJitterMs : 0;
-      events.push({ at: rafOrigin + k * rafPeriod + delay, fn, id, kind: "raf", tick: k });
+      events.push({ at: rafTs + delay, rafTs, fn: (ts) => fn(ts!), id, kind: "raf", tick: k });
       return id;
     },
     cancelFrame: (id) => {
@@ -100,7 +101,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
       clock = Math.max(clock, t.at);
       currentRafTick = t.kind === "raf" ? (t.tick ?? null) : null;
       try {
-        t.fn();
+        t.fn(t.rafTs);
       } finally {
         currentRafTick = null;
       }
@@ -322,10 +323,10 @@ describe("Playout", () => {
 
   it("counts a frame superseded by a later due one as closed, not shown", () => {
     let clock = 0;
-    const rafQueue: (() => void)[] = [];
+    const rafQueue: ((rafMs: number) => void)[] = [];
     const fireRaf = () => {
       const fn = rafQueue.shift();
-      if (fn) fn();
+      if (fn) fn(clock);
     };
     const p = new Playout({
       show: (f) => void (f as FakeFrame).shows++,
@@ -641,10 +642,10 @@ describe("Playout", () => {
 
   it("counts superseded and MAX_QUEUED overflow drops cumulatively without counting reset or close", () => {
     let clock = 0;
-    const rafQueue: (() => void)[] = [];
+    const rafQueue: ((rafMs: number) => void)[] = [];
     const fireRaf = () => {
       const fn = rafQueue.shift();
-      if (fn) fn();
+      if (fn) fn(clock);
     };
     const p = new Playout({
       show: (f) => void (f as FakeFrame).shows++,
@@ -685,7 +686,7 @@ describe("Playout", () => {
       superseded: baseDrops.superseded + 1,
       supersededByReason: {
         ...baseDrops.supersededByReason,
-        rate_gate: baseDrops.supersededByReason.rate_gate + 1,
+        age_bound: baseDrops.supersededByReason.age_bound + 1,
       },
       overflow: baseDrops.overflow,
     });
@@ -697,7 +698,7 @@ describe("Playout", () => {
       superseded: baseDrops.superseded + 1,
       supersededByReason: {
         ...baseDrops.supersededByReason,
-        rate_gate: baseDrops.supersededByReason.rate_gate + 1,
+        age_bound: baseDrops.supersededByReason.age_bound + 1,
       },
       overflow: baseDrops.overflow + 4,
     });
@@ -711,12 +712,12 @@ describe("Playout", () => {
   it("bounds queued frames while a hidden tab pauses rAF and recovers on return (with reset and without)", () => {
     const arrivals = rtt50J10Stream(400);
     let clock = 0;
-    const pending: { id: number; fn: () => void }[] = [];
+    const pending: { id: number; fn: (rafMs: number) => void }[] = [];
     let nextRafId = 1;
     let cancels = 0;
     const fireRaf = () => {
       const next = pending.shift();
-      if (next) next.fn();
+      if (next) next.fn(clock);
     };
     const shown: number[] = [];
     const p = new Playout({
@@ -854,7 +855,7 @@ describe("Playout", () => {
     const stallMs = 100;
     let clock = 0;
     const rafOrigin = 1_000_000;
-    const events: { at: number; fn: () => void; id: number; kind: "timer" | "raf"; tick?: number }[] = [];
+    const events: { at: number; fn: (rafMs?: number) => void; id: number; kind: "timer" | "raf"; tick?: number }[] = [];
     let nextId = 1;
     let lastRafTick = -1e9;
     let stalled = false;
@@ -873,7 +874,7 @@ describe("Playout", () => {
       now: () => clock,
       setTimer: (fn, ms) => {
         const id = nextId++;
-        events.push({ at: clock + ms, fn, id, kind: "timer" });
+        events.push({ at: clock + ms, fn: () => fn(), id, kind: "timer" });
         return id;
       },
       clearTimer: (id) => {
@@ -890,7 +891,7 @@ describe("Playout", () => {
           at = rafOrigin + k * FRAME_60_MS;
           stallEndTick = k;
         }
-        events.push({ at, fn, id, kind: "raf", tick: k });
+        events.push({ at, fn: (ts) => fn(ts!), id, kind: "raf", tick: k });
         return id;
       },
       cancelFrame: (id) => {
@@ -913,7 +914,7 @@ describe("Playout", () => {
           currentRafTick = null;
         }
         try {
-          t.fn();
+          t.fn(t.kind === "raf" ? t.at : undefined);
         } finally {
           currentRafTick = null;
         }
@@ -1020,10 +1021,114 @@ describe("Playout", () => {
     expect(totalSuperseded, `total superseded ${totalSuperseded} / 14400`).toBeLessThanOrEqual(14);
   });
 
+  it("keeps rate_gate at zero on 60 fps / 60 Hz when a sub-frame cushion regularly drains the queue", () => {
+    // Lab reproduction (AMD RTT50/J10, 60 fps on 60 Hz): median cushion ~15.1 ms (just under one
+    // 60 Hz period = 16.67 ms) with 1 Hz keyframes (+5/+2.5 ms) and 0-1 ms callback delay. The
+    // queue routinely drains to empty for 1-2 ticks; measuring the display period from consecutive
+    // rAF timestamps keeps rate_gate at 0 (vs 22 on 95a2998e3 across the same 8 phases).
+    const count = 3600;
+    const arrivals: [number, number][] = [];
+    let lastArrival = 0;
+    let state = 0;
+    const rho = 0.25;
+    const sigma = 2.8;
+    const scale = Math.sqrt(1 - rho * rho);
+    for (let i = 0; i < count; i++) {
+      state = rho * state + scale * normal(i + 17);
+      let transitMs = Math.max(42, 50 + sigma * state);
+      if (noise(i + 520) < 0.03) transitMs += 6 + noise(i + 1014) * 6;
+      if (i % 60 === 0) transitMs += 5;
+      else if (i % 60 === 1) transitMs += 2.5;
+      const captureMs = 1_000_000 + i * FRAME_60_MS;
+      const arrivalMs = Math.max(lastArrival, captureMs + transitMs);
+      arrivals.push([arrivalMs, captureMs]);
+      lastArrival = arrivalMs;
+    }
+
+    let totalSuperseded = 0;
+    let totalRateGate = 0;
+    let totalOverflow = 0;
+    for (let pi = 0; pi < 8; pi++) {
+      const { frames, cushions, p } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: 1_000_000 + (pi / 8) * FRAME_60_MS,
+        rafJitterMs: 1,
+        isKeyframe: (i) => i % 60 === 0,
+      });
+      exactlyOnce(frames);
+      const medCushion = median(cushions.slice(180))!;
+      expect(medCushion, `phase ${pi}/8 median cushion ${medCushion.toFixed(2)} ms`).toBeGreaterThan(12);
+      expect(medCushion, `phase ${pi}/8 median cushion ${medCushion.toFixed(2)} ms`).toBeLessThan(FRAME_60_MS);
+      const drops = p.drops();
+      expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
+      totalSuperseded += drops.superseded;
+      totalRateGate += drops.supersededByReason.rate_gate;
+      totalOverflow += drops.overflow;
+    }
+    expect(totalOverflow).toBe(0);
+    expect(totalRateGate, `rate_gate drops ${totalRateGate} / ${count * 8}`).toBe(0);
+    // Bound <= 3 (<= 0.01 % of 28,800 frames; 0 measured here vs 22 on 95a2998e3).
+    expect(totalSuperseded, `total superseded ${totalSuperseded} / ${count * 8}`).toBeLessThanOrEqual(3);
+  });
+
+  it("uses the rAF callback timestamp so 0–8 ms callback lag produces the same decisions as no lag", () => {
+    // Steady 20 ms cushion from frame 1 onward (base 40 ms on i % 50 === 0, p98 excess 20 ms on
+    // i % 50 === 1). Every frame arrives strictly before its vsync tick while dueMs straddles the
+    // 60 Hz rAF grid by ±3 ms. Delaying callback execution by U(0, 8) ms past rafMs must not
+    // change which frames are shown, which tick shows them, or any drop counter.
+    const count = 1800;
+    const arrivals: [number, number][] = [];
+    let lastArrival = 0;
+    for (let i = 0; i < count; i++) {
+      const jitter = i % 50 === 1 ? -2 : noise(i + 5) * 6 - 3;
+      const captureMs = 1_000_000 + i * FRAME_60_MS + jitter;
+      const transitMs = i % 50 === 0 ? 40 : i % 50 === 1 ? 60 : 45;
+      const arrivalMs = Math.max(lastArrival, captureMs + transitMs);
+      arrivals.push([arrivalMs, captureMs]);
+      lastArrival = arrivalMs;
+    }
+
+    const noLag = run(arrivals, 60, {
+      rafPeriodMs: FRAME_60_MS,
+      rafOriginMs: 1_000_060,
+      rafJitterMs: 0,
+    });
+    const lagged = run(arrivals, 60, {
+      rafPeriodMs: FRAME_60_MS,
+      rafOriginMs: 1_000_060,
+      rafJitterMs: 8,
+    });
+
+    exactlyOnce(noLag.frames);
+    exactlyOnce(lagged.frames);
+    expect(lagged.shownCaptureUs).toEqual(noLag.shownCaptureUs);
+    expect(lagged.shownTick).toEqual(noLag.shownTick);
+    expect(lagged.p.drops()).toEqual(noLag.p.drops());
+    expect(lagged.p.drops().superseded).toBe(0);
+  });
+
+  it("estimates the display refresh period accurately at 60, 59.94, 120 and 144 Hz", () => {
+    const arrivals = rtt50J10Stream(600);
+    for (const hz of [60, 59.94, 120, 144]) {
+      const expectedPeriodMs = 1000 / hz;
+      const { frames, p } = run(arrivals, 60, {
+        rafPeriodMs: expectedPeriodMs,
+        rafOriginMs: 1_000_000,
+        rafJitterMs: Math.min(5, expectedPeriodMs * 0.5),
+      });
+      exactlyOnce(frames);
+      const est = p.displayPeriodMs();
+      expect(est, `${hz} Hz period estimate`).not.toBeNull();
+      expect(Math.abs(est! - expectedPeriodMs), `${hz} Hz est=${est!.toFixed(3)} expected=${expectedPeriodMs.toFixed(3)}`).toBeLessThan(0.05);
+      p.reset();
+      expect(p.displayPeriodMs()).toBeNull();
+    }
+  });
+
   describe("superseded drop reasons (#1790)", () => {
     function manualHarness(fps = 60) {
       let clock = 0;
-      const rafQueue: (() => void)[] = [];
+      const rafQueue: ((rafMs: number) => void)[] = [];
       const timerQueue: (() => void)[] = [];
       const frames: FakeFrame[] = [];
       const p = new Playout({
@@ -1064,9 +1169,9 @@ describe("Playout", () => {
           p.push(f, captureMs * 1000, keyframe);
           return f;
         },
-        fireRaf: () => {
+        fireRaf: (rafMs = clock) => {
           const fn = rafQueue.shift();
-          if (fn) fn();
+          if (fn) fn(rafMs);
         },
         rafPending: () => rafQueue.length,
       };
