@@ -2141,6 +2141,28 @@ async fn close_session(session: &Session, code: u32, reason: &[u8]) {
     }
 }
 
+/// Write the final control message (`bye` or `error`), finish the control stream and wait
+/// for the peer to acknowledge it, bounded by `deadline`, before sending the close capsule.
+/// Sending `CLOSE_WEBTRANSPORT_SESSION` immediately after `finish()` races it against the
+/// control stream on a separate QUIC stream, so a browser resets the session's streams and
+/// discards the closing message before its reader sees it.
+async fn close_with_message(
+    session: &Session,
+    send: &mut SendStream,
+    message: &Value,
+    deadline: Instant,
+    code: u32,
+    reason: &[u8],
+) {
+    let deliver = async {
+        if write_message(send, message).await.is_ok() && send.finish().is_ok() {
+            let _ = send.stopped().await;
+        }
+    };
+    let _ = timeout_at(deadline, deliver).await;
+    close_session(session, code, reason).await;
+}
+
 fn log_refusal(session_id: &str, code: &str) {
     tracing::debug!(
         token = "webtransport-hello-refused",
@@ -2184,9 +2206,15 @@ async fn authenticate(
             let (code, close) = refusal.code();
             log_refusal(&hello.session_id, code);
             let error = json!({"type": "error", "code": code});
-            let _ = timeout_at(deadline, write_message(&mut send, &error)).await;
-            let _ = send.finish();
-            close_session(session, close, code.as_bytes()).await;
+            close_with_message(
+                session,
+                &mut send,
+                &error,
+                deadline.min(Instant::now() + CONTROL_WRITE),
+                close,
+                code.as_bytes(),
+            )
+            .await;
             return;
         }
     };
@@ -2891,9 +2919,18 @@ async fn stream(
             "WebTransport feedback messages ignored as out of contract"
         );
     }
-    if let Some(message) = message {
-        let _ = tokio::time::timeout(CONTROL_WRITE, write_message(&mut send, &message)).await;
-        let _ = send.finish();
+    match message {
+        Some(message) => {
+            close_with_message(
+                session,
+                &mut send,
+                &message,
+                Instant::now() + CONTROL_WRITE,
+                code,
+                why.as_bytes(),
+            )
+            .await;
+        }
+        None => close_session(session, code, why.as_bytes()).await,
     }
-    close_session(session, code, why.as_bytes()).await;
 }

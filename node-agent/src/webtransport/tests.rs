@@ -5444,11 +5444,19 @@ struct Chrome {
 
 impl Chrome {
     async fn connect(agent: &Agent, shape: impl FnOnce(&mut quinn::TransportConfig)) -> Self {
+        Self::connect_port(agent.url.clone(), agent.url.port().unwrap(), shape).await
+    }
+
+    async fn connect_port(
+        url: url::Url,
+        port: u16,
+        shape: impl FnOnce(&mut quinn::TransportConfig),
+    ) -> Self {
         use web_transport_quinn::proto::{
             ConnectRequest, ConnectResponse, Settings, StreamUni, VarInt,
         };
         let endpoint = raw_endpoint_with(shape);
-        let addr = SocketAddr::from(([127, 0, 0, 1], agent.url.port().unwrap()));
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let conn = endpoint
             .connect(addr, "quasar-node-agent")
             .unwrap()
@@ -5471,7 +5479,7 @@ impl Chrome {
         let mut agent_control = conn.accept_uni().await.unwrap();
         Settings::read(&mut agent_control).await.unwrap();
         let (mut connect_send, mut connect) = conn.open_bi().await.unwrap();
-        ConnectRequest::new(agent.url.clone())
+        ConnectRequest::new(url)
             .write(&mut connect_send)
             .await
             .unwrap();
@@ -5744,6 +5752,224 @@ async fn a_stalled_control_stream_is_closed_without_stopping_chromes_h3_streams(
         "{closed:?}"
     );
     chrome.assert_h3_streams_untouched(false).await;
+}
+
+/// UDP relay that forwards server->client packets immediately while holding client->server
+/// packets (in particular QUIC ACKs) until `release`, so a test can observe whether the agent
+/// sends `CLOSE_WEBTRANSPORT_SESSION` before the peer acknowledges the closing control message.
+struct AckGate {
+    port: u16,
+    mode: Arc<Mutex<AckGateMode>>,
+    notify: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum AckGateMode {
+    Pass,
+    /// Hold client->server packets once a hello-sized client packet is answered by the server.
+    WaitHello,
+    WaitReply,
+    Hold,
+}
+
+impl AckGate {
+    async fn start(agent_port: u16) -> Self {
+        use tokio::net::UdpSocket;
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(("127.0.0.1", agent_port)).await.unwrap();
+        let port = front.local_addr().unwrap().port();
+        let mode = Arc::new(Mutex::new(AckGateMode::Pass));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (m, n) = (mode.clone(), notify.clone());
+        let task = tokio::spawn(async move {
+            let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
+            let mut client = None;
+            let mut queued: Vec<Vec<u8>> = Vec::new();
+            loop {
+                tokio::select! {
+                    r = front.recv_from(&mut up) => {
+                        let Ok((len, from)) = r else { return };
+                        client = Some(from);
+                        let hold = {
+                            let mut guard = m.lock().unwrap();
+                            match *guard {
+                                AckGateMode::Hold => true,
+                                AckGateMode::WaitHello if len >= 100 => {
+                                    *guard = AckGateMode::WaitReply;
+                                    false
+                                }
+                                _ => false,
+                            }
+                        };
+                        if hold {
+                            queued.push(up[..len].to_vec());
+                        } else {
+                            let _ = back.send(&up[..len]).await;
+                        }
+                    }
+                    r = back.recv(&mut down) => {
+                        let Ok(len) = r else { return };
+                        {
+                            let mut guard = m.lock().unwrap();
+                            if matches!(*guard, AckGateMode::WaitReply) {
+                                *guard = AckGateMode::Hold;
+                            }
+                        }
+                        if let Some(to) = client {
+                            let _ = front.send_to(&down[..len], to).await;
+                        }
+                    }
+                    _ = n.notified() => {
+                        let flush = matches!(*m.lock().unwrap(), AckGateMode::Pass);
+                        if flush {
+                            for pkt in queued.drain(..) {
+                                let _ = back.send(&pkt).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            port,
+            mode,
+            notify,
+            task,
+        }
+    }
+
+    fn hold(&self) {
+        *self.mode.lock().unwrap() = AckGateMode::Hold;
+    }
+
+    fn hold_after_hello_reply(&self) {
+        *self.mode.lock().unwrap() = AckGateMode::WaitHello;
+    }
+
+    fn release(&self) {
+        *self.mode.lock().unwrap() = AckGateMode::Pass;
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for AckGate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// §Takeover, WebRTC takes over WebTransport: `bye taken_over` (and control stream FIN) must be
+/// acknowledged by the peer before the agent sends `CLOSE_WEBTRANSPORT_SESSION` (4410), so a
+/// browser does not reset the control stream and discard `bye` before reading it.
+#[tokio::test]
+async fn closing_bye_is_acknowledged_before_the_session_close_capsule() {
+    let agent = agent().await;
+    let gate = AckGate::start(agent.url.port().unwrap()).await;
+    let mut chrome = Chrome::connect_port(agent.url.clone(), gate.port, |_| {}).await;
+    chrome.hello(1, TOKEN, SESSION).await;
+    assert_eq!(chrome.message().await.unwrap()["type"], "hello_ack");
+
+    gate.hold();
+    assert!(agent.tap.as_ref().unwrap().media().webrtc_attached(T1));
+
+    assert_eq!(
+        chrome.message().await,
+        Some(json!({"type": "bye", "reason": "taken_over"})),
+        "bye must arrive on the control stream"
+    );
+    let (_, recv) = chrome.stream.as_mut().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), recv.read(&mut [0u8; 1]))
+            .await
+            .expect("control stream FIN timed out")
+            .unwrap(),
+        None,
+        "control stream must finish after bye"
+    );
+
+    {
+        let mut close = pin!(chrome.close_code());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut close)
+                .await
+                .is_err(),
+            "CLOSE_WEBTRANSPORT_SESSION arrived before the peer acknowledged bye"
+        );
+        gate.release();
+        assert_eq!(close.await, CLOSE_TAKEN_OVER);
+    }
+    chrome.assert_h3_streams_untouched(false).await;
+}
+
+/// Hello refusal path: the closing `error` message (and control stream FIN) must be acknowledged
+/// by the peer before the agent sends `CLOSE_WEBTRANSPORT_SESSION`.
+#[tokio::test]
+async fn closing_refusal_error_is_acknowledged_before_the_session_close_capsule() {
+    let agent = agent().await;
+    let gate = AckGate::start(agent.url.port().unwrap()).await;
+    let mut chrome = Chrome::connect_port(agent.url.clone(), gate.port, |_| {}).await;
+
+    gate.hold_after_hello_reply();
+    chrome.hello(1, "wrong-token", SESSION).await;
+
+    assert_eq!(
+        chrome.message().await,
+        Some(json!({"type": "error", "code": "auth_failed"})),
+        "refusal error must arrive on the control stream"
+    );
+    let (_, recv) = chrome.stream.as_mut().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), recv.read(&mut [0u8; 1]))
+            .await
+            .expect("control stream FIN timed out")
+            .unwrap(),
+        None,
+        "control stream must finish after error"
+    );
+
+    {
+        let mut close = pin!(chrome.close_code());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut close)
+                .await
+                .is_err(),
+            "CLOSE_WEBTRANSPORT_SESSION arrived before the peer acknowledged error"
+        );
+        gate.release();
+        assert_eq!(close.await, CLOSE_AUTH);
+    }
+    chrome.assert_h3_streams_untouched(false).await;
+}
+
+/// Waiting for the peer to acknowledge the closing `bye` is bounded by `CONTROL_WRITE`, so a
+/// peer that stops acknowledging packets still gets closed and cannot hold the slot.
+#[tokio::test]
+async fn a_peer_that_never_acknowledges_bye_is_still_closed_within_control_write() {
+    let agent = agent().await;
+    let gate = AckGate::start(agent.url.port().unwrap()).await;
+    let mut chrome = Chrome::connect_port(agent.url.clone(), gate.port, |_| {}).await;
+    chrome.hello(1, TOKEN, SESSION).await;
+    assert_eq!(chrome.message().await.unwrap()["type"], "hello_ack");
+
+    gate.hold();
+    let started = Instant::now();
+    assert!(agent.tap.as_ref().unwrap().media().webrtc_attached(T1));
+
+    assert_eq!(
+        chrome.message().await,
+        Some(json!({"type": "bye", "reason": "taken_over"}))
+    );
+    assert_eq!(chrome.close_code().await, CLOSE_TAKEN_OVER);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= CONTROL_WRITE - Duration::from_millis(200),
+        "closed too early ({elapsed:?}); expected wait up to CONTROL_WRITE"
+    );
+    assert!(
+        elapsed < CONTROL_WRITE + Duration::from_secs(2),
+        "stalled peer held close past CONTROL_WRITE ({elapsed:?})"
+    );
 }
 
 /// The PyroWave datagrams of `n` frames, each frame rejoined from its datagrams' packets
