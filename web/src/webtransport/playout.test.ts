@@ -1002,8 +1002,8 @@ describe("Playout", () => {
 
   it("keeps superseded drops near zero on 60 fps / 60 Hz when rAF callbacks fire 0–2 ms late", () => {
     // 60 s at 60 fps under RTT 50 ms + 10 ms jitter with seeded U(0, 2) ms rAF callback lateness
-    // across 4 display phases (14,400 frames total): a 1 ms gap tolerance drops hundreds of frames,
-    // while MAX_RAF_GAP_FRAMES (1.5 F) keeps drops well under 0.1 % (<= 14 total).
+    // across 4 display phases (14,400 frames total): measuring display period from consecutive rAF
+    // timestamps (instead of callback wall-clock gaps) keeps drops well under 0.1 % (<= 14 total).
     const arrivals = rtt50J10Stream(3600);
     let totalSuperseded = 0;
     let totalOverflow = 0;
@@ -1125,6 +1125,46 @@ describe("Playout", () => {
     }
   });
 
+  it("keeps the display period measured across multi-tick empty-queue stretches via idle rAF coast", () => {
+    // Sub-frame cushion (~10 ms < 16.67 ms) where every normal frame drains the queue on its first
+    // rAF tick, followed by a 4-tick empty-queue stretch and then two fresh frames landing due on
+    // the same 60 Hz tick. Without idle rAF coasting, every drain breaks the rAF chain so the
+    // display period stays unmeasured (null) and the 2-due tick drops under rate_gate.
+    const arrivals: [number, number][] = [];
+    // Frame 0 pins minOffset = 40 ms (cushion 0); frame 1 adds +10 ms excess -> cushion 10 ms.
+    arrivals.push([1_000_040, 1_000_000]);
+    arrivals.push([1_000_050 + FRAME_60_MS, 1_000_000 + FRAME_60_MS]);
+    // Frames 2..9 arrive at +45 ms (due at capture + 50 ms, shown at rafTs = capture + 54 ms),
+    // draining the queue to empty on every tick.
+    for (let i = 2; i < 10; i++) {
+      const cap = 1_000_000 + i * FRAME_60_MS;
+      arrivals.push([cap + 45, cap]);
+    }
+    // 4-tick idle stretch (ticks 10..13 have no frames), then two fresh frames land due together
+    // on tick 15 (rafTs = 1_000_054 + 15 * F): frame 14 (due 1_000_050 + 14 * F, ~1.24 F old
+    // <= 1.75 F) and frame 15 (due 1_000_050 + 15 * F).
+    const cap14 = 1_000_000 + 14 * FRAME_60_MS;
+    const cap15 = 1_000_000 + 15 * FRAME_60_MS;
+    arrivals.push([cap14 + 55, cap14]); // arrives just after tick 14 (cap14 + 54), due at tick 15
+    arrivals.push([cap15 + 45, cap15]); // arrives on time before tick 15, also due at tick 15
+
+    const { frames, shown, p } = run(arrivals, 60, {
+      rafPeriodMs: FRAME_60_MS,
+      rafOriginMs: 1_000_054,
+    });
+    exactlyOnce(frames);
+    expect(p.cushion()).toBeGreaterThan(5);
+    expect(p.cushion()).toBeLessThan(FRAME_60_MS);
+    expect(p.drops()).toEqual({
+      superseded: 0,
+      supersededByReason: emptySupersededDropReasons(),
+      overflow: 0,
+    });
+    expect(shown).toHaveLength(arrivals.length);
+    expect(p.displayPeriodMs()).not.toBeNull();
+    expect(Math.abs(p.displayPeriodMs()! - FRAME_60_MS)).toBeLessThan(0.05);
+  });
+
   describe("superseded drop reasons (#1790)", () => {
     function manualHarness(fps = 60) {
       let clock = 0;
@@ -1179,12 +1219,12 @@ describe("Playout", () => {
 
     it("attributes newest >= 2 on a cushioned rAF tick to three_or_more_due", () => {
       const h = manualHarness(60);
-      // Establish a 20 ms cushion and prime lastRafMs so the rate gate is satisfied.
+      // Establish a 20 ms cushion and start the consecutive rAF chain so the next tick measures 60 Hz.
       h.setClock(20);
       h.push(0); // offset 20, cushion 0 (shown immediately)
       h.setClock(50);
       h.push(10); // offset 40, excess 20 -> cushion 20, dueMs 50
-      h.fireRaf(); // drains queue, primes lastRafMs = 50
+      h.fireRaf(); // drains queue, starts rAF chain at rafMs = 50
 
       // Queue 3 frames that are all due by the next 60 Hz rAF tick (50 + 16.67).
       h.setClock(51);
@@ -1207,9 +1247,9 @@ describe("Playout", () => {
       exactlyOnce(h.frames);
     });
 
-    it("attributes two due frames refused by the rAF gap gate (or with no prior rAF tick) to rate_gate", () => {
+    it("attributes two due frames refused by the display-period rate gate (unmeasured or slower than content) to rate_gate", () => {
       const h = manualHarness(60);
-      // Sub-case 1: prevRafMs === null (first rAF tick after start), two fresh due frames.
+      // Sub-case 1: displayPeriodMs() === null (first rAF tick, no consecutive pair yet), two fresh due frames.
       h.setClock(20);
       h.push(0); // offset 20, cushion 0
       h.setClock(50);
@@ -1217,7 +1257,7 @@ describe("Playout", () => {
       h.setClock(52);
       h.push(12); // dueMs 52
       h.setClock(53);
-      h.fireRaf(); // prevRafMs is null -> rate_gate (+1); lastRafMs becomes 53
+      h.fireRaf(); // displayPeriodMs() is null -> rate_gate (+1); starts rAF chain at rafMs = 53
 
       let drops = h.p.drops();
       expect(drops.superseded).toBe(1);
@@ -1227,15 +1267,16 @@ describe("Playout", () => {
       });
       expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
 
-      // Sub-case 2: rawNow - prevRafMs > MAX_RAF_GAP_FRAMES * frameMs (1.6 F > 1.5 F),
-      // while the oldest due frame is still fresh (well within MAX_SLIP_FRAMES).
+      // Sub-case 2: a consecutive rAF tick pair 26.67 ms apart (1.6 F ≈ 37.5 Hz) enters the median
+      // display-period estimate (> frameMs + TIMER_SLACK_MS), while the oldest due frame is fresh.
       h.setClock(74);
       h.push(34); // dueMs 74
       h.setClock(76);
       h.push(36); // dueMs 76
-      h.setClock(53 + 1.6 * FRAME_60_MS); // ~79.67: gap 1.6 F > 1.5 F, oldest age ~5.67 ms < 1.75 F
+      h.setClock(53 + 1.6 * FRAME_60_MS); // ~79.67: consecutive delta 26.67 ms > frameMs + 1 ms, oldest age ~5.67 ms < 1.75 F
       h.fireRaf();
 
+      expect(h.p.displayPeriodMs()).toBeCloseTo(1.6 * FRAME_60_MS, 5);
       drops = h.p.drops();
       expect(drops.superseded).toBe(2);
       expect(drops.supersededByReason).toEqual({
@@ -1249,15 +1290,15 @@ describe("Playout", () => {
 
     it("attributes two due frames on a paced rAF tick whose oldest exceeds MAX_SLIP_FRAMES to age_bound", () => {
       const h = manualHarness(60);
-      // Establish max cushion (50 ms at 60 fps) and prime lastRafMs.
+      // Establish max cushion (50 ms at 60 fps) and start the consecutive rAF chain.
       h.setClock(100);
       h.push(80); // offset 20, cushion 0
       h.setClock(170);
       h.push(100); // offset 70, excess 50 -> cushion 50, dueMs 170
-      h.fireRaf(); // drains queue, primes lastRafMs = 170
+      h.fireRaf(); // drains queue, starts rAF chain at rafMs = 170
 
-      // Next rAF at 170 + 1.0 F (~186.67): rate gate passes (1.0 F <= 1.5 F), newest === 1,
-      // oldest is due at 146 (~40.67 ms late > 1.75 F ≈ 29.17 ms).
+      // Next consecutive rAF at 170 + 1.0 F (~186.67): displayPeriodMs = 16.67 ms <= frameMs + 1 ms,
+      // newest === 1, oldest is due at 146 (~40.67 ms late > 1.75 F ≈ 29.17 ms).
       h.setClock(180);
       h.push(76); // offset 104, cushion stays 50, dueMs = 76 + 20 + 50 = 146
       h.setClock(185);
@@ -1359,9 +1400,10 @@ describe("Playout", () => {
       expect(dueB).toBeLessThan(dueA);
 
       // Fire rAF at rawNow = dueB - 0.98 so now = rawNow + 1 = dueB + 0.02:
-      // queue[1].dueMs (dueB) <= now < queue[0].dueMs (dueA), and rawNow - prevRaf <= 1.5 F.
+      // queue[1].dueMs (dueB) <= now < queue[0].dueMs (dueA), while displayPeriodMs stays <= frameMs + 1 ms.
       const rawNow = dueB - 0.98;
-      expect(rawNow - prevRaf).toBeLessThanOrEqual(1.5 * FRAME_60_MS);
+      expect(h.p.displayPeriodMs()).not.toBeNull();
+      expect(h.p.displayPeriodMs()!).toBeLessThanOrEqual(FRAME_60_MS + 1);
       h.setClock(rawNow);
       h.fireRaf();
 
