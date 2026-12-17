@@ -97,7 +97,7 @@ anchors check that the thirteenth to fifteenth create.
 `vkh264enc-colour-description.patch` and `vulkanav1enc-colour-description.patch` apply
 **nineteenth and twentieth**: they edit `vkh264enc.c` and `vkav1enc.c` as the patches
 above leave them.
-`vkenc-kbit-1000.patch` applies **twenty-first (last)**: it edits rate-control lines in
+`vkenc-kbit-1000.patch` applies **twenty-first**: it edits rate-control lines in
 `vkh264enc.c`, `vkh265enc.c` and `vkav1enc.c`, upstream's own and those added by earlier patches.
 `gstreamer-nvenc-kbit-1000.patch` applies **twenty-second**: it touches only the three
 `sys/nvcodec/gstnv{h264,h265,av1}encoder.cpp` files, which no earlier patch edits, so its place is
