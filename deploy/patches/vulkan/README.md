@@ -21,7 +21,7 @@
 > The **GStreamer** patches here (`vkh264enc-*`, `vulkanh265enc`, `gstreamer-vulkan-shared-queue-lock`)
 > ARE still applied at build time. Only the `gst-wayland-display-*` ones moved into the branch.
 
-These patches split across **two upstreams**: twenty-two apply to a from-source **GStreamer**
+These patches split across **two upstreams**: twenty-three apply to a from-source **GStreamer**
 `1.28.8` checkout (`gst-plugins-bad`), while the patches named `gst-wayland-display-*` apply to the
 **gst-wayland-display** compositor checkout itself (see their dedicated sections below). Both sets
 are applied inside `deploy/Dockerfile.vulkan`, each at its own upstream's build step.
@@ -56,6 +56,7 @@ The remaining GStreamer patches are **Quasar-authored** (not from gst-wayland-di
 - `vkh264enc-colour-description.patch`, `vulkanav1enc-colour-description.patch` (#1227)
 - `vkenc-kbit-1000.patch` (#1715)
 - `gstreamer-nvenc-kbit-1000.patch` (not a Vulkan patch: the NVENC encoders, #1721)
+- `gstreamer-nvenc-h264-bitstream-restriction.patch` (not a Vulkan patch: `nvh264enc`, #1814)
 - `vkh265enc-profile-template.patch` (**candidate — not applied**, see below)
 
 They are applied — **in this order** — to a from-source GStreamer `1.28.8`
@@ -98,10 +99,12 @@ anchors check that the thirteenth to fifteenth create.
 above leave them.
 `vkenc-kbit-1000.patch` applies **twenty-first (last)**: it edits rate-control lines in
 `vkh264enc.c`, `vkh265enc.c` and `vkav1enc.c`, upstream's own and those added by earlier patches.
-`gstreamer-nvenc-kbit-1000.patch` applies **twenty-second (last)**: it touches only the three
-`sys/nvcodec/gstnv{h264,h265,av1}encoder.cpp` files, which no other patch here edits, so its place is
+`gstreamer-nvenc-kbit-1000.patch` applies **twenty-second**: it touches only the three
+`sys/nvcodec/gstnv{h264,h265,av1}encoder.cpp` files, which no earlier patch edits, so its place is
 a convention.
-None of the twenty-two are upstreamed into GStreamer itself yet.
+`gstreamer-nvenc-h264-bitstream-restriction.patch` applies **twenty-third (last)**: it edits
+`sys/nvcodec/gstnvh264encoder.cpp` on top of `gstreamer-nvenc-kbit-1000.patch`.
+None of the twenty-three are upstreamed into GStreamer itself yet.
 
 `vkh265enc-profile-template.patch` is a **candidate that is NOT wired into
 `deploy/Dockerfile.vulkan` and is therefore NOT applied to any image today.** It is a
@@ -1711,3 +1714,23 @@ rate-control setup and the live reconfigure). Left as upstream: the property ran
 `gstnvencoder.cpp` has no bitrate conversion. The Dockerfile fails the build if a `1024` is left on
 one of those three fields. Hardware check: with `QUASAR_ENCODER=nvenc` the encoded video rate of a
 clean session stays at or under its configured maximum, per codec. Not measured yet.
+
+### `gstreamer-nvenc-h264-bitstream-restriction.patch`
+
+Quasar-authored (#1814). Stock GStreamer `1.28.8` `nvh264enc` (`sys/nvcodec/gstnvh264encoder.cpp`)
+fills the colour fields of `NV_ENC_CONFIG_H264_VUI_PARAMETERS` but never sets
+`bitstreamRestrictionFlag`, so NVENC writes `bitstream_restriction_flag = 0` in the SPS VUI and
+omits `max_num_reorder_frames` and `max_dec_frame_buffering`. Without `max_num_reorder_frames`,
+macOS Chrome's hardware H.264 decoder (VideoToolbox) falls back to the level's DPB size (4 frames
+at 1080p level 4.2, ~66 ms at 60 fps), even with `pic_order_cnt_type = 2`.
+
+When there are no B-frames (`config->frameIntervalP <= 1`, covering both I/P-only and all-intra
+GOPs), the patch sets `vui->bitstreamRestrictionFlag = 1` in `gst_nv_h264_encoder_set_format()`
+and logs `H.264 VUI bitstream restriction enabled` at debug level (asserted on `libgstnvcodec.so`
+in `deploy/image-contract.json`). NVENC then writes the SPS VUI bitstream restriction block
+itself (for both `NvEncGetSequenceParams()` / `avcC` `codec_data` and in-band Annex B SPS NALs),
+so downstream `h264parse`, WebRTC (`rtph264pay`) and the WebTransport tap (`description`) all
+carry the updated SPS. Hardware check: on the NVIDIA lab host with `QUASAR_ENCODER=nvenc` H.264,
+inspect the emitted SPS (`bitstream_restriction_flag = 1`, `max_num_reorder_frames = 0`,
+`max_dec_frame_buffering`) and verify Mac Chrome decode-in -> frame-out is under one frame
+interval on both WebTransport and WebRTC.

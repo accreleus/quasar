@@ -1,0 +1,22 @@
+# #1814: nvh264enc sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::bitstreamRestrictionFlag
+# when there are no B-frames (frameIntervalP <= 1) so the SPS VUI signals
+# max_num_reorder_frames = 0 instead of letting decoders fall back to the level DPB size.
+diff --git a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp
+index d8b4e8d..ea7c031 100644
+--- a/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp
++++ b/subprojects/gst-plugins-bad/sys/nvcodec/gstnvh264encoder.cpp
+@@ -1683,6 +1683,14 @@ gst_nv_h264_encoder_set_format (GstNvEncoder * encoder,
+   vui->transferCharacteristics = (NV_ENC_VUI_TRANSFER_CHARACTERISTIC)
+       gst_video_transfer_function_to_iso (cinfo.transfer);
+ 
++  /* Quasar (#1814): signal VUI bitstream restriction parameters when there are
++   * no B-frames so decoders (e.g. macOS VideoToolbox / Chrome) read
++   * max_num_reorder_frames = 0 instead of falling back to the level DPB size. */
++  if (config->frameIntervalP <= 1) {
++    vui->bitstreamRestrictionFlag = 1;
++    GST_DEBUG_OBJECT (self, "H.264 VUI bitstream restriction enabled");
++  }
++
+   g_mutex_unlock (&self->prop_lock);
+ 
+   if (bframe_aborted)
