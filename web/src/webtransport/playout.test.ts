@@ -918,4 +918,50 @@ describe("Playout", () => {
       .map((e) => e.at - e.captureMs);
     expect(Math.abs(median(postLatencies)! - preMedian)).toBeLessThanOrEqual(FRAME_60_MS / 2);
   });
+
+  it("keeps steady 2-frame content steps with no 3-1 judder when 120 fps content runs on a 60 Hz rAF", () => {
+    // Steady 20 ms cushion at 120 fps (maxCushionMs = 25 ms): base pinned at 20 ms on i % 25 === 0
+    // and p98 excess 20 ms on i % 25 === 5 (4 % of frames), so dueMs = captureMs + 40 ms.
+    const count = 1200;
+    const arrivals = stream(count, (i) => (i % 25 === 0 ? 20 : i % 25 === 5 ? 40 : 25), 0, FRAME_MS);
+    const { frames, shownCaptureUs, cushions, p } = run(arrivals, 120, {
+      rafPeriodMs: FRAME_60_MS,
+      rafOriginMs: 1_000_040 + 0.5 * FRAME_MS,
+    });
+    exactlyOnce(frames);
+    expect(p.drops().overflow).toBe(0);
+    expect(cushions[count - 1]).toBeGreaterThan(15);
+
+    const shownIndices = shownCaptureUs.map((us) => Math.round((us / 1000 - 1_000_000) / FRAME_MS));
+    const steadyIndices = shownIndices.filter((idx) => idx >= 120 && idx < count - 10);
+    expect(steadyIndices.length).toBeGreaterThan(500);
+    const steps = steadyIndices.slice(1).map((idx, i) => idx - steadyIndices[i]);
+    expect(steps.every((step) => step === 2), `unexpected steps: ${[...new Set(steps)].join(",")}`).toBe(true);
+  });
+
+  it("bounds latency and drops only rate-forced frames when 60 fps content runs on a 59.94 Hz rAF", () => {
+    // 6000 frames (100 s) at 60.00 fps into a 59.94 Hz display: the 0.06 fps rate mismatch forces
+    // ~6 drops over 100 s. Steady 20 ms cushion (base 40 ms on i % 25 === 0, p98 excess 20 ms on
+    // i % 25 === 5 -> dueMs = captureMs + 60 ms without clamping the base frame).
+    const count = 6000;
+    const arrivals = stream(count, (i) => (i % 25 === 0 ? 40 : i % 25 === 5 ? 60 : 45), 0, FRAME_60_MS);
+    const { frames, cushions, p } = run(arrivals, 60, {
+      rafPeriodMs: 1000 / 59.94,
+      rafOriginMs: 1_000_060,
+    });
+    exactlyOnce(frames);
+    expect(p.drops().overflow).toBe(0);
+    const forcedDrops = Math.round((count * (60 - 59.94)) / 60);
+    expect(p.drops().superseded).toBeGreaterThanOrEqual(forcedDrops - 1);
+    expect(p.drops().superseded).toBeLessThanOrEqual(forcedDrops + 1);
+
+    // Every steady-state shown frame stays within the 1.75-frame slip bound past its due time.
+    let maxLatenessMs = 0;
+    for (let i = 120; i < count; i++) {
+      if (frames[i].shows !== 1) continue;
+      const dueMs = arrivals[i][1] + 40 + cushions[i];
+      maxLatenessMs = Math.max(maxLatenessMs, frames[i].shownAt - dueMs);
+    }
+    expect(maxLatenessMs).toBeLessThanOrEqual(1.75 * FRAME_60_MS + 1e-6);
+  });
 });

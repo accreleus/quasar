@@ -91,6 +91,8 @@ export class Playout {
   private last: { arrivalMs: number; captureMs: number } | null = null;
   private timer: unknown = null;
   private frame: unknown = null;
+  /** Wall time (`now()`) of the previous in-rAF `pump()` call, for verifying display rate >= content rate. */
+  private lastRafMs: number | null = null;
   private frameMs = DEFAULT_FRAME_MS;
   private maxCushionMs = MAX_CUSHION_MS;
   private readonly now: () => number;
@@ -167,6 +169,7 @@ export class Playout {
     this.timer = null;
     if (this.frame !== null) this.cancelFrame(this.frame);
     this.frame = null;
+    this.lastRafMs = null;
     for (const q of this.queue) q.frame.close();
     this.queue = [];
   }
@@ -208,10 +211,11 @@ export class Playout {
     });
   }
 
-  /** Shows a due frame, then waits for the next. On rAF ticks, a two-frame collision whose oldest
-   *  frame is within MAX_SLIP_FRAMES shows the oldest and leaves the second for the next tick
-   *  (phase-boundary slip, not real lag); deeper backlogs or overdue frames supersede to the
-   *  newest due frame so latency returns to the cushion. */
+  /** Shows a due frame, then waits for the next. On rAF ticks when the display is at least as fast
+   *  as the content, a two-frame collision whose oldest frame is within MAX_SLIP_FRAMES shows the
+   *  oldest and leaves the second for the next tick (phase-boundary slip, not real lag); faster
+   *  content on a slower display, deeper backlogs, or overdue frames supersede to the newest due
+   *  frame so cadence stays even and latency returns to the cushion. */
   private pump(inRaf: boolean): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
@@ -221,6 +225,8 @@ export class Playout {
     }
     const rawNow = this.now();
     const now = rawNow + TIMER_SLACK_MS;
+    const prevRafMs = this.lastRafMs;
+    this.lastRafMs = inRaf ? rawNow : null;
     let newest = -1;
     for (let i = 0; i < this.queue.length; i++) if (this.queue[i].dueMs <= now) newest = i;
     if (newest >= 0) {
@@ -229,6 +235,8 @@ export class Playout {
         inRaf &&
         this.cushionMs > 0 &&
         newest === 1 &&
+        prevRafMs !== null &&
+        rawNow - prevRafMs <= this.frameMs + TIMER_SLACK_MS &&
         oldest.dueMs <= now &&
         rawNow - oldest.dueMs <= MAX_SLIP_FRAMES * this.frameMs
       ) {
