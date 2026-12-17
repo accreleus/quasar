@@ -38,6 +38,7 @@ export const STATS_KEYS = [
   "wt_keyframe_requests",
   "wt_audio_underruns",
   "wt_audio_buffer_ms",
+  "wt_audio_arrival_p99_ms",
 ];
 
 // Cumulative counters summarised as deltas across each phase (pre / impaired / post).
@@ -54,12 +55,13 @@ export const MEDIAN_KEYS = [
   "present_beat_fraction",
   "present_interval_p95_ms",
   "wt_audio_buffer_ms",
+  "wt_audio_arrival_p99_ms",
 ];
 // Medians only the WebRTC client measures: the WebTransport client posts none of them (web/src/webtransport/telemetry.ts).
 export const WEBRTC_ONLY_MEDIAN_KEYS = ["jitter_buffer_ms", "stage_assembly_mean_ms", "stage_jb_target_mean_ms"];
 // WebTransport audio-only keys: absent on WebRTC and silent apps, and enforced by judgeKeyed for verdict: "keyed".
 const OPTIONAL_AUDIO_DELTA_KEYS = ["wt_audio_underruns"];
-const OPTIONAL_AUDIO_MEDIAN_KEYS = ["wt_audio_buffer_ms"];
+const OPTIONAL_AUDIO_MEDIAN_KEYS = ["wt_audio_buffer_ms", "wt_audio_arrival_p99_ms"];
 
 /** Projects the manifest browser keys for `stream-shaped` from a `/stats` POST body. */
 export function statsSamples(postData) {
@@ -319,19 +321,29 @@ export function fallbackAfterShapeS(events, sid, shapeAppliedMs) {
 }
 
 /**
+ * Settled audio arrival p99 margin over the clean baseline (`pre`) for `verdict: "keyed"` (#1694):
+ * `docs/releases/0.6.8-test-plan.md` ("every B run audio late p99 <= clean + 40 ms").
+ */
+export const KEYED_AUDIO_ARRIVAL_DELTA_MS = 40;
+
+/**
  * Deciding criteria for `verdict: "keyed"` (#1287, #1694): a keyed run never passes without
  * settled WebTransport audio evidence (zero underruns/min, recorded buffer depth, audio arrival
- * p99) and verified host-half evidence (effective encoder, abr_mode=smooth, keyed pacing mode,
- * ABR writes, and encoder-forced keyframes). Client-only runs and missing wire fields withhold
- * a pass rather than passing silently.
+ * p99 <= clean + 40 ms) and verified host-half evidence (effective encoder, abr_mode=smooth,
+ * keyed pacing mode, ABR writes, and encoder-forced keyframes). Client-only runs withhold
+ * `keyed_host_evidence` because host settings, trace events, and agent metrics are admin-only
+ * and verified after `e2e-collect` by `review.mjs`.
  */
 export function judgeKeyed({ windows, params }) {
   if (params?.verdict !== "keyed") return [];
+  const pre = windows?.pre ?? null;
   const settled = windows?.impaired_settled ?? null;
   const underrunsDelta = settled?.deltas?.wt_audio_underruns ?? null;
   const underrunsPerMin = settled?.rates?.wt_audio_underruns_per_min ?? null;
   const bufferMs = settled?.medians?.wt_audio_buffer_ms ?? null;
+  const preArrivalP99Ms = pre?.medians?.wt_audio_arrival_p99_ms ?? null;
   const arrivalP99Ms = settled?.medians?.wt_audio_arrival_p99_ms ?? null;
+  const arrivalLimitMs = finite(preArrivalP99Ms) ? preArrivalP99Ms + KEYED_AUDIO_ARRIVAL_DELTA_MS : null;
   const hasAudio = underrunsDelta !== null && bufferMs !== null;
   return [
     {
@@ -348,9 +360,12 @@ export function judgeKeyed({ windows, params }) {
     },
     {
       id: "keyed_audio_arrival_p99",
-      pass: false,
+      pass: finite(arrivalP99Ms) && finite(arrivalLimitMs) && arrivalP99Ms <= arrivalLimitMs,
       observed: arrivalP99Ms,
-      expected: "wt_audio_arrival_p99_ms recorded and within limit in impaired_settled (#1287)",
+      expected:
+        arrivalLimitMs !== null
+          ? `<= ${arrivalLimitMs} ms (pre ${preArrivalP99Ms} + ${KEYED_AUDIO_ARRIVAL_DELTA_MS} ms) in impaired_settled`
+          : `wt_audio_arrival_p99_ms <= pre + ${KEYED_AUDIO_ARRIVAL_DELTA_MS} ms in impaired_settled`,
     },
     {
       id: "keyed_host_evidence",

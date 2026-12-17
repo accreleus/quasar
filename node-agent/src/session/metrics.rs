@@ -294,6 +294,16 @@ impl ForcedKeyframeTracker {
         })
     }
 
+    /// Tracker for a restream rebuild (amendment 59 (c)): starts as if a GOP were already
+    /// running so the rebuilt encoder's first keyframe counts as forced (amendment 113).
+    pub(crate) fn new_for_rebuild(gop: u32) -> Option<Self> {
+        (gop > 1).then_some(Self {
+            gop,
+            seen_first_key: true,
+            frames_since_key: 0,
+        })
+    }
+
     /// Observe one encoded frame leaving the encoder. Returns `true` iff it is a keyframe
     /// produced off the encoder's GOP schedule.
     pub(crate) fn observe(&mut self, keyframe: bool) -> bool {
@@ -2354,6 +2364,24 @@ mod tests {
         assert!(!t.observe(true));
 
         // Back-to-back forced keyframe (1 frame after previous keyframe): counted.
+        assert!(t.observe(true));
+    }
+
+    #[test]
+    fn forced_keyframe_tracker_rebuild_counts_initial_keyframe_only() {
+        assert!(ForcedKeyframeTracker::new_for_rebuild(0).is_none());
+        assert!(ForcedKeyframeTracker::new_for_rebuild(1).is_none());
+
+        let mut t = ForcedKeyframeTracker::new_for_rebuild(4).unwrap();
+        // Rebuild's first keyframe counts as forced and starts the new GOP.
+        assert!(t.observe(true));
+        // Next scheduled keyframe after `gop` frames is not forced.
+        for _ in 0..3 {
+            assert!(!t.observe(false));
+        }
+        assert!(!t.observe(true));
+        // Off-schedule keyframe after that still counts as forced.
+        assert!(!t.observe(false));
         assert!(t.observe(true));
     }
 

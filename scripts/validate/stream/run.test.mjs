@@ -3020,6 +3020,7 @@ import {
   checkTransitionTiming,
   COUNTER_EDGE_TOLERANCE_MS,
   hooks as shapedHooks,
+  judgeKeyed,
   missingWindowMetrics,
   STATS_FLUSH_WAIT_MS,
   summarizeWindows,
@@ -3453,9 +3454,130 @@ test("plans/keyed.json loads m5/m2/tighten/sh4 on Steam WT and keyed verdict wit
   assert.equal(empty.impaired.deltas.wt_audio_underruns, null);
   assert.equal(empty.impaired.rates.wt_audio_underruns_per_min, null);
   assert.equal(empty.impaired.medians.wt_audio_buffer_ms, null);
+  assert.equal(empty.impaired.medians.wt_audio_arrival_p99_ms, null);
   assert.equal(empty.impaired.sums.wt_keyframe_requests, null);
   assert.equal(empty.impaired_onset.deltas.wt_audio_underruns, null);
   assert.equal(empty.impaired_settled.deltas.wt_audio_underruns, null);
+});
+
+test("stream-shaped records wt_audio_arrival_p99_ms medians and judgeKeyed judges settled p99 against pre + 40 ms (#1694)", async () => {
+  const holdS = 50;
+  const shapeAtS = 10;
+  const shapeForS = 30;
+  const shapedWins = Array.from({ length: holdS }, (_, i) => ({
+    t_start_ms: T0 + i * 1000,
+    t_end_ms: T0 + (i + 1) * 1000,
+    n: 60,
+    decoded: 60,
+    offset_ms: 0,
+    offset_unknown: false,
+    g2g_p50_ms: 25,
+    missing_indices: 0,
+  }));
+  const hooksDir = mkHooks("", ["shape-m5"]);
+  const runWithArrivalP99 = async (preMs, settledMs) => {
+    const w = world({
+      wins: shapedWins,
+      session: { transport: "webtransport" },
+      onPlay: (worldState) => {
+        const samples = [];
+        for (let i = 0; i <= holdS; i++) {
+          const inImp = i >= shapeAtS && i < shapeAtS + shapeForS;
+          const inSettled = i >= shapeAtS + 15 && i < shapeAtS + shapeForS;
+          const metrics = {
+            present_interval_sd_ms: 1.5,
+            present_interval_p95_ms: 17.0,
+            present_beat_fraction: 0.005,
+            playout_target_ms: 50,
+            packets_lost: 0,
+            is_hidden: 0,
+            freeze_count: 0,
+            wt_audio_underruns: 0,
+            wt_audio_buffer_ms: 44.0,
+            wt_keyframe_requests: 0,
+          };
+          const val = inSettled ? settledMs : inImp ? preMs : preMs;
+          if (val !== null) metrics.wt_audio_arrival_p99_ms = val;
+          samples.push({ ts_unix_ms: T0 + i * 1000 + 500, metrics });
+        }
+        worldState.emit("request", {
+          url: () => `${BASE}/v1/sessions/${SID}/stats`,
+          method: () => "POST",
+          postData: () => JSON.stringify({ samples }),
+        });
+      },
+    });
+    const r = await runReal(
+      w,
+      {
+        scenario: "stream-shaped",
+        params: {
+          expect_marker: false,
+          transport: "webtransport",
+          codec: "h264",
+          profile: "1080p60",
+          hold_s: holdS,
+          shape: "m5",
+          shape_at_s: shapeAtS,
+          shape_for_s: shapeForS,
+          verdict: "keyed",
+        },
+      },
+      { hooksDir },
+    );
+    assert.deepEqual(r.result.errors, [], `bundle errors: ${r.result.errors}`);
+    return r;
+  };
+
+  // 1. Pass case: pre = 3 ms, settled = 43 ms (exactly at clean + 40 ms limit).
+  const passRun = await runWithArrivalP99(3, 43);
+  const passSc = passRun.sc();
+  assert.equal(passSc.windows.pre.medians.wt_audio_arrival_p99_ms, 3);
+  assert.equal(passSc.windows.impaired_settled.medians.wt_audio_arrival_p99_ms, 43);
+  const passById = Object.fromEntries(passSc.criteria.map((c) => [c.id, c]));
+  assert.equal(passById.keyed_audio_arrival_p99?.pass, true);
+  assert.equal(passById.keyed_audio_arrival_p99?.observed, 43);
+  assert.equal(passById.keyed_audio_underruns_settled?.pass, true);
+  // Client half still withholds host evidence; admin-collected host half is judged by review.mjs.
+  assert.equal(passById.keyed_host_evidence?.pass, false);
+  const passMetricKeys = new Set(
+    read(passRun.dir, "01-stream-shaped/metrics.jsonl")
+      .trim()
+      .split("\n")
+      .flatMap((l) => Object.keys(JSON.parse(l).metrics)),
+  );
+  assert.ok(passMetricKeys.has("wt_audio_arrival_p99_ms"), "metrics.jsonl must carry wt_audio_arrival_p99_ms");
+
+  // 2. Fail case: pre = 3 ms, settled = 44 ms (> 3 + 40 ms).
+  const failRun = await runWithArrivalP99(3, 44);
+  const failSc = failRun.sc();
+  assert.equal(failSc.windows.pre.medians.wt_audio_arrival_p99_ms, 3);
+  assert.equal(failSc.windows.impaired_settled.medians.wt_audio_arrival_p99_ms, 44);
+  const failById = Object.fromEntries(failSc.criteria.map((c) => [c.id, c]));
+  assert.equal(failById.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(failById.keyed_audio_arrival_p99?.observed, 44);
+
+  // 3. Missing-key cases: absent in settled, or absent in pre (clean baseline unknown).
+  const missingSettledRun = await runWithArrivalP99(3, null);
+  const missingSettledById = Object.fromEntries(missingSettledRun.sc().criteria.map((c) => [c.id, c]));
+  assert.equal(missingSettledById.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(missingSettledById.keyed_audio_arrival_p99?.observed, null);
+
+  const missingPreCriteria = Object.fromEntries(
+    judgeKeyed({
+      params: { verdict: "keyed" },
+      windows: {
+        pre: { medians: { wt_audio_arrival_p99_ms: null } },
+        impaired_settled: {
+          deltas: { wt_audio_underruns: 0 },
+          rates: { wt_audio_underruns_per_min: 0 },
+          medians: { wt_audio_buffer_ms: 44, wt_audio_arrival_p99_ms: 10 },
+        },
+      },
+    }).map((c) => [c.id, c]),
+  );
+  assert.equal(missingPreCriteria.keyed_audio_arrival_p99?.pass, false);
+  assert.equal(missingPreCriteria.keyed_audio_arrival_p99?.observed, 10);
 });
 
 test("stream-shaped schedules clear from confirmed apply, preserves post window, and rejects delayed hooks outside tolerance (#1286)", async () => {

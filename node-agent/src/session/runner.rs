@@ -3545,6 +3545,7 @@ fn rebuild_encode(
         session_id.to_string(),
         &resolved.factory,
         old_transports.ownership.clone(),
+        true,
     )
     .map_err(|e| RestreamFailure::hardware("encoder", format!("{e:#}")))?;
     // Every way out after this tears the new pipeline down as the old one went.
@@ -3938,6 +3939,7 @@ pub fn run_blocking(
         session_id.clone(),
         &resolved_encoder.factory,
         Arc::default(),
+        false,
     ) {
         Ok(t) => t,
         Err(e) => {

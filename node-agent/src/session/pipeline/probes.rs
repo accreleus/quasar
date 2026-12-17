@@ -417,24 +417,35 @@ pub(super) fn forced_keyframe_gop_property(choice: EncoderChoice) -> Option<&'st
     }
 }
 
-/// Returns the encoder's GOP period (in frames) when `encoder_forced_keyframes` can be
-/// measured from encoder output cadence, or `None` when it must be omitted:
+/// Reads an integer GObject property as `u32`, returning `None` when absent, negative, or
+/// non-integer. Encoder GOP properties differ in signedness across plugins (`idr-period` and
+/// `key-int-max` are `guint`; NVENC `gop-size` is `gint` where `-1` means infinite).
+fn read_gop_property(encoder: &gst::Element, prop: &str) -> Option<u32> {
+    encoder.find_property(prop)?;
+    let val = encoder.property_value(prop);
+    val.get::<u32>()
+        .ok()
+        .or_else(|| val.get::<i32>().ok().and_then(|v| u32::try_from(v).ok()))
+        .or_else(|| val.get::<u64>().ok().and_then(|v| u32::try_from(v).ok()))
+        .or_else(|| val.get::<i64>().ok().and_then(|v| u32::try_from(v).ok()))
+}
+
+/// Returns the encoder's GOP period (in frames), read back from the element's own GOP
+/// property, when `encoder_forced_keyframes` can be measured from encoder output cadence,
+/// or `None` when it must be omitted:
 /// - `Openh264` (scene-change keyframes indistinguishable from forced ones);
-/// - `gop <= 1` (all-intra: every frame is scheduled);
-/// - an element lacking its expected GOP property.
+/// - an element lacking its expected GOP property;
+/// - read-back `gop <= 1` (all-intra or auto/unbounded: every frame is scheduled or unknown).
 ///
 /// PyroWave (every frame is intra) is suppressed separately on [`SessionMetrics`] whenever
 /// PyroWave is active.
 pub(super) fn forced_keyframe_gop_for(
     choice: EncoderChoice,
-    gop: u32,
     encoder: &gst::Element,
 ) -> Option<u32> {
     let prop = forced_keyframe_gop_property(choice)?;
-    if gop <= 1 {
-        return None;
-    }
-    encoder.find_property(prop).is_some().then_some(gop)
+    let gop = read_gop_property(encoder, prop)?;
+    (gop > 1).then_some(gop)
 }
 
 /// The P4-03 encode metrics probes: the sink probe times each raw frame into the encoder
@@ -448,14 +459,23 @@ pub(super) fn forced_keyframe_gop_for(
 /// branch. Design: `docs/superpowers/specs/2026-08-18-latency-probe-design.md`.
 ///
 /// `forced_keyframe_gop` (`Some(gop)` with `gop > 1`) enables amendment 113's off-schedule
-/// keyframe counter on the encoder's src pad.
+/// keyframe counter on the encoder's src pad. When `count_first_keyframe` is `true` (a
+/// restream rebuild, amendment 59 (c)), the tracker starts as if a GOP were already running
+/// so the rebuilt encoder's first keyframe counts as forced.
 pub(super) fn attach_encode_probes(
     encoder: &gst::Element,
     state: Arc<SessionMetrics>,
     latency_probe: bool,
     forced_keyframe_gop: Option<u32>,
+    count_first_keyframe: bool,
 ) {
-    let tracker = forced_keyframe_gop.and_then(ForcedKeyframeTracker::new);
+    let tracker = forced_keyframe_gop.and_then(|gop| {
+        if count_first_keyframe {
+            ForcedKeyframeTracker::new_for_rebuild(gop)
+        } else {
+            ForcedKeyframeTracker::new(gop)
+        }
+    });
     state.set_forced_keyframes_measured(tracker.is_some());
     let Some(sink) = encoder.static_pad("sink") else {
         tracing::warn!(
@@ -729,7 +749,7 @@ mod tests {
                 }
                 gst::PadProbeReturn::Ok
             });
-        attach_encode_probes(&encoder, metrics.clone(), true, None);
+        attach_encode_probes(&encoder, metrics.clone(), true, None, false);
         attach_queue_probes(&queue, metrics.clone());
         attach_rtp_out_probe(&pay, metrics.clone());
 
@@ -834,7 +854,7 @@ mod tests {
             .unwrap();
 
         let metrics = Arc::new(SessionMetrics::new("off", 30));
-        attach_encode_probes(&encoder, metrics.clone(), true, None);
+        attach_encode_probes(&encoder, metrics.clone(), true, None, false);
         attach_queue_probes(&queue, metrics.clone());
         attach_rtp_out_probe(&pay, metrics.clone());
 
@@ -935,7 +955,7 @@ mod tests {
         .unwrap();
 
         let metrics = Arc::new(SessionMetrics::new("off", 30));
-        attach_encode_probes(&encoder, metrics.clone(), false, None);
+        attach_encode_probes(&encoder, metrics.clone(), false, None, false);
         attach_queue_probes(&queue, metrics.clone());
         attach_rtp_out_probe(&pay, metrics.clone());
 
@@ -982,7 +1002,7 @@ mod tests {
         init();
         let encoder = gst::ElementFactory::make("identity").build().unwrap();
         let metrics = Arc::new(SessionMetrics::new("off", 60));
-        attach_encode_probes(&encoder, metrics.clone(), true, None);
+        attach_encode_probes(&encoder, metrics.clone(), true, None, false);
         let hook_encoder = encoder.clone();
         metrics.claim_abr(1);
         assert!(metrics.set_on_window(
@@ -1019,7 +1039,7 @@ mod tests {
         gst::Element::link_many([src.upcast_ref::<gst::Element>(), &encoder, &sink]).unwrap();
 
         let metrics = Arc::new(SessionMetrics::new("off", 60));
-        attach_encode_probes(&encoder, metrics.clone(), false, Some(4));
+        attach_encode_probes(&encoder, metrics.clone(), false, Some(4), false);
 
         pipe.set_state(gst::State::Playing).unwrap();
         // GOP=4: [K(init), D, D, D, K(scheduled@4), D, K(forced@2), D, D, D, K(scheduled@4 after forced), K(forced@1)]
@@ -1053,24 +1073,92 @@ mod tests {
     }
 
     #[test]
+    fn forced_keyframe_probe_counts_rebuild_first_keyframe_but_not_fresh_start() {
+        init();
+        let run_pattern = |metrics: Arc<SessionMetrics>, count_first: bool, pattern: &[bool]| {
+            let src = gstreamer_app::AppSrc::builder().build();
+            let encoder = gst::ElementFactory::make("identity").build().unwrap();
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .unwrap();
+            let pipe = gst::Pipeline::new();
+            pipe.add_many([src.upcast_ref::<gst::Element>(), &encoder, &sink])
+                .unwrap();
+            gst::Element::link_many([src.upcast_ref::<gst::Element>(), &encoder, &sink]).unwrap();
+            attach_encode_probes(&encoder, metrics, false, Some(4), count_first);
+
+            pipe.set_state(gst::State::Playing).unwrap();
+            for &is_key in pattern {
+                let mut buf = gst::Buffer::with_size(64).unwrap();
+                if !is_key {
+                    buf.get_mut()
+                        .unwrap()
+                        .set_flags(gst::BufferFlags::DELTA_UNIT);
+                }
+                src.push_buffer(buf).unwrap();
+            }
+            src.end_of_stream().unwrap();
+            let bus = pipe.bus().unwrap();
+            let msg = bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(5),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            assert!(matches!(
+                msg.as_ref().map(|m| m.view()),
+                Some(gst::MessageView::Eos(_))
+            ));
+            pipe.set_state(gst::State::Null).unwrap();
+        };
+
+        // Clean GOP=4 cadence: [K, D, D, D, K(scheduled@4)].
+        let clean = [true, false, false, false, true];
+
+        // Fresh session start: initial keyframe is uncounted -> 0.
+        let fresh_metrics = Arc::new(SessionMetrics::new("off", 60));
+        run_pattern(fresh_metrics.clone(), false, &clean);
+        assert_eq!(
+            fresh_metrics
+                .drain_window(std::time::Instant::now())
+                .encoder_forced_keyframes,
+            Some(0)
+        );
+
+        // Restream rebuild on the same SessionMetrics: rebuild's initial keyframe counts as +1,
+        // while the subsequent scheduled keyframe at GOP=4 is not counted.
+        run_pattern(fresh_metrics.clone(), true, &clean);
+        assert_eq!(
+            fresh_metrics
+                .drain_window(std::time::Instant::now())
+                .encoder_forced_keyframes,
+            Some(1)
+        );
+    }
+
+    #[test]
     fn forced_keyframe_gop_for_omits_openh264_and_gop_one() {
         init();
         let enc = gst::ElementFactory::make("openh264enc").build().unwrap();
+        enc.set_property("gop-size", 60u32);
+        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Openh264, &enc), None);
+        // openh264enc exposes `gop-size`, so Nvenc reads it back directly, while Vulkan
+        // (`idr-period`) and Va (`key-int-max`) return None on an element lacking those props.
         assert_eq!(
-            forced_keyframe_gop_for(EncoderChoice::Openh264, 60, &enc),
-            None
-        );
-        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Nvenc, 1, &enc), None);
-        // openh264enc has `gop-size`, so an Nvenc element with `gop-size` and gop>1 returns Some(gop),
-        // while Vulkan (`idr-period`) and Va (`key-int-max`) return None on an element lacking those props.
-        assert_eq!(
-            forced_keyframe_gop_for(EncoderChoice::Nvenc, 60, &enc),
+            forced_keyframe_gop_for(EncoderChoice::Nvenc, &enc),
             Some(60)
         );
+        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Vulkan, &enc), None);
+        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Va, &enc), None);
+
+        // Read-back reflects changes on the element and omits gop <= 1.
+        enc.set_property("gop-size", 120u32);
         assert_eq!(
-            forced_keyframe_gop_for(EncoderChoice::Vulkan, 60, &enc),
-            None
+            forced_keyframe_gop_for(EncoderChoice::Nvenc, &enc),
+            Some(120)
         );
-        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Va, 60, &enc), None);
+        enc.set_property("gop-size", 1u32);
+        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Nvenc, &enc), None);
+        enc.set_property("gop-size", 0u32);
+        assert_eq!(forced_keyframe_gop_for(EncoderChoice::Nvenc, &enc), None);
     }
 }

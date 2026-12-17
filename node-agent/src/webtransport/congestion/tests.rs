@@ -962,6 +962,9 @@ impl Sim {
             self.forced_keys.push(self.t as f64 / 1e6);
         }
         self.frames += 1;
+        // The encoder emits before the stall guard drops (`webtransport/mod.rs` `admit`), so the
+        // encoder's GOP clock advances even on skipped frames (matching `ForcedKeyframeTracker`).
+        self.since_key = if key { 0 } else { self.since_key + 1 };
         let hold = self.quic.as_ref().map_or(HOLD, |q| self.hold(q));
         if let (Some(guard), Some(quic)) = (self.guard.as_mut(), self.quic.as_ref()) {
             let at = self.start + Duration::from_micros(self.t);
@@ -987,7 +990,6 @@ impl Sim {
             (true, None) => hw_key_ratio(1080),
             (false, _) => self.key_ratio,
         };
-        self.since_key = if key { 0 } else { self.since_key + 1 };
         let gain = match (key, self.hw_keys) {
             (true, _) => ratio,
             (false, true) => {
@@ -11930,4 +11932,83 @@ fn keyed_candidate_beats_base_keyed_on_calibrated_caps() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn sim_gop_clock_advances_across_stall_guard_skips_matching_forced_keyframe_tracker() {
+    let mut s = Sim::lab_hw(true);
+    s.client = None;
+    s.abr = None;
+    s.ladder = None;
+    s.send_kbps = Some(8000.0);
+    // Start right after a keyframe (since_key = 0) and mirror the encoder output into
+    // `ForcedKeyframeTracker::new(HW_GOP)`.
+    let mut tracker = crate::session::metrics::ForcedKeyframeTracker::new(HW_GOP).unwrap();
+    assert!(!tracker.observe(true));
+    let mut tracker_forced = 0usize;
+
+    // 57 clean delta frames (since_key: 0 -> 57).
+    for _ in 0..(HW_GOP - 3) {
+        s.t += 16_667;
+        s.frame();
+        assert!(!tracker.observe(false));
+    }
+    assert_eq!(s.since_key, HW_GOP - 3);
+    assert!(s.forced_keys.is_empty());
+
+    // Frame 58 (delta): put the guard into skipping mode with a backed-up queue so it returns
+    // Skip. The real encoder still produced this delta frame upstream of the guard.
+    s.guard.as_mut().unwrap().skip_to_keyframe(0);
+    s.quic.as_mut().unwrap().queued = 64 * 1024;
+    s.t += 16_667;
+    s.frame();
+    if tracker.observe(false) {
+        tracker_forced += 1;
+    }
+    assert!(
+        s.stalled,
+        "stall guard must have skipped the backed-up delta frame"
+    );
+    assert_eq!(
+        s.since_key,
+        HW_GOP - 2,
+        "GOP clock must advance on Admit::Skip"
+    );
+
+    // Frame 59 (delta): drain QUIC and land an ACK so the guard returns SkipForKeyframe and
+    // asks for a keyframe. The encoder still produced delta frame 59 upstream of the guard.
+    {
+        let q = s.quic.as_mut().unwrap();
+        q.queued = 0;
+        q.acks += 1;
+    }
+    s.t += 16_667;
+    s.frame();
+    if tracker.observe(false) {
+        tracker_forced += 1;
+    }
+    assert!(
+        s.key_asked,
+        "stall guard must have returned SkipForKeyframe once the queue drained"
+    );
+    assert_eq!(
+        s.since_key,
+        HW_GOP - 1,
+        "GOP clock must advance on Admit::SkipForKeyframe"
+    );
+
+    // Frame 60: both asked by the guard and due on schedule (60 frames since last keyframe).
+    s.t += 16_667;
+    s.frame();
+    if tracker.observe(true) {
+        tracker_forced += 1;
+    }
+    assert_eq!(tracker_forced, 0);
+    assert_eq!(
+        s.forced_keys.len(),
+        tracker_forced,
+        "scheduled keyframe after stall-guard skips must not count as forced (sim {:?} vs tracker {tracker_forced})",
+        s.forced_keys
+    );
+    assert_eq!(s.since_key, 0);
 }

@@ -169,6 +169,7 @@ impl Host {
             format!("takeover-{tag}"),
             &resolved.factory,
             Arc::default(),
+            false,
         )
         .expect("encode pipeline");
 

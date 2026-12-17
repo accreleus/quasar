@@ -716,6 +716,7 @@ pub fn build_encode_pipeline<T: Transport>(
     session_id: String,
     encoder_factory: &str,
     ownership: Arc<crate::session::owner::Ownership>,
+    count_first_keyframe: bool,
 ) -> Result<EncodePipeline<T>> {
     // `cfg.encoder` is already the effective encoder (the runner ran
     // `resolve_effective_encoder` first), so every arm below keys on it, and
@@ -801,16 +802,13 @@ pub fn build_encode_pipeline<T: Transport>(
         .map(|v| v == "1")
         .unwrap_or(false);
     if !diag_no_obs {
-        let forced_gop = forced_keyframe_gop_for(
-            cfg.encoder,
-            encoders::effective_gop(cfg.gop, cfg.stream.fps as u32),
-            &encoder,
-        );
+        let forced_gop = forced_keyframe_gop_for(cfg.encoder, &encoder);
         attach_encode_probes(
             &encoder,
             session_metrics.clone(),
             cfg.latency_probe,
             forced_gop,
+            count_first_keyframe,
         );
         attach_queue_probes(&queue, session_metrics.clone());
     }
@@ -1030,5 +1028,87 @@ mod capture_path_tests {
         }
         let lookup = crate::test_env::lookup(&[("QUASAR_CAPTURE_H264", " ")]);
         assert_eq!(capture_path_from(&lookup), None);
+    }
+}
+
+#[cfg(test)]
+mod forced_keyframe_gop_tests {
+    use super::*;
+    use crate::session::{Codec, SessionConfig, StreamParams};
+
+    #[test]
+    fn tracker_gop_reads_encoder_property_at_non_60_fps() {
+        gst::init().unwrap();
+        let mut settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
+        settings.encoder = EncoderChoice::Openh264;
+        settings.gop = 60;
+        let stream = StreamParams {
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_kbps: 8000,
+            h264_profile: "constrained-baseline".to_string(),
+            codec: Codec::H264,
+            abr_floor_kbps: 0,
+            mic: false,
+        };
+        let cfg = SessionConfig::for_assignment_with(&settings, stream, None);
+        // `build_encoder_element` writes `effective_gop(60, 120) = 120` to `openh264enc`'s
+        // `gop-size` property (the same property name NVENC exposes).
+        let encoder = build_encoder_element(&cfg, Codec::H264, None, "openh264enc")
+            .expect("build encoder element");
+        let gop = forced_keyframe_gop_for(EncoderChoice::Nvenc, &encoder);
+        assert_eq!(
+            gop,
+            Some(120),
+            "tracker GOP at 120 fps must come from the element (120), not raw cfg.gop (60)"
+        );
+
+        // Drive the tracker probe with the read-back GOP: a keyframe at frame 90 is forced
+        // (< 120), whereas using raw cfg.gop = 60 would misclassify it as scheduled (>= 60).
+        let src = gstreamer_app::AppSrc::builder().build();
+        let probe_el = gst::ElementFactory::make("identity").build().unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        let pipe = gst::Pipeline::new();
+        pipe.add_many([src.upcast_ref::<gst::Element>(), &probe_el, &sink])
+            .unwrap();
+        gst::Element::link_many([src.upcast_ref::<gst::Element>(), &probe_el, &sink]).unwrap();
+        let metrics = Arc::new(SessionMetrics::new("off", 120));
+        attach_encode_probes(&probe_el, metrics.clone(), false, gop, false);
+
+        pipe.set_state(gst::State::Playing).unwrap();
+        // Frame 0: initial K; frames 1..=89: D; frame 90: K (forced under GOP=120);
+        // frames 91..=209: D (119 deltas); frame 210: K (scheduled at +120).
+        let mut pattern = vec![true];
+        pattern.extend(std::iter::repeat_n(false, 89));
+        pattern.push(true);
+        pattern.extend(std::iter::repeat_n(false, 119));
+        pattern.push(true);
+        for is_key in pattern {
+            let mut buf = gst::Buffer::with_size(64).unwrap();
+            if !is_key {
+                buf.get_mut()
+                    .unwrap()
+                    .set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            src.push_buffer(buf).unwrap();
+        }
+        src.end_of_stream().unwrap();
+        let bus = pipe.bus().unwrap();
+        let msg = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        assert!(matches!(
+            msg.as_ref().map(|m| m.view()),
+            Some(gst::MessageView::Eos(_))
+        ));
+        pipe.set_state(gst::State::Null).unwrap();
+
+        let w = metrics.drain_window(std::time::Instant::now());
+        assert_eq!(w.encoder_forced_keyframes, Some(1));
     }
 }

@@ -1735,6 +1735,72 @@ describe("createWebTransportRuntime fallback", () => {
       vis.mockRestore();
       s.rt.destroy();
     });
+
+    it("posts wt_reorder_late_samples and wt_reorder_late_p99_ms once per closed second() through the runtime (amendment 113)", async () => {
+      vi.useFakeTimers();
+      let fireSecond: (() => void) | null = null;
+      const posts: { url: string; body: { samples?: { metrics: Record<string, number> }[] } }[] = [];
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const { rt } = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            ticker: (ms, fn) => {
+              if (ms === 1_000) {
+                fireSecond = fn;
+                return () => {
+                  fireSecond = null;
+                };
+              }
+              const id = setInterval(fn, ms);
+              return () => clearInterval(id);
+            },
+          }),
+        telemetry: {
+          fetch: (async (url: string, init: RequestInit) => {
+            posts.push({ url, body: JSON.parse(init.body as string) });
+            return new Response("{}");
+          }) as unknown as typeof fetch,
+        },
+      });
+      rt.start();
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(fireSecond).not.toBeNull();
+
+      // Send an initial in-order keyframe to anchor pkt_seq, then 10 out-of-order datagram pairs
+      // (25 ms late), and close one reorder window via second().
+      const pkt = { n: 0 };
+      agent.last.datagrams(packetize({ configId: 0, frameSeq: 0, keyframe: true, data: bytes(10, 0) }, pkt));
+      await vi.advanceTimersByTimeAsync(16);
+      for (let i = 0; i < 10; i++) {
+        const d0 = packetize({ configId: 0, frameSeq: 1 + i * 2, keyframe: false, data: bytes(10, 1 + i * 2) }, pkt);
+        const d1 = packetize({ configId: 0, frameSeq: 2 + i * 2, keyframe: false, data: bytes(10, 2 + i * 2) }, pkt);
+        agent.last.datagrams(d1);
+        await vi.advanceTimersByTimeAsync(25);
+        agent.last.datagrams(d0);
+        await vi.advanceTimersByTimeAsync(8);
+      }
+      fireSecond!();
+      // Next telemetry tick posts the closed window once.
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Following telemetry tick with no new second() must not post it again.
+      await vi.advanceTimersByTimeAsync(1_000);
+      rt.destroy();
+
+      const samples = posts
+        .filter((p) => p.url.endsWith("/stats"))
+        .flatMap((p) => p.body.samples!.map((m) => m.metrics));
+      const withSamples = samples.filter((m) => m.wt_reorder_late_samples !== undefined);
+      expect(withSamples).toHaveLength(1);
+      expect(withSamples[0].wt_reorder_late_samples).toBe(10);
+      expect(withSamples[0].wt_reorder_late_p99_ms).toBe(25);
+      expect(samples[0].wt_reorder_late_samples).toBeUndefined();
+      expect(samples.at(-1)?.wt_reorder_late_samples).toBeUndefined();
+      expect(samples.at(-1)?.wt_reorder_late_p99_ms).toBeUndefined();
+    });
   });
 
   it("a datagram reader that dies after connect ends the session, reconnects once, then falls back naming it (#1403)", async () => {
