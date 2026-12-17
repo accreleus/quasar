@@ -40,15 +40,17 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   let rafCalls = 0;
   let currentRafTick: number | null = null;
   const shown: number[] = [];
+  const shownCaptureUs: number[] = [];
   const shownInRaf: boolean[] = [];
   const shownInRafArg: boolean[] = [];
   const shownTick: (number | null)[] = [];
   const frames: FakeFrame[] = [];
   const p = new Playout({
-    show: (f, _captureUs, inRaf) => {
+    show: (f, captureUs, inRaf) => {
       (f as FakeFrame).shows++;
       (f as FakeFrame).shownAt = clock;
       shown.push(clock);
+      shownCaptureUs.push(captureUs);
       shownInRaf.push(currentRafTick !== null);
       shownInRafArg.push(inRaf);
       shownTick.push(currentRafTick);
@@ -109,6 +111,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   fire(Infinity);
   return {
     shown,
+    shownCaptureUs,
     shownInRaf,
     shownInRafArg,
     shownTick,
@@ -783,5 +786,136 @@ describe("Playout", () => {
     p.close();
     expect(postReset.some((f) => f.shows === 1)).toBe(true);
     exactlyOnce([...warmup, ...hiddenFrames, ...afterResume, ...hiddenAgain, ...postReset]);
+  });
+
+  it("has zero superseded drops over 3000 frames when 60 fps due times jitter around 60 Hz rAF boundaries", () => {
+    // Steady 20 ms cushion: every 25th frame hits +20 ms excess (4 %, pinning p98 = 20 ms) while
+    // the following frame pins the 1.5 s rolling minimum base at 40 ms. Capture timestamps jitter
+    // ±3 ms around the 60 Hz grid so dueMs = captureMs + 60 straddles rAF ticks at 1_000_060 + k*F.
+    const count = 3000;
+    const arrivals: [number, number][] = [];
+    let lastArrival = 0;
+    for (let i = 0; i < count; i++) {
+      const captureMs = 1_000_000 + i * FRAME_60_MS + (noise(i + 5) * 6 - 3);
+      const transitMs = i % 25 === 0 ? 60 : i % 25 === 1 ? 40 : 45;
+      const arrivalMs = Math.max(lastArrival, captureMs + transitMs);
+      arrivals.push([arrivalMs, captureMs]);
+      lastArrival = arrivalMs;
+    }
+    const { frames, shown, shownCaptureUs, cushions, rafCalls, p } = run(arrivals, 60, {
+      rafPeriodMs: FRAME_60_MS,
+      rafOriginMs: 1_000_060,
+    });
+    exactlyOnce(frames);
+    expect(p.drops()).toEqual({ superseded: 0, overflow: 0 });
+    expect(shown).toHaveLength(count);
+    expect(shownCaptureUs).toEqual(arrivals.map(([, c]) => c * 1000));
+    expect(cushions[count - 1]).toBeGreaterThan(15);
+    expect(rafCalls).toBeGreaterThan(count - 100);
+  });
+
+  it("catches up within bounded ticks via supersession after a 100 ms rAF stall and returns latency to the cushion", () => {
+    const arrivals = rtt50J10Stream(900); // 15 s at 60 fps
+    const stallAt = arrivals[360][0];
+    const stallMs = 100;
+    let clock = 0;
+    const rafOrigin = 1_000_000;
+    const events: { at: number; fn: () => void; id: number; kind: "timer" | "raf"; tick?: number }[] = [];
+    let nextId = 1;
+    let lastRafTick = -1e9;
+    let stalled = false;
+    let stallEndTick = -1;
+    let currentRafTick: number | null = null;
+    const shownEvents: { tick: number; at: number; captureMs: number }[] = [];
+    const frames: FakeFrame[] = [];
+    const p = new Playout({
+      show: (f, captureUs) => {
+        (f as FakeFrame).shows++;
+        (f as FakeFrame).shownAt = clock;
+        if (currentRafTick !== null) {
+          shownEvents.push({ tick: currentRafTick, at: clock, captureMs: captureUs / 1000 });
+        }
+      },
+      now: () => clock,
+      setTimer: (fn, ms) => {
+        const id = nextId++;
+        events.push({ at: clock + ms, fn, id, kind: "timer" });
+        return id;
+      },
+      clearTimer: (id) => {
+        const i = events.findIndex((t) => t.id === id && t.kind === "timer");
+        if (i >= 0) events.splice(i, 1);
+      },
+      requestFrame: (fn) => {
+        const id = nextId++;
+        let k = Math.max(lastRafTick + 1, Math.floor((clock - rafOrigin) / FRAME_60_MS + 1e-9) + 1);
+        let at = rafOrigin + k * FRAME_60_MS;
+        if (!stalled && at >= stallAt) {
+          stalled = true;
+          k += Math.round(stallMs / FRAME_60_MS);
+          at = rafOrigin + k * FRAME_60_MS;
+          stallEndTick = k;
+        }
+        events.push({ at, fn, id, kind: "raf", tick: k });
+        return id;
+      },
+      cancelFrame: (id) => {
+        const i = events.findIndex((t) => t.id === id && t.kind === "raf");
+        if (i >= 0) events.splice(i, 1);
+      },
+    });
+    p.setFps(60);
+    const fire = (until: number) => {
+      for (;;) {
+        events.sort((a, b) => a.at - b.at);
+        const t = events[0];
+        if (!t || t.at > until) return;
+        events.shift();
+        clock = Math.max(clock, t.at);
+        if (t.kind === "raf") {
+          currentRafTick = t.tick ?? null;
+          lastRafTick = t.tick ?? lastRafTick;
+        } else {
+          currentRafTick = null;
+        }
+        try {
+          t.fn();
+        } finally {
+          currentRafTick = null;
+        }
+      }
+    };
+    let dropsBeforeStall = 0;
+    for (let i = 0; i < arrivals.length; i++) {
+      const [at, captureMs] = arrivals[i];
+      fire(at);
+      if (i === 359) dropsBeforeStall = p.drops().superseded;
+      clock = at;
+      const f = fakeFrame();
+      frames.push(f);
+      p.push(f, captureMs * 1000);
+    }
+    fire(Infinity);
+    p.close();
+    exactlyOnce(frames);
+
+    expect(stallEndTick).toBeGreaterThan(0);
+    // Genuine stall backlog must be drained via supersession.
+    expect(p.drops().superseded - dropsBeforeStall).toBeGreaterThanOrEqual(3);
+
+    const preLatencies = shownEvents
+      .filter((e) => e.tick >= stallEndTick - 120 && e.tick < stallEndTick - 10)
+      .map((e) => e.at - e.captureMs);
+    const preMedian = median(preLatencies)!;
+
+    // Within 2 ticks of rAF resuming, shown latency is back at the cushion (not carrying the 100 ms stall).
+    const recovered = shownEvents.find((e) => e.tick >= stallEndTick && e.at - e.captureMs <= preMedian + FRAME_60_MS);
+    expect(recovered).toBeDefined();
+    expect(recovered!.tick - stallEndTick).toBeLessThanOrEqual(2);
+
+    const postLatencies = shownEvents
+      .filter((e) => e.tick >= stallEndTick + 10 && e.tick < stallEndTick + 120)
+      .map((e) => e.at - e.captureMs);
+    expect(Math.abs(median(postLatencies)! - preMedian)).toBeLessThanOrEqual(FRAME_60_MS / 2);
   });
 });

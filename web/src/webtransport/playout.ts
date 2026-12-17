@@ -35,6 +35,14 @@ const MAX_EXCESS_SAMPLES = 600;
 const EXCESS_PERCENTILE = 98;
 /** A frame due within this is shown now: a timer cannot land closer, and would only add its own jitter. */
 const TIMER_SLACK_MS = 1;
+/** Nominal frame interval (ms) used before `setFps` is called or when fps is unknown. */
+const DEFAULT_FRAME_MS = 1000 / 60;
+/** Maximum age (in frame intervals) of the oldest due frame at which a two-frame rAF collision
+ *  shows the oldest and keeps the second for the next tick instead of superseding. Absorbs a
+ *  one-tick phase wobble without letting latency ratchet up, while staying below 2 frames (by
+ *  more than TIMER_SLACK_MS at 60–120 fps) so sustained drift drops one frame at a time rather
+ *  than waiting for a third due frame. */
+const MAX_SLIP_FRAMES = 1.75;
 /** RFC 3550 jitter smoothing (kept for arrivalJitterMs telemetry). */
 const JITTER_SMOOTHING = 16;
 
@@ -83,6 +91,7 @@ export class Playout {
   private last: { arrivalMs: number; captureMs: number } | null = null;
   private timer: unknown = null;
   private frame: unknown = null;
+  private frameMs = DEFAULT_FRAME_MS;
   private maxCushionMs = MAX_CUSHION_MS;
   private readonly now: () => number;
   private readonly requestFrame: (fn: () => void) => unknown;
@@ -94,9 +103,10 @@ export class Playout {
     this.cancelFrame = opts.cancelFrame ?? defaultCancelFrame;
   }
 
-  /** The stream's frame rate, for the cushion's bound; unknown (0) keeps the absolute bound. */
+  /** The stream's frame rate, for the cushion's and slip's bounds; unknown (0) keeps the defaults. */
   setFps(fps: number): void {
-    this.maxCushionMs = fps > 0 ? Math.min(MAX_CUSHION_MS, (MAX_CUSHION_FRAMES * 1000) / fps) : MAX_CUSHION_MS;
+    this.frameMs = fps > 0 ? 1000 / fps : DEFAULT_FRAME_MS;
+    this.maxCushionMs = fps > 0 ? Math.min(MAX_CUSHION_MS, MAX_CUSHION_FRAMES * this.frameMs) : MAX_CUSHION_MS;
     this.cushionMs = Math.min(this.cushionMs, this.maxCushionMs);
   }
 
@@ -198,7 +208,10 @@ export class Playout {
     });
   }
 
-  /** Shows the newest frame that is due (older due ones were superseded), then waits for the next. */
+  /** Shows a due frame, then waits for the next. On rAF ticks, a two-frame collision whose oldest
+   *  frame is within MAX_SLIP_FRAMES shows the oldest and leaves the second for the next tick
+   *  (phase-boundary slip, not real lag); deeper backlogs or overdue frames supersede to the
+   *  newest due frame so latency returns to the cushion. */
   private pump(inRaf: boolean): void {
     if (this.timer !== null) (this.opts.clearTimer ?? clearTimeout)(this.timer as never);
     this.timer = null;
@@ -206,17 +219,30 @@ export class Playout {
       this.cancelFrame(this.frame);
       this.frame = null;
     }
-    const now = this.now() + TIMER_SLACK_MS;
+    const rawNow = this.now();
+    const now = rawNow + TIMER_SLACK_MS;
     let newest = -1;
     for (let i = 0; i < this.queue.length; i++) if (this.queue[i].dueMs <= now) newest = i;
     if (newest >= 0) {
-      const due = this.queue.splice(0, newest + 1);
-      for (const q of due.slice(0, -1)) {
-        q.frame.close();
-        this.supersededDrops++;
+      const oldest = this.queue[0];
+      if (
+        inRaf &&
+        this.cushionMs > 0 &&
+        newest === 1 &&
+        oldest.dueMs <= now &&
+        rawNow - oldest.dueMs <= MAX_SLIP_FRAMES * this.frameMs
+      ) {
+        this.queue.shift();
+        this.opts.show(oldest.frame, oldest.captureUs, inRaf);
+      } else {
+        const due = this.queue.splice(0, newest + 1);
+        for (const q of due.slice(0, -1)) {
+          q.frame.close();
+          this.supersededDrops++;
+        }
+        const shown = due[due.length - 1];
+        this.opts.show(shown.frame, shown.captureUs, inRaf);
       }
-      const shown = due[due.length - 1];
-      this.opts.show(shown.frame, shown.captureUs, inRaf);
     }
     if (this.queue.length > 0) {
       if (this.cushionMs > 0) {
