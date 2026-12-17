@@ -25,6 +25,7 @@ own; the two do not move together, and that is deliberate.
 ## Unreleased
 
 ### Upgrading
+- If you set `QUASAR_WEBRTC_PACER` (new in 0.6.8), unset it before reverting that host to 0.6.4 or older; recovery actors from 0.6.5 on skip settings they don't know (`docs/upgrading.md`).
 - **This release changes the database (migrations 0122 and 0123), so there is no going back below it.** Once applied, an older control plane will not start against that database.
 - A control plane now holds a database-wide advisory lock for its whole life and waits up to 2 minutes for it at start, so two control planes can no longer run against one database; one that loses its lock exits (#1762).
 - **A new agent connection now has 5 s, not 11 s, to send its register (#674).** An owned agent before 0.5.0 can wait up to 10 s on a slow recovery actor before it registers, and is then dropped and retries: while any GPU host still runs one, set `QUASAR_AGENT_REGISTER_TIMEOUT_S=11` on the control plane (5 to 30 s; anything else warns and uses 5). A Compose install sets it in `deploy/.env`, a control plane started directly (`make dev-cp`) in its process environment; an owned install as a seed input or with `docker exec -it quasar-recovery quasar-recovery reconfigure --yes QUASAR_AGENT_REGISTER_TIMEOUT_S=11`. The control-plane image moves to recipe revision 6.

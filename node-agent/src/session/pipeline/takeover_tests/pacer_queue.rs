@@ -43,6 +43,17 @@ const RTX_LIMIT_MS: f64 = 2.0 * TICK_MS;
 /// How late the 5 ms clock wait may wake on a loaded machine and still pass.
 const TIMER_SLACK_MS: f64 = 0.5;
 
+/// Sets a GStreamer element back to `Null` on drop (including panic unwind) so an assertion
+/// failure while `rtpgccbwe` is `Playing` cannot hit `rtpgccbwe`'s drop-while-running `expect`
+/// and abort the whole test process.
+struct NullOnDrop(gst::Element);
+
+impl Drop for NullOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
 type Frame = (Duration, usize);
 
 struct Arm {
@@ -556,6 +567,7 @@ fn run(arm: &Arm) -> Run<'_> {
     sink.set_active(true).unwrap();
     src.set_active(true).unwrap();
     bwe.set_state(gst::State::Playing).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
     src.push_event(gst::event::StreamStart::new("pacer"));
     src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
         "application/x-rtp",
@@ -839,7 +851,9 @@ fn a_real_rtprtxsend_repair_leaves_ahead_of_queued_media() {
     sink.set_active(true).unwrap();
     src.set_active(true).unwrap();
     bwe.set_state(gst::State::Playing).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
     rtx.set_state(gst::State::Playing).unwrap();
+    let _rtx_guard = NullOnDrop(rtx.clone());
     src.push_event(gst::event::StreamStart::new("rtx"));
     src.push_event(gst::event::Caps::new(
         &gst::Caps::builder("application/x-rtp")
@@ -1142,6 +1156,7 @@ fn pacer_carries_zero_allowance_after_exhausted_tick() {
     sink.set_active(true).unwrap();
     src.set_active(true).unwrap();
     bwe.set_state(gst::State::Playing).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
     src.push_event(gst::event::StreamStart::new("zero-carry"));
     src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
         "application/x-rtp",
@@ -1545,6 +1560,7 @@ fn pacing_bitrate_truncates_instead_of_rounding() {
     sink.set_active(true).unwrap();
     src.set_active(true).unwrap();
     bwe.set_state(gst::State::Playing).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
     src.push_event(gst::event::StreamStart::new("trunc"));
     src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
         "application/x-rtp",
@@ -1634,6 +1650,7 @@ fn rtx_lead_is_startup_only_and_refuses_live_change() {
     sink.set_active(true).unwrap();
     src.set_active(true).unwrap();
     bwe.set_state(gst::State::Playing).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
     src.push_event(gst::event::StreamStart::new("rtx-startup"));
     src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
         "application/x-rtp",
@@ -1684,10 +1701,107 @@ fn rtx_lead_is_startup_only_and_refuses_live_change() {
     bwe2.set_property("rtx-lead", false);
     assert!(!bwe2.property::<bool>("rtx-lead"));
     bwe2.set_state(gst::State::Playing).unwrap();
+    let _bwe2_guard = NullOnDrop(bwe2.clone());
     bwe2.set_property("rtx-lead", true);
     assert!(
         !bwe2.property::<bool>("rtx-lead"),
         "rtx-lead change false -> true while Playing must be refused"
     );
     bwe2.set_state(gst::State::Null).unwrap();
+}
+
+/// `rtx-lead=false` disables the separate RTX FIFO: flagged retransmissions enter the shared
+/// media queue and leave strictly after earlier queued media (arrival order).
+#[test]
+fn rtx_lead_false_queues_repairs_behind_media_in_arrival_order() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+
+    const MEDIA_COUNT: usize = 25;
+    const TOTAL_COUNT: usize = MEDIA_COUNT + 1;
+
+    let bwe = gst::ElementFactory::make("rtpgccbwe").build().unwrap();
+    // Configure at NULL before Playing (`rtx-lead` is startup-only).
+    bwe.set_property("rtx-lead", false);
+    assert!(!bwe.property::<bool>("rtx-lead"));
+    bwe.set_property("estimated-bitrate", 2_000_000u32);
+    bwe.set_property("max-queue-ms", 200u32);
+
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, bool)>();
+    let sink = gst::Pad::builder(gst::PadDirection::Sink)
+        .chain_function(move |_, _, buffer| {
+            // SAFETY: reads plain mini_object flags field (`flags()` truncates RTP bits).
+            let raw_flags = unsafe { (*buffer.as_ptr()).mini_object.flags };
+            let is_rtx = raw_flags & gstreamer_rtp::RTPBufferFlags::RETRANSMISSION.bits() != 0;
+            let _ = tx.send((buffer.offset(), is_rtx));
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    let src = gst::Pad::builder(gst::PadDirection::Src).build();
+    src.link(&bwe.static_pad("sink").unwrap()).unwrap();
+    bwe.static_pad("src").unwrap().link(&sink).unwrap();
+    sink.set_active(true).unwrap();
+    src.set_active(true).unwrap();
+    bwe.set_state(gst::State::Playing).unwrap();
+    let _bwe_guard = NullOnDrop(bwe.clone());
+    src.push_event(gst::event::StreamStart::new("rtx-lead-false"));
+    src.push_event(gst::event::Caps::new(&gst::Caps::new_empty_simple(
+        "application/x-rtp",
+    )));
+    src.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+        gst::ClockTime,
+    >::new()));
+    std::thread::sleep(Duration::from_millis(50));
+
+    for i in 0..MEDIA_COUNT {
+        let mut buffer = gst::Buffer::with_size(1100).unwrap();
+        buffer.get_mut().unwrap().set_offset(i as u64);
+        src.push(buffer).unwrap();
+    }
+    let mut rtx_buf = gst::Buffer::with_size(1100).unwrap();
+    {
+        let buf = rtx_buf.get_mut().unwrap();
+        buf.set_offset(MEDIA_COUNT as u64);
+        buf.set_flags(gst::BufferFlags::from_bits_retain(
+            gstreamer_rtp::RTPBufferFlags::RETRANSMISSION.bits(),
+        ));
+    }
+    src.push(rtx_buf).unwrap();
+
+    let mut order = Vec::with_capacity(TOTAL_COUNT);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while order.len() < TOTAL_COUNT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(pkt) => order.push(pkt),
+            Err(_) => break,
+        }
+    }
+
+    bwe.set_state(gst::State::Null).unwrap();
+    src.set_active(false).unwrap();
+    sink.set_active(false).unwrap();
+
+    assert_eq!(
+        order.len(),
+        TOTAL_COUNT,
+        "expected {TOTAL_COUNT} packets out, got {}",
+        order.len()
+    );
+    let rtx_pos = order
+        .iter()
+        .position(|&(_, is_rtx)| is_rtx)
+        .expect("flagged repair must leave");
+    assert_eq!(
+        rtx_pos, MEDIA_COUNT,
+        "with rtx-lead=false, repair must leave after all {MEDIA_COUNT} media packets (left at {rtx_pos} of {TOTAL_COUNT})"
+    );
+    let offsets: Vec<u64> = order.iter().map(|&(off, _)| off).collect();
+    let expected: Vec<u64> = (0..TOTAL_COUNT as u64).collect();
+    assert_eq!(
+        offsets, expected,
+        "with rtx-lead=false, packets must leave in arrival order"
+    );
 }
