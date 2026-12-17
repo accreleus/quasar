@@ -5897,7 +5897,11 @@ async fn closing_bye_is_acknowledged_before_the_session_close_capsule() {
             "CLOSE_WEBTRANSPORT_SESSION arrived before the peer acknowledged bye"
         );
         gate.release();
-        assert_eq!(close.await, CLOSE_TAKEN_OVER);
+        // Within 1 s of the ACK, not at CONTROL_WRITE: the ACK must be what releases the close.
+        let code = tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("the close must follow the ACK, not the CONTROL_WRITE bound");
+        assert_eq!(code, CLOSE_TAKEN_OVER);
     }
     chrome.assert_h3_streams_untouched(false).await;
 }
@@ -5937,7 +5941,11 @@ async fn closing_refusal_error_is_acknowledged_before_the_session_close_capsule(
             "CLOSE_WEBTRANSPORT_SESSION arrived before the peer acknowledged error"
         );
         gate.release();
-        assert_eq!(close.await, CLOSE_AUTH);
+        // Within 1 s of the ACK, not at CONTROL_WRITE: the ACK must be what releases the close.
+        let code = tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("the close must follow the ACK, not the CONTROL_WRITE bound");
+        assert_eq!(code, CLOSE_AUTH);
     }
     chrome.assert_h3_streams_untouched(false).await;
 }
