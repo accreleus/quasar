@@ -477,9 +477,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-26.04
-    # Measured 2026-10: 5 min median, under 11 min at worst with a slow apt step. 30 leaves room
-    # for a cold rust-cache and fails a stall in half an hour, not the 6-hour default (#864).
-    timeout-minutes: 30
+    # Measured 2026-10: 5 min median, under 11 min at worst with a slow apt step (#864). By
+    # 2026-12 the seeded WebTransport congestion simulations take it to 23-30 min, so 45 leaves
+    # room on a slow runner and still fails a stall well short of the 6-hour default.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: node-agent
