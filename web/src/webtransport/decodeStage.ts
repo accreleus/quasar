@@ -15,8 +15,8 @@ export const MAX_DECODER_RESTARTS = 3;
 export type DecodeFailure = "decoder_unsupported" | "decode_error";
 
 export interface DecodeStageOptions {
-  /** Each decoded frame; the callee owns it and must close it. */
-  onFrame(frame: VideoFrame): void;
+  /** Each decoded frame and whether it was encoded as a keyframe; the callee owns and must close it. */
+  onFrame(frame: VideoFrame, keyframe: boolean): void;
   requestKeyframe(reason: KeyframeReason): void;
   /** Terminal: the browser cannot decode this configuration, or the decoder keeps failing. */
   onFatal(reason: DecodeFailure, config: VideoConfig): void;
@@ -106,6 +106,8 @@ export class DecodeStage {
   private skipArmed = true;
   /** Capture time of that keyframe: its frame re-arms the skip. */
   private rearmAt: number | null = null;
+  /** Capture timestamps of keyframes currently in the decoder, so output() can tag them for Playout (#1790). */
+  private readonly keyframeTimestamps = new Set<number>();
   private readonly now: () => number;
 
   constructor(private readonly opts: DecodeStageOptions) {
@@ -165,6 +167,7 @@ export class DecodeStage {
     this.askedKey = false;
     this.held = [];
     this.backlogSince = null;
+    this.keyframeTimestamps.clear();
   }
 
   unit(unit: AccessUnit): void {
@@ -219,6 +222,12 @@ export class DecodeStage {
         data: unit.data,
         transfer: [unit.data.buffer],
       };
+      if (unit.keyframe) {
+        if (this.keyframeTimestamps.size >= 32) {
+          this.keyframeTimestamps.delete(this.keyframeTimestamps.values().next().value as number);
+        }
+        this.keyframeTimestamps.add(unit.captureUs);
+      }
       this.decoder.decode(new EncodedVideoChunk(init as EncodedVideoChunkInit));
       this.decodedSeq = unit.frameSeq;
     } catch (err) {
@@ -229,6 +238,7 @@ export class DecodeStage {
   close(): void {
     this.stopped = true;
     this.held = [];
+    this.keyframeTimestamps.clear();
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
   }
@@ -299,7 +309,8 @@ export class DecodeStage {
           this.skipArmed = true;
           this.rearmAt = null;
         }
-        this.opts.onFrame(frame);
+        const keyframe = this.keyframeTimestamps.delete(frame.timestamp);
+        this.opts.onFrame(frame, keyframe);
       },
       error: (err) => this.restart(decoder, err),
     };
