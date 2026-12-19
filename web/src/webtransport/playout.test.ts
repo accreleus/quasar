@@ -112,6 +112,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   };
   let maxCushion = 0;
   const cushions: number[] = [];
+  const rafCallsAfterPush: number[] = [];
   for (let idx = 0; idx < arrivals.length; idx++) {
     const [at, captureMs] = arrivals[idx];
     fire(at);
@@ -121,6 +122,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
     p.push(f, captureMs * 1000, opts.isKeyframe?.(idx) ?? false);
     const c = p.cushion();
     cushions.push(c);
+    rafCallsAfterPush.push(rafCalls);
     maxCushion = Math.max(maxCushion, c);
   }
   fire(Infinity);
@@ -134,6 +136,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
     p,
     maxCushion,
     cushions,
+    rafCallsAfterPush,
     coldRateGate,
     timerCalls,
     rafCalls,
@@ -635,12 +638,12 @@ describe("Playout", () => {
     const peakCushion = Math.max(...cushions.slice(180));
     expect(peakCushion, `peak cushion ${peakCushion.toFixed(1)} ms`).toBeGreaterThan(18);
     expect(peakCushion, `peak cushion ${peakCushion.toFixed(1)} ms`).toBeLessThanOrEqual(21);
-    // After base catch-up (1.5 s) + 3 s window + ~6.7 s linear shrink at 0.05 ms/frame (~11.2 s),
+    // After base catch-up (1.5 s) + 3 s window + ~2.8 s proportional/floor shrink (~7.3 s),
     // cushion returns to 0 and capture-to-present latency returns to the new 40 ms path delay.
     const backAtZero = cushions.findIndex((c, i) => i >= 270 && c === 0);
     expect(backAtZero).toBeGreaterThan(180);
     const recoverySec = (backAtZero - 180) / 60;
-    expect(recoverySec, `step recovery ${recoverySec.toFixed(2)} s`).toBeLessThanOrEqual(12);
+    expect(recoverySec, `step recovery ${recoverySec.toFixed(2)} s`).toBeLessThanOrEqual(8);
     expect(frames[1079].shownAt - arrivals[1079][1]).toBeLessThan(41);
   });
 
@@ -1555,6 +1558,81 @@ describe("Playout", () => {
       // Verify the cushion actually tracked down to 7 ms and back to 9 ms without releasing.
       expect(cushions[719]).toBeCloseTo(7, 6);
       expect(cushions[959]).toBeCloseTo(9, 6);
+    });
+  });
+
+  describe("proportional cushion shrink (#1790)", () => {
+    it("recovers from an early startup stall to cushion 0 by 8 s at 60 fps and shows every later frame inside push with no rAF", () => {
+      // 60 fps, keyframe at frame 0, clean arrivals except frames 6–9 arrive +60, +43, +27, +10 ms
+      // late (one ~60 ms stall at t = 100 ms), followed by 20 s of clean arrivals.
+      const stallExcess: Record<number, number> = { 6: 60, 7: 43, 8: 27, 9: 10 };
+      const arrivals = stream(10 + 20 * 60, (i) => 20 + (stallExcess[i] ?? 0), 0, FRAME_60_MS);
+      const { frames, shown, shownInRaf, shownInRafArg, cushions, maxCushion, rafCalls, rafCallsAfterPush, p } = run(
+        arrivals,
+        60,
+        {
+          rafPeriodMs: FRAME_60_MS,
+          rafOriginMs: arrivals[0][0],
+          isKeyframe: (i) => i === 0,
+        },
+      );
+      exactlyOnce(frames);
+      expect(maxCushion).toBe(50);
+
+      const zeroIdx = cushions.findIndex((c, i) => i >= 10 && c === 0);
+      expect(zeroIdx).toBeGreaterThan(10);
+      const recoverySec = zeroIdx / 60;
+      expect(recoverySec, `60 fps startup stall recovery ${recoverySec.toFixed(2)} s`).toBeLessThanOrEqual(8);
+      expect(p.cushion()).toBe(0);
+
+      // Every frame after reaching cushion 0 is shown synchronously inside push() with no rAF requested.
+      expect(rafCalls).toBe(rafCallsAfterPush[zeroIdx]);
+      for (let i = zeroIdx + 1; i < arrivals.length; i++) {
+        expect(cushions[i]).toBe(0);
+        expect(frames[i].shows).toBe(1);
+        expect(frames[i].shownAt).toBe(arrivals[i][0]);
+      }
+      const afterZeroAt = arrivals[zeroIdx + 1][0];
+      let afterZeroShown = 0;
+      for (let k = 0; k < shown.length; k++) {
+        if (shown[k] < afterZeroAt) continue;
+        afterZeroShown++;
+        expect(shownInRaf[k]).toBe(false);
+        expect(shownInRafArg[k]).toBe(false);
+      }
+      expect(afterZeroShown).toBe(arrivals.length - (zeroIdx + 1));
+    });
+
+    it("recovers from the same 60 ms startup stall at 120 fps within 0.5 s of the 60 fps time", () => {
+      const stall60: Record<number, number> = { 6: 60, 7: 43, 8: 27, 9: 10 };
+      const arrivals60 = stream(10 + 20 * 60, (i) => 20 + (stall60[i] ?? 0), 0, FRAME_60_MS);
+      const res60 = run(arrivals60, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals60[0][0],
+        isKeyframe: (i) => i === 0,
+      });
+      const zero60 = res60.cushions.findIndex((c, i) => i >= 10 && c === 0);
+      expect(zero60).toBeGreaterThan(10);
+      const sec60 = zero60 / 60;
+
+      // Same 60 ms stall starting at t = 100 ms (frame 12 at 120 fps), followed by 20 s clean.
+      const arrivals120 = stream(20 + 20 * 120, (i) => 20 + (i === 12 ? 60 : 0), 0, FRAME_MS);
+      const res120 = run(arrivals120, 120, {
+        rafPeriodMs: FRAME_MS,
+        rafOriginMs: arrivals120[0][0],
+        isKeyframe: (i) => i === 0,
+      });
+      exactlyOnce(res120.frames);
+      expect(res120.maxCushion).toBeCloseTo(25, 6);
+
+      const zero120 = res120.cushions.findIndex((c, i) => i >= 20 && c === 0);
+      expect(zero120).toBeGreaterThan(20);
+      const sec120 = zero120 / 120;
+      expect(sec120, `120 fps startup stall recovery ${sec120.toFixed(2)} s`).toBeLessThanOrEqual(8);
+      expect(Math.abs(sec120 - sec60), `|120fps ${sec120.toFixed(3)}s - 60fps ${sec60.toFixed(3)}s|`).toBeLessThanOrEqual(
+        0.5,
+      );
+      expect(res120.rafCalls).toBe(res120.rafCallsAfterPush[zero120]);
     });
   });
 });
