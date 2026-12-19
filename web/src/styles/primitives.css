@@ -1234,9 +1234,10 @@ table.qtable {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: color-mix(in oklch, var(--surf-raised) 94%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  /* Opaque --surf-raised instead of nested backdrop-filter inside .card,
+     which drops out or flickers in WebKit; inset shadow replaces border-bottom
+     so the hairline stays pinned under border-collapse: collapse on scroll. */
+  background: var(--surf-raised);
   text-align: left;
   font-family: var(--font-mono);
   font-size: 10px;
@@ -1246,7 +1247,8 @@ table.qtable {
   color: var(--text-2);
   padding: 0 var(--s3);
   height: 34px;
-  border-bottom: 1px solid var(--line-edge);
+  border-bottom: 1px solid transparent;
+  box-shadow: inset 0 -1px 0 var(--line-edge);
   white-space: nowrap;
 }
 
@@ -2632,8 +2634,7 @@ td.cell-actions > * + * {
 }
 
 [data-theme="light"] .qtable thead th {
-  background: color-mix(in oklch, var(--surf-raised) 94%, transparent);
-  border-bottom: 1px solid var(--glass-border);
+  box-shadow: inset 0 -1px 0 var(--glass-border);
   color: var(--text-3);
 }
 

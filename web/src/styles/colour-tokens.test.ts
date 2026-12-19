@@ -158,7 +158,7 @@ const MOVED: [string, string, string[]][] = [
   ["--light-table-expand-seam", "oklch(0.24 0.022 268/.07)", ["styles/primitives.css"]],
   ["--light-field-bg", "oklch(1 0 0/.86)", ["styles/primitives.css", "styles/shell.css"]],
   ["--light-switch-thumb-shadow", "oklch(0.24 0.022 268/.3)", ["styles/primitives.css"]],
-  ["--light-pop-bg", "oklch(0.998 0.002 268/.92)", ["styles/primitives.css", "styles/shell.css"]],
+  ["--light-pop-bg", "oklch(0.998 0.002 268/.92)", ["styles/primitives.css"]],
   ["--light-overlay-bg", "oklch(0.998 0.002 268/.95)", ["styles/primitives.css"]],
   ["--light-scrim", "oklch(0.24 0.022 268/.28)", ["styles/primitives.css", "styles/shell.css"]],
   ["--light-chip-bg", "oklch(1 0 0/.8)", ["styles/primitives.css"]],

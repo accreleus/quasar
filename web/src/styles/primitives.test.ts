@@ -83,8 +83,11 @@ describe("v3 primitives", () => {
     expect(c).not.toMatch(/var\(--shadow-md\)/);
   });
 
-  it("table head sits on the raised surface step", () => {
-    expect(rule(".qtable thead th")).toMatch(/background:\s*color-mix\(in oklch,\s*var\(--surf-raised\)/);
+  it("table head sits on the raised surface step without nested backdrop-filter", () => {
+    const th = rule(".qtable thead th");
+    expect(th).toMatch(/background:\s*var\(--surf-raised\)/);
+    expect(th).not.toMatch(/backdrop-filter:/);
+    expect(th).toMatch(/box-shadow:\s*inset 0 -1px 0 var\(--line-edge\)/);
   });
 
   // One owner per class. The shell chrome moved to shell.css when the v3

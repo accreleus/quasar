@@ -27,7 +27,9 @@ describe("v3 shell", () => {
     const app = rule(".app");
     expect(app).toMatch(/grid-template-columns:\s*var\(--rail-w\) 1fr/);
     expect(app).toMatch(/grid-template-rows:\s*var\(--topbar-h\) 1fr/);
-    expect(app).toMatch(/height:\s*100vh/);
+    expect(app).toMatch(/height:\s*100vh;\s*height:\s*100dvh;/);
+    expect(rule(".app-home")).toMatch(/min-height:\s*100vh;\s*min-height:\s*100dvh;/);
+    expect(css).toMatch(/@media \(max-width: 820px\)[\s\S]*?\.rail\s*\{[^}]*height:\s*100vh;\s*height:\s*100dvh;/);
   });
 
   it("makes the console page box the containing block of what it holds (#1013)", () => {
@@ -73,9 +75,12 @@ describe("v3 shell", () => {
 
   // Load-bearing, not decoration: `visibility: hidden` is what keeps every
   // .up-item (Sign out included) out of the Tab order while the menu is closed.
-  it("hides the user popover until it is open", () => {
-    expect(css).toMatch(/^\.user-pop\s*\{[^}]*visibility:\s*hidden/m);
-    expect(css).toMatch(/^\.user-pop\s*\{[^}]*pointer-events:\s*none/m);
+  it("hides the user popover until it is open and avoids nested backdrop-filter", () => {
+    const pop = rule(".user-pop");
+    expect(pop).toMatch(/visibility:\s*hidden/);
+    expect(pop).toMatch(/pointer-events:\s*none/);
+    expect(pop).toMatch(/background:\s*var\(--pop-bg\)/);
+    expect(pop).not.toMatch(/backdrop-filter:/);
     expect(css).toMatch(/^\.user-pop\.open\s*\{[^}]*visibility:\s*visible/m);
     expect(css).toMatch(/^\.user-pop\.open\s*\{[^}]*pointer-events:\s*auto/m);
   });

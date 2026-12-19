@@ -580,6 +580,7 @@
   font-size: 0.9rem;
   color: var(--avatar-ink);
   flex: none;
+  -webkit-user-select: none;
   user-select: none;
 }
 
