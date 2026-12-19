@@ -500,9 +500,9 @@ services:
       QUASAR_ABR_MAX_DOWN_STEP: ${QUASAR_ABR_MAX_DOWN_STEP:-}
       QUASAR_ABR_DOWN_DWELL_MS: ${QUASAR_ABR_DOWN_DWELL_MS:-}
       QUASAR_ABR_CLIFF_GUARD_FRAC: ${QUASAR_ABR_CLIFF_GUARD_FRAC:-}
-      # #419 allocator A/B levers. ALL DEFAULT UNSET → glibc's own defaults, i.e. the
-      # shipping behaviour is unchanged; these exist so a soak can flip an arm with
-      # `docker compose up -d` and no image rebuild.
+      # #419 allocator A/B levers. The MALLOC_* glibc tunables default unset (glibc's own
+      # defaults); QUASAR_MALLOC_TRIM defaults on (#1788). These exist so a soak can flip
+      # an arm with `docker compose up -d` and no image rebuild.
       #
       # The agent runs 50+ threads. glibc hands a thread that contends on the main arena
       # its own arena (up to 8 x ncores), an arena is recycled but never unmapped when its
@@ -515,9 +515,9 @@ services:
       #                             glibc's dynamic threshold grow without bound
       #   MALLOC_MMAP_THRESHOLD_=65536   push mid-sized blocks to mmap so their free
       #                             returns pages to the kernel directly
-      #   QUASAR_MALLOC_TRIM=1      agent-side malloc_trim(0) at each session teardown
-      #                             (src/memstat.rs) — the discriminator between
-      #                             reclaimable free heap and genuine retention
+      #   QUASAR_MALLOC_TRIM=0      disable agent-side malloc_trim(0) at each session
+      #                             teardown (src/memstat.rs; on by default, #1788) —
+      #                             set QUASAR_MALLOC_TRIM=0 on one arm for an A/B
       #
       # The agent logs the active combination at startup under target `quasar.mem`.
       MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-}

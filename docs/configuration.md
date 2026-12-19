@@ -1444,7 +1444,7 @@ terminal.
 | `QUASAR_WIDTH` / `QUASAR_HEIGHT` | `1280` / `720` | Dev-path stream size (overridden per-assignment). |
 | `QUASAR_FPS` | `60` | Dev-path frame rate (overridden per-assignment). |
 | `QUASAR_BITRATE_KBPS` | `8000` | Dev-path target bitrate, kbit/s (overridden per-assignment). |
-| `QUASAR_MALLOC_TRIM` | `0` (off) | `1`/`true`/`yes` → run glibc `malloc_trim(0)` at each session teardown and log `(freed_anything, rss_kib_after)`; off is a no-op with nothing logged. `cfg(target_os = "linux", target_env = "gnu")`-gated (a no-op build on other targets). Also surfaced read-only in the startup env-dump line (`node-agent/src/memstat.rs`) alongside `MALLOC_ARENA_MAX`/`MALLOC_TRIM_THRESHOLD_`/`MALLOC_MMAP_THRESHOLD_`, which are plain glibc tunables Quasar does not set defaults for. |
+| `QUASAR_MALLOC_TRIM` | `1` (on) | Runs glibc `malloc_trim(0)` once at each session end and logs `(freed_anything, rss_kib_after)` so freed allocator memory is returned to the system instead of accumulating across sessions (#1788). Cost: one brief allocator arena lock per session end (never on the hot path). Set `0`/`false`/`no`/`off` (case-insensitive) to turn it off (no-op, nothing logged); unset, empty, `1`/`true`/`yes`/`on`, or any unrecognised value (logs a warning) keeps it on. `cfg(target_os = "linux", target_env = "gnu")`-gated (a no-op build on other targets). Also surfaced read-only in the startup env-dump line (`node-agent/src/memstat.rs`) alongside `MALLOC_ARENA_MAX`/`MALLOC_TRIM_THRESHOLD_`/`MALLOC_MMAP_THRESHOLD_`, which are plain glibc tunables Quasar does not set defaults for. |
 
 ---
 

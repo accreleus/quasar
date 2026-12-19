@@ -207,6 +207,12 @@ About fifteen more tuning settings exist; leave them unless you've measured a pr
 | `QUASAR_VRAM_STALENESS_SECS` | `20` | Maximum age of a memory sample. |
 | `QUASAR_PLACEMENT_POLICY` | `spread` | `spread`, `least-loaded` or `locality`. |
 
+## Memory
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `QUASAR_MALLOC_TRIM` | `1` (on) | Agent. Return freed allocator memory to the system at the end of each session so agent RAM stays flat across sessions. `0` turns it off. |
+
 ## Apps and containers
 
 | Variable | Default | Purpose |

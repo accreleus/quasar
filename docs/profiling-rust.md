@@ -256,13 +256,14 @@ The startup line records the allocator environment, so a capture always states i
 
 Two independent probes; run both, they should agree.
 
-**(a) The `malloc_trim` A/B.** `QUASAR_MALLOC_TRIM=1` makes the agent call
-`malloc_trim(0)` at each session teardown, which walks every arena and hands free pages
-back to the kernel. It logs RSS either side of the call.
+**(a) The `malloc_trim` A/B.** The agent calls `malloc_trim(0)` at each session teardown
+by default (`QUASAR_MALLOC_TRIM`, on by default; #1788), walking every arena to hand free
+pages back to the kernel and logging RSS either side of the call. To A/B against untrimmed
+arenas, set `QUASAR_MALLOC_TRIM=0` on one arm:
 
 ```bash
 cd deploy
-QUASAR_MALLOC_TRIM=1 docker compose -f docker-compose.yml -f docker-compose.nvidia.yml \
+QUASAR_MALLOC_TRIM=0 docker compose -f docker-compose.yml -f docker-compose.nvidia.yml \
     up -d --force-recreate quasar-node-agent
 ```
 
@@ -382,7 +383,7 @@ Costs and caveats, so nobody is surprised:
 An 8 h/20-cycle soak wants the cheap instrumentation, not heaptrack:
 
 - `quasar.mem` RSS series (free, always on) — the per-cycle slope, per codec.
-- `QUASAR_MALLOC_TRIM=1` on one arm — the reclaimable/unreclaimable split.
+- `QUASAR_MALLOC_TRIM=0` on one arm (trim is on by default, #1788) — the reclaimable/unreclaimable split.
 - `MALLOC_ARENA_MAX=1` on another arm — arena high-water marks in or out.
 - `/proc/PID/smaps_rollup` sampled per cycle alongside RSS, so an `Rss` rise can be
   attributed to `[heap]`/anon vs file-backed mappings.

@@ -6839,9 +6839,8 @@ impl SessionManager {
             crate::compat_tools::release(session_id);
             self.health.set_sessions(self.running.len());
             self.note_session_count();
-            // The teardown-side RSS sample, plus the `QUASAR_MALLOC_TRIM` discriminator:
-            // if trimming flattens the per-cycle slope the residual is reclaimable free
-            // heap, otherwise the memory is genuinely still reachable.
+            // Sample RSS and return freed glibc arena pages at session teardown
+            // (`QUASAR_MALLOC_TRIM`, on by default; #1788).
             crate::memstat::on_session_teardown(session_id);
         }
     }
