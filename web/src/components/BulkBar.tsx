@@ -3,6 +3,7 @@
  * Fixed pill at the bottom of the screen showing selected-row count
  * and bulk-action buttons.
  */
+import { createPortal } from "react-dom";
 interface BulkBarAction {
   label: string;
   onClick: () => void;
@@ -23,7 +24,7 @@ export function BulkBar({ selectedCount, actions, onClear, noun = "item" }: Bulk
 
   const label = `${selectedCount} ${noun}${selectedCount === 1 ? "" : "s"} selected`;
 
-  return (
+  return createPortal(
     <div className="bulk-bar" role="toolbar" aria-label="Bulk actions">
       <span className="bulk-count">
         <span>{selectedCount}</span> {noun}{selectedCount === 1 ? "" : "s"} selected
@@ -39,7 +40,8 @@ export function BulkBar({ selectedCount, actions, onClear, noun = "item" }: Bulk
       >
         Clear
       </button>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

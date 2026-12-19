@@ -728,5 +728,22 @@ describe("TraceViewer", () => {
         "stacked time-series + events",
       );
     });
+
+    it("renders the hover tooltip into document.body, outside .trace-card (#1817)", async () => {
+      mockGetDiagnosticBundle.mockResolvedValue(BASE_BUNDLE);
+      const { container } = render(<TraceViewer sessionId="sess-abc" token="tok" />);
+      await waitFor(() => expect(container.querySelector(".trace-lane-plot")).toBeTruthy());
+
+      const card = container.querySelector(".card.trace-card") as HTMLElement;
+      const plot = container.querySelector(".trace-lane-plot") as SVGSVGElement;
+      plot.getBoundingClientRect = () =>
+        ({ left: 100, top: 200, width: 400, height: 54, right: 500, bottom: 254, x: 100, y: 200 }) as DOMRect;
+      fireEvent.mouseMove(plot, { clientX: 300, clientY: 220 });
+
+      const tip = document.querySelector(".trace-tooltip");
+      expect(tip).toBeTruthy();
+      expect(tip?.parentElement).toBe(document.body);
+      expect(card.contains(tip)).toBe(false);
+    });
   });
 });

@@ -20,6 +20,7 @@
  * a modal must not scroll under the pointer.
  */
 
+import { createPortal } from "react-dom";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../../auth/context";
@@ -205,7 +206,7 @@ export function CommandPalette({
 
   let index = -1;
 
-  return (
+  return createPortal(
     <div
       className={place ? "scrim scrim-top ss-sheet" : "scrim scrim-top"}
       onMouseDown={(e) => {
@@ -290,6 +291,7 @@ export function CommandPalette({
           <span>esc close</span>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

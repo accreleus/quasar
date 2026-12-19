@@ -10,14 +10,17 @@
  * `getBoundingClientRect()` rather than `.row-menu`'s own box (like `.menu`,
  * primitives.css) — it renders inside `.table-wrap { overflow: auto }`
  * (HostsTab/StorageTab), which clips anything `absolute` past the table's
- * edge (#101). It defaults below the button and flips above when a
- * post-mount measurement of its own height would overflow the viewport, and
- * closes on any ancestor scroll (capture phase, since scroll doesn't bubble)
- * or a window resize, since a stale fixed position no longer points at the
- * button.
+ * edge (#101) — and portaled into `document.body` so an ancestor `.card`'s
+ * `backdrop-filter` cannot trap it in WebKit's fixed-position containing
+ * block and stacking context (#1817). It defaults below the button and flips
+ * above when a post-mount measurement of its own height would overflow the
+ * viewport, and closes on any ancestor scroll (capture phase, since scroll
+ * doesn't bubble) or a window resize, since a stale fixed position no longer
+ * points at the button.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { IconMore } from "./icons";
 
@@ -64,10 +67,15 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
   useEffect(() => {
     if (!open) return;
     function onPointerDown(e: PointerEvent) {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (ref.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
     }
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        setOpen(false);
+        btnRef.current?.focus();
+      }
     }
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -130,33 +138,40 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
       >
         <IconMore className="" />
       </button>
-      {open && (
-        <div className="row-menu-pop" role="menu" aria-label={label} ref={popRef}
-          style={placement === "below" ? { top: offset, right } : { bottom: offset, right }}
-        >
-          {items.map((item) =>
-            isSeparator(item) ? (
-              <hr key={item.key} />
-            ) : (
-              <button
-                key={item.key}
-                type="button"
-                role="menuitem"
-                className={`row-menu-item${item.variant === "danger" ? " danger" : ""}`}
-                disabled={item.disabled}
-                title={item.title}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setOpen(false);
-                  item.onClick();
-                }}
-              >
-                {item.label}
-              </button>
-            ),
-          )}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            className="row-menu-pop"
+            role="menu"
+            aria-label={label}
+            ref={popRef}
+            style={placement === "below" ? { top: offset, right } : { bottom: offset, right }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {items.map((item) =>
+              isSeparator(item) ? (
+                <hr key={item.key} />
+              ) : (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="menuitem"
+                  className={`row-menu-item${item.variant === "danger" ? " danger" : ""}`}
+                  disabled={item.disabled}
+                  title={item.title}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpen(false);
+                    item.onClick();
+                  }}
+                >
+                  {item.label}
+                </button>
+              ),
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

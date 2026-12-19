@@ -16,6 +16,7 @@
 
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import { getDiagnosticBundle } from "../api/admin";
 import { ApiError } from "../api/client";
 import type { DiagnosticBundle, Falsifier, TraceSeriesPoint, TraceEvent } from "../api/types";
@@ -610,7 +611,7 @@ const XAxis = memo(function XAxis({ xMin, xMax, width, live }: XAxisProps) {
 // ── Tooltip ────────────────────────────────────────────────────────────────────
 
 function Tooltip({ tooltip }: { tooltip: TooltipState }) {
-  return (
+  return createPortal(
     <div className="trace-tooltip" style={{ left: tooltip.x + 12, top: tooltip.y - 8 }}>
       <div className="trace-tooltip-lane">{tooltip.laneLabel}</div>
       {tooltip.values.map((v) => (
@@ -627,7 +628,8 @@ function Tooltip({ tooltip }: { tooltip: TooltipState }) {
           {ev.type}
         </div>
       ))}
-    </div>
+    </div>,
+    document.body,
   );
 }
 

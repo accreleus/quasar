@@ -89,4 +89,18 @@ describe("Modal", () => {
     fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(last);
   });
+
+  it("renders into document.body, outside an ancestor .card (#1817)", () => {
+    const { container } = render(
+      <div className="card">
+        <Modal open onClose={() => {}} title="Test modal">
+          <button>Inner action</button>
+        </Modal>
+      </div>,
+    );
+    const card = container.querySelector(".card") as HTMLElement;
+    const dialog = screen.getByRole("dialog", { name: "Test modal" });
+    expect(dialog.closest(".scrim")?.parentElement).toBe(document.body);
+    expect(card.contains(dialog)).toBe(false);
+  });
 });

@@ -91,9 +91,45 @@ describe("ActionsMenu positioning", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
-  it("still closes on Escape", () => {
-    openMenu({ top: 100, bottom: 128, right: 300 });
+  it("still closes on Escape and returns focus to the trigger", () => {
+    const { trigger } = openMenu({ top: 100, bottom: 128, right: 300 });
     fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("renders the popover into document.body, outside any ancestor .card (#1817)", () => {
+    const { container } = render(
+      <div className="card">
+        <ActionsMenu items={items} />
+      </div>,
+    );
+    const card = container.querySelector(".card") as HTMLElement;
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    stubRect(trigger, { top: 100, bottom: 128, right: 300 });
+    fireEvent.click(trigger);
+
+    const pop = screen.getByRole("menu");
+    expect(pop.parentElement).toBe(document.body);
+    expect(card.contains(pop)).toBe(false);
+  });
+
+  it("does not dismiss on pointerdown inside the portaled popover before click fires", () => {
+    const onClick = vi.fn();
+    render(
+      <div className="card">
+        <ActionsMenu items={[{ key: "go", label: "Go", onClick }]} />
+      </div>,
+    );
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    stubRect(trigger, { top: 0, bottom: 20, right: 100 });
+    fireEvent.click(trigger);
+
+    const item = screen.getByRole("menuitem", { name: "Go" });
+    fireEvent.pointerDown(item);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.click(item);
+    expect(onClick).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
