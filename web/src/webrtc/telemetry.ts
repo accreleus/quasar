@@ -24,7 +24,7 @@ import {
   type PresentFrameMetadataState,
 } from "./presentFrameDedup";
 import { median, percentile } from "../lib/stats";
-import type { SupersededDropReasons } from "../webtransport/playout";
+import type { PlayoutDiagnostics, SupersededDropReasons } from "../webtransport/playout";
 
 const SAMPLE_MAX = 600;
 
@@ -151,6 +151,9 @@ export interface TelemetrySnapshot {
   /** WebTransport playout frames evicted at MAX_QUEUED, cumulative for the page view. Client
    *  snapshot only: no wire or stored key (#1790). */
   wtPlayoutOverflowDrops?: number;
+  /** WebTransport playout buffer-input diagnostics (excess percentiles, base offset, inter-arrival
+   *  gaps). Client snapshot only: no wire or stored key (#1790). */
+  wtPlayoutDiagnostics?: PlayoutDiagnostics;
 }
 
 /**

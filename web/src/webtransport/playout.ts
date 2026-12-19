@@ -56,6 +56,10 @@ const MIN_DISPLAY_PERIOD_MS = 1;
 const MAX_DISPLAY_PERIOD_MS = 100;
 /** RFC 3550 jitter smoothing (kept for arrivalJitterMs telemetry). */
 const JITTER_SMOOTHING = 16;
+/** Transit-excess threshold (ms) for diagnostic counting of high-excess frames (#1790). */
+const EXCESS_HIGH_MS = 20;
+/** Fixed capacity of the per-window inter-arrival gap ring (>4 s at 120 fps, zero per-frame alloc). */
+const INTER_ARRIVAL_RING_SIZE = 512;
 
 const defaultRequestFrame = (fn: (rafMs: number) => void): unknown =>
   typeof requestAnimationFrame === "function"
@@ -82,6 +86,28 @@ export interface PlayoutDrops {
   superseded: number;
   supersededByReason: SupersededDropReasons;
   overflow: number;
+}
+
+/** Buffer-input diagnostics for the playout cushion (#1790). */
+export interface PlayoutDiagnostics {
+  /** Current rolling p98 of transit excess over EXCESS_WINDOW_MS (ms), or null before any sample. */
+  excessP98Ms: number | null;
+  /** Current rolling p50 of transit excess over EXCESS_WINDOW_MS (ms), or null before any sample. */
+  excessP50Ms: number | null;
+  /** Current base offset (`offsets[0].offsetMs`, ms), or null before any frame. */
+  baseOffsetMs: number | null;
+  /** Change in `baseOffsetMs` since the previous window (ms/window), or null on the first window / before frames. */
+  baseOffsetDeltaMs: number | null;
+  /** Minimum `arrival - capture` offset (ms) observed in the window, or null when empty. */
+  offsetMinMs: number | null;
+  /** Maximum `arrival - capture` offset (ms) observed in the window, or null when empty. */
+  offsetMaxMs: number | null;
+  /** Non-keyframe frames with excess > 20 ms (cumulative on `diagnostics()`, per-window on `takeDiagnosticsWindow()`). */
+  excessOver20msCount: number;
+  /** Mean inter-arrival gap (ms) observed in the window, or null when fewer than two frames arrived. */
+  interArrivalMeanMs: number | null;
+  /** 95th percentile inter-arrival gap (ms) observed in the window, or null when fewer than two frames arrived. */
+  interArrivalP95Ms: number | null;
 }
 
 export function emptySupersededDropReasons(): SupersededDropReasons {
@@ -130,6 +156,21 @@ export class Playout {
   private supersededDrops = 0;
   private supersededByReason: SupersededDropReasons = emptySupersededDropReasons();
   private overflowDrops = 0;
+  /** Cached rolling p98 of `excess` from the last `update()`, or null when `excess` is empty. */
+  private lastExcessP98Ms: number | null = null;
+  /** Cumulative count of non-keyframe frames whose transit excess exceeded EXCESS_HIGH_MS (#1790). */
+  private excessOver20Total = 0;
+  /** Per-window diagnostic accumulators, reset by `takeDiagnosticsWindow()` (and `reset()`). */
+  private winOffsetMinMs = Infinity;
+  private winOffsetMaxMs = -Infinity;
+  private winExcessOver20 = 0;
+  private winInterArrivalSumMs = 0;
+  private winInterArrivalCount = 0;
+  private readonly interArrivalRing = new Float64Array(INTER_ARRIVAL_RING_SIZE);
+  private interArrivalRingHead = 0;
+  private interArrivalRingLen = 0;
+  /** `baseOffsetMs` captured at the previous `takeDiagnosticsWindow()`, for ms/window drift. */
+  private prevWindowBaseOffsetMs: number | null = null;
   private measured = false;
   private last: { arrivalMs: number; captureMs: number } | null = null;
   private timer: unknown = null;
@@ -188,6 +229,50 @@ export class Playout {
     };
   }
 
+  /** Current/cumulative buffer-input diagnostics without resetting per-window accumulators (#1790). */
+  diagnostics(): PlayoutDiagnostics {
+    const baseOffsetMs = this.offsets.length > 0 ? this.offsets[0].offsetMs : null;
+    return {
+      excessP98Ms: this.lastExcessP98Ms,
+      excessP50Ms: this.excessP50(),
+      baseOffsetMs,
+      baseOffsetDeltaMs:
+        baseOffsetMs !== null && this.prevWindowBaseOffsetMs !== null
+          ? baseOffsetMs - this.prevWindowBaseOffsetMs
+          : null,
+      offsetMinMs: Number.isFinite(this.winOffsetMinMs) ? this.winOffsetMinMs : null,
+      offsetMaxMs: Number.isFinite(this.winOffsetMaxMs) ? this.winOffsetMaxMs : null,
+      excessOver20msCount: this.excessOver20Total,
+      interArrivalMeanMs:
+        this.winInterArrivalCount > 0 ? this.winInterArrivalSumMs / this.winInterArrivalCount : null,
+      interArrivalP95Ms: this.interArrivalP95(),
+    };
+  }
+
+  /** Reads and resets the per-window buffer-input diagnostics for a bench window (#1790). */
+  takeDiagnosticsWindow(): PlayoutDiagnostics {
+    const baseOffsetMs = this.offsets.length > 0 ? this.offsets[0].offsetMs : null;
+    const baseOffsetDeltaMs =
+      baseOffsetMs !== null && this.prevWindowBaseOffsetMs !== null
+        ? baseOffsetMs - this.prevWindowBaseOffsetMs
+        : null;
+    const out: PlayoutDiagnostics = {
+      excessP98Ms: this.lastExcessP98Ms,
+      excessP50Ms: this.excessP50(),
+      baseOffsetMs,
+      baseOffsetDeltaMs,
+      offsetMinMs: Number.isFinite(this.winOffsetMinMs) ? this.winOffsetMinMs : null,
+      offsetMaxMs: Number.isFinite(this.winOffsetMaxMs) ? this.winOffsetMaxMs : null,
+      excessOver20msCount: this.winExcessOver20,
+      interArrivalMeanMs:
+        this.winInterArrivalCount > 0 ? this.winInterArrivalSumMs / this.winInterArrivalCount : null,
+      interArrivalP95Ms: this.interArrivalP95(),
+    };
+    if (baseOffsetMs !== null) this.prevWindowBaseOffsetMs = baseOffsetMs;
+    this.resetDiagWindow();
+    return out;
+  }
+
   /** A decoded frame, captured at `captureUs` on the agent's clock; the playout owns and closes it.
    *  `keyframe` marks an IDR frame so keyframe size and its immediate follower do not inflate the cushion. */
   push(frame: VideoFrame, captureUs: number, keyframe = false): void {
@@ -224,6 +309,9 @@ export class Playout {
     this.cushionMs = 0;
     this.rafDeltas = [];
     this.estimatedDisplayPeriodMs = null;
+    this.lastExcessP98Ms = null;
+    this.prevWindowBaseOffsetMs = null;
+    this.resetDiagWindow();
   }
 
   close(): void {
@@ -248,14 +336,42 @@ export class Playout {
     this.queue = [];
   }
 
+  private resetDiagWindow(): void {
+    this.winOffsetMinMs = Infinity;
+    this.winOffsetMaxMs = -Infinity;
+    this.winExcessOver20 = 0;
+    this.winInterArrivalSumMs = 0;
+    this.winInterArrivalCount = 0;
+    this.interArrivalRingHead = 0;
+    this.interArrivalRingLen = 0;
+  }
+
+  private excessP50(): number | null {
+    if (this.excess.length === 0) return null;
+    return percentile(this.excess.map((e) => e.excessMs), 50);
+  }
+
+  private interArrivalP95(): number | null {
+    if (this.interArrivalRingLen === 0) return null;
+    return percentile(Array.from(this.interArrivalRing.subarray(0, this.interArrivalRingLen)), 95);
+  }
+
   private update(arrival: number, captureMs: number, keyframe: boolean): void {
     const offset = arrival - captureMs;
+    if (offset < this.winOffsetMinMs) this.winOffsetMinMs = offset;
+    if (offset > this.winOffsetMaxMs) this.winOffsetMaxMs = offset;
     while (this.offsets.length > 0 && this.offsets[this.offsets.length - 1].offsetMs >= offset) this.offsets.pop();
     this.offsets.push({ atMs: arrival, offsetMs: offset });
     while (this.offsets[0].atMs < arrival - BASE_WINDOW_MS) this.offsets.shift();
     if (this.last) {
       this.measured = true;
-      const d = arrival - this.last.arrivalMs - (captureMs - this.last.captureMs);
+      const gapMs = arrival - this.last.arrivalMs;
+      this.winInterArrivalSumMs += gapMs;
+      this.winInterArrivalCount++;
+      this.interArrivalRing[this.interArrivalRingHead] = gapMs;
+      this.interArrivalRingHead = (this.interArrivalRingHead + 1) % INTER_ARRIVAL_RING_SIZE;
+      if (this.interArrivalRingLen < INTER_ARRIVAL_RING_SIZE) this.interArrivalRingLen++;
+      const d = gapMs - (captureMs - this.last.captureMs);
       this.jitterMs += (Math.abs(d) - this.jitterMs) / JITTER_SMOOTHING;
     }
     this.last = { arrivalMs: arrival, captureMs };
@@ -264,11 +380,17 @@ export class Playout {
     if (!skipExcess) {
       const excessMs = offset - this.offsets[0].offsetMs;
       this.excess.push({ atMs: arrival, excessMs });
+      if (excessMs > EXCESS_HIGH_MS) {
+        this.excessOver20Total++;
+        this.winExcessOver20++;
+      }
     }
     while (this.excess.length > MAX_EXCESS_SAMPLES || (this.excess.length > 0 && this.excess[0].atMs < arrival - EXCESS_WINDOW_MS)) {
       this.excess.shift();
     }
-    const p98 = percentile(this.excess.map((e) => e.excessMs), EXCESS_PERCENTILE) ?? 0;
+    const rawP98 = percentile(this.excess.map((e) => e.excessMs), EXCESS_PERCENTILE);
+    this.lastExcessP98Ms = rawP98;
+    const p98 = rawP98 ?? 0;
     const target = p98 <= DEADBAND_MS ? 0 : Math.min(this.maxCushionMs, p98);
     this.cushionMs = target > this.cushionMs ? target : Math.max(target, this.cushionMs - SHRINK_MS_PER_FRAME);
   }

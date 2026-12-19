@@ -491,6 +491,43 @@ describe("WtTelemetry", () => {
     }
   });
 
+  it("exposes WebTransport playout buffer-input diagnostics client-side only, never posting them (#1790)", async () => {
+    const h = harness();
+    expect(h.t.tick().wtPlayoutDiagnostics).toBeUndefined();
+
+    const diag = {
+      excessP98Ms: 44.5,
+      excessP50Ms: 41.2,
+      baseOffsetMs: 123.4,
+      baseOffsetDeltaMs: 30.1,
+      offsetMinMs: 140.0,
+      offsetMaxMs: 170.5,
+      excessOver20msCount: 58,
+      interArrivalMeanMs: 16.67,
+      interArrivalP95Ms: 32.3,
+    };
+    h.t.setPlayoutDiagnostics(diag);
+    expect(h.t.tick().wtPlayoutDiagnostics).toEqual(diag);
+
+    await h.t.flush();
+    const metrics = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    for (const m of metrics) {
+      for (const key of [
+        "wt_playout_excess_p98_ms",
+        "wt_playout_excess_p50_ms",
+        "wt_playout_base_offset_ms",
+        "wt_playout_base_offset_delta_ms",
+        "wt_playout_offset_min_ms",
+        "wt_playout_offset_max_ms",
+        "wt_playout_excess_over_20ms_count",
+        "wt_playout_inter_arrival_mean_ms",
+        "wt_playout_inter_arrival_p95_ms",
+      ]) {
+        expect(m).not.toHaveProperty(key);
+      }
+    }
+  });
+
   it("does not count the gap across a hidden tab or a reconnect as a freeze", () => {
     const h = harness();
     h.frames(30, 16);

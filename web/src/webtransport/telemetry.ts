@@ -12,7 +12,7 @@ import { estimateClockOffset, shouldPostClock, type ClockSample, type PostedCloc
 import { summarizePresentWindow } from "../webrtc/presentCadence";
 import { addAudioDropouts, addAudioUnderruns, EMPTY_SNAPSHOT, newPostedCounters, type PostedCounters, type TelemetrySnapshot } from "../webrtc/telemetry";
 import { REORDER_MIN_SAMPLES, type Lateness } from "./feedback";
-import { emptySupersededDropReasons, type PlayoutDrops, type SupersededDropReasons } from "./playout";
+import { emptySupersededDropReasons, type PlayoutDiagnostics, type PlayoutDrops, type SupersededDropReasons } from "./playout";
 import { CLOCK_REPOST_DELTA_MS, CLOCK_REPOST_INTERVAL_S, PRESENT_MIN_SAMPLES } from "../webrtc/thresholds";
 
 /** capture→present samples kept for the median and p95 (webrtc/telemetry.ts keeps 600 too). */
@@ -96,6 +96,8 @@ export class WtTelemetry {
   private playoutSupersededByReason: SupersededDropReasons = emptySupersededDropReasons();
   private playoutOverflowDrops = 0;
   private playoutDropsMeasured = false;
+  /** WebTransport playout buffer-input diagnostics, client-side only (#1790). */
+  private playoutDiagnostics: PlayoutDiagnostics | null = null;
   /** The last window's median interval: what a thin window's freezes are judged against. */
   private typicalMs: number | null = null;
   private decodeMsInWindow: number[] = [];
@@ -173,6 +175,11 @@ export class WtTelemetry {
           overflow: this.playoutOverflowDrops,
         }
       : null;
+  }
+
+  /** Current/cumulative WebTransport playout buffer-input diagnostics for client-side diagnostics only (#1790). */
+  setPlayoutDiagnostics(diag: PlayoutDiagnostics): void {
+    this.playoutDiagnostics = { ...diag };
   }
 
   /** Audio the stream did not supply since the last call (concealed or silent frames, and runs of it). */
@@ -383,6 +390,7 @@ export class WtTelemetry {
             wtPlayoutOverflowDrops: this.playoutOverflowDrops,
           }
         : {}),
+      ...(this.playoutDiagnostics !== null ? { wtPlayoutDiagnostics: { ...this.playoutDiagnostics } } : {}),
     };
 
     // The keys are the metric manifest's (docs/session-trace/metrics.json): the shared

@@ -225,6 +225,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let severeAt: number | null = null;
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
+  /** Previous 1 s telemetry tick's playout base offset, for canvas.dataset drift (#1790). */
+  let lastTickBaseOffsetMs: number | null = null;
 
   const fpsSeries: number[] = [];
   const latencySeries: number[] = [];
@@ -431,6 +433,13 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     telemetry.setPlayout(playout?.cushion() ?? 0, playout?.arrivalJitterMs() ?? null);
     if (playout) {
       telemetry.setPlayoutDrops(playout.drops());
+      const diag = playout.diagnostics();
+      const baseOffsetDeltaMs =
+        diag.baseOffsetMs !== null && lastTickBaseOffsetMs !== null
+          ? diag.baseOffsetMs - lastTickBaseOffsetMs
+          : null;
+      lastTickBaseOffsetMs = diag.baseOffsetMs;
+      telemetry.setPlayoutDiagnostics({ ...diag, baseOffsetDeltaMs });
     }
     const snap = telemetry.tick();
     presenter?.clientHealth?.(snap.clientHealth);
@@ -458,6 +467,20 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     if (snap.wtPlayoutOverflowDrops !== undefined) {
       cfg.canvas.dataset.wtPlayoutOverflowDrops = String(snap.wtPlayoutOverflowDrops);
+    }
+    if (snap.wtPlayoutDiagnostics !== undefined) {
+      const d = snap.wtPlayoutDiagnostics;
+      if (d.excessP98Ms !== null) cfg.canvas.dataset.wtPlayoutExcessP98Ms = d.excessP98Ms.toFixed(2);
+      if (d.excessP50Ms !== null) cfg.canvas.dataset.wtPlayoutExcessP50Ms = d.excessP50Ms.toFixed(2);
+      if (d.baseOffsetMs !== null) cfg.canvas.dataset.wtPlayoutBaseOffsetMs = d.baseOffsetMs.toFixed(2);
+      if (d.baseOffsetDeltaMs !== null) cfg.canvas.dataset.wtPlayoutBaseOffsetDeltaMs = d.baseOffsetDeltaMs.toFixed(2);
+      if (d.offsetMinMs !== null) cfg.canvas.dataset.wtPlayoutOffsetMinMs = d.offsetMinMs.toFixed(2);
+      if (d.offsetMaxMs !== null) cfg.canvas.dataset.wtPlayoutOffsetMaxMs = d.offsetMaxMs.toFixed(2);
+      if (d.baseOffsetMs !== null || d.excessOver20msCount > 0) {
+        cfg.canvas.dataset.wtPlayoutExcessOver20msCount = String(d.excessOver20msCount);
+      }
+      if (d.interArrivalMeanMs !== null) cfg.canvas.dataset.wtPlayoutInterArrivalMeanMs = d.interArrivalMeanMs.toFixed(2);
+      if (d.interArrivalP95Ms !== null) cfg.canvas.dataset.wtPlayoutInterArrivalP95Ms = d.interArrivalP95Ms.toFixed(2);
     }
     fpsSeries.push(snap.fps);
     if (snap.g2gMs != null) latencySeries.push(snap.g2gMs);
@@ -782,6 +805,18 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
               }
               out.wt_playout_overflow_drops = pd.overflow - lastPlayoutDrops.overflow;
               lastPlayoutDrops = pd;
+            }
+            const pdiag = playout?.takeDiagnosticsWindow();
+            if (pdiag && (pdiag.baseOffsetMs !== null || pdiag.excessOver20msCount > 0)) {
+              if (pdiag.excessP98Ms !== null) out.wt_playout_excess_p98_ms = pdiag.excessP98Ms;
+              if (pdiag.excessP50Ms !== null) out.wt_playout_excess_p50_ms = pdiag.excessP50Ms;
+              if (pdiag.baseOffsetMs !== null) out.wt_playout_base_offset_ms = pdiag.baseOffsetMs;
+              if (pdiag.baseOffsetDeltaMs !== null) out.wt_playout_base_offset_delta_ms = pdiag.baseOffsetDeltaMs;
+              if (pdiag.offsetMinMs !== null) out.wt_playout_offset_min_ms = pdiag.offsetMinMs;
+              if (pdiag.offsetMaxMs !== null) out.wt_playout_offset_max_ms = pdiag.offsetMaxMs;
+              out.wt_playout_excess_over_20ms_count = pdiag.excessOver20msCount;
+              if (pdiag.interArrivalMeanMs !== null) out.wt_playout_inter_arrival_mean_ms = pdiag.interArrivalMeanMs;
+              if (pdiag.interArrivalP95Ms !== null) out.wt_playout_inter_arrival_p95_ms = pdiag.interArrivalP95Ms;
             }
             return Object.keys(out).length > 0 ? out : null;
           },
