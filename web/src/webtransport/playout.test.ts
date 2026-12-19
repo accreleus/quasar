@@ -55,8 +55,11 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
   const shownInRafArg: boolean[] = [];
   const shownTick: (number | null)[] = [];
   const frames: FakeFrame[] = [];
-  const p = new Playout({
+  // rate_gate drops made while the display period was still unmeasured (a cold first rAF tick).
+  let coldRateGate = 0;
+  const p: Playout = new Playout({
     show: (f, captureUs, inRaf) => {
+      if (p.displayPeriodMs() === null) coldRateGate = p.drops().supersededByReason.rate_gate;
       (f as FakeFrame).shows++;
       (f as FakeFrame).shownAt = clock;
       shown.push(clock);
@@ -131,6 +134,7 @@ function run(arrivals: [number, number][], fps = 120, opts: RunOptions = {}) {
     p,
     maxCushion,
     cushions,
+    coldRateGate,
     timerCalls,
     rafCalls,
     endClock: () => clock,
@@ -1048,8 +1052,9 @@ describe("Playout", () => {
     let totalSuperseded = 0;
     let totalRateGate = 0;
     let totalOverflow = 0;
+    const coldByPhase: number[] = [];
     for (let pi = 0; pi < 8; pi++) {
-      const { frames, cushions, p } = run(arrivals, 60, {
+      const { frames, cushions, coldRateGate, p } = run(arrivals, 60, {
         rafPeriodMs: FRAME_60_MS,
         rafOriginMs: 1_000_000 + (pi / 8) * FRAME_60_MS,
         rafJitterMs: 1,
@@ -1062,11 +1067,15 @@ describe("Playout", () => {
       const drops = p.drops();
       expect(sumSupersededReasons(drops.supersededByReason)).toBe(drops.superseded);
       totalSuperseded += drops.superseded;
-      totalRateGate += drops.supersededByReason.rate_gate;
+      // A cold engage with two frames due before the period is measured drops one (sub-case 1 of the
+      // rate_gate attribution test); at most one per reset. Pinned exactly below, not absorbed.
+      totalRateGate += drops.supersededByReason.rate_gate - coldRateGate;
+      coldByPhase.push(coldRateGate);
       totalOverflow += drops.overflow;
     }
     expect(totalOverflow).toBe(0);
     expect(totalRateGate, `rate_gate drops ${totalRateGate} / ${count * 8}`).toBe(0);
+    expect(coldByPhase).toEqual([0, 0, 0, 1, 0, 0, 0, 0]);
     // Bound <= 3 (<= 0.01 % of 28,800 frames; 0 measured here vs 22 on 95a2998e3).
     expect(totalSuperseded, `total superseded ${totalSuperseded} / ${count * 8}`).toBeLessThanOrEqual(3);
   });
@@ -1319,12 +1328,12 @@ describe("Playout", () => {
 
     it("attributes superseded frames on the non-rAF/no-cushion pump(false) path to not_in_raf", () => {
       const h = manualHarness(60);
-      // Establish a small cushion just above DEADBAND_MS (2 ms), then feed clean frames while
+      // Establish a small cushion just above the engage band (half a frame), then feed clean frames while
       // draining each rAF until cushion shrinks into (0, 0.05] so the next clean push hits 0.
       h.setClock(20);
       h.push(0); // offset 20, cushion 0
-      h.setClock(20 + FRAME_60_MS + 2.1);
-      h.push(FRAME_60_MS); // offset 22.1, excess 2.1 -> cushion 2.1
+      h.setClock(20 + FRAME_60_MS + FRAME_60_MS / 2 + 0.1);
+      h.push(FRAME_60_MS); // excess just over half a frame -> cushion engages
       h.fireRaf();
       let capture = FRAME_60_MS;
       for (let i = 0; i < 400 && h.p.cushion() > 0.1; i++) {
@@ -1428,6 +1437,124 @@ describe("Playout", () => {
       expect(r2.p.drops().superseded).toBeGreaterThan(100);
       expect(sumSupersededReasons(r2.p.drops().supersededByReason)).toBe(r2.p.drops().superseded);
       expect(r2.p.drops().supersededByReason.rate_gate).toBeGreaterThan(0);
+    });
+  });
+
+  describe("frame-period-scaled deadband with hysteresis (#1790)", () => {
+    it("keeps cushion 0 and shows every frame inside push on a bimodal clean link (+3 ± 0.8 ms bulk excess, 1 fast frame in 60)", () => {
+      const arrivals = stream(
+        3600,
+        (i) => (i % 60 === 0 ? 20 : 23 + (noise(i) * 1.6 - 0.8)),
+        0,
+        FRAME_60_MS,
+      );
+      const { frames, shown, shownInRaf, shownInRafArg, maxCushion, rafCalls, timerCalls, p } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals[0][0],
+      });
+      exactlyOnce(frames);
+      expect(maxCushion).toBe(0);
+      expect(p.cushion()).toBe(0);
+      expect(rafCalls).toBe(0);
+      expect(timerCalls).toBe(0);
+      expect(shown).toEqual(arrivals.map(([at]) => at));
+      expect(shownInRaf.every((v) => v === false)).toBe(true);
+      expect(shownInRafArg.every((v) => v === false)).toBe(true);
+    });
+
+    it("keeps cushion 0 and shows every frame inside push on a uniform clean link (0–4.9 ms excess)", () => {
+      const arrivals = stream(3600, (i) => 20 + noise(i) * 4.9, 0, FRAME_60_MS);
+      const { frames, shown, shownInRaf, shownInRafArg, maxCushion, rafCalls, timerCalls, p } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals[0][0],
+      });
+      exactlyOnce(frames);
+      expect(maxCushion).toBe(0);
+      expect(p.cushion()).toBe(0);
+      expect(rafCalls).toBe(0);
+      expect(timerCalls).toBe(0);
+      expect(shown).toEqual(arrivals.map(([at]) => at));
+      expect(shownInRaf.every((v) => v === false)).toBe(true);
+      expect(shownInRafArg.every((v) => v === false)).toBe(true);
+    });
+
+    it("scales the engage threshold with frame period: p98 of 5 ms engages at 120 fps and not at 60 or 30 fps", () => {
+      const runAtFps = (fps: number) => {
+        const fms = 1000 / fps;
+        const arrivals = stream(fps * 5, (i) => (i % 25 === 0 ? 20 : 25), 0, fms);
+        return { arrivals, ...run(arrivals, fps, { rafPeriodMs: fms, rafOriginMs: arrivals[0][0] }) };
+      };
+
+      const at120 = runAtFps(120);
+      exactlyOnce(at120.frames);
+      expect(at120.maxCushion).toBeCloseTo(5, 6);
+      expect(at120.p.cushion()).toBeCloseTo(5, 6);
+      expect(at120.rafCalls).toBeGreaterThan(0);
+
+      for (const fps of [60, 30]) {
+        const res = runAtFps(fps);
+        exactlyOnce(res.frames);
+        expect(res.maxCushion, `${fps} fps maxCushion`).toBe(0);
+        expect(res.p.cushion(), `${fps} fps cushion`).toBe(0);
+        expect(res.rafCalls, `${fps} fps rafCalls`).toBe(0);
+        expect(res.timerCalls, `${fps} fps timerCalls`).toBe(0);
+        expect(res.shown).toEqual(res.arrivals.map(([at]) => at));
+      }
+    });
+
+    it("applies hysteresis at 60 fps: 7 ms stays at 0, 9 ms engages, back to 7 ms stays engaged, 5 ms releases to 0", () => {
+      // 4 s at 7 ms, 4 s at 9 ms, 6 s at 7 ms, 8 s at 5 ms (total 22 s = 1320 frames at 60 fps).
+      // Every 30th frame (0.5 s < BASE_WINDOW_MS) pins the base delay at 20 ms.
+      const excessFor = (i: number): number => {
+        if (i < 240) return 7;
+        if (i < 480) return 9;
+        if (i < 840) return 7;
+        return 5;
+      };
+      const arrivals = stream(1320, (i) => (i % 30 === 0 ? 20 : 20 + excessFor(i)), 0, FRAME_60_MS);
+      const { frames, cushions, p } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals[0][0],
+      });
+      exactlyOnce(frames);
+
+      // Phase 1 (7 ms from 0): stays disengaged (below ENGAGE_FRAMES * 16.67 ms = 8.33 ms).
+      expect(Math.max(...cushions.slice(0, 240))).toBe(0);
+      // Phase 2 (9 ms): engages once 9 ms reaches the 3 s rolling p98 (4 samples out of 180).
+      expect(cushions[244]).toBeCloseTo(9, 6);
+      expect(cushions[479]).toBeCloseTo(9, 6);
+      // Phase 3 (back to 7 ms): above RELEASE_FRAMES * 16.67 ms = 5.56 ms, so stays engaged at 7 ms.
+      expect(Math.min(...cushions.slice(480, 840))).toBeGreaterThan(5.5);
+      expect(cushions[839]).toBeCloseTo(7, 6);
+      // Phase 4 (5 ms): below release band, shrinks linearly to exact 0.
+      expect(cushions[1319]).toBe(0);
+      expect(p.cushion()).toBe(0);
+    });
+
+    it("makes at most one engage transition in 30 s when p98 wobbles between 7 and 9 ms at 60 fps", () => {
+      // Alternate 4 s (240 frames > 3 s excess window) at 7 ms and 9 ms over 30 s (1800 frames).
+      const arrivals = stream(
+        1800,
+        (i) => (i % 30 === 0 ? 20 : 20 + (Math.floor(i / 240) % 2 === 1 ? 9 : 7)),
+        0,
+        FRAME_60_MS,
+      );
+      const { frames, cushions } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals[0][0],
+      });
+      exactlyOnce(frames);
+
+      let engageTransitions = 0;
+      for (let i = 0; i < cushions.length; i++) {
+        const prev = i === 0 ? 0 : cushions[i - 1];
+        if (prev === 0 && cushions[i] > 0) engageTransitions++;
+      }
+      expect(engageTransitions).toBeLessThanOrEqual(1);
+      expect(engageTransitions).toBe(1);
+      // Verify the cushion actually tracked down to 7 ms and back to 9 ms without releasing.
+      expect(cushions[719]).toBeCloseTo(7, 6);
+      expect(cushions[959]).toBeCloseTo(9, 6);
     });
   });
 });

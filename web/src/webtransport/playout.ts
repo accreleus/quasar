@@ -1,8 +1,10 @@
 // The display cushion for WebTransport video: decoded frames are shown at their capture time plus
 // the fastest path delay of the last 1.5 s plus a cushion sized from the rolling p98 of transit
 // excess, dequeued on requestAnimationFrame so presents align to vsync and the cushion tracks the
-// real excess rather than a mean. On a clean link the cushion is 0 and a frame is shown on
-// arrival, as before. Not used by PyroWave, whose stage presents its own textures.
+// real excess rather than a mean. On a clean link (p98 within the frame-period-scaled deadband,
+// with hysteresis between half a frame to engage and a third of a frame to release) the cushion is
+// 0 and a frame is shown on arrival, as before. Not used by PyroWave, whose stage presents its own
+// textures.
 
 import { median, percentile } from "../lib/stats";
 
@@ -11,8 +13,10 @@ import { median, percentile } from "../lib/stats";
 const MAX_CUSHION_FRAMES = 3;
 /** ... and never more than this, whatever the frame rate: 3 intervals at 30 fps is 100 ms. */
 const MAX_CUSHION_MS = 50;
-/** Transit-excess p98 at or below this stays 0, so a clean link pays no cushion (capture-to-present unchanged). */
-const DEADBAND_MS = 2;
+/** Excess below half a frame cannot be told apart from vsync quantisation, and the rAF path costs up to a refresh (#1790). */
+const ENGAGE_FRAMES = 1 / 2;
+/** Lower release bound so a p98 hovering at the engage edge does not flap between paths. */
+const RELEASE_FRAMES = 1 / 3;
 /** The cushion grows at once and shrinks this much per frame (about 6 ms/s at 120 fps). */
 const SHRINK_MS_PER_FRAME = 0.05;
 /** Frames waiting at once; a decoder holds few output frames, so more are dropped oldest first.
@@ -269,7 +273,9 @@ export class Playout {
       this.excess.shift();
     }
     const p98 = percentile(this.excess.map((e) => e.excessMs), EXCESS_PERCENTILE) ?? 0;
-    const target = p98 <= DEADBAND_MS ? 0 : Math.min(this.maxCushionMs, p98);
+    const quantum = Math.min(this.frameMs, DEFAULT_FRAME_MS); // shortcut: assumes a ≥60 Hz display; use the measured display period if 30 Hz panels matter
+    const band = (this.cushionMs > 0 ? RELEASE_FRAMES : ENGAGE_FRAMES) * quantum;
+    const target = p98 <= band ? 0 : Math.min(this.maxCushionMs, p98);
     this.cushionMs = target > this.cushionMs ? target : Math.max(target, this.cushionMs - SHRINK_MS_PER_FRAME);
   }
 
