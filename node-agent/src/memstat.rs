@@ -101,11 +101,12 @@ pub fn trim() -> bool {
 pub fn allocator_env_summary() -> String {
     let get = |k: &str| std::env::var(k).unwrap_or_else(|_| "<unset>".to_string());
     format!(
-        "MALLOC_ARENA_MAX={} MALLOC_TRIM_THRESHOLD_={} MALLOC_MMAP_THRESHOLD_={} QUASAR_MALLOC_TRIM={}",
+        "MALLOC_ARENA_MAX={} MALLOC_TRIM_THRESHOLD_={} MALLOC_MMAP_THRESHOLD_={} QUASAR_MALLOC_TRIM={} (trim {})",
         get("MALLOC_ARENA_MAX"),
         get("MALLOC_TRIM_THRESHOLD_"),
         get("MALLOC_MMAP_THRESHOLD_"),
         get("QUASAR_MALLOC_TRIM"),
+        if trim_enabled() { "on" } else { "off" },
     )
 }
 
