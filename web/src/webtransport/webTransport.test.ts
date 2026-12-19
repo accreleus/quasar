@@ -48,6 +48,9 @@ const createWebTransportRuntime: typeof createRuntime = (cfg) => {
 
 beforeEach(() => {
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
+  // jsdom's rAF timestamp has a different time origin than performance.now(), which real browsers share (HTML spec), so Playout would wait out the skew (#1790).
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
 });
 afterEach(() => {
   for (const rt of live.splice(0)) rt.destroy();
