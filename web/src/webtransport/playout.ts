@@ -17,8 +17,10 @@ const MAX_CUSHION_MS = 50;
 const ENGAGE_FRAMES = 1 / 2;
 /** Lower release bound so a p98 hovering at the engage edge does not flap between paths. */
 const RELEASE_FRAMES = 1 / 3;
-/** The cushion grows at once and shrinks this much per frame (about 6 ms/s at 120 fps). */
-const SHRINK_MS_PER_FRAME = 0.05;
+/** Floor shrink rate (3 ms/s at any frame rate: 0.05 ms/frame at 60 fps, 0.025 ms/frame at 120 fps) once the gap is small, so decay reaches exact 0. */
+const SHRINK_MS_PER_S = 3;
+/** A cushion far above its target closes the gap with this time constant, so a one-off spike costs seconds, not 17 s (#1790). */
+const SHRINK_TAU_MS = 1000;
 /** Frames waiting at once; a decoder holds few output frames, so more are dropped oldest first.
  *  Also bounds queued frames while a hidden tab pauses requestAnimationFrame. */
 const MAX_QUEUED = 6;
@@ -29,9 +31,9 @@ const BASE_WINDOW_MS = 1500;
  *  120 fps), wide enough for a stable 98th percentile (~3–7 tail samples) yet short enough to
  *  release the cushion within a few seconds once jitter clears. Excess is recorded at arrival
  *  against the current base; after a permanent +X ms delay step, the base catches up in 1.5 s,
- *  transition samples age out of this 3 s window, and the cushion then shrinks linearly at
- *  SHRINK_MS_PER_FRAME (~11 s total for a +20 ms step at 60 fps) — leaving delay drops at 0 ms
- *  and keeping steady-state RTT50J10 late frames at <= 2 %. */
+ *  transition samples age out of this 3 s window, and the cushion then decays toward its target
+ *  with time constant SHRINK_TAU_MS and floor SHRINK_MS_PER_S (~7.5 s total for a +20 ms step
+ *  at 60 fps) — leaving delay drops at 0 ms and keeping steady-state RTT50J10 late frames at <= 2 %. */
 const EXCESS_WINDOW_MS = 3000;
 /** Hard cap on kept excess samples so a burst at one timestamp stays bounded in memory. */
 const MAX_EXCESS_SAMPLES = 600;
@@ -276,7 +278,12 @@ export class Playout {
     const quantum = Math.min(this.frameMs, DEFAULT_FRAME_MS); // shortcut: assumes a ≥60 Hz display; use the measured display period if 30 Hz panels matter
     const band = (this.cushionMs > 0 ? RELEASE_FRAMES : ENGAGE_FRAMES) * quantum;
     const target = p98 <= band ? 0 : Math.min(this.maxCushionMs, p98);
-    this.cushionMs = target > this.cushionMs ? target : Math.max(target, this.cushionMs - SHRINK_MS_PER_FRAME);
+    const gap = this.cushionMs - target;
+    const floor = (SHRINK_MS_PER_S * this.frameMs) / 1000;
+    this.cushionMs =
+      gap <= 0
+        ? target
+        : this.cushionMs - Math.min(gap, Math.max(floor, (gap * this.frameMs) / SHRINK_TAU_MS));
   }
 
   private recordDisplayPeriod(dt: number): void {
