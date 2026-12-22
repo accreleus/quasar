@@ -4,6 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { findUnpairedBackdropFilters } from "./src/styles/backdropFilterCheck.ts";
 
 // Fonts the UI needs on EVERY page, in every role. @fontsource ships them via
 // `@import` inside base.css, so the browser cannot discover them until the CSS
@@ -240,6 +241,33 @@ function entryBudget(): Plugin {
   };
 }
 
+function backdropFilterBothForms(): Plugin {
+  return {
+    name: "quasar-backdrop-filter-both-forms",
+    apply: "build",
+    // writeBundle, not generateBundle: Vite minifies CSS with Lightning CSS after
+    // generateBundle, so only here is the emitted CSS final (see entryBudget).
+    writeBundle(_options, bundle) {
+      const violations: string[] = [];
+      for (const out of Object.values(bundle)) {
+        if (out.type !== "asset" || !out.fileName.endsWith(".css")) continue;
+        const css = typeof out.source === "string" ? out.source : Buffer.from(out.source).toString("utf8");
+        for (const v of findUnpairedBackdropFilters(css)) {
+          violations.push(`${out.fileName} (${v.selector}): missing ${v.missing}`);
+        }
+      }
+      if (violations.length > 0) {
+        throw new Error(
+          `quasar-backdrop-filter-both-forms: ${violations.length} CSS rule(s) do not emit both backdrop-filter and -webkit-backdrop-filter:\n` +
+            violations.map((v) => `  - ${v}`).join("\n") +
+            "\nWrite backdrop-filter unprefixed (or -webkit-backdrop-filter first); Lightning CSS drops backdrop-filter when -webkit-backdrop-filter follows it (#1825). " +
+            "If every rule fails, the CSS target no longer includes Safari < 18 (no -webkit- form is emitted): retire this check.",
+        );
+      }
+    },
+  };
+}
+
 const INLINE_SCRIPT = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g;
 const inlineScripts = (html: string) => [...html.matchAll(INLINE_SCRIPT)].map((m) => m[1]);
 
@@ -293,7 +321,7 @@ export default defineConfig({
     __QUASAR_WEB_COMMIT__: JSON.stringify(webCommit),
     __QUASAR_WEB_BUILT_AT__: JSON.stringify(webBuiltAt),
   },
-  plugins: [react(), preloadFonts(), operatorScripts(), routePreloads(), entryBudget(), pinnedInlineScripts()],
+  plugins: [react(), preloadFonts(), operatorScripts(), routePreloads(), entryBudget(), backdropFilterBothForms(), pinnedInlineScripts()],
   build: {
     rolldownOptions: {
       output: {

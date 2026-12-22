@@ -14,20 +14,15 @@
    card, and a handful of page-level surfaces that are not primitives.
    ============================================================ */
 
-/* EVERY `backdrop-filter` IN THIS TREE MUST BE WRITTEN TWICE — canonical note,
-   referenced by the other stylesheets.
-   `web/` has no autoprefixer and no browserslist (check `package.json` and
-   `vite.config.ts` before assuming otherwise): Vite's esbuild transform does
-   not add vendor prefixes, so what is typed here is exactly what ships. The
-   unprefixed property only reached Safari in 18.0, and Quasar's own target
-   device class runs behind that — an iPad on iPadOS 17 is current hardware.
-   Unpaired, a scrim silently loses its blur, which is not cosmetic where the
-   scrim exists to keep text legible over artwork or over live video.
-   `-webkit-backdrop-filter` has shipped in Safari since 9, so the pair covers
-   everything; a browser that understands both simply takes the later one.
-   Order is irrelevant, presence is not. 22 declarations, all paired
-   (2026-08-07); the previous 20 unpaired ones were a decade of Safari blur
-   quietly missing. */
+/* `backdrop-filter` — canonical note, referenced by the other stylesheets.
+   Write it UNPREFIXED. Vite's Lightning CSS minifier (default targets include
+   Safari 16.4) emits `-webkit-backdrop-filter` for Safari < 18 itself. A
+   hand-written `-webkit-` line AFTER the unprefixed one makes it drop the
+   unprefixed form, and Chrome then loses the blur (#1825). A legacy pair
+   written `-webkit-` FIRST survives. The build plugin
+   `quasar-backdrop-filter-both-forms` (vite.config.ts) fails the build if any
+   emitted rule lacks either form. Unpaired, a scrim loses its blur, which is
+   not cosmetic where it keeps text legible over artwork or live video. */
 
 
 /* ---------- HOST SETTINGS PAGE ---------- */
