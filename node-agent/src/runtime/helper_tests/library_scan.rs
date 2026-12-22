@@ -413,7 +413,7 @@ fn every_mount_source_missing_reads_nothing_and_stays_complete() {
 
 #[test]
 fn another_create_refusal_is_still_a_failed_helper() {
-    for (status, path) in [(500, "overlay-steamapps"), (400, "elsewhere"), (400, "")] {
+    for (status, path) in [(404, "overlay-steamapps"), (400, "elsewhere"), (400, "")] {
         let engine = Engine::new();
         let dir = tempfile::tempdir().unwrap();
         let message = if path.is_empty() {
