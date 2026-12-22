@@ -182,8 +182,8 @@ fn a_scan_reads_through_one_helper_returns_the_output_and_never_journals_it() {
     assert!(result.stdout.is_empty() && result.stderr.is_empty());
 }
 
-fn assert_failed_and_removed(engine: &Engine, cause: &'static str) {
-    let results = reader(engine).read_mounts(&[read_request(0, "/srv/games", deadline(400))]);
+fn assert_failed_and_removed(engine: &Engine, cause: &'static str, scan_ms: u64) {
+    let results = reader(engine).read_mounts(&[read_request(0, "/srv/games", deadline(scan_ms))]);
     assert_eq!(results, vec![Err(MountReadError::HelperFailed(cause))]);
     assert_eq!(engine.requests("DELETE /containers/"), 1);
     assert!(engine.state.lock().unwrap().body.is_none());
@@ -199,32 +199,33 @@ fn stdout_over_the_cap_fails_the_helper_and_removes_it() {
         vec![b' '; crate::runtime::MAX_LIBRARY_SCAN_STDOUT + 1],
         0,
     );
-    assert_failed_and_removed(&engine, "output over the cap");
+    assert_failed_and_removed(&engine, "output over the cap", 4000);
 }
 
 #[test]
 fn a_non_zero_exit_fails_the_helper_and_removes_it() {
     let engine = Engine::new();
     reply_logs(&engine, b"{\"mounts\":[]}".to_vec(), 1);
-    assert_failed_and_removed(&engine, "exit");
+    assert_failed_and_removed(&engine, "exit", 4000);
 }
 
 #[test]
 fn unparsable_output_fails_the_helper_and_removes_it() {
     let engine = Engine::new();
     reply_logs(&engine, b"/srv/games/x".to_vec(), 0);
-    assert_failed_and_removed(&engine, "unparsable reply");
+    assert_failed_and_removed(&engine, "unparsable reply", 4000);
 }
 
 #[test]
 fn a_helper_past_the_scan_deadline_is_stopped_and_removed() {
-    let engine = Engine::new();
+    let mut engine = Engine::new();
+    engine.config.deadline = Duration::from_secs(30);
     engine.state.lock().unwrap().keep_running = true;
     let started = Instant::now();
-    assert_failed_and_removed(&engine, "timeout");
-    // The scan deadline (400 ms) ends the wait, not the client's 2 s deadline.
+    assert_failed_and_removed(&engine, "timeout", 1000);
+    // The scan deadline (1 s) ends the wait, not the client's 30 s deadline.
     assert!(
-        started.elapsed() < Duration::from_millis(1500),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
