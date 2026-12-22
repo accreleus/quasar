@@ -368,7 +368,6 @@
   border: 1px solid var(--line-3);
   background: color-mix(in oklch, var(--surf-control) 70%, transparent);
   backdrop-filter: blur(14px) saturate(115%);
-  -webkit-backdrop-filter: blur(14px) saturate(115%);
   color: var(--text);
   font-family: var(--font-ui);
   font-size: var(--t-sm);
@@ -635,7 +634,6 @@
   border: 1px solid var(--line-edge);
   border-radius: var(--r-panel);
   backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
   box-shadow:
     inset 0 1px 0 var(--glass-highlight),
     0 2px 4px var(--card-shadow-near),
@@ -832,7 +830,6 @@
   border-radius: var(--r-control);
   background-color: color-mix(in oklch, var(--surf-inset) 76%, transparent);
   backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   color: var(--text);
   font: inherit;
   font-size: var(--t-sm);
@@ -923,7 +920,6 @@ textarea.input {
   border-radius: var(--r-control);
   background-color: color-mix(in oklch, var(--surf-inset) 76%, transparent);
   backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   color: var(--text-3);
   min-width: 220px;
 }
@@ -1135,7 +1131,6 @@ label.check.is-disabled {
   gap: var(--s1);
   background: color-mix(in oklch, var(--surf-inset) 72%, transparent);
   backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-panel);
 }
@@ -1730,7 +1725,6 @@ td.cell-actions > * + * {
 .row-menu-pop {
   background: color-mix(in oklch, var(--surf-raised) 90%, transparent);
   backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-panel);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1.5rem 3.5rem var(--pop-shadow);
@@ -1868,7 +1862,6 @@ td.cell-actions > * + * {
   z-index: 8000;
   background: var(--modal-scrim);
   backdrop-filter: blur(3px);
-  -webkit-backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1891,7 +1884,6 @@ td.cell-actions > * + * {
 .modal {
   background: color-mix(in oklch, var(--surf-panel) 94%, transparent);
   backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-feature);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 2rem 6rem var(--overlay-shadow);
@@ -1967,7 +1959,6 @@ td.cell-actions > * + * {
   z-index: 7000;
   background: var(--drawer-scrim);
   backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
   animation: qs-fade-in .2s ease;
 }
 
@@ -1980,7 +1971,6 @@ td.cell-actions > * + * {
   width: min(760px, 94vw);
   background: color-mix(in oklch, var(--surf-panel) 94%, transparent);
   backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
   border-left: 1px solid var(--glass-border);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 2rem 6rem var(--overlay-shadow);
   display: flex;
@@ -2003,7 +1993,6 @@ td.cell-actions > * + * {
   width: min(620px, 92vw);
   background: color-mix(in oklch, var(--surf-raised) 90%, transparent);
   backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-panel);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1.5rem 3.5rem var(--pop-shadow);
@@ -2136,7 +2125,6 @@ td.cell-actions > * + * {
   border-radius: var(--r-panel);
   background: color-mix(in oklch, var(--surf-raised) 92%, transparent);
   backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
   border: 1px solid var(--glass-border);
   border-left: 2px solid var(--accent);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1.5rem 3.5rem var(--pop-shadow);
@@ -2229,7 +2217,6 @@ td.cell-actions > * + * {
   padding: var(--s3) var(--s5);
   background: color-mix(in oklch, var(--surf-raised) 92%, transparent);
   backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-panel);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1.5rem 3.5rem var(--pop-shadow);

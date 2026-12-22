@@ -98,12 +98,14 @@ describe("v3 shell", () => {
     expect(css).toMatch(/\.topbar\.home \.nav\s*\{\s*display:\s*none/);
   });
 
-  // web/ ships no autoprefixer: an unpaired backdrop-filter silently loses its
-  // blur on the iPad class of device Quasar targets.
-  it("pairs every backdrop-filter with its -webkit- twin", () => {
+  // Vite's Lightning CSS minifier emits -webkit-backdrop-filter for Safari < 18
+  // from the unprefixed property, and drops backdrop-filter if a hand-written
+  // -webkit- line follows it (#1825). The Vite build plugin checks the emitted
+  // CSS has both forms.
+  it("writes backdrop-filter unprefixed so Lightning CSS emits both forms", () => {
     const plain = (css.match(/[^-]backdrop-filter:/g) ?? []).length;
-    const prefixed = (css.match(/-webkit-backdrop-filter:/g) ?? []).length;
-    expect(prefixed).toBe(plain);
+    expect(plain).toBeGreaterThan(0);
+    expect(css).not.toMatch(/-webkit-backdrop-filter:/);
   });
 
   // The v3 ramp is authored in oklch end to end; a hex is a v1 survivor.
