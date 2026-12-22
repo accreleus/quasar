@@ -51,27 +51,27 @@ pub(crate) fn mkdir_at(dir: &File, name: &OsStr, mode: libc::mode_t) -> io::Resu
     Ok(())
 }
 
-/// Opens the one entry `name` of `dir` if it is a regular file, checked with
-/// `fstatat(AT_SYMLINK_NOFOLLOW)` before any open; `None` for anything else, a symlink
-/// included. A swap after the check meets `O_NOFOLLOW`, and `O_NONBLOCK` keeps a FIFO
-/// from blocking, so the caller still checks `is_file()` on what it opened.
+/// Opens the one entry `name` of `dir` if it is a regular file, its type read first
+/// through an `O_PATH | O_NOFOLLOW` handle, which opens nothing for reading; `None` for
+/// anything else, a symlink included. A swap after the check meets `O_NOFOLLOW`, and
+/// `O_NONBLOCK` keeps a FIFO from blocking, so the caller still checks `is_file()`.
 pub(crate) fn open_file_at(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     let name = entry_name(name)?;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: as below; `stat` is written by a successful fstatat before it is read.
-    if unsafe {
-        libc::fstatat(
+    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both
+    // alive for the call; the returned descriptor is owned by `handle`.
+    let path_fd = unsafe {
+        libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
-    } != 0
-    {
+    };
+    if path_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: fstatat returned 0, so it filled `stat`.
-    if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+    // SAFETY: `path_fd` was just returned by openat and nothing else owns it.
+    let handle = unsafe { File::from_raw_fd(path_fd) };
+    if !handle.metadata()?.is_file() {
         return Ok(None);
     }
     // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both

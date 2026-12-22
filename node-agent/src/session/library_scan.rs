@@ -1634,6 +1634,7 @@ fn read_vdf_at(dir_fd: &std::fs::File, max_manifest_bytes: u64) -> VdfRead {
 
 /// Collect `appmanifest_*.acf` entries directly from an open directory descriptor
 /// via `/proc/self/fd` + `openat(..., O_NOFOLLOW)`, never re-resolving path names.
+#[allow(clippy::too_many_arguments)]
 fn collect_manifests_from_fd(
     dir_fd: &std::fs::File,
     dir_label: &Path,
