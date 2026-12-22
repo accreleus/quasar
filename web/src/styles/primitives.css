@@ -152,8 +152,12 @@
 .split {
   display: grid;
   gap: var(--s4);
-  grid-template-columns: 1.35fr 1fr;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   align-items: start;
+}
+
+.split > * {
+  min-width: 0;
 }
 
 .split.even {
@@ -249,7 +253,7 @@
 }
 
 @media (max-width: 1240px) {
-  .split { grid-template-columns: 1fr; }
+  .split { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 1100px) {
