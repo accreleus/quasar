@@ -3,9 +3,9 @@
 
 import { Outlet } from "react-router-dom";
 import * as adminApi from "../../api/admin";
-import type { AdminApp, AdminUser, InstanceSettings } from "../../api/types";
+import type { AdminApp, AdminAppsResponse, AdminUser, AdminUsersResponse, InstanceSettings } from "../../api/types";
 import { ConsoleShell } from "../../components/shell/ConsoleShell";
-import { useResource } from "../../lib/resource/react";
+import { rethrowPartialData, useResource } from "../../lib/resource/react";
 import { ADMIN_NAV } from "./adminNav";
 import { FleetProvider, useFleetBadges, useFleetContext } from "../../lib/fleet/FleetContext";
 import { SetupResumeBanner } from "../setup/SetupResumeBanner";
@@ -37,12 +37,24 @@ function AdminConsoleShell() {
   const apps = useResource({
     label: "app catalogue",
     initialData: [] as AdminApp[],
-    fetch: async (ctx) => (await adminApi.listAdminApps(ctx.token)).items,
+    fetch: async (ctx) => {
+      try {
+        return (await adminApi.listAdminApps(ctx.token)).items;
+      } catch (err) {
+        rethrowPartialData<AdminAppsResponse, AdminApp[]>(err, (r) => r.items);
+      }
+    },
   });
   const users = useResource({
     label: "users",
     initialData: [] as AdminUser[],
-    fetch: async (ctx) => (await adminApi.listUsers(ctx.token)).items,
+    fetch: async (ctx) => {
+      try {
+        return (await adminApi.listUsers(ctx.token)).items;
+      } catch (err) {
+        rethrowPartialData<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
+      }
+    },
   });
 
   return (

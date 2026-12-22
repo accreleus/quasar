@@ -18,8 +18,8 @@
 
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import * as libraryApi from "../../api/library";
-import type { App, PlayHistoryItem } from "../../api/types";
-import { useResource } from "../../lib/resource/react";
+import type { App, AppsResponse, PlayHistoryItem } from "../../api/types";
+import { rethrowPartialData, useResource } from "../../lib/resource/react";
 
 export interface LibraryCatalogValue {
   apps: App[];
@@ -41,7 +41,13 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
   const res = useResource({
     label: "library",
     initialData: [] as App[],
-    fetch: async (ctx) => (await libraryApi.listApps(ctx.token)).items,
+    fetch: async (ctx) => {
+      try {
+        return (await libraryApi.listApps(ctx.token)).items;
+      } catch (err) {
+        rethrowPartialData<AppsResponse, App[]>(err, (r) => r.items);
+      }
+    },
   });
   const history = useResource<PlayHistoryItem[]>({
     label: "play history",

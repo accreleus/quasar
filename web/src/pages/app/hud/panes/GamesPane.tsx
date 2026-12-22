@@ -15,7 +15,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { listApps, swapSession } from "../../../../api/library";
 import { ApiError } from "../../../../api/client";
-import type { App } from "../../../../api/types";
+import { PartialLoadError } from "../../../../api/paginate";
+import type { App, AppsResponse } from "../../../../api/types";
 import { useAuth } from "../../../../auth/context";
 import { artFor, artSrcSet, sizedArt } from "../../../../lib/appArtwork";
 import { appGlyph } from "../../../../lib/appGlyph";
@@ -82,7 +83,17 @@ export function GamesPane({
             })),
           );
         }
-      } catch {
+      } catch (err) {
+        if (!cancelled && err instanceof PartialLoadError) {
+          setApps(
+            (err.data as AppsResponse).items.map((a) => ({
+              id: a.id,
+              name: a.name,
+              cover_url: a.cover_url,
+              hero_url: a.hero_url,
+            })),
+          );
+        }
         // An empty rail is a fine degradation; the rest of the shelf works.
       }
     })();

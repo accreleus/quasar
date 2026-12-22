@@ -17,7 +17,8 @@ import "../../styles/session.css";
 import "../../styles/hud.css";
 import { getSession, listApps, mintSignalingToken, mintTransportToken, stopSession } from "../../api/library";
 import { ApiError } from "../../api/client";
-import type { ICEServer, WebTransportCoords } from "../../api/types";
+import { PartialLoadError } from "../../api/paginate";
+import type { AppsResponse, ICEServer, WebTransportCoords } from "../../api/types";
 import { useAuth } from "../../auth/context";
 import {
   keyboardLockSupported,
@@ -604,8 +605,16 @@ function SessionPageBody() {
           // A swap commit the page saw while the lookup ran wins.
           setCurrentApp((prev) => (prev.id === from ? { id: polledAppId, name } : prev));
         },
-        () => {
-          if (live) retry = setTimeout(() => void seat(), 5_000);
+        (err: unknown) => {
+          if (!live) return;
+          if (err instanceof PartialLoadError) {
+            const match = (err.data as AppsResponse).items.find((a) => a.id === polledAppId);
+            if (match) {
+              setCurrentApp((prev) => (prev.id === from ? { id: polledAppId, name: match.name } : prev));
+              return;
+            }
+          }
+          retry = setTimeout(() => void seat(), 5_000);
         },
       );
     void seat();

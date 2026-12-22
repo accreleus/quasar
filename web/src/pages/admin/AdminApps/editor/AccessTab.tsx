@@ -13,14 +13,14 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import * as adminApi from "../../../../api/admin";
 import { ApiError } from "../../../../api/client";
-import type { AdminUser, Entitlement } from "../../../../api/types";
+import type { AdminUser, AdminUsersResponse, Entitlement } from "../../../../api/types";
 import { Button } from "../../../../components/Button";
 import { Modal } from "../../../../components/Modal";
 import { ResourceStates } from "../../../../components/ResourceStates";
 import { SegmentedControl } from "../../../../components/SegmentedControl";
 import { SelectField } from "../../../../components/TextField";
 import { useAdminAction } from "../../../../lib/resource/action";
-import { useResource } from "../../../../lib/resource/react";
+import { rethrowPartialData, useResource } from "../../../../lib/resource/react";
 import { Section } from "./primitives";
 
 const GRANTED_BY_LABEL: Record<Entitlement["granted_by"], string> = {
@@ -58,7 +58,13 @@ export function AccessTab({
     {
       label: "users",
       initialData: [],
-      fetch: async (ctx) => (await adminApi.listUsers(ctx.token)).items,
+      fetch: async (ctx) => {
+        try {
+          return (await adminApi.listUsers(ctx.token)).items;
+        } catch (err) {
+          rethrowPartialData<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
+        }
+      },
     },
     [],
   );

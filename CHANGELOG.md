@@ -67,6 +67,8 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 - The launch flash was blocky in Safari on large screens (#1819).
+- The web library, the in-session games pane and the account page listed only the first 50 apps; they now list every app (#1823).
+- The admin console's users list, managed homes list, fleet hosts list, command palette and image detail now follow pagination past the first 50 rows instead of silently truncating (#1823).
 - **Admin Overview: a long "Needs attention" message now wraps inside its card instead of widening the card and scrolling the page sideways (#1821).**
 - In Safari, avatar initials and the timezone map can no longer be accidentally selected, the console shell and mobile menu fit the live viewport height on iPhone and iPad, and sticky table headers and the user menu no longer lose their border or let underlying text bleed through (#1817).
 - **In Safari, admin console context menus, modals, drawers and trace tooltips are no longer misplaced or hidden behind cards (#1817).** Fixed-position overlays rendered inside glass cards were trapped by the card's `backdrop-filter` containing block and stacking context in WebKit (such as row menus on Streaming profiles and column-one cards on Launch profiles); they now portal to `document.body` so they anchor to the viewport and sit above every card.
