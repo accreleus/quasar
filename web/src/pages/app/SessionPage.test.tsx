@@ -1817,7 +1817,7 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
     expect(screen.getByText("Reduced stream quality")).not.toBeNull();
     expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
 
-    const dismiss = screen.getByRole("button", { name: "Dismiss network warning" });
+    const dismiss = screen.getByRole("button", { name: "Dismiss warning" });
     expect(dismiss).not.toBeNull();
     fireEvent.click(dismiss);
 
@@ -1828,7 +1828,7 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
 
   it("keeps the warning dismissed if it clears and returns in the same session", async () => {
     await mountWithHealth("network_degrading");
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss network warning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
     expect(screen.queryByText("Reduced stream quality")).toBeNull();
 
     currentSession = makeSession({
@@ -1858,7 +1858,7 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
   it("shows the warning banner again in a new session (new id)", async () => {
     const { navigateToSession } = await mountWithHealth("network_degrading", "s1");
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss network warning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
     expect(screen.queryByText("Reduced stream quality")).toBeNull();
 
     currentSession = makeSession({
@@ -1875,7 +1875,7 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
     });
 
     expect(screen.getByText("Reduced stream quality")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Dismiss network warning" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss warning" })).not.toBeNull();
     expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
   });
 
@@ -1895,7 +1895,7 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
   it("shows the critical banner even after an earlier warning was dismissed", async () => {
     await mountWithHealth("network_degrading");
 
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss network warning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
     expect(screen.queryByText("Reduced stream quality")).toBeNull();
     expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
 

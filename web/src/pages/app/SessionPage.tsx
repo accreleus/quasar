@@ -1536,7 +1536,7 @@ function SessionPageBody() {
                     type="button"
                     className="btn-icon btn-ghost"
                     onClick={() => setHealthWarningDismissed(true)}
-                    aria-label="Dismiss network warning"
+                    aria-label="Dismiss warning"
                   >
                     <IconClose />
                   </button>
