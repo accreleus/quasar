@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
 )
 
 // AS10-11 — the pure client-health consumption state machine. The browser
@@ -164,6 +166,147 @@ func TestMixedHealthBreaksTheBatch(t *testing.T) {
 	for _, tc := range cases {
 		if got := mixedHealth(tc.samples); got != tc.want {
 			t.Errorf("%s: mixedHealth = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestHostShortSuppressesPresentationFail_ShortSample(t *testing.T) {
+	cases := []struct {
+		name        string
+		samples     []telemetry.Sample
+		launchedFPS int32
+		wantLowest  float64
+	}{
+		{
+			name: "one short source_fps among healthy samples",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":60}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":40}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":59.5,"source_fps":59.8}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  40,
+		},
+		{
+			name: "one short encoder fps with healthy source_fps",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":60}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":40,"source_fps":60}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  40,
+		},
+		{
+			name: "stalled source at 0 fps is not treated as absent",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":0}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  0,
+		},
+		{
+			name: "returns lowest across multiple short samples",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":45,"source_fps":50}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":35,"source_fps":4}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":20,"source_fps":25}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  4,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suppress, lowest := hostShortSuppressesPresentationFail(tc.samples, tc.launchedFPS)
+			if !suppress {
+				t.Fatalf("suppress = false, want true (lowest=%v)", lowest)
+			}
+			if lowest != tc.wantLowest {
+				t.Fatalf("lowest = %v, want %v", lowest, tc.wantLowest)
+			}
+		})
+	}
+}
+
+func TestHostShortSuppressesPresentationFail_HealthyWindowRecords(t *testing.T) {
+	cases := []struct {
+		name        string
+		samples     []telemetry.Sample
+		launchedFPS int32
+		wantLowest  float64
+	}{
+		{
+			name: "at exact 0.9x threshold for 60 fps",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":54}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":54,"source_fps":60}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  54,
+		},
+		{
+			name: "at exact 0.9x threshold for 144 fps",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":129.6,"source_fps":144}`)},
+			},
+			launchedFPS: 144,
+			wantLowest:  129.6,
+		},
+		{
+			name: "above threshold",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":59.8,"source_fps":59.9}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":60}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  59.8,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suppress, lowest := hostShortSuppressesPresentationFail(tc.samples, tc.launchedFPS)
+			if suppress {
+				t.Fatalf("suppress = true (lowest=%v), want false", lowest)
+			}
+			if lowest != tc.wantLowest {
+				t.Fatalf("lowest = %v, want %v", lowest, tc.wantLowest)
+			}
+		})
+	}
+}
+
+func TestHostShortSuppressesPresentationFail_NoSamplesRecords(t *testing.T) {
+	cases := []struct {
+		name    string
+		samples []telemetry.Sample
+	}{
+		{"nil slice", nil},
+		{"empty slice", []telemetry.Sample{}},
+		{"samples without fps keys", []telemetry.Sample{
+			{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"bitrate_kbps":8000}`)},
+		}},
+		{"browser samples ignored", []telemetry.Sample{
+			{Source: telemetry.SourceBrowser, Metrics: json.RawMessage(`{"fps":4,"source_fps":4}`)},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suppress, lowest := hostShortSuppressesPresentationFail(tc.samples, 60)
+			if suppress {
+				t.Fatalf("suppress = true (lowest=%v), want false", lowest)
+			}
+		})
+	}
+}
+
+func TestHostShortSuppressesPresentationFail_UnknownLaunchedFPSRecords(t *testing.T) {
+	short := []telemetry.Sample{
+		{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":4,"source_fps":4}`)},
+	}
+	for _, fps := range []int32{0, -60} {
+		suppress, lowest := hostShortSuppressesPresentationFail(short, fps)
+		if suppress {
+			t.Fatalf("launchedFPS=%d: suppress = true (lowest=%v), want false", fps, lowest)
 		}
 	}
 }

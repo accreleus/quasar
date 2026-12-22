@@ -11,7 +11,13 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
 )
+
+// hostShortSampleLimit bounds the agent-metrics read used by the #1828
+// host-short guard. At the 5 s heartbeat cadence, clientDegradeSustainFor
+// (20 s) holds ~4 agent samples; 64 comfortably covers higher-rate streams.
+const hostShortSampleLimit = 64
 
 // healthEvaluator owns the server- and client-health run tracking and the
 // health-state transitions they drive.
@@ -226,12 +232,13 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 	// browser reports decoding instead restarts the window, so a run never spans two.
 	tuple := h.effectiveTuple(sess)
 
+	now := time.Now()
 	h.mu.Lock()
 	run := h.clientRuns[sessionID]
 	if run != nil && run.tuple != tuple {
 		run = nil
 	}
-	dec := evaluateClientHealthSample(sess.HealthState, run, class, time.Now())
+	dec := evaluateClientHealthSample(sess.HealthState, run, class, now)
 	if dec.Run == nil {
 		delete(h.clientRuns, sessionID)
 	} else {
@@ -301,6 +308,16 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 	if dec.RecordFail != "" {
 		fr := dec.RecordFail
 		codec := certFailCodec(dec.RecordFail, sess.Codec)
+		if fr == ClientHealthPresentation && codec == "" {
+			if suppress, lowestFPS := h.hostShortInWindow(ctx, sessionID, sess.FPS, now); suppress {
+				h.log.Info("cert history: suppressing presentation fail, host short of frames",
+					"session_id", sessionID,
+					"device_key", deviceKey,
+					"lowest_fps", lowestFPS,
+					"launched_fps", sess.FPS)
+				return
+			}
+		}
 		historyID := launchProfileID
 		if codec != "" && rungID != "" {
 			historyID = rungID
@@ -313,6 +330,30 @@ func (h *healthEvaluator) EvaluateClientHealth(ctx context.Context, sessionID st
 			h.log.Warn("record profile pass failed", "session_id", sessionID, "err", err)
 		}
 	}
+}
+
+// hostShortInWindow reads the session's agent metrics over the last
+// clientDegradeSustainFor ending at now and delegates the suppression decision
+// to hostShortSuppressesPresentationFail. A read failure or absent telemetry
+// store falls back to recording as today.
+func (h *healthEvaluator) hostShortInWindow(ctx context.Context, sessionID string, launchedFPS int32, now time.Time) (bool, float64) {
+	if launchedFPS <= 0 || h.store.Telemetry() == nil {
+		return false, 0
+	}
+	src := telemetry.SourceAgent
+	recent, _, err := h.store.Telemetry().Recent(ctx, sessionID, hostShortSampleLimit, &src, "")
+	if err != nil {
+		h.log.Warn("cert history: read agent metrics for host-short guard failed", "session_id", sessionID, "err", err)
+		return false, 0
+	}
+	fromMs := now.Add(-clientDegradeSustainFor).UnixMilli()
+	inWindow := recent[:0]
+	for _, s := range recent {
+		if s.TsUnixMs >= fromMs {
+			inWindow = append(inWindow, s)
+		}
+	}
+	return hostShortSuppressesPresentationFail(inWindow, launchedFPS)
 }
 
 // streamTuple is what one client-health verdict is about: the size actually
