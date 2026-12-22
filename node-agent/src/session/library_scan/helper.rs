@@ -13,7 +13,8 @@ use super::{
     MountReadOutcome, MountReadRequest, MountReader,
 };
 use crate::runtime::{
-    DiagnosticHelper, LibraryScanRun, OwnedHelperId, ReadOnlyHostBind, RuntimeClient,
+    DiagnosticHelper, LibraryScanRun, LibraryScanStart, OwnedHelperId, ReadOnlyHostBind,
+    RuntimeClient,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -166,8 +167,8 @@ impl MountReader for HelperMountReader {
         &self,
         reqs: &[MountReadRequest],
     ) -> Vec<Result<MountReadOutcome, MountReadError>> {
-        let reply = match self.run(reqs) {
-            Ok(reply) => reply,
+        let (reply, missing) = match self.run(reqs) {
+            Ok(read) => read,
             Err(cause) => {
                 tracing::debug!("library-scan: helper failed ({cause})");
                 return reqs
@@ -178,6 +179,9 @@ impl MountReader for HelperMountReader {
         };
         reqs.iter()
             .map(|req| {
+                if missing.contains(&req.mount_index) {
+                    return Err(MountReadError::SourceMissing);
+                }
                 let mount = reply
                     .mounts
                     .iter()
@@ -292,11 +296,12 @@ pub(crate) fn plan(
 }
 
 impl HelperMountReader {
-    fn run(&self, reqs: &[MountReadRequest]) -> Result<HelperReply, &'static str> {
+    /// The reply, and the mount indices whose source the engine reported absent.
+    fn run(&self, reqs: &[MountReadRequest]) -> Result<(HelperReply, Vec<usize>), &'static str> {
         if reqs.is_empty() {
-            return Ok(HelperReply::default());
+            return Ok(Default::default());
         }
-        let run = plan(reqs, Instant::now())?;
+        let mut run = plan(reqs, Instant::now())?;
         let deadline = reqs[0].deadline;
         let past = || Instant::now() >= deadline;
         let (api, image) = match &self.engine {
@@ -315,10 +320,26 @@ impl HelperMountReader {
         if let Err(error) = api.recover_library_scans().wait_with_cancel(past) {
             tracing::debug!("library-scan: earlier helper cleanup still pending: {error}");
         }
-        let id = api
-            .run_library_scan(helper_identity(image), run)
-            .wait()
-            .map_err(|_| "launch")?;
+        let mut active = reqs.to_vec();
+        let mut missing = Vec::new();
+        // The engine names one absent source per refused create, so each retry drops one.
+        let id = loop {
+            match api
+                .run_library_scan(helper_identity(image.clone()), run)
+                .wait()
+                .map_err(|_| "launch")?
+            {
+                LibraryScanStart::Started(id) => break id,
+                LibraryScanStart::SourceMissing(pos) if pos < active.len() => {
+                    missing.push(active.remove(pos).mount_index);
+                    if active.is_empty() {
+                        return Ok((HelperReply::default(), missing));
+                    }
+                    run = plan(&active, Instant::now())?;
+                }
+                LibraryScanStart::SourceMissing(_) => return Err("launch"),
+            }
+        };
         let _teardown = Teardown {
             api,
             id: id.clone(),
@@ -334,7 +355,8 @@ impl HelperMountReader {
         if result.stdout.len() > crate::runtime::MAX_LIBRARY_SCAN_STDOUT {
             return Err("output over the cap");
         }
-        serde_json::from_str(&result.stdout).map_err(|_| "unparsable reply")
+        let reply = serde_json::from_str(&result.stdout).map_err(|_| "unparsable reply")?;
+        Ok((reply, missing))
     }
 }
 

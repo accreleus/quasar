@@ -3,6 +3,7 @@
 //! removal on every way out of a scan, and boot retirement after a crash.
 
 use super::*;
+use crate::runtime::LibraryScanStart;
 use crate::session::library_scan::helper::{helper_identity, plan, tests::read_request, Teardown};
 use crate::session::library_scan::{HelperMountReader, MountReadError, MountReader};
 use std::time::Instant;
@@ -17,6 +18,13 @@ fn reply_logs(engine: &Engine, stdout: Vec<u8>, exit: i64) {
     let mut s = engine.state.lock().unwrap();
     s.logs = vec![(1, stdout), (2, b"/srv/games: secret path".to_vec())];
     s.exit = Some(exit);
+}
+
+fn started(start: LibraryScanStart) -> OwnedHelperId {
+    let LibraryScanStart::Started(id) = start else {
+        panic!("not started: {start:?}")
+    };
+    id
 }
 
 fn reader(engine: &Engine) -> HelperMountReader {
@@ -57,6 +65,7 @@ fn the_realized_create_body_is_only_the_referenced_sources_read_only_as_the_home
     let id = client
         .run_library_scan(helper_identity(IMAGE.into()), run)
         .wait()
+        .map(started)
         .unwrap();
     let body = engine.state.lock().unwrap().body.clone().unwrap();
     let host = &body["HostConfig"];
@@ -244,6 +253,7 @@ fn a_panic_while_the_helper_runs_still_stops_and_removes_it() {
     let id = client
         .run_library_scan(helper_identity(IMAGE.into()), run)
         .wait()
+        .map(started)
         .unwrap();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _teardown = Teardown { api: &client, id };
@@ -269,6 +279,7 @@ fn boot_retirement_removes_a_helper_left_running_by_a_crashed_agent() {
     client
         .run_library_scan(helper_identity(IMAGE.into()), run)
         .wait()
+        .map(started)
         .unwrap();
     drop(client);
     let restarted = engine.client();
@@ -346,10 +357,79 @@ fn a_failed_helper_leaves_the_scan_ok_and_incomplete() {
             _ => engine.state.lock().unwrap().keep_running = true,
         }
         let dir = tempfile::tempdir().unwrap();
-        let (ok, incomplete, appids) =
+        let (ok, incomplete, appids, _) =
             crate::session::library_scan::tests::reporter_shape_scan(dir.path(), &reader(&engine));
         assert!(ok && incomplete, "{case}");
         assert!(appids.is_empty(), "{case}");
         assert!(engine.state.lock().unwrap().body.is_none(), "{case}");
+    }
+}
+
+const MISSING: &str = "invalid mount config for type \"bind\": bind source path does not exist: ";
+
+fn source(root: &std::path::Path, name: &str) -> String {
+    root.join(name).to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_missing_mount_source_is_dropped_and_the_rest_read_complete() {
+    let engine = Engine::new();
+    let dir = tempfile::tempdir().unwrap();
+    engine.state.lock().unwrap().missing_sources = vec![source(dir.path(), "overlay-steamapps")];
+    let reply = json!({"mounts":[{"index":1,"entries":[{"external_id":"200","name":"Disk Two",
+        "install_dir":"d","size_on_disk":1,"state_flags":4}],"unreadable_folders":0,
+        "unreadable":false}]});
+    reply_logs(&engine, serde_json::to_vec(&reply).unwrap(), 0);
+    let (ok, incomplete, appids, source_missing) =
+        crate::session::library_scan::tests::reporter_shape_scan(dir.path(), &reader(&engine));
+    assert!(ok && !incomplete);
+    assert_eq!(appids, vec!["200".to_owned()]);
+    assert_eq!(source_missing, 1);
+    assert_eq!(engine.requests("POST /containers/create"), 2, "one retry");
+    let created = only_intent(&engine).library_scan.unwrap();
+    assert_eq!(created.binds.len(), 1);
+    assert_eq!(created.binds[0].target, "/scan/1");
+    assert!(!created.command.last().unwrap().contains("\"index\":0"));
+    assert!(engine.state.lock().unwrap().body.is_none());
+}
+
+#[test]
+fn every_mount_source_missing_reads_nothing_and_stays_complete() {
+    let engine = Engine::new();
+    let dir = tempfile::tempdir().unwrap();
+    engine.state.lock().unwrap().missing_sources = vec![
+        source(dir.path(), "overlay-steamapps"),
+        source(dir.path(), "disk2"),
+    ];
+    let (ok, incomplete, appids, source_missing) =
+        crate::session::library_scan::tests::reporter_shape_scan(dir.path(), &reader(&engine));
+    assert!(ok && !incomplete);
+    assert!(appids.is_empty());
+    assert_eq!(source_missing, 2);
+    assert_eq!(engine.requests("POST /containers/create"), 2);
+    assert_eq!(engine.requests(&format!("POST /containers/{ID}/start")), 0);
+    assert!(engine.state.lock().unwrap().body.is_none());
+}
+
+#[test]
+fn another_create_refusal_is_still_a_failed_helper() {
+    for (status, path) in [(500, "overlay-steamapps"), (400, "elsewhere"), (400, "")] {
+        let engine = Engine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let message = if path.is_empty() {
+            "invalid bind source".to_owned()
+        } else {
+            format!("{MISSING}{}", source(dir.path(), path))
+        };
+        engine.state.lock().unwrap().create_error = Some((status, message));
+        let (ok, incomplete, appids, source_missing) =
+            crate::session::library_scan::tests::reporter_shape_scan(dir.path(), &reader(&engine));
+        assert!(ok && incomplete, "{status} {path}");
+        assert!(appids.is_empty() && source_missing == 0, "{status} {path}");
+        assert_eq!(
+            engine.requests("POST /containers/create"),
+            1,
+            "{status} {path}"
+        );
     }
 }

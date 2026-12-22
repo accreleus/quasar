@@ -8,8 +8,9 @@ use crate::{
     container_ownership,
     runtime::{
         AudioRun, DiagnosticHelper, DiagnosticRequirements, DiagnosticRun, ErrorKind, GpuProbeRun,
-        HelperIntent, HelperJournal, HelperResult, LibraryScanRun, NvidiaDriverAccess,
-        NvidiaDriverMount, NvidiaGpuRun, OwnedHelperId, RuntimeConfig, RuntimeError,
+        HelperIntent, HelperJournal, HelperResult, LibraryScanRun, LibraryScanStart,
+        NvidiaDriverAccess, NvidiaDriverMount, NvidiaGpuRun, OwnedHelperId, RuntimeConfig,
+        RuntimeError,
     },
 };
 use bollard::{
@@ -1106,6 +1107,7 @@ async fn create_or_adopt_inner(
     gpu_probe: Option<GpuProbeRun>,
     audio: Option<AudioRun>,
     library_scan: Option<LibraryScanRun>,
+    source_missing: &mut Option<usize>,
 ) -> Result<(Engine, HelperJournal, HelperIntent), RuntimeError> {
     if !valid_helper(&helper)
         || run.as_ref().is_some_and(|r| !valid_run(r))
@@ -1447,6 +1449,10 @@ async fn create_or_adopt_inner(
                 cleanup_audio_dir(&intent)?;
             }
             journal.discard_definitive()?;
+            *source_missing = intent
+                .library_scan
+                .as_ref()
+                .and_then(|r| missing_bind_source(&error, r));
             return Err(super::classify(error));
         }
         Err(_) => return Err(ErrorKind::UnknownOutcome.into()),
@@ -1466,7 +1472,7 @@ pub(crate) async fn run(
     helper: DiagnosticHelper,
     run: DiagnosticRun,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, Some(run), None, None, None).await
+    run_inner(config, helper, Some(run), None, None, None, &mut None).await
 }
 
 async fn run_inner(
@@ -1476,9 +1482,18 @@ async fn run_inner(
     gpu_probe: Option<GpuProbeRun>,
     audio: Option<AudioRun>,
     library_scan: Option<LibraryScanRun>,
+    source_missing: &mut Option<usize>,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    let (docker, journal, mut intent) =
-        create_or_adopt_inner(config, helper, run, gpu_probe, audio, library_scan).await?;
+    let (docker, journal, mut intent) = create_or_adopt_inner(
+        config,
+        helper,
+        run,
+        gpu_probe,
+        audio,
+        library_scan,
+        source_missing,
+    )
+    .await?;
     if intent.phase == HelperPhase::Completed {
         return owned(&intent);
     }
@@ -1558,7 +1573,7 @@ pub(crate) async fn run_gpu_probe(
     helper: DiagnosticHelper,
     run: GpuProbeRun,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, None, Some(run), None, None).await
+    run_inner(config, helper, None, Some(run), None, None, &mut None).await
 }
 
 pub(crate) async fn run_audio(
@@ -1566,15 +1581,40 @@ pub(crate) async fn run_audio(
     helper: DiagnosticHelper,
     run: AudioRun,
 ) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, None, None, Some(run), None).await
+    run_inner(config, helper, None, None, Some(run), None, &mut None).await
 }
 
 pub(crate) async fn run_library_scan(
     config: &RuntimeConfig,
     helper: DiagnosticHelper,
     run: LibraryScanRun,
-) -> Result<OwnedHelperId, RuntimeError> {
-    run_inner(config, helper, None, None, None, Some(run)).await
+) -> Result<LibraryScanStart, RuntimeError> {
+    let mut missing = None;
+    match run_inner(config, helper, None, None, None, Some(run), &mut missing).await {
+        Ok(id) => Ok(LibraryScanStart::Started(id)),
+        Err(error) => missing.map(LibraryScanStart::SourceMissing).ok_or(error),
+    }
+}
+
+/// The bind whose source Docker's create refused as absent: status 400 with exactly
+/// moby's `errBindSourceDoesNotExist` text (measured on Engine 29.8). Anything else is
+/// no match, so an unrecognised refusal stays a launch failure.
+fn missing_bind_source(error: &Error, run: &LibraryScanRun) -> Option<usize> {
+    let Error::DockerResponseServerError {
+        status_code: 400,
+        message,
+    } = error
+    else {
+        return None;
+    };
+    run.binds.iter().position(|bind| {
+        bind.source.to_str().is_some_and(|source| {
+            *message
+                == format!(
+                    "invalid mount config for type \"bind\": bind source path does not exist: {source}"
+                )
+        })
+    })
 }
 
 fn append_raw_bounded(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {

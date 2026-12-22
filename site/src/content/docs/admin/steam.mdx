@@ -42,6 +42,10 @@ What to do: add the mount, add the path to `QUASAR_APP_MOUNT_ALLOW`, then scan.
 The scan reads the disk read-only, as the user whose library it is, and only
 for users who can use the launcher app.
 
+If a declared mount's host path doesn't exist (a typo, or a disk that was
+removed), the scan skips that mount and its games are removed from the library.
+The other mounts are still read.
+
 ## Turning it on
 
 1. Enable Steam library discovery under **Admin ▸ Settings**.

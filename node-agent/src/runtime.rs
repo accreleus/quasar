@@ -20,7 +20,7 @@ pub use application::{
 pub use builds::BuildRequest;
 pub use helpers::{
     AudioRun, DiagnosticDevices, DiagnosticHelper, DiagnosticNetwork, DiagnosticRequirements,
-    DiagnosticRun, DiagnosticSecurity, GpuProbeRun, HelperResult, LibraryScanRun,
+    DiagnosticRun, DiagnosticSecurity, GpuProbeRun, HelperResult, LibraryScanRun, LibraryScanStart,
     NvidiaDriverAccess, NvidiaDriverMount, OwnedHelperId, ReadOnlyHostBind,
 };
 pub(crate) use helpers::{HelperIntent, HelperJournal, NvidiaGpuRun};
@@ -472,12 +472,13 @@ impl RuntimeClient {
 
     /// Create and start one owned library-scan helper (amendment 115). Refused before any
     /// engine request for uid 0, more than eight binds, or a bind outside `/scan/<n>`.
-    /// Observe, stop and clean it up with the diagnostic operations.
+    /// Observe, stop and clean it up with the diagnostic operations. A bind source the
+    /// engine reports absent is [`LibraryScanStart::SourceMissing`], not an error.
     pub fn run_library_scan(
         &self,
         helper: DiagnosticHelper,
         run: LibraryScanRun,
-    ) -> Operation<OwnedHelperId> {
+    ) -> Operation<LibraryScanStart> {
         let config = self.config().clone();
         self.submit_owned(
             async move { docker::helpers::run_library_scan(&config, helper, run).await },

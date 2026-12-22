@@ -201,6 +201,9 @@ pub enum MountReadError {
     Unreadable,
     /// Isolated helper failed (launch, exit, timeout, output cap or parse); sets `incomplete`.
     HelperFailed(&'static str),
+    /// The mount's source does not exist on the host: a setup state, so its games are
+    /// withdrawn and `incomplete` is not set (design item 77).
+    SourceMissing,
 }
 
 /// Isolated reader seam for vetted scan mounts (amendment 115).
@@ -378,6 +381,7 @@ struct SkipCounts {
     vdf_unusable: usize,
     helper_failed: usize,
     mount_reader_absent: usize,
+    mount_source_missing: usize,
 }
 
 impl SkipCounts {
@@ -395,6 +399,7 @@ impl SkipCounts {
             + self.vdf_unusable
             + self.helper_failed
             + self.mount_reader_absent
+            + self.mount_source_missing
     }
 }
 
@@ -463,6 +468,7 @@ fn log_skip_counts(scan_id: &str, counts: &SkipCounts) {
         vdf_unusable = counts.vdf_unusable,
         helper_failed = counts.helper_failed,
         mount_reader_absent = counts.mount_reader_absent,
+        mount_source_missing = counts.mount_source_missing,
         "library-scan: skipped {} library folder(s)",
         counts.total()
     );
@@ -2125,6 +2131,9 @@ fn extend_with_library_folders(
             }
             Err(MountReadError::HelperFailed(_)) => {
                 counts.helper_failed += 1;
+            }
+            Err(MountReadError::SourceMissing) => {
+                counts.mount_source_missing += req.relative_paths.len();
             }
         }
     }
@@ -4404,7 +4413,7 @@ pub(crate) mod tests {
     pub(crate) fn reporter_shape_scan(
         root: &Path,
         reader: &dyn MountReader,
-    ) -> (bool, bool, Vec<String>) {
+    ) -> (bool, bool, Vec<String>, usize) {
         let homes = root.join("homes");
         let user_home = homes.join("u1");
         let overlay = root.join("overlay-steamapps");
@@ -4442,8 +4451,9 @@ pub(crate) mod tests {
                 true,
                 outcome.incomplete,
                 outcome.entries.into_iter().map(|e| e.external_id).collect(),
+                outcome.counts.mount_source_missing,
             ),
-            Err(_) => (false, false, Vec::new()),
+            Err(_) => (false, false, Vec::new(), 0),
         }
     }
 
@@ -4451,7 +4461,7 @@ pub(crate) mod tests {
     fn reporter_shape_sends_both_mounts_to_one_read() {
         let dir = tempfile::tempdir().unwrap();
         let reader = RecordingMountReader::returning_ok(vec![]);
-        let (ok, incomplete, _) = reporter_shape_scan(dir.path(), &reader);
+        let (ok, incomplete, _, _) = reporter_shape_scan(dir.path(), &reader);
         assert!(ok && !incomplete);
         let calls = reader.calls();
         assert_eq!(
@@ -4491,7 +4501,7 @@ pub(crate) mod tests {
             image,
         );
         let started = Instant::now();
-        let (ok, incomplete, mut appids) = reporter_shape_scan(root.path(), &reader);
+        let (ok, incomplete, mut appids, _) = reporter_shape_scan(root.path(), &reader);
         eprintln!("real helper scan took {:?}", started.elapsed());
         appids.sort();
         assert!(ok && !incomplete, "incomplete={incomplete}");

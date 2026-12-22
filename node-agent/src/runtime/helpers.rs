@@ -170,6 +170,15 @@ pub struct LibraryScanRun {
     pub gid: u32,
 }
 
+/// What a library-scan create came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryScanStart {
+    Started(OwnedHelperId),
+    /// The engine refused the create because the source of `binds[n]` does not exist on
+    /// the host. Nothing was created and nothing is journaled.
+    SourceMissing(usize),
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
 pub(crate) enum HelperProfile {
     #[default]
