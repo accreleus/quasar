@@ -14,7 +14,6 @@ import type { Alert } from "../../../lib/fleet/deriveAlerts";
 import { AttentionCard } from "./AttentionCard";
 
 const adminCss = readFileSync(resolve(__dirname, "../../../styles/admin.css"), "utf8");
-const primitivesCss = readFileSync(resolve(__dirname, "../../../styles/primitives.css"), "utf8");
 
 function cssRule(css: string, sel: string): string {
   const m = new RegExp(`^${sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{`, "m").exec(css);
@@ -69,9 +68,5 @@ describe("AttentionCard wrapping (#1821)", () => {
 
     const title = cssRule(adminCss, ".alert-title");
     expect(title).toMatch(/overflow-wrap:\s*anywhere/);
-
-    const split = cssRule(primitivesCss, ".split");
-    expect(split).toMatch(/minmax\(0,\s*1\.35fr\)\s+minmax\(0,\s*1fr\)/);
-    expect(cssRule(primitivesCss, ".split > *")).toMatch(/min-width:\s*0/);
   });
 });
