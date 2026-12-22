@@ -2,8 +2,9 @@
    SessionLoader — the launch scene and the stream handoff.
    Source: design_handoff_v3/screens/loading-v3.html +
    loading-to-stream-v3.html (§D of the handoff spec). Geometry,
-   keyframes and timings are the mock's; only the class names are
-   scoped (`sl-`) and the colours re-pointed onto the v3 tokens.
+   keyframes and timings are the mock's, except the aperture flash
+   (DESIGN.md override 19); class names are scoped (`sl-`) and the
+   colours re-pointed onto the v3 tokens.
    ============================================================ */
 
 .sl-root {

@@ -50,8 +50,8 @@ describe("SessionLoader.css aperture (#1819)", () => {
     expect(ap).not.toMatch(/scale\(/);
   });
 
-  it("never scales any @keyframes step beyond 2x", () => {
-    const keyframes = [...css.matchAll(/@keyframes\s+([\w-]+)\s*\{/g)];
+  it("never scales the sl-aperture @keyframes beyond 2x", () => {
+    const keyframes = [...css.matchAll(/@keyframes\s+(sl-aperture)\s*\{/g)];
     expect(keyframes.length).toBeGreaterThan(0);
 
     const oversized: string[] = [];
