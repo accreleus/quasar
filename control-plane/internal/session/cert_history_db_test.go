@@ -1,14 +1,19 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/profile"
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
 )
 
 // AS10-11 — DB integration: the profile-certification history store + the
@@ -817,4 +822,156 @@ func TestFailExpires(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestEvaluateClientHealthPresentationHostShortGuard (#1828) — a sustained
+// presentation_degrading run still flips health_state/reason for the banner,
+// but skips the user_device_profile_history write (and logs one Info line) when
+// any agent fps/source_fps sample in the last clientDegradeSustainFor is below
+// 0.9 × launched fps. Healthy samples in that window still record the fail, and
+// decode-side fails are untouched.
+func TestEvaluateClientHealthPresentationHostShortGuard(t *testing.T) {
+	t.Run("short agent samples suppress history write but keep state flip", func(t *testing.T) {
+		pool := testDB(t)
+		store := NewStore(pool)
+		var logBuf bytes.Buffer
+		log := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		coord := newTestCoordinator(t, store, newFakeDispatcher(true), log)
+		s := seed(t, pool, 4)
+		ctx := context.Background()
+
+		sess := runningProfileSession(t, store, pool, s, "1080p60")
+		nowMs := time.Now().UnixMilli()
+		for i, srcFPS := range []float64{60, 4, 59} {
+			raw, _ := json.Marshal(map[string]float64{"fps": 60, "source_fps": srcFPS})
+			if err := store.Telemetry().Append(ctx, sess.ID, telemetry.SourceAgent, telemetry.SampleInput{
+				TsUnixMs: nowMs - int64((3-i)*5000),
+				Metrics:  raw,
+			}); err != nil {
+				t.Fatalf("append agent sample: %v", err)
+			}
+		}
+
+		seedClientRun(t, coord, sess.ID, clientHealthRun{
+			class: ClientHealthPresentation,
+			since: time.Now().Add(-clientDegradeSustainFor - time.Second),
+		})
+		coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{
+			Class:     ClientHealthPresentation,
+			Reason:    "present judder",
+			DeviceKey: "dev-1",
+		})
+
+		// State flip and reason stay untouched for the banner.
+		got, err := store.Get(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("get session: %v", err)
+		}
+		if got.HealthState != HealthClientPresentationDegrading {
+			t.Fatalf("health_state = %q, want %q", got.HealthState, HealthClientPresentationDegrading)
+		}
+		if deref(got.HealthReason) != "present judder" {
+			t.Fatalf("health_reason = %q, want %q", deref(got.HealthReason), "present judder")
+		}
+
+		// History write must be suppressed.
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_device_profile_history`).Scan(&n); err != nil {
+			t.Fatalf("count history: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("short host window wrote %d user_device_profile_history row(s), want 0", n)
+		}
+
+		// Exactly one Info log line carrying session_id, device_key, lowest_fps, launched_fps.
+		var matched []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("decode log line %q: %v", line, err)
+			}
+			if rec["level"] == "INFO" && strings.Contains(rec["msg"].(string), "suppressing presentation fail") {
+				matched = append(matched, rec)
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("got %d suppression Info log line(s), want 1; logs:\n%s", len(matched), logBuf.String())
+		}
+		rec := matched[0]
+		if rec["session_id"] != sess.ID || rec["device_key"] != "dev-1" ||
+			rec["lowest_fps"] != float64(4) || rec["launched_fps"] != float64(60) {
+			t.Fatalf("suppression log fields = %v", rec)
+		}
+	})
+
+	t.Run("healthy agent samples in window record the fail", func(t *testing.T) {
+		pool := testDB(t)
+		store, coord, _ := newCoord(t, pool)
+		s := seed(t, pool, 4)
+		ctx := context.Background()
+
+		sess := runningProfileSession(t, store, pool, s, "1080p60")
+		nowMs := time.Now().UnixMilli()
+		// A stale short sample outside the 20 s sustain window must not suppress.
+		if err := store.Telemetry().Append(ctx, sess.ID, telemetry.SourceAgent, telemetry.SampleInput{
+			TsUnixMs: nowMs - int64((clientDegradeSustainFor + 10*time.Second).Milliseconds()),
+			Metrics:  json.RawMessage(`{"fps":4,"source_fps":4}`),
+		}); err != nil {
+			t.Fatalf("append stale sample: %v", err)
+		}
+		for i := 0; i < 4; i++ {
+			if err := store.Telemetry().Append(ctx, sess.ID, telemetry.SourceAgent, telemetry.SampleInput{
+				TsUnixMs: nowMs - int64((4-i)*4000),
+				Metrics:  json.RawMessage(`{"fps":60,"source_fps":59.5}`),
+			}); err != nil {
+				t.Fatalf("append healthy sample: %v", err)
+			}
+		}
+
+		seedClientRun(t, coord, sess.ID, clientHealthRun{
+			class: ClientHealthPresentation,
+			since: time.Now().Add(-clientDegradeSustainFor - time.Second),
+		})
+		coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{
+			Class:     ClientHealthPresentation,
+			DeviceKey: "dev-1",
+		})
+
+		fails := mustProfileFailures(t, store, s.userID, "dev-1")
+		if !fails["1080p60"] {
+			t.Fatalf("healthy host window must record presentation fail on 1080p60, got %v", fails)
+		}
+	})
+
+	t.Run("decode fail is untouched when host is short", func(t *testing.T) {
+		pool := testDB(t)
+		store, coord, _ := newCoord(t, pool)
+		s := seed(t, pool, 4)
+		ctx := context.Background()
+
+		sess := runningProfileSession(t, store, pool, s, "1080p60")
+		if err := store.Telemetry().Append(ctx, sess.ID, telemetry.SourceAgent, telemetry.SampleInput{
+			TsUnixMs: time.Now().Add(-5 * time.Second).UnixMilli(),
+			Metrics:  json.RawMessage(`{"fps":4,"source_fps":4}`),
+		}); err != nil {
+			t.Fatalf("append short sample: %v", err)
+		}
+
+		seedClientRun(t, coord, sess.ID, clientHealthRun{
+			class: ClientHealthDecode,
+			since: time.Now().Add(-clientDegradeSustainFor - time.Second),
+		})
+		coord.EvaluateClientHealth(ctx, sess.ID, ClientHealthSample{
+			Class:     ClientHealthDecode,
+			DeviceKey: "dev-1",
+		})
+
+		fails := mustProfileFailures(t, store, s.userID, "dev-1")
+		if !fails["1080p60-h264"] {
+			t.Fatalf("decode fail must not be suppressed by host-short guard, got %v", fails)
+		}
+	})
 }

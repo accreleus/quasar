@@ -1,6 +1,12 @@
 package session
 
-import "time"
+import (
+	"encoding/json"
+	"math"
+	"time"
+
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
+)
 
 // Control-plane consumption of the browser-classified client health (#207). The
 // browser is the single classifier (web/src/lib/clientHealth.ts); the server maps
@@ -147,4 +153,68 @@ func evaluateClientHealthSample(current HealthState, run *clientHealthRun, class
 		d.RecordFail = class
 	}
 	return d
+}
+
+// hostShortFPSFloor is the fraction of launched fps (0.9) that every agent
+// source_fps and fps sample in the sustained degradation window must meet
+// before a presentation_degrading fail is attributed to the client (#1828).
+// Kept as an integer ratio so 0.9 × launchedFPS avoids binary64 rounding error
+// on standard refresh rates (e.g. 144 × 9 / 10 == 129.6 exact).
+const (
+	hostShortFPSFloorNum = 9
+	hostShortFPSFloorDen = 10
+)
+
+type hostShortAgentMetrics struct {
+	FPS       *float64 `json:"fps"`
+	SourceFPS *float64 `json:"source_fps"`
+}
+
+// hostShortSuppressesPresentationFail decides, purely from the agent samples
+// in the sustained degradation window and the session's launched fps, whether
+// a presentation_degrading cert fail must be suppressed because the host was
+// itself short of frames (#1828).
+//
+// Any agent sample whose source_fps (0 = not measured, ignored) or fps is below 0.9 × launchedFPS
+// suppresses the write and returns the lowest fps observed across the window.
+// Unknown/zero launchedFPS or a window with no usable agent samples does not
+// suppress (record as today).
+func hostShortSuppressesPresentationFail(samples []telemetry.Sample, launchedFPS int32) (suppress bool, lowestFPS float64) {
+	if launchedFPS <= 0 || len(samples) == 0 {
+		return false, 0
+	}
+	threshold := float64(launchedFPS) * hostShortFPSFloorNum / hostShortFPSFloorDen
+	hasValue := false
+	for _, s := range samples {
+		if s.Source != "" && s.Source != telemetry.SourceAgent {
+			continue
+		}
+		if len(s.Metrics) == 0 {
+			continue
+		}
+		var m hostShortAgentMetrics
+		if err := json.Unmarshal(s.Metrics, &m); err != nil {
+			continue
+		}
+		// source_fps 0 means "not measured": the agent sends 0 when its compositor
+		// has no app-commit counter (stage-metrics-no-surface-commits). A real
+		// stall still shows as a low encoder fps. (On a host WITH the counter, a
+		// fully frozen app also reads 0 here; the encoder fps then decides.)
+		if m.SourceFPS != nil && *m.SourceFPS == 0 {
+			m.SourceFPS = nil
+		}
+		for _, p := range []*float64{m.SourceFPS, m.FPS} {
+			if p == nil || math.IsNaN(*p) {
+				continue
+			}
+			if !hasValue || *p < lowestFPS {
+				lowestFPS = *p
+				hasValue = true
+			}
+		}
+	}
+	if !hasValue {
+		return false, 0
+	}
+	return lowestFPS < threshold, lowestFPS
 }
