@@ -719,7 +719,10 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         )
     });
     // A NACK naming 10 packets (a burst loss) at 8000 kbps, from a busy pacer: frames of over
-    // two ticks, and a 2.5x frame before each burst still queued when it comes.
+    // two ticks, and a 2.5x frame before each burst still queued when it comes. Pins
+    // `max-queue-ms=30` so the ~27 ms backlog stays below the leak ceiling across the 16.67 ms
+    // frame interval and exercises the non-leaking RTX/media split (the 10 ms default drains
+    // before the next 60 fps frame and leaks the burst past 1.25x).
     let big =
         |(i, (at, bytes)): (usize, Frame)| (at, if i % 30 == 14 { bytes * 5 / 2 } else { bytes });
     arms.push(Arm {
@@ -730,6 +733,7 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             max_run: 3,
             media_start_ms: 1.5 * TICK_MS,
         }),
+        pacer: Some("max-queue-ms=30"),
         ..Arm::paced(
             "loss-burst-8000".into(),
             KBPS,
@@ -744,7 +748,8 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
     // The same at 3000 kbps, where a tick's budget is two packets: a per-tick allowance
     // with whole-packet overshoot gives each tick to repairs while media waits. Three frames
     // over the pacing rate build a backlog; a one-packet frame and five repairs then keep the
-    // queue under the 30 ms leak.
+    // queue under the 30 ms leak (pinned explicitly so the ~22 ms backlog does not leak under
+    // the 10 ms default).
     let payload = payloader_mtu(crate::session::DEFAULT_RTP_MTU) as usize - 12;
     arms.push(Arm {
         held: false,
@@ -755,6 +760,7 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             max_run: 4,
             media_start_ms: 2.0 * TICK_MS,
         }),
+        pacer: Some("max-queue-ms=30"),
         ..Arm::paced(
             "contention-3000".into(),
             3000,
@@ -1393,8 +1399,9 @@ fn upstream_preset_reproduces_unpatched_element() {
 
 /// #1755 "estimate cut under loss": stream at 8000 kbps, then GCC cuts the estimate to 3500 kbps
 /// for 2 s with ~2 % drops (1 RTX every 3 frames) and ~1/s keyframes of 8 average frames.
-/// Compares default, `upstream`, `max-queue-ms=10`, and `max-carry-ticks=4`; asserts
-/// `max-queue-ms=10` keeps p95 frame span <= 12 ms where the default does not.
+/// Compares default (`max-queue-ms=10`), `upstream`, `max-queue-ms=30` (0.6.7), and
+/// `max-carry-ticks=4`; asserts the default keeps p95 frame span <= 12 ms where
+/// `max-queue-ms=30` does not.
 #[test]
 fn estimate_cut_under_loss_compares_pacer_presets() {
     if !live_webrtc_available() {
@@ -1418,7 +1425,7 @@ fn estimate_cut_under_loss_compares_pacer_presets() {
     let presets: [(&str, Option<&'static str>); 4] = [
         ("default", None),
         ("upstream", Some("upstream")),
-        ("max-queue-ms=10", Some("max-queue-ms=10")),
+        ("max-queue-ms=30", Some("max-queue-ms=30")),
         ("max-carry-ticks=4", Some("max-carry-ticks=4")),
     ];
     let arms: Vec<Arm> = presets
@@ -1470,18 +1477,18 @@ fn estimate_cut_under_loss_compares_pacer_presets() {
     });
 
     let default_span_p95 = results.iter().find(|(l, _, _)| *l == "default").unwrap().2;
-    let mq10_span_p95 = results
+    let mq30_span_p95 = results
         .iter()
-        .find(|(l, _, _)| *l == "max-queue-ms=10")
+        .find(|(l, _, _)| *l == "max-queue-ms=30")
         .unwrap()
         .2;
     assert!(
-        mq10_span_p95 <= 12.0,
-        "max-queue-ms=10 should keep cut-window p95 frame span <= 12.0 ms, got {mq10_span_p95:.2} ms"
+        default_span_p95 <= 12.0,
+        "default (max-queue-ms=10) should keep cut-window p95 frame span <= 12.0 ms, got {default_span_p95:.2} ms"
     );
     assert!(
-        default_span_p95 > 12.0,
-        "default (max-queue-ms=30) should exceed 12.0 ms p95 frame span under cut, got {default_span_p95:.2} ms"
+        mq30_span_p95 > 12.0,
+        "max-queue-ms=30 (0.6.7) should exceed 12.0 ms p95 frame span under cut, got {mq30_span_p95:.2} ms"
     );
 }
 
