@@ -7,7 +7,7 @@ import * as adminApi from "../../../api/admin";
 import { PartialLoadError } from "../../../api/paginate";
 import type { AdminHome, AdminHomesResponse, AdminUser, AdminUsersResponse } from "../../../api/types";
 import { useToast } from "../../../components/Toast";
-import { useResource } from "../../../lib/resource/react";
+import { PartialData, useResource } from "../../../lib/resource/react";
 import { friendlyError } from "./format";
 
 interface UsersData {
@@ -98,7 +98,7 @@ export function useUsersPage(): UsersPageState {
       }
 
       const data = { users: items, storageByUser };
-      if (partialUsersError !== null) throw new PartialLoadError(data, partialUsersError);
+      if (partialUsersError !== null) throw new PartialData(data, partialUsersError);
       return data;
     },
   });

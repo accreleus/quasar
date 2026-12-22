@@ -17,7 +17,6 @@
 import { useMemo, useState } from "react";
 import * as adminApi from "../../../api/admin";
 import { ApiError } from "../../../api/client";
-import { rethrowPartial } from "../../../api/paginate";
 import type { AdminHome, AdminHomeClaim, AdminHomeClaimsResponse, AdminHomesResponse, StorageProvider } from "../../../api/types";
 import { useAuth } from "../../../auth/context";
 import { ActionsMenu, type ActionsMenuItem } from "../../../components/ActionsMenu";
@@ -32,7 +31,7 @@ import { useToast } from "../../../components/Toast";
 import { bytes, bytesFromMb } from "../../../lib/format/bytes";
 import { useFleetContext } from "../../../lib/fleet/FleetContext";
 import { relativeTime } from "../../../lib/format/relativeTime";
-import { useResource } from "../../../lib/resource/react";
+import { rethrowPartialData, useResource } from "../../../lib/resource/react";
 import { useSectionHead } from "../../../components/shell/sectionHead";
 import { runNowErrorMessage } from "./jobsFormat";
 import {
@@ -80,7 +79,7 @@ export function StorageTab() {
       } catch (e: unknown) {
         // P5-05 not yet merged on an older control plane — show empty, not an error.
         if (e instanceof ApiError && e.status === 404) return [];
-        rethrowPartial<AdminHomesResponse, AdminHome[]>(e, (r) => r.items);
+        rethrowPartialData<AdminHomesResponse, AdminHome[]>(e, (r) => r.items);
       }
     },
   });

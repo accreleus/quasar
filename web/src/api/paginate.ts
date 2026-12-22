@@ -6,8 +6,9 @@ export const MAX_CURSOR_PAGES = 200;
 
 /**
  * Thrown when page 2 or later of a cursor-paginated read fails: carries the
- * already-loaded value alongside the underlying error so callers (such as
- * `useResource`) can surface the error without blanking loaded rows.
+ * already-loaded value alongside the underlying error. `useResource` treats a
+ * raw `PartialLoadError` as a plain load error unless the fetch explicitly
+ * opts in via `PartialData` / `rethrowPartialData` in `lib/resource/`.
  */
 export class PartialLoadError<T = unknown> extends Error {
   readonly data: T;
@@ -18,12 +19,6 @@ export class PartialLoadError<T = unknown> extends Error {
     this.data = data;
     this.cause = cause;
   }
-}
-
-/** Map the payload of a `PartialLoadError` and rethrow; any other error is
- *  rethrown untouched. */
-export function rethrowPartial<T, U>(err: unknown, map: (data: T) => U): never {
-  throw err instanceof PartialLoadError ? new PartialLoadError(map(err.data as T), err.cause) : err;
 }
 
 export interface CursorPage<T> {
@@ -84,9 +79,8 @@ export async function collectCursorEnvelope<T extends { id: string }>(
   try {
     return { items: await collectCursorPages(fetchPage, label), next_cursor: null };
   } catch (err) {
-    rethrowPartial<T[], { items: T[]; next_cursor: null }>(err, (items) => ({
-      items,
-      next_cursor: null,
-    }));
+    throw err instanceof PartialLoadError
+      ? new PartialLoadError({ items: err.data as T[], next_cursor: null }, err.cause)
+      : err;
   }
 }

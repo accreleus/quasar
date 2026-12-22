@@ -18,9 +18,8 @@
 
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import * as libraryApi from "../../api/library";
-import { rethrowPartial } from "../../api/paginate";
 import type { App, AppsResponse, PlayHistoryItem } from "../../api/types";
-import { useResource } from "../../lib/resource/react";
+import { rethrowPartialData, useResource } from "../../lib/resource/react";
 
 export interface LibraryCatalogValue {
   apps: App[];
@@ -46,7 +45,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       try {
         return (await libraryApi.listApps(ctx.token)).items;
       } catch (err) {
-        rethrowPartial<AppsResponse, App[]>(err, (r) => r.items);
+        rethrowPartialData<AppsResponse, App[]>(err, (r) => r.items);
       }
     },
   });

@@ -3,10 +3,9 @@
 
 import { Outlet } from "react-router-dom";
 import * as adminApi from "../../api/admin";
-import { rethrowPartial } from "../../api/paginate";
 import type { AdminApp, AdminAppsResponse, AdminUser, AdminUsersResponse, InstanceSettings } from "../../api/types";
 import { ConsoleShell } from "../../components/shell/ConsoleShell";
-import { useResource } from "../../lib/resource/react";
+import { rethrowPartialData, useResource } from "../../lib/resource/react";
 import { ADMIN_NAV } from "./adminNav";
 import { FleetProvider, useFleetBadges, useFleetContext } from "../../lib/fleet/FleetContext";
 import { SetupResumeBanner } from "../setup/SetupResumeBanner";
@@ -42,7 +41,7 @@ function AdminConsoleShell() {
       try {
         return (await adminApi.listAdminApps(ctx.token)).items;
       } catch (err) {
-        rethrowPartial<AdminAppsResponse, AdminApp[]>(err, (r) => r.items);
+        rethrowPartialData<AdminAppsResponse, AdminApp[]>(err, (r) => r.items);
       }
     },
   });
@@ -53,7 +52,7 @@ function AdminConsoleShell() {
       try {
         return (await adminApi.listUsers(ctx.token)).items;
       } catch (err) {
-        rethrowPartial<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
+        rethrowPartialData<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
       }
     },
   });

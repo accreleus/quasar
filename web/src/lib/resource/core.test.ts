@@ -4,7 +4,7 @@
 // with 45 lines of scaffolding and a prayer about timer interleaving.
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { createResource } from "./core";
+import { createResource, PartialData } from "./core";
 import { ApiError } from "../../api/client";
 import { PartialLoadError } from "../../api/paginate";
 
@@ -539,8 +539,8 @@ describe("lifecycle boundaries (I5, I6)", () => {
   });
 });
 
-describe("partial-page failure (PartialLoadError)", () => {
-  it("keeps page-1 data alongside the error on initial load and recovers on refresh", async () => {
+describe("partial-page failure (PartialData opt-in)", () => {
+  it("keeps marker-wrapped PartialData alongside the error on initial load and recovers on refresh", async () => {
     const { calls, fetch } = controllable<string[]>();
     const r = createResource({ label: "library", initialData: [] as string[], fetch });
     r.setToken("tok");
@@ -549,7 +549,7 @@ describe("partial-page failure (PartialLoadError)", () => {
     expect(r.getState().status).toBe("loading");
 
     const cause = new ApiError(500, "internal", "page 2 failed");
-    calls[0].reject(new PartialLoadError(["a", "b"], cause));
+    calls[0].reject(new PartialData(["a", "b"], cause));
     await flush();
 
     expect(r.getState()).toMatchObject({
@@ -573,7 +573,7 @@ describe("partial-page failure (PartialLoadError)", () => {
     });
   });
 
-  it("preserves prior complete data on refresh PartialLoadError (I3)", async () => {
+  it("preserves prior complete data on refresh PartialData (I3)", async () => {
     const { calls, fetch } = controllable<string[]>();
     const r = createResource({ label: "library", initialData: [] as string[], fetch });
     r.setToken("tok");
@@ -583,7 +583,7 @@ describe("partial-page failure (PartialLoadError)", () => {
 
     void r.refresh();
     const cause = new Error("network reset");
-    calls[1].reject(new PartialLoadError(["a"], cause));
+    calls[1].reject(new PartialData(["a"], cause));
     await flush();
 
     expect(r.getState()).toMatchObject({
@@ -592,5 +592,38 @@ describe("partial-page failure (PartialLoadError)", () => {
       error: cause,
       errorMessage: "could not load library",
     });
+  });
+
+  it("treats a raw API PartialLoadError escaping Promise.all as a plain load error and keeps initialData", async () => {
+    interface Composite {
+      users: string[];
+      meta: string;
+    }
+    const seed: Composite = { users: [], meta: "init" };
+    const cause = new ApiError(500, "internal", "page 2 failed");
+    const pollMs = vi.fn((d: Composite) => (d.users.length > 0 ? 2000 : null));
+    const r = createResource<Composite>({
+      label: "composite",
+      initialData: seed,
+      pollMs,
+      fetch: async () => {
+        const [usersEnv, meta] = await Promise.all([
+          Promise.reject(new PartialLoadError({ items: ["u1"], next_cursor: null }, cause)),
+          Promise.resolve("ok"),
+        ]);
+        return { users: (usersEnv as { items: string[] }).items, meta };
+      },
+    });
+    r.setToken("tok");
+    r.start();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(r.getState()).toMatchObject({
+      status: "error",
+      data: seed,
+      error: cause,
+      errorMessage: "page 2 failed",
+    });
+    expect(pollMs).not.toHaveBeenCalled();
   });
 });

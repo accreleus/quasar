@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { ImageDetail } from "./ImageDetail";
 import { AuthContext } from "../../auth/context";
@@ -385,5 +385,36 @@ describe("ImageDetail", () => {
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent("server error");
     });
+  });
+
+  it("keeps polling images every 4 s without refetching admin apps", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(adminApi.listImages).mockClear().mockResolvedValue({ images: [steam] } as never);
+      vi.mocked(adminApi.listAdminApps).mockClear().mockResolvedValue({
+        items: [app({ id: "a1", name: "Direct ref app", runtime_spec: { image: steam.registry_ref } })],
+        next_cursor: null,
+      } as never);
+      renderDetail();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(adminApi.listImages).toHaveBeenCalledTimes(1);
+      expect(adminApi.listAdminApps).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Direct ref app")).toBeInTheDocument();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+
+      expect(adminApi.listImages).toHaveBeenCalledTimes(3);
+      expect(adminApi.listAdminApps).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

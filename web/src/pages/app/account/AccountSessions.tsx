@@ -13,7 +13,7 @@ import { ResourceStates } from "../../../components/ResourceStates";
 import { Table } from "../../../components/Table";
 import type { TableColumn } from "../../../components/Table";
 import { useToast } from "../../../components/Toast";
-import { useResource } from "../../../lib/resource/react";
+import { PartialData, useResource } from "../../../lib/resource/react";
 import { durationBetween } from "../../../lib/format/duration";
 import { useSectionHead } from "../../../components/shell/sectionHead";
 
@@ -52,7 +52,7 @@ export function AccountSessions() {
         sessions: items.filter((s) => ACTIVE_STATES.has(s.state)),
         appNames: new Map((appsOutcome.items as App[]).map((a) => [a.id, a.name])),
       };
-      if (appsOutcome.error !== null) throw new PartialLoadError(data, appsOutcome.error);
+      if (appsOutcome.error !== null) throw new PartialData(data, appsOutcome.error);
       return data;
     },
     initialData: { sessions: [], appNames: new Map() },
