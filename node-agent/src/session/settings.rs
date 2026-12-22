@@ -738,7 +738,7 @@ impl Default for WebRtcPacer {
         Self {
             pacing_factor: 1.25,
             max_carry_ticks: 1,
-            max_queue_ms: 30,
+            max_queue_ms: 10,
             rtx_lead: true,
         }
     }
@@ -755,7 +755,7 @@ impl WebRtcPacer {
     };
 }
 
-/// Unset or empty -> defaults (`1.25 / 1 / 30 / true`); `upstream` -> 0.6.6 behaviour
+/// Unset or empty -> defaults (`1.25 / 1 / 10 / true`); `upstream` -> 0.6.6 behaviour
 /// (`1.0 / -1 / 30 / false`); `k=v,...` overrides individual properties
 /// (`pacing-factor`, `max-carry-ticks`, `max-queue-ms`, `rtx-lead`), optionally after a
 /// preset name (`default` or `upstream`). Unrecognised entries warn and are ignored.
@@ -1014,7 +1014,13 @@ mod tests {
 
     #[test]
     fn webrtc_pacer_knob_parses_presets_and_overrides() {
-        let def = WebRtcPacer::default();
+        let def = WebRtcPacer {
+            pacing_factor: 1.25,
+            max_carry_ticks: 1,
+            max_queue_ms: 10,
+            rtx_lead: true,
+        };
+        assert_eq!(WebRtcPacer::default(), def);
         let lines = crate::test_log::logged(|| {
             for raw in [None, Some(""), Some("  "), Some("default")] {
                 assert_eq!(parse_webrtc_pacer(raw), def, "{raw:?}");
@@ -1024,10 +1030,12 @@ mod tests {
                 WebRtcPacer::UPSTREAM
             );
             assert_eq!(
-                parse_webrtc_pacer(Some("max-queue-ms=10")),
+                parse_webrtc_pacer(Some("max-queue-ms=30")),
                 WebRtcPacer {
-                    max_queue_ms: 10,
-                    ..def
+                    pacing_factor: 1.25,
+                    max_carry_ticks: 1,
+                    max_queue_ms: 30,
+                    rtx_lead: true,
                 }
             );
             assert_eq!(
@@ -1074,9 +1082,9 @@ mod tests {
 
         let late_preset_lines = crate::test_log::logged(|| {
             assert_eq!(
-                parse_webrtc_pacer(Some("max-queue-ms=10,upstream")),
+                parse_webrtc_pacer(Some("max-queue-ms=30,upstream")),
                 WebRtcPacer {
-                    max_queue_ms: 10,
+                    max_queue_ms: 30,
                     ..def
                 }
             );
