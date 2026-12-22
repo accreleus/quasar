@@ -175,7 +175,7 @@ type hostShortAgentMetrics struct {
 // a presentation_degrading cert fail must be suppressed because the host was
 // itself short of frames (#1828).
 //
-// Any agent sample whose source_fps or fps is below 0.9 × launchedFPS
+// Any agent sample whose source_fps (0 = not measured, ignored) or fps is below 0.9 × launchedFPS
 // suppresses the write and returns the lowest fps observed across the window.
 // Unknown/zero launchedFPS or a window with no usable agent samples does not
 // suppress (record as today).
@@ -195,6 +195,12 @@ func hostShortSuppressesPresentationFail(samples []telemetry.Sample, launchedFPS
 		var m hostShortAgentMetrics
 		if err := json.Unmarshal(s.Metrics, &m); err != nil {
 			continue
+		}
+		// source_fps 0 means "not measured": the agent sends 0 when its compositor
+		// has no app-commit counter (stage-metrics-no-surface-commits). A real
+		// stall still shows as a low encoder fps.
+		if m.SourceFPS != nil && *m.SourceFPS == 0 {
+			m.SourceFPS = nil
 		}
 		for _, p := range []*float64{m.SourceFPS, m.FPS} {
 			if p == nil || math.IsNaN(*p) {

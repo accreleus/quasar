@@ -197,9 +197,9 @@ func TestHostShortSuppressesPresentationFail_ShortSample(t *testing.T) {
 			wantLowest:  40,
 		},
 		{
-			name: "stalled source at 0 fps is not treated as absent",
+			name: "stalled encoder at 0 fps is not treated as absent",
 			samples: []telemetry.Sample{
-				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":0}`)},
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":0,"source_fps":60}`)},
 			},
 			launchedFPS: 60,
 			wantLowest:  0,
@@ -284,6 +284,9 @@ func TestHostShortSuppressesPresentationFail_NoSamplesRecords(t *testing.T) {
 		{"empty slice", []telemetry.Sample{}},
 		{"samples without fps keys", []telemetry.Sample{
 			{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"bitrate_kbps":8000}`)},
+		}},
+		{"source_fps 0 is not measured, encoder healthy", []telemetry.Sample{
+			{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":60,"source_fps":0}`)},
 		}},
 		{"browser samples ignored", []telemetry.Sample{
 			{Source: telemetry.SourceBrowser, Metrics: json.RawMessage(`{"fps":4,"source_fps":4}`)},
