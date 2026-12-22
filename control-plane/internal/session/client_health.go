@@ -198,7 +198,8 @@ func hostShortSuppressesPresentationFail(samples []telemetry.Sample, launchedFPS
 		}
 		// source_fps 0 means "not measured": the agent sends 0 when its compositor
 		// has no app-commit counter (stage-metrics-no-surface-commits). A real
-		// stall still shows as a low encoder fps.
+		// stall still shows as a low encoder fps. (On a host WITH the counter, a
+		// fully frozen app also reads 0 here; the encoder fps then decides.)
 		if m.SourceFPS != nil && *m.SourceFPS == 0 {
 			m.SourceFPS = nil
 		}

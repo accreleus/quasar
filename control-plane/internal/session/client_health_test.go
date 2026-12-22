@@ -197,6 +197,14 @@ func TestHostShortSuppressesPresentationFail_ShortSample(t *testing.T) {
 			wantLowest:  40,
 		},
 		{
+			name: "unmeasured source with a short encoder still suppresses",
+			samples: []telemetry.Sample{
+				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":40,"source_fps":0}`)},
+			},
+			launchedFPS: 60,
+			wantLowest:  40,
+		},
+		{
 			name: "stalled encoder at 0 fps is not treated as absent",
 			samples: []telemetry.Sample{
 				{Source: telemetry.SourceAgent, Metrics: json.RawMessage(`{"fps":0,"source_fps":60}`)},
