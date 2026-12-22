@@ -242,6 +242,8 @@ hand, then apply again. From 0.6.5 the actor skips a setting it does not know (i
 `actor-agent-variable-unknown`, does not pass it to the agent, and `reconfigure` can unset it),
 so a revert to 0.6.5 or later needs none of this.
 
+Without reverting: 0.6.8 sends WebRTC with `max-queue-ms=10`; set `QUASAR_WEBRTC_PACER=max-queue-ms=30` to get 0.6.7's pacer back (on an owned install via `quasar-recovery reconfigure`).
+
 ### Installing updates automatically
 
 **Off by default.** Settings ▸ Platform updates ▸ *Install updates automatically*

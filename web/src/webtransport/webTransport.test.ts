@@ -48,6 +48,9 @@ const createWebTransportRuntime: typeof createRuntime = (cfg) => {
 
 beforeEach(() => {
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
+  // jsdom's rAF timestamp has a different time origin than performance.now(), which real browsers share (HTML spec), so Playout would wait out the skew (#1790).
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
 });
 afterEach(() => {
   for (const rt of live.splice(0)) rt.destroy();
@@ -799,6 +802,18 @@ describe("nextDisplayEpochMs", () => {
     queue.shift()!(117.2);
     await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
   });
+
+  it("resolves on the first rAF when called from inside a rAF callback (#1790)", async () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb);
+    const origin = 1_700_000_000_000;
+
+    const p = nextDisplayEpochMs(raf, origin, true);
+    expect(queue).toHaveLength(1);
+    queue.shift()!(117.2);
+    await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
+    expect(queue).toHaveLength(0);
+  });
 });
 
 describe("createWebTransportRuntime", () => {
@@ -816,12 +831,13 @@ describe("createWebTransportRuntime", () => {
       },
       destroy: vi.fn(),
     };
+    const canvas = document.createElement("canvas");
     const callbacks = { onDisconnectSuspected: vi.fn(), onSessionTakenOver: vi.fn(), onTransportFailed: vi.fn(), onFallback: vi.fn() };
     const rt = createWebTransportRuntime({
       sessionId: "s1",
       authToken: "auth",
       coords: COORDS,
-      canvas: document.createElement("canvas"),
+      canvas,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -843,7 +859,7 @@ describe("createWebTransportRuntime", () => {
         ...opts.deps,
       },
     });
-    return { agent, decoders, presented, presenter, callbacks, rt, presenterFatal: () => presenterFatal! };
+    return { agent, canvas, decoders, presented, presenter, callbacks, rt, presenterFatal: () => presenterFatal! };
   }
 
   it("in bench mode gives the marker reader each decoded frame before the presenter takes it, and posts its windows through the trace (#1035)", async () => {
@@ -938,6 +954,191 @@ describe("createWebTransportRuntime", () => {
     rafQueue.shift()!(216.95);
     await expect(p).resolves.toBeCloseTo(performance.timeOrigin + 216.95, 6);
 
+    rt.destroy();
+    delete (window as unknown as Record<string, unknown>).__qBench;
+  });
+
+  it("in bench mode stamps displayTime on 2 rAFs outside rAF (clean link) and 1 rAF inside Playout's rAF (paced) (#1790)", async () => {
+    vi.useFakeTimers();
+    const depsBox: { current: BenchDeps | null } = { current: null };
+    const rafQueue: { id: number; cb: FrameRequestCallback }[] = [];
+    let nextRafId = 1;
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, cb });
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        const i = rafQueue.findIndex((r) => r.id === id);
+        if (i >= 0) rafQueue.splice(i, 1);
+      }),
+    );
+    const drainRaf = (t: number) => {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const r of batch) r.cb(t);
+    };
+    const microtasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    let captureNext = false;
+    let pendingStamp: Promise<number> | null = null;
+    class FakeBench {
+      constructor(deps: BenchDeps) {
+        depsBox.current = deps;
+      }
+      start() {}
+      stop() {}
+      handle() {
+        return { enabled: true };
+      }
+      onFrame() {
+        if (!captureNext || !depsBox.current?.displayTime) return;
+        captureNext = false;
+        pendingStamp = depsBox.current.displayTime();
+      }
+    }
+
+    const { agent, rt } = setup({
+      deps: {
+        isBenchModeEnabled: () => true,
+        loadBench: async () => ({ BenchController: FakeBench as never }),
+        setupCapture: (() => ({ cleanup: vi.fn(), getMetrics: () => null })) as never,
+      },
+    });
+    try {
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(depsBox.current).not.toBeNull();
+
+      // 1. Clean link (cushion 0, show runs outside rAF): displayTime must take 2 rAFs.
+      const pkt = { n: 0 };
+      let seq = 0;
+      const send = () => {
+        agent.last.datagrams(packetize({ configId: 0, frameSeq: seq, keyframe: seq++ === 0, data: bytes(10, seq) }, pkt));
+      };
+      captureNext = true;
+      send();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pendingStamp).not.toBeNull();
+      let cleanResolved: number | null = null;
+      void pendingStamp!.then((v) => {
+        cleanResolved = v;
+      });
+      drainRaf(100);
+      await microtasks();
+      expect(cleanResolved).toBeNull(); // still waiting for the 2nd rAF
+      drainRaf(116.7);
+      await expect(pendingStamp!).resolves.toBeCloseTo(performance.timeOrigin + 116.7, 6);
+
+      // 2. Jittery link (cushion > 0, show runs inside Playout's rAF): displayTime must take 1 rAF.
+      for (let i = 0; i < 40; i++) {
+        send();
+        await vi.advanceTimersByTimeAsync(i % 2 ? 5 : 28);
+        drainRaf(performance.now());
+      }
+      pendingStamp = null;
+      captureNext = true;
+      send();
+      await vi.advanceTimersByTimeAsync(50);
+      drainRaf(performance.now());
+      expect(pendingStamp).not.toBeNull();
+      let pacedResolved: number | null = null;
+      void pendingStamp!.then((v) => {
+        pacedResolved = v;
+      });
+      // One rAF resolves it immediately (the display frame after this rAF's draw).
+      drainRaf(500.25);
+      await microtasks();
+      expect(pacedResolved).toBeCloseTo(performance.timeOrigin + 500.25, 6);
+    } finally {
+      rt.destroy();
+      delete (window as unknown as Record<string, unknown>).__qBench;
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("exposes cumulative playout drop counts on canvas.dataset and per-window deltas in bench extraWindowFields (#1790)", async () => {
+    vi.useFakeTimers();
+    const depsBox: { current: BenchDeps | null } = { current: null };
+    class FakeBench {
+      constructor(deps: BenchDeps) {
+        depsBox.current = deps;
+      }
+      start() {}
+      stop() {}
+      handle() {
+        return { enabled: true };
+      }
+      onFrame() {}
+    }
+    const { agent, canvas, rt } = setup({
+      deps: {
+        isBenchModeEnabled: () => true,
+        loadBench: async () => ({ BenchController: FakeBench as never }),
+        setupCapture: (() => ({ cleanup: vi.fn(), getMetrics: () => null })) as never,
+      },
+    });
+    rt.start();
+    await vi.advanceTimersByTimeAsync(10);
+    const pkt = { n: 0 };
+    let seq = 0;
+    const send = () => {
+      agent.last.datagrams(packetize({ configId: 0, frameSeq: seq, keyframe: seq++ === 0, data: bytes(10, seq) }, pkt));
+    };
+    // Establish a cushion, then burst 12 frames in one instant so MAX_QUEUED (6) overflows.
+    for (let i = 0; i < 40; i++) {
+      send();
+      await vi.advanceTimersByTimeAsync(i % 2 ? 5 : 28);
+    }
+    for (let i = 0; i < 12; i++) send();
+    await vi.advanceTimersByTimeAsync(1_100);
+    const sup = Number(canvas.dataset.wtPlayoutSupersededDrops);
+    const ovf = Number(canvas.dataset.wtPlayoutOverflowDrops);
+    const reasonDataset = {
+      three_or_more_due: Number(canvas.dataset.wtPlayoutSupersededThreeOrMoreDue),
+      rate_gate: Number(canvas.dataset.wtPlayoutSupersededRateGate),
+      age_bound: Number(canvas.dataset.wtPlayoutSupersededAgeBound),
+      not_in_raf: Number(canvas.dataset.wtPlayoutSupersededNotInRaf),
+      inversion: Number(canvas.dataset.wtPlayoutSupersededInversion),
+    };
+    expect(Number.isFinite(sup)).toBe(true);
+    expect(
+      reasonDataset.three_or_more_due +
+        reasonDataset.rate_gate +
+        reasonDataset.age_bound +
+        reasonDataset.not_in_raf +
+        reasonDataset.inversion,
+    ).toBe(sup);
+    expect(ovf).toBeGreaterThan(0);
+    const extra1 = depsBox.current?.extraWindowFields?.();
+    expect(extra1).toMatchObject({
+      wt_playout_superseded_drops: sup,
+      wt_playout_superseded_three_or_more_due: reasonDataset.three_or_more_due,
+      wt_playout_superseded_rate_gate: reasonDataset.rate_gate,
+      wt_playout_superseded_age_bound: reasonDataset.age_bound,
+      wt_playout_superseded_not_in_raf: reasonDataset.not_in_raf,
+      wt_playout_superseded_inversion: reasonDataset.inversion,
+      wt_playout_overflow_drops: ovf,
+    });
+    // Next window with no new drops reports 0 delta.
+    const extra2 = depsBox.current?.extraWindowFields?.();
+    expect(extra2).toMatchObject({
+      wt_playout_superseded_drops: 0,
+      wt_playout_superseded_three_or_more_due: 0,
+      wt_playout_superseded_rate_gate: 0,
+      wt_playout_superseded_age_bound: 0,
+      wt_playout_superseded_not_in_raf: 0,
+      wt_playout_superseded_inversion: 0,
+      wt_playout_overflow_drops: 0,
+    });
     rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
   });

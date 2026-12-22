@@ -43,6 +43,9 @@ beforeEach(() => {
   nextSeq = 0;
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
   vi.stubGlobal("EncodedAudioChunk", FakeChunk);
+  // jsdom's rAF timestamp has a different time origin than performance.now(), which real browsers share (HTML spec), so Playout would wait out the skew (#1790).
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
 });
 afterEach(() => {
   vi.useRealTimers();

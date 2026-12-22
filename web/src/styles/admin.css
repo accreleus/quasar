@@ -56,17 +56,17 @@
   font-size: var(--t-sm);
   font-weight: 600;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 
-/* One line, ellipsised: the full text lives on the page the CTA opens. */
+/* Wrap inside the card so multi-check readiness summaries stay readable
+   without widening the card; break long unbroken tokens (ids, paths). */
 .alert-detail {
   font-size: var(--t-xs);
   font-family: var(--font-mono);
   color: var(--text-3);
   margin-top: var(--s1);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .alert-act {

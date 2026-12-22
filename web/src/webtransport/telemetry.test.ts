@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MIN_CLOCK_SAMPLES } from "../webrtc/clockOffset";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
+import { SUPERSEDED_DROP_REASONS } from "./playout";
 import { isFreeze, WtTelemetry, type WtTelemetryOptions } from "./telemetry";
 
 /** A telemetry on fake clocks: `mono` is performance.now(), `epoch` is Date.now(). */
@@ -452,6 +453,41 @@ describe("WtTelemetry", () => {
       expect(m).not.toHaveProperty("frames_dropped");
       expect(m).not.toHaveProperty("pyrowave_pending_drops");
       expect(m).not.toHaveProperty("pyrowave_decode_drops");
+    }
+  });
+
+  it("exposes WebTransport playout superseded and overflow drops client-side only, never posting them (#1790)", async () => {
+    const h = harness();
+    expect(h.t.playoutDrops()).toBeNull();
+    const before = h.t.tick();
+    expect(before.wtPlayoutSupersededDrops).toBeUndefined();
+    expect(before.wtPlayoutSupersededByReason).toBeUndefined();
+    expect(before.wtPlayoutOverflowDrops).toBeUndefined();
+
+    const byReason = {
+      three_or_more_due: 1,
+      rate_gate: 2,
+      age_bound: 0,
+      not_in_raf: 0,
+      inversion: 0,
+    };
+    h.t.setPlayoutDrops({ superseded: 3, supersededByReason: byReason, overflow: 2 });
+    const s1 = h.t.tick();
+    expect(s1).toMatchObject({
+      wtPlayoutSupersededDrops: 3,
+      wtPlayoutSupersededByReason: byReason,
+      wtPlayoutOverflowDrops: 2,
+    });
+    expect(h.t.playoutDrops()).toEqual({ superseded: 3, supersededByReason: byReason, overflow: 2 });
+
+    await h.t.flush();
+    const metrics = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    for (const m of metrics) {
+      expect(m).not.toHaveProperty("wt_playout_superseded_drops");
+      expect(m).not.toHaveProperty("wt_playout_overflow_drops");
+      for (const reason of SUPERSEDED_DROP_REASONS) {
+        expect(m).not.toHaveProperty(`wt_playout_superseded_${reason}`);
+      }
     }
   });
 

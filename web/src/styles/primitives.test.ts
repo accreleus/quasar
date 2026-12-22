@@ -114,6 +114,15 @@ describe("v3 primitives", () => {
     expect(css).toMatch(/\[data-theme="light"\]\s*\.card\s*\{/);
   });
 
+  // Bare `1.35fr 1fr` / `1fr` means `minmax(auto, …)`: a child with a long
+  // line or unbroken token widens its track past the grid and scrolls the
+  // console horizontally (#1821).
+  it("constrains .split tracks and children so wide content cannot blow out the grid (#1821)", () => {
+    expect(rule(".split")).toMatch(/grid-template-columns:\s*minmax\(0,\s*1\.35fr\)\s+minmax\(0,\s*1fr\)/);
+    expect(rule(".split > *")).toMatch(/min-width:\s*0/);
+    expect(css).toMatch(/@media \(max-width: 1240px\)\s*\{\s*\.split\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  });
+
   // The v3 ramp is authored in oklch end to end; a hex is a v1 survivor.
   it("is oklch-only — no hex colours", () => {
     expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i);
