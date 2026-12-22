@@ -13,7 +13,8 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import * as adminApi from "../../../../api/admin";
 import { ApiError } from "../../../../api/client";
-import type { AdminUser, Entitlement } from "../../../../api/types";
+import { rethrowPartial } from "../../../../api/paginate";
+import type { AdminUser, AdminUsersResponse, Entitlement } from "../../../../api/types";
 import { Button } from "../../../../components/Button";
 import { Modal } from "../../../../components/Modal";
 import { ResourceStates } from "../../../../components/ResourceStates";
@@ -58,7 +59,13 @@ export function AccessTab({
     {
       label: "users",
       initialData: [],
-      fetch: async (ctx) => (await adminApi.listUsers(ctx.token)).items,
+      fetch: async (ctx) => {
+        try {
+          return (await adminApi.listUsers(ctx.token)).items;
+        } catch (err) {
+          rethrowPartial<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
+        }
+      },
     },
     [],
   );

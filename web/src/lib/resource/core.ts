@@ -29,6 +29,7 @@
  */
 
 import { ApiError } from "../../api/client";
+import { PartialLoadError } from "../../api/paginate";
 
 /** Everything a fetch or a mutation is handed. `token` is non-null: a resource
  *  with no token neither loads nor mutates. */
@@ -245,8 +246,20 @@ export function createResource<T>(spec: ResourceSpec<T>): Resource<T> {
       },
       (error: unknown) => {
         if (g !== gen) return;
+        const partial = error instanceof PartialLoadError;
+        const cause = partial ? error.cause : error;
+        const patch: Partial<ResourceState<T>> = {
+          status: "error",
+          error: cause,
+          errorMessage: friendly(cause, spec.label),
+        };
+        if (partial && !loaded) {
+          // Initial load failed on a later page: keep already-loaded rows alongside the error.
+          loaded = true;
+          patch.data = error.data as T;
+        }
         // I3 — data and updatedAt survive; the page keeps its rows.
-        set({ status: "error", error, errorMessage: friendly(error, spec.label) });
+        set(patch);
         armPoll();
       },
     );
