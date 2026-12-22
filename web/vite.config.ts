@@ -260,7 +260,8 @@ function backdropFilterBothForms(): Plugin {
         throw new Error(
           `quasar-backdrop-filter-both-forms: ${violations.length} CSS rule(s) do not emit both backdrop-filter and -webkit-backdrop-filter:\n` +
             violations.map((v) => `  - ${v}`).join("\n") +
-            "\nWrite backdrop-filter unprefixed (or -webkit-backdrop-filter first); Lightning CSS drops backdrop-filter when -webkit-backdrop-filter follows it (#1825).",
+            "\nWrite backdrop-filter unprefixed (or -webkit-backdrop-filter first); Lightning CSS drops backdrop-filter when -webkit-backdrop-filter follows it (#1825). " +
+            "If every rule fails, the CSS target no longer includes Safari < 18 (no -webkit- form is emitted): retire this check.",
         );
       }
     },

@@ -42,6 +42,18 @@ describe("findUnpairedBackdropFilters", () => {
     expect(findUnpairedBackdropFilters(css)).toEqual([]);
   });
 
+  // Each case below holds the ONLY occurrence of the word in its rule, so it
+  // fails if the scanner stops skipping strings or matching names exactly.
+  it("does not count a property name inside a string", () => {
+    expect(findUnpairedBackdropFilters('.x{content:"a;-webkit-backdrop-filter:blur(1px)"}')).toEqual([]);
+  });
+
+  it("does not count a custom property as backdrop-filter", () => {
+    expect(findUnpairedBackdropFilters(".x{--backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(8px)}")).toEqual([
+      { selector: ".x", missing: "backdrop-filter" },
+    ]);
+  });
+
   it("reports every unpaired rule across a stylesheet", () => {
     const css =
       ".a{-webkit-backdrop-filter:blur(14px)}" +
