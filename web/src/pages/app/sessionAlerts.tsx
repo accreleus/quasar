@@ -1,8 +1,10 @@
 // Two tiers of in-session notice: toast (informational, self-dismissing,
 // top-right — "bitrate reduced", "now playing X") vs. banner (full-width at
-// the top, used only when there's a button: Stop, Retry, Cancel). A notice
-// with an action must never time out; one without must never demand
-// dismissal — kept as separate types so that can't erode.
+// the top, persistent — never times out — used when there's a button: Stop,
+// Retry, Cancel, or a session-scoped dismiss on the warning health banner).
+// Critical banners stay until the user acts or the condition clears; the
+// warning health banner can be dismissed for the rest of the session
+// (in-memory only, so a new session shows it again).
 //
 // v3 (handoff §E "Other overlay chrome"): the toast is `.ev-toast` and the
 // banner is `.banner`, a full-width bar with a danger bottom border that
