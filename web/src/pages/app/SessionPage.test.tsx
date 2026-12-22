@@ -1748,3 +1748,174 @@ describe("SessionPage — the server's app_id is the current app (#1230)", () =>
     expect(lastCurrentApp).toEqual({ id: "a2", name: "Desktop" });
   });
 });
+
+describe("SessionPage — warning health banner dismiss (#1824)", () => {
+  function renderWithNav(initialId = "s1") {
+    let nav: ReturnType<typeof useNavigate> | null = null;
+    function NavHarness() {
+      nav = useNavigate();
+      return null;
+    }
+    const result = render(
+      <MemoryRouter
+        initialEntries={[
+          {
+            pathname: `/app/session/${initialId}`,
+            state: {
+              signalingUrl: "wss://host/v1/signal",
+              signalingToken: "tok",
+              appName: "Portal 2",
+              appId: "a1",
+              tier: "1920×1080@60",
+            },
+          },
+        ]}
+      >
+        <ThemeProvider>
+          <ToastProvider>
+            <NavHarness />
+            <Routes>
+              <Route path="/app/session/:id" element={<SessionPage />} />
+              <Route path="/app" element={<SummaryProbe />} />
+            </Routes>
+          </ToastProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    return {
+      ...result,
+      navigateToSession: (id: string) =>
+        nav!(`/app/session/${id}`, {
+          state: {
+            signalingUrl: "wss://host/v1/signal",
+            signalingToken: "tok",
+            appName: "Portal 2",
+            appId: "a1",
+            tier: "1920×1080@60",
+          },
+        }),
+    };
+  }
+
+  async function mountWithHealth(health_state: string, id = "s1") {
+    currentSession = makeSession({
+      id,
+      state: "running",
+      state_detail: "app presented",
+      health_state,
+    });
+    const view = renderWithNav(id);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    return view;
+  }
+
+  it("shows a dismiss button on the warning banner; clicking it hides the banner and drops banner-on", async () => {
+    await mountWithHealth("network_degrading");
+
+    expect(screen.getByText("Reduced stream quality")).not.toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+
+    const dismiss = screen.getByRole("button", { name: "Dismiss network warning" });
+    expect(dismiss).not.toBeNull();
+    fireEvent.click(dismiss);
+
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+    expect(document.querySelector(".banner")).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
+  });
+
+  it("keeps the warning dismissed if it clears and returns in the same session", async () => {
+    await mountWithHealth("network_degrading");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss network warning" }));
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+
+    currentSession = makeSession({
+      id: "s1",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "healthy",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+
+    currentSession = makeSession({
+      id: "s1",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "network_degrading",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
+  });
+
+  it("shows the warning banner again in a new session (new id)", async () => {
+    const { navigateToSession } = await mountWithHealth("network_degrading", "s1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss network warning" }));
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+
+    currentSession = makeSession({
+      id: "s2",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "network_degrading",
+    });
+    await act(async () => {
+      navigateToSession("s2");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    expect(screen.getByText("Reduced stream quality")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss network warning" })).not.toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+  });
+
+  it("shows Stop and Retry with no dismiss button on the critical banner", async () => {
+    await mountWithHealth("unsustainable");
+
+    const banner = screen
+      .getByText("Stream quality is unsustainable on your network")
+      .closest(".banner") as HTMLElement | null;
+    expect(banner).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Stop" })).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Retry" })).not.toBeNull();
+    expect(within(banner!).queryByRole("button", { name: /dismiss/i })).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+  });
+
+  it("shows the critical banner even after an earlier warning was dismissed", async () => {
+    await mountWithHealth("network_degrading");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss network warning" }));
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
+
+    currentSession = makeSession({
+      id: "s1",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "unsustainable",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+
+    const banner = screen
+      .getByText("Stream quality is unsustainable on your network")
+      .closest(".banner") as HTMLElement | null;
+    expect(banner).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Stop" })).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Retry" })).not.toBeNull();
+    expect(within(banner!).queryByRole("button", { name: /dismiss/i })).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+  });
+});

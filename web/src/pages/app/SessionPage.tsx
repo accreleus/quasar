@@ -41,6 +41,7 @@ import { useToast } from "../../components/Toast";
 import { playoutOverride } from "../../webrtc/playout";
 import { newPostedCounters, type TelemetrySnapshot } from "../../webrtc/telemetry";
 import { Button } from "../../components/Button";
+import { IconClose } from "../../components/icons";
 import { Hud, type HudHandle } from "./hud/Hud";
 import {
   NON_STANDARD_PAD_ADVICE,
@@ -277,6 +278,9 @@ function SessionPageBody() {
   // out); `inputCaptured` is what the chrome reflects (strip/drawer labels).
   // They diverge on a device with no Pointer Lock API.
   const [stopping, setStopping] = useState(false);
+  // #1824: in-memory per-session dismiss for the warning health banner.
+  // SessionPageBody is keyed on `id`, so a new session resets it automatically.
+  const [healthWarningDismissed, setHealthWarningDismissed] = useState(false);
   // AS10-14: scaling mode (persisted) and display refresh estimate (from telemetry).
   const [scalingMode, setScalingMode] = useState<ScalingMode>(
     () => loadDisplayPreferences().scalingMode,
@@ -1437,6 +1441,11 @@ function SessionPageBody() {
   const bannerVerdict = launchFailure && isBannerVerdict(launchFailure) ? launchFailure : null;
   const verdictBanner = loaderInert ? bannerVerdict : null;
 
+  // #1824: warning health banners can be dismissed for the session; critical
+  // banners always show regardless of whether an earlier warning was dismissed.
+  const visibleHealth =
+    health && (health.kind === "critical" || !healthWarningDismissed) ? health : null;
+
   // Whether any of the banner blocks below is on screen. The HUD takes
   // no banner-state input, so it is carried as a class on the shared ancestor
   // instead — `.session-root.banner-on` pushes a top-docked HUD down (hud.css).
@@ -1445,7 +1454,7 @@ function SessionPageBody() {
   const bannerOn =
     verdictBanner != null ||
     (!bannerVerdict &&
-      (health != null ||
+      (visibleHealth != null ||
         clientUnsupported ||
         recoveryShown));
 
@@ -1497,28 +1506,40 @@ function SessionPageBody() {
           top-docked HUD. */}
       {bannerOn && (
         <SessionBannerHost>
-          {/* AS10-06: stream health. Warning (degrading) is non-blocking info;
-              critical (unsustainable) offers Stop / Retry — the user always
-              chooses, the client never auto-acts. */}
-          {health && !bannerVerdict && (
+          {/* AS10-06: stream health. Warning (degrading) is non-blocking info
+              that can be dismissed for the session (#1824); critical
+              (unsustainable) offers Stop / Retry — the user always chooses,
+              the client never auto-acts. */}
+          {visibleHealth && !bannerVerdict && (
             <SessionBanner
-              variant={health.kind === "critical" ? "critical" : "warning"}
-              title={health.title}
-              message={health.message}
+              variant={visibleHealth.kind === "critical" ? "critical" : "warning"}
+              title={visibleHealth.title}
+              message={visibleHealth.message}
               actions={
-                health.actionable && (
-                  <>
-                    <Button variant="ghost" onClick={() => navigate("/app")}>
-                      Retry
-                    </Button>
-                    <Button
-                      variant="primary"
-                      disabled={stopping}
-                      onClick={() => void handleStop()}
-                    >
-                      {stopping ? "Stopping…" : "Stop"}
-                    </Button>
-                  </>
+                visibleHealth.kind === "critical" ? (
+                  visibleHealth.actionable && (
+                    <>
+                      <Button variant="ghost" onClick={() => navigate("/app")}>
+                        Retry
+                      </Button>
+                      <Button
+                        variant="primary"
+                        disabled={stopping}
+                        onClick={() => void handleStop()}
+                      >
+                        {stopping ? "Stopping…" : "Stop"}
+                      </Button>
+                    </>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-icon btn-ghost"
+                    onClick={() => setHealthWarningDismissed(true)}
+                    aria-label="Dismiss network warning"
+                  >
+                    <IconClose />
+                  </button>
                 )
               }
             />
