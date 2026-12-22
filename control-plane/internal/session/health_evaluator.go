@@ -16,7 +16,7 @@ import (
 
 // hostShortSampleLimit bounds the agent-metrics read used by the #1828
 // host-short guard. At the 5 s heartbeat cadence, clientDegradeSustainFor
-// (20 s) holds ~4 agent samples; 64 comfortably covers higher-rate streams.
+// (20 s) holds ~4 agent samples; 64 cover about 320 s, far more than the window.
 const hostShortSampleLimit = 64
 
 // healthEvaluator owns the server- and client-health run tracking and the
