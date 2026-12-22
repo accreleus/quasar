@@ -45,6 +45,9 @@ use tracing::debug;
 use crate::session::home;
 use crate::session::mount_policy::{self, MountPolicy};
 
+pub(crate) mod helper;
+pub use helper::{helper_main, HelperMountReader, HELPER_ARG};
+
 /// Wall-clock budget for one scan's filesystem walk. Smaller than
 /// `session::home::DU_TIMEOUT` (10s) because this glob is shallow — a handful
 /// of `steamapps` directories and a direct listing of `appmanifest_*.acf`
@@ -113,7 +116,7 @@ pub struct ScanTask {
 /// The exactly-five fields extractable from an ACF manifest under the §9
 /// allow-list. **No field here can hold `LastOwner`** — a parser bug cannot
 /// make a SteamID64 cross this boundary because there is nowhere for it to live.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub external_id: String,
     pub name: String,
@@ -203,6 +206,16 @@ pub enum MountReadError {
 /// Isolated reader seam for vetted scan mounts (amendment 115).
 pub trait MountReader: Send + Sync {
     fn read_mount(&self, req: &MountReadRequest) -> Result<MountReadOutcome, MountReadError>;
+
+    /// Every vetted mount of one scan, one result per request in order. The requests
+    /// share one `remaining_entries` budget. The helper reader overrides this to run
+    /// one helper for the whole scan.
+    fn read_mounts(
+        &self,
+        reqs: &[MountReadRequest],
+    ) -> Vec<Result<MountReadOutcome, MountReadError>> {
+        reqs.iter().map(|req| self.read_mount(req)).collect()
+    }
 }
 
 /// Default reader when no helper backend is wired: reads nothing without setting `incomplete`.
@@ -2065,32 +2078,40 @@ fn extend_with_library_folders(
         return;
     }
 
-    // Read vetted mount folders through MountReader.
-    for qm in queued_mounts {
-        if home_walk.entries.len() >= scan.max_entries {
-            break;
-        }
-        if Instant::now() >= env.deadline {
-            counts.helper_failed += 1;
-            return;
-        }
-        let req = MountReadRequest {
+    // Read vetted mount folders through MountReader, all in one call.
+    if queued_mounts.is_empty() || home_walk.entries.len() >= scan.max_entries {
+        return;
+    }
+    if Instant::now() >= env.deadline {
+        counts.helper_failed += 1;
+        return;
+    }
+    let remaining = scan.max_entries - home_walk.entries.len();
+    let reqs: Vec<MountReadRequest> = queued_mounts
+        .into_iter()
+        .map(|qm| MountReadRequest {
             mount_index: qm.mount_index,
             source: qm.source,
             bind_spec: qm.bind_spec,
             relative_paths: qm.relative_paths,
-            remaining_entries: scan.max_entries.saturating_sub(home_walk.entries.len()),
+            remaining_entries: remaining,
             max_manifest_bytes: scan.max_manifest_bytes,
             deadline: env.deadline,
             uid_gid: root_owner,
-        };
-        match mount_reader.read_mount(&req) {
+        })
+        .collect();
+    let mut returned = 0;
+    for (req, result) in reqs.iter().zip(mount_reader.read_mounts(&reqs)) {
+        match result {
             Ok(outcome) => {
+                returned += outcome.entries.len();
                 for entry in outcome.entries {
                     if home_walk.entries.len() >= scan.max_entries {
                         break;
                     }
-                    if home_walk.seen_appids.insert(entry.external_id.clone()) {
+                    if is_valid_appid(&entry.external_id)
+                        && home_walk.seen_appids.insert(entry.external_id.clone())
+                    {
                         home_walk.entries.push(entry);
                     }
                 }
@@ -2107,10 +2128,15 @@ fn extend_with_library_folders(
             }
         }
     }
+    // The reader stops at the shared budget. Entries it spent on appids already seen
+    // leave the report short of max_entries with folders unread, so the scan is incomplete.
+    if returned >= remaining && home_walk.entries.len() < scan.max_entries {
+        counts.mount_unreadable += 1;
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -4368,6 +4394,108 @@ mod tests {
         assert!(outcome2.incomplete);
         assert_eq!(outcome2.counts.mount_unreadable, 1);
         assert_eq!(outcome2.entries.len(), 2);
+    }
+
+    /// The #1822 reporter's shape under `root`: a scan mount overlaid onto the home's
+    /// `.local/share/Steam/steamapps` (appid 100), and a second library disk listed in the
+    /// home's `config/libraryfolders.vdf` (appid 200). Returns the scan outcome as
+    /// `(ok, incomplete, appids)`. `root` must be the same path to the engine when
+    /// `reader` runs a real helper.
+    pub(crate) fn reporter_shape_scan(
+        root: &Path,
+        reader: &dyn MountReader,
+    ) -> (bool, bool, Vec<String>) {
+        let homes = root.join("homes");
+        let user_home = homes.join("u1");
+        let overlay = root.join("overlay-steamapps");
+        let disk2 = root.join("disk2");
+        fs::create_dir_all(user_home.join(".local/share/Steam/steamapps")).unwrap();
+        write(
+            &user_home.join(".local/share/Steam/config/libraryfolders.vdf"),
+            &vdf_with_paths(&["/home/quasar/.local/share/Steam", "/mnt/disk2/SteamLibrary"]),
+        );
+        write(&overlay.join("appmanifest_100.acf"), &synth_manifest("100"));
+        write(
+            &disk2.join("SteamLibrary/steamapps/appmanifest_200.acf"),
+            &synth_manifest("200"),
+        );
+        let env = make_env(
+            &homes,
+            &format!("{},{}", overlay.display(), disk2.display()),
+        );
+        let task = make_task(
+            &user_home,
+            Some("/home/quasar"),
+            vec![
+                ScanMount {
+                    source: overlay.to_string_lossy().into_owned(),
+                    destination: "/home/quasar/.local/share/Steam/steamapps".into(),
+                },
+                ScanMount {
+                    source: disk2.to_string_lossy().into_owned(),
+                    destination: "/mnt/disk2".into(),
+                },
+            ],
+        );
+        match scan_root_path_with(&task, &env, reader) {
+            Ok(outcome) => (
+                true,
+                outcome.incomplete,
+                outcome.entries.into_iter().map(|e| e.external_id).collect(),
+            ),
+            Err(_) => (false, false, Vec::new()),
+        }
+    }
+
+    #[test]
+    fn reporter_shape_sends_both_mounts_to_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = RecordingMountReader::returning_ok(vec![]);
+        let (ok, incomplete, _) = reporter_shape_scan(dir.path(), &reader);
+        assert!(ok && !incomplete);
+        let calls = reader.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| (c.mount_index, c.relative_paths.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, vec![String::new()]),
+                (1, vec!["SteamLibrary/steamapps".into()])
+            ]
+        );
+    }
+
+    /// End to end on a real engine through the real helper. Run in the dev container
+    /// with the engine socket, an agent image built from this tree, and a directory
+    /// mounted at the same path in the container and on the engine host.
+    #[test]
+    #[ignore = "needs QUASAR_TEST_RUNTIME_SOCKET, QUASAR_TEST_LIBRARY_SCAN_IMAGE and a host-backed QUASAR_TEST_LIBRARY_SCAN_DIR"]
+    fn real_helper_finds_the_overlay_and_the_second_library_disk() {
+        let socket = std::env::var("QUASAR_TEST_RUNTIME_SOCKET").unwrap();
+        let image = std::env::var("QUASAR_TEST_LIBRARY_SCAN_IMAGE").unwrap();
+        let shared = std::env::var("QUASAR_TEST_LIBRARY_SCAN_DIR").unwrap();
+        let root = tempfile::tempdir_in(shared).unwrap();
+        // The helper runs as 1000:1000 (`make_env`); it must be able to read the tree.
+        std::process::Command::new("chmod")
+            .args(["-R", "a+rX"])
+            .arg(root.path())
+            .status()
+            .unwrap();
+        let mut config = crate::runtime::RuntimeConfig::unix(socket);
+        config.image_state_path = Some(root.path().join("operations"));
+        config.diagnostic_owner = Some("library-scan-e2e".into());
+        config.deadline = Duration::from_secs(20);
+        let reader = helper::HelperMountReader::with_engine(
+            crate::runtime::RuntimeClient::new(config).unwrap(),
+            image,
+        );
+        let started = Instant::now();
+        let (ok, incomplete, mut appids) = reporter_shape_scan(root.path(), &reader);
+        eprintln!("real helper scan took {:?}", started.elapsed());
+        appids.sort();
+        assert!(ok && !incomplete, "incomplete={incomplete}");
+        assert_eq!(appids, vec!["100", "200"]);
     }
 
     // ── Parser tests ────────────────────────────────────────────────────────

@@ -6243,6 +6243,7 @@ fn a_dead_fixture_reports_its_real_cause_instead_of_looking_unreachable() {
 
 mod diagnostic_registration;
 mod host_probes;
+mod library_scan;
 
 /// #283: the sibling EGL probe's container lifecycle — recover, create and start, wait,
 /// stop, remove — was bounded only by the client's per-operation deadline, once per

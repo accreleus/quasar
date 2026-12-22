@@ -1,0 +1,342 @@
+//! The production [`MountReader`]: one owned library-scan helper container per scan
+//! (amendment 115), on the agent's own image, running [`helper_main`]. The helper sees
+//! only the scan's mount sources, read-only at `/scan/<mount_index>`, as the scanned
+//! home's owner, with no network, no devices and no capabilities
+//! (`runtime::LibraryScanRun`). It walks only the mapped relative paths, each component
+//! opened with `O_NOFOLLOW`, and prints one JSON reply on stdout.
+//!
+//! Nothing the helper prints reaches a log above debug or `ScanReport.error`: every
+//! failure is a fixed `HelperFailed` cause.
+
+use super::{
+    collect_manifests_from_fd, open_rel_dir_nofollow, DirResolveFd, ManifestEntry, MountReadError,
+    MountReadOutcome, MountReadRequest, MountReader,
+};
+use crate::runtime::{
+    DiagnosticHelper, LibraryScanRun, OwnedHelperId, ReadOnlyHostBind, RuntimeClient,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// The agent subcommand the helper container runs.
+pub const HELPER_ARG: &str = "library-scan-helper";
+const AGENT_BINARY: &str = "/usr/local/bin/quasar-node-agent";
+const SCAN_ROOT: &str = "/scan";
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct HelperRequest {
+    remaining_entries: usize,
+    max_manifest_bytes: u64,
+    budget_ms: u64,
+    mounts: Vec<HelperMount>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct HelperMount {
+    index: usize,
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct HelperReply {
+    mounts: Vec<MountReply>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct MountReply {
+    index: usize,
+    entries: Vec<ManifestEntry>,
+    unreadable_folders: usize,
+    /// `/scan/<index>` itself could not be opened.
+    unreadable: bool,
+}
+
+// ── Inside the helper container ─────────────────────────────────────────────
+
+/// `library-scan-helper <request-json>`: exit 0 with the reply on stdout, 2 on a bad
+/// request. Prints nothing else.
+pub fn helper_main(args: &[String]) -> i32 {
+    let Some(Ok(req)) = args
+        .first()
+        .map(|raw| serde_json::from_str::<HelperRequest>(raw))
+    else {
+        return 2;
+    };
+    let deadline = Instant::now() + Duration::from_millis(req.budget_ms);
+    let reply = walk(Path::new(SCAN_ROOT), &req, deadline);
+    match serde_json::to_string(&reply) {
+        Ok(json) => {
+            println!("{json}");
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
+/// Walk each mount's relative paths under `base/<index>`. A symlink at any component
+/// is never followed (`open_rel_dir_nofollow`, then `collect_manifests_from_fd`).
+fn walk(base: &Path, req: &HelperRequest, deadline: Instant) -> HelperReply {
+    let mut budget = req.remaining_entries;
+    let mut seen_appids = HashSet::new();
+    let mut reply = HelperReply::default();
+    for mount in &req.mounts {
+        let mut out = MountReply {
+            index: mount.index,
+            ..Default::default()
+        };
+        let root = match crate::nofollow_dir::open_dir(&base.join(mount.index.to_string())) {
+            Ok(fd) => fd,
+            Err(_) => {
+                out.unreadable = true;
+                reply.mounts.push(out);
+                continue;
+            }
+        };
+        for rel in &mount.paths {
+            if budget == 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                out.unreadable_folders += 1;
+                continue;
+            }
+            match open_rel_dir_nofollow(&root, rel) {
+                Ok(DirResolveFd::Dir(dir)) => {
+                    let mut found = Vec::new();
+                    // A manifest that cannot be read keeps what was found before it.
+                    if collect_manifests_from_fd(
+                        &dir,
+                        Path::new(rel),
+                        &mut found,
+                        &mut seen_appids,
+                        budget,
+                        req.max_manifest_bytes,
+                        deadline,
+                    )
+                    .is_err()
+                    {
+                        out.unreadable_folders += 1;
+                    }
+                    budget -= found.len().min(budget);
+                    out.entries.extend(found);
+                }
+                Ok(DirResolveFd::Missing) => {}
+                Ok(DirResolveFd::SymlinkOrNotDir) => {
+                    tracing::debug!(
+                        "library-scan-helper: refusing a symlinked or non-directory folder"
+                    );
+                }
+                Err(_) => out.unreadable_folders += 1,
+            }
+        }
+        reply.mounts.push(out);
+    }
+    reply
+}
+
+// ── In the agent ────────────────────────────────────────────────────────────
+
+/// Runs one helper per scan through the owned runtime. `engine` is `None` in
+/// production: the agent's runtime client and its own image are resolved per scan.
+#[derive(Default)]
+pub struct HelperMountReader {
+    engine: Option<(RuntimeClient, String)>,
+}
+
+impl HelperMountReader {
+    #[cfg(test)]
+    pub(crate) fn with_engine(client: RuntimeClient, image: String) -> Self {
+        HelperMountReader {
+            engine: Some((client, image)),
+        }
+    }
+}
+
+impl MountReader for HelperMountReader {
+    fn read_mount(&self, req: &MountReadRequest) -> Result<MountReadOutcome, MountReadError> {
+        self.read_mounts(std::slice::from_ref(req))
+            .pop()
+            .unwrap_or(Err(MountReadError::HelperFailed("no result")))
+    }
+
+    fn read_mounts(
+        &self,
+        reqs: &[MountReadRequest],
+    ) -> Vec<Result<MountReadOutcome, MountReadError>> {
+        let reply = match self.run(reqs) {
+            Ok(reply) => reply,
+            Err(cause) => {
+                tracing::debug!("library-scan: helper failed ({cause})");
+                return reqs
+                    .iter()
+                    .map(|_| Err(MountReadError::HelperFailed(cause)))
+                    .collect();
+            }
+        };
+        reqs.iter()
+            .map(|req| {
+                let mount = reply
+                    .mounts
+                    .iter()
+                    .find(|m| m.index == req.mount_index)
+                    .ok_or(MountReadError::HelperFailed("reply lacks a mount"))?;
+                if mount.unreadable {
+                    return Err(MountReadError::Unreadable);
+                }
+                Ok(MountReadOutcome {
+                    entries: mount.entries.clone(),
+                    unreadable_folders: mount.unreadable_folders,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Stops and removes the helper on every way out of [`HelperMountReader::run`],
+/// panic unwind included. A failure leaves the journal for `recover_library_scans`
+/// and boot retirement.
+pub(crate) struct Teardown<'a> {
+    pub(crate) api: &'a RuntimeClient,
+    pub(crate) id: OwnedHelperId,
+}
+
+impl Drop for Teardown<'_> {
+    fn drop(&mut self) {
+        let _ = self.api.stop_diagnostic(self.id.clone()).wait();
+        if let Err(error) = self.api.cleanup_diagnostic(self.id.clone()).wait() {
+            tracing::debug!("library-scan: helper cleanup pending: {error}");
+        }
+    }
+}
+
+/// The helper's name and operation, distinct across concurrent scans and processes.
+pub(crate) fn helper_identity(image: String) -> DiagnosticHelper {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let unique = format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    DiagnosticHelper {
+        operation: format!("library-scan-{unique}"),
+        name: format!(
+            "{}{unique}",
+            crate::container_ownership::LIBRARY_SCAN_NAME_PREFIX
+        ),
+        image,
+    }
+}
+
+/// The run for one scan's requests: one bind per mount, the in-container `timeout` and
+/// the helper's own budget both taken from the scan deadline.
+pub(crate) fn plan(
+    reqs: &[MountReadRequest],
+    now: Instant,
+) -> Result<LibraryScanRun, &'static str> {
+    let first = reqs.first().ok_or("no mounts")?;
+    if reqs.len() > crate::runtime::MAX_LIBRARY_SCAN_BINDS {
+        return Err("too many mounts");
+    }
+    if first.uid_gid.0 == 0 {
+        return Err("uid 0");
+    }
+    if reqs.iter().any(|r| {
+        r.uid_gid != first.uid_gid
+            || r.deadline != first.deadline
+            || r.remaining_entries != first.remaining_entries
+            || r.max_manifest_bytes != first.max_manifest_bytes
+    }) {
+        return Err("requests disagree");
+    }
+    let budget = first.deadline.saturating_duration_since(now);
+    if budget.is_zero() {
+        return Err("deadline passed");
+    }
+    let request = HelperRequest {
+        remaining_entries: first.remaining_entries,
+        max_manifest_bytes: first.max_manifest_bytes,
+        budget_ms: budget.as_millis() as u64,
+        mounts: reqs
+            .iter()
+            .map(|r| HelperMount {
+                index: r.mount_index,
+                paths: r.relative_paths.clone(),
+            })
+            .collect(),
+    };
+    Ok(LibraryScanRun {
+        entrypoint: vec!["/usr/bin/timeout".into()],
+        command: vec![
+            format!("{}s", budget.as_secs() + 1),
+            AGENT_BINARY.into(),
+            HELPER_ARG.into(),
+            serde_json::to_string(&request).map_err(|_| "request")?,
+        ],
+        binds: reqs
+            .iter()
+            .map(|r| ReadOnlyHostBind {
+                source: r.source.clone(),
+                target: format!("{SCAN_ROOT}/{}", r.mount_index),
+            })
+            .collect(),
+        uid: first.uid_gid.0,
+        gid: first.uid_gid.1,
+    })
+}
+
+impl HelperMountReader {
+    fn run(&self, reqs: &[MountReadRequest]) -> Result<HelperReply, &'static str> {
+        if reqs.is_empty() {
+            return Ok(HelperReply::default());
+        }
+        let run = plan(reqs, Instant::now())?;
+        let deadline = reqs[0].deadline;
+        let past = || Instant::now() >= deadline;
+        let (api, image) = match &self.engine {
+            Some((api, image)) => (api, image.clone()),
+            None => {
+                let api = crate::runtime::configured().map_err(|_| "runtime unavailable")?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                let image = crate::session::container::ContainerRuntime::from_env()
+                    .own_image_within(left.min(crate::runtime::ENGINE_INSPECTION_BUDGET))
+                    .map_err(|_| "own image unknown")?;
+                (api, image)
+            }
+        };
+        // Finishes what an earlier scan of this process could not clean up. Never blocks
+        // this scan: names are unique.
+        if let Err(error) = api.recover_library_scans().wait_with_cancel(past) {
+            tracing::debug!("library-scan: earlier helper cleanup still pending: {error}");
+        }
+        let id = api
+            .run_library_scan(helper_identity(image), run)
+            .wait()
+            .map_err(|_| "launch")?;
+        let _teardown = Teardown {
+            api,
+            id: id.clone(),
+        };
+        let result = api
+            .observe_diagnostic(id)
+            .wait_with_cancel(past)
+            .map_err(|_| if past() { "timeout" } else { "observe" })?;
+        if result.exit_code != Some(0) {
+            return Err("exit");
+        }
+        // The runtime keeps one byte past the cap, so a longer stdout is over it.
+        if result.stdout.len() > crate::runtime::MAX_LIBRARY_SCAN_STDOUT {
+            return Err("output over the cap");
+        }
+        serde_json::from_str(&result.stdout).map_err(|_| "unparsable reply")
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

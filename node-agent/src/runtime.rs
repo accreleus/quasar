@@ -20,10 +20,11 @@ pub use application::{
 pub use builds::BuildRequest;
 pub use helpers::{
     AudioRun, DiagnosticDevices, DiagnosticHelper, DiagnosticNetwork, DiagnosticRequirements,
-    DiagnosticRun, DiagnosticSecurity, GpuProbeRun, HelperResult, NvidiaDriverAccess,
-    NvidiaDriverMount, OwnedHelperId, ReadOnlyHostBind,
+    DiagnosticRun, DiagnosticSecurity, GpuProbeRun, HelperResult, LibraryScanRun,
+    NvidiaDriverAccess, NvidiaDriverMount, OwnedHelperId, ReadOnlyHostBind,
 };
 pub(crate) use helpers::{HelperIntent, HelperJournal, NvidiaGpuRun};
+pub use helpers::{MAX_LIBRARY_SCAN_BINDS, MAX_LIBRARY_SCAN_STDOUT};
 mod images;
 pub(crate) use docker::dialect::{card_grant, CardGrant};
 pub use docker::ExactRemoval;
@@ -456,14 +457,41 @@ impl RuntimeClient {
         )
     }
 
-    /// Boot-only: finish every probe a previous agent process left behind,
-    /// stopping one still running — its deadline died with that process — and
-    /// completing tracked cleanup. Routine recovery (`recover_diagnostics`)
+    /// Boot-only: finish every probe and library-scan helper a previous agent process
+    /// left behind, stopping one still running — its deadline died with that process —
+    /// and completing tracked cleanup. Routine recovery (`recover_diagnostics`)
     /// covers probe journals too but never stops unrequested work.
     pub fn retire_gpu_probes(&self) -> Operation<()> {
         let config = self.config().clone();
         self.submit_owned(
             async move { docker::helpers::retire_gpu_probes(&config).await },
+            self.config().deadline,
+            true,
+        )
+    }
+
+    /// Create and start one owned library-scan helper (amendment 115). Refused before any
+    /// engine request for uid 0, more than eight binds, or a bind outside `/scan/<n>`.
+    /// Observe, stop and clean it up with the diagnostic operations.
+    pub fn run_library_scan(
+        &self,
+        helper: DiagnosticHelper,
+        run: LibraryScanRun,
+    ) -> Operation<OwnedHelperId> {
+        let config = self.config().clone();
+        self.submit_owned(
+            async move { docker::helpers::run_library_scan(&config, helper, run).await },
+            self.config().deadline,
+            true,
+        )
+    }
+
+    /// Carry library-scan helpers an earlier scan of this process could not clean up to
+    /// a terminal state. Never touches another profile's journal.
+    pub fn recover_library_scans(&self) -> Operation<()> {
+        let config = self.config().clone();
+        self.submit_owned(
+            async move { docker::helpers::recover_library_scans(&config).await },
             self.config().deadline,
             true,
         )

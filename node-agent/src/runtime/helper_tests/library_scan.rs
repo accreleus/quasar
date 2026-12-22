@@ -1,0 +1,348 @@
+//! The library-scan helper profile (amendment 115) against the scripted Engine double:
+//! the realized create body, the uid-0 refusal, the unjournaled output and its cap,
+//! removal on every way out of a scan, and boot retirement after a crash.
+
+use super::*;
+use crate::session::library_scan::helper::{helper_identity, plan, tests::read_request, Teardown};
+use crate::session::library_scan::{HelperMountReader, MountReadError, MountReader};
+use std::time::Instant;
+
+const IMAGE: &str = "quasar-agent:test";
+
+fn deadline(ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(ms)
+}
+
+fn reply_logs(engine: &Engine, stdout: Vec<u8>, exit: i64) {
+    let mut s = engine.state.lock().unwrap();
+    s.logs = vec![(1, stdout), (2, b"/srv/games: secret path".to_vec())];
+    s.exit = Some(exit);
+}
+
+fn reader(engine: &Engine) -> HelperMountReader {
+    HelperMountReader::with_engine(engine.client(), IMAGE.into())
+}
+
+fn only_intent(engine: &Engine) -> HelperIntent {
+    let helpers = engine
+        .config
+        .image_state_path
+        .as_ref()
+        .unwrap()
+        .join("helpers");
+    let mut intents: Vec<HelperIntent> = std::fs::read_dir(helpers)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_none())
+        .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(intents.len(), 1);
+    intents.pop().unwrap()
+}
+
+#[test]
+fn the_realized_create_body_is_only_the_referenced_sources_read_only_as_the_home_owner() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    let client = engine.client();
+    let d = deadline(4000);
+    let run = plan(
+        &[
+            read_request(0, "/srv/games", d),
+            read_request(2, "/mnt/disk2", d),
+        ],
+        Instant::now(),
+    )
+    .unwrap();
+    let id = client
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .unwrap();
+    let body = engine.state.lock().unwrap().body.clone().unwrap();
+    let host = &body["HostConfig"];
+    assert_eq!(body["User"], json!("1000:1001"));
+    assert_eq!(host["NetworkMode"], json!("none"));
+    assert_eq!(host["ReadonlyRootfs"], json!(true));
+    assert_eq!(host["Privileged"], json!(false));
+    assert_eq!(host["CapDrop"], json!(["ALL"]));
+    assert_eq!(host["SecurityOpt"], json!(["no-new-privileges"]));
+    assert_eq!(host["Devices"], json!([]));
+    assert!(host["Binds"].is_null() && host["DeviceRequests"].is_null());
+    assert_eq!(
+        host["Mounts"],
+        json!([
+            {"Type":"bind","Source":"/srv/games","Target":"/scan/0","ReadOnly":true,
+             "BindOptions":{"CreateMountpoint":false}},
+            {"Type":"bind","Source":"/mnt/disk2","Target":"/scan/2","ReadOnly":true,
+             "BindOptions":{"CreateMountpoint":false}},
+        ])
+    );
+    assert_eq!(body["Entrypoint"], json!(["/usr/bin/timeout"]));
+    assert_eq!(body["Cmd"][2], json!("library-scan-helper"));
+    let name = engine.state.lock().unwrap().name.clone();
+    assert!(name.starts_with(crate::container_ownership::LIBRARY_SCAN_NAME_PREFIX));
+    client.stop_diagnostic(id.clone()).wait().unwrap();
+    client.cleanup_diagnostic(id).wait().unwrap();
+}
+
+#[test]
+fn a_realized_bind_made_writable_is_refused() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().realized_mount_override = Some(json!([
+        {"Type":"bind","Source":"/srv/games","Destination":"/scan/0","RW":true}
+    ]));
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    let error = engine
+        .client()
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Protocol);
+}
+
+#[test]
+fn uid_0_and_a_ninth_bind_are_refused_at_the_runtime_boundary() {
+    let engine = Engine::new();
+    let client = engine.client();
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    let mut root = run.clone();
+    root.uid = 0;
+    let mut nine = run.clone();
+    nine.binds = (0..9)
+        .map(|i| ReadOnlyHostBind {
+            source: "/srv/games".into(),
+            target: format!("/scan/{i}"),
+        })
+        .collect();
+    let mut outside = run;
+    outside.binds[0].target = "/etc".into();
+    for refused in [root, nine, outside] {
+        let error = client
+            .run_library_scan(helper_identity(IMAGE.into()), refused)
+            .wait()
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidConfiguration);
+    }
+    assert_eq!(engine.requests("POST /containers/create"), 0);
+    assert_eq!(
+        engine.requests("GET /version"),
+        0,
+        "refused before the engine"
+    );
+}
+
+#[test]
+fn a_scan_reads_through_one_helper_returns_the_output_and_never_journals_it() {
+    let engine = Engine::new();
+    let reply = json!({"mounts":[
+        {"index":0,"entries":[{"external_id":"200","name":"Disk Two","install_dir":"d",
+            "size_on_disk":1,"state_flags":4}],"unreadable_folders":0,"unreadable":false},
+        {"index":1,"entries":[],"unreadable_folders":0,"unreadable":true}
+    ]});
+    let mut stdout = serde_json::to_vec(&reply).unwrap();
+    // Exactly at the cap still parses: the cap is 256 KiB, not the 4 KiB journal one.
+    stdout.resize(crate::runtime::MAX_LIBRARY_SCAN_STDOUT, b' ');
+    reply_logs(&engine, stdout, 0);
+    let d = deadline(4000);
+    let results = reader(&engine).read_mounts(&[
+        read_request(0, "/srv/games", d),
+        read_request(1, "/mnt/disk2", d),
+    ]);
+    assert_eq!(
+        engine.requests("POST /containers/create"),
+        1,
+        "one helper per scan"
+    );
+    let first = results[0].as_ref().unwrap();
+    assert_eq!(first.entries[0].external_id, "200");
+    assert_eq!(results[1], Err(MountReadError::Unreadable));
+    assert_eq!(engine.requests("DELETE /containers/"), 1);
+    assert!(engine.state.lock().unwrap().body.is_none());
+    let intent = only_intent(&engine);
+    assert_eq!(intent.phase, HelperPhase::Completed);
+    let result = intent.result.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+}
+
+fn assert_failed_and_removed(engine: &Engine, cause: &'static str) {
+    let results = reader(engine).read_mounts(&[read_request(0, "/srv/games", deadline(400))]);
+    assert_eq!(results, vec![Err(MountReadError::HelperFailed(cause))]);
+    assert_eq!(engine.requests("DELETE /containers/"), 1);
+    assert!(engine.state.lock().unwrap().body.is_none());
+    let result = only_intent(engine).result.unwrap();
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+}
+
+#[test]
+fn stdout_over_the_cap_fails_the_helper_and_removes_it() {
+    let engine = Engine::new();
+    reply_logs(
+        &engine,
+        vec![b' '; crate::runtime::MAX_LIBRARY_SCAN_STDOUT + 1],
+        0,
+    );
+    assert_failed_and_removed(&engine, "output over the cap");
+}
+
+#[test]
+fn a_non_zero_exit_fails_the_helper_and_removes_it() {
+    let engine = Engine::new();
+    reply_logs(&engine, b"{\"mounts\":[]}".to_vec(), 1);
+    assert_failed_and_removed(&engine, "exit");
+}
+
+#[test]
+fn unparsable_output_fails_the_helper_and_removes_it() {
+    let engine = Engine::new();
+    reply_logs(&engine, b"/srv/games/x".to_vec(), 0);
+    assert_failed_and_removed(&engine, "unparsable reply");
+}
+
+#[test]
+fn a_helper_past_the_scan_deadline_is_stopped_and_removed() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    assert_failed_and_removed(&engine, "timeout");
+    assert_eq!(engine.requests(&format!("POST /containers/{ID}/stop")), 1);
+}
+
+#[test]
+fn a_launch_failure_fails_the_helper() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().refuse_create = true;
+    let results = reader(&engine).read_mounts(&[read_request(0, "/srv/games", deadline(4000))]);
+    assert_eq!(results, vec![Err(MountReadError::HelperFailed("launch"))]);
+    assert!(engine.state.lock().unwrap().body.is_none());
+}
+
+#[test]
+fn a_panic_while_the_helper_runs_still_stops_and_removes_it() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    let client = engine.client();
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    let id = client
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _teardown = Teardown { api: &client, id };
+        panic!("scan panicked");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(engine.requests(&format!("POST /containers/{ID}/stop")), 1);
+    assert_eq!(engine.requests("DELETE /containers/"), 1);
+    assert!(engine.state.lock().unwrap().body.is_none());
+}
+
+/// The agent dies after the helper started: the next boot stops and removes it.
+#[test]
+fn boot_retirement_removes_a_helper_left_running_by_a_crashed_agent() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    let client = engine.client();
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    client
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .unwrap();
+    drop(client);
+    let restarted = engine.client();
+    restarted.retire_gpu_probes().wait().unwrap();
+    assert_eq!(engine.requests(&format!("POST /containers/{ID}/stop")), 1);
+    assert!(engine.state.lock().unwrap().body.is_none());
+    assert_eq!(only_intent(&engine).phase, HelperPhase::Completed);
+}
+
+/// The agent dies with the create reply lost (created, never started), or with the
+/// start reply lost: the next boot finds the journaled name and removes the container.
+#[test]
+fn boot_retirement_removes_a_helper_whose_create_or_start_reply_was_lost() {
+    for lose_create in [true, false] {
+        let engine = Engine::new();
+        {
+            let mut s = engine.state.lock().unwrap();
+            s.keep_running = true;
+            s.lose_create = lose_create;
+            s.lose_start = !lose_create;
+        }
+        let client = engine.client();
+        let run = plan(
+            &[read_request(0, "/srv/games", deadline(4000))],
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(client
+            .run_library_scan(helper_identity(IMAGE.into()), run)
+            .wait()
+            .is_err());
+        drop(client);
+        assert!(engine.state.lock().unwrap().body.is_some());
+        engine.client().retire_gpu_probes().wait().unwrap();
+        assert!(
+            engine.state.lock().unwrap().body.is_none(),
+            "lose_create={lose_create}"
+        );
+        assert_eq!(only_intent(&engine).phase, HelperPhase::Completed);
+    }
+}
+
+/// A removal that failed during a scan is finished by the next scan's recovery, which
+/// leaves other profiles' journals alone.
+#[test]
+fn the_next_scan_finishes_a_removal_an_earlier_scan_could_not() {
+    let engine = Engine::new();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.refuse_remove = true;
+        s.logs = vec![(1, b"{\"mounts\":[]}".to_vec())];
+        s.exit = Some(0);
+    }
+    let _ = reader(&engine).read_mounts(&[read_request(0, "/srv/games", deadline(4000))]);
+    assert!(engine.state.lock().unwrap().body.is_some());
+    assert_eq!(only_intent(&engine).phase, HelperPhase::CleanupPending);
+    engine.client().recover_library_scans().wait().unwrap();
+    assert!(engine.state.lock().unwrap().body.is_none());
+    assert_eq!(only_intent(&engine).phase, HelperPhase::Completed);
+}
+
+/// Over-cap output, a failed helper and a timeout each leave the scan ok and incomplete,
+/// keeping what the home itself holds.
+#[test]
+fn a_failed_helper_leaves_the_scan_ok_and_incomplete() {
+    for case in ["over-cap", "exit", "timeout"] {
+        let engine = Engine::new();
+        match case {
+            "over-cap" => reply_logs(
+                &engine,
+                vec![b' '; crate::runtime::MAX_LIBRARY_SCAN_STDOUT + 1],
+                0,
+            ),
+            "exit" => reply_logs(&engine, b"{\"mounts\":[]}".to_vec(), 1),
+            _ => engine.state.lock().unwrap().keep_running = true,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (ok, incomplete, appids) =
+            crate::session::library_scan::tests::reporter_shape_scan(dir.path(), &reader(&engine));
+        assert!(ok && incomplete, "{case}");
+        assert!(appids.is_empty(), "{case}");
+        assert!(engine.state.lock().unwrap().body.is_none(), "{case}");
+    }
+}
