@@ -51,13 +51,35 @@ pub(crate) fn mkdir_at(dir: &File, name: &OsStr, mode: libc::mode_t) -> io::Resu
     Ok(())
 }
 
+/// Opens the one entry `name` of `dir` as a regular-file candidate without following a
+/// symlink. `O_NONBLOCK` avoids blocking on a FIFO before the caller checks `is_file()`.
+pub(crate) fn open_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    let name = entry_name(name)?;
+    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both
+    // alive for the call; the returned descriptor is owned by the new File.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by openat and nothing else owns it.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Lists the open directory `dir` through its own descriptor (`/proc/self/fd`),
+/// never re-resolving its path.
+pub(crate) fn read_dir(dir: &File) -> io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
 /// Whether the open directory `dir` has no entries, read through its own descriptor.
 pub(crate) fn is_empty(dir: &File) -> io::Result<bool> {
-    Ok(
-        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
-            .next()
-            .is_none(),
-    )
+    Ok(read_dir(dir)?.next().is_none())
 }
 
 /// True for the errors an `O_NOFOLLOW | O_DIRECTORY` open gives on a symlink or a
