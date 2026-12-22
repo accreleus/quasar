@@ -211,7 +211,14 @@ fn unparsable_output_fails_the_helper_and_removes_it() {
 fn a_helper_past_the_scan_deadline_is_stopped_and_removed() {
     let engine = Engine::new();
     engine.state.lock().unwrap().keep_running = true;
+    let started = Instant::now();
     assert_failed_and_removed(&engine, "timeout");
+    // The scan deadline (400 ms) ends the wait, not the client's 2 s deadline.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(engine.requests(&format!("POST /containers/{ID}/stop")), 1);
 }
 
