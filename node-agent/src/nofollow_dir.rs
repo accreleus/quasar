@@ -51,10 +51,29 @@ pub(crate) fn mkdir_at(dir: &File, name: &OsStr, mode: libc::mode_t) -> io::Resu
     Ok(())
 }
 
-/// Opens the one entry `name` of `dir` as a regular-file candidate without following a
-/// symlink. `O_NONBLOCK` avoids blocking on a FIFO before the caller checks `is_file()`.
-pub(crate) fn open_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
+/// Opens the one entry `name` of `dir` if it is a regular file, checked with
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` before any open; `None` for anything else, a symlink
+/// included. A swap after the check meets `O_NOFOLLOW`, and `O_NONBLOCK` keeps a FIFO
+/// from blocking, so the caller still checks `is_file()` on what it opened.
+pub(crate) fn open_file_at(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     let name = entry_name(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: as below; `stat` is written by a successful fstatat before it is read.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat returned 0, so it filled `stat`.
+    if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Ok(None);
+    }
     // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both
     // alive for the call; the returned descriptor is owned by the new File.
     let fd = unsafe {
@@ -68,7 +87,7 @@ pub(crate) fn open_file_at(dir: &File, name: &OsStr) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `fd` was just returned by openat and nothing else owns it.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
 }
 
 /// Lists the open directory `dir` through its own descriptor (`/proc/self/fd`),

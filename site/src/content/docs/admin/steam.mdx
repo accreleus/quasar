@@ -46,6 +46,10 @@ If a declared mount's host path doesn't exist (a typo, or a disk that was
 removed), the scan skips that mount and its games are removed from the library.
 The other mounts are still read.
 
+Never allow-list a path that reaches the homes root under another name (for
+example a second mount point for the same share). The agent can't tell that it
+leads to the homes root.
+
 ## Turning it on
 
 1. Enable Steam library discovery under **Admin ▸ Settings**.

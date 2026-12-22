@@ -143,10 +143,9 @@ fn walk_stops_at_the_shared_entry_budget_and_counts_unusable_manifests() {
     req.remaining_entries = 10;
     req.max_manifest_bytes = 4096;
     let reply = walk(base.path(), &req, far());
-    assert_eq!(
-        reply.mounts[1].unreadable_folders, 1,
-        "a malformed manifest is unreadable"
-    );
+    assert_eq!(reply.mounts[1].unusable_manifests, 1);
+    assert_eq!(reply.mounts[1].unreadable_folders, 0);
+    assert_eq!(appids(&reply)[1], vec!["3".to_owned()]);
 }
 
 #[test]
@@ -240,4 +239,106 @@ fn concurrent_scans_get_distinct_helper_names_and_operations() {
     .flat_map(|h| [h.name, h.operation])
     .collect();
     assert_eq!(names.len(), 16);
+}
+
+fn named(dir: &Path, appid: &str, name: &str, install_dir: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let text = format!(
+        "\"AppState\" {{ \"appid\" \"{appid}\" \"name\" \"{name}\" \"installdir\" \"{install_dir}\" \"SizeOnDisk\" \"1\" \"StateFlags\" \"4\" }}"
+    );
+    fs::write(dir.join(format!("appmanifest_{appid}.acf")), text).unwrap();
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+#[test]
+fn walk_drops_an_entry_with_a_field_over_the_cap_and_reads_the_rest() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("0/a");
+    put(&dir, "1");
+    named(&dir, "2", &"x".repeat(600), "g2");
+    // 85 control characters spell 512 bytes in JSON; 86 spell 518.
+    named(&dir, "3", &"\u{1}".repeat(86), "g3");
+    named(&dir, "4", &"y".repeat(MAX_FIELD_JSON_BYTES - 2), "g4");
+    named(&dir, "5", "Five", &"z".repeat(600));
+    let reply = walk(base.path(), &request(vec![(0, vec!["a"])]), far());
+    assert_eq!(sorted(appids(&reply).concat()), vec!["1", "4"]);
+    assert_eq!(reply.mounts[0].long_entries, 3);
+    assert_eq!(reply.mounts[0].unusable_manifests, 0);
+    assert_eq!(reply.mounts[0].unreadable_folders, 0);
+}
+
+#[test]
+fn the_largest_reply_fits_the_stdout_cap() {
+    let field = "\u{1}".repeat((MAX_FIELD_JSON_BYTES - 2) / 6);
+    assert_eq!(
+        serde_json::to_string(&field).unwrap().len(),
+        MAX_FIELD_JSON_BYTES
+    );
+    let entry = ManifestEntry {
+        external_id: "9999999999".into(),
+        name: field.clone(),
+        install_dir: field,
+        size_on_disk: u64::MAX,
+        state_flags: i64::MIN,
+    };
+    let mounts = (0..crate::runtime::MAX_LIBRARY_SCAN_BINDS)
+        .map(|i| MountReply {
+            index: usize::MAX,
+            entries: if i == 0 {
+                vec![entry.clone(); MAX_HELPER_ENTRIES]
+            } else {
+                Vec::new()
+            },
+            unreadable_folders: usize::MAX,
+            unreadable: false,
+            unusable_manifests: usize::MAX,
+            long_entries: usize::MAX,
+        })
+        .collect();
+    let len = serde_json::to_vec(&HelperReply { mounts }).unwrap().len();
+    assert!(len <= crate::runtime::MAX_LIBRARY_SCAN_STDOUT, "{len}");
+}
+
+#[test]
+fn plan_refuses_more_entries_than_one_reply_can_carry() {
+    let now = Instant::now();
+    let mut req = read_request(0, "/srv/games", now + Duration::from_secs(4));
+    req.remaining_entries = MAX_HELPER_ENTRIES + 1;
+    assert_eq!(plan(&[req], now), Err("too many entries"));
+}
+
+#[test]
+fn walk_skips_an_unusable_manifest_and_reads_every_other_one() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("0/a");
+    let good: Vec<String> = (100..120).map(|n| n.to_string()).collect();
+    for appid in &good {
+        put(&dir, appid);
+    }
+    fs::write(dir.join("appmanifest_7.acf"), "not vdf {").unwrap();
+    fs::write(dir.join("appmanifest_8.acf"), [0xff, 0xfe, 0x00]).unwrap();
+    named(&dir, "9", &"o".repeat(5000), "g9");
+    let mut req = request(vec![(0, vec!["a"])]);
+    req.max_manifest_bytes = 4096;
+    let reply = walk(base.path(), &req, far());
+    assert_eq!(sorted(appids(&reply).concat()), good);
+    assert_eq!(reply.mounts[0].unusable_manifests, 3);
+    assert_eq!(reply.mounts[0].unreadable_folders, 0);
+}
+
+#[test]
+fn walk_never_opens_a_manifest_that_is_not_a_regular_file() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("0/a");
+    put(&dir, "1");
+    // Opening a socket fails (ENXIO); the type check before any open skips it.
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("appmanifest_2.acf")).unwrap();
+    let reply = walk(base.path(), &request(vec![(0, vec!["a"])]), far());
+    assert_eq!(appids(&reply), vec![vec!["1".to_owned()]]);
+    assert_eq!(reply.mounts[0].unreadable_folders, 0);
+    assert_eq!(reply.mounts[0].unusable_manifests, 0);
 }

@@ -26,6 +26,20 @@ use std::time::{Duration, Instant};
 pub const HELPER_ARG: &str = "library-scan-helper";
 const AGENT_BINARY: &str = "/usr/local/bin/quasar-node-agent";
 const SCAN_ROOT: &str = "/scan";
+/// The most entries one helper reports, as `max_entries` is (control-api.md).
+const MAX_HELPER_ENTRIES: usize = 512;
+/// Cap on `name` and `install_dir` as the reply spells them, escapes included.
+const MAX_FIELD_JSON_BYTES: usize = 512;
+/// Worst-case JSON bytes of one entry besides its two capped fields.
+const ENTRY_OVERHEAD: usize = 160;
+/// Worst-case JSON bytes of one mount's reply besides its entries.
+const MOUNT_OVERHEAD: usize = 200;
+// The largest reply fits the stdout cap, so a long field can never fail the helper.
+const _: () = assert!(
+    MAX_HELPER_ENTRIES * (2 * MAX_FIELD_JSON_BYTES + ENTRY_OVERHEAD)
+        + crate::runtime::MAX_LIBRARY_SCAN_BINDS * MOUNT_OVERHEAD
+        <= crate::runtime::MAX_LIBRARY_SCAN_STDOUT
+);
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct HelperRequest {
@@ -53,6 +67,10 @@ struct MountReply {
     unreadable_folders: usize,
     /// `/scan/<index>` itself could not be opened.
     unreadable: bool,
+    #[serde(default)]
+    unusable_manifests: usize,
+    #[serde(default)]
+    long_entries: usize,
 }
 
 // ── Inside the helper container ─────────────────────────────────────────────
@@ -107,19 +125,22 @@ fn walk(base: &Path, req: &HelperRequest, deadline: Instant) -> HelperReply {
             match open_rel_dir_nofollow(&root, rel) {
                 Ok(DirResolveFd::Dir(dir)) => {
                     let mut found = Vec::new();
-                    // A manifest that cannot be read keeps what was found before it.
-                    if collect_manifests_from_fd(
+                    // A folder that cannot be read keeps what was found before it.
+                    match collect_manifests_from_fd(
                         &dir,
                         Path::new(rel),
                         &mut found,
                         &mut seen_appids,
                         budget,
                         req.max_manifest_bytes,
+                        MAX_FIELD_JSON_BYTES,
                         deadline,
-                    )
-                    .is_err()
-                    {
-                        out.unreadable_folders += 1;
+                    ) {
+                        Ok(skips) => {
+                            out.unusable_manifests += skips.unusable;
+                            out.long_entries += skips.too_long;
+                        }
+                        Err(_) => out.unreadable_folders += 1,
                     }
                     budget -= found.len().min(budget);
                     out.entries.extend(found);
@@ -193,6 +214,8 @@ impl MountReader for HelperMountReader {
                 Ok(MountReadOutcome {
                     entries: mount.entries.clone(),
                     unreadable_folders: mount.unreadable_folders,
+                    unusable_manifests: mount.unusable_manifests,
+                    long_entries: mount.long_entries,
                 })
             })
             .collect()
@@ -250,6 +273,9 @@ pub(crate) fn plan(
     }
     if first.uid_gid.0 == 0 {
         return Err("uid 0");
+    }
+    if first.remaining_entries > MAX_HELPER_ENTRIES {
+        return Err("too many entries");
     }
     if reqs.iter().any(|r| {
         r.uid_gid != first.uid_gid

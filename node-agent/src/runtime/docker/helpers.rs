@@ -1913,8 +1913,7 @@ pub(crate) async fn cleanup(config: &RuntimeConfig, id: OwnedHelperId) -> Result
             }) => {
                 retire_audio_dir(&mut intent, &journal)?;
                 cleanup_audio_dir(&intent)?;
-                intent.phase = HelperPhase::Completed;
-                return journal.write(&intent);
+                return complete(&journal, &mut intent);
             }
             Ok(info) => {
                 let _ = read_back(&docker, info, &intent).await?;
@@ -1973,12 +1972,21 @@ pub(crate) async fn cleanup(config: &RuntimeConfig, id: OwnedHelperId) -> Result
         }) => {
             retire_audio_dir(&mut intent, &journal)?;
             cleanup_audio_dir(&intent)?;
-            intent.phase = HelperPhase::Completed;
-            journal.write(&intent)
+            complete(&journal, &mut intent)
         }
         Ok(_) => Err(ErrorKind::UnknownOutcome.into()),
         Err(error) => Err(uncertain_inspection(error)),
     }
+}
+
+/// A library-scan journal is deleted, not kept as a tombstone: an agent that predates
+/// the profile fails closed on it and reads every probe as Busy after a rollback.
+fn complete(journal: &HelperJournal, intent: &mut HelperIntent) -> Result<(), RuntimeError> {
+    intent.phase = HelperPhase::Completed;
+    if intent.profile == HelperProfile::LibraryScan {
+        return journal.delete_completed();
+    }
+    journal.write(intent)
 }
 
 pub(crate) async fn recover(config: &RuntimeConfig) -> Result<(), RuntimeError> {

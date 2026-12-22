@@ -190,6 +190,10 @@ pub struct MountReadOutcome {
     pub entries: Vec<ManifestEntry>,
     /// Mapped folders under this mount that existed but could not be read.
     pub unreadable_folders: usize,
+    /// Manifests skipped as over the size cap, not UTF-8 or malformed.
+    pub unusable_manifests: usize,
+    /// Entries dropped for a field over the helper's cap.
+    pub long_entries: usize,
 }
 
 /// Error returned by [`MountReader::read_mount`]; never carries a host path.
@@ -382,11 +386,19 @@ struct SkipCounts {
     helper_failed: usize,
     mount_reader_absent: usize,
     mount_source_missing: usize,
+    manifest_unusable: usize,
+    entry_too_long: usize,
+    home_unopenable: usize,
+    root_owned_home: usize,
 }
 
 impl SkipCounts {
     fn is_incomplete(&self) -> bool {
-        self.vdf_unusable > 0 || self.mount_unreadable > 0 || self.helper_failed > 0
+        self.vdf_unusable > 0
+            || self.mount_unreadable > 0
+            || self.helper_failed > 0
+            || self.manifest_unusable > 0
+            || self.home_unopenable > 0
     }
 
     fn total(&self) -> usize {
@@ -400,6 +412,10 @@ impl SkipCounts {
             + self.helper_failed
             + self.mount_reader_absent
             + self.mount_source_missing
+            + self.manifest_unusable
+            + self.entry_too_long
+            + self.home_unopenable
+            + self.root_owned_home
     }
 }
 
@@ -417,6 +433,9 @@ struct ScanHostEnv {
     deadline: Instant,
     #[cfg(test)]
     root_owner_override: Option<(u32, u32)>,
+    /// Fails the descriptor open of `root_path` after the home walk, as a swap could.
+    #[cfg(test)]
+    fail_root_open: bool,
 }
 
 impl ScanHostEnv {
@@ -436,6 +455,8 @@ impl ScanHostEnv {
             deadline: Instant::now() + SCAN_WALK_TIMEOUT,
             #[cfg(test)]
             root_owner_override: None,
+            #[cfg(test)]
+            fail_root_open: false,
         }
     }
 }
@@ -469,6 +490,10 @@ fn log_skip_counts(scan_id: &str, counts: &SkipCounts) {
         helper_failed = counts.helper_failed,
         mount_reader_absent = counts.mount_reader_absent,
         mount_source_missing = counts.mount_source_missing,
+        manifest_unusable = counts.manifest_unusable,
+        entry_too_long = counts.entry_too_long,
+        home_unopenable = counts.home_unopenable,
+        root_owned_home = counts.root_owned_home,
         "library-scan: skipped {} library folder(s)",
         counts.total()
     );
@@ -516,6 +541,7 @@ fn scan_root_path(
         template_root,
         deadline: Instant::now() + SCAN_WALK_TIMEOUT,
         root_owner_override: None,
+        fail_root_open: false,
     };
     scan_root_path_with(scan, &env, &NoopMountReader).map(|o| o.entries)
 }
@@ -559,16 +585,17 @@ fn scan_root_path_with(
         ));
     }
 
-    let (root_fd, root_owner) = match open_home_root_dir(&root_path)? {
-        HomeRootProbe::Missing => {
+    match probe_dir(&root_path) {
+        // Any metadata error reads as not provisioned yet: nothing to scan, not an error.
+        DirProbe::Missing => {
             return Ok(ScanOutcome {
                 entries: Vec::new(),
                 incomplete: false,
                 counts: SkipCounts::default(),
             });
         }
-        HomeRootProbe::Real { fd, uid, gid } => (fd, (uid, gid)),
-        HomeRootProbe::SymlinkOrNotDir => {
+        DirProbe::Real => {}
+        DirProbe::SymlinkOrNotDir => {
             debug!(
                 token = "library-scan-path-not-a-dir",
                 "library-scan: scan {} root_path is not a real directory — refusing", scan.scan_id
@@ -578,9 +605,7 @@ fn scan_root_path_with(
                 "root_path is not a real directory",
             ));
         }
-    };
-    #[cfg(test)]
-    let root_owner = env.root_owner_override.unwrap_or(root_owner);
+    }
 
     let mut home_walk = walk_home_until(
         &root_path,
@@ -605,6 +630,24 @@ fn scan_root_path_with(
     };
 
     let mut counts = SkipCounts::default();
+    // The descriptor pins the checked inode for the amendment-115 reads only. Unopenable,
+    // they are skipped and the home walk's result stands.
+    let opened = open_home_root(&root_path);
+    #[cfg(test)]
+    let opened = opened.and_then(|o| match env.fail_root_open {
+        true => Err(std::io::ErrorKind::PermissionDenied.into()),
+        false => Ok(o),
+    });
+    let Ok((root_fd, root_owner)) = opened else {
+        counts.home_unopenable += 1;
+        return Ok(ScanOutcome {
+            entries: home_walk.entries,
+            incomplete: counts.is_incomplete(),
+            counts,
+        });
+    };
+    #[cfg(test)]
+    let root_owner = env.root_owner_override.unwrap_or(root_owner);
     extend_with_library_folders(
         scan,
         &root_path,
@@ -632,35 +675,31 @@ fn has_traversal(p: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-enum HomeRootProbe {
+enum DirProbe {
     Missing,
-    Real {
-        fd: std::fs::File,
-        uid: u32,
-        gid: u32,
-    },
+    Real,
     SymlinkOrNotDir,
 }
 
-/// Open `root_path` with `O_DIRECTORY | O_NOFOLLOW` so the handle used for
-/// ownership and `openat` traversal is pinned to the checked directory inode.
-fn open_home_root_dir(path: &Path) -> Result<HomeRootProbe, ScanError> {
-    use std::os::unix::fs::MetadataExt;
-    match crate::nofollow_dir::open_dir(path) {
-        Ok(fd) => {
-            let meta = fd.metadata().map_err(|e| read_failure(path, &e))?;
-            Ok(HomeRootProbe::Real {
-                fd,
-                uid: meta.uid(),
-                gid: meta.gid(),
-            })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HomeRootProbe::Missing),
-        Err(e) if crate::nofollow_dir::is_symlink_or_not_dir(&e) => {
-            Ok(HomeRootProbe::SymlinkOrNotDir)
-        }
-        Err(e) => Err(read_failure(path, &e)),
+/// Probe a path without following a final symlink. Distinguishes "doesn't
+/// exist yet" (nothing to scan) from "exists but is a symlink or not a
+/// directory" (refused — no more trusted than the control plane's path itself).
+fn probe_dir(path: &Path) -> DirProbe {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => DirProbe::Missing,
+        Ok(m) if m.file_type().is_symlink() => DirProbe::SymlinkOrNotDir,
+        Ok(m) if m.is_dir() => DirProbe::Real,
+        Ok(_) => DirProbe::SymlinkOrNotDir,
     }
+}
+
+/// Open `root_path` with `O_DIRECTORY | O_NOFOLLOW` and read its owner, so the
+/// amendment-115 reads use a handle pinned to one directory inode.
+fn open_home_root(path: &Path) -> std::io::Result<(std::fs::File, (u32, u32))> {
+    use std::os::unix::fs::MetadataExt;
+    let fd = crate::nofollow_dir::open_dir(path)?;
+    let meta = fd.metadata()?;
+    Ok((fd, (meta.uid(), meta.gid())))
 }
 
 /// Resolve `root.join(rel)`, checking **every** path component for a symlink —
@@ -1553,7 +1592,8 @@ fn read_vdf_at(dir_fd: &std::fs::File, max_manifest_bytes: u64) -> VdfRead {
     let file =
         match crate::nofollow_dir::open_file_at(dir_fd, std::ffi::OsStr::new("libraryfolders.vdf"))
         {
-            Ok(f) => f,
+            Ok(Some(f)) => f,
+            Ok(None) => return VdfRead::MissingOrSymlink,
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
                     || matches!(e.raw_os_error(), Some(libc::ELOOP)) =>
@@ -1601,17 +1641,19 @@ fn collect_manifests_from_fd(
     seen_appids: &mut HashSet<String>,
     max_entries: usize,
     max_manifest_bytes: u64,
+    field_cap: usize,
     deadline: Instant,
-) -> Result<(), ScanError> {
+) -> Result<ManifestSkips, ScanError> {
     use std::io::Read;
+    let mut skips = ManifestSkips::default();
     let rd = match crate::nofollow_dir::read_dir(dir_fd) {
         Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(skips),
         Err(e) => return Err(read_failure(dir_label, &e)),
     };
     for entry in rd {
         if out.len() >= max_entries {
-            return Ok(());
+            return Ok(skips);
         }
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -1627,7 +1669,8 @@ fn collect_manifests_from_fd(
             continue;
         }
         let file = match crate::nofollow_dir::open_file_at(dir_fd, &fname_os) {
-            Ok(f) => f,
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP)) => {
                 debug!("library-scan: refusing to read symlinked manifest");
@@ -1642,15 +1685,10 @@ fn collect_manifests_from_fd(
         if !meta.is_file() {
             continue;
         }
+        // One unusable manifest is skipped and counted; the ones after it are still read.
         if meta.len() > max_manifest_bytes {
-            return Err(unusable_manifest(
-                &dir_label.join(fname),
-                CLASS_MANIFEST_OVER_CAP,
-                &format!(
-                    "is {} bytes, over the {max_manifest_bytes} byte cap",
-                    meta.len()
-                ),
-            ));
+            skips.unusable += 1;
+            continue;
         }
         let mut bytes = Vec::new();
         if let Err(e) = file
@@ -1660,23 +1698,15 @@ fn collect_manifests_from_fd(
             return Err(read_failure(&dir_label.join(fname), &e));
         }
         if bytes.len() as u64 > max_manifest_bytes {
-            return Err(unusable_manifest(
-                &dir_label.join(fname),
-                CLASS_MANIFEST_OVER_CAP,
-                &format!(
-                    "is {} bytes, over the {max_manifest_bytes} byte cap",
-                    bytes.len()
-                ),
-            ));
+            skips.unusable += 1;
+            continue;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Err(unusable_manifest(
-                &dir_label.join(fname),
-                CLASS_MANIFEST_NOT_UTF8,
-                "is not valid UTF-8",
-            ));
+            skips.unusable += 1;
+            continue;
         };
         match parse_acf(text) {
+            Ok(parsed) if over_field_cap(&parsed, field_cap) => skips.too_long += 1,
             Ok(parsed) => {
                 if seen_appids.insert(parsed.external_id.clone()) {
                     out.push(parsed);
@@ -1685,16 +1715,25 @@ fn collect_manifests_from_fd(
             Err(AcfParseError::InvalidAppid) => {
                 debug!("library-scan: manifest has an appid that fails validation — dropped");
             }
-            Err(AcfParseError::Malformed) => {
-                return Err(unusable_manifest(
-                    &dir_label.join(fname),
-                    CLASS_MANIFEST_UNPARSABLE,
-                    "failed to parse (malformed or incomplete)",
-                ));
-            }
+            Err(AcfParseError::Malformed) => skips.unusable += 1,
         }
     }
-    Ok(())
+    Ok(skips)
+}
+
+/// Whether `name` or `install_dir`, as the helper's JSON reply spells it (escapes
+/// included), is longer than `cap` bytes. `usize::MAX` is no cap.
+fn over_field_cap(entry: &ManifestEntry, cap: usize) -> bool {
+    let json_len = |s: &str| serde_json::to_string(s).map_or(usize::MAX, |j| j.len());
+    cap != usize::MAX && (json_len(&entry.name) > cap || json_len(&entry.install_dir) > cap)
+}
+
+/// Manifests a descriptor read skipped. `unusable` (over the size cap, not UTF-8,
+/// malformed) sets `incomplete`; `too_long` (a field over the cap) does not.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManifestSkips {
+    pub(crate) unusable: usize,
+    pub(crate) too_long: usize,
 }
 
 fn overlaps_root(root: &Path, path: &Path) -> bool {
@@ -2051,18 +2090,22 @@ fn extend_with_library_folders(
                         continue;
                     }
                 }
-                if let Err(e) = collect_manifests_from_fd(
+                match collect_manifests_from_fd(
                     &dir_fd,
                     &joined,
                     &mut home_walk.entries,
                     &mut home_walk.seen_appids,
                     scan.max_entries,
                     scan.max_manifest_bytes,
+                    usize::MAX,
                     env.deadline,
                 ) {
-                    counts.mount_unreadable += 1;
-                    if e.class == CLASS_TIMED_OUT {
-                        return;
+                    Ok(skips) => counts.manifest_unusable += skips.unusable,
+                    Err(e) => {
+                        counts.mount_unreadable += 1;
+                        if e.class == CLASS_TIMED_OUT {
+                            return;
+                        }
                     }
                 }
             }
@@ -2079,7 +2122,7 @@ fn extend_with_library_folders(
     }
     if root_owner.0 == 0 {
         for qm in queued_mounts {
-            counts.refused_by_policy += qm.relative_paths.len();
+            counts.root_owned_home += qm.relative_paths.len();
         }
         return;
     }
@@ -2122,6 +2165,8 @@ fn extend_with_library_folders(
                     }
                 }
                 counts.mount_unreadable += outcome.unreadable_folders;
+                counts.manifest_unusable += outcome.unusable_manifests;
+                counts.entry_too_long += outcome.long_entries;
             }
             Err(MountReadError::ReaderAbsent) => {
                 counts.mount_reader_absent += req.relative_paths.len();
@@ -3064,6 +3109,7 @@ pub(crate) mod tests {
                 Ok(MountReadOutcome {
                     entries: entries.clone(),
                     unreadable_folders: 0,
+                    ..Default::default()
                 })
             })
         }
@@ -3129,6 +3175,7 @@ pub(crate) mod tests {
             mount_policy: MountPolicy::new(home_str, allow_spec),
             deadline: far_deadline(),
             root_owner_override: Some((1000, 1000)),
+            fail_root_open: false,
         }
     }
 
@@ -3899,6 +3946,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }],
                 unreadable_folders: 0,
+                ..Default::default()
             })
         });
         let task = make_task(
@@ -4289,7 +4337,8 @@ pub(crate) mod tests {
             reader.calls().is_empty(),
             "uid=0 home must never read mounts"
         );
-        assert_eq!(outcome.counts.refused_by_policy, 1);
+        assert_eq!(outcome.counts.root_owned_home, 1);
+        assert_eq!(outcome.counts.refused_by_policy, 0);
         assert!(!outcome.incomplete);
         assert_eq!(outcome.entries.len(), 1);
         assert_eq!(outcome.entries[0].external_id, "517710");
@@ -4397,6 +4446,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }],
                 unreadable_folders: 1,
+                ..Default::default()
             })
         });
         let outcome2 = scan_root_path_with(&task, &env, &partial_reader).unwrap();
@@ -4613,6 +4663,15 @@ pub(crate) mod tests {
             &user_home.join("a/b/c/d/e/broken/steamapps/appmanifest_999.acf"),
             "\"AppState\" {",
         );
+        // Every manifest beside it is still read, whatever the listing order.
+        for appid in 900_100..900_120 {
+            write(
+                &user_home.join(format!(
+                    "a/b/c/d/e/broken/steamapps/appmanifest_{appid}.acf"
+                )),
+                &synth_manifest(&appid.to_string()),
+            );
+        }
         write(
             &steamapps.join("libraryfolders.vdf"),
             &vdf_with_paths(&["/home/quasar/a/b/c/d/e/broken"]),
@@ -4626,9 +4685,144 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(outcome.incomplete);
-        assert_eq!(outcome.counts.mount_unreadable, 1);
-        assert_eq!(outcome.entries.len(), 1);
+        assert_eq!(outcome.counts.manifest_unusable, 1);
+        assert_eq!(outcome.counts.mount_unreadable, 0);
+        assert_eq!(outcome.entries.len(), 21);
         assert_eq!(outcome.entries[0].external_id, "517710");
+    }
+
+    /// Runs `f` on a thread whose filesystem uid is unprivileged, so permission bits
+    /// apply even when the tests run as root.
+    fn as_unprivileged<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // SAFETY: setfsuid changes only this thread's filesystem uid.
+                unsafe { libc::setfsuid(65534) };
+                f()
+            })
+            .join()
+            .unwrap()
+        })
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn eacces_on_an_ancestor_of_root_path_reads_as_an_unprovisioned_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let user_home = homes.join("locked/u1");
+        write(
+            &user_home.join(".local/share/Steam/steamapps/appmanifest_517710.acf"),
+            &synth_manifest("517710"),
+        );
+        chmod(dir.path(), 0o755);
+        chmod(&homes, 0o755);
+        chmod(&homes.join("locked"), 0o000);
+        let env = make_env(&homes, "");
+        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
+        let outcome = as_unprivileged(|| scan_root_path_with(&task, &env, &NoopMountReader));
+        chmod(&homes.join("locked"), 0o755);
+        let outcome = outcome.expect("0.6.8 reads an unreachable root_path as missing");
+        assert!(outcome.entries.is_empty());
+        assert!(!outcome.incomplete);
+    }
+
+    #[test]
+    fn an_unopenable_home_root_skips_only_the_amendment_115_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let user_home = homes.join("u1");
+        let games = dir.path().join("games");
+        fs::create_dir_all(&games).unwrap();
+        let steamapps = user_home.join(".local/share/Steam/steamapps");
+        write(
+            &steamapps.join("appmanifest_517710.acf"),
+            &synth_manifest("517710"),
+        );
+        write(
+            &steamapps.join("libraryfolders.vdf"),
+            &vdf_with_paths(&["/games"]),
+        );
+        let mut env = make_env(&homes, games.to_str().unwrap());
+        let reader = RecordingMountReader::returning_ok(vec![ManifestEntry {
+            external_id: "860001".into(),
+            ..Default::default()
+        }]);
+        let mounts = vec![ScanMount {
+            source: games.to_string_lossy().into_owned(),
+            destination: "/games".into(),
+        }];
+        let before = scan_root_path_with(&make_task(&user_home, None, vec![]), &env, &reader)
+            .unwrap()
+            .entries;
+        env.fail_root_open = true;
+        let outcome = scan_root_path_with(
+            &make_task(&user_home, Some("/home/quasar"), mounts),
+            &env,
+            &reader,
+        )
+        .expect("the home walk's result stands");
+        assert_eq!(outcome.entries, before);
+        assert!(reader.calls().is_empty(), "no mount is read");
+        assert_eq!(outcome.counts.home_unopenable, 1);
+        assert!(outcome.incomplete);
+    }
+
+    #[test]
+    fn a_libraryfolders_vdf_that_is_not_a_regular_file_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let user_home = homes.join("u1");
+        let steamapps = user_home.join(".local/share/Steam/steamapps");
+        write(
+            &steamapps.join("appmanifest_517710.acf"),
+            &synth_manifest("517710"),
+        );
+        // Opening a socket fails (ENXIO); the type check before any open skips it.
+        let _socket =
+            std::os::unix::net::UnixListener::bind(steamapps.join("libraryfolders.vdf")).unwrap();
+        let env = make_env(&homes, "");
+        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
+        let outcome = scan_root_path_with(&task, &env, &NoopMountReader).unwrap();
+        assert!(!outcome.incomplete);
+        assert_eq!(outcome.counts.vdf_unusable, 0);
+        assert_eq!(outcome.entries.len(), 1);
+    }
+
+    #[test]
+    fn long_names_are_capped_only_through_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let user_home = homes.join("u1");
+        let long = "n".repeat(600);
+        let acf = |appid: &str| {
+            format!(
+                r#""AppState" {{ "appid" "{appid}" "name" "{long}" "installdir" "{long}" "SizeOnDisk" "1" "StateFlags" "4" }}"#
+            )
+        };
+        let steamapps = user_home.join(".local/share/Steam/steamapps");
+        write(&steamapps.join("appmanifest_517710.acf"), &acf("517710"));
+        write(
+            &user_home.join("lib/steamapps/appmanifest_600001.acf"),
+            &acf("600001"),
+        );
+        write(
+            &steamapps.join("libraryfolders.vdf"),
+            &vdf_with_paths(&["/home/quasar/lib"]),
+        );
+        let env = make_env(&homes, "");
+        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
+        let outcome = scan_root_path_with(&task, &env, &NoopMountReader).unwrap();
+        assert_eq!(outcome.entries.len(), 2);
+        assert!(outcome
+            .entries
+            .iter()
+            .all(|e| e.name == long && e.install_dir == long));
+        assert_eq!(outcome.counts.entry_too_long, 0);
     }
 
     // ── Limits & read order ─────────────────────────────────────────────────
@@ -5114,6 +5308,7 @@ pub(crate) mod tests {
             &mut seen,
             512,
             1_048_576,
+            usize::MAX,
             far_deadline(),
         )
         .unwrap();

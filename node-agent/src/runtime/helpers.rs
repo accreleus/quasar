@@ -6,7 +6,7 @@ pub const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 pub const MAX_LOG_BYTES: usize = 4 * 1024;
 /// The library-scan helper's stdout cap. Its output is returned to the caller and never
 /// journaled, so it is not bounded by [`MAX_JOURNAL_BYTES`].
-pub const MAX_LIBRARY_SCAN_STDOUT: usize = 256 * 1024;
+pub const MAX_LIBRARY_SCAN_STDOUT: usize = 1024 * 1024;
 pub const MAX_LIBRARY_SCAN_BINDS: usize = 8;
 
 /// Quasar-owned requirements for this diagnostic class. These narrow enums
@@ -381,6 +381,15 @@ impl HelperJournal {
     /// anything. Ambiguous mutations intentionally retain their journal.
     pub fn discard_definitive(&self) -> Result<(), super::RuntimeError> {
         match std::fs::remove_file(&self.path) {
+            Ok(()) => self.sync_parent(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(super::ErrorKind::Unavailable.into()),
+        }
+    }
+    /// Deletes a terminal journal and then its lock file.
+    pub fn delete_completed(&self) -> Result<(), super::RuntimeError> {
+        self.discard_definitive()?;
+        match std::fs::remove_file(self.path.with_extension("lock")) {
             Ok(()) => self.sync_parent(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(super::ErrorKind::Unavailable.into()),

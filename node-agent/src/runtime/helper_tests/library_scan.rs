@@ -31,6 +31,22 @@ fn reader(engine: &Engine) -> HelperMountReader {
     HelperMountReader::with_engine(engine.client(), IMAGE.into())
 }
 
+/// Every file in the helper journal directory: journals, lock files and temporaries.
+fn helper_files(engine: &Engine) -> Vec<String> {
+    let helpers = engine
+        .config
+        .image_state_path
+        .as_ref()
+        .unwrap()
+        .join("helpers");
+    match std::fs::read_dir(helpers) {
+        Ok(dir) => dir
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn only_intent(engine: &Engine) -> HelperIntent {
     let helpers = engine
         .config
@@ -175,11 +191,7 @@ fn a_scan_reads_through_one_helper_returns_the_output_and_never_journals_it() {
     assert_eq!(results[1], Err(MountReadError::Unreadable));
     assert_eq!(engine.requests("DELETE /containers/"), 1);
     assert!(engine.state.lock().unwrap().body.is_none());
-    let intent = only_intent(&engine);
-    assert_eq!(intent.phase, HelperPhase::Completed);
-    let result = intent.result.unwrap();
-    assert_eq!(result.exit_code, Some(0));
-    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
 }
 
 fn assert_failed_and_removed(engine: &Engine, cause: &'static str, scan_ms: u64) {
@@ -187,8 +199,6 @@ fn assert_failed_and_removed(engine: &Engine, cause: &'static str, scan_ms: u64)
     assert_eq!(results, vec![Err(MountReadError::HelperFailed(cause))]);
     assert_eq!(engine.requests("DELETE /containers/"), 1);
     assert!(engine.state.lock().unwrap().body.is_none());
-    let result = only_intent(engine).result.unwrap();
-    assert!(result.stdout.is_empty() && result.stderr.is_empty());
 }
 
 #[test]
@@ -287,7 +297,7 @@ fn boot_retirement_removes_a_helper_left_running_by_a_crashed_agent() {
     restarted.retire_gpu_probes().wait().unwrap();
     assert_eq!(engine.requests(&format!("POST /containers/{ID}/stop")), 1);
     assert!(engine.state.lock().unwrap().body.is_none());
-    assert_eq!(only_intent(&engine).phase, HelperPhase::Completed);
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
 }
 
 /// The agent dies with the create reply lost (created, never started), or with the
@@ -319,7 +329,7 @@ fn boot_retirement_removes_a_helper_whose_create_or_start_reply_was_lost() {
             engine.state.lock().unwrap().body.is_none(),
             "lose_create={lose_create}"
         );
-        assert_eq!(only_intent(&engine).phase, HelperPhase::Completed);
+        assert_eq!(helper_files(&engine), Vec::<String>::new());
     }
 }
 
@@ -336,10 +346,32 @@ fn the_next_scan_finishes_a_removal_an_earlier_scan_could_not() {
     }
     let _ = reader(&engine).read_mounts(&[read_request(0, "/srv/games", deadline(4000))]);
     assert!(engine.state.lock().unwrap().body.is_some());
-    assert_eq!(only_intent(&engine).phase, HelperPhase::CleanupPending);
+    let pending = only_intent(&engine);
+    assert_eq!(pending.phase, HelperPhase::CleanupPending);
+    // The helper's output never reaches the journal, only its exit code.
+    let result = pending.result.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
     engine.client().recover_library_scans().wait().unwrap();
     assert!(engine.state.lock().unwrap().body.is_none());
-    assert_eq!(only_intent(&engine).phase, HelperPhase::Completed);
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
+}
+
+/// An older agent fails closed on a journal of a profile it does not know, so a
+/// finished scan leaves none behind, whatever its outcome.
+#[test]
+fn a_finished_scan_leaves_no_journal_or_lock_file() {
+    for case in ["ok", "exit", "timeout"] {
+        let engine = Engine::new();
+        match case {
+            "ok" => reply_logs(&engine, b"{\"mounts\":[]}".to_vec(), 0),
+            "exit" => reply_logs(&engine, b"{\"mounts\":[]}".to_vec(), 1),
+            _ => engine.state.lock().unwrap().keep_running = true,
+        }
+        let _ = reader(&engine).read_mounts(&[read_request(0, "/srv/games", deadline(1000))]);
+        assert!(engine.state.lock().unwrap().body.is_none(), "{case}");
+        assert_eq!(helper_files(&engine), Vec::<String>::new(), "{case}");
+    }
 }
 
 /// Over-cap output, a failed helper and a timeout each leave the scan ok and incomplete,
@@ -376,7 +408,12 @@ fn source(root: &std::path::Path, name: &str) -> String {
 fn a_missing_mount_source_is_dropped_and_the_rest_read_complete() {
     let engine = Engine::new();
     let dir = tempfile::tempdir().unwrap();
-    engine.state.lock().unwrap().missing_sources = vec![source(dir.path(), "overlay-steamapps")];
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.missing_sources = vec![source(dir.path(), "overlay-steamapps")];
+        // Keeps the retried container, so its realized body can be read.
+        s.refuse_remove = true;
+    }
     let reply = json!({"mounts":[{"index":1,"entries":[{"external_id":"200","name":"Disk Two",
         "install_dir":"d","size_on_disk":1,"state_flags":4}],"unreadable_folders":0,
         "unreadable":false}]});
@@ -387,11 +424,18 @@ fn a_missing_mount_source_is_dropped_and_the_rest_read_complete() {
     assert_eq!(appids, vec!["200".to_owned()]);
     assert_eq!(source_missing, 1);
     assert_eq!(engine.requests("POST /containers/create"), 2, "one retry");
-    let created = only_intent(&engine).library_scan.unwrap();
-    assert_eq!(created.binds.len(), 1);
-    assert_eq!(created.binds[0].target, "/scan/1");
-    assert!(!created.command.last().unwrap().contains("\"index\":0"));
-    assert!(engine.state.lock().unwrap().body.is_none());
+    let body = engine.state.lock().unwrap().body.clone().unwrap();
+    let mounts = body["HostConfig"]["Mounts"].as_array().unwrap();
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0]["Target"], "/scan/1");
+    let request = body["Cmd"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(!request.contains("\"index\":0"), "{request}");
 }
 
 #[test]
