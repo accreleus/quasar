@@ -1448,7 +1448,11 @@ async fn create_or_adopt_inner(
                 retire_audio_dir(&mut intent, &journal)?;
                 cleanup_audio_dir(&intent)?;
             }
-            journal.discard_definitive()?;
+            if intent.profile == HelperProfile::LibraryScan {
+                journal.delete_completed()?;
+            } else {
+                journal.discard_definitive()?;
+            }
             *source_missing = intent
                 .library_scan
                 .as_ref()

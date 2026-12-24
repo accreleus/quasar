@@ -249,6 +249,7 @@ fn a_launch_failure_fails_the_helper() {
     let results = reader(&engine).read_mounts(&[read_request(0, "/srv/games", deadline(4000))]);
     assert_eq!(results, vec![Err(MountReadError::HelperFailed("launch"))]);
     assert!(engine.state.lock().unwrap().body.is_none());
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
 }
 
 #[test]
@@ -439,6 +440,25 @@ fn a_missing_mount_source_is_dropped_and_the_rest_read_complete() {
 }
 
 #[test]
+fn a_missing_mount_source_scan_leaves_no_journal_or_lock_file() {
+    let engine = Engine::new();
+    let dir = tempfile::tempdir().unwrap();
+    engine.state.lock().unwrap().missing_sources = vec![source(dir.path(), "overlay-steamapps")];
+    let reply = json!({"mounts":[{"index":1,"entries":[{"external_id":"200","name":"Disk Two",
+        "install_dir":"d","size_on_disk":1,"state_flags":4}],"unreadable_folders":0,
+        "unreadable":false}]});
+    reply_logs(&engine, serde_json::to_vec(&reply).unwrap(), 0);
+    let (ok, incomplete, appids, source_missing) =
+        crate::session::library_scan::tests::reporter_shape_scan(dir.path(), &reader(&engine));
+    assert!(ok && !incomplete);
+    assert_eq!(appids, vec!["200".to_owned()]);
+    assert_eq!(source_missing, 1);
+    assert_eq!(engine.requests("POST /containers/create"), 2, "one retry");
+    assert!(engine.state.lock().unwrap().body.is_none());
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
+}
+
+#[test]
 fn every_mount_source_missing_reads_nothing_and_stays_complete() {
     let engine = Engine::new();
     let dir = tempfile::tempdir().unwrap();
@@ -454,6 +474,7 @@ fn every_mount_source_missing_reads_nothing_and_stays_complete() {
     assert_eq!(engine.requests("POST /containers/create"), 2);
     assert_eq!(engine.requests(&format!("POST /containers/{ID}/start")), 0);
     assert!(engine.state.lock().unwrap().body.is_none());
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
 }
 
 #[test]
@@ -474,6 +495,11 @@ fn another_create_refusal_is_still_a_failed_helper() {
         assert_eq!(
             engine.requests("POST /containers/create"),
             1,
+            "{status} {path}"
+        );
+        assert_eq!(
+            helper_files(&engine),
+            Vec::<String>::new(),
             "{status} {path}"
         );
     }
