@@ -18,6 +18,9 @@ export const REORDER_HISTORY_MS = 1_000;
 export const REORDER_MIN_SAMPLES = 8;
 /** Below about 100 measurements in the history this is the largest one or two. */
 const REORDER_PERCENTILE = 0.99;
+/** Below this many fills `ceil(0.99 * n) === n` (the single largest fill); the reorder judge uses
+ *  the 2nd-largest instead so one outlier in a sparse second cannot mark the path severe (#1446). */
+const REORDER_PERCENTILE_MIN_SAMPLES = 100;
 const BUCKET_MS = 5;
 /** The most missing ranges held for the reorder window: past it, the oldest go first (read as lost). */
 export const MAX_GAPS = 4096;
@@ -81,12 +84,17 @@ class LatenessWindow {
     return this.samples;
   }
 
-  bucket(now: number): number | null {
+  /** The bucket holding the 99th percentile (null below {@link REORDER_MIN_SAMPLES}). When
+   *  `excludeSingleOutlier` is set, counts below {@link REORDER_PERCENTILE_MIN_SAMPLES} (where
+   *  `ceil(0.99 * n) === n`) use the 2nd-largest sample so a single outlier cannot decide severity. */
+  bucket(now: number, excludeSingleOutlier = false): number | null {
     this.expire(now);
     const n = this.samples;
     if (n < REORDER_MIN_SAMPLES) return null;
+    const rank =
+      excludeSingleOutlier && n < REORDER_PERCENTILE_MIN_SAMPLES ? n - 1 : Math.ceil(REORDER_PERCENTILE * n);
     let b = 0;
-    for (let k = Math.ceil(REORDER_PERCENTILE * n); (k -= this.buckets[b]) > 0; b++);
+    for (let k = rank; (k -= this.buckets[b]) > 0; b++);
     return b;
   }
 
@@ -170,10 +178,12 @@ export class FeedbackRecorder {
 
   /** How late datagrams filled gaps over the last {@link REORDER_HISTORY_MS}, uncapped by the NACK
    *  hold budget ({@link capMs}): the fills, and the 99th percentile's 5 ms bucket as its lower edge
-   *  in ms (at least that late), null below {@link REORDER_MIN_SAMPLES} fills. Only datagrams that
-   *  reached the page count: Chrome discards some of the latest unread (#1446). */
+   *  in ms (at least that late), null below {@link REORDER_MIN_SAMPLES} fills. Below
+   *  {@link REORDER_PERCENTILE_MIN_SAMPLES} fills, `ceil(0.99 * n)` is the single largest fill, so
+   *  the 2nd-largest fill is used instead: one outlier in a sparse second must not mark the path
+   *  severe. Only datagrams that reached the page count: Chrome discards some of the latest unread (#1446). */
   lateness(now: number): Lateness {
-    const b = this.rawWin.bucket(now);
+    const b = this.rawWin.bucket(now, true);
     return { samples: this.rawWin.count(now), p99Ms: b === null ? null : b * BUCKET_MS };
   }
 

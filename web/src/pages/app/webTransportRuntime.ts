@@ -556,7 +556,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a frame was given up (a
    *  keyframe asked for; loss NACK or FEC repaired asks for none) while reordering was severe. Severe
    *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
-   *  REORDER_SEVERE_MS or more at the 99th percentile. A second with too few fills to judge, as when
+   *  REORDER_SEVERE_MS or more at the 99th percentile (or at the 2nd-largest fill when under 100
+   *  fills, so a single outlier in a sparse second cannot mark the path severe). A second with too few fills to judge, as when
    *  Chrome discards most late datagrams, takes the last verdict from enough fills if that is under
    *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
    *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
