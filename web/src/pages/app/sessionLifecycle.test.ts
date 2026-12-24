@@ -51,12 +51,23 @@ describe("end states from the typed fields", () => {
     );
   });
 
-  it("reads the app's own exit as the game closing, unless it exited before any video (#1772)", () => {
-    expect(gameExitedFailure(ended({ state: "failed", end_reason: "app_exited", failure_code: null }))?.kind).toBe(
-      "game_exited",
-    );
+  it("reads the app's own exit as the game closing only after the reveal (#1772)", () => {
+    const crash = ended({
+      state: "failed",
+      end_reason: "app_exited",
+      failure_code: null,
+      error_message: "app exited with code 139",
+    });
+    expect(gameExitedFailure(crash)).toBeNull();
+    expect(gameExitedFailure(crash, false)).toBeNull();
+    const launchVerdict = launchFailureFromSession(crash);
+    expect(launchVerdict?.kind).toBe("failed");
+    expect(launchVerdict?.title).toBe("The launch failed");
+    expect(launchVerdict?.detail).toBe("app exited with code 139");
+
+    expect(gameExitedFailure(crash, true)?.kind).toBe("game_exited");
     expect(
-      gameExitedFailure(ended({ state: "failed", end_reason: "app_exited", failure_code: "app_exited_early" })),
+      gameExitedFailure(ended({ state: "failed", end_reason: "app_exited", failure_code: "app_exited_early" }), true),
     ).toBeNull();
   });
 

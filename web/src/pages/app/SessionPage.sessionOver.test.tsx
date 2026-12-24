@@ -388,6 +388,43 @@ describe("SessionPage — a session that is over for this page releases the mic 
     expect(screen.queryByText("The session ended before it started")).toBeNull();
   });
 
+  it("app_exited crash before the reveal: shows the launch-failure card with the error message and stays off the library (#1772)", async () => {
+    currentSession = makeSession({
+      revision: 1,
+      state: "running",
+      launch_phase: "ready",
+      ready_to_reveal: true,
+    });
+    renderPage();
+    await advance(1_000);
+    currentSession = makeSession({
+      revision: 2,
+      state: "failed",
+      end_reason: "app_exited",
+      failure_code: null,
+      error_message: "app exited with code 139",
+    });
+    await advance(5_500);
+    expect(screen.getByText("The launch failed")).not.toBeNull();
+    expect(screen.getByText("app exited with code 139")).not.toBeNull();
+    expect(screen.queryByTestId("library")).toBeNull();
+  });
+
+  it("app_exited after the reveal: returns to the library as game closed (#1772)", async () => {
+    await streamingWithMicAndCapture();
+    currentSession = makeSession({
+      revision: 2,
+      state: "failed",
+      end_reason: "app_exited",
+      failure_code: null,
+      error_message: "app exited with code 139",
+    });
+    await advance(5_500);
+    expect(screen.getByTestId("library")).not.toBeNull();
+    expect(screen.queryByText("The launch failed")).toBeNull();
+    expect(screen.queryByText("Connection recovery stopped")).toBeNull();
+  });
+
   it("host lost", async () => {
     await streamingWithMicAndCapture();
     currentSession = makeSession({ state: "failed", state_detail: "host_lost" });

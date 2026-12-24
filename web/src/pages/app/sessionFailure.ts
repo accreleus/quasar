@@ -186,14 +186,16 @@ export function accessRevokedFailure(s: EndInput): LaunchFailure | null {
  * `swap_failed` banner verdict instead of silently returning to the library. */
 export function gameExitedFailure(
   s: Pick<Session, "state" | "state_detail"> & Partial<Pick<Session, "failure_code">> & EndInput,
+  revealed = false,
 ): LaunchFailure | null {
   // A newer server with an older agent records `other`; the agent's detail still says why.
-  // #1772: the game's own process ending (`app_exited`, a failed row) is the same end for
-  // the player; an exit before any video carries failure_code and keeps its launch card.
+  // #1772: after the reveal, the game's own process ending (`app_exited`, a failed row) is
+  // the same end for the player; before the reveal (or an exit before any video, carrying
+  // failure_code), it keeps its launch-failure card.
   const exited =
     isTyped(s) && s.end_reason !== "other"
       ? (s.end_reason === "game_exited" && (s.state === "stopping" || s.state === "stopped")) ||
-        (s.end_reason === "app_exited" && s.failure_code == null)
+        (revealed && s.end_reason === "app_exited" && s.failure_code == null)
       : legacyGameExited(s);
   if (!exited) return null;
   if (s.last_swap && (s.last_swap.outcome === "in_progress" || s.last_swap.outcome === "other")) {
