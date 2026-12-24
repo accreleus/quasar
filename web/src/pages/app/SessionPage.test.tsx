@@ -1819,6 +1819,7 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
 
     const dismiss = screen.getByRole("button", { name: "Dismiss warning" });
     expect(dismiss).not.toBeNull();
+    expect(dismiss.classList.contains("banner-dismiss")).toBe(true);
     fireEvent.click(dismiss);
 
     expect(screen.queryByText("Reduced stream quality")).toBeNull();
