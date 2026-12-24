@@ -13932,7 +13932,7 @@ export interface components {
             /** @description Count of hard-deleted home rows. */
             deleted: number;
         };
-        /** @description One scan job, exactly as it goes on the wire. NOTE WHAT IS ABSENT: no user id, no username, no user-derived field. root_path is an opaque home directory and which person it belongs to is resolved control-plane-side on receipt of the report and never leaves that process. This is agent-api.md's P2-01 verdict - per-user concerns never reach the agent - honoured literally, and it is a GUARANTEE OF THE INTERFACE rather than a property of the current implementation. */
+        /** @description One scan job, exactly as it goes on the wire. NOTE WHAT IS ABSENT: no user id, no username, no user-derived field. root_path is an opaque home directory and which person it belongs to is resolved control-plane-side on receipt of the report and never leaves that process. (Amendment 115: whether scan_mounts is present reflects the scanned user's entitlement to the provider app, which still says nothing about who the user is.) This is agent-api.md's P2-01 verdict - per-user concerns never reach the agent - honoured literally, and it is a GUARANTEE OF THE INTERFACE rather than a property of the current implementation. */
         LibraryScanTask: {
             /**
              * Format: uuid
@@ -13941,7 +13941,7 @@ export interface components {
             scan_id: string;
             /** @description The absolute host path of the user's managed home. Control-plane-supplied, so the agent VALIDATES CONTAINMENT against its own configured homes root before walking it: a path outside that root is refused and reported as an error, never walked. The agent does not trust the control plane with a filesystem path any more than it would trust a client. */
             root_path: string;
-            /** @description In-home paths to glob for appmanifest_*.acf, today the flatpak/deb (.local/share/Steam/steamapps) and classic (.steam/steam/steamapps) layouts, which are usually symlinks to each other and are de-duplicated by resolved path. libraryfolders.vdf is deliberately NOT consulted: it records CONTAINER-side paths, meaningless to a host-side scanner, so translating it would be guesswork - libraries on other disks are an accepted limitation instead. */
+            /** @description In-home paths to glob for appmanifest_*.acf, today the flatpak/deb (.local/share/Steam/steamapps) and classic (.steam/steam/steamapps) layouts, which are usually symlinks to each other and are de-duplicated by resolved path. libraryfolders.vdf is read only when home_container_path is sent (amendment 115). Its container-side paths are mapped back through home_container_path and scan_mounts; a path that maps to neither is skipped and counted in the agent log. */
             relative_roots: string[];
             /** @description Cap on manifests per scan (512 today). */
             max_entries: number;
@@ -13950,6 +13950,15 @@ export interface components {
              * @description Per-file read cap (1 MiB today). Both bounds are CONTROL-PLANE-OWNED rather than agent constants, so they can be tightened without an agent release.
              */
             max_manifest_bytes: number;
+            /** @description Amendment 115, optional. The absolute container path where the scanned home is mounted in the provider app's container (the app and runtime preset values merged as at launch). ABSENT MEANS THE SCAN IS EXACTLY AS BEFORE: no libraryfolders.vdf and no mount is read. A value that is not absolute is treated as absent, and so is one longer than 4096 bytes. */
+            home_container_path?: string;
+            /** @description Amendment 115, optional, omitted when empty. The provider app's declared mounts, runtime preset first, then the app's own, the first 16; never a mount added at dispatch (home, shared Steam library, compatibility tools). Sent only while the scanned user is entitled to the provider app, by the entitlement predicate (§6.3). The agent re-checks each source against its own mount policy, refuses a source equal to, under or containing its homes root or template root (as written and as resolved, compared on the resolved path; resolution only ever refuses), and reads an admitted one read-only, for that scan only, through an isolated helper running as the owner of root_path, never as root; inside it only mapped library folders are read, and a .. component, a symlink at any component of the remainder or an unmapped path is not read. */
+            scan_mounts?: {
+                /** @description Absolute host path. */
+                source: string;
+                /** @description Absolute container path. */
+                destination: string;
+            }[];
         };
         LibraryScanPendingResponse: {
             /** @description Empty is the steady state, and is also the answer when discovery is switched off. */
@@ -13983,6 +13992,11 @@ export interface components {
             error?: string;
             /** @description Omitted when empty. An absent entries on an ok:true report is a legitimate "this user has nothing installed" and is reconciled as such when the home has no known library; over a known library it removes nothing (amendment 25). */
             entries?: components["schemas"]["LibraryScanReportEntry"][];
+            /**
+             * @description Amendment 115, omitted when false. true on an ok:true report says a libraryfolders.vdf or a mapped folder that exists could not be read or used, an admitted scan mount could not be read, or the deadline ended the added reads. An absent or symlink-refused vdf or folder, a path that maps to nothing, a refused mount or anything past a cap does not set it. Reconciled like a report at max_entries: what it lists is observed and granted; nothing it omits is marked missing, pruned or revoked, and no mark on a game it omits is confirmed or cleared; a game it lists clears its mark, as in any report.
+             * @default false
+             */
+            incomplete: boolean;
         };
         LibraryScanAccepted: {
             accepted: boolean;
