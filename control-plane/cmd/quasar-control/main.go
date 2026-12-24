@@ -107,21 +107,18 @@ func run() error {
 	}
 
 	// One control plane per database (#1760): its lifecycle state is process-local.
-	// Taken before migrations, so a second instance migrates nothing; lost means
-	// another may now be writing, so exit rather than drain.
+	// Taken before migrations, so a second instance migrates nothing; lost after
+	// transient retries (or to another holder) means another may now be writing,
+	// so exit rather than drain.
 	lockCtx, lockCancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	instanceLock, err := db.AcquireInstanceLock(lockCtx, cfg.DatabaseURL, 2*time.Minute, 5*time.Second)
+	instanceLock, err := db.AcquireInstanceLock(lockCtx, cfg.DatabaseURL, 2*time.Minute, 5*time.Second,
+		db.WithInstanceLockLogger(log))
 	lockCancel()
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
 	defer instanceLock.Release()
-	go func() {
-		if err, lost := <-instanceLock.Lost(); lost {
-			log.Error("instance advisory lock lost; exiting", "err", err)
-			os.Exit(1)
-		}
-	}()
+	go watchInstanceLock(instanceLock.Lost(), log, os.Exit)
 
 	// --- Migrations ----------------------------------------------------------
 	log.Info("running migrations")
@@ -383,6 +380,13 @@ func resolveTLSCert(cfg *config.Config, log *slog.Logger) (certPath, keyPath, so
 	log.Info("TLS self-signed: browsers show a one-time warning; accept the exception to reach the secure-context web client")
 	log.Info("TLS: the certificate is downloadable at GET /v1/tls/certificate.pem — compare its fingerprint against the value logged above before trusting it")
 	return certPath, keyPath, access.SourceSelfSigned, nil
+}
+
+func watchInstanceLock(lost <-chan error, log *slog.Logger, exit func(int)) {
+	if err, ok := <-lost; ok {
+		log.Error("instance advisory lock lost; exiting", "err", err)
+		exit(1)
+	}
 }
 
 func newLogger(level string) *slog.Logger {

@@ -1635,4 +1635,179 @@ describe("Playout", () => {
       expect(res120.rafCalls).toBe(res120.rafCallsAfterPush[zero120]);
     });
   });
+
+  describe("time-bounded release hold (#1790 S1)", () => {
+    it("clears a 4-frame 60 fps startup stall to cushion 0 with no rAF hold when steady excess sits between release and engage (6.5 ms)", () => {
+      // S1: 60 fps, 4-frame startup stall (+60/+43.3/+26.7/+10 ms from frame 6), then steady
+      // 6.5 ms bulk excess (between RELEASE_FRAMES 5.56 ms and ENGAGE_FRAMES 8.33 ms) with a
+      // fast base-pinning frame every 0.5 s (30 frames) over a 60 s session.
+      const arrivals = stream(
+        60 * 60,
+        (i) => (i === 6 ? 80 : i % 30 === 0 ? 20 : 26.5),
+        0,
+        FRAME_60_MS,
+      );
+      const { frames, shown, shownInRaf, shownInRafArg, cushions, maxCushion, rafCalls, rafCallsAfterPush, p } = run(
+        arrivals,
+        60,
+        {
+          rafPeriodMs: FRAME_60_MS,
+          rafOriginMs: arrivals[0][0],
+        },
+      );
+      exactlyOnce(frames);
+      expect(maxCushion).toBe(50);
+
+      const zeroIdx = cushions.findIndex((c, i) => i >= 10 && c === 0);
+      expect(zeroIdx).toBeGreaterThan(10);
+      const clearSec = zeroIdx / 60;
+      expect(clearSec, `60 fps S1 clear time ${clearSec.toFixed(2)} s`).toBeLessThanOrEqual(11.5);
+      expect(p.cushion()).toBe(0);
+
+      // Every frame after clearing stays at cushion 0 and is shown inside push() with no rAF hold.
+      expect(rafCalls).toBe(rafCallsAfterPush[zeroIdx]);
+      for (let i = zeroIdx + 1; i < arrivals.length; i++) {
+        expect(cushions[i]).toBe(0);
+        expect(frames[i].shows).toBe(1);
+        expect(frames[i].shownAt).toBe(arrivals[i][0]);
+      }
+      const afterZeroAt = arrivals[zeroIdx + 1][0];
+      let afterZeroShown = 0;
+      for (let k = 0; k < shown.length; k++) {
+        if (shown[k] < afterZeroAt) continue;
+        afterZeroShown++;
+        expect(shownInRaf[k]).toBe(false);
+        expect(shownInRafArg[k]).toBe(false);
+      }
+      expect(afterZeroShown).toBe(arrivals.length - (zeroIdx + 1));
+    });
+
+    it("clears the same 4-frame 60 fps stall placed mid-session (at 30 s) back to cushion 0 with no rAF hold", () => {
+      // 60 s at 60 fps: steady 6.5 ms bulk excess with a fast frame every 0.5 s, and a 4-frame
+      // 60 ms stall at t = 30.1 s (frame 1806, preserving the base pin at frame 1800).
+      const stallIdx = 30 * 60 + 6;
+      const arrivals = stream(
+        60 * 60,
+        (i) => (i === stallIdx ? 80 : i % 30 === 0 ? 20 : 26.5),
+        0,
+        FRAME_60_MS,
+      );
+      const { frames, shown, shownInRaf, shownInRafArg, cushions, rafCalls, rafCallsAfterPush, p } = run(arrivals, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: arrivals[0][0],
+      });
+      exactlyOnce(frames);
+
+      // Before the mid-session stall: never engages and never touches rAF.
+      expect(Math.max(...cushions.slice(0, stallIdx))).toBe(0);
+      expect(rafCallsAfterPush[stallIdx - 1]).toBe(0);
+      // With a full 3 s window (180 samples), p98 is the 4th-largest value: the 4th stall frame (+10 ms > 8.33 ms).
+      expect(Math.max(...cushions.slice(stallIdx))).toBeCloseTo(10, 6);
+
+      const zeroIdx = cushions.findIndex((c, i) => i >= stallIdx + 4 && c === 0);
+      expect(zeroIdx).toBeGreaterThan(stallIdx + 4);
+      const clearSec = (zeroIdx - stallIdx) / 60;
+      expect(clearSec, `60 fps mid-session clear time ${clearSec.toFixed(2)} s`).toBeLessThanOrEqual(11.5);
+      expect(p.cushion()).toBe(0);
+
+      expect(rafCalls).toBe(rafCallsAfterPush[zeroIdx]);
+      for (let i = zeroIdx + 1; i < arrivals.length; i++) {
+        expect(cushions[i]).toBe(0);
+        expect(frames[i].shows).toBe(1);
+        expect(frames[i].shownAt).toBe(arrivals[i][0]);
+      }
+      const afterZeroAt = arrivals[zeroIdx + 1][0];
+      let afterZeroShown = 0;
+      for (let k = 0; k < shown.length; k++) {
+        if (shown[k] < afterZeroAt) continue;
+        afterZeroShown++;
+        expect(shownInRaf[k]).toBe(false);
+        expect(shownInRafArg[k]).toBe(false);
+      }
+      expect(afterZeroShown).toBe(arrivals.length - (zeroIdx + 1));
+    });
+
+    it("clears a 120 fps startup stall to cushion 0 with no rAF hold when steady excess sits between release and engage (3.25 ms)", () => {
+      // 120 fps: RELEASE_FRAMES * 8.33 ms = 2.78 ms, ENGAGE_FRAMES * 8.33 ms = 4.17 ms.
+      // 60 ms startup stall at t = 100 ms (frame 12), then steady 3.25 ms bulk excess with a fast
+      // frame every 0.5 s (60 frames) over a 60 s session.
+      const arrivals = stream(
+        60 * 120,
+        (i) => (i === 12 ? 80 : i % 60 === 0 ? 20 : 23.25),
+        0,
+        FRAME_MS,
+      );
+      const { frames, shown, shownInRaf, shownInRafArg, cushions, maxCushion, rafCalls, rafCallsAfterPush, p } = run(
+        arrivals,
+        120,
+        {
+          rafPeriodMs: FRAME_MS,
+          rafOriginMs: arrivals[0][0],
+        },
+      );
+      exactlyOnce(frames);
+      expect(maxCushion).toBeCloseTo(25, 6);
+
+      const zeroIdx = cushions.findIndex((c, i) => i >= 20 && c === 0);
+      expect(zeroIdx).toBeGreaterThan(20);
+      const clearSec = zeroIdx / 120;
+      expect(clearSec, `120 fps S1 clear time ${clearSec.toFixed(2)} s`).toBeLessThanOrEqual(10.5);
+      expect(p.cushion()).toBe(0);
+
+      expect(rafCalls).toBe(rafCallsAfterPush[zeroIdx]);
+      for (let i = zeroIdx + 1; i < arrivals.length; i++) {
+        expect(cushions[i]).toBe(0);
+        expect(frames[i].shows).toBe(1);
+        expect(frames[i].shownAt).toBe(arrivals[i][0]);
+      }
+      const afterZeroAt = arrivals[zeroIdx + 1][0];
+      let afterZeroShown = 0;
+      for (let k = 0; k < shown.length; k++) {
+        if (shown[k] < afterZeroAt) continue;
+        afterZeroShown++;
+        expect(shownInRaf[k]).toBe(false);
+        expect(shownInRafArg[k]).toBe(false);
+      }
+      expect(afterZeroShown).toBe(arrivals.length - (zeroIdx + 1));
+    });
+
+    it("keeps a genuinely jittery link engaged past the release-hold window at 60 and 120 fps", () => {
+      // Sustained excess above ENGAGE_FRAMES * quantum for 30 s (5x RELEASE_HOLD_MS):
+      // 10 ms (> 8.33 ms) at 60 fps and 5 ms (> 4.17 ms) at 120 fps.
+      const cases: [number, number][] = [
+        [60, 10],
+        [120, 5],
+      ];
+      for (const [fps, bulkExcessMs] of cases) {
+        const fms = 1000 / fps;
+        const fastEvery = fps / 2;
+        const arrivals = stream(
+          30 * fps,
+          (i) => (i % fastEvery === 0 ? 20 : 20 + bulkExcessMs),
+          0,
+          fms,
+        );
+        const { frames, cushions, rafCalls, p } = run(arrivals, fps, {
+          rafPeriodMs: fms,
+          rafOriginMs: arrivals[0][0],
+        });
+        exactlyOnce(frames);
+        expect(p.cushion(), `${fps} fps end cushion`).toBeCloseTo(bulkExcessMs, 6);
+        expect(Math.min(...cushions.slice(10)), `${fps} fps min cushion after warmup`).toBeCloseTo(bulkExcessMs, 6);
+        expect(rafCalls, `${fps} fps rafCalls`).toBeGreaterThan(25 * fps);
+      }
+
+      // Realistic 30 s RTT 50 ms + 10 ms jitter stream at 60 fps with engage-band crossings spread
+      // across the entire run keeps its cushion engaged throughout without releasing to 0.
+      const jittery = rtt50J10Stream(30 * 60);
+      const res = run(jittery, 60, {
+        rafPeriodMs: FRAME_60_MS,
+        rafOriginMs: jittery[0][0],
+      });
+      exactlyOnce(res.frames);
+      expect(Math.min(...res.cushions.slice(60)), "30 s RTT50J10 min cushion after 1 s").toBeGreaterThan(8);
+      expect(res.p.cushion(), "30 s RTT50J10 end cushion").toBeGreaterThan(8);
+      expect(res.rafCalls).toBeGreaterThan(1700);
+    });
+  });
 });

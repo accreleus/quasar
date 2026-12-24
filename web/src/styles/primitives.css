@@ -1773,7 +1773,8 @@ td.cell-actions > * + * {
 }
 
 .menu button:hover,
-.row-menu-item:hover:not(:disabled) {
+.row-menu-item:hover:not(:disabled),
+.row-menu-item:focus-visible:not(:disabled) {
   background: var(--glass-control);
   color: var(--text);
   text-decoration: none;
@@ -1803,7 +1804,8 @@ td.cell-actions > * + * {
 }
 
 .menu button.danger:hover,
-.row-menu-item.danger:hover:not(:disabled) {
+.row-menu-item.danger:hover:not(:disabled),
+.row-menu-item.danger:focus-visible:not(:disabled) {
   background: var(--danger-bg);
   color: var(--danger-text);
 }

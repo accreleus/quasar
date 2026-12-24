@@ -138,7 +138,7 @@ export function useSessionStatus(
       }
       const revoked = accessRevokedFailure(session);
       if (revoked) noteFailure(revoked);
-      const exited = gameExitedFailure(session);
+      const exited = gameExitedFailure(session, revealStartedLatest.current.current);
       if (exited) noteFailure(exited);
       notePlacement(session);
       setHealth(healthBanner(session, appPresentedRef.current));
@@ -172,13 +172,15 @@ export function useSessionStatus(
       if (s?.ui_scale != null) setPolledUiScale(s.ui_scale);
       setExternalOwner(s?.external_owner);
 
-      // 2. Pre-reveal launch progress and failure verdicts.
-      if (appPresentedRef.current) return;
-      const verdict = launchFailureFromSession(session);
-      if (verdict) {
-        noteFailure(verdict);
-        return;
+      // 2. Pre-reveal failure verdicts and launch progress.
+      if (!revealStartedLatest.current.current) {
+        const verdict = launchFailureFromSession(session);
+        if (verdict) {
+          noteFailure(verdict);
+          return;
+        }
       }
+      if (appPresentedRef.current) return;
       setShaderPercent(shaderPercentOf(session));
       const typed = serverLaunch(session);
       setLaunch((prev) =>
