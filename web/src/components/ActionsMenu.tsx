@@ -17,6 +17,13 @@
  * viewport, and closes on any ancestor scroll (capture phase, since scroll
  * doesn't bubble) or a window resize, since a stale fixed position no longer
  * points at the button.
+ *
+ * Keyboard: it claims `role="menu"`, so it behaves like one — Enter/Space on
+ * the trigger opens the popover and focuses the first enabled item, Arrow
+ * keys and Home/End rove between enabled items, Escape closes and returns
+ * focus to the trigger, Tab/Shift-Tab closes and returns focus to the trigger
+ * without preventing default so focus moves on from the row, and an outside
+ * click closes without moving focus.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";

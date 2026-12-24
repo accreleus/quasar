@@ -209,7 +209,7 @@ describe("ActionsMenu keyboard and focus", () => {
     expect(trigger).toHaveFocus();
   });
 
-  it("closes on Tab and Shift-Tab without preventing default so focus leaves the menu", () => {
+  it("closes on Tab and Shift-Tab without calling preventDefault and focuses the trigger", () => {
     const { trigger, pop } = openMenu({ top: 100, bottom: 128, right: 300 });
     const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
     fireEvent(pop, tab);
