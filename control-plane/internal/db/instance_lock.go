@@ -275,18 +275,16 @@ type InstanceLock struct {
 // contention with another instance fails closed immediately.
 //
 // Overlap bounds during recovery (with the default 5s checkEvery, 10s check
-// timeout, 1s retry interval, and 60s grace): during a database outage this
-// process may lose the lock yet keep running for up to the 60s grace window. If
-// another control plane takes the lock during that time, the two instances
-// overlap. When this instance can still reach Postgres, it sees the other holder
-// on its first reconnect and exits: about 5s on a clean disconnect (up to about
-// 15s if the old connection hangs through the 10s check timeout, plus 1s retry if
-// that connection stayed open). When this instance cannot reach Postgres, the
-// overlap is up to about 75s (5s checkEvery + 10s check timeout + 60s grace;
-// retry sleeps and per-attempt timeouts are clamped to the remaining grace).
-// During that unreachable window this instance's own database writes fail, but
-// its in-process workers are not paused and can still send commands to agents
-// until Lost fires.
+// timeout, 1s retry interval, and 60s grace): after a lost connection this
+// process keeps running while it tries to re-acquire the lock. If another
+// control plane takes the lock in that time, the two instances overlap. When
+// this instance can still reach Postgres, it sees the other holder on its first
+// reconnect and exits: about 5s on a clean disconnect, up to about 15s if the
+// old connection is half-open and the next check waits out the 10s timeout.
+// When this instance cannot reach Postgres, the overlap is up to about 75s
+// (5s checkEvery + 10s check timeout + 60s grace). During that window this
+// instance's own database writes fail, but its in-process workers are not
+// paused and can still send commands to agents until Lost fires.
 func AcquireInstanceLock(ctx context.Context, databaseURL string, wait, checkEvery time.Duration, opts ...InstanceLockOption) (*InstanceLock, error) {
 	cfg := newInstanceLockConfig(databaseURL, checkEvery, opts)
 	conn, err := cfg.dial(ctx)
