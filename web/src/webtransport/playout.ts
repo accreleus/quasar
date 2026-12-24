@@ -35,6 +35,8 @@ const BASE_WINDOW_MS = 1500;
  *  with time constant SHRINK_TAU_MS and floor SHRINK_MS_PER_S (~7.5 s total for a +20 ms step
  *  at 60 fps) — leaving delay drops at 0 ms and keeping steady-state RTT50J10 late frames at <= 2 %. */
 const EXCESS_WINDOW_MS = 3000;
+/** #1790 S1: an early spike must not lock in the release band; release hysteresis expires after two excess windows without an engage-band crossing. */
+const RELEASE_HOLD_MS = 2 * EXCESS_WINDOW_MS;
 /** Hard cap on kept excess samples so a burst at one timestamp stays bounded in memory. */
 const MAX_EXCESS_SAMPLES = 600;
 /** Percentile of transit excess that sizes the cushion: leaves at most ~2 % of frames late. */
@@ -124,6 +126,7 @@ export class Playout {
   private queue: Queued[] = [];
   private jitterMs = 0;
   private cushionMs = 0;
+  private lastEngageAtMs = -Infinity;
   /** Offsets (arrival − capture) over the base window, ascending: the head is the minimum. */
   private offsets: { atMs: number; offsetMs: number }[] = [];
   /** Transit excess (offset − fastest path offset) over the excess window, for the rolling p98. */
@@ -228,6 +231,7 @@ export class Playout {
     this.last = null;
     this.jitterMs = 0;
     this.cushionMs = 0;
+    this.lastEngageAtMs = -Infinity;
     this.rafDeltas = [];
     this.estimatedDisplayPeriodMs = null;
   }
@@ -276,7 +280,10 @@ export class Playout {
     }
     const p98 = percentile(this.excess.map((e) => e.excessMs), EXCESS_PERCENTILE) ?? 0;
     const quantum = Math.min(this.frameMs, DEFAULT_FRAME_MS); // shortcut: assumes a ≥60 Hz display; use the measured display period if 30 Hz panels matter
-    const band = (this.cushionMs > 0 ? RELEASE_FRAMES : ENGAGE_FRAMES) * quantum;
+    const engageBand = ENGAGE_FRAMES * quantum;
+    if (p98 > engageBand) this.lastEngageAtMs = arrival;
+    const holdRelease = this.cushionMs > 0 && arrival - this.lastEngageAtMs <= RELEASE_HOLD_MS;
+    const band = holdRelease ? RELEASE_FRAMES * quantum : engageBand;
     const target = p98 <= band ? 0 : Math.min(this.maxCushionMs, p98);
     const gap = this.cushionMs - target;
     const floor = (SHRINK_MS_PER_S * this.frameMs) / 1000;
