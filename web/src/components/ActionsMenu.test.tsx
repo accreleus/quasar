@@ -209,24 +209,27 @@ describe("ActionsMenu keyboard and focus", () => {
     expect(trigger).toHaveFocus();
   });
 
-  it("closes on Tab and Shift-Tab and returns focus to the trigger", () => {
+  it("closes on Tab and Shift-Tab without preventing default so focus leaves the menu", () => {
     const { trigger, pop } = openMenu({ top: 100, bottom: 128, right: 300 });
     const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
     fireEvent(pop, tab);
-    expect(tab.defaultPrevented).toBe(true);
+    expect(tab.defaultPrevented).toBe(false);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(pop.contains(document.activeElement)).toBe(false);
     expect(trigger).toHaveFocus();
 
     fireEvent.click(trigger);
+    const pop2 = screen.getByRole("menu");
     const shiftTab = new KeyboardEvent("keydown", {
       key: "Tab",
       shiftKey: true,
       bubbles: true,
       cancelable: true,
     });
-    fireEvent(screen.getByRole("menu"), shiftTab);
-    expect(shiftTab.defaultPrevented).toBe(true);
+    fireEvent(pop2, shiftTab);
+    expect(shiftTab.defaultPrevented).toBe(false);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(pop2.contains(document.activeElement)).toBe(false);
     expect(trigger).toHaveFocus();
   });
 
@@ -244,10 +247,9 @@ describe("ActionsMenu keyboard and focus", () => {
     expect(trigger).toHaveFocus();
   });
 
-  it("returns focus to the trigger on an outside click over non-focusable space, without stealing focus from another control", () => {
+  it("does not steal focus from another control on an outside click", () => {
     render(
       <div>
-        <div data-testid="blank">Empty</div>
         <button type="button">
           <span>Other control</span>
         </button>
@@ -258,13 +260,6 @@ describe("ActionsMenu keyboard and focus", () => {
     const other = screen.getByRole("button", { name: "Other control" });
     stubRect(trigger, { top: 100, bottom: 128, right: 300 });
 
-    // Non-focusable outside click returns focus to trigger.
-    fireEvent.click(trigger);
-    fireEvent.pointerDown(screen.getByTestId("blank"));
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
-
-    // Outside click on another focusable control (or its child) does not steal focus back.
     fireEvent.click(trigger);
     other.focus();
     fireEvent.pointerDown(screen.getByText("Other control"));

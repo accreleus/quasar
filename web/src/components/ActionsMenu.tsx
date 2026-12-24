@@ -55,18 +55,6 @@ interface ActionsMenuProps {
 /** Gap between the button and the popover, in either direction. */
 const GAP = 6;
 
-const CLICK_FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([disabled]), [contenteditable]:not([contenteditable="false"])';
-
-function isFocusableTarget(target: Node | null): boolean {
-  if (!target) return false;
-  const el = target instanceof Element ? target : target.parentElement;
-  if (!el) return false;
-  if (el.closest(CLICK_FOCUSABLE)) return true;
-  const label = el.closest("label");
-  return Boolean(label?.control && !(label.control as HTMLInputElement).disabled);
-}
-
 export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<"below" | "above">("below");
@@ -103,11 +91,6 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
       const target = e.target as Node | null;
       if (target && (ref.current?.contains(target) || popRef.current?.contains(target))) return;
       setOpen(false);
-      // Keep focus on the clicked control when the user clicked straight into
-      // another focusable element; otherwise return it to the trigger.
-      if (!isFocusableTarget(target)) {
-        btnRef.current?.focus({ preventScroll: true });
-      }
     }
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
@@ -162,7 +145,8 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
   const onMenuKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLDivElement>) => {
       if (e.key === "Tab") {
-        e.preventDefault();
+        // Return focus to the trigger without preventDefault so the browser's
+        // default Tab action moves straight on from the row (matches UserMenu).
         closeAndFocusTrigger();
         return;
       }
