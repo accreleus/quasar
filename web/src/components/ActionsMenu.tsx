@@ -17,9 +17,16 @@
  * viewport, and closes on any ancestor scroll (capture phase, since scroll
  * doesn't bubble) or a window resize, since a stale fixed position no longer
  * points at the button.
+ *
+ * Keyboard: it claims `role="menu"`, so it behaves like one — Enter/Space on
+ * the trigger opens the popover and focuses the first enabled item, Arrow
+ * keys and Home/End rove between enabled items, Escape closes and returns
+ * focus to the trigger, Tab/Shift-Tab closes and returns focus to the trigger
+ * without preventing default so focus moves on from the row, and an outside
+ * click closes without moving focus.
  */
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { IconMore } from "./icons";
@@ -64,17 +71,37 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
 
+  const enabledItems = useCallback(
+    () => [
+      ...(popRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])',
+      ) ?? []),
+    ],
+    [],
+  );
+
+  // Every focus move passes preventScroll so it never trips the capture-phase
+  // scroll-close listener below.
+  const closeAndFocusTrigger = useCallback(() => {
+    setOpen(false);
+    btnRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    enabledItems()[0]?.focus({ preventScroll: true });
+  }, [open, enabledItems]);
+
   useEffect(() => {
     if (!open) return;
     function onPointerDown(e: PointerEvent) {
-      const target = e.target as Node;
-      if (ref.current?.contains(target) || popRef.current?.contains(target)) return;
+      const target = e.target as Node | null;
+      if (target && (ref.current?.contains(target) || popRef.current?.contains(target))) return;
       setOpen(false);
     }
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        setOpen(false);
-        btnRef.current?.focus();
+        closeAndFocusTrigger();
       }
     }
     document.addEventListener("pointerdown", onPointerDown);
@@ -83,7 +110,7 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, closeAndFocusTrigger]);
 
   // A fixed-position popover stops tracking the button the moment its
   // scroll container moves, so any scroll (capture: scroll doesn't bubble)
@@ -122,6 +149,29 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
     }
   }, [open]);
 
+  const onMenuKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key === "Tab") {
+        // Return focus to the trigger without preventDefault so the browser's
+        // default Tab action moves straight on from the row (matches UserMenu).
+        closeAndFocusTrigger();
+        return;
+      }
+      const list = enabledItems();
+      if (!list.length) return;
+      const here = list.indexOf(document.activeElement as HTMLButtonElement);
+      let next: number | null = null;
+      if (e.key === "ArrowDown") next = here < 0 ? 0 : (here + 1) % list.length;
+      else if (e.key === "ArrowUp") next = here <= 0 ? list.length - 1 : here - 1;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = list.length - 1;
+      if (next === null) return;
+      e.preventDefault();
+      list[next]?.focus({ preventScroll: true });
+    },
+    [closeAndFocusTrigger, enabledItems],
+  );
+
   return (
     <div className="row-menu" ref={ref}>
       <button
@@ -147,6 +197,7 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
             ref={popRef}
             style={placement === "below" ? { top: offset, right } : { bottom: offset, right }}
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={onMenuKeyDown}
           >
             {items.map((item) =>
               isSeparator(item) ? (
@@ -161,7 +212,7 @@ export function ActionsMenu({ items, label = "Actions" }: ActionsMenuProps) {
                   title={item.title}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setOpen(false);
+                    closeAndFocusTrigger();
                     item.onClick();
                   }}
                 >
