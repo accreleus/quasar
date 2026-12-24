@@ -54,7 +54,7 @@ type lockConn interface {
 	tryLock(ctx context.Context) (bool, lockOwner, error)
 	isHeld(ctx context.Context) (bool, error)
 	lockHolder(ctx context.Context) (lockOwner, bool, error)
-	terminateOwner(ctx context.Context, owner lockOwner) error
+	terminateOwner(ctx context.Context, owner lockOwner) (bool, error)
 	isClosed() bool
 	close(ctx context.Context) error
 }
@@ -112,13 +112,18 @@ func (c *pgxLockConn) lockHolder(ctx context.Context) (lockOwner, bool, error) {
 	return owner, true, nil
 }
 
-func (c *pgxLockConn) terminateOwner(ctx context.Context, owner lockOwner) error {
-	_, err := c.conn.Exec(ctx, `SELECT pg_terminate_backend(pid)
+func (c *pgxLockConn) terminateOwner(ctx context.Context, owner lockOwner) (bool, error) {
+	var terminated bool
+	err := c.conn.QueryRow(ctx, `SELECT pg_terminate_backend(pid)
 		FROM pg_stat_activity
 		WHERE pid = $1
 		  AND backend_start = $2
-		  AND datname = current_database()`, owner.pid, owner.backendStart)
-	return err
+		  AND datname = current_database()`, owner.pid, owner.backendStart).Scan(&terminated)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The stale backend already exited between lockHolder and terminateOwner.
+		return true, nil
+	}
+	return terminated, err
 }
 
 func (c *pgxLockConn) isClosed() bool {
@@ -268,6 +273,20 @@ type InstanceLock struct {
 // every checkEvery. Transient check failures or dropped connections are retried
 // and re-acquired within DefaultInstanceLockGrace before reporting loss on Lost;
 // contention with another instance fails closed immediately.
+//
+// Overlap bounds during recovery (with the default 5s checkEvery, 10s check
+// timeout, 1s retry interval, and 60s grace): during a database outage this
+// process may lose the lock yet keep running for up to the 60s grace window. If
+// another control plane takes the lock during that time, the two instances
+// overlap. When this instance can still reach Postgres, it sees the other holder
+// on its first reconnect and exits: about 5s on a clean disconnect (up to about
+// 15s if the old connection hangs through the 10s check timeout, plus 1s retry if
+// that connection stayed open). When this instance cannot reach Postgres, the
+// overlap is up to about 75s (5s checkEvery + 10s check timeout + 60s grace;
+// retry sleeps and per-attempt timeouts are clamped to the remaining grace).
+// During that unreachable window this instance's own database writes fail, but
+// its in-process workers are not paused and can still send commands to agents
+// until Lost fires.
 func AcquireInstanceLock(ctx context.Context, databaseURL string, wait, checkEvery time.Duration, opts ...InstanceLockOption) (*InstanceLock, error) {
 	cfg := newInstanceLockConfig(databaseURL, checkEvery, opts)
 	conn, err := cfg.dial(ctx)
@@ -351,6 +370,9 @@ func (l *InstanceLock) watch() {
 			return
 		}
 		if lossErr := l.recover(err); lossErr != nil {
+			if l.watchCtx.Err() != nil {
+				return
+			}
 			l.fail(lossErr)
 			return
 		}
@@ -374,6 +396,7 @@ func (l *InstanceLock) recover(firstErr error) error {
 	deadline := l.cfg.now().Add(l.cfg.grace)
 	attempt := 1
 	lastErr := firstErr
+	terminateWarned := false
 
 	l.cfg.log.Warn("instance advisory lock check failed; retrying",
 		"attempt", attempt, "err", firstErr)
@@ -497,10 +520,21 @@ func (l *InstanceLock) recover(firstErr error) error {
 		}
 
 		if found && l.owner.equal(holder) {
-			_ = conn.terminateOwner(attemptCtx, l.owner)
+			terminated, termErr := conn.terminateOwner(attemptCtx, l.owner)
 			cancel()
 			closeLockConn(conn)
+			if l.watchCtx.Err() != nil {
+				return nil
+			}
 			attempt++
+			if (termErr != nil || !terminated) && !terminateWarned {
+				terminateWarned = true
+				if termErr == nil {
+					termErr = errors.New("pg_terminate_backend returned false")
+				}
+				l.cfg.log.Warn("instance advisory lock failed to terminate own previous session",
+					"attempt", attempt, "pid", l.owner.pid, "err", termErr)
+			}
 			lastErr = fmt.Errorf("previous lock session (pid %d) still releasing", l.owner.pid)
 			l.cfg.log.Warn("instance advisory lock still held by own previous session; retrying",
 				"attempt", attempt, "pid", l.owner.pid)

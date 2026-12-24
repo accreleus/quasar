@@ -82,7 +82,7 @@ type fakeLockConn struct {
 	tryLockFn       func(ctx context.Context) (bool, lockOwner, error)
 	isHeldFn        func(ctx context.Context) (bool, error)
 	lockHolderFn    func(ctx context.Context) (lockOwner, bool, error)
-	terminateFn     func(ctx context.Context, owner lockOwner) error
+	terminateFn     func(ctx context.Context, owner lockOwner) (bool, error)
 	terminatedOwner []lockOwner
 	closeCount      int
 }
@@ -108,14 +108,14 @@ func (c *fakeLockConn) lockHolder(ctx context.Context) (lockOwner, bool, error) 
 	return lockOwner{}, false, nil
 }
 
-func (c *fakeLockConn) terminateOwner(ctx context.Context, owner lockOwner) error {
+func (c *fakeLockConn) terminateOwner(ctx context.Context, owner lockOwner) (bool, error) {
 	c.mu.Lock()
 	c.terminatedOwner = append(c.terminatedOwner, owner)
 	c.mu.Unlock()
 	if c.terminateFn != nil {
 		return c.terminateFn(ctx, owner)
 	}
-	return nil
+	return true, nil
 }
 
 func (c *fakeLockConn) isClosed() bool {
@@ -410,6 +410,132 @@ func TestInstanceLockWatchConnectionLossReacquires(t *testing.T) {
 			t.Fatalf("expected terminateOwner(%+v), got %+v", oldOwner, terminated)
 		}
 	})
+
+	t.Run("terminate failure logs WARN once and continues recovery", func(t *testing.T) {
+		permErr := errors.New("permission denied to terminate backend")
+		cases := []struct {
+			name        string
+			terminateFn func(context.Context, lockOwner) (bool, error)
+			wantErr     error
+			wantErrMsg  string
+		}{
+			{
+				name: "error",
+				terminateFn: func(_ context.Context, _ lockOwner) (bool, error) {
+					return false, permErr
+				},
+				wantErr: permErr,
+			},
+			{
+				name: "false",
+				terminateFn: func(_ context.Context, _ lockOwner) (bool, error) {
+					return false, nil
+				},
+				wantErrMsg: "pg_terminate_backend returned false",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clk := newFakeClock()
+				logs := &captureHandler{}
+				healthyAgain := make(chan struct{})
+				oldOwner := lockOwner{pid: 411, backendStart: clk.now()}
+
+				conn1 := &fakeLockConn{owner: oldOwner}
+				conn1.isHeldFn = func(_ context.Context) (bool, error) {
+					conn1.mu.Lock()
+					conn1.closed = true
+					conn1.mu.Unlock()
+					return false, context.DeadlineExceeded
+				}
+
+				probeConn := &fakeLockConn{
+					tryLockFn: func(_ context.Context) (bool, lockOwner, error) {
+						return false, lockOwner{}, nil
+					},
+					lockHolderFn: func(_ context.Context) (lockOwner, bool, error) {
+						return oldOwner, true, nil
+					},
+					terminateFn: tc.terminateFn,
+				}
+
+				var once sync.Once
+				conn2 := &fakeLockConn{owner: lockOwner{pid: 412, backendStart: clk.now().Add(2 * time.Second)}}
+				conn2.isHeldFn = func(_ context.Context) (bool, error) {
+					once.Do(func() { close(healthyAgain) })
+					return true, nil
+				}
+
+				var mu sync.Mutex
+				dials := 0
+				dial := func(_ context.Context) (lockConn, error) {
+					mu.Lock()
+					dials++
+					n := dials
+					mu.Unlock()
+					switch n {
+					case 1:
+						return conn1, nil
+					case 2, 3:
+						return probeConn, nil
+					default:
+						return conn2, nil
+					}
+				}
+
+				lock, err := AcquireInstanceLock(context.Background(), "", time.Second, 5*time.Second,
+					WithInstanceLockLogger(slog.New(logs)),
+					withInstanceLockGrace(60*time.Second),
+					withInstanceLockRetryInterval(time.Second),
+					withInstanceLockClock(clk.now, clk.sleep),
+					withInstanceLockDialer(dial),
+				)
+				if err != nil {
+					t.Fatalf("acquire: %v", err)
+				}
+				defer lock.Release()
+
+				select {
+				case <-healthyAgain:
+				case err := <-lock.Lost():
+					t.Fatalf("unexpected lock loss when terminateOwner failed: %v", err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for recovery after terminateOwner failure")
+				}
+
+				probeConn.mu.Lock()
+				terminatedCount := len(probeConn.terminatedOwner)
+				probeConn.mu.Unlock()
+				if terminatedCount != 2 {
+					t.Fatalf("expected 2 terminateOwner attempts, got %d", terminatedCount)
+				}
+
+				var termWarns []logRecord
+				for _, r := range logs.warnRecords() {
+					if r.msg == "instance advisory lock failed to terminate own previous session" {
+						termWarns = append(termWarns, r)
+					}
+				}
+				if len(termWarns) != 1 {
+					t.Fatalf("expected 1 terminate-failure WARN log, got %d: %+v", len(termWarns), termWarns)
+				}
+				if got := termWarns[0].attrs["pid"]; got != int64(oldOwner.pid) {
+					t.Fatalf("terminate WARN pid = %#v, want %d", got, oldOwner.pid)
+				}
+				loggedErr, ok := termWarns[0].attrs["err"].(error)
+				if !ok || loggedErr == nil {
+					t.Fatalf("terminate WARN err = %#v, want non-nil error", termWarns[0].attrs["err"])
+				}
+				if tc.wantErr != nil && !errors.Is(loggedErr, tc.wantErr) {
+					t.Fatalf("terminate WARN err = %v, want %v", loggedErr, tc.wantErr)
+				}
+				if tc.wantErrMsg != "" && loggedErr.Error() != tc.wantErrMsg {
+					t.Fatalf("terminate WARN err = %q, want %q", loggedErr.Error(), tc.wantErrMsg)
+				}
+			})
+		}
+	})
 }
 
 func TestInstanceLockWatchContendedAfterConnectionLossExits(t *testing.T) {
@@ -626,6 +752,81 @@ func TestInstanceLockReleaseCancelsRecoveryCleanly(t *testing.T) {
 	select {
 	case err, ok := <-lock.Lost():
 		t.Fatalf("Release should not trigger Lost(), got ok=%v err=%v", ok, err)
+	default:
+	}
+}
+
+func TestInstanceLockReleaseDuringContentionDoesNotFireLost(t *testing.T) {
+	clk := newFakeClock()
+	startTime := clk.now()
+	inLockHolder := make(chan struct{})
+
+	conn1 := &fakeLockConn{owner: lockOwner{pid: 811, backendStart: startTime}}
+	conn1.isHeldFn = func(_ context.Context) (bool, error) {
+		conn1.mu.Lock()
+		conn1.closed = true
+		conn1.mu.Unlock()
+		return false, io.EOF
+	}
+
+	var holderOnce sync.Once
+	otherOwner := lockOwner{pid: 999, backendStart: startTime.Add(5 * time.Second)}
+	conn2 := &fakeLockConn{
+		tryLockFn: func(_ context.Context) (bool, lockOwner, error) {
+			return false, lockOwner{}, nil
+		},
+		lockHolderFn: func(ctx context.Context) (lockOwner, bool, error) {
+			holderOnce.Do(func() { close(inLockHolder) })
+			<-ctx.Done()
+			// Simulate the response arriving right as Release cancels watchCtx.
+			return otherOwner, true, nil
+		},
+	}
+
+	var mu sync.Mutex
+	dials := 0
+	dial := func(_ context.Context) (lockConn, error) {
+		mu.Lock()
+		dials++
+		n := dials
+		mu.Unlock()
+		if n == 1 {
+			return conn1, nil
+		}
+		return conn2, nil
+	}
+
+	lock, err := AcquireInstanceLock(context.Background(), "", time.Second, 5*time.Second,
+		withInstanceLockGrace(60*time.Second),
+		withInstanceLockRetryInterval(time.Second),
+		withInstanceLockClock(clk.now, clk.sleep),
+		withInstanceLockDialer(dial),
+	)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+
+	select {
+	case <-inLockHolder:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery never reached lockHolder")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		lock.Release()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Release hung while watch was reporting contention")
+	}
+
+	select {
+	case err, ok := <-lock.Lost():
+		t.Fatalf("Release during contention should not trigger Lost(), got ok=%v err=%v", ok, err)
 	default:
 	}
 }
