@@ -148,3 +148,143 @@ describe("ActionsMenu positioning", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 });
+
+describe("ActionsMenu keyboard and focus", () => {
+  it("focuses the first enabled menu item on open (skipping disabled items and separators)", () => {
+    const menuEntries: ActionsMenuEntry[] = [
+      { key: "disabled", label: "Disabled first", onClick: vi.fn(), disabled: true },
+      { key: "sep", separator: true },
+      { key: "first", label: "First enabled", onClick: vi.fn() },
+      { key: "second", label: "Second enabled", onClick: vi.fn() },
+    ];
+    render(<ActionsMenu items={menuEntries} />);
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    stubRect(trigger, { top: 100, bottom: 128, right: 300 });
+
+    fireEvent.click(trigger);
+
+    expect(screen.getByRole("menuitem", { name: "First enabled" })).toHaveFocus();
+  });
+
+  it("moves focus with ArrowDown, ArrowUp, Home and End, skipping disabled items and wrapping", () => {
+    const menuEntries: ActionsMenuEntry[] = [
+      { key: "one", label: "One", onClick: vi.fn() },
+      { key: "mid-disabled", label: "Disabled", onClick: vi.fn(), disabled: true },
+      { key: "sep", separator: true },
+      { key: "two", label: "Two", onClick: vi.fn() },
+      { key: "three", label: "Three", onClick: vi.fn() },
+    ];
+    render(<ActionsMenu items={menuEntries} />);
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    stubRect(trigger, { top: 100, bottom: 128, right: 300 });
+    fireEvent.click(trigger);
+
+    const pop = screen.getByRole("menu");
+    const one = screen.getByRole("menuitem", { name: "One" });
+    const two = screen.getByRole("menuitem", { name: "Two" });
+    const three = screen.getByRole("menuitem", { name: "Three" });
+
+    expect(one).toHaveFocus();
+    fireEvent.keyDown(pop, { key: "ArrowDown" });
+    expect(two).toHaveFocus();
+    fireEvent.keyDown(pop, { key: "ArrowDown" });
+    expect(three).toHaveFocus();
+    fireEvent.keyDown(pop, { key: "ArrowDown" });
+    expect(one).toHaveFocus();
+    fireEvent.keyDown(pop, { key: "ArrowUp" });
+    expect(three).toHaveFocus();
+    fireEvent.keyDown(pop, { key: "Home" });
+    expect(one).toHaveFocus();
+    fireEvent.keyDown(pop, { key: "End" });
+    expect(three).toHaveFocus();
+  });
+
+  it("closes on Escape and returns focus to the trigger", () => {
+    const { trigger } = openMenu({ top: 100, bottom: 128, right: 300 });
+    expect(screen.getByRole("menuitem", { name: "First" })).toHaveFocus();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("closes on Tab and Shift-Tab and returns focus to the trigger", () => {
+    const { trigger, pop } = openMenu({ top: 100, bottom: 128, right: 300 });
+    const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    fireEvent(pop, tab);
+    expect(tab.defaultPrevented).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    fireEvent.click(trigger);
+    const shiftTab = new KeyboardEvent("keydown", {
+      key: "Tab",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    fireEvent(screen.getByRole("menu"), shiftTab);
+    expect(shiftTab.defaultPrevented).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("runs the item action, closes the menu and returns focus to the trigger on selection", () => {
+    const onClick = vi.fn();
+    render(<ActionsMenu items={[{ key: "run", label: "Run now", onClick }]} />);
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    stubRect(trigger, { top: 100, bottom: 128, right: 300 });
+    fireEvent.click(trigger);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Run now" }));
+
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("returns focus to the trigger on an outside click over non-focusable space, without stealing focus from another control", () => {
+    render(
+      <div>
+        <div data-testid="blank">Empty</div>
+        <button type="button">
+          <span>Other control</span>
+        </button>
+        <ActionsMenu items={items} />
+      </div>,
+    );
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    const other = screen.getByRole("button", { name: "Other control" });
+    stubRect(trigger, { top: 100, bottom: 128, right: 300 });
+
+    // Non-focusable outside click returns focus to trigger.
+    fireEvent.click(trigger);
+    fireEvent.pointerDown(screen.getByTestId("blank"));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Outside click on another focusable control (or its child) does not steal focus back.
+    fireEvent.click(trigger);
+    other.focus();
+    fireEvent.pointerDown(screen.getByText("Other control"));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(other).toHaveFocus();
+  });
+
+  it("passes preventScroll: true on every focus move so it never triggers scroll-close", () => {
+    const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+    try {
+      const { pop } = openMenu({ top: 100, bottom: 128, right: 300 });
+      fireEvent.keyDown(pop, { key: "ArrowDown" });
+      fireEvent.keyDown(pop, { key: "Tab" });
+
+      expect(focusSpy).toHaveBeenCalledTimes(3);
+      for (const call of focusSpy.mock.calls) {
+        expect(call[0]).toEqual({ preventScroll: true });
+      }
+    } finally {
+      focusSpy.mockRestore();
+    }
+  });
+});
