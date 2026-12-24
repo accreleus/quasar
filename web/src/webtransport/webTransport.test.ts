@@ -1911,6 +1911,59 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
+    /** Sparse 396 ms bursts every 3.5 s (12 pairs, ~2 dropped -> ~10 fills per burst, well under
+     *  100/s): `lateCount` non-dropped pairs arrive `lateMs` late, the rest 2 ms late, with loss
+     *  across the burst. */
+    function sparseBursts(lateCount: number, lateMs: number) {
+      let curBurst = -1;
+      let remaining = 0;
+      const inBurst = (ms: number) => {
+        const p = ms % 3_500;
+        return p >= 2_300 && p < 2_696;
+      };
+      return {
+        lose: inBurst,
+        swap: (ms: number): number | false => {
+          if (!inBurst(ms)) return false;
+          const b = Math.floor(ms / 3_500);
+          if (b !== curBurst) {
+            curBurst = b;
+            remaining = lateCount;
+          }
+          // Skip pairs whose second frame is dropped (`q % 10 === 3` hits `seq % 10 === 2`).
+          if (((ms / 33) * 2) % 10 === 2) return 2;
+          if (remaining > 0) {
+            remaining--;
+            return lateMs;
+          }
+          return 2;
+        },
+      };
+    }
+
+    it("never on sparse bursts with a single 20 ms outlier: ~10 fills per burst (one 20 ms, rest 2 ms) and a lost frame every 3.5 s (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 30_000, sparseBursts(1, 20))).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back on sparse bursts when several fills per burst are at least REORDER_SEVERE_MS late (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 30_000, sparseBursts(4, 20))).toBeLessThan(30_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("falls back on sparse bursts at the 2-fill boundary: exactly 2 fills at REORDER_SEVERE_MS mark a sparse second severe (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 30_000, sparseBursts(2, 15))).toBeLessThan(30_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
     it("never when frames are given up in 2 of 10 seconds (#1446)", async () => {
       const s = await up();
       // The same loss in every sixth second: no ten seconds hold three damaged.
