@@ -197,6 +197,16 @@ describe("answers name their offer (C1, C2, C2b)", () => {
     ]);
   });
 
+  it("B3: an offer with a field this client does not know is answered as if it were not there", async () => {
+    const { ws } = await live();
+    ws.sent = [];
+    ws.get({ type: "offer", pc: "video", offer_seq: 7, sdp: "V7", from_a_later_amendment: { k: [1] } });
+    await tick();
+    expect(ws.sent).toEqual([
+      { type: "answer", pc: "video", offer_seq: 7, accepts: ["transport_failed"], sdp: "answer to V7" },
+    ]);
+  });
+
   it("C1: a later offer supersedes the one being answered; only its number is echoed", async () => {
     const { ws } = await live();
     ws.sent = [];
@@ -624,6 +634,216 @@ describe("the episode (C12, C12b, C13, C14)", () => {
     page.commit.run!();
     expect(Ws.all).toHaveLength(1);
     expect(page.runtime().getSnapshot().recovery?.phase).toBe("failed");
+  });
+});
+
+describe("the user cancels the recovery (#1853)", () => {
+  const CANCELLED = { phase: "failed", message: "Recovery cancelled" };
+  const recovery = (page: ReturnType<typeof startPage>) => page.runtime().getSnapshot().recovery;
+
+  it("during the ladder: no mint, no socket and no restart_ice follow, and leaving still says bye", async () => {
+    const { page, ws, video } = await live();
+    video.lose();
+    await tick();
+    expect(recovery(page)?.phase).toBe("reconnecting");
+    const asked = ws.of("restart_ice").length;
+    page.runtime().cancelRecovery();
+    await tick(2 * E);
+    expect(page.mint).not.toHaveBeenCalled();
+    expect(Ws.all).toHaveLength(1);
+    expect(ws.of("restart_ice")).toHaveLength(asked);
+    expect(page.episode.running).toBe(false);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+    page.runtime().destroy();
+    expect(ws.of("bye")).toHaveLength(1);
+  });
+
+  it("while a re-attach's mint is pending: its token is not used", async () => {
+    const { page, ws, video } = await live();
+    let answer = (_: unknown) => {};
+    page.mint.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    ws.end(1006);
+    await tick();
+    video.lose();
+    expect(recovery(page)?.phase).toBe("degraded");
+    page.runtime().cancelRecovery();
+    answer({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } });
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(1);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+
+  it("during a rebuild whose mints fail: no further mint, and leaving still says bye", async () => {
+    const { page, ws, video } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await tick(5_000);
+    expect(recovery(page)?.phase).toBe("reconnecting");
+    const mints = page.mint.mock.calls.length;
+    page.runtime().cancelRecovery();
+    expect(recovery(page)).toMatchObject({ ...CANCELLED, failureKind: "cancelled" });
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+    expect(page.seen.reseats).toBe(0);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(video.closed).toBe(true);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+    page.runtime().destroy();
+    expect(ws.of("bye")).toHaveLength(1);
+  });
+
+  it("while a rebuild's mint is pending: the late token opens no socket", async () => {
+    const { page, ws } = await live();
+    let answer = (_: unknown) => {};
+    page.mint.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    ws.get(failed());
+    await tick();
+    page.runtime().cancelRecovery();
+    answer({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } });
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.reseats).toBe(0);
+    expect(Ws.all).toHaveLength(1);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+
+  it("after the rebuild's mint, before the page commits the re-seat: nothing attaches", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick();
+    page.runtime().cancelRecovery();
+    page.commit.run!();
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(1);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+
+  it("on a rebuild that shows no media: no further rebuild", async () => {
+    const { page, ws2, video } = await rebuilding();
+    await connect(ws2);
+    await tick(REPLACEMENT_RETRY_DELAYS_MS[0]);
+    expect(recovery(page)?.phase).toBe("reconnecting");
+    page.runtime().cancelRecovery();
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.reseats).toBe(1);
+    expect(video.closed).toBe(true);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+});
+
+describe("a Cancel once the rebuild's socket is open (#1853)", () => {
+  it("before its video: closes the socket and both connections, sends nothing, mints nothing", async () => {
+    const { page, ws2 } = await rebuilding();
+    ws2.open();
+    await negotiate(ws2);
+    const [video2, audio2] = Pc.all.slice(-2);
+    expect(page.episode.replacing).toBe(false);
+    expect(ws2.of("answer")).toHaveLength(2);
+    const sent = ws2.sent.length;
+    page.runtime().cancelRecovery();
+    expect(ws2.readyState).toBe(Ws.CLOSED);
+    expect([video2.closed, audio2.closed]).toEqual([true, true]);
+    await tick(60_000);
+    expect(ws2.sent).toHaveLength(sent);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(2);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "Recovery cancelled" });
+  });
+});
+
+describe("a Cancel that lands too late (#1853)", () => {
+  /** Clicks, and expects the runtime to publish nothing. */
+  const ignored = (page: ReturnType<typeof startPage>) => {
+    const before = page.runtime().getSnapshot();
+    page.runtime().cancelRecovery();
+    expect(page.runtime().getSnapshot()).toBe(before);
+  };
+
+  it("after media is back: the stream is left alone", async () => {
+    const { page, video } = await live();
+    video.lose();
+    await tick();
+    video.up();
+    video.stream();
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("recovered");
+    ignored(page);
+    await tick(2 * E);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("connected");
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(Ws.all).toHaveLength(1);
+  });
+
+  it("after a DTLS failure: its line stays", async () => {
+    const { page, video } = await live();
+    video.conn("failed");
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", failureKind: "dtls" });
+    ignored(page);
+  });
+
+  it("after E: the failure's line stays", async () => {
+    const { page } = await failing(E);
+    expect(page.runtime().getSnapshot().recovery?.message).toContain("Reconnect failed");
+    ignored(page);
+  });
+
+  it("a second click publishes nothing", async () => {
+    const { page, video } = await live();
+    video.lose();
+    await tick();
+    page.runtime().cancelRecovery();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "Recovery cancelled" });
+    ignored(page);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, (ws: Ws) => void]>([
+    ["the host's bye", (ws) => ws.get({ type: "bye" })],
+    ["a mint refused 409", (ws) => ws.end(1006)],
+  ])("while the page reads why the session ended, after %s: shows the end at once", async (_, end) => {
+    const { page, ws, video } = await live();
+    page.refuseMint();
+    video.lose();
+    await tick();
+    page.seen.poll.mockReturnValue(new Promise<void>(() => {}));
+    end(ws);
+    await tick();
+    expect(page.episode.finished).toBe(true);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("reconnecting");
+    page.runtime().cancelRecovery();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+});
+
+describe("`failed` is shown only once nothing more is tried (#1853)", () => {
+  it("a rebuild whose mints fail reads as reconnecting until E, then as failed", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await tick(E - 1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({
+      phase: "reconnecting",
+      message: "Connection lost. Reconnecting…",
+    });
+    await tick(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({
+      phase: "failed",
+      message: expect.stringContaining("Reconnect failed"),
+    });
+  });
+
+  it("a re-seat the page commits after the host's bye shows the end, not a reconnect", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick();
+    ws.get({ type: "bye" });
+    page.commit.run!();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
   });
 });
 
@@ -1836,7 +2056,7 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
     ws.end(1006);
     await tick();
     const recovery = () => page.runtime().getSnapshot().recovery;
-    expect(recovery()).toMatchObject({ phase: "reconnecting", noCancel: true });
+    expect(recovery()).toMatchObject({ phase: "reconnecting", message: "Connection lost. Reconnecting…" });
     video.up();
     video.stream();
     await tick(2_000);
@@ -2189,5 +2409,77 @@ describe("leaving the page", () => {
     ws2.end(4410);
     leave(page);
     expect(ws.of("bye")).toEqual([]);
+  });
+});
+
+describe("a frame the relay refused: close 1003 (#1879)", () => {
+  const REFUSED = { phase: "failed", failureKind: "refused", message: expect.stringContaining("The server refused a message") };
+
+  it("ends a launch after one attempt, with nothing left to fire", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    page.ws().end(1003);
+    await tick();
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(E);
+    expect(Ws.all).toHaveLength(1);
+    expect(page.mint).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(REFUSED);
+  });
+
+  it("ends an in-place re-attach too, with nothing left to fire", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    Pc.all[0].up(); // no input channel, so no telemetry timers
+    page.ws().end(1006);
+    await tick();
+    page.ws().open();
+    await tick();
+    expect(vi.getTimerCount()).toBeGreaterThan(0); // the stable-signaling reset
+    page.ws().end(1003);
+    await tick();
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(E);
+    expect(Ws.all).toHaveLength(2);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(REFUSED);
+  });
+
+  it("ends a rebuild once the host has sent it a frame", async () => {
+    const { page, video, ws2 } = await rebuilding();
+    ws2.open();
+    await negotiate(ws2);
+    ws2.end(1003);
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.reseats).toBe(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(video.closed).toBe(true);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(REFUSED);
+  });
+
+  it("C17c: before that frame it is a failed attach, retried like any other close", async () => {
+    const { page, ws2 } = await rebuilding();
+    ws2.open();
+    ws2.end(1003);
+    await tick(1_000);
+    expect(page.ws()).not.toBe(ws2);
+    expect(page.mint).toHaveBeenCalledTimes(2);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it("1006 at the same point of a launch still retries", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    page.ws().end(1006);
+    await tick(1_000);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(2);
+    expect(page.seen.failed).not.toHaveBeenCalled();
   });
 });

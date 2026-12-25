@@ -54,6 +54,16 @@ var hostImageStates = map[string]bool{
 	"failed":   true,
 }
 
+// lockReportingHost takes the host row before a report's host_images and history rows (lock
+// order: crud deleteHost); a first row's FK takes it anyway.
+func lockReportingHost(ctx context.Context, db dbExecutor, hostID string) error {
+	err := db.QueryRow(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID).Scan(new(int))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // deleted: the upsert's FK refuses the report
+	}
+	return err
+}
+
 // upsertHostImage records one (host, image) presence report. bytes is a
 // pointer so "unknown" stays NULL, never a fabricated 0. Returns whether a row
 // was actually written — false means the image_id isn't in image_catalog and

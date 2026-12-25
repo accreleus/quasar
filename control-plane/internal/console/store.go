@@ -349,6 +349,15 @@ func (s *Store) ResetEnabledOnRestoredAccess(ctx context.Context, hostID string,
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, hostID); err != nil {
 		return false, ConsoleConfig{}, fmt.Errorf("lock host for restored-reset: %w", err)
 	}
+	// Host row before the console rows (lock order: crud deleteHost); a first capabilities row's FK takes it anyway.
+	tag, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID)
+	if err != nil {
+		return false, ConsoleConfig{}, fmt.Errorf("lock host row for restored-reset: %w", err)
+	}
+	if tag.RowsAffected() == 0 { // deleted: no console rows left to reset
+		resolved, err := Resolve(map[string]any{})
+		return false, resolved, err
+	}
 
 	var capsRaw []byte
 	err = tx.QueryRow(ctx, `SELECT capabilities FROM console_capabilities WHERE host_id::text = $1`, hostID).Scan(&capsRaw)

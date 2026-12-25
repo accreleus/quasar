@@ -21,6 +21,9 @@ export interface AuthContextValue {
    * back there; it is never persisted and never an authorization input.
    */
   sessionExpired: boolean;
+  /** `GET /v1/me` said `launch_idempotency_v1`: a launch may be repeated with its key.
+   *  Unknown (not read yet, or an older server) is false. */
+  launchIdempotency?: boolean;
   /**
    * Authenticate against control-api.md and persist the session. Throws ApiError.
    *

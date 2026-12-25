@@ -11,12 +11,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/migrate"
+	"github.com/accreleus/quasar/control-plane/internal/session"
 	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -194,7 +197,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 		t.Fatal("terminal session row was not cascade-deleted")
 	}
 
-	// Home row must be tombstoned (gc_after set) — app_id nulled by FK SET NULL.
+	// Home row must be tombstoned (gc_after set) and its app_id cleared.
 	var gcAfterIsSet bool
 	_ = pool.QueryRow(ctx, `SELECT gc_after IS NOT NULL FROM user_homes WHERE id::text = $1`, homeID).Scan(&gcAfterIsSet)
 	if !gcAfterIsSet {
@@ -396,5 +399,284 @@ func TestDeleteApp_RefusedWhileASessionSharesItsHome(t *testing.T) {
 	_, err := s.deleteApp(context.Background(), ids.appID, false)
 	if !errors.Is(err, ErrAppHasActiveSessions) {
 		t.Fatalf("delete of an app whose home a live session shares = %v, want ErrAppHasActiveSessions", err)
+	}
+}
+
+// An app delete never takes a host row: deleteHost holds it while it takes the homes.
+func TestDeleteAppDoesNotWaitOnAHostDelete(t *testing.T) {
+	pool := testPool(t)
+	s := &store{pool: pool}
+	ids := seedBasic(t, pool)
+	insertHome(t, pool, ids)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// deleteHost's statements on the host and its homes, in its order.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(context.Background()) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, ids.hostID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.deleteApp(ctx, ids.appID, false); err != nil {
+		t.Fatalf("delete an app while a host delete holds the host of its home: %v", err)
+	}
+	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), host_id = NULL WHERE host_id::text = $1`, ids.hostID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, ids.hostID); err != nil {
+		t.Fatal(err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A user delete, an app delete and the home-hold cleanup each hold an ended session of the
+// host while they take one of its claims (auth deleteUser, deleteApp, session
+// clearQualifiedHomeHolds). The host delete takes its sessions before its claims, so it waits
+// on that session holding no claim. Taking the claims first, its cascade then waited on the
+// session while the other side waited on the claim: 40P01.
+func TestDeleteHostLocksEndedSessionsBeforeClaims(t *testing.T) {
+	pool := testPool(t)
+	s := &store{pool: pool}
+	ids := seedBasic(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	homeID := insertHome(t, pool, ids)
+	_, err := pool.Exec(ctx, `INSERT INTO managed_home_claims (user_id,canonical_app_id,host_id,state)
+		VALUES ($1::uuid,$2::uuid,$3::uuid,'reserved')`, ids.userID, ids.appID, ids.hostID)
+	mustExec(t, err)
+	sessionID := insertSession(t, pool, ids, "stopped")
+
+	// auth deleteUser's two lock statements, in its order.
+	other, err := pool.Begin(ctx)
+	mustExec(t, err)
+	defer other.Rollback(context.Background()) //nolint:errcheck
+	_, err = other.Exec(ctx, `SELECT id::text,state FROM sessions WHERE user_id=$1::uuid ORDER BY id FOR UPDATE`, ids.userID)
+	mustExec(t, err)
+	deleted := make(chan error, 1)
+	go func() { _, err := s.deleteHost(ctx, ids.hostID); deleted <- err }()
+	awaitLockWait(t, ctx, pool, "the host delete")
+	if _, err := other.Exec(ctx, `SELECT pending_home_token IS NOT NULL FROM managed_home_claims
+		WHERE user_id=$1::uuid ORDER BY user_id,canonical_app_id FOR UPDATE`, ids.userID); err != nil {
+		t.Fatalf("take a claim of the host while its delete waits on an ended session: %v", err)
+	}
+	mustExec(t, other.Commit(ctx))
+	if err := <-deleted; err != nil {
+		t.Fatalf("delete a host while another transaction holds its ended session, then its claim: %v", err)
+	}
+
+	var hosts, sessions int
+	var claimOrphaned, homeOrphaned bool
+	mustExec(t, pool.QueryRow(ctx, `SELECT
+		(SELECT COUNT(*) FROM hosts WHERE id=$1::uuid),
+		(SELECT COUNT(*) FROM sessions WHERE id=$2::uuid),
+		(SELECT host_id IS NULL AND state='conflict' AND conflict_reason='claim_owner_missing'
+		   FROM managed_home_claims WHERE user_id=$3::uuid AND canonical_app_id=$4::uuid),
+		(SELECT host_id IS NULL AND gc_after IS NOT NULL FROM user_homes WHERE id=$5::uuid)`,
+		ids.hostID, sessionID, ids.userID, ids.appID, homeID).Scan(&hosts, &sessions, &claimOrphaned, &homeOrphaned))
+	if hosts != 0 || sessions != 0 || !claimOrphaned || !homeOrphaned {
+		t.Fatalf("after the delete: %d host rows, %d session rows, claim orphaned %v, home orphaned and tombstoned %v; want 0, 0, true, true",
+			hosts, sessions, claimOrphaned, homeOrphaned)
+	}
+}
+
+// A host delete never takes a users or apps row: it updates each home once, so no foreign key
+// is checked again. A user or app delete holds its own row (deleteApp with derived tiles, each
+// tile's row too) while its cascade takes that row's homes; a host delete that updated a home
+// twice waited on that row holding the home.
+func TestDeleteHostDoesNotWaitOnAUserOrAppRow(t *testing.T) {
+	pool := testPool(t)
+	s := &store{pool: pool}
+	ids := seedBasic(t, pool)
+	homeID := insertHome(t, pool, ids)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// The row locks a user delete and an app delete hold from their DELETE to their commit.
+	held, err := pool.Begin(ctx)
+	mustExec(t, err)
+	defer held.Rollback(context.Background()) //nolint:errcheck
+	_, err = held.Exec(ctx, `SELECT 1 FROM users WHERE id=$1::uuid FOR UPDATE`, ids.userID)
+	mustExec(t, err)
+	_, err = held.Exec(ctx, `SELECT 1 FROM apps WHERE id=$1::uuid FOR UPDATE`, ids.appID)
+	mustExec(t, err)
+
+	if _, err := s.deleteHost(ctx, ids.hostID); err != nil {
+		t.Fatalf("delete a host while a user delete and an app delete hold the rows of its home: %v", err)
+	}
+	var orphaned bool
+	mustExec(t, pool.QueryRow(ctx, `SELECT host_id IS NULL AND gc_after IS NOT NULL AND user_id IS NOT NULL AND app_id IS NOT NULL
+		FROM user_homes WHERE id=$1::uuid`, homeID).Scan(&orphaned))
+	if !orphaned {
+		t.Fatal("the deleted host's home is not tombstoned with its host cleared and its user and app kept")
+	}
+}
+
+// awaitLockWait returns once some backend of this database waits on a lock.
+func awaitLockWait(t *testing.T, ctx context.Context, pool *pgxpool.Pool, what string) {
+	t.Helper()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for %s to wait on a lock: %v", what, err)
+		}
+	}
+}
+
+// claimGate parks its pool's first home-claim insert until release is closed.
+type claimGate struct {
+	once             sync.Once
+	reached, release chan struct{}
+}
+
+func (g *claimGate) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "INSERT INTO managed_home_claims") {
+		g.once.Do(func() {
+			close(g.reached)
+			<-g.release
+		})
+	}
+	return ctx
+}
+
+func (*claimGate) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A launch and a managed swap hold the app's key share when they take the claim on its home;
+// an app delete holds the claims when it takes the app row. The delete takes the app lock
+// first, so it waits holding nothing, then answers for what the other side committed.
+func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
+	for _, side := range []string{"launch", "swap"} {
+		t.Run(side, func(t *testing.T) {
+			pool := testPool(t)
+			s := &store{pool: pool}
+			ids := seedBasic(t, pool)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			run := func(sql string, args ...any) {
+				t.Helper()
+				_, err := pool.Exec(ctx, sql, args...)
+				mustExec(t, err)
+			}
+			run(`UPDATE hosts SET status='online', capacity_detection='ok' WHERE id=$1::uuid`, ids.hostID)
+			run(`UPDATE apps SET managed_home=true, home_container_path='/home/quasar' WHERE id=$1::uuid`, ids.appID)
+			run(`INSERT INTO entitlements (subject_type,subject_id,app_id,granted_by) VALUES ('all',NULL,$1::uuid,'admin')`, ids.appID)
+			insertHome(t, pool, ids)
+			run(`INSERT INTO managed_home_claims (user_id,canonical_app_id,host_id,state)
+				VALUES ($1::uuid,$2::uuid,$3::uuid,'reserved')`, ids.userID, ids.appID, ids.hostID)
+			t.Cleanup(func() {
+				_, _ = pool.Exec(context.Background(), `UPDATE managed_home_claims SET
+					pending_home_session_id=NULL,pending_home_token=NULL,pending_home_started_at=NULL`)
+			})
+
+			gate := &claimGate{reached: make(chan struct{}), release: make(chan struct{})}
+			cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+			mustExec(t, err)
+			cfg.ConnConfig.Tracer = gate
+			gated, err := pgxpool.NewWithConfig(ctx, cfg)
+			mustExec(t, err)
+			t.Cleanup(gated.Close)
+			open := sync.OnceFunc(func() { close(gate.release) })
+			t.Cleanup(open)
+			sessions := session.NewStore(gated)
+
+			var other func() error
+			var want error
+			if side == "launch" {
+				want = ErrAppHasActiveSessions
+				other = func() error {
+					_, err := sessions.ScheduleAndCreate(ctx, session.CreateParams{UserID: ids.userID, AppID: ids.appID,
+						ManagedHome: true, Width: 1280, Height: 720, FPS: 60, BitrateKbps: 6000,
+						H264Profile: "constrained-baseline", NeedEncodeSlots: 1, TokenExpires: time.Now().Add(time.Minute)})
+					return err
+				}
+			} else {
+				want = ErrHomeCleanupPending
+				// The swapping session runs another app.
+				from := ids
+				mustExec(t, pool.QueryRow(ctx, `INSERT INTO apps (name) VALUES ('from') RETURNING id::text`).Scan(&from.appID))
+				sessionID := insertSession(t, pool, from, "running")
+				target, err := sessions.GetLaunchApp(ctx, ids.appID)
+				mustExec(t, err)
+				other = func() error {
+					_, err := sessions.GuardHomeForSwapWithHold(ctx, sessionID, ids.userID, target, ids.hostID, true, "")
+					return err
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- other() }()
+			select {
+			case <-gate.reached:
+			case err := <-done:
+				t.Fatalf("%s ended before its home claim: %v", side, err)
+			}
+			deleted := make(chan error, 1)
+			go func() { _, err := s.deleteApp(ctx, ids.appID, false); deleted <- err }()
+			awaitLockWait(t, ctx, pool, "the app delete")
+			open()
+			if err := <-done; err != nil {
+				t.Fatalf("%s beside a delete of its app: %v", side, err)
+			}
+			if err := <-deleted; !errors.Is(err, want) {
+				t.Fatalf("app delete beside a %s = %v, want %v", side, err, want)
+			}
+		})
+	}
+}
+
+// A host delete and an app delete tombstone their homes in id order: waiting on the lowest id,
+// they hold no other. The higher id is stored first, so an unordered update takes it first.
+func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
+	const low, high = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	// Already tombstoned: the cascade touches those homes too.
+	tombstoned := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for name, del := range map[string]func(context.Context, *store, basicIDs) error{
+		"host": func(ctx context.Context, s *store, ids basicIDs) error {
+			_, err := s.deleteHost(ctx, ids.hostID)
+			return err
+		},
+		"app": func(ctx context.Context, s *store, ids basicIDs) error {
+			_, err := s.deleteApp(ctx, ids.appID, false)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := testPool(t)
+			ids := seedBasic(t, pool)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			var second string
+			mustExec(t, pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash)
+				VALUES ('u2@crud.test','u2','x') RETURNING id::text`).Scan(&second))
+			for _, home := range [][2]string{{high, ids.userID}, {low, second}} {
+				_, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, host_id, provider, ref, gc_after)
+					VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'local', '/data/' || $1::text, $5)`,
+					home[0], home[1], ids.appID, ids.hostID, tombstoned)
+				mustExec(t, err)
+			}
+			held, err := pool.Begin(ctx)
+			mustExec(t, err)
+			defer held.Rollback(context.Background()) //nolint:errcheck
+			_, err = held.Exec(ctx, `SELECT 1 FROM user_homes WHERE id=$1::uuid FOR UPDATE`, low)
+			mustExec(t, err)
+			deleted := make(chan error, 1)
+			go func() { deleted <- del(ctx, &store{pool: pool}, ids) }()
+			awaitLockWait(t, ctx, pool, "the "+name+" delete")
+			if _, err := held.Exec(ctx, `SELECT 1 FROM user_homes WHERE id=$1::uuid FOR UPDATE`, high); err != nil {
+				t.Fatalf("take the higher home id while the %s delete waits on the lower: %v", name, err)
+			}
+			mustExec(t, held.Rollback(ctx))
+			if err := <-deleted; err != nil {
+				t.Fatalf("%s delete: %v", name, err)
+			}
+			var kept int
+			mustExec(t, pool.QueryRow(ctx, `SELECT count(*) FROM user_homes WHERE gc_after=$1`, tombstoned).Scan(&kept))
+			if kept != 2 {
+				t.Fatalf("%s delete: %d of 2 homes kept their earlier gc_after", name, kept)
+			}
+		})
 	}
 }

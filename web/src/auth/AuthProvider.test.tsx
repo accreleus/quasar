@@ -193,3 +193,44 @@ describe("AuthProvider device probe at sign-in", () => {
     expect(vi.mocked(authApi.postDevice).mock.calls[0][0]).toBe("tok-2");
   });
 });
+
+/** `launch_idempotency_v1` rides only on GET /v1/me (control-api.md §Launch idempotency key). */
+describe("AuthProvider launch idempotency capability", () => {
+  const signedIn = { access_token: "tok-2", expires_at: stored.expiresAt, user: stored.user };
+
+  function Capability() {
+    const { launchIdempotency, login, claim } = useAuth();
+    return (
+      <>
+        <div>{launchIdempotency ? "may repeat" : "may not repeat"}</div>
+        <button onClick={() => void login("a@b.co", "pw")}>login</button>
+        <button onClick={() => void claim("setup-token", "a@b.co", "ab", "pw")}>claim</button>
+      </>
+    );
+  }
+
+  it("passes it on from the /me of a restored session", async () => {
+    vi.mocked(authApi.getMe).mockResolvedValue({ user: stored.user, launch_idempotency_v1: true } as never);
+    saveSession(stored, { remember: true });
+    render(<AuthProvider><Capability /></AuthProvider>);
+    await waitFor(() => expect(screen.getByText("may repeat")).toBeInTheDocument());
+  });
+
+  it("stays off when /me does not advertise it", async () => {
+    saveSession(stored, { remember: true });
+    render(<AuthProvider><Capability /></AuthProvider>);
+    await waitFor(() => expect(authApi.postDevice).toHaveBeenCalled());
+    expect(screen.getByText("may not repeat")).toBeInTheDocument();
+  });
+
+  it.each(["login", "claim"] as const)("reads /me after %s", async (how) => {
+    vi.mocked(authApi.login).mockResolvedValue(signedIn as never);
+    vi.mocked(claimSetup).mockResolvedValue(signedIn as never);
+    vi.mocked(authApi.getMe).mockResolvedValue({ user: stored.user, launch_idempotency_v1: true } as never);
+    render(<AuthProvider><Capability /></AuthProvider>);
+    expect(screen.getByText("may not repeat")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: how }));
+    await waitFor(() => expect(screen.getByText("may repeat")).toBeInTheDocument());
+    expect(authApi.getMe).toHaveBeenCalledWith("tok-2");
+  });
+});

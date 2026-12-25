@@ -18,6 +18,7 @@ gate web-stage    web    -                          ci.yml:web-stage
 gate site         site   site                       ci.yml:site
 gate node-agent   rust   node-agent                 ci.yml:rust
 gate engines      rust   engines                    ci.yml:engines-build ci.yml:engines
+gate dependency-audit deps -                    ci.yml:dependency-audit
 gate live         live   agent-live                 agent-live.yml:image agent-live.yml:live
 gate webtransport live   webtransport               agent-live.yml:webtransport
 ci-only ci.yml:go gathers the results of the control-plane jobs; it runs nothing itself

@@ -122,6 +122,18 @@ describe("deriveAlerts", () => {
     expect(deriveAlerts([], [stale], NOW)).toEqual([]);
   });
 
+  it("raises no alert for a session nobody connected to", () => {
+    const left = {
+      id: "s4",
+      app_name: "Talos",
+      username: "kim",
+      state: "failed",
+      failure_code: "client_never_connected",
+      ended_at: "2026-08-28T10:05:00Z",
+    };
+    expect(deriveAlerts([], [left], NOW)).toEqual([]);
+  });
+
   it("leaves a draining host alone — that is an operator action, not a fault", () => {
     expect(deriveAlerts([draining], [], NOW)).toEqual([]);
   });

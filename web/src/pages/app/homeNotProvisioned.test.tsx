@@ -15,7 +15,10 @@ import { ApiError } from "../../api/client";
 import type { App } from "../../api/types";
 
 vi.mock("../../api/library");
-vi.mock("../../webrtc/capability", () => ({ probeCodecs: () => ({ h264: true, hevc: true, av1: true }) }));
+vi.mock("../../webrtc/capability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../webrtc/capability")>()),
+  probeCodecs: () => ({ h264: true, hevc: true, av1: true }),
+}));
 
 const mocked = vi.mocked(libraryApi);
 

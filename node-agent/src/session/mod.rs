@@ -2,10 +2,8 @@
 //! negotiation, as a launchable parameterized session. Resolution/framerate/bitrate are
 //! per-session [`StreamParams`], mirroring `session_assign.stream` (`protocol/agent-api.md`).
 //!
-//! [`pipeline::build_session_pipeline`] is transport-agnostic: outbound signaling
-//! (offer/ICE) goes on an mpsc channel, inbound via [`server::handle_inbound`]. Both the
-//! direct WebSocket server ([`server::serve_direct`]) and the control-plane signaling
-//! relay drive the same pipeline core.
+//! [`pipeline`] is transport-agnostic: outbound signaling (offer/ICE) goes on an mpsc
+//! channel, inbound through [`server`]. The control-plane signaling relay drives both.
 
 pub mod abr;
 pub mod adaptation;
@@ -47,7 +45,6 @@ pub mod settings;
 // Shared GstCudaContext FFI (zero-copy NVENC). Only with `--features cuda`.
 #[cfg(feature = "cuda")]
 pub mod cuda_share;
-pub mod host;
 pub mod input;
 pub(crate) mod keymap;
 pub mod ladder;
@@ -199,7 +196,8 @@ impl Codec {
 }
 
 /// Per-session stream parameters. Mirrors the `stream` object of `session_assign`
-/// (`protocol/agent-api.md`); env/flags supply them on the standalone path.
+/// (`protocol/agent-api.md`). For the probes, the bitrate and H.264 profile come from the
+/// environment instead.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamParams {
     pub width: i32,
@@ -243,15 +241,14 @@ impl Default for StreamParams {
 }
 
 impl StreamParams {
-    /// Read stream params from the environment, falling back to [`Default`]. Knobs:
-    /// `QUASAR_WIDTH` / `QUASAR_HEIGHT` / `QUASAR_FPS` / `QUASAR_BITRATE_KBPS` /
-    /// `QUASAR_H264_PROFILE` / `QUASAR_CODEC` / `QUASAR_MIC`.
+    /// [`Default`] with `QUASAR_BITRATE_KBPS` / `QUASAR_H264_PROFILE` / `QUASAR_CODEC` /
+    /// `QUASAR_MIC` applied. The probes set the size, frame rate and codec themselves.
     pub fn from_env() -> Self {
         let d = StreamParams::default();
         StreamParams {
-            width: env_i32("QUASAR_WIDTH", d.width),
-            height: env_i32("QUASAR_HEIGHT", d.height),
-            fps: env_i32("QUASAR_FPS", d.fps),
+            width: d.width,
+            height: d.height,
+            fps: d.fps,
             bitrate_kbps: env_i32("QUASAR_BITRATE_KBPS", d.bitrate_kbps as i32) as u32,
             h264_profile: std::env::var("QUASAR_H264_PROFILE").unwrap_or(d.h264_profile),
             // A junk QUASAR_CODEC degrades to h264 with a warning here rather than
@@ -262,7 +259,7 @@ impl StreamParams {
             }),
             // No wire floor on this path; QUASAR_ABR_FLOOR_KBPS / the ratio applies.
             abr_floor_kbps: 0,
-            // QUASAR_MIC is a dev-only force; the wire grant is the source of truth.
+            // No effect: nothing built from this config has a microphone path.
             mic: env_bool("QUASAR_MIC"),
         }
     }
@@ -434,8 +431,6 @@ pub struct SessionConfig {
     /// Use a silent `audiotestsrc` instead of `pulsesrc`. Set when PulseAudio is
     /// unreachable (`QUASAR_USE_TEST_AUDIO`), or when `use_test_src` is true.
     pub use_test_audio: bool,
-    /// STUN server URL for WAN ICE. LAN/host-local needs none.
-    pub stun: Option<String>,
     /// The app container to launch into the session compositor. `None` ⇒ no app.
     pub container: Option<container::ContainerSpec>,
     /// `XDG_RUNTIME_DIR` holding the compositor's Wayland socket, bind-mounted into the
@@ -443,7 +438,7 @@ pub struct SessionConfig {
     pub runtime_dir: String,
     /// PulseAudio socket URI (`unix:/path/to/native`) for `pulsesrc` and the app
     /// container's `PULSE_SERVER`. `None` ⇒ no sidecar, and `use_test_audio` should then
-    /// be true. Populated by [`host::SessionHost::prepare`].
+    /// be true. Populated by [`source::SessionResources::prepare`].
     pub pulse_server: Option<String>,
     /// Why this session fell back to silent audio when it wanted real audio; `None` on
     /// the healthy path and under test audio. Reported on `effective_media.audio` so a
@@ -505,8 +500,7 @@ pub struct SessionConfig {
     /// `config_update.console_config`. A `local_only` session needs it enabled; a streamed
     /// session never reads it.
     pub console_config: Option<crate::messages::ConsoleConfig>,
-    /// Assignment-scoped output plan; defaults to stream-only for old control planes and
-    /// standalone/dev sessions.
+    /// Assignment-scoped output plan; defaults to stream-only for old control planes.
     pub video_topology: crate::messages::VideoTopology,
     /// #377: the session's effective `home_root`, driving pre-launch home provisioning
     /// and post-session home-usage measurement (`session::home`). Empty ⇒ both are
@@ -555,8 +549,9 @@ pub(crate) fn default_runtime_dir() -> String {
 }
 
 impl SessionConfig {
-    /// Build from the environment plus the `use_test_src` / `stun` command-line flags.
-    pub fn from_env(use_test_src: bool, stun: Option<String>) -> Self {
+    /// Build from the environment, for the probes and self-tests; an assigned session uses
+    /// [`Self::for_assignment_with`].
+    pub fn from_env(use_test_src: bool) -> Self {
         let encoder = settings::resolve_encoder_choice();
         let stream = StreamParams::from_env();
         // On this path QUASAR_CODEC IS the codec source, not an override of a
@@ -585,10 +580,7 @@ impl SessionConfig {
             latency_probe: env_bool("QUASAR_LATENCY_PROBE"),
             use_test_src,
             use_test_audio: use_test_src || env_bool("QUASAR_USE_TEST_AUDIO"),
-            stun,
-            // QUASAR_APP_IMAGE on this path; the agent path fills it from the assign's
-            // AppSpec (see for_assignment).
-            container: container::ContainerSpec::from_env(),
+            container: None,
             runtime_dir: default_runtime_dir(),
             pulse_server: None,
             audio_degraded_reason: None,
@@ -847,7 +839,6 @@ impl SessionConfig {
             latency_probe: settings.latency_probe,
             use_test_src,
             use_test_audio: use_test_src || env_bool("QUASAR_USE_TEST_AUDIO"),
-            stun: None,
             container,
             runtime_dir: default_runtime_dir(),
             pulse_server: None,

@@ -1,7 +1,7 @@
 // Amendment 111 on the real page: SessionPage, its runtime, QuasarSession and RecoveryEpisode.
 // Only the browser's objects, the API and the chrome around the video are doubles.
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api/client";
@@ -77,6 +77,7 @@ async function streaming(offer = true) {
   const ws = Ws.all[0];
   if (offer) await connect(ws, advance);
   else ws.open();
+  await advance(); // render the reveal first: its timers start only then
   await advance(3_000);
   return { ws, unmount: view.unmount };
 }
@@ -145,6 +146,12 @@ describe("SessionPage — a session that ended after the reveal without a reason
 });
 
 describe("SessionPage — while a rebuild fails to attach", () => {
+  const PATH_LOST = { type: "transport_failed", pc: "video", reason: "ice_failed" };
+  const cancelled = () => {
+    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Recovery cancelled");
+    expect(screen.getByRole("button", { name: "Back to library" })).not.toBeNull();
+  };
+
   it("does not say that the stream is running", async () => {
     const { ws } = await streaming();
     ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
@@ -156,7 +163,14 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     const banner = screen.getByText("Recovering connection").closest(".banner");
     expect(banner?.textContent).toContain("Connection lost. Reconnecting…");
     expect(screen.queryByText(/Your stream is still running/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+
+    // Re-seated, no media yet (#1853).
+    const [mints, sockets] = [mintSignalingToken.mock.calls.length, Ws.all.length];
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+    expect(Ws.all).toHaveLength(sockets);
+    cancelled();
   });
 
   it("still offers Cancel on the recovery's own attempts", async () => {
@@ -164,6 +178,71 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     await act(async () => Pc.all.at(-2)!.ice("disconnected"));
     await advance(6_000);
     expect(screen.getByRole("button", { name: "Cancel" })).not.toBeNull();
+  });
+
+  it("Cancel stops the recovery: no mint follows, and the banner says so (#1853)", async () => {
+    await streaming();
+    await act(async () => Pc.all.at(-2)!.ice("disconnected"));
+    await advance(6_000);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(Ws.all).toHaveLength(1);
+    cancelled();
+  });
+
+  it("Cancel is offered while a rebuild's mints fail, and stops them (#1853)", async () => {
+    const { ws } = await streaming();
+    mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
+    await act(async () => ws.get(PATH_LOST)); // rendered before the clock moves, as in a browser
+    await advance(5_000);
+    expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
+    const mints = mintSignalingToken.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+    expect(Ws.all).toHaveLength(1);
+    cancelled();
+  });
+
+  it("keeps the banner and its Cancel once the rebuild is re-seated (#1853)", async () => {
+    const { ws } = await streaming();
+    await act(async () => ws.get(PATH_LOST));
+    await advance(100);
+    expect(Ws.all).toHaveLength(2); // its handshake is under way
+    expect(screen.queryByText("Recovering connection")).toBeNull();
+    await advance(1_000);
+    expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(2);
+    expect(Ws.all[1].readyState).toBe(Ws.CLOSED);
+    cancelled();
+  });
+
+  it("shows no banner for a rebuild that has video at once (#1853)", async () => {
+    const { ws } = await streaming();
+    await act(async () => ws.get(PATH_LOST));
+    await connect(Ws.all[1], advance);
+    await act(async () => void document.querySelector("video")!.dispatchEvent(new Event("loadeddata")));
+    for (let t = 0; t < 20; t++) {
+      expect(document.querySelector(".banner")).toBeNull();
+      await advance(100);
+    }
+    expect(Ws.all).toHaveLength(2);
+  });
+
+  it("says stopped only once it has stopped (#1853)", async () => {
+    const { ws } = await streaming();
+    mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
+    await act(async () => ws.get(PATH_LOST)); // rendered before the clock moves, as in a browser
+    await advance(5_000);
+    expect(screen.queryByText("Connection recovery stopped")).toBeNull();
+    expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
+    await advance(115_000);
+    expect(screen.queryByText("Recovering connection")).toBeNull();
+    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Reconnect failed");
   });
 });
 
@@ -176,6 +255,14 @@ describe("SessionPage — a launch that has had no offer", () => {
     await act(async () => page.ws.end(1006));
     return page;
   }
+
+  it("offers no Cancel under the loader (#1853)", async () => {
+    await launching();
+    await advance(6_000);
+    expect(document.querySelector(".sl-root")).not.toBeNull();
+    expect(screen.getByText("Recovering connection")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
 
   it("keeps attaching past the recovery limit while the session is starting", async () => {
     await launching();
@@ -199,5 +286,36 @@ describe("SessionPage — a launch that has had no offer", () => {
     const mints = mintSignalingToken.mock.calls.length;
     await advance(60_000);
     expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+  });
+});
+
+describe("SessionPage — a frame the relay refused (#1879)", () => {
+  it("during a launch, the loader says so and offers the library", async () => {
+    getSession.mockImplementation(async () => ({ session: session({ state: "starting", state_detail: null }) }));
+    const { ws } = await streaming(false);
+    await act(async () => ws.end(1003, "unsupported SDP attribute"));
+    await advance(60_000);
+    const loader = within(screen.getByRole("alert", { name: "Session could not start" }));
+    expect(loader.getByRole("heading", { name: "The server refused a message this browser sent" })).not.toBeNull();
+    expect(loader.getByText("Another attempt would end the same way. Try another browser.")).not.toBeNull();
+    expect(loader.getByText("1003: unsupported SDP attribute").className).toBe("sl-fail-detail");
+    expect(loader.getByRole("button", { name: "Back to library" })).not.toBeNull();
+    expect(screen.queryByText(/Check your network/)).toBeNull();
+    expect(Ws.all).toHaveLength(1);
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+  });
+
+  it("after the reveal, the recovery banner says so and offers the library", async () => {
+    const { ws } = await streaming();
+    await act(async () => ws.end(1003, "unsupported SDP attribute"));
+    await advance(60_000);
+    const banner = screen.getByText("Connection recovery stopped").closest(".banner");
+    expect(banner?.textContent).toContain("The server refused a message this browser sent. Another attempt would end the same way.");
+    expect(banner?.textContent).toContain("(1003: unsupported SDP attribute)");
+    fireEvent.click(screen.getByRole("button", { name: "Back to library" }));
+    await advance();
+    expect(screen.getByTestId("library")).not.toBeNull();
+    expect(Ws.all).toHaveLength(1);
+    expect(mintSignalingToken).not.toHaveBeenCalled();
   });
 });

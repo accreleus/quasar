@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BenchController, READBACK_SETTLE_MS, READBACKS_IN_FLIGHT, presentEpochMs } from "./benchController";
+import { BenchController, MAX_AWAITING_DISPLAY, READBACK_SETTLE_MS, READBACKS_IN_FLIGHT, presentEpochMs } from "./benchController";
 import { syntheticFrame, type MarkerFields } from "./syntheticMarker";
 import type { MarkerImageData } from "./marker_decode.js";
 import { WEB_BUILD } from "./webBuild";
 import type { BenchWindowPayload } from "./aggregate";
+import { nextDisplayEpochMs } from "../pages/app/webTransportRuntime";
 
 const BASE: MarkerFields = {
   frame_index: 1,
@@ -786,6 +787,18 @@ describe("BenchController — settle deadline (#1575)", () => {
     ctl.stop(); // idempotent
   });
 
+  it("reads a texture whose map reply is queued behind its expired timer, as after a jank of over 250 ms (#1796)", async () => {
+    const ctl = new BenchController({ sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms });
+    const gpu = textureDevice({ image: scene(1) });
+    ctl.start();
+    ctl.onTexture(gpu.device, { width: W, height: H } as GPUTexture);
+    await vi.advanceTimersByTimeAsync(READBACK_SETTLE_MS);
+    void gpu.release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 1, decoded: 1, no_image: 0 });
+    ctl.stop();
+  });
+
   it("merges extraWindowFields into bench.window without letting them overwrite summarizer keys (#1635)", () => {
     const windows: BenchWindowPayload[] = [];
     const ctl = new BenchController({
@@ -820,24 +833,210 @@ describe("BenchController on WebTransport: present_ms at display, not submit (#1
     ctl.onFrame();
     expect(ctl.handle().stats().frames).toBe(0);
     shown(now + 30);
-    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 10));
     expect(ctl.handle().dump().frames.map((f) => [f.frame_index, f.present_ms, f.g2g_ms])).toEqual([[4, now + 30, 70]]);
     ctl.stop();
   });
 
-  it("counts a frame never displayed (a hidden tab) as no_image and keeps the chain moving", async () => {
-    let display = (): Promise<number> => new Promise(() => {});
+  /** Resolves the display time of each submitted frame by hand. */
+  function displayRig() {
+    const shown: ((ms: number) => void)[] = [];
+    const s = { image: markerImage({ frame_index: 5 }) };
     const ctl = new BenchController({
       sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms + 40,
-      grabFrame: () => markerImage({ frame_index: 5 }),
-      displayTime: () => display(),
+      grabFrame: () => s.image,
+      displayTime: () => new Promise((r) => shown.push(r)),
     });
+    return { ctl, shown, s };
+  }
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("on a visible page still measures a frame whose display comes after a jank of over 250 ms (#1796)", async () => {
+    const { ctl, shown } = displayRig();
     ctl.start();
     ctl.onFrame();
-    display = () => Promise.resolve(BASE.host_time_ms + 60);
+    await wait(READBACK_SETTLE_MS + 50);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 0 });
+    shown[0]!(BASE.host_time_ms + 400);
+    await wait(10);
+    expect(ctl.handle().dump().frames.map((f) => [f.frame_index, f.g2g_ms])).toEqual([[5, 400]]);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 1 });
+    ctl.stop();
+  });
+
+  it("counts a frame the page was hidden for as no_image, at once, and keeps the chain moving (#1796)", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const { ctl, shown, s } = displayRig();
+    ctl.start();
+    ctl.onFrame(); // hidden while it waits for its display
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    ctl.onFrame(); // submitted while hidden
+    await wait(10);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 2, frames: 0 });
+
+    // Shown again: the first frame's late display is time in the background, not latency.
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    shown[0]!(BASE.host_time_ms + 9_000);
+    s.image = markerImage({ frame_index: 6 });
     ctl.onFrame();
-    await new Promise((r) => setTimeout(r, READBACK_SETTLE_MS + 20));
-    expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: 1 });
+    shown.at(-1)!(BASE.host_time_ms + 9_060);
+    await wait(10);
+    expect(ctl.handle().dump().frames.map((f) => f.frame_index)).toEqual([6]);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 2, frames: 1 });
+    ctl.stop();
+    visibility.mockRestore();
+  });
+
+  it("keeps waiting through a visibilitychange that leaves the page visible (#1796)", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const { ctl, shown } = displayRig();
+    ctl.start();
+    ctl.onFrame();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await wait(10);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 0 });
+    shown[0]!(BASE.host_time_ms + 60);
+    await wait(10);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 1 });
+    ctl.stop();
+    visibility.mockRestore();
+  });
+
+  it("holds MAX_AWAITING_DISPLAY frames on a visible page with no refresh; one more gives up the oldest as no_image (#1796)", async () => {
+    const { ctl, shown } = displayRig();
+    ctl.start();
+    for (let i = 0; i < MAX_AWAITING_DISPLAY; i++) ctl.onFrame();
+    await wait(10);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 0 });
+
+    ctl.onFrame();
+    await wait(10);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: 0 });
+
+    // Refreshes come back, one per frame: every frame still held is measured, the given-up one is not.
+    shown.forEach((stamp, i) => stamp(BASE.host_time_ms + 5_000 + i));
+    await wait(50);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: MAX_AWAITING_DISPLAY });
+    expect(ctl.handle().dump().frames[0]!.g2g_ms).toBe(5_001);
+    ctl.stop();
+  });
+});
+
+describe("BenchController on WebTransport: only the last picture drawn in a refresh is shown (#1797)", () => {
+  /** The runtime's display stamp on a stubbed rAF. */
+  function rig() {
+    let queue: { id: number; cb: FrameRequestCallback }[] = [];
+    let ids = 0;
+    let image: MarkerImageData | null = null;
+    let inRaf = false;
+    const raf = (cb: FrameRequestCallback) => {
+      queue.push({ id: ++ids, cb });
+      return ids;
+    };
+    const caf = (id: number) => {
+      queue = queue.filter((r) => r.id !== id);
+    };
+    const ctl = new BenchController({
+      sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms,
+      grabFrame: () => image,
+      displayTime: (signal) => nextDisplayEpochMs(raf, BASE.host_time_ms, inRaf, signal, caf),
+    });
+    const submit = (frame_index: number, fromRaf = false) => {
+      image = markerImage({ frame_index });
+      inRaf = fromRaf;
+      ctl.onFrame();
+    };
+    /** One refresh. A browser runs promise callbacks between two rAF callbacks of the same refresh. */
+    const refresh = async (t: number) => {
+      const batch = queue;
+      queue = [];
+      for (const { cb } of batch) {
+        cb(t);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      }
+    };
+    const measured = async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return ctl.handle().dump().frames.map((f) => [f.frame_index, f.g2g_ms]);
+    };
+    return { ctl, raf, submit, refresh, measured, pendingRafs: () => queue.length };
+  }
+
+  it("skips the first of two frames submitted before the same refresh, and its index reads as missing", async () => {
+    const { ctl, submit, refresh, measured } = rig();
+    ctl.start();
+    submit(4);
+    await refresh(16);
+    submit(5);
+    submit(6);
+    await refresh(33);
+    await refresh(50);
+    expect(await measured()).toEqual([[4, 33], [6, 50]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 2, decoded: 2, overdrawn: 1, no_image: 0 });
+    ctl.closeWindowForTest();
+    expect(ctl.handle().windows()[0]).toMatchObject({ n: 2, missing_indices: 1, reordered: 0, g2g_max_ms: 50 });
+    ctl.stop();
+  });
+
+  it("measures only the last of three frames submitted before the same refresh", async () => {
+    const { ctl, submit, refresh, measured } = rig();
+    ctl.start();
+    submit(4);
+    await refresh(16);
+    submit(5);
+    submit(6);
+    submit(7);
+    await refresh(33);
+    await refresh(50);
+    expect(await measured()).toEqual([[4, 33], [7, 50]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 2, overdrawn: 2, no_image: 0 });
+    ctl.closeWindowForTest();
+    expect(ctl.handle().windows()[0]).toMatchObject({ n: 2, missing_indices: 2 });
+    ctl.stop();
+  });
+
+  it("releases the rAF and the listener of a frame that gives up, and measures the newest when refreshes return (#1796)", async () => {
+    const removed = vi.spyOn(document, "removeEventListener");
+    const { ctl, submit, refresh, measured, pendingRafs } = rig();
+    ctl.start();
+    const last = MAX_AWAITING_DISPLAY + 1;
+    for (let i = 1; i <= last; i++) submit(i);
+    expect(await measured()).toEqual([]);
+    expect(pendingRafs()).toBe(MAX_AWAITING_DISPLAY);
+    expect(removed.mock.calls.filter(([type]) => type === "visibilitychange")).toHaveLength(1);
+
+    await refresh(5_000);
+    await refresh(5_016);
+    expect(await measured()).toEqual([[last, 5_016]]);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: 1, overdrawn: MAX_AWAITING_DISPLAY - 1 });
+    ctl.stop();
+    removed.mockRestore();
+  });
+
+  it("skips a frame submitted on arrival when Playout's rAF draws the next one in that refresh, whichever stamp comes first", async () => {
+    const { ctl, raf, submit, refresh, measured } = rig();
+    ctl.start();
+    raf(() => submit(5, true)); // queued before frame 4's own callback, so frame 5 is stamped first
+    submit(4);
+    await refresh(16);
+    await refresh(33);
+    expect(await measured()).toEqual([[5, 33]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 1, overdrawn: 1 });
+    ctl.stop();
+  });
+
+  it("measures both frames of two consecutive refreshes", async () => {
+    const { ctl, submit, refresh, measured } = rig();
+    ctl.start();
+    submit(4);
+    await refresh(16);
+    submit(5);
+    await refresh(33);
+    await refresh(50);
+    expect(await measured()).toEqual([[4, 33], [5, 50]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 2, overdrawn: 0 });
     ctl.stop();
   });
 });

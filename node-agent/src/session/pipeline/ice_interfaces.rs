@@ -435,7 +435,7 @@ mod tests {
         use std::time::Duration;
         gst::init().unwrap();
         let pipeline = gst::Pipeline::new();
-        let webrtc = crate::session::pipeline::webrtc::make_webrtcbin(None).unwrap();
+        let webrtc = crate::session::pipeline::webrtc::make_webrtcbin().unwrap();
         pipeline.add(&webrtc).unwrap();
         let ice = webrtc
             .property::<Option<gst::Object>>("ice-agent")

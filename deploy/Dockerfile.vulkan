@@ -813,7 +813,7 @@ ARG CUDA_ENABLE
 # feature resolution and one compile of the gstreamer-rs crates.
 RUN cd /src/node-agent \
     && QUASAR_SOURCE_COMMIT="${SOURCE_COMMIT}" \
-       QUASAR_VERSION="${QUASAR_VERSION}" cargo build --release \
+       QUASAR_VERSION="${QUASAR_VERSION}" cargo build --release --locked \
         -p quasar-node-agent -p gst-plugin-pyrowave \
         $( [ "$CUDA_ENABLE" = "1" ] && echo --features quasar-node-agent/cuda ) \
     && install -Dm0755 target/release/quasar-node-agent /opt/agent/quasar-node-agent \
@@ -1418,7 +1418,7 @@ ARG CUDA_ENABLE
 # asserted below, warm `target/` included, exactly as when it was inherited.
 COPY --from=build /src/node-agent /src/node-agent
 RUN cd /src/node-agent \
-    && RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling \
+    && RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --locked \
         $( [ "$CUDA_ENABLE" = "1" ] && echo --features cuda ) \
     && install -Dm0755 target/profiling/quasar-node-agent /usr/local/bin/quasar-node-agent \
     && install -Dm0755 target/profiling/quasar-node-agent /opt/agent/quasar-node-agent-profiling \

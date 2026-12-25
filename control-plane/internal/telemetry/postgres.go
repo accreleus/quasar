@@ -196,6 +196,7 @@ func (s *postgres) Events(ctx context.Context, sessionID string, r Range, f Filt
 		  AND ($2::bigint IS NULL OR ts_unix_ms >= $2::bigint)
 		  AND ($3::bigint IS NULL OR ts_unix_ms <= $3::bigint)
 		  AND ($4::text[] IS NULL OR type = ANY($4::text[]))
+		  AND `+notFramesSQL+`
 		ORDER BY ts_unix_ms DESC, created_at DESC
 		LIMIT $5
 	`, sessionID, nullableBound(r.FromMs), nullableBound(r.ToMs), typesArg, clampLimit(f.Limit))

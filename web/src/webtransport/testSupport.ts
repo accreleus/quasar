@@ -139,8 +139,12 @@ export function pyroWaveDatagrams(
   });
 }
 
+/** A plain loop: the simulations make tens of millions of bytes, and `Uint8Array.from`'s per-byte
+ *  callback dominated their run time (#1850). */
 export function bytes(n: number, seed: number): Uint8Array {
-  return Uint8Array.from({ length: n }, (_, i) => (i * 7 + seed) & 0xff);
+  const b = new Uint8Array(n);
+  for (let i = 0; i < n; i++) b[i] = i * 7 + seed; // the store wraps mod 256
+  return b;
 }
 
 /** An avcC: version 1, constrained baseline (0x42 0xe0), the given level, 4-byte NAL lengths. */

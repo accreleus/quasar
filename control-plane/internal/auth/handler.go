@@ -41,6 +41,8 @@ type Handler struct {
 	// permissive (no floor advertised, no gating). Set via WithVersionPolicy.
 	minClientVersion    string
 	latestClientVersion string
+	// QUASAR_MIN_GSTREAMER_VERSION; empty is no floor (media_engine.go).
+	minGStreamerVersion string
 
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour). Set via WithTrustedProxies.
@@ -333,7 +335,8 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	if f, ok := r.Context().Value(tokenCtxKey).(tokenFacts); ok {
 		user.Role = f.realRole
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": toFull(user)})
+	// launch_idempotency_v1: POST /v1/sessions honours Idempotency-Key (control-api.md §Launch idempotency key).
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": toFull(user), "launch_idempotency_v1": true})
 }
 
 // handleChangePassword lets an authenticated user rotate their own password

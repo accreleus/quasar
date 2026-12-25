@@ -65,7 +65,7 @@ pub fn run(request: &MediaProbeRequest) -> ProbeVerdict {
             request.frames
         ));
     }
-    let cfg = SessionConfig::from_env(false, None);
+    let cfg = SessionConfig::from_env(false);
     if let Err(e) = super::init_gstreamer(&cfg) {
         return ProbeVerdict::Fail(format!("gstreamer init failed: {e:#}"));
     }

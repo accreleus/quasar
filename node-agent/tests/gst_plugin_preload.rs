@@ -22,7 +22,7 @@ fn plugin_loaded(element: &str) -> bool {
 
 #[test]
 fn the_agent_turns_segtrap_off_and_the_preload_loads_what_is_registered() {
-    let cfg = SessionConfig::from_env(true, None);
+    let cfg = SessionConfig::from_env(true);
     session::init_gstreamer(&cfg).unwrap();
     assert!(
         gst::segtrap_is_enabled(),

@@ -1018,8 +1018,7 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let proc_root = Path::new("/proc");
         if !proc_root.is_dir() {
-            eprintln!("skipping: /proc not present on this host");
-            return;
+            return crate::test_skip::self_skip("no /proc here");
         }
         match same_filesystem(base.path(), proc_root) {
             Ok(same) => assert!(!same, "/proc unexpectedly shares a device with a tempdir"),

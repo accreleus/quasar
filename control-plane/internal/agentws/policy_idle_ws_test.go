@@ -73,7 +73,7 @@ func TestIdleOfferAfterCompletedCurrentJournal(t *testing.T) {
 		PrerequisitesSHA256: preview.PrerequisitesSHA256, Prerequisites: preview.Prerequisites,
 		ApprovalBootIncarnation: preview.ApprovalBootIncarnation, ApprovalReviewID: preview.ApprovalReviewID,
 		ExpiresAt: time.Now().UTC().Add(time.Minute),
-	}); err != nil {
+	}, ""); err != nil {
 		t.Fatal(err)
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

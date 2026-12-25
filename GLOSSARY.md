@@ -139,9 +139,8 @@ clears the state.
 **Console session** — a session whose desktop owns the host's own screen: it
 holds the display directly, reads the real input devices and plays audio to the
 host's sound device. It is never streamed. Other, streamed sessions keep running
-beside it on the same GPU. _Avoid_: "local session" (ambiguous with a dev
-standalone launch), "dual output" (a retired topology that streamed the console
-session too).
+beside it on the same GPU. _Avoid_: "local session", "dual output" (a retired
+topology that streamed the console session too).
 
 **Direct display** — how a console session reaches the screen: the desktop
 itself drives the display device, with no compositor, pipeline or display server
@@ -435,8 +434,8 @@ and the two have different owners, cadences, and validation.
 
 **Session image** (also **app image**) — the container image a *session* runs:
 the game, the desktop, the launcher. Built in the separate `quasar-images`
-repo, named per app, referenced from the catalog's `runtime_spec.image` and by
-`QUASAR_APP_IMAGE`. It is never validated against the platform image contract
+repo, named per app, referenced from the catalog's `runtime_spec.image`. It
+is never validated against the platform image contract
 and never renamed by platform work. _Avoid_: "runtime image" for this — that
 phrase names the node agent's own image in `hosts.json` and in
 `build-images.sh`'s `runtime` role.
@@ -489,6 +488,10 @@ source and a per-host install state; it knows nothing of any provider. A tool is
 in its own `compatibilitytool.vdf` (the name Steam stores), which for GE-Proton is not the release tag. _Avoid_: "Proton version"
 for the general concept, "runner".
 
+**Windows app** — an app that runs one Windows program from outside Steam with a compatibility tool:
+its own tile, entitlement and home, no launcher and no library provider in between (proposed, ADR
+0017). _Avoid_: "Wine app", "bottle", "non-Steam game" (Steam's name for a shortcut in its library).
+
 **Tool mapping** — the admin's choice of compatibility tool for one game (keyed by its Steam
 appid, applying to every user's tile of it) or, as the **fleet default**, for every Windows game
 without one. It fills only where the user has chosen nothing in Steam. _Avoid_: "override".
@@ -535,6 +538,13 @@ _Avoid_: "downloaded" when additional preparation is required.
 
 **Home template** — an authorized prepared app home from which a new empty user
 home can be initialized. Existing user homes are preserved. _Avoid_: "backup".
+
+**Save version** *(proposed, ADR 0018)* — one game's save files as they were when a home was last
+idle, kept outside the home. Taking one is a *capture*. _Avoid_: "snapshot" (nothing but the save
+files is in it), "backup" for the versions on the host's own disk.
+
+**Save set** *(proposed, ADR 0018)* — one user's save versions for one canonical app on one host, in
+a folder named by a UUID the control plane mints. It outlives the home it was captured from.
 
 ## Ultra-low latency (PyroWave)
 

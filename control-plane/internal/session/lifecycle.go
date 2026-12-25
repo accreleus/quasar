@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/jackc/pgx/v5"
 )
 
 // revealDeadline opens the reveal of a generation nobody else opened once the
@@ -124,6 +126,41 @@ type lifecycleResp struct {
 	Budgets        budgetsResp       `json:"budgets"`
 	Generation     int32             `json:"generation"`
 	LastSwap       json.RawMessage   `json:"last_swap"`
+	Attachment     attachmentResp    `json:"attachment"`
+}
+
+// attachmentResp. semantics: control-api.md §attachment
+type attachmentResp struct {
+	Attached   *bool `json:"attached"`
+	ThisDevice *bool `json:"this_device"`
+	// device is the attached client's user_devices id. It must never be serialized:
+	// guarded by TestAttachmentNeverServesADeviceIdentity.
+	device string
+}
+
+// forCaller fills this_device for a caller and the user_devices id its token is bound to.
+func (a *attachmentResp) forCaller(callerID, callerDevice, ownerID string) {
+	if a.Attached == nil || !*a.Attached || a.device == "" || callerDevice == "" || callerID != ownerID {
+		return
+	}
+	same := strings.EqualFold(a.device, callerDevice)
+	a.ThisDevice = &same
+}
+
+func deriveAttachment(s Session, local lifecycleLocal) attachmentResp {
+	no := false
+	live := s.State == StateAssigned || s.State == StateStarting || s.State == StateRunning
+	switch {
+	case !live || s.Kind == "parked":
+		return attachmentResp{Attached: &no}
+	case local.Attached:
+		yes := true
+		return attachmentResp{Attached: &yes, device: local.AttachedDevice}
+	case s.Transport == transportWebTransport && !local.ClientKnown:
+		// The host has not reported on this session over its current connection: unknown, not false.
+		return attachmentResp{}
+	}
+	return attachmentResp{Attached: &no}
 }
 
 // agentSnapshot is the stored session_lifecycle snapshot (sessions.agent_lifecycle):
@@ -172,6 +209,13 @@ type lifecycleLocal struct {
 	AssignTimeout time.Duration
 	// AppLaunchState is the last metrics sample's, the fallback with no valid snapshot.
 	AppLaunchState *string
+	// Attached: a client holds the session, by a signaling socket or as the WebTransport
+	// client its host reported; AttachedDevice is the user_devices id its token was minted
+	// under, "" for none.
+	Attached       bool
+	AttachedDevice string
+	// ClientKnown: the host sent a media_client for the session on its current connection.
+	ClientKnown bool
 }
 
 func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
@@ -243,6 +287,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			}
 		}
 	}
+	out.Attachment = deriveAttachment(s, local)
 	out.LaunchPhase = launchPhase(s, out.ReadyToReveal)
 	if out.LaunchPhase == nil {
 		out.NeedsUser = json.RawMessage("null")
@@ -348,10 +393,13 @@ func (k *keyedRWMutex) release(key string, e *refRWMutex) {
 // different envelopes) with per-session and per-host locking instead of a
 // process-wide bottleneck:
 //
-//   - Per-session writers (changeDisplay, noteAppLaunchState, startAssignClock) hold sessLocks(S).Lock()
-//     across the in-memory mutation and bumpRevision(S) in Postgres, so no reader of S
-//     can observe (old revision, new local state) or (new revision, old local state).
-//     Other sessions never block on S's DB write.
+//   - Per-session writers (changeDisplay, noteAppLaunchState, startAssignClock,
+//     changeAttachment) hold sessLocks(S).Lock() across the in-memory mutation and
+//     bumpRevision(S) in Postgres, so no reader of S can observe (old revision, new local
+//     state) or (new revision, old local state). Other sessions never block on S's DB write.
+//   - changeAttachment's callers are ClientAttached (a signaling socket) and AgentMediaClient.
+//     The latter reads hostConn[H] with no hostLock: agentws runs it and setHostUp's callers
+//     under one per-host gate (Registry.withCurrent), so the connection cannot change under it.
 //   - Per-host writers (setHostUp) hold hostLocks(H).Lock() across updating hostConn[H]
 //     and bumpHostRevisions(H) in Postgres, and AgentLifecycle holds hostLocks(H).RLock()
 //     across reading hostConn[H] and acceptLifecycleSnapshot, so no reader of a live
@@ -371,11 +419,14 @@ type lifecycleLock struct {
 	hostLocks *keyedRWMutex
 	sessLocks *keyedRWMutex
 
-	stateMu   sync.RWMutex      // leaf lock protecting the maps below; never held across I/O
-	hostConn  map[string]string // canonical host id -> this process's id for its current agent connection
-	appLaunch map[string]string // canonical session id -> last session_metrics.app_launch_state
-	sessHost  map[string]string // canonical session id -> immutable host id (hint for lock order)
-	assigning map[string]bool   // canonical session id -> this process began its assign and start waits
+	stateMu   sync.RWMutex              // leaf lock protecting the maps below; never held across I/O
+	hostConn  map[string]string         // canonical host id -> this process's id for its current agent connection
+	appLaunch map[string]string         // canonical session id -> last session_metrics.app_launch_state
+	sessHost  map[string]string         // canonical session id -> immutable host id (hint for lock order)
+	assigning map[string]bool           // canonical session id -> this process began its assign and start waits
+	attached  map[string]attachedClient // canonical session id -> its current client signaling socket
+	wtClients map[string]wtClient       // canonical session id -> what its host's last media_client said
+	attachSeq uint64                    // orders attaches across attached and wtClients
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
@@ -389,6 +440,8 @@ func newLifecycleLock() *lifecycleLock {
 		appLaunch: map[string]string{},
 		sessHost:  map[string]string{},
 		assigning: map[string]bool{},
+		attached:  map[string]attachedClient{},
+		wtClients: map[string]wtClient{},
 	}
 }
 
@@ -489,6 +542,17 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	if c.life.assigning[strings.ToLower(s.ID)] {
 		local.AssignTimeout = c.assignTimeout()
 	}
+	a, ok := c.life.attached[strings.ToLower(s.ID)]
+	if ok {
+		local.Attached, local.AttachedDevice = true, a.deviceID
+	}
+	// A report from a connection that has ended is forgotten; the later attach wins.
+	if w, wt := c.life.wtClients[strings.ToLower(s.ID)]; wt && w.conn == local.AgentConn {
+		local.ClientKnown = true
+		if w.tokenHash != "" && w.seq > a.seq {
+			local.Attached, local.AttachedDevice = true, w.deviceID
+		}
+	}
 	c.life.stateMu.RUnlock()
 	return local
 }
@@ -569,8 +633,189 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	delete(c.life.appLaunch, key)
 	delete(c.life.sessHost, key)
 	delete(c.life.assigning, key)
+	// Before the relay closes the socket, so its detach finds nothing and bumps nothing.
+	delete(c.life.attached, key)
+	delete(c.life.wtClients, key)
 	c.life.stateMu.Unlock()
 	unlock()
+}
+
+type attachedClient struct {
+	id       string // the relay's attachment id
+	deviceID string
+	seq      uint64
+}
+
+// wtClient is what a host's last media_client said of a session: its client's tokenHash, ""
+// for no client. tokenHash must never be serialized; conn is the agent connection that said it.
+type wtClient struct {
+	tokenHash, deviceID, conn string
+	seq                       uint64
+}
+
+// AgentMediaClient records what a host's media_client says of a session's WebTransport
+// client, and bumps the revision when that changes the read. The agentws handler calls it
+// only on the host's current connection that negotiated media_client_v1, for a session
+// placed on that host. semantics: agent-api.md §media_client
+func (c *Coordinator) AgentMediaClient(ctx context.Context, hostID string, m agentws.MediaClientMsg) {
+	attach := m.State == "attached"
+	if m.Transport != transportWebTransport || !attach && m.State != "detached" ||
+		!isTokenHash(m.TokenHash) && (attach || m.TokenHash != "") {
+		c.log.Info("media_client dropped", "session_id", m.SessionID, "host_id", hostID, "why", "malformed")
+		return
+	}
+	key, hostKey := strings.ToLower(m.SessionID), strings.ToLower(hostID)
+	c.changeAttachment(m.SessionID, func() (undo func()) {
+		// Read under the session lock: terminal cleanup takes it too, so a session that
+		// ended cannot gain an entry nothing would delete.
+		device, live, err := c.store.mediaClientDevice(ctx, m.SessionID, hostID, m.TokenHash)
+		if err != nil {
+			c.log.Warn("media_client read failed", "session_id", m.SessionID, "err", err)
+		} else if !live {
+			c.log.Info("media_client dropped", "session_id", m.SessionID, "host_id", hostID, "why", "not this host's live WebTransport session")
+			return nil
+		}
+		c.life.stateMu.Lock()
+		defer c.life.stateMu.Unlock()
+		conn := c.life.hostConn[hostKey]
+		if conn == "" {
+			return nil
+		}
+		was, had := c.life.wtClients[key]
+		known := had && was.conn == conn
+		next := wtClient{conn: conn}
+		switch {
+		case !attach && m.TokenHash != "":
+			// Keyed by token: a displaced connection's detach must not clear its successor.
+			if !known || was.tokenHash != m.TokenHash {
+				return nil
+			}
+		case known && was.tokenHash == m.TokenHash:
+			return nil
+		case err != nil && !attach:
+			return nil
+		case err != nil:
+			// Unknown: what was kept is no longer true. Never undone, for the same reason.
+			delete(c.life.wtClients, key)
+			if !known {
+				return nil
+			}
+			return func() {}
+		default:
+			c.life.attachSeq++
+			next = wtClient{tokenHash: m.TokenHash, deviceID: device, conn: conn, seq: c.life.attachSeq}
+		}
+		c.life.wtClients[key] = next
+		return restore(c.life.wtClients, key, was, had)
+	})
+}
+
+// restore returns the undo of a change to m[key], which held was if had.
+func restore[V any](m map[string]V, key string, was V, had bool) func() {
+	return func() {
+		if had {
+			m[key] = was
+		} else {
+			delete(m, key)
+		}
+	}
+}
+
+func isTokenHash(h string) bool {
+	return len(h) == 64 && strings.Trim(h, "0123456789abcdef") == ""
+}
+
+// mediaClientDevice reads the device the transport token tokenHash was minted under ("" for
+// none or for a hash that is no transport token of the session). live is false unless the
+// session is hostID's live, unparked WebTransport session.
+func (s *Store) mediaClientDevice(ctx context.Context, sessionID, hostID, tokenHash string) (device string, live bool, err error) {
+	if !isValidUUID(sessionID) || !isValidUUID(hostID) {
+		return "", false, nil
+	}
+	err = s.pool.QueryRow(ctx, `
+		SELECT COALESCE((SELECT t.device_id::text FROM session_tokens t
+			WHERE t.session_id = s.id AND t.token_hash = $3 AND t.kind = 'transport'), '')
+		FROM sessions s
+		WHERE s.id = $1::uuid AND s.host_id = $2::uuid AND s.kind <> 'parked'
+			AND s.state IN ('assigned', 'starting', 'running') AND s.transport = 'webtransport'
+	`, sessionID, hostID, tokenHash).Scan(&device)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	return device, err == nil, err
+}
+
+// ClientAttached records the signaling socket attachmentID as the session's attached client
+// and bumps the revision; call the returned func once the relay no longer holds the socket.
+// deviceID is the user_devices id its token was minted under, "" for none. holder is the
+// attachment id of the relay's current socket, "" for none.
+//
+// Both calls settle the record on what the relay holds, read under the session lock, so the
+// sockets of a takeover may report in any order and the takeover never reads as a gap: while
+// another socket holds the relay, that socket's own call does the recording.
+//
+// Both block on the database, and retry a failed write for a few seconds: nothing else
+// would correct this session's record before its next client. Never call them under a lock.
+// semantics: control-api.md §attachment
+func (c *Coordinator) ClientAttached(sessionID, attachmentID, deviceID string, holder func() string) (detach func()) {
+	key := strings.ToLower(sessionID)
+	settle := func() bool {
+		return c.changeAttachment(sessionID, func() (undo func()) {
+			held := holder()
+			c.life.stateMu.Lock()
+			defer c.life.stateMu.Unlock()
+			was, had := c.life.attached[key]
+			switch {
+			case held == attachmentID && was.id != attachmentID:
+				c.life.attachSeq++
+				c.life.attached[key] = attachedClient{id: attachmentID, deviceID: deviceID, seq: c.life.attachSeq}
+			case held == "" && had:
+				delete(c.life.attached, key)
+			default:
+				return nil
+			}
+			return restore(c.life.attached, key, was, had)
+		})
+	}
+	record := func() {
+		for try := 1; !settle() && try < 3; try++ {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	record()
+	return record
+}
+
+// changeAttachment runs change under the session lock and bumps the revision. change returns
+// how to undo what it did, nil for nothing done; undo runs under stateMu. It reports whether
+// the record is settled, false for a change undone because its bump failed.
+func (c *Coordinator) changeAttachment(sessionID string, change func() (undo func())) bool {
+	unlock := c.life.sessLocks.lock(strings.ToLower(sessionID))
+	undo := change()
+	if undo == nil {
+		unlock()
+		return true
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	err := c.store.bumpRevision(ctx, sessionID)
+	cancel()
+	if err != nil {
+		// Serve the old value rather than the new one under the revision that served the old.
+		c.life.stateMu.Lock()
+		undo()
+		c.life.stateMu.Unlock()
+	}
+	unlock()
+	if err != nil {
+		c.log.Warn("bump revision for attachment failed", "session_id", sessionID, "err", err)
+		return false
+	}
+	c.wakeSession(sessionID)
+	return true
 }
 
 // appLaunchState: an unrecognized value reads as absent (agent-api.md §session_metrics).
@@ -618,7 +863,9 @@ func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 // it serves differs under the same row. Terminal envelopes are pure-row and
 // stay untouched.
 func (c *Coordinator) BumpRevisions(ctx context.Context) error {
-	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE state NOT IN ('stopped','failed')`)
+	_, err := c.store.pool.Exec(ctx, `WITH t AS (SELECT id FROM sessions
+		WHERE state NOT IN ('stopped','failed') ORDER BY id FOR UPDATE)
+		UPDATE sessions SET revision = revision FROM t WHERE sessions.id = t.id`)
 	return err
 }
 
@@ -744,8 +991,9 @@ func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) ([]string,
 	if !isValidUUID(hostID) {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `UPDATE sessions SET revision = revision
-		WHERE host_id = $1::uuid AND state NOT IN ('stopped','failed') RETURNING id::text`, hostID)
+	rows, err := s.pool.Query(ctx, `WITH t AS (SELECT id FROM sessions
+		WHERE host_id = $1::uuid AND state NOT IN ('stopped','failed') ORDER BY id FOR UPDATE)
+		UPDATE sessions SET revision = revision FROM t WHERE sessions.id = t.id RETURNING sessions.id::text`, hostID)
 	if err != nil {
 		return nil, err
 	}

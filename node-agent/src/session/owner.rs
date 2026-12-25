@@ -8,7 +8,8 @@
 //! the same lock and close it: a `hello` after a decided expiry is refused, one before it
 //! is seen. Lock order: this lock, then `webtransport::Media`'s.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use gstreamer_webrtc::WebRTCICEConnectionState;
@@ -292,8 +293,47 @@ pub(crate) enum Owner {
     Wt { client: u64, left: bool },
 }
 
-/// One PC's ICE failure-edge state for the current transport (#1781).
-#[derive(Debug, Clone, Copy, Default)]
+/// A control-plane connection (amendment 111 `C`): up while the agent loop holds the strong
+/// side, and every new connection is a different one.
+pub type Connection = std::sync::Weak<()>;
+
+/// Who a transport's `transport_failed` goes to (`protocol/signaling-transport-failed.md`
+/// §2.1 `bind`): the attachment and connection of the last answer applied to it.
+#[derive(Debug, Clone)]
+pub struct Binding {
+    pub attachment_id: String,
+    pub connection: Connection,
+    /// False once the binding ended (H1, H2, H8–H10): a report still queued for it must
+    /// never be written.
+    standing: Arc<AtomicBool>,
+}
+
+impl Binding {
+    pub(crate) fn new(attachment_id: String, connection: Connection) -> Self {
+        Self {
+            attachment_id,
+            connection,
+            standing: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.attachment_id == other.attachment_id && self.connection.ptr_eq(&other.connection)
+    }
+
+    fn up(&self) -> bool {
+        self.connection.strong_count() > 0
+    }
+
+    /// May a report for this binding be written on connection `on` now (H5, H11)?
+    pub fn writable(&self, on: &Connection) -> bool {
+        self.standing.load(Ordering::SeqCst) && self.up() && self.connection.ptr_eq(on)
+    }
+}
+
+/// One PC's state for its current transport: the ICE failure edge (#1781) and amendment
+/// 111's report record (§2.1 `bind`, `told`, `failed`, `dtls`, `dtls_before_failed`).
+#[derive(Debug, Default)]
 struct IceFailureState {
     /// True from the first `Failed` edge until cleared by class (a) receipt evidence (or
     /// replacement / WT takeover / adoption; a class (b) non-reporting transport never
@@ -303,6 +343,75 @@ struct IceFailureState {
     /// Unread failure edge recorded by the ICE notify handler, carrying its exact instant.
     /// Drained by the runner so a failure that clears during a blocking swap still logs.
     pending_log: Option<Instant>,
+    /// The host observed this transport's DTLS handshake complete (H6).
+    dtls: bool,
+    /// `dtls` as it read when `failed` was set (H4); cleared only with `failed` (H12).
+    dtls_before_failed: bool,
+    bind: Option<Binding>,
+    /// The attachments a report for this transport went to.
+    told: Vec<String>,
+}
+
+impl IceFailureState {
+    /// H4: the ICE failure is observed.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.dtls_before_failed = self.dtls;
+    }
+
+    fn clear_failed(&mut self) {
+        self.failed = false;
+        self.dtls_before_failed = false;
+    }
+
+    /// `bind := none`, and a report queued for the binding is never written.
+    fn unbind(&mut self) {
+        if let Some(gone) = self.bind.take() {
+            gone.standing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// H8: the transport is retired, or its successor starts, and nothing of it is left. An
+    /// unread failure edge must never reach the successor, where it would start a deadline
+    /// from a failure that was not its own (#1803). A takeover reads the video transport's
+    /// last reading first (`SessionTransports::retire_video`); an edge nobody read is dropped.
+    fn retire(&mut self) {
+        self.unbind();
+        *self = Self::default();
+    }
+
+    /// H10: the binding goes and the previous viewer's failure with it, and `told`, whose
+    /// entries name the ended session's attachments; `dtls` stays the transport's.
+    fn adopted(&mut self) {
+        self.unbind();
+        self.clear_failed();
+        self.pending_log = None;
+        self.told.clear();
+    }
+}
+
+/// One PC's offer numbers (`protocol/signaling-transport-failed.md` O1, O2), kept under the
+/// ownership lock so the thread that makes an offer and the runner that reads an answer
+/// agree on the answerable one.
+#[derive(Debug, Default)]
+struct Offers {
+    /// `offer_seq` of the newest offer on this PC. Never reset for the runtime's life.
+    seq: u64,
+    /// `offer_seq` of the answerable offer.
+    ans: Option<u64>,
+    /// Transport ids rise for the process's life: a transport below this one is retired.
+    floor: u64,
+}
+
+impl Offers {
+    /// O2: every transport below `floor` is retired, and nothing is answerable until a
+    /// later one's first offer.
+    fn retire_below(&mut self, floor: u64) {
+        if floor > self.floor {
+            self.floor = floor;
+            self.ans = None;
+        }
+    }
 }
 
 /// Peer RTCP receiver-report evidence state for the current video transport (#1781).
@@ -390,6 +499,7 @@ pub(crate) struct Owned {
     pub(crate) lost_since: Option<Instant>,
     video_ice: IceFailureState,
     audio_ice: IceFailureState,
+    offers: [Offers; 2],
     video_rr: VideoRrState,
     /// True when the session's idle window is 0 (D8): no idle deadline is armed and neither
     /// `idle-deadline-started` nor `transport-video-evidence-lost` is logged.
@@ -417,8 +527,10 @@ impl Owned {
     pub(crate) fn set_video_transport(&mut self, transport: u64) {
         let changed = self.current_video != Some(transport);
         self.current_video = Some(transport);
-        self.video_ice.failed = false;
+        self.offers[PcId::Video as usize].retire_below(transport);
+        self.video_ice.clear_failed();
         if changed {
+            self.video_ice.retire();
             self.video_rr = VideoRrState {
                 need_fresh_rr: self.deadline.is_some(),
                 ..VideoRrState::default()
@@ -431,15 +543,22 @@ impl Owned {
     pub(crate) fn retire_video_transport(&mut self, transport: u64) {
         if self.current_video == Some(transport) {
             self.current_video = None;
-            self.video_ice.failed = false;
+            self.offers[PcId::Video as usize].retire_below(transport + 1);
+            self.video_ice.retire();
             self.video_rr = VideoRrState::default();
         }
     }
 
     /// Record the current audio transport id (or `None` when audio is absent or retiring).
     pub(crate) fn set_audio_transport(&mut self, transport: Option<u64>) {
+        if self.current_audio != transport {
+            self.audio_ice.retire();
+            let offers = &mut self.offers[PcId::Audio as usize];
+            offers.retire_below(self.current_audio.map_or(0, |old| old + 1));
+            offers.retire_below(transport.unwrap_or(0));
+        }
         self.current_audio = transport;
-        self.audio_ice.failed = false;
+        self.audio_ice.clear_failed();
     }
 
     /// Arm a held idle deadline at `at` — the detection instant (the ICE failure, the
@@ -573,8 +692,11 @@ impl Owned {
         self.episode.reset();
         self.ever_connected = true;
         self.lost_since = None;
-        self.video_ice.failed = false;
-        self.audio_ice.failed = false;
+        for ice in [&mut self.video_ice, &mut self.audio_ice] {
+            // H9: `bind := none` on every WebRTC transport of the session.
+            ice.unbind();
+            ice.clear_failed();
+        }
         // Keep `video_rr.last_rr` and `ever_reported` so a stale pre-takeover RR on the
         // same video transport cannot look like a fresh initial RR or downgrade a reporting
         // transport if the session later falls back in place.
@@ -626,8 +748,8 @@ impl Owned {
         self.episode.reset();
         self.ever_connected = false;
         self.lost_since = None;
-        self.video_ice = IceFailureState::default();
-        self.audio_ice = IceFailureState::default();
+        self.video_ice.adopted();
+        self.audio_ice.adopted();
         // Keep `video_rr.last_rr` on the underlying transport when adoption keeps it without
         // a restream, so the previous viewer's stale RR cannot look like a fresh initial RR,
         // while resetting the transport class for the new viewer.
@@ -722,9 +844,114 @@ impl Owned {
         if slot.failed {
             return false;
         }
-        slot.failed = true;
+        slot.fail();
         slot.pending_log = Some(now);
         true
+    }
+
+    /// O1: `pc`'s `transport` made an offer (the thread `webrtcbin` answers `create-offer`
+    /// on). Its `offer_seq`, the answerable one from now; `None` for a retired transport,
+    /// whose offer must not leave (O2). A transport may offer before the runner records it
+    /// as current, so only a later transport's existence retires it here.
+    pub(crate) fn offer_created(&mut self, pc: PcId, transport: u64) -> Option<u64> {
+        let offers = &mut self.offers[pc as usize];
+        if transport < offers.floor {
+            return None;
+        }
+        offers.floor = transport;
+        offers.seq += 1;
+        offers.ans = Some(offers.seq);
+        offers.ans
+    }
+
+    /// `offer_seq` of `pc`'s answerable offer (O3).
+    pub(crate) fn answerable(&self, pc: PcId) -> Option<u64> {
+        self.offers[pc as usize].ans
+    }
+
+    /// H6: `pc`'s `transport` reported its DTLS handshake complete (the connection-state
+    /// notify handler). Never a report, and nothing for a retired transport (H8).
+    pub(crate) fn record_dtls(&mut self, pc: PcId, transport: u64) {
+        let (current, slot) = match pc {
+            PcId::Video => (self.current_video, &mut self.video_ice),
+            PcId::Audio => (self.current_audio, &mut self.audio_ice),
+        };
+        if current == Some(transport) {
+            slot.dtls = true;
+        }
+    }
+
+    /// H1–H3: webrtcbin applied an answer on `pc`'s `transport`, given in adoption `epoch`
+    /// and carried by `connection`; `declared` is its envelope's `attachment_id` when its
+    /// `accepts` lists `transport_failed`. Nothing changes unless the transport is still
+    /// current, the adoption the same and the connection up (§0 "Applied answer").
+    pub(crate) fn answer_applied(
+        &mut self,
+        pc: PcId,
+        transport: u64,
+        epoch: u64,
+        connection: &Connection,
+        declared: Option<String>,
+    ) {
+        let (current, slot) = match pc {
+            PcId::Video => (self.current_video, &mut self.video_ice),
+            PcId::Audio => (self.current_audio, &mut self.audio_ice),
+        };
+        if epoch != self.epoch || current != Some(transport) || connection.strong_count() == 0 {
+            return;
+        }
+        let bind = declared.map(|attachment_id| Binding::new(attachment_id, connection.clone()));
+        // An unchanged binding keeps a report already queued for it (H1).
+        let unchanged = matches!((&slot.bind, &bind), (Some(old), Some(new)) if old.same(new));
+        if !unchanged {
+            slot.unbind();
+            slot.bind = bind;
+        }
+    }
+
+    /// H5: the binding `pc`'s `transport_failed` is due to now, recorded in `told` as it is
+    /// returned. Checked every runner tick, which covers "after H1 and H4": nothing else
+    /// makes the condition true.
+    pub(crate) fn due_report(&mut self, pc: PcId) -> Option<Binding> {
+        let transport = match pc {
+            PcId::Video => self.current_video,
+            PcId::Audio => self.current_audio,
+        }?;
+        if self.closed || !self.pc_owned(pc, transport) {
+            return None;
+        }
+        let slot = match pc {
+            PcId::Video => &mut self.video_ice,
+            PcId::Audio => &mut self.audio_ice,
+        };
+        // `dtls_before_failed`, never `failed` and `dtls`: a DTLS completion seen after the
+        // failure sends nothing for it (H6).
+        let bind = slot
+            .bind
+            .as_ref()
+            .filter(|b| slot.failed && slot.dtls_before_failed && b.up())
+            .filter(|b| !slot.told.contains(&b.attachment_id))?
+            .clone();
+        slot.told.push(bind.attachment_id.clone());
+        Some(bind)
+    }
+
+    /// The attachment `pc`'s current transport is bound to.
+    #[cfg(test)]
+    pub(crate) fn bound(&self, pc: PcId) -> Option<String> {
+        let slot = match pc {
+            PcId::Video => &self.video_ice,
+            PcId::Audio => &self.audio_ice,
+        };
+        slot.bind.as_ref().map(|b| b.attachment_id.clone())
+    }
+
+    /// [`Self::due_report`] for both PCs.
+    pub(crate) fn due_reports(&mut self) -> Vec<(PcId, Binding)> {
+        [PcId::Video, PcId::Audio]
+            .into_iter()
+            .filter_map(|pc| Some((pc, self.due_report(pc)?)))
+            .collect()
     }
 
     /// Reconcile the runner's polled video transport reading (gathered outside the
@@ -911,7 +1138,7 @@ impl Owned {
                 // no deadline is running (refinement (b); reachable under idle window 0 / D8,
                 // while with a positive idle window Item 2 ensures every failure edge arms a
                 // deadline before `routed` can be true).
-                self.video_ice.failed = false;
+                self.video_ice.clear_failed();
             }
             if self.deadline.is_some() {
                 self.end_deadline(DeadlineClearCause::VideoReceived, now, selected_pair);
@@ -931,7 +1158,7 @@ impl Owned {
         if let Some(edge_at) = pending_at {
             self.arm_deadline(edge_at, now, DeadlineStartCause::IceFailed, selected_pair);
         } else if reading.ice == WebRTCICEConnectionState::Failed && !self.video_ice.failed {
-            self.video_ice.failed = true;
+            self.video_ice.fail();
             outcome.log_ice_failed = true;
             self.arm_deadline(now, now, DeadlineStartCause::IceFailed, selected_pair);
         } else if !self.idle_disabled
@@ -977,12 +1204,12 @@ impl Owned {
             return should_log;
         }
         if routed {
-            self.audio_ice.failed = false;
+            self.audio_ice.clear_failed();
             return should_log;
         }
         if pending_at.is_none() && ice == WebRTCICEConnectionState::Failed && !self.audio_ice.failed
         {
-            self.audio_ice.failed = true;
+            self.audio_ice.fail();
             should_log = true;
         }
         should_log
@@ -998,6 +1225,12 @@ impl Owned {
             Owner::WebRtc(t) if t == video => webrtc,
             _ => None,
         }
+    }
+
+    /// A client connected to the session: the idle clock's `ever_connected`, or the owner's
+    /// video ICE is connected now, which a held deadline keeps out of [`Self::link`].
+    pub(crate) fn has_connected(&self, video: u64, ice_connected: bool) -> bool {
+        self.ever_connected || (ice_connected && self.owner == Owner::WebRtc(video))
     }
 
     /// Fold one tick's [`Self::link`]: a held deadline runs from its detection instant (ICE
@@ -1035,6 +1268,335 @@ impl Ownership {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WebRTC peer owns the session on video transport 1 and audio transport 2, both
+    /// with DTLS up; `control_plane` is the connection its answers arrive on.
+    fn streaming_peer() -> (Owned, Arc<()>, Connection) {
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        own.set_audio_transport(Some(2));
+        assert!(own.webrtc_applied(1, 0));
+        own.record_dtls(PcId::Video, 1);
+        own.record_dtls(PcId::Audio, 2);
+        let control_plane = Arc::new(());
+        let connection = Arc::downgrade(&control_plane);
+        (own, control_plane, connection)
+    }
+
+    fn declare(own: &mut Owned, pc: PcId, transport: u64, on: &Connection, attachment: &str) {
+        let epoch = own.epoch();
+        own.answer_applied(pc, transport, epoch, on, Some(attachment.to_string()));
+    }
+
+    fn fail(own: &mut Owned, pc: PcId, transport: u64) -> bool {
+        own.record_ice_failed(pc, transport, Instant::now())
+    }
+
+    /// Amendment 111 H1, H4, H5: a transport bound by a declaring, stamped answer reports
+    /// its ICE failure to that attachment, and to no attachment twice.
+    #[test]
+    fn h5_an_ice_failure_after_dtls_is_reported_once_per_attachment() {
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        assert!(own.due_report(PcId::Video).is_none(), "nothing failed");
+        assert!(fail(&mut own, PcId::Video, 1));
+        let to = own.due_report(PcId::Video).expect("H5");
+        assert_eq!(to.attachment_id, "A");
+        assert!(to.writable(&on));
+        assert!(own.due_report(PcId::Video).is_none(), "A is in told");
+        // H1 again with the same (A, C): the queued report stays the binding's.
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        assert!(to.writable(&on));
+        // H12 clears the failure; the next one is H4 again, and A was told.
+        own.video_ice.clear_failed();
+        assert!(fail(&mut own, PcId::Video, 1));
+        assert!(own.due_report(PcId::Video).is_none(), "once per attachment");
+        // H1's re-check: another attachment binds the failed transport and is told.
+        declare(&mut own, PcId::Video, 1, &on, "B");
+        assert!(
+            !to.writable(&on),
+            "H1 replaced the binding A's report was tied to"
+        );
+        assert_eq!(own.due_report(PcId::Video).unwrap().attachment_id, "B");
+        assert_eq!(own.due_reports().len(), 0);
+    }
+
+    /// Amendment 111 H2: an applied answer that does not declare, or whose envelope is
+    /// not stamped, leaves the transport unbound and discards a report not yet written.
+    #[test]
+    fn h2_an_applied_answer_that_does_not_declare_unbinds() {
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        assert!(fail(&mut own, PcId::Video, 1));
+        let to = own.due_report(PcId::Video).unwrap();
+        let epoch = own.epoch();
+        own.answer_applied(PcId::Video, 1, epoch, &on, None);
+        assert!(
+            !to.writable(&on),
+            "the unwritten report goes with the binding"
+        );
+        own.video_ice.told.clear();
+        assert!(own.due_report(PcId::Video).is_none(), "bind is none");
+    }
+
+    /// Amendment 111 H3 and §0 "Applied answer": an answer whose apply completes after an
+    /// adoption, on a transport no longer current, or after its connection ended, binds
+    /// nothing.
+    #[test]
+    fn h3_an_answer_that_is_not_applied_records_nothing() {
+        let (mut own, up, on) = streaming_peer();
+        let epoch = own.epoch();
+        own.answer_applied(PcId::Video, 9, epoch, &on, Some("A".into()));
+        own.answer_applied(PcId::Video, 1, epoch + 1, &on, Some("A".into()));
+        drop(up);
+        own.answer_applied(PcId::Video, 1, epoch, &on, Some("A".into()));
+        assert!(own.video_ice.bind.is_none());
+        assert!(own.video_ice.told.is_empty());
+    }
+
+    /// Amendment 111 H4, H6, H12 (C.5): the report needs DTLS complete before the ICE
+    /// failure. A completion seen after it sends nothing, whatever binds later, until the
+    /// failure clears and ICE fails again.
+    #[test]
+    fn h6_dtls_completing_after_the_failure_reports_nothing() {
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        let up = Arc::new(());
+        let on = Arc::downgrade(&up);
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        assert!(fail(&mut own, PcId::Video, 1));
+        own.record_dtls(PcId::Video, 1);
+        assert!(own.due_report(PcId::Video).is_none(), "H6: never a report");
+        declare(&mut own, PcId::Video, 1, &on, "B");
+        assert!(
+            own.due_report(PcId::Video).is_none(),
+            "H1 re-checks dtls_before_failed, not failed and dtls"
+        );
+        assert!(
+            !fail(&mut own, PcId::Video, 1),
+            "H12: no second H4 while failed"
+        );
+        assert!(own.due_report(PcId::Video).is_none());
+        own.video_ice.clear_failed();
+        assert!(fail(&mut own, PcId::Video, 1), "H4 afresh");
+        assert_eq!(own.due_report(PcId::Video).unwrap().attachment_id, "B");
+    }
+
+    /// Amendment 111 H5's first condition: only a current transport of the selected
+    /// owner reports, the audio one included, and only while the session is open.
+    #[test]
+    fn h5_only_the_selected_owners_transports_report() {
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        assert!(fail(&mut own, PcId::Audio, 2));
+        let reports = own.due_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, PcId::Audio);
+
+        // Nobody selected: the answer applied and bound, and nothing is reported.
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        own.record_dtls(PcId::Video, 1);
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        own.video_ice.fail();
+        assert!(own.due_report(PcId::Video).is_none());
+        assert!(own.video_ice.told.is_empty());
+    }
+
+    /// Amendment 111 H8: retiring a transport ends its binding and its unwritten report,
+    /// and the successor starts with nothing: no binding, no `told`, no DTLS.
+    #[test]
+    fn h8_a_retired_transport_takes_its_binding_and_the_successor_starts_fresh() {
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        assert!(fail(&mut own, PcId::Video, 1));
+        let to = own.due_report(PcId::Video).unwrap();
+        own.retire_video_transport(1);
+        assert!(!to.writable(&on), "H8 discards the unwritten report");
+        own.set_video_transport(2);
+        assert!(own.webrtc_applied(2, 0));
+        assert!(fail(&mut own, PcId::Video, 2));
+        assert!(
+            own.due_report(PcId::Video).is_none(),
+            "no binding carried over"
+        );
+        declare(&mut own, PcId::Video, 2, &on, "A");
+        assert!(own.due_report(PcId::Video).is_none(), "nor DTLS");
+        own.video_ice.clear_failed();
+        own.record_dtls(PcId::Video, 2);
+        assert!(fail(&mut own, PcId::Video, 2));
+        assert_eq!(
+            own.due_report(PcId::Video).unwrap().attachment_id,
+            "A",
+            "told is per transport"
+        );
+        // The audio transport's successor, the same.
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        own.set_audio_transport(Some(3));
+        assert!(own.audio_ice.bind.is_none());
+        assert!(!own.audio_ice.dtls);
+    }
+
+    /// #1803, amendment 111 H8: a failure edge nobody read before its transport was retired
+    /// goes with it.
+    #[test]
+    fn h8_an_unread_failure_edge_goes_with_its_retired_transport() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        assert!(own.record_ice_failed(PcId::Video, 1, t0));
+
+        own.retire_video_transport(1);
+        own.set_video_transport(2);
+        own.new_transport();
+        assert!(own.webrtc_applied(2, 0));
+        let out = own.observe_video_poll(
+            2,
+            &video_reading(WebRTCICEConnectionState::Connected, true, None),
+            t0 + Duration::from_secs(1),
+        );
+
+        assert!(
+            !out.log_ice_failed,
+            "the successor logged its predecessor's failure"
+        );
+        assert_eq!(
+            own.deadline, None,
+            "the successor's deadline started from a failure that was not its own"
+        );
+    }
+
+    /// Amendment 111 H9: a WebTransport client taking the media unbinds every WebRTC
+    /// transport and discards their unwritten reports.
+    #[test]
+    fn h9_a_webtransport_takeover_unbinds_the_webrtc_transports() {
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        assert!(fail(&mut own, PcId::Video, 1));
+        let to = own.due_report(PcId::Video).unwrap();
+        own.wt_accepted(7);
+        assert!(!to.writable(&on));
+        assert!(own.video_ice.bind.is_none() && own.audio_ice.bind.is_none());
+        assert!(own.due_reports().is_empty());
+    }
+
+    /// Amendment 111 H10: an adoption unbinds the runtime's transports and discards
+    /// their unwritten reports; the adopter's own answer binds them again.
+    #[test]
+    fn h10_an_adoption_unbinds_the_transports_it_keeps() {
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        assert!(fail(&mut own, PcId::Video, 1));
+        let to = own.due_report(PcId::Video).unwrap();
+        own.adopted();
+        assert!(!to.writable(&on));
+        assert!(own.video_ice.bind.is_none() && own.audio_ice.bind.is_none());
+        assert!(
+            !own.video_ice.failed,
+            "the previous viewer's failure went with it"
+        );
+        assert!(
+            own.video_ice.told.is_empty(),
+            "told named the ended session's attachments"
+        );
+        assert!(own.webrtc_applied(1, own.epoch()));
+        declare(&mut own, PcId::Video, 1, &on, "B");
+        assert!(fail(&mut own, PcId::Video, 1));
+        assert_eq!(own.due_report(PcId::Video).unwrap().attachment_id, "B");
+    }
+
+    /// Amendment 111 H12 on an audio transport, which has no class: once it reads
+    /// routed again its failure is cleared, so the next ICE failure is H4 again; `told`
+    /// is kept.
+    #[test]
+    fn h12_an_audio_transport_that_connects_again_can_fail_again() {
+        use WebRTCICEConnectionState::{Connected, Failed};
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        assert!(own.observe_audio_poll(2, Failed, false));
+        assert_eq!(own.due_report(PcId::Audio).unwrap().attachment_id, "A");
+
+        own.observe_audio_poll(2, Connected, true);
+        assert!(!own.audio_ice.failed && !own.audio_ice.dtls_before_failed);
+        assert!(own.observe_audio_poll(2, Failed, false), "H4 again");
+        assert!(own.due_report(PcId::Audio).is_none(), "A was told");
+        declare(&mut own, PcId::Audio, 2, &on, "B");
+        assert_eq!(own.due_report(PcId::Audio).unwrap().attachment_id, "B");
+    }
+
+    /// Amendment 111 O1, O2: every offer on a PC takes the next number as it is made,
+    /// for the runtime's life; a retirement leaves nothing answerable until the successor's
+    /// first offer, and a retired transport's offer gets no number.
+    #[test]
+    fn o1_offer_seq_counts_every_offer_and_is_never_reset() {
+        let mut own = Owned::default();
+        own.set_video_transport(4);
+        own.set_audio_transport(Some(5));
+        assert_eq!(own.offer_created(PcId::Video, 4), Some(1));
+        assert_eq!(own.offer_created(PcId::Video, 4), Some(2));
+        assert_eq!(own.answerable(PcId::Video), Some(2), "O1: at creation");
+        assert_eq!(own.offer_created(PcId::Audio, 5), Some(1), "per PC");
+
+        own.retire_video_transport(4);
+        assert_eq!(own.answerable(PcId::Video), None, "O2");
+        assert_eq!(own.offer_created(PcId::Video, 4), None, "O2: it is retired");
+        assert_eq!(own.answerable(PcId::Video), None);
+
+        // The successor offers before the runner records it, as a rebuild's does.
+        assert_eq!(
+            own.offer_created(PcId::Video, 7),
+            Some(3),
+            "O1: never reset"
+        );
+        own.set_video_transport(7);
+        assert_eq!(own.answerable(PcId::Video), Some(3));
+
+        // A transport replaced before its first offer left: that offer gets no number.
+        own.set_video_transport(9);
+        assert_eq!(
+            own.answerable(PcId::Video),
+            None,
+            "O2: the successor starts"
+        );
+        assert_eq!(own.offer_created(PcId::Video, 7), None);
+        assert_eq!(own.offer_created(PcId::Video, 9), Some(4));
+
+        own.set_audio_transport(None);
+        assert_eq!(own.answerable(PcId::Audio), None, "O2");
+        assert_eq!(own.offer_created(PcId::Audio, 5), None);
+        own.set_audio_transport(Some(11));
+        assert_eq!(own.offer_created(PcId::Audio, 11), Some(2));
+    }
+
+    /// Amendment 111 H11: when the control-plane connection ends, a binding that names
+    /// it counts as none, and a report not yet written to it is never written, on the
+    /// next connection either.
+    #[test]
+    fn h11_a_connection_that_ended_takes_its_bindings_and_unwritten_reports() {
+        let (mut own, up, on) = streaming_peer();
+        declare(&mut own, PcId::Video, 1, &on, "A");
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        assert!(fail(&mut own, PcId::Audio, 2));
+        let queued = own.due_report(PcId::Audio).unwrap();
+        drop(up);
+        let next = Arc::new(());
+        assert!(!queued.writable(&on));
+        assert!(!queued.writable(&Arc::downgrade(&next)));
+        assert!(fail(&mut own, PcId::Video, 1));
+        assert!(own.due_report(PcId::Video).is_none(), "C is down");
+        assert!(
+            own.video_ice.told.is_empty(),
+            "nothing was sent, so nobody was told"
+        );
+        // The client attaches again over the next connection and answers: H1, then H5.
+        declare(&mut own, PcId::Video, 1, &Arc::downgrade(&next), "A2");
+        let to = own.due_report(PcId::Video).unwrap();
+        assert!(to.writable(&Arc::downgrade(&next)));
+    }
 
     #[test]
     fn a_hello_after_a_decided_expiry_is_refused_and_one_before_it_clears_the_grace() {
@@ -1090,6 +1652,29 @@ mod tests {
         );
         assert_eq!(own.grace, None);
         assert!(!own.grace_ends(t0 + PEER_REJOIN_GRACE));
+    }
+
+    #[test]
+    fn a_transport_that_connects_after_its_ice_failed_has_connected_without_a_report() {
+        use WebRTCICEConnectionState as S;
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        own.observe_video_poll(1, &video_reading(S::Failed, false, None), t0);
+        let t1 = t0 + Duration::from_secs(1);
+        own.observe_video_poll(1, &video_reading(S::Connected, true, None), t1);
+        let link = own.link(1, Some(true));
+        own.fold(link, t1);
+        assert_eq!(
+            link,
+            Some(false),
+            "the held deadline reads the link as gone"
+        );
+        assert!(!own.ever_connected);
+        assert!(own.has_connected(1, true));
+        assert!(!own.has_connected(1, false));
+        assert!(!own.has_connected(2, true), "another transport's ICE");
     }
 
     fn sample_pair() -> SelectedPair {

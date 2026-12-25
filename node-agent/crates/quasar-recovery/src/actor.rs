@@ -31,8 +31,7 @@ use crate::recipe::{
 };
 use crate::seed;
 use crate::socket::{
-    ActorIdentity, AttemptResult, Conflict, DatabaseMode, MachineRole, Request, SeedIdentity,
-    Service, Status,
+    ActorIdentity, Conflict, DatabaseMode, MachineRole, Request, SeedIdentity, Service, Status,
 };
 use crate::trust::{SignatureEvidence, SignaturePolicy};
 
@@ -693,11 +692,7 @@ impl Actor {
     /// [`Actor::status`], with `result` the named attempt's (`null` when this machine has
     /// no journal for it), or the most recent attempt's when `request_id` is `None`.
     pub fn status_for(&self, request_id: Option<&str>) -> Status {
-        let mut status = self.inventory_status();
-        // An unreadable journal is reported as in flight: nothing is admitted past it.
-        status.in_flight = self.journals.scan().open_id();
-        status.result = self.attempt_result(request_id);
-        status
+        self.status_tagged(None, request_id)
     }
 
     /// [`Actor::status_for`] as one socket serves it: `result` only ever names an attempt
@@ -705,45 +700,31 @@ impl Actor {
     /// attempts, nor the control socket the agent's. `in_flight` stays machine-wide: it is
     /// what makes a second submit `busy`, whoever sent the first.
     pub fn status_as(&self, caller: crate::trust::Caller, request_id: Option<&str>) -> Status {
-        self.status_tagged(crate::submit::caller_tag(caller), request_id)
+        self.status_tagged(Some(crate::submit::caller_tag(caller)), request_id)
     }
 
     /// [`Actor::status_as`] for the operator socket: only the operator's own restores.
     pub fn status_operator(&self, request_id: Option<&str>) -> Status {
-        self.status_tagged(crate::journal::CallerTag::Operator, request_id)
+        self.status_tagged(Some(crate::journal::CallerTag::Operator), request_id)
     }
 
-    fn status_tagged(&self, mine: crate::journal::CallerTag, request_id: Option<&str>) -> Status {
+    fn status_tagged(
+        &self,
+        mine: Option<crate::journal::CallerTag>,
+        request_id: Option<&str>,
+    ) -> Status {
         let mut status = self.inventory_status();
         let scan = self.journals.scan();
+        // An unreadable journal is reported as in flight: nothing is admitted past it.
         status.in_flight = scan.open_id();
-        status.result = match request_id {
-            Some(id) if crate::submit::is_uuid(id) => self
-                .journals
-                .load(id)
-                .ok()
-                .flatten()
-                .filter(|j| j.caller == mine)
-                .map(|j| j.result),
-            Some(_) => None,
-            None => scan
-                .journals
-                .into_iter()
-                .rev()
-                .find(|j| j.caller == mine)
-                .map(|j| j.result),
-        };
+        status.result = scan
+            .journals
+            .iter()
+            .rev()
+            .filter(|j| mine.is_none_or(|m| j.caller == m))
+            .find(|j| request_id.is_none_or(|id| j.request.request_id == id))
+            .map(|j| crate::restore::served(j, &scan.journals));
         status
-    }
-
-    fn attempt_result(&self, request_id: Option<&str>) -> Option<AttemptResult> {
-        match request_id {
-            Some(id) if crate::submit::is_uuid(id) => {
-                self.journals.load(id).ok().flatten().map(|j| j.result)
-            }
-            Some(_) => None,
-            None => self.journals.latest().map(|j| j.result),
-        }
     }
 
     fn inventory_status(&self) -> Status {

@@ -40,9 +40,11 @@ const (
 	CodeParentAppDisabled    = "parent_app_disabled"            // 409
 	CodeProfileIneligible    = "profile_ineligible"             // 409
 	CodeProfileNotLaunchable = "profile_not_launchable_for_app" // 409
+	CodeIdempotencyKeyReused = "idempotency_key_reused"         // 409, control-api.md §Launch idempotency key
 	CodeRegistrationClosed   = "registration_closed"            // 403
 	CodeInvalidInvite        = "invalid_invite"                 // 400, non-enumerating
 	CodeClientTooOld         = "client_too_old"                 // 426
+	CodeMediaEngineTooOld    = "media_engine_too_old"           // 426, amendment 125
 	CodeAlreadyInstalled     = "already_installed"              // 409
 	CodeDigestUnresolved     = "digest_unresolved"              // 409
 	CodeNotInstalled         = "not_installed"                  // 404
@@ -112,6 +114,11 @@ const ReasonHomeHostUnavailable = "home_host_unavailable"
 // ReasonCompatToolMissing is the `reason` on a 503 no_host_available when the only thing
 // missing is the GE compatibility tool the launched game's mapping names.
 const ReasonCompatToolMissing = "compat_tool_missing"
+
+// ReasonTeardownPending is the `reason` on a 409 home_conflict whose holder is a
+// session that ended before its host finished ending it. It clears by itself.
+// semantics: control-api.md §Session lifecycle fields (amendment 124)
+const ReasonTeardownPending = "teardown_pending"
 
 // ReasonSteamRestarting is the `reason` on a 503 capacity_exhausted while the
 // caller's parked Steam is stopping or its released runtime holds the home.

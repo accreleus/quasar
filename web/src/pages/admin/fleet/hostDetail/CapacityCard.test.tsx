@@ -64,6 +64,24 @@ function renderCard(gpus: GPUAvailability[] | null) {
   );
 }
 
+describe("CapacityCard: a GPU held by an unfinished session end (#1880)", () => {
+  it("names the session, since when, and what to do", () => {
+    const id = "0a1b2c3d-0000-4000-8000-000000000001";
+    renderCard([gpu({ teardown_holds: [{ session_id: id, since: new Date(NOW - 3 * 60 * 1000).toISOString() }] })]);
+    const note = screen.getByTestId(`gpu-held-${id}`);
+    expect(note.textContent).toContain("takes no new session");
+    expect(note.textContent).toContain("ended 3m ago");
+    expect(note.textContent).toContain("clears by itself");
+    expect(note.textContent).toContain("restart the agent on that host");
+    expect(within(note).getByRole("link").getAttribute("href")).toBe(`/admin/sessions/${id}`);
+  });
+
+  it("says nothing when no session holds the GPU, or the server predates the field", () => {
+    renderCard([gpu({ teardown_holds: [] }), gpu({ gpu_id: "g2" })]);
+    expect(screen.queryByText(/takes no new session/)).toBeNull();
+  });
+});
+
 describe("CapacityCard — GPU codec chips (#302)", () => {
   it("shows a GPU's codecs, in fixed order, beside its slots", () => {
     renderCard([gpu()]);
