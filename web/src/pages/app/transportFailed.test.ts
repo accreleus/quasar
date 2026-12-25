@@ -10,113 +10,57 @@ import {
   REBUILD_BUDGET_MS as R,
   RecoveryEpisode,
 } from "../../webrtc/recoveryEpisode";
+import { EMPTY_SNAPSHOT, type TelemetrySnapshot } from "../../webrtc/telemetry";
+import {
+  connect as connectFake,
+  installSignalingFakes,
+  negotiate as negotiateFake,
+  Pc,
+  restoreSignalingFakes,
+  Ws,
+  type Frame,
+} from "./__fixtures__/signalingFakes";
+import { REPLACEMENT_RETRY_DELAYS_MS } from "../../webrtc/recovery";
 import { createSessionRuntime, type SessionRuntime, type SessionRuntimeDeps } from "./sessionRuntime";
 
-type Frame = Record<string, unknown> & { type: string; pc?: string };
-
-class Pc {
-  static all: Pc[] = [];
-  iceConnectionState = "new";
-  connectionState = "new";
-  ontrack: ((e: unknown) => void) | null = null;
-  ondatachannel: ((e: unknown) => void) | null = null;
-  onicecandidate: ((e: unknown) => void) | null = null;
-  oniceconnectionstatechange: (() => void) | null = null;
-  onconnectionstatechange: (() => void) | null = null;
-  closed = false;
-  remote: string[] = [];
-  /** What each getStats() adds: RTP bytes, input-channel messages. */
-  rtp = 0;
-  replies = 0;
-  private bytes = 0;
-  private messages = 0;
-  gate: Promise<void> | null = null;
-  refuse = false;
-  constructor() {
-    Pc.all.push(this);
+/** Every object the episode still holds, but for the runtime that owns it. */
+function reachable(root: object): object[] {
+  const seen = new Set<object>([root]);
+  for (const o of seen) {
+    const held = o instanceof Map ? [...o.entries()].flat() : Array.isArray(o) ? o : Object.entries(o).flatMap(([k, v]) => (k === "owner" ? [] : [v]));
+    for (const v of held) if (typeof v === "object" && v !== null) seen.add(v as object);
   }
-  async setRemoteDescription(d: { sdp: string }) {
-    this.remote.push(d.sdp);
-    if (this.gate) await this.gate;
-    if (this.refuse) throw new Error("bad sdp");
-  }
-  async createAnswer() {
-    return { type: "answer", sdp: `answer to ${this.remote.at(-1)}` };
-  }
-  async setLocalDescription() {}
-  async addIceCandidate() {}
-  getTransceivers() {
-    return [];
-  }
-  getReceivers() {
-    return [];
-  }
-  async getStats() {
-    this.bytes += this.rtp;
-    this.messages += this.replies;
-    return new Map<string, unknown>([
-      ["in", { type: "inbound-rtp", bytesReceived: this.bytes }],
-      ["dc", { type: "data-channel", messagesReceived: this.messages }],
-    ]);
-  }
-  close() {
-    this.closed = true;
-  }
-  ice(s: string) {
-    this.iceConnectionState = s;
-    this.oniceconnectionstatechange?.();
-  }
-  conn(s: string) {
-    this.connectionState = s;
-    this.onconnectionstatechange?.();
-  }
-  /** ICE and DTLS up. */
-  up() {
-    this.ice("connected");
-    this.conn("connected");
-  }
-}
-
-class Ws {
-  static OPEN = 1;
-  static CLOSED = 3;
-  static all: Ws[] = [];
-  readyState = 0;
-  sent: Frame[] = [];
-  onopen: (() => void) | null = null;
-  onclose: ((e: { code: number }) => void) | null = null;
-  onerror: (() => void) | null = null;
-  onmessage: ((e: MessageEvent<string>) => void) | null = null;
-  constructor(readonly url: string) {
-    Ws.all.push(this);
-  }
-  send(data: string) {
-    this.sent.push(JSON.parse(data) as Frame);
-  }
-  close() {
-    this.readyState = Ws.CLOSED;
-  }
-  open() {
-    this.readyState = Ws.OPEN;
-    this.onopen?.();
-  }
-  /** The control plane closes it. */
-  end(code: number) {
-    this.readyState = Ws.CLOSED;
-    this.onclose?.({ code });
-  }
-  get(frame: Frame) {
-    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<string>);
-  }
-  of(type: string) {
-    return this.sent.filter((m) => m.type === type);
-  }
+  return [...seen];
 }
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 const failed = (pc = "video", reason = "ice_failed"): Frame => ({ type: "transport_failed", pc, reason });
-const TAKEN_OVER: Frame = { type: "error", code: "taken_over", message: "x" };
 const RATE_LIMITED: Frame = { type: "error", pc: "video", code: "takeover_rate_limited", message: "x" };
+
+/** SessionTelemetry's two loops: a ping every 500 ms, and a snapshot of getStats() every second. */
+function fakeTelemetry({ channel, getStats }: { channel: RTCDataChannel; getStats(): Promise<Map<string, { bytesReceived?: number }>> }) {
+  let push = (_: TelemetrySnapshot) => {};
+  let timers: ReturnType<typeof setInterval>[] = [];
+  let last: number | null = null;
+  const poll = async () => {
+    const bytes = (await getStats()).get("in")?.bytesReceived ?? 0;
+    const got = last === null ? null : bytes - last;
+    last = bytes;
+    push({ ...EMPTY_SNAPSHOT, bitrateKbps: got === null ? null : (got * 8) / 1_000, fps: got ? 60 : 0 });
+  };
+  return {
+    onUpdate: (fn: typeof push) => void (push = fn),
+    start() {
+      timers = [
+        setInterval(() => channel.send(JSON.stringify({ t: "ping" })), 500),
+        setInterval(() => void poll(), 1_000),
+      ];
+    },
+    stop: () => timers.forEach(clearInterval),
+    setDecodeFailed() {},
+    clockOffsetMs: () => null,
+  };
+}
 
 function startPage() {
   const episode = new RecoveryEpisode();
@@ -124,7 +68,12 @@ function startPage() {
   const mint = vi.fn(async (): Promise<unknown> => ({
     signaling: { url: "wss://cp.test/v1/signal", token: `t${++n}` },
   }));
-  const seen = { takenOver: vi.fn(), failed: vi.fn(), poll: vi.fn(), reseats: 0 };
+  const seen = {
+    takenOver: vi.fn(),
+    failed: vi.fn(),
+    poll: vi.fn((): void | Promise<void> => {}),
+    reseats: 0,
+  };
   /** Set to keep the page from committing a re-seat until the test does. */
   const commit: { hold: boolean; run: (() => void) | null } = { hold: false, run: null };
   const video = document.createElement("video");
@@ -164,13 +113,7 @@ function startPage() {
           emitWebRtcStateChanged() {},
           emitBenchWindow() {},
         }),
-        createTelemetry: () => ({
-          onUpdate() {},
-          start() {},
-          stop() {},
-          setDecodeFailed() {},
-          clockOffsetMs: () => null,
-        }),
+        createTelemetry: fakeTelemetry as never,
         setupCapture: ((args: { sendInput: typeof sendInput }) => {
           sendInput = args.sendInput;
           return { cleanup() {}, getMetrics: () => null };
@@ -196,27 +139,16 @@ function startPage() {
   };
 }
 
-let seq = 0;
-/** Open `ws`, negotiate both connections on it and bring them up. Returns video, audio. */
-async function connect(ws: Ws): Promise<[Pc, Pc]> {
-  ws.open();
-  await negotiate(ws);
-  const [video, audio] = Pc.all.slice(-2);
-  video.up();
-  audio.up();
-  return [video, audio];
-}
-async function negotiate(ws: Ws) {
-  ws.get({ type: "offer", pc: "video", offer_seq: ++seq, sdp: "V" });
-  ws.get({ type: "offer", pc: "audio", offer_seq: ++seq, sdp: "A" });
-  await tick();
-}
+const connect = (ws: Ws) => connectFake(ws, tick);
+const negotiate = (ws: Ws) => negotiateFake(ws, tick);
 
 /** A page streaming on its launch connections. */
 async function live() {
   const page = startPage();
   const ws = page.ws();
   const [video, audio] = await connect(ws);
+  video.stream();
+  await tick(2_000);
   return { page, ws, video, audio };
 }
 
@@ -228,19 +160,27 @@ async function rebuilding() {
   return { ...s, ws2: s.page.ws() };
 }
 
-const g = globalThis as unknown as Record<string, unknown>;
-const real = { pc: g.RTCPeerConnection, ws: g.WebSocket };
+/** With no media a rebuild that attaches at once lasts R (C17): the last one starts here. */
+const LAST_REBUILD = 4 * R;
+
+/** Rebuild after rebuild with no media, from the video report until `ms` after it. */
+async function failing(ms: number) {
+  const s = await live();
+  s.ws.get(failed());
+  await tick();
+  for (let t = 0; t < ms; t += 1_000) {
+    if (s.page.ws().readyState === 0) await connect(s.page.ws());
+    await tick(Math.min(1_000, ms - t));
+  }
+  return s;
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
-  Pc.all = [];
-  Ws.all = [];
-  seq = 0;
-  g.RTCPeerConnection = Pc;
-  g.WebSocket = Ws;
+  installSignalingFakes();
 });
 afterEach(() => {
-  g.RTCPeerConnection = real.pc;
-  g.WebSocket = real.ws;
+  restoreSignalingFakes();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -249,8 +189,8 @@ describe("answers name their offer (C1, C2, C2b)", () => {
   it("C2: an answer echoes offer_seq and declares transport_failed, on both connections", async () => {
     const { ws } = await live();
     expect(ws.of("answer")).toEqual([
-      { type: "answer", pc: "video", offer_seq: 1, accepts: ["transport_failed"], sdp: "answer to V" },
-      { type: "answer", pc: "audio", offer_seq: 2, accepts: ["transport_failed"], sdp: "answer to A" },
+      { type: "answer", pc: "video", offer_seq: 1, accepts: ["transport_failed"], sdp: "answer to V1" },
+      { type: "answer", pc: "audio", offer_seq: 1, accepts: ["transport_failed"], sdp: "answer to A1" },
     ]);
   });
 
@@ -285,7 +225,7 @@ describe("answers name their offer (C1, C2, C2b)", () => {
     video.refuse = true;
     ws.get({ type: "offer", pc: "video", offer_seq: 9, sdp: "V9" });
     await tick();
-    video.ice("disconnected");
+    video.lose();
     await tick();
     expect(ws.of("restart_ice")).toEqual([{ type: "restart_ice", pc: "video" }]);
   });
@@ -294,7 +234,7 @@ describe("answers name their offer (C1, C2, C2b)", () => {
     const { ws, video } = await live();
     video.gate = new Promise(() => {});
     ws.get({ type: "offer", pc: "video", offer_seq: 9, sdp: "V9" });
-    video.ice("disconnected");
+    video.lose();
     await tick(14_000);
     expect(ws.of("restart_ice")).toEqual([]);
   });
@@ -306,7 +246,7 @@ describe("the ladder across a lost socket (C4b, C6)", () => {
     ws.end(1006);
     await tick();
     const ws2 = page.ws();
-    video.ice("disconnected");
+    video.lose();
     await tick(8_000);
     expect(ws2.of("restart_ice")).toEqual([]);
     ws2.open();
@@ -318,7 +258,7 @@ describe("the ladder across a lost socket (C4b, C6)", () => {
     const { page, ws, video } = await live();
     page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
     ws.end(1006);
-    video.ice("disconnected");
+    video.lose();
     await tick(D - 1);
     expect(page.episode.replacing).toBe(false);
     await tick(1);
@@ -327,7 +267,7 @@ describe("the ladder across a lost socket (C4b, C6)", () => {
 
   it("C6: the old socket's request ends with it, and one restart_ice goes to the new socket", async () => {
     const { page, ws, video } = await live();
-    video.ice("disconnected");
+    video.lose();
     await tick();
     expect(ws.of("restart_ice")).toHaveLength(1);
     ws.end(1006);
@@ -362,11 +302,11 @@ describe("a video report (C7, C10, C11, I2)", () => {
     const [video2] = await connect(ws2);
     await tick(3_000);
     expect(ws2.of("restart_ice").slice(0, 2).map((m) => m.pc)).toEqual(["video", "audio"]);
-    expect(ws2.of("answer")).toHaveLength(2);
+    expect(ws2.of("answer").map((m) => [m.pc, m.offer_seq])).toEqual([["video", 2], ["audio", 2], ["video", 3], ["audio", 3]]);
     expect(audio.closed).toBe(true);
     expect(video.closed).toBe(false);
 
-    video2.rtp = 1_000;
+    video2.stream();
     await tick(1_000);
     expect(video.closed).toBe(true);
     expect(page.episode.running).toBe(false);
@@ -411,7 +351,7 @@ describe("a video report (C7, C10, C11, I2)", () => {
     video.ice("failed");
     video.conn("failed");
     await connect(ws2);
-    Pc.all.at(-2)!.rtp = 1;
+    Pc.all.at(-2)!.stream();
     await tick(E);
     expect(page.mint).toHaveBeenCalledTimes(1);
   });
@@ -424,7 +364,7 @@ describe("a video report (C7, C10, C11, I2)", () => {
     video.onicecandidate?.({ candidate: { candidate: "c", sdpMid: "0", sdpMLineIndex: 0 } });
     await tick();
     expect(ws.sent).toHaveLength(sent);
-    expect(video.remote).toEqual(["V"]);
+    expect(video.remote).toEqual(["V1"]);
     await connect(ws2);
     ws.end(4410); // the relay displaces it when it registers ws2
     await tick();
@@ -437,7 +377,7 @@ describe("a video report (C7, C10, C11, I2)", () => {
     ws.end(4410); // the relay registered ws2 before its 101 got here
     await connect(ws2);
     expect(page.seen.takenOver).not.toHaveBeenCalled();
-    expect(ws2.of("answer")).toHaveLength(2);
+    expect(ws2.of("answer")).toHaveLength(4);
   });
 
   it("C11: a refusal on the retired socket is not shown", async () => {
@@ -452,7 +392,7 @@ describe("a video report (C7, C10, C11, I2)", () => {
     const { page, ws, ws2 } = await rebuilding();
     ws.end(code);
     await connect(ws2);
-    Pc.all.at(-2)!.rtp = 1;
+    Pc.all.at(-2)!.stream();
     await tick(5_000);
     expect(page.mint).toHaveBeenCalledTimes(1);
   });
@@ -462,7 +402,6 @@ describe("an audio report (C8, C9, C13)", () => {
   /** Live with the input channel open and input just sent. */
   async function playing() {
     const s = await live();
-    s.video.ondatachannel?.({ channel: { label: "input", readyState: "open", send() {}, bufferedAmount: 0 } });
     s.page.input();
     return s;
   }
@@ -520,11 +459,11 @@ describe("an audio report (C8, C9, C13)", () => {
   it("C13: media while W is set stops the video ladder but does not end the episode", async () => {
     const { page, ws, video } = await playing();
     ws.get(failed("audio"));
-    video.ice("disconnected");
+    video.lose();
     await tick();
     expect(ws.of("restart_ice")).toHaveLength(1);
     ws.get({ type: "offer", pc: "video", offer_seq: 9, sdp: "V9" });
-    video.rtp = 1_000;
+    video.stream();
     for (let t = 0; t < 9; t++) {
       page.input();
       await tick(1_000);
@@ -544,13 +483,16 @@ describe("the episode (C12, C12b, C13, C14)", () => {
     expect(E).toBeLessThanOrEqual(120_000);
   });
 
-  it.each(["rtp", "replies"] as const)("C13: %s on the video connection ends it", async (media) => {
+  it.each([
+    ["RTP", (video: Pc) => video.rtp(true)],
+    ["input replies", (video: Pc) => void (video.replying = true)],
+  ])("C13: %s on the video connection ends it", async (_name, media) => {
     const { page, video } = await live();
-    video.ice("disconnected");
+    video.lose();
     await tick(2_000);
     expect(page.episode.running).toBe(true);
-    video[media] = 1;
-    await tick(1_000);
+    media(video);
+    await tick(1_100);
     expect(page.episode.running).toBe(false);
     await tick(E);
     expect(page.mint).not.toHaveBeenCalled();
@@ -558,13 +500,13 @@ describe("the episode (C12, C12b, C13, C14)", () => {
 
   it("C13: neither audio media nor ICE coming back ends it", async () => {
     const { page, video, audio } = await live();
-    video.ice("disconnected");
-    audio.rtp = 1_000;
+    video.lose();
+    audio.rtp(true);
     video.ice("connected");
-    await tick(D - 1);
+    await tick(15_000);
     expect(page.episode.running).toBe(true);
     expect(page.mint).not.toHaveBeenCalled();
-    await tick(1);
+    await tick(D - 15_000);
     expect(page.mint).toHaveBeenCalledTimes(1);
   });
 
@@ -590,35 +532,92 @@ describe("the episode (C12, C12b, C13, C14)", () => {
   });
 
   it("C14: a mint still pending at E is discarded", async () => {
-    const { page, ws, video } = await live();
+    const { page } = await failing(LAST_REBUILD - 1);
     let answer!: (v: unknown) => void;
     page.mint.mockReturnValueOnce(new Promise((r) => (answer = r)));
-    ws.get(failed());
-    await tick(E);
+    await tick(1);
+    expect(page.episode.replacing).toBe(true);
+    const sockets = Ws.all.length;
+    await tick(E - LAST_REBUILD);
     expect(page.seen.failed).toHaveBeenCalledTimes(1);
-    expect(video.closed).toBe(true);
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
     answer({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } });
     await tick(1_000);
-    expect(Ws.all).toHaveLength(1);
+    expect(Ws.all).toHaveLength(sockets);
   });
 
   it("C14: a handshake still under way at E is abandoned with its connections", async () => {
-    const { page, ws } = await live();
-    ws.get(failed());
-    await tick(E - 1);
+    const { page } = await failing(LAST_REBUILD);
+    await tick(E - LAST_REBUILD - 1);
     expect(page.episode.replacing).toBe(true);
     const attach = page.ws();
+    expect(attach.readyState).toBe(0);
     await tick(1);
     expect(attach.readyState).toBe(Ws.CLOSED);
+    attach.open();
     expect(attach.sent).toEqual([]);
     expect(Pc.all.every((pc) => pc.closed)).toBe(true);
   });
 
-  it("C14: a re-seat the page commits after E attaches nothing and shows the failure", async () => {
+  it.each([
+    ["before", 1],
+    ["after", 0],
+  ])("C14: an answer ready just %s E is written %i times", async (when, times) => {
+    const { page } = await failing(E - 1_000);
+    const ws = page.ws();
+    let release!: () => void;
+    Pc.all.at(-2)!.localGate = new Promise((r) => (release = r));
+    ws.sent = [];
+    ws.get({ type: "offer", pc: "video", offer_seq: 99, sdp: "V99" });
+    await tick(999);
+    if (when === "before") release();
+    await tick(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    release();
+    ws.get({ type: "offer", pc: "video", offer_seq: 100, sdp: "V100" });
+    await tick(E);
+    expect(ws.of("answer")).toHaveLength(times);
+    expect(ws.of("restart_ice")).toEqual([]);
+  });
+
+  it("C14: an offer still being applied at E is not answered locally, and a later refusal is not shown", async () => {
+    const { page } = await failing(E - 1_000);
+    const ws = page.ws();
+    const video = Pc.all.at(-2)!;
+    let release!: () => void;
+    video.gate = new Promise((r) => (release = r));
+    const local = video.local.length;
+    ws.get({ type: "offer", pc: "video", offer_seq: 99, sdp: "V99" });
+    await tick(1_000);
+    release();
+    ws.get(RATE_LIMITED);
+    await tick();
+    expect(video.local).toHaveLength(local);
+    expect(page.runtime().getSnapshot().takeoverRefused).toBeNull();
+  });
+
+  it("C14: a retried attach still in its handshake at E opens to nothing", async () => {
+    const { page } = await failing(LAST_REBUILD);
+    page.ws().open(); // C17, and `wsOpen` with it
+    await tick(E - LAST_REBUILD - 1);
+    page.ws().end(4404);
+    await tick();
+    const retry = page.ws();
+    expect(retry.readyState).toBe(0);
+    await tick(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    retry.open();
+    await tick(E);
+    expect(retry.sent).toEqual([]);
+    expect(retry.readyState).toBe(Ws.CLOSED);
+  });
+
+  it("C12b, C14: a re-seat the page commits after its budget attaches nothing and shows the failure", async () => {
     const { page, ws } = await live();
     page.commit.hold = true;
     ws.get(failed());
-    await tick(E);
+    await tick(R);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
     page.commit.run!();
     expect(Ws.all).toHaveLength(1);
     expect(page.runtime().getSnapshot().recovery?.phase).toBe("failed");
@@ -626,6 +625,8 @@ describe("the episode (C12, C12b, C13, C14)", () => {
 });
 
 describe("the session ended at the host (C14b)", () => {
+  const ENDED = { phase: "failed", message: "The session has ended." };
+
   it("a mint refused with 409 ends the recovery: no retry, and the page asks why", async () => {
     const { page, ws, video } = await live();
     page.refuseMint();
@@ -633,14 +634,30 @@ describe("the session ended at the host (C14b)", () => {
     await tick(E);
     expect(page.mint).toHaveBeenCalledTimes(1);
     expect(video.closed).toBe(true);
-    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(page.seen.poll).toHaveBeenCalled();
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
+  });
+
+  it("the page's own reason for the end goes before the notice", async () => {
+    const { page, ws } = await live();
+    page.refuseMint();
+    let read!: () => void;
+    page.seen.poll.mockReturnValue(new Promise<void>((r) => (read = r)));
+    ws.end(1006);
+    await tick(1_000);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("signaling-lost");
+    read();
+    await tick();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
   });
 
   it("bye on the retired socket ends the rebuild without a failure", async () => {
     const { page, ws, ws2 } = await rebuilding();
+    page.seen.poll.mockClear();
     ws.get({ type: "bye" });
+    expect(page.seen.poll).toHaveBeenCalledTimes(1);
     await tick(E);
-    expect(page.seen.poll).toHaveBeenCalled();
     expect(page.seen.failed).not.toHaveBeenCalled();
     expect(page.mint).toHaveBeenCalledTimes(1);
     expect(ws2.readyState).toBe(Ws.CLOSED);
@@ -649,14 +666,27 @@ describe("the session ended at the host (C14b)", () => {
 
   it("bye on the current socket ends an episode without a failure", async () => {
     const { page, ws, video } = await live();
-    video.ice("disconnected");
+    video.lose();
     await tick();
+    page.seen.poll.mockClear();
     ws.get({ type: "bye" });
-    ws.end(1000);
+    expect(page.seen.poll).toHaveBeenCalledTimes(1);
+    ws.end(4404);
     video.ice("failed");
     await tick(E);
     expect(page.mint).not.toHaveBeenCalled();
     expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it("a bye leaves the page as it is until its socket closes, then says the session ended", async () => {
+    const { page, ws } = await live();
+    ws.get({ type: "bye" });
+    await tick(1_000);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("connected");
+    ws.end(4404);
+    await tick();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
+    expect(page.mint).not.toHaveBeenCalled();
   });
 
   it("a 4404 on a current socket that carried frames goes to the mint", async () => {
@@ -675,7 +705,8 @@ describe("the session ended at the host (C14b)", () => {
     page.ws().end(4404);
     await tick(E);
     expect(page.mint).toHaveBeenCalledTimes(2);
-    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
   });
 });
 
@@ -741,20 +772,33 @@ describe("the rebuild's own attach (C14b, C17, C17b, C17c)", () => {
     const { page, ws2 } = await rebuilding();
     ws2.open();
     await tick(R - 1);
-    // 0 s at C17; 8 s spent on the outstanding request; 16 s after its lapse (C4l).
+    // 0 s at C17; 8 s spent on the outstanding request; 17 s after its lapse (C4l).
     expect(ws2.of("restart_ice").filter((m) => m.pc === "video")).toHaveLength(2);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "reconnecting", attempt: 2 });
     expect(page.seen.reseats).toBe(1);
     await tick(1);
     expect(page.seen.reseats).toBe(2);
   });
 
+  it("C17: the replacement's last attempt falls at R", () => {
+    expect(REPLACEMENT_RETRY_DELAYS_MS.reduce((a, b) => a + b)).toBe(R);
+  });
+
+  it("R3, R8: an offer flushed as the socket opens outruns the request the relay then drops", async () => {
+    const { ws2 } = await rebuilding();
+    ws2.open();
+    await negotiate(ws2);
+    await tick(7_999);
+    expect(ws2.of("restart_ice").map((m) => m.pc)).toEqual(["video", "audio"]);
+    expect(ws2.of("answer").map((m) => m.pc)).toEqual(["video", "audio"]);
+  });
+
   it("C17: once the replacement has shown media, a new path loss rebuilds at once", async () => {
     const { page, ws2 } = await rebuilding();
     const [video2] = await connect(ws2);
-    video2.rtp = 1;
+    video2.stream();
     await tick(1_000);
-    video2.rtp = 0;
-    video2.ice("disconnected");
+    video2.lose();
     video2.ice("failed");
     await tick();
     expect(page.seen.reseats).toBe(2);
@@ -809,7 +853,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
 
   it.each([
     ["4410", (ws: Ws) => ws.end(4410)],
-    ["taken_over", (ws: Ws) => ws.get(TAKEN_OVER)],
+    ["taken_over", (ws: Ws) => ws.takeOver()],
   ])("C11b: %s on the retired socket before the first handshake ends the rebuild", async (_name, hit) => {
     const { page, ws, video } = await live();
     let answer!: (v: unknown) => void;
@@ -824,7 +868,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   });
 
   it.each([
-    ["taken_over on the retired socket", (ws: Ws, _ws2: Ws) => ws.get(TAKEN_OVER)],
+    ["taken_over on the retired socket", (ws: Ws, _ws2: Ws) => ws.takeOver()],
     ["4410 on the handshake socket", (_ws: Ws, ws2: Ws) => ws2.end(4410)],
   ])("C11b: %s ends the rebuild once its handshake started", async (_name, hit) => {
     const { page, ws, ws2 } = await rebuilding();
@@ -837,7 +881,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   it("C14c: taken_over on the current socket ends the episode", async () => {
     const { page, video, ws2 } = await rebuilding();
     await connect(ws2);
-    ws2.get(TAKEN_OVER);
+    ws2.takeOver();
     await over(page);
     expect(video.closed).toBe(true);
   });
@@ -846,7 +890,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
     const { page, ws, ws2 } = await rebuilding();
     ws2.open();
     const sent = ws2.sent.length;
-    ws.get(TAKEN_OVER);
+    ws.takeOver();
     await over(page);
     expect(ws2.sent).toHaveLength(sent);
     expect(ws2.readyState).toBe(Ws.CLOSED);
@@ -856,8 +900,8 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   it("C14d: a stale taken_over is dropped once the rebuild answered", async () => {
     const { page, ws, ws2 } = await rebuilding();
     const [video2] = await connect(ws2);
-    ws.get(TAKEN_OVER);
-    video2.rtp = 1;
+    ws.takeOver();
+    video2.stream();
     await tick(1_000);
     // Media settled it: a later refusal revives nothing.
     ws2.get(RATE_LIMITED);
@@ -870,14 +914,14 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
     await connect(ws2);
     ws2.get(RATE_LIMITED);
     expect(page.seen.takenOver).not.toHaveBeenCalled();
-    ws.get(TAKEN_OVER);
+    ws.takeOver();
     await over(page);
   });
 
   it("C14d: a refusal of the rebuild's last video answer revives a dropped taken_over", async () => {
     const { page, ws, ws2 } = await rebuilding();
     await connect(ws2);
-    ws.get(TAKEN_OVER);
+    ws.takeOver();
     ws2.get({ ...RATE_LIMITED, code: "takeover_abandoned" });
     ws2.get({ ...RATE_LIMITED, pc: "audio" });
     expect(page.seen.takenOver).not.toHaveBeenCalled();
@@ -888,7 +932,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   it("C14d, C11b: with two rebuilds, both answers must be refused, each on its own socket", async () => {
     const { page, ws, ws2 } = await rebuilding();
     await connect(ws2);
-    ws.get(TAKEN_OVER); // stale: rebuild 1 answered
+    ws.takeOver(); // stale: rebuild 1 answered
     ws2.get(failed()); // rebuild 2 retires ws2
     await tick();
     const ws3 = page.ws();
@@ -897,6 +941,139 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
     expect(page.seen.takenOver).not.toHaveBeenCalled();
     ws2.get(RATE_LIMITED); // late, on the retired socket it answers for
     await over(page);
+  });
+
+  /** A re-attach whose handshake is abandoned after 10 s, and the next one. */
+  async function abandonedAttach(page: ReturnType<typeof startPage>) {
+    const abandoned = page.ws();
+    await tick(12_000);
+    const next = page.ws();
+    expect(next).not.toBe(abandoned);
+    expect(abandoned.readyState).toBe(Ws.CLOSED); // aborted at once
+    return { abandoned, next };
+  }
+
+  it("A13c, C14d: a same-peer re-attach that answered does not make an abandoned one's taken_over stale", async () => {
+    const { page, ws, video } = await live();
+    ws.end(1006);
+    await tick();
+    const { abandoned, next } = await abandonedAttach(page);
+    next.open();
+    video.lose();
+    await tick();
+    next.get({ type: "offer", pc: "video", offer_seq: 9, sdp: "V9" });
+    await tick();
+    expect(next.of("answer")).toHaveLength(1);
+    const sent = next.sent.length;
+    abandoned.takeOver();
+    await over(page);
+    expect(next.sent).toHaveLength(sent);
+    expect(next.readyState).toBe(Ws.CLOSED);
+    expect(video.closed).toBe(true);
+  });
+
+  it("C14d: the same with no episode running", async () => {
+    const { page, ws } = await live();
+    ws.end(1006);
+    await tick();
+    const { abandoned } = await abandonedAttach(page);
+    abandoned.takeOver();
+    await over(page);
+  });
+
+  it("A13c, C6: nor does the answer of an earlier rebuild that already streamed", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    video2.stream();
+    await tick(2_000);
+    ws2.end(1006);
+    await tick();
+    const { abandoned, next } = await abandonedAttach(page);
+    next.open();
+    abandoned.takeOver();
+    await over(page);
+  });
+
+  it("C14c: the host's bye after a takeover does not change the verdict", async () => {
+    const { page, ws } = await live();
+    ws.get({ type: "error", code: "taken_over", message: "x" });
+    ws.get({ type: "bye" });
+    ws.end(1000);
+    await over(page);
+  });
+
+  /** A13f up to the second retry's socket: B closed before a frame, B1 abandoned. */
+  async function retriedAttach() {
+    const { page, ws, ws2 } = await rebuilding();
+    ws2.open();
+    ws2.end(4404);
+    await tick();
+    ws.end(4410); // B1 registered late, or B2 did: not ours to tell (C11)
+    return { page, ...(await abandonedAttach(page)) };
+  }
+
+  it("A13f, C11: a retried attach that answered makes it stale, and its refusal revives it", async () => {
+    const { page, abandoned, next } = await retriedAttach();
+    await connect(next);
+    abandoned.takeOver();
+    await tick();
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+    next.get(RATE_LIMITED);
+    await over(page);
+  });
+
+  it("A13f, C13: media after it clears the fact for good", async () => {
+    const { page, abandoned, next } = await retriedAttach();
+    const [video] = await connect(next);
+    abandoned.takeOver();
+    video.stream();
+    await tick(2_000);
+    next.get(RATE_LIMITED);
+    await tick(E);
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+    expect(page.seen.reseats).toBe(1);
+  });
+
+  it("A13f, C14d: before the retried attach answers it is not stale", async () => {
+    const { page, abandoned, next } = await retriedAttach();
+    next.open();
+    abandoned.takeOver();
+    await over(page);
+    expect(next.readyState).toBe(Ws.CLOSED);
+  });
+
+  it("C11: a 4410 on an abandoned handshake is dropped, and one that opens is closed unused", async () => {
+    const { page, abandoned, next } = await retriedAttach();
+    abandoned.open();
+    expect(abandoned.readyState).toBe(Ws.CLOSED);
+    expect(abandoned.sent).toEqual([]);
+    abandoned.end(4410);
+    await connect(next);
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+  });
+
+  it("C11b: a 4410 on a socket older than the one the rebuild retired is dropped", async () => {
+    const { page, ws, video } = await live();
+    ws.end(1006);
+    await tick();
+    const attach = page.ws();
+    page.mint.mockReturnValueOnce(new Promise(() => {}));
+    video.ice("failed"); // C7 abandons the attach
+    await tick();
+    attach.end(4410);
+    await tick();
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+  });
+
+  it("a finished episode keeps no socket", async () => {
+    const { page, ws, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    ws.end(4410);
+    video2.stream();
+    await tick(2_000);
+    ws2.end(1006);
+    expect(page.episode.running).toBe(false);
+    expect(reachable(page.episode).some((o) => o instanceof Ws)).toBe(false);
   });
 
   it("C16: a report during a takeover_rate_limited hold rebuilds at once", async () => {
@@ -928,7 +1105,7 @@ describe("a host or control plane from before the amendment", () => {
     ws.get({ type: "offer", sdp: "V" });
     await tick();
     Pc.all[0].up();
-    Pc.all[0].ice("disconnected");
+    Pc.all[0].lose();
     await tick(1);
     ws.get({ type: "offer", sdp: "V" });
     await tick(5_000);
@@ -948,30 +1125,298 @@ describe("a host or control plane from before the amendment", () => {
     expect(page.seen.reseats).toBe(1);
   });
 
-  it.each([4500, 4404, 4401])("a launch closed %i before it connected is re-seated with no recovery deadline", async (code) => {
+  it("a launch that is only waiting has no deadline", async () => {
+    const page = startPage();
+    page.ws().open();
+    await tick(3 * E);
+    expect(page.seen.reseats).toBe(0);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it.each([4500, 4404, 4401])("C12b, C14: a launch closed %i before it connected is rebuilt under one E", async (code) => {
     const page = startPage();
     page.ws().open();
     page.ws().end(code);
     await tick();
     expect(page.seen.reseats).toBe(1);
+    expect(page.episode.running).toBe(true);
+    for (let t = 0; t < E - 1; t += 1_000) {
+      if (page.ws().readyState === 0) page.ws().open();
+      else if (t % 5_000 === 0) page.ws().end(4500);
+      await tick(Math.min(1_000, E - 1 - t));
+    }
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    await tick(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    const mints = page.mint.mock.calls.length;
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+  });
+
+  it("a launch whose control plane is away has chosen no rebuild before it has a token", async () => {
+    const page = startPage();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
     page.ws().open();
-    await tick(2 * E);
-    expect(page.seen.reseats).toBe(1);
+    page.ws().end(1006);
+    await tick(70_000);
+    expect(page.episode.running).toBe(false);
     expect(page.seen.failed).not.toHaveBeenCalled();
   });
 });
 
-describe("leaving the page", () => {
-  it("L4: closes the retired connection and says bye on what is still open", async () => {
+describe("the rebuild's budget R (C12b)", () => {
+  /** R after the choice the rebuild has not attached: nothing is left open or under way. */
+  async function spent(page: ReturnType<typeof startPage>) {
+    await tick(R - 1);
+    expect(page.episode.replacing).toBe(true);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    await tick(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
+    const [mints, sockets] = [page.mint.mock.calls.length, Ws.all.length];
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+    expect(Ws.all).toHaveLength(sockets);
+  }
+
+  it("covers a mint that never answers", async () => {
+    const { page, ws } = await live();
+    page.mint.mockReturnValueOnce(new Promise(() => {}));
+    ws.get(failed());
+    await spent(page);
+  });
+
+  it("covers a mint that keeps failing", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await spent(page);
+  });
+
+  it("covers handshakes that never open, each abandoned at 10 s", async () => {
+    const { page, ws } = await live();
+    ws.get(failed());
+    await spent(page);
+    expect(Ws.all).toHaveLength(4); // the launch's, and one at 0, 10 and 21 s
+    expect(Ws.all.slice(1).every((w) => w.readyState === Ws.CLOSED)).toBe(true);
+  });
+
+  it("C14b, C17c: ends at C17, so an attach that needs a second token consume may run past it", async () => {
+    const { page, ws2 } = await rebuilding();
+    await tick(9_000);
+    ws2.open();
+    await tick(R - 9_000 + 1_000); // the first consume failed late
+    ws2.end(4401);
+    await tick();
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(E);
+    expect(page.seen.reseats).toBe(1);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
+  });
+
+  it("does not bound a lost socket while media flows", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.end(1006);
+    await tick(100_000);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.seen.reseats).toBe(0);
+  });
+});
+
+describe("what counts as silence (C13, C15)", () => {
+  it("input replies the stats do not count keep a rebuild whose screen is static", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    video2.countsReplies = false;
+    video2.replying = true;
+    await tick(E);
+    expect(page.seen.reseats).toBe(1);
+    expect(page.episode.running).toBe(false);
+  });
+
+  it("a reply after the last poll before R keeps the rebuild", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    await tick(R - 1);
+    video2.replying = true;
+    video2.channel!.reply();
+    await tick(2_000);
+    expect(page.seen.reseats).toBe(1);
+  });
+
+  it("RTP after the last poll before R is seen before R is acted on", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    await tick(R - 100);
+    video2.rtp(true);
+    await tick(5_000);
+    expect(page.seen.reseats).toBe(1);
+    expect(page.episode.running).toBe(false);
+  });
+
+  it("I3: and so is RTP after the last poll before the last attempt", async () => {
+    const { page, video } = await live();
+    video.lose();
+    await tick(14_900);
+    video.rtp(true);
+    await tick(5_000);
+    expect(page.mint).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
+  });
+
+  it("polling held up since long before R does not hide media", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    await tick(2_000);
+    video2.statsGate = new Promise(() => {}); // the poll chain stands still
+    await tick(5_000);
+    video2.rtp(true);
+    await tick(R - 7_100);
+    video2.statsGate = null;
+    await tick(5_000);
+    expect(page.seen.reseats).toBe(1);
+    expect(page.episode.running).toBe(false);
+  });
+
+  it("a cut that follows a static screen is still found, with ICE up and no report", async () => {
     const { page, ws, video } = await live();
+    video.rtp(false); // static: the input still answers
+    await tick(40_000);
+    expect(ws.of("restart_ice").length).toBeLessThanOrEqual(1);
+    expect(page.episode.running).toBe(false);
+    expect(page.mint).not.toHaveBeenCalled();
+    video.cut();
+    await tick(5_000);
+    expect(page.episode.running).toBe(true);
+    await tick(16_000);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+  });
+
+  it("C15b, #1789: a request of the replacement's ladder is not pending once media has ended it", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    await tick(8_000);
+    expect(ws2.of("restart_ice").at(-1)).toEqual({ type: "restart_ice", pc: "video" });
+    video2.stream(); // before that request's offer
+    await tick(2_000);
+    expect(page.episode.running).toBe(false);
+    video2.conn("failed");
+    await tick();
+    expect(page.seen.reseats).toBe(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it("C15, #1789: a request the client makes after that is pending", async () => {
+    const { page, ws2 } = await rebuilding();
+    const [video2] = await connect(ws2);
+    video2.stream();
+    await tick(2_000);
+    video2.cut();
+    video2.ice("disconnected");
+    await tick();
+    video2.iceConnectionState = "connected";
+    video2.conn("failed");
+    await tick();
+    expect(page.seen.reseats).toBe(2);
+  });
+});
+
+describe("what the old socket had queued (C6)", () => {
+  /** An offer blocked at `gate`, then the socket replaced, then the gate released. */
+  async function replacedBehind(gate: "gate" | "localGate") {
+    const { page, ws, video } = await live();
+    let release!: () => void;
+    video[gate] = new Promise((r) => (release = r));
+    ws.sent = [];
+    const [local, candidates] = [video.local.length, video.candidates.length];
+    ws.get({ type: "offer", pc: "video", offer_seq: 9, sdp: "V9" });
+    ws.get({ type: "ice", pc: "video", candidate: { candidate: "old" } });
+    await tick();
+    ws.end(1006);
+    await tick();
+    page.ws().open();
+    release();
+    await tick();
+    return { ws, video, local, candidates };
+  }
+
+  it("an offer already being applied goes no further", async () => {
+    const { ws, video, local } = await replacedBehind("gate");
+    expect(video.local).toHaveLength(local);
+    expect(ws.of("answer")).toEqual([]);
+  });
+
+  it.each(["gate", "localGate"] as const)("a candidate queued behind it is dropped (%s)", async (gate) => {
+    const { video, candidates } = await replacedBehind(gate);
+    expect(video.candidates).toHaveLength(candidates);
+  });
+});
+
+describe("leaving the page", () => {
+  /** SessionPage's unmount: the runtime, then the episode. */
+  const leave = (page: ReturnType<typeof startPage>) => {
+    page.runtime().destroy();
+    page.episode.dispose();
+  };
+  const everythingClosed = () =>
+    Pc.all.every((pc) => pc.closed) && Ws.all.every((ws) => ws.readyState === Ws.CLOSED);
+
+  it("L4: with the mint pending, says bye once on the retired socket and closes everything", async () => {
+    const { page, ws } = await live();
     page.mint.mockReturnValueOnce(new Promise(() => {}));
     ws.get(failed());
     await tick();
-    page.runtime().destroy();
+    leave(page);
     expect(ws.of("bye")).toHaveLength(1);
-    expect(ws.readyState).toBe(Ws.CLOSED);
-    expect(video.closed).toBe(true);
+    expect(everythingClosed()).toBe(true);
     await tick(E);
     expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it("L4: with the handshake under way, the same", async () => {
+    const { page, ws, ws2 } = await rebuilding();
+    leave(page);
+    expect(ws.of("bye")).toHaveLength(1);
+    expect(ws2.sent).toEqual([]);
+    expect(everythingClosed()).toBe(true);
+  });
+
+  it("L4: with a re-seat not committed yet, the same", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick();
+    leave(page);
+    expect(ws.of("bye")).toHaveLength(1);
+    expect(everythingClosed()).toBe(true);
+  });
+
+  it("L4: once the rebuild attached, bye goes on its own socket only", async () => {
+    const { page, ws, ws2 } = await rebuilding();
+    await connect(ws2);
+    leave(page);
+    expect(ws.of("bye")).toEqual([]);
+    expect(ws2.of("bye")).toHaveLength(1);
+    expect(everythingClosed()).toBe(true);
+  });
+
+  it("L4: after the budget ran out, the host is still told", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await tick(R);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    leave(page);
+    expect(ws.of("bye")).toHaveLength(1);
+  });
+
+  it("C11b: a session another client took is not ended by leaving", async () => {
+    const { page, ws, ws2 } = await rebuilding();
+    ws2.end(4410);
+    leave(page);
+    expect(ws.of("bye")).toEqual([]);
   });
 });

@@ -266,7 +266,6 @@ function SessionPageBody() {
   const postedCountersRef = useRef(newPostedCounters());
   // Same lifetime: a recovery outlives the runtime it started in (sessionRuntime L7).
   const [recoveryEpisode] = useState(() => new RecoveryEpisode());
-  useEffect(() => () => recoveryEpisode.dispose(), [recoveryEpisode]);
 
   const [signalCoords, setSignalCoords] = useState(() => ({
     // Empty after a remembered fallback: the launch token was meant for WebTransport's fallback
@@ -860,11 +859,11 @@ function SessionPageBody() {
       episode: recoveryEpisode,
       callbacks: {
         ...inputCallbacks,
-        onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
+        onDisconnectSuspected: () => statusCallbacksRef.current.pollEndReason(),
         onReplacementSignaling: ({ url, token, iceServers }) =>
           setSignalCoords({ url, token, replacement: true, iceServers }),
-        // A refused mint (409) is how a session the control plane stopped
-        // looks from here, so ask it why before settling on "unreachable".
+        // Any other refusal may still be a session the control plane stopped,
+        // so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
           statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
           void statusCallbacksRef.current.pollEndReason();
@@ -898,6 +897,8 @@ function SessionPageBody() {
       setRuntimeSnap(IDLE_SNAPSHOT);
     };
   }, [signalCoords, webtransport, resumedPyrowave, recoveryEpisode]);
+  // After the runtime's own teardown: this is for a re-seat the page left before it committed.
+  useEffect(() => () => recoveryEpisode.dispose(), [recoveryEpisode]);
 
   // Mic spec §3.4: release the device and reset to off on transport
   // rebuild/teardown — never carried across a reconnect.

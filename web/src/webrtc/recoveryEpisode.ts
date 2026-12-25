@@ -21,6 +21,7 @@ interface Rebuild {
 
 /** The runtime that currently acts for the page view. */
 export interface EpisodeOwner {
+  /** `E` passed, or `R` passed before the rebuild attached. */
   onExpired(): void;
   onTakenOver(): void;
   onHostBye(): void;
@@ -34,14 +35,19 @@ export class RecoveryEpisode {
   verdict: RecoveryState | null = null;
 
   private deadline: ReturnType<typeof setTimeout> | null = null;
+  private attachDeadline: ReturnType<typeof setTimeout> | null = null;
   private rebuilding = false;
   private handshakeBegun = false;
   private retiredVideo: RTCPeerConnection[] = [];
-  private rebuilds: Rebuild[] = [];
-  /** Retired sockets still open, by the index of the rebuild that retired each. */
-  private retiredSockets = new Map<WebSocket, number>();
-  /** Stale `taken_over`s dropped so far, by the same index (§0 "Reviving"). */
-  private droppedTakeovers: number[] = [];
+  /** The last rebuild: the only one that can still answer. */
+  private rebuild: Rebuild | null = null;
+  /** The socket that rebuild retired, while it has not attached (C11b), and after it failed. */
+  private rebuildFrom: WebSocket | null = null;
+  /** Retired sockets still open, each with the rebuilds whose answers make its `taken_over`
+   *  stale (§0). */
+  private retiredSockets = new Map<WebSocket, Rebuild[]>();
+  /** The same for each stale `taken_over` dropped so far (§0 "Reviving"). */
+  private droppedTakeovers: Rebuild[][] = [];
 
   get running(): boolean {
     return this.deadline !== null;
@@ -61,11 +67,26 @@ export class RecoveryEpisode {
   rebuildChosen(video: RTCPeerConnection, socket: WebSocket | null): void {
     if (this.finished) return;
     this.start();
+    if (socket) this.retireSocket(socket, false);
     this.rebuilding = true;
     this.handshakeBegun = false;
+    this.rebuildFrom = socket;
     this.retiredVideo.push(video);
-    if (socket) this.retiredSockets.set(socket, this.rebuilds.length);
-    this.rebuilds.push({ answered: false, videoAnswerOn: null, refused: false });
+    const rebuild = { answered: false, videoAnswerOn: null, refused: false };
+    this.rebuild = rebuild;
+    for (const counting of [...this.retiredSockets.values(), ...this.droppedTakeovers]) {
+      counting.push(rebuild);
+    }
+    // C12b: the mint and every handshake fit in `R`, so C17 does too.
+    this.clearAttachDeadline();
+    this.attachDeadline = setTimeout(() => this.owner?.onExpired(), REBUILD_BUDGET_MS);
+  }
+
+  /** §0 "Retired": a socket replaced by a re-attach, or whose handshake was abandoned.
+   *  `attaching`: the current rebuild has had no frame on any socket, so what it answers it
+   *  answers as a new peer on a later one. After that, a same-peer answer never counts. */
+  retireSocket(socket: WebSocket, attaching: boolean): void {
+    this.retiredSockets.set(socket, attaching && this.rebuild ? [this.rebuild] : []);
   }
 
   /** From here a `4410` on the retired socket can be this client's own displacement. */
@@ -76,39 +97,43 @@ export class RecoveryEpisode {
   /** C17. */
   established(): void {
     this.rebuilding = false;
+    this.rebuildFrom = null;
+    this.clearAttachDeadline();
   }
 
   answerWritten(pc: "video" | "audio", socket: WebSocket): void {
-    const rebuild = this.rebuilds.at(-1);
-    if (!rebuild) return;
-    rebuild.answered = true;
+    if (!this.rebuild) return;
+    this.rebuild.answered = true;
     if (pc !== "video") return;
-    rebuild.videoAnswerOn = socket;
-    rebuild.refused = false;
+    this.rebuild.videoAnswerOn = socket;
+    this.rebuild.refused = false;
   }
 
   /** `takeover_rate_limited` for video: it counts only for the last answer written on `socket`. */
   answerRefused(socket: WebSocket): void {
-    for (const rebuild of this.rebuilds) {
+    const known = [...this.retiredSockets.values(), ...this.droppedTakeovers].flat();
+    if (this.rebuild) known.push(this.rebuild);
+    for (const rebuild of known) {
       if (rebuild.videoAnswerOn === socket) rebuild.refused = true;
     }
-    if (this.droppedTakeovers.some((index) => !this.isStale(index))) this.owner?.onTakenOver();
+    if (this.droppedTakeovers.some((counting) => !isStale(counting))) this.owner?.onTakenOver();
   }
 
   /** C13. */
   mediaArrived(): void {
     this.droppedTakeovers = [];
+    if (this.rebuild) this.rebuild.videoAnswerOn = null; // applied: no refusal is left to come
     this.endEpisode();
   }
 
   /** C11, and its exceptions C11b, C14b and C14d. */
   retiredSocketFrame(socket: WebSocket, msg: { type: string; code?: string; pc?: string }): void {
-    const index = this.retiredSockets.get(socket);
-    if (index === undefined || this.finished) return;
+    const counting = this.retiredSockets.get(socket);
+    if (!counting || this.finished) return;
     if (msg.type === "bye") {
       this.owner?.onHostBye();
     } else if (msg.type === "error" && msg.code === "taken_over") {
-      if (this.isStale(index)) this.droppedTakeovers.push(index);
+      if (isStale(counting)) this.droppedTakeovers.push([...counting]);
       else this.owner?.onTakenOver();
     } else if (
       msg.type === "error" &&
@@ -119,12 +144,12 @@ export class RecoveryEpisode {
     }
   }
 
-  /** C11b: a `4410` is another client's only before this rebuild's first handshake. */
+  /** C11b: a `4410` is another client's only on the socket this rebuild retired, and only
+   *  before its first handshake. */
   retiredSocketClosed(socket: WebSocket, takenOver: boolean): void {
-    const index = this.retiredSockets.get(socket);
     this.retiredSockets.delete(socket);
     if (this.finished || !takenOver) return;
-    if (this.rebuilding && !this.handshakeBegun && index === this.rebuilds.length - 1) {
+    if (this.rebuilding && !this.handshakeBegun && socket === this.rebuildFrom) {
       this.owner?.onTakenOver();
     }
   }
@@ -135,31 +160,42 @@ export class RecoveryEpisode {
     this.finished = true;
     this.verdict = verdict;
     this.rebuilding = false;
+    if (verdict?.phase === "superseded") this.rebuildFrom = null; // the session is another's
     this.endEpisode();
   }
 
-  /** The page view is gone, or its session was left. */
+  /** The page view is gone, or its session was left. A rebuild that never attached has no
+   *  other socket to say `bye` on. */
   dispose(): void {
     this.endEpisode();
+    if (this.rebuildFrom?.readyState === WebSocket.OPEN) {
+      this.rebuildFrom.send(JSON.stringify({ type: "bye" }));
+    }
     for (const socket of this.retiredSockets.keys()) socket.close();
     this.retiredSockets.clear();
-    this.rebuilds = [];
     this.droppedTakeovers = [];
+    this.rebuild = null;
+    this.rebuildFrom = null;
     this.rebuilding = false;
     this.finished = false;
     this.verdict = null;
   }
 
-  /** §0 "Stale `taken_over`": a rebuild that came after the socket was retired has answered,
-   *  and that answer was not refused. */
-  private isStale(index: number): boolean {
-    return this.rebuilds.slice(index).some((r) => r.answered && !r.refused);
+  private clearAttachDeadline(): void {
+    if (this.attachDeadline !== null) clearTimeout(this.attachDeadline);
+    this.attachDeadline = null;
   }
 
   private endEpisode(): void {
     if (this.deadline !== null) clearTimeout(this.deadline);
     this.deadline = null;
+    this.clearAttachDeadline();
     for (const pc of this.retiredVideo) pc.close();
     this.retiredVideo = [];
   }
+}
+
+/** §0 "Stale `taken_over`": a rebuild that counts has answered, and was not refused. */
+function isStale(counting: Rebuild[]): boolean {
+  return counting.some((r) => r.answered && !r.refused);
 }

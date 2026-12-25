@@ -42,13 +42,15 @@ export interface RecoveryControllerOptions {
   maxAttempts?: number;
   retryDelaysMs?: readonly number[];
   onRetry: (attempt: number) => void;
+  /** The attempts are spent. Default: {@link RecoveryController.terminal}. */
+  onSpent?: (message: string) => void;
   onState: (state: RecoveryState) => void;
   setTimer?: typeof setTimeout;
   clearTimer?: typeof clearTimeout;
 }
 
-/** Three attempts inside the replacement's `R` (recoveryEpisode.ts). */
-const REPLACEMENT_RETRY_DELAY_MS = 8_000;
+/** A replacement's attempts: the last falls at `R` (recoveryEpisode.ts), never sooner (C17). */
+export const REPLACEMENT_RETRY_DELAYS_MS: readonly number[] = [8_000, 9_000, 9_000];
 
 /**
  * Client side of an in-place ICE recovery: keeps the existing media/peer
@@ -83,8 +85,7 @@ export class RecoveryController {
   /** Last phase emitted, so a repeating source (telemetry ticks at 1 Hz) cannot
    *  republish an unchanged state and defeat the snapshot dedupe. */
   private lastPhase: RecoveryPhase | null = null;
-  /** A replacement's ladder (amendment 111 C17): spending it is not a verdict, its owner's
-   *  deadline is. */
+  /** Running a replacement's ladder (amendment 111 C17). */
   private replacement = false;
 
   constructor(private readonly options: RecoveryControllerOptions) {
@@ -233,13 +234,13 @@ export class RecoveryController {
 
   private scheduleNext(): void {
     if (this.attempt >= this.maxAttempts) {
-      if (this.replacement) return;
-      this.terminal("Connection could not be recovered after bounded retries");
+      const message = "Connection could not be recovered after bounded retries";
+      if (this.options.onSpent) this.options.onSpent(message);
+      else this.terminal(message);
       return;
     }
-    const delay = this.replacement
-      ? REPLACEMENT_RETRY_DELAY_MS
-      : (this.retryDelaysMs[this.attempt] ?? this.retryDelaysMs.at(-1) ?? 0);
+    const delays = this.replacement ? REPLACEMENT_RETRY_DELAYS_MS : this.retryDelaysMs;
+    const delay = delays[this.attempt] ?? delays.at(-1) ?? 0;
     this.timer = this.setTimer(() => {
       this.timer = null;
       if (this.stopped) return;

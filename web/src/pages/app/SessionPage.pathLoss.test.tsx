@@ -1,0 +1,143 @@
+// Amendment 111 on the real page: SessionPage, its runtime, QuasarSession and RecoveryEpisode.
+// Only the browser's objects, the API and the chrome around the video are doubles.
+
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "../../api/client";
+import { ToastProvider } from "../../components/Toast";
+import { ThemeProvider } from "../../settings/ThemeContext";
+import { connect, installSignalingFakes, Pc, restoreSignalingFakes, Ws } from "./__fixtures__/signalingFakes";
+import { SessionPage } from "./SessionPage";
+
+const getSession = vi.fn();
+const mintSignalingToken = vi.fn();
+vi.mock("../../api/library", () => ({
+  getSession: (...a: unknown[]) => getSession(...a),
+  listApps: () => Promise.resolve({ items: [] }),
+  stopSession: vi.fn(),
+  mintSignalingToken: (...a: unknown[]) => mintSignalingToken(...a),
+  updateSessionDisplay: vi.fn(),
+}));
+vi.mock("../../auth/context", () => ({ useAuth: () => ({ token: "t" }) }));
+vi.mock("../../webrtc/telemetry", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../webrtc/telemetry")>()),
+  SessionTelemetry: class {
+    onUpdate() {}
+    start() {}
+    stop() {}
+    setDecodeFailed() {}
+  },
+}));
+vi.mock("../../webrtc/traceEvents", () => ({
+  TraceEventEmitter: class {
+    start() {}
+    stop() {}
+    emitPlayoutChanged() {}
+    emitWebRtcStateChanged() {}
+    emitFreezeDetected() {}
+  },
+}));
+vi.mock("./hud/Hud", async () => {
+  const { forwardRef } = await import("react");
+  return { Hud: forwardRef(() => null) };
+});
+
+const session = (over: Record<string, unknown> = {}) => ({
+  id: "s1",
+  app_id: "a1",
+  state: "running",
+  state_detail: "app presented",
+  error_message: null,
+  failure_code: null,
+  app_log_tail: null,
+  started_at: null,
+  stream: { width: 1920, height: 1080, fps: 60, bitrate_kbps: 20000 },
+  ...over,
+});
+const advance = (ms = 0) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+/** Streaming on the launch connections, with the loader gone. */
+async function streaming() {
+  const state = { signalingUrl: "wss://cp.test/v1/signal", signalingToken: "tok", appName: "Portal 2", appId: "a1", tier: "1920×1080@60" };
+  const view = render(
+    <MemoryRouter initialEntries={[{ pathname: "/app/session/s1", state }]}>
+      <ThemeProvider>
+        <ToastProvider>
+          <Link to="/app">leave</Link>
+          <Routes>
+            <Route path="/app/session/:id" element={<SessionPage />} />
+            <Route path="/app" element={<div data-testid="library" />} />
+          </Routes>
+        </ToastProvider>
+      </ThemeProvider>
+    </MemoryRouter>,
+  );
+  await advance(1_000);
+  const ws = Ws.all[0];
+  await connect(ws, advance);
+  await advance(3_000);
+  return { ws, unmount: view.unmount };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  installSignalingFakes();
+  getSession.mockImplementation(async () => ({ session: session() }));
+  mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://cp.test/v1/signal", token: "t2" } });
+});
+afterEach(() => {
+  vi.useRealTimers();
+  restoreSignalingFakes();
+});
+
+describe("SessionPage — leaving during a rebuild", () => {
+  const leaving = {
+    unmount: (unmount: () => void) => unmount(),
+    navigation: () => fireEvent.click(screen.getByText("leave")),
+  };
+  const cases = (["unmount", "navigation"] as const).flatMap((how) => [
+    { how, when: "the mint is pending", mint: () => new Promise(() => {}), sockets: 1 },
+    { how, when: "the handshake is under way", mint: null, sockets: 2 },
+  ]);
+
+  it.each(cases)("$how while $when says bye once, then closes everything", async ({ how, mint, sockets }) => {
+    if (mint) mintSignalingToken.mockImplementation(mint);
+    const { ws, unmount } = await streaming();
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(100);
+    expect(Ws.all).toHaveLength(sockets);
+    leaving[how](unmount);
+    await advance(100);
+    expect(ws.of("bye")).toHaveLength(1);
+    expect(Ws.all.every((s) => s.readyState === Ws.CLOSED)).toBe(true);
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
+  });
+});
+
+describe("SessionPage — a session that ended after the reveal without a reason of its own", () => {
+  const leavable = () => {
+    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("The session has ended.");
+    expect(screen.getByText("Back to library")).not.toBeNull();
+    expect(screen.queryByText("Could not reach the stream")).toBeNull();
+  };
+
+  it("C14b: bye and then the socket's close leave a way out", async () => {
+    const { ws } = await streaming();
+    getSession.mockImplementation(async () => ({ session: session({ state: "stopped" }) }));
+    await act(async () => ws.get({ type: "bye" }));
+    await act(async () => ws.end(4404));
+    await advance(1_000);
+    leavable();
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+  });
+
+  it("C14b: so does a mint refused during a rebuild", async () => {
+    const { ws } = await streaming();
+    getSession.mockImplementation(async () => ({ session: session({ state: "stopped" }) }));
+    mintSignalingToken.mockRejectedValue(new ApiError(409, "session_not_reconnectable", "x"));
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(1_000);
+    leavable();
+  });
+});

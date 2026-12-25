@@ -107,14 +107,17 @@ const INPUT_QUIET_MS = 3_000;
 /** How often a running recovery episode looks for media (amendment 111 C13). */
 const MEDIA_POLL_MS = 1_000;
 
+/** No reply on the input channel for this long is silence there; pings go every 500 ms. */
+const REPLY_SILENCE_MS = 3_000;
+
 const TAKEN_OVER_MESSAGE = "This session was opened in another tab or window";
 
-/** RTP bytes plus input-channel messages received: "media" as amendment 110 defines it. */
-async function mediaReceived(pc: RTCPeerConnection): Promise<number> {
+/** RTP bytes received. The other half of amendment 110's "media", replies on the input channel,
+ *  is seen on the channel itself: not every stats report counts them. */
+async function rtpReceived(pc: RTCPeerConnection): Promise<number> {
   let total = 0;
-  (await pc.getStats()).forEach((stat: { type: string; bytesReceived?: number; messagesReceived?: number }) => {
+  (await pc.getStats()).forEach((stat: { type: string; bytesReceived?: number }) => {
     if (stat.type === "inbound-rtp") total += stat.bytesReceived ?? 0;
-    else if (stat.type === "data-channel") total += stat.messagesReceived ?? 0;
   });
   return total;
 }
@@ -161,7 +164,8 @@ export function micMidFromOffer(offerSdp: string): string | null {
  * Callers create one instance per session and call close() on cleanup.
  */
 export class QuasarSession {
-  private ws!: WebSocket;
+  /** The current socket; null once it is retired, until the next one. */
+  private ws: WebSocket | null = null;
   private pcVideo: RTCPeerConnection;
   private pcAudio: RTCPeerConnection | null = null;
   private closed = false;
@@ -195,12 +199,14 @@ export class QuasarSession {
   private readonly dtls: Record<PcId, boolean> = { video: false, audio: false };
   private readonly answered: Record<PcId, boolean> = { video: false, audio: false };
   private pathLost = false;
-  /** The runtime gave up: a terminal phase must not start another rebuild. */
-  private gaveUp = false;
+  /** The recovery or the session is over: nothing here may send again but `bye`. */
+  private over = false;
+  private ended = false;
   /** `W` (C8), on the performance clock. */
   private audioWaitUntil: number | null = null;
   private audioWaitTimer: ReturnType<typeof setTimeout> | null = null;
   private lastInputAt = -Infinity;
+  private lastReplyAt = -Infinity;
   /** `D` on the original connection, `R` after C17 on a replacement. */
   private lossTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -240,16 +246,17 @@ export class QuasarSession {
       // Host is the offerer, so it creates the ICE-restart offer; we keep the
       // existing signaling socket and all media/input/telemetry attachments.
       onRetry: () => this.requestRestart("video"),
+      onSpent: (message) => void this.silent(message),
       onState: (state) => {
-        if (state.phase === "failed" && !state.failureKind && !this.gaveUp) this.retireForRebuild();
-        if (state.phase === "superseded") this.stopRecoveryTimers();
+        if (state.phase === "failed" && !state.failureKind && !this.over) this.retireForRebuild();
+        if (state.phase === "superseded") this.stopForGood();
         onStatus(state.message);
         onRecoveryState?.(state);
       },
     });
 
     this.pcVideo.ontrack = (e) => {
-      if (this.retired) return;
+      if (this.inactive) return;
       if (e.track.kind === "video" && e.receiver) {
         this.videoReceiver = e.receiver;
         applyPlayout(e.receiver, this.initialPlayoutMs);
@@ -259,8 +266,9 @@ export class QuasarSession {
     };
 
     this.pcVideo.ondatachannel = (e) => {
-      if (this.retired) return;
-      if (e.channel.label === "input") onChannel(e.channel);
+      if (this.inactive || e.channel.label !== "input") return;
+      e.channel.addEventListener("message", () => this.inputReply());
+      onChannel(e.channel);
     };
 
     this.pcVideo.onicecandidate = (e) => {
@@ -319,8 +327,8 @@ export class QuasarSession {
       const ice = this.pcVideo.iceConnectionState;
       if (s === "failed" && ice !== "failed") {
         const restartPending =
-          !this.replacementPending &&
-          (this.restart.video === "requested" || this.recovery.mediaRecoveryPending());
+          (this.restart.video === "requested" && !this.replacementRequest) ||
+          (!this.replacementPending && this.recovery.mediaRecoveryPending());
         if ((ice === "connected" || ice === "completed") && !restartPending) {
           this.stopRecoveryTimers();
           this.recovery.terminal(DTLS_FAILED_MESSAGE, "dtls");
@@ -334,7 +342,7 @@ export class QuasarSession {
     if (this.rebuild) {
       // A black-holed connect fires neither `open` nor `close` for minutes.
       this.handshakeTimer = setTimeout(() => {
-        this.detachSocket(this.ws);
+        this.retireSocket();
         this.recovery.signalingLost("signaling did not open in time");
       }, REBIND_OPEN_TIMEOUT_MS);
     }
@@ -346,16 +354,29 @@ export class QuasarSession {
     this.losePath();
   }
 
-  private losePath(): void {
+  private losePath(message = ICE_PATH_LOST_MESSAGE): void {
     this.pathLost = true;
-    this.recovery.terminal(ICE_PATH_LOST_MESSAGE);
+    this.recovery.terminal(message);
+  }
+
+  /** The silence bound or the attempts are spent. The last poll can be a second old, or much
+   *  older in a hidden tab, so look once more before that is a loss. */
+  private async silent(message?: string): Promise<void> {
+    const loss = this.lossTimer;
+    await this.pollMedia();
+    if (loss !== null && this.lossTimer === loss) this.losePath(message);
+  }
+
+  /** Nothing here may act or send: closed, retired for a rebuild, or over. */
+  private get inactive(): boolean {
+    return this.closed || this.retired || this.over;
   }
 
   /** A sign of media loss: the episode starts here, or goes on (C12, C12b). */
   private mediaLost(reason: string): void {
-    if (this.retired || this.closed) return;
+    if (this.inactive) return;
     this.watchEpisode(null);
-    this.lossTimer ??= setTimeout(() => this.losePath(), DETECTION_BOUND_MS);
+    this.lossTimer ??= setTimeout(() => void this.silent(), DETECTION_BOUND_MS);
     this.recovery.interrupted(reason);
   }
 
@@ -380,19 +401,24 @@ export class QuasarSession {
   private async pollMedia(): Promise<void> {
     let received: number;
     try {
-      received = await mediaReceived(this.pcVideo);
+      received = await rtpReceived(this.pcVideo);
     } catch {
-      return; // stats unavailable: telemetry and the first frame still report media
+      return; // stats unavailable: replies, telemetry and the first frame still report media
     }
-    if (this.retired || this.closed || this.mediaTimer === null) return;
+    if (this.inactive || this.mediaTimer === null) return;
     const before = this.mediaMark;
     this.mediaMark = received;
     if (before !== null && received > before && this.dtls.video) this.mediaArrived();
   }
 
+  private inputReply(): void {
+    this.lastReplyAt = performance.now();
+    if (this.episode.running) this.mediaArrived();
+  }
+
   /** C13. While `W` is set media stops the video ladder and nothing more. */
   private mediaArrived(): void {
-    if (this.retired || this.closed) return;
+    if (this.inactive) return;
     this.replacementPending = false;
     if (this.lossTimer !== null) clearTimeout(this.lossTimer);
     this.lossTimer = null;
@@ -410,14 +436,41 @@ export class QuasarSession {
   /** C7: hand the video connection and the socket over, and stop everything here. */
   private retireForRebuild(): void {
     // A launch that never connected has no media to recover; the runtime re-seats it.
-    if (!this.episode.running && !this.dtls.video && !this.pathLost) return;
+    if (this.episode.running || this.dtls.video || this.pathLost) this.chooseRebuild();
+  }
+
+  /** Also how the runtime re-seats a launch that never connected: a rebuild chosen for any
+   *  reason runs under the episode and `E` (§0). */
+  chooseRebuild(): void {
+    if (this.inactive) return;
     this.retired = true;
     this.stopRecoveryTimers();
     const attaching = this.pendingRebind;
-    const live = this.ws.readyState === WebSocket.OPEN;
-    if (!live) this.detachSocket(this.ws);
-    this.episode.rebuildChosen(this.pcVideo, live ? this.ws : null);
+    const live = this.ws?.readyState === WebSocket.OPEN ? this.ws : null;
+    if (live) this.ws = null;
+    else this.retireSocket();
+    this.episode.rebuildChosen(this.pcVideo, live);
     attaching?.("retry");
+  }
+
+  /** §0 "Retired": the current socket is replaced, or its handshake abandoned. Its handlers
+   *  stay, for a `taken_over` or `bye` on it. A handshake is aborted at once; an open socket is
+   *  closed by the relay when the next one registers, or with the episode. */
+  private retireSocket(): void {
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws || ws.readyState === WebSocket.CLOSED) return;
+    this.episode.retireSocket(ws, this.attachUnproven);
+    if (ws.readyState !== WebSocket.OPEN) ws.close();
+  }
+
+  /** C11b, C14, C14b–C14d, C15b: pending work ends here, an answer still being produced and a
+   *  handshake in use among it. An open socket stays, to say `bye` when the page leaves. */
+  private stopForGood(): void {
+    this.over = true;
+    this.stopRecoveryTimers();
+    if (this.ws?.readyState !== WebSocket.OPEN) this.retireSocket();
+    this.pendingRebind?.("terminal");
   }
 
   private stopRecoveryTimers(): void {
@@ -469,6 +522,10 @@ export class QuasarSession {
     if (this.rebuild) this.episode.handshakeStarted();
 
     ws.onopen = () => {
+      if (ws !== this.ws) {
+        ws.close(); // abandoned
+        return;
+      }
       if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer);
       this.handshakeTimer = null;
       // The launch screen's first step. A signal, not a status string: the
@@ -487,7 +544,7 @@ export class QuasarSession {
         this.established = true;
         this.episode.established();
         this.watchEpisode(0);
-        this.lossTimer = setTimeout(() => this.losePath(), REBUILD_BUDGET_MS);
+        this.lossTimer = setTimeout(() => void this.silent(), REBUILD_BUDGET_MS);
         this.recovery.startReplacement();
       }
       if (requestOfferOnOpen) {
@@ -516,7 +573,7 @@ export class QuasarSession {
     };
 
     ws.onclose = (e) => {
-      if (this.retired) {
+      if (ws !== this.ws) {
         this.episode.retiredSocketClosed(ws, e.code === WS_CLOSE_TAKEN_OVER);
         return;
       }
@@ -529,6 +586,10 @@ export class QuasarSession {
       if (e.code === WS_CLOSE_TAKEN_OVER) {
         this.recovery.superseded(TAKEN_OVER_MESSAGE);
         this.pendingRebind?.("terminal");
+        return;
+      }
+      if (this.ended) {
+        this.onHostGone?.();
         return;
       }
       // A rebind attempt that ended before it came up: the waiter owns the
@@ -562,7 +623,7 @@ export class QuasarSession {
     };
 
     ws.onerror = () => {
-      if (this.retired) return;
+      if (ws !== this.ws) return;
       // Fires alongside onclose for a failed connect; onclose carries the code,
       // so leave the verdict there rather than racing it with a terminal here.
       if (ws.readyState === WebSocket.CLOSED) return;
@@ -585,11 +646,13 @@ export class QuasarSession {
         return;
       }
 
-      if (this.retired) {
+      if (ws !== this.ws) {
         this.episode.retiredSocketFrame(ws, msg);
         return;
       }
       this.attachUnproven = false;
+      // After a failed recovery a takeover and the session's end are still news; nothing else is.
+      if (this.over && msg.type !== "bye" && msg.code !== "taken_over") return;
 
       const pc = (msg.pc ?? "video") as PcId;
       if (msg.type === "offer" && msg.sdp) {
@@ -598,14 +661,14 @@ export class QuasarSession {
         const sdp = msg.sdp;
         const epoch = ++this.offerEpoch[pc];
         const seq = msg.offer_seq;
-        this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch, ws, seq));
+        this.inOrder(pc, ws, () => this.answerOffer(pc, sdp, epoch, ws, seq));
       } else if (msg.type === "transport_failed") {
         this.transportFailed(pc);
       } else if (msg.type === "ice" && msg.candidate) {
         const candidate = msg.candidate;
         // Behind the offer it followed: applied before that offer, a candidate
         // lands on the transport the offer is about to replace and is lost.
-        this.inOrder(pc, async () => {
+        this.inOrder(pc, ws, async () => {
           try {
             await this.pcFor(pc).addIceCandidate(candidate);
           } catch {
@@ -647,11 +710,12 @@ export class QuasarSession {
    * Run `job` after everything already queued for `pc`. The host can send two
    * offers for one pc a few ms apart (#535: a new transport's offer, then a
    * re-offer); handled on independent chains their steps interleave on the peer
-   * connection. Semantics: signaling.md §Mid-session reconnection.
+   * connection. Semantics: signaling.md §Mid-session reconnection. What `ws` had queued ends
+   * with it (C6).
    */
-  private inOrder(pc: PcId, job: () => Promise<void>): void {
+  private inOrder(pc: PcId, ws: WebSocket, job: () => Promise<void>): void {
     this.inbound[pc] = this.inbound[pc].then(async () => {
-      if (this.closed || this.retired) return;
+      if (this.inactive || ws !== this.ws) return;
       await job();
     });
   }
@@ -665,23 +729,20 @@ export class QuasarSession {
     offerSeq: number | undefined,
   ): Promise<void> {
     // The answer to a superseded offer is never sent: the later offer is next in
-    // the queue and its answer is the one the host is waiting for.
-    const superseded = () => epoch !== this.offerEpoch[pc];
-    if (ws !== this.ws) return; // C6
+    // the queue and its answer is the one the host is waiting for. Nor is one whose socket
+    // was replaced or whose session is over (C2b, C6, C14).
+    const stale = () => epoch !== this.offerEpoch[pc] || ws !== this.ws || this.inactive;
     try {
       const target = this.pcFor(pc);
       await target.setRemoteDescription({ type: "offer", sdp });
-      if (superseded()) return;
+      if (stale()) return;
       // Claim the mic transceiver as sendonly BEFORE createAnswer: left at its
       // post-SRD default it answers `inactive` and the slot is gone.
       if (pc === "audio") this.claimMicTransceiver(target, sdp);
       const answer = await target.createAnswer();
-      if (superseded()) return;
+      if (stale()) return;
       await target.setLocalDescription(answer);
-      if (superseded()) return;
-      // C2, C2b: an answer belongs to the socket its offer came on. A replaced socket has
-      // already ended this exchange (C6).
-      if (this.closed || this.retired || ws !== this.ws) return;
+      if (stale()) return;
       this.restart[pc] = "idle";
       if (ws.readyState !== WebSocket.OPEN) return;
       this.wsSend({
@@ -697,7 +758,7 @@ export class QuasarSession {
         this.onStatus("answer sent — awaiting ICE");
       }
     } catch (e) {
-      if (!superseded() && ws === this.ws) this.restart[pc] = "idle"; // C2b
+      if (!stale()) this.restart[pc] = "idle"; // C2b
       console.error(`[quasar] ${pc} PC offer/answer failed:`, e);
       this.onStatus(`${pc} PC negotiation failed: ${e}`);
     }
@@ -790,6 +851,9 @@ export class QuasarSession {
   /** The host said `bye`: the session is ending, ask the control plane why (#753). */
   onHostBye: (() => void) | null = null;
 
+  /** The socket that carried the host's `bye` closed: the session is over. */
+  onHostGone: (() => void) | null = null;
+
   /** The host will send this page no media: its takeover was refused (amendment 42). */
   onTakeoverRefused: ((refusal: TakeoverRefusal) => void) | null = null;
 
@@ -799,6 +863,9 @@ export class QuasarSession {
     video: "idle",
     audio: "idle",
   };
+  /** The outstanding video request is from a replacement's ladder. That stays true until the
+   *  request ends (C4l, C5, C6), media or not, so that C15 never counts it. */
+  private replacementRequest = false;
   private restartLapseTimers: Record<PcId, ReturnType<typeof setTimeout> | null> = {
     video: null,
     audio: null,
@@ -815,16 +882,18 @@ export class QuasarSession {
   /** C3, C4: ask the host for an offer on `pc`, unless one is on its way or being answered;
    *  the attempt is spent either way. Repeats were the burst in #1774. */
   private requestRestart(pc: PcId): void {
-    if (this.closed || this.retired) return;
-    if (this.restart[pc] !== "idle" || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.inactive || this.restart[pc] !== "idle") return;
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
     this.wsSend({ type: "restart_ice", pc });
     this.restart[pc] = "requested";
+    if (pc === "video") this.replacementRequest = this.replacementPending;
     this.restartLapseTimers[pc] = setTimeout(() => this.endRestart(pc), RESTART_ICE_LAPSE_MS);
   }
 
   /** The runtime stops for good: the session ended at the host (C14b). */
   hostEnded(): void {
-    this.stopRecoveryTimers();
+    this.ended = true;
+    this.stopForGood();
     this.recovery.close();
   }
 
@@ -834,9 +903,8 @@ export class QuasarSession {
   }
 
   private wsSend(obj: { type: string } & Record<string, unknown>): void {
-    // C11: nothing for a retired connection. `bye` is for the session, not for one.
-    if (this.retired && obj.type !== "bye") return;
-    if (this.ws.readyState === WebSocket.OPEN) {
+    if (this.over && obj.type !== "bye") return;
+    if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(obj));
     }
   }
@@ -862,8 +930,7 @@ export class QuasarSession {
    * leaving the banner reporting an outage nobody is working on any more.
    */
   signalingUnrecoverable(message: string): void {
-    this.gaveUp = true;
-    this.stopRecoveryTimers();
+    this.stopForGood();
     this.recovery.terminal(message);
   }
 
@@ -876,6 +943,12 @@ export class QuasarSession {
    * browser's slower consent timer changes iceConnectionState. */
   recoverMediaPath(): void {
     this.mediaLost("Media stalled — refreshing the network path");
+  }
+
+  /** The video has stayed silent since {@link recoverMediaPath}. Replies on the input channel
+   *  can have ended that recovery (C13); once they stop too, it is a loss again. */
+  mediaStillStalled(): void {
+    if (performance.now() - this.lastReplyAt >= REPLY_SILENCE_MS) this.recoverMediaPath();
   }
 
   /** Telemetry-level recovery signal for outages shorter than the browser's
@@ -901,14 +974,12 @@ export class QuasarSession {
    * 4500). The caller owns the retry and its budget.
    */
   rebindSignaling(signalingUrl: string, token: string): Promise<RebindOutcome> {
-    if (this.closed || this.retired) return Promise.resolve("terminal");
+    if (this.inactive) return Promise.resolve("terminal");
     // Settle any attempt still outstanding rather than overwriting its
     // resolver: the orphan would never resolve, and its timeout would go on to
     // detach the socket this call is about to open.
     this.pendingRebind?.("retry");
-    // Detach before closing: the old socket's handlers must not report this
-    // deliberate close as another signalling loss.
-    this.detachSocket(this.ws);
+    this.retireSocket();
     return new Promise<RebindOutcome>((resolve) => {
       const timer = setTimeout(() => {
         // Neither open nor close arrived. Abandon this socket explicitly —
@@ -916,7 +987,7 @@ export class QuasarSession {
         // already retried.
         if (!this.pendingRebind) return;
         this.pendingRebind = null;
-        this.detachSocket(this.ws);
+        this.retireSocket();
         resolve("retry");
       }, REBIND_OPEN_TIMEOUT_MS);
       this.pendingRebind = (outcome) => {
@@ -928,20 +999,6 @@ export class QuasarSession {
     });
   }
 
-  /** Silence and close a socket we are replacing: its handlers must not report
-   *  a deliberate close as another signalling loss. */
-  private detachSocket(ws: WebSocket): void {
-    ws.onopen = null;
-    ws.onclose = null;
-    ws.onerror = null;
-    ws.onmessage = null;
-    try {
-      ws.close();
-    } catch {
-      /* already closing */
-    }
-  }
-
   /** Close the WS and both peer connections. Safe to call multiple times. */
   close(notifyPeer = true): void {
     if (this.closed) return;
@@ -951,8 +1008,9 @@ export class QuasarSession {
     this.recovery.close();
     if (notifyPeer) this.wsSend({ type: "bye" });
     this.pcAudio?.close();
-    if (this.retired) return; // the episode closes these (C7)
-    this.ws.close();
-    this.pcVideo.close();
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+    if (!this.retired) this.pcVideo.close(); // the episode closes a retired one (C7)
   }
 }
