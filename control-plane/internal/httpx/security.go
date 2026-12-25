@@ -5,7 +5,7 @@ import "net/http"
 // The directives the app's policy and the /play policy share; only script and worker differ.
 const (
 	cspHead = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-	cspTail = "; media-src 'self' blob:; connect-src "
+	cspTail = "; media-src 'self' blob:; connect-src ws: wss: "
 
 	// The two hashes pin web/index.html's anti-FOUC inline scripts and MUST be recomputed
 	// when either script's text changes, or the browser CSP-blocks it silently.
