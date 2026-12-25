@@ -3,6 +3,7 @@
 
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { AppHomeNext } from "./AppHomeNext";
@@ -71,9 +72,9 @@ function Probe() {
   );
 }
 
-function home(page: ReactNode = <AppHomeNext />) {
+function home(page: ReactNode = <AppHomeNext />, path = "/app") {
   return (
-    <MemoryRouter initialEntries={["/app"]}>
+    <MemoryRouter initialEntries={[path]}>
       <AuthContext.Provider value={auth}>
         <LibrarySearchContext.Provider value={{ query: "", setQuery: vi.fn() }}>
           <LibraryCatalogProvider>
@@ -164,23 +165,27 @@ describe("Home", () => {
     expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
   });
 
-  it("shows no hero, rail or shelf until the layout is known, and keeps it when Home is opened again (#1703)", async () => {
+  it("shows no hero, rail, shelf or library until the layout is known, and keeps it when Home is opened again (#1703)", async () => {
     mocked.getHighlights.mockResolvedValue({
       items: [{ app_id: "a1", reason: "recently_added", session_id: null, session_started_at: null, play_seconds: 0, last_played_at: null }],
     } as never);
     let answer!: (v: Awaited<ReturnType<typeof homeApi.getHomeLayout>>) => void;
     vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise((r) => (answer = r)));
     const { rerender } = renderHome();
-    await waitForGrid();
     await act(async () => {});
     const regions = () => Array.from(document.querySelectorAll("[class^='shelf-'] h2")).map((h) => h.textContent);
     expect(regions()).toEqual([]);
     expect(document.querySelector(".home-hero")).toBeNull();
+    // Drawn now, the library would be pushed down by what the layout puts above it (#1846).
+    expect(document.querySelector(".lib-tile")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Your library" })).toBeNull();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
 
     await act(async () =>
       answer({ source: "user", sections: [{ id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} }] }),
     );
     expect(regions()).toEqual(["Your picks"]);
+    await waitForGrid();
     expect(document.querySelector(".home-rail")).toBeNull();
 
     rerender(home(null));
@@ -190,11 +195,28 @@ describe("Home", () => {
     expect(homeApi.getHomeLayout).toHaveBeenCalledTimes(1);
   });
 
+  it("Library does not wait for the layout, and a failed library read shows at once (#1846)", async () => {
+    vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise(() => {}));
+    const { unmount } = render(home(undefined, "/app/library"));
+    await waitFor(() => expect(document.querySelectorAll(".lib-tile")).toHaveLength(3));
+    unmount();
+    mocked.listApps.mockRejectedValue(new ApiError(503, "unavailable", "restarting"));
+    renderHome();
+    expect(await screen.findByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
+  // A static render runs no effects, so it is the first paint: the read has not started.
+  it.each(["/app", "/app/library"])("%s says Loading, not empty, before the library read starts (#1845)", (path) => {
+    const html = renderToStaticMarkup(home(undefined, path));
+    expect(html).toContain("Loading…");
+    expect(html).not.toContain("Your library is empty");
+  });
+
   it("puts the hero where the layout puts Highlights, and never above it first (#1703)", async () => {
     let answer!: (v: homeApi.HomeLayout) => void;
     vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise((r) => (answer = r)));
     renderHome();
-    await waitForGrid();
+    await act(async () => {});
     expect(document.querySelector(".home-hero")).toBeNull();
     await act(async () =>
       answer({

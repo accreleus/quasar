@@ -112,8 +112,8 @@ func (s *Store) MintSignalingToken(ctx context.Context, sessionID string) (signa
 	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO session_tokens (session_id, token_hash, expires_at, kind)
 		SELECT id, $2, $3, 'signaling' FROM sessions
-		WHERE id = $1::uuid AND state IN ('assigned', 'starting', 'running')
-	`, sessionID, token.Hash, token.ExpiresAt)
+		WHERE id = $1::uuid AND state = ANY($4)
+	`, sessionID, token.Hash, token.ExpiresAt, tokenMintStates)
 	if err != nil {
 		return signalingToken{}, fmt.Errorf("insert signaling token: %w", err)
 	}
@@ -137,8 +137,8 @@ func (s *Store) MintTransportToken(ctx context.Context, sessionID string) (trans
 	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO session_tokens (session_id, token_hash, expires_at, kind)
 		SELECT id, $2, $3, 'transport' FROM sessions
-		WHERE id = $1::uuid AND state IN ('assigned', 'starting', 'running')
-	`, sessionID, token.Hash, token.ExpiresAt)
+		WHERE id = $1::uuid AND state = ANY($4)
+	`, sessionID, token.Hash, token.ExpiresAt, tokenMintStates)
 	if err != nil {
 		return transportGrant{}, fmt.Errorf("insert transport token: %w", err)
 	}

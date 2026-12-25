@@ -90,3 +90,47 @@ func TestSignalingTokenRefusedWhenNotReconnectable(t *testing.T) {
 		})
 	}
 }
+
+// TestReconnectableAgreesWithTheMints (#1848): `reconnectable` on a session read
+// predicts what each token route answers, in every state, agent connected or away.
+func TestReconnectableAgreesWithTheMints(t *testing.T) {
+	mintable := map[State]bool{StateAssigned: true, StateStarting: true, StateRunning: true}
+	for _, state := range []State{StatePending, StateAssigned, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
+		for _, agentHere := range []bool{true, false} {
+			name := string(state) + "/agent away"
+			if agentHere {
+				name = string(state) + "/agent connected"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newWTFixture(t, "webtransport")
+				f.coord.agents = fakeAgents(agentHere)
+				f.coord.setHostUp(context.Background(), f.hostID, agentHere)
+				sid := sessionForUser(t, f.store, currentSeed(t, f.pool), f.userID)
+				must(t, exec(t, f.pool, `UPDATE sessions SET state = $2, transport = 'webtransport', host_id = $3::uuid
+					WHERE id = $1::uuid`, sid, string(state), f.hostID))
+
+				resp := doJSON(t, http.MethodGet, f.srv.URL+"/v1/sessions/"+sid, f.userTok, nil)
+				defer resp.Body.Close()
+				var body struct {
+					Session struct {
+						Reconnectable reconnectableResp `json:"reconnectable"`
+					} `json:"session"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("read session: %d %v", resp.StatusCode, err)
+				}
+				want := mintable[state] && agentHere
+				for route, read := range map[string]bool{
+					"signaling-token": body.Session.Reconnectable.Signaling,
+					"transport-token": body.Session.Reconnectable.Transport,
+				} {
+					mint := doJSON(t, http.MethodPost, f.srv.URL+"/v1/sessions/"+sid+"/"+route, f.userTok, nil)
+					mint.Body.Close()
+					if minted := mint.StatusCode == http.StatusCreated; read != minted || minted != want {
+						t.Errorf("%s: the read says %v, the mint answers %d, want both %v", route, read, mint.StatusCode, want)
+					}
+				}
+			})
+		}
+	}
+}

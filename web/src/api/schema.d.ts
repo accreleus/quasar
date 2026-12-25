@@ -2652,6 +2652,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/users/{id}/performance-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete the user's recorded client-performance failures, on all devices (Amendment 119). */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Cleared; 0 when there was nothing to clear. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Failure rows deleted. */
+                            cleared: number;
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/users/{id}/entitlements": {
         parameters: {
             query?: never;
@@ -12794,7 +12840,7 @@ export interface components {
             fps: number;
             bitrate_kbps: number;
         };
-        /** @description UI-P4: a launch profile with its eligibility verdict and its per-rung verdicts. A launch profile is `eligible` if ANY rung is - which INVERTS the pre-UI-P4 semantics on purpose, so a 4K launch profile no longer vanishes for a client that cannot decode 4K; it is offered and resolves to its H.264 floor rung. Counterweight: a launch profile whose TOP rung is ineligible while a lower one is not is classified `risky`, NOT `eligible`, so it can never become recommended_id - without that rule the inverted semantics would silently recommend a "4K" profile that always streams 1080p. */
+        /** @description UI-P4: a launch profile with its eligibility verdict and its per-rung verdicts. A launch profile is `eligible` if ANY rung is - which INVERTS the pre-UI-P4 semantics on purpose, so a 4K launch profile no longer vanishes for a client that cannot decode 4K; it is offered and resolves to its H.264 floor rung. Counterweight: a launch profile whose TOP rung is ineligible while a lower one is not is classified `risky`, NOT `eligible`, so with a fresh probe it is not recommended over a fully eligible one - without that rule the inverted semantics would silently recommend a "4K" profile that always streams 1080p. Amendment 119: `historical_client_performance_failed` on a launch profile makes it `ineligible` at first. Once the failure is old enough to retry, the profile is `risky` with the same code, even when every rung is `eligible`. */
         LaunchProfileEvaluation: {
             id: string;
             display_name: string;

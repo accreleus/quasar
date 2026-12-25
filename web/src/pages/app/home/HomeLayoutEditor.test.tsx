@@ -15,14 +15,18 @@ beforeEach(() => {
   api.putHomeLayout.mockImplementation(async (_t, _s, sections) => ({ source: "user", sections }));
 });
 
-async function renderEditor() {
-  render(
+function mountEditor() {
+  return render(
     <AuthContext.Provider value={{ status: "authenticated", token: "tok" } as unknown as AuthContextValue}>
       <ToastProvider>
         <HomeLayoutEditor scope="/me/home" />
       </ToastProvider>
     </AuthContext.Provider>,
   );
+}
+
+async function renderEditor() {
+  mountEditor();
   return (await screen.findByLabelText("Highlights title")) as HTMLInputElement;
 }
 
@@ -68,11 +72,59 @@ describe("HomeLayoutEditor", () => {
       return { source: "user", sections };
     });
     await renderEditor();
-    expect(screen.getByText(/removed when you save: Weekend$/)).toBeInTheDocument();
+    expect(screen.getByText(/^Not supported here, removed when you save, and cannot be added back here: Weekend$/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Move Highlights up" }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
     expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[2], stored[0]]);
     expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+  });
+
+  it("keeps a known kind that carries params, clears them on save, and says so (#1851)", async () => {
+    const stored = [
+      { id: "fav", kind: "favourites", title: "My picks", enabled: false, params: { limit: 5 } },
+      { id: "hl", kind: "highlights", title: "Highlights", enabled: true, params: {} },
+    ];
+    api.getHomeLayout.mockResolvedValue({ source: "user", sections: stored });
+    // parseHomeLayout (control-plane/internal/crud/home_layout.go) refuses any params.
+    api.putHomeLayout.mockImplementation(async (_t, _s, sections) => {
+      const i = sections.findIndex((s) => Object.keys(s.params ?? {}).length > 0);
+      if (i >= 0) throw new Error(`sections[${i}].params: kind "${sections[i].kind}" takes no parameters`);
+      return { source: "user", sections };
+    });
+    await renderEditor();
+    expect(screen.getByLabelText("Favourites title")).toHaveValue("My picks");
+    expect(screen.getByText("Extra settings not supported here, and cleared when you save: My picks")).toBeInTheDocument();
+    expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Move Highlights up" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
+    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[1], { ...stored[0], params: {} }]);
+    expect(screen.queryByText(/cleared when you save/)).not.toBeInTheDocument();
+  });
+
+  it("can save away a layout whose sections are all unsupported (#1851)", async () => {
+    api.getHomeLayout.mockResolvedValue({
+      source: "user",
+      sections: [{ id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} }],
+    });
+    mountEditor();
+    expect(await screen.findByText(/^Not supported here, removed when you save, and cannot be added back here: Weekend$/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
+    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([]);
+    expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("announces the notice: its live region is there before the text (#1851)", async () => {
+    api.getHomeLayout.mockResolvedValue({
+      source: "user",
+      sections: [{ id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} }],
+    });
+    const { container } = mountEditor();
+    const region = container.querySelector("p.hint[aria-live='polite']");
+    expect(region).toBeEmptyDOMElement();
+    expect(await screen.findByText(/^Not supported here, removed when you save, and cannot be added back here: Weekend$/)).toBe(region);
   });
 });

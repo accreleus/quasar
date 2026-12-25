@@ -26,9 +26,7 @@ import { fetchHomeLayout } from "./home/homeLayout";
 
 export interface LibraryCatalogValue {
   apps: App[];
-  /** True only before the first load settles — a refresh never re-flashes it. */
-  loading: boolean;
-  /** The first load has finished, with data or an error; `loading` is false before it starts too. */
+  /** The first load has finished, with data or an error; false before it starts too. A refresh keeps it. */
   settled: boolean;
   error: string | null;
   /** The whole catalogue has loaded before, so beside `error` the apps are all there, only old. */
@@ -71,7 +69,6 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
   const value = useMemo<LibraryCatalogValue>(
     () => ({
       apps: res.data ?? [],
-      loading: res.loading,
       settled: res.status !== "idle" && res.status !== "loading",
       error: res.errorMessage,
       stale: res.errorMessage !== null && res.updatedAt !== null,
@@ -84,7 +81,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       playHistory,
       homeLayout,
     }),
-    [res.data, res.loading, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, playHistory, homeLayout],
+    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, playHistory, homeLayout],
   );
 
   return <LibraryCatalogCtx.Provider value={value}>{children}</LibraryCatalogCtx.Provider>;
