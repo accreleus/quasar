@@ -726,6 +726,17 @@ describe("a refused launch", () => {
     expect(await screen.findByText(/profile overrides are disabled for this launch/)).toBeTruthy();
     await waitFor(() => expect(playButton()).toBeEnabled());
   });
+
+  it("with no free slot, Play says it is waiting for one (#494)", async () => {
+    mocked.launchSession.mockRejectedValue(
+      new ApiError(503, "capacity_exhausted", "all capacity is in use; try again shortly", undefined, undefined, 5),
+    );
+    await ready();
+    const play = playButton(); // held: the sheet's own Play takes the same label
+    fireEvent.click(play);
+    await waitFor(() => expect(play).toHaveTextContent("Waiting for a slot…"));
+    expect(play).toBeDisabled();
+  });
 });
 
 describe("which columns a pinned app freezes", () => {

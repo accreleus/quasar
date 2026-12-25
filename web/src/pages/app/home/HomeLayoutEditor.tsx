@@ -30,8 +30,7 @@ const SOURCE_LINE: Record<HomeScope, Record<HomeLayout["source"], string>> = {
 
 const kindLabel = (kind: string) => HOME_KIND_LABEL[kind as HomeKind] ?? kind;
 // The server counts code points; `maxLength` counts UTF-16 units, so an emoji would cost two.
-const clampTitle = (t: string) => Array.from(t).slice(0, 64).join("");
-const titleOk = (t: string) => t.trim().length > 0;
+const titleOk = (t: string) => t.trim().length > 0 && Array.from(t).length <= 64;
 
 export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   const { token } = useAuth();
@@ -87,7 +86,7 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
                   value={s.title}
                   aria-invalid={!titleOk(s.title)}
                   disabled={busy}
-                  onChange={(e) => update(i, { title: clampTitle(e.target.value) })}
+                  onChange={(e) => update(i, { title: e.target.value })}
                 />
                 <span className="ctl">
                   <button

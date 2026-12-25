@@ -35,7 +35,7 @@ export interface LibraryCatalogValue {
   setApps: (updater: (apps: App[]) => App[]) => void;
   /** Null while it loads or after it failed (an older control plane has no such route). */
   playHistory: PlayHistoryItem[] | null;
-  /** Null until the server has answered; a failed read is the built-in layout. */
+  /** Null until the server has answered; a failed first read is the built-in layout. */
   homeLayout: HomeLayout | null;
 }
 
@@ -62,7 +62,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
 
   const layout = useResource<HomeLayout>({
     label: "home layout",
-    fetch: ({ token, signal }) => fetchHomeLayout(token, signal),
+    fetch: ({ token, signal, current }) => fetchHomeLayout(token, signal, current),
   });
   const homeLayout = layout.data ?? null;
 
@@ -75,12 +75,13 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       reload: () => {
         void res.refresh();
         void history.refresh();
+        void layout.refresh();
       },
       setApps: res.setData,
       playHistory,
       homeLayout,
     }),
-    [res.data, res.loading, res.status, res.errorMessage, res.refresh, res.setData, history.refresh, playHistory, homeLayout],
+    [res.data, res.loading, res.status, res.errorMessage, res.refresh, res.setData, history.refresh, layout.refresh, playHistory, homeLayout],
   );
 
   return <LibraryCatalogCtx.Provider value={value}>{children}</LibraryCatalogCtx.Provider>;

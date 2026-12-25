@@ -268,7 +268,7 @@ export function IconHeart({ filled, ...props }: IconProps & { filled?: boolean }
   );
 }
 
-/** The launch card's "Adjust" affordance — three sliders, ported verbatim
+/** The game page's "Change" affordance — three sliders, ported verbatim
  * from design_mockups/library-expanded-hero.html's `.lc-edit svg`. */
 export function IconSliders(props: IconProps) {
   return (

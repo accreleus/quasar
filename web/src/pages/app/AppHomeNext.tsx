@@ -390,7 +390,8 @@ export function AppHomeNext() {
   };
 
   const firstHighlights = sections.find((s) => s.kind === "highlights");
-  const hero = showHero && (
+  // Held until the layout is known: it says where the hero goes.
+  const hero = showHero && homeLayout && (
     <Hero key="hero" hasRail={showRail && Boolean(firstHighlights)}>
       {showRail && firstHighlights && (
         <FeaturedRail

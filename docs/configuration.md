@@ -756,7 +756,7 @@ each GPU's codecs beside its slots. `hosts.codecs` NULL ⇒ the control plane as
 `h264` only, so old agents keep working.
 
 **Overrides / escape hatches.** `stream.codec` on the launch request (the launch
-panel's Adjust, or an admin/diagnostic caller; wire vocabulary, validated) forces the
+panel's Change, or an admin/diagnostic caller; wire vocabulary, validated) forces the
 codec authoritatively and is never downgraded: no rung with that codec ⇒ `400
 validation_failed`; a GPU that can encode it exists but none is free ⇒ `503
 capacity_exhausted` (retryable; the web client waits); no online GPU can encode it ⇒

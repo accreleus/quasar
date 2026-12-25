@@ -164,7 +164,7 @@ describe("Home", () => {
     expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
   });
 
-  it("shows no rail or shelf until the layout is known, and keeps it when Home is opened again (#1703)", async () => {
+  it("shows no hero, rail or shelf until the layout is known, and keeps it when Home is opened again (#1703)", async () => {
     mocked.getHighlights.mockResolvedValue({
       items: [{ app_id: "a1", reason: "recently_added", session_id: null, session_started_at: null, play_seconds: 0, last_played_at: null }],
     } as never);
@@ -175,7 +175,7 @@ describe("Home", () => {
     await act(async () => {});
     const regions = () => Array.from(document.querySelectorAll("[class^='shelf-'] h2")).map((h) => h.textContent);
     expect(regions()).toEqual([]);
-    expect(document.querySelector(".home-rail")).toBeNull();
+    expect(document.querySelector(".home-hero")).toBeNull();
 
     await act(async () =>
       answer({ source: "user", sections: [{ id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} }] }),
@@ -188,6 +188,52 @@ describe("Home", () => {
     rerender(home());
     expect(regions()).toEqual(["Your picks"]);
     expect(homeApi.getHomeLayout).toHaveBeenCalledTimes(1);
+  });
+
+  it("puts the hero where the layout puts Highlights, and never above it first (#1703)", async () => {
+    let answer!: (v: homeApi.HomeLayout) => void;
+    vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise((r) => (answer = r)));
+    renderHome();
+    await waitForGrid();
+    expect(document.querySelector(".home-hero")).toBeNull();
+    await act(async () =>
+      answer({
+        source: "user",
+        sections: [
+          { id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} },
+          { id: "hl", kind: "highlights", title: "Highlights", enabled: true, params: {} },
+        ],
+      }),
+    );
+    const hero = document.querySelector(".home-hero") as HTMLElement;
+    const shelf = screen.getByRole("region", { name: "Your picks" });
+    expect(shelf.compareDocumentPosition(hero) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("Try again re-reads the layout with the library, and a failed refocus read keeps it (#1703)", async () => {
+    const layout = vi.mocked(homeApi).getHomeLayout;
+    const down = new ApiError(503, "unavailable", "restarting");
+    mocked.listApps.mockRejectedValueOnce(down);
+    layout.mockRejectedValueOnce(down);
+    renderHome();
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    layout.mockResolvedValue({
+      source: "user",
+      sections: [{ id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} }],
+    });
+    fireEvent.click(retry);
+    await waitForGrid();
+    expect(await screen.findByRole("region", { name: "Your picks" })).toBeTruthy();
+
+    layout.mockRejectedValue(down);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    hidden.mockReturnValue(false);
+    await act(async () => void fireEvent(document, new Event("visibilitychange")));
+    hidden.mockRestore();
+    expect(layout).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("region", { name: "Your picks" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Jump back in" })).toBeNull();
   });
 
   it("leaves Ctrl/Cmd/Alt+F and a held F to the browser", async () => {

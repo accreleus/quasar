@@ -29,10 +29,15 @@ async function renderEditor() {
 describe("HomeLayoutEditor", () => {
   it("allows 64 characters as the server counts them, an emoji being one", async () => {
     const title = await renderEditor();
-    fireEvent.change(title, { target: { value: "🎮".repeat(65) } });
-    expect(title.value).toBe("🎮".repeat(64));
+    const save = screen.getByRole("button", { name: "Save" });
     expect(title.maxLength).toBe(-1); // it counts UTF-16 units, and a change event skips it
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.change(title, { target: { value: "🎮".repeat(65) } });
+    expect(title.value).toBe("🎮".repeat(65)); // never cut under the caret
+    expect(title).toHaveAttribute("aria-invalid", "true");
+    expect(save).toBeDisabled();
+    fireEvent.change(title, { target: { value: "🎮".repeat(64) } });
+    expect(title).toHaveAttribute("aria-invalid", "false");
+    fireEvent.click(save);
     await waitFor(() => expect(api.putHomeLayout).toHaveBeenCalled());
     expect(api.putHomeLayout.mock.calls[0][2][0].title).toBe("🎮".repeat(64));
   });
