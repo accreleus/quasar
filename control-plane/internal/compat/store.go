@@ -498,7 +498,7 @@ func (s *Store) Assign(ctx context.Context, sessionID, hostID string) ([]Entry, 
 		return nil, nil, &ToolMissingError{Tag: tag}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE sessions SET compat_tool_names = $2::text[], compat_mapping_revision = $3
-		WHERE id = $1::uuid AND adopt_session_id IS NULL`, sessionID, mount, revision); err != nil {
+		WHERE id = $1::uuid`, sessionID, mount, revision); err != nil {
 		return nil, nil, fmt.Errorf("record mounted compat tools: %w", err)
 	}
 	return out, mount, tx.Commit(ctx)
