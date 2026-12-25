@@ -41,14 +41,22 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   const [draft, setDraft] = useState<HomeSection[] | null>(null);
   const stored = layout.data?.sections ?? [];
   const sections = draft ?? stored.filter((s) => isKnown(s.kind));
-  // A read serves a kind the server no longer knows, a write refuses the whole layout for it.
+  // A read serves what a newer server stored; a write refuses the whole layout for an unknown kind or any params.
   const unsupported = stored.filter((s) => !isKnown(s.kind));
+  const withParams = sections.filter((s) => Object.keys(s.params).length > 0);
+  const titles = (list: HomeSection[]) => list.map((s) => s.title).join(", ");
+  const notice = [
+    unsupported.length > 0 && `Not supported here, removed when you save, and cannot be added back here: ${titles(unsupported)}`,
+    withParams.length > 0 && `Extra settings not supported here, and cleared when you save: ${titles(withParams)}`,
+  ]
+    .filter(Boolean)
+    .join(". ");
 
   const applied = (next: HomeLayout) => {
     layout.setData(() => next);
     setDraft(null);
   };
-  const save = useAdminAction(() => putHomeLayout(token ?? "", scope, sections), {
+  const save = useAdminAction(() => putHomeLayout(token ?? "", scope, sections.map((s) => ({ ...s, params: {} }))), {
     success: "Home layout saved",
     failure: "Could not save the Home layout",
     onSuccess: applied,
@@ -68,77 +76,72 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   return (
     <div>
       <ResourceStates loading={layout.loading} error={layout.errorMessage} />
-      {layout.data && (
-        <>
-          {sections.map((s, i) => {
-            const name = HOME_KIND_LABEL[s.kind as HomeKind];
-            return (
-              <div className="rung" key={s.id}>
-                <span className="rank" aria-hidden="true">{i + 1}</span>
-                <Switch
-                  checked={s.enabled}
-                  aria-label={`Show ${name}`}
-                  disabled={busy}
-                  onChange={(enabled) => update(i, { enabled })}
-                />
-                <span className="nm home-kind">{name}</span>
-                <input
-                  className="input grow"
-                  aria-label={`${name} title`}
-                  value={s.title}
-                  aria-invalid={!titleOk(s.title)}
-                  disabled={busy}
-                  onChange={(e) => update(i, { title: e.target.value })}
-                />
-                <span className="ctl">
-                  <button
-                    type="button"
-                    title="Move up"
-                    aria-label={`Move ${name} up`}
-                    disabled={busy || i === 0}
-                    onClick={() => setDraft(moveItem(sections, i, i - 1))}
-                  >
-                    <IconArrowUp />
-                  </button>
-                  <button
-                    type="button"
-                    title="Move down"
-                    aria-label={`Move ${name} down`}
-                    disabled={busy || i === sections.length - 1}
-                    onClick={() => setDraft(moveItem(sections, i, i + 1))}
-                  >
-                    <IconArrowDown />
-                  </button>
-                </span>
-              </div>
-            );
-          })}
-          {unsupported.length > 0 && (
-            <p className="hint m0 mt3">
-              Not supported here, and removed when you save: {unsupported.map((s) => s.title).join(", ")}
-            </p>
-          )}
-          <div className="row between wrap gap3 mt3">
-            <p className="hint m0" role="status">
-              {source && SOURCE_LINE[scope][source]}
-            </p>
-            <div className="row gap2">
-              {own && (
-                <Button variant="ghost" size="sm" disabled={busy} onClick={() => void clear.run()}>
-                  {scope === "/me/home" ? "Use the default" : "Use the standard layout"}
-                </Button>
-              )}
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={busy || draft === null || !sections.every((s) => titleOk(s.title))}
-                onClick={() => void save.run()}
+      {sections.map((s, i) => {
+        const name = HOME_KIND_LABEL[s.kind as HomeKind];
+        return (
+          <div className="rung" key={s.id}>
+            <span className="rank" aria-hidden="true">{i + 1}</span>
+            <Switch
+              checked={s.enabled}
+              aria-label={`Show ${name}`}
+              disabled={busy}
+              onChange={(enabled) => update(i, { enabled })}
+            />
+            <span className="nm home-kind">{name}</span>
+            <input
+              className="input grow"
+              aria-label={`${name} title`}
+              value={s.title}
+              aria-invalid={!titleOk(s.title)}
+              disabled={busy}
+              onChange={(e) => update(i, { title: e.target.value })}
+            />
+            <span className="ctl">
+              <button
+                type="button"
+                title="Move up"
+                aria-label={`Move ${name} up`}
+                disabled={busy || i === 0}
+                onClick={() => setDraft(moveItem(sections, i, i - 1))}
               >
-                Save
-              </Button>
-            </div>
+                <IconArrowUp />
+              </button>
+              <button
+                type="button"
+                title="Move down"
+                aria-label={`Move ${name} down`}
+                disabled={busy || i === sections.length - 1}
+                onClick={() => setDraft(moveItem(sections, i, i + 1))}
+              >
+                <IconArrowDown />
+              </button>
+            </span>
           </div>
-        </>
+        );
+      })}
+      {/* Mounted before it has text: a live region that arrives filled is not announced. */}
+      <p className="hint m0 mt3" aria-live="polite">{notice}</p>
+      {layout.data && (
+        <div className="row between wrap gap3 mt3">
+          <p className="hint m0" role="status">
+            {source && SOURCE_LINE[scope][source]}
+          </p>
+          <div className="row gap2">
+            {own && (
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => void clear.run()}>
+                {scope === "/me/home" ? "Use the default" : "Use the standard layout"}
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busy || (draft === null && unsupported.length === 0) || !sections.every((s) => titleOk(s.title))}
+              onClick={() => void save.run()}
+            >
+              Save
+            </Button>
+          </div>
+        </div>
       )}
     </div>
   );

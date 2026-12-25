@@ -168,6 +168,7 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 		mux.Handle("GET /v1/admin/sessions/{id}/captures/{capture_id}", admin(http.HandlerFunc(h.handleReadCapture)))
 		mux.Handle("GET /v1/admin/profile-policy", admin(http.HandlerFunc(h.handleGetProfilePolicy)))
 		mux.Handle("PATCH /v1/admin/profile-policy", admin(http.HandlerFunc(h.handlePatchProfilePolicy)))
+		mux.Handle("DELETE /v1/admin/users/{id}/performance-history", admin(http.HandlerFunc(h.handleAdminClearPerformanceHistory)))
 		// Stream profiles are the encode RUNGS. DELETE is 409 while any launch
 		// profile lists the rung, server-enforced and never UI-gated.
 		mux.Handle("GET /v1/admin/stream-profiles", admin(http.HandlerFunc(h.handleAdminListStreamProfiles)))
