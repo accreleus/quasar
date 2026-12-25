@@ -371,14 +371,13 @@ impl IceFailureState {
         }
     }
 
-    /// H8: the transport is retired, or its successor starts. The unread failure edge is
-    /// left for the runner's next poll, as before amendment 111.
+    /// H8: the transport is retired, or its successor starts, and nothing of it is left. An
+    /// unread failure edge must never reach the successor, where it would start a deadline
+    /// from a failure that was not its own (#1803): the runner reads a transport's last
+    /// reading before it retires it (`SessionTransports::retire_video`).
     fn retire(&mut self) {
         self.unbind();
-        *self = Self {
-            pending_log: self.pending_log,
-            ..Self::default()
-        };
+        *self = Self::default();
     }
 
     /// H10: the binding goes and the previous viewer's failure with it, and `told`, whose
@@ -1431,6 +1430,36 @@ mod tests {
         own.set_audio_transport(Some(3));
         assert!(own.audio_ice.bind.is_none());
         assert!(!own.audio_ice.dtls);
+    }
+
+    /// #1803, amendment 111 H8: a failure edge nobody read before its transport was retired
+    /// goes with it.
+    #[test]
+    fn h8_an_unread_failure_edge_goes_with_its_retired_transport() {
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        assert!(own.record_ice_failed(PcId::Video, 1, t0));
+
+        own.retire_video_transport(1);
+        own.set_video_transport(2);
+        own.new_transport();
+        assert!(own.webrtc_applied(2, 0));
+        let out = own.observe_video_poll(
+            2,
+            &video_reading(WebRTCICEConnectionState::Connected, true, None),
+            t0 + Duration::from_secs(1),
+        );
+
+        assert!(
+            !out.log_ice_failed,
+            "the successor logged its predecessor's failure"
+        );
+        assert_eq!(
+            own.deadline, None,
+            "the successor's deadline started from a failure that was not its own"
+        );
     }
 
     /// Amendment 111 H9: a WebTransport client taking the media unbinds every WebRTC

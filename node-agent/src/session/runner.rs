@@ -2398,6 +2398,19 @@ impl SessionTransports {
         }
     }
 
+    /// Retire the current video transport, its last reading first and under one lock: an ICE
+    /// failure since the last tick counts against the transport it happened on, and never
+    /// reaches its successor (#1803, `protocol/signaling-transport-failed.md` H8, D2).
+    fn retire_video(&mut self) {
+        let now = Instant::now();
+        // Before the lock: the lock order is `webrtcbin` → `Ownership` (`Self::readings`).
+        let reading = self.video_reading(now);
+        let ownership = self.ownership.clone();
+        let mut own = ownership.lock();
+        self.note_video(&mut own, &reading, now);
+        own.retire_video_transport(self.video.id);
+    }
+
     /// The runner's failure note, now.
     #[cfg(test)]
     pub(crate) fn note_failures(&mut self) {
@@ -2522,7 +2535,7 @@ impl SessionTransports {
         if let Some(tap) = &self.webtransport {
             tap.media().webrtc_retired(self.video.id);
         }
-        self.ownership.lock().retire_video_transport(self.video.id);
+        self.retire_video();
         self.slot.restream(&mut self.video, to)?;
         self.ownership.lock().set_video_transport(self.video.id);
         self.unanswered[i] = true;
@@ -2659,19 +2672,12 @@ impl SessionTransports {
                     "{pc} PC: the answer is from a peer this transport has not negotiated \
                      with — replacing the transport"
                 );
-                // Its last reading first, so a failure since the last tick is not lost with it.
-                match pc {
-                    PcId::Video => {
-                        let now = Instant::now();
-                        let reading = self.video_reading(now);
-                        let ownership = self.ownership.clone();
-                        self.note_video(&mut ownership.lock(), &reading, now);
-                    }
-                    PcId::Audio => {
-                        let (ice, routed) = self.audio_reading();
-                        let ownership = self.ownership.clone();
-                        self.note_audio(&mut ownership.lock(), ice, routed);
-                    }
+                // Its last reading first, so a failure since the last tick is not lost with it
+                // (video: `retire_video`).
+                if pc == PcId::Audio {
+                    let (ice, routed) = self.audio_reading();
+                    let ownership = self.ownership.clone();
+                    self.note_audio(&mut ownership.lock(), ice, routed);
                 }
                 if let Some(gone) = self.negotiation[i].replaced() {
                     let displaced = &mut self.displaced[i];
@@ -2682,7 +2688,7 @@ impl SessionTransports {
                 }
                 match pc {
                     PcId::Video => {
-                        self.ownership.lock().retire_video_transport(self.video.id);
+                        self.retire_video();
                         self.slot.replace_video(&mut self.video)?;
                         self.ownership.lock().set_video_transport(self.video.id);
                     }

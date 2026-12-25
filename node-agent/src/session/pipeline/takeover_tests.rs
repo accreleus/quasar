@@ -4238,6 +4238,45 @@ fn a_failure_is_read_from_the_transport_a_takeover_retires() {
     );
 }
 
+/// #1803: a restream retires the video transport as a takeover does. A failure since the
+/// runner's last read starts the held deadline at its own instant, against the transport it
+/// happened on.
+#[test]
+fn a_failure_is_read_from_the_transport_a_restream_retires() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("restream-failed");
+    let _peer = first_attach(&mut host);
+    let old = host.transports.video.id;
+    // The edge as the ICE notify handler records it; the consent lapse itself takes 30 s.
+    let failed_at = Instant::now();
+    assert!(
+        host.transports
+            .ownership
+            .lock()
+            .record_ice_failed(PcId::Video, old, failed_at),
+        "the streaming peer does not own its transport"
+    );
+    assert_eq!(
+        host.transports.failure_since(),
+        None,
+        "nothing has read it yet"
+    );
+
+    host.transports
+        .restream(&host.cfg.stream)
+        .expect("restream the video transport");
+
+    assert_ne!(host.transports.video.id, old, "no new transport");
+    assert_eq!(
+        host.transports.failure_since(),
+        Some(failed_at),
+        "the retired transport's failure was lost with it"
+    );
+}
+
 /// #1781 Must 2: the video m-line is read from the description webrtcbin holds. A duplicate
 /// answer keeping video never reaches webrtcbin (the transport is `stable`), so a peer that
 /// refused video, connected over the bundled data channel, still holds the deadline.
