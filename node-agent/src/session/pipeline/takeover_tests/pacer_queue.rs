@@ -1227,19 +1227,21 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         )
     });
     // #1756: the overshoot-10 stream with 20 % FEC, about 1.32x the setpoint. Under
-    // `max-queue-ms=30`: the default's 10 ms leak would empty a standing queue, by bursts.
-    arms.push(Arm {
-        fec_pct: 20,
-        pacer: Some("max-queue-ms=30"),
-        // 20 packets on a 1.5x tick, as overshoot-15's 17 on a 1.25x one: two or three ticks.
-        span_ms: PACED.start..2.5 * TICK_MS,
-        ..Arm::paced(
-            "fec-20-overshoot-10".into(),
-            KBPS,
-            true,
-            steady(KBPS * 110 / 100, 60, 300),
-        )
-    });
+    // `max-queue-ms=30` a pacer that does not cover the FEC keeps a standing queue. Under the
+    // shipped 10 ms it leaks that queue away in bursts instead, so that arm shows the shipped
+    // pacer still paces with FEC on, and passes with or without the FEC share.
+    for (name, pacer) in [
+        ("fec-20-overshoot-10", Some("max-queue-ms=30")),
+        ("fec-20-overshoot-10-default", None),
+    ] {
+        arms.push(Arm {
+            fec_pct: 20,
+            pacer,
+            // 20 packets on a 1.5x tick, as overshoot-15's 17 on a 1.25x one: two or three ticks.
+            span_ms: PACED.start..2.5 * TICK_MS,
+            ..Arm::paced(name.into(), KBPS, true, steady(KBPS * 110 / 100, 60, 300))
+        });
+    }
     // #1755, under 2% loss: a retransmission for about one packet in fifty. Behind a 6x
     // keyframe every 30 frames (what a PLI brings), and behind the standing queue left when
     // loss cuts the estimate below what the encoder still sends.
