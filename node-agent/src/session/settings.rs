@@ -1375,8 +1375,6 @@ mod tests {
         );
     }
 
-    // VK-05: "vulkan" resolves to EncoderChoice::Vulkan via the same config_update/
-    // RuntimeSettings overlay path as "va"/"nvenc" above.
     fn fallback_gpu(vendor: &str, vulkan_encode_excluded: bool) -> crate::messages::GpuCapacity {
         crate::messages::GpuCapacity {
             index: 0,
@@ -1442,6 +1440,8 @@ mod tests {
         assert_eq!(pick(Vulkan, "software", false, true), None);
     }
 
+    // VK-05: "vulkan" resolves to EncoderChoice::Vulkan via the same config_update/
+    // RuntimeSettings overlay path as "va"/"nvenc" above.
     #[test]
     fn apply_overlay_encoder_vulkan() {
         let mut s = RuntimeSettings::baseline_with(&|_| None);
