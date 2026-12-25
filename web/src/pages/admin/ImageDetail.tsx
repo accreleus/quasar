@@ -354,7 +354,7 @@ export function ImageDetail() {
               <div className="card">
                 <div className="panel-head">
                   <span className="panel-title">Used by</span>
-                  <div className="acts hint">{usedByPresets.length} presets · {appsLoaded ? usedByApps.length : "…"} apps</div>
+                  <div className="acts hint">{usedByPresets.length} presets · {appsLoaded ? usedByApps.length : appsResource.errorMessage ? "—" : "…"} apps</div>
                 </div>
                 {usedByPresets.length || usedByApps.length || !appsLoaded ? (
                   <div className="card-pad img-used-by">

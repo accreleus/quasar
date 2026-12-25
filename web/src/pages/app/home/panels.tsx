@@ -75,23 +75,31 @@ export function HomeState({ tone, title, body, action }: HomeStateProps) {
   );
 }
 
-/** A failed catalogue read. `partial`: some of the catalogue is on screen anyway. */
+/** A failed catalogue read. `stale`: an earlier full load is on screen; `partial`: the first pages of this one are. */
 export function LibraryLoadError({
   error,
+  stale,
   partial,
   onRetry,
 }: {
   error: string;
+  stale: boolean;
   partial: boolean;
   onRetry: () => void;
 }) {
   return (
     <HomeState
       tone="error"
-      title={partial ? "Some of your library didn't load" : "Your library didn't load"}
+      title={
+        stale
+          ? "Couldn't refresh your library"
+          : partial
+            ? "Some of your library didn't load"
+            : "Your library didn't load"
+      }
       body={
         <>
-          The server didn't return {partial ? "all of your catalogue" : "your catalogue"}. It
+          The server didn't return {partial && !stale ? "all of your catalogue" : "your catalogue"}. It
           reported: “{error}”.
         </>
       }
@@ -138,6 +146,7 @@ export interface LibraryStatesProps {
   loading: boolean;
   /** The catalogue fetch's own words, or null. */
   error: string | null;
+  stale: boolean;
   /** Whether the catalogue holds anything at all, and how much of it survived
    *  the filter — three different sentences. */
   total: number;
@@ -161,6 +170,7 @@ export interface LibraryStatesProps {
 export function LibraryStates({
   loading,
   error,
+  stale,
   total,
   matched,
   search,
@@ -171,7 +181,7 @@ export function LibraryStates({
   onClearFilter,
 }: LibraryStatesProps) {
   if (loading) return <p className="muted home-loading">Loading…</p>;
-  if (error) return <LibraryLoadError error={error} partial={total > 0} onRetry={onRetry} />;
+  if (error) return <LibraryLoadError error={error} stale={stale} partial={total > 0} onRetry={onRetry} />;
   if (total === 0) {
     // Role-varied: an admin can add apps, a user can only ask. The /admin link
     // is UX only — the admin API enforces role regardless (CLAUDE.md #6).

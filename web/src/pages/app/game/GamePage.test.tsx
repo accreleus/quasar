@@ -734,6 +734,19 @@ describe("a partly loaded catalogue", () => {
     expect(screen.queryByText("This game is not in your library")).toBeNull();
   });
 
+  it("says the refresh failed when the whole library had loaded before", async () => {
+    renderAt("/app/game/nope");
+    await screen.findByText("This game is not in your library");
+    mocked.listApps.mockRejectedValue(new ApiError(500, "internal", "db down"));
+    const hidden = vi.spyOn(document, "hidden", "get");
+    for (const h of [true, false]) {
+      hidden.mockReturnValue(h);
+      await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    }
+    hidden.mockRestore();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't refresh your library");
+  });
+
   it("opens a game that did load", async () => {
     partial();
     renderAt("/app/game/a1");

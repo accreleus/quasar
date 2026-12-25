@@ -226,6 +226,7 @@ describe("ImageDetail", () => {
     renderDetail();
 
     expect(await screen.findByText("Couldn't load apps")).toBeInTheDocument();
+    expect(screen.getByText("0 presets · — apps")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("apps down");
     expect(screen.queryByText(/Nothing points at this image/)).not.toBeInTheDocument();
   });

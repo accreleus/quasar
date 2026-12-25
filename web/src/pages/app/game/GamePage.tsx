@@ -30,14 +30,14 @@ import { useGamePage } from "./useGamePage";
 
 export function GamePageRoute() {
   const { id = "" } = useParams();
-  const { apps, settled, error, reload } = useLibraryCatalog();
+  const { apps, settled, error, stale, reload } = useLibraryCatalog();
   const app = apps.find((a) => a.id === id);
   if (app) return <LaunchFirst key={app.id} app={app} />;
   return (
     <div className="home gp">
       <div className="gp-missing" aria-busy={!settled || undefined}>
         {error ? (
-          <LibraryLoadError error={error} partial={apps.length > 0} onRetry={reload} />
+          <LibraryLoadError error={error} stale={stale} partial={apps.length > 0} onRetry={reload} />
         ) : !settled ? (
           <p className="muted">Loading…</p>
         ) : (

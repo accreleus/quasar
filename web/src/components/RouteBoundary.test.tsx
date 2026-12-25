@@ -25,6 +25,8 @@ describe("RouteBoundary", () => {
     );
     expect(screen.getByRole("alert")).toHaveTextContent("This view could not be rendered");
     expect(screen.getByText("chunk exploded")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry the view, or reload if an updated application chunk failed to download.");
+    expect(screen.getByRole("button", { name: "Reload application" })).toBeInTheDocument();
     fail = false;
     rerender(<RouteErrorBoundary><Broken fail={fail} /></RouteErrorBoundary>);
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -41,6 +43,8 @@ describe("RouteBoundary", () => {
       <RouteErrorBoundary><Suspense fallback={<RouteSkeleton />}><Page /></Suspense></RouteErrorBoundary>,
     );
     expect(await screen.findByText("chunk 404")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("This page failed to download. Trying again reloads the application.");
+    expect(screen.queryByRole("button", { name: "Reload application" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(reload).toHaveBeenCalledTimes(1);
     error.mockRestore();
