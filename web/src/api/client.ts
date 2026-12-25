@@ -108,7 +108,7 @@ async function parseError(res: Response): Promise<ApiError> {
  */
 export async function apiFetch<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const { signal, timeoutMs } = opts;
-  if (timeoutMs === undefined) return request<T>(path, opts);
+  if (timeoutMs === undefined || timeoutMs > 0) return request<T>(path, opts);
 
   const controller = new AbortController();
   const onCallerAbort = () => controller.abort(signal?.reason);
