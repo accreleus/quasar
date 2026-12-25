@@ -375,9 +375,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		// closeAfterPeer, whose FIN makes some proxies end the tunnel before the client's answer.
 		conn.SetPongHandler(nil) // the one above would extend the bound
 		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
-		for err = nil; err == nil; {
-			_, _, err = conn.NextReader()
-		}
+		_, _, _ = conn.NextReader()
 		return
 	}
 	if err != nil {
