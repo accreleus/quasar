@@ -44,7 +44,7 @@ func TestLibraryDriveSupportNeedsBothCapabilities(t *testing.T) {
 }
 
 type orderedSender interface {
-	SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (AckResult, bool, error)
+	SendWithAckOrdered(ctx context.Context, id string, build func() (any, func(), error)) (AckResult, bool, error)
 }
 
 func orderedEpoch(t *testing.T) (orderedSender, *conn) {
@@ -71,18 +71,18 @@ func TestOrderedSendEnqueuesInBuildOrder(t *testing.T) {
 	entered, release, secondBuilt := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _, _ = epoch.SendWithAckOrdered(noWait, "first", func() (any, error) {
+		_, _, _ = epoch.SendWithAckOrdered(noWait, "first", func() (any, func(), error) {
 			close(entered)
 			<-release
-			return map[string]string{"id": "first"}, nil
+			return map[string]string{"id": "first"}, nil, nil
 		})
 		done <- struct{}{}
 	}()
 	<-entered
 	go func() {
-		_, _, _ = epoch.SendWithAckOrdered(noWait, "second", func() (any, error) {
+		_, _, _ = epoch.SendWithAckOrdered(noWait, "second", func() (any, func(), error) {
 			close(secondBuilt)
-			return map[string]string{"id": "second"}, nil
+			return map[string]string{"id": "second"}, nil, nil
 		})
 		done <- struct{}{}
 	}()
@@ -101,12 +101,39 @@ func TestOrderedSendEnqueuesInBuildOrder(t *testing.T) {
 	// An unacknowledged command does not hold the order.
 	waiting, stop := context.WithCancel(context.Background())
 	defer stop()
+	slowReleased := make(chan struct{})
 	go func() {
-		_, _, _ = epoch.SendWithAckOrdered(waiting, "slow", func() (any, error) { return map[string]string{"id": "slow"}, nil })
+		_, _, _ = epoch.SendWithAckOrdered(waiting, "slow", func() (any, func(), error) {
+			return map[string]string{"id": "slow"}, func() { close(slowReleased) }, nil
+		})
 	}()
 	waitFor(t, "the slow command's frame", func() bool { return len(c.out) == 1 })
-	if _, queued, _ := epoch.SendWithAckOrdered(noWait, "next", func() (any, error) { return map[string]string{"id": "next"}, nil }); !queued || len(c.out) != 2 {
+	if _, queued, _ := epoch.SendWithAckOrdered(noWait, "next", func() (any, func(), error) { return map[string]string{"id": "next"}, nil, nil }); !queued || len(c.out) != 2 {
 		t.Fatalf("a command behind an unacknowledged one: queued=%v frames=%d, want it queued", queued, len(c.out))
+	}
+	// Red when sendWithAck calls enqueued after the ack wait: what the build held to keep its
+	// check true (a row lock) would then be held for as long as the agent takes to answer.
+	select {
+	case <-slowReleased:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unacknowledged command still holds what its build took")
+	}
+}
+
+// Checked means sent: what the build holds is released only once the frame is in the queue.
+// Red when SendWithAckOrdered releases before it enqueues.
+func TestOrderedSendReleasesTheBuildsHoldAfterTheFrameIsQueued(t *testing.T) {
+	epoch, c := orderedEpoch(t)
+	noWait, cancel := context.WithCancel(context.Background())
+	cancel()
+	queuedAtRelease := -1
+	if _, queued, _ := epoch.SendWithAckOrdered(noWait, "id", func() (any, func(), error) {
+		return map[string]string{"id": "id"}, func() { queuedAtRelease = len(c.out) }, nil
+	}); !queued {
+		t.Fatal("the command was not queued")
+	}
+	if queuedAtRelease != 1 {
+		t.Fatalf("frames in the queue when the build's hold was released = %d, want 1", queuedAtRelease)
 	}
 }
 
@@ -115,7 +142,7 @@ func TestOrderedSendEnqueuesInBuildOrder(t *testing.T) {
 func TestOrderedSendEnqueuesNothingWhenTheBuildFails(t *testing.T) {
 	epoch, c := orderedEpoch(t)
 	boom := errors.New("reserved roots unreadable")
-	_, queued, err := epoch.SendWithAckOrdered(context.Background(), "id", func() (any, error) { return nil, boom })
+	_, queued, err := epoch.SendWithAckOrdered(context.Background(), "id", func() (any, func(), error) { return nil, nil, boom })
 	if !errors.Is(err, boom) || queued || len(c.out) != 0 {
 		t.Fatalf("failed build = (queued=%v, err=%v, frames=%d), want the error and nothing queued", queued, err, len(c.out))
 	}

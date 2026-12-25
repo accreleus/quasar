@@ -200,8 +200,8 @@ func detachUnboundFolders(ctx context.Context, q librarydrive.Querier, sessionID
 }
 
 // hostRoots reports a reserved root on the host. Fail-closed: a list that cannot be read
-// answers true with the error, which withholds the command from a connection that does not
-// support drives.
+// answers true with the error. It is an early refusal only, before anything is held for the
+// command: what a connection is sent is decided by sendAppCommand.
 func (s *Store) hostRoots(ctx context.Context, hostID string) (bool, error) {
 	roots, err := librarydrive.ReservedRoots(ctx, s.pool, hostID)
 	return err != nil || len(roots) > 0, err
@@ -239,36 +239,73 @@ func (s *Store) driveSet(ctx context.Context, sessionID string) ([]agentws.Libra
 	return decodeDriveSet(raw)
 }
 
-// reservedRoots reads the host's reserved roots while it holds a key share on the host's row
-// (a drive POST takes that row FOR UPDATE), so the POST is wholly before or wholly after the
-// read. Callers enqueue in the order of these reads (agentws SendWithAckOrdered).
-func (s *Store) reservedRoots(ctx context.Context, hostID string) ([]string, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin reserved roots read: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-	var locked string
-	if err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR KEY SHARE`, hostID).Scan(&locked); err != nil {
-		return nil, fmt.Errorf("lock host for reserved roots: %w", err)
-	}
-	return librarydrive.ReservedRoots(ctx, tx, hostID)
-}
-
 // errDriveCommandWithheld: the host has a reserved root and the connection does not support
 // drives, so no command that builds an app container is sent on it.
 var errDriveCommandWithheld = errors.New("the agent connection does not support library drives")
 
-// orderedEpoch is a command epoch that supports drives: only such a connection is sent
-// reserved_roots or library_drives.
+// errReservedRootsUnread: the host's reserved roots could not be read, so the command is not
+// sent (fail-closed).
+var errReservedRootsUnread = errors.New("the host's reserved roots could not be read")
+
+// orderedEpoch is a command epoch with an ordered queue; every agentws.Registry epoch is one.
 type orderedEpoch interface {
 	SupportsLibraryDrives() bool
-	SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (agentws.AckResult, bool, error)
+	SendWithAckOrdered(ctx context.Context, id string, build func() (any, func(), error)) (agentws.AckResult, bool, error)
 }
 
-func drivesEpoch(epoch agentws.HomeCommandEpoch) (orderedEpoch, bool) {
+// drivesEpoch: the epoch is sent reserved_roots and library_drives.
+func drivesEpoch(epoch agentws.HomeCommandEpoch) bool {
 	e, ok := epoch.(orderedEpoch)
-	return e, ok && e.SupportsLibraryDrives()
+	return ok && e.SupportsLibraryDrives()
+}
+
+// sendAppCommand is the one way session_assign, session_start and session_swap_app enter a
+// connection's queue (control-api.md §Library drives, "Reserved roots"). Under the connection's
+// order lock it takes a key share on the host row, which a drive POST takes FOR UPDATE, reads
+// the host's reserved roots and builds the command; the key share is kept until the frame is
+// queued. A connection that supports drives is so sent the lists in the order they were read.
+// One that does not is sent the command only while the host has no reserved root, and that
+// still holds when the frame enters the queue: errDriveCommandWithheld otherwise, with nothing
+// queued. Lock order (crud deleteHost): the order lock, then the host row; both are released
+// before the ack wait, and the caller holds no database lock.
+// guarded by TestCheckedMeansSent
+func (s *Store) sendAppCommand(ctx context.Context, epoch agentws.HomeCommandEpoch, hostID, id string, build func(roots []string, drives bool) any) (agentws.AckResult, bool, error) {
+	ordered, ok := epoch.(orderedEpoch)
+	if !ok {
+		// shortcut: an epoch with no ordered queue is checked, not ordered; only test doubles
+		// have none. Give a new production epoch SendWithAckOrdered.
+		roots, err := librarydrive.ReservedRoots(ctx, s.pool, hostID)
+		if err != nil {
+			return agentws.AckResult{}, false, fmt.Errorf("%w: %w", errReservedRootsUnread, err)
+		}
+		if len(roots) > 0 {
+			return agentws.AckResult{}, false, errDriveCommandWithheld
+		}
+		return epoch.SendWithAck(ctx, id, build(nil, false))
+	}
+	drives := ordered.SupportsLibraryDrives()
+	return ordered.SendWithAckOrdered(ctx, id, func() (any, func(), error) {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", errReservedRootsUnread, err)
+		}
+		release := func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+		var locked string
+		var roots []string
+		err = tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR KEY SHARE`, hostID).Scan(&locked)
+		if err == nil {
+			roots, err = librarydrive.ReservedRoots(ctx, tx, hostID)
+		}
+		if err != nil {
+			release()
+			return nil, nil, fmt.Errorf("%w: %w", errReservedRootsUnread, err)
+		}
+		if len(roots) > 0 && !drives {
+			release()
+			return nil, nil, errDriveCommandWithheld
+		}
+		return build(roots, drives), release, nil
+	})
 }
 
 // swapDrives is the drive half of swap admission (control-api.md §Library drives, "Swaps").

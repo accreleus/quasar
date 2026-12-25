@@ -1170,13 +1170,25 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 	start := agentws.SessionStartCmd{Type: "session_start", ID: newCmdID(), SessionID: sess.ID}
 	var res agentws.AckResult
 	var err error
+	provider, epochAware := c.dispatcher.(interface {
+		CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
+	})
 	// Drive support is read on the epoch that enqueues the start, which may not be the one
-	// that took the assign (control-api.md §Library drives, "At launch").
-	gated, rootsErr := c.store.hostRoots(c.ctx, hostID)
-	if crossTransport || gated {
-		provider, epochAware := c.dispatcher.(interface {
-			CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
-		})
+	// that took the assign (control-api.md §Library drives, "At launch"): sendAppCommand
+	// decides it as the frame is queued. A dispatcher whose epochs have no ordered queue
+	// (test doubles) is checked here first, as it was.
+	ordered := false
+	if epochAware {
+		if epoch, ok := provider.CurrentHomeCommandEpoch(hostID); ok {
+			_, ordered = epoch.(orderedEpoch)
+		}
+	}
+	var gated bool
+	var rootsErr error
+	if !ordered {
+		gated, rootsErr = c.store.hostRoots(c.ctx, hostID)
+	}
+	if ordered || crossTransport || gated {
 		if epochAware {
 			var sent bool
 			for attempt := 0; attempt < 3; attempt++ {
@@ -1196,8 +1208,17 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 				}
 				actx, cancel := context.WithTimeout(context.Background(), startAckTimeout)
 				var queued bool
-				res, queued, err = epoch.SendWithAck(actx, start.ID, start)
+				res, queued, err = c.store.sendAppCommand(actx, epoch, hostID, start.ID, func([]string, bool) any { return start })
 				cancel()
+				if errors.Is(err, errDriveCommandWithheld) {
+					c.failStartUnsupported(sess, hostID, nil)
+					return false
+				}
+				if errors.Is(err, errReservedRootsUnread) {
+					c.log.Error("reserved roots read failed", "session_id", sess.ID, "err", err)
+					c.failStart(sess, hostID, "start dispatch failed: the host's reserved roots could not be read")
+					return false
+				}
 				if err != nil && !queued {
 					// Epoch vanished before enqueue; re-read the replacement epoch's capability.
 					continue
@@ -1318,8 +1339,7 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			c.failBeforeAgentCoded(sessionID, assign.AdoptSessionID, &hostID, driveUnreadableText, failureDriveUnavailable)
 			return false
 		}
-		drives, driveOK := drivesEpoch(epoch)
-		if !driveOK {
+		if !drivesEpoch(epoch) {
 			gated, rootsErr := c.store.hostRoots(c.ctx, hostID)
 			if len(set) > 0 || gated {
 				// Before the bind: nothing is held for a command that is not sent.
@@ -1346,28 +1366,26 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			return c.commandOK(hostID, wire.ID, wire, assignAckTimeout, sessionID, "assign")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), assignAckTimeout)
-		var res agentws.AckResult
-		var queued bool
-		var sendErr, rootsErr error
-		if driveOK {
-			res, queued, sendErr = drives.SendWithAckOrdered(ctx, wire.ID, func() (any, error) {
-				var roots []string
-				roots, rootsErr = c.store.reservedRoots(ctx, hostID)
-				w := wire
+		res, queued, sendErr := c.store.sendAppCommand(ctx, epoch, hostID, wire.ID, func(roots []string, drives bool) any {
+			w := wire
+			if drives {
 				w.ReservedRoots, w.LibraryDrives = roots, set
-				return w, rootsErr
-			})
-		} else {
-			res, queued, sendErr = epoch.SendWithAck(ctx, wire.ID, wire)
-		}
+			}
+			return w
+		})
 		cancel()
 		if sendErr != nil && !queued {
 			if clearErr := c.store.ClearNewHomeHold(c.ctx, hold); clearErr != nil {
 				c.log.Error("unstarted home hold release failed", "err", clearErr)
 			}
-			if rootsErr != nil {
-				c.log.Error("reserved roots read failed", "session_id", sessionID, "err", rootsErr)
+			if errors.Is(sendErr, errReservedRootsUnread) {
+				c.log.Error("reserved roots read failed", "session_id", sessionID, "err", sendErr)
 				c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "assign dispatch failed: the host's reserved roots could not be read")
+				return false
+			}
+			if errors.Is(sendErr, errDriveCommandWithheld) {
+				// A root was declared on this host after the check above.
+				c.failBeforeAgentCoded(sessionID, assign.AdoptSessionID, &hostID, driveWithheldText(set, nil), driveWithheldCode(set))
 				return false
 			}
 			// The chosen epoch vanished before enqueue. Re-read its capability

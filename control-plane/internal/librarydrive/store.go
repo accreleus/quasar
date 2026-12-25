@@ -221,10 +221,12 @@ var boundSQL = `SELECT EXISTS (
 		       OR EXISTS (SELECT 1 FROM unnest(s.mount_sources) src WHERE ` + sqlOverlaps("src", "$2::text") + `)))
 	OR ` + orphanHoldSQL
 
-// orphanHoldSQL: a cleanup hold on host $1 (or on no host) names a session whose row is gone.
+// orphanHoldSQL: a cleanup hold on host $1 names a session whose row is gone. A claim with no
+// host lost it to a host delete, so its runtime was on no host that still has a row: every
+// refusal here is about host $1 alone. guarded by TestARefusalIsAboutOneHost
 const orphanHoldSQL = `EXISTS (
 		SELECT 1 FROM managed_home_claims c
-		WHERE c.pending_home_session_id IS NOT NULL AND (c.host_id = $1::uuid OR c.host_id IS NULL)
+		WHERE c.pending_home_session_id IS NOT NULL AND c.host_id = $1::uuid
 		  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.pending_home_session_id))`
 
 // checkRoot is the reserved-roots rules a POST holds its root to, under the drive lock and

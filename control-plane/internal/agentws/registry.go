@@ -429,15 +429,23 @@ func (e *homeCommandEpoch) SendWithAck(ctx context.Context, id string, v any) (A
 // SendWithAckOrdered builds the command and enqueues it under the connection's order lock, so
 // commands enter the writer queue in the order their builds ran: reserved_roots must reach the
 // agent in the order the lists were read (control-api.md §Library drives, "Reserved roots").
-func (e *homeCommandEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (AckResult, bool, error) {
+// release (nil for none) runs once the frame is in the writer queue or was refused, so what
+// build checked under a lock of its own still holds at that moment. Neither it nor the order
+// lock is held across the ack wait. A build that fails releases what it took itself.
+func (e *homeCommandEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (v any, release func(), err error)) (AckResult, bool, error) {
 	e.conn.orderMu.Lock()
 	unlock := sync.OnceFunc(e.conn.orderMu.Unlock)
 	defer unlock()
-	v, err := build()
+	v, release, err := build()
 	if err != nil {
 		return AckResult{}, false, err
 	}
-	return e.sendWithAck(ctx, id, v, unlock)
+	return e.sendWithAck(ctx, id, v, func() {
+		if release != nil {
+			release()
+		}
+		unlock()
+	})
 }
 
 // sendWithAck calls enqueued once the frame is in the writer queue or was refused, before the

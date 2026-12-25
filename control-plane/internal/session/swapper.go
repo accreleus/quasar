@@ -347,22 +347,22 @@ func (s *swapper) dispatchSwap(hostID, sessionID string, runtimeSpec []byte, man
 		}
 		s.noteStamped(sessionID, cmd.SwapID != "")
 		ctx, cancel := context.WithTimeout(context.Background(), swapAckTimeout)
-		drives, driveOK := drivesEpoch(epoch)
 		switch {
-		case driveOK:
-			res, queued, err = drives.SendWithAckOrdered(ctx, cmd.ID, func() (any, error) {
-				roots, err := s.store.reservedRoots(ctx, hostID)
-				c := cmd
-				c.ReservedRoots = roots
-				return c, err
-			})
-		case s.store.hostHasRoots(ctx, hostID):
-			// Withheld, so provably not sent: the swap is rejected below.
-			res, queued, err, provable = agentws.AckResult{}, false, errDriveCommandWithheld, true
 		case epoch != nil:
-			res, queued, err = epoch.SendWithAck(ctx, cmd.ID, cmd)
+			// A withheld command is provably not sent: the swap is rejected below.
+			res, queued, err = s.store.sendAppCommand(ctx, epoch, hostID, cmd.ID, func(roots []string, drives bool) any {
+				c := cmd
+				if drives {
+					c.ReservedRoots = roots
+				}
+				return c
+			})
 		case provable:
 			err = agentws.ErrAgentNotConnected // no connection to hand the frame to
+		case s.store.hostHasRoots(ctx, hostID):
+			// A dispatcher with no epochs cannot say it supports drives. Withheld, so
+			// provably not sent.
+			res, queued, err, provable = agentws.AckResult{}, false, errDriveCommandWithheld, true
 		default:
 			res, err = s.dispatcher.SendWithAck(ctx, hostID, cmd.ID, cmd)
 			queued = err == nil

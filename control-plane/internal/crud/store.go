@@ -1772,6 +1772,14 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // under its host's row FOR UPDATE, so a key share on the host is enough to read its reserved
 // roots.
 //
+// Commands (#1831): session_assign, session_start and session_swap_app enter a connection's
+// queue under that connection's order lock (agentws SendWithAckOrdered), which is in process
+// and comes before every lock above. Under it the sender takes one thing, a key share on the
+// host row in a transaction of its own, and releases both once the frame is queued, before
+// the ack wait. A transaction that holds any lock above never takes an order lock, so a drive
+// declaration (the drive lock, then the host row) is wholly before or wholly after a command
+// entering the queue (session sendAppCommand).
+//
 // An insert takes the rows its foreign keys name. A second update of a row in one transaction
 // checks all of them again, so a transaction updates a row once, or holds that row's host
 // first; a delete clears the key in its own tombstone and leaves nothing to SET NULL.

@@ -44,6 +44,8 @@ type warmDispatcher struct {
 	// drives: the connection supports library drives. epochNoDrives: the epoch a command
 	// is enqueued on does not, as after a reconnect by an older agent since scheduling.
 	drives, epochNoDrives, dropDrivesAfterAssign bool
+	// atEnqueue runs with an ordered command after its build and before it is recorded.
+	atEnqueue func(cmd any)
 	// reject answers one command kind: "assign" or "start" refused, "assign-ack"
 	// or "start-ack" queued with its ack lost, or "swap" refused.
 	reject  string
@@ -238,12 +240,24 @@ func (e warmEpoch) SupportsLibraryDrives() bool {
 	return e.d.drives && !e.d.epochNoDrives
 }
 
-func (e warmEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (agentws.AckResult, bool, error) {
-	v, err := build()
+// SendWithAckOrdered keeps agentws.Registry's order: build, enqueue, release, then the ack.
+// atEnqueue runs between the build and the enqueue.
+func (e warmEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (any, func(), error)) (agentws.AckResult, bool, error) {
+	v, release, err := build()
 	if err != nil {
 		return agentws.AckResult{}, false, err
 	}
-	return e.SendWithAck(ctx, id, v)
+	e.d.mu.Lock()
+	hook := e.d.atEnqueue
+	e.d.mu.Unlock()
+	if hook != nil {
+		hook(v)
+	}
+	res, queued, err := e.SendWithAck(ctx, id, v)
+	if release != nil {
+		release()
+	}
+	return res, queued, err
 }
 
 func (d *warmDispatcher) SendWithAck(_ context.Context, _, _ string, v any) (agentws.AckResult, error) {

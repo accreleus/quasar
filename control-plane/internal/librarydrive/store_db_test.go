@@ -485,6 +485,35 @@ func TestDeclareRefusedWhileARuntimeMayStillBeBound(t *testing.T) {
 	}
 }
 
+// Nothing on another host, and no claim without a host, refuses a declaration or a release.
+// Red when orphanHoldSQL takes back `OR c.host_id IS NULL`.
+func TestARefusalIsAboutOneHost(t *testing.T) {
+	h := newHarness(t)
+	other := h.addHost("drive-host-2")
+	id := h.declare("Games", "/mnt/games", "/mnt/library")
+	if status, _, raw := h.do("DELETE", "/v1/admin/library-drives/"+id, h.admin, ""); status != http.StatusNoContent {
+		t.Fatalf("retire: %d %s", status, raw)
+	}
+	// What a host delete leaves: the claim keeps its hold and loses its host, the session row is gone.
+	h.hold(missingSession)
+	h.exec(`UPDATE managed_home_claims SET host_id = NULL, state = 'conflict', conflict_reason = 'claim_owner_missing'`)
+	// A second user's hold on the other host, its session row missing too.
+	h.exec(`INSERT INTO managed_home_claims (user_id, canonical_app_id, host_id, state,
+			pending_home_session_id, pending_home_token, pending_home_started_at)
+		SELECT u.id, $1::uuid, $2::uuid, 'reserved', gen_random_uuid(), gen_random_uuid(), now()
+		FROM users u WHERE u.username = 'dadmin'`, h.steam, other)
+	h.session(other, "running", nil)
+
+	if status, _, raw := h.do("POST", "/v1/admin/library-drives", h.admin, driveBody("More", h.steam, h.host, "/mnt/more", "/mnt/more")); status != http.StatusCreated {
+		t.Errorf("a declaration on a host nothing is bound on: got %d %s, want 201", status, raw)
+	}
+	if status, _, raw := h.do("POST", "/v1/admin/library-drives/"+id+"/release", h.admin, ""); status != http.StatusNoContent {
+		t.Errorf("a release on a host nothing is bound on: got %d %s, want 204", status, raw)
+	}
+	status, out, _ := h.do("POST", "/v1/admin/library-drives", h.admin, driveBody("Far", h.steam, other, "/mnt/far", "/mnt/far"))
+	h.refused("the other host, where the hold and the unrecorded session are", status, out, "in_use")
+}
+
 // Red when Patch stops reporting a no-op, audits one, or drops an enable check.
 func TestPatchRenamesEnablesAndRefuses(t *testing.T) {
 	h := newHarness(t)

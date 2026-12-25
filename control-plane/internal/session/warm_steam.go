@@ -1231,17 +1231,24 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin park: %w", err)
 	}
-	k, err := scanSession(sp.QueryRow(ctx, `
+	// mount_sources is written with the row, never left NULL: NULL reads as bound to every
+	// path (schema.md sessions.mount_sources). These are the sources a fresh build of the parent
+	// would mount, read under the host row lock; adoptRuntime adds the adopted runtime's.
+	// guarded by TestAParkedRowRecordsItsMountSources
+	var k Session
+	declared, err := librarydrive.DeclaredSources(ctx, sp, end.AppID)
+	if err == nil {
+		k, err = scanSession(sp.QueryRow(ctx, `
 		INSERT INTO sessions (
 		    user_id, app_id, host_id, gpu_id, state,
 		    width, height, fps, bitrate_kbps, h264_profile, codec,
 		    profile_id, stream_profile_id, playout0_ms, reserved_encode_slots,
-		    mic, device_id, assigned_at, kind, parked_until)
+		    mic, device_id, assigned_at, kind, parked_until, mount_sources)
 		SELECT p.user_id, root.id, p.host_id, p.gpu_id, 'assigned',
 		       COALESCE(src.width, p.width), COALESCE(src.height, p.height), COALESCE(src.fps, p.fps),
 		       p.bitrate_kbps, p.h264_profile, p.codec,
 		       p.profile_id, p.stream_profile_id, p.playout0_ms, p.reserved_encode_slots,
-		       p.mic, p.device_id, now(), 'parked', now() + make_interval(mins => $2::int)
+		       p.mic, p.device_id, now(), 'parked', now() + make_interval(mins => $2::int), $5::text[]
 		FROM sessions p
 		JOIN apps a ON a.id = p.app_id
 		JOIN apps root ON root.id = COALESCE(a.parent_app_id, a.id)
@@ -1257,7 +1264,8 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		        AND o.state NOT IN ('stopped','failed'))
 		  AND h.status = 'online' AND h.agent_disconnected_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM host_admission_restrictions ar WHERE ar.host_id = h.id)
-		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream, unappliedProofs))
+		RETURNING `+sessionCols, sessionID, w.IdleMinutes, restream, unappliedProofs, mergeSources(declared, nil)))
+	}
 	if err == nil {
 		err = adoptRuntime(ctx, sp, sessionID, k.ID)
 	}

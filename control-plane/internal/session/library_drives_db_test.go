@@ -16,6 +16,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 // Library drives, session half (control-api.md §Library drives). Each test names the
@@ -645,6 +646,32 @@ func TestParkOnExitNeedsTheSameDriveSet(t *testing.T) {
 			t.Errorf("parked rows = %d, stop reason %q; want the runtime released", n, f.disp.stopReason(play))
 		}
 	})
+}
+
+// Sources are known from birth: a row able to hold a runtime is never inserted with a NULL
+// mount record, which reads as bound to every path and refuses every drive POST on its host.
+// Red when the park-on-exit INSERT in endHeldPlay stops writing mount_sources.
+func TestAParkedRowRecordsItsMountSources(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newDriveFixture(t)
+	play := f.runningTile(t)
+	f.coord.AgentState(ctx, f.hostID, heldStop(play))
+	k := f.parkedID(t)
+	if k == "" {
+		t.Fatal("no parked session")
+	}
+	var known, covers bool
+	must(t, f.pool.QueryRow(ctx, `SELECT k.mount_sources IS NOT NULL, COALESCE(k.mount_sources @> p.mount_sources, false)
+		FROM sessions k, sessions p WHERE k.id = $1::uuid AND p.id = $2::uuid`, k, play).Scan(&known, &covers))
+	if !known || !covers {
+		t.Errorf("parked row: mount record known=%v, covers the adopted runtime's=%v; want both", known, covers)
+	}
+	_, err := librarydrive.NewStore(f.pool).Create(ctx, librarydrive.Write{Name: "More", AppID: f.steam,
+		HostID: f.hostID, HostPath: "/mnt/more", ContainerPath: "/more", Enabled: true})
+	var refused librarydrive.ConflictError
+	if errors.As(err, &refused) && refused.Reason == "in_use" {
+		t.Errorf("a root nothing mounts was refused in_use beside a parked session: %v", err)
+	}
 }
 
 // Red when parkAllowed loses its driveFailed term: a missing disk is then probed by a new
