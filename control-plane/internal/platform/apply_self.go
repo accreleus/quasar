@@ -325,7 +325,9 @@ func attemptStart(a Attempt) time.Time {
 // on, for VerdictSilence times the attempt out.
 func (s *SelfApplier) followVerdict(ctx context.Context, a Attempt, requestID string) verdict {
 	deadline := attemptStart(a).Add(s.Deadline)
-	var answered time.Time
+	// Silence is counted from here: an attempt already past its deadline at boot
+	// still gives the actor VerdictSilence to answer.
+	answered := time.Now()
 	for {
 		if cur, err := s.store.Attempt(ctx, a.ID); err == nil && TerminalAttemptState(cur.State) {
 			return verdictResolved
