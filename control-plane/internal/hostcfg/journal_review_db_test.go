@@ -210,6 +210,46 @@ func TestAcceptedHistoryTheJournalNoLongerHoldsQuarantines(t *testing.T) {
 	}
 }
 
+// An attempt once accepted is required in every later inventory, also while its
+// changed entry awaits review: the agent never prunes a record.
+func TestAcceptedHistoryReportedChangedThenOmittedQuarantines(t *testing.T) {
+	entry := unknownRestartEntry("", 1, "applied", "6")
+	pool, store, hostID := quarantinedByJournal(t, entry)
+	entry.HostID = hostID
+	ctx := context.Background()
+	review, err := store.JournalReview(ctx, hostID)
+	if err != nil || review.Review == nil {
+		t.Fatalf("review=%+v err=%v", review, err)
+	}
+	if _, _, err := store.AcceptRestoredJournalHistory(ctx, hostID, *review.Review, ""); err != nil {
+		t.Fatal(err)
+	}
+	changed := entry
+	changed.Sequence = "7"
+	reconcileJournal(t, store, hostID, "00000000-0000-4000-8000-0000001865a1", changed)
+	listed, err := store.JournalReview(ctx, hostID)
+	if err != nil || listed.State != "quarantined" || listed.Review == nil || len(listed.Entries) != 1 || listed.Entries[0].JournalSequence != "7" {
+		t.Fatalf("a changed accepted entry is not reviewed again: review=%+v err=%v", listed, err)
+	}
+	// The journal then drops the record.
+	reconcileJournal(t, store, hostID, "00000000-0000-4000-8000-0000001865a2")
+	var status, reason string
+	if err := pool.QueryRow(ctx, `SELECT h.status,r.reason FROM hosts h JOIN host_admission_restrictions r
+		ON r.host_id=h.id AND r.owner_kind='reconciliation' WHERE h.id=$1::uuid`, hostID).Scan(&status, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if gate := journalGate(t, store, hostID); gate != "quarantined" || status != "draining" || reason != "journal_quarantine" {
+		t.Fatalf("a journal without the once-accepted record: gate=%s status=%s reason=%s", gate, status, reason)
+	}
+	if n := countRows(t, pool, countAccepted, hostID); n != 1 {
+		t.Fatalf("once-accepted rows = %d, want 1", n)
+	}
+	after, err := store.JournalReview(ctx, hostID)
+	if err != nil || after.Review != nil || len(after.Entries) != 0 {
+		t.Fatalf("an omitted record is listed: review=%+v err=%v", after, err)
+	}
+}
+
 // The agent sorts every record of the group bytewise by attempt id
 // (node-agent policy.rs accepted_attempts_digest), whichever table holds it here.
 func TestAcceptedSetDigestOrdersAttemptsAndAcceptedHistoryTogether(t *testing.T) {
@@ -226,7 +266,8 @@ func TestAcceptedSetDigestOrdersAttemptsAndAcceptedHistoryTogether(t *testing.T)
 	if err != nil || review.Review == nil || len(review.Entries) != 2 {
 		t.Fatalf("review=%+v err=%v", review, err)
 	}
-	if _, _, err := store.AcceptRestoredJournalHistory(ctx, hostID, *review.Review, admin); err != nil {
+	// The audit row names the host as the database spells it, whatever the path said.
+	if _, _, err := store.AcceptRestoredJournalHistory(ctx, strings.ToUpper(hostID), *review.Review, admin); err != nil {
 		t.Fatal(err)
 	}
 	var acceptedBy, actor *string

@@ -51,14 +51,14 @@ func restoredHistoryFinal(phase string) bool {
 	return phase == "applied" || phase == "recovered" || phase == "released"
 }
 
-// restoredHistoryAccepted reports whether entry is exactly an accepted row. A
-// changed entry does not match and goes back to review.
+// restoredHistoryAccepted reports whether entry is exactly a row accepted as it
+// now reads. A changed entry does not match and goes back to review.
 func restoredHistoryAccepted(ctx context.Context, tx pgx.Tx, hostID string, entry JournalInventoryEntry) (bool, error) {
 	seq, _ := strconv.ParseInt(entry.Sequence, 10, 64)
 	revision, _ := strconv.ParseInt(entry.Revision, 10, 64)
 	var accepted bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM host_journal_restored_history
-		WHERE host_id=$1::uuid AND attempt_id=$2::uuid AND accepted_at IS NOT NULL
+		WHERE host_id=$1::uuid AND attempt_id=$2::uuid AND review='accepted'
 		AND group_key=$3 AND approved_digest=$4 AND approved_revision=$5
 		AND grant_boot=$6 AND grant_connection=$7 AND phase=$8 AND journal_sequence=$9)`,
 		hostID, entry.AttemptID, entry.Group, entry.Digest, revision,
@@ -69,9 +69,15 @@ func restoredHistoryAccepted(ctx context.Context, tx pgx.Tx, hostID string, entr
 // listUnmatchedJournalEntries replaces the host's review list with this
 // inventory's unknown entries. The caller holds the host row. Nothing is listed
 // when the quarantine has another cause: accepting could not end it.
+// A row once accepted is never deleted and keeps accepted_at, whatever its entry
+// now reads: knownAcceptedAttemptsSQL requires it in every later inventory.
 func listUnmatchedJournalEntries(ctx context.Context, tx pgx.Tx, hostID string, unmatched map[string]JournalInventoryEntry, otherCause bool) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM host_journal_restored_history
 		WHERE host_id=$1::uuid AND accepted_at IS NULL`, hostID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE host_journal_restored_history SET review='unlisted'
+		WHERE host_id=$1::uuid AND review='listed'`, hostID); err != nil {
 		return err
 	}
 	if otherCause || len(unmatched) > maxJournalReviewEntries {
@@ -80,7 +86,7 @@ func listUnmatchedJournalEntries(ctx context.Context, tx pgx.Tx, hostID string, 
 	for _, entry := range unmatched {
 		seq, _ := strconv.ParseInt(entry.Sequence, 10, 64)
 		revision, _ := strconv.ParseInt(entry.Revision, 10, 64)
-		// An accepted row the journal no longer matches loses its acceptance.
+		// An accepted row the journal no longer matches is reviewed again.
 		if _, err := tx.Exec(ctx, `INSERT INTO host_journal_restored_history
 			(host_id,attempt_id,group_key,approved_digest,approved_revision,grant_boot,grant_connection,phase,journal_sequence)
 			VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9)
@@ -88,7 +94,7 @@ func listUnmatchedJournalEntries(ctx context.Context, tx pgx.Tx, hostID string, 
 				approved_digest=excluded.approved_digest,approved_revision=excluded.approved_revision,
 				grant_boot=excluded.grant_boot,grant_connection=excluded.grant_connection,
 				phase=excluded.phase,journal_sequence=excluded.journal_sequence,
-				reported_at=now(),accepted_at=NULL,accepted_by=NULL`,
+				reported_at=now(),review='listed'`,
 			hostID, entry.AttemptID, entry.Group, entry.Digest, revision,
 			entry.GrantBoot, entry.GrantConnection, entry.Phase, seq); err != nil {
 			return err
@@ -108,7 +114,7 @@ func loadJournalReview(ctx context.Context, db idleQueryDB, hostID string) (Jour
 		return review, err
 	}
 	rows, err := db.Query(ctx, `SELECT attempt_id::text,group_key,approved_revision,approved_digest,phase,journal_sequence,reported_at,grant_boot,grant_connection
-		FROM host_journal_restored_history WHERE host_id=$1::uuid AND accepted_at IS NULL`, hostID)
+		FROM host_journal_restored_history WHERE host_id=$1::uuid AND review='listed'`, hostID)
 	if err != nil {
 		return review, err
 	}
@@ -150,7 +156,13 @@ func loadJournalReview(ctx context.Context, db idleQueryDB, hostID string) (Jour
 
 // JournalReview lists the entries the host's last quarantine could not match.
 func (s *Store) JournalReview(ctx context.Context, hostID string) (JournalReview, error) {
-	return loadJournalReview(ctx, s.pool, hostID)
+	// One snapshot: the state and the entries are two reads.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return JournalReview{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	return loadJournalReview(ctx, tx, hostID)
 }
 
 // AcceptRestoredJournalHistory records the reviewed entries as history from
@@ -167,7 +179,12 @@ func (s *Store) AcceptRestoredJournalHistory(ctx context.Context, hostID, review
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	// Lock order: the host row before its children, as the inventory takes it.
-	if _, err := tx.Exec(ctx, `SELECT id FROM hosts WHERE id=$1::uuid FOR UPDATE`, hostID); err != nil {
+	// The id as the database spells it is the audit target.
+	err = tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id=$1::uuid FOR UPDATE`, hostID).Scan(&hostID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return JournalReview{}, false, ErrHostNotFound
+	}
+	if err != nil {
 		return JournalReview{}, false, err
 	}
 	current, err := loadJournalReview(ctx, tx, hostID)
@@ -195,8 +212,8 @@ func (s *Store) AcceptRestoredJournalHistory(ctx context.Context, hostID, review
 	for i, entry := range current.Entries {
 		ids[i] = entry.AttemptID
 	}
-	if _, err := tx.Exec(ctx, `UPDATE host_journal_restored_history SET accepted_at=now(),accepted_by=NULLIF($2,'')::uuid
-		WHERE host_id=$1::uuid AND accepted_at IS NULL`, hostID, actor); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE host_journal_restored_history SET review='accepted',accepted_at=now(),accepted_by=NULLIF($2,'')::uuid
+		WHERE host_id=$1::uuid AND review='listed'`, hostID, actor); err != nil {
 		return current, false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE host_journal_reconciliation SET connection_incarnation=NULL,
@@ -211,9 +228,13 @@ func (s *Store) AcceptRestoredJournalHistory(ctx context.Context, hostID, review
 		map[string]any{"acknowledge": "database_restored", "review": review, "attempt_ids": ids}); err != nil {
 		return current, false, err
 	}
+	// What this transaction wrote, not what a later inventory made of it.
+	after, err := loadJournalReview(ctx, tx, hostID)
+	if err != nil {
+		return current, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return current, false, err
 	}
-	after, err := loadJournalReview(ctx, s.pool, hostID)
-	return after, true, err
+	return after, true, nil
 }
