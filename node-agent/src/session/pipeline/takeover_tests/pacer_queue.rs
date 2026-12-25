@@ -1807,15 +1807,19 @@ fn the_pacing_rate_covers_fec_only_for_a_peer_that_takes_it() {
             .flatten()
             .find(|e| e.factory().is_some_and(|f| f.name() == factory))
     };
-    for (what, mode, takes_fec) in [
-        ("taken", FecMode::Fixed, true),
-        ("refused", FecMode::Fixed, false),
-        ("off", FecMode::Off, false),
+    let explicit = "pacing-factor=1.5";
+    for (what, mode, takes_fec, pacer) in [
+        ("taken", FecMode::Fixed, true, "default"),
+        ("refused", FecMode::Fixed, false, "default"),
+        ("off", FecMode::Off, false, "default"),
+        ("taken-explicit-factor", FecMode::Fixed, true, explicit),
+        ("taken-upstream", FecMode::Fixed, true, "upstream"),
     ] {
         let mut cfg = host_cfg(false);
         cfg.fec_mode = mode;
         cfg.fec_percentage = 20;
-        let media_factor = cfg.webrtc_pacer.pacing_factor;
+        cfg.webrtc_pacer = crate::session::settings::parse_webrtc_pacer(Some(pacer));
+        let configured = cfg.webrtc_pacer.pacing_factor;
         let mut host = Host::start_cfg(&format!("pacer-fec-{what}"), cfg);
         if takes_fec {
             host.munge_answer = Some(accept_red_ulpfec_rtx);
@@ -1843,8 +1847,9 @@ fn the_pacing_rate_covers_fec_only_for_a_peer_that_takes_it() {
             if write {
                 video.set_property("fec-percentage", percentage);
             }
-            let share = if takes_fec { percentage } else { 0 };
-            let want = media_factor * f64::from(100 + share) / 100.0;
+            let covered = takes_fec && pacer != "upstream";
+            let share = if covered { percentage } else { 0 };
+            let want = configured * f64::from(100 + share) / 100.0;
             let got = bwe.property::<f64>("pacing-factor");
             assert!(
                 (got - want).abs() < 1e-9,

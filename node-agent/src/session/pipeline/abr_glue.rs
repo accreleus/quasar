@@ -959,13 +959,17 @@ const FEC_PT_NONE: u32 = 255;
 /// The upper bound of `rtpgccbwe`'s `pacing-factor`.
 const MAX_PACING_FACTOR: f64 = 10.0;
 
-/// The `pacing-factor` that leaves media the headroom `media_factor` gives it once the FEC
-/// packets share the pacer.
-fn pacing_factor_with_fec(media_factor: f64, fec_pt: u32, fec_percentage: u32) -> f64 {
-    if fec_pt == FEC_PT_NONE || fec_percentage == 0 {
-        return media_factor;
+/// The `pacing-factor` that leaves media the headroom `pacer` gives it once the FEC packets
+/// share the pacer.
+fn pacing_factor_with_fec(
+    pacer: crate::session::settings::WebRtcPacer,
+    fec_pt: u32,
+    fec_percentage: u32,
+) -> f64 {
+    if !pacer.covers_fec || fec_pt == FEC_PT_NONE || fec_percentage == 0 {
+        return pacer.pacing_factor;
     }
-    (media_factor * f64::from(100 + fec_percentage) / 100.0).min(MAX_PACING_FACTOR)
+    (pacer.pacing_factor * f64::from(100 + fec_percentage) / 100.0).min(MAX_PACING_FACTOR)
 }
 
 /// Keeps one transport's pacing rate above media plus FEC (#1756): `webrtcbin` puts its FEC
@@ -975,7 +979,7 @@ fn pacing_factor_with_fec(media_factor: f64, fec_pt: u32, fec_percentage: u32) -
 /// FEC off, and stays set for a peer that took no ULPFEC. Both handles are weak: closures on
 /// the elements hold this.
 struct FecPacing {
-    media_factor: f64,
+    configured: crate::session::settings::WebRtcPacer,
     session_id: String,
     pacer: Mutex<Option<glib::WeakRef<gst::Element>>>,
     fec: Mutex<Option<glib::WeakRef<gst::Element>>>,
@@ -1009,7 +1013,7 @@ impl FecPacing {
             return;
         };
         let percentage = fec.property::<u32>("percentage");
-        let factor = pacing_factor_with_fec(self.media_factor, fec.property("pt"), percentage);
+        let factor = pacing_factor_with_fec(self.configured, fec.property("pt"), percentage);
         if pacer.property::<f64>("pacing-factor") == factor {
             return;
         }
@@ -1017,6 +1021,7 @@ impl FecPacing {
         tracing::info!(
             token = "abr-webrtc-pacer-fec",
             session_id = %self.session_id,
+            configured_pacing_factor = self.configured.pacing_factor,
             pacing_factor = factor,
             fec_percentage = percentage,
             "WebRTC pacing rate now covers media plus FEC"
@@ -1094,7 +1099,7 @@ pub(super) fn enable_abr(
     }
     let pacer = cfg.webrtc_pacer;
     let fec_pacing = Arc::new(FecPacing {
-        media_factor: pacer.pacing_factor,
+        configured: pacer,
         session_id: session_id.clone(),
         pacer: Mutex::new(None),
         fec: Mutex::new(None),
@@ -4691,6 +4696,7 @@ mod tests {
             max_carry_ticks: 4,
             max_queue_ms: 10,
             rtx_lead: false,
+            covers_fec: true,
         };
         let lines = crate::test_log::logged(|| {
             assert!(
@@ -4741,16 +4747,34 @@ mod tests {
 
     #[test]
     fn the_pacing_factor_grows_by_the_fec_share_and_only_by_it() {
+        let parse = |raw| crate::session::settings::parse_webrtc_pacer(Some(raw));
         // No FEC on the wire: the configured factor to the bit, whatever it is.
-        for media in [1.25, 1.0, 1.1, 10.0] {
+        for raw in [
+            "default",
+            "upstream",
+            "pacing-factor=1.1",
+            "pacing-factor=10",
+        ] {
+            let pacer = parse(raw);
             for (pt, percentage) in [(98, 0), (FEC_PT_NONE, 0), (FEC_PT_NONE, 100)] {
-                assert_eq!(pacing_factor_with_fec(media, pt, percentage), media);
+                assert_eq!(
+                    pacing_factor_with_fec(pacer, pt, percentage),
+                    pacer.pacing_factor
+                );
             }
         }
-        assert_eq!(pacing_factor_with_fec(1.25, 98, 20), 1.5);
-        assert_eq!(pacing_factor_with_fec(1.25, 98, 100), 2.5);
-        // Over the property's range, setting it panics.
-        assert_eq!(pacing_factor_with_fec(9.0, 98, 20), MAX_PACING_FACTOR);
+        for (raw, percentage, want) in [
+            ("default", 20, 1.5),
+            ("default", 100, 2.5),
+            ("pacing-factor=1.5", 20, 1.8),
+            // It reproduces the unpatched pacer, which paces media and FEC at 1.0x.
+            ("upstream", 20, 1.0),
+            // Over the property's range, setting it panics.
+            ("pacing-factor=9", 20, MAX_PACING_FACTOR),
+        ] {
+            let got = pacing_factor_with_fec(parse(raw), 98, percentage);
+            assert!((got - want).abs() < 1e-9, "{raw} at {percentage}%: {got}");
+        }
     }
 
     // ---- #1805: NVENC soft retarget (vbv-buffer-size band) ----
