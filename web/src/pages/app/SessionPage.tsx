@@ -1470,8 +1470,6 @@ function SessionPageBody() {
   // states the verdict itself.
   const bannerVerdict = launchFailure && isBannerVerdict(launchFailure) ? launchFailure : null;
   const verdictBanner = loaderInert ? bannerVerdict : null;
-  // Any other held verdict too: a recovery notice under the loader's card is a second alert.
-  const recoveryBanner = recoveryShown && (loaderInert || !launchFailure);
 
   // #1824: warning health banners can be dismissed for the session; critical
   // banners always show regardless of whether an earlier warning was dismissed.
@@ -1488,7 +1486,7 @@ function SessionPageBody() {
     (!bannerVerdict &&
       (visibleHealth != null ||
         clientUnsupported ||
-        recoveryBanner));
+        recoveryShown));
 
   // Same shape, for the mic "hot" pill vs the toast host (`.session-root.mic-on`).
   const rootClassName =
@@ -1611,7 +1609,7 @@ function SessionPageBody() {
 
           {!bannerVerdict &&
             recovery &&
-            recoveryBanner && (
+            recoveryShown && (
               <SessionBanner
                 variant={recovery.phase === "failed" ? "critical" : "warning"}
                 title={

@@ -736,10 +736,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   /** The web client's own rule beside C14b: a terminal session read ends the session as a
    *  mint's `409` does. A takeover or a recovery that already failed keeps its own notice. */
   function noteSessionEnded(): void {
-    if (destroyed || reconnectGaveUp || episode.finished) return;
-    // First: a runtime seated after this one shows the verdict the episode finishes with.
+    if (destroyed) return;
     set({ recovery: SESSION_ENDED });
-    stopReconnect();
   }
 
   /** The same with nothing left attached. The page's own reason goes first; a stop that has
