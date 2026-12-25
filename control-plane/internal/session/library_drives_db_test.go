@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
@@ -398,6 +399,58 @@ func TestNoAppCommandGoesToAConnectionWithoutDriveSupportOnAHostWithARoot(t *tes
 			t.Errorf("parked rows = %d, stop reason %q; want the runtime released by a session_stop", n, f.disp.stopReason(play))
 		}
 	})
+}
+
+// Checked means sent. On a connection without drive support, "this host has no reserved root"
+// still holds when session_assign, session_start or session_swap_app enters the queue: the
+// host row's key share is kept until then, and a drive POST takes that row FOR UPDATE first.
+// The order is forced by the lock itself: FOR UPDATE NOWAIT at the moment of the enqueue.
+// Red when sendAppCommand calls release() before it returns the built command.
+func TestCheckedMeansSent(t *testing.T) {
+	ctx := context.Background()
+	f := newWarmFixture(t, 8)
+	f.disp.setDrives(false, false)
+	epoch, _ := f.disp.CurrentHomeCommandEpoch(f.hostID)
+	declare := func() error { // a drive POST's first step on its host
+		_, err := f.pool.Exec(ctx, `SELECT 1 FROM hosts WHERE id = $1::uuid FOR UPDATE NOWAIT`, f.hostID)
+		return err
+	}
+	hook := func(fn func(any)) {
+		f.disp.mu.Lock()
+		f.disp.atEnqueue = fn
+		f.disp.mu.Unlock()
+	}
+	for name, cmd := range map[string]any{
+		"session_assign":   agentws.SessionAssignCmd{Type: "session_assign", ID: "c", SessionID: "checked-assign"},
+		"session_start":    agentws.SessionStartCmd{Type: "session_start", ID: "c", SessionID: "checked-start"},
+		"session_swap_app": agentws.SessionSwapAppCmd{Type: "session_swap_app", ID: "c", SessionID: "checked-swap"},
+	} {
+		var atEnqueue error
+		hook(func(any) { atEnqueue = declare() })
+		res, queued, err := f.store.sendAppCommand(ctx, epoch, f.hostID, "c", func([]string, bool) any { return cmd })
+		if err != nil || !queued || !res.OK {
+			t.Fatalf("%s: sent = (%+v, queued=%v, %v), want it queued and acknowledged", name, res, queued, err)
+		}
+		var pgErr *pgconn.PgError
+		if !errors.As(atEnqueue, &pgErr) || pgErr.Code != "55P03" {
+			t.Errorf("%s: a declaration on the host could start as the command entered the queue (lock attempt: %v); want it held off (55P03)", name, atEnqueue)
+		}
+		// Nothing is held for the acknowledgment.
+		if err := declare(); err != nil {
+			t.Errorf("%s: the host row is still locked after the send: %v", name, err)
+		}
+	}
+
+	// With a root on the host the command is withheld and nothing is queued.
+	seedDrive(t, f)
+	hook(func(any) { t.Error("a command reached the queue of a connection without drive support") })
+	_, queued, err := f.store.sendAppCommand(ctx, epoch, f.hostID, "c", func([]string, bool) any {
+		return agentws.SessionStartCmd{Type: "session_start", ID: "c", SessionID: "withheld"}
+	})
+	if !errors.Is(err, errDriveCommandWithheld) || queued {
+		t.Errorf("with a root: (queued=%v, %v), want it withheld", queued, err)
+	}
+	hook(nil)
 }
 
 // Red when transitionCore's drive-code rule is removed (the agent's code and text are then
