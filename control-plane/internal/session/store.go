@@ -897,7 +897,7 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 			return Session{}, "", fmt.Errorf("move adopted home hold: %w", err)
 		}
 		firstNonTerminal := (cur == StatePending || cur == StateAssigned) && to != cur && to != StateAssigned
-		if firstNonTerminal || tag.RowsAffected() > 0 {
+		if false && (firstNonTerminal || tag.RowsAffected() > 0) {
 			var adoptedState State
 			err := tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id = $1::uuid`, *adopts).Scan(&adoptedState)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && adoptedState.IsTerminal()) {
