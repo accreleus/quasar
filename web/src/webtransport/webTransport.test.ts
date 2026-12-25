@@ -2187,6 +2187,31 @@ describe("createWebTransportRuntime fallback", () => {
       expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
     });
 
+    it("retries a session read that never answers on WebTransport, after 10 s and the backoff (#1854)", async () => {
+      const { getSession: realGetSession } =
+        await vi.importActual<typeof import("../api/library")>("../api/library");
+      vi.useFakeTimers();
+      const { agent, callbacks, rt } = setup();
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      vi.mocked(getSession).mockImplementation(realGetSession);
+      let reads = 0;
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit): Promise<unknown> => {
+        if (url !== "/v1/sessions/s1") return Promise.reject(new TypeError("Failed to fetch"));
+        return ++reads === 1
+          ? new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+          : Promise.resolve({ ok: true, status: 200, text: async () => '{"session":{"state":"running"}}' });
+      });
+      agent.last.closeWith(4400);
+      await vi.advanceTimersByTimeAsync(10_900);
+      expect(reads).toBe(1);
+      expect(rt.getSnapshot().recovery?.phase).toBe("reconnecting");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reads).toBe(2);
+      expect(agent.sent("hello").map((h) => h.token)).toEqual(["tok-1", "tok-2"]);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+    });
+
     it("connectivity recovery leaves the media reconnect available immediately", async () => {
       const { agent, callbacks, rt } = await offline();
       networkBack();

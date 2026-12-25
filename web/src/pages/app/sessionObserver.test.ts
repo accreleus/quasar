@@ -34,7 +34,10 @@ const makeSession = (over: Partial<Session> = {}): Session =>
 
 describe("createSessionObserver (B4)", () => {
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("stops fallback polling once SSE proves live and fans out one stream to multiple subscribers", async () => {
     let handlers: SessionEventHandlers | null = null;
@@ -142,6 +145,26 @@ describe("createSessionObserver (B4)", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(received).toEqual(["new-app"]);
+    obs.stop();
+  });
+
+  it("gives up a read that never answers after 10 s and polls again at its cadence (#1854)", async () => {
+    let reads = 0;
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit): Promise<unknown> =>
+      ++reads === 1
+        ? new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+        : Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ session: makeSession() }) }),
+    );
+
+    const obs = createSessionObserver("tok", "s1", { watchEvents: () => () => {} });
+    const received = vi.fn();
+    obs.subscribe(received);
+
+    await vi.advanceTimersByTimeAsync(10_000 + SLOW_POLL_MS - 1);
+    expect(reads).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toBe(2);
+    expect(received).toHaveBeenCalledTimes(1);
     obs.stop();
   });
 });

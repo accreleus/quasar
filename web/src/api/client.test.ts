@@ -142,3 +142,95 @@ describe("apiFetch — Retry-After (#494)", () => {
     expect((err as ApiError).retryAfterSeconds).toBeUndefined();
   });
 });
+
+/** What `fetch` and a body read do with their signal: nothing, until it aborts. */
+function hangUntilAborted(signal: AbortSignal | null | undefined): Promise<never> {
+  return new Promise((_, reject) => {
+    if (signal?.aborted) reject(signal.reason);
+    signal?.addEventListener("abort", () => reject(signal?.reason));
+  });
+}
+
+describe("apiFetch — timeoutMs (#1854)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** The request's rejection, and whether it has come yet. */
+  function track(request: Promise<unknown>) {
+    const settled = vi.fn();
+    const error = request.then(
+      () => undefined,
+      (e: unknown) => {
+        settled();
+        return e;
+      },
+    );
+    return { settled, error };
+  }
+
+  it("rejects like a lost network when the headers never arrive", async () => {
+    mock().mockImplementation((_url, init) => hangUntilAborted(init?.signal));
+    const { settled, error } = track(apiFetch("/sessions/s1", { token: "t", timeoutMs: 10_000 }));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    // webTransportRuntime retries a TypeError, and leaves WebTransport on an AbortError.
+    expect(await error).toBeInstanceOf(TypeError);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("covers a body that never finishes", async () => {
+    mock().mockImplementation(async (_url, init) => {
+      return { ok: true, status: 200, text: () => hangUntilAborted(init?.signal) } as unknown as Response;
+    });
+    const { settled, error } = track(apiFetch("/sessions/s1", { token: "t", timeoutMs: 10_000 }));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await error).toBeInstanceOf(TypeError);
+  });
+
+  it("keeps the status of a refusal whose body never finishes", async () => {
+    mock().mockImplementation(async (_url, init) => {
+      return {
+        ok: false,
+        status: 409,
+        statusText: "Conflict",
+        headers: new Headers(),
+        json: () => hangUntilAborted(init?.signal),
+      } as unknown as Response;
+    });
+    const { error } = track(apiFetch("/sessions/s1/signaling-token", { method: "POST", token: "t", timeoutMs: 10_000 }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    const err = await error;
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(409);
+  });
+
+  it.each(["before", "during"])("a caller's abort %s the request stays an abort", async (when) => {
+    mock().mockImplementation((_url, init) => hangUntilAborted(init?.signal));
+    const caller = new AbortController();
+    if (when === "before") caller.abort();
+    const { error } = track(apiFetch("/me/home-layout", { token: "t", timeoutMs: 10_000, signal: caller.signal }));
+    await vi.advanceTimersByTimeAsync(when === "before" ? 0 : 5_000);
+    caller.abort();
+    const err = await error;
+    expect(err).toBe(caller.signal.reason);
+    expect((err as Error).name).toBe("AbortError");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("leaves no timer behind a normal answer", async () => {
+    mock().mockResolvedValueOnce({ ok: true, status: 200, text: async () => '{"items":[1]}' } as unknown as Response);
+    await expect(apiFetch("/apps", { token: "t", timeoutMs: 10_000 })).resolves.toEqual({ items: [1] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sets no limit unless asked", async () => {
+    mock().mockImplementation((_url, init) => hangUntilAborted(init?.signal));
+    const caller = new AbortController();
+    void apiFetch("/apps", { token: "t", signal: caller.signal }).catch(() => undefined);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mock().mock.calls[0][1]?.signal).toBe(caller.signal);
+  });
+});

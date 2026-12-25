@@ -23,7 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import * as libraryApi from "../../api/library";
 import { ApiError } from "../../api/client";
-import type { App, Highlight, Session } from "../../api/types";
+import type { App, Session } from "../../api/types";
 import { useAuth } from "../../auth/context";
 import { Button } from "../../components/Button";
 import { useToast } from "../../components/Toast";
@@ -42,6 +42,7 @@ import {
 import { useLibraryCatalog } from "./libraryCatalog";
 import { useLibrarySearch } from "./librarySearchContext";
 import { LetterIndex } from "./library/LetterIndex";
+import { useLibraryExtras } from "./library/libraryExtras";
 import { sectioned, tileMeta } from "./library/LetterSections";
 import { LibraryToolbar } from "./library/LibraryToolbar";
 import { useOrganised } from "./library/useOrganised";
@@ -64,6 +65,9 @@ import { gamePage, sessionPage } from "../lazyPages";
 
 type HomeView = "home" | "library";
 
+/** How long Home, with the library and layout in hand, stays on "Loading…" for the highlights and play history. */
+const OPTIONAL_READS_WAIT_MS = 300;
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -85,16 +89,28 @@ export function AppHomeNext() {
   const view: HomeView = location.pathname.startsWith("/app/library") ? "library" : "home";
   const { addToast } = useToast();
   const { query: search } = useLibrarySearch();
-  const organised = useOrganised();
   const fuzzyFilter = useFuzzyFilter();
 
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
+  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout, highlights, refreshHighlights, optionalSettled } =
+    useLibraryCatalog();
   // Home also waits for the layout: drawn before it, the library is pushed down by the hero
   // and shelves. Library has neither, and a failed catalogue renders neither.
-  const loading = !settled || (view === "home" && !homeLayout && !error);
+  const unready = !settled || (view === "home" && !homeLayout && !error);
+  // What was missing when this visit to Home first drew the library (null until then). It stays
+  // out until the next visit: arriving late, it would push down what is already on screen.
+  const [late, setLate] = useState<{ rail: boolean; history: boolean } | null>(null);
+  const [waited, setWaited] = useState(false);
+  // `!late`: a library already drawn never goes back to "Loading…".
+  const holding = !unready && view === "home" && !error && apps.length > 0 && !optionalSettled && !waited && !late;
+  useEffect(() => {
+    if (!holding) return;
+    const timer = setTimeout(() => setWaited(true), OPTIONAL_READS_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [holding]);
+  const loading = unready || holding;
   // Once the library is up, fetch the pages a tile opens while the browser is idle,
   // so the first open renders at once (lazyPages.ts). No idle callback (Safari):
   // hover and focus on a tile still preload.
@@ -112,7 +128,6 @@ export function AppHomeNext() {
   const [mySessions, setMySessions] = useState<Session[]>([]);
   // No rail or shelf until the layout is known: a guess would flash the built-in one.
   const sections = useMemo(() => (homeLayout ? shownSections(homeLayout) : []), [homeLayout]);
-  const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [stopping, setStopping] = useState(false);
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
@@ -127,7 +142,11 @@ export function AppHomeNext() {
   if (prevView !== view) {
     setPrevView(view);
     setEnterDir(view === "library" ? "right" : "left");
+    setLate(null);
   }
+  // Late history is held from the sort too: a remembered "Recently played" would reorder the grid.
+  const extras = useLibraryExtras();
+  const organised = useOrganised(late?.history ? null : extras);
 
   const gridsRef = useRef<HTMLDivElement>(null);
   // The rail's scroll container lives in FeaturedRail but the roving-focus
@@ -148,15 +167,11 @@ export function AppHomeNext() {
       });
   }, [token]);
 
-  // Independent fetch/state so a rail failure (500, network) never takes the
-  // library grid down with it.
+  // Coming back draws the rail the catalogue kept, then brings its cards up to date.
+  // On the first mount this does nothing: the provider has not started its own read yet.
   useEffect(() => {
-    if (!token) return;
-    libraryApi
-      .getHighlights(token)
-      .then((res) => setHighlights(res.items ?? []))
-      .catch(() => setHighlights([]));
-  }, [token]);
+    void refreshHighlights();
+  }, [refreshHighlights]);
 
   const liveSession = useMemo(
     () => mySessions.find((s) => LIVE_STATES.includes(s.state)) ?? null,
@@ -253,8 +268,11 @@ export function AppHomeNext() {
    * session's card is the one-press resume control, so it stays even then.
    */
   const showRail =
+    !loading &&
     featured.length > 0 &&
-    (apps.length > featured.length || featured.some((c) => Boolean(c.sessionId)));
+    (apps.length > featured.length || featured.some((c) => Boolean(c.sessionId))) &&
+    !late?.rail;
+  if (view === "home" && libraryShown && !error && !late) setLate({ rail: !showRail, history: extras === null });
 
   /** The hero's promise ("launch anything") is false over an empty/failed
    *  catalogue, so it is not rendered then. */
@@ -451,11 +469,11 @@ export function AppHomeNext() {
           // The hero is page chrome: it renders once, at the first highlights
           // section (or first of all, rail-less, when there is none).
           if (section.kind === "highlights") return section === firstHighlights && hero;
-          if (view !== "home" || error) return null;
+          if (view !== "home" || error || loading) return null;
           return section.kind === "favourites" ? (
             <FavouritesShelf key={section.id} id={section.id} title={section.title} apps={filterLibraryApps(sortedApps, "favourite")} tile={shelfTile} />
           ) : (
-            <JumpBackShelf key={section.id} id={section.id} title={section.title} apps={apps} tile={shelfTile} />
+            <JumpBackShelf key={section.id} id={section.id} title={section.title} apps={apps} extras={organised.extras} tile={shelfTile} />
           );
         })}
 
