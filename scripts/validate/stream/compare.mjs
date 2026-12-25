@@ -18,13 +18,13 @@
 // pair of runs is not evidence of a regression (quasar-bench's rule is at least two a side).
 //
 // What is deliberately not in this unit: UI journeys in a
-// plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures
-// (that needs a PNG decoder, and this verb takes no dependency). COMPARE.md's last section says so.
+// plan and decoded-frame pairs at the same reference-app tick. COMPARE.md's last section says so.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { manifestEstimators, manifestKeys, validateBundle } from "./bundle.mjs";
 import { SHAPES } from "./collect.mjs";
+import { pixelDiff } from "./pixels.mjs";
 import { NAME_SHAPE, benchIdentity } from "./post.mjs";
 import { THRESHOLDS_FILE, bundleText, loadThresholds, median, readJsonl, warmupStartMs } from "./review.mjs";
 
@@ -317,8 +317,7 @@ function metricsOf(rowsA, rowsB, warmup) {
 }
 
 /**
- * `shots/<label>.png` paired by label: whether the bytes are identical and the two sizes. Not a
- * pixel comparison: that needs a PNG decoder, and this verb takes no dependency.
+ * `shots/<label>.png` paired by label: whether the bytes are identical, the two sizes and the pixels that differ.
  */
 function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
   const list = (dir) => {
@@ -344,7 +343,7 @@ function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
     .map((label) => {
       const a = fs.readFileSync(path.join(baseA, "shots", label));
       const b = fs.readFileSync(path.join(baseB, "shots", label));
-      return { label, identical: a.equals(b), bytes_a: a.length, bytes_b: b.length };
+      return { label, identical: a.equals(b), bytes_a: a.length, bytes_b: b.length, ...pixelDiff(a, b) };
     });
   return { pairs, only_a: labelsA.filter((l) => !inB.has(l)), only_b: labelsB.filter((l) => !inA.has(l)) };
 }
@@ -537,7 +536,7 @@ export function jsonOf(cmp) {
         truncated: pair.metrics.truncated,
       },
       pictures: {
-        pairs: pair.pictures.pairs.map((p) => ({ label: take(p.label), identical: p.identical, bytes_a: p.bytes_a, bytes_b: p.bytes_b })),
+        pairs: pair.pictures.pairs.map(({ label, ...rest }) => ({ label: take(label), ...rest })), // the rest: this verb's numbers and words
         only_a: pair.pictures.only_a.map(take).filter((v) => v !== undefined),
         only_b: pair.pictures.only_b.map(take).filter((v) => v !== undefined),
       },
@@ -562,6 +561,10 @@ function sideCell(c) {
   const observed = c.observed === undefined ? "" : ` ${span(bundleText(c.observed))}`;
   return `${code(passWord(c.pass))}${observed}`;
 }
+
+const PIXELS_NOTE =
+  "Pixels are compared decoded, with no tolerance, so a stream picture differs between any two runs: read how much and where (the box is left, top, right, bottom), not whether. Only 8-bit RGB or RGBA PNGs without interlace are read.";
+const pixelsCell = (p) => (p.pixels_changed === null ? code(p.pixels_why) : `${code(p.pixels_changed)} (${code(p.pixels_changed_pct)} %)`);
 
 /** A side's value of a fact: the value's own text, one line, inside a code span. */
 const factCell = (value, present) => (present ? code(value) : dash);
@@ -646,16 +649,13 @@ export function renderCompare(cmp, leftOut) {
 
     L.push("### Pictures");
     if (pair.pictures.pairs.length) {
-      L.push("| label | identical bytes | A bytes | B bytes |", "| --- | --- | --- | --- |");
+      L.push("| label | identical bytes | A bytes | B bytes | pixels changed | box |", "| --- | --- | --- | --- | --- | --- |");
       for (const p of pair.pictures.pairs) {
-        L.push(`| ${code(p.label)} | ${p.identical ? "yes" : "no"} | ${code(p.bytes_a)} | ${code(p.bytes_b)} |`);
+        L.push(`| ${code(p.label)} | ${p.identical ? "yes" : "no"} | ${code(p.bytes_a)} | ${code(p.bytes_b)} | ${pixelsCell(p)} | ${p.pixels_box ? code(p.pixels_box) : dash} |`);
       }
-      L.push(
-        "",
-        "Not compared pixel by pixel: this verb reports whether the bytes are identical and their sizes; a PNG decoder is a dependency it does not take.",
-      );
+      L.push("", PIXELS_NOTE);
     } else {
-      L.push("No `shots/*.png` in both bundles for this scenario, so no picture is paired. Not compared pixel by pixel.");
+      L.push("No `shots/*.png` in both bundles for this scenario, so no picture is paired.");
     }
     if (pair.pictures.only_a.length) L.push(`Only in A: ${pair.pictures.only_a.map(code).join(", ")}`);
     if (pair.pictures.only_b.length) L.push(`Only in B: ${pair.pictures.only_b.map(code).join(", ")}`);
@@ -669,7 +669,7 @@ export function renderCompare(cmp, leftOut) {
 
   L.push("", "## Not in this unit");
   L.push(
-    "UI journeys in a plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures are not in this verb.",
+    "UI journeys in a plan and decoded-frame pairs at the same reference-app tick are not in this verb.",
   );
   return L.join("\n") + "\n";
 }

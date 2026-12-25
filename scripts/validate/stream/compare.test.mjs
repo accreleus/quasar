@@ -10,8 +10,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { MAX_CRITERIA, MAX_METRIC_KEYS, MAX_PAIRS, compare, renderCompare } from "./compare.mjs";
 import { validateBundle } from "./bundle.mjs";
+import { decodePng, pixelDiff } from "./pixels.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(HERE, "fixtures/compare");
@@ -456,15 +458,15 @@ test("compare() classifies every criterion id in either side, and the page reads
   assert.match(md, /^\| `profile_as_asked` \| `pass` `true` \| — \| `only_a` \|$/m);
   // Pictures: one the two runs took and that differs in its bytes, one they share, and the two
   // only one of them took.
-  assert.match(md, /^\| `end\.png` \| no \| `\d+` \| `\d+` \|$/m);
+  assert.match(md, /^\| `end\.png` \| no \| `\d+` \| `\d+` \| `1` \(`100` %\) \| `\[0,0,0,0\]` \|$/m);
   assert.match(md, /^\| `frame-1s\.png` \| yes \|/m);
   assert.match(md, /^Only in A: `only-a\.png`$/m);
   assert.match(md, /^Only in B: `only-b\.png`$/m);
-  assert.match(md, /^Not compared pixel by pixel:/m);
+  assert.match(md, /^Pixels are compared decoded, with no tolerance/m);
   // And the unit's own line, last.
   assert.match(
     md,
-    /^UI journeys in a plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures are not in this verb\.$/m,
+    /^UI journeys in a plan and decoded-frame pairs at the same reference-app tick are not in this verb\.$/m,
   );
 });
 
@@ -529,6 +531,60 @@ test("a 60 s hold and a 240 s hold do not pair: a running total grows with the h
   const id = "stream-hold/transport=webrtc/codec=h264/profile=1080p60";
   assert.deepEqual(cmp.only_a.filter((x) => x.dir === "01-stream-hold"), [{ id, dir: "01-stream-hold" }]);
   assert.deepEqual(cmp.only_b.filter((x) => x.dir === "01-stream-hold"), [{ id, dir: "01-stream-hold" }]);
+});
+
+/** A PNG of `rows` (each a list of bytes, RGB or RGBA), every row written with `filter`. CRCs are zero: the reader ignores them. */
+function png(rows, { bpp = 3, filter = 0, depth = 8, interlace = 0 } = {}) {
+  const chunk = (type, data) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    return Buffer.concat([length, Buffer.from(type, "latin1"), data, Buffer.alloc(4)]);
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(rows[0].length / bpp, 0);
+  head.writeUInt32BE(rows.length, 4);
+  head.set([depth, bpp === 3 ? 2 : 6, 0, 0, interlace], 8);
+  const raw = rows.flatMap((row, y) => [
+    filter,
+    ...row.map((v, x) => {
+      const left = x >= bpp ? row[x - bpp] : 0;
+      const up = y ? rows[y - 1][x] : 0;
+      const corner = y && x >= bpp ? rows[y - 1][x - bpp] : 0;
+      const p = left + up - corner;
+      const [dl, du, dc] = [Math.abs(p - left), Math.abs(p - up), Math.abs(p - corner)];
+      const paeth = dl <= du && dl <= dc ? left : du <= dc ? up : corner;
+      return (v - [0, left, up, (left + up) >> 1, paeth][filter] + 256) % 256;
+    }),
+  ]);
+  return Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", head), chunk("IDAT", zlib.deflateSync(Buffer.from(raw))), chunk("IEND", Buffer.alloc(0))]);
+}
+
+test("the pixel difference: every row filter reads back, and only the changed pixels are counted and boxed", () => {
+  // 4 wide, 3 high, values far apart so that every filter's prediction matters.
+  const rows = [0, 1, 2].map((y) => Array.from({ length: 12 }, (_, x) => (x * 37 + y * 91) % 256));
+  for (let filter = 0; filter <= 4; filter += 1) assert.deepEqual([...decodePng(png(rows, { filter })).px], rows.flat(), `filter ${filter}`);
+  const other = rows.map((r) => [...r]);
+  other[0][3] ^= 1; // pixel (1,0)
+  other[2][11] ^= 1; // pixel (3,2)
+  const want = { pixels_changed: 2, pixels_changed_pct: 16.667, pixels_box: [1, 0, 3, 2] };
+  assert.deepEqual(pixelDiff(png(rows), png(other, { filter: 4 })), want);
+  // Other bytes, the same pixels: an RGBA picture with full alpha is the RGB one.
+  const rgba = rows.map((r) => r.flatMap((v, x) => (x % 3 === 2 ? [v, 255] : [v])));
+  assert.deepEqual(pixelDiff(png(rows), png(rgba, { bpp: 4, filter: 2 })), { pixels_changed: 0, pixels_changed_pct: 0, pixels_box: null });
+});
+
+test("the pixel difference: what cannot be compared says why and gives no number", () => {
+  const rows = [[1, 2, 3, 4, 5, 6]];
+  const why = (a, b) => [pixelDiff(a, b).pixels_changed, pixelDiff(a, b).pixels_why];
+  assert.deepEqual(why(png(rows), png([[1, 2, 3]])), [null, "sizes_differ"]);
+  for (const bad of [Buffer.from("not a png"), png(rows, { depth: 16 }), png(rows, { interlace: 1 }), png(rows).subarray(0, 40)]) {
+    assert.deepEqual(why(png(rows), bad), [null, "unreadable"]);
+  }
+  // A header that claims a huge picture is refused before anything is inflated.
+  const huge = png(rows);
+  huge.writeUInt32BE(100_000, 16);
+  huge.writeUInt32BE(100_000, 20);
+  assert.equal(decodePng(huge), null);
 });
 
 // A percent is rounded before it is tested, so a rounding that overflows is no percent at all.

@@ -374,13 +374,24 @@
             "label": "end.png",
             "identical": false,
             "bytes_a": 70,
-            "bytes_b": 70
+            "bytes_b": 70,
+            "pixels_changed": 1,
+            "pixels_changed_pct": 100,
+            "pixels_box": [
+              0,
+              0,
+              0,
+              0
+            ]
           },
           {
             "label": "frame-1s.png",
             "identical": true,
             "bytes_a": 70,
-            "bytes_b": 70
+            "bytes_b": 70,
+            "pixels_changed": 0,
+            "pixels_changed_pct": 0,
+            "pixels_box": null
           }
         ],
         "only_a": [

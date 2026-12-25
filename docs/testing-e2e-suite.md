@@ -505,10 +505,13 @@ two bundles give the same bytes out, in any directory.
   tested, so a rounding that overflows is no percent: the cell is a dash, never `+Infinity`, and
   `compare.json` has `null`. A key with fewer
   than five samples on a side is listed as too few, not compared.
-- **Then the pictures**: `shots/<label>.png` paired by label, whether the bytes are identical, and
-  the two sizes; a picture only one side took is listed.
+- **Then the pictures**: `shots/<label>.png` paired by label, whether the bytes are identical, the
+  two sizes, and the pixels that differ (their count, share and the box around them), compared decoded
+  with no tolerance. Stream pictures differ between any two runs: read how much and where. A picture
+  this cannot read, or two of different size, says so instead of a number. A picture only one side
+  took is listed.
 - **Last**, what this verb does not do: UI journeys in a
-  plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures.
+  plan and decoded-frame pairs at the same reference-app tick.
 
 **How to read the result.** Read `COMPARE.md` first: what the runs differed in, then what moved. It
 carries **no judgement and no threshold** — the numbers are the report — because one pair of runs is
