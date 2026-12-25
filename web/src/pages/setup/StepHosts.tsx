@@ -72,8 +72,8 @@ export function StepHosts({ onNext }: StepHostsProps) {
   const hostResource = useResource<HostRow[]>({
     label: "setup hosts",
     pollMs: 5000,
-    fetch: async ({ token }) => {
-      const { items } = await adminApi.listHosts(token);
+    fetch: async ({ token, signal }) => {
+      const { items } = await adminApi.listHosts(token, undefined, signal);
       return Promise.all(items.map(async (host) => {
         const [gpus, settings] = await Promise.all([
           adminApi.getHostGPUs(token, host.id).then(r => r.items, () => null),

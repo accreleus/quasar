@@ -184,3 +184,70 @@ func TestLazyTemplateWaitEndsOnStopWithoutTheLedger(t *testing.T) {
 	}
 	l.assertNeverAssigned(t)
 }
+
+// budgets.assign_timeout_s is null while the image is prepared and the sum of the
+// coordinator's waits once the assign begins (control-api.md §Session lifecycle fields).
+func TestAssignTimeoutServedOnceTheAssignBegins(t *testing.T) {
+	l := startLazyTemplateLaunch(t)
+	ctx := context.Background()
+	read := func() (Session, *int) {
+		t.Helper()
+		sess, resp, err := NewHandler(l.coord, l.store).lockedSessionResp(ctx, l.sessionID)
+		must(t, err)
+		return sess, resp.Budgets.AssignTimeoutS
+	}
+	preparing, got := read()
+	if preparing.State != StateAssigned || got != nil {
+		t.Fatalf("during image preparation: state %s, assign_timeout_s %v, want assigned and null", preparing.State, intOrNil(got))
+	}
+	close(l.prep.release)
+	select {
+	case <-l.disp.sawAssign:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no assignment after preparation")
+	}
+	want := int((assignAckTimeout + startAckTimeout + l.coord.startToRunningTimeout) / time.Second)
+	assigned, got := read()
+	if assigned.State != StateAssigned || got == nil || *got != want {
+		t.Fatalf("after the assign began: state %s, assign_timeout_s %v, want assigned and %d", assigned.State, intOrNil(got), want)
+	}
+	// This fixture's app has no managed home, so the dispatch bind writes nothing
+	// and the clock's bump is the only write between the two reads.
+	if assigned.Revision != preparing.Revision+1 {
+		t.Fatalf("revision %d after %d, want exactly one bump for null -> %d", assigned.Revision, preparing.Revision, want)
+	}
+	l.coord.AgentState(ctx, l.hostID, agentws.SessionStateMsg{SessionID: l.sessionID, State: "starting"})
+	if starting, got := read(); starting.State != StateStarting || got != nil {
+		t.Fatalf("past assigned: state %s, assign_timeout_s %v, want starting and null", starting.State, intOrNil(got))
+	}
+}
+
+// The assign retries call startAssignClock again: only the first call may bump
+// the revision, and a session's end drops its entry.
+func TestStartAssignClockBumpsOnceAndIsForgotten(t *testing.T) {
+	l := startLazyTemplateLaunch(t) // preparation held: nothing else writes the row
+	ctx := context.Background()
+	revision := func() int64 {
+		t.Helper()
+		sess, err := l.store.Get(ctx, l.sessionID)
+		must(t, err)
+		return sess.Revision
+	}
+	began := func() bool { return assignClockBegan(l.coord, l.sessionID) }
+	before := revision()
+	l.coord.startAssignClock(l.sessionID)
+	l.coord.startAssignClock(l.sessionID)
+	if got := revision(); got != before+1 || !began() {
+		t.Fatalf("two calls: revision %d after %d, entry %v; want one bump and an entry", got, before, began())
+	}
+	l.coord.forgetAppLaunchState(l.sessionID)
+	if began() {
+		t.Fatal("entry kept after the session's terminal cleanup")
+	}
+}
+
+func assignClockBegan(c *Coordinator, sessionID string) bool {
+	c.life.stateMu.RLock()
+	defer c.life.stateMu.RUnlock()
+	return c.life.assigning[sessionID]
+}

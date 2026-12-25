@@ -1705,6 +1705,19 @@ describe("SessionPage — the server's app_id is the current app (#1230)", () =>
     expect(lastCurrentApp).toEqual({ id: "a2", name: "Desktop" });
   });
 
+  it("cancels the app name lookup when the page goes away", async () => {
+    currentSession = makeSession({ app_id: "a2", state: "running", state_detail: "swap complete" });
+    listApps.mockReset().mockReturnValue(new Promise(() => {}));
+    const { unmount } = renderPage();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    const signal = listApps.mock.calls[0][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
+  });
+
   it("keeps a swap commit the page saw while a name lookup was in flight", async () => {
     currentSession = makeSession({ app_id: "a2", state: "running", state_detail: "swap complete" });
     let release: () => void = () => {};

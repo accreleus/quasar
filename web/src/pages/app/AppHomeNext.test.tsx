@@ -112,6 +112,16 @@ function LocationProbe() {
 /** Render the page at `path`. The Home ↔ Library view is derived from the URL
  *  (AppHomeNext header), so the route IS the fixture. `over` patches the auth
  *  context — the empty state is role-varied, so `isAdmin` is a fixture input. */
+/** Hide and show the tab: the library re-reads on show. */
+async function reshowTab() {
+  const hidden = vi.spyOn(document, "hidden", "get");
+  for (const h of [true, false]) {
+    hidden.mockReturnValue(h);
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+  }
+  hidden.mockRestore();
+}
+
 function renderHome(path = "/app", over: Partial<AuthContextValue> = {}, query = "") {
   return render(
     <MemoryRouter initialEntries={[path]}>
@@ -1025,6 +1035,7 @@ describe("catalogue failure", () => {
 
     const panel = await screen.findByRole("alert");
     expect(panel).toHaveTextContent("Your library didn't load");
+    expect(panel).toHaveTextContent("The server didn't return your catalogue.");
     // The server's own words survive — vague is worse than blunt.
     expect(panel).toHaveTextContent("catalogue unavailable");
     // Nothing on screen pretends the page is healthy.
@@ -1049,6 +1060,8 @@ describe("catalogue failure", () => {
     renderHome();
 
     const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("Some of your library didn't load");
+    expect(panel).toHaveTextContent("The server didn't return all of your catalogue.");
     expect(panel).toHaveTextContent("page 2 failed");
     await waitForGrid(2);
     expect(screen.getByText("Portal 2")).toBeInTheDocument();
@@ -1061,6 +1074,46 @@ describe("catalogue failure", () => {
 
     await waitForGrid(3);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("a refresh that fails after a full load", () => {
+  it("says the refresh failed, not that apps are missing", async () => {
+    mocked.listApps.mockResolvedValue({ items: [app("a1", "Portal 2"), app("a2", "Celeste")] } as never);
+    renderHome();
+    await waitForGrid(2);
+    mocked.listApps.mockRejectedValue(new ApiError(500, "internal", "db down"));
+    await reshowTab();
+
+    const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("Couldn't refresh your library");
+    expect(panel).toHaveTextContent("The server didn't return your catalogue. It reported: “db down”.");
+    await waitForGrid(2);
+  });
+
+  it("still says some is missing when the first load was partial and the refresh fails too", async () => {
+    mocked.listApps.mockRejectedValueOnce(
+      new PartialLoadError({ items: [app("a1", "Portal 2")], next_cursor: null }, new ApiError(500, "internal", "page 2 failed")),
+    );
+    renderHome();
+    await waitForGrid(1);
+    mocked.listApps.mockRejectedValue(new ApiError(500, "internal", "db down"));
+    await reshowTab();
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("db down"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Some of your library didn't load");
+  });
+});
+
+describe("leaving while the catalogue loads", () => {
+  it("cancels the read", async () => {
+    mocked.listApps.mockReset().mockReturnValue(new Promise(() => {}) as never);
+    const { unmount } = renderHome();
+    await waitFor(() => expect(mocked.listApps).toHaveBeenCalled());
+    const signal = mocked.listApps.mock.calls[0][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
   });
 });
 
