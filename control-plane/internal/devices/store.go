@@ -241,11 +241,13 @@ func (s *Store) Revoke(ctx context.Context, userID, deviceID string) ([]string, 
 		return nil, fmt.Errorf("verify device owner: %w", err)
 	}
 
+	// Every session of the device, ended ones too, in id order (lock order: crud
+	// deleteHost): the DELETE's SET NULL takes them all, in no order.
 	// Parked sessions included: revoking a device stops a warm Steam launched
 	// from it too (control-api.md §Warm Steam).
 	rows, err := tx.Query(ctx, `
-		SELECT id::text FROM sessions
-		WHERE device_id = $1::uuid AND state IN `+activeSessionStates+`
+		SELECT id::text, state IN `+activeSessionStates+` FROM sessions
+		WHERE device_id = $1::uuid ORDER BY id FOR UPDATE
 	`, deviceID)
 	if err != nil {
 		return nil, fmt.Errorf("collect device sessions: %w", err)
@@ -253,11 +255,14 @@ func (s *Store) Revoke(ctx context.Context, userID, deviceID string) ([]string, 
 	var sessionIDs []string
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var active bool
+		if err := rows.Scan(&id, &active); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan session id: %w", err)
 		}
-		sessionIDs = append(sessionIDs, id)
+		if active {
+			sessionIDs = append(sessionIDs, id)
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
