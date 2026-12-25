@@ -1067,7 +1067,7 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    ended_at      = now(),
 		    launch_progress = NULL,
 		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END,
-		    teardown_held = state = 'stopping'
+		    teardown_held = (state = 'stopping')
 		WHERE host_id = $1::uuid AND `+where+`
 		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)
