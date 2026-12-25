@@ -1,4 +1,4 @@
--- Refuses while a runtime may still hold a drive (schema.md "01NN - library drives"): an older
+-- Refuses while a runtime may still hold a drive (schema.md "0128 - library drives"): an older
 -- control plane has no record of those binds. A cleanup hold whose session cannot be read counts
 -- as drive-bearing, so this can refuse on an instance where no drive is held.
 -- Recovery after a refusal: golang-migrate leaves schema_migrations dirty at the target, 127,
@@ -6,6 +6,10 @@
 -- `migrate ... force 128`, then the down again.
 -- Drops every declaration, assignment, folder record and reserved root; nothing on a host changes.
 BEGIN;
+
+-- Before the checks: a launch or a hold that commits while they run must be seen by them.
+-- guarded by TestMigration0128DownSeesALaunchInFlight
+LOCK TABLE sessions, managed_home_claims IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN
