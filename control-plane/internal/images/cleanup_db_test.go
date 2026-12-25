@@ -1879,3 +1879,120 @@ func TestCleanupRetiredDuplicateNeverReleasesUncertainFence(t *testing.T) {
 		t.Fatalf("retired duplicate released uncertain removal: attempt=%s fence=%s", state, fence)
 	}
 }
+
+// Lock order against a host delete (host row, then the cascade to its host_images rows, then to
+// its fences): a terminal cleanup report takes the host row before the fence, so it waits on the
+// delete holding nothing. Taking the fence first, it then asked for the host_images row the
+// cascade had already taken, while the cascade asked for the fence: 40P01.
+func TestImageCleanupStateWaitsOnAHostDelete(t *testing.T) {
+	pool := ensureDB(t)
+	seedCatalog(t, pool)
+	h := seedHost(t, pool, "host-a")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// A cleanup in flight: a ready row, its fence held by the attempt.
+	const attempt = "5b1f0c1e-7a64-4f0e-9d3b-2f6f4f8f1871"
+	seedRow := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedRow(`INSERT INTO host_images(host_id,image_id,version,state) VALUES($1::uuid,$2,$3,'ready')`, h, imgID, imgVer)
+	seedRow(`INSERT INTO host_image_operation_fences(host_id,image_id,generation,state,attempt_id)
+		VALUES($1::uuid,$2,1,'removing',$3::uuid)`, h, imgID, attempt)
+	seedRow(`INSERT INTO host_image_cleanup_attempts(id,host_id,image_id,version,image_ref,runtime_image_id,generation,state,created_at,updated_at)
+		VALUES($1::uuid,$2::uuid,$3,$4,$5,'sha256:old-daemon',1,'removing',now(),now())`, attempt, h, imgID, imgVer, imgRef)
+	// The agent no longer lists the version, so the report ends the attempt and writes host_images.
+	svc := NewCleanupService(ctx, pool, &fakeCleanupWire{snapshots: map[string]agentws.ImageCleanupSnapshot{
+		h: {ConnectionID: "c", Capable: true, Complete: true, Versions: []agentws.ImageVersionEntry{
+			{ImageID: imgID, Version: imgVer, ImageRef: imgRef, RuntimeImageID: "sha256:old-daemon", State: "absent"}}},
+	}})
+
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(context.Background()) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, h); err != nil {
+		t.Fatal(err)
+	}
+	reported := make(chan struct{})
+	go func() {
+		svc.ImageCleanupState(ctx, h, agentws.ImageCleanupStateMsg{AttemptID: attempt, ImageID: imgID, Version: imgVer,
+			ImageRef: imgRef, RuntimeImageID: "sha256:old-daemon", Generation: "1", State: "removed"})
+		close(reported)
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		select {
+		case <-reported:
+			t.Fatal("the cleanup report finished while a delete held its host row")
+		default:
+		}
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the cleanup report to wait on the delete's host row lock: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, h); err != nil {
+		t.Fatalf("delete a host while its cleanup report is stored: %v", err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-reported
+	var left int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT COUNT(*) FROM host_image_cleanup_attempts WHERE id = $1::uuid)
+		+ (SELECT COUNT(*) FROM host_image_operation_fences WHERE host_id::text = $2)
+		+ (SELECT COUNT(*) FROM host_images WHERE host_id::text = $2)`, attempt, h).Scan(&left); err != nil {
+		t.Fatal(err)
+	}
+	if left != 0 {
+		t.Fatalf("%d cleanup, fence and host_images rows left after the host delete, want 0", left)
+	}
+}
+
+// Lock order against a launch (host row, then the image ref lock): a cleanup request takes the
+// host row before the ref lock, so it waits on the launch holding nothing. Taking the ref lock
+// first, its fence insert then waited on the host while the launch waited on the ref: 40P01.
+func TestCleanupRequestWaitsOnALaunch(t *testing.T) {
+	pool := ensureDB(t)
+	seedCatalog(t, pool)
+	h := seedHost(t, pool, "host-a")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	svc := NewCleanupService(ctx, pool, &fakeCleanupWire{snapshots: make(map[string]agentws.ImageCleanupSnapshot)})
+
+	// session scheduleAttempt's two locks, in its order (recheckQuery, lockRequiredImageFence).
+	launch, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer launch.Rollback(context.Background()) //nolint:errcheck
+	if _, err := launch.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR UPDATE`, h); err != nil {
+		t.Fatal(err)
+	}
+	requested := make(chan error, 1)
+	go func() {
+		_, _, _, err := svc.Request(ctx, h, CleanupRequest{ImageID: imgID, Version: imgVer, ImageRef: imgRef,
+			RuntimeImageID: "sha256:old-daemon", ExpectedGeneration: "0"})
+		requested <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the cleanup request to wait on the launch's host row lock: %v", err)
+		}
+	}
+	if _, err := launch.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(4,hashtext($1::text))`, imgRef); err != nil {
+		t.Fatalf("a launch's image ref lock while a cleanup request waits on its host: %v", err)
+	}
+	if err := launch.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-requested; err != nil {
+		t.Fatalf("cleanup request after the launch: %v", err)
+	}
+}

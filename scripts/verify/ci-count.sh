@@ -13,6 +13,9 @@
 #
 # With CI_COUNTS set, the verdict is also appended to that file (relative to the repository):
 # `<suite> ok|FAIL <executed> <skipped>`. `make ci` reads that, never the log.
+#
+# cargo counts a test that returned early as passed, so one that cannot run here says so
+# (node-agent/src/test_skip.rs) and this lists them by reason, also in the GitHub job summary.
 set -uo pipefail   # not -e: the command's exit code is data
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,6 +74,30 @@ cargo() { # every binary cargo runs has one result, for as many tests as it anno
     }
     END { done(); if (!n) exit; if (bad) print "contradiction"; else print e, s }'
 }
+self_skips() { # the tests that said `SELF-SKIP <test>: <why>`, by what would run them, then by why
+  plain | grep -ao 'SELF-SKIP .*' | sort -u | LC_ALL=C awk '
+    { sub(/^SELF-SKIP /, ""); at = index($0, ": "); if (!at) next
+      test = substr($0, 1, at - 1); why = substr($0, at + 2)
+      kind = why ~ /^needs the toolchain image: / ? 1 : why ~ /^needs a GPU: / ? 2 : 3
+      sub(/^needs (the toolchain image|a GPU): /, "", why)
+      if (!(test in seen)) { seen[test]; n++ }
+      if (!((kind, why) in tests)) { order[++m] = why; kinds[m] = kind }
+      tests[kind, why] = tests[kind, why] "\n      " test; c[kind, why]++ }
+    END { if (!n) exit
+      print "self-skipped=" n ": these tests did not run here (or not in full), and cargo counts them as passed"
+      head[1] = "Need an element the live gate has; run: bash scripts/verify/ci-gate.sh live (a gate of make ci)"
+      head[2] = "Need a GPU or other hardware: no hosted job runs these"
+      head[3] = "Cannot run as this user or on this machine"
+      for (k = 1; k <= 3; k++) for (i = 1; i <= m; i++) if (kinds[i] == k) {
+        if (head[k] != "") { print "  " head[k]; head[k] = "" }
+        print "    " c[k, order[i]] " because " order[i] ":" tests[k, order[i]] } }'
+}
+if [[ "$kind" == cargo* ]]; then
+  said="$(self_skips)"
+  [ -z "$said" ] || printf '\nci-count: suite=%s %s\n' "$suite" "$said"
+  [ -z "$said" ] || [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
+    printf '%s\n' "### $suite" '<pre>' "$said" '</pre>' >> "$GITHUB_STEP_SUMMARY"
+fi
 counts=""
 case "$kind" in
   cargo) counts="$(cargo 0)" ;;

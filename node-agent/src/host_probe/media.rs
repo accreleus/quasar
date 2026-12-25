@@ -13,11 +13,13 @@ use tokio::sync::watch;
 
 use super::child::{run_child, ChildSpec};
 use super::media_probe_dir::{self, ProbeRuntimeDir};
-use super::outcome::ChildEnd;
-use super::ProbeCodec;
+use super::outcome::{
+    child_outcome, fault_signal, on_fallback, remediation_for, ChildEnd, ProbeOutcome,
+};
+use super::{ProbeCodec, ProbeKind, ProbeTarget};
 use crate::messages::GpuCapacity;
 use crate::session::probe_media::MediaProbeRequest;
-use crate::session::settings::RuntimeSettings;
+use crate::session::settings::{encoder_str, EncoderFallback, RuntimeSettings};
 use crate::session::warmup::gate::{GateRefusal, WarmupControl};
 use crate::session::{SessionConfig, StreamParams};
 
@@ -107,6 +109,82 @@ pub fn child_spec(
         args: args_for(&request),
         env: env_for(settings, &cfg),
         deadline,
+    })
+}
+
+pub(super) fn unbindable(target: ProbeTarget, gpu: i32, error: anyhow::Error) -> ProbeOutcome {
+    ProbeOutcome::Fail {
+        summary: format!("GPU {gpu} cannot be bound for encoding: {error:#}"),
+        remediation: remediation_for(target),
+    }
+}
+
+/// The media probe of `gpu`: the settings' encoder, then, when that one is the auto-selected
+/// default and its child died on a fault signal, the vendor's other encoder (#1784). `known`
+/// is the fallback the GPU already runs on, probed directly. `run` answers `None` when the
+/// encode gate refused the child, and so does this: the probe then runs again from the start.
+pub async fn probe_floor<F, Fut>(
+    settings: &RuntimeSettings,
+    inventory: &[GpuCapacity],
+    gpu: i32,
+    known: Option<EncoderFallback>,
+    deadline: Duration,
+    mut run: F,
+) -> Option<ProbeOutcome>
+where
+    F: FnMut(ChildSpec) -> Fut,
+    Fut: std::future::Future<Output = Option<ChildEnd>>,
+{
+    let target = ProbeTarget::gpu(ProbeKind::Media, gpu);
+    let device = inventory.iter().find(|g| g.index == gpu);
+    let known = known.filter(|f| device.is_some_and(|d| f.applies(settings, d)));
+    let fallback = match known {
+        Some(fallback) => fallback,
+        None => {
+            let end = match child_spec(settings, inventory, gpu, None, deadline) {
+                Ok(spec) => run(spec).await?,
+                Err(e) => return Some(unbindable(target, gpu, e)),
+            };
+            let crash = match end {
+                ChildEnd::Signaled(signal) => fault_signal(signal),
+                _ => None,
+            };
+            let candidate = crash.and_then(|s| EncoderFallback::candidate(settings, device?, s));
+            match candidate {
+                Some(fallback) => {
+                    tracing::warn!(
+                        token = "encoder-probe-crashed",
+                        gpu_index = gpu,
+                        crashed = encoder_str(fallback.crashed),
+                        signal = fallback.signal,
+                        fallback = encoder_str(fallback.encoder),
+                        "the default encoder crashed in its media probe; trying the vendor's \
+                         other encoder"
+                    );
+                    fallback
+                }
+                None => return Some(child_outcome(target, end)),
+            }
+        }
+    };
+    let on_other = settings.with_encoder(fallback.encoder);
+    let outcome = match child_spec(&on_other, inventory, gpu, None, deadline) {
+        Ok(spec) => child_outcome(target, run(spec).await?),
+        Err(e) => unbindable(target, gpu, e),
+    };
+    Some(match on_fallback(outcome, fallback) {
+        // The crash just seen is conclusive, whatever became of the second child.
+        ProbeOutcome::Indeterminate { reason } if known.is_none() => ProbeOutcome::Fail {
+            summary: format!(
+                "The default {} encoder crashed with {} on GPU {gpu}, and the probe of the {} \
+                 encoder did not conclude: {reason}",
+                encoder_str(fallback.crashed),
+                fallback.signal,
+                encoder_str(fallback.encoder)
+            ),
+            remediation: remediation_for(target),
+        },
+        outcome => outcome,
     })
 }
 

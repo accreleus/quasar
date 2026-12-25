@@ -403,6 +403,18 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Host row before the scan row (lock order: crud deleteHost); a new observation's FK takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return res, fmt.Errorf("lock scan host: %w", err)
+	}
+	// The scan's user and provider app before the scan row (lock order: crud deleteHost): an
+	// observation's or a grant's FK takes them anyway, and a user or app delete holds its own
+	// row while its cascade takes the scan row.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM library_scans sc
+		JOIN users u ON u.id = sc.user_id JOIN apps a ON a.id = sc.app_id
+		WHERE sc.id::text = $1 AND sc.host_id::text = $2 FOR KEY SHARE OF u, a`, scanID, hostID); err != nil {
+		return res, fmt.Errorf("lock scan user and app: %w", err)
+	}
 	target, err := resolveScan(ctx, tx, scanID, hostID)
 	if err != nil {
 		return res, err
@@ -472,17 +484,22 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	// the row's missing mark. Only reached from a successful scan (MarkFailed doesn't call in
 	// here); scoped by host too, since a user with homes on two hosts has independent
 	// observation sets.
-	for _, id := range order {
-		e := seen[id]
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO library_observations
-			    (user_id, parent_app_id, external_source, external_id, name, host_id, last_seen_at)
-			VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid, now())
-			ON CONFLICT (user_id, parent_app_id, external_source, external_id, host_id)
-			DO UPDATE SET name = EXCLUDED.name, last_seen_at = now(), missing_since = NULL
-		`, target.UserID, target.ParentID, SourceSteam, e.ExternalID, e.Name, target.HostID); err != nil {
-			return res, fmt.Errorf("upsert observation: %w", err)
-		}
+	//
+	// Steps 1 and 3 write in one statement each: this transaction holds the host row, which
+	// every launch on it waits for.
+	observed := make([]string, len(order))
+	for i, id := range order {
+		observed[i] = seen[id].Name
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO library_observations
+		    (user_id, parent_app_id, external_source, external_id, name, host_id, last_seen_at)
+		SELECT $1::uuid, $2::uuid, $3::text, t.id, t.name, $4::uuid, now()
+		  FROM unnest($5::text[], $6::text[]) AS t(id, name)
+		ON CONFLICT (user_id, parent_app_id, external_source, external_id, host_id)
+		DO UPDATE SET name = EXCLUDED.name, last_seen_at = now(), missing_since = NULL
+	`, target.UserID, target.ParentID, SourceSteam, target.HostID, order, observed); err != nil {
+		return res, fmt.Errorf("upsert observations: %w", err)
 	}
 	// A row this scan did not list is marked, not pruned: one scan cannot tell an uninstall
 	// from a library out of reach (schema.md amendment 25). The prune needs a scan queued at
@@ -525,7 +542,7 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 
 	// --- STEP 2: the suppression decision, computed once ---------------------
 	// Steps 4 and 5 both consume this map and never recompute it: a re-derived answer in
-	// step 5 would re-grant from the observation step 1 just wrote, undoing an Ignore inside
+	// step 5 could grant from the observation step 1 just wrote, undoing an Ignore inside
 	// this same transaction.
 	rules, err := rulesTx(ctx, tx, target.ParentID, SourceSteam, order)
 	if err != nil {
@@ -559,49 +576,68 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	// to true by a scan even if the rule row that suppressed it were lost (§8.2, guarded by
 	// TestIgnoreIsDurableAndIsNotADelete / TestScanNeverReEnablesADisabledTile).
 	//
-	// One insert per appid rather than a batched unnest(): N is bounded by scanMaxEntries
-	// (512), and per-row makes res.Created a true count rather than an aggregate that can't
-	// distinguish "created" from "already there". RETURNING yields a row only for an actual
-	// insert (DO NOTHING returns none), which is what makes CreatedAppIDs "new apps only".
-	for _, id := range publish {
-		var createdID string
-		err := tx.QueryRow(ctx, `
-			INSERT INTO apps (name, kind, parent_app_id, external_source, external_id,
-			                  origin, enabled, default_profile_id, profile_policy,
-			                  runtime_spec, managed_home, runtime_preset_id, library_provider)
-			-- default_profile_id is TEXT and holds a launch-profile SLUG
-			-- ("1440p120"), NOT a uuid. It is $5 with no cast for that reason.
-			--
-			-- It was written ::uuid, and that shipped, because every test fixture
-			-- left the parent's default_profile_id NULL — and NULL casts to uuid
-			-- happily. The first parent with a real launch profile set made every
-			-- reconcile of that home fail with 22P02, which stranded the scan in
-			-- 'claimed' and, through library_scans_open_uk, blocked every later
-			-- enqueue for that triple. A cast is not free: it asserts a type, and
-			-- asserting the wrong one is invisible until the column is non-empty.
-			VALUES ($1, 'game', $2::uuid, $3, $4,
-			        'discovered', true, $5, $6,
-			        '{}'::jsonb, false, NULL, '')
-			ON CONFLICT (parent_app_id, external_source, external_id)
-			  WHERE parent_app_id IS NOT NULL
-			DO NOTHING
-			RETURNING id::text
-		`, tileName(seen[id]), target.ParentID, SourceSteam, id, target.ProfileID, target.Policy).
-			Scan(&createdID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue // already there
+	// RETURNING yields a row only for an actual insert, which is what makes CreatedAppIDs "new
+	// apps only". ORDER BY: two users' scans creating the same new tiles wait on each other's
+	// unique-index entries, so both must insert in one order.
+	//
+	// default_profile_id is TEXT and holds a launch-profile slug ("1440p120"), never cast it to
+	// uuid: the cast fails only once a parent has a profile set, and strands the scan.
+	names := make([]string, len(publish))
+	for i, id := range publish {
+		names[i] = tileName(seen[id])
+	}
+	rows, err := tx.Query(ctx, `
+		INSERT INTO apps (name, kind, parent_app_id, external_source, external_id,
+		                  origin, enabled, default_profile_id, profile_policy,
+		                  runtime_spec, managed_home, runtime_preset_id, library_provider)
+		SELECT t.name, 'game', $1::uuid, $2::text, t.id,
+		       'discovered', true, $3::text, $4::text,
+		       '{}'::jsonb, false, NULL, ''
+		  FROM unnest($5::text[], $6::text[]) AS t(id, name)
+		 ORDER BY t.id
+		ON CONFLICT (parent_app_id, external_source, external_id)
+		  WHERE parent_app_id IS NOT NULL
+		DO NOTHING
+		RETURNING id::text
+	`, target.ParentID, SourceSteam, target.ProfileID, target.Policy, publish, names)
+	if err != nil {
+		return res, fmt.Errorf("create derived tiles: %w", err)
+	}
+	if res.CreatedAppIDs, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return res, fmt.Errorf("create derived tiles: %w", err)
+	}
+	res.Created = len(res.CreatedAppIDs)
+
+	// Every existing tile steps 4 and 6 write, locked in one statement and in step 3's order.
+	// Tiles are shared by every user of the library: locked step by step, two scans each hold
+	// the tile the other's next step wants. Steps 4 and 6 write only these: a tile another scan
+	// commits after this statement waits for the next scan.
+	detailed := make([]string, 0, len(order))
+	for _, id := range order {
+		if _, ok := appDetails[id]; ok {
+			detailed = append(detailed, id)
 		}
-		if err != nil {
-			return res, fmt.Errorf("create derived tile: %w", err)
-		}
-		res.Created++
-		res.CreatedAppIDs = append(res.CreatedAppIDs, createdID)
+	}
+	rows, err = tx.Query(ctx, `
+		SELECT external_id FROM apps
+		 WHERE parent_app_id = $1::uuid AND external_source = $2
+		   AND ((external_id = ANY($3::text[]) AND enabled)
+		        OR (external_id = ANY($4::text[]) AND origin = 'discovered'
+		            AND (description = '' OR store_details_at IS NULL)))
+		 ORDER BY external_id FOR NO KEY UPDATE
+	`, target.ParentID, SourceSteam, suppress, detailed)
+	if err != nil {
+		return res, fmt.Errorf("lock tiles: %w", err)
+	}
+	locked, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return res, fmt.Errorf("lock tiles: %w", err)
 	}
 
 	// --- STEP 4: suppressed tiles that already exist -------------------------
-	// Disable the tile and revoke its provider entitlements fleet-wide, not just for the
-	// scanning user: an Ignore is a fleet decision, so half-revoking it would leave the tile
-	// live for everyone not scanned next.
+	// Disable the tile and (step 5's delete) revoke its provider entitlements fleet-wide, not
+	// just for the scanning user: an Ignore is a fleet decision, so half-revoking it would leave
+	// the tile live for everyone not scanned next.
 	//
 	// Never deletes the row (§8.2, operator requirement): `apps` cascades to
 	// user_app_favourites and app_artwork, so deleting would destroy every user's favourite
@@ -610,36 +646,20 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 		tag, err := tx.Exec(ctx, `
 			UPDATE apps SET enabled = false
 			 WHERE parent_app_id = $1::uuid AND external_source = $2
-			   AND external_id = ANY($3::text[]) AND enabled = true
-		`, target.ParentID, SourceSteam, suppress)
+			   AND external_id = ANY($3::text[]) AND external_id = ANY($4::text[]) AND enabled = true
+		`, target.ParentID, SourceSteam, suppress, locked)
 		if err != nil {
 			return res, fmt.Errorf("disable suppressed tiles: %w", err)
 		}
 		res.Disabled = int(tag.RowsAffected())
-
-		// granted_by='admin' rows are never touched: the sync owns only what it wrote.
-		revoked, err := tx.Exec(ctx, `
-			DELETE FROM entitlements e
-			 USING apps a
-			 WHERE e.app_id = a.id
-			   AND e.granted_by = 'provider'
-			   AND a.parent_app_id = $1::uuid AND a.external_source = $2
-			   AND a.external_id = ANY($3::text[])
-		`, target.ParentID, SourceSteam, suppress)
-		if err != nil {
-			return res, fmt.Errorf("revoke suppressed entitlements: %w", err)
-		}
-		res.Revoked += int(revoked.RowsAffected())
 	}
 
 	// --- STEP 5: entitlements ------------------------------------------------
 	// Grant ('user', granted_by='provider') for every not-suppressed appid with both an
 	// observation and a tile.
 	//
-	// The suppression filter (`publish`, not the observations) is load-bearing: step 1 wrote
-	// an observation for suppressed appids too ("Seen, not published"), so granting over
-	// observations would re-grant what step 4 just revoked, undoing an Ignore inside this
-	// same transaction.
+	// Over `publish`, not the observations: step 1 wrote an observation for suppressed appids
+	// too ("Seen, not published"), and those are not to be granted.
 	//
 	// ON CONFLICT DO NOTHING is also how an admin grant wins: entitlements_user_uk is on
 	// (subject_id, app_id), so an existing granted_by='admin' row absorbs the conflict and
@@ -651,6 +671,7 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 			  FROM apps a
 			 WHERE a.parent_app_id = $3::uuid AND a.external_source = $2
 			   AND a.external_id = ANY($4::text[])
+			 ORDER BY a.id
 			ON CONFLICT DO NOTHING
 		`, target.UserID, SourceSteam, target.ParentID, publish)
 		if err != nil {
@@ -659,47 +680,52 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 		res.Granted = int(granted.RowsAffected())
 	}
 
-	// ...and revoke this user's provider entitlements where no observation remains on any
-	// host; a row marked missing still counts. No host predicate in the NOT EXISTS is
-	// deliberate: a user who moved a game from host A to B still has it; scoping to the
-	// scanned host would flap the tile in and out.
-	// granted_by='provider' is the other load-bearing predicate: an admin grant survives an
-	// uninstall.
+	// Revoke the provider entitlements of every suppressed tile, and this user's where no
+	// observation remains on any host; a row marked missing still counts. One statement, in
+	// (app_id, subject_id) order: as two, two scans each hold what the other's second wants.
+	// After the grant: a scan of the same user on another host, granting what this one
+	// revoked, waits for this one, which must not then wait on that scan's grants.
+	//
+	// No host predicate in the NOT EXISTS is deliberate: a user who moved a game from host A to
+	// B still has it; scoping to the scanned host would flap the tile in and out.
+	// granted_by='provider' is the other load-bearing predicate: the sync owns only what it
+	// wrote, so an admin grant survives an uninstall and an Ignore.
 	revoked, err := tx.Exec(ctx, `
-		DELETE FROM entitlements e
-		 USING apps a
-		 WHERE NOT $4::bool
-		   AND e.app_id = a.id
-		   AND e.granted_by = 'provider'
-		   AND e.subject_type = 'user'
-		   AND e.subject_id = $1::uuid
-		   AND a.parent_app_id = $2::uuid
-		   AND a.external_source = $3
-		   AND NOT EXISTS (
-		       SELECT 1 FROM library_observations o
-		        WHERE o.user_id = $1::uuid
-		          AND o.parent_app_id = a.parent_app_id
-		          AND o.external_source = a.external_source
-		          AND o.external_id = a.external_id
-		   )
-	`, target.UserID, target.ParentID, SourceSteam, partial)
+		WITH t AS (
+			SELECT e.id FROM entitlements e JOIN apps a ON a.id = e.app_id
+			 WHERE e.granted_by = 'provider'
+			   AND a.parent_app_id = $2::uuid
+			   AND a.external_source = $3
+			   AND (a.external_id = ANY($5::text[])
+			        OR (NOT $4::bool
+			            AND e.subject_type = 'user'
+			            AND e.subject_id = $1::uuid
+			            AND NOT EXISTS (
+			                SELECT 1 FROM library_observations o
+			                 WHERE o.user_id = $1::uuid
+			                   AND o.parent_app_id = a.parent_app_id
+			                   AND o.external_source = a.external_source
+			                   AND o.external_id = a.external_id)))
+			 ORDER BY e.app_id, e.subject_id FOR UPDATE OF e
+		)
+		DELETE FROM entitlements e USING t WHERE e.id = t.id
+	`, target.UserID, target.ParentID, SourceSteam, partial, suppress)
 	if err != nil {
-		return res, fmt.Errorf("revoke stale entitlements: %w", err)
+		return res, fmt.Errorf("revoke provider entitlements: %w", err)
 	}
-	res.Revoked += int(revoked.RowsAffected())
+	res.Revoked = int(revoked.RowsAffected())
 
 	// --- STEP 6: backfill -----------------------------------------------------
 	// Existing discovered tiles with description still '' or no store details yet
 	// (store_details_at NULL, amendment 38) whose external_id this scan observed — not
 	// filtered to `publish`, since a suppressed appid can carry a tile published before an
-	// Ignore. Recomputed here from `order` (step 1's validated/deduped set) rather than a
-	// pre-transaction read, so nothing is missed or double-counted. Covers this scan's new
-	// tiles too: step 3 creates them blank.
+	// Ignore. Recomputed here from `locked` rather than a pre-transaction read, so nothing is
+	// double-counted. Covers this scan's new tiles too: step 3 creates them blank.
 	//
 	// Fill-blanks-only is enforced by the UPDATE itself (each CASE and the WHERE), the same
 	// durability guarantee step 3's ON CONFLICT DO NOTHING gives `enabled`; store details are
 	// written once, keyed on store_details_at.
-	candidates, err := backfillCandidates(ctx, tx, target.ParentID, order)
+	candidates, err := backfillCandidates(ctx, tx, target.ParentID, locked)
 	if err != nil {
 		return res, err
 	}
@@ -905,10 +931,13 @@ func (s *Store) SetRule(ctx context.Context, parentID, source, externalID, rule,
 		res.Disabled = tag.RowsAffected() > 0
 
 		revoked, err := tx.Exec(ctx, `
-			DELETE FROM entitlements e
-			 USING apps a
-			 WHERE e.app_id = a.id AND e.granted_by = 'provider'
-			   AND a.parent_app_id = $1::uuid AND a.external_source = $2 AND a.external_id = $3
+			WITH t AS (
+				SELECT e.id FROM entitlements e JOIN apps a ON a.id = e.app_id
+				 WHERE e.granted_by = 'provider'
+				   AND a.parent_app_id = $1::uuid AND a.external_source = $2 AND a.external_id = $3
+				 ORDER BY e.app_id, e.subject_id FOR UPDATE OF e
+			)
+			DELETE FROM entitlements e USING t WHERE e.id = t.id
 		`, parentID, source, externalID)
 		if err != nil {
 			return res, fmt.Errorf("revoke ignored entitlements: %w", err)

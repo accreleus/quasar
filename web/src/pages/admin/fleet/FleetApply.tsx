@@ -27,13 +27,16 @@ import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
 import { IconRefresh } from "../../../components/icons";
 import { AttemptProgress } from "./ApplyControls";
-import { BACKUP_SPACE, databasePlan, machineName, ownedControlPlane, type DatabasePlan } from "./migratingUpdate";
-import { blockingChecks, partialSummary, willBeSkipped } from "./preflight";
+import { databasePlan, machineName, ownedControlPlane, type DatabasePlan } from "./migratingUpdate";
+import {
+  blockedOnlyBySpace,
+  blockingChecks,
+  partialSummary,
+  waitsOnControlPlane,
+  willBeSkipped,
+  willBeUpdated,
+} from "./preflight";
 import { eligibilityText, hasUpdate, prefixed, preflightCheckText, releaseLabel, runStateText } from "./releasesCopy";
-
-function eligibleHosts(targets: PlatformReleaseTarget[]): PlatformReleaseTarget[] {
-  return targets.filter((t) => t.kind === "host" && t.eligible);
-}
 
 function hostCount(n: number): string {
   return `${n} host${n === 1 ? "" : "s"}`;
@@ -81,7 +84,7 @@ export function FleetApplyButton({
       : undefined;
   // A dump that does not fit is the one refusal the dialog itself explains, with the
   // server's numbers and "Check again" (rh06 update-space.png); Update stays disabled in it.
-  const onlySpace = failing.length > 0 && failing.every((c) => c.id === BACKUP_SPACE);
+  const onlySpace = blockedOnlyBySpace(cp);
 
   return (
     <>
@@ -104,8 +107,9 @@ export function FleetApplyButton({
   );
 }
 
-/** Force is the operator agreeing to end every live session on N hosts, so the
- *  confirmation names N (control-api.md §"Platform-release apply"). */
+/** Force is the operator agreeing to end live sessions, so the confirmation names whose:
+ *  the updated hosts', or the whole instance's when the release migrates
+ *  (apply_fleet.go stopFleetSessions; control-api.md §"Platform-release apply"). */
 function FleetApplyModal({
   view,
   onClose,
@@ -122,7 +126,7 @@ function FleetApplyModal({
   const [backupConfirmed, setBackupConfirmed] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const newest = view.available[0];
-  const hosts = eligibleHosts(view.targets).length;
+  const hosts = willBeUpdated(view.targets).length;
   // Consent names the partial outcome up front: the hosts this run will pass
   // over, and why (amendment 9).
   const skipped = willBeSkipped(view.targets);
@@ -230,7 +234,10 @@ function FleetApplyModal({
           </p>
           <ul className="release-faults">
             {skipped.map((t) => {
-              const blocker = t.reason === "preflight_blocked" ? blockingChecks(t)[0] : undefined;
+              const blocker =
+                t.reason === "preflight_blocked" || waitsOnControlPlane(t)
+                  ? blockingChecks(t)[0]
+                  : undefined;
               return (
                 <li key={t.host_id}>
                   <b>{t.node_name}</b> {blocker ? blocker.detail : eligibilityText(t.reason ?? null)}
@@ -242,7 +249,7 @@ function FleetApplyModal({
       )}
       <label className="rowflex">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
-        <span>Update now — ends every live session on {hostCount(hosts)}</span>
+        <span>Update now — ends every live session on {migrates ? "the instance" : hostCount(hosts)}</span>
       </label>
       <p className="hint">
         {migrates
@@ -353,15 +360,18 @@ function currentTargetName(run: PlatformApplyRun): string | null {
  * Cancel stops the run before its next target and never interrupts an
  * in-flight attempt, so once the last target has started there is nothing left
  * for it to stop. `targets` is what makes "last" knowable; without it only the
- * flag disables the button.
+ * flag disables the button. A host the run has yet to reach reads `run_active`
+ * (plan.go hostReason).
  */
 function nothingLeftToStop(run: PlatformApplyRun, targets: PlatformReleaseTarget[] | undefined): boolean {
   if (!targets || run.current_target !== "host") return false;
-  return eligibleHosts(targets).every(
-    (t) =>
-      run.attempts.some((a) => a.host_id === t.host_id) ||
-      run.skipped.some((s) => s.host_id === t.host_id),
-  );
+  return targets
+    .filter((t) => t.kind === "host" && (t.eligible || t.reason === "run_active"))
+    .every(
+      (t) =>
+        run.attempts.some((a) => a.host_id === t.host_id) ||
+        run.skipped.some((s) => s.host_id === t.host_id),
+    );
 }
 
 export function FleetRunPanel({

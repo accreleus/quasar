@@ -22,19 +22,20 @@ afterEach(() => {
 
 const text = (b: Uint8Array) => new TextDecoder().decode(b);
 
-/** A wire that records which path each message took. */
+/** A wire that records which path each message took; `room.open = false` refuses datagrams. */
 function recordingWire(datagramRoom = true) {
+  const room = { open: datagramRoom };
   const log: { path: "reliable" | "datagram"; json: string }[] = [];
   const wire: InputWire = {
     reliable: (e) => log.push({ path: "reliable", json: JSON.stringify(e) }),
     datagram: (b) => {
-      if (!datagramRoom) return false;
+      if (!room.open) return false;
       expect(b[0]).toBe(CHANNEL_INPUT);
       log.push({ path: "datagram", json: text(b.subarray(1)) });
       return true;
     },
   };
-  return { log, sender: webTransportInputSender(wire) };
+  return { log, room, sender: webTransportInputSender(wire) };
 }
 
 describe("the WebTransport input sender", () => {
@@ -142,9 +143,9 @@ describe("the WebTransport input sender", () => {
 
     it("repeats the latest absolute position, and not a relative move or a scroll", () => {
       const { log, sender } = recordingWire();
+      sender.send({ t: "mm", dx: 1, dy: 1 });
       sender.send({ t: "ma", x: 0.1, y: 0.1 });
       sender.send({ t: "ma", x: 0.7, y: 0.2 });
-      sender.send({ t: "mm", dx: 1, dy: 1 });
       sender.send({ t: "ms", dx: 0, dy: 120 });
       vi.advanceTimersByTime(100);
       expect(log.map((l) => `${l.path}:${l.json}`).slice(4)).toEqual(['reliable:{"t":"ma","x":0.7,"y":0.2}']);
@@ -186,6 +187,132 @@ describe("the WebTransport input sender", () => {
       vi.advanceTimersByTime(1000);
       expect(log).toHaveLength(4);
       sender.dispose();
+    });
+
+    describe("a reliable state that replaced a datagram still in flight", () => {
+      const at = (x: number): InputMsg => ({ t: "ma", x, y: 0.5 });
+      const pad = (button: number, axis: number): InputMsg => ({ t: "gp", i: 0, buttons: [button], axes: [axis] });
+      const lines = (log: { path: string; json: string }[]) => log.map((l) => `${l.path}:${l.json}`);
+      const reliable = (msg: InputMsg) => `reliable:${JSON.stringify(msg)}`;
+
+      /** A datagram `ma` at 0.1, then one at 0.2 that the wire refuses. */
+      function replacedPosition() {
+        const w = recordingWire();
+        w.sender.send(at(0.1));
+        w.room.open = false;
+        w.sender.send(at(0.2));
+        w.room.open = true;
+        expect(w.log.map((l) => l.path)).toEqual(["datagram", "reliable"]);
+        return w;
+      }
+
+      /** A stick datagram, then a press that replaces it. */
+      function replacedPad() {
+        const w = recordingWire();
+        w.sender.send(pad(0, 0));
+        w.sender.send(pad(0, 0.5));
+        w.sender.send(pad(1, 0.5));
+        expect(w.log.map((l) => l.path)).toEqual(["reliable", "datagram", "reliable"]);
+        return w;
+      }
+
+      it("repeats the position once, 100 ms later", () => {
+        const { log, sender } = replacedPosition();
+        vi.advanceTimersByTime(99);
+        expect(log).toHaveLength(2);
+        vi.advanceTimersByTime(1);
+        expect(lines(log).slice(2)).toEqual([reliable(at(0.2))]);
+        vi.advanceTimersByTime(1000);
+        expect(log).toHaveLength(3);
+        sender.dispose();
+      });
+
+      it("repeats only the newer position when another datagram follows", () => {
+        const { log, sender } = replacedPosition();
+        vi.advanceTimersByTime(60);
+        sender.send(at(0.3));
+        vi.advanceTimersByTime(99);
+        expect(log).toHaveLength(3);
+        vi.advanceTimersByTime(1000);
+        expect(lines(log).slice(3)).toEqual([reliable(at(0.3))]);
+        sender.dispose();
+      });
+
+      it("repeats the position before a click, and not again under the held button", () => {
+        const { log, sender } = replacedPosition();
+        const click = { t: "mb", button: 272, pressed: true };
+        sender.send(click);
+        vi.advanceTimersByTime(1000);
+        expect(lines(log).slice(2)).toEqual([reliable(at(0.2)), reliable(click)]);
+        sender.dispose();
+      });
+
+      it("does not undo a relative move with the older position", () => {
+        const { log, sender } = replacedPosition();
+        const move = { t: "mm", dx: 5, dy: 0 };
+        sender.send(move);
+        vi.advanceTimersByTime(1000);
+        expect(lines(log).slice(2)).toEqual([`datagram:${JSON.stringify(move)}`]);
+        sender.dispose();
+      });
+
+      it.each([
+        { t: "mm", dx: 5, dy: 0 },
+        { t: "mb", button: 272, pressed: true },
+      ])("still repeats a reliable position when $t came between it and the datagram", (between) => {
+        const { log, room, sender } = recordingWire();
+        sender.send(at(0.1));
+        sender.send(between);
+        room.open = false;
+        sender.send(at(0.2));
+        const sent = log.length;
+        vi.advanceTimersByTime(1000);
+        expect(lines(log).slice(sent)).toEqual([reliable(at(0.2))]);
+        sender.dispose();
+      });
+
+      it("repeats only the newer stick state when another datagram gp follows", () => {
+        const { log, sender } = replacedPad();
+        vi.advanceTimersByTime(60);
+        sender.send(pad(1, 0.9));
+        vi.advanceTimersByTime(99);
+        expect(log).toHaveLength(4);
+        vi.advanceTimersByTime(1000);
+        expect(lines(log).slice(4)).toEqual([reliable(pad(1, 0.9))]);
+        sender.dispose();
+      });
+
+      it("repeats only the newer state when another reliable gp follows", () => {
+        const { log, sender } = replacedPad();
+        vi.advanceTimersByTime(60);
+        sender.send(pad(0, 0.5));
+        vi.advanceTimersByTime(99);
+        expect(log).toHaveLength(4);
+        vi.advanceTimersByTime(1000);
+        expect(lines(log).slice(4)).toEqual([reliable(pad(0, 0.5))]);
+        sender.dispose();
+      });
+
+      it("repeats neither a gp nor a position when no datagram was in flight", () => {
+        const { log, sender } = recordingWire(false);
+        sender.send(pad(0, 0));
+        sender.send(pad(1, 0));
+        sender.send(at(0.2));
+        vi.advanceTimersByTime(1000);
+        expect(log).toHaveLength(3);
+        sender.dispose();
+      });
+
+      it.each([
+        ["gp", replacedPad],
+        ["ma", replacedPosition],
+      ])("cancels the repeat of a %s when disposed", (_, replaced) => {
+        const { log, sender } = replaced();
+        const sent = log.length;
+        sender.dispose();
+        vi.advanceTimersByTime(1000);
+        expect(log).toHaveLength(sent);
+      });
     });
 
     it("forgets what was waiting when disposed", () => {
@@ -383,7 +510,8 @@ describe("WebTransportMedia input and ping", () => {
     let clock = 1000;
     const rtts: number[] = [];
     const walls: (number | undefined)[] = [];
-    const { agent, t, up } = connected({ ...NO_SINK, rtt: (ms, tw) => (walls.push(tw), rtts.push(ms)) }, () => clock);
+    const frames: unknown[] = [];
+    const { agent, t, up } = connected({ ...NO_SINK, rtt: (ms, tw, f) => (walls.push(tw), frames.push(f), rtts.push(ms)) }, () => clock);
     await up;
     await flush();
     expect(agent.sent("ping")).toEqual([{ type: "ping", id: 1, tc: 1000 }]);
@@ -394,11 +522,16 @@ describe("WebTransportMedia input and ping", () => {
     expect(rtts).toEqual([42]);
     // The agent's wall clock rides along: it is what maps capture_us to this machine's clock (#1035).
     expect(walls).toEqual([1762400000000]);
+    // An older agent's pong has no `frames` (amendment 122).
+    expect(frames).toEqual([null]);
 
     clock = 2000;
     vi.advanceTimersByTime(1000);
     await flush();
     expect(agent.sent("ping").map((p) => [p.id, p.tc])).toEqual([[1, 1000], [2, 2000]]);
+    agent.last.control({ type: "pong", id: 2, tc: 2000, ts: 6, tw: 1762400001000, frames: { captured: 60, encoded: 59 } });
+    await flush();
+    expect(frames).toEqual([null, { captured: 60, encoded: 59 }]);
     t.close();
     vi.advanceTimersByTime(5000);
     await flush();

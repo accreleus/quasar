@@ -814,6 +814,22 @@ describe("nextDisplayEpochMs", () => {
     await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
     expect(queue).toHaveLength(0);
   });
+
+  it("cancels whichever rAF is pending when its signal aborts (#1796)", () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb); // the id is the position, from 1
+    const caf = vi.fn();
+    const first = new AbortController();
+    void nextDisplayEpochMs(raf, 0, false, first.signal, caf);
+    first.abort();
+    expect(caf.mock.calls).toEqual([[1]]);
+
+    const second = new AbortController();
+    void nextDisplayEpochMs(raf, 0, false, second.signal, caf);
+    queue[1]!(16); // the draw frame: now the display frame's rAF is pending
+    second.abort();
+    expect(caf.mock.calls).toEqual([[1], [3]]);
+  });
 });
 
 describe("createWebTransportRuntime", () => {
@@ -955,6 +971,14 @@ describe("createWebTransportRuntime", () => {
     // Resolves at the start of the display frame after the draw frame (second rAF).
     rafQueue.shift()!(216.95);
     await expect(p).resolves.toBeCloseTo(performance.timeOrigin + 216.95, 6);
+
+    // The controller's signal reaches the rAF (#1796).
+    const caf = vi.fn();
+    vi.stubGlobal("cancelAnimationFrame", caf);
+    const gone = new AbortController();
+    void benchDeps!.displayTime!(gone.signal);
+    gone.abort();
+    expect(caf).toHaveBeenCalledTimes(1);
 
     rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
@@ -2007,9 +2031,21 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it("falls back on sparse bursts at the 2-fill boundary: exactly 2 fills at REORDER_SEVERE_MS mark a sparse second severe (#1446)", async () => {
+    it.each([[2, 15], [2, 20], [3, 20]])("never on sparse bursts every 3.5 s with %i fills %i ms late in each (#1836)", async (count, lateMs) => {
       const s = await up();
-      expect(await streamFor(s, 30_000, sparseBursts(2, 15))).toBeLessThan(30_000);
+      expect(await streamFor(s, 30_000, sparseBursts(count, lateMs))).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("a sparse second with 2 or 3 severe fills keeps the last severe verdict (#1836)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: true, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // About 25 fills a second, 2 or 3 of them 25 ms late and the rest 2 ms. Every 15th pair: never
+      // one that loses a frame (every 5th, from the 5th), which would leave a second with one.
+      const thin = { swap: (ms: number) => (ms % 495 === 0 ? 25 : 2), lose: true };
+      expect(await streamFor(s, 10_000, thin, from)).toBeLessThan(10_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
       s.rt.destroy();

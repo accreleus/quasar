@@ -36,8 +36,8 @@ func reconnectEndpoint(sess Session, host wtendpoint.Host, now time.Time) *wtend
 
 // MintReconnectTransport mints a transport token for sess, delivers its hash to the agent and
 // returns the options only after the agent's ack{ok:true}. The endpoint is resolved again so a
-// rotated certificate or a changed override is picked up.
-func (c *Coordinator) MintReconnectTransport(ctx context.Context, sess Session) (*TransportOptions, error) {
+// rotated certificate or a changed override is picked up. deviceID is the caller's device, "" for none.
+func (c *Coordinator) MintReconnectTransport(ctx context.Context, sess Session, deviceID string) (*TransportOptions, error) {
 	if sess.HostID == nil {
 		return nil, ErrTransportUnavailable
 	}
@@ -49,7 +49,7 @@ func (c *Coordinator) MintReconnectTransport(ctx context.Context, sess Session) 
 	if endpoint == nil {
 		return nil, ErrTransportUnavailable
 	}
-	grant, err := c.store.MintTransportToken(ctx, sess.ID)
+	grant, err := c.store.MintTransportToken(ctx, sess.ID, deviceID)
 	if err != nil {
 		return nil, err
 	}

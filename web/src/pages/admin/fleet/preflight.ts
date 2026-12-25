@@ -10,6 +10,7 @@ import type {
   PlatformPreflightCheck,
   PlatformReleaseTarget,
 } from "../../../api/types";
+import { BACKUP_SPACE } from "./migratingUpdate";
 import {
   eligibilityText,
   holdoutCheckText,
@@ -40,10 +41,42 @@ export function holdoutText(target: PlatformReleaseTarget): string {
   return eligibilityText(target.reason ?? null);
 }
 
-/** Hosts a fleet update will pass over, with why — every ineligible host
- *  except one already on the release, which is done rather than skipped. */
+/** Reasons the control-plane step clears: the run reads the view again after it
+ *  (apply_fleet.go hostPhase). The control-plane step clears no other reason. */
+const CLEARED_BY_CONTROL_PLANE = new Set<string>([
+  "release_above_control_plane",
+  "control_plane_not_first",
+]);
+
+export function waitsOnControlPlane(target: PlatformReleaseTarget): boolean {
+  return target.reason != null && CLEARED_BY_CONTROL_PLANE.has(target.reason);
+}
+
+/** Room for the pre-update dump is all that stops this target. */
+export function blockedOnlyBySpace(target: PlatformReleaseTarget | undefined): boolean {
+  if (target?.reason !== "preflight_blocked") return false;
+  const failing = blockingChecks(target);
+  return failing.length > 0 && failing.every((c) => c.id === BACKUP_SPACE);
+}
+
+/** Hosts a fleet update will move: the ready ones, and the ones waiting only for a
+ *  control plane this run moves. The server ranks the waiting reasons above
+ *  preflight_blocked, so a waiting host's failed checks must be read here. */
+export function willBeUpdated(targets: PlatformReleaseTarget[]): PlatformReleaseTarget[] {
+  const cp = targets.find((t) => t.kind === "control_plane");
+  const cpMoves = cp != null && (cp.eligible || blockedOnlyBySpace(cp));
+  return targets.filter(
+    (t) =>
+      t.kind === "host" &&
+      (t.eligible || (cpMoves && waitsOnControlPlane(t) && blockingChecks(t).length === 0)),
+  );
+}
+
+/** Hosts a fleet update will pass over: every other host, except one already on
+ *  the release, which is done rather than skipped. */
 export function willBeSkipped(targets: PlatformReleaseTarget[]): PlatformReleaseTarget[] {
-  return targets.filter((t) => t.kind === "host" && !t.eligible && t.reason !== "up_to_date");
+  const updated = new Set(willBeUpdated(targets));
+  return targets.filter((t) => t.kind === "host" && !updated.has(t) && t.reason !== "up_to_date");
 }
 
 /** "Applied to the control plane and 2 of 3 hosts — 1 skipped: gpu-02 (offline)".

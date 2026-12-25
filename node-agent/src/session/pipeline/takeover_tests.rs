@@ -14,53 +14,93 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::mpsc;
 
+use super::webrtc::{connect_ice_candidate, connect_state_logging, make_webrtcbin};
 use super::{
-    apply_remote_description, build_answerer_pipeline, build_encode_pipeline,
-    build_source_pipeline, resolve_effective_encoder, EncodePipeline, OutTx,
+    apply_remote_description, build_encode_pipeline, build_source_pipeline,
+    resolve_effective_encoder, EncodePipeline, OutTx,
 };
 use crate::session::metrics::SessionMetrics;
 use crate::session::owner::{Owner, PEER_REJOIN_GRACE};
 use crate::session::runner::{DiagnosticEventTx, RelaySignal, SessionEvent, SessionTransports};
-use crate::session::signaling::{PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED};
+use crate::session::signaling::{
+    IceCandidate, PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED, TRANSPORT_FAILED,
+};
 use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
 
+/// A minimal answerer pipeline: a `webrtcbin` consuming incoming media into fakesinks.
+/// Reaches ICE connected and receives the tracks and the DataChannel without a browser.
+fn build_answerer_pipeline(out_tx: OutTx) -> anyhow::Result<(gst::Pipeline, gst::Element)> {
+    let pipeline = gst::Pipeline::new();
+    let webrtc = make_webrtcbin()?;
+    pipeline.add(&webrtc)?;
+
+    connect_ice_candidate(&webrtc, out_tx, PcId::Video);
+    // A loopback test peer: no virtual input devices, no control-plane WS.
+    connect_state_logging(&webrtc, None, None, None, None, String::new());
+
+    // Consume incoming media so the transport negotiates and the pipeline doesn't stall on
+    // an unlinked pad.
+    let pipeline_weak = pipeline.downgrade();
+    webrtc.connect_pad_added(move |_webrtc, pad| {
+        if pad.direction() != gst::PadDirection::Src {
+            return;
+        }
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
+        let sink = match gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("async", false)
+            .build()
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    token = "answerer-fakesink-build-failed",
+                    "answerer: fakesink build failed: {e}"
+                );
+                return;
+            }
+        };
+        if pipeline.add(&sink).is_err() {
+            return;
+        }
+        let _ = sink.sync_state_with_parent();
+        if let Some(sink_pad) = sink.static_pad("sink") {
+            if let Err(e) = pad.link(&sink_pad) {
+                tracing::warn!(
+                    token = "answerer-pad-link-failed",
+                    "answerer: failed to link incoming pad: {e:?}"
+                );
+            } else {
+                tracing::info!("answerer: incoming media linked to fakesink");
+            }
+        }
+    });
+
+    // Proves the agent's DataChannel arrived in the offer.
+    webrtc.connect("on-data-channel", false, |values| {
+        if let Ok(dc) = values[1].get::<glib::Object>() {
+            let label: String = dc.property("label");
+            tracing::info!("answerer: received DataChannel '{label}'");
+        }
+        None
+    });
+
+    Ok((pipeline, webrtc))
+}
+
 /// The dev/runtime image has libnice, gst-interpipe and openh264; the devtools image
-/// `make test-rust` runs in has no gst-interpipe, and a CI runner may lack more. A test
-/// that returns early counts as passed, so the skip is written past libtest's capture,
-/// once, and `scripts/verify/agent.sh` restates it. With `QUASAR_REQUIRE_LIVE_WEBRTC`
-/// set the skip is a failure (#571).
+/// `make test-rust` runs in has no gst-interpipe, and a CI runner may lack more.
 pub(crate) fn live_webrtc_available() -> bool {
-    gst::init().unwrap();
-    let missing: Vec<&str> = [
+    super::elements_or_skip(&[
         "interpipesink",
         "interpipesrc",
         "nicesrc",
         "openh264enc",
         "dtlsdec",
         "sctpenc",
-    ]
-    .into_iter()
-    .filter(|f| gst::ElementFactory::find(f).is_none())
-    .collect();
-    if !missing.is_empty() {
-        if std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_some() {
-            panic!(
-                "the live two-peer WebRTC tests cannot run: {missing:?} missing from this \
-                 image, and QUASAR_REQUIRE_LIVE_WEBRTC is set"
-            );
-        }
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP — session::pipeline::takeover_tests (#535): the live two-peer WebRTC \
-                 tests did NOT run, {missing:?} missing from this image; they run in the \
-                 quasar-agent-dev container"
-            );
-        });
-    }
-    missing.is_empty()
+    ])
 }
 
 fn host_cfg(mic: bool) -> SessionConfig {
@@ -107,6 +147,17 @@ struct Host {
     replaced: Vec<PcId>,
     /// Every offer the host sent and every answer it was handed, in order.
     wire: Vec<(&'static str, PcId, String)>,
+    /// The `offer_seq` of every offer the host sent, per PC.
+    offer_seqs: [Vec<u64>; 2],
+    /// Every `ice` message that left the host through [`pump_with`], per PC.
+    ice: [Vec<IceCandidate>; 2],
+    /// What the control plane stamps on a relayed envelope (amendment 111 R7).
+    attachment: Option<String>,
+    /// The control-plane connection the relayed messages arrive on.
+    control_plane: Arc<()>,
+    /// What the client's answers declare, echoing `offer_seq` (amendment 111 C1, C2).
+    /// `None` is a client from before the amendment: neither field.
+    accepts: Option<Vec<String>>,
     /// The longest the runner's inbound dispatch took over one message.
     slowest_inbound: Duration,
     /// Rewrites an answer before the host sees it.
@@ -228,6 +279,11 @@ impl Host {
             transports,
             replaced: Vec::new(),
             wire: Vec::new(),
+            ice: Default::default(),
+            offer_seqs: Default::default(),
+            attachment: None,
+            control_plane: Arc::new(()),
+            accepts: None,
             slowest_inbound: Duration::ZERO,
             munge_answer: None,
             sig_tx,
@@ -249,20 +305,24 @@ impl Host {
 
     fn inbound(&mut self, msg: SignalMsg) {
         let msg = match (msg, self.munge_answer) {
-            (SignalMsg::Answer { sdp, pc }, Some(munge)) => SignalMsg::Answer {
-                sdp: munge(sdp),
-                pc,
-            },
+            (SignalMsg::Answer { sdp, pc, .. }, Some(munge)) => SignalMsg::answer(munge(sdp), pc),
             (msg, _) => msg,
         };
-        if let SignalMsg::Answer { sdp, pc } = &msg {
+        if let SignalMsg::Answer { sdp, pc, .. } = &msg {
             self.wire
                 .push(("answer", pc.unwrap_or_default(), sdp.clone()));
         }
         let started = Instant::now();
         let replaced = self
             .transports
-            .inbound(msg, &self.sig_tx, None, None)
+            .inbound_from(
+                msg,
+                self.attachment.as_deref(),
+                &Arc::downgrade(&self.control_plane),
+                &self.sig_tx,
+                None,
+                None,
+            )
             .expect("replace the video transport");
         self.slowest_inbound = self.slowest_inbound.max(started.elapsed());
         self.replaced.extend(replaced);
@@ -335,6 +395,10 @@ struct PeerPc {
     rtp: Arc<AtomicU64>,
     channel: Arc<Mutex<Option<Channel>>>,
     pongs: Arc<AtomicU64>,
+    /// The newest `pong` the host sent, as it came.
+    last_pong: Arc<Mutex<String>>,
+    /// Everything else the host said on the input channel.
+    told: Arc<Mutex<Vec<String>>>,
     /// The H.264 NAL unit type the first RTP packet out of webrtcbin starts with.
     first_nal: Arc<Mutex<Option<u8>>>,
     /// The `a=fingerprint` value of this PC's own certificate, when it was given one.
@@ -422,14 +486,21 @@ impl PeerPc {
         });
         let channel = Arc::new(Mutex::new(None));
         let pongs = Arc::new(AtomicU64::new(0));
+        let last_pong = Arc::new(Mutex::new(String::new()));
+        let told = Arc::new(Mutex::new(Vec::new()));
         let (slot, pong_count) = (channel.clone(), pongs.clone());
+        let (pong_text, other) = (last_pong.clone(), told.clone());
         webrtc.connect("on-data-channel", false, move |values| {
             let dc = values[1].get::<glib::Object>().ok()?;
-            let pong_count = pong_count.clone();
+            let (pong_count, pong_text) = (pong_count.clone(), pong_text.clone());
+            let other = other.clone();
             dc.connect("on-message-string", false, move |values| {
                 let text = values[1].get::<String>().ok()?;
                 if text.contains("\"pong\"") {
+                    *pong_text.lock().unwrap() = text;
                     pong_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    other.lock().unwrap().push(text);
                 }
                 None
             });
@@ -448,6 +519,8 @@ impl PeerPc {
             rtp,
             channel,
             pongs,
+            last_pong,
+            told,
             first_nal,
             fingerprint: certificate.map(|c| c.fingerprint.clone()),
         }
@@ -458,10 +531,9 @@ impl PeerPc {
     /// `_add_fingerprint_to_media`), so an answer is made to name the certificate's own.
     fn outbound(&mut self) -> Option<SignalMsg> {
         Some(match (self.rx.try_recv().ok()?, &self.fingerprint) {
-            (SignalMsg::Answer { sdp, pc }, Some(own)) => SignalMsg::Answer {
-                sdp: with_fingerprint(&sdp, own),
-                pc,
-            },
+            (SignalMsg::Answer { sdp, pc, .. }, Some(own)) => {
+                SignalMsg::answer(with_fingerprint(&sdp, own), pc)
+            }
             (msg, _) => msg,
         })
     }
@@ -522,6 +594,13 @@ impl PeerPc {
     fn ping(&self) {
         if let Some(dc) = self.channel.lock().unwrap().as_ref() {
             dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"ping","id":1,"tc":0}"#]);
+        }
+    }
+
+    /// One `input.md` message on the input channel, as a page sends it.
+    fn input(&self, json: &str) {
+        if let Some(dc) = self.channel.lock().unwrap().as_ref() {
+            dc.0.emit_by_name::<()>("send-string", &[&json]);
         }
     }
 
@@ -656,15 +735,24 @@ fn pump_with(
                 host.errors.push(msg);
                 continue;
             }
+            // As the runner's outbound pump does.
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             let pc = match &msg {
-                SignalMsg::Offer { pc, sdp } => {
-                    // As the runner's outbound pump does.
-                    host.transports.offer_sent(pc.unwrap_or_default(), sdp);
-                    host.wire
-                        .push(("offer", pc.unwrap_or_default(), sdp.clone()));
+                SignalMsg::Offer { sdp, pc, offer_seq } => {
+                    let pc_id = pc.unwrap_or_default();
+                    host.offer_seqs[pc_id as usize].extend(*offer_seq);
+                    host.wire.push(("offer", pc_id, sdp.clone()));
                     *pc
                 }
-                SignalMsg::Ice { pc, .. } if carry_ice => *pc,
+                SignalMsg::Ice { candidate, pc } => {
+                    host.ice[pc.unwrap_or_default() as usize].push(candidate.clone());
+                    if !carry_ice {
+                        continue;
+                    }
+                    *pc
+                }
                 _ => continue,
             };
             attached.pc(pc).inbound(msg);
@@ -673,7 +761,15 @@ fn pump_with(
             while let Some(msg) = attached.pc_mut(id).outbound() {
                 // The answerer speaks the Phase-0 shapes; tag them as the SPA does.
                 let msg = match msg {
-                    SignalMsg::Answer { sdp, .. } => SignalMsg::Answer { sdp, pc: Some(id) },
+                    SignalMsg::Answer { sdp, .. } => match &host.accepts {
+                        Some(accepts) => SignalMsg::Answer {
+                            sdp,
+                            pc: Some(id),
+                            offer_seq: host.offer_seqs[id as usize].last().copied(),
+                            accepts: accepts.clone(),
+                        },
+                        None => SignalMsg::answer(sdp, Some(id)),
+                    },
                     SignalMsg::Ice { candidate, .. } if carry_ice => SignalMsg::Ice {
                         candidate,
                         pc: Some(id),
@@ -710,6 +806,64 @@ fn fingerprint_warnings(tag: &str) -> Vec<&'static str> {
         .into_iter()
         .flat_map(|pc| std::iter::repeat_n(pc, said(pc)))
         .collect()
+}
+
+/// The PCs one runner tick reports as failing the check at `now` (#641), each with exactly
+/// the documented payload.
+fn fingerprint_tick(host: &mut Host, now: Instant) -> Vec<String> {
+    host.transports
+        .fingerprint_reports(now)
+        .into_iter()
+        .map(|payload| {
+            let pc = payload["pc"].as_str().expect("pc").to_string();
+            assert_eq!(
+                payload,
+                serde_json::json!({
+                    "pc": pc,
+                    "reason": "the certificate the client used in DTLS could not be matched to \
+                               its answer's a=fingerprint, as the host reads it",
+                    "kind": "fingerprint_mismatch",
+                    "benign": false,
+                })
+            );
+            pc
+        })
+        .collect()
+}
+
+/// What two ticks report: one alone never reports a peer the tick before did not see fail.
+fn fingerprint_reports(host: &mut Host, now: Instant) -> Vec<String> {
+    let mut told = fingerprint_tick(host, now);
+    told.extend(fingerprint_tick(host, now));
+    told
+}
+
+/// A peer that fails the check takes `host`'s stream and is reported on both PCs, once, as
+/// at the returned time.
+fn reported_forged_peer(host: &mut Host) -> (Peer, Instant) {
+    host.munge_answer = Some(with_another_certificate);
+    let (mut peer, now) = (Peer::new(), Instant::now());
+    let mut told = Vec::new();
+    let deadline = now + Duration::from_secs(20);
+    while told.len() < 2 && Instant::now() < deadline {
+        pump(host, &mut peer, Duration::from_millis(50), |_, _| false);
+        told.extend(fingerprint_reports(host, now));
+    }
+    told.sort();
+    assert_eq!(told, ["audio", "video"], "{}", describe(&peer));
+    host.munge_answer = None;
+    (peer, now)
+}
+
+/// Is the host's `webrtc` connected, ICE and DTLS?
+fn host_connected(webrtc: &gst::Element) -> bool {
+    webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+        == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+}
+
+fn host_audio_connected(host: &Host) -> bool {
+    let audio = host.transports.audio_webrtc.as_ref();
+    audio.is_some_and(host_connected)
 }
 
 /// The first value of an SDP attribute or line prefix.
@@ -1063,6 +1217,70 @@ fn takeover_crosses_between_webrtc_and_webtransport() {
     assert_eq!(host.bus_errors, Vec::<String>::new());
 }
 
+/// `pong.frames.encoded` (amendment 122) as the session's metrics hold it.
+fn encoded(host: &Host) -> u64 {
+    host.metrics.pong_frames()["encoded"].as_u64().unwrap()
+}
+
+/// #1868: a PyroWave play parks with its client on PyroWave, and a WebRTC play adopts the
+/// runtime (amendment 106 (d) releases the sender). The released sender must not leave the
+/// session counting PyroWave frames only: `encoded` rises for the WebRTC peer, whose input
+/// channel's pong carries the counters.
+#[test]
+fn a_webrtc_peer_after_a_released_pyrowave_sender_sees_encoded_rise() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, media, _wt) = start_webtransport("pyro-parked");
+    assert!(media.pong_frames().is_some(), "the launch sender is bound");
+    media.grant_pyrowave(
+        crate::webtransport::PyroWaveGrant {
+            wanted: true,
+            target_kbps: 200_000,
+            floor_kbps: 100_000,
+            max_rtt_ms: 5,
+        },
+        (320, 192, 60),
+        true,
+    );
+    let client = media.attach(true, Duration::ZERO).expect("hello accepted");
+    assert_eq!(client.config.codec, "pyrowave");
+    media.detach(client.id);
+
+    host.transports.retransport(None).unwrap();
+    let mut a = first_attach(&mut host);
+    let before = encoded(&host);
+    let rose = pump(&mut host, &mut a, Duration::from_secs(2), |h, _| {
+        encoded(h) > before + 10
+    });
+    assert!(rose, "encoded stood at {before} on a streaming session");
+    assert!(input_reaches_host(&mut host, &mut a));
+    let pong = a.video.last_pong.lock().unwrap().clone();
+    let pong: serde_json::Value = serde_json::from_str(&pong).expect("a JSON pong");
+    assert!(pong["frames"]["encoded"].as_u64() > Some(before), "{pong}");
+    assert!(pong["frames"]["captured"].is_u64(), "{pong}");
+    a.stop();
+}
+
+/// The rebuild variant: a runtime rebuilt while its client was on PyroWave reaches the
+/// adoption with no sender and the old one's flag, so `retransport` clears it with or
+/// without a sender to release.
+#[test]
+fn retransport_clears_a_pyrowave_flag_no_sender_is_left_to_clear() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("pyro-rebuilt");
+    host.metrics.set_pyrowave_active(true);
+    host.transports.retransport(None).unwrap();
+    let before = encoded(&host);
+    let a = first_attach(&mut host);
+    assert!(encoded(&host) > before, "encoded stood at {before}");
+    a.stop();
+}
+
 /// Does a key `peer` presses reach the devices within `within`?
 fn key_reaches_devices(host: &mut Host, peer: &mut Peer, within: Duration) -> bool {
     let before = host.input_state.delivered();
@@ -1129,6 +1347,10 @@ fn a_webrtc_peer_on_a_runtime_given_a_sender_is_gated_by_its_client() {
         assert!(Instant::now() < deadline, "no caps reached the sender");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        media.pong_frames().is_some(),
+        "the adopted sender is not bound to the session's metrics"
+    );
     let _client = media.attach(false, Duration::ZERO).expect("hello accepted");
     assert!(
         !key_reaches_devices(&mut host, &mut a, Duration::from_secs(1)),
@@ -1490,17 +1712,19 @@ fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
     let mut first = None;
     let held = loop {
         while let Ok(msg) = host.sig_rx.try_recv() {
-            if let SignalMsg::Offer { pc, sdp } = &msg {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
+            if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                 if *pc == video {
                     assert!(first.is_none(), "the joined request made an offer");
                     first = Some(offer_version(sdp));
                 }
-                host.transports.offer_sent(pc.unwrap_or_default(), sdp);
                 a.pc(*pc).inbound(msg);
             }
         }
         if let Some(SignalMsg::Answer { sdp, .. }) = a.pc_mut(PcId::Video).outbound() {
-            break SignalMsg::Answer { sdp, pc: video };
+            break SignalMsg::answer(sdp, video);
         }
         assert!(
             Instant::now() < deadline,
@@ -1654,10 +1878,7 @@ fn an_answer_the_displaced_peer_had_sent_costs_no_transport() {
     let _serial = serial();
     let mut host = Host::start("stale");
     let _a = first_attach(&mut host);
-    let stale = SignalMsg::Answer {
-        sdp: video_sdp(&host, "answer", 0).to_string(),
-        pc: Some(PcId::Video),
-    };
+    let stale = SignalMsg::answer(video_sdp(&host, "answer", 0).to_string(), Some(PcId::Video));
 
     let mut b = Peer::new();
     request_offers(&mut host);
@@ -1965,6 +2186,173 @@ fn a_peer_whose_fingerprint_is_not_its_certificates_gets_video_and_no_input_chan
     );
 }
 
+/// A failed check is reported every 60 s, and an honest peer taking the session over ends
+/// it (#641).
+#[test]
+fn a_failed_fingerprint_check_is_reported_until_an_honest_peer_takes_over() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("forged-then-honest");
+    let (_forged, first) = reported_forged_peer(&mut host);
+    let none = Vec::<String>::new();
+    assert_eq!(
+        fingerprint_reports(&mut host, first + Duration::from_secs(59)),
+        none
+    );
+    assert_eq!(
+        fingerprint_reports(&mut host, first + Duration::from_secs(60)),
+        ["video", "audio"]
+    );
+
+    let mut honest = attach(&mut host);
+    assert!(receives_media(&mut host, &mut honest));
+    assert_eq!(
+        fingerprint_reports(&mut host, first + Duration::from_secs(600)),
+        none,
+        "an honest peer was reported"
+    );
+}
+
+/// A WebTransport client taking the session ends the reports at once (#641): the failed
+/// peer's transports stay connected and muted, and are sent nothing.
+#[test]
+fn a_webtransport_takeover_ends_the_fingerprint_reports() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, media, _wt) = start_webtransport("forged-wt");
+    let (mut forged, first) = reported_forged_peer(&mut host);
+
+    let _client = media
+        .attach(false, Duration::ZERO)
+        .expect("the WebTransport hello is accepted");
+    assert!(host.transports.take_from_webrtc(&host.sig_tx));
+    pump(&mut host, &mut forged, Duration::from_secs(1), |_, _| false);
+
+    assert!(host_connected(&host.transports.video.webrtc));
+    assert!(host_audio_connected(&host));
+    assert_eq!(
+        fingerprint_reports(&mut host, first + Duration::from_secs(600)),
+        Vec::<String>::new(),
+        "a displaced peer is still reported as sent the stream"
+    );
+}
+
+/// A failed peer that leaves is not reported once the host's connection to it is gone,
+/// though the session goes on (#641).
+#[test]
+fn a_failed_peer_that_leaves_is_not_reported_again() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("forged-leaves");
+    let (forged, first) = reported_forged_peer(&mut host);
+
+    forged.stop();
+    // Consent lapses 30 s after the peer goes.
+    let connected =
+        |h: &Host| host_connected(&h.transports.video.webrtc) || host_audio_connected(h);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while connected(&host) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!connected(&host), "the host still reads the peer connected");
+
+    assert_eq!(
+        fingerprint_reports(&mut host, first + Duration::from_secs(600)),
+        Vec::<String>::new(),
+        "a peer that left is still reported as sent the stream"
+    );
+}
+
+/// One tick that reads a failed check reports nothing; the next one does (#641).
+#[test]
+fn a_failed_fingerprint_check_is_reported_on_the_second_tick_that_reads_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("forged-ticks");
+    host.munge_answer = Some(with_another_certificate);
+    let mut peer = Peer::new();
+    let up = pump(&mut host, &mut peer, Duration::from_secs(20), |h, p| {
+        rtp(&p.video) > 30
+            && rtp(&p.audio) > 10
+            && host_connected(&h.transports.video.webrtc)
+            && host_audio_connected(h)
+    });
+    assert!(up, "{}", describe(&peer));
+
+    let now = Instant::now();
+    assert_eq!(fingerprint_tick(&mut host, now), Vec::<String>::new());
+    assert_eq!(fingerprint_tick(&mut host, now), ["video", "audio"]);
+}
+
+/// An adopted runtime keeps the previous viewer's transports until the new viewer answers,
+/// the audio one also when the adoption restreamed the video. A check that viewer failed is
+/// not the adopting session's; one its own viewer fails is (#641).
+#[test]
+fn an_adopting_session_is_not_told_of_the_previous_viewers_failed_check() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, restreamed) in [("forged-adopt", false), ("forged-restream", true)] {
+        let mut host = Host::start(tag);
+        let (_old, first) = reported_forged_peer(&mut host);
+
+        if restreamed {
+            let to = host.cfg.stream.clone();
+            host.transports.restream(&to).expect("restream");
+        }
+        host.transports.adopted();
+        assert!(host_audio_connected(&host), "{tag}");
+        assert_eq!(
+            host_connected(&host.transports.video.webrtc),
+            !restreamed,
+            "{tag}"
+        );
+        assert_eq!(
+            fingerprint_reports(&mut host, first + Duration::from_secs(600)),
+            Vec::<String>::new(),
+            "{tag}: the previous viewer's failed check was reported to the adopting session"
+        );
+
+        request_offers(&mut host);
+        reported_forged_peer(&mut host);
+    }
+}
+
+/// The runner's own loop puts the reports on the session's trace lane (#641).
+#[test]
+fn the_runner_traces_a_failed_fingerprint_check() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut session = Session::start("forged-runner", Duration::from_secs(600));
+    session.munge_answer = Some(with_another_certificate);
+    let mut peer = Peer::new();
+    let mut told = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while told.len() < 2 && Instant::now() < deadline {
+        session.pump(&mut peer, Duration::from_millis(50), |_, _| false);
+        while let Ok((id, event)) = session.diagnostics.try_recv() {
+            if event.payload["kind"] == "fingerprint_mismatch" {
+                assert_eq!(id, session.id);
+                assert_eq!(event.event, "webrtc.remote_description_failed");
+                told.push(event.payload["pc"].as_str().expect("pc").to_string());
+            }
+        }
+    }
+    told.sort();
+    assert_eq!(told, ["audio", "video"], "{}", describe(&peer));
+}
+
 /// A transport built for a takeover reports a failed check as the launch one does, and
 /// the honest peer it displaced was never reported (#577).
 #[test]
@@ -2035,7 +2423,7 @@ fn last_answer(host: &Host, pc: PcId) -> String {
 fn abandon_a_takeover(host: &mut Host) {
     for pc in [PcId::Video, PcId::Audio] {
         let sdp = with_other_ice(&last_answer(host, pc));
-        host.inbound(SignalMsg::Answer { sdp, pc: Some(pc) });
+        host.inbound(SignalMsg::answer(sdp, Some(pc)));
     }
     assert_eq!(host.replaced, [PcId::Video, PcId::Audio]);
 }
@@ -2177,6 +2565,38 @@ impl crate::session::teardown::Sidecar for SoundServer {
             sound_server_lost(&self.capture);
         }
     }
+}
+
+/// agent-api.md, amendment 124: the transport release is inside the teardown deadline, so
+/// a session end starts the deadline before it lets the transport go.
+#[test]
+fn a_session_end_starts_its_deadline_before_it_releases_the_transport() {
+    use crate::session::source::{AppSource, SessionResources};
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let host = Host::start("deadline-end");
+    let res = SessionResources::with_sidecar(
+        "takeover-deadline-end",
+        Box::new(SoundServer {
+            capture: audio_capture(&host),
+            at_stop: Arc::new(Mutex::new(None)),
+        }),
+    );
+    let sink = format!("takeover-deadline-end-app-{}", std::process::id());
+    let mut source = AppSource::new(&host.cfg, "takeover-deadline-end", &sink, &sink, &res, None)
+        .expect("app source");
+
+    let log = logged(|| crate::session::runner::stop_source(&mut source, &host.transports, None));
+    crate::session::teardown::forget("takeover-deadline-end");
+
+    let started = log.find("session-end-deadline");
+    let released = log.find("session-transport-released");
+    assert!(
+        matches!((started, released), (Some(started), Some(released)) if started < released),
+        "the deadline starts before the transport is released:\n{log}"
+    );
 }
 
 /// #588: every session end stops the sound server under a capture that is still PLAYING
@@ -2483,6 +2903,9 @@ fn answer_to_the_pending_video_offer(host: &mut Host, peer: &mut Peer) -> Signal
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             if let SignalMsg::Offer { pc, .. } | SignalMsg::Ice { pc, .. } = &msg {
                 if pc.unwrap_or_default() == PcId::Video {
                     peer.video.inbound(msg);
@@ -2491,10 +2914,7 @@ fn answer_to_the_pending_video_offer(host: &mut Host, peer: &mut Peer) -> Signal
         }
         // Its candidates follow the answer and stay queued for the next pump.
         if let Some(SignalMsg::Answer { sdp, .. }) = peer.video.outbound() {
-            return SignalMsg::Answer {
-                sdp,
-                pc: Some(PcId::Video),
-            };
+            return SignalMsg::answer(sdp, Some(PcId::Video));
         }
         assert!(Instant::now() < deadline, "the peer never answered");
         std::thread::sleep(Duration::from_millis(5));
@@ -2515,10 +2935,10 @@ fn a_late_answer_to_the_old_offer_costs_no_second_transport() {
     let _a = first_attach(&mut host);
     // The taking page's two answers to the old transport's offers: the first replaces the
     // transport, the second arrives once the new one has offered.
-    let to_old_offer = SignalMsg::Answer {
-        sdp: with_other_ice(&last_answer(&host, PcId::Video)),
-        pc: Some(PcId::Video),
-    };
+    let to_old_offer = SignalMsg::answer(
+        with_other_ice(&last_answer(&host, PcId::Video)),
+        Some(PcId::Video),
+    );
     host.inbound(to_old_offer.clone());
     assert_eq!(host.replaced, [PcId::Video]);
     let offered = Instant::now() + Duration::from_secs(10);
@@ -2634,10 +3054,7 @@ fn a_malformed_answer_costs_no_transport() {
     }
     let _serial = serial();
     let mut host = Host::start("malformed");
-    let malformed = |sdp: &str| SignalMsg::Answer {
-        sdp: sdp.to_string(),
-        pc: Some(PcId::Video),
-    };
+    let malformed = |sdp: &str| SignalMsg::answer(sdp.to_string(), Some(PcId::Video));
     // Once the transport is waiting for its answer: an empty one then fails to parse.
     let offered = Instant::now() + Duration::from_secs(10);
     while !super::has_offered(&host.transports.video.webrtc) {
@@ -2718,10 +3135,7 @@ fn every_replacement_transport_makes_its_offer() {
                 &format!("a=fingerprint:sha-256 {:02X}:", round % 256),
             )
             .replace("a=ice-ufrag:", &format!("a=ice-ufrag:r{round}"));
-        host.inbound(SignalMsg::Answer {
-            sdp: sdp.clone(),
-            pc: Some(PcId::Video),
-        });
+        host.inbound(SignalMsg::answer(sdp.clone(), Some(PcId::Video)));
         assert_eq!(
             host.replaced.len(),
             round + 1,
@@ -2744,10 +3158,7 @@ fn every_replacement_transport_makes_its_offer() {
             break;
         }
         // The new transport's own peer answers, so the next round reads as a new one.
-        host.inbound(SignalMsg::Answer {
-            sdp,
-            pc: Some(PcId::Video),
-        });
+        host.inbound(SignalMsg::answer(sdp, Some(PcId::Video)));
         let applied = |h: &Host| {
             h.transports
                 .video
@@ -2771,6 +3182,10 @@ fn every_replacement_transport_makes_its_offer() {
 struct Session {
     stop: Arc<std::sync::atomic::AtomicBool>,
     events: mpsc::Receiver<(String, SessionEvent)>,
+    /// The droppable trace lane.
+    diagnostics: mpsc::Receiver<(String, crate::session::runner::TraceEvent)>,
+    /// Rewrites an answer before the host sees it.
+    munge_answer: Option<fn(String) -> String>,
     to_host: std::sync::mpsc::Sender<RelaySignal>,
     /// The control-plane session id currently owning this runtime (advances on adoption).
     active_id: String,
@@ -2795,6 +3210,14 @@ struct Session {
     /// Every event the runner sent, in order.
     log: Vec<SessionEvent>,
     metrics: Arc<SessionMetrics>,
+    /// What the control plane stamps on a relayed envelope (amendment 111 R7).
+    attachment: Option<String>,
+    /// The control-plane connection the relayed messages arrive on.
+    control_plane: Arc<()>,
+    /// The client is one that declares `transport_failed` and echoes `offer_seq`.
+    declares: bool,
+    /// The `offer_seq` of every offer the host sent, per PC.
+    offer_seqs: [Vec<Option<u64>>; 2],
 }
 
 impl Session {
@@ -2813,7 +3236,7 @@ impl Session {
         edit(&mut cfg);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (evt_tx, events) = mpsc::channel(256);
-        let (diag_tx, _) = mpsc::channel(1);
+        let (diag_tx, diag_rx) = mpsc::channel(256);
         let diagnostics = DiagnosticEventTx::new(
             diag_tx,
             Arc::new(AtomicU64::new(0)),
@@ -2847,6 +3270,8 @@ impl Session {
         Session {
             stop,
             events,
+            diagnostics: diag_rx,
+            munge_answer: None,
             to_host,
             active_id,
             thread: Some(thread),
@@ -2862,20 +3287,23 @@ impl Session {
             id: session_id,
             log: Vec::new(),
             metrics,
+            attachment: None,
+            control_plane: Arc::new(()),
+            declares: false,
+            offer_seqs: Default::default(),
         }
     }
 
     fn send_signal(&self, msg: SignalMsg) {
-        let _ = self.to_host.send(RelaySignal {
-            session_id: self.active_id.clone(),
-            msg,
-        });
+        self.send_signal_for(&self.active_id, msg);
     }
 
     fn send_signal_for(&self, session_id: &str, msg: SignalMsg) {
         let _ = self.to_host.send(RelaySignal {
             session_id: session_id.to_string(),
             msg,
+            attachment_id: self.attachment.clone(),
+            connection: Arc::downgrade(&self.control_plane),
         });
     }
 
@@ -2897,8 +3325,9 @@ impl Session {
                             continue;
                         }
                         let pc = match &msg {
-                            SignalMsg::Offer { pc, .. } => {
+                            SignalMsg::Offer { pc, offer_seq, .. } => {
                                 self.offers[pc.unwrap_or_default() as usize] += 1;
+                                self.offer_seqs[pc.unwrap_or_default() as usize].push(*offer_seq);
                                 *pc
                             }
                             SignalMsg::Ice { pc, .. } => *pc,
@@ -2906,9 +3335,9 @@ impl Session {
                         };
                         peer.pc(pc).inbound(msg);
                     }
-                    SessionEvent::Stopped { .. } | SessionEvent::Failed(_) => {
-                        self.ended = Some(event)
-                    }
+                    SessionEvent::Stopped { .. }
+                    | SessionEvent::Failed(_)
+                    | SessionEvent::AppFailed { .. } => self.ended = Some(event),
                     SessionEvent::SwapDone => self.swapped = true,
                     _ => {}
                 }
@@ -2917,8 +3346,25 @@ impl Session {
                 while let Some(msg) = peer.pc_mut(id).outbound() {
                     let msg = match msg {
                         SignalMsg::Answer { sdp, .. } => {
+                            let sdp = match self.munge_answer {
+                                Some(munge) => munge(sdp),
+                                None => sdp,
+                            };
                             self.answers[id as usize] = Some(sdp.clone());
-                            SignalMsg::Answer { sdp, pc: Some(id) }
+                            if self.declares {
+                                // As the 0.6.9 web client answers (C1, C2).
+                                SignalMsg::Answer {
+                                    sdp,
+                                    pc: Some(id),
+                                    offer_seq: self.offer_seqs[id as usize]
+                                        .last()
+                                        .copied()
+                                        .flatten(),
+                                    accepts: vec![TRANSPORT_FAILED.to_string()],
+                                }
+                            } else {
+                                SignalMsg::answer(sdp, Some(id))
+                            }
                         }
                         SignalMsg::Ice { candidate, .. } => SignalMsg::Ice {
                             candidate,
@@ -2951,7 +3397,7 @@ impl Session {
         assert!(up, "the first peer never streamed: {}", describe(&a));
         for pc in [PcId::Video, PcId::Audio] {
             let sdp = with_other_ice(session.answers[pc as usize].as_ref().unwrap());
-            session.send_signal(SignalMsg::Answer { sdp, pc: Some(pc) });
+            session.send_signal(SignalMsg::answer(sdp, Some(pc)));
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
         assert!(
@@ -3041,16 +3487,13 @@ impl Session {
         let answers = session.answers.clone();
         for pc in [PcId::Video, PcId::Audio] {
             let sdp = as_b(answers[pc as usize].as_ref().unwrap());
-            session.send_signal(SignalMsg::Answer { sdp, pc: Some(pc) });
+            session.send_signal(SignalMsg::answer(sdp, Some(pc)));
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
         assert!(replaced, "offers per PC: {:?}", session.offers);
 
         let sdp = as_b(&answer(answers[refused as usize].as_ref().unwrap()));
-        session.send_signal(SignalMsg::Answer {
-            sdp,
-            pc: Some(refused),
-        });
+        session.send_signal(SignalMsg::answer(sdp, Some(refused)));
         session.pump(&mut a, Duration::from_secs(2), |s, _| s.ended.is_some());
         session
     }
@@ -3122,10 +3565,7 @@ fn a_first_answer_that_cannot_be_applied_still_fails_the_launch() {
     });
     assert!(answered, "the first peer never answered");
     let sdp = refusing_its_first_m_line(session.answers[PcId::Video as usize].as_ref().unwrap());
-    session.send_signal(SignalMsg::Answer {
-        sdp,
-        pc: Some(PcId::Video),
-    });
+    session.send_signal(SignalMsg::answer(sdp, Some(PcId::Video)));
 
     let ended = session.ends_within(Duration::from_secs(10));
     assert!(
@@ -3177,10 +3617,7 @@ fn an_answer_naming_no_peer_from_a_second_client_leaves_the_streaming_peer_alone
     );
 
     let sdp = without_fingerprint(&with_other_ice(&answer));
-    session.send_signal(SignalMsg::Answer {
-        sdp,
-        pc: Some(PcId::Video),
-    });
+    session.send_signal(SignalMsg::answer(sdp, Some(PcId::Video)));
     let before = rtp(&a.video);
     session.pump(&mut a, Duration::from_secs(3), |s, _| s.ended.is_some());
     assert!(
@@ -3285,9 +3722,11 @@ fn capture_video_answer(host: &mut Host, peer: &mut Peer) -> String {
     let mut got_offer = false;
     while Instant::now() < deadline {
         while let Ok(msg) = host.sig_rx.try_recv() {
-            if let SignalMsg::Offer { pc, sdp } = &msg {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
+            if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                 let id = pc.unwrap_or_default();
-                host.transports.offer_sent(id, sdp);
                 host.wire.push(("offer", id, sdp.clone()));
                 if id == PcId::Video && !got_offer {
                     got_offer = true;
@@ -3312,10 +3751,7 @@ fn apply_refused_video_answer(host: &mut Host, sdp: String, tag: &str) {
     let replaced = host
         .transports
         .inbound(
-            SignalMsg::Answer {
-                sdp,
-                pc: Some(PcId::Video),
-            },
+            SignalMsg::answer(sdp, Some(PcId::Video)),
             &host.sig_tx,
             None,
             Some(&srd_ok_tx),
@@ -3530,10 +3966,12 @@ fn capture_video_answer_with_ice(
     let mut peer_ice = Vec::new();
     while Instant::now() < deadline {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             match &msg {
-                SignalMsg::Offer { pc, sdp } => {
+                SignalMsg::Offer { sdp, pc, .. } => {
                     let id = pc.unwrap_or_default();
-                    host.transports.offer_sent(id, sdp);
                     host.wire.push(("offer", id, sdp.clone()));
                     if id == PcId::Video && !got_offer {
                         got_offer = true;
@@ -3773,10 +4211,7 @@ fn a_refused_replacement_answer_never_opens_tail_forces_idr_or_claims_abr() {
         let replaced = host
             .transports
             .inbound(
-                SignalMsg::Answer {
-                    sdp: trigger,
-                    pc: Some(PcId::Video),
-                },
+                SignalMsg::answer(trigger, Some(PcId::Video)),
                 &host.sig_tx,
                 None,
                 None,
@@ -3923,10 +4358,7 @@ fn a_refusing_replacement_while_wt_owns_abr_leaves_encoder_and_owner_untouched()
         let replaced = host
             .transports
             .inbound(
-                SignalMsg::Answer {
-                    sdp: trigger,
-                    pc: Some(PcId::Video),
-                },
+                SignalMsg::answer(trigger, Some(PcId::Video)),
                 &host.sig_tx,
                 None,
                 None,
@@ -4034,10 +4466,7 @@ fn a_webrtc_owned_replacement_still_resets_the_encoder_to_launch() {
     let replaced = host
         .transports
         .inbound(
-            SignalMsg::Answer {
-                sdp: trigger,
-                pc: Some(PcId::Video),
-            },
+            SignalMsg::answer(trigger, Some(PcId::Video)),
             &host.sig_tx,
             None,
             None,
@@ -4102,10 +4531,10 @@ fn a_peerless_answer_on_a_taken_over_transport_is_dropped_without_an_error() {
         s.offers[PcId::Video as usize] > offers
     });
     assert!(reoffered, "offers per PC: {:?}", session.offers);
-    session.send_signal(SignalMsg::Answer {
-        sdp: without_fingerprint(&with_other_ice(&answer)),
-        pc: Some(PcId::Video),
-    });
+    session.send_signal(SignalMsg::answer(
+        without_fingerprint(&with_other_ice(&answer)),
+        Some(PcId::Video),
+    ));
     let before = rtp(&b.video);
     session.pump(&mut b, Duration::from_secs(3), |s, _| s.ended.is_some());
     assert!(session.ended.is_none(), "ended: {:?}", session.ended);
@@ -4201,7 +4630,7 @@ fn a_failure_is_read_from_the_transport_a_takeover_retires() {
 
     for pc in [PcId::Video, PcId::Audio] {
         let sdp = with_other_ice(&last_answer(&host, pc));
-        host.inbound(SignalMsg::Answer { sdp, pc: Some(pc) });
+        host.inbound(SignalMsg::answer(sdp, Some(pc)));
     }
 
     assert_eq!(host.replaced, [PcId::Video, PcId::Audio]);
@@ -4209,6 +4638,79 @@ fn a_failure_is_read_from_the_transport_a_takeover_retires() {
         host.transports.failure_since().is_some(),
         "the retired transport's failure was lost with it"
     );
+}
+
+/// #1839, `protocol/signaling.md` §Mid-session reconnection. The first copies of the
+/// transports' candidates reached nobody and the host knows none of the client's, so only the
+/// client can start the connection. Each offer it asks for is followed by the candidates
+/// again, the end-of-candidates message too, each once however often it asks.
+#[test]
+fn a_later_offer_is_followed_by_the_transports_candidates_again() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("candidates-again");
+    let mut peer = Peer::new();
+    // Every candidate is lost, both ways; the offers and the answers arrive.
+    let gathered = pump_with(
+        &mut host,
+        &mut peer,
+        Duration::from_secs(10),
+        false,
+        |h, _| {
+            h.ice
+                .iter()
+                .all(|pc| pc.iter().any(|c| c.candidate.is_empty()))
+        },
+    );
+    assert!(
+        gathered,
+        "the host never finished gathering: {:?}",
+        host.ice
+    );
+    // The peer's last ones too.
+    pump_with(
+        &mut host,
+        &mut peer,
+        Duration::from_secs(1),
+        false,
+        |_, _| false,
+    );
+    assert_eq!(rtp(&peer.video), 0, "nothing connects without a candidate");
+    let lost = host.ice.clone();
+    let once = lost.clone().map(|pc| {
+        pc.into_iter().fold(Vec::new(), |mut once, c| {
+            if !once.contains(&c) {
+                once.push(c);
+            }
+            once
+        })
+    });
+
+    request_offers(&mut host);
+    let up = pump(&mut host, &mut peer, Duration::from_secs(20), |_, p| {
+        streaming(p)
+    });
+    assert!(
+        up,
+        "no media from the candidates sent again: {}",
+        describe(&peer)
+    );
+    request_offers(&mut host);
+    let pcs = [PcId::Video as usize, PcId::Audio as usize];
+    let want = pcs.map(|pc| [&lost[pc][..], &once[pc][..], &once[pc][..]].concat());
+    // Until the second offers and what follows them are out.
+    pump(&mut host, &mut peer, Duration::from_secs(20), |h, _| {
+        pcs.iter().all(|&pc| h.ice[pc].len() >= want[pc].len())
+    });
+
+    for pc in pcs {
+        assert_eq!(
+            host.ice[pc], want[pc],
+            "PC {pc}: each candidate again, once per offer"
+        );
+    }
 }
 
 /// #1781 Must 2: the video m-line is read from the description webrtcbin holds. A duplicate
@@ -4265,10 +4767,7 @@ fn a_duplicate_answer_keeping_video_leaves_the_deadline_armed() {
         gstreamer_webrtc::WebRTCSignalingState::Stable,
         "the duplicate-answer gate drops it"
     );
-    host.inbound(SignalMsg::Answer {
-        sdp: duplicate,
-        pc: Some(PcId::Video),
-    });
+    host.inbound(SignalMsg::answer(duplicate, Some(PcId::Video)));
     pump(&mut host, &mut b, Duration::from_secs(1), |_, _| false);
     host.transports.note_failures();
     assert!(
@@ -4288,6 +4787,8 @@ fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
     let _serial = serial();
     let window = Duration::from_secs(10);
     let mut session = Session::start("ice-failed", window);
+    // A 0.6.9 control plane stamps this pre-amendment-111 client's answers too (B3).
+    session.attachment = Some("att-old".into());
     let mut a = Peer::new();
     let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
     assert!(up, "the first peer never streamed: {}", describe(&a));
@@ -4308,7 +4809,7 @@ fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
     session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
     for pc in [PcId::Video, PcId::Audio] {
         let sdp = with_other_ice(session.answers[pc as usize].as_ref().unwrap());
-        session.send_signal(SignalMsg::Answer { sdp, pc: Some(pc) });
+        session.send_signal(SignalMsg::answer(sdp, Some(pc)));
     }
 
     let reaped = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
@@ -4334,6 +4835,54 @@ fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
     assert!(
         matches!(&ended, Some(SessionEvent::Failed(reason)) if reason.starts_with("idle:")),
         "{ended:?}"
+    );
+    // Amendment 111 H2: a client that declared nothing is never sent a report.
+    assert!(
+        !session
+            .log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::TransportFailed { .. })),
+        "a transport_failed for a client that never declared it"
+    );
+}
+
+/// #1795 through the runner: nobody ever connects, so the reap sends no ordinary `stopping`
+/// and the session ends as a failed launch.
+#[test]
+fn a_session_nobody_connected_to_is_reaped_as_a_failed_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut session = Session::start("never-connected", Duration::from_secs(3));
+    session.mute = true;
+    let ended = session.ends_within(Duration::from_secs(30));
+    assert!(
+        matches!(
+            &ended,
+            Some(SessionEvent::AppFailed { reason, reason_code, .. })
+                if reason == "idle: transport never established"
+                    && *reason_code == crate::session::runner::REASON_CLIENT_NEVER_CONNECTED
+        ),
+        "{ended:?}"
+    );
+    assert!(
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::StoppingWith(_)
+        )),
+        "a `stopping` went out first: {:?}",
+        session.log
+    );
+    // The manager relays this one only to a control plane that keeps the `failed` (#1862).
+    // That it precedes the teardown itself is
+    // `an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch`'s to show.
+    let at = |what: fn(&SessionEvent) -> bool| session.log.iter().position(what);
+    let stopping = at(|e| matches!(e, SessionEvent::StoppingUnconnected));
+    assert!(
+        stopping.is_some() && stopping < at(|e| matches!(e, SessionEvent::AppFailed { .. })),
+        "no `StoppingUnconnected` before the failure: {:?}",
+        session.log
     );
 }
 
@@ -4740,10 +5289,7 @@ fn an_answer_owns_the_session_only_once_webrtcbin_applied_it() {
     host.transports.adopted();
     assert_eq!(host.transports.owner(), Owner::None);
     let answer = last_answer(&host, PcId::Video);
-    host.inbound(SignalMsg::Answer {
-        sdp: answer.clone(),
-        pc: Some(PcId::Video),
-    });
+    host.inbound(SignalMsg::answer(answer.clone(), Some(PcId::Video)));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(host.transports.owner(), Owner::None, "a dropped duplicate");
 
@@ -4762,10 +5308,7 @@ fn an_answer_owns_the_session_only_once_webrtcbin_applied_it() {
     assert!(offering(), "no restart offer");
     // One m-line short of the offer: webrtcbin refuses it, and it still names A.
     let short = answer[..answer.rfind("m=").expect("two m-lines")].to_string();
-    host.inbound(SignalMsg::Answer {
-        sdp: short,
-        pc: Some(PcId::Video),
-    });
+    host.inbound(SignalMsg::answer(short, Some(PcId::Video)));
     std::thread::sleep(Duration::from_millis(500));
     assert!(offering(), "webrtcbin took the short answer");
     assert_eq!(host.transports.owner(), Owner::None, "a refused answer");
@@ -4891,10 +5434,7 @@ fn a_rejected_first_answer_does_not_consume_ownership_for_a_valid_second_answer(
 
     // Trigger replacement of the video transport with a new peer identity (Peer B).
     let trigger = with_another_certificate(with_other_ice(&last_answer(&host, PcId::Video)));
-    host.inbound(SignalMsg::Answer {
-        sdp: trigger,
-        pc: Some(PcId::Video),
-    });
+    host.inbound(SignalMsg::answer(trigger, Some(PcId::Video)));
     let replacement = host.transports.video.id;
     assert_ne!(replacement, launch, "video transport was not replaced");
     assert_eq!(
@@ -4919,6 +5459,9 @@ fn a_rejected_first_answer_does_not_consume_ownership_for_a_valid_second_answer(
     let deadline = Instant::now() + Duration::from_secs(10);
     while valid_b_answer.is_none() && Instant::now() < deadline {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             if let SignalMsg::Offer { pc, .. } = &msg {
                 if pc.unwrap_or_default() == PcId::Video {
                     b.pc(*pc).inbound(msg);
@@ -4937,10 +5480,7 @@ fn a_rejected_first_answer_does_not_consume_ownership_for_a_valid_second_answer(
 
     // First: send a rejected SDP naming Peer B (one m-line short of the offer).
     let short_b = valid_b_answer[..valid_b_answer.rfind("m=").expect("two m-lines")].to_string();
-    host.inbound(SignalMsg::Answer {
-        sdp: short_b,
-        pc: Some(PcId::Video),
-    });
+    host.inbound(SignalMsg::answer(short_b, Some(PcId::Video)));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         host.transports
@@ -4957,10 +5497,7 @@ fn a_rejected_first_answer_does_not_consume_ownership_for_a_valid_second_answer(
     );
 
     // Second: send Peer B's valid answer. It must apply and take ownership.
-    host.inbound(SignalMsg::Answer {
-        sdp: valid_b_answer,
-        pc: Some(PcId::Video),
-    });
+    host.inbound(SignalMsg::answer(valid_b_answer, Some(PcId::Video)));
     let deadline = Instant::now() + Duration::from_secs(10);
     while host.transports.owner() != Owner::WebRtc(replacement) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -5951,7 +6488,7 @@ fn browser_host() {
                     if attached.as_ref().is_some_and(|(a, _)| *a == id) {
                         match SignalMsg::from_json(&text) {
                             Ok(msg) => {
-                                if let SignalMsg::Answer { sdp, pc } = &msg {
+                                if let SignalMsg::Answer { sdp, pc, .. } = &msg {
                                     eprintln!(
                                         "HOST answer {} from socket {id}: {}",
                                         pc.unwrap_or_default(),
@@ -5972,8 +6509,11 @@ fn browser_host() {
                         eprintln!("HOST the replacement window cleared");
                     }
                     while let Ok(msg) = host.sig_rx.try_recv() {
+                        if !host.transports.offer_leaves(&msg) {
+                            continue;
+                        }
                         let mut video_offer = false;
-                        if let SignalMsg::Offer { sdp, pc } = &msg {
+                        if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                             eprintln!("HOST offer {}: {}", pc.unwrap_or_default(), sdp_facts(sdp));
                             video_offer = pc.unwrap_or_default() == PcId::Video;
                         }
@@ -6008,10 +6548,7 @@ fn browser_host() {
                             host.inbound(SignalMsg::RestartIce { pc: Some(pc) });
                         }
                         if late_answer && pc == PcId::Video {
-                            let answer = SignalMsg::Answer {
-                                sdp: last_answer(&host, pc),
-                                pc: Some(pc),
-                            };
+                            let answer = SignalMsg::answer(last_answer(&host, pc), Some(pc));
                             // Once the new transport has offered. If that offer is out
                             // already, now: held for the next one, it would land after
                             // the page had connected.
@@ -6058,6 +6595,9 @@ mod aux_senders;
 
 /// Amendment 39 (#759): parked, held, adopted and in-place-swapped runtimes.
 mod warm_steam;
+
+/// Amendment 111 (#1837): `offer_seq`, the binding and the `transport_failed` report.
+mod transport_failed;
 
 /// #1441: the first audio packet sent belongs to the stream that follows it.
 mod audio_opening;

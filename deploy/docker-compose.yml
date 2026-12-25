@@ -159,6 +159,8 @@ services:
       QUASAR_PLAY_DOCUMENT: ${QUASAR_PLAY_DOCUMENT:-}
       # Pre-auth agent register window, 5..30 s; raise it for an agent before 0.5.0.
       QUASAR_AGENT_REGISTER_TIMEOUT_S: ${QUASAR_AGENT_REGISTER_TIMEOUT_S:-}
+      # Floor for a client's GStreamer version, MAJOR.MINOR.PATCH (docs/configuration.md).
+      QUASAR_MIN_GSTREAMER_VERSION: ${QUASAR_MIN_GSTREAMER_VERSION:-}
       # STUN/TURN servers handed to the browser with every session's signaling
       # coordinates (#509). UNSET (the default) means none, so the browser
       # gathers host candidates only — correct for the LAN/VPN deployments this
@@ -646,6 +648,7 @@ services:
       QUASAR_RTP_MTU_SHRINK:
       QUASAR_STEAM_REVEAL_CAP_SECS:
       QUASAR_SWAP_APP_READY_TIMEOUT_MS:
+      QUASAR_VIRTUAL_PADS:
       QUASAR_VULKAN_MAX_SESSIONS:
       QUASAR_VULKAN_RING:
     volumes:

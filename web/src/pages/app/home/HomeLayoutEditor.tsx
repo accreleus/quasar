@@ -43,7 +43,8 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   const sections = draft ?? stored.filter((s) => isKnown(s.kind));
   // A read serves what a newer server stored; a write refuses the whole layout for an unknown kind or any params.
   const unsupported = stored.filter((s) => !isKnown(s.kind));
-  const withParams = sections.filter((s) => Object.keys(s.params).length > 0);
+  // From the stored titles: the notice is a live region, and must not speak again at each keystroke.
+  const withParams = stored.filter((s) => isKnown(s.kind) && Object.keys(s.params).length > 0);
   const source = layout.data?.source;
   const own = scope === "/me/home" ? source === "user" : source === "admin";
   const titles = (list: HomeSection[]) => list.map((s) => s.title).join(", ");

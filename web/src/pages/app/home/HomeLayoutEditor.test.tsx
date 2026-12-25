@@ -96,10 +96,12 @@ describe("HomeLayoutEditor", () => {
     expect(screen.getByLabelText("Favourites title")).toHaveValue("My picks");
     expect(screen.getByText("Extra settings not supported here, and cleared when you save: My picks")).toBeInTheDocument();
     expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Favourites title"), { target: { value: "Mine" } });
+    expect(screen.getByText("Extra settings not supported here, and cleared when you save: My picks")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Move Highlights up" }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
-    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[1], { ...stored[0], params: {} }]);
+    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[1], { ...stored[0], title: "Mine", params: {} }]);
     expect(screen.queryByText(/cleared when you save/)).not.toBeInTheDocument();
   });
 

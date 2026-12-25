@@ -768,6 +768,10 @@ func (e *Ensurer) AgentImageState(ctx context.Context, hostID string, m agentws.
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockReportingHost(ctx, tx, hostID); err != nil {
+		e.log.Error("image_state: lock host failed", "host_id", hostID, "image_id", m.ImageID, "err", err)
+		return
+	}
 	stored, err := upsertHostImage(ctx, tx, hostID, m.ImageID, m.Version, m.State, errMsg, bytes)
 	if err != nil {
 		e.log.Error("image_state: upsert failed", "host_id", hostID, "image_id", m.ImageID, "err", err)
@@ -1156,6 +1160,9 @@ func (e *Ensurer) reconcile(ctx context.Context, hostID string, imgs []agentws.R
 		}
 	}()
 
+	if err := lockReportingHost(ctx, tx, hostID); err != nil {
+		return fmt.Errorf("lock host: %w", err)
+	}
 	seen := make([]string, 0, len(imgs))
 	historyChanged := false
 	// clearKeys: (host,image) retry counters to drop once committed (reported

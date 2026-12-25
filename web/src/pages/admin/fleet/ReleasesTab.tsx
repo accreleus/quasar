@@ -71,7 +71,7 @@ import {
   restoreCardFor,
 } from "./migratingUpdate";
 import { RefusedBanner, RestoreCard } from "./MigratingUpdateCards";
-import { blockingChecks, holdoutText, unknownChecks, willBeSkipped } from "./preflight";
+import { blockingChecks, holdoutText, unknownChecks } from "./preflight";
 import {
   FailedAttemptPanel,
   RevertConfirmModal,
@@ -1091,7 +1091,7 @@ function TargetsCard({
   const hostTargets = view.targets.filter((t) => t.kind === "host");
   // Done is a host already on the evaluated release; an eligible host is still to update.
   const upToDate = hostTargets.filter((t) => t.reason === "up_to_date").length;
-  const notDone = willBeSkipped(view.targets);
+  const notDone = hostTargets.filter((t) => !t.eligible && t.reason !== "up_to_date");
   const holdouts = notDone.slice(0, 3);
   const moreHoldouts = notDone.length - holdouts.length;
   // Offered only the update (amendment 14 below_floor): never a revert.

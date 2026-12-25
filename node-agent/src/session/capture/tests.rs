@@ -9,10 +9,6 @@ use crate::session::metrics::SessionMetrics;
 
 // ── helpers ─────────────────────────────────────────────────────────────────────
 
-fn gst_ready() -> bool {
-    gst::init().is_ok()
-}
-
 fn metrics() -> SessionMetrics {
     SessionMetrics::new("off", 60)
 }
@@ -38,7 +34,7 @@ fn req(kind: CaptureKind) -> CaptureRequest {
 /// detail flag, so a name-based fixture couldn't distinguish "flags leaked" from
 /// "graphviz labelled a node".
 fn test_pipeline(marker: &str) -> Option<(gst::Pipeline, gst::Element)> {
-    if !gst_ready() {
+    if !crate::session::pipeline::elements_or_skip(&["fakesrc", "identity", "fakesink"]) {
         return None;
     }
     let pipeline = gst::Pipeline::new();

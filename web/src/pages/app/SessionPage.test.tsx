@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as sessionRuntime from "./sessionRuntime";
 import { SessionPage, parseTierSize } from "./SessionPage";
 import { ApiError } from "../../api/client";
+import { FrameRecordings } from "../../frames/frameRecorder";
 import { ToastProvider } from "../../components/Toast";
 import { ThemeProvider } from "../../settings/ThemeContext";
 
@@ -114,6 +115,7 @@ vi.mock("../../webrtc/traceEvents", () => ({
 }));
 const emitTransportFallback = vi.fn();
 
+let lastWtFrames: unknown;
 /** The WebTransport runtime's callbacks, so a test plays its verdict without a QUIC connection. */
 let lastWtCallbacks: { onFallback(reason: string, cause: string): void } | null = null;
 /** Optional hook invoked synchronously from `runtime.start()`, before observer state re-renders. */
@@ -121,7 +123,8 @@ let onWtStart: ((cb: { onFallback(reason: string, cause: string): void }) => voi
 vi.mock("./webTransportRuntime", async () => {
   const { IDLE_SNAPSHOT } = await import("./sessionRuntime");
   return {
-    createWebTransportRuntime: (cfg: { callbacks: { onFallback(reason: string, cause: string): void } }) => {
+    createWebTransportRuntime: (cfg: { frames?: unknown; callbacks: { onFallback(reason: string, cause: string): void } }) => {
+      lastWtFrames = cfg.frames;
       lastWtCallbacks = cfg.callbacks;
       return {
         getSnapshot: () => IDLE_SNAPSHOT,
@@ -320,6 +323,7 @@ beforeEach(() => {
   lastOnRecovery = null;
   lastTransport = null;
   lastWtCallbacks = null;
+  lastWtFrames = undefined;
   onWtStart = null;
   mintTransportToken.mockRejectedValue(
     new ApiError(409, "transport_unavailable", "the session's transport is webrtc"),
@@ -1932,5 +1936,69 @@ describe("SessionPage — warning health banner dismiss (#1824)", () => {
     expect(within(banner!).getByRole("button", { name: "Retry" })).not.toBeNull();
     expect(within(banner!).queryByRole("button", { name: /dismiss/i })).toBeNull();
     expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+  });
+});
+
+describe("SessionPage — per-frame records (?frames=1, #1323)", () => {
+  afterEach(() => localStorage.removeItem("quasar.frames"));
+
+  async function stream() {
+    const upload = vi.spyOn(FrameRecordings.prototype, "upload").mockResolvedValue(undefined);
+    currentSession = makeSession({ state: "running", state_detail: "app presented" });
+    const page = renderPage();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await act(async () => {
+      openChannel();
+    });
+    return { upload, page };
+  }
+
+  it("gives the page view's one recording to the WebTransport runtime and the WebRTC one after it", async () => {
+    localStorage.setItem("quasar.frames", "1");
+    const rtc = vi.spyOn(sessionRuntime, "createSessionRuntime");
+    currentSession = makeSession({ state: "running" });
+    renderPage({ webtransport: { url: "https://agent/wt", token: "w", expires_at: "2026-11-06T12:01:00Z", cert_hashes: [] } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(lastWtFrames).toBeInstanceOf(FrameRecordings);
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout: boom");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(rtc.mock.calls.at(-1)?.[0].frames).toBe(lastWtFrames);
+  });
+
+  it("uploads nothing while the stream runs, and once it is left", async () => {
+    localStorage.setItem("quasar.frames", "1");
+    const { upload, page } = await stream();
+    expect(upload).not.toHaveBeenCalled();
+    page.unmount();
+    expect(upload.mock.calls).toEqual([["s1", "t"]]);
+  });
+
+  it("uploads when the session ends with the page still open", async () => {
+    localStorage.setItem("quasar.frames", "1");
+    const { upload } = await stream();
+    mintSignalingToken.mockRejectedValue(new ApiError(409, "session_not_reconnectable", "session is not reconnectable"));
+    currentSession = makeSession({ state: "stopped", stop_reason: "entitlement_revoked" });
+    await act(async () => {
+      lastOnRecovery?.({ phase: "failed", attempt: 0, maxAttempts: 3, message: "session ended" });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(upload.mock.calls[0]).toEqual(["s1", "t"]);
+  });
+
+  it("uploads nothing without the flag", async () => {
+    const { upload, page } = await stream();
+    page.unmount();
+    expect(upload).not.toHaveBeenCalled();
   });
 });

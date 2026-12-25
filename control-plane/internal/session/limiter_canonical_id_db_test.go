@@ -5,23 +5,27 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
 )
 
 type limiterRoute struct {
 	name, method, path string
 	body               any
+	burst              int
 }
 
 func limiterRoutes() []limiterRoute {
 	return []limiterRoute{
 		{"stats", http.MethodPost, "/stats", map[string]any{"samples": []map[string]any{
 			{"ts_unix_ms": nowMs(), "metrics": map[string]any{"fps": 60}},
-		}}},
+		}}, statsRateBurst},
 		{"trace events", http.MethodPost, "/trace/events", map[string]any{"events": []map[string]any{
 			{"ts_unix_ms": nowMs(), "type": "tab_hidden", "payload": map[string]any{}},
-		}}},
-		{"trace clock", http.MethodPost, "/trace/clock", map[string]any{"client_offset_ms": 1.0, "uncertainty_ms": 1.0}},
-		{"verdict", http.MethodGet, "/verdict", nil},
+		}}, statsRateBurst},
+		{"trace clock", http.MethodPost, "/trace/clock", map[string]any{"client_offset_ms": 1.0, "uncertainty_ms": 1.0}, statsRateBurst},
+		{"trace frames", http.MethodPost, "/trace/frames", framesBody(float64(nowMs()), testRecord{}), telemetry.MaxFrameChunks},
+		{"verdict", http.MethodGet, "/verdict", nil, statsRateBurst},
 	}
 }
 
@@ -42,7 +46,7 @@ func TestSessionLimitersIgnoreIDCasing(t *testing.T) {
 				resp.Body.Close()
 				return resp.StatusCode
 			}
-			for i := 0; i < statsRateBurst; i++ {
+			for i := 0; i < tc.burst; i++ {
 				if got := call(sid); got == http.StatusTooManyRequests {
 					t.Fatalf("request %d of the burst was limited", i+1)
 				}
@@ -92,7 +96,7 @@ func TestSessionLimitersLeaveBucketAloneOnRefusedSpelling(t *testing.T) {
 				resp.Body.Close()
 				return resp.StatusCode
 			}
-			for i := 0; i < statsRateBurst+2; i++ {
+			for i := 0; i < tc.burst+2; i++ {
 				if got := call(bare); got != http.StatusNotFound {
 					t.Fatalf("request %d with no hyphens: %d, want 404", i+1, got)
 				}

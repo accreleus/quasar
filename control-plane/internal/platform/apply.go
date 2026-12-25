@@ -89,6 +89,10 @@ const (
 	ReasonBackupFailed      = "backup_failed"
 	ReasonBackupUnconfirmed = "backup_unconfirmed"
 	ReasonInterrupted       = "interrupted"
+
+	// A control-plane update that succeeded and that an operator's restore then
+	// undid; the restored control plane reads it from the actor.
+	ReasonRolledBack = "rolled_back"
 )
 
 // KnownFailureReason reports whether reason is one this build recognises. An
@@ -101,7 +105,7 @@ func KnownFailureReason(reason string) bool {
 		ReasonUnhealthy, ReasonUpdaterUnreachable, ReasonTimeout, ReasonUnsupported,
 		ReasonSignatureMissing, ReasonSignatureInvalid,
 		ReasonRecipeUnsupported, ReasonOwnerConflict, ReasonBackupFailed,
-		ReasonBackupUnconfirmed, ReasonInterrupted:
+		ReasonBackupUnconfirmed, ReasonInterrupted, ReasonRolledBack:
 		return true
 	}
 	return false

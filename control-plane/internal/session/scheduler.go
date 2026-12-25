@@ -97,6 +97,10 @@ type CreateParams struct {
 	CompatGameID string
 	// Kind is KindParked for a warm Steam (amendment 39); "" is a play.
 	Kind string
+	// IdempotencyKey and IdempotencyHash are the launch request's key and body
+	// digest (control-api.md §Launch idempotency key); "" for none.
+	IdempotencyKey  string
+	IdempotencyHash []byte
 	// claim adopts the caller's parked session (control-api.md §Warm Steam,
 	// "Claim"). The stream fields above are then what the launch resolved on the
 	// parked session's GPU.
@@ -178,12 +182,71 @@ const schedulableBindingSQL = ` AND (
 
 // Advisory-lock namespaces: pg_advisory_xact_lock keys are scoped by the class,
 // so a user-id and a gpu-id hash that collide as ints still take distinct locks.
-// A launch must always take lockNamespaceUser before lockNamespaceGPU — that
-// total class order is what makes the pair deadlock-free.
+// A launch must always take lockNamespaceUser, then lockNamespaceApp, then
+// lockNamespaceGPU — that total class order is what makes them deadlock-free.
+// 3 is jobs, 4 the image ref (images, crud).
 const (
 	lockNamespaceUser = 1
 	lockNamespaceGPU  = 2
+	lockNamespaceApp  = 5 // exclusive in crud deleteApp, shared in lockAppsShared
 )
+
+// lockAppsShared keeps every app in ids from being deleted until tx ends. Its caller takes
+// app key shares and then home claims; deleteApp takes the claims and then the app row, so
+// without this lock the two deadlock.
+func lockAppsShared(ctx context.Context, tx pgx.Tx, ids ...string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1, k) FROM (
+		SELECT DISTINCT hashtext(id) AS k FROM unnest($2::text[]) id WHERE id <> '' ORDER BY 1) t`,
+		lockNamespaceApp, ids); err != nil {
+		return fmt.Errorf("lock apps: %w", err)
+	}
+	return nil
+}
+
+// entitledAppIDs lists the apps a launch of appID needs an entitlement to: a derived tile's
+// parent, then appID. Read here, not taken from CreateParams.HomeAppID, so a caller that
+// leaves that unset cannot skip the parent.
+func entitledAppIDs(ctx context.Context, tx pgx.Tx, appID string) ([]string, error) {
+	var parentID *string
+	if err := tx.QueryRow(ctx, `SELECT parent_app_id::text FROM apps WHERE id=$1::uuid`, appID).Scan(&parentID); err != nil {
+		return nil, fmt.Errorf("read launch app parent: %w", err)
+	}
+	if parentID != nil {
+		return []string{*parentID, appID}, nil
+	}
+	return []string{appID}, nil
+}
+
+// requireEntitled answers ErrNotEntitled unless userID is entitled to every app in ids. A
+// hand-copy of entitledSQL (internal/crud/store.go, the definition of record), because
+// session cannot import crud. No role arm, ever (§6.5): an admin grants themselves the
+// entitlement via POST /v1/admin/apps/{id}/entitlements, leaving an audit row.
+//
+// The params are cast, not the columns, so entitlements_all_uk / entitlements_user_uk stay
+// usable.
+func requireEntitled(ctx context.Context, tx pgx.Tx, userID string, ids []string, lock bool) error {
+	sql := `
+			SELECT 1 FROM entitlements e
+			WHERE e.app_id = $1::uuid
+			  AND (e.subject_type = 'all'
+			       OR (e.subject_type = 'user' AND e.subject_id = $2::uuid))
+			LIMIT 1`
+	if lock {
+		sql += `
+			FOR SHARE`
+	}
+	for _, id := range ids {
+		var one int
+		err := tx.QueryRow(ctx, sql, id, userID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotEntitled
+		}
+		if err != nil {
+			return fmt.Errorf("check entitlement: %w", err)
+		}
+	}
+	return nil
+}
 
 // attemptObserver reports each attempt's 0-based index; test-only, nil in
 // production. It makes a pick/re-check predicate divergence loud instead of
@@ -221,9 +284,12 @@ func (s *Store) ScheduleAndCreate(ctx context.Context, p CreateParams) (Session,
 			if s.awaitHomeHoldRelease(ctx, p, settling.holder, settleUntil) {
 				continue
 			}
-			err = ErrHomeConflict
+			if !settling.teardown {
+				err = ErrHomeConflict
+			}
 		}
-		if p.ManagedHome && errors.Is(err, ErrHomeConflict) {
+		// An unfinished teardown is no fault of the claim: nothing to diagnose.
+		if p.ManagedHome && errors.Is(err, ErrHomeConflict) && (settling == nil || !settling.teardown) {
 			if diagnosisErr := s.persistHomeConflict(ctx, p); diagnosisErr != nil {
 				return Session{}, diagnosisErr
 			}
@@ -277,12 +343,20 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		return Session{}, false, fmt.Errorf("lock user: %w", err)
 	}
 
-	// Keep the parent and launched tile alive through entitlement and
-	// reservation. Parent first prevents an app-delete cascade from reversing
-	// the lock order against an entitlement held FOR SHARE below.
+	// Under the user lock a racing launch with the same key has committed or not
+	// begun, so this read decides; sessions_user_idempotency_key_uniq guarantees
+	// it. Before every gate: a repeat must not be refused by the session it made.
+	if err := idempotentReplay(ctx, tx, p.UserID, p.IdempotencyKey, p.IdempotencyHash); err != nil {
+		return Session{}, false, err
+	}
+
+	// Keep the parent and launched tile alive through entitlement and reservation.
 	appIDs := []string{p.homeAppID()}
 	if p.AppID != p.homeAppID() {
 		appIDs = append(appIDs, p.AppID)
+	}
+	if err := lockAppsShared(ctx, tx, append([]string{p.SharedHomeAppID}, appIDs...)...); err != nil {
+		return Session{}, false, err
 	}
 	for _, appID := range appIDs {
 		var lockedID string
@@ -291,56 +365,15 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		}
 	}
 
-	// (1b) Entitlement: the authorization boundary. A hand-copy of entitledSQL
-	// (internal/crud/store.go, the definition of record) plus FOR SHARE, copied
-	// because session cannot import crud. LaunchByProfile's pre-check is only for
-	// error ORDERING; this is the enforcement and must never be removed because
-	// the handler already checked.
-	//
-	// It lives here because scheduleAttempt is the single chokepoint every created
-	// session passes through, so a future fourth caller inherits it. Guarding
-	// LaunchByProfile instead leaves the operator-triggered paths open — the shape
-	// of the cb97bfb admission-bypass incident.
-	//
-	// FOR SHARE, never a plain EXISTS: under READ COMMITTED each statement takes a
-	// fresh snapshot, so check and INSERT could straddle a revoke's commit. The
-	// share lock leaves only two orderings, both correct, and shared locks do not
-	// conflict, so only a revoke ever waits.
-	//
-	// Before the quota check and before placement: authorization precedes resource
-	// accounting, and nothing should be reserved for a launch that will be
-	// refused. No role arm, ever (§6.5) — an admin grants themselves the
-	// entitlement via POST /v1/admin/apps/{id}/entitlements, leaving an audit row.
-	//
-	// The params are cast, not the columns, so entitlements_all_uk /
-	// entitlements_user_uk stay usable.
-	//
-	// A derived tile needs the parent's entitlement too, share-locked the same
-	// way. The parent is read here, not taken from p.HomeAppID, so a caller that
-	// leaves HomeAppID unset cannot skip it. Parent first, as the app locks above.
-	var parentID *string
-	if err := tx.QueryRow(ctx, `SELECT parent_app_id::text FROM apps WHERE id=$1::uuid`, p.AppID).Scan(&parentID); err != nil {
-		return Session{}, false, fmt.Errorf("read launch app parent: %w", err)
+	// (1b) Entitlement, before the quota check and placement: authorization precedes
+	// resource accounting. Not the enforcement: that is (5b), which must read it again under
+	// FOR SHARE once this transaction holds the host row.
+	entitledIDs, err := entitledAppIDs(ctx, tx, p.AppID)
+	if err != nil {
+		return Session{}, false, err
 	}
-	entitledIDs := []string{p.AppID}
-	if parentID != nil {
-		entitledIDs = []string{*parentID, p.AppID}
-	}
-	for _, appID := range entitledIDs {
-		var one int
-		err = tx.QueryRow(ctx, `
-			SELECT 1 FROM entitlements e
-			WHERE e.app_id = $1::uuid
-			  AND (e.subject_type = 'all'
-			       OR (e.subject_type = 'user' AND e.subject_id = $2::uuid))
-			LIMIT 1
-			FOR SHARE`, appID, p.UserID).Scan(&one)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Session{}, false, ErrNotEntitled
-		}
-		if err != nil {
-			return Session{}, false, fmt.Errorf("check entitlement: %w", err)
-		}
+	if err := requireEntitled(ctx, tx, p.UserID, entitledIDs, false); err != nil {
+		return Session{}, false, err
 	}
 	if p.ManagedHome {
 		owner, err := homeClaimOwner(ctx, tx, p, p.sameHolder()...)
@@ -490,6 +523,17 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	if !fits {
 		return Session{}, true, nil // raced; retry from scratch
 	}
+	// (5b) The authorization boundary; LaunchByProfile's pre-check and (1b) only order the
+	// errors. It lives here because scheduleAttempt is the single chokepoint every created
+	// session passes through, the operator-triggered paths included.
+	//
+	// FOR SHARE, never a plain EXISTS: under READ COMMITTED the check and the INSERT could
+	// straddle a revoke's commit. After the host row, never before it: a scan report holds
+	// the host while it revokes (lock order: crud deleteHost); guarded by
+	// TestLaunchAndPruningReportDoNotDeadlock.
+	if err := requireEntitled(ctx, tx, p.UserID, entitledIDs, true); err != nil {
+		return Session{}, false, err
+	}
 	// A placement edit takes this same row FOR UPDATE. Holding FOR SHARE through
 	// reservation means removal can commit either before this check (and we
 	// refuse) or after this session commits (already accepted sessions finish).
@@ -547,7 +591,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		    assigned_at,
 		    kind, parked_until,
 		    shared_home_app_id,
-		    pyrowave_slot
+		    pyrowave_slot,
+		    idempotency_key, idempotency_request_hash
 		) VALUES (
 		    $1, $2, $3, $4, 'assigned',
 		    $5, $6, $7, $8, $9,
@@ -567,7 +612,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		    $21::bool AND $4::uuid IS NOT NULL AND (
 		        SELECT count(*) FROM sessions x
 		        WHERE x.gpu_id = $4::uuid AND x.pyrowave_slot AND x.state IN `+activeStatesSQL+`
-		    ) < COALESCE((SELECT pyrowave_max_per_gpu FROM instance_settings WHERE id = true), 1)
+		    ) < COALESCE((SELECT pyrowave_max_per_gpu FROM instance_settings WHERE id = true), 1),
+		    NULLIF($22, ''), CASE WHEN $22 <> '' THEN $23::bytea END
 		)
 		RETURNING `+sessionCols,
 		p.UserID, p.AppID, hostID, gpuID,
@@ -582,6 +628,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		p.Kind, parkedMinutes,
 		p.SharedHomeAppID,
 		p.PyroWaveCandidate,
+		p.IdempotencyKey, p.IdempotencyHash,
 	))
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.ConstraintName == "sessions_one_parked_per_user" {
@@ -598,14 +645,22 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	// Internal launches omit browser signaling; only persist a minted token.
 	if p.TokenHash != "" {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO session_tokens (session_id, token_hash, expires_at)
-			VALUES ($1, $2, $3)
-		`, sess.ID, p.TokenHash, p.TokenExpires); err != nil {
+			INSERT INTO session_tokens (session_id, token_hash, expires_at, device_id)
+			VALUES ($1, $2, $3, NULLIF($4, '')::uuid)
+		`, sess.ID, p.TokenHash, p.TokenExpires, deviceID); err != nil {
 			return Session{}, false, fmt.Errorf("insert signaling token: %w", err)
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	commitCtx := ctx
+	if p.IdempotencyKey != "" {
+		// A commit cancelled mid-flight can still land: the key would be bound to a
+		// row this request never dispatches and never fails.
+		var cancel context.CancelFunc
+		commitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
+	if err := tx.Commit(commitCtx); err != nil {
 		return Session{}, false, fmt.Errorf("commit: %w", err)
 	}
 

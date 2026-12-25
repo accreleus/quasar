@@ -568,6 +568,16 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 	if err != nil {
 		return nil, err
 	}
+	// The parked row's GPU lock and host row before the row itself, in the recheck's order and
+	// mode (GPU lock, host FOR UPDATE): locking the row first deadlocks with crud deleteHost,
+	// and a weaker host lock here would deadlock two claims at the recheck's upgrade.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($2, hashtext(gpu_id::text)) FROM sessions WHERE id = $1::uuid`,
+		k.id, lockNamespaceGPU); err != nil {
+		return nil, fmt.Errorf("lock parked gpu: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = (SELECT host_id FROM sessions WHERE id = $1::uuid) FOR UPDATE`, k.id); err != nil {
+		return nil, fmt.Errorf("lock parked host: %w", err)
+	}
 	f, err := readParkedFacts(ctx, tx, &k, p, true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, &ParkedClaimRefusedError{HolderID: k.id}
@@ -1057,6 +1067,10 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, userID); err != nil {
 		return nil, nil, fmt.Errorf("lock user: %w", err)
 	}
+	// Host row before the session row (lock order: crud deleteHost); the park's insert takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return nil, nil, fmt.Errorf("lock held session host: %w", err)
+	}
 	var cur State
 	var kind string
 	var host *string
@@ -1112,20 +1126,19 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// set) so a declined adoption whose proof failed to apply cannot repark a
 	// smaller fresh build at the old runtime's size.
 	//
-	// Residual risk (wrong size only): if the control plane restarts after a
-	// failed proof apply and the adopter runs and exits held before k's proof is
-	// applied again, endHeldPlay reparks at k's size. Two narrow windows remain:
-	// (1) an adopter still pending/assigned at restart gets an immediate
-	// session_stop{k} on its first non-terminal report (with or without a managed
-	// home, #1794), bounding the window to one agent round trip; (2) the register
-	// scan runs alongside the read loop, so reports the agent queued during a
-	// control-plane outage can reach endHeldPlay before the register scan's
-	// session_stop{k} is answered (bounded to queued reports plus one agent round
-	// trip after reconnect, #1794 A2). The agent's fits check then refuses to
-	// adopt the smaller warm runtime, tears it down, and builds the park fresh at
-	// k's size — one cold Steam start at the wrong display size (or, if k was no
-	// larger than p, a park row that understates what p was built at). Neither
-	// two runtimes on one home nor an unheld home is reachable.
+	// Residual, wrong park size only (#1804): a proof of k this process never applied and no
+	// longer remembers (a failed apply and then a restart, or a proof the agent wrote to a
+	// connection that was already gone) is asked for again with one session_stop{k}, at the
+	// adopter's first report (#1794) or by the register scan. A held stop that gets here before
+	// that answer, as the reports an agent queued during an outage do, parks at k's size. The
+	// agent's own compare then declines the park and builds it fresh at k's size (control-api.md
+	// §Park on exit): one cold Steam start, after which the row states what was built. Never two
+	// runtimes on the home, never an unheld home:
+	// TestQueuedHeldStopAheadOfTheDeclineProofParksOnceAndKeepsTheHold.
+	// This must not wait for the answer: it runs on the read loop that would read it, and an
+	// adopted k is answered with an ack alone, which a retired k's proof only follows. Parking
+	// at p's size while unanswered would undersize the park of every adoption that did happen.
+	// A fix needs the agent to report what it built.
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("begin park: %w", err)
@@ -1293,7 +1306,7 @@ func (c candidacy) evictionQuery() (string, []any) {
 		JOIN gpus g ON g.id = k.gpu_id
 		JOIN hosts h ON h.id = g.host_id
 		WHERE k.kind = 'parked' AND k.state IN ('assigned','starting','running')
-		  AND h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + schedulableBindingSQL + pin + image + gate + codec + placement + `
+		  AND h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + teardownHoldSQL + schedulableBindingSQL + pin + image + gate + codec + placement + `
 		  AND g.encode_slots_total + k.reserved_encode_slots
 		        - COALESCE((SELECT SUM(x.reserved_encode_slots) FROM sessions x
 		                    WHERE x.gpu_id = g.id AND x.state IN ` + activeStatesSQL + `), 0) >= $` + fmt.Sprint(slotsIdx) + `

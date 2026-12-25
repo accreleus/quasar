@@ -54,6 +54,17 @@ type GPUAvailability struct {
 	// (openapi.yaml GPUAvailability.codecs) — not normalised to h264, since the
 	// admin surface needs to tell "never reported" from "reported h264 only".
 	Codecs []string
+
+	// TeardownHolds are the ended sessions that keep new sessions off this GPU
+	// until its host finishes ending them (sessions.teardown_held). Never nil.
+	TeardownHolds []TeardownHold
+}
+
+// TeardownHold is one such session and when its row ended (RFC 3339, UTC).
+// semantics: control-api.md §Session lifecycle fields (amendment 124)
+type TeardownHold struct {
+	SessionID string `json:"session_id"`
+	Since     string `json:"since"`
 }
 
 // GPUAvailability returns the per-GPU resource view, ordered by host then GPU
@@ -69,7 +80,12 @@ func (s *Store) GPUAvailability(ctx context.Context, hostID string) ([]GPUAvaila
 		       COUNT(s.id)::int,
 		       g.render_node, g.device_path,
 		       g.vram_mb_used, g.vram_mb_free, g.vram_sampled_at,
-		       `+gpuCodecSetSQL("g", "h", false)+`
+		       `+gpuCodecSetSQL("g", "h", false)+`,
+		       (SELECT COALESCE(json_agg(json_build_object(
+		                   'session_id', th.id::text,
+		                   'since', to_char(th.ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+		                 ORDER BY th.ended_at), '[]'::json)
+		        FROM sessions th WHERE th.gpu_id = g.id AND th.teardown_held)
 		FROM gpus g
 		JOIN hosts h ON h.id = g.host_id
 		LEFT JOIN sessions s
@@ -87,7 +103,7 @@ func (s *Store) GPUAvailability(ctx context.Context, hostID string) ([]GPUAvaila
 	var out []GPUAvailability
 	for rows.Next() {
 		var a GPUAvailability
-		var codecsRaw []byte
+		var codecsRaw, holdsRaw []byte
 		if err := rows.Scan(
 			&a.HostID, &a.GPUID, &a.GPUIndex, &a.Vendor, &a.Model,
 			&a.VramMBTotal, &a.VramMBReserved,
@@ -95,7 +111,7 @@ func (s *Store) GPUAvailability(ctx context.Context, hostID string) ([]GPUAvaila
 			&a.ActiveSessions,
 			&a.RenderNode, &a.DevicePath,
 			&a.VramMBUsed, &a.VramMBFree, &a.VramSampledAt,
-			&codecsRaw,
+			&codecsRaw, &holdsRaw,
 		); err != nil {
 			return nil, fmt.Errorf("scan gpu availability: %w", err)
 		}
@@ -105,6 +121,9 @@ func (s *Store) GPUAvailability(ctx context.Context, hostID string) ([]GPUAvaila
 			if err := json.Unmarshal(codecsRaw, &a.Codecs); err != nil {
 				return nil, fmt.Errorf("decode gpu %s codecs: %w", a.GPUID, err)
 			}
+		}
+		if err := json.Unmarshal(holdsRaw, &a.TeardownHolds); err != nil {
+			return nil, fmt.Errorf("decode gpu %s teardown holds: %w", a.GPUID, err)
 		}
 		out = append(out, a)
 	}

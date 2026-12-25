@@ -98,7 +98,14 @@ const ATTEMPT_STATE_TEXT: Record<string, string> = {
   cancelled: "Cancelled",
 };
 
-export function attemptStateText(state: string): string {
+/** The update itself worked and an operator's restore undid it, so its `failed` state
+ *  is not shown as a failure (amendment 136). */
+export function isRolledBack(reason: string | null | undefined): boolean {
+  return reason === "rolled_back";
+}
+
+export function attemptStateText(state: string, reason?: string | null): string {
+  if (isRolledBack(reason)) return "Rolled back";
   return ATTEMPT_STATE_TEXT[state] ?? state;
 }
 
@@ -145,6 +152,8 @@ const FAILURE_TEXT: Record<string, string> = {
     "This update changes the database and no backup of your own database was confirmed, so the control plane was not replaced.",
   interrupted:
     "The recovery actor restarted before it had touched the service it was replacing, so that service was not changed and nothing was retried. Anything this update had already replaced stays updated; the details say what.",
+  rolled_back:
+    "The update worked and was then rolled back: a restore put the database and the control plane back to before it.",
 };
 
 export function failureText(reason: string | null | undefined): string {

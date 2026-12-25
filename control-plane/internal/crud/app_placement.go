@@ -259,6 +259,14 @@ func (h *Handler) handlePatchAppPlacement(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
+	// The selected hosts before app_placement and its rows: the launch recheck's order (host,
+	// then app_placement) and crud deleteHost's (host, then its placement rows).
+	var existing int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM (
+		SELECT 1 FROM hosts WHERE id=ANY($1::uuid[]) ORDER BY id FOR KEY SHARE) h`, p.HostIDs).Scan(&existing); err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not lock placement hosts")
+		return
+	}
 	var current int64
 	err = tx.QueryRow(ctx, `SELECT revision FROM app_placement WHERE app_id=$1::uuid FOR UPDATE`, canonical).Scan(&current)
 	if err != nil {
@@ -277,12 +285,9 @@ func (h *Handler) handlePatchAppPlacement(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	if len(p.HostIDs) > 0 {
-		var existing int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM hosts WHERE id=ANY($1::uuid[])`, p.HostIDs).Scan(&existing); err != nil || existing != len(p.HostIDs) {
-			httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "selection includes an unknown host")
-			return
-		}
+	if existing != len(p.HostIDs) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "selection includes an unknown host")
+		return
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM app_placement_hosts WHERE app_id=$1::uuid`, canonical); err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not save placement")

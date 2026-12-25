@@ -347,7 +347,7 @@ pub(super) fn make_vapostproc(
 /// propagation; the interpipe stays system memory.
 ///
 /// A thin view over [`super::scale_stage::build_scale_stage`], which also exposes the tail
-/// capsfilter as the live resolution lever. Only the demo pipeline uses this element-list
+/// capsfilter as the live resolution lever. Only the media probe uses this element-list
 /// view; the split encode pipeline keeps the whole `ScaleStage` so the runner can retarget.
 pub(crate) fn build_gpu_convert_stage(
     cfg: &SessionConfig,
@@ -372,24 +372,14 @@ pub(crate) fn keyboard_layout(container: Option<&ContainerSpec>) -> Option<(&str
     Some((layout, variant))
 }
 
-/// Whether this image's `factory` has every one of `properties`. If not, the skip is written
-/// past libtest's capture, and is a failure under `QUASAR_REQUIRE_LIVE_WEBRTC` (#571).
+/// Whether this image's `factory` has every one of `properties`; [`super::live_skip`]s if not.
 #[cfg(test)]
-pub(super) fn element_has(factory: &str, properties: &[&str]) -> bool {
+fn element_has(factory: &str, properties: &[&str]) -> bool {
     gst::init().unwrap();
     let el = gst::ElementFactory::make(factory).build().ok();
     let present = el.is_some_and(|el| properties.iter().all(|p| el.find_property(p).is_some()));
     if !present {
-        let missing = format!("this image has no {factory} with {properties:?}");
-        if std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_some() {
-            panic!("{missing}, and QUASAR_REQUIRE_LIVE_WEBRTC is set");
-        }
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIP — session::pipeline (#1534): {missing}; the encode-src test on the real \
-             element did NOT run"
-        );
+        super::live_skip(&format!("this image has no {factory} with {properties:?}"));
     }
     present
 }

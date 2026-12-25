@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -70,5 +71,46 @@ func TestSweepHomesDeletesOnlyUnreapableTombstones(t *testing.T) {
 		if exists == wantGone {
 			t.Errorf("home %s: exists=%v, want exists=%v", id, exists, !wantGone)
 		}
+	}
+}
+
+// In id order: waiting on the lower id, the sweep does not hold the higher one. The higher id is
+// stored first, so an unordered delete takes it first.
+func TestSweepHomesLocksInIDOrder(t *testing.T) {
+	pool := testDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	user := seedUser(t, pool, "sweeporder@t.local")
+	app := seedApp(t, pool, "SweepOrder App")
+	const low, high = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	for _, id := range []string{high, low} {
+		_, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, provider, ref, gc_after)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, 'volume', 'vol-test', now() - interval '25 hours')`, id, user, app)
+		must(t, err)
+	}
+	held, err := pool.Begin(ctx)
+	must(t, err)
+	defer held.Rollback(context.Background()) //nolint:errcheck
+	_, err = held.Exec(ctx, `SELECT 1 FROM user_homes WHERE id=$1::uuid FOR UPDATE`, low)
+	must(t, err)
+	type result struct {
+		n   int64
+		err error
+	}
+	swept := make(chan result, 1)
+	go func() {
+		n, err := (&Manager{pool: pool}).SweepHomes(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		swept <- result{n, err}
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		must(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
+	}
+	if _, err := held.Exec(ctx, `SELECT 1 FROM user_homes WHERE id=$1::uuid FOR UPDATE`, high); err != nil {
+		t.Fatalf("take the higher home id while the sweep waits on the lower: %v", err)
+	}
+	must(t, held.Rollback(ctx))
+	if got := <-swept; got.err != nil || got.n != 2 {
+		t.Fatalf("SweepHomes = (%d, %v), want 2 homes", got.n, got.err)
 	}
 }

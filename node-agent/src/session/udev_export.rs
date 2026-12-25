@@ -9,10 +9,10 @@
 //!
 //! The marker is written, synced, and fsynced to its parent BEFORE the export
 //! directory exists: the durable obligation precedes the thing it obliges. On a
-//! clean stop the caller retires both explicitly (see `session::host` /
-//! `session::source`); on a killed agent neither `Drop` nor an explicit call
-//! ever runs, so [`retire_all_owned`] reconciles at boot — only removing a
-//! marker+directory pair this agent's persistent owner token wrote.
+//! clean stop the caller retires both explicitly (see `session::source`); on a
+//! killed agent neither `Drop` nor an explicit call ever runs, so
+//! [`retire_all_owned`] reconciles at boot — only removing a marker+directory
+//! pair this agent's persistent owner token wrote.
 //!
 //! The sibling-marker mechanics (write-marker-first, bounded symlink-refusing
 //! read, dir-then-marker retire, owner-scoped boot reconcile) live in
@@ -93,8 +93,7 @@ pub fn publish(
     let marker = marker_path(runtime_dir, session_id);
     match owned_entry::read_marker::<Marker>(&marker) {
         Ok(Some(existing)) if existing.owner == owner => {
-            // A stale marker from an earlier life of this exact agent (e.g. the
-            // standalone harness's fixed sid "demo"). Reclaim it inline.
+            // A stale marker from an earlier life of this exact agent. Reclaim it inline.
             retire(runtime_dir, session_id).context("reclaim stale udev export before publish")?;
         }
         Ok(Some(_)) => {
@@ -330,8 +329,7 @@ mod tests {
     fn publish_reclaims_its_own_stale_marker() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime_dir = tmp.path().to_str().unwrap();
-        // A prior life of this exact agent (e.g. the standalone harness's fixed
-        // sid "demo") left a marker+dir behind without retiring it.
+        // A prior life of this exact agent left a marker+dir behind without retiring it.
         publish(runtime_dir, "demo", "owner-a", &records()).unwrap();
 
         let dir = publish(runtime_dir, "demo", "owner-a", &records())

@@ -1,0 +1,16 @@
+# Advisories security.sh lets through, one per line:
+#
+#   <id> <where> <expires YYYY-MM-DD> <why it cannot hurt Quasar, or what the fix waits for>
+#
+# The id as the audit prints it (RUSTSEC-…, GO-…, GHSA-…). <where> is the one audit it is accepted
+# for: web, site, control-plane, or a Cargo.lock path as printed. An entry holds through its date (UTC);
+# after it the audit fails until the entry is removed or decided again.
+GHSA-2xp8-p559-r942 site 2027-03-31 site/ build only: css-what reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-4x64-245j-54h4 site 2027-03-31 site/ build only: css-what reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-9j36-46c5-8qff site 2027-03-31 site/ build only: css-what reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-42h4-gpjh-8xhf site 2027-03-31 site/ build only: domutils reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-5pwf-qwq7-cwxj site 2027-03-31 site/ build only: domutils reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-67qx-9g9r-35qr site 2027-03-31 site/ build only: domutils reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-f3vc-4w2g-4762 site 2027-03-31 site/ build only: domutils reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-pvqx-4ghw-x6gp site 2027-03-31 site/ build only: domutils reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version
+GHSA-qx47-vpjg-465w site 2027-03-31 site/ build only: domutils reads the site's own SVG files through svgo; waits for an svgo release that takes the fixed version

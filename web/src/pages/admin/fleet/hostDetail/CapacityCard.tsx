@@ -10,7 +10,7 @@ import type { GPUAvailability, Host, HostStorageVolume } from "../../../../api/t
 import { Bar, Gauge } from "../../../../components/Bar";
 import { Chip } from "../../../../components/Chip";
 import { bytesFromMb } from "../../../../lib/format/bytes";
-import { relativeTime } from "../../../../lib/format/relativeTime";
+import { relativeTime, relativeTimeCompact } from "../../../../lib/format/relativeTime";
 import { primaryGpuLabel } from "../../../../lib/gpu";
 import { GpuCodecChips } from "../GpuCodecChips";
 import {
@@ -67,7 +67,7 @@ export function CapacityCard({ host, gpus, now }: CapacityCardProps) {
         {gpus === null && <p className="form-error">Could not load this host's GPUs.</p>}
         {gpus?.length === 0 && <p className="sub">No GPUs reported.</p>}
         {gpus?.map((gpu) => (
-          <GpuRow key={gpu.gpu_id} gpu={gpu} />
+          <GpuRow key={gpu.gpu_id} gpu={gpu} now={now} />
         ))}
 
         <div className="cap-row" data-testid="cap-row-memory">
@@ -206,7 +206,7 @@ export function CapacityCard({ host, gpus, now }: CapacityCardProps) {
   );
 }
 
-function GpuRow({ gpu }: { gpu: GPUAvailability }) {
+function GpuRow({ gpu, now }: { gpu: GPUAvailability; now: number }) {
   const vramKnown = gpu.vram_mb_used != null;
   const vramPct = vramKnown ? percentOf(gpu.vram_mb_used ?? 0, gpu.vram_mb_total) : 0;
   const slotPct = percentOf(gpu.slots_reserved, gpu.slots_total);
@@ -252,6 +252,18 @@ function GpuRow({ gpu }: { gpu: GPUAvailability }) {
             <GpuCodecChips codecs={gpu.codecs} />
           </span>
         </div>
+        {/* semantics: control-api.md §Session lifecycle fields (amendment 124) */}
+        {gpu.teardown_holds?.map((hold) => (
+          <p className="note warn" key={hold.session_id} data-testid={`gpu-held-${hold.session_id}`}>
+            This GPU takes no new session. Session{" "}
+            <Link className="cap-link" to={`/admin/sessions/${hold.session_id}`}>
+              {hold.session_id.slice(0, 8)}
+            </Link>{" "}
+            ended {relativeTimeCompact(hold.since, now)} ago, and the host has not finished closing
+            it. This clears by itself when the host finishes. If it does not within a few minutes,
+            restart the agent on that host.
+          </p>
+        ))}
       </div>
     </div>
   );

@@ -27,7 +27,10 @@ const (
 // /play/* serve it, its files live under <webRoot>/play/ (hashed ones in
 // play/assets/), and static files may have .br/.gz siblings. play=false answers
 // /play with the app instead. Without play.html none of this applies.
-func SPAHandler(webRoot string, play bool) http.Handler {
+//
+// connectSrc gives a document's connect-src value (ConnectSrc). Its other files keep
+// 'self': hashed ones are cached for a year, and so is the policy a worker script carries.
+func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string) http.Handler {
 	fs := http.FileServer(http.Dir(webRoot))
 	index := filepath.Join(webRoot, "index.html")
 	playIndex := filepath.Join(webRoot, "play.html")
@@ -51,6 +54,13 @@ func SPAHandler(webRoot string, play bool) http.Handler {
 			fs.ServeHTTP(w, r)
 		}
 
+		// The signaling origin in a document's policy comes from these headers. X-Forwarded-For
+		// is left out: only its presence counts, and naming it would split a cache per client.
+		documentHeaders := func(setPolicy func(http.Header, string)) {
+			w.Header().Add("Vary", "X-Forwarded-Host, X-Forwarded-Proto")
+			setPolicy(w.Header(), connectSrc(r))
+		}
+
 		if hasPlay && (cleanPath == "/play" || cleanPath == "/play.html" || strings.HasPrefix(cleanPath, "/play/")) {
 			isAsset := strings.HasPrefix(cleanPath, "/play/assets/")
 			isFile := cleanPath != "/play.html" && isRegularFile(candidate)
@@ -59,14 +69,16 @@ func SPAHandler(webRoot string, play bool) http.Handler {
 				return
 			}
 			if !play {
+				documentHeaders(setAppPolicy)
 				serveDocument(w, r, index)
 				return
 			}
-			setPlayHeaders(w.Header())
 			if !isFile {
+				documentHeaders(setPlayHeaders)
 				serveDocument(w, r, playIndex)
 				return
 			}
+			setPlayHeaders(w.Header(), "'self'")
 			if isAsset {
 				w.Header().Set("Cache-Control", cacheImmutable)
 			} else {
@@ -91,6 +103,7 @@ func SPAHandler(webRoot string, play bool) http.Handler {
 
 		if fi, err := os.Stat(candidate); err != nil || fi.IsDir() {
 			w.Header().Set("Cache-Control", cacheNoCache)
+			documentHeaders(setAppPolicy)
 			http.ServeFile(w, r, index)
 			return
 		}

@@ -31,6 +31,9 @@ Rules the fixtures pin:
   `release_state` relay stays a re-frame. `reason` is set exactly when `state` is
   `failed`; `finished_at` exactly when the state is terminal.
 - An interrupted attempt is `state: failed`, `reason: interrupted`, `restored: false`.
+- An update that succeeded and that a later restore undid is served as `state: failed`,
+  `reason: rolled_back`, `restored: false`, with the restore named in `output` (#1870). The
+  actor derives it on each read; its journal keeps the update's own outcome.
 - `POST /v1/verify-manifest` (control socket only, #824) takes a `manifest_check`
   (standard base64; `signature` is `null` when the release publishes none) and answers `200`
   with a `manifest_verdict`: `unchecked` (mode `off`), `verified` (`key_id` set) or
@@ -44,7 +47,7 @@ Rules the fixtures pin:
 **This socket is not a frozen interface.** The reason vocabulary is agent-api.md
 `release_state`'s closed set as the actor emits it, followed by the RH-06 identifiers
 `recipe_unsupported`, `owner_conflict`, `backup_failed`, `backup_unconfirmed` and
-`interrupted`, spelled as in the RH06-01 draft amendment (#353). Those five, and the
+`interrupted`, spelled as in the RH06-01 draft amendment (#353). Those, and the
 request kinds and status fields beyond today's updater, follow that draft pending its
-sign-off; the actor slices may extend the shapes, changing both types and these
-fixtures together. Nothing here is part of `protocol/`.
+sign-off; `rolled_back` follows amendment 136. The actor slices may extend the shapes,
+changing both types and these fixtures together. Nothing here is part of `protocol/`.

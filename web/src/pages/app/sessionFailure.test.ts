@@ -108,6 +108,29 @@ describe("launchFailureFromSession", () => {
     expect(v?.logTail).toBeUndefined();
   });
 
+  it("gives no verdict while an idle reap tears down, and one once it has ended (#1862)", () => {
+    const reaping = { ...s("stopping", "tearing down"), end_reason: "idle_timeout" as const };
+    expect(launchFailureFromSession(reaping)).toBeNull();
+    expect(launchFailureFromSession({ ...reaping, state: "stopped" })?.title).toBe(
+      "The session ended before it started",
+    );
+    expect(launchFailureFromSession({ ...s("stopping"), end_reason: "user_stopped" })?.kind).toBe(
+      "ended",
+    );
+  });
+
+  it("says nobody connected for client_never_connected, in its own words and not the host's", () => {
+    const v = launchFailureFromSession(
+      s("failed", null, "idle: transport never established", "client_never_connected"),
+    );
+    expect(v?.kind).toBe("failed");
+    expect(v?.title).toBe("Nobody connected to this session");
+    expect(v?.message).toBe(
+      "No device connected to this session, so the host closed it. Nothing is running, so it is safe to launch again.",
+    );
+    expect(v?.detail).toBeUndefined();
+  });
+
   // #484 §3.3: the boot watchdog's failure arrives structured — SAME
   // mechanism as app_exited_early (S5): failure_code="app_never_presented"
   // plus a structured app_log_tail field. This is the PRIMARY path (a prior

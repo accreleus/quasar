@@ -973,7 +973,7 @@ func TestCrossTransportAdoptDispatchGuard(t *testing.T) {
 		if hasStart(f.disp, parkID) {
 			t.Fatalf("park session_start went out after assign was withheld")
 		}
-		if r := f.disp.stopReason(play); r != "error" {
+		if r := f.disp.waitStop(t, play); r != "error" {
 			t.Errorf("unadopted held play stop reason = %q, want error", r)
 		}
 	})

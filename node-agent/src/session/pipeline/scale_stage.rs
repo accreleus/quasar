@@ -506,6 +506,7 @@ pub(super) fn build_scale_stage(
 mod tests {
     use super::*;
     use crate::session::StreamParams;
+    use crate::test_skip::self_skip;
 
     fn cfg_for(encoder: EncoderChoice, width: i32, height: i32) -> SessionConfig {
         cfg_with_fps_rung(encoder, width, height, false)
@@ -607,11 +608,7 @@ mod tests {
     fn supported_matrix_per_encoder_without_vulkanscale() {
         gst::init().unwrap();
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP supported_matrix_per_encoder_without_vulkanscale: this registry carries \
-                 vulkanscale (#533) — see supported_matrix_flips_vulkan_true_with_vulkanscale"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         for (choice, want) in [
             (EncoderChoice::Openh264, true),
@@ -643,7 +640,7 @@ mod tests {
     fn supported_matrix_flips_vulkan_true_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         assert!(stage.supported);
@@ -661,8 +658,9 @@ mod tests {
     #[test]
     fn the_scaler_gets_linear_on_amd_and_on_an_unknown_vendor_only() {
         use crate::gpu_vendor::GpuVendor;
-        if !super::super::source_branch::element_has("vulkanscale", &["linear-encode-src"]) {
-            return;
+        gst::init().unwrap();
+        if !vulkanscale_present() {
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         for (vendor, linear) in [
             (Some(GpuVendor::Amd), true),
@@ -687,11 +685,7 @@ mod tests {
     fn vulkan_stage_is_inert_and_rejects_resize_without_vulkanscale() {
         gst::init().unwrap();
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP vulkan_stage_is_inert_and_rejects_resize_without_vulkanscale: this \
-                 registry carries vulkanscale (#533) — see vulkan_stage_is_scalable_with_vulkanscale"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         assert!(stage.elements.is_empty());
@@ -711,7 +705,7 @@ mod tests {
     fn vulkan_stage_is_scalable_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         assert!(stage.set_size(1280, 720).unwrap());
@@ -725,7 +719,7 @@ mod tests {
     fn vulkan_stage_is_scalable_for_av1_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_for_codec(EncoderChoice::Vulkan, Codec::Av1, 1920, 1080),
@@ -744,7 +738,7 @@ mod tests {
     fn vulkan_stage_is_scalable_for_h265_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_for_codec(EncoderChoice::Vulkan, Codec::H265, 1920, 1080),
@@ -764,11 +758,7 @@ mod tests {
     fn vulkan_h265_is_inert_without_vulkanscale() {
         gst::init().unwrap();
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP vulkan_h265_is_inert_without_vulkanscale: this registry carries \
-                 vulkanscale (#533) — see vulkan_stage_is_scalable_for_h265_with_vulkanscale"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         let stage = build_scale_stage(
             &cfg_for_codec(EncoderChoice::Vulkan, Codec::H265, 1920, 1080),
@@ -824,12 +814,7 @@ mod tests {
     #[test]
     fn supports_external_resize_matches_the_built_stage_without_vulkanscale() {
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP supports_external_resize_matches_the_built_stage_without_vulkanscale: \
-                 this registry carries vulkanscale (#533) — see \
-                 supports_external_resize_true_for_every_vulkan_codec_with_vulkanscale"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         for (choice, want) in [
             (EncoderChoice::Openh264, true),
@@ -849,7 +834,7 @@ mod tests {
     fn supports_external_resize_true_for_every_vulkan_codec_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         assert!(supports_external_resize(EncoderChoice::Vulkan, Codec::H264));
         assert!(supports_external_resize(EncoderChoice::Vulkan, Codec::H265));
@@ -863,12 +848,7 @@ mod tests {
     fn supports_external_resize_false_for_vulkan_h264_h265_without_vulkanscale() {
         gst::init().unwrap();
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP supports_external_resize_false_for_vulkan_h264_h265_without_vulkanscale: \
-                 this registry carries vulkanscale (#533) — see \
-                 supports_external_resize_true_for_every_vulkan_codec_with_vulkanscale"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         assert!(!supports_external_resize(
             EncoderChoice::Vulkan,
@@ -989,11 +969,7 @@ mod tests {
     fn vulkan_has_no_fps_lever_without_vulkanscale() {
         gst::init().unwrap();
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP vulkan_has_no_fps_lever_without_vulkanscale: this registry carries \
-                 vulkanscale (#533) — see vulkan_has_fps_lever_with_vulkanscale_and_knob_on"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         assert!(!stage.fps_lever);
@@ -1008,7 +984,7 @@ mod tests {
     fn vulkan_has_fps_lever_with_vulkanscale_and_knob_on() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_with_fps_rung(EncoderChoice::Vulkan, 1920, 1080, true),
@@ -1016,6 +992,7 @@ mod tests {
         )
         .unwrap();
         if gst::ElementFactory::find("videorate").is_none() {
+            super::super::live_skip("no videorate in this image, so only the arm without it ran");
             assert!(!stage.fps_lever, "no videorate ⇒ no fps lever");
             return;
         }
@@ -1037,6 +1014,7 @@ mod tests {
         )
         .unwrap();
         if gst::ElementFactory::find("videorate").is_none() {
+            super::super::live_skip("no videorate in this image, so only the arm without it ran");
             assert!(!stage.fps_lever, "no videorate ⇒ no fps lever");
             assert_eq!(stage.elements.len(), 2, "videoscale ! capsfilter only");
             return;
@@ -1097,12 +1075,7 @@ mod tests {
     fn the_vulkan_arm_builds_no_videorate_without_vulkanscale() {
         gst::init().unwrap();
         if vulkanscale_present() {
-            eprintln!(
-                "SKIP the_vulkan_arm_builds_no_videorate_without_vulkanscale: this registry \
-                 carries vulkanscale (#533) — see \
-                 the_vulkan_arm_with_vulkanscale_leads_with_videorate_when_knob_is_on"
-            );
-            return;
+            return self_skip("this registry carries vulkanscale");
         }
         // Knob ON: the point is that the Vulkan arm skips it even when asked.
         let stage = build_scale_stage(
@@ -1121,7 +1094,7 @@ mod tests {
     fn the_vulkan_arm_with_vulkanscale_leads_with_videorate_when_knob_is_on() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_with_fps_rung(EncoderChoice::Vulkan, 1920, 1080, true),
@@ -1129,6 +1102,7 @@ mod tests {
         )
         .unwrap();
         if gst::ElementFactory::find("videorate").is_none() {
+            super::super::live_skip("no videorate in this image, so only the arm without it ran");
             assert!(!stage.fps_lever, "no videorate ⇒ no fps lever");
             let names: Vec<String> = stage
                 .elements
@@ -1156,7 +1130,7 @@ mod tests {
     fn the_vulkan_arm_with_vulkanscale_builds_no_videorate_when_knob_is_off() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return;
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         let names: Vec<String> = stage
@@ -1172,8 +1146,8 @@ mod tests {
     #[test]
     fn software_stage_renegotiates_the_framerate_live() {
         gst::init().unwrap();
-        if gst::ElementFactory::find("videorate").is_none() {
-            return; // pre-videorate image: the lever is reported unsupported, nothing to test
+        if !super::super::elements_or_skip(&["videorate"]) {
+            return; // the lever is reported unsupported, nothing to test
         }
         let mut cfg = cfg_with_fps_rung(EncoderChoice::Openh264, 640, 360, true);
         cfg.stream.fps = 60;

@@ -34,6 +34,9 @@ if [ "${2:-}" != inside ]; then
       need docker
       bash scripts/dev/test-compose-overlays.sh
       ;;
+    dependency-audit)
+      bash scripts/verify/security.sh
+      ;;
     web-webgpu)
       need docker make
       make test-webgpu

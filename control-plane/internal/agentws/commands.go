@@ -19,6 +19,18 @@ type SignalingEnvelope struct {
 	Msg          json.RawMessage `json:"msg"`
 }
 
+// decodeSignalingEnvelope decodes an agent's signaling frame. An envelope that names one of its
+// fields twice or in another case is errAmbiguousMember; with none left, encoding/json's
+// case-insensitive match is the exact one.
+func decodeSignalingEnvelope(raw []byte) (SignalingEnvelope, error) {
+	var env SignalingEnvelope
+	if _, err := exactMembers(raw, "type", "session_id", "attachment_id", "msg"); err != nil {
+		return env, err
+	}
+	err := json.Unmarshal(raw, &env)
+	return env, err
+}
+
 // This file defines the P1-6 session-lifecycle messages on the agent WebSocket:
 // the downstream commands the control plane sends, and the upstream callbacks the
 // agent reports. Shapes are exactly agent-api.md (P1-A) — a frozen interface.
@@ -272,6 +284,17 @@ type SessionStateMsg struct {
 	SwapID    *string `json:"swap_id"`
 	// Set by the handler from the reporting connection's session_lifecycle_v1.
 	LifecycleV1 bool `json:"-"`
+}
+
+// MediaClientMsg reports a WebTransport client attaching to a session or leaving it
+// (agent-api.md §media_client, amendment 121).
+type MediaClientMsg struct {
+	Type      string `json:"type,omitempty"` // "media_client"
+	SessionID string `json:"session_id"`
+	Transport string `json:"transport"`
+	State     string `json:"state"`
+	// TokenHash must never reach a client. Empty on a detached that reports a clientless session.
+	TokenHash string `json:"token_hash,omitempty"`
 }
 
 // SessionLifecycleMsg is the agent's full lifecycle snapshot of one session
