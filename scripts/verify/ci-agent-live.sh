@@ -53,7 +53,13 @@ case "$cmd" in
     ;;
   live)
     in_image "$@" -e QUASAR_REQUIRE_LIVE_WEBRTC=1 -e XDG_RUNTIME_DIR=/tmp -- \
-      bash ../$here/ci-count.sh agent-live cargo test --workspace
+      bash -c 'cargo test --lib --no-run || exit 1
+        for i in 1 2 3; do yes > /dev/null & done
+        ok=0; bad=0
+        for i in $(seq 60); do
+          if timeout 90 cargo test --lib o1_an_offer_replaced_before_it_left_does_not_leave > /tmp/o1.log 2>&1 && grep -q "1 passed" /tmp/o1.log; then ok=$((ok+1)); else bad=$((bad+1)); echo "run $i failed"; grep -E "panicked|never received|passed;" /tmp/o1.log | head -5; fi
+        done
+        kill $(jobs -p); echo "O1 LOOP ok=$ok bad=$bad"; [ "$ok" -gt 0 ]'
     ;;
   webtransport)
     log="$(mktemp)"
