@@ -103,6 +103,12 @@ transports' `g2g_ms` both include present-to-display (#1791). Runs before #1791
 stamped WebTransport at the submit, one to two refreshes early: do not compare their
 `g2g_ms` with a WebRTC run or a later WebTransport run.
 
+When two pictures are submitted before the same refresh, only the last is shown. The earlier
+one gets no `g2g_ms` and is not in `n`: its index counts in `missing_indices`, as on WebRTC, where
+RVFC never reports it, and `__qBench.stats().overdrawn` counts such frames (#1797). Older
+WebTransport runs measured it too, so under bursts their `g2g_ms` and `n` read higher and their
+`missing_indices` lower.
+
 | key | stage | kind |
 |---|---|---|
 | `stage_host_to_receive_p50_ms` / `_p95_ms` | app submit → the frame's last packet arrives at the browser: app render, the compositor repaint wait, the whole agent chain, and the wire | measured (the only stage needing the ST-05 offset) |
@@ -164,7 +170,7 @@ near a whole one), whereas a fixed feedback or driver cost has p50 ≈ p95.
 | `__qBench.pressKey('Space')` | sends one key down+up and arms an input-to-photon measurement. `false` if the key is unknown or an echo is already outstanding. |
 | `__qBench.windows()` | every completed one-second window so far. |
 | `__qBench.dump(since?)` | `{frames, windows, next}` — the last 5000 per-frame records plus the windows. Pass a previous call's `next` as `since` to get only what was recorded after it (the suite's periodic drain does, so its cost does not grow with session age). |
-| `__qBench.stats()` | `{frames, decoded, located, i2p_missed, no_image, skipped_reads, missed_presentations, callback_ms_mean, callback_ms_max}`. |
+| `__qBench.stats()` | `{frames, decoded, located, i2p_missed, no_image, skipped_reads, missed_presentations, overdrawn, callback_ms_mean, callback_ms_max}`. |
 
 Each window is also posted as a `bench.window` trace event
 (`POST /v1/sessions/{id}/trace/events`), payload:

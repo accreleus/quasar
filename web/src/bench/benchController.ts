@@ -155,9 +155,17 @@ export interface BenchHandle {
     no_image: number;
     skipped_reads: number;
     missed_presentations: number;
+    overdrawn: number;
     callback_ms_mean: number | null;
     callback_ms_max: number;
   };
+}
+
+/** A submitted frame whose display time is known (deps.displayTime). */
+interface ShownFrame {
+  seq: number;
+  at: number;
+  overdrawn: boolean;
 }
 
 /** One key send awaiting its echo in the pixels. */
@@ -266,6 +274,11 @@ export class BenchController {
   /** Presentations RVFC coalesced away before the callback ran (presentedFrames gaps). */
   private totalMissedPresentations = 0;
   private prevPresented: number | null = null;
+  /** Submitted frames a later one was drawn over in the same refresh (WebTransport). */
+  private totalOverdrawn = 0;
+  private submits = 0;
+  /** The newest submit of the latest display time seen. */
+  private lastShown: ShownFrame | null = null;
   private totalCallbacks = 0;
   private totalCallbackMs = 0;
   private maxCallbackMs = 0;
@@ -398,6 +411,7 @@ export class BenchController {
         no_image: this.totalNoImage,
         skipped_reads: this.totalSkippedReads,
         missed_presentations: this.totalMissedPresentations,
+        overdrawn: this.totalOverdrawn,
         callback_ms_mean: this.totalCallbacks > 0 ? this.totalCallbackMs / this.totalCallbacks : null,
         callback_ms_max: this.maxCallbackMs,
       }),
@@ -469,18 +483,20 @@ export class BenchController {
   /**
    * Measures a submitted frame on the readback chain, in submission order, stamped at its display
    * time (deps.displayTime) or else at the submit. A frame with no display within
-   * READBACK_SETTLE_MS (a hidden tab draws nothing) counts as no_image.
+   * READBACK_SETTLE_MS (a hidden tab draws nothing) counts as no_image. A frame a later one was
+   * drawn over is not measured, as RVFC never reports one: its index reads as missing (#1797).
    */
   private measureAtDisplay(pixels: Promise<MarkerImageData | null> | MarkerImageData | null | undefined): void {
     const submit = this.deps.nowEpochMs();
     const display = this.deps.displayTime
-      ? Promise.race([this.deps.displayTime(), this.settleDelay(READBACK_SETTLE_MS).then(() => null)])
+      ? Promise.race([this.shownAt(this.deps.displayTime()), this.settleDelay(READBACK_SETTLE_MS).then(() => null)])
       : submit;
     this.readTail = this.readTail
       .then(async () => {
         const [image, present] = await Promise.all([pixels, display]);
         if (!this.running) return;
-        if (present === null) this.measure(submit, {}, null);
+        if (present === "overdrawn") this.totalOverdrawn += 1;
+        else if (present === null) this.measure(submit, {}, null);
         else this.measure(present, {}, image);
       })
       .catch((err: unknown) => {
@@ -489,6 +505,21 @@ export class BenchController {
           console.warn("bench:", err);
         }
       });
+  }
+
+  /** The frame's display time, or "overdrawn" when a later submit has the same one: only the last picture drawn in a refresh is shown. */
+  private async shownAt(display: Promise<number>): Promise<number | "overdrawn"> {
+    const seq = ++this.submits;
+    const frame: ShownFrame = { seq, at: await display, overdrawn: false };
+    const prev = this.lastShown;
+    if (prev === null || prev.at !== frame.at) this.lastShown = frame;
+    else if (prev.seq < seq) {
+      prev.overdrawn = true;
+      this.lastShown = frame;
+    } else frame.overdrawn = true;
+    // Promise callbacks run between one refresh's rAF callbacks: wait for the frames stamped after this one.
+    await this.settleDelay(0);
+    return frame.overdrawn ? "overdrawn" : frame.at;
   }
 
   private async readBack(device: GPUDevice, texture: GPUTexture): Promise<MarkerImageData | null> {

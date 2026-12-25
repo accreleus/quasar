@@ -4,6 +4,7 @@ import { syntheticFrame, type MarkerFields } from "./syntheticMarker";
 import type { MarkerImageData } from "./marker_decode.js";
 import { WEB_BUILD } from "./webBuild";
 import type { BenchWindowPayload } from "./aggregate";
+import { nextDisplayEpochMs } from "../pages/app/webTransportRuntime";
 
 const BASE: MarkerFields = {
   frame_index: 1,
@@ -820,7 +821,7 @@ describe("BenchController on WebTransport: present_ms at display, not submit (#1
     ctl.onFrame();
     expect(ctl.handle().stats().frames).toBe(0);
     shown(now + 30);
-    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 10));
     expect(ctl.handle().dump().frames.map((f) => [f.frame_index, f.present_ms, f.g2g_ms])).toEqual([[4, now + 30, 70]]);
     ctl.stop();
   });
@@ -838,6 +839,81 @@ describe("BenchController on WebTransport: present_ms at display, not submit (#1
     ctl.onFrame();
     await new Promise((r) => setTimeout(r, READBACK_SETTLE_MS + 20));
     expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: 1 });
+    ctl.stop();
+  });
+});
+
+describe("BenchController on WebTransport: only the last picture drawn in a refresh is shown (#1797)", () => {
+  /** The runtime's display stamp on a stubbed rAF. */
+  function rig() {
+    let queue: FrameRequestCallback[] = [];
+    let image: MarkerImageData | null = null;
+    let inRaf = false;
+    const raf = (cb: FrameRequestCallback) => queue.push(cb);
+    const ctl = new BenchController({
+      sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms,
+      grabFrame: () => image,
+      displayTime: () => nextDisplayEpochMs(raf, BASE.host_time_ms, inRaf),
+    });
+    const submit = (frame_index: number, fromRaf = false) => {
+      image = markerImage({ frame_index });
+      inRaf = fromRaf;
+      ctl.onFrame();
+    };
+    /** One refresh. A browser runs promise callbacks between two rAF callbacks of the same refresh. */
+    const refresh = async (t: number) => {
+      const batch = queue;
+      queue = [];
+      for (const cb of batch) {
+        cb(t);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      }
+    };
+    const measured = async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return ctl.handle().dump().frames.map((f) => [f.frame_index, f.g2g_ms]);
+    };
+    return { ctl, raf, submit, refresh, measured };
+  }
+
+  it("skips the first of two frames submitted before the same refresh, and its index reads as missing", async () => {
+    const { ctl, submit, refresh, measured } = rig();
+    ctl.start();
+    submit(4);
+    await refresh(16);
+    submit(5);
+    submit(6);
+    await refresh(33);
+    await refresh(50);
+    expect(await measured()).toEqual([[4, 33], [6, 50]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 2, decoded: 2, overdrawn: 1, no_image: 0 });
+    ctl.closeWindowForTest();
+    expect(ctl.handle().windows()[0]).toMatchObject({ n: 2, missing_indices: 1, reordered: 0, g2g_max_ms: 50 });
+    ctl.stop();
+  });
+
+  it("skips a frame submitted on arrival when Playout's rAF draws the next one in that refresh, whichever stamp comes first", async () => {
+    const { ctl, raf, submit, refresh, measured } = rig();
+    ctl.start();
+    raf(() => submit(5, true)); // queued before frame 4's own callback, so frame 5 is stamped first
+    submit(4);
+    await refresh(16);
+    await refresh(33);
+    expect(await measured()).toEqual([[5, 33]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 1, overdrawn: 1 });
+    ctl.stop();
+  });
+
+  it("measures both frames of two consecutive refreshes", async () => {
+    const { ctl, submit, refresh, measured } = rig();
+    ctl.start();
+    submit(4);
+    await refresh(16);
+    submit(5);
+    await refresh(33);
+    await refresh(50);
+    expect(await measured()).toEqual([[4, 33], [5, 50]]);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 2, overdrawn: 0 });
     ctl.stop();
   });
 });
