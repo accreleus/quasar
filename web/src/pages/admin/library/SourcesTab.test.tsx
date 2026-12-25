@@ -8,6 +8,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import * as adminApi from "../../../api/admin";
 import { ApiError } from "../../../api/client";
+import * as drivesApi from "../../../api/libraryDrives";
 import type {
   AdminApp,
   ForceScanResult,
@@ -25,6 +26,7 @@ import { SourcesTab } from "./SourcesTab";
 
 vi.mock("../../../auth/context", () => ({ useAuth: () => ({ token: "tok" }) }));
 vi.mock("../../../api/admin");
+vi.mock("../../../api/libraryDrives");
 
 const mocked = vi.mocked(adminApi);
 
@@ -168,6 +170,8 @@ function renderPage() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(drivesApi).listLibraryDrives.mockResolvedValue({ items: [], retired: [] });
+  mocked.listAllHosts.mockResolvedValue([]);
   mocked.listImages.mockResolvedValue({ images: [] } as never);
   mocked.getSettings.mockResolvedValue(settingsResponse());
   mocked.getLibraryStatus.mockResolvedValue(libraryStatus());
@@ -609,6 +613,18 @@ describe("SourcesTab — Manual apps row", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Open Apps" }));
 
     await waitFor(() => expect(lastLocation).toBe("/admin/library/apps?source=manual"));
+  });
+});
+
+describe("SourcesTab — Library drives", () => {
+  it("offers a drive once an app is the Steam provider", async () => {
+    mocked.listAdminApps.mockResolvedValue({
+      items: [app({ id: "steam", library_provider: "steam" })],
+      next_cursor: null,
+    });
+    renderPage();
+    expect(await screen.findByText("No library drives yet.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add drive" })).toBeEnabled();
   });
 });
 

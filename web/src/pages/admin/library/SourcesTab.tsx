@@ -17,6 +17,7 @@ import { ResourceStates } from "../../../components/ResourceStates";
 import { SecretField } from "../../../components/SecretField";
 import { useToast } from "../../../components/Toast";
 import { useSectionHead } from "../../../components/shell/sectionHead";
+import { LibraryDrives } from "./LibraryDrives";
 import { ScanHealth } from "./ScanHealth";
 import { SteamPreparation } from "./SteamPreparation";
 import { SteamWarm } from "./SteamWarm";
@@ -161,6 +162,8 @@ export function SourcesTab() {
           </>
         )}
       </div>
+
+      {!data.loading && !data.error && <LibraryDrives steamApp={data.steamApp} />}
 
       <div className="eyebrow lib-sources-head">
         Artwork providers
