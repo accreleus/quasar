@@ -139,9 +139,8 @@ clears the state.
 **Console session** — a session whose desktop owns the host's own screen: it
 holds the display directly, reads the real input devices and plays audio to the
 host's sound device. It is never streamed. Other, streamed sessions keep running
-beside it on the same GPU. _Avoid_: "local session" (ambiguous with a dev
-standalone launch), "dual output" (a retired topology that streamed the console
-session too).
+beside it on the same GPU. _Avoid_: "local session", "dual output" (a retired
+topology that streamed the console session too).
 
 **Direct display** — how a console session reaches the screen: the desktop
 itself drives the display device, with no compositor, pipeline or display server
@@ -435,8 +434,8 @@ and the two have different owners, cadences, and validation.
 
 **Session image** (also **app image**) — the container image a *session* runs:
 the game, the desktop, the launcher. Built in the separate `quasar-images`
-repo, named per app, referenced from the catalog's `runtime_spec.image` and by
-`QUASAR_APP_IMAGE`. It is never validated against the platform image contract
+repo, named per app, referenced from the catalog's `runtime_spec.image`. It
+is never validated against the platform image contract
 and never renamed by platform work. _Avoid_: "runtime image" for this — that
 phrase names the node agent's own image in `hosts.json` and in
 `build-images.sh`'s `runtime` role.

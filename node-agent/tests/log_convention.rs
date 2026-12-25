@@ -18,16 +18,12 @@ mod source_roots;
 use source_roots::source_roots;
 
 /// Tokens that legitimately appear at more than one call site because the sites
-/// mean the *same* condition (the same failure reachable from two arms, or the
-/// same fact discovered by the session runner and by the standalone session
-/// server). Anything not listed here must be unique: two different conditions
+/// mean the *same* condition (the same failure reachable from two arms).
+/// Anything not listed here must be unique: two different conditions
 /// sharing a token makes the token useless for finding either one.
 const SHARED_TOKENS: &[&str] = &[
-    "audio-fallback-silent",
-    "audio-unavailable-silent",
     // A rate-limited upgrade, from the normal and the diagnostic reconnect loops.
     "cp-connect-rate-limited",
-    "datachannel-create-returned-nothing",
     "image-op-error",
     "knob-invalid-nvenc-max-sessions",
     "knob-invalid-vulkan-max-sessions",
@@ -39,7 +35,6 @@ const SHARED_TOKENS: &[&str] = &[
     // Same condition, two causes (a foreign marker vs. one that fails to parse):
     // both mean "cannot prove this export is ours", so the publish is skipped.
     "udev-export-unattributable",
-    "vulkan-encoder-rearm-not-found",
     "webrtc-duplicate-answer",
     "webrtc-set-remote-failed",
 ];

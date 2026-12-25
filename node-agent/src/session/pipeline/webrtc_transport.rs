@@ -669,7 +669,7 @@ impl WebRtcSlot {
             cell: self.webtransport.clone(),
             transport: Some(id),
         });
-        let webrtc = make_webrtcbin(cfg.stun.as_deref())?;
+        let webrtc = make_webrtcbin()?;
         restrict_ice_gathering(&webrtc, PcId::Video);
         // Signals webrtcbin emits while it builds its send session: connect them first.
         if cfg.rtp_mtu_shrink {
@@ -967,8 +967,8 @@ impl WebRtcSlot {
                 audio.tap(&opus);
             }
         }
-        let audio_webrtc = make_webrtcbin(cfg.stun.as_deref())
-            .context("failed to create audio webrtcbin (encode pipeline)")?;
+        let audio_webrtc =
+            make_webrtcbin().context("failed to create audio webrtcbin (encode pipeline)")?;
         restrict_ice_gathering(&audio_webrtc, PcId::Audio);
         // #425: tune the mic receive-leg jitter buffer on the AUDIO PC only; the video
         // webrtcbin is never touched here.

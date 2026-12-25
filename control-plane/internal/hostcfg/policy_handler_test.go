@@ -261,6 +261,18 @@ func TestVerifiedAutomaticHardwareReadShowsCurrentObservedValue(t *testing.T) {
 	if !fresh.Groups["hardware"].Fresh || encoder["value"] != "vulkan" || renderNode["value"] != "/dev/dri/renderD128" || encoder["source"] != "automatic" || encoder["evidence_id"] != connection {
 		t.Fatalf("verified current Automatic value absent from operator read: %+v", fresh)
 	}
+	// The host runs its fallback encoder (#1784): the approved value still stands.
+	reportEncoder := func(encoder string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE hosts SET effective_settings=jsonb_set(effective_settings,'{encoder}',to_jsonb($2::text)) WHERE id=$1::uuid`, hostID, encoder); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reportEncoder("nvenc")
+	if got := read().Resolved["encoder"].(map[string]any)["value"]; got != "vulkan" {
+		t.Fatalf("approved Automatic encoder lost during a fallback: %v", got)
+	}
+	reportEncoder("vulkan")
 	newConnection := "00000000-0000-4000-8000-000000000183"
 	if _, err := store.BeginPolicyConnection(ctx, hostID, newConnection, map[string]int{"typed_settings": 2, "deployment_baseline": 1}, []string{"hardware"}, true); err != nil {
 		t.Fatal(err)

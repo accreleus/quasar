@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 use crate::messages::GpuCapacity;
-use crate::session::settings::RuntimeSettings;
+use crate::session::settings::{EncoderFallback, RuntimeSettings};
 use crate::session::warmup::gate::{GateRefusal, WarmupControl};
 
 use super::app_gpu;
@@ -16,7 +16,7 @@ use super::child::{run_child, ChildSpec};
 use super::container::{ContainerProbeEnd, Observed};
 use super::media;
 use super::orchestrator::{BoxFuture, ProbeRunner, RunEnd};
-use super::outcome::{child_outcome, remediation_for, ChildEnd, ProbeOutcome};
+use super::outcome::{child_outcome, ChildEnd, ProbeOutcome};
 use super::{ProbeCodec, ProbeKind, ProbeTarget};
 
 const INPUT_DEADLINE: Duration = Duration::from_secs(20);
@@ -193,12 +193,9 @@ async fn run_media(
     )>,
     gpu: i32,
     codec: Option<ProbeCodec>,
+    fallback: Option<EncoderFallback>,
     preempt: watch::Receiver<bool>,
 ) -> RunEnd {
-    let target = ProbeTarget {
-        codec,
-        ..ProbeTarget::gpu(ProbeKind::Media, gpu)
-    };
     let Some((settings, inventory, warmup)) = snapshot else {
         return RunEnd::Concluded {
             outcome: ProbeOutcome::Indeterminate {
@@ -217,23 +214,37 @@ async fn run_media(
         };
     }
 
-    let spec = match media::child_spec(&settings, &inventory, gpu, codec, media_deadline(codec)) {
-        Ok(spec) => spec,
-        Err(e) => {
-            return RunEnd::Concluded {
-                outcome: ProbeOutcome::Fail {
-                    summary: format!("GPU {gpu} cannot be bound for encoding: {e:#}"),
-                    remediation: remediation_for(target),
-                },
-                reconciled: true,
-            };
+    let run = |spec| {
+        let run = exec.run_media(warmup.clone(), spec, preempt.clone());
+        async move {
+            match run.await {
+                Ok(end) => Some(end),
+                Err(GateRefusal::Busy | GateRefusal::HostBusy { .. }) => None,
+            }
         }
     };
-
-    match exec.run_media(warmup, spec, preempt).await {
-        Err(GateRefusal::Busy) | Err(GateRefusal::HostBusy { .. }) => RunEnd::Deferred,
-        Ok(end) => RunEnd::Concluded {
-            outcome: child_outcome(target, end),
+    let deadline = media_deadline(codec);
+    let outcome = match codec {
+        None => media::probe_floor(&settings, &inventory, gpu, fallback, deadline, run).await,
+        Some(codec) => {
+            // On the encoder this GPU's floor passed on; a codec probe never falls back.
+            let device = inventory.iter().find(|g| g.index == gpu);
+            let settings =
+                match fallback.filter(|f| device.is_some_and(|d| f.applies(&settings, d))) {
+                    Some(f) => settings.with_encoder(f.encoder),
+                    None => settings,
+                };
+            let target = ProbeTarget::codec(gpu, codec);
+            match media::child_spec(&settings, &inventory, gpu, Some(codec), deadline) {
+                Ok(spec) => run(spec).await.map(|end| child_outcome(target, end)),
+                Err(e) => Some(media::unbindable(target, gpu, e)),
+            }
+        }
+    };
+    match outcome {
+        None => RunEnd::Deferred,
+        Some(outcome) => RunEnd::Concluded {
+            outcome,
             reconciled: true,
         },
     }
@@ -410,7 +421,12 @@ async fn run_audio(preempt: watch::Receiver<bool>) -> RunEnd {
 }
 
 impl ProbeRunner for HostProbeRunner {
-    fn run(&self, target: ProbeTarget, preempt: watch::Receiver<bool>) -> BoxFuture<RunEnd> {
+    fn run(
+        &self,
+        target: ProbeTarget,
+        fallback: Option<EncoderFallback>,
+        preempt: watch::Receiver<bool>,
+    ) -> BoxFuture<RunEnd> {
         match target.kind {
             ProbeKind::Input => {
                 let exec = self.exec.clone();
@@ -422,7 +438,14 @@ impl ProbeRunner for HostProbeRunner {
                     .expect("a Media ProbeTarget always carries a GPU index");
                 let exec = self.exec.clone();
                 let snapshot = self.snapshot();
-                Box::pin(run_media(exec, snapshot, gpu, target.codec, preempt))
+                Box::pin(run_media(
+                    exec,
+                    snapshot,
+                    gpu,
+                    target.codec,
+                    fallback,
+                    preempt,
+                ))
             }
             ProbeKind::ApplicationGpu => {
                 let gpu = target
@@ -514,9 +537,18 @@ mod tests {
         child_calls: Mutex<Vec<ChildSpec>>,
         media_calls: Mutex<Vec<ChildSpec>>,
         result: Mutex<Option<ChildEnd>>,
+        /// Media children's ends in order; `result` answers once they are used up.
+        media_ends: Mutex<Vec<ChildEnd>>,
     }
 
     impl FakeExec {
+        fn media(ends: &[ChildEnd]) -> Self {
+            FakeExec {
+                media_ends: Mutex::new(ends.to_vec()),
+                ..Default::default()
+            }
+        }
+
         fn returning(end: ChildEnd) -> Self {
             FakeExec {
                 result: Mutex::new(Some(end)),
@@ -543,7 +575,12 @@ mod tests {
             _preempt: watch::Receiver<bool>,
         ) -> BoxFuture<Result<ChildEnd, GateRefusal>> {
             self.media_calls.lock().unwrap().push(spec);
-            let end = self.result.lock().unwrap().clone().unwrap();
+            let mut ends = self.media_ends.lock().unwrap();
+            let end = if ends.is_empty() {
+                self.result.lock().unwrap().clone().unwrap()
+            } else {
+                ends.remove(0)
+            };
             Box::pin(async move { Ok(end) })
         }
     }
@@ -562,7 +599,7 @@ mod tests {
         }));
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::host(ProbeKind::Input), never()),
+            runner.run(ProbeTarget::host(ProbeKind::Input), None, never()),
         )
         .await
         .unwrap();
@@ -598,7 +635,7 @@ mod tests {
         });
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::gpu(ProbeKind::Media, 1), never()),
+            runner.run(ProbeTarget::gpu(ProbeKind::Media, 1), None, never()),
         )
         .await
         .unwrap();
@@ -630,7 +667,7 @@ mod tests {
         });
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::gpu(ProbeKind::Media, 7), never()),
+            runner.run(ProbeTarget::gpu(ProbeKind::Media, 7), None, never()),
         )
         .await
         .unwrap();
@@ -653,7 +690,7 @@ mod tests {
         }));
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::gpu(ProbeKind::Media, 0), never()),
+            runner.run(ProbeTarget::gpu(ProbeKind::Media, 0), None, never()),
         )
         .await
         .unwrap();
@@ -685,7 +722,7 @@ mod tests {
         });
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::gpu(ProbeKind::Media, 0), never()),
+            runner.run(ProbeTarget::gpu(ProbeKind::Media, 0), None, never()),
         )
         .await
         .unwrap();
@@ -712,7 +749,7 @@ mod tests {
         });
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::gpu(ProbeKind::Media, 1), never()),
+            runner.run(ProbeTarget::gpu(ProbeKind::Media, 1), None, never()),
         )
         .await
         .unwrap();
@@ -745,7 +782,7 @@ mod tests {
         });
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::codec(0, ProbeCodec::Av1), never()),
+            runner.run(ProbeTarget::codec(0, ProbeCodec::Av1), None, never()),
         )
         .await
         .unwrap();
@@ -766,6 +803,182 @@ mod tests {
         assert_eq!(calls[0].deadline, CODEC_DEADLINE);
     }
 
+    const ABORT: ChildEnd = ChildEnd::Signaled(libc::SIGABRT);
+
+    fn passed() -> ChildEnd {
+        ChildEnd::Exited {
+            code: 0,
+            stdout: "encoded 30 frames".into(),
+            remediation: None,
+        }
+    }
+
+    /// The media probe of GPU 0 on an AMD host whose auto-selected encoder is Vulkan: its
+    /// outcome and the encoder of each child it ran. AMD because binding NVENC asks
+    /// `nvidia-smi` for the CUDA ordinal.
+    async fn probe_amd(
+        ends: &[ChildEnd],
+        target: ProbeTarget,
+        known: Option<EncoderFallback>,
+        change: impl FnOnce(&mut RuntimeSettings),
+    ) -> (ProbeOutcome, Vec<String>) {
+        let (runner, exec) = runner_with(FakeExec::media(ends));
+        let mut settings = settings();
+        change(&mut settings);
+        runner.set_context(ProbeContext {
+            settings,
+            inventory: vec![gpu(0, "amd", Some("/dev/dri/renderD128"))],
+            warmup: None,
+        });
+        let end = tokio::time::timeout(BOUND, runner.run(target, known, never()))
+            .await
+            .unwrap();
+        let RunEnd::Concluded { outcome, .. } = end else {
+            panic!("{end:?}")
+        };
+        let encoders = exec
+            .media_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|spec| {
+                let (_, encoder) = spec
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == "QUASAR_ENCODER")
+                    .unwrap();
+                encoder.clone()
+            })
+            .collect();
+        (outcome, encoders)
+    }
+
+    const MEDIA_GPU0: ProbeTarget = ProbeTarget {
+        kind: ProbeKind::Media,
+        gpu: Some(0),
+        codec: None,
+    };
+
+    const TO_VA: EncoderFallback = EncoderFallback {
+        crashed: crate::session::EncoderChoice::Vulkan,
+        signal: "SIGABRT",
+        encoder: crate::session::EncoderChoice::Va,
+    };
+
+    #[tokio::test]
+    async fn a_crash_of_the_default_encoder_passes_on_the_vendors_other_one() {
+        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |_| {}).await;
+        assert!(
+            matches!(outcome, ProbeOutcome::PassOnFallback { fallback, .. } if fallback == TO_VA),
+            "{outcome:?}"
+        );
+        assert_eq!(ran, ["vulkan", "va"]);
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_a_chosen_encoder_blocks_and_tries_no_other() {
+        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |s| {
+            s.apply_json(&serde_json::json!({ "encoder": "vulkan" }));
+        })
+        .await;
+        assert!(
+            matches!(&outcome, ProbeOutcome::Fail { summary, .. } if summary.contains("SIGABRT")),
+            "{outcome:?}"
+        );
+        assert_eq!(ran, ["vulkan"]);
+    }
+
+    /// A plain failure, a timeout and a kill from outside say nothing the other encoder
+    /// could answer: each ends as it did before #1784.
+    #[tokio::test]
+    async fn only_a_crash_tries_the_other_encoder() {
+        let failed = ChildEnd::Exited {
+            code: 1,
+            stdout: "vulkanh264enc: device lost".into(),
+            remediation: None,
+        };
+        for end in [
+            failed,
+            ChildEnd::Deadline(MEDIA_DEADLINE),
+            ChildEnd::Signaled(libc::SIGKILL),
+        ] {
+            let (outcome, ran) =
+                probe_amd(&[end.clone(), passed()], MEDIA_GPU0, None, |_| {}).await;
+            assert_eq!(outcome, child_outcome(MEDIA_GPU0, end));
+            assert_eq!(ran, ["vulkan"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn when_both_encoders_crash_the_failure_names_both() {
+        let ends = [ABORT, ChildEnd::Signaled(libc::SIGSEGV)];
+        let (outcome, ran) = probe_amd(&ends, MEDIA_GPU0, None, |_| {}).await;
+        let ProbeOutcome::Fail { summary, .. } = &outcome else {
+            panic!("{outcome:?}")
+        };
+        for part in ["vulkan", "SIGABRT", "va encoder", "SIGSEGV"] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        assert_eq!(ran, ["vulkan", "va"]);
+    }
+
+    /// The crash was seen, so the GPU is not left on an earlier or unknown verdict because
+    /// the second child told nothing.
+    #[tokio::test]
+    async fn a_crash_is_a_failure_when_the_other_encoders_probe_does_not_conclude() {
+        for second in [ChildEnd::Deadline(MEDIA_DEADLINE), ChildEnd::Preempted] {
+            let ends = [ABORT, second];
+            let (outcome, ran) = probe_amd(&ends, MEDIA_GPU0, None, |_| {}).await;
+            let ProbeOutcome::Fail { summary, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            for part in ["vulkan", "SIGABRT", "va encoder did not conclude"] {
+                assert!(summary.contains(part), "{part}: {summary}");
+            }
+            assert_eq!(ran, ["vulkan", "va"]);
+        }
+        // With no crash in this run it stays inconclusive.
+        let ends = [ChildEnd::Preempted];
+        let (outcome, _) = probe_amd(&ends, MEDIA_GPU0, Some(TO_VA), |_| {}).await;
+        assert!(matches!(outcome, ProbeOutcome::Indeterminate { .. }));
+    }
+
+    /// The scheduler hands back a fallback only while the inputs stand, so a re-run after a
+    /// failed launch does not go back to the encoder that crashed.
+    #[tokio::test]
+    async fn a_known_fallback_is_probed_directly_unless_an_operator_chose_since() {
+        let (outcome, ran) = probe_amd(&[passed()], MEDIA_GPU0, Some(TO_VA), |_| {}).await;
+        assert!(matches!(outcome, ProbeOutcome::PassOnFallback { .. }));
+        assert_eq!(ran, ["va"]);
+
+        let (outcome, ran) = probe_amd(&[ABORT], MEDIA_GPU0, Some(TO_VA), |_| {}).await;
+        assert!(
+            matches!(&outcome, ProbeOutcome::Fail { summary, .. } if summary.contains("vulkan"))
+        );
+        assert_eq!(
+            ran,
+            ["va"],
+            "a crash of the fallback does not go round again"
+        );
+
+        let (outcome, ran) = probe_amd(&[passed()], MEDIA_GPU0, Some(TO_VA), |s| {
+            s.encoder_auto = false;
+        })
+        .await;
+        assert!(matches!(outcome, ProbeOutcome::Pass { .. }));
+        assert_eq!(ran, ["vulkan"]);
+    }
+
+    #[tokio::test]
+    async fn a_codec_probe_runs_on_the_gpus_fallback_and_never_falls_back_itself() {
+        let av1 = ProbeTarget::codec(0, ProbeCodec::Av1);
+        let (_, ran) = probe_amd(&[passed()], av1, Some(TO_VA), |_| {}).await;
+        assert_eq!(ran, ["va"]);
+        let (outcome, ran) = probe_amd(&[ABORT, passed()], av1, None, |_| {}).await;
+        assert_eq!(outcome, child_outcome(av1, ABORT));
+        assert_eq!(ran, ["vulkan"]);
+    }
+
     #[test]
     fn a_codec_probe_is_killed_sooner_than_the_media_probe() {
         assert_eq!(media_deadline(None), MEDIA_DEADLINE);
@@ -782,7 +995,11 @@ mod tests {
         }));
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::gpu(ProbeKind::ApplicationGpu, 0), never()),
+            runner.run(
+                ProbeTarget::gpu(ProbeKind::ApplicationGpu, 0),
+                None,
+                never(),
+            ),
         )
         .await
         .unwrap();
@@ -806,7 +1023,7 @@ mod tests {
         }));
         let end = tokio::time::timeout(
             BOUND,
-            runner.run(ProbeTarget::host(ProbeKind::Audio), never()),
+            runner.run(ProbeTarget::host(ProbeKind::Audio), None, never()),
         )
         .await
         .unwrap();

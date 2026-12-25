@@ -1,7 +1,6 @@
 //! WebRTC negotiation + signaling glue: offer/answer creation, SDP munging, ICE
-//! trickle, DataChannel input wiring, connection-state observation, the webrtcbin
-//! factory, and the browserless answerer test pipeline. Transport implementation #1
-//! (the `[transport slot]` of the media path).
+//! trickle, DataChannel input wiring, connection-state observation and the webrtcbin
+//! factory. Transport implementation #1 (the `[transport slot]` of the media path).
 //!
 //! Wire contract: `protocol/signaling.md`. The TWCC / abs-capture-time RTP-extension
 //! constants live in `super`, shared with the payloader caps in
@@ -31,8 +30,7 @@ use super::{OutTx, TraceTx};
 /// SIGABRTs the agent. Multi-session means a new webrtcbin per peer, each negotiating
 /// once, so this is an invariant, not a workaround.
 ///
-/// `session_id` is empty on the demo/test-src path (no control-plane WS), same convention
-/// as `connect_state_logging`. It reaches the "offer created" line, which the qses
+/// `session_id` reaches the "offer created" line, which the qses
 /// "exactly one offer per SID" log assertion greps.
 pub(super) fn connect_negotiation_needed(
     webrtc: &gst::Element,
@@ -167,75 +165,6 @@ fn create_offer_with_options(
     webrtc.emit_by_name::<()>("create-offer", &[&options, &promise]);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Answerer pipeline (in-container loopback test peer — see server::run_answerer)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A minimal answerer pipeline: a `webrtcbin` consuming incoming media into fakesinks.
-/// A deterministic, browserless negotiation proof (reaches ICE connected, receives the
-/// video+audio tracks + DataChannel) so the P1-5 acceptance runs in-container. Not a real
-/// client — the real client is the browser.
-pub(crate) fn build_answerer_pipeline(out_tx: OutTx) -> Result<(gst::Pipeline, gst::Element)> {
-    let pipeline = gst::Pipeline::new();
-    let webrtc = make_webrtcbin(None)?;
-    pipeline.add(&webrtc)?;
-
-    connect_ice_candidate(&webrtc, out_tx, PcId::Video);
-    // A loopback test peer: no virtual input devices, no control-plane WS.
-    connect_state_logging(&webrtc, None, None, None, None, String::new());
-
-    // Consume incoming media so the transport negotiates and the pipeline doesn't stall on
-    // an unlinked pad.
-    let pipeline_weak = pipeline.downgrade();
-    webrtc.connect_pad_added(move |_webrtc, pad| {
-        if pad.direction() != gst::PadDirection::Src {
-            return;
-        }
-        let Some(pipeline) = pipeline_weak.upgrade() else {
-            return;
-        };
-        let sink = match gst::ElementFactory::make("fakesink")
-            .property("sync", false)
-            .property("async", false)
-            .build()
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    token = "answerer-fakesink-build-failed",
-                    "answerer: fakesink build failed: {e}"
-                );
-                return;
-            }
-        };
-        if pipeline.add(&sink).is_err() {
-            return;
-        }
-        let _ = sink.sync_state_with_parent();
-        if let Some(sink_pad) = sink.static_pad("sink") {
-            if let Err(e) = pad.link(&sink_pad) {
-                tracing::warn!(
-                    token = "answerer-pad-link-failed",
-                    "answerer: failed to link incoming pad: {e:?}"
-                );
-            } else {
-                tracing::info!("answerer: incoming media linked to fakesink");
-            }
-        }
-    });
-
-    // Proves the agent's DataChannel arrived in the offer.
-    webrtc.connect("on-data-channel", false, |values| {
-        if let Ok(dc) = values[1].get::<glib::Object>() {
-            let label: String = dc.property("label");
-            tracing::info!("answerer: received DataChannel '{label}'");
-        }
-        None
-    });
-
-    Ok((pipeline, webrtc))
-}
-
 fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
     let webrtc2 = webrtc.clone();
     let promise = gst::Promise::with_change_func(move |reply| {
@@ -267,18 +196,13 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
 // Shared element builders + callbacks
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(super) fn make_webrtcbin(stun: Option<&str>) -> Result<gst::Element> {
-    let webrtc = gst::ElementFactory::make("webrtcbin")
+pub(super) fn make_webrtcbin() -> Result<gst::Element> {
+    gst::ElementFactory::make("webrtcbin")
         .name("sendrecv")
         // max-bundle: one transport for everything (video + audio + DataChannel).
         .property_from_str("bundle-policy", "max-bundle")
         .build()
-        .context("webrtcbin not found — is gstreamer1.0-plugins-bad installed?")?;
-    if let Some(stun) = stun {
-        webrtc.set_property("stun-server", stun);
-        tracing::info!("using STUN server: {stun}");
-    }
-    Ok(webrtc)
+        .context("webrtcbin not found — is gstreamer1.0-plugins-bad installed?")
 }
 
 /// #425: set the rtpbin jitter-buffer target (ms) on the AUDIO webrtcbin. NEVER call it on
@@ -942,13 +866,13 @@ fn record_media_evidence(
 /// Log ICE / peer-connection transitions and release held inputs on disconnect (Wolf
 /// #302). The `Connected`/`Completed` line is the transport-established acceptance signal.
 ///
-/// `devices` is `None` on the test-src pipeline and the answerer. When present,
+/// `devices` is `None` on the test-src pipeline and in tests. When present,
 /// `Failed`/`Closed`/`Disconnected` triggers `release_viewer()` so a key held at disconnect
 /// does not stay stuck in the compositor and game; releasing on a transient `Disconnected`
 /// is intentional, since a stuck key is worse than a dropped hold. With `webtransport` the
 /// release goes through the session's media client: it lifts nothing unless this transport's
 /// peer holds the session, and `Failed`/`Closed` end that hold.
-/// `trace_tx` / `session_id` are empty on the demo path (no control-plane WS).
+/// `trace_tx` / `session_id` are empty on the answerer.
 pub(super) fn connect_state_logging(
     webrtc: &gst::Element,
     devices: Option<Arc<VirtualDevices>>,
@@ -973,8 +897,8 @@ pub(super) fn connect_state_logging(
                     .record_ice_failed(pc, transport, std::time::Instant::now());
             }
         }
-        // RH-07 #403: a real session's settled ICE is the media-path evidence (the demo and
-        // test pipelines carry no trace channel and are not).
+        // RH-07 #403: a real session's settled ICE is the media-path evidence (test
+        // pipelines carry no trace channel and are not).
         if ice_trace.is_some() {
             record_media_evidence(webrtc, state, &connected_once);
         }
@@ -1208,8 +1132,7 @@ pub(crate) type SrdOkTx = tokio::sync::mpsc::UnboundedSender<RemoteDescriptionAp
 
 /// Where a rejected `set-remote-description` is reported. Unbounded tokio: `send` never
 /// blocks and needs no runtime context, so the promise's change-func can call it from a
-/// GStreamer thread, while the runner drains it with `try_recv` on its 100 ms tick and
-/// `server::signaling_loop` awaits it as a `select!` arm.
+/// GStreamer thread, while the runner drains it with `try_recv` on its 100 ms tick.
 pub(crate) type SrdFailTx = tokio::sync::mpsc::UnboundedSender<RemoteDescriptionFailure>;
 
 /// Bound on a webrtcbin message carried into a log line, a trace payload, and the
@@ -1515,7 +1438,7 @@ pub(crate) fn ice_ufrag(sdp: &str) -> Option<&str> {
 
 /// Apply a remote SDP. For an inbound offer (answerer), `then_answer` runs once the remote
 /// description is set, creating the answer. Called by
-/// [`crate::session::server::handle_inbound`].
+/// [`crate::session::server::apply_inbound_as_offerer`].
 ///
 /// #503: a refusal is reported on `on_failure` rather than swallowed. Passing no promise
 /// left the rejection existing only as a webrtcbin WARN.
@@ -1705,8 +1628,8 @@ mod tests {
     /// the first sink-pad request, mirroring `build_encode_pipeline`'s
     /// `request_pad_simple("sink_%u")`, so `get-transceiver(0)` resolves as in production.
     fn webrtcbin_with_video_transceiver() -> gst::Element {
-        let webrtc = make_webrtcbin(None)
-            .expect("webrtcbin not found — is gstreamer1.0-plugins-bad installed?");
+        let webrtc =
+            make_webrtcbin().expect("webrtcbin not found — is gstreamer1.0-plugins-bad installed?");
         webrtc
             .request_pad_simple("sink_%u")
             .expect("webrtcbin refused a sink pad request");
@@ -1886,8 +1809,8 @@ mod tests {
     #[test]
     fn set_audio_receive_latency_applies_only_to_this_webrtcbin() {
         init();
-        let audio_webrtc = make_webrtcbin(None).expect("webrtcbin not found");
-        let video_webrtc = make_webrtcbin(None).expect("webrtcbin not found");
+        let audio_webrtc = make_webrtcbin().expect("webrtcbin not found");
+        let video_webrtc = make_webrtcbin().expect("webrtcbin not found");
         let video_default = video_webrtc.property::<u32>("latency");
 
         set_audio_receive_latency(&audio_webrtc, 60);
@@ -1909,7 +1832,7 @@ mod tests {
         init();
         // The #425 target is ~50-75 ms; both ends must apply cleanly.
         for ms in [50u32, 60, 75] {
-            let webrtc = make_webrtcbin(None).expect("webrtcbin not found");
+            let webrtc = make_webrtcbin().expect("webrtcbin not found");
             set_audio_receive_latency(&webrtc, ms);
             assert_eq!(webrtc.property::<u32>("latency"), ms);
         }
@@ -2228,7 +2151,7 @@ mod tests {
     #[test]
     fn signaling_state_nick_reads_stable_from_a_real_webrtcbin() {
         init();
-        let webrtc = make_webrtcbin(None).expect("webrtcbin not found");
+        let webrtc = make_webrtcbin().expect("webrtcbin not found");
         assert_eq!(
             signaling_state_nick(&webrtc).as_deref(),
             Some("stable"),

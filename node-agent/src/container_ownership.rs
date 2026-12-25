@@ -33,8 +33,8 @@ pub(crate) fn initialize(secret_path: &str) -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
-/// Standalone session harnesses use the same persisted state convention, but
-/// diagnostic commands that launch no managed siblings never acquire ownership.
+/// The agent initializes ownership at startup. Anything else acquires it here on first
+/// use, so a subcommand that launches no managed siblings never takes the lease.
 pub(crate) fn token() -> Result<String, String> {
     if OWNER.get().is_none() {
         let path = standalone_secret_path();
@@ -48,8 +48,8 @@ pub(crate) fn token() -> Result<String, String> {
         .map_err(Clone::clone)
 }
 
-/// Standalone session tools use the same identity and runtime-state namespace
-/// as their ownership lease. The normal agent supplies its configured path.
+/// The secret path outside the agent, which supplies its configured one. The ownership
+/// lease and the runtime state must share this namespace.
 pub(crate) fn standalone_secret_path() -> String {
     std::env::var("NODE_SECRET_PATH").unwrap_or_else(|_| {
         let name = std::env::var("NODE_NAME").unwrap_or_else(|_| crate::config::detect_hostname());

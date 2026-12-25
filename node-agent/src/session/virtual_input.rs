@@ -776,7 +776,7 @@ impl VirtualDevices {
 
     /// Idempotent explicit retirement of this session's udev export, called from
     /// session teardown once the app container's bind mount is confirmed gone —
-    /// see `session::host::SessionHost::teardown`. `Drop` calls the same path as
+    /// see `session::teardown::settle_udev`. `Drop` calls the same path as
     /// a backstop only: `VirtualDevices` is Arc-cloned into GStreamer signal
     /// closures, so its `Drop` timing is not teardown timing.
     pub fn retire_udev_export(&self) {

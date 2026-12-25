@@ -197,6 +197,16 @@ describe("answers name their offer (C1, C2, C2b)", () => {
     ]);
   });
 
+  it("B3: an offer with a field this client does not know is answered as if it were not there", async () => {
+    const { ws } = await live();
+    ws.sent = [];
+    ws.get({ type: "offer", pc: "video", offer_seq: 7, sdp: "V7", from_a_later_amendment: { k: [1] } });
+    await tick();
+    expect(ws.sent).toEqual([
+      { type: "answer", pc: "video", offer_seq: 7, accepts: ["transport_failed"], sdp: "answer to V7" },
+    ]);
+  });
+
   it("C1: a later offer supersedes the one being answered; only its number is echoed", async () => {
     const { ws } = await live();
     ws.sent = [];

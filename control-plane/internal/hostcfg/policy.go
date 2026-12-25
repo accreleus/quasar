@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 func newPolicyAttemptID() string {
@@ -152,6 +156,8 @@ func policyGroup(key string) (string, string) {
 // An Automatic hardware value is shown as applied only when the observed
 // value reconstructs the exact full group digest verified by this connection's
 // agent journal. A retained legacy effective map alone proves nothing.
+// While the host runs an encoder fallback, an Automatic encoder is shown as the
+// approved `vulkan`, not as the observed encoder (amendment 128).
 func verifiedHardwareValues(group PolicyGroup, choices map[string]PolicyChoice, baseline map[string]any, effective map[string]string) (map[string]any, bool) {
 	if group.AppliedDigest == nil || group.AppliedRevision == nil || *group.AppliedRevision != group.DesiredRevision {
 		return nil, false
@@ -186,12 +192,23 @@ func verifiedHardwareValues(group PolicyGroup, choices map[string]PolicyChoice, 
 			return nil, false
 		}
 	}
-	digest, err := digestJSON(map[string]any{"group": "hardware", "scope": "restart", "revision": group.DesiredRevision,
-		"settings": settings, "resolved_settings": resolved})
-	if err != nil || digest != *group.AppliedDigest {
-		return nil, false
+	matches := func() bool {
+		digest, err := digestJSON(map[string]any{"group": "hardware", "scope": "restart", "revision": group.DesiredRevision,
+			"settings": settings, "resolved_settings": resolved})
+		return err == nil && digest == *group.AppliedDigest
 	}
-	return resolved, true
+	if matches() {
+		return resolved, true
+	}
+	// A host on its fallback encoder reports that one, while its journal holds the vulkan
+	// that was approved (accreleus/quasar#1784).
+	if settings["encoder"].Source == "automatic" {
+		resolved["encoder"] = "vulkan"
+		if matches() {
+			return resolved, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error) {
@@ -459,7 +476,7 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 	}
 	want, err := strconv.ParseInt(expected, 10, 64)
 	if err != nil || want < 0 || strconv.FormatInt(want, 10) != expected {
-		return empty, errors.New("expected_revision must be a canonical decimal string")
+		return empty, policyInvalid("validation_failed", "expected_revision must be a canonical decimal string")
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -547,6 +564,7 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 		return empty, err
 	}
 	groups := map[string]string{}
+	revokedAttempt := ""
 	for key, choice := range changes {
 		var value any
 		if choice.Source == "explicit" {
@@ -626,6 +644,7 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 				return empty, approvalErr
 			}
 			if approvalErr == nil {
+				revokedAttempt = approvalID // at most one approval is open per host
 				if err := rotateHostReviewTokens(ctx, tx, hostID); err != nil {
 					return empty, err
 				}
@@ -654,6 +673,21 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET status=`+releasedStatusSQL+` WHERE id=$1::uuid AND status='draining'
 		AND NOT EXISTS(SELECT 1 FROM host_admission_restrictions WHERE host_id=$1::uuid)`, hostID); err != nil {
 		return empty, err
+	}
+	// The settings route saves with requireOwned false and records its own
+	// host.settings.update. Names only: a value never enters the log.
+	if requireOwned {
+		actor := ""
+		if updatedBy != nil {
+			actor = *updatedBy
+		}
+		details := map[string]any{"groups": slices.Sorted(maps.Keys(groups)), "keys": slices.Sorted(maps.Keys(changes)), "revision": strconv.FormatInt(next, 10)}
+		if revokedAttempt != "" {
+			details["revoked_attempt_id"] = revokedAttempt
+		}
+		if err := audit.RecordTx(ctx, tx, actor, "host.policy.update", "host", id, details); err != nil {
+			return empty, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return empty, err

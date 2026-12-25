@@ -4364,12 +4364,7 @@ pub fn run_blocking(
             super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
             transports.audio_pipeline.finish();
             emit(SessionEvent::Stopped {
-                // Held runtimes already ended their session (`release_terminal` discards
-                // `bytes_used`), so skip the home-directory walk on their teardown.
-                bytes_used: held_since
-                    .is_none()
-                    .then(|| compute_bytes_used(&cfg))
-                    .flatten(),
+                bytes_used: reported_bytes_used(&cfg, held_since.is_some(), &adopt_rx),
                 detail: None,
             });
             return;
@@ -5706,10 +5701,7 @@ pub fn run_blocking(
                         super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
                         transports.audio_pipeline.finish();
                         emit(SessionEvent::Stopped {
-                            bytes_used: held_since
-                                .is_none()
-                                .then(|| compute_bytes_used(&cfg))
-                                .flatten(),
+                            bytes_used: reported_bytes_used(&cfg, held_since.is_some(), &adopt_rx),
                             detail: None,
                         });
                         return;
@@ -5804,10 +5796,7 @@ pub fn run_blocking(
                     transports.audio_pipeline.finish();
                     report_switches(&transports, running, &emit);
                     emit(SessionEvent::Stopped {
-                        bytes_used: held_since
-                            .is_none()
-                            .then(|| compute_bytes_used(&cfg))
-                            .flatten(),
+                        bytes_used: reported_bytes_used(&cfg, held_since.is_some(), &adopt_rx),
                         detail: None,
                     });
                     return;
@@ -5844,6 +5833,26 @@ fn compute_bytes_used(cfg: &SessionConfig) -> Option<u64> {
         .map(|c| c.mounts.as_slice())
         .unwrap_or(&[]);
     super::home::measure_home_dirs(mounts, &cfg.home_root)
+}
+
+/// [`compute_bytes_used`] for a session's own end. `None`, with no walk, where the agent
+/// discards the size (`SessionManager::release_terminal`): a held runtime, or a declined one,
+/// whose adoption channel the agent closed (`RunningHandle::release`). A warm-up's channel is
+/// closed from launch, and nothing reads its size.
+fn reported_bytes_used(
+    cfg: &SessionConfig,
+    held: bool,
+    adopt_rx: &std::sync::mpsc::Receiver<AdoptRequest>,
+) -> Option<u64> {
+    let declined = loop {
+        if let Err(e) = adopt_rx.try_recv() {
+            break e == std::sync::mpsc::TryRecvError::Disconnected;
+        }
+    };
+    if held || declined {
+        return None;
+    }
+    compute_bytes_used(cfg)
 }
 
 /// The `SessionEvent::Failed` message for a `fail`-policy app-container exit. Pure so the
@@ -6598,6 +6607,50 @@ mod tests {
         let next = super::rebuild_config(&cfg, &to, &old);
         assert_eq!(next.rtp_mtu, 1000);
         assert_eq!(next.stream.codec, crate::session::Codec::H265);
+    }
+
+    /// #1800: only a session's own end measures its home; the agent discards the size of a
+    /// held or a declined runtime.
+    #[test]
+    fn only_a_sessions_own_end_measures_its_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("u1");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("save"), [0u8; 128]).unwrap();
+        let settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
+        let stream = crate::session::StreamParams {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 8000,
+            h264_profile: "constrained-baseline".into(),
+            codec: crate::session::Codec::H264,
+            abr_floor_kbps: 0,
+            mic: false,
+        };
+        let mut cfg = crate::session::SessionConfig::for_assignment_with(&settings, stream, None);
+        cfg.home_root = root.path().to_str().unwrap().into();
+        cfg.container = Some(crate::session::container::ContainerSpec {
+            mounts: vec![format!("{}:/home/quasar:rw", home.display())],
+            ..Default::default()
+        });
+
+        let (adopt, adopt_rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            super::reported_bytes_used(&cfg, false, &adopt_rx),
+            Some(128)
+        );
+        assert_eq!(
+            super::reported_bytes_used(&cfg, true, &adopt_rx),
+            None,
+            "held"
+        );
+        drop(adopt);
+        assert_eq!(
+            super::reported_bytes_used(&cfg, false, &adopt_rx),
+            None,
+            "declined"
+        );
     }
 
     // Amendment 59 (c): what a rebuild refuses before it touches the old encoder. A

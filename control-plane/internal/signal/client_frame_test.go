@@ -277,7 +277,7 @@ func expectRefused(t *testing.T, pool *pgxpool.Pool, conn *websocket.Conn, agent
 		t.Fatalf("log line carries the frame: %q", line)
 	}
 	agent.nothingElse(t)
-	if _, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID); err != nil {
+	if _, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID, ""); err != nil {
 		t.Fatalf("the session no longer takes an attach after the refusal: %v", err)
 	}
 }
@@ -340,7 +340,7 @@ func TestClientSDPWithUnsupportedAttributeIsRefusedOnEveryRoute(t *testing.T) {
 		srv, relay, agent, logs := newLoggedServer(t, pool)
 		sess, token := seedAssignedSession(t, pool)
 		first := attach(t, srv, relay, sess, token)
-		next, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID)
+		next, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID, "")
 		if err != nil {
 			t.Fatalf("mint next token: %v", err)
 		}

@@ -33,7 +33,7 @@ func offerRestartAttempt(t *testing.T, pool *pgxpool.Pool, store *Store, hostID 
 	if err != nil || preview == nil || !preview.Available {
 		t.Fatalf("preview: %+v %v", preview, err)
 	}
-	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview)); err != nil {
+	if _, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.ObserveIdleHeartbeat(ctx, hostID, offerConnection, []string{}); err != nil {
@@ -117,7 +117,7 @@ func TestReleasingTheLastHoldKeepsADisconnectedHostOffline(t *testing.T) {
 			if err != nil || preview == nil {
 				t.Fatalf("preview: %+v %v", preview, err)
 			}
-			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview))
+			approved, err := store.ApproveIdleApply(ctx, hostID, "hardware", reviewedIdleApply(preview), "")
 			if err != nil {
 				t.Fatal(err)
 			}
