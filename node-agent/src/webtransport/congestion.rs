@@ -1279,8 +1279,9 @@ impl Estimator {
     /// The path has room for a keyframe past the governed window ([`Governor::keyframe`]): nothing
     /// bounds the sender, the last arrival was near the floor, and no report lost over `LOSS_LOW` in
     /// `HOLD`: a shallow buffer that takes a keyframe at the old pace can drop it at the new one.
-    /// Recent overuse does not refuse it: ±10 ms of jitter reads as overuse on the path this is for
-    /// (#1792). Never for a keyed sender, which paces its own keyframes.
+    /// An overuse that cuts the estimate refuses it until that is back at the ceiling, about 2 s at
+    /// `GROWTH_PER_S`: where jitter reads as overuse, some keyframes get none (#1792). Never for a
+    /// keyed sender, which paces its own keyframes.
     pub(crate) fn keyframe_room(&self, now: Instant) -> bool {
         !self.keyed
             && self.bound == Bound::Ceiling
@@ -3629,6 +3630,8 @@ const WINDOW_GAIN: f64 = 2.0;
 /// shortcut: a route step to over 200 ms RTT is window-limited until the RTT floor adopts it
 /// (10–20 s); size on srtt with a queue cap if a real path shows it.
 const WINDOW_RTT_MIN: Duration = Duration::from_millis(100);
+/// quinn's `Pacer`: this × window / smoothed RTT.
+const QUINN_PACE: f64 = 1.25;
 /// The RTT floor is the least sample of this long, as BBR's: quinn's minimum is for the
 /// connection's life, so a longer route on the same path kept the window at the old BDP.
 const RTT_FLOOR_SPAN: Duration = Duration::from_secs(10);
@@ -3725,8 +3728,20 @@ struct Room {
     /// Its bytes not given back, and when the last of them were.
     left: u64,
     spent: Option<Instant>,
-    /// When QUIC last lost a packet sent with room.
+    /// When QUIC last lost a packet sent with room, and how long after it none is given.
     lost: Option<Instant>,
+    refuse: Duration,
+}
+
+/// The longest a keyframe is refused room. The refusal doubles from `HOLD` to this with each
+/// keyframe given room that loses a packet, or a buffer just under them costs one a minute.
+const ROOM_REFUSED_MAX: Duration = HOLD.saturating_mul(16);
+
+impl Room {
+    /// The last keyframe given room has lost nothing sent with it.
+    fn clean(&self) -> bool {
+        self.lost.zip(self.at).is_none_or(|(lost, at)| lost < at)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3745,9 +3760,13 @@ impl KeyRoom {
         let mut room = self.lock();
         let refused = room
             .lost
-            .is_some_and(|at| now.saturating_duration_since(at) < HOLD);
+            .is_some_and(|at| now.saturating_duration_since(at) < room.refuse);
         if refused || bytes == 0 {
             return false;
+        }
+        // Read here, not when its last byte is acknowledged: quinn declares the losses after.
+        if room.spent.is_some() && room.clean() {
+            room.refuse = Duration::ZERO;
         }
         (room.at, room.left, room.spent) = (Some(now), bytes, None);
         true
@@ -3769,6 +3788,10 @@ impl KeyRoom {
     fn lost(&self, now: Instant, sent: Instant) {
         let mut room = self.lock();
         if room.at.is_some_and(|at| sent >= at) && room.spent.is_none_or(|end| sent <= end) {
+            // Once a keyframe, however many ACKs its losses take.
+            if room.clean() {
+                room.refuse = (room.refuse * 2).clamp(HOLD, ROOM_REFUSED_MAX);
+            }
             room.lost = Some(now);
         }
         if room.left > 0 {
@@ -3822,13 +3845,23 @@ impl Governor {
     /// ([`Estimator::keyframe_room`]): the governed window is that much wider, and quinn, which
     /// paces at 1.25 × window / RTT, that much faster, until as much is acknowledged or any packet
     /// is lost (#1792). At most the window again (at the 100 ms RTT floor), never added to the room
-    /// of the keyframe before. `false`, and no room, for `HOLD` after QUIC lost a packet sent with
-    /// some: a buffer just under the faster keyframe drops a datagram or two of each, which no
-    /// report's `LOSS_LOW` shows.
+    /// of the keyframe before. `false`, and no room, for `HOLD` or longer (`ROOM_REFUSED_MAX`) after
+    /// QUIC lost a packet sent with some: a buffer just under the faster keyframe drops a datagram
+    /// or two of each, which no report's `LOSS_LOW` shows.
     pub(crate) fn keyframe(&self, now: Instant, bytes: u64) -> bool {
         let bps = self.0.load(Ordering::Relaxed) as f64;
-        let most = WINDOW_GAIN * bps / 8.0 * WINDOW_RTT_MIN.as_secs_f64();
+        let most = governed_window(bps, WINDOW_RTT_MIN);
         self.4.give(now, bytes.min(most as u64))
+    }
+
+    /// A keyframe of `bytes` wants room ([`Self::keyframe`]): at the governed window's own pace
+    /// quinn spreads it past one `frame`. Under that, room gains nothing and only deepens the
+    /// link's queue (sim, 20 ms RTT, 50 Mbit/s: 69 to 97 KB).
+    pub(crate) fn spreads(&self, bytes: u64, srtt: Duration, frame: Duration) -> bool {
+        let bps = self.0.load(Ordering::Relaxed) as f64;
+        let in_a_frame =
+            QUINN_PACE * governed_window(bps, srtt) * frame.as_secs_f64() / srtt.as_secs_f64();
+        bps > 0.0 && !srtt.is_zero() && bytes as f64 > in_a_frame
     }
 
     /// Packets QUIC newly acknowledged: proof the path carries what is sent. Never quinn's count
@@ -3838,6 +3871,11 @@ impl Governor {
     pub(crate) fn acks(&self) -> u64 {
         self.2.load(Ordering::Relaxed)
     }
+}
+
+/// The governed window at `bps` over a round trip of `rtt`, bytes.
+fn governed_window(bps: f64, rtt: Duration) -> f64 {
+    WINDOW_GAIN * bps / 8.0 * rtt.max(WINDOW_RTT_MIN).as_secs_f64()
 }
 
 /// Rule 1 (#1433): the rate the pacer and QUIC's window are governed at. What the encoder sends,
@@ -3941,8 +3979,7 @@ impl Window {
             true => self.srtt,
             false => self.min_rtt,
         };
-        let rtt = rtt.max(WINDOW_RTT_MIN).as_secs_f64();
-        ((WINDOW_GAIN * bps / 8.0 * rtt) as u64).max(self.first)
+        (governed_window(bps, rtt) as u64).max(self.first)
     }
 
     /// Follows the governor: a release starts a new Cubic from `seed`.

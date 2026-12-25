@@ -5,6 +5,8 @@ use super::*;
 const SIZE: usize = 1148;
 const CEILING: f64 = 8000.0;
 const RTT: Duration = Duration::from_millis(20);
+/// The simulator's frame interval, 60 fps.
+const SIM_FRAME: Duration = Duration::from_micros(16_667);
 const NO_QUIC: QuicPath = QuicPath {
     rtt: RTT,
     cwnd_bytes: 0,
@@ -1062,7 +1064,11 @@ impl Sim {
                 };
                 quic.video.push(held, BUFFER);
             }
-            if key && self.key_room && self.est.keyframe_room(queued_at) {
+            if key
+                && self.key_room
+                && self.governor.spreads(unit, quic.window.0.srtt, SIM_FRAME)
+                && self.est.keyframe_room(queued_at)
+            {
                 quic.window.0.key = self.governor.4.clone();
                 self.governor.keyframe(queued_at, unit);
             }
@@ -1560,6 +1566,8 @@ impl Sim {
             quic.in_flight -= quic.flight.pop_front().unwrap().2;
         }
         quic.window.0.held = (est_kbps * 1000.0) as u64;
+        // `Window::window` by hand. The real one reads the production governor's rate, and Cubic
+        // before the first RTT sample: calling it here would move every row of the simulator.
         let window = (quic.window.0.sized(est_kbps * 1000.0) + quic.window.0.key.left()) as usize;
         // quinn's `Pacer`: 1.25 × the window a smoothed RTT, in bursts of 2 ms of that, from 10 to
         // 256 datagrams.
@@ -3162,6 +3170,76 @@ fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
     );
 }
 
+/// #1792: a buffer just under a keyframe at the faster pace drops some of every keyframe given room.
+/// Each such keyframe in a row doubles the refusal, up to `ROOM_REFUSED_MAX`, however many ACKs its
+/// losses take, and one that had room and lost nothing puts it back to `HOLD`.
+#[test]
+fn each_keyframe_in_a_row_that_loses_its_room_doubles_the_refusal() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let governor = Governor::default();
+    let mut w = window(&governor, start);
+    acked(&mut w, Duration::from_millis(57), Duration::from_millis(50));
+    governor.govern(8000.0);
+    let hold = super::HOLD.as_millis() as u64;
+    // A keyframe at `t` ms that loses packets by two ACKs is refused room for `times` holds.
+    let mut lose = |t: u64, times: u64| {
+        assert!(governor.keyframe(at(t), 145_000), "at {t} ms");
+        w.on_congestion_event(at(t + 57), at(t), false, 1200);
+        w.on_congestion_event(at(t + 60), at(t + 2), false, 1200);
+        let next = t + 60 + times * hold;
+        assert!(!governor.keyframe(at(next - 1), 145_000), "{times} holds");
+        next
+    };
+    let mut t = 100;
+    for times in [1, 2, 4, 8, 16, 16] {
+        t = lose(t, times);
+    }
+    assert_eq!(super::ROOM_REFUSED_MAX, super::HOLD * 16);
+    assert!(governor.keyframe(at(t), 145_000));
+    governor.4.acked(at(t + 57), at(t), 146_000);
+    let t = lose(t + 1000, 1);
+    lose(t, 2);
+}
+
+/// #1792: at 57 ms quinn's own pace, 1.25 × 200 kB a round trip, carries 73.1 kB in a frame at
+/// 60 fps: a keyframe over that wants room.
+#[test]
+fn a_keyframe_the_old_pace_spreads_past_a_frame_wants_room() {
+    let governor = Governor::default();
+    let (rtt, frame) = (Duration::from_millis(57), SIM_FRAME);
+    assert!(!governor.spreads(138_000, rtt, frame), "Cubic's");
+    governor.govern(8000.0);
+    for bytes in [73_200, 103_000, 138_000] {
+        assert!(governor.spreads(bytes, rtt, frame), "{bytes}");
+    }
+}
+
+/// #1792: a keyframe the old pace sends inside one frame wants none. At 20 ms on 50 Mbit/s with an
+/// 80 kB buffer room only raised the most the link queued, so there the sender is the old one,
+/// packet for packet.
+#[test]
+fn a_keyframe_inside_a_frame_at_the_old_pace_is_sent_as_before() {
+    let governor = Governor::default();
+    governor.govern(8000.0);
+    let frame = SIM_FRAME;
+    assert!(!governor.spreads(73_000, Duration::from_millis(57), frame));
+    assert!(!governor.spreads(138_000, RTT, frame));
+    assert!(
+        !governor.spreads(138_000, Duration::from_millis(57), 2 * frame),
+        "30 fps"
+    );
+    assert!(!governor.spreads(138_000, Duration::ZERO, frame), "no RTT");
+    let [off, on] = [false, true].map(|on| {
+        let mut s = seeded(Sim::lab_vulkan(true, RTT50J10_KEYS[0], on), 0);
+        (s.cap_kbps, s.queue_bytes) = (50_000.0, 80_000.0);
+        s.run(20.0);
+        assert!(s.client.as_ref().unwrap().frames.iter().any(|f| f.1));
+        s.waits
+    });
+    assert!(!off.is_empty() && off == on, "the link's queue differs");
+}
+
 /// #1792: room for a keyframe only with nothing bounding the sender, the last arrival at the floor
 /// and no report over `LOSS_LOW` in the last `HOLD`; never for the keyed sender.
 #[test]
@@ -3174,10 +3252,6 @@ fn a_keyframe_gets_room_only_on_a_path_that_shows_some() {
         est.keyframe_room(now)
     };
     assert!(room(&|_| ()));
-    assert!(
-        room(&|e| e.last_decrease = Some(now)),
-        "jitter's overuse alone"
-    );
     let refused: [(&str, Tweak); 6] = [
         ("delay bound", Box::new(|e| e.bound = Bound::Delay)),
         ("loss bound", Box::new(|e| e.bound = Bound::Loss)),
@@ -3207,6 +3281,23 @@ fn a_keyframe_gets_room_only_on_a_path_that_shows_some() {
     let hold = super::HOLD;
     assert!(!est.keyframe_room(start + hold - Duration::from_millis(1)));
     assert!(est.keyframe_room(start + hold));
+
+    // One overuse cuts the estimate, and there is no room until it is back at the ceiling.
+    let mut est = Estimator::new(CEILING, start);
+    est.legacy = true;
+    let overuse = Measured {
+        usage: Usage::Overusing,
+        ..sent_over(CEILING, CEILING)
+    };
+    est.apply(overuse, start, NO_QUIC);
+    assert!(!est.keyframe_room(start), "cut");
+    let back = (1..100u64).find(|i| {
+        let at = start + Duration::from_millis(i * 100);
+        est.apply(sent_over(CEILING, CEILING), at, NO_QUIC);
+        est.keyframe_room(at)
+    });
+    let back = back.expect("the estimate grows back");
+    assert!((20..=25).contains(&back), "after {back}00 ms");
 }
 
 #[test]
@@ -9827,11 +9918,16 @@ fn audio_row(kbps: Option<f64>, pacing: bool) -> Sim {
 
 /// Audio lateness over the path's base delay between `from` and `to`, ms, at quantile `q`.
 fn audio_late_at(s: &Sim, from: f64, to: f64, q: f64) -> u64 {
+    audio_late_us(s, from, to, q) / 1000
+}
+
+/// `audio_late_at` in µs.
+fn audio_late_us(s: &Sim, from: f64, to: f64, q: f64) -> u64 {
     let mut late: Vec<u64> = s
         .audio_late
         .iter()
         .filter(|&&(t, _)| (from..to).contains(&t))
-        .map(|&(_, l)| l / 1000)
+        .map(|&(_, l)| l)
         .collect();
     late.sort_unstable();
     late.get(((late.len().max(1) - 1) as f64 * q) as usize)
@@ -9893,7 +9989,7 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
                 s.run(40.0);
                 (
                     median(key_spans(&s, 10.0, 39.0)),
-                    audio_late_at(&s, 10.0, 40.0, 0.99),
+                    audio_late_us(&s, 10.0, 40.0, 0.99),
                     freezes_between(&s, 10.0, 40.0),
                 )
             })
@@ -9906,7 +10002,7 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
             )
         });
         eprintln!(
-            "legacy {legacy}, key ratio {key_ratio}: (span µs, audio p99 ms, freezes) {off:?}, \
+            "legacy {legacy}, key ratio {key_ratio}: (span µs, audio p99 µs, freezes) {off:?}, \
              with room {on:?}"
         );
         assert!(on.0 * 100 <= off.0 * 85, "span: {on:?} against {off:?}");
@@ -9920,7 +10016,9 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 /// p99, no more queued on the link at most (on links a little over the rate, which take the keyframe
 /// faster than they carry it, up to 15 ms more) and the mean setpoint within 1 %. The first seven also
 /// on capacity `v2`. The first two have a buffer the keyframe fits at the old pace and not at the new
-/// one: QUIC's loss of a packet sent with room is what refuses the next.
+/// one: QUIC's loss of a packet sent with room is what refuses the next. The shallow, policed 5 Mbit/s
+/// and reordering rows run at a 20 ms round trip, where few keyframes or none want room
+/// (`Governor::spreads`): they hold that they get none that costs them.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
     const WHAT: [&str; 5] = [

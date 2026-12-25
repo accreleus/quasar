@@ -1687,6 +1687,43 @@ async fn relay(agent: u16, mut impair: impl FnMut() -> Option<Duration> + Send +
     port
 }
 
+/// As `relay`, but every datagram the agent sends arrives `hold` later and in order: `relay` holds
+/// each in a task of its own, and tasks due in the same millisecond run in any order.
+async fn delay_line(agent: u16, hold: Duration) -> u16 {
+    use tokio::net::UdpSocket;
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    back.connect(("127.0.0.1", agent)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let (line, mut due) = tokio::sync::mpsc::unbounded_channel::<(Instant, SocketAddr, Vec<u8>)>();
+    let out = front.clone();
+    tokio::spawn(async move {
+        while let Some((at, to, bytes)) = due.recv().await {
+            tokio::time::sleep_until(at).await;
+            let _ = out.send_to(&bytes, to).await;
+        }
+    });
+    tokio::spawn(async move {
+        let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                r = front.recv_from(&mut up) => {
+                    let Ok((n, from)) = r else { return };
+                    client = Some(from);
+                    let _ = back.send(&up[..n]).await;
+                }
+                r = back.recv(&mut down) => {
+                    let Ok(n) = r else { return };
+                    let Some(to) = client else { continue };
+                    let _ = line.send((Instant::now() + hold, to, down[..n].to_vec()));
+                }
+            }
+        }
+    });
+    port
+}
+
 /// The client's §Feedback on a path that may reorder: arrivals by `pkt_seq`, each range
 /// reported once everything in it has arrived or a later datagram has.
 #[derive(Default)]
@@ -1913,18 +1950,36 @@ async fn only_a_client_that_sends_feedback_takes_quic_congestion_control_away() 
     assert!(governed && kbps >= 4000, "feedback: governed at {kbps}");
 }
 
-/// #1792: the send loop gives a governed connection's keyframe room past QUIC's window. The rest of
-/// the change is tested in `congestion::tests`.
+/// #1792: the send loop gives a governed connection's keyframe room past QUIC's window, and quinn's
+/// acknowledgements give it back (`Window::on_ack`, which takes an `RttEstimator` no test can make).
+/// At 4 Mbit/s and 100 ms quinn's own pace spreads the 49 kB keyframe over 39 ms, past its 33 ms
+/// frame. Over 10 s, because one overuse reading on a loaded machine refuses room for about 2 s.
 #[tokio::test]
 async fn a_keyframe_on_a_clean_governed_path_is_given_room() {
     let captured = Captured::default();
     let _logs = capture_info(&captured);
-    let agent = governed_agent(Stream::Av1Heavy).await;
+    let mut agent = agent_built(
+        Stream::Av1Heavy,
+        Limits::default(),
+        audio::Plan::default(),
+        "snow",
+        |_| {
+            Some(Rate {
+                ceiling_kbps: 4000.0,
+                ..rate(true)
+            })
+        },
+    )
+    .await;
+    let port = delay_line(agent.url.port().unwrap(), Duration::from_millis(100)).await;
+    agent.url.set_port(Some(port)).unwrap();
     let (session, mut send, _recv, _) = agent.hello(TOKEN).await;
     let mut path = Arrivals::default();
     let mut report = tokio::time::interval(Duration::from_millis(50));
-    let mut ask = tokio::time::interval(Duration::from_millis(300));
-    let end = tokio::time::sleep(Duration::from_secs(2));
+    let mut ask = tokio::time::interval(Duration::from_millis(500));
+    // The last keyframe is acknowledged well before the client leaves.
+    let last_ask = Instant::now() + Duration::from_secs(9);
+    let end = tokio::time::sleep(Duration::from_secs(10));
     tokio::pin!(end);
     loop {
         tokio::select! {
@@ -1934,17 +1989,34 @@ async fn a_keyframe_on_a_clean_governed_path_is_given_room() {
                     write_message(&mut send, &fb).await.unwrap();
                 }
             }
-            _ = ask.tick() => {
+            _ = ask.tick(), if Instant::now() < last_ask => {
                 let ask = json!({"type": "keyframe_request", "reason": "startup"});
                 write_message(&mut send, &ask).await.unwrap();
             }
             () = &mut end => break,
         }
     }
-    assert!(governed_at_leave(send, &captured).await.0);
+    let (governed, kbps) = governed_at_leave(send, &captured).await;
+    assert!(governed);
     let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("keyframes_given_room="));
-    assert!(!logs.contains("keyframes_given_room=0 "), "none was");
+    let line = logs
+        .lines()
+        .find(|l| l.contains("webtransport-client-quic-stats"))
+        .unwrap();
+    let field = |name: &str| -> u64 {
+        let value = line.split(name).nth(1).expect("logged");
+        value.split(' ').next().unwrap().parse().unwrap()
+    };
+    assert!(field(" keyframes_given_room=") > 0, "none was: {line}");
+    assert!(line.contains(" keyframes_refused_room="));
+    // 2 × rate × RTT, about 100 kB, and a tenth for the RTT moving with the last ACK. Room not given
+    // back is 49 kB more.
+    let window = 2 * kbps * field(" rtt_ms=").max(100) / 8 * 11 / 10;
+    let cwnd = field(" cwnd_bytes=");
+    assert!(
+        cwnd <= window,
+        "{cwnd} B, over the governed {window}: {line}"
+    );
 }
 
 /// §Feedback: while PyroWave is active its own rate controller stands in for the estimate,
