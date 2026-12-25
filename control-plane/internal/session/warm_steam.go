@@ -811,14 +811,15 @@ func (s *Store) adoptedByLive(ctx context.Context, id string) bool {
 //
 // The scheduled library drives are copied with every `created` true, and the mount sources the
 // runtime was built with are kept beside the row's own (schema.md sessions.library_drives,
-// mount_sources): an unknown record (NULL) stays unknown.
+// mount_sources): an unknown record (NULL) on either row stays unknown.
 func adoptRuntime(ctx context.Context, tx pgx.Tx, from, to string) error {
 	if _, err := tx.Exec(ctx, `UPDATE sessions t SET adopt_session_id = f.id,
 		    managed_home_id = f.managed_home_id, managed_home_mount_sha256 = f.managed_home_mount_sha256,
 		    compat_tool_names = f.compat_tool_names, compat_mapping_revision = f.compat_mapping_revision,
 		    library_drives = (SELECT jsonb_agg(e.d || '{"created": true}'::jsonb ORDER BY e.n)
 		                      FROM jsonb_array_elements(f.library_drives) WITH ORDINALITY AS e(d, n)),
-		    mount_sources = f.mount_sources || COALESCE(t.mount_sources, '{}')
+		    mount_sources = CASE WHEN t.mount_sources IS NULL THEN NULL
+		                         ELSE `+mountSourcesPlus("f.mount_sources", "t.mount_sources")+` END
 		FROM sessions f WHERE f.id = $1::uuid AND t.id = $2::uuid`, from, to); err != nil {
 		return fmt.Errorf("record adoption: %w", err)
 	}

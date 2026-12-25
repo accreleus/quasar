@@ -781,7 +781,8 @@ func TestGuardMountsRefusesAReservedRoot(t *testing.T) {
 
 // An app delete retires its drives, so the root stays reserved with no app.
 // Red when RetireForApp is not called before the DELETE (library_drives_retired_ck refuses the
-// FK's SET NULL) or when it deletes the rows.
+// FK's SET NULL) or when it deletes the rows. Red when RetireForApp leaves app_id to the FK's
+// SET NULL: that second update of the row takes its host row after it (lock order).
 func TestAppDeleteRetiresItsDrives(t *testing.T) {
 	h := newHarness(t)
 	id := h.declare("Games", "/mnt/games", "/mnt/library")
@@ -795,8 +796,13 @@ func TestAppDeleteRetiresItsDrives(t *testing.T) {
 	if err := Lock(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
-	if err := RetireForApp(ctx, tx, h.steam); err != nil {
-		t.Fatal(err)
+	ids, err := RetireForApp(ctx, tx, h.steam)
+	if err != nil || !slices.Equal(ids, []string{id}) {
+		t.Fatalf("RetireForApp = %v, %v, want the drive", ids, err)
+	}
+	var cleared bool
+	if err := tx.QueryRow(ctx, `SELECT app_id IS NULL FROM library_drives WHERE id = $1::uuid`, id).Scan(&cleared); err != nil || !cleared {
+		t.Fatalf("app_id cleared by the retire = %v, %v; the FK would update the row a second time", cleared, err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM apps WHERE id = $1::uuid`, h.steam); err != nil {
 		t.Fatalf("delete the app: %v", err)

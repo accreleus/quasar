@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// driveLock is the drive lock's pg_advisory_xact_lock key ("qld").
+// driveLock is the drive lock's pg_advisory_xact_lock key ("qld"). Twin: auth libraryDriveAdvisoryLock.
 const driveLock int64 = 0x71_6c64
 
 // Querier is a pool or a transaction.
@@ -24,8 +24,9 @@ type Querier interface {
 var ErrMountOverlapsRoot = errors.New("a mount source is equal to, under or containing a library drive root")
 
 // Lock takes the drive lock for the transaction: every drive write, every write of `mounts`
-// on an app or a runtime preset, and an app delete. It must come after any provider-app lock
-// and before any row lock; a scheduling transaction never takes it.
+// on an app or a runtime preset, and every app, host and user delete (auth.deleteUser takes
+// it by key). It comes after any provider-app lock and before every other lock (lock order:
+// crud deleteHost); a scheduling transaction never takes it.
 func Lock(ctx context.Context, tx Querier) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, driveLock); err != nil {
 		return fmt.Errorf("take the drive lock: %w", err)
@@ -63,18 +64,20 @@ func GuardSpecMounts(ctx context.Context, tx Querier, spec json.RawMessage) erro
 }
 
 // RetireForApp retires the drives of an app that is being deleted, so their roots stay
-// reserved. The caller holds the drive lock and the app's row lock: scheduling locks the app
-// before a drive row, and the other order deadlocks.
-func RetireForApp(ctx context.Context, tx Querier, appID string) error {
-	if _, err := tx.Exec(ctx, `DELETE FROM library_drive_assignments
-		WHERE drive_id IN (SELECT id FROM library_drives WHERE app_id=$1::uuid)`, appID); err != nil {
-		return fmt.Errorf("delete drive assignments: %w", err)
+// reserved, and returns their ids. The caller holds the drive lock and the app lock. One
+// update per row, and app_id is cleared here: left to the FK's SET NULL, the second update
+// would take the row's host after the row (lock order: crud deleteHost).
+func RetireForApp(ctx context.Context, tx Querier, appID string) ([]string, error) {
+	ids, err := scanStrings(tx.Query(ctx, `UPDATE library_drives
+		SET retired_at = COALESCE(retired_at, now()), app_id = NULL
+		WHERE app_id = $1::uuid RETURNING id::text`, appID))
+	if err != nil {
+		return nil, fmt.Errorf("retire library drives: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE library_drives SET retired_at=now()
-		WHERE app_id=$1::uuid AND retired_at IS NULL`, appID); err != nil {
-		return fmt.Errorf("retire library drives: %w", err)
+	if _, err := tx.Exec(ctx, `DELETE FROM library_drive_assignments WHERE drive_id = ANY($1::uuid[])`, ids); err != nil {
+		return nil, fmt.Errorf("delete drive assignments: %w", err)
 	}
-	return nil
+	return ids, nil
 }
 
 func scanStrings(rows pgx.Rows, err error) ([]string, error) {

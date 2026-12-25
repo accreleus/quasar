@@ -140,13 +140,21 @@ func mergeSources(a, b []string) []string {
 	return out
 }
 
-// appendMountSources extends sessions.mount_sources before a command carrying those sources
-// is enqueued. NULL stays NULL: an unknown record already overlaps every path.
+// mountSourcesPlus is the SQL for sessions.mount_sources column col extended by the array add.
+// NULL (unknown, overlapping every path) must stay NULL, and in Postgres NULL || array is the
+// array. guarded by TestAnUnknownMountRecordStaysUnknown
+func mountSourcesPlus(col, add string) string {
+	return "CASE WHEN " + col + " IS NULL THEN NULL ELSE ARRAY(SELECT DISTINCT u FROM unnest(" + col + " || " + add + ") u ORDER BY u) END"
+}
+
+// appendMountSources extends sessions.mount_sources before a command carrying those sources is
+// enqueued. A transaction that already updated the row folds mountSourcesPlus into that update
+// instead: a second update takes the row's host (lock order: crud deleteHost).
 func appendMountSources(ctx context.Context, q librarydrive.Querier, sessionID string, sources []string) error {
 	if len(sources) == 0 {
 		return nil
 	}
-	_, err := q.Exec(ctx, `UPDATE sessions SET mount_sources = mount_sources || $2::text[]
+	_, err := q.Exec(ctx, `UPDATE sessions SET mount_sources = `+mountSourcesPlus("mount_sources", "$2::text[]")+`
 		WHERE id = $1::uuid AND mount_sources IS NOT NULL AND NOT mount_sources @> $2::text[]`, sessionID, sources)
 	if err != nil {
 		return fmt.Errorf("record mount sources: %w", err)
@@ -154,12 +162,19 @@ func appendMountSources(ctx context.Context, q librarydrive.Querier, sessionID s
 	return nil
 }
 
+// foldersOfSQL locks, in folder order (lock order: crud deleteHost), the folder rows the
+// sessions in $1 carry that match cond; %s is a condition on session s, set entry e and row f.
+const foldersOfSQL = `WITH t AS (
+		SELECT f.folder FROM library_drive_folders f
+		WHERE %s AND f.folder IN (
+			SELECT (e->>'folder')::uuid FROM sessions s, jsonb_array_elements(s.library_drives) e
+			WHERE s.id = ANY($1::uuid[]) AND %s)
+		ORDER BY f.folder FOR UPDATE)
+	UPDATE library_drive_folders f SET %s FROM t WHERE f.folder = t.folder`
+
 // markFoldersBound stamps bound_at in the transaction that stores a session's first running.
 func markFoldersBound(ctx context.Context, tx pgx.Tx, sessionID string) error {
-	_, err := tx.Exec(ctx, `UPDATE library_drive_folders f SET bound_at = now()
-		WHERE f.bound_at IS NULL AND f.folder IN (
-			SELECT (e->>'folder')::uuid FROM sessions s, jsonb_array_elements(s.library_drives) e
-			WHERE s.id = $1::uuid)`, sessionID)
+	_, err := tx.Exec(ctx, fmt.Sprintf(foldersOfSQL, "f.bound_at IS NULL", "true", "bound_at = now()"), []string{sessionID})
 	if err != nil {
 		return fmt.Errorf("mark library drive folders bound: %w", err)
 	}
@@ -174,11 +189,9 @@ func detachUnboundFolders(ctx context.Context, q librarydrive.Querier, sessionID
 	if len(sessionIDs) == 0 {
 		return nil
 	}
-	_, err := q.Exec(ctx, `UPDATE library_drive_folders f SET detached_at = now()
-		WHERE f.bound_at IS NULL AND f.detached_at IS NULL AND f.folder IN (
-			SELECT (e->>'folder')::uuid FROM sessions s, jsonb_array_elements(s.library_drives) e
-			WHERE s.id = ANY($1::uuid[]) AND s.managed_home_id IS NOT NULL
-			  AND s.state IN ('stopped','failed') AND e->>'created' = 'false')`, sessionIDs)
+	_, err := q.Exec(ctx, fmt.Sprintf(foldersOfSQL, "f.bound_at IS NULL AND f.detached_at IS NULL",
+		"s.managed_home_id IS NOT NULL AND s.state IN ('stopped','failed') AND e->>'created' = 'false'",
+		"detached_at = now()"), sessionIDs)
 	if err != nil {
 		return fmt.Errorf("detach unbound library drive folders: %w", err)
 	}
@@ -210,9 +223,9 @@ func (s *Store) driveSet(ctx context.Context, sessionID string) ([]agentws.Libra
 	return decodeDriveSet(raw)
 }
 
-// reservedRoots reads the host's reserved roots while it holds the host's row lock, so a
-// drive POST is wholly before or wholly after the read. Callers enqueue in the order of
-// these reads (agentws SendWithAckOrdered).
+// reservedRoots reads the host's reserved roots while it holds a key share on the host's row
+// (a drive POST takes that row FOR UPDATE), so the POST is wholly before or wholly after the
+// read. Callers enqueue in the order of these reads (agentws SendWithAckOrdered).
 func (s *Store) reservedRoots(ctx context.Context, hostID string) ([]string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -220,7 +233,7 @@ func (s *Store) reservedRoots(ctx context.Context, hostID string) ([]string, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	var locked string
-	if err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR SHARE`, hostID).Scan(&locked); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR KEY SHARE`, hostID).Scan(&locked); err != nil {
 		return nil, fmt.Errorf("lock host for reserved roots: %w", err)
 	}
 	return librarydrive.ReservedRoots(ctx, tx, hostID)
@@ -243,15 +256,12 @@ func drivesEpoch(epoch agentws.HomeCommandEpoch) (orderedEpoch, bool) {
 }
 
 // swapDrives is the drive half of swap admission (control-api.md §Library drives, "Swaps").
-// It runs in the guard transaction once the target's sharing is decided, holds the host's
-// row lock while it reads the target's mounts, and records their sources. A refusal is
-// ErrSessionNotSwappable and rolls the guard back, so nothing it claimed is kept.
-// Lock order: the host row comes after the user lock and the app rows, as in scheduleAttempt.
-func swapDrives(ctx context.Context, tx pgx.Tx, sessionID, hostID string, app LaunchApp, sharedApp string) error {
-	var locked string
-	if err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR SHARE`, hostID).Scan(&locked); err != nil {
-		return fmt.Errorf("lock swap host: %w", err)
-	}
+// It runs in the guard transaction once the target's sharing is decided and takes no lock: the
+// guard holds a key share on the host row, taken before the session row, while this reads the
+// target's mounts. It returns their sources, which the guard records in its one update of the
+// session row (mountSourcesPlus). A refusal is ErrSessionNotSwappable and rolls the guard
+// back, so nothing it claimed is kept.
+func swapDrives(ctx context.Context, tx pgx.Tx, sessionID, hostID string, app LaunchApp, sharedApp string) ([]string, error) {
 	var raw []byte
 	var userID, curHome string
 	var curShared *string
@@ -261,44 +271,42 @@ func swapDrives(ctx context.Context, tx pgx.Tx, sessionID, hostID string, app La
 		FROM sessions s JOIN apps a ON a.id = s.app_id LEFT JOIN apps p ON p.id = a.parent_app_id
 		WHERE s.id = $1::uuid`, sessionID).Scan(&raw, &userID, &curHome, &curShared, &curSteam)
 	if err != nil {
-		return fmt.Errorf("read swap session drives: %w", err)
+		return nil, fmt.Errorf("read swap session drives: %w", err)
 	}
 	set, err := decodeDriveSet(raw)
 	if err != nil {
-		return ErrSessionNotSwappable
+		return nil, ErrSessionNotSwappable
 	}
 	declared, err := librarydrive.DeclaredSources(ctx, tx, app.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mounts := librarydrive.SpecMounts(app.RuntimeSpec)
-	if err := appendMountSources(ctx, tx, sessionID, mergeSources(declared, librarydrive.MountSources(mounts))); err != nil {
-		return err
-	}
+	sources := mergeSources(declared, librarydrive.MountSources(mounts))
 	if len(set) == 0 {
 		target, err := librarydrive.WouldCarry(ctx, tx, librarydrive.Carry{
 			UserID: userID, HostID: hostID, AppID: app.ID, HomeAppID: homeAppID(app), SharedAppID: sharedApp})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// The target would reach Steam without a drive its owner is assigned.
 		if len(target) > 0 {
-			return ErrSessionNotSwappable
+			return nil, ErrSessionNotSwappable
 		}
-		return nil
+		return sources, nil
 	}
 	// The session keeps its set, so the target must mount the same Steam data and fit the
 	// set: the drive's identity (rule 5) and no destination at a drive's container path.
 	data := steamData(curHome, deref(curShared), curSteam)
 	if data == "" || data != steamData(homeAppID(app), sharedApp, app.SteamFamily) {
-		return ErrSessionNotSwappable
+		return nil, ErrSessionNotSwappable
 	}
 	same, err := librarydrive.SameIdentity(ctx, tx, data, homeAppID(app))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !same {
-		return ErrSessionNotSwappable
+		return nil, ErrSessionNotSwappable
 	}
 	dests := librarydrive.MountDests(mounts)
 	if app.ManagedHome {
@@ -308,11 +316,11 @@ func swapDrives(ctx context.Context, tx pgx.Tx, sessionID, hostID string, app La
 	for _, d := range set {
 		for _, dst := range dests {
 			if librarydrive.Overlaps(d.ContainerPath, dst) {
-				return ErrSessionNotSwappable
+				return nil, ErrSessionNotSwappable
 			}
 		}
 	}
-	return nil
+	return sources, nil
 }
 
 // steamData is the app whose home a session mounts under rule 1: the shared Steam app, else

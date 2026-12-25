@@ -139,33 +139,49 @@ func WouldCarry(ctx context.Context, q Querier, c Carry) ([]agentws.LibraryDrive
 
 // Schedule computes a launch's scheduled set in its scheduling transaction, once the host row
 // is locked: each drive row is share-locked so a release sees the session, and the owner's
-// folder record is minted where there is none and locked as the terminal detach locks it.
+// folder record is minted where there is none. Folder rows are locked in folder order, as a
+// session transition locks them (lock order: crud deleteHost).
 func Schedule(ctx context.Context, tx Querier, c Carry) ([]agentws.LibraryDriveBind, []Skipped, error) {
 	set, skipped, err := carried(ctx, tx, c, " FOR SHARE OF d")
-	if err != nil {
-		return nil, nil, err
+	if err != nil || len(set) == 0 {
+		return nil, skipped, err
 	}
+	ids := make([]string, len(set))
 	for i := range set {
-		// Read first, insert only when there is none. A second round covers a record detached
-		// between the insert and the locked read, and a folder UUID that collided.
-		for attempt := 0; ; attempt++ {
-			err := tx.QueryRow(ctx, folderSQL+" FOR UPDATE", set[i].ID, c.UserID).Scan(&set[i].Folder, &set[i].Created)
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return nil, nil, fmt.Errorf("lock library drive folder: %w", err)
-			}
-			if attempt == 3 {
-				return nil, nil, errors.New("could not mint a library drive folder")
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO library_drive_folders (drive_id, user_id)
-				VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING`, set[i].ID, c.UserID); err != nil {
-				return nil, nil, fmt.Errorf("mint library drive folder: %w", err)
-			}
+		ids[i] = set[i].ID
+	}
+	// Lock first, insert only where there is none. A second round covers a record detached
+	// between the insert and the locked read, and a folder UUID that collided.
+	for attempt := 0; ; attempt++ {
+		rows, err := tx.Query(ctx, `SELECT drive_id::text, folder::text, bound_at IS NOT NULL
+			FROM library_drive_folders
+			WHERE drive_id = ANY($1::uuid[]) AND user_id = $2::uuid AND detached_at IS NULL
+			ORDER BY folder FOR UPDATE`, ids, c.UserID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("lock library drive folders: %w", err)
+		}
+		var drive, folder string
+		var bound bool
+		found := 0
+		if _, err := pgx.ForEachRow(rows, []any{&drive, &folder, &bound}, func() error {
+			i := slices.Index(ids, drive)
+			set[i].Folder, set[i].Created = folder, bound
+			found++
+			return nil
+		}); err != nil {
+			return nil, nil, fmt.Errorf("lock library drive folders: %w", err)
+		}
+		if found == len(set) {
+			return set, skipped, nil
+		}
+		if attempt == 3 {
+			return nil, nil, errors.New("could not mint a library drive folder")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO library_drive_folders (drive_id, user_id)
+			SELECT d, $2::uuid FROM unnest($1::uuid[]) d ON CONFLICT DO NOTHING`, ids, c.UserID); err != nil {
+			return nil, nil, fmt.Errorf("mint library drive folder: %w", err)
 		}
 	}
-	return set, skipped, nil
 }
 
 // SameSet compares two sets by drive id and folder; `created` and the paths take no part.

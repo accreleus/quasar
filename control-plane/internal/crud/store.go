@@ -1595,8 +1595,9 @@ func (s *store) attachAdmissionRestrictions(ctx context.Context, hosts []Host) e
 // deleteApp hard-deletes an app in one transaction: 404 if absent, 409 on any
 // non-terminal session (ErrAppHasActiveSessions), tombstone its managed homes
 // for GC, then DELETE — terminal sessions cascade (migration 0014), home rows'
-// app_id is SET NULL (migration 0009). Returns the deleted name for the audit
-// record; the existence check doubles as that read.
+// app_id is SET NULL (migration 0009). Returns the deleted name and the ids of
+// the library drives it retired for the audit record; the existence check
+// doubles as the name read.
 //
 // deleteDerived is the caller's explicit opt-in (§4.1) to taking derived tiles
 // with it. The FK (apps_parent_external_uk, ON DELETE CASCADE) is an integrity
@@ -1604,10 +1605,10 @@ func (s *store) attachAdmissionRestrictions(ctx context.Context, hosts []Host) e
 // derived tile and their favourites/artwork, irreversibly. So the API refuses
 // first and lists what would go (ErrAppHasDerivedTiles); only an explicit
 // "yes, those too" proceeds.
-func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (string, error) {
+func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (string, []string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", fmt.Errorf("begin delete app tx: %w", err)
+		return "", nil, fmt.Errorf("begin delete app tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
@@ -1615,24 +1616,24 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	// provider, as updateApp: a designation committing in between would go unseen.
 	for _, p := range libraryProviders {
 		if err := images.LockProviderApp(ctx, tx, p); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if err := librarydrive.Lock(ctx, tx); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := refuseLastProviderAppWhileDiscoveryOn(ctx, tx, id); err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	var name string
 	var parentID *string
 	err = tx.QueryRow(ctx, `SELECT name,parent_app_id::text FROM apps WHERE id::text = $1`, id).Scan(&name, &parentID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFound
+		return "", nil, ErrNotFound
 	}
 	if err != nil {
-		return "", fmt.Errorf("check app exists: %w", err)
+		return "", nil, fmt.Errorf("check app exists: %w", err)
 	}
 
 	// Counted inside the transaction so a tile created between the handler's
@@ -1641,17 +1642,17 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		var tiles int
 		if err := tx.QueryRow(ctx,
 			`SELECT COUNT(*) FROM apps WHERE parent_app_id::text = $1`, id).Scan(&tiles); err != nil {
-			return "", fmt.Errorf("count derived tiles: %w", err)
+			return "", nil, fmt.Errorf("count derived tiles: %w", err)
 		}
 		if tiles > 0 {
-			return "", ErrAppHasDerivedTiles
+			return "", nil, ErrAppHasDerivedTiles
 		}
 	}
 
 	// The app lock (session lockNamespaceApp), before any row: a launch or a managed swap
 	// takes this app's key share and then a claim on it.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(5, hashtext($1::text))`, id); err != nil {
-		return "", fmt.Errorf("lock app: %w", err)
+		return "", nil, fmt.Errorf("lock app: %w", err)
 	}
 
 	// Also refuses on a session against a derived tile: without this,
@@ -1665,13 +1666,13 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		ORDER BY s.id FOR UPDATE OF s
 	`, id)
 	if err != nil {
-		return "", fmt.Errorf("lock app sessions: %w", err)
+		return "", nil, fmt.Errorf("lock app sessions: %w", err)
 	}
 	for sessionRows.Next() {
 		var sessionID, state string
 		if err := sessionRows.Scan(&sessionID, &state); err != nil {
 			sessionRows.Close()
-			return "", err
+			return "", nil, err
 		}
 		if state != "stopped" && state != "failed" {
 			active++
@@ -1680,34 +1681,34 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	err = sessionRows.Err()
 	sessionRows.Close()
 	if err != nil {
-		return "", fmt.Errorf("read app sessions: %w", err)
+		return "", nil, fmt.Errorf("read app sessions: %w", err)
 	}
 	if active > 0 {
-		return "", ErrAppHasActiveSessions
+		return "", nil, ErrAppHasActiveSessions
 	}
 	if parentID == nil {
 		claimRows, err := tx.Query(ctx, `SELECT pending_home_token IS NOT NULL
 			FROM managed_home_claims WHERE canonical_app_id=$1::uuid
 			ORDER BY user_id,canonical_app_id FOR UPDATE`, id)
 		if err != nil {
-			return "", fmt.Errorf("lock app home claims: %w", err)
+			return "", nil, fmt.Errorf("lock app home claims: %w", err)
 		}
 		var held bool
 		for claimRows.Next() {
 			var pending bool
 			if err := claimRows.Scan(&pending); err != nil {
 				claimRows.Close()
-				return "", err
+				return "", nil, err
 			}
 			held = held || pending
 		}
 		err = claimRows.Err()
 		claimRows.Close()
 		if err != nil {
-			return "", fmt.Errorf("read app home claims: %w", err)
+			return "", nil, fmt.Errorf("read app home claims: %w", err)
 		}
 		if held {
-			return "", ErrHomeCleanupPending
+			return "", nil, ErrHomeCleanupPending
 		}
 	}
 
@@ -1716,30 +1717,27 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	if _, err := tx.Exec(ctx,
 		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 AND gc_after IS NULL ORDER BY id FOR UPDATE)
 		UPDATE user_homes SET gc_after = now(), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
-		return "", fmt.Errorf("tombstone app homes: %w", err)
+		return "", nil, fmt.Errorf("tombstone app homes: %w", err)
 	}
 
-	// The app's drives are retired, so their roots stay reserved (control-api.md §Library
-	// drives). The app row is locked first: scheduling locks the app before a drive row.
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM apps WHERE id::text = $1 FOR UPDATE`, id); err != nil {
-		return "", fmt.Errorf("lock app for delete: %w", err)
-	}
-	if err := librarydrive.RetireForApp(ctx, tx, id); err != nil {
-		return "", err
+	// The app's drives are retired, so their roots stay reserved (control-api.md §Library drives).
+	retired, err := librarydrive.RetireForApp(ctx, tx, id)
+	if err != nil {
+		return "", nil, err
 	}
 
 	// Delete the app; terminal sessions cascade (migration 0014).
 	tag, err := tx.Exec(ctx, `DELETE FROM apps WHERE id::text = $1`, id)
 	if err != nil {
-		return "", fmt.Errorf("delete app: %w", homeCleanupDeleteError(err))
+		return "", nil, fmt.Errorf("delete app: %w", homeCleanupDeleteError(err))
 	}
 	if tag.RowsAffected() == 0 {
-		return "", ErrNotFound
+		return "", nil, ErrNotFound
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return name, nil
+	return name, retired, nil
 }
 
 // deleteHost hard-deletes a host in one transaction: 404 if absent, 409 on any
@@ -1751,12 +1749,21 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 //
 // Lock order (#1843, #1871), for every control-plane transaction; none goes back up it:
 //
-//  1. advisory locks: provider app, admin demote, user, app, GPU
+//  1. advisory locks: provider app, the drive lock (librarydrive.Lock), admin demote, user,
+//     app, GPU
 //  2. the host row, in the mode the transaction ends at, then its GPU rows
 //  3. sessions, in id order
 //  4. entitlements, app_placement; the image ref lock, its fence, host_images
 //  5. managed_home_claims in (user_id, canonical_app_id) order, user_homes in id order
-//  6. the users or apps row a delete removes, then its cascade
+//  6. library_drives, then their assignments, then library_drive_folders in folder order
+//  7. the users or apps row a delete removes, then its cascade
+//
+// Library drives (#1831): a transaction that locks a drive row for update, or any assignment
+// row, holds the drive lock; that is every drive route and every app, host and user delete.
+// Scheduling holds no drive lock: it share-locks drive rows under the host row and the app
+// lock, and it and a session transition lock folder rows in folder order. A drive is declared
+// under its host's row FOR UPDATE, so a key share on the host is enough to read its reserved
+// roots.
 //
 // A launch or a sharing swap takes its own claim and homes, then the shared claim and homes
 // (schema.md amendment 53); the user lock covers the inversion. Key shares on users and apps
@@ -1777,6 +1784,10 @@ func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
+	// The cascade deletes the host's drives, their assignments and their folder records.
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return "", err
+	}
 	var nodeName string
 	err = tx.QueryRow(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, id).Scan(&nodeName)
 	if errors.Is(err, pgx.ErrNoRows) {

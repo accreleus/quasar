@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/admission"
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
@@ -1249,13 +1250,15 @@ func (h *Handler) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	// ("1", "yes") can't trigger a silent cascade.
 	deleteDerived := r.URL.Query().Get("delete_derived") == "true"
 
-	name, err := h.store.deleteApp(r.Context(), id, deleteDerived)
+	name, retired, err := h.store.deleteApp(r.Context(), id, deleteDerived)
 	switch {
 	case err == nil:
 		h.nudgeImages(r.Context())
-		h.recordActivity(r, "app.delete", "app", id, map[string]any{
-			"name": name, "delete_derived": deleteDerived,
-		})
+		details := map[string]any{"name": name, "delete_derived": deleteDerived}
+		if len(retired) > 0 {
+			audit.CapIDs(details, "retired_library_drives", retired)
+		}
+		h.recordActivity(r, "app.delete", "app", id, details)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "app not found")

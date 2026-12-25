@@ -41,6 +41,11 @@ func (s *Store) GuardPlacementForSwap(ctx context.Context, sessionID string, app
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// The host row precedes the session row (lock order: crud deleteHost). The key share
+	// holds off a drive POST on this host while swapDrives reads the target's mounts.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return fmt.Errorf("lock swap host: %w", err)
+	}
 	var lockedHost, state string
 	var detail *string
 	if err := tx.QueryRow(ctx, `SELECT host_id::text,state,state_detail FROM sessions WHERE id=$1::uuid FOR UPDATE`, sessionID).
@@ -64,11 +69,13 @@ func (s *Store) GuardPlacementForSwap(ctx context.Context, sessionID string, app
 	if err := compatToolNotMounted(ctx, tx, sessionID, app); err != nil {
 		return err
 	}
-	if err := swapDrives(ctx, tx, sessionID, hostID, app, ""); err != nil {
+	sources, err := swapDrives(ctx, tx, sessionID, hostID, app, "")
+	if err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+`
-		WHERE id=$1::uuid AND `+swapAdmitSQL, sessionID, swapDetailInProgress, app.ID)
+	tag, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+`,
+		mount_sources = `+mountSourcesPlus("mount_sources", "$4::text[]")+`
+		WHERE id=$1::uuid AND `+swapAdmitSQL, sessionID, swapDetailInProgress, app.ID, sources)
 	if err != nil {
 		return fmt.Errorf("persist pending swap: %w", err)
 	}

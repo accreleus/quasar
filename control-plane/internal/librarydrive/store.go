@@ -277,8 +277,9 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 	return nil
 }
 
-// Create declares a drive. It takes the drive lock, then the host's row lock as scheduling
-// does, so it and a scheduling transaction each see the other.
+// Create declares a drive. It takes the drive lock, then the host's row FOR UPDATE, so it and
+// a transaction that holds any lock on the host row (scheduling, a swap guard, a reserved-roots
+// read) each see the other. A weaker mode here would let a key share read stale roots.
 func (s *Store) Create(ctx context.Context, w Write) (Drive, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -532,8 +533,11 @@ func (s *Store) Assign(ctx context.Context, id string, subjects []Subject) (Driv
 		}
 	}
 	slices.Sort(want)
+	// Key shares before the assignment rows: the insert below takes them, and a user delete
+	// holds its users row when its cascade takes that user's assignment rows.
 	var known int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM users WHERE id = ANY($1::uuid[])`, users).Scan(&known); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM users
+		WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE) u`, users).Scan(&known); err != nil {
 		return Drive{}, nil, fmt.Errorf("read drive subjects: %w", err)
 	}
 	if known != len(users) {
