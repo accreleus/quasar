@@ -339,6 +339,10 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	}
 
 	sess, err := c.store.ScheduleAndCreate(ctx, p)
+	// A claim passes the holds (candidacy.teardownHold), so they did not refuse it.
+	if p.claim == nil && errors.Is(err, ErrCapacityExhausted) {
+		c.logTeardownHolds(ctx, p.PinHostID)
+	}
 	var refused *ParkedClaimRefusedError
 	var inUse *HomeInUseError
 	switch {

@@ -1158,15 +1158,20 @@ const END_QUIT_BOUND: Duration = Duration::from_secs(30);
 
 /// Any session end with a Steam game that runs, or that the player just quit (#742, #810), and a
 /// container swap away from one (#809): quit the game the in-place swap's way and wait for
-/// Steam's cloud sync, at most [`END_QUIT_BOUND`]. `when` names the caller in the log lines. No
+/// Steam's cloud sync, at most `bound`: [`END_QUIT_BOUND`], or less where a session end's
+/// deadline leaves less. `when` names the caller in the log lines. No
 /// helper, or no target game (held, parked), returns at once.
-fn quit_game_for_end(launch: Option<&super::launch_helper::LaunchSocket>, when: &str) {
+fn quit_game_for_end(
+    launch: Option<&super::launch_helper::LaunchSocket>,
+    when: &str,
+    bound: Duration,
+) {
     use super::launch_helper::EndQuit;
     let Some(launch) = launch else {
         return;
     };
     let started = Instant::now();
-    let (appid, why) = match launch.quit_running_game(END_QUIT_BOUND) {
+    let (appid, why) = match launch.quit_running_game(bound) {
         EndQuit::NoGame => return,
         EndQuit::Done {
             appid,
@@ -1205,7 +1210,7 @@ fn quit_game_for_end(launch: Option<&super::launch_helper::LaunchSocket>, when: 
         EndQuit::Done { appid, .. } => (appid, "would not quit".to_string()),
         EndQuit::TimedOut { appid } => (
             appid,
-            format!("did not quit and sync within {}s", END_QUIT_BOUND.as_secs()),
+            format!("did not quit and sync within {}s", bound.as_secs()),
         ),
     };
     tracing::warn!(
@@ -3126,14 +3131,40 @@ pub(crate) fn stop_source(
     transports: &SessionTransports,
     launch: Option<&super::launch_helper::LaunchSocket>,
 ) {
+    // First: an end the runner decided itself has no clock yet, and the transport release
+    // below must be inside it (agent-api.md, amendment 124). Guarded by
+    // `takeover_tests::a_session_end_starts_its_deadline_before_it_releases_the_transport`.
+    let deadline = super::teardown::deadline(source.session_id());
+    tracing::info!(
+        token = "session-end-deadline",
+        "session end: {:?} of the teardown bound left",
+        deadline.saturating_duration_since(Instant::now())
+    );
     pipeline::Transport::release(transports);
     tracing::info!(
         token = "session-transport-released",
         "video transport released ahead of the source teardown"
     );
     transports.audio_pipeline.stop_reporting();
-    quit_game_for_end(launch, "session end");
+    let quit = end_quit_wait(
+        deadline,
+        Instant::now(),
+        super::container::app_stop_timeout(),
+    );
+    quit_game_for_end(launch, "session end", quit);
     source.teardown();
+}
+
+/// The game-quit wait of a session end: [`END_QUIT_BOUND`], or what `deadline` leaves once
+/// the container stops after it are kept back. The stop may have been asked long before the
+/// runner got here (a swap in flight).
+fn end_quit_wait(deadline: Instant, now: Instant, stop_timeout: Duration) -> Duration {
+    super::teardown::step_allowance(
+        END_QUIT_BOUND,
+        deadline,
+        super::teardown::after_quit_reserve(stop_timeout),
+        now,
+    )
 }
 
 /// The `codec.switched` events the WebTransport tap queued, onto the reliable lane (#1299).
@@ -6062,7 +6093,7 @@ fn perform_swap(
     // its container goes (#809); the switch screen covers it. The runner loop is paused for up
     // to the bound: a stop flag or a second swap is handled when this returns. The mute below
     // clears the exit this quit makes the helper report.
-    quit_game_for_end(res.launch(), "container swap");
+    quit_game_for_end(res.launch(), "container swap", END_QUIT_BOUND);
 
     // Past here the outgoing game closes because we closed it, not because the player
     // quit: stop reading the helper (#726). A rollback relaunch re-arms it.
@@ -6385,6 +6416,26 @@ fn roll_back_stopped_app(
 
 #[cfg(test)]
 mod tests {
+    /// A session end's game-quit wait gives way to the container stops its deadline covers.
+    #[test]
+    fn a_session_ends_quit_wait_gives_way_to_the_container_stops() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let wait = |left: u64, stop: u64| {
+            super::end_quit_wait(
+                now + Duration::from_secs(left),
+                now,
+                Duration::from_secs(stop),
+            )
+        };
+        assert_eq!(wait(90, 10), super::END_QUIT_BOUND);
+        assert_eq!(wait(40, 10), Duration::from_secs(8));
+        assert_eq!(wait(20, 10), Duration::ZERO);
+        // A longer `QUASAR_APP_STOP_TIMEOUT_SECS` takes more of it.
+        assert_eq!(wait(90, 30), Duration::from_secs(18));
+        assert_eq!(wait(90, 45), Duration::ZERO);
+    }
+
     use super::{
         app_exit_event, audio_path_label, client_link, context_object_identity,
         effective_encoder_device_path, fold_display_update, ice_is_connected, idle_reap_reason,

@@ -97,6 +97,12 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		if cleared > 0 {
 			c.fireConsoleReeval(&hostID, m.SessionID)
 		}
+		// The host's own end report frees what the row still held, as a
+		// heartbeat without the session does. A held runtime returned above.
+		if to.IsTerminal() && !m.RuntimeHeld {
+			held, err := c.store.ReleaseTeardownHold(ctx, hostID, m.SessionID)
+			c.teardownReleased(hostID, held, err)
+		}
 		return
 	}
 	if to == StateStarting && len(m.HomeSeed) != 0 {

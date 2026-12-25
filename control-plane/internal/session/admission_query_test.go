@@ -28,6 +28,8 @@ func withoutRH05Restriction(s string) string {
 	// RH05 owner restriction, in the same unconditional position. The
 	// historical capture predates it.
 	s = strings.ReplaceAll(s, normSQL(consoleAccessHoldSQL), "")
+	// #1880 adds the teardown hold beside it, in the picks only.
+	s = strings.ReplaceAll(s, normSQL(teardownHoldSQL), "")
 	// RH05 #345 adds a managed-image cleanup gate inside imageReadySQL. The
 	// historical SQL capture predates that gate; its exact predicate is checked
 	// separately below before removing it for the legacy comparison.
@@ -222,6 +224,11 @@ func TestAdmissionSQLMatchesPreRefactor(t *testing.T) {
 			}
 			if !placementAnchorGate.MatchString(s) {
 				t.Fatalf("%s query omitted the app placement predicate", shape)
+			}
+			// Picks only: an explanation read with it would call a held GPU absent
+			// and answer no_host_available.
+			if picks := shape == "candidate" || shape == "recheck"; strings.Contains(s, normSQL(teardownHoldSQL)) != picks {
+				t.Fatalf("%s query: teardown hold present = %v, want %v", shape, !picks, picks)
 			}
 			if !strings.Contains(s, "h.config_policy_gate_connection IS NULL") {
 				t.Fatalf("%s query omitted the RH05 settings delivery gate", shape)
@@ -524,4 +531,25 @@ func boolStr(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+// #1880: the eviction read carries the teardown hold like a pick, and a claim of
+// a parked session carries it in neither pick (it starts no new runtime).
+func TestTeardownHoldInEvictionAndNotInAClaim(t *testing.T) {
+	hold := normSQL(teardownHoldSQL)
+	c := candidacy{p: CreateParams{
+		UserID: "33333333-3333-3333-3333-333333333333", AppID: "44444444-4444-4444-4444-444444444444",
+		NeedEncodeSlots: 1,
+	}}
+	if sql, _ := c.evictionQuery(); !strings.Contains(normSQL(sql), hold) {
+		t.Error("eviction query omitted the teardown hold: a launch would stop a warm Steam for a GPU it cannot use")
+	}
+	c.p.claim = &parkedClaim{id: "55555555-5555-5555-5555-555555555555"}
+	candidate, _ := c.candidateQuery(PolicySpread)
+	recheck, _ := c.recheckQuery("11111111-1111-1111-1111-111111111111")
+	for shape, sql := range map[string]string{"candidate": candidate, "recheck": recheck} {
+		if strings.Contains(normSQL(sql), hold) {
+			t.Errorf("%s query of a parked-session claim carries the teardown hold", shape)
+		}
+	}
 }

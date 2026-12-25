@@ -1313,6 +1313,12 @@ impl AppSource {
         spawn_observer(self.sink_name.clone(), application, observer);
     }
 
+    /// The id the runtime was built under: what its containers and its teardown
+    /// deadline are keyed on.
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     /// Tear down (idempotent): stop the app container, release the pulse sidecar
     /// and the udev export, then NULL the pipeline. The release happens before
     /// the state change so a pipeline NULL that blocks — the idle-reap case,

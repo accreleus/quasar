@@ -598,6 +598,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	log.Info("session stale-host sweep started",
 		"grace_secs", cfg.SessionGraceSecs, "booted_at", bootedAt.Format(time.RFC3339))
 	go coordinator.RunEntitlementSweep(janitorCtx)
+	go coordinator.RunTeardownSweep(janitorCtx)
 
 	jobRegistry.MustRegister(jobs.Definition{
 		ID:          "session.parked_expire",
@@ -671,6 +672,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	// CM-09 item 2: console re-eval hook, set after both exist. A plain func value
 	// because session must not import agentws.Handler, only its agentws.Events subset.
 	coordinator.ConsoleReeval = agentHandler.ConsoleSessionTerminated
+	coordinator.ConsoleRecheck = agentHandler.ConsoleHoldReleased
 	storageHandler := storage.NewHandler(homeProvider, auditStore)
 	cfgHandler := hostcfg.NewHandler(cfgStore, agentRegistry, sessionStore, auditStore)
 	settingsHandler := settings.NewHandler(settingsStore, auditStore)

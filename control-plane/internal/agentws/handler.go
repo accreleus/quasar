@@ -2180,6 +2180,22 @@ func (h *Handler) retryConsoleAfterBackoff(hostID string) {
 	h.reevalConsole(context.Background(), hostID, connectors, false)
 }
 
+// ConsoleHoldReleased is wired to Coordinator.ConsoleRecheck: a host finished a
+// session that had ended before it said so (#1880), whose held home or GPU may
+// have refused an auto-start. It records no end: that was done when the row
+// ended, and a second time would restore a user's stop the display has cleared.
+func (h *Handler) ConsoleHoldReleased(ctx context.Context, hostID string) {
+	if h.consoleStore == nil {
+		return
+	}
+	h.consoleAuto.mu.Lock()
+	connectors := h.consoleAuto.lastConnectors[hostID]
+	h.consoleAuto.mu.Unlock()
+	if len(connectors) > 0 {
+		h.reevalConsole(ctx, hostID, connectors, false)
+	}
+}
+
 // reevalConsole is CM-06 console auto-start: no agent-api change, presence is
 // inferred from capacity reports' connector lists (design doc
 // docs/design/plans/cm-06-07-autostart-design.md), also run from the
