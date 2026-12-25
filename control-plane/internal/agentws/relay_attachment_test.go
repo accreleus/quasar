@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -204,5 +205,221 @@ func TestR6DropLogIsThrottled(t *testing.T) {
 	empty(t, "a frame for a stale id", ch)
 	if ev.failures != 0 {
 		t.Fatalf("a dropped frame failed the session %d times", ev.failures)
+	}
+}
+
+// peekType reads `type` by its exact name, once, at the top level only.
+func TestPeekTypeReadsTheExactMemberNameOnce(t *testing.T) {
+	for _, tc := range []struct {
+		raw            string
+		want           string
+		ambiguous, bad bool
+	}{
+		{raw: `{"type":"a"}`, want: "a"},
+		{raw: `{"\u0074ype":"a"}`, want: "a"}, // an escaped name is the same name
+		{raw: `{"typ":"x","types":"y","msg":{"Type":"n","type":"m","type":"o"}}`},
+		{raw: `null`},
+		{raw: `{"type":"a","type":"a"}`, ambiguous: true},
+		{raw: `{"type":"a","Type":"b"}`, ambiguous: true},
+		{raw: `{"TYPE":"a","type":"b"}`, ambiguous: true},
+		{raw: `{"type":"a","\u0054ype":"b"}`, ambiguous: true},
+		{raw: `{"TYPE":"a"}`, ambiguous: true},
+		{raw: `{"type":"a"} x`, bad: true},
+		{raw: `{"type":"a"}{"type":"b"}`, bad: true},
+		{raw: `[{"type":"a"}]`, bad: true},
+		{raw: `{"type":"a",}`, bad: true},
+		{raw: `{"type":"a"`, bad: true},
+		{raw: `{"type":7}`, bad: true},
+		{raw: ``, bad: true},
+	} {
+		got, err := peekType([]byte(tc.raw))
+		if errors.Is(err, errAmbiguousMember) != tc.ambiguous || (err != nil) != (tc.ambiguous || tc.bad) || got != tc.want {
+			t.Errorf("peekType(%s) = %q, %v; want %q, ambiguous=%v, bad=%v", tc.raw, got, err, tc.want, tc.ambiguous, tc.bad)
+		}
+	}
+}
+
+// R2: a frame that carries `type` or `attachment_id` twice, or in another case, is dropped.
+// encoding/json keeps the last case-insensitive match, so it relayed a report with no valid id
+// as an ordinary frame, and one with no `attachment_id` member as an addressed one.
+func TestR2FrameWithAnAmbiguousRoutedMemberIsDropped(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	ev := &failureEvents{}
+	h := NewHandler(nil, log, nil, ev, nil, nil, nil)
+	t.Cleanup(h.Close)
+	o, _, _ := countingOwners(true, nil, log)
+	ch := make(chan RelayFrame, 4)
+	id := `"` + h.relay.Register(canonicalSession, ch).AttachmentID + `"`
+	sid := `"` + canonicalSession + `"`
+	const ice = `{"type":"ice","pc":"video","candidate":"c"}`
+	for _, tc := range []struct{ name, frame string }{
+		// The report has no attachment_id; the last `type` would make it an ordinary frame.
+		{"inner type, another case after it",
+			`{"type":"signaling","session_id":` + sid + `,"msg":{"type":"transport_failed","Type":"ice","pc":"video","reason":"ice_failed"}}`},
+		{"inner type, twice",
+			`{"type":"signaling","session_id":` + sid + `,"msg":{"type":"transport_failed","type":"ice","pc":"video","reason":"ice_failed"}}`},
+		{"inner type, another case before it",
+			`{"type":"signaling","session_id":` + sid + `,"msg":{"Type":"ice","type":"transport_failed","pc":"video","reason":"ice_failed"}}`},
+		// The report has no valid attachment_id member; the last match would address it.
+		{"attachment_id, only in another case",
+			`{"type":"signaling","session_id":` + sid + `,"Attachment_ID":` + id + `,"msg":` + reportFrame + `}`},
+		{"attachment_id, another case after it",
+			`{"type":"signaling","session_id":` + sid + `,"attachment_id":"","ATTACHMENT_ID":` + id + `,"msg":` + reportFrame + `}`},
+		{"attachment_id, twice",
+			`{"type":"signaling","session_id":` + sid + `,"attachment_id":"","attachment_id":` + id + `,"msg":` + reportFrame + `}`},
+		{"attachment_id, another case before it",
+			`{"type":"signaling","session_id":` + sid + `,"ATTACHMENT_ID":"","attachment_id":` + id + `,"msg":` + reportFrame + `}`},
+		// The other envelope members are read the same way.
+		{"envelope type, another case",
+			`{"type":"signaling","Type":"signaling","session_id":` + sid + `,"attachment_id":` + id + `,"msg":` + reportFrame + `}`},
+		{"session_id, another case",
+			`{"type":"signaling","session_id":` + sid + `,"Session_ID":` + sid + `,"msg":` + ice + `}`},
+		{"msg, another case",
+			`{"type":"signaling","session_id":` + sid + `,"Msg":` + reportFrame + `,"msg":` + ice + `}`},
+	} {
+		h.relaySignalingFrame(context.Background(), o, "host", []byte(tc.frame))
+		empty(t, tc.name, ch)
+	}
+
+	// A member inside a nested value is not the frame's own, and the frame still relays.
+	nested := `{"type":"ice","pc":"video","candidate":{"Type":"host","type":"srflx","attachment_id":1,"Attachment_ID":2}}`
+	h.relaySignalingFrame(context.Background(), o, "host",
+		[]byte(`{"type":"signaling","session_id":`+sid+`,"msg":`+nested+`}`))
+	select {
+	case f := <-ch:
+		if string(f.Msg) != nested || f.AttachmentID != "" {
+			t.Fatalf("relayed %s for %q, want the frame verbatim and unaddressed", f.Msg, f.AttachmentID)
+		}
+	default:
+		t.Fatal("a frame with a nested case-variant member was dropped")
+	}
+
+	if n := strings.Count(buf.String(), "agent-frame-ambiguous-member"); n != 1 {
+		t.Fatalf("10 dropped frames logged %d lines, want 1", n)
+	}
+	if strings.Contains(buf.String(), canonicalSession) || strings.Contains(buf.String(), id[1:len(id)-1]) {
+		t.Fatalf("an unvalidated id reached the log: %s", buf.String())
+	}
+	if ev.failures != 0 {
+		t.Fatalf("a dropped frame failed the session %d times", ev.failures)
+	}
+}
+
+// An explicit "attachment_id": null on a frame that is not a report reads as no attachment_id:
+// the frame is buffered (R4) or relayed (R3) as an ordinary one. On a report it is R2's drop.
+func TestExplicitNullAttachmentIDOnAFrameThatIsNotAReportReadsAsOmitted(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewHandler(nil, log, nil, &failureEvents{}, nil, nil, nil)
+	t.Cleanup(h.Close)
+	o, _, _ := countingOwners(true, nil, log)
+	const offer = `{"type":"offer","pc":"video","offer_seq":1,"sdp":"v=0"}`
+	withNull := func(msg string) []byte {
+		return []byte(`{"type":"signaling","session_id":"` + canonicalSession + `","attachment_id":null,"msg":` + msg + `}`)
+	}
+
+	h.relaySignalingFrame(context.Background(), o, "host", withNull(offer)) // R4: no socket current
+	ch := make(chan RelayFrame, 4)
+	h.relay.Register(canonicalSession, ch)
+	h.relaySignalingFrame(context.Background(), o, "host", withNull(offer)) // R3
+	for _, row := range []string{"R4, flushed at the attach", "R3"} {
+		select {
+		case f := <-ch:
+			if string(f.Msg) != offer || f.AttachmentID != "" {
+				t.Fatalf("%s: relayed %s for %q, want the offer verbatim and unaddressed", row, f.Msg, f.AttachmentID)
+			}
+		default:
+			t.Fatalf("%s: the frame was not relayed", row)
+		}
+	}
+
+	h.relaySignalingFrame(context.Background(), o, "host", withNull(reportFrame))
+	empty(t, "a report with a null attachment_id", ch)
+}
+
+// R5, R6: a displacement cannot land between the current check and the write of an addressed
+// frame. fn is that gap: it starts a displacement and gives it a bounded chance to finish.
+// Without the admission in Register, the displacement finishes inside fn.
+func TestR5AddressedWriteHoldsOffDisplacement(t *testing.T) {
+	bus := quietBus()
+	a := bus.Register("s", make(chan RelayFrame, 1))
+	registered := make(chan BrowserSignals, 1)
+	var landedInside, currentAtWrite bool
+	ran := bus.WhileCurrent("s", a.AttachmentID, func() {
+		go func() { registered <- bus.Register("s", make(chan RelayFrame, 1)) }()
+		select {
+		case b := <-registered:
+			registered <- b
+			landedInside = true
+		case <-time.After(200 * time.Millisecond):
+		}
+		currentAtWrite = bus.Current("s", a.AttachmentID)
+	})
+	if !ran {
+		t.Fatal("the current socket's addressed write was not admitted")
+	}
+	if landedInside || !currentAtWrite {
+		t.Fatalf("a displacement landed between the current check and the write (landed=%v, current at the write=%v)",
+			landedInside, currentAtWrite)
+	}
+
+	var b BrowserSignals
+	select {
+	case b = <-registered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the displacement never landed after the write returned")
+	}
+	select {
+	case <-a.Displaced:
+	default:
+		t.Fatal("the previous socket was not told it was displaced")
+	}
+	if bus.WhileCurrent("s", a.AttachmentID, func() {}) {
+		t.Fatal("an addressed write was admitted for a displaced socket")
+	}
+	if !bus.WhileCurrent("s", b.AttachmentID, func() {}) {
+		t.Fatal("the new current socket's addressed write was not admitted")
+	}
+	bus.Forget("s")
+	if bus.WhileCurrent("s", b.AttachmentID, func() {}) {
+		t.Fatal("an addressed write was admitted after the session ended")
+	}
+}
+
+// Registrations that queue behind an admitted write all land once it returns: one is current
+// and every other one was displaced, each exactly once.
+func TestRegistrationsQueuedBehindAnAdmittedWriteAllLand(t *testing.T) {
+	bus := quietBus()
+	a := bus.Register("s", make(chan RelayFrame, 1))
+	const n = 4
+	landed := make(chan BrowserSignals, n)
+	bus.WhileCurrent("s", a.AttachmentID, func() {
+		for i := 0; i < n; i++ {
+			go func() { landed <- bus.Register("s", make(chan RelayFrame, 1)) }()
+		}
+	})
+	all := []BrowserSignals{a}
+	for i := 0; i < n; i++ {
+		select {
+		case s := <-landed:
+			all = append(all, s)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%d of %d registrations landed", i, n)
+		}
+	}
+	current := 0
+	for _, s := range all {
+		if bus.Current("s", s.AttachmentID) {
+			current++
+			continue
+		}
+		select {
+		case <-s.Displaced:
+		default:
+			t.Fatal("a registration is neither current nor displaced")
+		}
+	}
+	if current != 1 {
+		t.Fatalf("%d registrations are current, want 1", current)
 	}
 }

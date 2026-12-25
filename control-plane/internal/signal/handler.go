@@ -132,6 +132,10 @@ type Handler struct {
 	// returning. nil in production; the send is skipped.
 	authSettled chan string
 
+	// Test hook: runs after an addressed frame is admitted and before it is written, inside
+	// RelayBus.WhileCurrent. nil in production.
+	addressedWriteGate func()
+
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour, correct for a direct-LAN deployment).
 	trustedProxies []*net.IPNet
@@ -313,15 +317,24 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		_ = conn.SetWriteDeadline(time.Now().Add(browserWriteTimeout))
 		return conn.WriteMessage(websocket.TextMessage, frame)
 	}
-	// R5, R6 (protocol/signaling-transport-failed.md): an addressed frame is written only if
-	// this socket is still the session's current one at the write; otherwise it is dropped.
-	stale := func(f agentws.RelayFrame) bool {
-		if f.AttachmentID == "" || h.relay.Current(sess.ID, f.AttachmentID) {
-			return false
+	// R5, R6 (protocol/signaling-transport-failed.md): an addressed frame is written only while
+	// this socket is the session's current one, and the bus holds a displacement off until the
+	// write returns. Otherwise the frame is dropped, and wrote is false.
+	writeAgentFrame := func(f agentws.RelayFrame) (wrote bool, err error) {
+		if f.AttachmentID == "" {
+			return true, writeToBrowser(f.Msg)
 		}
-		h.log.Info("dropped a frame addressed to a socket that is no longer current",
-			"token", "signal-addressed-frame-dropped", "session_id", sess.ID)
-		return true
+		wrote = h.relay.WhileCurrent(sess.ID, f.AttachmentID, func() {
+			if h.addressedWriteGate != nil {
+				h.addressedWriteGate()
+			}
+			err = writeToBrowser(f.Msg)
+		})
+		if !wrote {
+			h.log.Info("dropped a frame addressed to a socket that is no longer current",
+				"token", "signal-addressed-frame-dropped", "session_id", sess.ID)
+		}
+		return wrote, err
 	}
 
 	// #415: a later attach owns this session's signaling — this connection is
@@ -346,14 +359,11 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		for {
 			select {
 			case f := <-fromAgent:
-				if stale(f) {
-					continue
-				}
-				frame := f.Msg
-				if err := writeToBrowser(frame); err != nil {
+				wrote, err := writeAgentFrame(f)
+				if err != nil {
 					return false, err
 				}
-				if isTakenOverError(frame) {
+				if wrote && isTakenOverError(f.Msg) {
 					return true, nil
 				}
 			default:
@@ -419,18 +429,15 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	for {
 		select {
 		case f := <-fromAgent:
-			if stale(f) {
-				continue
-			}
 			// Agent → browser: raw inner Phase 0 JSON (offer/ice/…).
-			frame := f.Msg
-			if err := writeToBrowser(frame); err != nil {
+			wrote, err := writeAgentFrame(f)
+			if err != nil {
 				closedNoFrame("browser-write-failed", err)
 				return
 			}
 			// A WebTransport client took the session over: relay the agent's error, then tell
 			// this socket it lost, exactly as for a later signaling attach. semantics: agent-api.md §Signaling relay
-			if isTakenOverError(frame) {
+			if wrote && isTakenOverError(f.Msg) {
 				takenOver()
 				return
 			}

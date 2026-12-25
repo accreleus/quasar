@@ -73,6 +73,35 @@ func TestR2ReportWithoutAValidAttachmentIDIsDropped(t *testing.T) {
 	}
 }
 
+// R2 from the wire: a frame that carries `type` or `attachment_id` twice, or in another case,
+// is dropped whichever of the two the read loop meets, and the connection survives it.
+func TestR2AmbiguousRoutedMemberIsDroppedOnTheWire(t *testing.T) {
+	ev := &failureEvents{}
+	f := newSignalingFixture(t, ev)
+	ws, host := f.connect(t, "amend111-ambiguous")
+	sess := f.seedSession(t, host)
+	ch := make(chan RelayFrame, 8)
+	id := f.h.relay.Register(sess, ch).AttachmentID
+
+	const masked = `{"type":"transport_failed","Type":"ice","pc":"video","reason":"ice_failed"}`
+	bad := []string{
+		fmt.Sprintf(`{"type":"signaling","session_id":%q,"msg":%s}`, sess, masked),
+		fmt.Sprintf(`{"type":"signaling","session_id":%q,"Attachment_ID":%q,"msg":%s}`, sess, id, reportFrame),
+		fmt.Sprintf(`{"type":"signaling","session_id":%q,"attachment_id":"","attachment_id":%q,"msg":%s}`, sess, id, reportFrame),
+		fmt.Sprintf(`{"type":"signaling","Type":"signaling","session_id":%q,"attachment_id":%q,"msg":%s}`, sess, id, reportFrame),
+		fmt.Sprintf(`{"Type":"heartbeat","type":"signaling","session_id":%q,"attachment_id":%q,"msg":%s}`, sess, id, reportFrame),
+	}
+	for i, frame := range bad {
+		sendRaw(t, ws, frame)
+		sentinel(t, ws, sess, ch, i)
+	}
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	if ev.failures != 0 {
+		t.Fatalf("a dropped frame failed the session %d times", ev.failures)
+	}
+}
+
 // R5, R6 from the wire: a report reaches the socket its attachment_id names, as the inner
 // message only. Any other id is dropped without failing the session or the connection.
 func TestR5R6ReportIsDeliveredByAttachmentID(t *testing.T) {

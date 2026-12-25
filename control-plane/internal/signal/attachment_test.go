@@ -240,6 +240,59 @@ func TestR6ReportQueuedForASocketDisplacedBeforeTheWriteIsDropped(t *testing.T) 
 	}
 }
 
+// R5, R6: no displacement lands between the pump's current check and its write of an addressed
+// frame. The gate sits in that gap: it starts a displacement and gives it a bounded chance to
+// finish before the write. Without the admission, the displacement finishes inside the gate.
+func TestR5NoDisplacementBetweenTheCurrentCheckAndTheAddressedWrite(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	relay := agentws.NewRelayBus(discardLog())
+	h := NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
+		origins.NewResolver("", false, nil, discardLog()))
+	h.registry = agent
+	landedInGate := make(chan bool, 1)
+	var once sync.Once
+	h.addressedWriteGate = func() {
+		once.Do(func() {
+			landed := make(chan struct{})
+			go func() {
+				relay.Register(sess.ID, make(chan agentws.RelayFrame, 4))
+				close(landed)
+			}()
+			select {
+			case <-landed:
+				landedInGate <- true
+			case <-time.After(200 * time.Millisecond):
+				landedInGate <- false
+			}
+		})
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	first := attach(t, srv, relay, sess, token)
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`)
+	if !relay.DeliverTo(sess.ID, agent.next(t).attachmentID, []byte(reportFrame)) {
+		t.Fatal("the report for the current socket was not queued")
+	}
+	select {
+	case landed := <-landedInGate:
+		if landed {
+			t.Fatal("a displacement landed between the current check and the write of an addressed frame")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the report never reached the addressed-write gate")
+	}
+	// Admitted while current, so the report is written; the displacement lands after it.
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the socket read %s, want the report it was admitted to", got)
+	}
+	if code := awaitClose(t, first); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+}
+
 // R1b, the timeout arm: a token consume that passes its bound closes the socket 4404, and the
 // frame the client wrote before R1 is discarded, not forwarded.
 func TestR1bTokenConsumePastItsBoundCloses4404(t *testing.T) {

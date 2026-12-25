@@ -139,6 +139,13 @@ func (o *signalingOwners) dropUndecodable(err error) {
 		"host_id", o.hostID, "err", err)
 }
 
+// dropAmbiguous logs a frame dropped for errAmbiguousMember, on R2's throttle. Nothing in the
+// frame is validated, so none of it reaches the log.
+func (o *signalingOwners) dropAmbiguous() {
+	o.reports.emit(o.now(), o.log, slog.LevelWarn, "agent frame names a routed member twice or in another case; frame dropped",
+		"token", "agent-frame-ambiguous-member", "host_id", o.hostID)
+}
+
 // dropAddressed logs a frame whose attachment_id named no current socket (R6). A host can loop
 // one for a session it owns, so the line is throttled.
 func (o *signalingOwners) dropAddressed() {

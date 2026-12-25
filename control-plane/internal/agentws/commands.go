@@ -19,6 +19,18 @@ type SignalingEnvelope struct {
 	Msg          json.RawMessage `json:"msg"`
 }
 
+// decodeSignalingEnvelope decodes an agent's signaling frame. An envelope that names one of its
+// fields twice or in another case is errAmbiguousMember; with none left, encoding/json's
+// case-insensitive match is the exact one.
+func decodeSignalingEnvelope(raw []byte) (SignalingEnvelope, error) {
+	var env SignalingEnvelope
+	if _, err := exactMembers(raw, "type", "session_id", "attachment_id", "msg"); err != nil {
+		return env, err
+	}
+	err := json.Unmarshal(raw, &env)
+	return env, err
+}
+
 // This file defines the P1-6 session-lifecycle messages on the agent WebSocket:
 // the downstream commands the control plane sends, and the upstream callbacks the
 // agent reports. Shapes are exactly agent-api.md (P1-A) — a frozen interface.

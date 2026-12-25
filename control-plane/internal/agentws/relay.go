@@ -30,6 +30,10 @@ type browserReg struct {
 	attachmentID string
 	displaced    chan struct{}
 	terminal     chan struct{}
+	// admit serializes this socket's addressed writes (WhileCurrent) with its displacement
+	// (Register). Lock order: admit, then RelayBus.mu. A holder may be inside a socket write,
+	// so nothing may wait for admit while it holds RelayBus.mu or another registration's admit.
+	admit *sync.Mutex
 }
 
 // RelayFrame is one agent frame queued for a browser socket. AttachmentID is set when the
@@ -90,9 +94,32 @@ func NewRelayBus(log *slog.Logger) *RelayBus {
 // displacement, instead of waiting out a read deadline while deaf.
 func (b *RelayBus) Register(sessionID string, ch chan<- RelayFrame) BrowserSignals {
 	// Random, not a counter: a session outlives a control-plane restart, and R1 forbids reuse.
-	reg := browserReg{ch: ch, attachmentID: rand.Text(), displaced: make(chan struct{}), terminal: make(chan struct{})}
-	b.mu.Lock()
-	old, hadOld := b.browsers[sessionID]
+	reg := browserReg{ch: ch, attachmentID: rand.Text(), displaced: make(chan struct{}), terminal: make(chan struct{}),
+		admit: new(sync.Mutex)}
+	// R5, R6 (protocol/signaling-transport-failed.md): the displacement waits for an addressed
+	// write the previous socket was admitted to, so that write never lands after it. The wait
+	// is outside b.mu; if the registration changed meanwhile, start again with the new one.
+	var old browserReg
+	var hadOld bool
+	for {
+		b.mu.Lock()
+		if old, hadOld = b.browsers[sessionID]; !hadOld {
+			break
+		}
+		b.mu.Unlock()
+		old.admit.Lock()
+		b.mu.Lock()
+		if cur, ok := b.browsers[sessionID]; ok && cur.attachmentID == old.attachmentID {
+			break
+		}
+		b.mu.Unlock()
+		old.admit.Unlock()
+	}
+	// b.mu is held, and old.admit if there is a previous socket. Its signal closes before the
+	// new registration is visible, so a pump that can see the new one already reads displaced.
+	if hadOld {
+		close(old.displaced)
+	}
 	b.browsers[sessionID] = reg
 	for _, frame := range b.pending[sessionID] {
 		select {
@@ -103,10 +130,10 @@ func (b *RelayBus) Register(sessionID string, ch chan<- RelayFrame) BrowserSigna
 	delete(b.pending, sessionID)
 	dropped := b.takeDroppedLocked(sessionID)
 	b.mu.Unlock()
-	b.logDropped(sessionID, dropped)
 	if hadOld {
-		close(old.displaced)
+		old.admit.Unlock()
 	}
+	b.logDropped(sessionID, dropped)
 	return BrowserSignals{Displaced: reg.displaced, Terminal: reg.terminal, AttachmentID: reg.attachmentID}
 }
 
@@ -215,6 +242,28 @@ func (b *RelayBus) Current(sessionID, attachmentID string) bool {
 	defer b.mu.Unlock()
 	reg, ok := b.browsers[sessionID]
 	return ok && reg.attachmentID == attachmentID
+}
+
+// WhileCurrent runs fn while attachmentID names the session's current browser socket, and
+// reports whether it ran. No later Register displaces that socket until fn returns, so fn is
+// where an addressed frame is written. fn must not call Register for the session. Forget does
+// not wait for fn: its callers must never block on a client's socket, and that socket's pump
+// writes the session-ended close after fn either way.
+// semantics: protocol/signaling-transport-failed.md R5, R6
+func (b *RelayBus) WhileCurrent(sessionID, attachmentID string, fn func()) bool {
+	b.mu.Lock()
+	reg, ok := b.browsers[sessionID]
+	b.mu.Unlock()
+	if !ok || reg.attachmentID != attachmentID {
+		return false
+	}
+	reg.admit.Lock()
+	defer reg.admit.Unlock()
+	if !b.Current(sessionID, attachmentID) {
+		return false
+	}
+	fn()
+	return true
 }
 
 // DeliverTo queues a frame the node addressed to one attachment, for that socket only, and
