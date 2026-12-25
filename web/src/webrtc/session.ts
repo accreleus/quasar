@@ -669,6 +669,7 @@ export class QuasarSession {
       } catch {
         return;
       }
+      if ("from_a_later_amendment" in msg) return;
 
       if (ws !== this.ws) {
         this.episode.retiredSocketFrame(ws, msg);
