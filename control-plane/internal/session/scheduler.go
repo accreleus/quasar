@@ -97,6 +97,10 @@ type CreateParams struct {
 	CompatGameID string
 	// Kind is KindParked for a warm Steam (amendment 39); "" is a play.
 	Kind string
+	// IdempotencyKey and IdempotencyHash are the launch request's key and body
+	// digest (control-api.md §Launch idempotency key); "" for none.
+	IdempotencyKey  string
+	IdempotencyHash []byte
 	// claim adopts the caller's parked session (control-api.md §Warm Steam,
 	// "Claim"). The stream fields above are then what the launch resolved on the
 	// parked session's GPU.
@@ -275,6 +279,13 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		`SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, p.UserID,
 	); err != nil {
 		return Session{}, false, fmt.Errorf("lock user: %w", err)
+	}
+
+	// Under the user lock a racing launch with the same key has committed or not
+	// begun, so this read decides; sessions_user_idempotency_key_uniq guarantees
+	// it. Before every gate: a repeat must not be refused by the session it made.
+	if err := idempotentReplay(ctx, tx, p.UserID, p.IdempotencyKey, p.IdempotencyHash); err != nil {
+		return Session{}, false, err
 	}
 
 	// Keep the parent and launched tile alive through entitlement and
@@ -547,7 +558,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		    assigned_at,
 		    kind, parked_until,
 		    shared_home_app_id,
-		    pyrowave_slot
+		    pyrowave_slot,
+		    idempotency_key, idempotency_request_hash
 		) VALUES (
 		    $1, $2, $3, $4, 'assigned',
 		    $5, $6, $7, $8, $9,
@@ -567,7 +579,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		    $21::bool AND $4::uuid IS NOT NULL AND (
 		        SELECT count(*) FROM sessions x
 		        WHERE x.gpu_id = $4::uuid AND x.pyrowave_slot AND x.state IN `+activeStatesSQL+`
-		    ) < COALESCE((SELECT pyrowave_max_per_gpu FROM instance_settings WHERE id = true), 1)
+		    ) < COALESCE((SELECT pyrowave_max_per_gpu FROM instance_settings WHERE id = true), 1),
+		    NULLIF($22, ''), CASE WHEN $22 <> '' THEN $23::bytea END
 		)
 		RETURNING `+sessionCols,
 		p.UserID, p.AppID, hostID, gpuID,
@@ -582,6 +595,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		p.Kind, parkedMinutes,
 		p.SharedHomeAppID,
 		p.PyroWaveCandidate,
+		p.IdempotencyKey, p.IdempotencyHash,
 	))
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.ConstraintName == "sessions_one_parked_per_user" {
@@ -605,7 +619,15 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	commitCtx := ctx
+	if p.IdempotencyKey != "" {
+		// A commit cancelled mid-flight can still land: the key would be bound to a
+		// row this request never dispatches and never fails.
+		var cancel context.CancelFunc
+		commitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
+	if err := tx.Commit(commitCtx); err != nil {
 		return Session{}, false, fmt.Errorf("commit: %w", err)
 	}
 

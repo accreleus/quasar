@@ -40,6 +40,7 @@ const (
 	CodeParentAppDisabled    = "parent_app_disabled"            // 409
 	CodeProfileIneligible    = "profile_ineligible"             // 409
 	CodeProfileNotLaunchable = "profile_not_launchable_for_app" // 409
+	CodeIdempotencyKeyReused = "idempotency_key_reused"         // 409, control-api.md §Launch idempotency key
 	CodeRegistrationClosed   = "registration_closed"            // 403
 	CodeInvalidInvite        = "invalid_invite"                 // 400, non-enumerating
 	CodeClientTooOld         = "client_too_old"                 // 426

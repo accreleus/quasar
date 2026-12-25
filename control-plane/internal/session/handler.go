@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -283,6 +285,8 @@ type sessionResp struct {
 	// The Steam parent whose library this session also mounts; always
 	// serialized. semantics: control-api.md §Storage
 	SharedHomeAppID *string `json:"shared_home_app_id"`
+	// Omitted when the launch carried none. semantics: control-api.md §Launch idempotency key
+	IdempotencyKey *string `json:"idempotency_key,omitempty"`
 	// Always serialized. semantics: control-api.md §Transport — WebRTC and WebTransport
 	Transport               string  `json:"transport"`
 	TransportReason         *string `json:"transport_reason"`
@@ -437,6 +441,7 @@ func sessionRespWithStream(s Session, stream streamResp, local lifecycleLocal) s
 		HealthState:     string(s.HealthState),
 		HealthReason:    s.HealthReason,
 		SharedHomeAppID: s.SharedHomeAppID,
+		IdempotencyKey:  s.IdempotencyKey,
 		Transport:       s.Transport,
 		TransportReason: s.TransportReason,
 
@@ -472,25 +477,16 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		AppID      string  `json:"app_id"`
-		ProfileID  *string `json:"profile_id"`
-		ClientType *string `json:"client_type"` // "native" | "browser"; absent ⇒ browser
-		// The launch REQUEST, absent ⇒ false. A plain bool, not a pointer: there
-		// is nothing to distinguish an absent value from an explicit false.
-		Mic bool `json:"mic"`
-		// "webrtc" | "webtransport"; absent ⇒ the profile decides.
-		Transport *string `json:"transport"`
-		// Amendment 58: Ultra-low latency (PyroWave) picked; a wrong type is a 400 here.
-		PyroWave bool `json:"pyrowave"`
-		Stream   *struct {
-			Width       *int32  `json:"width"`
-			Height      *int32  `json:"height"`
-			FPS         *int32  `json:"fps"`
-			BitrateKbps *int32  `json:"bitrate_kbps"`
-			H264Profile *string `json:"h264_profile"`
-			Codec       *string `json:"codec"`
-		} `json:"stream"`
+	var req launchRequest
+	// Present and malformed is a 400, never ignored.
+	idemKey := ""
+	if keys := r.Header.Values("Idempotency-Key"); len(keys) > 0 {
+		if len(keys) != 1 || !idempotencyKeyRE.MatchString(keys[0]) {
+			httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed,
+				"Idempotency-Key must be 16 to 64 characters from A-Z, a-z, 0-9, - and _")
+			return
+		}
+		idemKey = keys[0]
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -551,9 +547,26 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		lp.Transport = *req.Transport
 	}
 	lp.PyroWave = req.PyroWave
+	if idemKey != "" {
+		lp.IdempotencyKey, lp.RequestHash = idemKey, req.digest()
+	}
 
 	res, err := h.coord.LaunchByProfile(r.Context(), user.ID, lp)
+	var replay *IdempotentReplayError
 	switch {
+	// 200, not 201, and no signaling: nothing was launched and nothing is minted.
+	case errors.As(err, &replay):
+		_, resp, err := h.lockedSessionResp(r.Context(), replay.SessionID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not get session")
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"session": resp})
+		return
+	case errors.Is(err, ErrIdempotencyKeyReused):
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeIdempotencyKeyReused,
+			"this Idempotency-Key already made a session from a different launch request; use a new key")
+		return
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "app not found")
 		return
@@ -662,7 +675,8 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if res.Session.HostID != nil {
 		launched["host_id"] = *res.Session.HostID
 	}
-	h.recordActivity(r.Context(), user.ID, "session.launched", "session", res.Session.ID, launched)
+	// The launch happened even if its client has gone (a keyed launch finishes without it).
+	h.recordActivity(context.WithoutCancel(r.Context()), user.ID, "session.launched", "session", res.Session.ID, launched)
 
 	body := map[string]any{
 		"session":   h.rereadSessionResp(r.Context(), res.Session),
@@ -679,6 +693,43 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 }
 
 const noticeCodeSteamLibraryNotShared = "steam_library_not_shared"
+
+// launchRequest is the POST /v1/sessions body.
+//
+// omitempty everywhere, and never rename or reorder a member: digest is this
+// struct re-marshalled, and a changed digest turns every stored key into a 409
+// (guarded by TestLaunchRequestDigestIsPinned).
+type launchRequest struct {
+	AppID      string  `json:"app_id"`
+	ProfileID  *string `json:"profile_id,omitempty"`
+	ClientType *string `json:"client_type,omitempty"` // "native" | "browser"; absent ⇒ browser
+	// The launch REQUEST, absent ⇒ false. A plain bool, not a pointer: there
+	// is nothing to distinguish an absent value from an explicit false.
+	Mic bool `json:"mic,omitempty"`
+	// "webrtc" | "webtransport"; absent ⇒ the profile decides.
+	Transport *string `json:"transport,omitempty"`
+	// Amendment 58: Ultra-low latency (PyroWave) picked; a wrong type is a 400 here.
+	PyroWave bool `json:"pyrowave,omitempty"`
+	Stream   *struct {
+		Width       *int32  `json:"width,omitempty"`
+		Height      *int32  `json:"height,omitempty"`
+		FPS         *int32  `json:"fps,omitempty"`
+		BitrateKbps *int32  `json:"bitrate_kbps,omitempty"`
+		H264Profile *string `json:"h264_profile,omitempty"`
+		Codec       *string `json:"codec,omitempty"`
+	} `json:"stream,omitempty"`
+}
+
+// digest identifies the launch for an Idempotency-Key repeat
+// (control-api.md §Launch idempotency key, "The same launch").
+func (r launchRequest) digest() []byte {
+	canonical, _ := json.Marshal(r) // strings, ints and bools only: cannot fail
+	sum := sha256.Sum256(canonical)
+	return sum[:]
+}
+
+// semantics: control-api.md §Launch idempotency key
+var idempotencyKeyRE = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
 // handleSteamWarm is the library heartbeat. Once authenticated it always
 // answers 204 with no body; a body is ignored (control-api.md §Warm Steam).

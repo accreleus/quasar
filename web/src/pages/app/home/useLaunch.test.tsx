@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as libraryApi from "../../../api/library";
 import { ApiError } from "../../../api/client";
 import type { App, ProfilesResponse } from "../../../api/types";
+import { AuthContext, type AuthContextValue } from "../../../auth/context";
 import { ToastProvider } from "../../../components/Toast";
 import { useLaunch } from "./useLaunch";
 
@@ -155,6 +156,116 @@ describe("useLaunch while the parked Steam restarts (#1163)", () => {
     });
     expect(libraryApi.launchSession).toHaveBeenCalledTimes(2);
     expect(screen.queryByText(/Waiting for a slot/)).toBeNull();
+  });
+});
+
+describe("useLaunch idempotency key (#1866)", () => {
+  const launched = {
+    session: { id: "new-1", stream: { width: 1920, height: 1080, fps: 60, codec: "h264" } },
+    signaling: { url: "ws://x", token: "t" },
+  } as never;
+  const key = (call: number) => vi.mocked(libraryApi.launchSession).mock.calls[call][3];
+  afterEach(() => vi.resetAllMocks());
+
+  it("sends the same key on its own retry of one launch", async () => {
+    vi.mocked(libraryApi.launchSession)
+      .mockRejectedValueOnce(
+        new ApiError(503, "capacity_exhausted", "restarting", undefined, undefined, 0, "steam_restarting"),
+      )
+      .mockResolvedValueOnce(launched);
+    const { result } = renderLaunch();
+
+    act(() => {
+      void result.current.launchApp(app, "1080p60");
+    });
+
+    await waitFor(() => expect(libraryApi.launchSession).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    expect(key(0)).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+    expect(key(1)).toBe(key(0));
+  });
+
+  it("sends a fresh key for each launch the user asks for", async () => {
+    vi.mocked(libraryApi.launchSession).mockRejectedValue(new ApiError(409, "conflict", "no"));
+    const { result } = renderLaunch();
+
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+
+    expect(libraryApi.launchSession).toHaveBeenCalledTimes(2);
+    expect(key(1)).not.toBe(key(0));
+  });
+
+  // GET /v1/me advertised launch_idempotency_v1.
+  function renderLaunchWithCapability() {
+    const auth: AuthContextValue = {
+      status: "authenticated",
+      user: null,
+      token: "tok",
+      isAdmin: false,
+      sessionExpired: false,
+      launchIdempotency: true,
+      login: vi.fn(),
+      claim: vi.fn(),
+      logout: vi.fn(),
+    };
+    return renderHook(
+      () =>
+        useLaunch({
+          token: "tok",
+          apps: [app],
+          liveSession: null,
+          canDecodeH264: true,
+          fetchProfiles: async () => null,
+          revealDetail: () => {},
+        }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <AuthContext.Provider value={auth}>{wrapper({ children })}</AuthContext.Provider>
+        ),
+      },
+    );
+  }
+
+  it("repeats a POST that got no answer, with the same key, when the server advertises the capability", async () => {
+    vi.mocked(libraryApi.launchSession)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ session: { id: "made-earlier" } } as never);
+    const { result } = renderLaunchWithCapability();
+
+    act(() => {
+      void result.current.launchApp(app, "1080p60");
+    });
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/app/session/made-earlier"), { timeout: 3000 });
+    expect(libraryApi.launchSession).toHaveBeenCalledTimes(2);
+    expect(key(1)).toBe(key(0));
+  });
+
+  it("does not repeat a POST that got no answer without the capability", async () => {
+    vi.mocked(libraryApi.launchSession).mockRejectedValue(new TypeError("Failed to fetch"));
+    const { result } = renderLaunch();
+
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+
+    expect(libraryApi.launchSession).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Launch failed")).toBeTruthy();
+  });
+
+  it("joins the session a repeat names, which carries no signaling", async () => {
+    vi.mocked(libraryApi.launchSession).mockResolvedValue({ session: { id: "made-earlier" } } as never);
+    const { result } = renderLaunch();
+
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+
+    expect(navigate).toHaveBeenCalledWith("/app/session/made-earlier");
   });
 });
 
