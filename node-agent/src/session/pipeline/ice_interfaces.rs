@@ -4,7 +4,7 @@
 //! (Docker bridges, veth pairs, link-local, libvirt bridges): about six candidate frames
 //! per address, ~880 per session on a host with ~150 addresses. We tell the ICE agent
 //! which local addresses to use *before* it gathers, via GstWebRTCICE's `add-local-ip-address`
-//! action signal (GStreamer 1.28.8 + libnice 0.1.24 in the image): once any address is
+//! action signal (GStreamer 1.28.10 + libnice 0.1.24 in the image): once any address is
 //! added, libnice stops enumerating the host and gathers on those alone, UDP and TCP, so
 //! nothing is gathered and then thrown away. STUN/TURN and mDNS are unaffected (they
 //! derive from the host candidates that remain).

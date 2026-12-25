@@ -1,16 +1,17 @@
 # #1227: vulkanh264enc writes the SPS VUI colour description from its input
 # caps' colorimetry, as vulkanh265enc does. Untagged input writes none.
 diff --git a/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c b/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
-index 8781bc7..c566ee0 100644
+index bf56a568..df19f0b2 100644
 --- a/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
 +++ b/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
-@@ -1137,6 +1137,36 @@ gst_vulkan_h264_encoder_update_parameters (GstVulkanH264Encoder * self,
+@@ -1137,6 +1137,40 @@ gst_vulkan_h264_encoder_update_parameters (GstVulkanH264Encoder * self,
    return GST_FLOW_OK;
  }
  
 +/* Quasar (#1227): the SPS VUI colour description from the input caps'
 + * colorimetry, as vulkanh265enc writes it. Untagged input writes none, so the
-+ * test is the caps field: GstVideoInfo fills a size-based default without it.
++ * test is the caps field: GstVideoInfo fills a size-based default without it,
++ * and from 1.28.10 the base class writes that default, which is cleared here.
 + * gst_h264_bit_writer_sps() puts these into the bitstream. */
 +static void
 +_set_vui_colour_description (GstVulkanH264Encoder * self, GstH264SPS * sps)
@@ -19,8 +20,11 @@ index 8781bc7..c566ee0 100644
 +  const GstVideoColorimetry *ci = &self->in_state->info.colorimetry;
 +
 +  if (!gst_structure_has_field (gst_caps_get_structure (self->in_state->caps, 0),
-+          "colorimetry"))
++          "colorimetry")) {
++    vui->video_signal_type_present_flag = 0;
++    vui->colour_description_present_flag = 0;
 +    return;
++  }
 +
 +  vui->video_signal_type_present_flag = 1;
 +  vui->video_format = 5;        /* Unspecified */
@@ -41,7 +45,7 @@ index 8781bc7..c566ee0 100644
  static GstFlowReturn
  gst_vulkan_h264_encoder_new_parameters (GstH264Encoder * encoder,
      GstH264SPS * sps, GstH264PPS * pps)
-@@ -1165,6 +1195,8 @@ gst_vulkan_h264_encoder_new_parameters (GstH264Encoder * encoder,
+@@ -1165,6 +1199,8 @@ gst_vulkan_h264_encoder_new_parameters (GstH264Encoder * encoder,
          MIN (gst_h264_level_idc_from_vk (vk_max_level), sps->level_idc);
    }
  

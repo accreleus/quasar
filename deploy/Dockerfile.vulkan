@@ -11,7 +11,7 @@
 # current Mesa/Vulkan userspace out of the box, plus RPM Fusion freeworld for the patent-encumbered
 # VA/Vulkan H.264 encode entrypoints. Matching that on Ubuntu 24.04 would mean hand-rolling both.
 #
-# Why source GStreamer 1.28.8, not the apt/dnf package: `vulkanh264enc` only exists from gst 1.28,
+# Why source GStreamer 1.28.10, not the apt/dnf package: `vulkanh264enc` only exists from gst 1.28,
 # and it needs two carried patches (deploy/patches/vulkan/, vendored verbatim from
 # games-on-whales/gst-wayland-display@43d4c25, PR #37) — see deploy/patches/vulkan/README.md.
 # The DPB-pool patch is MANDATORY: without it, vulkanh264enc asserts the first time an allocation
@@ -58,7 +58,7 @@
 #                                           nv      = runtime + CUDA runtime libs only
 #
 # `toolchain` holds everything pin-keyed and expensive (~40 min): patched GStreamer
-# 1.28.8, gst-interpipe, gst-plugins-rs, gst-wayland-display, Rust, CUDA. `build`
+# 1.28.10, gst-interpipe, gst-plugins-rs, gst-wayland-display, Rust, CUDA. `build`
 # holds only the node-agent compile (~5 min). Set TOOLCHAIN_IMAGE to a published
 # quasar-gst-toolchain tag and the toolchain stage is never instantiated — see the
 # TOOLCHAIN SELECTION block below.
@@ -105,7 +105,7 @@
 # Docker syntax). build-images.sh asserts the agreement on every build and
 # refuses to build on a mismatch, so edit pins.env and mirror it here.
 ARG QUASAR_BASE_IMAGE=ghcr.io/accreleus/quasar-base:latest
-ARG GST_VERSION=1.28.8
+ARG GST_VERSION=1.28.10
 ARG GST_PLUGINS_RS_REF=cee45224cb2d10e1523af4f256d0dd64c8b29491
 ARG GST_INTERPIPE_REF=0c454917
 ARG GST_WAYLAND_DISPLAY_REPO=https://github.com/salty2011/gst-wayland-display.git
@@ -319,7 +319,7 @@ ARG CARGO_C_VERSION
 RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
     && rm -rf /opt/cargo/registry/src
 
-# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-three vendored patches, applied in the order below; the
+# Patched GStreamer 1.28.10 -> /opt/gst. Twenty-three vendored patches, applied in the order below; the
 # order is load-bearing (each was diffed against the tree with its predecessors applied) and is
 # documented per patch in deploy/patches/vulkan/README.md. The fifth (gst-wayland-display's own)
 # shares one GstVulkanQueue per VkQueue, so every submitter on a queue takes one submit lock.
@@ -335,9 +335,10 @@ RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
 # fails the build if any of them still converts kbit/s with 1024.
 # gstreamer-nvenc-kbit-1000.patch (#1721) does the same for the NVENC encoders (sys/nvcodec only,
 # so its place is free); it goes after the Vulkan one, and its grep fails the build the same way.
-# gstreamer-nvenc-h264-bitstream-restriction.patch (#1814) sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::
-# bitstreamRestrictionFlag when there are no B-frames (sys/nvcodec/gstnvh264encoder.cpp only); it
-# applies last after gstreamer-nvenc-kbit-1000.patch.
+# gstreamer-nvenc-h264-bitstream-restriction.patch (#1814): upstream sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::
+# bitstreamRestrictionFlag itself from 1.28.10, so the patch only adds the debug message the image
+# contract reads, on upstream's line (sys/nvcodec/gstnvh264encoder.cpp only); it applies last after
+# gstreamer-nvenc-kbit-1000.patch.
 ARG GST_VERSION
 ARG GST_TESTS
 
