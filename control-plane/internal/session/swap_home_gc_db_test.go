@@ -26,7 +26,7 @@ func TestPendingManagedSwapProtectsTargetHomeAcrossRestart(t *testing.T) {
 	must(t, err)
 	must(t, store.GuardHomeForSwap(context.Background(), sess.ID, s.userID, app, s.hostID))
 	mgr := storage.NewLocal(pool, testHomeRoot)
-	if _, err := mgr.TombstoneHome(context.Background(), homeID); !errors.Is(err, storage.ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(context.Background(), "", homeID); !errors.Is(err, storage.ErrHomeInUse) {
 		t.Fatalf("pending target tombstone = %v, want home in use", err)
 	}
 	_, err = pool.Exec(context.Background(), `UPDATE user_homes SET gc_after=now()-interval '25 hours' WHERE id=$1::uuid`, homeID)
@@ -88,7 +88,7 @@ func TestCapableSwapTargetHoldOutlivesSyntheticTerminal(t *testing.T) {
 	_, err = store.Transition(ctx, sess.ID, StateFailed, nil, nil)
 	must(t, err)
 	mgr := storage.NewLocal(pool, testHomeRoot)
-	if _, err := mgr.TombstoneHome(ctx, homeID); !errors.Is(err, storage.ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(ctx, "", homeID); !errors.Is(err, storage.ErrHomeInUse) {
 		t.Fatalf("synthetic terminal exposed target: %v", err)
 	}
 	_, err = store.ScheduleAndCreate(ctx, managedLaunchParams(s, target))
@@ -225,7 +225,7 @@ func TestStopDuringPendingManagedSwapKeepsTargetHomeProtected(t *testing.T) {
 		t.Fatalf("stop erased durable target guard: state=%s detail=%v", stopping.State, stopping.StateDetail)
 	}
 	mgr := storage.NewLocal(pool, testHomeRoot)
-	if _, err := mgr.TombstoneHome(ctx, homeID); !errors.Is(err, storage.ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(ctx, "", homeID); !errors.Is(err, storage.ErrHomeInUse) {
 		t.Fatalf("stopping swap target tombstone = %v, want home in use", err)
 	}
 	_, err = pool.Exec(ctx, `UPDATE user_homes SET gc_after=now()-interval '25 hours' WHERE id=$1::uuid`, homeID)
@@ -269,7 +269,7 @@ func TestUncertainManagedSwapAckRetainsHomeHold(t *testing.T) {
 		t.Fatal("uncertain ack removed pending target")
 	}
 	mgr := storage.NewLocal(pool, testHomeRoot)
-	if _, err := mgr.TombstoneHome(context.Background(), homeID); !errors.Is(err, storage.ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(context.Background(), "", homeID); !errors.Is(err, storage.ErrHomeInUse) {
 		t.Fatalf("uncertain ack exposed target home: %v", err)
 	}
 	// An authenticated rollback for this still-known target can release it.
@@ -278,7 +278,7 @@ func TestUncertainManagedSwapAckRetainsHomeHold(t *testing.T) {
 	if _, pending := swap.pendingSwaps[sess.ID]; pending {
 		t.Fatal("authenticated rollback left pending target")
 	}
-	if _, err := mgr.TombstoneHome(context.Background(), homeID); err != nil {
+	if _, err := mgr.TombstoneHome(context.Background(), "", homeID); err != nil {
 		t.Fatalf("authenticated rollback did not release target home: %v", err)
 	}
 }
@@ -323,7 +323,7 @@ func TestManagedSwapAndTombstoneSerializeBeforeTargetDispatch(t *testing.T) {
 	}
 	tombstoneResult := make(chan error, 1)
 	go func() {
-		_, err := storage.NewLocal(pool, testHomeRoot).TombstoneHome(context.Background(), homeID)
+		_, err := storage.NewLocal(pool, testHomeRoot).TombstoneHome(context.Background(), "", homeID)
 		tombstoneResult <- err
 	}()
 	must(t, blocker.Rollback(context.Background()))

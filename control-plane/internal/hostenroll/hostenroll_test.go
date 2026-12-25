@@ -14,7 +14,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/migrate"
 	"github.com/accreleus/quasar/control-plane/migrations"
@@ -77,7 +76,7 @@ func adminClient(t *testing.T, pool *pgxpool.Pool) func(method, path, body strin
 
 	authHandler := auth.NewHandler(authSvc)
 	mux := http.NewServeMux()
-	NewHandler(NewStore(pool), audit.NewStore(pool)).Register(mux,
+	NewHandler(NewStore(pool)).Register(mux,
 		func(next http.Handler) http.Handler {
 			return authHandler.RequireAuth(authHandler.RequireAdmin(next))
 		})
@@ -202,7 +201,7 @@ func TestListPendingMatchesWhatWouldRedeem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mint revoked: %v", err)
 	}
-	if err := s.Revoke(ctx, dead.ID); err != nil {
+	if err := s.Revoke(ctx, "", dead.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	past := time.Now().Add(-time.Minute)

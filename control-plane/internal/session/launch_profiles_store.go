@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
@@ -442,7 +443,7 @@ func insertRungs(ctx context.Context, tx pgx.Tx, lpID string, rungs []string) er
 // global policy, or any user preference references it. The existence check and
 // the reference checks run in ONE transaction so a concurrent app/policy edit
 // cannot slip a reference in between them.
-func (s *Store) DeleteLaunchProfile(ctx context.Context, id string) error {
+func (s *Store) DeleteLaunchProfile(ctx context.Context, actorID, id string, details map[string]any) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete launch profile: %w", err)
@@ -471,6 +472,9 @@ func (s *Store) DeleteLaunchProfile(ctx context.Context, id string) error {
 
 	if _, err := tx.Exec(ctx, `DELETE FROM launch_profiles WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("delete launch profile: %w", err)
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "launch_profile.delete", "launch_profile", id, details); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

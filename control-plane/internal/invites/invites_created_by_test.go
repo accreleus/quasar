@@ -146,7 +146,7 @@ func TestPendingFilterExcludesEveryDeadInvite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mint revoked: %v", err)
 	}
-	if err := s.Revoke(ctx, revoked.ID); err != nil {
+	if err := s.Revoke(ctx, "", revoked.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 

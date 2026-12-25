@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
@@ -17,18 +16,13 @@ import (
 type Handler struct {
 	store   *Store
 	baseURL string // configured public base URL; "" -> invite_url omitted (UI composes it)
-	auditor audit.Recorder
 }
 
 // NewHandler builds the invites HTTP handler. baseURL is the instance's public base URL
 // (PUBLIC_BASE_URL); when empty, mint responses omit invite_url and the admin UI composes
 // the magic link from code + window.location.origin (contract B.2).
-func NewHandler(store *Store, baseURL string, auditors ...audit.Recorder) *Handler {
-	h := &Handler{store: store, baseURL: strings.TrimRight(baseURL, "/")}
-	if len(auditors) > 0 {
-		h.auditor = auditors[0]
-	}
-	return h
+func NewHandler(store *Store, baseURL string) *Handler {
+	return &Handler{store: store, baseURL: strings.TrimRight(baseURL, "/")}
 }
 
 // Register wires the admin invite routes. admin must compose RequireAuth→RequireAdmin.
@@ -115,13 +109,6 @@ func (h *Handler) handleMint(w http.ResponseWriter, r *http.Request) {
 	if h.baseURL != "" {
 		resp.InviteURL = h.baseURL + "/register?invite=" + code
 	}
-	// Never the code or the url: this row is readable by every admin forever,
-	// and the plaintext is shown exactly once, to the minter.
-	details := map[string]any{"role": inv.Role, "max_uses": inv.MaxUses}
-	if inv.ExpiresAt != nil {
-		details["expires_at"] = inv.ExpiresAt.UTC().Format(time.RFC3339)
-	}
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "invite.minted", "invite", inv.ID, details)
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"invite": resp})
 }
 
@@ -149,13 +136,12 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid invite id")
 		return
 	}
-	if err := h.store.Revoke(r.Context(), id); err != nil {
+	user, _ := auth.UserFromContext(r.Context())
+	if err := h.store.Revoke(r.Context(), user.ID, id); err != nil {
 		slog.Error("revoke invite", "err", err, "id", id)
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not revoke invite")
 		return
 	}
-	user, _ := auth.UserFromContext(r.Context())
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "invite.revoked", "invite", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -23,22 +23,12 @@ import (
 type Handler struct {
 	store *Store
 	log   *slog.Logger
-	// auditor mirrors the interface the artwork/console handlers use.
-	auditor interface {
-		Record(context.Context, string, string, string, string, map[string]any) error
-	}
 }
 
 // NewHandler builds the handler. store may be nil only in route-registration
 // tests; every request path checks it.
-func NewHandler(store *Store, log *slog.Logger, auditors ...interface {
-	Record(context.Context, string, string, string, string, map[string]any) error
-}) *Handler {
-	h := &Handler{store: store, log: log}
-	if len(auditors) > 0 {
-		h.auditor = auditors[0]
-	}
-	return h
+func NewHandler(store *Store, log *slog.Logger) *Handler {
+	return &Handler{store: store, log: log}
 }
 
 // Register wires the routes. admin must already compose
@@ -182,8 +172,6 @@ func (h *Handler) handleSet(w http.ResponseWriter, r *http.Request) {
 		h.writeErr(w, name, err)
 		return
 	}
-	// Audited by NAME only. The value is never a detail on an audit row.
-	h.record(r, "instance.secret.set", name)
 	h.writeStatus(w, r, name)
 }
 
@@ -192,11 +180,11 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if err := h.store.Delete(r.Context(), name); err != nil {
+	user, _ := auth.UserFromContext(r.Context())
+	if err := h.store.Delete(r.Context(), user.ID, name); err != nil {
 		h.writeErr(w, name, err)
 		return
 	}
-	h.record(r, "instance.secret.cleared", name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -254,15 +242,5 @@ func (h *Handler) writeErr(w http.ResponseWriter, name string, err error) {
 		// response stays generic regardless.
 		h.log.Warn("secrets: request failed", "secret", name, "err", err)
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not update the secret")
-	}
-}
-
-func (h *Handler) record(r *http.Request, action, name string) {
-	if h.auditor == nil {
-		return
-	}
-	user, _ := auth.UserFromContext(r.Context())
-	if err := h.auditor.Record(r.Context(), user.ID, action, "secret", name, nil); err != nil {
-		h.log.Warn("secrets: record admin activity failed", "action", action, "err", err)
 	}
 }

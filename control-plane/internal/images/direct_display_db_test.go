@@ -144,7 +144,7 @@ func TestReinstallStampsDirectDisplay(t *testing.T) {
 	ctx := context.Background()
 	f := seedDirectFixture(t, env)
 
-	if err := env.store.Uninstall(ctx, imgID); err != nil {
+	if err := env.store.Uninstall(ctx, "", imgID); err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
 	seedCatalogRuntime(t, env, imgVer2, imgDigest2, "steam", directSteamRuntime)

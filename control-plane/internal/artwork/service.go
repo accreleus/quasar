@@ -617,11 +617,11 @@ func (s *Service) Upload(ctx context.Context, appID, crop, declaredType string, 
 }
 
 // Clear removes an app's artwork, returning it to the gradient tile.
-func (s *Service) Clear(ctx context.Context, appID string) error {
+func (s *Service) Clear(ctx context.Context, actorUserID, appID string) error {
 	if _, err := s.store.App(ctx, appID); err != nil {
 		return err
 	}
-	return s.store.Clear(ctx, appID)
+	return s.store.ClearByAdmin(ctx, actorUserID, appID)
 }
 
 // cacheCrops fetches whichever crop URLs are non-empty and stores them locally.

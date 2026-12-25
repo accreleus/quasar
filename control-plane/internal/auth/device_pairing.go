@@ -413,20 +413,14 @@ func (h *Handler) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := UserFromContext(r.Context())
-	p, left, err := h.svc.store.approvePairing(r.Context(), user.ID, f.id, id, req.MatchCode)
+	left, err := h.svc.store.approvePairing(r.Context(), user.ID, f.id, id, req.MatchCode)
 	if err != nil {
 		h.pairingError(w, err)
 		return
 	}
 	if left < 0 {
-		audit.TryRecord(r.Context(), h.auditor, p.userID, "device_pairing.approved", "device_pairing", p.id, p.auditDetails())
 		w.WriteHeader(http.StatusNoContent)
 		return
-	}
-	if left == 0 {
-		details := p.auditDetails()
-		details["denied_reason"] = "match_failed"
-		audit.TryRecord(r.Context(), h.auditor, p.userID, "device_pairing.denied", "device_pairing", p.id, details)
 	}
 	httpx.WriteJSON(w, http.StatusConflict, map[string]any{
 		"error":         map[string]any{"code": httpx.CodeMatchCodeMismatch, "message": "that code does not match the phone"},
@@ -436,14 +430,14 @@ func (h *Handler) handlePairingApprove(w http.ResponseWriter, r *http.Request) {
 
 // approvePairing compares the match code under the pairing's lock. left is -1 on a
 // match, else the attempts left after this wrong code (0: now denied).
-func (s *store) approvePairing(ctx context.Context, userID, tokenID, id, code string) (pairingRow, int, error) {
+func (s *store) approvePairing(ctx context.Context, userID, tokenID, id, code string) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return pairingRow{}, 0, err
+		return 0, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, userID); err != nil {
-		return pairingRow{}, 0, err
+		return 0, err
 	}
 	// Its own statement, after the lock: it must see a revocation that committed during the wait.
 	var one int
@@ -452,34 +446,49 @@ func (s *store) approvePairing(ctx context.Context, userID, tokenID, id, code st
 		WHERE t.id = $1::uuid AND t.revoked_at IS NULL AND t.expires_at > clock_timestamp() AND u.disabled_at IS NULL
 	`, tokenID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pairingRow{}, 0, ErrUserNotFound
+		return 0, ErrUserNotFound
 	}
 	if err != nil {
-		return pairingRow{}, 0, err
+		return 0, err
 	}
 	p, err := lockPairing(ctx, tx, pairingLockOwned, id, tokenID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pairingRow{}, 0, errPairingNotFound
+		return 0, errPairingNotFound
 	}
 	if err != nil {
-		return pairingRow{}, 0, err
+		return 0, err
 	}
 	if p.effectiveState() != "redeemed" {
-		return pairingRow{}, 0, errPairingConflict
+		return 0, errPairingConflict
 	}
 	if subtle.ConstantTimeCompare([]byte(code), []byte(p.matchCode)) == 1 {
 		ok, err := move(ctx, tx, moveApprove, p.id)
 		if err != nil || !ok {
-			return pairingRow{}, 0, conflictUnless(err)
+			return 0, conflictUnless(err)
 		}
-		return p, -1, tx.Commit(ctx)
+		if err := audit.RecordTx(ctx, tx, p.userID, "device_pairing.approved", "device_pairing", p.id, p.auditDetails()); err != nil {
+			return 0, err
+		}
+		return -1, tx.Commit(ctx)
 	}
 	attempts := p.matchAttempts + 1
 	ok, err := move(ctx, tx, moveMismatch, p.id, attempts)
 	if err != nil || !ok {
-		return pairingRow{}, 0, conflictUnless(err)
+		return 0, conflictUnless(err)
 	}
-	return p, pairingMaxMatch - attempts, tx.Commit(ctx)
+	left := pairingMaxMatch - attempts
+	if left == 0 {
+		if err := recordPairingDenied(ctx, tx, p, "match_failed"); err != nil {
+			return 0, err
+		}
+	}
+	return left, tx.Commit(ctx)
+}
+
+func recordPairingDenied(ctx context.Context, tx pgx.Tx, p pairingRow, reason string) error {
+	details := p.auditDetails()
+	details["denied_reason"] = reason
+	return audit.RecordTx(ctx, tx, p.userID, "device_pairing.denied", "device_pairing", p.id, details)
 }
 
 // conflictUnless is the answer for a transition write that took no row: 409.
@@ -495,41 +504,40 @@ func (h *Handler) handlePairingDeny(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p, err := h.svc.store.denyPairing(r.Context(), id, f.id)
-	if err != nil {
+	if err := h.svc.store.denyPairing(r.Context(), id, f.id); err != nil {
 		h.pairingError(w, err)
 		return
-	}
-	if p.state != "pending" { // a cancel of a pending pairing writes nothing
-		details := p.auditDetails()
-		details["denied_reason"] = "owner"
-		audit.TryRecord(r.Context(), h.auditor, p.userID, "device_pairing.denied", "device_pairing", p.id, details)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *store) denyPairing(ctx context.Context, id, tokenID string) (pairingRow, error) {
+func (s *store) denyPairing(ctx context.Context, id, tokenID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return pairingRow{}, err
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	p, err := lockPairing(ctx, tx, pairingLockOwned, id, tokenID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pairingRow{}, errPairingNotFound
+		return errPairingNotFound
 	}
 	if err != nil {
-		return pairingRow{}, err
+		return err
 	}
 	switch p.effectiveState() {
 	case "pending", "redeemed", "approved":
 	default:
-		return pairingRow{}, errPairingConflict
+		return errPairingConflict
 	}
 	if ok, err := move(ctx, tx, moveDeny, p.id); err != nil || !ok {
-		return pairingRow{}, conflictUnless(err)
+		return conflictUnless(err)
 	}
-	return p, tx.Commit(ctx)
+	if p.state != "pending" { // a cancel of a pending pairing writes nothing
+		if err := recordPairingDenied(ctx, tx, p, "owner"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // --- the phone -------------------------------------------------------------------
@@ -606,11 +614,6 @@ func (h *Handler) handleDeviceRedeem(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if res.recorded {
-		details := res.row.auditDetails()
-		details["contest"] = res.contest
-		audit.TryRecord(r.Context(), h.auditor, res.row.userID, "device_pairing.contested", "device_pairing", res.row.id, details)
-	}
 	if res.charged && !h.redeemMiss.allow(ratelimit.PrefixKey(r, h.trustedProxies)) {
 		writeRateLimited(w, redeemMissRefill)
 		return
@@ -684,6 +687,13 @@ func (s *store) redeemPairing(ctx context.Context, secretHash, deviceKey, name, 
 		res.outcome, res.charged = redeemMiss, true
 		return res, nil
 	}
+	if res.recorded {
+		details := res.row.auditDetails()
+		details["contest"] = res.contest
+		if err := audit.RecordTx(ctx, tx, res.row.userID, "device_pairing.contested", "device_pairing", res.row.id, details); err != nil {
+			return redeemResult{}, err
+		}
+	}
 	return res, tx.Commit(ctx)
 }
 
@@ -705,7 +715,7 @@ func (s *Service) pollPairing(ctx context.Context, tx pgx.Tx, hash, userAgent st
 	if err != nil {
 		return pollResult{}, fmt.Errorf("pairing poll: %w", err)
 	}
-	res := pollResult{row: p.signInRow, pairing: true}
+	res := pollResult{row: p.signInRow}
 	if slow, err := throttle(ctx, tx, pairingThrottle, p.id, p.pollable, p.interval, &res); err != nil || slow {
 		return res, err
 	}
@@ -778,6 +788,9 @@ func (s *Service) issuePairing(ctx context.Context, res pollResult, userAgent st
 	if _, err := tx.Exec(ctx, `UPDATE device_pairings SET issued_device_id = $2::uuid WHERE id = $1::uuid`,
 		p.id, res.deviceID); err != nil {
 		return res, fmt.Errorf("record issued device: %w", err)
+	}
+	if err := recordIssued(ctx, tx, "device_pairing", res); err != nil {
+		return res, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return res, fmt.Errorf("commit pairing issue: %w", err)

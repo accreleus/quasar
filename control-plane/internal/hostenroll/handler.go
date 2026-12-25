@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
@@ -15,17 +14,10 @@ import (
 // POST/GET /v1/admin/hosts/enrollments, DELETE /v1/admin/hosts/enrollments/{id}.
 // All RequireAuth→RequireAdmin. Shape and custody model mirror /v1/admin/invites.
 type Handler struct {
-	store   *Store
-	auditor audit.Recorder
+	store *Store
 }
 
-func NewHandler(store *Store, auditors ...audit.Recorder) *Handler {
-	h := &Handler{store: store}
-	if len(auditors) > 0 {
-		h.auditor = auditors[0]
-	}
-	return h
-}
+func NewHandler(store *Store) *Handler { return &Handler{store: store} }
 
 // Register wires the admin routes. admin must compose RequireAuth→RequireAdmin.
 func (h *Handler) Register(mux httpx.Router, admin func(http.Handler) http.Handler) {
@@ -134,15 +126,6 @@ func (h *Handler) handleMint(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt: e.ExpiresAt,
 		CreatedAt: e.CreatedAt,
 	}
-	// Never the token: the audit row is readable by every admin forever.
-	details := map[string]any{"max_uses": e.MaxUses}
-	if e.NodeName != nil {
-		details["node_name"] = *e.NodeName
-	}
-	if e.ExpiresAt != nil {
-		details["expires_at"] = e.ExpiresAt.UTC().Format(time.RFC3339)
-	}
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "host_enrollment.minted", "host_enrollment", e.ID, details)
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"enrollment": resp})
 }
 
@@ -171,13 +154,12 @@ func (h *Handler) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid enrollment id")
 		return
 	}
-	if err := h.store.Revoke(r.Context(), id); err != nil {
+	user, _ := auth.UserFromContext(r.Context())
+	if err := h.store.Revoke(r.Context(), user.ID, id); err != nil {
 		slog.Error("revoke host enrollment", "err", err, "id", id)
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not revoke enrollment token")
 		return
 	}
-	user, _ := auth.UserFromContext(r.Context())
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "host_enrollment.revoked", "host_enrollment", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 

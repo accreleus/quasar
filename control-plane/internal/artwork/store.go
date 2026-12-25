@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // ErrAppNotFound is returned when an artwork operation names an app that does
@@ -221,6 +223,30 @@ func (s *Store) Clear(ctx context.Context, appID string) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := clearTx(ctx, tx, appID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ClearByAdmin is Clear as an admin's own delete, with its audit record.
+func (s *Store) ClearByAdmin(ctx context.Context, actorUserID, appID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("artwork: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := clearTx(ctx, tx, appID); err != nil {
+		return err
+	}
+	if err := audit.RecordTx(ctx, tx, actorUserID, "app.artwork.cleared", "app", appID, nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func clearTx(ctx context.Context, tx pgx.Tx, appID string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM app_artwork WHERE app_id::text = $1`, appID); err != nil {
 		return fmt.Errorf("artwork: delete: %w", err)
 	}
@@ -230,7 +256,7 @@ func (s *Store) Clear(ctx context.Context, appID string) error {
 	`, appID); err != nil {
 		return fmt.Errorf("artwork: clear app urls: %w", err)
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // PendingApps lists apps with NO artwork row at all — the fetcher's work queue.

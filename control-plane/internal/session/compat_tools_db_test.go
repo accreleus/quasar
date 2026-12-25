@@ -318,7 +318,7 @@ func TestAForceRemoveAfterTheLaunchRecordedStopsThatSession(t *testing.T) {
 	must(t, f.pool.QueryRow(ctx, `SELECT id::text FROM compat_tools WHERE steam_name = $1`, name).Scan(&geID))
 	var stopped []string
 	f.cs.Stopper = func(_ context.Context, id string) error { stopped = append(stopped, id); return nil }
-	res, err := f.cs.ForceRemove(ctx, geID)
+	res, err := f.cs.ForceRemove(ctx, "", geID)
 	must(t, err)
 	if len(stopped) != 1 || stopped[0] != f.play || len(res.StoppedIDs) != 1 || res.StoppedIDs[0] != f.play {
 		t.Errorf("stopped %v, result %v, want exactly the launch that recorded the tool (%s)", stopped, res.StoppedIDs, f.play)

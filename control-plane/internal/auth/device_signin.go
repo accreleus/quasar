@@ -265,7 +265,6 @@ type pollResult struct {
 	token    Token  // issued
 	deviceID string // issued
 	row      signInRow
-	pairing  bool // the device_code is a pairing's (amendment 103)
 }
 
 func (h *Handler) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
@@ -307,13 +306,6 @@ func (h *Handler) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	case pollExpired:
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeExpiredToken, "this sign-in has expired; start again")
 	case pollIssued:
-		details := res.row.auditDetails()
-		details["device_id"] = res.deviceID
-		action, target := "device_sign_in.issued", "device_sign_in"
-		if res.pairing {
-			action, target = "device_pairing.issued", "device_pairing"
-		}
-		audit.TryRecord(r.Context(), h.auditor, res.row.userID, action, target, res.row.id, details)
 		resp := map[string]any{
 			"access_token": res.token.Plaintext,
 			"token_type":   "Bearer",
@@ -529,11 +521,22 @@ func (s *Service) issueDeviceSignIn(ctx context.Context, res pollResult, userAge
 	if res.deviceID, res.token, err = s.mintDeviceToken(ctx, tx, u, l.deviceKey, l.deviceName, userAgent); err != nil {
 		return res, err
 	}
+	if err := recordIssued(ctx, tx, "device_sign_in", res); err != nil {
+		return res, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return res, fmt.Errorf("commit device sign-in issue: %w", err)
 	}
 	res.outcome = pollIssued
 	return res, nil
+}
+
+// recordIssued writes the audit row of a token minted in tx for a sign-in or a
+// pairing (kind, also the row's target type).
+func recordIssued(ctx context.Context, tx pgx.Tx, kind string, res pollResult) error {
+	details := res.row.auditDetails()
+	details["device_id"] = res.deviceID
+	return audit.RecordTx(ctx, tx, res.row.userID, kind+".issued", kind, res.row.id, details)
 }
 
 // --- look-up, approve, deny --------------------------------------------------
@@ -636,8 +639,7 @@ func (h *Handler) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.deviceUserCodeKO.Release(user.ID)
 	f, _ := r.Context().Value(tokenCtxKey).(tokenFacts)
-	row, err := h.svc.store.approveDeviceSignIn(r.Context(), user.ID, f.hash, code)
-	h.decided(w, r, user.ID, row, err, "device_sign_in.approved")
+	h.decided(w, user.ID, h.svc.store.approveDeviceSignIn(r.Context(), user.ID, f.hash, code))
 }
 
 func (h *Handler) handleDeviceDeny(w http.ResponseWriter, r *http.Request) {
@@ -646,11 +648,10 @@ func (h *Handler) handleDeviceDeny(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.deviceUserCodeKO.Release(user.ID)
-	row, err := h.svc.store.denyDeviceSignIn(r.Context(), user.ID, code)
-	h.decided(w, r, user.ID, row, err, "device_sign_in.denied")
+	h.decided(w, user.ID, h.svc.store.denyDeviceSignIn(r.Context(), user.ID, code))
 }
 
-func (h *Handler) decided(w http.ResponseWriter, r *http.Request, userID string, row signInRow, err error, action string) {
+func (h *Handler) decided(w http.ResponseWriter, userID string, err error) {
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		h.notPending(w, userID)
@@ -661,39 +662,40 @@ func (h *Handler) decided(w http.ResponseWriter, r *http.Request, userID string,
 	case err != nil:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not record the decision")
 	default:
-		audit.TryRecord(r.Context(), h.auditor, userID, action, "device_sign_in", row.id, row.auditDetails())
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
 // decide is the user_code's one transition out of pending, on the locked row.
 // A row that is not pending answers pgx.ErrNoRows, as an unknown code does.
-func decide(ctx context.Context, tx pgx.Tx, code, userID, to string) (signInRow, error) {
+func decide(ctx context.Context, tx pgx.Tx, code, userID, to string) error {
 	l, err := lockSignIn(ctx, tx, lockByUserCode, code)
 	if err != nil {
-		return signInRow{}, err
+		return err
 	}
 	if l.state != "pending" || !l.live {
-		return signInRow{}, pgx.ErrNoRows
+		return pgx.ErrNoRows
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE device_sign_ins SET state = $3, user_id = $2::uuid, decided_at = clock_timestamp()
 		WHERE id = $1::uuid
 	`, l.id, userID, to)
-	return l.signInRow, err
+	if err != nil {
+		return err
+	}
+	return audit.RecordTx(ctx, tx, userID, "device_sign_in."+to, "device_sign_in", l.id, l.auditDetails())
 }
 
-func (s *store) denyDeviceSignIn(ctx context.Context, userID, code string) (signInRow, error) {
+func (s *store) denyDeviceSignIn(ctx context.Context, userID, code string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return signInRow{}, err
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
-	row, err := decide(ctx, tx, code, userID, "denied")
-	if err != nil {
-		return signInRow{}, err
+	if err := decide(ctx, tx, code, userID, "denied"); err != nil {
+		return err
 	}
-	return row, tx.Commit(ctx)
+	return tx.Commit(ctx)
 }
 
 var errNotFresh = errors.New("session not fresh")
@@ -701,14 +703,14 @@ var errNotFresh = errors.New("session not fresh")
 // approveDeviceSignIn locks the user row, re-checks the presented token, then decides.
 // The re-check must be its own statement: one that waited on the lock keeps its
 // pre-lock snapshot and would miss a password change's revocation (race).
-func (s *store) approveDeviceSignIn(ctx context.Context, userID, tokenHash, code string) (signInRow, error) {
+func (s *store) approveDeviceSignIn(ctx context.Context, userID, tokenHash, code string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return signInRow{}, err
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, userID); err != nil {
-		return signInRow{}, err
+		return err
 	}
 	var fresh bool
 	err = tx.QueryRow(ctx, `
@@ -718,19 +720,18 @@ func (s *store) approveDeviceSignIn(ctx context.Context, userID, tokenHash, code
 		  AND t.expires_at > clock_timestamp() AND u.disabled_at IS NULL
 	`, userID, tokenHash).Scan(&fresh)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return signInRow{}, ErrUserNotFound
+		return ErrUserNotFound
 	}
 	if err != nil {
-		return signInRow{}, err
+		return err
 	}
 	if !fresh {
-		return signInRow{}, errNotFresh
+		return errNotFresh
 	}
-	row, err := decide(ctx, tx, code, userID, "approved")
-	if err != nil {
-		return signInRow{}, err
+	if err := decide(ctx, tx, code, userID, "approved"); err != nil {
+		return err
 	}
-	return row, tx.Commit(ctx)
+	return tx.Commit(ctx)
 }
 
 // SweepDeviceSignIns deletes sign-ins more than 1 hour past expires_at; the
