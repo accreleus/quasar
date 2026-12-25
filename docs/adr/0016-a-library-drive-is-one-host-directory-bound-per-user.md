@@ -11,6 +11,24 @@ to the user's `libraryfolders.vdf` before Steam starts. Requested in #1831 (a ha
 SSD that holds the homes, without hand-editing the file per user). Nothing is built yet: this
 record is the design, and its contract text still needs sign-off.
 
+## Where the contract now differs
+
+The contract text (`control-api.md` §Library drives, amendment 116, still a draft) was written
+after this record and wins wherever the two disagree. The differences that matter:
+
+- **No modes.** There is no `mode` field and no `single_user` drive; every drive gives each
+  assigned user a folder of their own.
+- **The folder is a UUID the control plane mints** per drive and user
+  (`library_drive_folders`), not the user's id. A folder that may exist on the host without
+  ever having run is detached and never reused.
+- **Deleting a drive retires it.** Its root stays reserved, with its folder records, until an
+  admin releases it. The roots of a host are sent to its agent with every command that builds
+  an app container.
+- **Placement reads drives in one case.** A host with a reserved root takes sessions only while
+  its agent's connection supports drives.
+- **A session's drives are fixed when it is scheduled** (`sessions.library_drives`). A drive or
+  assignment write stops nothing and supersedes nothing: a claim or a park compares sets.
+
 ## Why the existing pieces are not enough
 
 - **An app mount is the same directory for everyone.** A preset or app `mounts` entry gives every

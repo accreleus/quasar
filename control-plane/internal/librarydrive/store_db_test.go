@@ -507,10 +507,23 @@ func TestPatchRenamesEnablesAndRefuses(t *testing.T) {
 
 	status, out := patch(id, `{"name":"Other"}`)
 	h.refused("a taken name", status, out, "name_taken")
-	for _, body := range []string{`{}`, `{"host_path":"/mnt/x"}`, `{"name":" x"}`, `{"enabled":"no"}`} {
+	// Red on the two null bodies when decodeBody stops refusing a null (Go reads it as absent).
+	for _, body := range []string{`{}`, `{"host_path":"/mnt/x"}`, `{"name":" x"}`, `{"enabled":"no"}`,
+		`{"name":null,"enabled":true}`, `{"enabled":null}`} {
 		if status, _ := patch(id, body); status != http.StatusBadRequest {
 			t.Errorf("PATCH %s: %d, want 400", body, status)
 		}
+	}
+	// Red when Patch stamps name only on a rename: an enable-only row then names no drive.
+	h.exec(`DELETE FROM admin_activity`)
+	if status, _ := patch(id, `{"enabled":true}`); status != 200 {
+		t.Fatalf("an enable: %d, want 200", status)
+	}
+	if rows := h.auditRows(); len(rows) != 1 || !strings.Contains(rows[0], `"name": "Fast disk"`) || strings.Contains(rows[0], "previous_name") {
+		t.Errorf("audit of an enable = %v, want one row with the name and no previous_name", rows)
+	}
+	if status, _ := patch(id, `{"enabled":false}`); status != 200 {
+		t.Fatalf("a disable: %d, want 200", status)
 	}
 
 	// An enable re-runs both checks; a disable never does.
@@ -568,6 +581,8 @@ func TestAssignReplacesTheSubjects(t *testing.T) {
 		"no list":          `{}`,
 		"a duplicate":      `{"subjects":[{"subject_type":"all"},{"subject_type":"all"}]}`,
 		"all with an id":   `{"subjects":[{"subject_type":"all","subject_id":"` + h.userID + `"}]}`,
+		"all with a null":  `{"subjects":[{"subject_type":"all","subject_id":null}]}`,
+		"a null list":      `{"subjects":null}`,
 		"user without id":  `{"subjects":[{"subject_type":"user"}]}`,
 		"an unknown type":  `{"subjects":[{"subject_type":"group","subject_id":"` + h.userID + `"}]}`,
 		"an unknown key":   `{"subjects":[{"subject_type":"all","note":"x"}]}`,
@@ -703,8 +718,53 @@ func TestFoldersListsWhoseEachIs(t *testing.T) {
 	}
 }
 
+// Assign takes the key share on its users before any assignment row. Red when it deletes the
+// rows first: a user delete holds its users row while its cascade takes that user's assignment
+// rows, so Assign then holds a row the delete wants while it waits on the delete, 40P01. The
+// real deleteUser takes the drive lock too; this pins the row order that holds without it.
+func TestAssignLocksItsUsersBeforeTheAssignments(t *testing.T) {
+	h := newHarness(t)
+	id := h.declare("Games", "/mnt/games", "/mnt/library")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	user := Subject{Type: "user", ID: &h.userID}
+	if _, _, err := h.store.Assign(ctx, id, []Subject{user}); err != nil {
+		t.Fatal(err)
+	}
+	// A user delete from its DELETE on: the users row, then the cascade.
+	del, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(context.Background()) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT 1 FROM users WHERE id = $1::uuid FOR UPDATE`, h.userID); err != nil {
+		t.Fatal(err)
+	}
+	assigned := make(chan error, 1)
+	go func() {
+		_, _, err := h.store.Assign(ctx, id, []Subject{user, {Type: "all"}})
+		assigned <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := h.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("the assign never waited on the delete's users row: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM library_drive_assignments WHERE subject_id = $1::uuid`, h.userID); err != nil {
+		t.Fatalf("the user delete's cascade beside an assign: %v", err)
+	}
+	if err := del.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-assigned; err != nil {
+		t.Fatalf("assign beside a user delete: %v", err)
+	}
+}
+
 // Lock order against a host delete (host row, then the cascade to its drive rows): the POST
 // takes the host row before any drive row, so it waits holding only the advisory drive lock.
+// The real deleteHost takes that lock too; this pins the row order that holds without it.
 // Red when Create reads the host's drives FOR UPDATE, or inserts, before it locks the host row.
 func TestDrivePostWaitsOnAHostDelete(t *testing.T) {
 	h := newHarness(t)

@@ -1,8 +1,9 @@
 -- Refuses while a runtime may still hold a drive (schema.md "01NN - library drives"): an older
 -- control plane has no record of those binds. A cleanup hold whose session cannot be read counts
 -- as drive-bearing, so this can refuse on an instance where no drive is held.
--- Recovery after a refusal: golang-migrate leaves schema_migrations dirty at 128. End the
--- sessions, let the cleanup holds resolve, run `migrate ... force 128`, then the down again.
+-- Recovery after a refusal: golang-migrate leaves schema_migrations dirty at the target, 127,
+-- with 0128's tables still there. End the sessions, let the cleanup holds resolve, run
+-- `migrate ... force 128`, then the down again.
 -- Drops every declaration, assignment, folder record and reserved root; nothing on a host changes.
 BEGIN;
 

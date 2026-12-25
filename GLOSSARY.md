@@ -75,6 +75,21 @@ That session's read then carries `stop_reason: entitlement_revoked`.
 derived tile borrows its parent's home, which is why a tile is placed with a
 hard host pin rather than a locality preference.
 
+**Library drive** — a directory on one host that an admin declares for a Steam
+provider app and assigns to users (`control-api.md` §Library drives). Each
+assigned user gets their own *folder* on it, named by a UUID the control plane
+mints and never by the user's id, bound at the drive's container path into
+every session that mounts that user's Steam data on that host.
+
+**Reserved root** — a library drive's host path, from its declaration until it
+is released. No app or preset mount may overlap one, and a host is sent
+sessions only while its agent can be told its roots. Deleting a drive *retires*
+it: the root stays reserved, with its folder records, until an admin releases it.
+
+**Scheduled set** — the library drives a session carries, fixed by the
+transaction that schedules it (`sessions.library_drives`). A live session keeps
+its set whatever is edited later; a claim or a park needs the same set.
+
 **Derived tile** — an app row whose `parent_app_id` is set: a per-user game
 tile discovered inside a parent app's library. It inherits the parent's
 runtime, image, and resource demand; a handful of fields (default profile,

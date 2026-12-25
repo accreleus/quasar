@@ -386,6 +386,8 @@ func (s *Store) Patch(ctx context.Context, id string, name *string, enabled *boo
 		d, err := getDrive(ctx, tx, id)
 		return d, nil, err
 	}
+	// Every audit row names its drive; previous_name says whether the name changed.
+	details["name"] = newName
 	if newName != curName {
 		var taken bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM library_drives

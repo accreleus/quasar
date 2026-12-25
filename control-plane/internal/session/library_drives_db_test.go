@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
@@ -237,6 +239,13 @@ func TestPlacementSkipsAHostWithARootWhoseConnectionDoesNotSupportDrives(t *test
 		body.Error.Reason != httpx.ReasonLibraryDrivesUnsupported {
 		t.Errorf("answer %d %+v, want 503 no_host_available reason library_drives_unsupported", rec.Code, body.Error)
 	}
+
+	// Red when driveSkipDecided blames drives for a launch pinned to a host that is offline.
+	must(t, exec(t, f.pool, `UPDATE hosts SET status = 'offline' WHERE id = $1::uuid`, f.hostID))
+	if _, err := f.launch(t, f.steam); err == nil || errors.As(err, &rej) {
+		t.Errorf("launch pinned to an offline host with a root = %v, want a refusal with no drive reason", err)
+	}
+	must(t, exec(t, f.pool, `UPDATE hosts SET status = 'online' WHERE id = $1::uuid`, f.hostID))
 
 	// An unpinned launch is refused the same way while the skipped host is the only one...
 	if _, err := f.store.ScheduleAndCreate(ctx, launchParams(f.seedIDs)); !errors.As(err, &rej) {
@@ -693,4 +702,163 @@ func TestASwapKeepsTheDriveSetOrIsRefused(t *testing.T) {
 			t.Fatalf("swap into Steam with the drive disabled: %v", err)
 		}
 	})
+}
+
+// An unknown mount record (NULL, which overlaps every root) stays unknown when a runtime is
+// adopted or a source is added. Red when adoptRuntime or appendMountSources concatenates
+// without mountSourcesPlus: in Postgres NULL || array is the array, so the row reads as known
+// and a root can be declared over a mount its runtime still holds.
+func TestAnUnknownMountRecordStaysUnknown(t *testing.T) {
+	ctx := context.Background()
+	unknown := func(t *testing.T, f *warmFixture, id string) bool {
+		t.Helper()
+		var null bool
+		must(t, f.pool.QueryRow(ctx, `SELECT mount_sources IS NULL FROM sessions WHERE id = $1::uuid`, id).Scan(&null))
+		return null
+	}
+	forget := func(t *testing.T, f *warmFixture, id string) {
+		t.Helper()
+		must(t, exec(t, f.pool, `UPDATE sessions SET mount_sources = NULL WHERE id = $1::uuid`, id))
+	}
+
+	t.Run("a claim of a parked runtime", func(t *testing.T) {
+		f, _ := newDriveFixture(t)
+		tile := seedTile(t, f.pool, f.steam, "Hades", "1145360")
+		k := f.park(t)
+		forget(t, f, k)
+		res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: tile, DeviceID: f.deviceID, Mic: true})
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		if !unknown(t, f, res.Session.ID) {
+			t.Error("the claiming row's mount record reads as known; the parked runtime's was unknown")
+		}
+	})
+	t.Run("a park at game exit", func(t *testing.T) {
+		f, _ := newDriveFixture(t)
+		play := f.runningTile(t)
+		forget(t, f, play)
+		f.coord.AgentState(ctx, f.hostID, heldStop(play))
+		k := f.parkedID(t)
+		if k == "" {
+			t.Fatal("no parked session")
+		}
+		if !unknown(t, f, k) {
+			t.Error("the parked row's mount record reads as known; the ended play's was unknown")
+		}
+	})
+	t.Run("a later source", func(t *testing.T) {
+		f, _ := newDriveFixture(t)
+		sess := f.startedLaunch(t, f.steam)
+		forget(t, f, sess)
+		must(t, appendMountSources(ctx, f.pool, sess, []string{"/srv/extra"}))
+		if !unknown(t, f, sess) {
+			t.Error("appending a source made an unknown mount record known")
+		}
+	})
+}
+
+// sessionWrites is a session row's update count (sessions.revision) and its mount record.
+func sessionWrites(t *testing.T, pool *pgxpool.Pool, id string) (int64, []string) {
+	t.Helper()
+	var revision int64
+	var sources []string
+	must(t, pool.QueryRow(context.Background(), `SELECT revision, mount_sources FROM sessions WHERE id = $1::uuid`, id).Scan(&revision, &sources))
+	return revision, sources
+}
+
+const extraMount, extraSource = "/srv/roms:/roms:ro", "/srv/roms"
+
+// The dispatch bind records the mount sources in its one update of the session row. Red when
+// it records them in a second update: Postgres then checks the row's foreign keys again and
+// takes its host row after the session row, 40P01 beside a host delete (lock order: crud
+// deleteHost). An instance with no drive pays for that too.
+func TestDispatchBindUpdatesTheSessionRowOnce(t *testing.T) {
+	pool := testDB(t)
+	s := seed(t, pool, 2)
+	appID := seedManagedApp(t, pool, `{}`)
+	seedHome(t, pool, s.userID, appID, s.hostID)
+	store := NewStore(pool)
+	ctx := context.Background()
+	p := managedLaunchParams(s, appID)
+	p.PinHostID = s.hostID
+	sess, err := store.ScheduleAndCreate(ctx, p)
+	must(t, err)
+	var ref string
+	must(t, pool.QueryRow(ctx, `SELECT ref FROM user_homes WHERE user_id=$1::uuid AND app_id=$2::uuid`, s.userID, appID).Scan(&ref))
+	before, _ := sessionWrites(t, pool, sess.ID)
+	must(t, store.BindManagedHomeDispatch(ctx, sess.ID, []byte(`{"mounts":["`+extraMount+`","`+ref+`:/home/quasar:rw"]}`)))
+	after, sources := sessionWrites(t, pool, sess.ID)
+	if after != before+1 || !slices.Contains(sources, extraSource) {
+		t.Fatalf("the bind took revision %d to %d with sources %v; want one update that records %s", before, after, sources, extraSource)
+	}
+}
+
+// Each swap guard records the target's mount sources in its one update of the session row.
+// Red when swapDrives writes them itself (a second update, as above).
+func TestSwapGuardsUpdateTheSessionRowOnce(t *testing.T) {
+	ctx := context.Background()
+	spec := `{"image":"target:1","mounts":["` + extraMount + `"]}`
+	check := func(t *testing.T, pool *pgxpool.Pool, id string, before int64) {
+		t.Helper()
+		after, sources := sessionWrites(t, pool, id)
+		if after != before+1 || !slices.Contains(sources, extraSource) {
+			t.Fatalf("the guard took revision %d to %d with sources %v; want one update that records %s", before, after, sources, extraSource)
+		}
+	}
+	t.Run("unmanaged target", func(t *testing.T) {
+		pool := testDB(t)
+		s := seed(t, pool, 4)
+		store := NewStore(pool)
+		sess := runningSession(t, store, s)
+		target := insertApp(t, pool, "target", 512, 1)
+		must(t, exec(t, pool, `UPDATE apps SET runtime_spec = $2::jsonb WHERE id = $1::uuid`, target, spec))
+		app, err := store.GetLaunchApp(ctx, target)
+		must(t, err)
+		before, _ := sessionWrites(t, pool, sess.ID)
+		must(t, store.GuardPlacementForSwap(ctx, sess.ID, app, s.hostID))
+		check(t, pool, sess.ID, before)
+	})
+	t.Run("managed target", func(t *testing.T) {
+		pool := testDB(t)
+		s := seed(t, pool, 4)
+		store := NewStore(pool)
+		sess := runningSession(t, store, s)
+		target := seedManagedApp(t, pool, spec)
+		seedHome(t, pool, s.userID, target, s.hostID)
+		app, err := store.GetLaunchApp(ctx, target)
+		must(t, err)
+		before, _ := sessionWrites(t, pool, sess.ID)
+		guard, err := store.GuardHomeForSwapWithHold(ctx, sess.ID, s.userID, app, s.hostID, true, "")
+		must(t, err)
+		if guard.hold != nil {
+			t.Cleanup(func() { _ = store.ClearNewHomeHold(context.Background(), guard.hold) })
+		}
+		check(t, pool, sess.ID, before)
+	})
+}
+
+// The unmanaged swap guard takes the host row before the session row, as the managed one does
+// (TestSwapHomeGuardWaitsOnAHostDelete). Red when it locks the session first and the host
+// later, in any mode: it then holds the session the delete asks for while it waits on the
+// delete's host row, 40P01. Red when it takes no host lock: it never waits, and a drive POST
+// could commit a root between its read of the target's mounts and its commit.
+func TestSwapPlacementGuardWaitsOnAHostDelete(t *testing.T) {
+	pool := testDB(t)
+	s := seed(t, pool, 4)
+	store := NewStore(pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sess := runningSession(t, store, s)
+	app, err := store.GetLaunchApp(ctx, insertApp(t, pool, "target", 512, 1))
+	must(t, err)
+
+	del := hostDeleteHeld(t, ctx, pool, s.hostID)
+	guarded := make(chan error, 1)
+	go func() { guarded <- store.GuardPlacementForSwap(ctx, sess.ID, app, s.hostID) }()
+	untilBlockedOnALock(t, ctx, pool, "the swap guard")
+	refuseForLiveSessions(t, ctx, del, s.hostID, "a swap guard")
+	if err := <-guarded; err != nil {
+		t.Fatalf("swap guard beside a host delete: %v", err)
+	}
 }

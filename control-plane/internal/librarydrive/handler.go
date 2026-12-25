@@ -1,12 +1,14 @@
 package librarydrive
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 
 	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
@@ -48,15 +50,35 @@ func (h *Handler) withSupport(d Drive) Drive {
 	return d
 }
 
-// decodeBody reads one JSON object with no unknown key and nothing after it.
+// decodeBody reads one JSON object with no unknown key, no null and nothing after it. No
+// request schema of these routes allows a null, and Go would read one as an absent key.
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil || dec.Decode(&json.RawMessage{}) != io.EOF {
-		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "malformed body or unknown field")
+	var loose any
+	if err != nil || dec.Decode(dst) != nil || dec.Decode(&json.RawMessage{}) != io.EOF ||
+		json.Unmarshal(raw, &loose) != nil || hasNull(loose) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "malformed body, unknown field or null")
 		return false
 	}
 	return true
+}
+
+func hasNull(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return true
+	case map[string]any:
+		for _, e := range t {
+			if hasNull(e) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(t, hasNull)
+	}
+	return false
 }
 
 func invalid(w http.ResponseWriter, message string) {
