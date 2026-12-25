@@ -204,6 +204,34 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     cancelled();
   });
 
+  it("keeps the banner and its Cancel once the rebuild is re-seated (#1853)", async () => {
+    const { ws } = await streaming();
+    await act(async () => ws.get(PATH_LOST));
+    await advance(100);
+    expect(Ws.all).toHaveLength(2); // its handshake is under way
+    expect(screen.queryByText("Recovering connection")).toBeNull();
+    await advance(1_000);
+    expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(2);
+    expect(Ws.all[1].readyState).toBe(Ws.CLOSED);
+    cancelled();
+  });
+
+  it("shows no banner for a rebuild that has video at once (#1853)", async () => {
+    const { ws } = await streaming();
+    await act(async () => ws.get(PATH_LOST));
+    await connect(Ws.all[1], advance);
+    await act(async () => void document.querySelector("video")!.dispatchEvent(new Event("loadeddata")));
+    for (let t = 0; t < 20; t++) {
+      expect(document.querySelector(".banner")).toBeNull();
+      await advance(100);
+    }
+    expect(Ws.all).toHaveLength(2);
+  });
+
   it("says stopped only once it has stopped (#1853)", async () => {
     const { ws } = await streaming();
     mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));

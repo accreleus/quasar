@@ -858,12 +858,15 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
   /** `signaling-lost` says that the picture is live. It is not during a media recovery, or
    *  before the host has answered an attach. And the controller's `failed` is not the end while
-   *  a rebuild follows it: the page shows `failed` as "stopped" (#1853). */
+   *  a rebuild follows it: the page shows `failed` as "stopped" (#1853). Nor is a rebuild's
+   *  `connecting` a fresh start: the notice, and its Cancel, last until media. */
   function publishRecovery(next: RecoveryState): void {
-    const rebuildFollows = next.phase === "failed" && !next.failureKind && !reconnectGaveUp;
+    const rebuilding =
+      (next.phase === "failed" && !next.failureKind && !reconnectGaveUp) ||
+      (next.phase === "connecting" && episode.running);
     set({
       recovery:
-        rebuildFollows || (next.phase === "signaling-lost" && (episode.attaching || episode.running))
+        rebuilding || (next.phase === "signaling-lost" && (episode.attaching || episode.running))
           ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…" }
           : next,
     });
