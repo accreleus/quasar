@@ -129,6 +129,27 @@ func TestAnAdopterTheStartWatchdogFailsKeepsTheHoldUntilItsOwnProof(t *testing.T
 	f.wantHolder(t, "after the timed-out adopter's own proof", "")
 }
 
+// A held stop is no cleanup proof, and a stop that landed before the adopter's first report
+// left the hold on the old runtime.
+func TestAnAdopterStoppedBeforeItRanOwesItsProofAfterAHeldStop(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	k, q := f.claimParkedWith(t, "")
+	f.disp.waitFor(t, "start")
+	if _, err := f.coord.Stop(ctx, q, "user_requested"); err != nil {
+		t.Fatalf("stop the adopter: %v", err)
+	}
+	f.coord.AgentState(ctx, f.hostID, heldStop(q))
+	if got := readRow(t, f.pool, q).State; got != "stopped" {
+		t.Fatalf("adopter state = %s after its held stop, want stopped", got)
+	}
+
+	f.proof(k)
+	f.wantHolder(t, "after the old runtime's proof", q)
+	f.proof(q)
+	f.wantHolder(t, "after the stopped adopter's own proof", "")
+}
+
 // No session_start was sent, so nothing runs under the adopter's id: the old runtime's proof
 // alone frees the home.
 func TestAnAdopterFailedBeforeItsStartOwesNoProof(t *testing.T) {
