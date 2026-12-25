@@ -109,7 +109,7 @@ function operatorScripts(): Plugin {
 // not. Left to the default split it is a dozen tiny chunks every console page
 // waits on; grouped it is one. The `$initial` group outranks it, so a module the
 // library page imports stays with the entry even if it matches here.
-const CONSOLE_SHARED = /\/src\/(components\/(Bar|PageHeader|LoadingState|ResourceStates|Table)\.tsx|components\/shell\/(ConsoleShell|Rail|Topbar|sectionHead)\.tsx|components\/shell\/(sectionTabs|paletteScope|settingsSearch\/place)\.ts|lib\/format\/(bytes|duration|relativeTime)\.ts|lib\/formatLegacy\.ts|lib\/region\/(options|zoneTable|zones)\.ts|input\/mouseScale\.ts|pages\/app\/account\/DeviceCard\.tsx)$/;
+const CONSOLE_SHARED = /\/src\/(components\/(Bar|PageHeader|LoadingState|ResourceStates|Table)\.tsx|components\/shell\/(ConsoleShell|Rail|Topbar|sectionHead)\.tsx|components\/shell\/(sectionTabs|settingsSearch\/place)\.ts|lib\/format\/(bytes|duration|relativeTime)\.ts|lib\/formatLegacy\.ts|lib\/region\/(options|zoneTable|zones)\.ts|input\/mouseScale\.ts|pages\/app\/account\/device\.ts)$/;
 
 // What the lazy setup wizard shares with the admin pages: one chunk instead of
 // several, reached by the /admin route preload through the admin layout's imports.

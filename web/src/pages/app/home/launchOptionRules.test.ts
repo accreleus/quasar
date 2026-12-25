@@ -404,7 +404,7 @@ describe("heal", () => {
 });
 
 describe("launchSpec", () => {
-  it("reads back the drafted row for the head and the band's spec strip", () => {
+  it("reads back the drafted row for the panel's head", () => {
     expect(launchSpec(spaceOf(), draft())).toEqual({
       resolution: "2560×1440",
       fps: "60 fps",

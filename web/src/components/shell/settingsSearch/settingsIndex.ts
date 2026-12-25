@@ -1,4 +1,4 @@
-// One search, in the top bar (new design): what the palette (and the Home field)
+// One search, in the top bar: what the palette (and the Home field)
 // can find besides games and fleet objects, and where each one lives on the page.
 // Pure: no React, no router, no API, so it is tested on its own (settingsIndex.test.ts).
 
@@ -118,12 +118,6 @@ export const ACCOUNT_SETTINGS: readonly SettingEntry[] = [
     target: { sel: "#auto-hide", up: ".field" },
   },
   sec("home", "Home", "home", "home", "home page sections shelves highlights jump back in favourites order layout"),
-  sec("appearance", "Appearance", "appearance", "overlay", "layout design look classic old previous new"),
-  {
-    id: "acct-classic-layout", label: "Classic layout", where: "Appearance", icon: "overlay", to: `${A}/appearance`,
-    keywords: "layout design old previous new switch classic turn on off revert back library game page account",
-    target: { sel: "#classic-layout", up: ".ac-sw" },
-  },
   sec("devices", "Devices", "devices", "devices", "device revoke rename trust sign out phone laptop browser decode"),
   sec("password", "Password", "security", "lock", "password security sign out everywhere all devices log out"),
   {

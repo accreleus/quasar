@@ -1,4 +1,4 @@
-// The detail band's launch selection: the committed one the band reads back and
+// The game page's launch selection: the committed one the page reads back and
 // the draft the overlay works on, plus everything derived from either.
 //
 // Draft/commit is what makes Cancel free — opening re-seeds the draft from the
@@ -33,8 +33,7 @@ export interface LaunchDraftState {
   draftVerdict: Verdict;
   /** What the committed selection launches, or null when it resolves to nothing. */
   resolved: ResolvedSelection | null;
-  /** The band's strip reads the committed selection, the overlay's head the draft. */
-  spec: LaunchSpec;
+  /** The overlay's head. */
   draftSpec: LaunchSpec;
   edit: (patch: Partial<LaunchDraft>, column: EditedColumn) => void;
   commit: (next: LaunchDraft) => void;
@@ -88,21 +87,17 @@ export function useLaunchDraft(
     () => (model && committed ? resolveSelection(model.space, committed) : null),
     [model, committed],
   );
-  const spec = useMemo(
+  const draftSpec = useMemo(
     () =>
-      model && committed
-        ? launchSpec(model.space, committed, app.display_stream)
+      model && draft
+        ? launchSpec(model.space, draft, app.display_stream)
         : {
             resolution: `${app.default_width}×${app.default_height}`,
             fps: `${app.default_fps} fps`,
             bitrate: formatBitrate(app.default_bitrate_kbps),
             codec: "Auto",
           },
-    [model, committed, app],
-  );
-  const draftSpec = useMemo(
-    () => (model && draft ? launchSpec(model.space, draft, app.display_stream) : spec),
-    [model, draft, app.display_stream, spec],
+    [model, draft, app],
   );
 
   return {
@@ -111,7 +106,6 @@ export function useLaunchDraft(
     columns,
     draftVerdict,
     resolved,
-    spec,
     draftSpec,
     edit,
     commit: setCommitted,

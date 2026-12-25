@@ -7,7 +7,7 @@ import type { LaunchOptionsModel } from "../launchOptions";
 export interface LaunchPlan {
   /** The profile a launch with no profile starts, or null when it falls to the recommendation (or is unknown). */
   serverPick: string | null;
-  /** Play sends `{app_id, mic}` and the server picks; otherwise it sends the selection, as the band does. */
+  /** Play sends `{app_id, mic}` and the server picks; otherwise it sends the selection. */
   oneClick: boolean;
   /** Why Change is off: the preferences did not load, a force pin this menu cannot offer, or overrides are off. */
   locked: "prefs" | "forced" | "overrides" | null;
