@@ -307,7 +307,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// Deferred first, so it runs last: the relay registration and the attachment are
 	// released before the wait.
 	defer func() {
-		if closeSent.Load() {
+		if false && closeSent.Load() {
 			awaitCloseAnswer(conn, readEnded)
 		}
 	}()
