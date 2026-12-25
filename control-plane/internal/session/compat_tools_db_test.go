@@ -395,8 +395,9 @@ func TestALaunchMappedToAnUnusableToolFailsBeforeTheAgent(t *testing.T) {
 }
 
 // awaitCompatFailure waits for the session to fail because its mapping could not be read, and checks
-// that the message says so and that the agent was sent no assign (#1886).
-func awaitCompatFailure(t *testing.T, f *warmFixture, id string) {
+// that the message says so and that the agent was sent no assign (#1886). names are the mounted tools
+// the row still records: none, except on a take-over, whose claim copied them.
+func awaitCompatFailure(t *testing.T, f *warmFixture, id string, names ...string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for readRow(t, f.pool, id).State != "failed" {
@@ -411,8 +412,8 @@ func awaitCompatFailure(t *testing.T, f *warmFixture, id string) {
 		!strings.Contains(got, "could not be read; try") || strings.Contains(got, "not installed") {
 		t.Errorf("error_message = %q, want compat_tool_missing: with an unread setting, not a missing tool", got)
 	}
-	if got := recordedNames(t, f, id); len(got) != 0 {
-		t.Errorf("recorded names = %v for a refused launch", got)
+	if got := recordedNames(t, f, id); !slices.Equal(got, names) {
+		t.Errorf("recorded names = %v for a refused launch, want %v", got, names)
 	}
 	f.disp.mu.Lock()
 	defer f.disp.mu.Unlock()
