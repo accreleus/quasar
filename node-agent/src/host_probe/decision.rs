@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{ProbeCodec, ProbeKind, ProbeTarget};
+use crate::session::settings::EncoderFallback;
 
 /// What a probe result depends on. A change re-runs the probes it could affect.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,6 +51,8 @@ impl ProbeInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Passed,
+    /// The media probe passed on the vendor's other encoder (#1784).
+    PassedOnFallback(EncoderFallback),
     /// Failed, or not applicable to this GPU.
     NotPassed,
     /// Leaves the last definitive verdict standing.
@@ -143,6 +146,10 @@ pub struct Scheduler {
     /// GPUs whose media probe last concluded with a pass. A codec target waits while its
     /// GPU's media probe is outstanding and is dropped if that GPU is not in here.
     media_passed: BTreeSet<i32>,
+    /// The encoder each GPU's last media pass on these inputs ran on: `None` is the
+    /// settings' own. Outlives a later failure, so codec passes held from it are dropped
+    /// when the next pass is on the other encoder.
+    passed_on: BTreeMap<i32, Option<EncoderFallback>>,
 }
 
 impl Default for Scheduler {
@@ -169,7 +176,17 @@ impl Scheduler {
             reconciling: None,
             gate_waiting: BTreeSet::new(),
             media_passed: BTreeSet::new(),
+            passed_on: BTreeMap::new(),
         }
+    }
+
+    /// The encoder a probe of `gpu` starting now uses in place of the settings' own. `None`
+    /// after an input change or a failure: the default is tried first again.
+    pub fn fallback(&self, gpu: i32) -> Option<EncoderFallback> {
+        if !self.media_passed.contains(&gpu) {
+            return None;
+        }
+        self.passed_on.get(&gpu).copied().flatten()
     }
 
     pub fn running(&self) -> Option<ProbeTarget> {
@@ -279,10 +296,14 @@ impl Scheduler {
                     }
                     if !running.discard && self.exists(target) {
                         let verdict = match verdict {
-                            Verdict::Passed if running.stale_evidence => Verdict::Indeterminate,
+                            Verdict::Passed | Verdict::PassedOnFallback(_)
+                                if running.stale_evidence =>
+                            {
+                                Verdict::Indeterminate
+                            }
                             other => other,
                         };
-                        self.media_verdict(target, verdict);
+                        self.media_verdict(target, verdict, &mut actions);
                     }
                 }
             }
@@ -326,12 +347,27 @@ impl Scheduler {
     /// A media probe's verdict gates its GPU's codec probes. A pass after anything else
     /// queues them all, so a GPU that recovers is not left without codec verdicts until
     /// the next input change.
-    fn media_verdict(&mut self, target: ProbeTarget, verdict: Verdict) {
+    fn media_verdict(&mut self, target: ProbeTarget, verdict: Verdict, actions: &mut Vec<Action>) {
         let (ProbeKind::Media, Some(gpu), None) = (target.kind, target.gpu, target.codec) else {
             return;
         };
         match verdict {
-            Verdict::Passed => {
+            Verdict::Passed | Verdict::PassedOnFallback(_) => {
+                let fallback = match verdict {
+                    Verdict::PassedOnFallback(fallback) => Some(fallback),
+                    _ => None,
+                };
+                let encoder = |f: Option<EncoderFallback>| f.map(|f| f.encoder);
+                let moved = self
+                    .passed_on
+                    .insert(gpu, fallback)
+                    .is_some_and(|before| encoder(before) != encoder(fallback));
+                if moved {
+                    self.media_passed.remove(&gpu);
+                    for codec in self.planned_codecs(gpu) {
+                        self.retire(ProbeTarget::codec(gpu, codec), actions);
+                    }
+                }
                 if self.media_passed.insert(gpu) {
                     self.queue_codecs(gpu);
                 }
@@ -350,15 +386,17 @@ impl Scheduler {
         if !self.kinds.contains(&ProbeKind::Media) {
             return;
         }
-        let codecs = self
-            .inputs
+        for codec in self.planned_codecs(gpu) {
+            self.pending.insert(ProbeTarget::codec(gpu, codec));
+        }
+    }
+
+    fn planned_codecs(&self, gpu: i32) -> BTreeSet<ProbeCodec> {
+        self.inputs
             .as_ref()
             .and_then(|i| i.codecs.get(&gpu))
             .cloned()
-            .unwrap_or_default();
-        for codec in codecs {
-            self.pending.insert(ProbeTarget::codec(gpu, codec));
-        }
+            .unwrap_or_default()
     }
 
     fn queue_kinds(&mut self, kinds: &[ProbeKind], inputs: &ProbeInputs, out: &mut Vec<Action>) {
@@ -390,6 +428,7 @@ impl Scheduler {
     /// proposed Automatic hardware choice while the replacement probe waits.
     fn forget_codec_evidence(&mut self, new: &ProbeInputs, actions: &mut Vec<Action>) {
         self.media_passed.clear();
+        self.passed_on.clear();
         if let Some(running) = self.running.as_mut() {
             running.stale_evidence = true;
         }
@@ -443,6 +482,7 @@ impl Scheduler {
                 continue;
             }
             self.media_passed.remove(index);
+            self.passed_on.remove(index);
             for &kind in &per_gpu {
                 self.retire(ProbeTarget::gpu(kind, *index), actions);
             }
@@ -1570,6 +1610,109 @@ mod tests {
             vec![codec(0, H265), codec(0, Av1)],
             "the pre-empted codec probe runs again"
         );
+    }
+
+    const TO_NVENC: EncoderFallback = EncoderFallback {
+        crashed: crate::session::EncoderChoice::Vulkan,
+        signal: "SIGABRT",
+        encoder: crate::session::EncoderChoice::Nvenc,
+    };
+
+    /// Settles `inputs` with GPU 0's media probe passing on the fallback.
+    fn settled_on_fallback(inputs: ProbeInputs) -> Scheduler {
+        let mut s = Scheduler::new();
+        let first = s.step(Event::Registered(inputs));
+        drain_with(&mut s, first, |t| {
+            if t == gpu(Media, 0) {
+                Verdict::PassedOnFallback(TO_NVENC)
+            } else {
+                Verdict::Passed
+            }
+        });
+        s
+    }
+
+    #[test]
+    fn a_fallback_is_per_gpu_and_admits_codec_probes() {
+        let mut s = Scheduler::with_kinds(&[Media]);
+        let first = s.step(Event::Registered(with_codecs(
+            inputs(&[(0, "a"), (1, "b")]),
+            &[(0, &[Av1]), (1, &[Av1])],
+        )));
+        let order = drain_with(&mut s, first, |t| {
+            if t == gpu(Media, 0) {
+                Verdict::PassedOnFallback(TO_NVENC)
+            } else {
+                Verdict::Passed
+            }
+        });
+        assert!(
+            order.ends_with(&[codec(0, Av1), codec(1, Av1)]),
+            "{order:?}"
+        );
+        assert_eq!(s.fallback(0), Some(TO_NVENC));
+        assert_eq!(s.fallback(1), None);
+    }
+
+    #[test]
+    fn an_input_change_or_a_failure_tries_the_default_first_again() {
+        let changes: [fn(&mut ProbeInputs); 4] = [
+            |i| i.agent_image = "sha256:agent-b".into(),
+            |i| i.driver = "nvidia:610.10 volume:def".into(),
+            |i| i.settings = "encoder=nvenc".into(),
+            |i| {
+                i.gpus.insert(0, "pci-0000:09:00.0".into());
+            },
+        ];
+        for change in changes {
+            let mut s = settled_on_fallback(codec_gpu());
+            assert_eq!(s.fallback(0), Some(TO_NVENC));
+            let mut changed = codec_gpu();
+            change(&mut changed);
+            s.step(Event::InputsObserved(changed));
+            assert_eq!(s.fallback(0), None);
+        }
+        let mut s = settled_on_fallback(codec_gpu());
+        media_failed(&mut s, 0);
+        assert_eq!(s.fallback(0), None);
+    }
+
+    /// Codec passes from one encoder say nothing about the other, also when the GPU was
+    /// blocked in between.
+    #[test]
+    fn a_change_of_encoder_forgets_and_reruns_the_codec_probes() {
+        for blocked_between in [false, true] {
+            let mut s = settled_with(codec_gpu());
+            if blocked_between {
+                media_failed(&mut s, 0);
+            }
+            let first = s.step(Event::LaunchFailed {
+                gpu: 0,
+                explains: [Media].into(),
+                codec: None,
+            });
+            assert_eq!(first, vec![Action::Start(gpu(Media, 0))]);
+            let after = s.step(Event::ProbeFinished {
+                target: gpu(Media, 0),
+                reconciled: true,
+                verdict: Verdict::PassedOnFallback(TO_NVENC),
+            });
+            for forgotten in [codec(0, H265), codec(0, Av1)] {
+                assert!(after.contains(&Action::Forget(forgotten)), "{after:?}");
+            }
+            assert_eq!(drain(&mut s, after), vec![codec(0, H265), codec(0, Av1)]);
+
+            // A second pass on the same fallback leaves them alone.
+            let first = s.step(Event::LaunchFailed {
+                gpu: 0,
+                explains: [Media].into(),
+                codec: None,
+            });
+            assert_eq!(
+                drain_with(&mut s, first, |_| Verdict::PassedOnFallback(TO_NVENC)),
+                vec![gpu(Media, 0)]
+            );
+        }
     }
 
     /// #301: every identity a codec pass depends on is in the stamp; the codec plan is
