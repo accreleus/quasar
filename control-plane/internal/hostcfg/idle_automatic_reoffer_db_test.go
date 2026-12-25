@@ -161,6 +161,67 @@ func TestAppliedAutomaticIgnoresFactsThatDoNotChangeItsResolution(t *testing.T) 
 	}
 }
 
+// The restored database records the Vulkan it applied before the dump. The host has
+// since moved to NVENC at the same revision and its journal says so: when Automatic
+// resolves to Vulkan again, the recorded application must not hide the change.
+func TestRestoredAppliedAutomaticIsOfferedWhenTheHostVerifiablyRunsSomethingElse(t *testing.T) {
+	store, hostID, connection, entries := appliedAutomaticHost(t, automaticHardwareNotExcluded)
+	ctx := context.Background()
+	var desired, applied *string
+	if err := store.pool.QueryRow(ctx, `SELECT desired_digest,applied_digest FROM host_setting_groups
+		WHERE host_id=$1::uuid AND group_key='hardware'`, hostID).Scan(&desired, &applied); err != nil {
+		t.Fatal(err)
+	}
+	if group := reportHardware(t, store, hostID, connection, automaticHardwareExcluded, automaticHardwareFallback); offeredEncoder(group) != "nvenc" {
+		t.Fatalf("setup: %+v", group)
+	}
+	entries = applyHardware(t, store, hostID, connection, "00000000-0000-4000-8000-000000000340", entries)
+	nvenc := entries[len(entries)-1]
+	// The restore: the group as dumped, and no record of the later attempt.
+	if _, err := store.pool.Exec(ctx, `UPDATE host_setting_groups SET desired_digest=$2,applied_digest=$3,status='applied'
+		WHERE host_id=$1::uuid AND group_key='hardware'`, hostID, desired, applied); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"host_config_attempts", "host_config_approvals"} {
+		if _, err := store.pool.Exec(ctx, `DELETE FROM `+table+` WHERE id=$1::uuid`, nvenc.AttemptID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconnectHardware(t, store, hostID, "00000000-0000-4000-8000-000000000341", nvenc.Digest, entries)
+	review, err := store.JournalReview(ctx, hostID)
+	if err != nil || review.Review == nil {
+		t.Fatalf("the unrecorded attempt is not reviewable: %+v %v", review, err)
+	}
+	if _, _, err := store.AcceptRestoredJournalHistory(ctx, hostID, *review.Review, ""); err != nil {
+		t.Fatal(err)
+	}
+	accepted := "00000000-0000-4000-8000-000000000342"
+	reconnectHardware(t, store, hostID, accepted, nvenc.Digest, entries)
+	if gate := journalGate(t, store, hostID); gate != "complete" {
+		t.Fatalf("journal gate = %s", gate)
+	}
+	group := reportHardware(t, store, hostID, accepted, automaticHardwareNotExcluded, automaticHardwarePass)
+	if group.Status != "pending" || offeredEncoder(group) != "vulkan" {
+		t.Fatalf("the recorded application hid a host on another configuration: %+v preview=%+v", group, group.ApprovalPreview)
+	}
+
+	// A seeded snapshot proves nothing either way: nothing is offered on it.
+	seeded := "00000000-0000-4000-8000-000000000343"
+	if err := store.BeginJournalReconciliation(ctx, hostID, seeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteJournalReconciliation(ctx, hostID, seeded, entries,
+		map[string]PolicySnapshot{"hardware": {Kind: "seeded", Digest: nvenc.Digest}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ObserveDeploymentSettings(ctx, hostID, seeded, json.RawMessage(`{"encoder":"nvenc","render_node":"","cuda_device":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	if group := reportHardware(t, store, hostID, seeded, automaticHardwareNotExcluded, automaticHardwarePass); group.Status != "applied" || group.ApprovalPreview != nil {
+		t.Fatalf("offered without a verified snapshot: %+v", group)
+	}
+}
+
 // The probe runs on the applied configuration. Where that cannot start, Automatic is
 // unresolved, which is not a different resolution.
 func TestAppliedAutomaticStaysAppliedWithoutAPassingProbe(t *testing.T) {
