@@ -15,14 +15,18 @@ beforeEach(() => {
   api.putHomeLayout.mockImplementation(async (_t, _s, sections) => ({ source: "user", sections }));
 });
 
-async function renderEditor() {
-  render(
+function mountEditor() {
+  return render(
     <AuthContext.Provider value={{ status: "authenticated", token: "tok" } as unknown as AuthContextValue}>
       <ToastProvider>
         <HomeLayoutEditor scope="/me/home" />
       </ToastProvider>
     </AuthContext.Provider>,
   );
+}
+
+async function renderEditor() {
+  mountEditor();
   return (await screen.findByLabelText("Highlights title")) as HTMLInputElement;
 }
 
@@ -74,5 +78,44 @@ describe("HomeLayoutEditor", () => {
     expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
     expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[2], stored[0]]);
     expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+  });
+
+  it("treats a known kind with params the server refuses like an unknown kind (#1851)", async () => {
+    const stored = [
+      { id: "fav", kind: "favourites", title: "My picks", enabled: true, params: { limit: 5 } },
+      { id: "hl", kind: "highlights", title: "Highlights", enabled: true, params: {} },
+    ];
+    api.getHomeLayout.mockResolvedValue({ source: "user", sections: stored });
+    await renderEditor();
+    expect(screen.getByText(/removed when you save: My picks$/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Favourites title")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
+    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[1]]);
+  });
+
+  it("can save away a layout whose sections are all unsupported (#1851)", async () => {
+    api.getHomeLayout.mockResolvedValue({
+      source: "user",
+      sections: [{ id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} }],
+    });
+    mountEditor();
+    expect(await screen.findByText(/removed when you save: Weekend$/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
+    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([]);
+    expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("announces the notice: its live region is there before the text (#1851)", async () => {
+    api.getHomeLayout.mockResolvedValue({
+      source: "user",
+      sections: [{ id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} }],
+    });
+    const { container } = mountEditor();
+    const region = container.querySelector("p.hint[aria-live='polite']");
+    expect(region).toBeEmptyDOMElement();
+    expect(await screen.findByText(/removed when you save: Weekend$/)).toBe(region);
   });
 });

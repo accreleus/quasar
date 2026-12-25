@@ -13,6 +13,9 @@ export const HOME_KIND_LABEL: Record<HomeKind, string> = {
 
 export const isKnown = (kind: string): kind is HomeKind => Object.hasOwn(HOME_KIND_LABEL, kind);
 
+/** What a write accepts: no kind takes params yet, and one refused section refuses the whole layout. */
+export const isSaveable = (s: HomeSection): boolean => isKnown(s.kind) && Object.keys(s.params).length === 0;
+
 /** What an older server (404) implies: today's order. Same list as the server's built-in. */
 export const BUILTIN_HOME: HomeLayout = {
   source: "builtin",

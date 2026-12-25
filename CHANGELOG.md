@@ -81,6 +81,9 @@ own; the two do not move together, and that is deliberate.
 - A Home section title takes 64 characters as the server counts them, so an emoji counts as one, not two; a longer title is marked and cannot be saved (#1703).
 - Deleting a host while its agent reconnects could fail with a database deadlock, or fail the reconnect's compatibility-tool or settings report instead (#1835, #1787).
 - The Home layout editor can save again when the stored layout holds a section kind this server does not know (after a downgrade, say). It names that section, leaves it out of the list and removes it on Save; before, the server refused the whole layout (#1840).
+- Home and Library no longer say "Your library is empty" for a moment before the library starts to load (#1845).
+- Home no longer draws the library and then pushes it down when your layout arrives: it shows "Loading…" until the layout is known (#1846).
+- The Home layout editor also handles a section whose settings this server does not accept, and a layout with only sections it does not know: it names them, and Save removes them. The notice is now announced by screen readers (#1851).
 - **Dev tooling:** the `user-account` validation journey reads the username from the current profile card; it waited for a heading the card no longer has and timed out (#1841).
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
 - The launch flash was blocky in Safari on large screens (#1819).
