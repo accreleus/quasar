@@ -7,7 +7,8 @@ import { cannotRun, crit, errorReason, finite, firstFrameCriterion, openCdp, pla
 
 export const name = "input-gamepad";
 export const DATA = JSON.parse(fs.readFileSync(new URL("../../../../testdata/gamepad/chrome-pads.json", import.meta.url), "utf8"));
-const STEP_MS = 60; // a press, and a release, each stay this long: several capture polls
+const STEP_MS = 60; // the least a pad change stays: several capture polls
+const SEND_WAIT_MS = 1000; // how long its `gp` is waited for, so a late one is not read as the next step's
 
 /** In the page: navigator.getGamepads answers with one synthetic pad, and every `gp` sent on a DataChannel is kept. */
 export function installPad() {
@@ -121,23 +122,25 @@ export default {
         seen.sequenceRan = true;
         const count = () => page.evaluate(() => window.__e2ePad.sent.length);
         const since = (n) => page.evaluate((from) => window.__e2ePad.sent.slice(from), n);
-        const set = async (step, value) => {
+        // Every pad change, plugging and unplugging too, makes the client send: wait for that before the next one.
+        const change = async (fn, arg) => {
           const from = await count();
-          await page.evaluate((s) => window.__e2ePad.set(s), { kind: step.kind, index: step.index, value });
-          await sleep(STEP_MS);
+          await page.evaluate(fn, arg);
+          const until = now() + SEND_WAIT_MS;
+          do await sleep(STEP_MS);
+          while ((await count()) === from && now() < until);
           return since(from);
         };
+        const set = (step, value) => change((s) => window.__e2ePad.set(s), { kind: step.kind, index: step.index, value });
         for (const family of Object.keys(DATA.families)) {
-          await page.evaluate((s) => window.__e2ePad.connect(s), DATA.families[family].os[os]);
-          await sleep(STEP_MS);
+          await change((s) => window.__e2ePad.connect(s), DATA.families[family].os[os]);
           for (const step of steps(family, os)) {
             const down = await set(step, step.value);
             await set(step, 0);
             seen.rows.push({ family, label: step.label, want: step.want, got: held(down) });
           }
           // Unplugged before the next one: the client rests its number and hands it on.
-          await page.evaluate(() => window.__e2ePad.connect(null));
-          await sleep(STEP_MS);
+          await change(() => window.__e2ePad.connect(null));
         }
         seen.end = held(await since(0));
         rec.json("gamepad-sent.json", { os, steps: seen.rows, held_at_end: seen.end });

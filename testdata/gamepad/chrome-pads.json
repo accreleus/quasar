@@ -1,7 +1,7 @@
 {
   "about": "Pads as Chrome reports them, for the input matrix (#1283). Read by web/src/input/capture.gamepadMatrix.test.ts and scripts/validate/stream/scenarios/input-gamepad.mjs.",
-  "source": "Chromium a046f2fc, device/gamepad/, read not captured: id format gamepad_data_fetcher.cc; Windows Xbox xinput_data_fetcher_win.cc; button and axis counts gamepad_standard_mappings{,_linux,_mac,_win}.{cc,mm,h}. Xbox and DualSense product names are the ones web/src/input/capture.test.ts uses; a name shown as 'name not sourced' is the device's own string, which Chromium does not carry. The client reads vendor and product only.",
-  "host_note": "host and host_axes: what node-agent/src/session/virtual_input.rs (PAD_BUTTONS, PAD_TRIGGERS, PAD_HATS, PAD_AXES) makes of each W3C index on the session's Xbox 360 pad.",
+  "source": "Chromium a046f2fc, device/gamepad/, read not captured: id format gamepad_data_fetcher.cc; Windows Xbox xinput_data_fetcher_win.cc; button and axis counts gamepad_standard_mappings{,_linux,_mac,_win}.{cc,mm,h}. Xbox and DualSense product names are the ones web/src/input/capture.test.ts uses; a name shown as 'name not sourced' is the device's own string, which Chromium does not carry. The client reads vendor and product only. playstation/linux is the DualSense under the kernel's hid-playstation driver (5.12+), which Chrome maps with MapperPs4Ps5: 17 buttons, no touchpad.",
+  "host_note": "host and host_axes: what node-agent/src/session/virtual_input.rs (PAD_BUTTONS, PAD_TRIGGERS, PAD_HATS, PAD_AXES) makes of each W3C index on the session's Xbox 360 pad. Nothing ties this table to that file: no test compares them, so a change there is copied here by hand.",
   "host": ["BTN_A", "BTN_B", "BTN_X", "BTN_Y", "BTN_TL", "BTN_TR", "ABS_Z", "ABS_RZ", "BTN_SELECT", "BTN_START", "BTN_THUMBL", "BTN_THUMBR", "ABS_HAT0Y-", "ABS_HAT0Y+", "ABS_HAT0X-", "ABS_HAT0X+", "BTN_MODE"],
   "host_axes": ["ABS_X", "ABS_Y", "ABS_RX", "ABS_RY"],
   "sticks": [

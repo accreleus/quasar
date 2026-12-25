@@ -4179,13 +4179,16 @@ test("network.json records where a shape was applied, also when the scenario the
 import { check as checkPad, held as heldControls, judge as judgePad, osKey } from "./scenarios/input-gamepad.mjs";
 
 /** The fake page plus the client's pad poll: each sleep sends the synthetic pad's state on change, as capture.ts does for a standard pad. */
-function padWorld({ swap = null, noRelease = false } = {}) {
+function padWorld({ swap = null, noRelease = false, lagMs = 0 } = {}) {
   const w = world();
   w.win = { addEventListener: (type, fn) => { (w.listeners[type] ??= []).push(fn); }, navigator: {}, RTCDataChannel: class { send() {} } };
   const channel = new w.win.RTCDataChannel();
   let last = null;
+  const queued = []; // sent, not yet on the channel
+  const flush = () => { while (queued.length && queued[0].at <= w.t) channel.send(queued.shift().data); };
   w.sleep = async (ms) => {
     w.t += ms;
+    flush();
     const pad = w.win.navigator.getGamepads?.()[0];
     const buttons = pad ? pad.buttons.map((b) => b.value) : (last?.buttons.map(() => 0) ?? []);
     const axes = pad ? [...pad.axes] : [0, 0, 0, 0];
@@ -4193,8 +4196,9 @@ function padWorld({ swap = null, noRelease = false } = {}) {
     const state = JSON.stringify({ buttons, axes });
     if ((!pad && !last) || state === JSON.stringify(last)) return;
     if (noRelease && last && [...buttons, ...axes].every((v) => v === 0)) return;
-    channel.send(JSON.stringify({ t: "gp", i: 0, buttons, axes }));
+    queued.push({ at: w.t + lagMs, data: JSON.stringify({ t: "gp", i: 0, buttons, axes }) });
     last = pad ? { buttons, axes } : null;
+    flush();
   };
   return w;
 }
@@ -4212,6 +4216,12 @@ test("input-gamepad: every control of the four families is pressed and judged by
   assert.equal(c.host_controls_match.pass, null);
   assert.equal(c.input_to_photon_ms.pass, null);
   assert.equal(JSON.parse(read(r.dir, `${r.id()}/gamepad-sent.json`)).steps.length, 102);
+});
+
+test("input-gamepad: a gp that arrives 200 ms late is still read as its own step's", async () => {
+  const r = await runReal(padWorld({ lagMs: 200 }), PAD);
+  assert.equal(r.by().wire_matches.observed, "102 of 102 controls as expected");
+  assert.equal(r.by().nothing_held_at_end.pass, true);
 });
 
 test("input-gamepad: two swapped buttons fail by family and button name (reversion proof)", async () => {
