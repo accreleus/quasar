@@ -4082,7 +4082,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
-                /** @description session_not_reconnectable (terminal or stopping), or transport_unavailable (the session's transport is webrtc, or its host's WebTransport endpoint is no longer usable; use signaling-token instead). */
+                /** @description session_not_reconnectable (terminal or stopping), or transport_unavailable (the session's transport is webrtc, or its host's WebTransport endpoint is no longer usable; use signaling-token instead; amendment 117: also when the agent holds no WebTransport session for the id, which is temporary while the session is still assigned). */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -10893,7 +10893,7 @@ export interface components {
         };
         /** @description Amendment 108. The server's clocks, in seconds, so a client times its copy against them. */
         SessionBudgets: {
-            /** @description The control plane's start watchdog (starting to running). */
+            /** @description The control plane's start watchdog (the agent's session_start ack to running; amendment 117). */
             start_timeout_s: number;
             /** @description How long an accepted swap may stay unresolved before the control plane ends the session. */
             swap_ready_timeout_s: number;
@@ -10901,6 +10901,8 @@ export interface components {
             app_boot_timeout_s: number | null;
             /** @description The agent's reveal cap for the current generation; null when unknown or off. */
             reveal_cap_s: number | null;
+            /** @description Amendment 118 (signed 2026-12-25 by the 0.6.9 lead (Claude Fable 5.2) under the owner's delegation), optional: absent on a control plane from before it. The sum of the control plane's waits on the way out of assigned (the session_assign ack, the session_start ack, the start watchdog), counted from the first read that serves it as an integer; null at every other time: before the assign is sent, once the session has left assigned, and after a control-plane restart (control-api.md, budgets). */
+            assign_timeout_s?: number | null;
         };
         LaunchProgress: {
             /** @enum {string} */
