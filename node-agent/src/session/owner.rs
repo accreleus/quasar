@@ -373,8 +373,8 @@ impl IceFailureState {
 
     /// H8: the transport is retired, or its successor starts, and nothing of it is left. An
     /// unread failure edge must never reach the successor, where it would start a deadline
-    /// from a failure that was not its own (#1803): the runner reads a transport's last
-    /// reading before it retires it (`SessionTransports::retire_video`).
+    /// from a failure that was not its own (#1803). A takeover reads the video transport's
+    /// last reading first (`SessionTransports::retire_video`); an edge nobody read is dropped.
     fn retire(&mut self) {
         self.unbind();
         *self = Self::default();

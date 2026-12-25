@@ -1825,9 +1825,10 @@ struct Negotiation {
     sent_ice: Vec<IceCandidate>,
 }
 
-/// How many of a transport's `ice` messages are kept to send again. No lower than the
-/// contract's bound: `protocol/signaling.md` §Mid-session reconnection.
-const SENT_ICE_REMEMBERED: usize = 64;
+/// How many of a transport's `ice` messages are kept to send again: what the control plane
+/// keeps for a session with no client socket (`relayBufMax`), so a longer repeat could not
+/// all reach a client that attaches later.
+const SENT_ICE_REMEMBERED: usize = 256;
 
 impl Negotiation {
     fn who(&self, answer: &str, dtls_started: bool) -> pipeline::AnswerFrom {
@@ -1848,24 +1849,23 @@ impl Negotiation {
     ///
     /// Returns the `ice` messages to send again behind it (#1839): the peer it reaches may
     /// never have had them. None behind the transport's first offer, whose candidates are
-    /// still to come.
+    /// still to come: the record starts there, so an `ice` its predecessor had still queued
+    /// is not kept (a transport's candidates queue behind its first offer, G2).
     fn offer_left(&mut self, sdp: &str, seq: u64) -> &[IceCandidate] {
-        let later = std::mem::replace(&mut self.first_left, true);
+        if !std::mem::replace(&mut self.first_left, true) {
+            self.sent_ice.clear();
+        }
         if seq > self.left {
             self.left = seq;
             self.restart.offer_sent(sdp, seq);
         }
-        if later {
-            &self.sent_ice
-        } else {
-            &[]
-        }
+        &self.sent_ice
     }
 
     /// An `ice` message of the current transport is leaving for the peer. One sent again
     /// passes here too and must not be kept twice.
-    // shortcut: an `ice` message does not name its transport, so one still queued when its
-    // transport is replaced is kept for the successor; tag it if a stray candidate matters.
+    // shortcut: an `ice` message does not name its transport, so one its predecessor made
+    // that leaves after the transport's first offer is kept as its own; tag it if that matters.
     fn ice_left(&mut self, candidate: &IceCandidate) {
         if self.sent_ice.len() < SENT_ICE_REMEMBERED && !self.sent_ice.contains(candidate) {
             self.sent_ice.push(candidate.clone());
@@ -2292,8 +2292,17 @@ impl SessionTransports {
         let ans = self.ownership.lock().answerable(pc);
         match offer_seq {
             Some(seq) if ans == Some(*seq) => {
-                // On the queue this offer is leaving from, so behind it.
-                for candidate in self.negotiation[pc as usize].offer_left(sdp, *seq) {
+                // On the queue this offer is leaving from, so behind it. Every resend (G5)
+                // costs these too: only the control plane's duplicate filter bounds that.
+                let again = self.negotiation[pc as usize].offer_left(sdp, *seq);
+                if !again.is_empty() {
+                    tracing::info!(
+                        token = "signaling-candidates-repeated",
+                        "{pc} PC: offer {seq} is followed by {} `ice` messages sent before",
+                        again.len()
+                    );
+                }
+                for candidate in again {
                     let _ = self.slot.out_tx.send(SignalMsg::Ice {
                         candidate: candidate.clone(),
                         pc: Some(pc),
@@ -2436,9 +2445,10 @@ impl SessionTransports {
         }
     }
 
-    /// Retire the current video transport, its last reading first and under one lock: an ICE
-    /// failure since the last tick counts against the transport it happened on, and never
-    /// reaches its successor (#1803, `protocol/signaling-transport-failed.md` H8, D2).
+    /// A takeover retires the current video transport, its last reading first and under one
+    /// lock: an ICE failure since the last tick counts against the transport it happened on
+    /// (`protocol/signaling-transport-failed.md` H8, D2). Not for an adoption's restream or
+    /// rebuild: the viewer it would speak of has left, and `adopted` clears the failure.
     fn retire_video(&mut self) {
         let now = Instant::now();
         // Before the lock: the lock order is `webrtcbin` → `Ownership` (`Self::readings`).
@@ -2573,7 +2583,7 @@ impl SessionTransports {
         if let Some(tap) = &self.webtransport {
             tap.media().webrtc_retired(self.video.id);
         }
-        self.retire_video();
+        self.ownership.lock().retire_video_transport(self.video.id);
         self.slot.restream(&mut self.video, to)?;
         self.ownership.lock().set_video_transport(self.video.id);
         self.unanswered[i] = true;
@@ -3637,7 +3647,7 @@ fn rebuild_encode(
     to: &super::StreamParams,
     webtransport: Option<&WtAdopt>,
     old_pipe: &gst::Pipeline,
-    old_transports: &mut SessionTransports,
+    old_transports: &SessionTransports,
     sink: &str,
     defer: bool,
     stop: &AtomicBool,
@@ -3676,9 +3686,7 @@ fn rebuild_encode(
     if super::nvenc_defer::others_encoding(defer) {
         return Err(drain());
     }
-    // Its last reading first, as a restream does (#1803).
-    old_transports.retire_video();
-    pipeline::Transport::release(&*old_transports);
+    pipeline::Transport::release(old_transports);
     if !super::nvenc_defer::destroy_if_alone(old_pipe, defer) {
         return Err(drain());
     }
@@ -4383,7 +4391,7 @@ pub fn run_blocking(
                             to,
                             req.webtransport.as_ref(),
                             &encode_pipe,
-                            &mut transports,
+                            &transports,
                             &sink,
                             defer_encode_teardown,
                             &stop,
@@ -10188,15 +10196,19 @@ mod tests {
             again.iter().for_each(|c| negotiation.ice_left(c));
         }
 
+        // The replaced transport's end-of-candidates was still queued: it leaves before the
+        // successor's first offer and is none of the successor's.
         negotiation.replaced();
-        negotiation.ice_left(&ice(9));
+        negotiation.ice_left(&sent[2]);
         assert!(negotiation.offer_left("its first", 4).is_empty());
-        assert_eq!(negotiation.offer_left("its next", 5), [ice(9)]);
+        let own = [ice(9), sent[2].clone()];
+        own.iter().for_each(|c| negotiation.ice_left(c));
+        assert_eq!(negotiation.offer_left("its next", 5), own);
 
         (0..2 * SENT_ICE_REMEMBERED).for_each(|n| negotiation.ice_left(&ice(100 + n)));
         let kept = negotiation.offer_left("after a flood", 6);
         assert_eq!(kept.len(), SENT_ICE_REMEMBERED);
-        assert_eq!(kept[..2], [ice(9), ice(100)], "the earliest are kept");
+        assert_eq!(kept[..2], own, "the earliest are kept");
     }
 
     #[test]

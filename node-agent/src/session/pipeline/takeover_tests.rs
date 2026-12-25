@@ -4247,45 +4247,6 @@ fn a_failure_is_read_from_the_transport_a_takeover_retires() {
     );
 }
 
-/// #1803: a restream retires the video transport as a takeover does. A failure since the
-/// runner's last read starts the held deadline at its own instant, against the transport it
-/// happened on.
-#[test]
-fn a_failure_is_read_from_the_transport_a_restream_retires() {
-    if !live_webrtc_available() {
-        return;
-    }
-    let _serial = serial();
-    let mut host = Host::start("restream-failed");
-    let _peer = first_attach(&mut host);
-    let old = host.transports.video.id;
-    // The edge as the ICE notify handler records it; the consent lapse itself takes 30 s.
-    let failed_at = Instant::now();
-    assert!(
-        host.transports
-            .ownership
-            .lock()
-            .record_ice_failed(PcId::Video, old, failed_at),
-        "the streaming peer does not own its transport"
-    );
-    assert_eq!(
-        host.transports.failure_since(),
-        None,
-        "nothing has read it yet"
-    );
-
-    host.transports
-        .restream(&host.cfg.stream)
-        .expect("restream the video transport");
-
-    assert_ne!(host.transports.video.id, old, "no new transport");
-    assert_eq!(
-        host.transports.failure_since(),
-        Some(failed_at),
-        "the retired transport's failure was lost with it"
-    );
-}
-
 /// #1839, `protocol/signaling.md` §Mid-session reconnection. The first copies of the
 /// transports' candidates reached nobody and the host knows none of the client's, so only the
 /// client can start the connection. Each offer it asks for is followed by the candidates
@@ -4344,13 +4305,16 @@ fn a_later_offer_is_followed_by_the_transports_candidates_again() {
         describe(&peer)
     );
     request_offers(&mut host);
-    // Long enough for the second offers and what follows them.
-    pump(&mut host, &mut peer, Duration::from_secs(3), |_, _| false);
+    let pcs = [PcId::Video as usize, PcId::Audio as usize];
+    let want = pcs.map(|pc| [&lost[pc][..], &once[pc][..], &once[pc][..]].concat());
+    // Until the second offers and what follows them are out.
+    pump(&mut host, &mut peer, Duration::from_secs(20), |h, _| {
+        pcs.iter().all(|&pc| h.ice[pc].len() >= want[pc].len())
+    });
 
-    for pc in [PcId::Video as usize, PcId::Audio as usize] {
-        let want = [&lost[pc][..], &once[pc][..], &once[pc][..]].concat();
+    for pc in pcs {
         assert_eq!(
-            host.ice[pc], want,
+            host.ice[pc], want[pc],
             "PC {pc}: each candidate again, once per offer"
         );
     }
