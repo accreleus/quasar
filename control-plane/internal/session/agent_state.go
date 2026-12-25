@@ -71,14 +71,12 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		// A qualified late terminal is useful even after a synthetic reaper or
 		// session-row deletion. The store checks the reporting host and clears
 		// only matching hold columns; it never changes public session history.
-		c.adopterProven(m.SessionID)
-		n, err := c.store.clearQualifiedHomeHolds(ctx, hostID, m.SessionID, c.adopterStopMarked(m.SessionID))
+		n, err := c.store.clearQualifiedHomeHolds(ctx, hostID, m.SessionID)
 		if err != nil {
 			c.recordUnappliedProof(hostID, m.SessionID)
 			c.log.Error("apply home cleanup proof failed", "err", err)
 		} else {
 			c.clearUnappliedProof(hostID, m.SessionID)
-			c.dropAdopterStop(m.SessionID)
 		}
 		cleared = n
 	}

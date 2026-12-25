@@ -31,14 +31,24 @@ var errSwapSharedHoldLost = errors.New("the swap's shared Steam hold was release
 // row is allowed; a present row must still belong to the reporting host.
 // Claim rows are locked in canonical order and NULL-host claims stay held.
 func (s *Store) ClearQualifiedHomeHolds(ctx context.Context, hostID, sessionID string) error {
-	_, err := s.clearQualifiedHomeHolds(ctx, hostID, sessionID, nil)
+	_, err := s.clearQualifiedHomeHolds(ctx, hostID, sessionID)
 	return err
 }
 
+// markAdopterStop records, before its stop is sent, that a failed adopter owes its own
+// cleanup proof. Only that proof clears it (clearQualifiedHomeHolds). A mark left behind
+// cannot strand a home: it holds nothing itself, and a hold it takes over is on a terminal
+// row, whose stop ReconcilePendingHomes repeats until the agent answers.
+func (s *Store) markAdopterStop(ctx context.Context, sessionID string) error {
+	if _, err := s.pool.Exec(ctx, `UPDATE sessions SET adopter_stop_pending = true WHERE id = $1::uuid`, sessionID); err != nil {
+		return fmt.Errorf("mark adopter stop: %w", err)
+	}
+	return nil
+}
+
 // clearQualifiedHomeHolds is ClearQualifiedHomeHolds reporting how many holds
-// it released. stopInFlight (nil: never) says whether a row adopting sessionID is
-// a failed adopter whose stop is still in flight (Coordinator.adopterStops).
-func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID string, stopInFlight func(adopter string) bool) (int, error) {
+// it released.
+func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID string) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin home cleanup proof: %w", err)
@@ -53,10 +63,8 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		return 0, nil
 	}
 	// The hold passes to a live row adopting the ended runtime, or to a failed one
-	// whose stop is still in flight (#1615). Candidates are locked before the
-	// marker is read: failStart records it before failing the row, so a row read
-	// as failed already has its marker.
-	adoptRows, err := tx.Query(ctx, `SELECT id::text, state NOT IN ('stopped','failed') FROM sessions
+	// whose stop is still in flight (#1615): failStart marks the row before failing it.
+	adoptRows, err := tx.Query(ctx, `SELECT id::text, state NOT IN ('stopped','failed'), adopter_stop_pending FROM sessions
 		WHERE adopt_session_id=$1::uuid AND host_id=$2::uuid ORDER BY id FOR UPDATE`, sessionID, hostID)
 	if err != nil {
 		return 0, fmt.Errorf("lock adopting session: %w", err)
@@ -65,12 +73,12 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	var adopterLive bool
 	for adoptRows.Next() {
 		var id string
-		var live bool
-		if err := adoptRows.Scan(&id, &live); err != nil {
+		var live, stopPending bool
+		if err := adoptRows.Scan(&id, &live, &stopPending); err != nil {
 			adoptRows.Close()
 			return 0, fmt.Errorf("read adopting session: %w", err)
 		}
-		if adopter == nil && (live || (stopInFlight != nil && stopInFlight(id))) {
+		if adopter == nil && (live || stopPending) {
 			adopter, adopterLive = &id, live
 		}
 	}
@@ -85,6 +93,11 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		if _, err := tx.Exec(ctx, `UPDATE sessions SET adopt_session_id = NULL WHERE id = $1::uuid`, *adopter); err != nil {
 			return 0, fmt.Errorf("clear declined adoption: %w", err)
 		}
+	}
+	// This proof answers the session's own stop, if it was a failed adopter.
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET adopter_stop_pending = false
+		WHERE id = $1::uuid AND adopter_stop_pending`, sessionID); err != nil {
+		return 0, fmt.Errorf("clear adopter stop: %w", err)
 	}
 	rows, err := tx.Query(ctx, `SELECT user_id::text,canonical_app_id::text
 		FROM managed_home_claims WHERE pending_home_session_id=$1::uuid
