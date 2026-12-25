@@ -78,12 +78,12 @@ describe("a tab-only sign-in and a sign-out in another tab", () => {
     expect(loadSession()).toBeNull();
   });
 
-  it("goes on when it was made after that sign-out, or someone else signed out", () => {
+  it.each([1000, -60_000])("goes on when it was made after that sign-out, the clock %i ms on", (ms) => {
     vi.useFakeTimers();
     announceSignOut("u1");
-    vi.advanceTimersByTime(1);
+    vi.setSystemTime(Date.now() + ms);
     saveSession(session, { remember: false });
-    announceSignOut("u2");
+    announceSignOut("u2"); // someone else's sign-out changes nothing
     expect(loadSession()).toEqual(session);
     vi.useRealTimers();
   });

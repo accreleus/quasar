@@ -89,7 +89,11 @@ export function saveSession(session: PersistedSession, { remember }: SaveOptions
   const target = remember ? localStorage : sessionStorage;
   const other = remember ? sessionStorage : localStorage;
 
-  if (!remember) target.setItem(SIGNED_IN_AT_KEY, String(Date.now()));
+  if (!remember) {
+    // Always after this person's last sign-out, also when the clock was set back since.
+    const signedOutAt = Number(localStorage.getItem(signedOutKey(session.user.id)));
+    target.setItem(SIGNED_IN_AT_KEY, String(Math.max(Date.now(), signedOutAt + 1)));
+  }
   // Expiry before token: a reader never sees a new token with the old expiry.
   target.setItem(EXPIRES_KEY, session.expiresAt);
   target.setItem(TOKEN_KEY, session.token);
