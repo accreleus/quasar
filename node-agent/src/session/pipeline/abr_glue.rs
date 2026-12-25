@@ -609,9 +609,13 @@ fn write_encoder_bitrate_with(
     let cpb = cpb_size_kbits(kbps, fps);
     match choice {
         EncoderChoice::Openh264 => set_u32("bitrate", kbps.saturating_mul(1000)), // bit/s
+        // #1809: each of these writes alone restarts the GOP with an IDR in GStreamer 1.28.8
+        // (`reconf`), so leaving `cpb-size` out saves no keyframe. Keep it: the element
+        // answers this too-small value with 2 s of the NEW bitrate, and without the write it
+        // keeps 2 s of the old one, which is 20 s after a 10x step down.
         EncoderChoice::Va => {
             set_u32("bitrate", kbps); // kbit/s
-            set_u32("cpb-size", cpb); // kbits — one-frame VBV
+            set_u32("cpb-size", cpb); // kbits
         }
         EncoderChoice::Nvenc => {
             // nvcudah264enc wants property_from_str, matching make_nvenc_encoder.
@@ -4848,6 +4852,32 @@ mod tests {
             rec.writes_for("vbv-buffer-size"),
             vec![cpb_size_kbits(18_000, 60), cpb_size_kbits(15_000, 60)],
             "default (knob off) keeps writing 1-frame VBV on every retarget"
+        );
+    }
+
+    // #1809: the exact writes, in order, a retarget makes on the encoders that issue leaves alone.
+    #[test]
+    fn vulkan_and_default_nvenc_retarget_writes_are_exact() {
+        init();
+        let writes = |choice| {
+            let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+            let enc: gst::Element = rec.clone().upcast();
+            write_encoder_bitrate_with(&enc, choice, 18_000, 60, false);
+            write_encoder_bitrate_with(&enc, choice, 15_000, 60, false);
+            rec.writes()
+        };
+        assert_eq!(
+            writes(EncoderChoice::Vulkan),
+            vec![("bitrate", 18_000), ("bitrate", 15_000)]
+        );
+        assert_eq!(
+            writes(EncoderChoice::Nvenc),
+            vec![
+                ("bitrate", 18_000),
+                ("vbv-buffer-size", 300),
+                ("bitrate", 15_000),
+                ("vbv-buffer-size", 250),
+            ]
         );
     }
 
