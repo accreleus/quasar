@@ -117,6 +117,7 @@ own; the two do not move together, and that is deliberate.
 
 - The control plane is built with Go 1.26.12 (was 1.26.8), clearing 19 Go standard-library advisories in net/http, mime/multipart, net/textproto, crypto/tls, crypto/x509 and html/template that its HTTP server can reach (govulncheck on the built binary: 19 before, 0 after). 0.6.7 shipped with the same 1.26.8 builder.
 - serde_json 1.0.157 and rustls-webpki 0.103.16 in the node agent (RUSTSEC-2026-0650, -0649, -0659, -0382). The agent's build was not exploitable through the WebTransport handshake (serde_json's `raw_value` feature is off); this removes the latent case. The agent now rejects distrusted emSign intermediates on its outbound TLS.
+- The control plane rejects unsupported SDP attributes from clients: a signaling message that names one, that repeats a JSON member, or whose `sdp` is not a string is refused with WebSocket close code 1003 and is not relayed to the host. The messages browsers and the native client send are relayed unchanged.
 
 ### Known limits
 - **Instance lock during a database outage (#1762):** if a control plane loses its database connection and a second control plane takes over the same database, both can run at once for a short time: about 5 seconds on a clean disconnect, up to about 15 seconds if the first can still reach the database, and up to about 75 seconds if it cannot. During that time the first one's background workers can still send commands to agents before it exits.
