@@ -480,6 +480,22 @@ impl std::os::fd::AsFd for DrmCard {
 impl drm::Device for DrmCard {}
 impl drm::control::Device for DrmCard {}
 
+/// The kernel driver behind a render node (`amdgpu`, `nvidia-drm`), asked of the node itself.
+/// `None` for a card node: opening one can take DRM mastership.
+pub(crate) fn render_node_driver(node: &std::path::Path) -> Option<String> {
+    use drm::Device as _;
+    if !node.file_name()?.to_str()?.starts_with("renderD") {
+        return None;
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(node)
+        .ok()?;
+    let driver = DrmCard(file).get_driver().ok()?;
+    Some(driver.name().to_string_lossy().into_owned())
+}
+
 fn drm_mode_capability(mode: &drm::control::Mode) -> DrmModeCapability {
     use drm::control::{ModeFlags, ModeTypeFlags};
     let (width, height) = mode.size();

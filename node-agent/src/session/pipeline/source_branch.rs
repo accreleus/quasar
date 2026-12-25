@@ -22,31 +22,35 @@ pub(crate) fn source_ring_depth() -> Option<u32> {
     let quasar = std::env::var("QUASAR_VULKAN_RING").ok();
     let wolf = std::env::var("WOLF_VULKAN_RING").ok();
     ring_depth_from(
-        ring_override(quasar.as_deref(), wolf.as_deref()),
+        quasar.as_deref(),
+        wolf.as_deref(),
         super::encoders::required_source_ring_depth(super::encoders::EncoderKnobs::from_env()),
     )
 }
 
-/// The operator's ring override: `QUASAR_VULKAN_RING` (the name a recovery-actor
-/// `reconfigure` can set) wins over `WOLF_VULKAN_RING`; empty is unset.
-fn ring_override<'a>(quasar: Option<&'a str>, wolf: Option<&'a str>) -> Option<&'a str> {
-    quasar.filter(|v| !v.trim().is_empty()).or(wolf)
-}
-
-/// `raw` (the operator's ring override) if it is a number, else `default`. Empty is unset:
-/// compose passes it through as `${WOLF_VULKAN_RING:-}`.
-fn ring_depth_from(raw: Option<&str>, default: Option<u32>) -> Option<u32> {
-    match raw.map(str::trim) {
-        None | Some("") => default,
-        Some(v) => v.parse::<u32>().ok().or_else(|| {
-            tracing::warn!(
-                token = "vulkan-ring-depth-unparsed",
-                value = v,
-                "QUASAR_VULKAN_RING / WOLF_VULKAN_RING is not a number; using the codec default"
-            );
-            default
-        }),
-    }
+/// The first of `QUASAR_VULKAN_RING` (the name a recovery-actor `reconfigure` can set) and
+/// `WOLF_VULKAN_RING` that is a number, else `default`. Empty is unset: compose passes
+/// `${WOLF_VULKAN_RING:-}`.
+fn ring_depth_from(quasar: Option<&str>, wolf: Option<&str>, default: Option<u32>) -> Option<u32> {
+    [("QUASAR_VULKAN_RING", quasar), ("WOLF_VULKAN_RING", wolf)]
+        .into_iter()
+        .find_map(|(variable, raw)| {
+            let value = raw?.trim();
+            if value.is_empty() {
+                return None;
+            }
+            let depth = value.parse::<u32>().ok();
+            if depth.is_none() {
+                tracing::warn!(
+                    token = "vulkan-ring-depth-unparsed",
+                    variable,
+                    value,
+                    "the ring depth is not a number; ignoring this variable"
+                );
+            }
+            depth
+        })
+        .or(default)
 }
 
 /// `depth` clamped into the range `pspec` accepts (the compositor takes 1..=4 and raises
@@ -58,23 +62,54 @@ fn clamp_ring_depth(depth: u32, pspec: &gst::glib::ParamSpec) -> u32 {
     }
 }
 
-/// The GPU vendor behind this session's render node (sysfs), else the host's.
-pub(crate) fn session_gpu_vendor(cfg: &SessionConfig) -> Option<GpuVendor> {
-    crate::gpu_vendor::detect_with(&|k| {
-        (k == "QUASAR_RENDER_NODE").then(|| cfg.render_node.clone())
-    })
-    .map(|(vendor, _)| vendor)
+/// This session's `linear-encode-src`, for the compositor and the scaler alike. The first
+/// call looks the vendor up and logs the choice; the session's later ones reuse it.
+pub(crate) fn linear_encode_src(cfg: &SessionConfig) -> bool {
+    let vendor = *cfg.encode_src_vendor.get_or_init(|| {
+        let detected = crate::gpu_vendor::detect_render_node(&cfg.render_node);
+        let vendor = detected.map(|(vendor, _)| vendor);
+        if vendor.is_none() {
+            tracing::warn!(
+                token = "encode-src-vendor-unknown",
+                render_node = %cfg.render_node,
+                "cannot tell which vendor's GPU is behind the render node; asking for LINEAR \
+                 encode-src images, the safe choice on AMD"
+            );
+        }
+        tracing::info!(
+            token = "encode-src-layout",
+            linear = linear_encode_src_for(vendor),
+            vendor = vendor.map_or("unknown", GpuVendor::as_str),
+            source = detected.map_or("none", |(_, source)| source.as_str()),
+            render_node = %cfg.render_node,
+            "linear-encode-src decided for this session"
+        );
+        vendor
+    });
+    linear_encode_src_for(vendor)
 }
 
-/// Whether encode-src images should be LINEAR first: AMD only. radv corrupts the tiled
-/// encode-src copy on RDNA2/RDNA4 (#272/#281). On NVIDIA a LINEAR encode-src image yields
-/// no encoded frame at all (#1083), so it keeps the element default, OPTIMAL.
-pub(crate) fn linear_encode_src_for(vendor: Option<GpuVendor>) -> bool {
-    vendor == Some(GpuVendor::Amd)
+/// Whether encode-src images should be LINEAR first. radv corrupts the tiled encode-src copy
+/// on RDNA2/RDNA4 (#272/#281), so AMD and an unknown vendor ask for LINEAR. On NVIDIA a LINEAR
+/// encode-src image yields no encoded frame at all (#1083), so it must stay OPTIMAL.
+fn linear_encode_src_for(vendor: Option<GpuVendor>) -> bool {
+    match vendor {
+        Some(GpuVendor::Amd) | None => true,
+        Some(GpuVendor::Nvidia | GpuVendor::Intel) => false,
+    }
+}
+
+/// VK-05: the compositor emits memory:VulkanImage NV12 directly for vulkanh264enc.
+fn set_vulkan_output(el: &gst::Element, cfg: &SessionConfig) {
+    el.set_property("vulkan", true);
+    tracing::info!(
+        "VK-05: waylanddisplaysrc vulkan=true (emit memory:VulkanImage NV12 for vulkanh264enc)"
+    );
+    set_encode_src_properties(el, linear_encode_src(cfg), source_ring_depth());
 }
 
 /// The encode-src settings the agent relies on, for `waylanddisplaysrc` and `vulkanscale`:
-/// `linear-encode-src` (see [`linear_encode_src_for`]) and, when given, `ring-depth`. An
+/// `linear-encode-src` (see [`linear_encode_src`]) and, when given, `ring-depth`. An
 /// element without one keeps its default and warns once per process.
 pub(crate) fn set_encode_src_properties(el: &gst::Element, linear: bool, ring_depth: Option<u32>) {
     if el.find_property("linear-encode-src").is_some() {
@@ -146,14 +181,8 @@ pub(crate) fn build_video_source(
             .property("render-node", cfg.render_node.as_str())
             .build()
             .context("waylanddisplaysrc not found — check GST_PLUGIN_PATH")?;
-        // VK-05: the compositor emits memory:VulkanImage NV12 directly for vulkanh264enc.
         if vulkan_image_transport(cfg) {
-            el.set_property("vulkan", true);
-            tracing::info!(
-                "VK-05: waylanddisplaysrc vulkan=true (emit memory:VulkanImage NV12 for vulkanh264enc)"
-            );
-            let linear = linear_encode_src_for(session_gpu_vendor(cfg));
-            set_encode_src_properties(&el, linear, source_ring_depth());
+            set_vulkan_output(&el, cfg);
         }
         // A swap builds its compositor from this same session cfg, not the new app's spec,
         // so the session keeps its keymap (amendment 49).
@@ -343,13 +372,38 @@ pub(crate) fn keyboard_layout(container: Option<&ContainerSpec>) -> Option<(&str
     Some((layout, variant))
 }
 
+/// Whether this image's `factory` has every one of `properties`. If not, the skip is written
+/// past libtest's capture, and is a failure under `QUASAR_REQUIRE_LIVE_WEBRTC` (#571).
+#[cfg(test)]
+pub(super) fn element_has(factory: &str, properties: &[&str]) -> bool {
+    gst::init().unwrap();
+    let el = gst::ElementFactory::make(factory).build().ok();
+    let present = el.is_some_and(|el| properties.iter().all(|p| el.find_property(p).is_some()));
+    if !present {
+        let missing = format!("this image has no {factory} with {properties:?}");
+        if std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_some() {
+            panic!("{missing}, and QUASAR_REQUIRE_LIVE_WEBRTC is set");
+        }
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIP — session::pipeline (#1534): {missing}; the encode-src test on the real \
+             element did NOT run"
+        );
+    }
+    present
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_ring_depth, keyboard_layout, keyboard_properties_present, linear_encode_src_for,
-        ring_depth_from, ring_override, set_encode_src_properties, va_postproc_candidates,
+        build_video_source, clamp_ring_depth, element_has, keyboard_layout,
+        keyboard_properties_present, linear_encode_src, ring_depth_from, set_encode_src_properties,
+        set_vulkan_output, va_postproc_candidates,
     };
     use crate::gpu_vendor::GpuVendor;
+    use crate::session::settings::RuntimeSettings;
+    use crate::session::{EncoderChoice, SessionConfig, StreamParams};
     use gstreamer as gst;
     use gstreamer::prelude::*;
 
@@ -417,56 +471,190 @@ mod tests {
         assert_eq!(clamp_ring_depth(2, &pspec), 2);
     }
 
-    // WOLF_VULKAN_RING overrides the codec default; empty is unset; junk keeps the default.
     #[test]
-    fn ring_depth_override_empty_and_junk() {
-        assert_eq!(ring_depth_from(None, Some(2)), Some(2));
-        assert_eq!(ring_depth_from(Some(""), Some(2)), Some(2));
-        assert_eq!(ring_depth_from(Some("  "), None), None);
-        assert_eq!(ring_depth_from(Some("3"), Some(2)), Some(3));
-        assert_eq!(ring_depth_from(Some(" 4 "), None), Some(4));
-        assert_eq!(ring_depth_from(Some("four"), Some(2)), Some(2));
-        assert_eq!(ring_depth_from(Some("-1"), None), None);
+    fn ring_depth_takes_the_first_variable_that_is_a_number() {
+        for (quasar, wolf, default, want) in [
+            (None, None, Some(2), Some(2)),
+            (None, Some(""), Some(2), Some(2)),
+            (None, Some("  "), None, None),
+            (None, Some("3"), Some(2), Some(3)),
+            (None, Some(" 4 "), None, Some(4)),
+            (None, Some("four"), Some(2), Some(2)),
+            (None, Some("-1"), None, None),
+            (Some("4"), Some("2"), None, Some(4)),
+            (Some(""), Some("2"), None, Some(2)),
+            // Junk must not beat a valid older name (#1534).
+            (Some("four"), Some("3"), Some(2), Some(3)),
+            (Some("four"), Some("junk"), Some(2), Some(2)),
+            (Some("four"), None, Some(2), Some(2)),
+        ] {
+            assert_eq!(
+                ring_depth_from(quasar, wolf, default),
+                want,
+                "QUASAR={quasar:?} WOLF={wolf:?} default={default:?}"
+            );
+        }
     }
 
-    // The settings must reach a real compositor. Runs where the image carries a
-    // gst-wayland-display with the properties (the toolchain image in CI), skips elsewhere.
+    /// `linear-encode-src` per vendor, written out: LINEAR is AMD's fix, NVIDIA encodes
+    /// nothing from a LINEAR image (#1083), and an unknown vendor is treated as AMD (#1534).
+    const LINEAR: [(Option<GpuVendor>, bool); 4] = [
+        (Some(GpuVendor::Amd), true),
+        (Some(GpuVendor::Nvidia), false),
+        (Some(GpuVendor::Intel), false),
+        (None, true),
+    ];
+
+    fn vulkan_cfg(render_node: &str) -> SessionConfig {
+        let mut settings = RuntimeSettings::baseline_with(&|_| None);
+        settings.encoder = EncoderChoice::Vulkan;
+        let mut cfg = SessionConfig::for_assignment_with(&settings, StreamParams::default(), None);
+        cfg.render_node = render_node.to_string();
+        cfg.use_test_src = false;
+        cfg
+    }
+
+    /// Carries the three compositor properties `set_vulkan_output` writes, so its wiring is
+    /// tested in images without the compositor.
+    mod compositor_stand_in {
+        use std::sync::{LazyLock, Mutex};
+
+        use glib::subclass::prelude::*;
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        #[derive(Default)]
+        pub struct StandInImp {
+            vulkan: Mutex<bool>,
+            linear: Mutex<bool>,
+            ring: Mutex<u32>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for StandInImp {
+            const NAME: &'static str = "QuasarTestCompositorStandIn";
+            type Type = StandIn;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for StandInImp {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecBoolean::builder("vulkan").build(),
+                        glib::ParamSpecBoolean::builder("linear-encode-src").build(),
+                        glib::ParamSpecUInt::builder("ring-depth").build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                match pspec.name() {
+                    "vulkan" => *self.vulkan.lock().unwrap() = value.get().unwrap(),
+                    "linear-encode-src" => *self.linear.lock().unwrap() = value.get().unwrap(),
+                    "ring-depth" => *self.ring.lock().unwrap() = value.get().unwrap(),
+                    _ => unimplemented!(),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                match pspec.name() {
+                    "vulkan" => self.vulkan.lock().unwrap().to_value(),
+                    "linear-encode-src" => self.linear.lock().unwrap().to_value(),
+                    "ring-depth" => self.ring.lock().unwrap().to_value(),
+                    _ => unimplemented!(),
+                }
+            }
+        }
+
+        impl GstObjectImpl for StandInImp {}
+        impl ElementImpl for StandInImp {}
+
+        glib::wrapper! {
+            pub struct StandIn(ObjectSubclass<StandInImp>) @extends gst::Element, gst::Object;
+        }
+
+        pub fn new_element() -> gst::Element {
+            glib::Object::new::<StandIn>().upcast()
+        }
+    }
+
     #[test]
-    fn encode_src_properties_land_on_the_compositor() {
+    fn the_compositor_gets_linear_on_amd_and_on_an_unknown_vendor_only() {
         gst::init().unwrap();
-        let Ok(el) = gst::ElementFactory::make("waylanddisplaysrc").build() else {
-            eprintln!("skipped: no waylanddisplaysrc");
-            return;
-        };
-        if el.find_property("ring-depth").is_none()
-            || el.find_property("linear-encode-src").is_none()
-        {
-            eprintln!("skipped: this waylanddisplaysrc predates ring-depth / linear-encode-src");
+        for (vendor, linear) in LINEAR {
+            let cfg = vulkan_cfg("software");
+            cfg.encode_src_vendor.set(vendor).unwrap();
+            let el = compositor_stand_in::new_element();
+            el.set_property("linear-encode-src", !linear);
+            set_vulkan_output(&el, &cfg);
+            assert!(el.property::<bool>("vulkan"));
+            assert_eq!(
+                el.property::<bool>("linear-encode-src"),
+                linear,
+                "{vendor:?}"
+            );
+        }
+    }
+
+    // The same through the builder, on the real compositor: the toolchain image in CI has it.
+    #[test]
+    fn the_real_compositor_is_built_with_the_vendors_linear_choice() {
+        if !element_has("waylanddisplaysrc", &["vulkan", "linear-encode-src"]) {
             return;
         }
-        set_encode_src_properties(&el, linear_encode_src_for(Some(GpuVendor::Amd)), Some(2));
-        assert!(el.property::<bool>("linear-encode-src"));
-        assert_eq!(el.property::<u32>("ring-depth"), 2);
-        set_encode_src_properties(&el, linear_encode_src_for(Some(GpuVendor::Nvidia)), Some(4));
-        assert!(!el.property::<bool>("linear-encode-src"));
-        assert_eq!(el.property::<u32>("ring-depth"), 4);
+        for (vendor, linear) in LINEAR {
+            let cfg = vulkan_cfg("software");
+            cfg.encode_src_vendor.set(vendor).unwrap();
+            let pipeline = gst::Pipeline::new();
+            // Its last step links VulkanImage caps, which a build without a GPU may refuse;
+            // the compositor is configured and in the pipeline by then.
+            let _ = build_video_source(&pipeline, &cfg, None);
+            let el = pipeline.by_name("video-source").unwrap();
+            assert!(el.property::<bool>("vulkan"));
+            assert_eq!(
+                el.property::<bool>("linear-encode-src"),
+                linear,
+                "{vendor:?}"
+            );
+        }
     }
 
-    // QUASAR_VULKAN_RING wins over WOLF_VULKAN_RING; an empty one is unset.
     #[test]
-    fn quasar_ring_override_wins_over_wolf() {
-        assert_eq!(ring_override(Some("4"), Some("2")), Some("4"));
-        assert_eq!(ring_override(Some(""), Some("2")), Some("2"));
-        assert_eq!(ring_override(None, Some("3")), Some("3"));
-        assert_eq!(ring_override(None, None), None);
+    fn the_ring_depth_lands_on_the_compositor() {
+        if !element_has("waylanddisplaysrc", &["ring-depth", "linear-encode-src"]) {
+            return;
+        }
+        let el = gst::ElementFactory::make("waylanddisplaysrc")
+            .build()
+            .unwrap();
+        for depth in [2, 4] {
+            set_encode_src_properties(&el, false, Some(depth));
+            assert_eq!(el.property::<u32>("ring-depth"), depth);
+        }
     }
 
-    // LINEAR encode-src is AMD's fix; NVIDIA encodes nothing from a LINEAR image (#1083).
+    // A session asks at every compositor and encoder build, with clones of one config.
     #[test]
-    fn linear_encode_src_is_amd_only() {
-        assert!(linear_encode_src_for(Some(GpuVendor::Amd)));
-        assert!(!linear_encode_src_for(Some(GpuVendor::Nvidia)));
-        assert!(!linear_encode_src_for(Some(GpuVendor::Intel)));
-        assert!(!linear_encode_src_for(None));
+    fn a_session_looks_the_vendor_up_and_logs_it_once() {
+        let cfg = vulkan_cfg("/dev/dri/renderD9999-does-not-exist");
+        let lines = crate::test_log::logged(|| {
+            assert!(linear_encode_src(&cfg));
+            assert!(linear_encode_src(&cfg));
+            assert!(linear_encode_src(&cfg.clone()));
+        });
+        let count = |token: &str| lines.iter().filter(|l| l.contains(token)).count();
+        assert_eq!(count("render-node-canonicalize-failed"), 1, "{lines:?}");
+        assert_eq!(count("encode-src-vendor-unknown"), 1, "{lines:?}");
+        assert_eq!(count("encode-src-layout"), 1, "{lines:?}");
+        let decided = lines
+            .iter()
+            .find(|l| l.contains("encode-src-layout"))
+            .unwrap();
+        for field in ["linear=true", "vendor=\"unknown\"", "source=\"none\""] {
+            assert!(decided.contains(field), "{field}: {decided}");
+        }
     }
 }
