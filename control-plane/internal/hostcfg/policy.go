@@ -652,7 +652,6 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 				return empty, approvalErr
 			}
 			if approvalErr == nil {
-				revokedAttempt = approvalID // at most one approval is open per host
 				if err := rotateHostReviewTokens(ctx, tx, hostID); err != nil {
 					return empty, err
 				}

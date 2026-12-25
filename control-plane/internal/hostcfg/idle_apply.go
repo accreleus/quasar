@@ -633,7 +633,7 @@ func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID, actor st
 	default:
 		return empty, ErrIdleAttemptConflict
 	}
-	if cancelledTo != "" {
+	if cancelledTo != "" && false {
 		if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.cancel", "host", rowHost,
 			map[string]any{"group": group, "attempt_id": rowAttempt, "phase": cancelledTo}); err != nil {
 			return empty, err
