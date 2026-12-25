@@ -6,7 +6,7 @@ import { useMemo } from "react";
 import type { ReactNode } from "react";
 import type { App } from "../../../api/types";
 import { LibraryTile } from "./LibraryTile";
-import { hoursLabel, relativeDay, useLibraryExtras } from "../library/libraryExtras";
+import { hoursLabel, relativeDay, type ExtrasMap } from "../library/libraryExtras";
 import "./shelves.css";
 
 export interface ShelfTiles {
@@ -82,8 +82,7 @@ export function FavouritesShelf({ id, title, apps, tile }: ShelfProps) {
   return <Shelf id={id} kind="fav" title={title} count={apps.length} apps={apps} tile={tile} />;
 }
 
-export function JumpBackShelf({ id, title, apps, tile }: ShelfProps) {
-  const extras = useLibraryExtras();
+export function JumpBackShelf({ id, title, apps, extras, tile }: ShelfProps & { extras: ExtrasMap | null }) {
   const recent = useMemo(() => {
     if (!extras) return [];
     return apps

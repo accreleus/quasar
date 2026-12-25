@@ -2,7 +2,7 @@
 
 import { useCallback, useMemo, useState } from "react";
 import type { App } from "../../../api/types";
-import { useLibraryExtras } from "./libraryExtras";
+import type { ExtrasMap } from "./libraryExtras";
 import { SORTS, arrangeApps, metaLine, topGenres, type SortMode } from "./organise";
 
 const SORT_KEY = "quasar.library.sort";
@@ -16,8 +16,7 @@ function readSort(): SortMode {
   }
 }
 
-export function useOrganised() {
-  const extras = useLibraryExtras();
+export function useOrganised(extras: ExtrasMap | null) {
   const [stored, setStored] = useState<SortMode>(readSort);
   const [genre, setGenre] = useState<string | null>(null);
   // Without play/added data only A–Z means anything: a remembered "Most played"
