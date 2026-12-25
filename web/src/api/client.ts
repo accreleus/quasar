@@ -64,7 +64,7 @@ export interface RequestOptions {
   timeoutMs?: number;
 }
 
-/** The control plane cannot finish an answer later than this either: httpx.WriteTimeout. */
+/** As long as httpx.WriteTimeout, but counted from before the browser queues and connects. */
 export const REQUEST_TIMEOUT_MS = 10_000;
 
 async function parseError(res: Response): Promise<ApiError> {
