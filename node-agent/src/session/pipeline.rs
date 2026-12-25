@@ -904,14 +904,14 @@ const ABS_CAPTURE_TIME_EXT_ID: u32 = 6;
 /// (`make test-rust`'s devtools image, CI's node-agent job): named in the run's summary, or
 /// failed when `QUASAR_REQUIRE_LIVE_WEBRTC` is set (#571, #1785). Never for an element that
 /// registers only with a GPU (`vulkanscale`): CI sets the flag on runners that have none, so
-/// such a test calls `self_skip`.
+/// such a test calls `self_skip("needs a GPU: ...")`.
 #[cfg(test)]
 pub(crate) fn live_skip(why: &str) {
     assert!(
         std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_none(),
         "{why}, and QUASAR_REQUIRE_LIVE_WEBRTC is set"
     );
-    crate::test_skip::self_skip(why);
+    crate::test_skip::self_skip(&format!("needs the toolchain image: {why}"));
 }
 
 /// Whether this image has every element the calling test needs; [`live_skip`]s if not.
@@ -954,7 +954,8 @@ mod self_skip_tests {
                 String::from_utf8_lossy(&text).into_owned(),
             )
         };
-        let line = format!("SELF-SKIP {name}: this image has no [\"quasar-no-such-element\"]\n");
+        let why = "needs the toolchain image: this image has no [\"quasar-no-such-element\"]";
+        let line = format!("SELF-SKIP {name}: {why}\n");
         let (passed, text) = run(false);
         assert!(passed && text.contains(&line), "{text}");
         let (passed, text) = run(true);

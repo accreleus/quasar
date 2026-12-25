@@ -12201,7 +12201,7 @@ mod tests {
             |_sid, _cfg, _evt, _diag, _stop, _sig, _swap, _display, _capture, _metrics, _adopt| {},
         ));
         let idle = mgr.encoders_to_preload(EncoderChoice::Openh264, &[], true);
-        if gstreamer::ElementFactory::find("openh264enc").is_some() {
+        if crate::session::pipeline::elements_or_skip(&["openh264enc"]) {
             assert_eq!(
                 idle,
                 ["openh264enc"],

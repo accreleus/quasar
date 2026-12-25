@@ -1099,6 +1099,9 @@ fn parse_pacer_tick_trace_handles_signed_budget_and_compound_durations() {
 #[test]
 fn pacer_carries_zero_allowance_after_exhausted_tick() {
     const CHILD_ENV: &str = "QUASAR_PACER_TRACE_CHILD";
+    if !live_webrtc_available() {
+        return;
+    }
     if std::env::var_os(CHILD_ENV).is_none() {
         let name = format!(
             "{}::pacer_carries_zero_allowance_after_exhausted_tick",
@@ -1119,9 +1122,6 @@ fn pacer_carries_zero_allowance_after_exhausted_tick() {
             out.status
         );
         eprint!("{stderr}");
-        return;
-    }
-    if !live_webrtc_available() {
         return;
     }
     let _serial = serial();

@@ -642,7 +642,7 @@ mod tests {
     fn supported_matrix_flips_vulkan_true_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         assert!(stage.supported);
@@ -693,7 +693,7 @@ mod tests {
     fn vulkan_stage_is_scalable_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         assert!(stage.set_size(1280, 720).unwrap());
@@ -707,7 +707,7 @@ mod tests {
     fn vulkan_stage_is_scalable_for_av1_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_for_codec(EncoderChoice::Vulkan, Codec::Av1, 1920, 1080),
@@ -726,7 +726,7 @@ mod tests {
     fn vulkan_stage_is_scalable_for_h265_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_for_codec(EncoderChoice::Vulkan, Codec::H265, 1920, 1080),
@@ -822,7 +822,7 @@ mod tests {
     fn supports_external_resize_true_for_every_vulkan_codec_with_vulkanscale() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         assert!(supports_external_resize(EncoderChoice::Vulkan, Codec::H264));
         assert!(supports_external_resize(EncoderChoice::Vulkan, Codec::H265));
@@ -972,7 +972,7 @@ mod tests {
     fn vulkan_has_fps_lever_with_vulkanscale_and_knob_on() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_with_fps_rung(EncoderChoice::Vulkan, 1920, 1080, true),
@@ -980,6 +980,7 @@ mod tests {
         )
         .unwrap();
         if gst::ElementFactory::find("videorate").is_none() {
+            super::super::live_skip("no videorate in this image, so only the arm without it ran");
             assert!(!stage.fps_lever, "no videorate ⇒ no fps lever");
             return;
         }
@@ -1001,6 +1002,7 @@ mod tests {
         )
         .unwrap();
         if gst::ElementFactory::find("videorate").is_none() {
+            super::super::live_skip("no videorate in this image, so only the arm without it ran");
             assert!(!stage.fps_lever, "no videorate ⇒ no fps lever");
             assert_eq!(stage.elements.len(), 2, "videoscale ! capsfilter only");
             return;
@@ -1080,7 +1082,7 @@ mod tests {
     fn the_vulkan_arm_with_vulkanscale_leads_with_videorate_when_knob_is_on() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(
             &cfg_with_fps_rung(EncoderChoice::Vulkan, 1920, 1080, true),
@@ -1088,6 +1090,7 @@ mod tests {
         )
         .unwrap();
         if gst::ElementFactory::find("videorate").is_none() {
+            super::super::live_skip("no videorate in this image, so only the arm without it ran");
             assert!(!stage.fps_lever, "no videorate ⇒ no fps lever");
             let names: Vec<String> = stage
                 .elements
@@ -1115,7 +1118,7 @@ mod tests {
     fn the_vulkan_arm_with_vulkanscale_builds_no_videorate_when_knob_is_off() {
         gst::init().unwrap();
         if !vulkanscale_present() {
-            return self_skip("vulkanscale registers only with a Vulkan GPU");
+            return self_skip("needs a GPU: vulkanscale registers only with one");
         }
         let stage = build_scale_stage(&cfg_for(EncoderChoice::Vulkan, 1920, 1080), None).unwrap();
         let names: Vec<String> = stage

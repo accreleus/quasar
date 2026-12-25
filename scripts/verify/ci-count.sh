@@ -74,17 +74,23 @@ cargo() { # every binary cargo runs has one result, for as many tests as it anno
     }
     END { done(); if (!n) exit; if (bad) print "contradiction"; else print e, s }'
 }
-self_skips() { # the tests that said `SELF-SKIP <test>: <why>`, grouped by why
+self_skips() { # the tests that said `SELF-SKIP <test>: <why>`, by what would run them, then by why
   plain | grep -ao 'SELF-SKIP .*' | sort -u | LC_ALL=C awk '
     { sub(/^SELF-SKIP /, ""); at = index($0, ": "); if (!at) next
       test = substr($0, 1, at - 1); why = substr($0, at + 2)
+      kind = why ~ /^needs the toolchain image: / ? 1 : why ~ /^needs a GPU: / ? 2 : 3
+      sub(/^needs (the toolchain image|a GPU): /, "", why)
       if (!(test in seen)) { seen[test]; n++ }
-      if (!(why in tests)) order[++m] = why
-      tests[why] = tests[why] "\n    " test; c[why]++ }
+      if (!((kind, why) in tests)) { order[++m] = why; kinds[m] = kind }
+      tests[kind, why] = tests[kind, why] "\n      " test; c[kind, why]++ }
     END { if (!n) exit
       print "self-skipped=" n ": these tests did not run here (or not in full), and cargo counts them as passed"
-      for (i = 1; i <= m; i++) print "  " c[order[i]] " because " order[i] ":" tests[order[i]]
-      print "Those that lack a GStreamer element here run in: bash scripts/verify/ci-gate.sh live (a gate of make ci)" }'
+      head[1] = "Need an element the live gate has; run: bash scripts/verify/ci-gate.sh live (a gate of make ci)"
+      head[2] = "Need a GPU or other hardware: no hosted job runs these"
+      head[3] = "Cannot run as this user or on this machine"
+      for (k = 1; k <= 3; k++) for (i = 1; i <= m; i++) if (kinds[i] == k) {
+        if (head[k] != "") { print "  " head[k]; head[k] = "" }
+        print "    " c[k, order[i]] " because " order[i] ":" tests[k, order[i]] } }'
 }
 if [[ "$kind" == cargo* ]]; then
   said="$(self_skips)"

@@ -75,20 +75,32 @@ no c 4 0 "executed 4, under the floor of 5" "$(bin 4 4 0 0 0)"
 no c 9 3 "skipped 3, over the ceiling of 2" "$(bin 12 9 0 3 0)"
 expect 7 "status=FAIL executed=9 skipped=0 rc=7: the command failed" tell c 7 "$(bin 9 9 0 0 0)"   # green-looking output
 expect 127 "rc=127: the command failed" count c no-such-tool-here
-# Tests that returned early are named by reason, on the log and in the GitHub job summary (#1785).
-said="self-skipped=2: these tests did not run here (or not in full), and cargo counts them as passed
-  2 because no \"b\":
-    m::one
-    m::two
-  1 because root:
-    m::two"
-selfskip="$(printf 'test m::two ... SELF-SKIP m::two: no "b"\nok\nSELF-SKIP m::one: no "b"\nSELF-SKIP m::one: no "b"\nSELF-SKIP m::two: root\n%s' "$(bin 9 9 0 0 0)")"
+# Tests that returned early are named by what would run them and why, on the log and in the
+# GitHub job summary (#1785). Only the first group is what the live gate runs.
+said="self-skipped=4: these tests did not run here (or not in full), and cargo counts them as passed
+  Need an element the live gate has; run: bash scripts/verify/ci-gate.sh live (a gate of make ci)
+    2 because no \"b\":
+      m::one
+      m::two
+  Need a GPU or other hardware: no hosted job runs these
+    1 because no device: x:
+      m::gpu
+  Cannot run as this user or on this machine
+    2 because root:
+      m::root
+      m::two"
+selfskip="$(printf '%s\n' 'test m::two ... SELF-SKIP m::two: needs the toolchain image: no "b"' ok \
+  'SELF-SKIP m::one: needs the toolchain image: no "b"' 'SELF-SKIP m::one: needs the toolchain image: no "b"' \
+  'SELF-SKIP m::two: root' 'SELF-SKIP m::root: root' 'SELF-SKIP m::gpu: needs a GPU: no device: x' \
+  "$(bin 9 9 0 0 0)")"
 out="$(GITHUB_STEP_SUMMARY="$work/summary" tell c 0 "$selfskip")" || fail "self-skips changed the verdict: $out"
 for where in "$out" "$(cat "$work/summary")"; do
   [[ "$where" == *"$said"* ]] || fail "self-skips are not named: $where"
 done
 [[ "$out" == *"status=ok executed=9 skipped=0"* ]] || fail "self-skips changed the counts: $out"
 [[ "$(tell c 0 "$(bin 9 9 0 0 0)")" != *self-skipped* ]] || fail "self-skips named where there are none"
+[[ "$(tell c 0 "SELF-SKIP m::gpu: needs a GPU: no device"$'\n'"$(bin 9 9 0 0 0)")" != *ci-gate.sh* ]] ||
+  fail "the live gate is offered for a test that needs a GPU"
 cases=$((cases + 1))
 stub "$work/tee/tee" 'cat; exit 1'
 printf '%s\n' "$(bin 9 9 0 0 0)" > "$work/cmd.out"
