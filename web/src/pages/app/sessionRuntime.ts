@@ -53,6 +53,7 @@ import {
   type TelemetrySnapshot,
 } from "../../webrtc/telemetry";
 import { TraceEventEmitter } from "../../webrtc/traceEvents";
+import type { FrameRecordings } from "../../frames/frameRecorder";
 import type { TransportState } from "./launchStall";
 import { isBenchModeEnabled } from "../../bench/benchFlag";
 import type { BenchController } from "../../bench/benchController";
@@ -276,6 +277,7 @@ export interface TelemetryFactoryArgs {
   tierFps?: number;
   hasAbsCaptureTime: () => boolean;
   counters?: PostedCounters;
+  onFrame?: (metadata: VideoFrameCallbackMetadata) => void;
 }
 
 export interface TelemetryLike {
@@ -321,6 +323,7 @@ const productionDeps: SessionRuntimeDeps = {
       a.tierFps,
       a.hasAbsCaptureTime,
       a.counters,
+      a.onFrame,
     ) as unknown as TelemetryLike,
   createTracer: (sessionId, authToken) =>
     new TraceEventEmitter(sessionId, authToken) as unknown as TracerLike,
@@ -349,6 +352,8 @@ export interface SessionRuntimeConfig {
   tierFps?: number;
   /** The page view's posted cumulative counters; each runtime it builds continues them. */
   counters?: PostedCounters;
+  /** The page view's per-frame recordings (`?frames=1`); null records nothing. */
+  frames?: FrameRecordings | null;
   /** The page view's; each runtime it builds continues it (L7). */
   episode?: RecoveryEpisode;
   callbacks: SessionRuntimeCallbacks;
@@ -573,6 +578,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       tierFps: cfg.tierFps,
       hasAbsCaptureTime: () => transport!.hasAbsCaptureTimeExtension(ABS_CAPTURE_TIME_URI),
       counters: cfg.counters,
+      onFrame: cfg.frames?.recorder("webrtc").webrtc,
     });
     tm.onUpdate((snap) => sink.push(snap));
     tm.start();

@@ -4,6 +4,7 @@
 // internal/session/frames_handler.go. While the stream runs this only writes numbers: no
 // allocation, no serialization, no request.
 
+import { randomUuidV4 } from "../webrtc/capability";
 import { isFrameRecordingEnabled } from "./framesFlag";
 
 export type FrameTransport = "webtransport" | "webrtc";
@@ -129,7 +130,7 @@ export class FrameRecorder {
     const held = Math.min(this.written, this.capacity);
     const oldest = this.written - held;
     const chunks = Math.ceil(held / CHUNK_RECORDS);
-    const view = crypto.randomUUID();
+    const view = randomUuidV4();
     for (let chunk = 0; chunk < chunks; chunk++) {
       const from = oldest + chunk * CHUNK_RECORDS;
       const count = Math.min(CHUNK_RECORDS, this.written - from);
@@ -203,11 +204,7 @@ function base64(bytes: Uint8Array): string {
 export class FrameRecordings {
   private recorders: FrameRecorder[] = [];
 
-  constructor(
-    private readonly sessionId: string,
-    private readonly token: string,
-    private readonly post: typeof fetch = (...a) => fetch(...a),
-  ) {}
+  constructor(private readonly post: typeof fetch = (...a) => fetch(...a)) {}
 
   recorder(transport: FrameTransport): FrameRecorder {
     let r = this.recorders.find((x) => x.transport === transport);
@@ -216,15 +213,15 @@ export class FrameRecordings {
   }
 
   /** The stream is over: sends what was recorded, once. Best effort; the first refusal ends it. */
-  async upload(): Promise<void> {
+  async upload(sessionId: string, token: string): Promise<void> {
     const recorders = this.recorders;
     this.recorders = [];
     try {
       for (const r of recorders) {
         for (const body of r.chunks()) {
-          const res = await this.post(`/v1/sessions/${this.sessionId}/trace/frames`, {
+          const res = await this.post(`/v1/sessions/${sessionId}/trace/frames`, {
             method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token}` },
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
             body: JSON.stringify(body),
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -237,5 +234,4 @@ export class FrameRecordings {
 }
 
 /** Null, and nothing allocated, unless the page asked to record. */
-export const frameRecordings = (sessionId: string, token: string): FrameRecordings | null =>
-  isFrameRecordingEnabled() ? new FrameRecordings(sessionId, token) : null;
+export const frameRecordings = (): FrameRecordings | null => (isFrameRecordingEnabled() ? new FrameRecordings() : null);

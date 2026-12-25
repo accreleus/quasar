@@ -96,7 +96,17 @@ export interface MediaSink {
   /** Video fragments REBUILT from FEC repair datagrams since connect, cumulative (amendment
    *  85). A repaired fragment is never NACKed, so it is never in `lost`. */
   repaired?(fragments: number): void;
+  /** Each frame once, when it is whole or given up; one no fragment of which arrived is never
+   *  seen. Called before the frame's `unit` or `pyrowave`. Absent: nothing is counted for it. */
+  frameClosed?: FrameClosed;
 }
+
+/** `frameSeq` as on the wire; `firstMs` and `lastMs` are its fragments' arrivals on the monotonic
+ *  clock, `bytes` the payload received. Positional, so a call per frame allocates nothing. */
+export type FrameClosed = (
+  frameSeq: number, captureUs: number, keyframe: boolean, complete: boolean,
+  firstMs: number, lastMs: number, bytes: number, lost: number, repaired: number,
+) => void;
 
 export interface MediaTransport {
   /** Resolves at the first `hello_ack`; rejects with a {@link TransportError}. */

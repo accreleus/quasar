@@ -39,6 +39,9 @@ export interface WtTelemetryOptions {
    *  frame: `requestAnimationFrame`. A hidden tab never calls back. */
   requestFrame?: (cb: (displayMs: number) => void) => void;
   deviceKey?: string;
+  /** The display frame that shows what was submitted before it. Unlike the cadence, told also after
+   *  a break and in a hidden tab. */
+  onDisplayed?: (displayMs: number) => void;
   /** The page view's posted totals, carried into a WebRTC fallback. */
   counters?: PostedCounters;
   /** The input capture's metrics (null: none yet). Called once a tick, as WebRTC calls it once a poll. */
@@ -317,6 +320,7 @@ export class WtTelemetry {
    *  last display frame are one displayed frame (the later ones cover the earlier). */
   private displayed(displayMs: number, run: number): void {
     this.awaitingDisplay = false;
+    this.opts.onDisplayed?.(displayMs);
     // Asked for before a break (a hidden tab runs no callback until it is shown; a reconnect): the
     // wait for the first new picture is not an interval.
     if (run !== this.run) return;

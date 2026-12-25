@@ -1,5 +1,5 @@
 import { serialAfter, type FecRepair, type VideoFragment } from "./framing";
-import type { AccessUnit } from "./transport";
+import type { AccessUnit, FrameClosed } from "./transport";
 
 /** Frames held at once, incomplete or waiting for an earlier one; past it the oldest counts as lost. */
 export const MAX_PENDING = 64;
@@ -46,6 +46,10 @@ interface Pending {
   asks: number[];
   askedAt: number[];
   at: number;
+  /** When the first fragment arrived; null before it has. */
+  firstAt: number | null;
+  /** Fragments FEC rebuilt that no NACK had asked for. */
+  repaired: number;
   late: boolean;
   /** Repair datagrams held for this frame (§FEC), until each has rebuilt its fragment or cannot. */
   repairs?: FecRepair[];
@@ -82,6 +86,8 @@ const gap = (at: number): Pending => ({
   asks: [0],
   askedAt: [0],
   at,
+  firstAt: null,
+  repaired: 0,
   late: false,
 });
 
@@ -130,6 +136,7 @@ export class FrameAssembler {
     private readonly now: () => number = () => performance.now(),
     private readonly reorderMs: (now: number) => number = () => 0,
     private readonly pathRttMs: () => number | null = () => null,
+    private readonly onClosed?: FrameClosed,
   ) {}
 
   /** Fragments found missing so far, each counted once at its first NACK: the loss telemetry reads. */
@@ -214,6 +221,7 @@ export class FrameAssembler {
     const first = p.first as VideoFragment;
     p.parts[index] = payload;
     p.at = at;
+    p.firstAt ??= at;
     p.have += 1;
     p.bytes += payload.length;
     p.top = Math.max(p.top, index);
@@ -282,7 +290,10 @@ export class FrameAssembler {
         }
         p.repairs.splice(p.repairs.indexOf(r), 1);
         // A fragment already NACKed is in `lost`; the two never overlap (amendment 85).
-        if (p.asks[missing[0]] === 0) this.repaired += 1;
+        if (p.asks[missing[0]] === 0) {
+          this.repaired += 1;
+          p.repaired += 1;
+        }
         if (!this.store(seq, p, missing[0], out, at)) return;
         progress = true;
       }
@@ -420,6 +431,7 @@ export class FrameAssembler {
 
   private complete(seq: number, p: Pending): void {
     this.pending.delete(seq);
+    this.close(seq, p, true);
     // Held even while waiting for a keyframe: it may follow one still incomplete. The deltas
     // before the keyframe go when it is released.
     const first = p.first as VideoFragment;
@@ -434,12 +446,20 @@ export class FrameAssembler {
     this.ready.set(seq, { keyframe, recovery, configId, frameSeq: seq, ts90k, captureUs, data });
   }
 
+  private close(seq: number, p: Pending, whole: boolean): void {
+    if (!this.onClosed || !p.first || p.firstAt === null) return;
+    let lost = 0;
+    for (const asks of p.asks) if (asks > 0) lost += 1;
+    this.onClosed(seq, p.first.captureUs, p.first.keyframe, whole, p.firstAt, p.at, p.bytes, lost, p.repaired);
+  }
+
   /** Forget a frame as lost; one later frames reference starts the keyframe wait. */
   private lose(seq: number, discardable: boolean): void {
     const p = this.pending.get(seq);
     if (p) {
       this.pending.delete(seq);
       this.bytes -= p.bytes;
+      this.close(seq, p, false);
     }
     if (!discardable) {
       this.waitingForKey = true;
@@ -449,6 +469,7 @@ export class FrameAssembler {
 
   /** A frame from far outside the held window: start over from it. */
   private restart(f: VideoFragment): void {
+    for (const [seq, p] of this.pending) this.close(seq, p, false);
     this.pending.clear();
     this.ready.clear();
     this.bytes = 0;

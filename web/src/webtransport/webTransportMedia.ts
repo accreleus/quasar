@@ -630,7 +630,7 @@ export class WebTransportMedia implements MediaTransport {
     retransmitWindowMs: () => number,
     pathRttMs: () => number | null,
   ): Router {
-    const assembler = new FrameAssembler(this.now, (now) => feedback.reorderMs(now), pathRttMs);
+    const assembler = new FrameAssembler(this.now, (now) => feedback.reorderMs(now), pathRttMs, sink.frameClosed);
     const configs = new Map<number, VideoConfig>();
     let latest: number | null = null;
     // A held first NACK reaches the agent one frame interval (until a later datagram shows the gap),
@@ -702,7 +702,7 @@ export class WebTransportMedia implements MediaTransport {
             ? pyro
             : ((pyroLost += pyro?.lost ?? 0),
               (pyroPendingDrops += pyro?.pendingDrops ?? 0),
-              (pyro = new PyroWaveReceiver(c.configId, blockLayout(c.width, c.height).totalBlocks, 1000 / (c.fps || 60))));
+              (pyro = new PyroWaveReceiver(c.configId, blockLayout(c.width, c.height).totalBlocks, 1000 / (c.fps || 60), sink.frameClosed)));
         // No `due` here: the timer closes frames and defers after a stall, so a tail read late lands.
         const done = r.push(f, this.now());
         if (done) sink.pyrowave(done);
