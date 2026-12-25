@@ -592,6 +592,9 @@ export type HostImageCleanupAttempt = Schemas["HostImageCleanupAttempt"];
  *  live-VRAM fields are generated and nullable — null means UNKNOWN, never zero. */
 export type GPUAvailability = Schemas["GPUAvailability"] & {
   render_node: string | null;
+  /** Hand-added until the protocol pin carries amendment 124. Ended sessions the
+   *  host has not finished closing: the GPU takes no new session while any is listed. */
+  teardown_holds?: { session_id: string; since: string }[];
 };
 
 export type GPUsResponse = Omit<Schemas["GPUsResponse"], "items"> & { items: GPUAvailability[] };

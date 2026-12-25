@@ -301,6 +301,14 @@ describe("presentLaunchError", () => {
     expect(result.body).not.toContain("host");
   });
 
+  it("home_conflict for an unfinished session end says it is still closing, not storage repair", () => {
+    const result = presentLaunchError(family, gameA, "home_conflict", "server detail", undefined, "teardown_pending");
+    expect(result.variant).toBe("info");
+    expect(result.title).toBe("Steam is taking too long to close");
+    expect(result.body).toContain("still shutting down");
+    expect(result.body).not.toContain("repair");
+  });
+
   it("falls back to the generic message for anything else", () => {
     const result = presentLaunchError(family, gameA, "profile_ineligible", "not eligible on this device");
     expect(result.title).toBe("Launch failed");
