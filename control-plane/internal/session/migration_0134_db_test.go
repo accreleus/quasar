@@ -7,9 +7,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// 0135 gives an existing drive no alias and holds a drive to 63; its down drops them without a
+// 0134 gives an existing drive no alias and holds a drive to 63; its down drops them without a
 // refusal. Red when the default, the CHECK or the down is lost. Scratch database: it migrates down.
-func TestMigration0135LibraryDriveAliases(t *testing.T) {
+func TestMigration0134LibraryDriveAliases(t *testing.T) {
 	url := scratchDB(t)
 	m := newMigrator(t, url)
 	migrateTo(t, m, 132)
@@ -24,7 +24,7 @@ func TestMigration0135LibraryDriveAliases(t *testing.T) {
 	must(t, pool.QueryRow(ctx, `INSERT INTO library_drives (name, app_id, host_id, host_path, container_path)
 		VALUES ('Games', $1::uuid, $2::uuid, '/mnt/games', '/games') RETURNING id::text`, s.appID, s.hostID).Scan(&id))
 
-	migrateTo(t, m, 135)
+	migrateTo(t, m, 134)
 	var none bool
 	must(t, pool.QueryRow(ctx, `SELECT aliases = '{}' FROM library_drives WHERE id = $1::uuid`, id).Scan(&none))
 	if !none {
