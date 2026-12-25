@@ -23,7 +23,7 @@ import { apiFetch, ApiError } from "../api/client";
 vi.mock("../api/auth", () => ({
   getMe: vi.fn(),
   login: vi.fn(),
-  logout: vi.fn(),
+  logout: vi.fn().mockResolvedValue(undefined),
   postDevice: vi.fn().mockResolvedValue({ device: { id: "d1", first_seen_at: "", last_seen_at: "" } }),
 }));
 vi.mock("./pageVisibility", () => ({ hidePage: vi.fn(), showPage: vi.fn(), startOver: vi.fn() }));
@@ -146,7 +146,7 @@ describe("a token rejected mid-session", () => {
     // The sign-in stored now is left alone.
     expect(loadSession()).toEqual(now);
     expect(startOver).toHaveBeenCalledTimes(now ? 1 : 0);
-    if (!now) expect(screen.queryByText("Cyberpunk 2077")).toBeNull();
+    expect(screen.queryByText("Cyberpunk 2077")).toBeNull();
     vi.unstubAllGlobals();
   });
 
@@ -199,6 +199,25 @@ describe("a token rejected mid-session", () => {
 
     expect(loadSession()).toBeNull();
     expect(screen.getByText("sign in")).toBeInTheDocument();
+  });
+
+  it("does not come back signed in when the start-up /me fails after a sign-out", async () => {
+    let reject: (err: unknown) => void = () => {};
+    vi.mocked(authApi.getMe).mockReturnValue(new Promise((_, r) => (reject = r)) as never);
+    saveSession(stored, { remember: true });
+    renderApp();
+
+    clearSession();
+    await act(async () => reject(new ApiError(502, "internal", "bad gateway")));
+
+    expect(screen.getByText("sign in")).toBeInTheDocument();
+  });
+
+  it("stays signed in when the start-up /me fails for another reason", async () => {
+    vi.mocked(authApi.getMe).mockRejectedValue(new ApiError(502, "internal", "bad gateway"));
+    saveSession(stored, { remember: true });
+    renderApp();
+    expect(await screen.findByText("Cyberpunk 2077")).toBeInTheDocument();
   });
 
   it("says nothing about an expiry when there was no session to lose", async () => {

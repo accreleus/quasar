@@ -1,14 +1,23 @@
 // Auth provider: owns the session token + user, persists across reloads, and
 // re-validates against the server on mount so the role is always server-sourced.
 
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import * as authApi from "../api/auth";
 import { claimSetup } from "../api/setup";
 import { ApiError } from "../api/client";
 import { onUnauthorized } from "../api/unauthorized";
 import type { User } from "../api/types";
 import { AuthContext, type AuthStatus, type AuthContextValue } from "./context";
-import { clearSession, hasStoredToken, isRemembered, isSessionKey, loadSession, saveSession } from "./storage";
+import {
+  announceSignOut,
+  clearSession,
+  isRemembered,
+  loadSession,
+  saveSession,
+  SIGNED_OUT_KEY,
+  USER_KEY,
+  type PersistedSession,
+} from "./storage";
 import { hidePage, showPage, startOver } from "./pageVisibility";
 import { getOrCreateDeviceKey } from "../webrtc/capability";
 import { ensureDeviceProbe } from "./deviceProbe";
@@ -23,14 +32,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // opposed to the user signing out. Read once by /login, then cleared.
   const [sessionExpired, setSessionExpired] = useState(false);
 
+  // The sign-in this page holds. The stored one is shared with other tabs and can
+  // change under it; everything below compares the two. A ref, so a listener never
+  // judges by an earlier render's values.
+  const held = useRef<{ token: string; person: string } | null>(null);
+  const leaving = useRef(false);
+
+  const hold = useCallback((tok: string, who: User) => {
+    held.current = { token: tok, person: who.id };
+    setToken(tok);
+    setUser(who);
+  }, []);
+
   // Ends the sign-in this page holds; the stored one is the caller's business.
   // `unauthenticated` makes RequireAuth navigate, which unmounts the page, a
   // running stream included.
-  const endHere = useCallback((expired: boolean) => {
+  const endHere = useCallback(() => {
+    held.current = null;
     setToken(null);
     setUser(null);
-    setSessionExpired(expired);
     setStatus("unauthenticated");
+  }, []);
+
+  // Leaves this page for the sign-in stored now. `loading` unmounts it, a running
+  // stream included, before the browser is done navigating. Another person does not
+  // get this page's address: it can hold the first one's (a session, a device code).
+  const leave = useCallback((stored: PersistedSession | null) => {
+    const person = held.current?.person;
+    held.current = null;
+    leaving.current = true;
+    setStatus("loading");
+    startOver(person && stored && stored.user.id !== person ? "/app" : undefined);
   }, []);
 
   // On mount: rehydrate from storage, then confirm the token with GET /v1/me so
@@ -45,20 +77,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     let cancelled = false;
     const rememberedStore = isRemembered();
-    setToken(persisted.token);
-    setUser(persisted.user); // optimistic; replaced by the /me result below
+    hold(persisted.token, persisted.user); // optimistic; replaced by the /me result below
+    // False when this page has moved on, or the stored sign-in has: then nothing is
+    // written back, and the page follows.
+    const stillCurrent = () => {
+      if (cancelled || held.current?.token !== persisted.token) return false;
+      const stored = loadSession();
+      if (stored?.token === persisted.token) return true;
+      if (stored) leave(stored);
+      else endHere();
+      return false;
+    };
 
     authApi
       .getMe(persisted.token)
       .then(({ user: fresh, launch_idempotency_v1 }) => {
-        if (cancelled) return;
-        // Signed out or replaced in another tab meanwhile: do not write it back.
-        const stored = loadSession();
-        if (stored?.token !== persisted.token) {
-          if (stored) startOver();
-          else endHere(false);
-          return;
-        }
+        if (!stillCurrent()) return;
         setUser(fresh);
         setLaunchIdempotency(launch_idempotency_v1 === true);
         // Re-write into whichever store the token came from: a rehydrate must
@@ -77,26 +111,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         );
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
-        // Token rejected (or any failure validating it): fall back to signed-out.
+        if (!stillCurrent()) return;
+        // Rejected: signed out. Any other failure says nothing about the token.
         if (err instanceof ApiError && err.status === 401) {
-          // Not a session stored since this request left.
-          const stored = loadSession();
-          if (stored && stored.token !== persisted.token) {
-            startOver();
-            return;
-          }
           clearSession();
-          setToken(null);
-          setUser(null);
-        }
-        setStatus(err instanceof ApiError && err.status === 401 ? "unauthenticated" : "authenticated");
+          endHere();
+        } else setStatus("authenticated");
       });
 
     return () => {
       cancelled = true;
     };
-  }, [endHere]);
+  }, [hold, endHere, leave]);
 
   // A rejected bearer token ANYWHERE ends the session, not just the one at mount
   // (#154): the page the token had filled in must not sit there behind an error
@@ -112,36 +138,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(
     () =>
       onUnauthorized((rejected) => {
-        if (!token || (rejected && rejected !== token)) return;
+        const mine = held.current;
+        if (!mine || (rejected && rejected !== mine.token)) return;
         const stored = loadSession();
-        if (stored && stored.token !== token) {
-          startOver();
+        if (stored && stored.token !== mine.token) {
+          leave(stored);
           return;
         }
         clearSession();
-        endHere(true);
+        endHere();
+        setSessionExpired(true);
       }),
-    [token, endHere],
+    [endHere, leave],
   );
 
-  // Another tab changed the stored sign-in. Compared by PERSON (user id): signed
-  // out, or someone else, ends this page too; the same person with a new token
-  // does not, so signing in again never ends a stream. The three keys arrive one
-  // by one, token first and user last: a token without the rest is a sign-in
-  // still being written, and the user's event decides.
-  const userId = user?.id;
+  // Another tab changed the stored sign-in. Compared by PERSON (user id): nobody or
+  // someone else ends this page too; the same person with a new token does not, so
+  // signing in again leaves a stream running. (Not when they untick "Keep me signed
+  // in": that empties the shared store, which cannot be told from a sign-out.)
+  // Signing out ends it, whatever is stored since.
+  // A page nobody is signed in on picks up a new sign-in.
   useEffect(() => {
-    if (!token) return;
     const onStorage = (e: StorageEvent) => {
-      if (e.key !== null && !isSessionKey(e.key)) return; // null: localStorage.clear()
-      const stored = loadSession();
-      if (stored) {
-        if (stored.user.id !== userId) startOver();
-      } else if (!hasStoredToken()) endHere(false);
+      const signedOut = e.key === SIGNED_OUT_KEY;
+      if (leaving.current || !(signedOut || e.key === USER_KEY || e.key === null)) return; // null: clear()
+      const mine = held.current;
+      let stored = loadSession();
+      if (signedOut) {
+        if (!mine || e.newValue !== mine.person) return;
+        if (stored?.token === mine.token) {
+          clearSession(); // this tab's own copy
+          stored = null;
+        }
+      } else if (stored?.user.id === mine?.person) return;
+
+      // Its token can be another than the one the other tab revoked.
+      if (mine) void authApi.logout(mine.token).catch(() => {});
+      if (stored) leave(stored);
+      else endHere();
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [token, userId, endHere]);
+  }, [endHere, leave]);
 
   // A page the browser kept for Back is hidden before it is kept, and shown again
   // only if the stored token is still the one it holds. Compared by TOKEN: after a
@@ -153,8 +191,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
     const onShow = (e: PageTransitionEvent) => {
       if (!e.persisted) return;
-      if (token && loadSession()?.token === token) showPage();
-      else startOver();
+      const stored = loadSession();
+      if (held.current && stored?.token === held.current.token) showPage();
+      else leave(stored);
     };
     window.addEventListener("pagehide", onHide);
     window.addEventListener("pageshow", onShow);
@@ -162,7 +201,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("pagehide", onHide);
       window.removeEventListener("pageshow", onShow);
     };
-  }, [token]);
+  }, [leave]);
 
   // Sign-in and claim answer without the capability: only GET /v1/me carries it
   // (control-api.md §Launch idempotency key). Best-effort; unread means no repeat.
@@ -181,8 +220,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const res = await authApi.login(email, password, deviceKey);
     // `remember` is the sign-in form's "Keep me signed in on this device".
     saveSession({ token: res.access_token, expiresAt: res.expires_at, user: res.user }, { remember });
-    setToken(res.access_token);
-    setUser(res.user);
+    hold(res.access_token, res.user);
     setSessionExpired(false);
     setStatus("authenticated");
     void readLaunchIdempotency(res.access_token);
@@ -194,7 +232,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void ensureDeviceProbe(res.access_token, res.user.id, { force: true }).catch((err) =>
       reportBestEffortFailure("silent-debug", "auth: device capability post", err),
     );
-  }, [readLaunchIdempotency]);
+  }, [hold, readLaunchIdempotency]);
 
   const claim = useCallback(
     async (setupToken: string, email: string, username: string, password: string) => {
@@ -205,8 +243,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // The wizard runs across several steps and a redeploy is a real risk
       // mid-setup: the founding admin's session is always the persistent kind.
       saveSession({ token: res.access_token, expiresAt: res.expires_at, user: res.user }, { remember: true });
-      setToken(res.access_token);
-      setUser(res.user);
+      hold(res.access_token, res.user);
       setSessionExpired(false);
       setStatus("authenticated");
       void readLaunchIdempotency(res.access_token);
@@ -218,23 +255,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         reportBestEffortFailure("silent-debug", "auth: claim device capability post", err),
       );
     },
-    [readLaunchIdempotency],
+    [hold, readLaunchIdempotency],
   );
 
-  const logout = useCallback(async () => {
-    const current = token;
-    clearSession();
+  const logout = useCallback(async ({ hereOnly = false }: { hereOnly?: boolean } = {}) => {
+    const mine = held.current;
     // Signing out deliberately is not an expiry, so /login says nothing about one.
-    endHere(false);
-    if (current) {
-      // Best-effort revoke; local state is already cleared regardless of outcome.
-      try {
-        await authApi.logout(current);
-      } catch {
-        /* ignore — the token is gone locally either way */
-      }
+    setSessionExpired(false);
+    endHere();
+    if (hereOnly) return;
+    clearSession();
+    if (!mine) return;
+    announceSignOut(mine.person);
+    // Best-effort revoke; local state is already cleared regardless of outcome.
+    try {
+      await authApi.logout(mine.token);
+    } catch {
+      /* ignore — the token is gone locally either way */
     }
-  }, [token, endHere]);
+  }, [endHere]);
 
   const value: AuthContextValue = {
     status,

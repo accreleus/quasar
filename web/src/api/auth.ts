@@ -67,7 +67,7 @@ export function register(
 
 /** `POST /v1/auth/logout` — revoke the presented bearer token. Idempotent (204). */
 export function logout(token: string): Promise<void> {
-  return apiFetch<void>("/auth/logout", { method: "POST", token });
+  return apiFetch<void>("/auth/logout", { method: "POST", token, keepalive: true });
 }
 
 /** `GET /v1/me` — the authenticated user, including their authoritative role. */

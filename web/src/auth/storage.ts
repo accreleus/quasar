@@ -18,11 +18,10 @@ import type { User } from "../api/types";
 
 const TOKEN_KEY = "quasar.auth.token";
 const EXPIRES_KEY = "quasar.auth.expires_at";
-const USER_KEY = "quasar.auth.user";
-
-export function isSessionKey(key: string): boolean {
-  return key === TOKEN_KEY || key === EXPIRES_KEY || key === USER_KEY;
-}
+/** Written and removed last, so its storage event means the whole change is there. */
+export const USER_KEY = "quasar.auth.user";
+/** Carries the id of a person signing out to the other tabs, for one event. */
+export const SIGNED_OUT_KEY = "quasar.auth.signed_out";
 
 export interface PersistedSession {
   token: string;
@@ -40,12 +39,6 @@ function activeStore(): Storage | null {
   if (localStorage.getItem(TOKEN_KEY)) return localStorage;
   if (sessionStorage.getItem(TOKEN_KEY)) return sessionStorage;
   return null;
-}
-
-/** True as soon as a token is stored, even while another tab is still writing the
- *  rest of its sign-in (then loadSession() is null). */
-export function hasStoredToken(): boolean {
-  return activeStore() !== null;
 }
 
 /** True when the stored session is the persistent kind — i.e. "keep me signed
@@ -81,12 +74,12 @@ export function loadSession(): PersistedSession | null {
 }
 
 export function saveSession(session: PersistedSession, { remember }: SaveOptions): void {
-  // The user last: another tab reads these as they arrive (AuthProvider).
   const target = remember ? localStorage : sessionStorage;
   const other = remember ? sessionStorage : localStorage;
 
-  target.setItem(TOKEN_KEY, session.token);
+  // Expiry before token: a reader never sees a new token with the old expiry.
   target.setItem(EXPIRES_KEY, session.expiresAt);
+  target.setItem(TOKEN_KEY, session.token);
   target.setItem(USER_KEY, JSON.stringify(session.user));
 
   removeKeys(other);
@@ -95,6 +88,13 @@ export function saveSession(session: PersistedSession, { remember }: SaveOptions
 export function clearSession(): void {
   removeKeys(localStorage);
   removeKeys(sessionStorage);
+}
+
+/** Tells every other tab, also one whose sign-in is its own (sessionStorage), that
+ *  this person signed out. */
+export function announceSignOut(userId: string): void {
+  localStorage.setItem(SIGNED_OUT_KEY, userId);
+  localStorage.removeItem(SIGNED_OUT_KEY);
 }
 
 function removeKeys(store: Storage): void {

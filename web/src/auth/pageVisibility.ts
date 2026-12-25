@@ -10,8 +10,9 @@ export function showPage(): void {
   document.body.style.opacity = "";
 }
 
-/** Drops everything this page holds and starts from the sign-in now stored. */
-export function startOver(): void {
+/** Drops everything this page holds and loads it anew, or `to` in its place in history. */
+export function startOver(to?: string): void {
   hidePage();
-  window.location.reload();
+  if (to) window.location.replace(to);
+  else window.location.reload();
 }
