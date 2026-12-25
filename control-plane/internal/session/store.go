@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/telemetry"
+	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
 // Lifecycle sentinels. Status codes and remedies are control-api.md §Errors;
@@ -335,6 +336,9 @@ type Session struct {
 	Revision         int64
 	RevealDeadlineAt *time.Time
 	RevealReason     *string
+	// transportUsable: reconnectEndpoint found an endpoint when the row was read. Set by
+	// getServed only, false on every other read.
+	transportUsable bool
 	// wt is the first transport token, for the assign dispatch and the 201. Not persisted:
 	// only its hash is, in session_tokens.
 	wt *transportGrant
@@ -538,6 +542,28 @@ func (s *Store) Get(ctx context.Context, id string) (Session, error) {
 		return Session{}, ErrNotFound
 	}
 	return scanSession(s.pool.QueryRow(ctx, selectSessionSQL+` WHERE id = $1::uuid`, id))
+}
+
+// getServed is Get for a read that serves the session: the same statement also reads the host's
+// WebTransport endpoint, for `reconnectable.transport`.
+func (s *Store) getServed(ctx context.Context, id string) (Session, error) {
+	if !isValidUUID(id) {
+		return Session{}, ErrNotFound
+	}
+	var host wtendpoint.Row
+	sess, err := scanSessionRow(s.pool.QueryRow(ctx, `
+		SELECT s.*, `+wtendpoint.Columns+`
+		FROM (`+selectSessionSQL+` WHERE id = $1::uuid) s
+		LEFT JOIN hosts h ON h.id = s.host_id::uuid
+	`, id), host.Dest()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Session{}, ErrNotFound
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	sess.transportUsable = reconnectEndpoint(sess, host.Host(), time.Now()) != nil
+	return sess, nil
 }
 
 // ListByUser returns a user's sessions, newest first, with offset-cursor

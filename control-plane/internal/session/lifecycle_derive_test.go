@@ -97,9 +97,12 @@ func TestDerivePhasesAndReconnectable(t *testing.T) {
 	if got := deriveLifecycle(Session{State: StateRunning, Kind: "parked", RevealReason: strptr("legacy")}, lifecycleLocal{}); got.LaunchPhase != nil || got.ReadyToReveal {
 		t.Errorf("parked: %+v", got)
 	}
-	got := deriveLifecycle(Session{State: StateRunning, HostID: &host, Transport: "webtransport"}, lifecycleLocal{AgentConn: "c"})
+	got := deriveLifecycle(Session{State: StateRunning, HostID: &host, transportUsable: true}, lifecycleLocal{AgentConn: "c"})
 	if !got.Reconnectable.Signaling || !got.Reconnectable.Transport {
 		t.Errorf("connected webtransport: %+v", got.Reconnectable)
+	}
+	if got := deriveLifecycle(Session{State: StateRunning, HostID: &host, Transport: "webtransport"}, lifecycleLocal{AgentConn: "c"}); !got.Reconnectable.Signaling || got.Reconnectable.Transport {
+		t.Errorf("webtransport with no usable endpoint: %+v", got.Reconnectable)
 	}
 	if got := deriveLifecycle(Session{State: StateRunning, HostID: &host}, lifecycleLocal{}); got.Reconnectable.Signaling {
 		t.Errorf("agent away still reconnectable")
