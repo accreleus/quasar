@@ -141,3 +141,18 @@ describe("SessionPage — a session that ended after the reveal without a reason
     leavable();
   });
 });
+
+describe("SessionPage — while a rebuild fails to attach", () => {
+  it("does not say that the stream is running", async () => {
+    const { ws } = await streaming();
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(100);
+    for (let t = 0; t < 10; t++) {
+      if (Ws.all.at(-1)!.readyState === 0) await act(async () => (Ws.all.at(-1)!.open(), Ws.all.at(-1)!.end(4500)));
+      await advance(500);
+    }
+    const banner = screen.getByText("Recovering connection").closest(".banner");
+    expect(banner?.textContent).toContain("Connection lost. Reconnecting…");
+    expect(screen.queryByText(/Your stream is still running/)).toBeNull();
+  });
+});

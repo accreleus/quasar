@@ -10,6 +10,13 @@ export const REBUILD_BUDGET_MS = 26_000;
 export const DETECTION_BOUND_MS = 26_000;
 /** `E`: over 2D + 10 s + 2R (114 s) and at most 120 s (C12b). */
 export const EPISODE_DEADLINE_MS = 118_000;
+/** The last back-off before `E` ends this long before it: time to mint, attach and show video. */
+export const FINAL_TRY_MS = 5_000;
+/** A launch's first failed attaches are retried quickly: its host may only be reconnecting. */
+const LAUNCH_QUICK_RETRIES = 3;
+const LAUNCH_QUICK_RETRY_MS = 250;
+const BACKOFF_BASE_MS = 1_000;
+const BACKOFF_MAX_MS = 16_000;
 
 interface Rebuild {
   answered: boolean;
@@ -35,10 +42,17 @@ export class RecoveryEpisode {
   finished = false;
   /** What a runtime that starts after {@link finish} shows. */
   verdict: RecoveryState | null = null;
-  /** Mints, handshakes and rebuilds that failed since the last attach. Drives the back-off,
-   *  which the next runtime carries on. */
-  failedAttaches = 0;
+  /** The launch or rebuild in use has had no frame from the host yet. The relay can refuse an
+   *  attach after the socket opened (4409, 4500), so its `open` proves nothing. */
+  attaching = false;
+  /** Nor has the socket in use. */
+  socketUnproven = false;
 
+  /** Mints and attaches that failed since the last one that worked. The next runtime carries
+   *  the back-off on. */
+  private failures = 0;
+  private quickRetries = 0;
+  private deadlineAt = 0;
   private deadline: ReturnType<typeof setTimeout> | null = null;
   private attachDeadline: ReturnType<typeof setTimeout> | null = null;
   private rebuilding = false;
@@ -65,6 +79,7 @@ export class RecoveryEpisode {
   /** C12b. A later trigger does not move the deadline (C12). */
   start(): void {
     if (this.running || this.finished) return;
+    this.deadlineAt = performance.now() + EPISODE_DEADLINE_MS;
     this.deadline = setTimeout(() => {
       if (this.owner) this.owner.onExpired();
       else this.finish(null);
@@ -78,7 +93,6 @@ export class RecoveryEpisode {
     if (socket) this.retireSocket(socket, false);
     this.rebuilding = true;
     this.handshakeBegun = false;
-    this.failedAttaches = 0;
     this.rebuildFrom = socket;
     this.retiredVideo.push(video);
     const rebuild = { answered: false, videoAnswerOn: null, refused: false };
@@ -87,6 +101,31 @@ export class RecoveryEpisode {
       counting.push(rebuild);
     }
     this.armAttachDeadline();
+  }
+
+  /** A launch's or a rebuild's connections exist, and its first socket is next. */
+  attachStarted(launch: boolean): void {
+    this.attaching = true;
+    if (launch) this.quickRetries = LAUNCH_QUICK_RETRIES;
+  }
+
+  /** The host sent a frame on the socket in use, or a quiet re-attach stayed up. */
+  attachProven(): void {
+    this.attaching = false;
+    this.socketUnproven = false;
+    this.failures = 0;
+    this.quickRetries = 0;
+  }
+
+  /** The wait before the next mint, after one more failure. */
+  nextBackoff(): number {
+    if (this.quickRetries > 0) {
+      this.quickRetries--;
+      return LAUNCH_QUICK_RETRY_MS;
+    }
+    const delay = Math.min(BACKOFF_BASE_MS * 2 ** this.failures++, BACKOFF_MAX_MS);
+    const finalTry = this.running ? this.deadlineAt - FINAL_TRY_MS - performance.now() : 0;
+    return finalTry > 0 ? Math.min(delay, finalTry) : delay;
   }
 
   /** §0 "Retired": a socket replaced by a re-attach, or whose handshake was abandoned.
@@ -186,6 +225,7 @@ export class RecoveryEpisode {
     this.rebuilding = false;
     this.finished = false;
     this.verdict = null;
+    this.attachProven();
   }
 
   /** Each rebuild has its own `R`. The next one is chosen as the last is abandoned, and has

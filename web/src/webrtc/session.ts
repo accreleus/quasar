@@ -193,8 +193,6 @@ export class QuasarSession {
   /** A rebuild was chosen: nothing here may send or act again (C7, C11). */
   private retired = false;
   private established = false;
-  /** No frame has arrived on a socket of this rebuild yet (C14b, C17c). */
-  private attachUnproven: boolean;
   /** `dtls(P)`: the handshake has completed at least once. */
   private readonly dtls: Record<PcId, boolean> = { video: false, audio: false };
   private readonly answered: Record<PcId, boolean> = { video: false, audio: false };
@@ -238,7 +236,7 @@ export class QuasarSession {
   ) {
     this.replacementPending = requestOfferOnOpen;
     this.rebuild = episode.replacing;
-    this.attachUnproven = this.rebuild;
+    episode.attachStarted(!this.rebuild);
     this.pcVideo = new RTCPeerConnection({
       iceServers: this.iceServers,
     });
@@ -370,6 +368,11 @@ export class QuasarSession {
   /** Nothing here may act or send: closed, retired for a rebuild, or over. */
   private get inactive(): boolean {
     return this.closed || this.retired || this.over;
+  }
+
+  /** No frame has arrived on a socket of this rebuild yet (C14b, C17c). */
+  private get attachUnproven(): boolean {
+    return this.rebuild && this.episode.attaching;
   }
 
   /** A sign of media loss: the episode starts here, or goes on (C12, C12b). */
@@ -527,6 +530,7 @@ export class QuasarSession {
     this.endRestart("audio");
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
+    this.episode.socketUnproven = true;
     if (this.rebuild) this.episode.handshakeStarted();
 
     ws.onopen = () => {
@@ -658,7 +662,7 @@ export class QuasarSession {
         this.episode.retiredSocketFrame(ws, msg);
         return;
       }
-      this.attachUnproven = false;
+      this.episode.attachProven();
       // After a failed recovery a takeover and the session's end are still news; nothing else is.
       if (this.over && msg.type !== "bye" && msg.code !== "taken_over") return;
 

@@ -125,8 +125,6 @@ const ICE_UP: readonly string[] = ["connected", "completed"];
 // point. Once the grace HAS expired the host answers 409, which fails fast, so
 // the larger budget costs nothing in the genuinely-dead case.
 const MINT_RETRY_BUDGET_MS = 120_000;
-const MINT_RETRY_BASE_DELAY_MS = 1_000;
-const MINT_RETRY_MAX_DELAY_MS = 16_000;
 const RECONNECT_FAILED_MESSAGE = "Reconnect failed — this session can no longer be resumed";
 
 /** The page's own reason for the end goes first, but a socket the control plane leaves open
@@ -620,10 +618,6 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     return err instanceof ApiError && err.status === 409;
   }
 
-  function nextBackoff(): number {
-    return Math.min(MINT_RETRY_BASE_DELAY_MS * 2 ** episode.failedAttaches++, MINT_RETRY_MAX_DELAY_MS);
-  }
-
   /** Resolves after `ms`, or immediately once cancelMintRetryWait() runs (destroy
    *  mid-backoff). The timer is cleared either way so nothing outlives destroy(). */
   function mintRetryWait(ms: number): Promise<void> {
@@ -745,8 +739,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     /** A rebuild's bound is `E` alone (C14). */
     const withinBudget = (delay: number) =>
       episode.replacing || elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS;
-    if (!episode.replacing) episode.failedAttaches = 0;
-    if (afterFailure) await mintRetryWait(nextBackoff());
+    if (afterFailure) await mintRetryWait(episode.nextBackoff());
     for (;;) {
       if (halted()) return;
       let res: Awaited<ReturnType<typeof deps.mintSignalingToken>>;
@@ -759,7 +752,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
           return;
         }
         if (halted()) return;
-        const delay = nextBackoff();
+        const delay = episode.nextBackoff();
         if (isTransientMintError(err) && withinBudget(delay)) {
           elapsedBackoffMs += delay;
           await mintRetryWait(delay);
@@ -815,6 +808,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         signalingStableTimer = setTimeout(() => {
           signalingStableTimer = null;
           signalingEpisodes = 0;
+          episode.attachProven();
         }, SIGNALING_STABLE_RESET_MS);
         return;
       }
@@ -830,7 +824,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // `retry`: the attach did not come up — the agent may still be
       // re-registering. Another attach needs another single-use token, so this
       // loops back to the mint rather than reusing the one just spent.
-      const delay = nextBackoff();
+      const delay = episode.nextBackoff();
       if (!withinBudget(delay)) {
         abandonReconnect("The control plane did not come back; this session can no longer be resumed");
         return;
@@ -844,7 +838,13 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
 
   function handleRecovery(next: RecoveryState): void {
-    set({ recovery: next });
+    // Until the host answers an attach, no picture is live: `signaling-lost` would say one is.
+    set({
+      recovery:
+        next.phase === "signaling-lost" && episode.attaching
+          ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…" }
+          : next,
+    });
     // L6 — `superseded` must never reach the mint below; the controller has
     // already latched itself stopped, so this notification arrives once.
     if (next.phase === "superseded") {
@@ -868,11 +868,14 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     // #128 / L1' — signalling is down but media is not. Re-attach in place.
     if (next.phase === "signaling-lost") {
       if (mintInFlight) return;
-      if (signalingEpisodes >= MAX_SIGNALING_EPISODES) {
-        abandonReconnect("Signalling kept dropping; this session can no longer be resumed");
-        return;
+      // A launch or rebuild that has not attached is bounded by its back-off and `E`.
+      if (!episode.attaching) {
+        if (signalingEpisodes >= MAX_SIGNALING_EPISODES) {
+          abandonReconnect("Signalling kept dropping; this session can no longer be resumed");
+          return;
+        }
+        signalingEpisodes += 1;
       }
-      signalingEpisodes += 1;
       // Never downgrade: a pending re-seat outranks a new signalling outage.
       // And before media is up there is nothing to protect — a silent
       // re-attach sends no `restart_ice`, so no offer would ever arrive and
@@ -882,7 +885,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       if (reconnectIntent !== "reseat") {
         reconnectIntent = snapshot.pcConnected || episode.running ? "rebind" : "reseat";
       }
-      startReconnect(episode.replacing); // while replacing, its own handshake failed
+      startReconnect(episode.socketUnproven);
       return;
     }
 

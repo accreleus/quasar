@@ -7,6 +7,7 @@ import { ApiError } from "../../api/client";
 import {
   DETECTION_BOUND_MS as D,
   EPISODE_DEADLINE_MS as E,
+  FINAL_TRY_MS,
   REBUILD_BUDGET_MS as R,
   RecoveryEpisode,
 } from "../../webrtc/recoveryEpisode";
@@ -62,7 +63,8 @@ function fakeTelemetry({ channel, getStats }: { channel: RTCDataChannel; getStat
   };
 }
 
-function startPage() {
+/** `replacement`: a page that was reloaded. */
+function startPage(replacement = false) {
   const episode = new RecoveryEpisode();
   let n = 0;
   const mint = vi.fn(async (): Promise<unknown> => ({
@@ -124,7 +126,7 @@ function startPage() {
     });
     runtime.start();
   };
-  seat({ url: "wss://cp.test/v1/signal", token: "launch", replacement: false });
+  seat({ url: "wss://cp.test/v1/signal", token: "launch", replacement });
   return {
     episode,
     mint,
@@ -600,9 +602,9 @@ describe("the episode (C12, C12b, C13, C14)", () => {
   it("C14: a retried attach still in its handshake at E opens to nothing", async () => {
     const { page } = await failing(LAST_REBUILD);
     page.ws().open(); // C17, and `wsOpen` with it
-    await tick(E - LAST_REBUILD - 1);
+    await tick(E - LAST_REBUILD - 1_001);
     page.ws().end(4404);
-    await tick();
+    await tick(1_000);
     const retry = page.ws();
     expect(retry.readyState).toBe(0);
     await tick(1);
@@ -1037,7 +1039,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
     const { page, ws, ws2 } = await rebuilding();
     ws2.open();
     ws2.end(4404);
-    await tick();
+    await tick(1_000);
     ws.end(4410); // B1 registered late, or B2 did: not ours to tell (C11)
     return { page, ...(await abandonedAttach(page)) };
   }
@@ -1176,7 +1178,7 @@ describe("a host or control plane from before the amendment", () => {
     const page = startPage();
     page.ws().open();
     page.ws().end(code);
-    await tick();
+    await tick(code === 4500 ? 250 : 0);
     expect(page.seen.reseats).toBe(1);
     expect(page.episode.running).toBe(true);
     for (let t = 0; t < E - 1; t += 1_000) {
@@ -1312,12 +1314,12 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     expect(Pc.all).toHaveLength(connections + 1); // audio's comes with its first offer
   });
 
-  it("C14: an outage past E is reported at E, mints failing, no more of them than 0.6.8 made", async () => {
+  it("C14: an outage past E is reported at E, mints failing, with one last mint shortly before it", async () => {
     const { page, ws } = await live();
     page.mint.mockRejectedValue(down());
     ws.get(failed());
     await endsAtE(page);
-    expect(page.mint).toHaveBeenCalledTimes(11); // at 0, 1, 3, 7, 15, 31, … 111 s
+    expect(page.mint).toHaveBeenCalledTimes(12); // at 0, 1, 3, 7, 15, 31, … 111 s, and 113 s
   });
 
   it("C14: an outage past E is reported at E, mints never answering", async () => {
@@ -1332,7 +1334,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     const { page } = await rebuilding();
     await endsAtE(page);
     expect(Ws.all.slice(1).every((w) => w.readyState === Ws.CLOSED)).toBe(true);
-    expect(page.mint).toHaveBeenCalledTimes(7); // the back-off runs on across the rebuilds
+    expect(page.mint).toHaveBeenCalledTimes(8); // the back-off runs on across the rebuilds
   });
 
   it("C14: the last rebuild's own R does not outlast E", async () => {
@@ -1505,7 +1507,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     await tick(10_000);
     page.mint.mockImplementation(async () => granted("back"));
     (await nextHandshake(page)).open();
-    await tick();
+    await tick(60_000);
     page.mint.mockRejectedValue(down());
     page.ws().end(1006);
     await tick();
@@ -1541,7 +1543,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     ws2.open();
     await tick(R - 9_000 + 1_000); // the first consume failed late
     ws2.end(4401);
-    await tick();
+    await tick(1_000);
     const [video] = await connect(page.ws());
     video.stream();
     await tick(E);
@@ -1557,6 +1559,203 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     await tick(100_000);
     expect(page.seen.failed).not.toHaveBeenCalled();
     expect(page.seen.reseats).toBe(0);
+  });
+});
+
+describe("an attach the relay refuses after the socket opened (C14b, C17c)", () => {
+  /** The relay accepts the socket, reads what it sent, and closes it. */
+  async function refuse(ws: Ws, code: number) {
+    ws.open();
+    await tick(10);
+    ws.end(code);
+    await tick();
+  }
+
+  /** The relay refuses every socket for `awayMs`. Returns when the host's offer came, from the
+   *  first refusal. */
+  async function hostAway(page: ReturnType<typeof startPage>, code: number, awayMs: number) {
+    const from = performance.now();
+    while (page.seen.failed.mock.calls.length === 0) {
+      const ws = page.ws();
+      if (ws.readyState === 0) {
+        if (performance.now() - from >= awayMs) {
+          const [video] = await connect(ws);
+          const at = performance.now() - from;
+          video.stream();
+          await tick(1_000);
+          return at;
+        }
+        await refuse(ws, code);
+      }
+      await tick(10);
+    }
+    return performance.now() - from;
+  }
+
+  const attaches = [4500, 4409].flatMap((code) => [
+    { code, away: 1_000, rebuild: 1_000, mints: 2, launch: 1_750, launchMints: 4 },
+    { code, away: 3_000, rebuild: 3_000, mints: 3, launch: 3_750, launchMints: 5 },
+    { code, away: 10_000, rebuild: 15_000, mints: 5, launch: 15_750, launchMints: 7 },
+    { code, away: 30_000, rebuild: 31_000, mints: 6, launch: 31_750, launchMints: 8 },
+  ]);
+
+  it.each(attaches)("a rebuild refused $code for $away ms attaches at $rebuild ms", async ({ code, away, rebuild, mints }) => {
+    const { page, ws2 } = await rebuilding();
+    const at = await hostAway(page, code, away);
+    expect(ws2.of("restart_ice").map((m) => m.pc)).toEqual(["video", "audio"]);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(at).toBeGreaterThanOrEqual(away);
+    expect(at).toBeLessThan(rebuild + 200);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+    expect(page.episode.running).toBe(false);
+  });
+
+  it.each(attaches.flatMap((a) => [{ ...a, page: "launch" }, { ...a, page: "reload" }]))(
+    "a $page refused $code for $away ms attaches at $launch ms",
+    async ({ code, away, launch, launchMints, page: how }) => {
+      const page = startPage(how === "reload");
+      const at = await hostAway(page, code, away);
+      expect(page.seen.failed).not.toHaveBeenCalled();
+      expect(at).toBeGreaterThanOrEqual(away);
+      expect(at).toBeLessThan(launch + 200);
+      expect(page.mint).toHaveBeenCalledTimes(launchMints);
+      expect(page.episode.running).toBe(false);
+    },
+  );
+
+  it("C14: a host away past E is reported at E, its mints bounded by the back-off", async () => {
+    const { page } = await rebuilding();
+    const at = await hostAway(page, 4500, 2 * E);
+    expect(at).toBeGreaterThanOrEqual(E);
+    expect(at).toBeLessThan(E + 50);
+    expect(page.runtime().getSnapshot().recovery?.message).toContain("Reconnect failed");
+    expect(page.mint.mock.calls.length).toBeLessThanOrEqual(12 + 4); // a rebuild C15 chooses mints at once
+  });
+
+  it("the picture is not said to be running while a rebuild attaches", async () => {
+    const { page, ws2 } = await rebuilding();
+    for (const fail of [() => ws2.end(1006), () => refuse(page.ws(), 4500)]) {
+      await fail();
+      await tick();
+      expect(page.runtime().getSnapshot().recovery).toMatchObject({
+        phase: "reconnecting",
+        message: "Connection lost. Reconnecting…",
+      });
+      await tick(1_000);
+    }
+  });
+
+  it("nor while a launch does", async () => {
+    const page = startPage();
+    await refuse(page.ws(), 4409);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("reconnecting");
+  });
+
+  it("a launch has its quick retries once: after its first frame a failed mint waits 1 s", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await tick(999);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    await tick(1);
+    expect(page.mint).toHaveBeenCalledTimes(2);
+  });
+
+  it("an in-place re-attach whose restart_ice is refused backs off, and keeps its connections", async () => {
+    const { page, ws, video } = await live();
+    video.lose();
+    await tick();
+    ws.end(4500);
+    await tick();
+    for (let t = 0; t < 10_000; t += 10) {
+      if (page.ws().readyState === 0) await refuse(page.ws(), 4500);
+      await tick(10);
+    }
+    expect(page.mint.mock.calls.length).toBeLessThanOrEqual(4); // at 0, 1, 3, 7 s
+    for (let t = 0; t < 8_000 && page.ws().readyState !== 0; t += 10) await tick(10);
+    page.ws().open();
+    await negotiate(page.ws());
+    video.up();
+    video.stream();
+    await tick(E);
+    expect(page.seen.reseats).toBe(0);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
+  });
+
+  it("a quiet re-attach dropped at once, media flowing, backs off up to the cap on losses", async () => {
+    const { page, ws } = await live();
+    ws.end(1006);
+    const from = performance.now();
+    while (page.seen.failed.mock.calls.length === 0 && performance.now() - from < 200_000) {
+      if (page.ws().readyState === 0) await refuse(page.ws(), 1006);
+      await tick(10);
+    }
+    expect(page.mint).toHaveBeenCalledTimes(12);
+    expect(performance.now() - from).toBeGreaterThan(100_000);
+  });
+
+  it.each([0, 3])("#128: twelve sockets that each worked and dropped are the last (after %i refused attaches)", async (refused) => {
+    const { page, ws } = await live();
+    if (refused > 0) {
+      ws.get(failed());
+      await tick();
+      await hostAway(page, 4500, 3_100);
+      expect(page.mint).toHaveBeenCalledTimes(refused + 1);
+    }
+    page.mint.mockClear();
+    page.ws().end(1006);
+    for (let i = 1; i <= 12; i++) {
+      await tick();
+      expect(page.mint).toHaveBeenCalledTimes(i); // at once: the last attach worked
+      expect(page.seen.failed).not.toHaveBeenCalled();
+      page.ws().open();
+      await tick();
+      page.ws().get({ type: "ice", pc: "video", candidate: { candidate: "candidate:1" } });
+      page.ws().end(1006);
+    }
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(12);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(page.runtime().getSnapshot().recovery?.message).toContain("Signalling kept dropping");
+  });
+});
+
+describe("the whole network goes (C12b, C14)", () => {
+  /** The path and the control plane are cut together. */
+  async function cut() {
+    const { page, video, ws } = await live();
+    const from = performance.now();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    video.cut();
+    ws.end(1006);
+    return { page, at: () => performance.now() - from };
+  }
+
+  it("E counts from the first sign of the loss, not from the cut", async () => {
+    const { page, at } = await cut();
+    while (!page.episode.running) await tick(10);
+    const seen = at();
+    expect(seen).toBeGreaterThan(2_000);
+    expect(seen).toBeLessThanOrEqual(4_000);
+    while (page.seen.failed.mock.calls.length === 0) await tick(10);
+    expect(at() - seen).toBeGreaterThanOrEqual(E - 10);
+    expect(at() - seen).toBeLessThanOrEqual(E + 10);
+  });
+
+  it("a network back 6 s before E still recovers, on a last try 5 s before it", async () => {
+    const { page } = await cut();
+    while (!page.episode.running) await tick(10);
+    await tick(E - 6_000);
+    const mints = page.mint.mock.calls.length;
+    page.mint.mockImplementation(async () => ({ signaling: { url: "wss://cp.test/v1/signal", token: "back" } }));
+    await tick(6_000 - FINAL_TRY_MS + 10);
+    expect(page.mint).toHaveBeenCalledTimes(mints + 1);
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
   });
 });
 
