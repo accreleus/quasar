@@ -61,7 +61,7 @@ test("the archive holds nothing that is not the suite's client half, and every n
     assert.doesNotMatch(n, /\.claude|hosts\.json|(^|\/)\.env|\.test\.mjs|fixtures|node_modules|signin/, `${n} must not be packed`);
   }
   assert.equal(new Set(names).size, names.length);
-  for (const must of ["run.sh", "run.cmd", "README.txt", "VERSION", "package.json", "package-lock.json", "docs/session-trace/thresholds.json", "docs/session-trace/metrics.json", "scripts/validate/stream/plans/smoke.json", "scripts/validate/stream/run.mjs", "scripts/validate/stream/pack-run.mjs"]) {
+  for (const must of ["run.sh", "run.cmd", "README.txt", "VERSION", "package.json", "package-lock.json", "docs/session-trace/thresholds.json", "docs/session-trace/metrics.json", "testdata/gamepad/chrome-pads.json", "scripts/validate/stream/plans/smoke.json", "scripts/validate/stream/run.mjs", "scripts/validate/stream/pack-run.mjs"]) {
     assert.ok(names.includes(`quasar-e2e-pack/${must}`), `${must} is missing`);
   }
   assert.equal(members.find((m) => m.name.endsWith("/run.sh")).mode, 0o755);
@@ -403,7 +403,7 @@ test("the pack holds only tracked files: an untracked or ignored one, a launcher
   const git = (...a) => execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { cwd: dir, stdio: "ignore" });
   try {
     // A copy of what the pack reads, as its own repository.
-    const tracked = execFileSync("git", ["ls-files", "-z", "scripts/validate", "docs/session-trace"], { cwd: ROOT, encoding: "utf8" }).split("\0").filter(Boolean);
+    const tracked = execFileSync("git", ["ls-files", "-z", "scripts/validate", "docs/session-trace", "testdata/gamepad"], { cwd: ROOT, encoding: "utf8" }).split("\0").filter(Boolean);
     for (const f of tracked) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.copyFileSync(path.join(ROOT, f), path.join(dir, f)); }
     git("init", "-q");
     git("add", "-A");

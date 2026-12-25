@@ -735,6 +735,30 @@ motion and motion that cancels are different bundles.
 | `nothing_held_at_end` | every key and button the page was sent down was also sent up, as the page received them. The product's own held-key set is not exposed, so a key the page failed to release on the host is not seen here |
 | `input_to_photon_ms` | `pass: null` (no limit is calibrated); `expected` carries the count, median and max of the samples from eight `__qBench.pressKey` rounds. A sample that is not a finite number is not counted; none at all says the marker echoed no key |
 
+### The gamepad matrix (input-gamepad, #1283)
+
+```
+make e2e-run TARGET=... PLAN=gamepad
+```
+
+The page's `navigator.getGamepads` is replaced by one synthetic pad at a time: Xbox, PlayStation
+(DualSense), Nintendo (Switch Pro) and a generic pad (Logitech F310, D mode), with the id and the
+button and axis counts Chrome reports for the client's operating system
+(`testdata/gamepad/chrome-pads.json`, which names its Chromium sources; read from the mapping
+tables, not captured from hardware). Every button, trigger, stick direction and d-pad direction is
+pressed one at a time through the web client's own capture. Chrome's own mapping of a real device
+is not exercised. The test user's **Nintendo layout setting must be off**; the switch itself is
+tested offline (`web/src/input/capture.gamepadMatrix.test.ts`, the same data on all three systems).
+`gamepad-sent.json` holds each step's expected host control and what was sent.
+
+| criterion | judged as |
+|---|---|
+| `pointer_lock_taken` | as for `input-kbm`; the client sends pad state only while it captures input |
+| `wire_matches` | each press sends exactly its host control (the W3C index, as `protocol/input.md` sends it); a button the host's Xbox 360 pad has none for (Share, touchpad click, Capture) sends none. `pass: null` on a WebTransport run that shows no DataChannel message |
+| `host_controls_match` | `pass: null`: the reference app logs no gamepad input. Needs one line per button, trigger, stick and hat change (evdev control name, value, host time), readable per session by the host half |
+| `nothing_held_at_end` | the last `gp` message the client sent holds nothing; the host's pad state is not seen |
+| `input_to_photon_ms` | `pass: null`: bench mode times a keyboard key only |
+
 ### The shaped scenario (stream-shaped, #1286)
 
 ```

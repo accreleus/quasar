@@ -18,7 +18,7 @@ const TOP = "quasar-e2e-pack";
 // The only places a packed file may come from.
 const ALLOWED = [`${STREAM}/`, "scripts/validate/lib/", "docs/session-trace/"];
 const ENTRY = `${STREAM}/pack-run.mjs`;
-const DATA = ["docs/session-trace/thresholds.json", "docs/session-trace/metrics.json"];
+const DATA = ["docs/session-trace/thresholds.json", "docs/session-trace/metrics.json", "testdata/gamepad/chrome-pads.json"];
 const LOCKFILE = "scripts/validate/package-lock.json";
 const LAUNCHERS = { "run.sh": 0o755, "run.cmd": 0o644, "README.txt": 0o644 };
 

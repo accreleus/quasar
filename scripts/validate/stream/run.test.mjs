@@ -4173,3 +4173,68 @@ test("network.json records where a shape was applied, also when the scenario the
   const limited = await network("true", LIMITS);
   assert.match(limited.by.frameless_seconds.expected, /before the shape was applied/);
 });
+
+// ── input-gamepad (#1283) ───────────────────────────────────────────────────
+
+import { check as checkPad, held as heldControls, judge as judgePad, osKey } from "./scenarios/input-gamepad.mjs";
+
+/** The fake page plus the client's pad poll: each sleep sends the synthetic pad's state on change, as capture.ts does for a standard pad. */
+function padWorld({ swap = null, noRelease = false } = {}) {
+  const w = world();
+  w.win = { addEventListener: (type, fn) => { (w.listeners[type] ??= []).push(fn); }, navigator: {}, RTCDataChannel: class { send() {} } };
+  const channel = new w.win.RTCDataChannel();
+  let last = null;
+  w.sleep = async (ms) => {
+    w.t += ms;
+    const pad = w.win.navigator.getGamepads?.()[0];
+    const buttons = pad ? pad.buttons.map((b) => b.value) : (last?.buttons.map(() => 0) ?? []);
+    const axes = pad ? [...pad.axes] : [0, 0, 0, 0];
+    if (swap) [buttons[swap[0]], buttons[swap[1]]] = [buttons[swap[1]], buttons[swap[0]]];
+    const state = JSON.stringify({ buttons, axes });
+    if ((!pad && !last) || state === JSON.stringify(last)) return;
+    if (noRelease && last && [...buttons, ...axes].every((v) => v === 0)) return;
+    channel.send(JSON.stringify({ t: "gp", i: 0, buttons, axes }));
+    last = pad ? { buttons, axes } : null;
+  };
+  return w;
+}
+const PAD = { scenario: "input-gamepad", params: { hold_s: 5 } };
+
+test("input-gamepad: every control of the four families is pressed and judged by what was sent", async () => {
+  for (const s of loadPlan("gamepad").scenarios) assert.equal(checkPad({ app: "x", ...s.params }), null);
+  const r = await runReal(padWorld(), PAD);
+  assert.deepEqual(r.result.errors, []);
+  assert.equal(r.sc().status, "pass", JSON.stringify(r.sc().criteria));
+  assert.deepEqual(r.sc().criteria.map((c) => c.id), ["first_frame_s", "pointer_lock_taken", "wire_matches", "host_controls_match", "nothing_held_at_end", "input_to_photon_ms"]);
+  const c = r.by();
+  assert.equal(c.wire_matches.observed, "102 of 102 controls as expected"); // macOS: 18+18+18+16 buttons and 4×8 stick directions
+  assert.equal(c.nothing_held_at_end.pass, true);
+  assert.equal(c.host_controls_match.pass, null);
+  assert.equal(c.input_to_photon_ms.pass, null);
+  assert.equal(JSON.parse(read(r.dir, `${r.id()}/gamepad-sent.json`)).steps.length, 102);
+});
+
+test("input-gamepad: two swapped buttons fail by family and button name (reversion proof)", async () => {
+  const r = await runReal(padWorld({ swap: [0, 1] }), PAD);
+  assert.equal(r.sc().status, "fail");
+  const w = r.by().wire_matches;
+  assert.equal(w.pass, false);
+  for (const line of ["xbox A: expected BTN_A, sent BTN_B", "playstation Cross: expected BTN_A, sent BTN_B", "nintendo B: expected BTN_A, sent BTN_B", "generic right face: expected BTN_B, sent BTN_A"]) assert.ok(w.observed.includes(line), `${line} in ${w.observed}`);
+});
+
+test("input-gamepad: a release the client never sends fails nothing_held_at_end", async () => {
+  const r = await runReal(padWorld({ noRelease: true }), PAD);
+  assert.equal(r.by().nothing_held_at_end.pass, false);
+  assert.match(r.by().nothing_held_at_end.observed, /still down: /);
+});
+
+test("input-gamepad: nothing sent is a failure on WebRTC and not judged on WebTransport; an unreadable message is nothing", () => {
+  const rows = [{ family: "xbox", label: "A", want: "BTN_A", got: null }];
+  const by = (transport) => Object.fromEntries(judgePad({ firstFrameS: 1, seen: { locked: true, sequenceRan: true, transport, rows, end: null } }).map((c) => [c.id, c]));
+  assert.equal(by("webrtc").wire_matches.pass, false);
+  assert.equal(by("webtransport").wire_matches.pass, null);
+  assert.equal(by("webrtc").nothing_held_at_end.pass, null);
+  assert.equal(heldControls([]), null);
+  assert.equal(heldControls(["not json"]), null);
+  assert.deepEqual(["Windows", "macOS", "Linux x86_64", "Android"].map(osKey), ["win", "mac", "linux", null]);
+});
