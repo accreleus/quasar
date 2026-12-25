@@ -108,7 +108,7 @@ impl Input {
         Self {
             event: Arc::new(move |json| handle(json, &sink, &state, width, height)),
             release_all: Arc::new(move || {
-                if let Some(Err(e)) = devices.as_ref().map(|d| d.release_all()) {
+                if let Some(Err(e)) = devices.as_ref().map(|d| d.release_viewer()) {
                     tracing::warn!(
                         token = "webtransport-release-all-failed",
                         "release_all on disconnect failed: {e:#}"

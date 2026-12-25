@@ -356,6 +356,8 @@ struct PeerPc {
     pongs: Arc<AtomicU64>,
     /// The newest `pong` the host sent, as it came.
     last_pong: Arc<Mutex<String>>,
+    /// Everything else the host said on the input channel.
+    told: Arc<Mutex<Vec<String>>>,
     /// The H.264 NAL unit type the first RTP packet out of webrtcbin starts with.
     first_nal: Arc<Mutex<Option<u8>>>,
     /// The `a=fingerprint` value of this PC's own certificate, when it was given one.
@@ -444,15 +446,20 @@ impl PeerPc {
         let channel = Arc::new(Mutex::new(None));
         let pongs = Arc::new(AtomicU64::new(0));
         let last_pong = Arc::new(Mutex::new(String::new()));
-        let (slot, pong_count, pong_text) = (channel.clone(), pongs.clone(), last_pong.clone());
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (slot, pong_count) = (channel.clone(), pongs.clone());
+        let (pong_text, other) = (last_pong.clone(), told.clone());
         webrtc.connect("on-data-channel", false, move |values| {
             let dc = values[1].get::<glib::Object>().ok()?;
             let (pong_count, pong_text) = (pong_count.clone(), pong_text.clone());
+            let other = other.clone();
             dc.connect("on-message-string", false, move |values| {
                 let text = values[1].get::<String>().ok()?;
                 if text.contains("\"pong\"") {
                     *pong_text.lock().unwrap() = text;
                     pong_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    other.lock().unwrap().push(text);
                 }
                 None
             });
@@ -472,6 +479,7 @@ impl PeerPc {
             channel,
             pongs,
             last_pong,
+            told,
             first_nal,
             fingerprint: certificate.map(|c| c.fingerprint.clone()),
         }
@@ -545,6 +553,13 @@ impl PeerPc {
     fn ping(&self) {
         if let Some(dc) = self.channel.lock().unwrap().as_ref() {
             dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"ping","id":1,"tc":0}"#]);
+        }
+    }
+
+    /// One `input.md` message on the input channel, as a page sends it.
+    fn input(&self, json: &str) {
+        if let Some(dc) = self.channel.lock().unwrap().as_ref() {
+            dc.0.emit_by_name::<()>("send-string", &[&json]);
         }
     }
 

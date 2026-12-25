@@ -144,7 +144,7 @@ pub struct InputState {
     mouse_seen: AtomicBool,
     /// The one-shot nudge has fired (or been claimed).
     nudge_sent: AtomicBool,
-    /// Controller numbers other than 0 already logged as dropped (amendment 80), one bit
+    /// Controller numbers already logged as dropped (amendment 80), one bit
     /// per number. Per session, so `reset` (an app swap) leaves it alone.
     // shortcut: numbers above 63 share bit 63, so a hostile client costs one line, not one each.
     dropped_pads: AtomicU64,
@@ -163,12 +163,12 @@ impl InputState {
         self.delivered.load(Ordering::Relaxed)
     }
 
-    /// Amendment 80: the node agent presents one pad, `0`. `Some(first)` for a `gp` with any
-    /// other number (to be dropped; `first` when this number has not been logged yet in this
-    /// session), `None` for pad `0`.
-    fn drop_pad(&self, msg: &InputMsg) -> Option<bool> {
+    /// Amendment 80: this session presents `pads` pads, from `0`. `Some(first)` for a `gp` with
+    /// a higher number (to be dropped; `first` when this number has not been logged yet in this
+    /// session), `None` for a pad it has.
+    fn drop_pad(&self, msg: &InputMsg, pads: usize) -> Option<bool> {
         match msg {
-            InputMsg::Gamepad { i, .. } if *i != 0 => {
+            InputMsg::Gamepad { i, .. } if *i as usize >= pads => {
                 let bit = 1u64 << (*i).min(63);
                 Some(self.dropped_pads.fetch_or(bit, Ordering::Relaxed) & bit == 0)
             }
@@ -248,14 +248,26 @@ pub fn handle(json: &str, sink: &InputSink, state: &InputState, width: i32, heig
         None
     };
 
-    // Amendment 80: one virtual pad, `0`. Another number is dropped before it can be diffed
-    // against pad 0's last state or nudge the pointer.
-    if let Some(first) = state.drop_pad(&msg) {
+    // Amendment 80: a number this session has no pad for is dropped before it can nudge the
+    // pointer. The count is the devices' own, never the host's current setting: an adopted
+    // runtime keeps the pads its container was created with. The client is not told.
+    let pads = match sink {
+        InputSink::Virtual(devices) => devices.pads.len(),
+        InputSink::None => 1,
+    };
+    if let Some(first) = state.drop_pad(&msg, pads) {
         if first {
             if let InputMsg::Gamepad { i, .. } = &msg {
-                tracing::info!(
-                    "dropping gamepad {i}: this host presents one virtual pad (number 0)"
-                );
+                if pads == 1 {
+                    tracing::info!(
+                        "dropping gamepad {i}: this host presents one virtual pad (number 0)"
+                    );
+                } else {
+                    tracing::info!(
+                        "dropping gamepad {i}: this session has {pads} virtual pads (numbers 0 to {})",
+                        pads - 1
+                    );
+                }
             }
         }
         return;
@@ -353,7 +365,7 @@ fn inject_virtual(devices: &VirtualDevices, msg: &InputMsg, width: i32, height: 
         InputMsg::MouseButton { button, pressed } => devices.mouse_button(*button, *pressed),
         InputMsg::Scroll { dx, dy } => devices.scroll(*dx, *dy),
         InputMsg::Key { code, pressed } => devices.key(*code, *pressed),
-        InputMsg::Gamepad { buttons, axes, .. } => devices.gamepad(buttons, axes),
+        InputMsg::Gamepad { i, buttons, axes } => devices.gamepad(*i as usize, buttons, axes),
     };
     if let Err(e) = result {
         tracing::warn!(
@@ -457,6 +469,7 @@ pub fn run_inject_selftest() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::virtual_input::{held_after, written};
     use super::*;
 
     fn init() {
@@ -594,21 +607,25 @@ mod tests {
     #[test]
     fn only_pad_zero_is_driven_and_each_other_number_logs_once() {
         let st = InputState::new();
-        assert_eq!(st.drop_pad(&pad(0)), None);
-        assert_eq!(st.drop_pad(&pad(1)), Some(true), "first drop of 1 logs");
-        assert_eq!(st.drop_pad(&pad(1)), Some(false), "then silent");
-        assert_eq!(st.drop_pad(&pad(2)), Some(true), "2 is its own number");
+        assert_eq!(st.drop_pad(&pad(0), 1), None);
+        assert_eq!(st.drop_pad(&pad(1), 1), Some(true), "first drop of 1 logs");
+        assert_eq!(st.drop_pad(&pad(1), 1), Some(false), "then silent");
+        assert_eq!(st.drop_pad(&pad(2), 1), Some(true), "2 is its own number");
         st.reset();
         assert_eq!(
-            st.drop_pad(&pad(1)),
+            st.drop_pad(&pad(1), 1),
             Some(false),
             "a swap is not a new session"
         );
-        assert_eq!(st.drop_pad(&pad(0)), None);
-        assert_eq!(st.drop_pad(&mm()), None, "other messages are never dropped");
+        assert_eq!(st.drop_pad(&pad(0), 1), None);
+        assert_eq!(
+            st.drop_pad(&mm(), 1),
+            None,
+            "other messages are never dropped"
+        );
         // A `gp` with no `i` is number 0 (serde default).
         let no_i = InputMsg::parse(r#"{"t":"gp","buttons":[],"axes":[]}"#).unwrap();
-        assert_eq!(st.drop_pad(&no_i), None);
+        assert_eq!(st.drop_pad(&no_i, 1), None);
     }
 
     /// The drop is wired into `handle`: a `gp` for another number never reaches a sink (where
@@ -625,6 +642,96 @@ mod tests {
         go(r#"{"t":"gp","buttons":[1],"axes":[0]}"#);
         go(r#"{"t":"k","code":30,"pressed":true}"#);
         assert_eq!(st.delivered.load(Ordering::Relaxed), 3);
+    }
+
+    /// The bar is the session's own pad count.
+    #[test]
+    fn a_number_is_dropped_only_past_the_sessions_pads() {
+        let st = InputState::new();
+        assert_eq!(st.drop_pad(&pad(0), 2), None);
+        assert_eq!(st.drop_pad(&pad(1), 2), None);
+        assert_eq!(st.drop_pad(&pad(2), 2), Some(true));
+        assert_eq!(st.drop_pad(&pad(2), 2), Some(false));
+        assert_eq!(st.drop_pad(&pad(3), 4), None);
+        assert_eq!(st.drop_pad(&pad(u32::MAX), 4), Some(true));
+    }
+
+    /// Feeds each `gp` through `handle`, as a data channel does.
+    fn play(devices: &Arc<VirtualDevices>, st: &InputState, gps: &[serde_json::Value]) {
+        let sink = InputSink::Virtual(devices.clone());
+        for gp in gps {
+            handle(&gp.to_string(), &sink, st, 320, 240);
+        }
+    }
+
+    fn held(devices: &VirtualDevices, num: usize) -> std::collections::BTreeMap<(u16, u16), i32> {
+        held_after(&written(&devices.pads[num].path))
+    }
+
+    const A: (u16, u16) = (1, 0x130); // EV_KEY BTN_SOUTH
+    const B: (u16, u16) = (1, 0x131); // EV_KEY BTN_EAST
+    const Y: (u16, u16) = (1, 0x134); // EV_KEY BTN_WEST, xpad's Y
+    const STICK_X: (u16, u16) = (3, 0); // EV_ABS ABS_X
+
+    #[test]
+    fn one_pad_drops_and_logs_as_it_did_before_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = Arc::new(VirtualDevices::over_files(dir.path(), 1));
+        let st = InputState::new();
+        let gp = |i: u32| serde_json::json!({"t": "gp", "i": i, "buttons": [1], "axes": [0]});
+        let lines =
+            crate::test_log::logged(|| play(&devices, &st, &[gp(1), gp(1), gp(3), gp(0), gp(1)]));
+        let drops: Vec<_> = lines
+            .iter()
+            .filter_map(|l| l.split_once("dropping ").map(|(_, rest)| rest))
+            .collect();
+        assert_eq!(
+            drops,
+            [
+                "gamepad 1: this host presents one virtual pad (number 0)",
+                "gamepad 3: this host presents one virtual pad (number 0)"
+            ]
+        );
+        assert_eq!(st.delivered(), 1);
+        assert_eq!(held(&devices, 0), [(A, 1)].into());
+    }
+
+    /// What `web/src/input/capture.ts` (`pollGamepads`, the `padOrder` block) sends when the
+    /// middle of three controllers is unplugged, in its order: number 1 and every number above
+    /// it rest, then the third controller's full, unchanged state goes out as number 1.
+    #[test]
+    fn a_disconnect_moves_the_higher_controller_onto_the_freed_pad() {
+        let rest = |i: u32| serde_json::json!({"t": "gp", "i": i, "buttons": [0, 0, 0, 0], "axes": [0, 0]});
+        let first = serde_json::json!({"t": "gp", "i": 0, "buttons": [1, 0, 0, 0], "axes": [0, 0]});
+        let second =
+            serde_json::json!({"t": "gp", "i": 1, "buttons": [0, 1, 0, 0], "axes": [-1, 0]});
+        let third = |i: u32| serde_json::json!({"t": "gp", "i": i, "buttons": [0, 0, 0, 1], "axes": [1, 0]});
+        for pads in 1..=4 {
+            let dir = tempfile::tempdir().unwrap();
+            let devices = Arc::new(VirtualDevices::over_files(dir.path(), pads));
+            let st = InputState::new();
+            play(&devices, &st, &[first.clone(), second.clone(), third(2)]);
+            if pads > 1 {
+                assert_eq!(held(&devices, 1), [(B, 1), (STICK_X, -32768)].into());
+            }
+            if pads > 2 {
+                assert_eq!(held(&devices, 2), [(Y, 1), (STICK_X, 32767)].into());
+            }
+            let before = written(&devices.pads[0].path);
+
+            play(&devices, &st, &[rest(1), rest(2), third(1)]);
+            assert_eq!(written(&devices.pads[0].path), before, "pad 0, n = {pads}");
+            if pads > 1 {
+                assert_eq!(
+                    held(&devices, 1),
+                    [(Y, 1), (STICK_X, 32767)].into(),
+                    "the third controller drives pad 1, n = {pads}"
+                );
+            }
+            for num in 2..pads {
+                assert!(held(&devices, num).is_empty(), "pad {num}, n = {pads}");
+            }
+        }
     }
 
     fn mm() -> InputMsg {
