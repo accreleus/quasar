@@ -691,11 +691,16 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   /** The recovery is over for good. While replacing, that closes every connection, a rebuild
    *  still attaching among them, so that none comes up later (amendment 111, C14). Otherwise
    *  the transport stays, to say `bye` when the page leaves. */
-  function finishEpisode(closeTransport = episode.replacing): void {
+  function finishEpisode(closeTransport = episode.replacing || rebuildCancelled()): void {
     episode.finish(snapshot.recovery);
     if (!closeTransport) return;
     onChannelGone();
     transport?.close(false);
+  }
+
+  /** After a Cancel nothing of the rebuild stays open: no media may arrive under it (#1853). */
+  function rebuildCancelled(): boolean {
+    return snapshot.recovery?.failureKind === "cancelled" && episode.rebuildPending;
   }
 
   const episodeOwner: EpisodeOwner = {

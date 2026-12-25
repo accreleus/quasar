@@ -10,6 +10,7 @@
 
 import type { Session } from "../../api/types";
 import { failurePresentation } from "../../components/SessionFailureDetail";
+import { FRAME_REFUSED_ADVICE, FRAME_REFUSED_TITLE } from "../../webrtc/recovery";
 import { legacyAppNeverPresented, legacyGameExited, legacyVideoRefused } from "./legacyLifecycle";
 import { isHostLost, isTyped } from "./sessionLifecycle";
 
@@ -158,8 +159,8 @@ export function unreachableFailure(detail?: string): LaunchFailure {
 export function refusedFailure(detail?: string): LaunchFailure {
   return {
     kind: "unreachable",
-    title: "The server refused this browser's connection",
-    message: "Another attempt from this browser would end the same way. Try another browser.",
+    title: FRAME_REFUSED_TITLE,
+    message: FRAME_REFUSED_ADVICE,
     detail,
   };
 }

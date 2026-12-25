@@ -295,8 +295,8 @@ describe("SessionPage — a frame the relay refused (#1879)", () => {
     await act(async () => ws.end(1003, "unsupported SDP attribute"));
     await advance(60_000);
     const loader = within(screen.getByRole("alert", { name: "Session could not start" }));
-    expect(loader.getByRole("heading", { name: "The server refused this browser's connection" })).not.toBeNull();
-    expect(loader.getByText("Another attempt from this browser would end the same way. Try another browser.")).not.toBeNull();
+    expect(loader.getByRole("heading", { name: "The server refused a message this browser sent" })).not.toBeNull();
+    expect(loader.getByText("Another attempt would end the same way. Try another browser.")).not.toBeNull();
     expect(loader.getByText("1003: unsupported SDP attribute").className).toBe("sl-fail-detail");
     expect(loader.getByRole("button", { name: "Back to library" })).not.toBeNull();
     expect(screen.queryByText(/Check your network/)).toBeNull();
@@ -309,7 +309,7 @@ describe("SessionPage — a frame the relay refused (#1879)", () => {
     await act(async () => ws.end(1003, "unsupported SDP attribute"));
     await advance(60_000);
     const banner = screen.getByText("Connection recovery stopped").closest(".banner");
-    expect(banner?.textContent).toContain("The server refused a message this browser sent");
+    expect(banner?.textContent).toContain("The server refused a message this browser sent. Another attempt would end the same way.");
     expect(banner?.textContent).toContain("(1003: unsupported SDP attribute)");
     fireEvent.click(screen.getByRole("button", { name: "Back to library" }));
     await advance();

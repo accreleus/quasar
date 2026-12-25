@@ -31,6 +31,10 @@ export type RecoveryPhase =
  */
 export type RecoveryFailureKind = "dtls" | "cancelled" | "refused";
 
+/** `refused`, in the same words on the launch card and the recovery banner. */
+export const FRAME_REFUSED_TITLE = "The server refused a message this browser sent";
+export const FRAME_REFUSED_ADVICE = "Another attempt would end the same way. Try another browser.";
+
 export interface RecoveryState {
   phase: RecoveryPhase;
   attempt: number;

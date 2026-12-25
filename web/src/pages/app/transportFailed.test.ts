@@ -725,6 +725,26 @@ describe("the user cancels the recovery (#1853)", () => {
   });
 });
 
+describe("a Cancel once the rebuild's socket is open (#1853)", () => {
+  it("before its video: closes the socket and both connections, sends nothing, mints nothing", async () => {
+    const { page, ws2 } = await rebuilding();
+    ws2.open();
+    await negotiate(ws2);
+    const [video2, audio2] = Pc.all.slice(-2);
+    expect(page.episode.replacing).toBe(false);
+    expect(ws2.of("answer")).toHaveLength(2);
+    const sent = ws2.sent.length;
+    page.runtime().cancelRecovery();
+    expect(ws2.readyState).toBe(Ws.CLOSED);
+    expect([video2.closed, audio2.closed]).toEqual([true, true]);
+    await tick(60_000);
+    expect(ws2.sent).toHaveLength(sent);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(2);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject({ phase: "failed", message: "Recovery cancelled" });
+  });
+});
+
 describe("a Cancel that lands too late (#1853)", () => {
   /** Clicks, and expects the runtime to publish nothing. */
   const ignored = (page: ReturnType<typeof startPage>) => {

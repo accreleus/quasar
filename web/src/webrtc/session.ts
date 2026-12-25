@@ -12,7 +12,7 @@
 // No React here so it can be instantiated in a useEffect and cleaned up on unmount.
 
 import { applyPlayout, resolveInitialPlayoutMs } from "./playout";
-import { RecoveryController, type RecoveryState } from "./recovery";
+import { FRAME_REFUSED_ADVICE, FRAME_REFUSED_TITLE, RecoveryController, type RecoveryState } from "./recovery";
 import { DETECTION_BOUND_MS, REBUILD_BUDGET_MS, RecoveryEpisode } from "./recoveryEpisode";
 
 export type StatusHandler = (msg: string) => void;
@@ -98,9 +98,6 @@ const ICE_PATH_LOST_MESSAGE = "ICE failed — reconnecting with a new connection
 
 /** #1789 (amendment 110 / 111 C15b): terminal message for a non-rebuildable DTLS failure. */
 const DTLS_FAILED_MESSAGE = "Peer connection failed (DTLS) — the media path cannot be recovered";
-
-const FRAME_REFUSED_MESSAGE =
-  "The server refused a message this browser sent, and would refuse it again. Try another browser.";
 
 /** Amendment 111 C4l / G7: an unanswered `restart_ice` lapses after 15 s (independent timer). */
 const RESTART_ICE_LAPSE_MS = 15_000;
@@ -615,8 +612,8 @@ export class QuasarSession {
       // Final: every retry would send the same frame. A rebuild's socket before its first
       // frame is C17c's, which retries whatever the code.
       if (e.code === WS_CLOSE_UNSUPPORTED_DATA && !this.attachUnproven) {
-        const why = e.reason ? `${e.code}: ${e.reason}` : `${e.code}`;
-        this.recovery.terminal(`${FRAME_REFUSED_MESSAGE} (${why})`, "refused", why);
+        const why = `${e.code}: ${e.reason || "unsupported data"}`;
+        this.recovery.terminal(`${FRAME_REFUSED_TITLE}. ${FRAME_REFUSED_ADVICE} (${why})`, "refused", why);
         return;
       }
       // A rebind attempt that ended before it came up: the waiter owns the

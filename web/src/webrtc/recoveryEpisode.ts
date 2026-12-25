@@ -52,6 +52,9 @@ export class RecoveryEpisode {
   /** This page view has had no offer yet. There is no stream to recover, so no episode and no
    *  `E`: the launch attaches again for as long as the session lives. */
   launching = false;
+  /** A rebuild was chosen, and none has had media since. Outlasts {@link replacing}, which ends
+   *  when the rebuild's socket opens. */
+  rebuildPending = false;
 
   /** Mints and attaches that failed since the last one that worked. The next runtime carries
    *  the back-off on. */
@@ -101,6 +104,7 @@ export class RecoveryEpisode {
     this.start();
     if (socket) this.retireSocket(socket, false);
     this.rebuilding = true;
+    this.rebuildPending = true;
     this.handshakeBegun = false;
     this.rebuildFrom = socket;
     this.retiredVideo.push(video);
@@ -284,6 +288,7 @@ export class RecoveryEpisode {
   private endEpisode(): void {
     if (this.deadline !== null) clearTimeout(this.deadline);
     this.deadline = null;
+    this.rebuildPending = false;
     this.clearAttachDeadline();
     for (const pc of this.retiredVideo) pc.close();
     this.retiredVideo = [];

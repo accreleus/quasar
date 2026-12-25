@@ -161,6 +161,12 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
     expect(states.map((s) => s.phase)).not.toContain("signaling-lost");
   });
 
+  it("says a refused frame's code in words when the server gave no reason", () => {
+    const { states, ws } = startSession();
+    ws.onclose!({ code: 1003 });
+    expect(states.at(-1)?.detail).toBe("1003: unsupported data");
+  });
+
   // #1776: ICE `failed` goes to `failed` (the runtime's rebuild) from the ICE arm,
   // once; the connection-state arm must not report it again as DTLS.
   it("reports an ICE failure once, from the ICE arm, not as DTLS", () => {
