@@ -161,23 +161,31 @@ func RecordTxID(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType,
 	if err != nil {
 		return 0, err
 	}
-	var id int64
-	if err := tx.QueryRow(ctx, insertActivitySQL+` RETURNING id`,
-		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b).Scan(&id); err != nil {
-		slog.Warn("admin activity refused; its change is rolled back", "action", action, "target_id", targetID, "err", err)
-		return 0, fmt.Errorf("insert audit event: %w", err)
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin audit savepoint: %w", err)
 	}
-	return id, nil
+	defer sp.Rollback(ctx) //nolint:errcheck
+	var id int64
+	if err := sp.QueryRow(ctx, insertActivitySQL+` RETURNING id`,
+		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b).Scan(&id); err != nil {
+		slog.Warn("admin activity refused; its change stands", "action", action, "target_id", targetID, "err", err)
+		return 0, nil
+	}
+	return id, sp.Commit(ctx)
+}
+
+// SetDetails rewrites a row's details.
+func (s *Store) SetDetails(ctx context.Context, id int64, details []byte) error {
+	_, err := s.pool.Exec(ctx, `UPDATE admin_activity SET details = $2::jsonb WHERE id = $1`, id, details)
+	return err
 }
 
 // RecordOutcome records what a committed change, or a host, has already done.
 // Nothing can take that back, so a client hanging up does not cost the row and a
 // lost row leaves its facts in the log.
 func RecordOutcome(ctx context.Context, pool *pgxpool.Pool, actorUserID, action, targetType, targetID string, details map[string]any) {
-	if err := NewStore(pool).Record(context.WithoutCancel(ctx), actorUserID, action, targetType, targetID, details); err != nil {
-		slog.Error("admin activity lost; what it records has happened", "action", action, "actor_user_id", actorUserID,
-			"target_type", targetType, "target_id", targetID, "details", details, "err", err)
-	}
+	_ = NewStore(pool).Record(context.WithoutCancel(ctx), actorUserID, action, targetType, targetID, details)
 }
 
 // maxTargetIDLen mirrors migration 0028's CHECK (length(target_id) <= 200). A

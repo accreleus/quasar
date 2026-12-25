@@ -142,7 +142,7 @@ func (m *Manager) GCConfirm(ctx context.Context, hostID string, homeIDs []string
 		}
 		deleted += n
 	}
-	if deleted > 0 {
+	if deleted > 0 && failed == nil {
 		audit.RecordOutcome(ctx, m.pool, "", "storage.gc.confirm", "host", hostID,
 			map[string]any{"requested": len(homeIDs), "deleted": deleted})
 	}

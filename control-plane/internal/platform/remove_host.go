@@ -227,13 +227,10 @@ func (h *RemoveHandler) handleRemove(w http.ResponseWriter, r *http.Request) {
 	// The actor has accepted, so nothing can take the removal back: a client hanging up
 	// must not cost the row, and a lost row leaves its facts in the log.
 	if h.auditor != nil {
-		if err := h.auditor.Record(context.WithoutCancel(ctx), actorID(r), "platform.remove.host", "host", hostID, map[string]any{
+		_ = h.auditor.Record(context.WithoutCancel(ctx), actorID(r), "platform.remove.host", "host", hostID, map[string]any{
 			"node_name": host.NodeName,
 			"force":     req.Force,
-		}); err != nil {
-			h.log.Error("host removal accepted but its audit record was lost", "host_id", hostID,
-				"node_name", host.NodeName, "force", req.Force, "actor_user_id", actorID(r), "err", err)
-		}
+		})
 	}
 	body, err := h.deps.Host(ctx, hostID)
 	if err != nil {

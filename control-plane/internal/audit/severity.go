@@ -16,6 +16,9 @@ var destructiveActions = map[string]bool{
 	"session.stop":                true,
 	"storage.home.tombstone":      true,
 	"host.readiness_override.set": true,
+
+	"app.entitlement.sessions_stopped": true,
+	"compat_tool.sessions_stopped":     true,
 }
 
 // Severity classifies an action. DERIVED at read time, never stored and never

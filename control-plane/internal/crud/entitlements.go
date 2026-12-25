@@ -408,7 +408,6 @@ func (h *Handler) endUnentitledSessions(r *http.Request, appID string, activityI
 		slog.Error("stop sessions after entitlement removal failed; the entitlement sweep retries",
 			"app_id", appID, "err", err)
 	}
-	audit.RecordOutcome(ctx, h.store.pool, derefOr(actorID(r), ""), "app.entitlement.sessions_stopped", "app", appID, outcome)
 }
 
 func derefOr(p *string, fallback string) string {

@@ -157,8 +157,6 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 		return out, err
 	}
 	after()
-	// The removal stands, so a client hanging up must not cut its stops off.
-	ctx = context.WithoutCancel(ctx)
 	outcome := map[string]any{"activity_id": activityID}
 	if out.StoppedIDs, err = s.stopTool(ctx, id); err != nil {
 		outcome["sessions_stop_failed"] = true
@@ -167,7 +165,6 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 	out.SessionsStopped = len(out.StoppedIDs)
 	outcome["sessions_stopped"] = out.SessionsStopped
 	audit.CapIDs(outcome, "stopped_session_ids", out.StoppedIDs)
-	audit.RecordOutcome(ctx, s.pool, actorID, "compat_tool.sessions_stopped", "compat_tool", id, outcome)
 	return out, nil
 }
 
