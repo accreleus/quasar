@@ -696,35 +696,35 @@ func (s *store) updateUser(ctx context.Context, id string, role *string, disable
 //
 // Self-deletion is refused at the handler (it knows the caller identity).
 //
-// Returns the hosts to nudge AND the deleted account's username: the audit row
-// the caller writes is the only place that name still exists once this commits,
-// and read-time resolution can never recover it.
-func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, error) {
+// record, unless nil, runs in the delete's transaction with the username, which
+// nothing can read back afterwards; its error keeps the user. Returns the hosts
+// to nudge.
+func (s *store) deleteUser(ctx context.Context, id string, record func(tx pgx.Tx, username string) error) ([]string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("begin delete tx: %w", err)
+		return nil, fmt.Errorf("begin delete tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, adminDemoteAdvisoryLock); err != nil {
-		return nil, "", fmt.Errorf("delete advisory lock: %w", err)
+		return nil, fmt.Errorf("delete advisory lock: %w", err)
 	}
 
 	var role, username string
 	err = tx.QueryRow(ctx, `SELECT role, username FROM users WHERE id::text = $1`, id).Scan(&role, &username)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, "", ErrUserNotFound
+		return nil, ErrUserNotFound
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("check user: %w", err)
+		return nil, fmt.Errorf("check user: %w", err)
 	}
 	if role == RoleAdmin {
 		var admins int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
-			return nil, "", fmt.Errorf("count admins: %w", err)
+			return nil, fmt.Errorf("count admins: %w", err)
 		}
 		if admins <= 1 {
-			return nil, "", ErrLastAdmin
+			return nil, ErrLastAdmin
 		}
 	}
 
@@ -733,14 +733,14 @@ func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, er
 	sessionRows, err := tx.Query(ctx, `SELECT id::text,state FROM sessions
 		WHERE user_id=$1::uuid ORDER BY id FOR UPDATE`, id)
 	if err != nil {
-		return nil, "", fmt.Errorf("lock user sessions: %w", err)
+		return nil, fmt.Errorf("lock user sessions: %w", err)
 	}
 	var active int
 	for sessionRows.Next() {
 		var sid, state string
 		if err := sessionRows.Scan(&sid, &state); err != nil {
 			sessionRows.Close()
-			return nil, "", err
+			return nil, err
 		}
 		if state != "stopped" && state != "failed" {
 			active++
@@ -749,32 +749,32 @@ func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, er
 	err = sessionRows.Err()
 	sessionRows.Close()
 	if err != nil {
-		return nil, "", fmt.Errorf("read user sessions: %w", err)
+		return nil, fmt.Errorf("read user sessions: %w", err)
 	}
 	if active > 0 {
-		return nil, "", ErrUserHasActiveSessions
+		return nil, ErrUserHasActiveSessions
 	}
 	claimRows, err := tx.Query(ctx, `SELECT pending_home_token IS NOT NULL FROM managed_home_claims
 		WHERE user_id=$1::uuid ORDER BY user_id,canonical_app_id FOR UPDATE`, id)
 	if err != nil {
-		return nil, "", fmt.Errorf("lock user home claims: %w", err)
+		return nil, fmt.Errorf("lock user home claims: %w", err)
 	}
 	var held bool
 	for claimRows.Next() {
 		var pending bool
 		if err := claimRows.Scan(&pending); err != nil {
 			claimRows.Close()
-			return nil, "", err
+			return nil, err
 		}
 		held = held || pending
 	}
 	err = claimRows.Err()
 	claimRows.Close()
 	if err != nil {
-		return nil, "", fmt.Errorf("read user home claims: %w", err)
+		return nil, fmt.Errorf("read user home claims: %w", err)
 	}
 	if held {
-		return nil, "", ErrHomeCleanupPending
+		return nil, ErrHomeCleanupPending
 	}
 
 	// Tombstone all of the user's homes before deleting the user row (P5-05).
@@ -794,14 +794,19 @@ func (s *store) deleteUser(ctx context.Context, id string) ([]string, string, er
 			ARRAY[]::text[])
 		FROM tombstoned
 	`, id).Scan(&hostIDs); err != nil {
-		return nil, "", fmt.Errorf("tombstone user homes: %w", err)
+		return nil, fmt.Errorf("tombstone user homes: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id::text = $1`, id); err != nil {
-		return nil, "", fmt.Errorf("delete user: %w", homeCleanupDeleteError(err))
+		return nil, fmt.Errorf("delete user: %w", homeCleanupDeleteError(err))
+	}
+	if record != nil {
+		if err := record(tx, username); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return hostIDs, username, nil
+	return hostIDs, nil
 }

@@ -308,7 +308,7 @@ func TestDeleteUser_TombstonesOrphansHomes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auth service: %v", err)
 	}
-	_, delErr := authSvc.DeleteUser(ctx, u)
+	delErr := authSvc.DeleteUser(ctx, "", u)
 	must(t, delErr)
 
 	// The user row is gone.
