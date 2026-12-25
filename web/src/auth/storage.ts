@@ -20,6 +20,10 @@ const TOKEN_KEY = "quasar.auth.token";
 const EXPIRES_KEY = "quasar.auth.expires_at";
 const USER_KEY = "quasar.auth.user";
 
+export function isSessionKey(key: string): boolean {
+  return key === TOKEN_KEY || key === EXPIRES_KEY || key === USER_KEY;
+}
+
 export interface PersistedSession {
   token: string;
   expiresAt: string;
@@ -38,6 +42,12 @@ function activeStore(): Storage | null {
   return null;
 }
 
+/** True as soon as a token is stored, even while another tab is still writing the
+ *  rest of its sign-in (then loadSession() is null). */
+export function hasStoredToken(): boolean {
+  return activeStore() !== null;
+}
+
 /** True when the stored session is the persistent kind — i.e. "keep me signed
  *  in" was chosen. False when there is no session at all. */
 export function isRemembered(): boolean {
@@ -47,6 +57,9 @@ export function isRemembered(): boolean {
 export function loadSession(): PersistedSession | null {
   const store = activeStore();
   if (!store) return null;
+  // Another tab signed in with "keep me signed in": this tab's own copy is over,
+  // or it would come back when that sign-in ends.
+  if (store === localStorage) removeKeys(sessionStorage);
 
   const token = store.getItem(TOKEN_KEY);
   const expiresAt = store.getItem(EXPIRES_KEY);
@@ -68,6 +81,7 @@ export function loadSession(): PersistedSession | null {
 }
 
 export function saveSession(session: PersistedSession, { remember }: SaveOptions): void {
+  // The user last: another tab reads these as they arrive (AuthProvider).
   const target = remember ? localStorage : sessionStorage;
   const other = remember ? sessionStorage : localStorage;
 
@@ -75,15 +89,16 @@ export function saveSession(session: PersistedSession, { remember }: SaveOptions
   target.setItem(EXPIRES_KEY, session.expiresAt);
   target.setItem(USER_KEY, JSON.stringify(session.user));
 
-  other.removeItem(TOKEN_KEY);
-  other.removeItem(EXPIRES_KEY);
-  other.removeItem(USER_KEY);
+  removeKeys(other);
 }
 
 export function clearSession(): void {
-  for (const store of [localStorage, sessionStorage]) {
-    store.removeItem(TOKEN_KEY);
-    store.removeItem(EXPIRES_KEY);
-    store.removeItem(USER_KEY);
-  }
+  removeKeys(localStorage);
+  removeKeys(sessionStorage);
+}
+
+function removeKeys(store: Storage): void {
+  store.removeItem(TOKEN_KEY);
+  store.removeItem(EXPIRES_KEY);
+  store.removeItem(USER_KEY);
 }

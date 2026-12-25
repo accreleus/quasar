@@ -8,7 +8,8 @@ import { ApiError } from "../api/client";
 import { onUnauthorized } from "../api/unauthorized";
 import type { User } from "../api/types";
 import { AuthContext, type AuthStatus, type AuthContextValue } from "./context";
-import { clearSession, isRemembered, loadSession, saveSession } from "./storage";
+import { clearSession, hasStoredToken, isRemembered, isSessionKey, loadSession, saveSession } from "./storage";
+import { hidePage, showPage, startOver } from "./pageVisibility";
 import { getOrCreateDeviceKey } from "../webrtc/capability";
 import { ensureDeviceProbe } from "./deviceProbe";
 import { reportBestEffortFailure } from "../lib/reportBestEffortFailure";
@@ -21,6 +22,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // True when the session ended because the server rejected the token, as
   // opposed to the user signing out. Read once by /login, then cleared.
   const [sessionExpired, setSessionExpired] = useState(false);
+
+  // Ends the sign-in this page holds; the stored one is the caller's business.
+  // `unauthenticated` makes RequireAuth navigate, which unmounts the page, a
+  // running stream included.
+  const endHere = useCallback((expired: boolean) => {
+    setToken(null);
+    setUser(null);
+    setSessionExpired(expired);
+    setStatus("unauthenticated");
+  }, []);
 
   // On mount: rehydrate from storage, then confirm the token with GET /v1/me so
   // the role we act on is the server's, not the cached one. A 401 (revoked or
@@ -41,6 +52,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .getMe(persisted.token)
       .then(({ user: fresh, launch_idempotency_v1 }) => {
         if (cancelled) return;
+        // Signed out or replaced in another tab meanwhile: do not write it back.
+        const stored = loadSession();
+        if (stored?.token !== persisted.token) {
+          if (stored) startOver();
+          else endHere(false);
+          return;
+        }
         setUser(fresh);
         setLaunchIdempotency(launch_idempotency_v1 === true);
         // Re-write into whichever store the token came from: a rehydrate must
@@ -63,7 +81,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Token rejected (or any failure validating it): fall back to signed-out.
         if (err instanceof ApiError && err.status === 401) {
           // Not a session stored since this request left.
-          if (loadSession()?.token === persisted.token) clearSession();
+          const stored = loadSession();
+          if (stored && stored.token !== persisted.token) {
+            startOver();
+            return;
+          }
+          clearSession();
           setToken(null);
           setUser(null);
         }
@@ -73,32 +96,73 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [endHere]);
 
   // A rejected bearer token ANYWHERE ends the session, not just the one at mount
-  // (#154). Flipping status to `unauthenticated` is what makes RequireAuth
-  // navigate to /login, which unmounts the route subtree — so the page the
-  // expired token had already filled in goes away with it, instead of sitting
-  // there behind an error banner. Idempotent: several requests can fail at once.
+  // (#154): the page the token had filled in must not sit there behind an error
+  // banner. Idempotent: several requests can fail at once.
+  //
+  // Compared with the token THIS PAGE holds, not the stored one: a page whose own
+  // token is refused ends whoever is signed in now, and leaves their sign-in
+  // alone. Another token's 401 (a pairing keeps the one that started it) says
+  // nothing about this page.
   //
   // `sessionExpired` distinguishes this from an ordinary sign-out so /login can
   // say why. It is deliberately NOT persisted: it describes this navigation.
   useEffect(
     () =>
       onUnauthorized((rejected) => {
+        if (!token || (rejected && rejected !== token)) return;
         const stored = loadSession();
-        if (!stored) return; // already signed out; nothing to report
-        // An old token's 401 (a pairing keeps the one that started it) says
-        // nothing about a newer sign-in, which every tab shares.
-        if (rejected && rejected !== stored.token) return;
+        if (stored && stored.token !== token) {
+          startOver();
+          return;
+        }
         clearSession();
-        setToken(null);
-        setUser(null);
-        setSessionExpired(true);
-        setStatus("unauthenticated");
+        endHere(true);
       }),
-    [],
+    [token, endHere],
   );
+
+  // Another tab changed the stored sign-in. Compared by PERSON (user id): signed
+  // out, or someone else, ends this page too; the same person with a new token
+  // does not, so signing in again never ends a stream. The three keys arrive one
+  // by one, token first and user last: a token without the rest is a sign-in
+  // still being written, and the user's event decides.
+  const userId = user?.id;
+  useEffect(() => {
+    if (!token) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && !isSessionKey(e.key)) return; // null: localStorage.clear()
+      const stored = loadSession();
+      if (stored) {
+        if (stored.user.id !== userId) startOver();
+      } else if (!hasStoredToken()) endHere(false);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [token, userId, endHere]);
+
+  // A page the browser kept for Back is hidden before it is kept, and shown again
+  // only if the stored token is still the one it holds. Compared by TOKEN: after a
+  // sign-out its own is dead, even if the same person signed in again. A page with
+  // nobody signed in always starts over, so a typed password does not come back.
+  useEffect(() => {
+    const onHide = (e: PageTransitionEvent) => {
+      if (e.persisted) hidePage();
+    };
+    const onShow = (e: PageTransitionEvent) => {
+      if (!e.persisted) return;
+      if (token && loadSession()?.token === token) showPage();
+      else startOver();
+    };
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("pageshow", onShow);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("pageshow", onShow);
+    };
+  }, [token]);
 
   // Sign-in and claim answer without the capability: only GET /v1/me carries it
   // (control-api.md §Launch idempotency key). Best-effort; unread means no repeat.
@@ -160,11 +224,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     const current = token;
     clearSession();
-    setToken(null);
-    setUser(null);
     // Signing out deliberately is not an expiry, so /login says nothing about one.
-    setSessionExpired(false);
-    setStatus("unauthenticated");
+    endHere(false);
     if (current) {
       // Best-effort revoke; local state is already cleared regardless of outcome.
       try {
@@ -173,7 +234,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         /* ignore — the token is gone locally either way */
       }
     }
-  }, [token]);
+  }, [token, endHere]);
 
   const value: AuthContextValue = {
     status,
