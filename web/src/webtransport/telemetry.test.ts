@@ -527,16 +527,16 @@ describe("WtTelemetry", () => {
     // No reorder window closed before tick 1: both keys absent.
     h.t.tick();
     // Window closed with fewer than 8 fills: samples posted, p99 absent.
-    h.t.reorderLateness({ samples: 5, p99Ms: null });
+    h.t.reorderLateness({ samples: 5, p99Ms: null, severe: 0 });
     h.t.tick();
     // Two windows closed before tick 3: most recently closed wins.
-    h.t.reorderLateness({ samples: 10, p99Ms: 25 });
-    h.t.reorderLateness({ samples: 12, p99Ms: 45 });
+    h.t.reorderLateness({ samples: 10, p99Ms: 25, severe: 2 });
+    h.t.reorderLateness({ samples: 12, p99Ms: 45, severe: 2 });
     h.t.tick();
     // Tick 4 without another window: previous window is not re-posted.
     h.t.tick();
     // Defensive guard: even if caller passed a non-null p99Ms with < 8 samples, p99 is omitted.
-    h.t.reorderLateness({ samples: 7, p99Ms: 30 });
+    h.t.reorderLateness({ samples: 7, p99Ms: 30, severe: 2 });
     h.t.tick();
 
     await h.t.flush();

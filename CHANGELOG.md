@@ -99,6 +99,7 @@ own; the two do not move together, and that is deliberate.
 - An image's "Used by" card in the admin console no longer says "Nothing points at this image" or "0 apps" before the apps have loaded, or when they fail to load (#1829).
 - When a game, session, account, sign-in, setup or admin page fails to download, "Try again" on the "This view could not be rendered" screen now recovers by reloading; retrying in place never could in Chromium (#1829).
 - Leaving a page, signing out or starting a newer load now stops a long list read instead of fetching the rest of its pages (#1829).
+- Short loss bursts that each deliver two or three packets 15 ms or more late no longer switch a WebTransport session to WebRTC. A second with fewer than 100 late packets now needs at least four that late before it counts as severe reordering; with two or three, the last verdict stands (#1836).
 - **Admin Overview: a long "Needs attention" message now wraps inside its card instead of widening the card and scrolling the page sideways (#1821).**
 - Frosted-glass surfaces now blur in Chrome and Firefox too; the build kept only the Safari form of the rule (#1825).
 - In Safari, avatar initials and the timezone map can no longer be accidentally selected, the console shell and mobile menu fit the live viewport height on iPhone and iPad, and sticky table headers and the user menu no longer lose their border or let underlying text bleed through (#1817).
