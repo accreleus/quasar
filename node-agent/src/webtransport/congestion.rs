@@ -722,7 +722,7 @@ fn slope(points: &VecDeque<(f64, f64)>) -> Option<f64> {
     let (num, den) = points.iter().fold((0.0, 0.0), |(num, den), &(x, y)| {
         (num + (x - mx) * (y - my), den + (x - mx) * (x - mx))
     });
-    (den != 0.0).then(|| num / den)
+    (den != 0.0).then_some(num / den)
 }
 
 /// The blackout classifier's state (#1433): a run of loss until an arrival ends it, and the
