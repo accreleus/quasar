@@ -739,14 +739,18 @@ describe("recovery and the replacement handoff (L4)", () => {
     expect(h.callbacks.onReplacementSignaling).not.toHaveBeenCalled();
   });
 
-  it("treats a malformed envelope as a failed reconnect, not a crash", async () => {
+  it("retries a malformed envelope, then treats it as a failed reconnect, not a crash", async () => {
     // apiFetch resolves a bodyless 2xx to undefined; the old destructure threw a
     // TypeError inside .then and printed it at the user verbatim.
-    const h = harness({ mint: async () => undefined });
+    const mint = vi.fn(async () => undefined);
+    const h = harness({ mint });
     h.runtime.start();
     h.transport.fireRecovery("failed");
     await flush();
-    await flush();
+    expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(mint).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(130_000);
 
     expect(h.callbacks.onReconnectFailed).toHaveBeenCalledWith(undefined);
     expect(h.callbacks.onReplacementSignaling).not.toHaveBeenCalled();
@@ -756,7 +760,11 @@ describe("recovery and the replacement handoff (L4)", () => {
   });
 
   it("still sends bye when the mint failed — that session is not being handed off", async () => {
-    const h = harness({ mint: async () => undefined });
+    const h = harness({
+      mint: async () => {
+        throw new ApiError(404, "not_found", "session not found");
+      },
+    });
     h.runtime.start();
     h.transport.fireRecovery("failed");
     await flush();

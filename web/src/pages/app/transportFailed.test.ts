@@ -1765,7 +1765,6 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
 
   it.each([
     ["503 agent_not_connected", () => Promise.reject(new ApiError(503, "agent_not_connected", "x"))],
-    ["404", () => Promise.reject(new ApiError(404, "not_found", "x"))],
     ["429", () => Promise.reject(new ApiError(429, "rate_limited", "x"))],
     ["no network", () => Promise.reject(new TypeError("Failed to fetch"))],
     ["an empty answer", async () => undefined],
@@ -1781,6 +1780,16 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
     expect(page.seen.failed).not.toHaveBeenCalled();
     await tick(1);
     expect(page.seen.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it("C17c: a rebuild's mint refused 404 fails at once", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(new ApiError(404, "not_found", "x"));
+    ws.get(failed());
+    await tick();
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
   });
 
   it("mints that fail every other time do not undo the back-off", async () => {
