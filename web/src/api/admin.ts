@@ -41,6 +41,7 @@ import type {
   HostWebTransport,
   HostWebTransportWrite,
   DiagnosticBundle,
+  TraceEvent,
   SecretResponse,
   SecretsResponse,
   SettingsResponse,
@@ -1063,6 +1064,15 @@ export function releaseHomeClaim(
 
 export function getDiagnosticBundle(token: string, sessionId: string): Promise<DiagnosticBundle> {
   return apiFetch<DiagnosticBundle>(`/admin/sessions/${sessionId}/diagnostic-bundle`, { token });
+}
+
+/** The session's events of one type, over the server's default window (the last 5 minutes). */
+export async function getTraceEvents(token: string, sessionId: string, type: string): Promise<TraceEvent[]> {
+  const { events } = await apiFetch<{ events: TraceEvent[] }>(
+    `/admin/sessions/${sessionId}/trace/events?types=${encodeURIComponent(type)}`,
+    { token },
+  );
+  return events;
 }
 
 // ── Cover artwork (UI-P7) ─────────────────────────────────────────────────────

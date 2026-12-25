@@ -90,8 +90,8 @@ pub(crate) use webrtc::read_video_stats;
 pub(crate) use webrtc::restart_ice;
 pub(crate) use webrtc::{
     accepts_video, answer_from, apply_remote_description, build_answerer_pipeline,
-    committed_refuses_video, configured_rtcp_interval, dtls_started, has_offered, ice_ufrag,
-    names_a_peer, promise_still_in_flight, read_video_stats_checked,
+    committed_refuses_video, configured_rtcp_interval, dtls_started, has_offered, holds_inbound,
+    ice_ufrag, names_a_peer, promise_still_in_flight, read_video_stats_checked,
     remote_description_failure_reason, AnswerFrom, OfferNumbering, OnConfirmed,
     RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx, SrdOkTx, VideoStatsRead,
 };

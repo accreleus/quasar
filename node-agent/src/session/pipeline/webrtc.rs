@@ -1453,7 +1453,7 @@ pub(crate) fn dtls_started(webrtc: &gst::Element) -> bool {
 /// place the verdict shows: no property, signal or bus message, and DTLS reads
 /// `connected` either way. One receive bin per `webrtcbin` (`max-bundle`). `None` when
 /// it is not there to ask, which must read as no verdict.
-fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
+pub(crate) fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
     let receive = webrtc
         .downcast_ref::<gst::Bin>()?
         .children()

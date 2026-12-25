@@ -1669,6 +1669,10 @@ const REPLACEMENT_WINDOW: Duration = Duration::from_secs(60);
 /// for libpulse's 30 s reply timeout (90 s with the mic's `pulsesink`).
 const AUDIO_REPLACE_BOUND: Duration = Duration::from_secs(2);
 
+/// How often a failed fingerprint check is reported again (#641). Trace reads cover the last
+/// 5 minutes by default, so a single event would drop out of sight while it still holds.
+const FINGERPRINT_REPORT_EVERY: Duration = Duration::from_secs(60);
+
 /// How many displaced peers each PC remembers. The relay leaks at most one frame per
 /// displaced socket, so a short chain of takeovers is all there is to recognise.
 const DISPLACED_REMEMBERED: usize = 4;
@@ -1970,7 +1974,17 @@ pub(crate) struct SessionTransports {
     video_stats_cache: VideoStatsCache,
     audio_id: Option<u64>,
     pub(crate) audio_webrtc: Option<gst::Element>,
+    /// The audio transport [`Self::take_from_webrtc`] muted. An id, so its replacement is
+    /// not muted.
+    muted_audio: Option<u64>,
     pub(crate) audio_pipeline: AudioPipelineGuard,
+    /// Per PC: the transport this session's viewer answered. An adoption clears it, and may
+    /// leave the previous viewer's transport in place until the new viewer answers.
+    answered: [Option<u64>; 2],
+    /// Per PC: the transport the last tick read as failing the fingerprint check.
+    fingerprint_failing: [Option<u64>; 2],
+    /// Per PC: the transport last reported by [`Self::fingerprint_reports`], and when.
+    fingerprint_reported: [Option<(u64, Instant)>; 2],
     /// Per PC (video, audio): replaced, and that offer not answered yet.
     unanswered: [bool; 2],
     /// Per PC: the ICE ufrags of the peers whose transport was retired, newest last.
@@ -2081,6 +2095,10 @@ impl SessionTransports {
             video_stats_cache: VideoStatsCache::default(),
             audio_id,
             audio_webrtc,
+            muted_audio: None,
+            answered: [None; 2],
+            fingerprint_failing: [None; 2],
+            fingerprint_reported: [None; 2],
             // #408: owned by a Drop-to-NULL guard from the moment the pipeline exists.
             audio_pipeline: AudioPipelineGuard::new(audio_pipeline),
             unanswered: [false; 2],
@@ -2286,6 +2304,53 @@ impl SessionTransports {
         }
     }
 
+    /// Is the session sending media to `pc`'s transport: its peer is connected, and no
+    /// WebTransport client took the session from it?
+    fn sending_to(&self, pc: PcId) -> bool {
+        let routed = match pc {
+            PcId::Video => self.video.sending(),
+            PcId::Audio => self.audio_id != self.muted_audio,
+        };
+        routed && self.webrtc(pc).is_some_and(established)
+    }
+
+    /// The `webrtc.remote_description_failed` payloads due at `now`: one per PC whose peer
+    /// failed the DTLS fingerprint check (#641), and again every
+    /// [`FINGERPRINT_REPORT_EVERY`], only while the session sends that peer media. They
+    /// leave the host, so they must never carry a fingerprint, ICE credential or address.
+    pub(crate) fn fingerprint_reports(&mut self, now: Instant) -> Vec<serde_json::Value> {
+        let mut due = Vec::new();
+        for (pc, id) in [
+            (PcId::Video, Some(self.video.id)),
+            (PcId::Audio, self.audio_id),
+        ] {
+            let i = pc as usize;
+            let Some(id) = id else { continue };
+            // A report goes only to the session whose viewer answered this transport.
+            let failing = self.answered[i] == Some(id)
+                && self.sending_to(pc)
+                && self.webrtc(pc).and_then(pipeline::holds_inbound) == Some(true);
+            // Two ticks in a row: an ICE change already queued can publish `connected` just
+            // before webrtcbin makes the check and lets an honest peer's media in.
+            let before = std::mem::replace(&mut self.fingerprint_failing[i], failing.then_some(id));
+            let recent = self.fingerprint_reported[i].is_some_and(|(of, at)| {
+                of == id && now.duration_since(at) < FINGERPRINT_REPORT_EVERY
+            });
+            if !failing || before != Some(id) || recent {
+                continue;
+            }
+            self.fingerprint_reported[i] = Some((id, now));
+            due.push(serde_json::json!({
+                "pc": pc.to_string(),
+                "reason": "the certificate the client used in DTLS could not be matched to \
+                           its answer's a=fingerprint, as the host reads it",
+                "kind": "fingerprint_mismatch",
+                "benign": false,
+            }));
+        }
+        due
+    }
+
     /// Video transport reading gathered outside the `Ownership` lock: ICE/PC state, whether
     /// video was kept, sending state, and a rate-limited (≤ 1 Hz) bounded `get-stats` read
     /// for peer RR evidence and selected candidate pair (#1781 S2 / Seat A F4).
@@ -2474,6 +2539,8 @@ impl SessionTransports {
     /// record nothing for the new session, and a failure-held deadline ends.
     pub(crate) fn adopted(&mut self) {
         self.ownership.lock().adopted();
+        self.answered = [None; 2];
+        self.fingerprint_reported = [None; 2];
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
@@ -2822,6 +2889,10 @@ impl SessionTransports {
             Ok(()) => {
                 if let Some(answer) = answer {
                     self.negotiation[i].applied(answer);
+                    self.answered[i] = match pc {
+                        PcId::Video => Some(self.video.id),
+                        PcId::Audio => self.audio_id,
+                    };
                 }
             }
             Err(e) => tracing::warn!(
@@ -2888,7 +2959,7 @@ impl SessionTransports {
     /// A WebTransport client took the session from the peer of the current video transport
     /// since the last call: that peer's media stops, and the client holding signaling is told
     /// `taken_over` (`transport-webtransport.md` §Takeover). True when it happened.
-    pub(crate) fn take_from_webrtc(&self, out_tx: &pipeline::OutTx) -> bool {
+    pub(crate) fn take_from_webrtc(&mut self, out_tx: &pipeline::OutTx) -> bool {
         let displaced = self
             .webtransport
             .as_ref()
@@ -2899,6 +2970,7 @@ impl SessionTransports {
             return false;
         }
         self.slot.mute(&self.video);
+        self.muted_audio = self.audio_id;
         // Its audio transport is replaced too when a new WebRTC peer answers, so the probes
         // go with it.
         for pad in self.audio_webrtc.iter().flat_map(|a| a.sink_pads()) {
@@ -4831,6 +4903,16 @@ pub fn run_blocking(
                 Some(&srd_fail_tx),
                 Some(&srd_ok_tx),
             );
+            for payload in transports.fingerprint_reports(Instant::now()) {
+                diagnostic_tx.try_emit(
+                    session_id.clone(),
+                    TraceEvent {
+                        ts_unix_ms: now_unix_ms(),
+                        event: "webrtc.remote_description_failed",
+                        payload,
+                    },
+                );
+            }
         }
 
         // `sdp.answer_applied`: what the peer agreed to, per applied answer. Parsing runs

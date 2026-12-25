@@ -2108,7 +2108,7 @@
         "benign"
       ],
       "clock": "host_wall",
-      "why": "A remote description webrtcbin REFUSED (#503). kind=rejected means that PeerConnection will never carry media and the session fails immediately after; kind=duplicate_answer is normal on the ICE-restart path and is recorded only."
+      "why": "A remote description webrtcbin REFUSED (#503). kind=rejected means that PeerConnection will never carry media and the session fails immediately after; kind=duplicate_answer is normal on the ICE-restart path and is recorded only. kind=fingerprint_mismatch (#641) is the one kind where the description APPLIED: the certificate the client then used in DTLS could not be matched to its answer's a=fingerprint, as the host reads it (a client that names the right certificate in a form the host does not read fails too), so it is sent media and nothing it sends is accepted (signaling.md, amendment 29). The session goes on; the event repeats every 60 s per pc while the session sends that peer media (it stops within about 30 s of the peer leaving, and at once when it is replaced or a WebTransport client takes the session), goes only to the session whose viewer answered that transport, and never carries a fingerprint."
     },
     {
       "type": "audio.degraded",
