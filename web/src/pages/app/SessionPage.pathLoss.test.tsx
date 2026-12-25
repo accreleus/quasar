@@ -309,7 +309,8 @@ describe("SessionPage — a frame the relay refused (#1879)", () => {
     const { ws } = await streaming();
     await act(async () => ws.end(1003, "unsupported SDP attribute"));
     await advance(60_000);
-    const banner = screen.getByText("Connection recovery stopped").closest(".banner");
+    const banner = screen.getByText("The server closed the connection").closest(".banner");
+    expect(screen.queryByText("Connection recovery stopped")).toBeNull();
     expect(banner?.textContent).toContain("The server refused a message this browser sent. Another attempt would end the same way.");
     expect(banner?.textContent).toContain("(1003: unsupported SDP attribute)");
     fireEvent.click(screen.getByRole("button", { name: "Back to library" }));

@@ -2347,7 +2347,8 @@ td.cell-actions > * + * {
 
 @media (max-width: 1200px) {
   .cset {
-    grid-template-columns: 1fr;
+    /* minmax(0, …): an unbroken digest must not widen the track (override 18). */
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--s3);
   }
   .cset > div:last-child {

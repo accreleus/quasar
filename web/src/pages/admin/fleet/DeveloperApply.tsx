@@ -394,7 +394,7 @@ function DatabaseSection({
               never dumps, restores or upgrades it. If this build changes the database, take a
               backup with your own tools first: it is the only way back if this build fails.
             </div>
-            <label className="rowflex">
+            <label className="check">
               <input
                 type="checkbox"
                 checked={confirmed}
