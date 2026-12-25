@@ -45,6 +45,16 @@ type Handler struct {
 	iceServers []ice.Server
 	// requireAuth is kept so the event stream can re-run it on each heartbeat.
 	requireAuth func(http.Handler) http.Handler
+	// mediaGate wraps the launch and must never wrap another route (control-api.md
+	// §Media engine); nil is no gate.
+	mediaGate func(http.Handler) http.Handler
+}
+
+// WithMediaEngineGate sets the middleware run on the launch, inside the auth
+// middleware.
+func (h *Handler) WithMediaEngineGate(gate func(http.Handler) http.Handler) *Handler {
+	h.mediaGate = gate
+	return h
 }
 
 // capacityExhaustedRetryAfterSeconds is the Retry-After on a 503
@@ -97,7 +107,11 @@ func (h *Handler) recordActivity(ctx context.Context, actor, action, targetType,
 
 // Register wires the session routes onto mux. All require authentication.
 func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http.Handler, requireAdmin ...func(http.Handler) http.Handler) {
-	mux.Handle("POST /v1/sessions", requireAuth(http.HandlerFunc(h.handleLaunch)))
+	var launch http.Handler = http.HandlerFunc(h.handleLaunch)
+	if h.mediaGate != nil {
+		launch = h.mediaGate(launch)
+	}
+	mux.Handle("POST /v1/sessions", requireAuth(launch))
 	mux.Handle("GET /v1/sessions", requireAuth(http.HandlerFunc(h.handleList)))
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
 	h.requireAuth = requireAuth
