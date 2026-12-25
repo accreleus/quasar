@@ -794,7 +794,7 @@ func (s *store) deleteUser(ctx context.Context, id string, record func(tx pgx.Tx
 		WITH t AS (
 			SELECT id FROM user_homes WHERE user_id = $1::uuid ORDER BY id FOR UPDATE
 		), tombstoned AS (
-			UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), user_id = NULL
+			UPDATE user_homes SET gc_after = COALESCE(gc_after, now())
 			FROM t WHERE user_homes.id = t.id
 			RETURNING host_id
 		)

@@ -1706,7 +1706,7 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	// order: deleteHost).
 	if _, err := tx.Exec(ctx,
 		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 ORDER BY id FOR UPDATE)
-		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
+		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()) FROM t WHERE user_homes.id = t.id`, id); err != nil {
 		return "", fmt.Errorf("tombstone app homes: %w", err)
 	}
 
