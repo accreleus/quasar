@@ -2423,6 +2423,8 @@ func (h *Handler) consoleConnectorAbsentLocked(hostID string, poweredOff bool) b
 		a.timer = time.AfterFunc(grace-waited, func() { h.consoleGraceEnded(hostID) })
 		h.log.Info("console auto-stop: connector absent, waiting out the grace",
 			"host_id", hostID, "grace", grace.String(), "monitor_powered_off", poweredOff)
+	} else {
+		a.timer.Reset(grace)
 	}
 	return false
 }
