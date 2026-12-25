@@ -241,6 +241,24 @@ test("frame_every: what the scenario saves is a whole tick with a PNG data URL, 
   assert.equal(read(r.dir, "01-stream-hold/shots/tick-600.png"), "picture");
 });
 
+test("frame_every: pictures the page cannot hand back cost only the pictures, and the timeline says why", async () => {
+  const w = world();
+  const newPage = w.host.newPage;
+  w.host.newPage = async () => {
+    const p = await newPage();
+    const evaluate = p.evaluate;
+    p.evaluate = async (fn, arg) => {
+      if (fn === keptTicks) throw new Error("the canvas is tainted");
+      return fn === keepTicks ? true : evaluate(fn, arg);
+    };
+    return p;
+  };
+  const r = await run(w, PLAN({ frame_every: 600 }));
+  assert.equal(r.scenario().status, "pass", JSON.stringify(r.scenario()));
+  assert.ok(fs.existsSync(path.join(r.dir, "01-stream-hold/metrics.jsonl")));
+  assert.match(read(r.dir, "01-stream-hold/timeline.jsonl"), /"ev":"tick-pictures","saved":0,"reason":"the canvas is tainted"/);
+});
+
 test("frame_every: refused where the index or the picture could not be had, and by the scenarios that would ignore it", () => {
   const p = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 30, app: "x", frame_every: 600 };
   assert.equal(checkOwn(p), null);
@@ -256,9 +274,10 @@ test("frame_every: refused where the index or the picture could not be had, and 
 test("ui-journey: the journey runs signed in, its captures hide the user, and a failed assertion fails the scenario", async () => {
   const entry = { scenario: "ui-journey", params: { journey: "fake" } };
   const shots = [];
-  const go = async (journeyRun) => {
+  const go = async (journeyRun, afterLogin) => {
     JOURNEYS.fake = { name: "fake", run: journeyRun };
     const w = world();
+    w.afterLogin = afterLogin;
     const newPage = w.host.newPage;
     w.host.newPage = async () => {
       const p = await newPage();
@@ -270,16 +289,24 @@ test("ui-journey: the journey runs signed in, its captures hide the user, and a 
     };
     try { return await runReal(w, entry); } finally { delete JOURNEYS.fake; }
   };
-  const ok = await go(async (page, ctx) => { assert.equal(ctx.target, "remote"); await ctx.screenshot(page, "account-profile"); });
+  const ok = await go(async (page, ctx) => { assert.equal(ctx.target, "remote"); await ctx.screenshot(page, "account-profile"); },
+    (w) => w.ls.set("quasar.auth.user", JSON.stringify({ username: "pat-q" })));
   assert.deepEqual(ok.result.errors, []);
   assert.equal(ok.sc().status, "pass", JSON.stringify(ok.sc()));
   assert.ok(fs.existsSync(path.join(ok.dir, ok.id(), "shots/account-profile.png")));
   assert.equal(shots[0].fullPage, true);
-  assert.ok(shots[0].mask.includes(`text:${CREDS.email}`) && shots[0].mask.includes("css:input, textarea"), JSON.stringify(shots[0].mask));
+  const mask = shots[0].mask;
+  assert.ok(mask.includes(`text:${CREDS.email}`) && mask.includes("text:pat-q"), JSON.stringify(mask));
+  assert.ok(mask.some((m) => m.startsWith("css:") && m.includes(".u-ava,") && m.includes("select")), JSON.stringify(mask));
+  assert.match(shots[0].style, /\.app \{ height: auto.*\.main \{ overflow: visible/);
   const bad = await go(async () => { throw new Error("the username is empty"); });
   assert.equal(bad.sc().status, "fail");
   assert.equal(bad.by().journey_completed.pass, false);
   assert.match(bad.by().journey_completed.observed, /the username is empty/);
+  // No bearer in the page's storage: the sign-in is never read, and the error's words are not written.
+  const unread = await go(async () => { throw new Error("the page says pat-q"); }, (w) => w.ls.delete("quasar.auth.token"));
+  assert.match(unread.by().journey_completed.observed, /did not complete/);
+  assert.doesNotMatch(unread.by().journey_completed.observed, /pat-q/);
   assert.match(checkJourney({ ...entry.params, journey: "admin-apps", transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 90, app: "x" }), /journey must be one of user-account, user-login-library/);
 });
 
@@ -1423,8 +1450,9 @@ test("#1281: a WEB_DIST run keeps naming its served build by digest, whatever th
   const src = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-wd-"));
   fs.writeFileSync(path.join(src, "index.html"), "<html></html>");
   const webDist = loadWebDist(src);
-  webDist.served = 1; // the fake page routes nothing
-  const { dir, result } = await run(world({ webBuild: WEB }), PLAN({}), { webDist });
+  const w = world({ webBuild: WEB });
+  w.afterLogin = () => { webDist.served += 1; }; // the fake page routes nothing
+  const { dir, result } = await run(w, PLAN({}), { webDist });
   assert.deepEqual(result.errors, []);
   assert.deepEqual(JSON.parse(read(dir, "builds.json")).components.web, { source: "web-dist", sha256: webDist.sha256, files: 1 });
   fs.rmSync(src, { recursive: true, force: true });
@@ -1437,8 +1465,14 @@ test("WEB_DIST: the bundle says which web build was served (digest and count, no
   const none = await run(world(), PLAN({}), { webDist });
   assert.equal(none.result.bundle, null, "nothing was served, so no bundle names this build");
   assert.match(none.result.errors.join(), /no file of it was served/);
-  webDist.served = 1; // the fake page routes nothing
-  const { dir, result } = await run(world(), PLAN({}), { webDist });
+  const probed = world();
+  const probeClient = probed.host.probeClient;
+  probed.host.probeClient = async (p) => { webDist.served += 1; return probeClient(p); };
+  const probeOnly = await run(probed, PLAN({}), { webDist });
+  assert.match(probeOnly.result.errors.join(), /no file of it was served/, "the probe page's own load is not a scenario's");
+  const w = world();
+  w.afterLogin = () => { webDist.served += 1; }; // the fake page routes nothing
+  const { dir, result } = await run(w, PLAN({}), { webDist });
   assert.deepEqual(result.errors, []);
   const builds = JSON.parse(read(dir, "builds.json"));
   assert.deepEqual(builds.components.web, { source: "web-dist", sha256: webDist.sha256, files: 1 });

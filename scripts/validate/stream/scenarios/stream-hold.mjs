@@ -369,20 +369,25 @@ export default {
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
       await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
-      if (params.frame_every) {
-        const kept = await page.evaluate(keptTicks);
-        let saved = 0;
-        // The page is untrusted: a tick is a whole number and a picture a PNG data URL, or it is not written.
-        for (const [tick, url] of Array.isArray(kept) ? kept.slice(0, MAX_TICK_PICTURES) : []) {
-          if (!Number.isSafeInteger(tick) || tick < 0 || typeof url !== "string" || !url.startsWith(PNG_URL)) continue;
-          rec.picture(`tick-${tick}`, Buffer.from(url.slice(PNG_URL.length), "base64"));
-          saved += 1;
-        }
-        rec.step("tick-pictures", { saved });
-      }
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
       rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...dedupStatsRows(postedStats, sid)]);
+      // After the run's own evidence, on its own catch: a page that cannot hand its pictures back loses only them.
+      if (params.frame_every) {
+        let saved = 0;
+        try {
+          const kept = await page.evaluate(keptTicks);
+          // The page is untrusted: a tick is a whole number and a picture a PNG data URL, or it is not written.
+          for (const [tick, url] of Array.isArray(kept) ? kept.slice(0, MAX_TICK_PICTURES) : []) {
+            if (!Number.isSafeInteger(tick) || tick < 0 || typeof url !== "string" || !url.startsWith(PNG_URL)) continue;
+            rec.picture(`tick-${tick}`, Buffer.from(url.slice(PNG_URL.length), "base64"));
+            saved += 1;
+          }
+          rec.step("tick-pictures", { saved });
+        } catch (err) {
+          rec.step("tick-pictures", { saved, reason: rec.holding ? "the page's pictures could not be read" : errorReason(err) });
+        }
+      }
 
       const row = await api.session(sid);
       if (!row || row.id !== sid) throw new Error("the API no longer returns the session this run started");

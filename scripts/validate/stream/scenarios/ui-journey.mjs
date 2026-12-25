@@ -17,7 +17,11 @@ export function check(p) {
   return holdCheck(shared);
 }
 
-// Nothing scrubs a PNG, and these pages name their user: the name, the address and every field are painted over.
+// Nothing scrubs a PNG, and these pages name their user. By element, because a 1-2 character name or the initials match no
+// text (`.tz-map` and `.tz-pick + p` name the place); by text, for the name and address drawn anywhere else.
+const PRIVATE = ".u-ava, .u-nm, .up-name, .up-mail, .os-who, .os-dev-name, .tz-side, .tz-map, .tz-pick + p, .rg-ex, input, textarea, select";
+// The console shell scrolls `.main`, not the document, so a full-page capture would stop at the window.
+const WHOLE_PAGE = ".app { height: auto !important } .main { overflow: visible !important }";
 async function masks(page, creds) {
   const stored = await page.evaluate(() => {
     try {
@@ -28,7 +32,7 @@ async function masks(page, creds) {
     }
   });
   const words = [creds.email, String(creds.email).split("@")[0], ...(Array.isArray(stored) ? stored : [])];
-  return [...words.filter((w) => typeof w === "string" && w.length >= 3).map((w) => page.getByText(w)), page.locator("input, textarea")];
+  return [...words.filter((w) => typeof w === "string" && w.length >= 3).map((w) => page.getByText(w)), page.locator(PRIVATE)];
 }
 
 export default {
@@ -52,10 +56,11 @@ export default {
         baseUrl: ctx.baseUrl,
         target: "remote", // the journeys' relaxed assertions: this run seeded nothing
         metrics: {},
-        screenshot: async (p, label) => rec.shot(p, label, { fullPage: true, mask: await masks(p, ctx.creds) }),
+        screenshot: async (p, label) => rec.shot(p, label, { fullPage: true, style: WHOLE_PAGE, mask: await masks(p, ctx.creds) }),
       });
     } catch (err) {
-      failure = errorReason(err);
+      // While holding, an error's words may quote the page (its address, its text): the reason is a fixed one.
+      failure = rec.holding ? "the journey did not complete (the page's own words are not written before its sign-in is read)" : errorReason(err);
     }
     const none = (id, list) => crit(id, list.length === 0, list.length, "0 (each is listed in failed-requests.json)");
     const criteria = [

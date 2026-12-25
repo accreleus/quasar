@@ -92,8 +92,9 @@ and the scenario is judged on the remaining criteria).
 **UI journeys in a plan.** `{ "scenario": "ui-journey", "params": { "journey": "user-account" } }` runs one of the journeys
 in `scripts/validate/journeys/` on a page signed in as the run's test user, with a full-page capture in `shots/` that
 `e2e-compare` pairs. `journey` is `user-account` or `user-login-library` (the admin journeys need another identity). It is
-judged on `journey_completed`, `console_errors` and `network_failures`. The test user's name and address and every input
-field are painted over in the capture. It launches no session, so `e2e-post` skips it.
+judged on `journey_completed`, `console_errors` and `network_failures`. The user's name, initials and address, device
+names, the timezone and every input and select are painted over in the capture. It launches no session, so `e2e-post`
+skips it.
 
 **Frame pictures at the same app tick.** `frame_every: <n>` (no default) keeps the decoded `<video>` picture at each marker
 frame index that is a multiple of `n`, at most five, as `shots/tick-<index>.png`, so `e2e-compare` pairs two runs' pictures of
@@ -524,7 +525,8 @@ two bundles give the same bytes out, in any directory.
 - **Then the pictures**: `shots/<label>.png` paired by label, whether the bytes are identical, the
   two sizes, and the pixels that differ (their count, share and the box around them), compared decoded
   with no tolerance. Stream pictures differ between any two runs: read how much and where. A picture
-  this cannot read, or two of different size, says so instead of a number. A picture only one side
+  this cannot read, two of different size, or those past 500 million decoded pixels in one comparison
+  (`budget`) say so instead of a number. A picture only one side
   took is listed.
   A `ui-journey` entry's page captures and a `frame_every` entry's app ticks pair the same way.
 

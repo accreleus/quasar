@@ -335,11 +335,11 @@ test("the warm-up is cut on both sides or on neither: a side with no browser sam
   assert.equal(cmp.pairs[0].warmup.applied, false);
 });
 
-test("two scenarios of one bundle with the same identity pair in plan order; none is dropped", () => {
+test("two holds of one bench identity are both compared, each with its like; none is dropped", () => {
   const { a, b } = pair();
   const LONG = "03-stream-hold-long";
   for (const dir of [a, b]) {
-    // Both sides' second hold is A's first one with a longer hold: `hold_s` is not in the identity.
+    // Both sides' second hold is A's first one held longer: the same bench identity, its own pairing key (`hold_s` is in it).
     fs.cpSync(path.join(a, "01-stream-hold"), path.join(dir, LONG), { recursive: true });
     edit(dir, `${LONG}/scenario.json`, (sc) => ({ ...sc, id: LONG, params: { ...sc.params, hold_s: 600 } }));
     edit(dir, "manifest.json", (m) => ({ ...m, scenarios: [...m.scenarios, LONG] }));
@@ -583,6 +583,15 @@ test("the pixel difference: what cannot be compared says why and gives no number
   assert.equal(decodePng(huge), null);
 });
 
+test("the pixel budget is one for the whole comparison: past it a picture says `budget` and gives no number", () => {
+  const { a, b } = pair();
+  // end.png is 1x1 and differs, so it and its copy cost 2 pixels each.
+  for (const dir of [a, b]) fs.copyFileSync(path.join(dir, "01-stream-hold/shots/end.png"), path.join(dir, "01-stream-hold/shots/end2.png"));
+  const pictures = compare(a, b, { pixelBudget: 2 }).pairs.find((p) => p.dir_a === "01-stream-hold").pictures.pairs;
+  const got = pictures.filter((p) => p.label.startsWith("end")).map((p) => [p.label, p.pixels_changed, p.pixels_why]);
+  assert.deepEqual(got, [["end.png", 1, undefined], ["end2.png", null, "budget"]]);
+});
+
 test("report.html holds the paired pictures and the numbers, and no bundle text is markup", () => {
   const { a, b, out } = pair();
   const PAYLOAD = '<script>alert(1)</script>{{FOOTER}}$&';
@@ -657,15 +666,15 @@ test("within one identity equal params pair first, then by position; a lone one 
     fs.cpSync(path.join(a, "01-stream-hold"), path.join(dir, L), { recursive: true });
     edit(dir, `${L}/scenario.json`, (sc) => ({ ...sc, id: L, params: { ...sc.params, hold_s: 600 } }));
   }
-  // The identity leaves `hold_s` out, so all three share it; A has two of them plus one only it
-  // holds, B the same two in the other order plus one whose directory name is not A's.
+  // The pairing key is the bench identity and `hold_s`: the long hold has its own, and the others share one. A has one more of
+  // those, B one whose directory name is not A's.
   fs.cpSync(path.join(a, "01-stream-hold"), path.join(a, X), { recursive: true });
   edit(a, `${X}/scenario.json`, (sc) => ({ ...sc, id: X }));
   fs.cpSync(path.join(b, "01-stream-hold"), path.join(b, Y), { recursive: true });
   edit(b, `${Y}/scenario.json`, (sc) => ({ ...sc, id: Y }));
   edit(a, "manifest.json", (m) => ({ ...m, scenarios: ["01-stream-hold", "02-input-kbm", L, X] }));
   edit(b, "manifest.json", (m) => ({ ...m, scenarios: [L, "01-stream-hold", "03-transport-fallback", Y] }));
-  // A's second hold is the one that differs, so a pair by position would swap them.
+  // Only the long hold's criteria are replaced, on both sides.
   edit(a, `${L}/scenario.json`, (sc) => ({
     ...sc,
     criteria: [{ id: "second_hold_only", pass: true, observed: 1, expected: "1" }],

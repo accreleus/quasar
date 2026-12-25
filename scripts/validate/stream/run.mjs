@@ -343,6 +343,8 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     } finally {
       await host.closePage(probePage).catch((e) => { throw new Error(`the probe page would not close: ${e?.message ?? e}`); });
     }
+    // Only a scenario's page counts: the probe loads the index too, whatever the scenarios go on to do.
+    if (webDist) webDist.served = 0;
     bundle.json("client.json", client);
 
     const counts = { pass: 0, fail: 0, error: 0, skipped: 0 };

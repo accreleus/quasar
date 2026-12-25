@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { manifestEstimators, manifestKeys, validateBundle } from "./bundle.mjs";
 import { SHAPES } from "./collect.mjs";
 import { renderHtml } from "./comparehtml.mjs";
-import { pixelDiff } from "./pixels.mjs";
+import { MAX_TOTAL_PIXELS, pixelDiff } from "./pixels.mjs";
 import { NAME_SHAPE, benchIdentity } from "./post.mjs";
 import { THRESHOLDS_FILE, bundleText, loadThresholds, median, readJsonl, warmupStartMs } from "./review.mjs";
 
@@ -317,7 +317,7 @@ function metricsOf(rowsA, rowsB, warmup) {
 /**
  * `shots/<label>.png` paired by label: whether the bytes are identical, the two sizes and the pixels that differ.
  */
-function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
+function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB, budget) {
   const list = (dir) => {
     let entries = [];
     try {
@@ -341,7 +341,7 @@ function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
     .map((label) => {
       const a = fs.readFileSync(path.join(baseA, "shots", label));
       const b = fs.readFileSync(path.join(baseB, "shots", label));
-      return { label, identical: a.equals(b), bytes_a: a.length, bytes_b: b.length, ...pixelDiff(a, b) };
+      return { label, identical: a.equals(b), bytes_a: a.length, bytes_b: b.length, ...pixelDiff(a, b, budget) };
     });
   return { pairs, only_a: labelsA.filter((l) => !inB.has(l)), only_b: labelsB.filter((l) => !inA.has(l)) };
 }
@@ -351,7 +351,7 @@ function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
  * (they reach the page only through `bundleText`, and the JSON only through `jsonOf`). Throws an
  * Error with `problems` set when a bundle is not valid. Writes nothing.
  */
-export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
+export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE, pixelBudget = MAX_TOTAL_PIXELS } = {}) {
   for (const [side, dir] of [["A", aDir], ["B", bDir]]) {
     const problems = validateBundle(dir);
     if (problems.length) {
@@ -362,6 +362,7 @@ export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
     }
   }
   const leftOut = { n: 0 };
+  const budget = { left: pixelBudget };
   const a = doc(aDir);
   const b = doc(bDir);
   const runs = runDiff(a, b);
@@ -433,7 +434,7 @@ export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
       criteria: criteria.criteria,
       criteria_changed: criteria.changed,
       metrics,
-      pictures: picturesOf(aDir, sa.dir, bDir, sb.dir),
+      pictures: picturesOf(aDir, sa.dir, bDir, sb.dir, budget),
     });
   }
 

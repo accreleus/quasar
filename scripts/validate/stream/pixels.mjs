@@ -5,9 +5,10 @@ import zlib from "node:zlib";
 
 const SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export const MAX_PIXELS = 40_000_000; // above an 8K frame
+export const MAX_TOTAL_PIXELS = 500_000_000; // decoded in one comparison, both sides: sixty 1440p pairs
 
-/** `{ width, height, bpp, px }` with the rows unfiltered, or null. The chunk CRCs are not checked. */
-export function decodePng(buf) {
+/** `{ width, height, bpp, px }` with the rows unfiltered, or null. The chunk CRCs are not checked. `budget.left` is charged before inflating. */
+export function decodePng(buf, budget) {
   if (!buf.subarray(0, 8).equals(SIGNATURE)) return null;
   let width = 0;
   let height = 0;
@@ -27,6 +28,7 @@ export function decodePng(buf) {
     at += 12 + length;
   }
   if (!bpp || !width || !height || width * height > MAX_PIXELS) return null;
+  if (budget && (budget.left -= width * height) < 0) return null;
   const stride = width * bpp;
   let raw;
   try {
@@ -65,13 +67,13 @@ export function decodePng(buf) {
  * The pixels that differ between two PNG files, compared as RGBA with no tolerance: how many, their share, and the box
  * `[left, top, right, bottom]` (inclusive) around them. `pixels_changed` is null with `pixels_why` when they cannot be compared.
  */
-export function pixelDiff(fileA, fileB) {
+export function pixelDiff(fileA, fileB, budget = { left: MAX_TOTAL_PIXELS }) {
   const none = { pixels_changed: 0, pixels_changed_pct: 0, pixels_box: null };
   if (fileA.equals(fileB)) return none;
   const unjudged = (why) => ({ pixels_changed: null, pixels_changed_pct: null, pixels_box: null, pixels_why: why });
-  const a = decodePng(fileA);
-  const b = decodePng(fileB);
-  if (!a || !b) return unjudged("unreadable");
+  const a = decodePng(fileA, budget);
+  const b = decodePng(fileB, budget);
+  if (!a || !b) return unjudged(budget.left < 0 ? "budget" : "unreadable");
   if (a.width !== b.width || a.height !== b.height) return unjudged("sizes_differ");
   const channel = (img, i, c) => (c < img.bpp ? img.px[i * img.bpp + c] : 255);
   let changed = 0;
