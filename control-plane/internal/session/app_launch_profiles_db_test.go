@@ -422,7 +422,7 @@ func TestAllowListCascadesOnLaunchProfileDelete(t *testing.T) {
 	s := seed(t, pool, 4)
 	allowLaunchProfiles(t, pool, s.appID, "720p60", "1080p60")
 
-	if err := store.DeleteLaunchProfile(ctx, "720p60"); err != nil {
+	if err := store.DeleteLaunchProfile(ctx, "", "720p60", nil); err != nil {
 		t.Fatalf("delete launch profile: %v", err)
 	}
 
@@ -437,7 +437,7 @@ func TestAllowListCascadesOnLaunchProfileDelete(t *testing.T) {
 	// Deleting the last one empties the list, which means unrestricted again.
 	// That widening is the documented cost of the cascade (migration 0037), and
 	// it is asserted here so it stays a decision rather than a surprise.
-	if err := store.DeleteLaunchProfile(ctx, "1080p60"); err != nil {
+	if err := store.DeleteLaunchProfile(ctx, "", "1080p60", nil); err != nil {
 		t.Fatalf("delete second launch profile: %v", err)
 	}
 	app, err := store.GetLaunchApp(ctx, s.appID)

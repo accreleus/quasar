@@ -128,7 +128,7 @@ func TestRedeemExpiredRevokedUnknownAllInvalid(t *testing.T) {
 	}
 
 	inv, revCode, _ := s.Mint(ctx, MintParams{CreatedBy: admin})
-	if err := s.Revoke(ctx, inv.ID); err != nil {
+	if err := s.Revoke(ctx, "", inv.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	if _, err := Redeem(ctx, pool, revCode); err != ErrInvalidInvite {
@@ -205,11 +205,11 @@ func TestRevokeIdempotent(t *testing.T) {
 	s := NewStore(pool)
 	ctx := context.Background()
 	inv, _, _ := s.Mint(ctx, MintParams{CreatedBy: admin})
-	if err := s.Revoke(ctx, inv.ID); err != nil {
+	if err := s.Revoke(ctx, "", inv.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	// A second revoke is a no-op, not an error.
-	if err := s.Revoke(ctx, inv.ID); err != nil {
+	if err := s.Revoke(ctx, "", inv.ID); err != nil {
 		t.Fatalf("second revoke: %v", err)
 	}
 }

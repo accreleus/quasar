@@ -170,7 +170,7 @@ func TestListHomes_FilterPendingGC(t *testing.T) {
 	insertHome(t, pool, u, app2, host)
 
 	// Tombstone h1.
-	_, err := mgr.TombstoneHome(ctx, h1)
+	_, err := mgr.TombstoneHome(ctx, "", h1)
 	must(t, err)
 
 	pendingTrue := true
@@ -198,7 +198,7 @@ func TestTombstoneHome_Happy(t *testing.T) {
 	host := seedHost(t, pool)
 	id := insertHome(t, pool, u, app, host)
 
-	ref, err := mgr.TombstoneHome(ctx, id)
+	ref, err := mgr.TombstoneHome(ctx, "", id)
 	must(t, err)
 	// The returned (user, app) pair is what the admin audit row records — the
 	// home's uuid alone does not say whose data is now scheduled for deletion.
@@ -216,7 +216,7 @@ func TestTombstoneHome_Happy(t *testing.T) {
 func TestTombstoneHome_NotFound(t *testing.T) {
 	pool := testDB(t)
 	mgr := NewLocal(pool, t.TempDir())
-	_, err := mgr.TombstoneHome(context.Background(), "00000000-0000-0000-0000-000000000000")
+	_, err := mgr.TombstoneHome(context.Background(), "", "00000000-0000-0000-0000-000000000000")
 	if err == nil {
 		t.Fatal("want ErrHomeNotFound, got nil")
 	}
@@ -240,7 +240,7 @@ func TestTombstoneHome_LiveSession(t *testing.T) {
 	id := insertHome(t, pool, u, app, host)
 	insertRunningSession(t, pool, u, app, host)
 
-	_, err := mgr.TombstoneHome(ctx, id)
+	_, err := mgr.TombstoneHome(ctx, "", id)
 	if err == nil {
 		t.Fatal("want ErrHomeInUse, got nil")
 	}
@@ -284,7 +284,7 @@ func TestListUserStorage_ExcludesTombstoned(t *testing.T) {
 
 	insertHome(t, pool, u, app1, host)
 	h2 := insertHome(t, pool, u, app2, host)
-	_, err := mgr.TombstoneHome(ctx, h2)
+	_, err := mgr.TombstoneHome(ctx, "", h2)
 	must(t, err)
 
 	items, err := mgr.ListUserStorage(ctx, u)

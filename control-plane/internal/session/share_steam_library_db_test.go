@@ -163,7 +163,7 @@ func TestSharingDesktopMountsTheSteamLibraryAndLocksTheSteamFamily(t *testing.T)
 	// The tombstone guard protects the library while the desktop mounts it.
 	var steamHome string
 	must(t, f.pool.QueryRow(context.Background(), `SELECT id::text FROM user_homes WHERE app_id=$1::uuid`, f.steam).Scan(&steamHome))
-	if _, err := storage.NewLocal(f.pool, testHomeRoot).TombstoneHome(context.Background(), steamHome); !errors.Is(err, storage.ErrHomeInUse) {
+	if _, err := storage.NewLocal(f.pool, testHomeRoot).TombstoneHome(context.Background(), "", steamHome); !errors.Is(err, storage.ErrHomeInUse) {
 		t.Fatalf("tombstone of the shared Steam home = %v, want home in use", err)
 	}
 
@@ -1199,7 +1199,7 @@ func (f *warmFixture) steamHomeID(t *testing.T) string {
 func TestTombstoneRefusesASharedHomeWithoutAHold(t *testing.T) {
 	f := newWarmFixture(t, 8)
 	f.insertSharingSession(t, seedDesktop(t, f, true))
-	_, err := storage.NewLocal(f.pool, testHomeRoot).TombstoneHome(context.Background(), f.steamHomeID(t))
+	_, err := storage.NewLocal(f.pool, testHomeRoot).TombstoneHome(context.Background(), "", f.steamHomeID(t))
 	if !errors.Is(err, storage.ErrHomeInUse) {
 		t.Fatalf("tombstone of a shared Steam home = %v, want home in use", err)
 	}

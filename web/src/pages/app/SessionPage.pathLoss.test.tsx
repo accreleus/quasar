@@ -57,10 +57,11 @@ const session = (over: Record<string, unknown> = {}) => ({
 });
 const advance = (ms = 0) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 
-/** Streaming on the launch connections, with the loader gone; or, with no `offer`, waiting. */
-async function streaming(offer = true) {
-  const state = { signalingUrl: "wss://cp.test/v1/signal", signalingToken: "tok", appName: "Portal 2", appId: "a1", tier: "1920×1080@60" };
-  const view = render(
+const LAUNCH = { signalingUrl: "wss://cp.test/v1/signal", signalingToken: "tok", appName: "Portal 2", appId: "a1", tier: "1920×1080@60" };
+
+/** With no `state`, a page that was reloaded: it mints its own first token. */
+const mount = (state?: typeof LAUNCH) =>
+  render(
     <MemoryRouter initialEntries={[{ pathname: "/app/session/s1", state }]}>
       <ThemeProvider>
         <ToastProvider>
@@ -73,6 +74,10 @@ async function streaming(offer = true) {
       </ThemeProvider>
     </MemoryRouter>,
   );
+
+/** Streaming on the launch connections, with the loader gone; or, with no `offer`, waiting. */
+async function streaming(offer = true) {
+  const view = mount(LAUNCH);
   await advance(1_000);
   const ws = Ws.all[0];
   if (offer) await connect(ws, advance);
@@ -142,6 +147,42 @@ describe("SessionPage — a session that ended after the reveal without a reason
     await advance(1_000);
     leavable();
   });
+
+  it.each(["stopped", "failed"])("so does a %s read while the rebuild's mints fail, and the mints stop", async (state) => {
+    const { ws } = await streaming();
+    mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(1_500);
+    getSession.mockImplementation(async () => ({ session: session({ state }) }));
+    await advance(6_000);
+    leavable();
+    const mints = mintSignalingToken.mock.calls.length;
+    await advance(120_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+    leavable();
+  });
+});
+
+describe("SessionPage — a rebuild whose new track never shows a frame (#1861)", () => {
+  it("holds the old picture, and the recovery limit still ends in a verdict over it", async () => {
+    const { ws } = await streaming();
+    const video = document.querySelector<HTMLVideoElement>("video.session-video")!;
+    const held = document.querySelector<HTMLCanvasElement>("canvas.session-held-picture")!;
+    expect(held.hidden).toBe(true);
+    video.play = async () => {};
+    Object.defineProperties(video, { readyState: { value: 4 }, videoWidth: { value: 1920 }, videoHeight: { value: 1080 } });
+    held.getContext = (() => ({ drawImage() {} })) as never;
+
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(100);
+    const [replacement] = await connect(Ws.all.at(-1)!, advance);
+    await act(async () => replacement.ontrack!({ track: { kind: "video" }, streams: [{}] }));
+    expect(held.hidden).toBe(false);
+
+    await advance(125_000);
+    expect(held.hidden).toBe(false);
+    expect(screen.getAllByText("Back to library").length).toBeGreaterThan(0);
+  });
 });
 
 describe("SessionPage — while a rebuild fails to attach", () => {
@@ -186,18 +227,45 @@ describe("SessionPage — a launch that has had no offer", () => {
     expect(mintSignalingToken.mock.calls.length).toBeGreaterThan(mints);
   });
 
-  it("ends as soon as the session read says it failed", async () => {
+  it.each([
+    ["failed", "The game image could not be started."],
+    ["stopped", "The session ended before it started"],
+  ])("ends as soon as the session read says %s, with no word from the mint", async (state, shown) => {
     await launching();
     await advance(150_000);
     getSession.mockImplementation(async () => ({
-      session: session({ state: "failed", error_message: "The game image could not be started." }),
+      session: session({ state, state_detail: null, error_message: state === "failed" ? shown : null }),
     }));
-    mintSignalingToken.mockRejectedValue(new ApiError(409, "session_not_reconnectable", "session is not reconnectable"));
-    await advance(6_000);
-    expect(screen.getAllByText(/The game image could not be started/).length).toBeGreaterThan(0);
-    await advance(16_000);
+    await advance(2_000);
     const mints = mintSignalingToken.mock.calls.length;
     await advance(60_000);
     expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+    expect(screen.getAllByText(shown, { exact: false }).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Could not reach the stream")).toBeNull();
+  });
+
+  it.each(["assigned", "running", "stopping"])("a %s read stops nothing", async (state) => {
+    await launching();
+    getSession.mockImplementation(async () => ({ session: session({ state, state_detail: null }) }));
+    await advance(2_000);
+    const mints = mintSignalingToken.mock.calls.length;
+    await advance(35_000);
+    expect(mintSignalingToken.mock.calls.length).toBeGreaterThan(mints);
+  });
+
+  it("a reload whose own first mint answers after the read said stopped attaches nothing", async () => {
+    let grant!: (v: unknown) => void;
+    mintSignalingToken.mockReturnValueOnce(new Promise((r) => (grant = r)));
+    mount();
+    await advance(500);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(1);
+    getSession.mockImplementation(async () => ({ session: session({ state: "stopped", state_detail: null }) }));
+    await advance(6_000);
+    await act(async () => grant({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } }));
+    // At once, not at the next 5 s read.
+    expect(Ws.all.map((s) => s.readyState)).toEqual([Ws.CLOSED]);
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(1);
   });
 });

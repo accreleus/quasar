@@ -1,3 +1,28 @@
+// Package audit is the append-only admin activity log (admin_activity).
+//
+// Which call to use depends on the change being recorded:
+//
+//   - Access (a role, a disabled account, an entitlement), credentials (invite,
+//     enrollment token, device sign-in or pairing, stored secret) and deletes
+//     (including an accepted order to delete later) use RecordTx, in the
+//     transaction that makes the change, inside the store function that owns it.
+//     A failed audit insert fails the change: the row is often the only trace of
+//     who did it, or of what was there. Clearing the admin home layout is a delete;
+//     setting it is recorded the same way, because one function does both.
+//   - Everything else (settings, starts, retries, reports) uses TryRecord after the
+//     change: the state it describes can still be read back.
+//   - An effect outside the database (an agent command, a file) never runs inside
+//     the transaction. One that starts from a commit is ordered by that commit's row,
+//     and what it achieved is a second row (RecordOutcome) naming the first one's id.
+//     One that has already happened when the control plane hears of it is recorded at
+//     once, its loss logged in full: platform.remove.host, storage.gc.confirm.
+//     image.cleanup.removed uses RecordTx instead: a lost row withholds the ack, and the
+//     host reports it again.
+//   - The order behind every storage.gc.confirm has its own row (the home's, user's,
+//     app's or host's delete), with one exception: the sweep of expired development
+//     accounts (auth.ReapEphemeral) records nothing, since nobody ordered it.
+//
+// Rows are only ever inserted: no statement updates or deletes one.
 package audit
 
 import (
@@ -47,10 +72,10 @@ type Recorder interface {
 	Record(ctx context.Context, actorUserID, action, targetType, targetID string, details map[string]any) error
 }
 
-// TryRecord records one row through rec and SWALLOWS a failure, logging it: an
-// audit write must never fail the operation it describes. A nil rec is a no-op,
-// which is what makes the auditor optional at construction. Named for that
-// swallow — a caller that needs the error calls Record directly.
+// TryRecord records one row through rec and SWALLOWS a failure, logging it. Not for
+// an access, credential or delete write (package doc). A nil rec is a no-op, which
+// is what makes the auditor optional at construction. Named for that swallow — a
+// caller that needs the error calls Record directly.
 func TryRecord(ctx context.Context, rec Recorder, actor, action, targetType, targetID string, details map[string]any) {
 	if rec == nil {
 		return
@@ -115,26 +140,50 @@ func (s *Store) Record(ctx context.Context, actorUserID, action, targetType, tar
 		return err
 	}
 	if _, err := s.pool.Exec(ctx, insertActivitySQL,
-		actorUserID, action, targetType, targetID, b); err != nil {
+		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b); err != nil {
 		return fmt.Errorf("insert audit event: %w", err)
 	}
 	return nil
 }
 
 // RecordTx is Record inside a caller-owned transaction: a rolled-back change
-// leaves no row, and a committed one always has one. Used where the audit row
-// must land atomically with the change it describes (readinessgate).
+// leaves no row, and a committed one always has one. The package doc says which
+// writes must use it.
 func RecordTx(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType, targetID string, details map[string]any) error {
+	_, err := RecordTxID(ctx, tx, actorUserID, action, targetType, targetID, details)
+	return err
+}
+
+// RecordTxID is RecordTx for a change whose outcome is known only later: it
+// returns the row's id, for the outcome's row to name as activity_id.
+func RecordTxID(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType, targetID string, details map[string]any) (int64, error) {
 	b, err := boundedDetails(details)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := tx.Exec(ctx, insertActivitySQL,
-		actorUserID, action, targetType, targetID, b); err != nil {
-		return fmt.Errorf("insert audit event: %w", err)
+	var id int64
+	if err := tx.QueryRow(ctx, insertActivitySQL+` RETURNING id`,
+		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b).Scan(&id); err != nil {
+		slog.Warn("admin activity refused; its change is rolled back", "action", action, "target_id", targetID, "err", err)
+		return 0, fmt.Errorf("insert audit event: %w", err)
 	}
-	return nil
+	return id, nil
 }
+
+// RecordOutcome records what a committed change, or a host, has already done.
+// Nothing can take that back, so a client hanging up does not cost the row and a
+// lost row leaves its facts in the log.
+func RecordOutcome(ctx context.Context, pool *pgxpool.Pool, actorUserID, action, targetType, targetID string, details map[string]any) {
+	if err := NewStore(pool).Record(context.WithoutCancel(ctx), actorUserID, action, targetType, targetID, details); err != nil {
+		slog.Error("admin activity lost; what it records has happened", "action", action, "actor_user_id", actorUserID,
+			"target_type", targetType, "target_id", targetID, "details", details, "err", err)
+	}
+}
+
+// maxTargetIDLen mirrors migration 0028's CHECK (length(target_id) <= 200). A
+// profile id has no bound of its own, and an over-long one must not make its row
+// impossible to delete.
+const maxTargetIDLen = 200
 
 const insertActivitySQL = `
 	INSERT INTO admin_activity (actor_user_id, action, target_type, target_id, details)
