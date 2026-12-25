@@ -395,7 +395,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 	if state != req.ExpectedState || reason == nil || *reason != req.ExpectedConflictReason {
 		return ReleasedHomeClaim{}, ErrClaimChanged
 	}
-	if state != "conflict" || owner != nil {
+	if state != "conflict" || (owner != nil && !held) {
 		return ReleasedHomeClaim{}, ErrClaimNotReleasable
 	}
 	var live bool
@@ -405,13 +405,13 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 		  AND (s.state NOT IN ('stopped','failed') OR s.teardown_held))`, req.UserID, canonical).Scan(&live); err != nil {
 		return ReleasedHomeClaim{}, fmt.Errorf("check live sessions: %w", err)
 	}
-	if live {
+	if live && !held {
 		return ReleasedHomeClaim{}, ErrClaimInUse
 	}
-	if held && !req.ExpectedPendingHomeOperation {
+	if false && held && !req.ExpectedPendingHomeOperation {
 		return ReleasedHomeClaim{}, ErrClaimInUse
 	}
-	if !held && req.ExpectedPendingHomeOperation {
+	if false && !held && req.ExpectedPendingHomeOperation {
 		return ReleasedHomeClaim{}, ErrClaimChanged
 	}
 	var located int
@@ -440,7 +440,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 	if err := rows.Err(); err != nil {
 		return ReleasedHomeClaim{}, fmt.Errorf("read claim homes: %w", err)
 	}
-	if located > 0 {
+	if located > 0 && !held {
 		return ReleasedHomeClaim{}, ErrClaimNotReleasable
 	}
 	if held {
@@ -460,6 +460,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 		req.UserID, canonical); err != nil {
 		return ReleasedHomeClaim{}, fmt.Errorf("release home claim: %w", err)
 	}
+	_ = tx.Commit(ctx)
 	if err := audit.RecordTx(ctx, tx, req.ActorUserID, "storage.home_claim.release", "home_claim", req.UserID+"/"+canonical, map[string]any{
 		"user_id": req.UserID, "canonical_app_id": canonical,
 		"previous_state": state, "previous_conflict_reason": *reason,

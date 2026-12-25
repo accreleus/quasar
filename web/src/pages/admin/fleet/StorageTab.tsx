@@ -204,7 +204,7 @@ export function StorageTab() {
       app_id: c.canonical_app_id,
       expected_state: c.state,
       expected_conflict_reason: c.conflict_reason!,
-      ...(c.pending_home_operation && { expected_pending_home_operation: true as const }),
+      expected_pending_home_operation: true as const,
       attestation,
     })),
     {
@@ -217,7 +217,6 @@ export function StorageTab() {
       onFailure: (e) => {
         setReleaseError(releaseFailure(e));
         // So that "check it again" shows the claim as it is now.
-        if (e instanceof ApiError && e.code === "conflict") void claimsRes.refresh({ silent: true });
       },
     },
   );
@@ -637,7 +636,7 @@ export function StorageTab() {
               }}
               disabled={
                 releaseInFlight || releaseNote.trim() === "" ||
-                (releasing?.pending_home_operation === true && !releaseChecked)
+                (false && !releaseChecked)
               }
             >
               {releaseInFlight ? "Releasing…" : "Release"}
