@@ -13,13 +13,11 @@
  * console unnavigable on a phone.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { useLocation } from "react-router-dom";
 import { useAuth } from "../../auth/context";
-import { useNewSearch } from "../../settings/OverlayPreferencesContext";
 import { LazyCommandPalette } from "./LazyCommandPalette";
-import { paletteScope, paletteTriggerLabel } from "./paletteScope";
 import type { PaletteApp, PaletteHost, PaletteSession, PaletteUser } from "./paletteSearch";
 import { Rail } from "./Rail";
 import { placeOf, settingsShortLabel, settingsTriggerLabel } from "./settingsSearch/place";
@@ -60,18 +58,10 @@ export function ConsoleShell({
 }) {
   const { pathname } = useLocation();
   const { isAdmin } = useAuth();
-  const newSearch = useNewSearch();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [railOpen, setRailOpen] = useState(false);
 
-  // The trigger names what this area actually handed the palette, so /admin and
-  // /app/account promise different things from the same component.
-  // New design: the trigger also promises settings, worded for the place.
-  const area = newSearch ? placeOf(pathname, isAdmin).kind : null;
-  const searchLabel = useMemo(
-    () => (area ? settingsTriggerLabel(area) : paletteTriggerLabel(paletteScope({ isAdmin, ...palette }))),
-    [isAdmin, palette, area],
-  );
+  const area = placeOf(pathname, isAdmin).kind;
 
   // A followed link must not stay covered by the drawer it was tapped in.
   useEffect(() => {
@@ -91,8 +81,8 @@ export function ConsoleShell({
     <div className={railOpen ? "app app-rail-open" : "app"}>
       <Topbar
         onOpenPalette={() => setPaletteOpen(true)}
-        searchLabel={searchLabel}
-        searchShort={area ? settingsShortLabel(area) : undefined}
+        searchLabel={settingsTriggerLabel(area)}
+        searchShort={settingsShortLabel(area)}
         onToggleRail={() => setRailOpen((v) => !v)}
         railOpen={railOpen}
       />

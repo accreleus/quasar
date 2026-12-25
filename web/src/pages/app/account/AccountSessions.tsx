@@ -15,7 +15,6 @@ import type { TableColumn } from "../../../components/Table";
 import { useToast } from "../../../components/Toast";
 import { PartialData, useResource } from "../../../lib/resource/react";
 import { durationBetween } from "../../../lib/format/duration";
-import { useSectionHead } from "../../../components/shell/sectionHead";
 
 /** The states a session can be in while it is still worth ending. */
 const ACTIVE_STATES = new Set<Session["state"]>(["pending", "assigned", "starting", "running"]);
@@ -30,8 +29,6 @@ export function AccountSessions() {
   const navigate = useNavigate();
   const { addToast } = useToast();
   const [ending, setEnding] = useState<Set<string>>(new Set());
-
-  useSectionHead({ sub: "Sessions running under your account right now." });
 
   const res = useResource<MySessions>({
     label: "your sessions",

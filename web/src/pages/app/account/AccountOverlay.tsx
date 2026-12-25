@@ -14,7 +14,6 @@
 import { lazy, Suspense } from "react";
 import { SegmentedControl } from "../../../components/SegmentedControl";
 import { SelectField, Switch } from "../../../components/TextField";
-import { useSectionHead } from "../../../components/shell/sectionHead";
 import { useOverlayPreferences } from "../../../settings/OverlayPreferencesContext";
 import {
   STRIP_ITEMS,
@@ -60,9 +59,6 @@ const AUTO_HIDE_LABELS: Record<StripAutoHide, string> = {
 
 export function AccountOverlay() {
   const { prefs, loaded, save, error } = useOverlayPreferences();
-  useSectionHead({
-    sub: "The overlay shown over a running session. These settings follow your account to every device you sign in on.",
-  });
 
   return (
     <div className="card sec-card">

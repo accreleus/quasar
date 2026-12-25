@@ -22,29 +22,25 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { QuasarMark } from "../QuasarMark";
-import { IconSearch } from "../icons";
 import { LazyCommandPalette } from "./LazyCommandPalette";
 import { TabBar } from "./TabBar";
 import { UserMenu } from "./UserMenu";
 import { useLibraryCatalog } from "../../pages/app/libraryCatalog";
 import { buildUserNav, SEARCHABLE_ROUTES } from "../../pages/app/navItems";
 import { useLibrarySearch } from "../../pages/app/librarySearchContext";
-import { searchOnGamePage } from "../../pages/app/game/searchToPage";
 import { FuzzySearch } from "../../pages/app/search/FuzzySearch";
-import { useNewDesign } from "../../settings/OverlayPreferencesContext";
 
 export function HomeShell({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
   const { query, setQuery: setLibraryQuery } = useLibrarySearch();
   const navigate = useNavigate();
-  const newDesign = useNewDesign();
   const { apps } = useLibraryCatalog();
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   // Exact match, not `startsWith` — /app/session/:id has no shell; a future
   // /app/* child must opt in explicitly.
   // The game page shows the field too; typing there takes you to the library it filters.
-  const onGamePage = searchOnGamePage(pathname, newDesign);
+  const onGamePage = pathname.startsWith("/app/game/");
   const searchable = (SEARCHABLE_ROUTES as readonly string[]).includes(pathname) || onGamePage;
   const setQuery = onGamePage
     ? (q: string) => {
@@ -76,24 +72,13 @@ export function HomeShell({ children }: { children: ReactNode }) {
 
         <div className="spacer" />
 
-        {searchable && newDesign && (
+        {searchable && (
           <FuzzySearch
             query={query}
             setQuery={setQuery}
             apps={apps}
             onChoose={(app) => navigate(`/app/game/${app.id}`, { state: { from: "search" } })}
           />
-        )}
-        {searchable && !newDesign && (
-          <div className="search">
-            <IconSearch className="ic" />
-            <input
-              placeholder="Search games and hosts…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              aria-label="Search library"
-            />
-          </div>
         )}
 
         <UserMenu mode="home" />
