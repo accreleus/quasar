@@ -15,6 +15,7 @@ import { validateBundle } from "./bundle.mjs";
 import { collect } from "./collect.mjs";
 import { configureTls, loadPlan, makeApi, openHost, probeClient, readThresholds, runnerState, runSuite, secretTooShort, summarise } from "./run.mjs";
 import { review, renderReview } from "./review.mjs";
+import { compare } from "./compare.mjs";
 import { errorReason, resolutionLabel } from "./scenarios/stream-common.mjs";
 import { check, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
 
@@ -2014,6 +2015,15 @@ test("input-kbm: no pointer lock fails pointer_lock_taken; an unreadable record 
   assert.match(get({ motion: { sent: { x: 50, y: 25 }, received: { x: 50, y: 25 }, events: 3 } }).motion_sum_matches.expected, /received 3 mousemove events summing to \(50, 25\)/);
   assert.match(get({ locked: false, lockClicks: 0, lockHud: "no-surface" }).pointer_lock_taken.observed, /no visible stream surface to click/);
   assert.equal(checkInput({ transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 5, app: "x" }), null);
+});
+
+test("input-kbm: two runs 100 ms apart in input-to-photon are told apart by e2e-compare", async () => {
+  const at = (ms) => windows(10).map((x, i) => ({ ...x, i2p_ms: i < 6 ? [ms] : [], i2p_missed: 0 }));
+  const a = await runReal(world({ wins: at(40) }), INPUT());
+  const b = await runReal(world({ wins: at(140) }), INPUT());
+  const m = compare(a.dir, b.dir).pairs[0].metrics.compared.find((x) => x.key === "i2p_p50_ms");
+  assert.deepEqual([m?.source, m?.value_a, m?.value_b, m?.delta, m?.samples_a], ["browser", 40, 140, 100, 6]);
+  assert.equal(JSON.parse(read(a.dir, `${a.id()}/input-sent.json`)).bench_keys_pressed, 12);
 });
 
 test("input-kbm: a sample that is not a number is not counted", async () => {

@@ -5,12 +5,14 @@
 // The page's own input channel (DataChannel or WebTransport) is not visible to the runner, the product's held-key set is not
 // exposed, and the reference app echoes one bit, so what the HOST received per key, button and motion unit is not
 // known here. input-sent.json holds what was sent and what the page received, for the host half to compare.
+import { benchRows } from "../benchfold.mjs";
 import { check as holdCheck } from "./stream-hold.mjs";
 import { LOCK_WAIT_S, cannotRun, crit, errorReason, finite, firstFrameCriterion, keyEvent, mouseEvent, openCdp, play, shotCovered, signIn, skipped, streamCentre, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
 
 export const name = "input-kbm";
 const STEP_MS = 60; // between two steps of the sequence
-const I2P_PRESSES = 8; // __qBench.pressKey rounds, spaced so each echo is matched on its own
+// __qBench.pressKey rounds, spaced so each echo is matched on its own, over enough one-second windows for e2e-compare's five.
+const I2P_PRESSES = 12;
 const I2P_GAP_MS = 600;
 const I2P_KEY = "Space";
 
@@ -196,6 +198,7 @@ export default {
         const dump = await page.evaluate(() => window.__qBench?.dump() ?? null);
         const windows = dump?.windows ?? [];
         rec.json("bench-windows.json", { windows });
+        rec.jsonl("metrics.jsonl", benchRows(windows, 0)); // where e2e-compare and the bench read i2p_p50_ms
         seen.i2p = windows.flatMap((w) => (Array.isArray(w?.i2p_ms) ? w.i2p_ms : [])).filter(finite);
         seen.i2pMissed = windows.reduce((n, w) => n + (finite(w?.i2p_missed) ? w.i2p_missed : 0), 0);
         const rawReceived = await page.evaluate(() => window.__e2eInput ?? null).catch(() => null);
