@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -391,6 +392,130 @@ func TestALaunchMappedToAnUnusableToolFailsBeforeTheAgent(t *testing.T) {
 			t.Error("the agent was sent an assign for a launch whose tool is missing")
 		}
 	}
+}
+
+// awaitCompatFailure waits for the session to fail because its mapping could not be read, and checks
+// that the message says so and that the agent was sent no assign (#1886).
+func awaitCompatFailure(t *testing.T, f *warmFixture, id string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for readRow(t, f.pool, id).State != "failed" {
+		if time.Now().After(deadline) {
+			t.Fatalf("session = %+v, want failed", readRow(t, f.pool, id))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var msg *string
+	must(t, f.pool.QueryRow(context.Background(), `SELECT error_message FROM sessions WHERE id = $1::uuid`, id).Scan(&msg))
+	if got := deref(msg); !strings.HasPrefix(got, "compat_tool_missing: ") ||
+		!strings.Contains(got, "could not be read; try") || strings.Contains(got, "not installed") {
+		t.Errorf("error_message = %q, want compat_tool_missing: with an unread setting, not a missing tool", got)
+	}
+	if got := recordedNames(t, f, id); len(got) != 0 {
+		t.Errorf("recorded names = %v for a refused launch", got)
+	}
+	f.disp.mu.Lock()
+	defer f.disp.mu.Unlock()
+	for _, a := range f.disp.assigns {
+		if a.SessionID == id {
+			t.Error("the agent was sent an assign for a launch whose mapping could not be read")
+		}
+	}
+}
+
+// breakAssignRead makes only the assign's locked compat read fail, by an error or by the timeout:
+// placement and the advisory read take no row lock and never read a mapping's revision.
+func breakAssignRead(t *testing.T, f *warmFixture, how string) (restore func()) {
+	t.Helper()
+	ctx := context.Background()
+	if how == "timeout" {
+		shortCompatTimeout(t)
+		tx, err := f.pool.Begin(ctx)
+		must(t, err)
+		restore = func() { _ = tx.Rollback(ctx); compatReadTimeout = 2 * time.Second }
+		t.Cleanup(restore)
+		_, err = tx.Exec(ctx, `SELECT 1 FROM compat_tools FOR UPDATE`)
+		must(t, err)
+		return restore
+	}
+	must(t, exec(t, f.pool, `ALTER TABLE compat_tool_mappings RENAME COLUMN revision TO revision_gone`))
+	restore = func() {
+		_, _ = f.pool.Exec(ctx, `ALTER TABLE compat_tool_mappings RENAME COLUMN revision_gone TO revision`)
+	}
+	t.Cleanup(restore)
+	return restore
+}
+
+// The control plane cannot read the mapping just before the assign (#1886). A game mapped to a GE
+// tool fails and gives its slots and home back; every other Steam launch starts with no compat block.
+func TestAFailedAssignReadFailsOnlyAGameMappedToAGETool(t *testing.T) {
+	for _, how := range []string{"error", "timeout"} {
+		for _, tc := range []struct {
+			name, appid string // appid "" launches the Steam parent
+			fails       bool
+		}{
+			{"GE tool", compatGameID, true},
+			{"Valve tool", "1145360", false}, // compatFixture's own mapping
+			{"no mapping", "504230", false},
+			{"Steam itself", "", false},
+		} {
+			t.Run(how+"/"+tc.name, func(t *testing.T) {
+				f := compatFixture(t, true)
+				ctx := context.Background()
+				tool := installGE(t, f)
+				must(t, exec(t, f.pool, `INSERT INTO compat_tool_mappings (provider, external_id, tool_id)
+					SELECT 'steam', $1, id FROM compat_tools WHERE steam_name = $2`, compatGameID, tool))
+				// Room for one Steam session, so a slot the failed launch kept refuses the next one.
+				must(t, exec(t, f.pool, `UPDATE gpus SET encode_slots_total = 2`))
+				lp := LaunchParams{AppID: f.steam, DeviceID: f.deviceID}
+				if tc.appid != "" {
+					lp.AppID = seedTile(t, f.pool, f.steam, "Game", tc.appid)
+				}
+				restore := breakAssignRead(t, f, how)
+				res, err := f.coord.LaunchByProfile(ctx, f.userID, lp)
+				must(t, err)
+
+				if !tc.fails {
+					if a := f.disp.assignFor(t, res.Session.ID); a.CompatTools != nil {
+						t.Errorf("compat_tools = %+v although the read failed", a.CompatTools)
+					}
+					f.disp.waitFor(t, "start")
+					if got := readRow(t, f.pool, res.Session.ID); got.State == "failed" {
+						t.Errorf("session = %+v, want the launch to go on", got)
+					}
+					return
+				}
+				awaitCompatFailure(t, f, res.Session.ID)
+				restore()
+				again, err := f.coord.LaunchByProfile(ctx, f.userID, lp)
+				if err != nil {
+					t.Fatalf("launch after the failed one: %v, want its slots and home released", err)
+				}
+				if a := f.disp.assignFor(t, again.Session.ID); a.CompatTools == nil || !slices.Contains(a.CompatTools.Mount, tool) {
+					t.Errorf("compat_tools = %+v once the read works, want %s mounted", a.CompatTools, tool)
+				}
+			})
+		}
+	}
+}
+
+// Every compat read of the dispatch fails, the advisory one included: the game's GE mapping, known
+// from placement, still fails the launch (#1886).
+func TestAMappedGameFailsWhenEveryCompatReadFails(t *testing.T) {
+	f := compatFixture(t, true)
+	tool := installGE(t, f)
+	must(t, exec(t, f.pool, `INSERT INTO compat_tool_mappings (provider, external_id, tool_id)
+		SELECT 'steam', $1, id FROM compat_tools WHERE steam_name = $2`, compatGameID, tool))
+	p := compatLaunch(f.seedIDs, compatGameID)
+	p.AppID = seedTile(t, f.pool, f.steam, "Game", compatGameID)
+	sess, err := f.store.ScheduleAndCreate(context.Background(), p)
+	must(t, err)
+	must(t, exec(t, f.pool, `ALTER TABLE compat_tool_mappings RENAME TO compat_tool_mappings_gone`))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `ALTER TABLE compat_tool_mappings_gone RENAME TO compat_tool_mappings`)
+	})
+	f.coord.dispatchAssignStart(sess, []byte(`{}`), nil)
+	awaitCompatFailure(t, f, sess.ID)
 }
 
 // A replaced mapping takes a new revision, so the swap guard's commit-order comparison sees the

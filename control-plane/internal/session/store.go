@@ -349,6 +349,8 @@ type Session struct {
 	wt *transportGrant
 	// restream: what a claim's play stream changes on the adopted runtime.
 	restream []string
+	// mapsGETool: at placement, the launched game's per-game mapping named a GE tool. Not persisted.
+	mapsGETool bool
 	// notice is the launch's steam_library_not_shared message, "" for none.
 	// Not persisted.
 	notice string
