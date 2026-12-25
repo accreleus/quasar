@@ -202,3 +202,59 @@ func intOrNil(p *int) any {
 	}
 	return *p
 }
+
+// Every served budget is an integer of at least 1 or null (openapi.yaml
+// SessionBudgets), whatever its source holds: a strict client fails its whole
+// session decode on 0, a negative or a fraction.
+func TestBudgetsServeAnIntegerOfAtLeastOneOrNull(t *testing.T) {
+	host := "h"
+	snapshot := func(fields string) json.RawMessage {
+		return json.RawMessage(`{"session_id":"s","revealed":false,"conn":"c1",` + fields + `}`)
+	}
+	sources := []struct {
+		name     string
+		local    lifecycleLocal
+		snapshot json.RawMessage
+	}{
+		{"zero", lifecycleLocal{}, snapshot(`"app_boot_timeout_s":0,"reveal_cap_s":0`)},
+		{"negative", lifecycleLocal{StartTimeout: -5 * time.Second, AssignTimeout: -5 * time.Second},
+			snapshot(`"app_boot_timeout_s":-3,"reveal_cap_s":-1`)},
+		{"under a second", lifecycleLocal{StartTimeout: 500 * time.Millisecond, AssignTimeout: 500 * time.Millisecond},
+			snapshot(`"app_boot_timeout_s":0.5,"reveal_cap_s":0.5`)},
+		{"a string", lifecycleLocal{}, snapshot(`"app_boot_timeout_s":"300","reveal_cap_s":"90"`)},
+	}
+	for _, src := range sources {
+		for _, st := range []State{StateAssigned, StateStarting, StateRunning, StateFailed} {
+			src.local.AgentConn = "c1"
+			s := Session{State: st, HostID: &host, AgentLifecycle: src.snapshot}
+			b, err := json.Marshal(deriveLifecycle(s, src.local).Budgets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var served map[string]*json.Number
+			if err := json.Unmarshal(b, &served); err != nil {
+				t.Fatalf("%s, %s: %s: %v", src.name, st, b, err)
+			}
+			if len(served) != 5 {
+				t.Fatalf("%s, %s: %d budget fields in %s, want 5", src.name, st, len(served), b)
+			}
+			for field, v := range served {
+				if v == nil {
+					if field == "start_timeout_s" || field == "swap_ready_timeout_s" {
+						t.Errorf("%s, %s: %s is null, and the contract has no null for it", src.name, st, field)
+					}
+					continue
+				}
+				if n, err := v.Int64(); err != nil || n < 1 {
+					t.Errorf("%s, %s: %s = %s, want an integer of at least 1 or null", src.name, st, field, v)
+				}
+			}
+		}
+	}
+	// The agent's real budgets still pass through.
+	s := Session{State: StateRunning, HostID: &host, AgentLifecycle: snapshot(`"app_boot_timeout_s":300,"reveal_cap_s":90`)}
+	got := deriveLifecycle(s, lifecycleLocal{AgentConn: "c1"}).Budgets
+	if intOrNil(got.AppBootTimeoutS) != 300 || intOrNil(got.RevealCapS) != 90 {
+		t.Fatalf("real budgets: app_boot %v, reveal_cap %v; want 300 and 90", intOrNil(got.AppBootTimeoutS), intOrNil(got.RevealCapS))
+	}
+}

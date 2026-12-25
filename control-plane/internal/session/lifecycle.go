@@ -180,8 +180,8 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		LastSwap:   s.LastSwap,
 		NeedsUser:  json.RawMessage("null"),
 		Budgets: budgetsResp{
-			StartTimeoutS:     int(local.StartTimeout / time.Second),
-			SwapReadyTimeoutS: int(swapUnresolvedAfter / time.Second),
+			StartTimeoutS:     max(1, int(local.StartTimeout/time.Second)),
+			SwapReadyTimeoutS: max(1, int(swapUnresolvedAfter/time.Second)),
 		},
 	}
 	if s.State == StateAssigned && local.AssignTimeout > 0 {
@@ -207,7 +207,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 					"sign_in", "steam_guard", "cloud_conflict", "eula", "install", "other")})
 			}
 			out.AppLaunchState = appLaunchState(snap.AppLaunchState)
-			out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = snap.AppBootTimeoutS, snap.RevealCapS
+			out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = budgetOrNull(snap.AppBootTimeoutS), budgetOrNull(snap.RevealCapS)
 		} else {
 			out.AppLaunchState = local.AppLaunchState
 		}
@@ -247,6 +247,16 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		out.NeedsUser = json.RawMessage("null")
 	}
 	return out
+}
+
+// budgetOrNull serves an agent's budget below 1 as null ("off"): every budget is
+// an integer of at least 1 or null (openapi.yaml SessionBudgets), and a strict
+// client fails its whole session decode on anything else.
+func budgetOrNull(v *int) *int {
+	if v == nil || *v < 1 {
+		return nil
+	}
+	return v
 }
 
 // launchPhase is null once the session is ending or ended, and for a parked row.
