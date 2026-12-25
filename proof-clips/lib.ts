@@ -1,5 +1,6 @@
 // Records the built SPA with every /v1 call mocked: one webm per clip, a contact sheet read back
 // from that webm, and named stills. The caption bar and pointer dot sit outside the app's root.
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page, type WebSocketRoute } from "../web/node_modules/playwright/index.mjs";
@@ -35,11 +36,19 @@ export interface Options {
 }
 
 const t0 = Date.now();
-let current = "";
-export const log = (...a: unknown[]) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(6), `[${current}]`, ...a);
+const recording = new AsyncLocalStorage<string>();
+export const log = (...a: unknown[]) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(6), `[${recording.getStore() ?? "-"}]`, ...a);
+// shortcut: three recordings at a time suits the runner's 4 cores; raise it on a larger runner.
+let slots = 3;
+const waiting: (() => void)[] = [];
+async function inSlot(name: string, work: () => Promise<void>) {
+  if (slots > 0) slots--; else await new Promise<void>((go) => waiting.push(go));
+  try { await recording.run(name, work); } finally { const next = waiting.shift(); if (next) next(); else slots++; }
+}
 
 async function open(browser: Browser, o: Options, record: boolean): Promise<{ ctx: BrowserContext; page: Page }> {
   const size = o.size ?? { width: 1440, height: 900 };
+  const say = AsyncLocalStorage.bind(log); // Playwright's callbacks run outside this clip's context
   const ctx = await browser.newContext({ viewport: size, ...(record ? { recordVideo: { dir: `${OUT}/raw`, size } } : {}) });
   await ctx.addInitScript(({ user, theme, claimH264, launchState, bottom }) => {
     if (location.pathname.startsWith("/__")) return;
@@ -72,18 +81,18 @@ async function open(browser: Browser, o: Options, record: boolean): Promise<{ ct
     addEventListener("DOMContentLoaded", () => { const t = sessionStorage.getItem("__cap"); if (t) (window as any).__say(t); });
   }, { user: o.user, theme: o.theme ?? "dark", claimH264: !!o.claimH264, launchState: o.launchState ?? null, bottom: o.captionBottom ?? 14 });
   const page = await ctx.newPage();
-  page.on("pageerror", (e) => log("pageerror:", String(e).slice(0, 300)));
+  page.on("pageerror", (e) => say("pageerror:", String(e).slice(0, 300)));
   await page.route("**/*", async (route) => {
     const u = new URL(route.request().url()), m = route.request().method();
     if (u.origin !== ORIGIN) return route.abort();
     if (u.pathname.startsWith("/v1/")) {
       const key = `${m} ${u.pathname.slice(3)}`;
-      if (!(key in o.api)) { log("unmocked", key); return route.fulfill({ status: 404, json: { error: { code: "not_found", message: "mock" } } }); }
+      if (!(key in o.api)) { say("unmocked", key); return route.fulfill({ status: 404, json: { error: { code: "not_found", message: "mock" } } }); }
       const h = o.api[key];
       let body: any = null;
       try { body = route.request().postDataJSON(); } catch { /* no JSON body */ }
       const r = typeof h === "function" ? await h({ url: u, body }) : h;
-      if (m !== "GET") log(key, JSON.stringify(body)?.slice(0, 200) ?? "", "->", r instanceof Reply ? r.status : 200);
+      if (m !== "GET") say(key, JSON.stringify(body)?.slice(0, 200) ?? "", "->", r instanceof Reply ? r.status : 200);
       if (r instanceof Reply) return route.fulfill({ status: r.status, headers: { "content-type": "application/json", ...r.headers }, body: r.json === null ? "" : JSON.stringify(r.json) });
       return route.fulfill({ json: r });
     }
@@ -131,7 +140,6 @@ export class Clip {
 export const results: { name: string; ok: boolean; note: string }[] = [];
 
 async function guarded(name: string, work: () => Promise<void>, onFail: () => Promise<unknown>) {
-  current = name;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([work(), new Promise((_, no) => { timer = setTimeout(() => no(new Error("clip took over 100 s")), 100_000); })]);
@@ -144,8 +152,7 @@ async function guarded(name: string, work: () => Promise<void>, onFail: () => Pr
   } finally { clearTimeout(timer); }
 }
 
-export async function clip(name: string, title: string, o: Options, body: (c: Clip) => Promise<void>) {
-  current = name;
+export const clip = (name: string, title: string, o: Options, body: (c: Clip) => Promise<void>) => inSlot(name, async () => {
   const browser = await chromium.launch({ args: FLAGS });
   try {
     const { ctx, page } = await open(browser, o, true);
@@ -156,9 +163,9 @@ export async function clip(name: string, title: string, o: Options, body: (c: Cl
     await video.saveAs(`${OUT}/${name}.webm`);
     await sheet(browser, name).catch((e) => log("no contact sheet:", String(e).slice(0, 300)));
   } catch (e) {
-    log("clip not saved:", String(e).slice(0, 300));
+    results.push({ name, ok: false, note: `not saved: ${String(e).slice(0, 200)}` });
   } finally { await browser.close().catch(() => {}); }
-}
+});
 
 const STILL_SETS = [
   { tag: "1440", size: { width: 1440, height: 900 }, theme: "dark" },
@@ -168,16 +175,15 @@ const STILL_SETS = [
 
 /** Design-review stills: the same steps at each size and theme, with no caption. */
 export async function stills(name: string, makeOptions: () => Options, body: (c: Clip) => Promise<void>) {
-  for (const s of STILL_SETS) {
+  await Promise.all(STILL_SETS.map((s) => inSlot(`${name}-${s.tag}`, async () => {
     const full = `${name}-${s.tag}`;
-    current = full;
     const browser = await chromium.launch({ args: FLAGS });
     try {
       const { page } = await open(browser, { ...makeOptions(), size: s.size, theme: s.theme }, false);
       const c = new Clip(page, full, "");
       await guarded(full, () => body(c), () => page.screenshot({ path: `${OUT}/${full}-FAILED.png` }));
-    } catch (e) { log("stills failed:", String(e).slice(0, 300)); } finally { await browser.close().catch(() => {}); }
-  }
+    } catch (e) { results.push({ name: full, ok: false, note: String(e).slice(0, 200) }); } finally { await browser.close().catch(() => {}); }
+  })));
 }
 
 /** Nine evenly spaced frames of the saved webm, so the sheet shows the file itself. */
@@ -224,14 +230,14 @@ export class StandIn {
   private constructor(holdOffer: boolean) { this.holdOffer = holdOffer; }
 
   static async on(page: Page, o: { hosts: number; holdOffer?: boolean }): Promise<StandIn> {
-    const s = new StandIn(!!o.holdOffer);
+    const s = new StandIn(!!o.holdOffer), say = AsyncLocalStorage.bind(log);
     s.spare = Array.from({ length: o.hosts }, () => s.newHost());
     await Promise.all(s.spare);
     await page.routeWebSocket(/\/v1\/signal/, (ws) => {
       s.sock = ws;
-      log("signaling socket", ++s.sockets, "opens");
+      say("signaling socket", ++s.sockets, "opens");
       ws.onMessage((m) => { const f = JSON.parse(String(m)); if (ws === s.sock) s.host?.page.evaluate((x) => (window as any).fromClient(x), f).catch(() => {}); });
-      ws.onClose((c) => log("signaling socket closed by the client", c ?? ""));
+      ws.onClose((c) => say("signaling socket closed by the client", c ?? ""));
       if (!s.holdOffer) void s.offer();
     });
     return s;

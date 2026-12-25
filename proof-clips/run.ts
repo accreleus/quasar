@@ -1,4 +1,4 @@
-// Every clip, in the order of the brief. One failing clip does not stop the others.
+// Every clip, started in the order of the brief. One failing clip does not stop the others.
 // usage: node proof-clips/run.ts [name prefix ...]
 import fs from "node:fs";
 import path from "node:path";
@@ -342,7 +342,7 @@ add("10-1528-reveal", async () => {
 });
 
 fs.mkdirSync(path.join(import.meta.dirname, "out"), { recursive: true });
-for (const [, job] of jobs) await job();
+await Promise.all(jobs.map(([name, job]) => job().catch((e) => results.push({ name, ok: false, note: String(e).slice(0, 200) }))));
 fs.rmSync(path.join(import.meta.dirname, "out/raw"), { recursive: true, force: true });
-for (const r of results) console.log(r.ok ? "ok    " : "FAILED", r.name, r.note);
+for (const r of results.sort((a, b) => a.name.localeCompare(b.name))) console.log(r.ok ? "ok    " : "FAILED", r.name, r.note);
 process.exit(results.some((r) => !r.ok) || !results.length ? 1 : 0);
