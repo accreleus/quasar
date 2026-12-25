@@ -814,6 +814,22 @@ describe("nextDisplayEpochMs", () => {
     await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
     expect(queue).toHaveLength(0);
   });
+
+  it("cancels whichever rAF is pending when its signal aborts (#1796)", () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb); // the id is the position, from 1
+    const caf = vi.fn();
+    const first = new AbortController();
+    void nextDisplayEpochMs(raf, 0, false, first.signal, caf);
+    first.abort();
+    expect(caf.mock.calls).toEqual([[1]]);
+
+    const second = new AbortController();
+    void nextDisplayEpochMs(raf, 0, false, second.signal, caf);
+    queue[1]!(16); // the draw frame: now the display frame's rAF is pending
+    second.abort();
+    expect(caf.mock.calls).toEqual([[1], [3]]);
+  });
 });
 
 describe("createWebTransportRuntime", () => {
@@ -953,6 +969,14 @@ describe("createWebTransportRuntime", () => {
     // Resolves at the start of the display frame after the draw frame (second rAF).
     rafQueue.shift()!(216.95);
     await expect(p).resolves.toBeCloseTo(performance.timeOrigin + 216.95, 6);
+
+    // The controller's signal reaches the rAF (#1796).
+    const caf = vi.fn();
+    vi.stubGlobal("cancelAnimationFrame", caf);
+    const gone = new AbortController();
+    void benchDeps!.displayTime!(gone.signal);
+    gone.abort();
+    expect(caf).toHaveBeenCalledTimes(1);
 
     rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
@@ -1956,11 +1980,66 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it("falls back on sparse bursts at the 2-fill boundary: exactly 2 fills at REORDER_SEVERE_MS mark a sparse second severe (#1446)", async () => {
+    it.each([[2, 15], [2, 20], [3, 20]])("never on sparse bursts every 3.5 s with %i fills %i ms late in each (#1836)", async (count, lateMs) => {
       const s = await up();
-      expect(await streamFor(s, 30_000, sparseBursts(2, 15))).toBeLessThan(30_000);
+      expect(await streamFor(s, 30_000, sparseBursts(count, lateMs))).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    // Passes with and without #1836's floor: it guards against reading 2 or 3 severe fills as a clean second.
+    it("a second with 2 or 3 severe fills does not clear the last severe verdict", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: true, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // About 25 fills a second, 2 or 3 of them 25 ms late and the rest 2 ms. Every 15th pair: never
+      // one that loses a frame (every 5th, from the 5th), which would leave a second with one.
+      const thin = { swap: (ms: number) => (ms % 495 === 0 ? 25 : 2), lose: true };
+      expect(await streamFor(s, 10_000, thin, from)).toBeLessThan(10_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    /** 30 s at 50 fps with a burst every 3.5 s, inside one judged second: 10 frames of 21 datagrams,
+     *  every second one 2 ms late, and one frame lost. 100 fills, `severe` of them 15 ms late. */
+    async function denseBursts(s: Awaited<ReturnType<typeof up>>, severe: number) {
+      const pkt = { n: 0 };
+      let ran = 0;
+      for (let q = 0; ran < 30_000 && s.rt.getSnapshot().channelOpen; q++, ran += 20) {
+        const k = (ran % 3_500) / 20 - 110; // the frame's place in the burst, 0 to 10
+        const burst = k >= 0 && k <= 10;
+        // The keyframe 0.9 s after a burst begins ends the wait its lost frame began.
+        const d = k === 4 ? [] : packetize({ configId: 0, frameSeq: q, keyframe: q === 0 || k === 45, data: bytes(burst ? 21 * 1_100 : 10, q) }, pkt);
+        if (!burst) {
+          s.agent.last.datagrams(d);
+          await vi.advanceTimersByTimeAsync(20);
+          continue;
+        }
+        const held = k < severe ? 1 : -1;
+        s.agent.last.datagrams(d.filter((_, i) => i % 2 === 0));
+        await vi.advanceTimersByTimeAsync(2);
+        s.agent.last.datagrams(d.filter((_, i) => i % 2 === 1 && i !== held));
+        await vi.advanceTimersByTimeAsync(13);
+        s.agent.last.datagrams(d.filter((_, i) => i === held));
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      return ran;
+    }
+
+    it("never on bursts every 3.5 s with 98 fills 2 ms late and 2 fills 15 ms late (#1836)", async () => {
+      const s = await up();
+      expect(await denseBursts(s, 2)).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back on the same 100-fill bursts with 4 fills 15 ms late (#1836)", async () => {
+      const s = await up();
+      expect(await denseBursts(s, 4)).toBeLessThan(30_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      // The count proves the burst is judged as 100 fills, here and in the test above.
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/\b100 late p99 15 ms/));
       s.rt.destroy();
     });
 

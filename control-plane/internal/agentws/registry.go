@@ -70,6 +70,7 @@ type conn struct {
 	adoptRestreamV1           bool
 	adoptRestreamTransportV1  bool
 	sessionLifecycleV1        bool
+	mediaClientV1             bool
 	compatToolsV1             bool
 	policyTyped               bool
 	consoleReports            atomic.Int32 // capacity reports carrying console_capabilities

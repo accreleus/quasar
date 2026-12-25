@@ -246,7 +246,11 @@ impl SessionResources {
         cfg: &SessionConfig,
     ) -> anyhow::Result<(Self, Option<String>)> {
         let devices = if cfg.use_test_src {
-            None
+            #[cfg(test)]
+            let devices = VirtualDevices::for_test_source(&cfg.runtime_dir);
+            #[cfg(not(test))]
+            let devices = None;
+            devices
         } else {
             let d = Arc::new(VirtualDevices::create(session_id)?);
             // Publish the fake-udev records for the app container's /run/udev/data mount:
@@ -378,13 +382,7 @@ impl SessionResources {
     fn device_nodes(&self) -> Vec<PathBuf> {
         self.devices
             .as_ref()
-            .map(|d| {
-                vec![
-                    d.keyboard_path.clone(),
-                    d.mouse_path.clone(),
-                    d.gamepad_path.clone(),
-                ]
-            })
+            .map(|d| d.device_nodes())
             .unwrap_or_default()
     }
 

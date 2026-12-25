@@ -10,11 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{close_as_a_browser, live_webrtc_available, rtp, serial, streaming, Peer, Session};
+use gstreamer as gst;
+
+use super::{
+    close_as_a_browser, live_webrtc_available, rtp, serial, streaming, PcId, Peer, Session,
+};
 use crate::messages::SessionKind;
-use crate::session::container::ContainerSpec;
+use crate::session::container::{launched_devices, ContainerSpec};
 use crate::session::runner::{AdoptRequest, SessionEvent, SwapRequest};
 use crate::session::signaling::SignalMsg;
+use crate::session::virtual_input::{held_after, written, VirtualDevices, TEST_VIRTUAL_PADS};
 
 fn app(flags: &str) -> ContainerSpec {
     ContainerSpec {
@@ -246,6 +251,104 @@ fn a_parked_session_is_never_reaped_or_revealed_and_a_claim_streams_on_it() {
     end(session, &mut b);
 }
 
+/// The host's `QUASAR_VIRTUAL_PADS` for one test, unset however the test ends.
+struct HostPads;
+
+impl HostPads {
+    fn set(&self, pads: usize) {
+        TEST_VIRTUAL_PADS.store(pads, Ordering::Relaxed);
+    }
+}
+
+impl Drop for HostPads {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// `protocol/input.md` §Gamepad index (#1466): a runtime parked with two pads is adopted after
+/// the host's setting went back to one, and the adopting session has the runtime's two, through
+/// a take-over by another browser as well. A session built fresh has the host's one. A client
+/// whose `gp` is dropped is told nothing.
+#[test]
+fn an_adopted_runtime_keeps_its_pads_and_a_fresh_one_has_the_hosts() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let host = HostPads;
+    host.set(2);
+    let (runtime, mut session) = steam_session(
+        "pads",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    session.mute = true;
+    let mut nobody = Peer::new();
+    assert!(session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Running))
+    }));
+    host.set(1);
+
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    session.mute = false;
+    adopt(&mut session, "-applaunch 730");
+    let pad = |num: usize| held_after(&written(&runtime.path().join(format!("pad{num}"))));
+    let press = |num: usize, buttons: &str| {
+        format!(r#"{{"t":"gp","i":{num},"buttons":{buttons},"axes":[0,0]}}"#)
+    };
+    let mut b = Peer::new();
+    assert_eq!(helper.command(&mut session, &mut b), "launch 730");
+    assert!(session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p)));
+    b.video.input(&press(1, "[1]"));
+    assert!(
+        session.pump(&mut b, Duration::from_secs(5), |_, _| !pad(1).is_empty()),
+        "the adopting session lost the runtime's second pad"
+    );
+
+    let mut c = Peer::another_browser();
+    for pc in [PcId::Video, PcId::Audio] {
+        session.send_signal(SignalMsg::RestartIce { pc: Some(pc) });
+    }
+    assert!(session.pump(&mut c, Duration::from_secs(20), |_, p| streaming(p)));
+    assert!(pad(1).is_empty(), "the previous viewer's press stayed held");
+    // The button the previous viewer held. The channel is ordered: the pong says the drop is
+    // behind us.
+    c.video.input(&press(2, "[0,1]"));
+    c.video.input(&press(1, "[1]"));
+    c.video.ping();
+    assert!(session.pump(&mut c, Duration::from_secs(5), |_, p| {
+        p.video.pongs.load(Ordering::Relaxed) > 0
+    }));
+    assert_eq!(
+        pad(1).len(),
+        1,
+        "the take-over lost the second pad or the new viewer's press"
+    );
+    assert!(pad(0).is_empty(), "a dropped number reached pad 0");
+    assert!(!runtime.path().join("pad2").exists());
+    assert!(
+        c.video.told.lock().unwrap().is_empty() && session.errors.is_empty(),
+        "the client was told of the drop"
+    );
+    end(session, &mut c);
+
+    let (runtime, mut session) = steam_session(
+        "pads-fresh",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    session.mute = true;
+    assert!(session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Running))
+    }));
+    assert!(runtime.path().join("pad0").exists());
+    assert!(!runtime.path().join("pad1").exists(), "not the host's one");
+    end(session, &mut nobody);
+}
+
 /// Hand the runtime to a play session for `flags`; where its reports start in the log.
 fn adopt(session: &mut Session, flags: &str) -> usize {
     adopt_as(session, flags, Some(SessionKind::Play))
@@ -467,6 +570,93 @@ fn a_held_runtime_stopped_before_anyone_adopts_it_ends_with_its_runner() {
     end(session, &mut a);
 }
 
+/// #1795: "never connected" is counted per session id. The first session streamed; the one
+/// that adopts its held runtime gets no viewer and ends as a failed launch.
+/// #1862: `StoppingUnconnected` goes out before the teardown, here held open by the game's
+/// quit, and a stop that arrives during it does not change the end.
+#[test]
+fn an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (runtime, mut session) = steam_session(
+        "adopt-unseen",
+        SessionKind::Play,
+        "-applaunch 620",
+        Duration::from_secs(600),
+    );
+    let mut a = Peer::new();
+    assert!(session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)));
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    helper.launch_state("game_running");
+    helper.launch_state("game_exited");
+    assert!(session.pump(&mut a, Duration::from_secs(5), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Held))
+    }));
+    session.mute = true;
+    let mut nobody = Peer::new();
+
+    let adopted_at = session.log.len();
+    session.active_id = format!("{}-adopted-{adopted_at}", session.id);
+    session
+        .adopt
+        .send(AdoptRequest {
+            session_id: session.active_id.clone(),
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: Duration::from_secs(3),
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream: None,
+            retransport: false,
+            webtransport: None,
+            commit: None,
+        })
+        .unwrap();
+    assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    helper.launch_state("game_running");
+    // The idle window runs from the game's first frame, as at a launch.
+    helper.say(r#"{"type":"game_window","v":1,"on_screen":true}"#);
+    assert_eq!(
+        helper.command_within(&mut session, &mut nobody, Duration::from_secs(30)),
+        "quit 730"
+    );
+    session.pump(&mut nobody, Duration::from_millis(100), |_, _| false);
+    assert!(
+        after(&session.log, adopted_at, |e| matches!(
+            e,
+            SessionEvent::StoppingUnconnected
+        ))
+        .is_some(),
+        "the teardown began before the report: {:?}",
+        &session.log[adopted_at..]
+    );
+    assert!(session.ended.is_none(), "{:?}", session.ended);
+    session.stop.store(true, Ordering::SeqCst);
+    helper.launch_state("game_exited");
+    helper.say(
+        r#"{"type":"command_done","v":1,"command":"quit","appid":730,"ok":true,"cloud_synced":true}"#,
+    );
+    let ended = session.ends_within(Duration::from_secs(30));
+    assert!(
+        matches!(
+            &ended,
+            Some(SessionEvent::AppFailed { reason_code, .. })
+                if *reason_code == crate::session::runner::REASON_CLIENT_NEVER_CONNECTED
+        ),
+        "{ended:?}"
+    );
+    assert!(
+        !session
+            .log
+            .iter()
+            .skip(adopted_at)
+            .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::StoppingFor(_))),
+        "the adopting session ended as one that had streamed, or as a plain stop: {:?}",
+        &session.log[adopted_at..]
+    );
+}
+
 /// #1781 Must 4: the previous viewer's ICE failure starts its deadline, the game exits and
 /// the runtime is held past that deadline, and a session adopts it with no restream: the old
 /// deadline and the old transport, which the adopting session keeps, never reap it.
@@ -638,10 +828,7 @@ fn queued_signaling_from_a_previous_session_is_dropped_after_adoption() {
     // advances the active session id to S2 before `sig_in_rx` drains S1's queued answer.
     session.send_signal_for(
         &stale_sid,
-        SignalMsg::Answer {
-            sdp: stale_answer,
-            pc: Some(crate::session::signaling::PcId::Video),
-        },
+        SignalMsg::answer(stale_answer, Some(crate::session::signaling::PcId::Video)),
     );
     let adopted_at = adopt(&mut session, "-applaunch 730");
 
@@ -1177,6 +1364,45 @@ fn a_relaunch_after_set_app_spec_launches_the_app_the_container_now_runs() {
     assert!(bare.launch_spec().is_none());
 }
 
+/// A launch asks the engine for every virtual input node of a session with two pads (#1466).
+#[test]
+fn a_launch_asks_for_every_pad_of_the_session() {
+    use crate::session::source::{AppSource, SessionResources};
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let devices = Arc::new(VirtualDevices::over_files(dir.path(), 2));
+    let announced = gst::message::Application::new(
+        gst::Structure::builder("wayland.src")
+            .field("WAYLAND_DISPLAY", "wayland-9")
+            .build(),
+    );
+
+    let mut cfg = super::host_cfg(false);
+    cfg.container = Some(app("-silent"));
+    let mut res = SessionResources::with_sidecar("launch-pads", Box::new(NoSound));
+    res.devices = Some(devices);
+    let sink = format!("launch-pads-{}", std::process::id());
+    let name = "quasar-sess-launch-pads";
+    let mut source = AppSource::new(
+        &cfg,
+        "launch-pads",
+        &sink,
+        name,
+        &res,
+        cfg.container.clone(),
+    )
+    .expect("app source");
+    let input_nodes: Vec<_> = launched_devices(|| source.on_bus_message(&announced))
+        .iter()
+        .filter_map(|node| node.strip_prefix(dir.path()).ok())
+        .map(|name| name.display().to_string())
+        .collect();
+    assert_eq!(input_nodes, ["keyboard", "mouse", "pad0", "pad1"]);
+}
+
 // Amendment 59: a restream whose session the agent gave up on while it ran (its deadline,
 // a stop) launches no game into the home being torn down.
 #[test]
@@ -1638,10 +1864,10 @@ fn the_old_viewers_late_answer_after_a_rebuild_is_stale() {
     assert!(await_restreamed(&mut session, &mut b, at).is_some());
     assert!(session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p)));
     let offers = session.offers;
-    session.send_signal(SignalMsg::Answer {
-        sdp: old_answer,
-        pc: Some(crate::session::signaling::PcId::Video),
-    });
+    session.send_signal(SignalMsg::answer(
+        old_answer,
+        Some(crate::session::signaling::PcId::Video),
+    ));
     session.pump(&mut b, Duration::from_secs(2), |_, _| false);
     assert_eq!(session.offers, offers, "the stale answer cost a transport");
     assert!(

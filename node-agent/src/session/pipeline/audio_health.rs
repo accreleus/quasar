@@ -41,7 +41,7 @@ pub(super) fn parse_schedstat(text: &str) -> Option<SchedStat> {
     Some(SchedStat { cpu_ns, wait_ns })
 }
 
-fn read_thread_schedstat() -> Option<SchedStat> {
+pub(super) fn read_thread_schedstat() -> Option<SchedStat> {
     parse_schedstat(&std::fs::read_to_string("/proc/thread-self/schedstat").ok()?)
 }
 

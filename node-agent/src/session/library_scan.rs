@@ -67,6 +67,9 @@ const SCAN_STEAMAPPS_MAX_DEPTH: u32 = 4;
 const MAX_VDF_FOLDERS: usize = 32;
 const MAX_CONTAINER_PATH_BYTES: usize = 4096;
 const MAX_SCAN_MOUNTS: usize = 16;
+/// Cap on a manifest's `name` and `install_dir` as JSON spells them, escapes included.
+/// 512 entries at the cap fit the control plane's 1 MiB frame.
+const MAX_FIELD_JSON_BYTES: usize = 512;
 const MAX_BOUND_MOUNTS: usize = 8;
 
 // ── Wire shapes (protocol/control-api.md, additive HTTP surface) ───────────
@@ -600,10 +603,7 @@ fn scan_root_path_with(
                 token = "library-scan-path-not-a-dir",
                 "library-scan: scan {} root_path is not a real directory — refusing", scan.scan_id
             );
-            return Err(ScanError::new(
-                CLASS_ROOT_NOT_DIR,
-                "root_path is not a real directory",
-            ));
+            return Err(root_not_a_dir());
         }
     }
 
@@ -630,15 +630,16 @@ fn scan_root_path_with(
     };
 
     let mut counts = SkipCounts::default();
-    // The descriptor pins the checked inode for the amendment-115 reads only. Unopenable,
-    // they are skipped and the home walk's result stands.
-    let opened = open_home_root(&root_path);
+    // Without the home's descriptor the amendment-115 reads are skipped and the home
+    // walk's result stands.
+    let root = home_walk.root.take();
     #[cfg(test)]
-    let opened = opened.and_then(|o| match env.fail_root_open {
-        true => Err(std::io::ErrorKind::PermissionDenied.into()),
-        false => Ok(o),
-    });
-    let Ok((root_fd, root_owner)) = opened else {
+    let root = root.filter(|_| !env.fail_root_open);
+    let Some((root_fd, root_owner)) = root.and_then(|fd| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fd.metadata().ok()?;
+        Some((fd, (meta.uid(), meta.gid())))
+    }) else {
         counts.home_unopenable += 1;
         return Ok(ScanOutcome {
             entries: home_walk.entries,
@@ -693,75 +694,13 @@ fn probe_dir(path: &Path) -> DirProbe {
     }
 }
 
-/// Open `root_path` with `O_DIRECTORY | O_NOFOLLOW` and read its owner, so the
-/// amendment-115 reads use a handle pinned to one directory inode.
-fn open_home_root(path: &Path) -> std::io::Result<(std::fs::File, (u32, u32))> {
-    use std::os::unix::fs::MetadataExt;
-    let fd = crate::nofollow_dir::open_dir(path)?;
-    let meta = fd.metadata()?;
-    Ok((fd, (meta.uid(), meta.gid())))
-}
-
-/// Resolve `root.join(rel)`, checking **every** path component for a symlink —
-/// not just the final one.
-///
-/// `symlink_metadata`/`read_dir` on a multi-component path only inspects the
-/// *final* component; the kernel transparently resolves every earlier one, so
-/// checking the fully-joined path says nothing about e.g. `.local` (mid-path in
-/// `.local/share/Steam/steamapps`) being a symlink out of `root`. A user's home
-/// is bind-mounted read-write into their own container so Steam can write
-/// there, so they control every path component under it — swapping `.local`
-/// for a symlink before the next scan is something any user can do. Unchecked,
-/// this walks into another user's home and reports its manifests as this
-/// user's — a cross-user privacy leak, and (once the `granted_by='provider'`
-/// entitlement grant lands) an entitlement-forgery vector.
-///
-/// Fix: walk one component at a time with a per-child `is_symlink()` check
-/// before recursing, same discipline as `find_steamapps_dirs`. Also refuses an
-/// absolute `rel` (which `PathBuf::join` would let replace `root` wholesale)
-/// and any `..` component.
-///
-/// `Ok(None)` is a refused or absent root (skipped). A metadata error other than
-/// `NotFound` is `Err`: an unreadable ancestor must fail the scan, not make the
-/// library vanish from a report that still lists another one.
-fn resolve_relative_root(root: &Path, rel: &str) -> Result<Option<PathBuf>, ScanError> {
-    let relp = Path::new(rel);
-    if relp.is_absolute() || has_traversal(relp) {
-        return Ok(None);
-    }
-
-    let mut current = root.to_path_buf();
-    for component in relp.components() {
-        let std::path::Component::Normal(name) = component else {
-            // `has_traversal` already rejected `..`; refuse any other
-            // component defensively rather than guess what it means.
-            return Ok(None);
-        };
-        // Refuse if `current` (about to be descended into) is itself a
-        // symlink, missing, or not a directory — the check a single
-        // `symlink_metadata` on the fully-joined path can never give.
-        match std::fs::symlink_metadata(&current) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Ok(None),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(read_failure(&current, &e)),
-        }
-        current = current.join(name);
-    }
-
-    // The loop validated every directory BEFORE descending; the fully-joined
-    // `current` (the target directory itself) still needs the same check.
-    match std::fs::symlink_metadata(&current) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => Ok(None),
-        Ok(_) => Ok(Some(current)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(read_failure(&current, &e)),
-    }
-}
-
+#[derive(Default)]
 struct HomeWalkResult {
+    /// The home itself, for the amendment-115 reads. `None` if it was gone.
+    root: Option<std::fs::File>,
     entries: Vec<ManifestEntry>,
     seen_dirs: HashSet<PathBuf>,
+    seen_inodes: HashSet<(u64, u64)>,
     seen_appids: HashSet<String>,
 }
 
@@ -815,59 +754,104 @@ fn walk_home_until(
     max_manifest_bytes: u64,
     deadline: Instant,
 ) -> Result<HomeWalkResult, ScanError> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-
-    for rel in relative_roots {
-        // See resolve_relative_root's doc for why a naive root.join(rel) +
-        // one symlink_metadata call would not be sufficient.
-        if let Some(joined) = resolve_relative_root(root_path, rel)? {
-            if seen_dirs.insert(joined.clone()) {
-                dirs.push(joined);
-            }
-        }
-    }
-
-    let mut discovered = Vec::new();
-    find_steamapps_dirs(
+    walk_home_until_with_hook(
         root_path,
-        1,
-        SCAN_STEAMAPPS_MAX_DEPTH,
+        relative_roots,
+        max_entries,
+        max_manifest_bytes,
         deadline,
-        &mut discovered,
-    )?;
-    for d in discovered {
-        if seen_dirs.insert(d.clone()) {
-            dirs.push(d);
-        }
-    }
+        &|_| {},
+    )
+}
 
-    let mut out = Vec::new();
-    let mut seen_appids: HashSet<String> = HashSet::new();
-    for dir in &dirs {
-        if out.len() >= max_entries {
-            break;
+/// The user controls every path component under their home, so nothing here reads
+/// by path: each directory is opened from its parent's descriptor with `O_NOFOLLOW`
+/// and read through its own. A symlink out of the home would otherwise report
+/// another user's library as this one's. Paths are labels for messages and dedupe.
+///
+/// `on_open` runs with a directory's path once it is open and before it is read.
+fn walk_home_until_with_hook(
+    root_path: &Path,
+    relative_roots: &[String],
+    max_entries: usize,
+    max_manifest_bytes: u64,
+    deadline: Instant,
+    on_open: &dyn Fn(&Path),
+) -> Result<HomeWalkResult, ScanError> {
+    let mut walk = HomeWalkResult::default();
+    let root = match crate::nofollow_dir::open_dir(root_path) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(walk),
+        Err(e) if crate::nofollow_dir::is_symlink_or_not_dir(&e) => {
+            return Err(root_not_a_dir());
         }
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        collect_manifests(
-            dir,
-            &mut out,
-            &mut seen_appids,
+        Err(e) => return Err(read_failure(root_path, &e)),
+    };
+
+    // Each directory is read as soon as it is open: a home can hold any number of
+    // `steamapps` directories, and queueing their descriptors could exhaust the agent's.
+    let mut collect = |dir: std::fs::File, path: PathBuf| {
+        on_open(&path);
+        walk.seen_inodes.extend(dir_inode(&dir));
+        collect_manifests_from_fd(
+            &dir,
+            &path,
+            &mut walk.entries,
+            &mut walk.seen_appids,
             max_entries,
             max_manifest_bytes,
+            OnLongField::Cut,
+            OnUnusable::Fail,
             deadline,
         )?;
+        Ok::<_, ScanError>(walk.entries.len() >= max_entries)
+    };
+
+    let mut full = max_entries == 0;
+    for rel in relative_roots {
+        if full {
+            break;
+        }
+        // Grows by each component as it is opened, so a failure names the one that caused it.
+        let mut path = root_path.to_path_buf();
+        match open_rel_dir_nofollow_with_hook(&root, rel, |seg| path.push(seg)) {
+            Ok(DirResolveFd::Dir(dir)) => {
+                if walk.seen_dirs.insert(path.clone()) {
+                    full = collect(dir, path)?;
+                }
+            }
+            Ok(DirResolveFd::Missing | DirResolveFd::SymlinkOrNotDir) => {}
+            // An unreadable ancestor must fail the scan, not make the library vanish
+            // from a report that still lists another one.
+            Err(e) => return Err(read_failure(&path, &e)),
+        }
     }
+
+    find_steamapps_dirs(
+        &root,
+        root_path,
+        1,
+        deadline,
+        on_open,
+        &mut |parent, path| {
+            if full || !walk.seen_dirs.insert(path.clone()) {
+                return Ok(());
+            }
+            if let Some(dir) = open_listed_dir(parent, &path)? {
+                full = collect(dir, path)?;
+            }
+            Ok(())
+        },
+    )?;
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
-    Ok(HomeWalkResult {
-        entries: out,
-        seen_dirs,
-        seen_appids,
-    })
+    walk.root = Some(root);
+    Ok(walk)
+}
+
+fn root_not_a_dir() -> ScanError {
+    ScanError::new(CLASS_ROOT_NOT_DIR, "root_path is not a real directory")
 }
 
 /// The scan-report `error` for a walk that ran out of time. A shorter list
@@ -907,56 +891,66 @@ fn listed(
     }
 }
 
-/// Bounded, depth-capped, containment-checked search for `steamapps`
-/// directories, modelled on `home::du`'s wall-clock + depth discipline.
-/// `depth` is the depth of `dir`'s immediate children. Checks every directory
-/// it descends into for a symlink before recursing — same discipline as
-/// `resolve_relative_root` and for the same reason: a symlinked `steamapps` (or
-/// an ancestor) could otherwise point outside `root_path`.
+/// Open the listed entry `path` of `parent` as a directory. `None` is an entry that
+/// vanished, a symlink, or not a directory.
+fn open_listed_dir(
+    parent: &std::fs::File,
+    path: &Path,
+) -> Result<Option<std::fs::File>, ScanError> {
+    match crate::nofollow_dir::open_dir_at(parent, path.file_name().unwrap_or_default()) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || crate::nofollow_dir::is_symlink_or_not_dir(&e) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(read_failure(path, &e)),
+    }
+}
+
+/// Bounded, depth-capped search for entries named `steamapps`, modelled on
+/// `home::du`'s wall-clock + depth discipline. `depth` is the depth of `dir`'s
+/// immediate children. `found` gets the directory holding the entry and the entry's
+/// path; the entry is not opened here, so it may be a symlink or a file.
 ///
-/// A directory the search must read but cannot (anything but `NotFound`) is an
+/// A directory the search must read but cannot (anything but one that vanished) is an
 /// `Err`: skipping it could hide a whole library from a report that still lists
 /// another one. Running out of time is an `Err` for the same reason. The depth
 /// cap and the symlink refusal are deliberate limits, not failures.
 fn find_steamapps_dirs(
-    dir: &Path,
+    dir: &std::fs::File,
+    dir_path: &Path,
     depth: u32,
-    max_depth: u32,
     deadline: Instant,
-    found: &mut Vec<PathBuf>,
+    on_open: &dyn Fn(&Path),
+    found: &mut dyn FnMut(&std::fs::File, PathBuf) -> Result<(), ScanError>,
 ) -> Result<(), ScanError> {
-    if depth > max_depth {
-        return Ok(());
-    }
+    on_open(dir_path);
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(read_failure(dir, &e)),
-    };
+    // `dir` is open, so even `NotFound` here is a failure (no `/proc`), not an absent home.
+    let rd = crate::nofollow_dir::read_dir(dir).map_err(|e| read_failure(dir_path, &e))?;
     for entry in rd {
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
-        let Some(entry) = listed(dir, entry)? else {
+        let Some(entry) = listed(dir_path, entry)? else {
             continue;
         };
-        let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(read_failure(&path, &e)),
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        if path.file_name().and_then(|n| n.to_str()) == Some("steamapps") {
-            found.push(path);
+        let name = entry.file_name();
+        let path = dir_path.join(&name);
+        if name == "steamapps" {
+            found(dir, path)?;
             continue; // steamapps is never nested inside steamapps
         }
-        find_steamapps_dirs(&path, depth + 1, max_depth, deadline, found)?;
+        if depth >= SCAN_STEAMAPPS_MAX_DEPTH {
+            continue;
+        }
+        if let Some(child) = open_listed_dir(dir, &path)? {
+            find_steamapps_dirs(&child, &path, depth + 1, deadline, on_open, found)?;
+        }
     }
     Ok(())
 }
@@ -968,111 +962,6 @@ fn find_steamapps_dirs(
 /// the control plane rejects the same values, so it was never ingested and is safe to skip.
 fn unusable_manifest(path: &Path, class: &'static str, reason: &str) -> ScanError {
     ScanError::new(class, format!("manifest {} {reason}", path.display()))
-}
-
-/// Glob `appmanifest_*.acf` directly inside `dir` (Steam never nests them
-/// further), enforcing the symlink refusal and the two caps from spec §7.4
-/// step 2, and deduplicating by appid — a directory reachable via both
-/// `relative_roots` and the depth walk must not double an entry.
-///
-/// An absent `dir` is an empty library (`Ok`); any other read error on `dir`,
-/// one of its entries, or a manifest is `Err` so the scan reports `ok: false`,
-/// and so is passing `deadline`. So is an `appmanifest_*.acf` regular file whose
-/// content is unreadable (see [`unusable_manifest`]). An invalid appid is
-/// dropped; symlinks, non-files, other filenames, duplicates and the
-/// `max_entries` cap stay quiet.
-fn collect_manifests(
-    dir: &Path,
-    out: &mut Vec<ManifestEntry>,
-    seen_appids: &mut HashSet<String>,
-    max_entries: usize,
-    max_manifest_bytes: u64,
-    deadline: Instant,
-) -> Result<(), ScanError> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(read_failure(dir, &e)),
-    };
-    for entry in rd {
-        if out.len() >= max_entries {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        let Some(entry) = listed(dir, entry)? else {
-            continue;
-        };
-        let path = entry.path();
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) {
-            continue;
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(read_failure(&path, &e)),
-        };
-        if meta.file_type().is_symlink() {
-            debug!(
-                "library-scan: refusing to read symlinked manifest {}",
-                path.display()
-            );
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        if meta.len() > max_manifest_bytes {
-            return Err(unusable_manifest(
-                &path,
-                CLASS_MANIFEST_OVER_CAP,
-                &format!(
-                    "is {} bytes, over the {max_manifest_bytes} byte cap",
-                    meta.len()
-                ),
-            ));
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(read_failure(&path, &e)),
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Err(unusable_manifest(
-                &path,
-                CLASS_MANIFEST_NOT_UTF8,
-                "is not valid UTF-8",
-            ));
-        };
-        match parse_acf(text) {
-            Ok(parsed) => {
-                if seen_appids.insert(parsed.external_id.clone()) {
-                    out.push(parsed);
-                }
-            }
-            // Validation point 1 of 4 (spec §10): drop the entry, and do NOT
-            // echo the value. Such an appid can never have been ingested, so
-            // omitting it prunes nothing.
-            Err(AcfParseError::InvalidAppid) => {
-                debug!(
-                    "library-scan: manifest {} has an appid that fails validation — dropped",
-                    path.display()
-                );
-            }
-            Err(AcfParseError::Malformed) => {
-                return Err(unusable_manifest(
-                    &path,
-                    CLASS_MANIFEST_UNPARSABLE,
-                    "failed to parse (malformed or incomplete)",
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 // ── The parser (spec §9) ────────────────────────────────────────────────────
@@ -1632,8 +1521,30 @@ fn read_vdf_at(dir_fd: &std::fs::File, max_manifest_bytes: u64) -> VdfRead {
     }
 }
 
+/// What one [`unusable_manifest`] does to a read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnUnusable {
+    /// The home walk: fail the scan.
+    Fail,
+    /// The amendment-115 reads: count it in [`ManifestSkips`] and read the ones after it.
+    Count,
+}
+
+/// What to do with an entry whose `name` or `install_dir` is over [`MAX_FIELD_JSON_BYTES`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnLongField {
+    /// The home reads: a dropped entry would read as "uninstalled".
+    Cut,
+    /// The helper's reads: count it in [`ManifestSkips`].
+    Drop,
+}
+
 /// Collect `appmanifest_*.acf` entries directly from an open directory descriptor
 /// via `/proc/self/fd` + `openat(..., O_NOFOLLOW)`, never re-resolving path names.
+///
+/// Deduplicates by appid. An invalid appid is dropped; symlinks, non-files, other
+/// filenames, duplicates and the `max_entries` cap stay quiet. A failed read of the
+/// directory, an entry or a manifest is `Err`, and so is passing `deadline`.
 #[allow(clippy::too_many_arguments)]
 fn collect_manifests_from_fd(
     dir_fd: &std::fs::File,
@@ -1642,7 +1553,8 @@ fn collect_manifests_from_fd(
     seen_appids: &mut HashSet<String>,
     max_entries: usize,
     max_manifest_bytes: u64,
-    field_cap: usize,
+    on_long: OnLongField,
+    on_unusable: OnUnusable,
     deadline: Instant,
 ) -> Result<ManifestSkips, ScanError> {
     use std::io::Read;
@@ -1686,9 +1598,16 @@ fn collect_manifests_from_fd(
         if !meta.is_file() {
             continue;
         }
-        // One unusable manifest is skipped and counted; the ones after it are still read.
+        let mut unusable = |class, reason: &str| match on_unusable {
+            OnUnusable::Fail => Err(unusable_manifest(&dir_label.join(fname), class, reason)),
+            OnUnusable::Count => {
+                skips.unusable += 1;
+                Ok(())
+            }
+        };
+        let over_cap = |len: u64| format!("is {len} bytes, over the {max_manifest_bytes} byte cap");
         if meta.len() > max_manifest_bytes {
-            skips.unusable += 1;
+            unusable(CLASS_MANIFEST_OVER_CAP, &over_cap(meta.len()))?;
             continue;
         }
         let mut bytes = Vec::new();
@@ -1699,34 +1618,57 @@ fn collect_manifests_from_fd(
             return Err(read_failure(&dir_label.join(fname), &e));
         }
         if bytes.len() as u64 > max_manifest_bytes {
-            skips.unusable += 1;
+            unusable(CLASS_MANIFEST_OVER_CAP, &over_cap(bytes.len() as u64))?;
             continue;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            skips.unusable += 1;
+            unusable(CLASS_MANIFEST_NOT_UTF8, "is not valid UTF-8")?;
             continue;
         };
         match parse_acf(text) {
-            Ok(parsed) if over_field_cap(&parsed, field_cap) => skips.too_long += 1,
-            Ok(parsed) => {
+            Ok(parsed) if on_long == OnLongField::Drop && has_long_field(&parsed) => {
+                skips.too_long += 1
+            }
+            Ok(mut parsed) => {
+                cut_long_field(&mut parsed.name);
+                cut_long_field(&mut parsed.install_dir);
                 if seen_appids.insert(parsed.external_id.clone()) {
                     out.push(parsed);
                 }
             }
+            // Never echo the value. Such an appid can never have been ingested, so
+            // omitting it prunes nothing (spec §10).
             Err(AcfParseError::InvalidAppid) => {
                 debug!("library-scan: manifest has an appid that fails validation — dropped");
             }
-            Err(AcfParseError::Malformed) => skips.unusable += 1,
+            Err(AcfParseError::Malformed) => unusable(
+                CLASS_MANIFEST_UNPARSABLE,
+                "failed to parse (malformed or incomplete)",
+            )?,
         }
     }
     Ok(skips)
 }
 
-/// Whether `name` or `install_dir`, as the helper's JSON reply spells it (escapes
-/// included), is longer than `cap` bytes. `usize::MAX` is no cap.
-fn over_field_cap(entry: &ManifestEntry, cap: usize) -> bool {
-    let json_len = |s: &str| serde_json::to_string(s).map_or(usize::MAX, |j| j.len());
-    cap != usize::MAX && (json_len(&entry.name) > cap || json_len(&entry.install_dir) > cap)
+fn json_len(s: &str) -> usize {
+    serde_json::to_string(s).map_or(usize::MAX, |j| j.len())
+}
+
+fn has_long_field(entry: &ManifestEntry) -> bool {
+    json_len(&entry.name) > MAX_FIELD_JSON_BYTES
+        || json_len(&entry.install_dir) > MAX_FIELD_JSON_BYTES
+}
+
+fn cut_long_field(field: &mut String) {
+    let mut len = "\"\"".len();
+    let cut = field.char_indices().find_map(|(at, c)| {
+        len += json_len(c.encode_utf8(&mut [0; 4])) - "\"\"".len();
+        (len > MAX_FIELD_JSON_BYTES).then_some(at)
+    });
+    if let Some(at) = cut {
+        // A copy: `truncate` would keep the whole allocation.
+        *field = field[..at].to_owned();
+    }
 }
 
 /// Manifests a descriptor read skipped. `unusable` (over the size cap, not UTF-8,
@@ -2059,16 +2001,6 @@ fn extend_with_library_folders(
     }
 
     // Walk mapped in-home vdf folders via openat(O_NOFOLLOW) (direct manifests only, no depth search).
-    let mut seen_dir_inodes: HashSet<(u64, u64)> = home_walk
-        .seen_dirs
-        .iter()
-        .filter_map(|p| {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(p)
-                .ok()
-                .map(|m| (m.dev(), m.ino()))
-        })
-        .collect();
     for rel in &in_home_vdf_rels {
         if home_walk.entries.len() >= scan.max_entries {
             break;
@@ -2087,7 +2019,7 @@ fn extend_with_library_folders(
                     continue;
                 }
                 if let Some(ino) = dir_inode(&dir_fd) {
-                    if !seen_dir_inodes.insert(ino) {
+                    if !home_walk.seen_inodes.insert(ino) {
                         continue;
                     }
                 }
@@ -2098,7 +2030,8 @@ fn extend_with_library_folders(
                     &mut home_walk.seen_appids,
                     scan.max_entries,
                     scan.max_manifest_bytes,
-                    usize::MAX,
+                    OnLongField::Cut,
+                    OnUnusable::Count,
                     env.deadline,
                 ) {
                     Ok(skips) => counts.manifest_unusable += skips.unusable,
@@ -2432,39 +2365,81 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resolve_relative_root_refuses_absolute_relative_root() {
-        assert_eq!(
-            resolve_relative_root(Path::new("/root"), "/etc/passwd"),
-            Ok(None)
-        );
-    }
-
-    #[test]
-    fn resolve_relative_root_refuses_traversal() {
-        assert_eq!(
-            resolve_relative_root(Path::new("/root"), "../../etc"),
-            Ok(None)
-        );
-    }
-
-    #[test]
-    fn resolve_relative_root_accepts_plain_relative() {
+    fn a_relative_root_outside_the_home_or_missing_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(".local/share/Steam/steamapps");
-        fs::create_dir_all(&target).unwrap();
-        assert_eq!(
-            resolve_relative_root(dir.path(), ".local/share/Steam/steamapps"),
-            Ok(Some(target))
+        let home = dir.path().join("u1");
+        fs::create_dir_all(&home).unwrap();
+        let outside = dir.path().join("steamapps");
+        write(
+            &outside.join("appmanifest_111111.acf"),
+            &synth_manifest("111111"),
         );
+        let roots = [
+            outside.to_str().unwrap().to_string(),
+            "../steamapps".to_string(),
+            ".local/share/Steam/steamapps".to_string(),
+        ];
+        let entries = walk_and_parse(&home, &roots, 512, 1_048_576).unwrap();
+        assert!(entries.is_empty(), "{entries:?}");
     }
 
+    /// The home walk's read of one directory.
+    fn collect_dir(
+        dir: &Path,
+        max_entries: usize,
+        deadline: Instant,
+    ) -> Result<Vec<ManifestEntry>, ScanError> {
+        let mut out = Vec::new();
+        collect_manifests_from_fd(
+            &crate::nofollow_dir::open_dir(dir).unwrap(),
+            dir,
+            &mut out,
+            &mut HashSet::new(),
+            max_entries,
+            1_048_576,
+            OnLongField::Cut,
+            OnUnusable::Fail,
+            deadline,
+        )?;
+        Ok(out)
+    }
+
+    /// Both home reads: the walk, and a folder `libraryfolders.vdf` names.
     #[test]
-    fn resolve_relative_root_refuses_missing_intermediate() {
+    fn a_home_entry_with_an_over_long_name_is_cut_and_still_reported() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            resolve_relative_root(dir.path(), ".local/share/Steam/steamapps"),
-            Ok(None)
+        let homes = dir.path().join("homes");
+        let user_home = homes.join("u1");
+        let steamapps = user_home.join(".local/share/Steam/steamapps");
+        let long = "\u{1}é".repeat(100_000);
+        let manifest = |appid: &str| {
+            format!(r#""AppState" {{ "appid" "{appid}" "name" "{long}" "installdir" "{long}" }}"#)
+        };
+        write(&steamapps.join("appmanifest_1.acf"), &manifest("1"));
+        write(
+            &user_home.join("extra/steamapps/appmanifest_2.acf"),
+            &manifest("2"),
         );
+        write(
+            &steamapps.join("libraryfolders.vdf"),
+            &vdf_with_paths(&["/home/quasar/extra"]),
+        );
+        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
+        let outcome = scan_root_path_with(&task, &make_env(&homes, ""), &NoopMountReader).unwrap();
+        assert!(!outcome.incomplete);
+        assert_eq!(outcome.counts.entry_too_long, 0);
+        let mut ids: Vec<_> = outcome.entries.iter().map(|e| &e.external_id).collect();
+        ids.sort();
+        assert_eq!(ids, ["1", "2"]);
+        for field in outcome
+            .entries
+            .iter()
+            .flat_map(|e| [&e.name, &e.install_dir])
+        {
+            // `\u0001` and `é` take 6 and 2 bytes: 63 pairs and one more `\u0001`.
+            assert_eq!(*field, format!("{}\u{1}", "\u{1}é".repeat(63)));
+            assert!(field.capacity() <= MAX_FIELD_JSON_BYTES);
+        }
     }
 
     #[test]
@@ -2477,17 +2452,7 @@ pub(crate) mod tests {
         let link = steamapps.join("appmanifest_111111.acf");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        collect_manifests(
-            &steamapps,
-            &mut out,
-            &mut seen,
-            512,
-            1_048_576,
-            far_deadline(),
-        )
-        .unwrap();
+        let out = collect_dir(&steamapps, 512, far_deadline()).unwrap();
         assert!(out.is_empty(), "a symlinked manifest must never be read");
     }
 
@@ -2518,14 +2483,6 @@ pub(crate) mod tests {
         // `steamapps` component, not that component itself.
         std::os::unix::fs::symlink(&outside, root.join(".local")).unwrap();
 
-        // The resolver must refuse outright...
-        assert_eq!(
-            resolve_relative_root(&root, ".local/share/Steam/steamapps"),
-            Ok(None),
-            "a symlinked intermediate component must not be walked through"
-        );
-
-        // ...and the full walk must find nothing, not the outside game.
         let entries = walk_and_parse(
             &root,
             &[".local/share/Steam/steamapps".to_string()],
@@ -2551,17 +2508,7 @@ pub(crate) mod tests {
                 &synth_manifest(&appid),
             );
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        collect_manifests(
-            &steamapps,
-            &mut out,
-            &mut seen,
-            3,
-            1_048_576,
-            far_deadline(),
-        )
-        .unwrap();
+        let out = collect_dir(&steamapps, 3, far_deadline()).unwrap();
         assert_eq!(
             out.len(),
             3,
@@ -2762,17 +2709,6 @@ pub(crate) mod tests {
         let entries =
             walk_and_parse(dir.path(), &["steamapps".to_string()], 512, 1_048_576).unwrap();
         assert!(entries.is_empty());
-        let mut out = Vec::new();
-        collect_manifests(
-            &dir.path().join("steamapps"),
-            &mut out,
-            &mut HashSet::new(),
-            512,
-            1_048_576,
-            far_deadline(),
-        )
-        .unwrap();
-        assert!(out.is_empty());
     }
 
     /// Mode bits do not bite root, so there is nothing to provoke.
@@ -2787,7 +2723,7 @@ pub(crate) mod tests {
     fn unreadable_steamapps_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let steamapps = dir.path().join("steamapps");
@@ -2815,7 +2751,7 @@ pub(crate) mod tests {
     fn unreadable_ancestor_met_during_discovery_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let hidden = dir.path().join("hidden");
@@ -2853,15 +2789,7 @@ pub(crate) mod tests {
             &dir.path().join("appmanifest_444444.acf"),
             &synth_manifest("444444"),
         );
-        let err = collect_manifests(
-            dir.path(),
-            &mut Vec::new(),
-            &mut HashSet::new(),
-            512,
-            1_048_576,
-            Instant::now(),
-        )
-        .unwrap_err();
+        let err = collect_dir(dir.path(), 512, Instant::now()).unwrap_err();
         assert!(err.message.contains("timed out"), "{err}");
     }
 
@@ -2897,7 +2825,7 @@ pub(crate) mod tests {
     fn unreadable_directory_past_the_depth_cap_is_not_a_failure() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let mut deep = dir.path().to_path_buf();
@@ -2916,7 +2844,7 @@ pub(crate) mod tests {
     fn unreadable_manifest_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let steamapps = dir.path().join("steamapps");
@@ -2933,7 +2861,7 @@ pub(crate) mod tests {
     fn unreadable_ancestor_of_a_requested_root_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let share = dir.path().join(".local/share");
@@ -4794,38 +4722,6 @@ pub(crate) mod tests {
         assert_eq!(outcome.entries.len(), 1);
     }
 
-    #[test]
-    fn long_names_are_capped_only_through_the_helper() {
-        let dir = tempfile::tempdir().unwrap();
-        let homes = dir.path().join("homes");
-        let user_home = homes.join("u1");
-        let long = "n".repeat(600);
-        let acf = |appid: &str| {
-            format!(
-                r#""AppState" {{ "appid" "{appid}" "name" "{long}" "installdir" "{long}" "SizeOnDisk" "1" "StateFlags" "4" }}"#
-            )
-        };
-        let steamapps = user_home.join(".local/share/Steam/steamapps");
-        write(&steamapps.join("appmanifest_517710.acf"), &acf("517710"));
-        write(
-            &user_home.join("lib/steamapps/appmanifest_600001.acf"),
-            &acf("600001"),
-        );
-        write(
-            &steamapps.join("libraryfolders.vdf"),
-            &vdf_with_paths(&["/home/quasar/lib"]),
-        );
-        let env = make_env(&homes, "");
-        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
-        let outcome = scan_root_path_with(&task, &env, &NoopMountReader).unwrap();
-        assert_eq!(outcome.entries.len(), 2);
-        assert!(outcome
-            .entries
-            .iter()
-            .all(|e| e.name == long && e.install_dir == long));
-        assert_eq!(outcome.counts.entry_too_long, 0);
-    }
-
     // ── Limits & read order ─────────────────────────────────────────────────
 
     #[test]
@@ -5297,7 +5193,8 @@ pub(crate) mod tests {
             &mut seen,
             512,
             1_048_576,
-            usize::MAX,
+            OnLongField::Cut,
+            OnUnusable::Count,
             far_deadline(),
         )
         .unwrap();
@@ -5309,5 +5206,57 @@ pub(crate) mod tests {
         assert!(user_home
             .join("p/b/steamapps/appmanifest_777002.acf")
             .exists());
+    }
+
+    /// Every directory the home walk reads, swapped for a symlink out of the home after
+    /// it was opened: the walk still reads the directory it opened.
+    #[test]
+    fn home_walk_never_follows_a_directory_swapped_for_a_symlink() {
+        // (directory swapped, requested roots): a requested root and its parent, then a
+        // discovered `steamapps` and a directory the search descends into.
+        for (swap, roots) in [
+            ("lib/steamapps", vec!["lib/steamapps".to_string()]),
+            ("lib", vec!["lib/steamapps".to_string()]),
+            ("lib/steamapps", vec![]),
+            ("lib", vec![]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("u1");
+            let outside = dir.path().join("u2");
+            write(
+                &home.join("lib/steamapps/appmanifest_111111.acf"),
+                &synth_manifest("111111"),
+            );
+            write(
+                &outside.join("lib/steamapps/appmanifest_999999.acf"),
+                &synth_manifest("999999"),
+            );
+            // Swapped when the walk has opened `lib/steamapps` or, for the search, `lib`.
+            let trigger = if roots.is_empty() {
+                swap
+            } else {
+                "lib/steamapps"
+            };
+            let swapped = std::cell::Cell::new(false);
+            let walk = walk_home_until_with_hook(
+                &home,
+                &roots,
+                512,
+                1_048_576,
+                far_deadline(),
+                &|opened| {
+                    if opened == home.join(trigger) && !swapped.replace(true) {
+                        fs::rename(home.join(swap), dir.path().join("moved")).unwrap();
+                        std::os::unix::fs::symlink(outside.join(swap), home.join(swap)).unwrap();
+                    }
+                },
+            )
+            .unwrap();
+            assert!(swapped.get());
+            // The swap is real: the path now leads to the other home's library.
+            assert!(home.join("lib/steamapps/appmanifest_999999.acf").exists());
+            let ids: Vec<&str> = walk.entries.iter().map(|e| &*e.external_id).collect();
+            assert_eq!(ids, ["111111"], "swapped {swap}, requested {roots:?}");
+        }
     }
 }

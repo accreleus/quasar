@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { BLOCK_LOST, BLOCK_ZERO, blockLayout, buildUpload, parsePwv1 } from "./bitstream";
-import { PyroWaveReceiver, type PyroWaveFrame } from "./receiver";
+import { MAX_PENDING_FRAMES, PyroWaveReceiver, type PyroWaveFrame } from "./receiver";
 import { parseVideoDatagram, type VideoFragment } from "../webtransport/framing";
 import { packPyroWave, pyroWaveDatagrams } from "../webtransport/testSupport";
 
@@ -261,5 +261,21 @@ describe("PyroWaveReceiver", () => {
       expect(up.offsets[1]).not.toBe(BLOCK_LOST);
       expect(up.offsets[90]).not.toBe(BLOCK_LOST);
     });
+  });
+
+  it("tells each frame once as it closes: whole, short at its deadline, evicted (#1323)", () => {
+    const closed: unknown[][] = [];
+    const r = new PyroWaveReceiver(3, N, FRAME_MS, (...c) => void closed.push(c));
+    const size = (f: VideoFragment[]) => f.reduce((a, x) => a + x.payload.length, 0);
+    const full = fragments(1);
+    r.push(full[0], 5);
+    feed(r, full.slice(1), 7);
+    expect(closed).toEqual([[1, full[0].captureUs, true, true, 5, 7, size(full), 0, 0]]);
+    const short = fragments(2).slice(2);
+    feed(r, short, 20);
+    r.due(20 + FRAME_MS);
+    expect(closed[1]).toEqual([2, short[0].captureUs, true, false, 20, 20, size(short), 2, 0]);
+    for (let seq = 3; seq <= 3 + MAX_PENDING_FRAMES; seq++) feed(r, fragments(seq).slice(1), 40);
+    expect(closed.slice(2).map((c) => [c[0], c[3], c[7]])).toEqual([[3, false, 1]]);
   });
 });

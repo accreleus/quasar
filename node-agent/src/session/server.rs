@@ -11,6 +11,7 @@ use super::signaling::{PcId, SignalMsg};
 /// Apply one inbound signaling message to the `webrtcbin` its `pc` field names (#304), as
 /// the offerer: accept an answer, add an ICE candidate, restart ICE. `audio_webrtc` is
 /// `None` when audio is disabled; `pc: "audio"` messages are then logged and dropped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_inbound_as_offerer(
     msg: SignalMsg,
     webrtc: &gst::Element,
@@ -19,9 +20,10 @@ pub(crate) fn apply_inbound_as_offerer(
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
     on_confirmed: Option<pipeline::OnConfirmed>,
+    numbering: pipeline::OfferNumbering,
 ) -> Result<()> {
     match msg {
-        SignalMsg::Answer { sdp, pc } => {
+        SignalMsg::Answer { sdp, pc, .. } => {
             let Some(target) = webrtc_for_pc(pc, webrtc, audio_webrtc) else {
                 tracing::warn!(
                     token = "audio-pc-absent-answer-dropped",
@@ -90,13 +92,15 @@ pub(crate) fn apply_inbound_as_offerer(
             tracing::info!("ICE restart requested ({pc} PC) — creating fresh offer");
             // No session id reaches here, so this offer's "offer created" line is
             // untagged (session="").
-            pipeline::restart_ice(target, out_tx.clone(), pc, String::new());
+            pipeline::restart_ice(target, out_tx.clone(), pc, String::new(), numbering);
         }
         SignalMsg::Error { message, .. } => tracing::warn!(
             token = "signaling-peer-error",
             "peer signaled error: {message}"
         ),
         SignalMsg::Bye => tracing::info!("peer signaled bye"),
+        // Host -> client only.
+        SignalMsg::TransportFailed { .. } => {}
     }
     Ok(())
 }
@@ -187,7 +191,7 @@ pub(crate) fn classify_inbound(
     from: impl FnOnce(&str) -> AnswerFrom,
 ) -> Inbound {
     match msg {
-        SignalMsg::Answer { sdp, pc } => {
+        SignalMsg::Answer { sdp, pc, .. } => {
             let from_displaced = pipeline::ice_ufrag(sdp)
                 .is_some_and(|ufrag| displaced.iter().any(|gone| gone == ufrag));
             if from_displaced {
@@ -216,10 +220,7 @@ mod inbound_tests {
     use crate::session::signaling::{IceCandidate, PcId, SignalMsg};
 
     fn answer(pc: PcId, ufrag: &str) -> SignalMsg {
-        SignalMsg::Answer {
-            sdp: format!("v=0\r\na=ice-ufrag:{ufrag}\r\n"),
-            pc: Some(pc),
-        }
+        SignalMsg::answer(format!("v=0\r\na=ice-ufrag:{ufrag}\r\n"), Some(pc))
     }
 
     fn ice() -> SignalMsg {

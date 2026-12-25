@@ -127,14 +127,15 @@ fn rel(code: i32, value: i32) -> (u16, u16, i32) {
 }
 
 /// The launch path itself: this is the call the `UI_SET_PHYS` bug failed, and
-/// what `session/source.rs` treats as fatal.
+/// what `session/source.rs` treats as fatal. With four pads each has its own node and `phys`,
+/// and a write to pad 1 reads back on pad 1 only (#1466).
 #[test]
 #[ignore = "needs /dev/uinput and root: make test-uinput"]
-fn uinput_create_yields_three_real_evdev_nodes() {
-    let Some((devs, _)) = devices("uinput_create_yields_three_real_evdev_nodes") else {
+fn uinput_create_yields_a_real_evdev_node_per_device() {
+    let Some((devs, _)) = devices("uinput_create_yields_a_real_evdev_node_per_device") else {
         return;
     };
-    for path in [&devs.keyboard_path, &devs.mouse_path, &devs.gamepad_path] {
+    for path in [&devs.keyboard_path, &devs.mouse_path, &devs.pads[0].path] {
         let meta = std::fs::metadata(path).unwrap_or_else(|e| panic!("stat {path:?}: {e}"));
         assert!(
             meta.file_type().is_char_device(),
@@ -142,7 +143,29 @@ fn uinput_create_yields_three_real_evdev_nodes() {
         );
     }
     assert_ne!(devs.keyboard_path, devs.mouse_path);
-    assert_ne!(devs.mouse_path, devs.gamepad_path);
+    assert_ne!(devs.mouse_path, devs.pads[0].path);
+    drop(devs);
+
+    let tag = unique_tag();
+    let devs = VirtualDevices::create_with(&tag, 4).unwrap();
+    let nodes: std::collections::BTreeSet<_> = devs.device_nodes().into_iter().collect();
+    assert_eq!(nodes.len(), 6, "{nodes:?}");
+    assert_eq!(devs.udev_records.len(), 6);
+    let pads: Vec<_> = devs.pads.iter().map(|pad| open_evdev(&pad.path)).collect();
+    for (num, pad) in pads.iter().enumerate() {
+        let phys = c_string(pad.physical_location().expect("EVIOCGPHYS"));
+        assert_eq!(phys, format!("quasar/{tag}/input{num}"));
+    }
+    devs.gamepad(1, &[1.0], &[]).unwrap();
+    assert_eq!(read_frame(&pads[1]), vec![key(isys::BTN_SOUTH, 1)]);
+    for num in [0, 2, 3] {
+        let mut buf = [ev(0, 0, 0); 8];
+        assert_eq!(
+            pads[num].read(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "pad {num} heard pad 1's button"
+        );
+    }
 }
 
 /// Issue #348: the kernel really reports the wired Xbox 360 identity, and the
@@ -153,7 +176,7 @@ fn uinput_gamepad_reports_the_xbox360_identity() {
     let Some((devs, tag)) = devices("uinput_gamepad_reports_the_xbox360_identity") else {
         return;
     };
-    let pad = open_evdev(&devs.gamepad_path);
+    let pad = open_evdev(&devs.pads[0].path);
     let id = pad.device_id().expect("EVIOCGID");
     assert_eq!(
         (id.bustype, id.vendor, id.product, id.version),
@@ -182,7 +205,7 @@ fn uinput_gamepad_exposes_exactly_the_xpad_key_set() {
     let Some((devs, _)) = devices("uinput_gamepad_exposes_exactly_the_xpad_key_set") else {
         return;
     };
-    let pad = open_evdev(&devs.gamepad_path);
+    let pad = open_evdev(&devs.pads[0].path);
     let exposed: Vec<u16> = pad
         .key_bits()
         .expect("EVIOCGBIT(EV_KEY)")
@@ -223,7 +246,7 @@ fn uinput_gamepad_exposes_the_xpad_axes_and_ranges() {
     let Some((devs, _)) = devices("uinput_gamepad_exposes_the_xpad_axes_and_ranges") else {
         return;
     };
-    let pad = open_evdev(&devs.gamepad_path);
+    let pad = open_evdev(&devs.pads[0].path);
     let axes: Vec<AbsoluteAxis> = pad
         .absolute_bits()
         .expect("EVIOCGBIT(EV_ABS)")
@@ -271,17 +294,17 @@ fn uinput_gamepad_injection_reads_back_as_xpad_events() {
     let Some((devs, _)) = devices("uinput_gamepad_injection_reads_back_as_xpad_events") else {
         return;
     };
-    let pad = open_evdev(&devs.gamepad_path);
+    let pad = open_evdev(&devs.pads[0].path);
     let mut buttons = vec![0.0; 17];
     let mut axes = vec![0.0; 4];
 
     buttons[2] = 1.0; // W3C X
-    devs.gamepad(&buttons, &axes).unwrap();
+    devs.gamepad(0, &buttons, &axes).unwrap();
     assert_eq!(read_frame(&pad), vec![key(isys::BTN_NORTH, 1)]);
 
     buttons[2] = 0.0;
     buttons[12] = 1.0; // d-pad up
-    devs.gamepad(&buttons, &axes).unwrap();
+    devs.gamepad(0, &buttons, &axes).unwrap();
     let frame = read_frame(&pad);
     assert!(frame.contains(&key(isys::BTN_NORTH, 0)), "{frame:?}");
     assert!(frame.contains(&abs(isys::ABS_HAT0Y, -1)), "{frame:?}");
@@ -290,7 +313,7 @@ fn uinput_gamepad_injection_reads_back_as_xpad_events() {
     buttons[6] = 1.0; // LT
     buttons[16] = 1.0; // Guide
     axes[0] = -1.0; // left stick full left
-    devs.gamepad(&buttons, &axes).unwrap();
+    devs.gamepad(0, &buttons, &axes).unwrap();
     let frame = read_frame(&pad);
     for want in [
         abs(isys::ABS_HAT0Y, 0),
@@ -375,7 +398,7 @@ fn uinput_drop_removes_the_devices_and_udev_export() {
     assert!(marker.exists(), "udev export wrote no ownership marker");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
 
-    let sysfs: Vec<PathBuf> = [&devs.keyboard_path, &devs.mouse_path, &devs.gamepad_path]
+    let sysfs: Vec<PathBuf> = [&devs.keyboard_path, &devs.mouse_path, &devs.pads[0].path]
         .iter()
         .map(|p| Path::new("/sys/class/input").join(p.file_name().unwrap()))
         .collect();

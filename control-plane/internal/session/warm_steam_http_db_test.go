@@ -117,6 +117,7 @@ func TestParkedSessionRoutesAre404ExceptAdminReadAndStop(t *testing.T) {
 		{http.MethodPost, base + "/signaling-token", nil}, {http.MethodPost, base + "/swap", swap},
 		{http.MethodPatch, base + "/display", display}, {http.MethodPost, base + "/stats", nil},
 		{http.MethodPost, base + "/trace/events", nil}, {http.MethodPost, base + "/trace/clock", nil},
+		{http.MethodPost, base + "/trace/frames", nil},
 		{http.MethodGet, base + "/verdict", nil},
 	} {
 		resp, _ := w.do(t, r.method, r.path, w.token, r.body)

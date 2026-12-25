@@ -3,8 +3,8 @@
 #
 #   gh api .../pulls/N/files --jq '.[].filename' | scripts/verify/ci-changed-areas.sh
 #
-# Reads changed paths on stdin and prints `go=`, `web=`, `rust=`, `site=` and `deploy=` as
-# true/false. ci.yml runs a test job on a pull request into develop only when its area
+# Reads changed paths on stdin and prints `go=`, `web=`, `rust=`, `site=`, `deploy=` and
+# `deps=` as true/false. ci.yml runs a test job on a pull request into develop only when its area
 # says true. A push to develop runs every job regardless, so a miss here is caught on
 # develop, never shipped.
 #
@@ -21,6 +21,7 @@
 #         control-plane/internal/buildinfo/recipe.go  (rust + the engine suite)
 #   site  site/**  protocol  testdata/**  deploy/**
 #   deploy deploy/**  scripts/dev/test-compose-overlays.sh  (the compose render test, #967)
+#   deps  the lock files the dependency audit reads, the Go builder pin, the audit itself
 #   all   .github/**  scripts/verify/ci-*  .gitmodules
 #   none  everything else: docs, CHANGELOG, scripts outside CI, design files
 #
@@ -29,8 +30,14 @@ set -euo pipefail
 
 [ $# -eq 0 ] || { echo "usage: ci-changed-areas.sh < changed-paths" >&2; exit 2; }
 
-go=false web=false rust=false site=false deploy=false
+go=false web=false rust=false site=false deploy=false deps=false
 while IFS= read -r p; do
+  case "$p" in
+    .github/*|scripts/verify/ci-*|.gitmodules) deps=true ;;
+    Cargo.lock|*/Cargo.lock|control-plane/go.mod|control-plane/go.sum) deps=true ;;
+    web/package-lock.json|site/package-lock.json|deploy/Dockerfile.control.prod) deps=true ;;
+    scripts/verify/security.sh|scripts/verify/accepted-advisories.txt) deps=true ;;
+  esac
   case "$p" in
     .github/*|scripts/verify/ci-*|.gitmodules) go=true web=true rust=true site=true deploy=true ;;
     deploy/*) go=true web=true rust=true site=true deploy=true ;;
@@ -51,4 +58,4 @@ while IFS= read -r p; do
     site/*) site=true ;;
   esac
 done
-printf 'go=%s\nweb=%s\nrust=%s\nsite=%s\ndeploy=%s\n' "$go" "$web" "$rust" "$site" "$deploy"
+printf 'go=%s\nweb=%s\nrust=%s\nsite=%s\ndeploy=%s\ndeps=%s\n' "$go" "$web" "$rust" "$site" "$deploy" "$deps"

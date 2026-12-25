@@ -151,10 +151,8 @@ mod tests {
     fn every_video_payloader_gets_the_rtp_mtu_budget() {
         gst::init().unwrap();
         for codec in [Codec::H264, Codec::H265, Codec::Av1] {
-            if gst::ElementFactory::find(codec.rtp_payloader()).is_none() {
-                // rtpav1pay ships in gst-plugins-rs (`rsrtp`).
-                eprintln!("skipping {}: not in this GStreamer", codec.rtp_payloader());
-                continue;
+            if !super::super::elements_or_skip(&[codec.rtp_payloader()]) {
+                continue; // rtpav1pay ships in gst-plugins-rs (`rsrtp`)
             }
             let payloader = build_video_payloader(codec, 1000).expect("payloader");
             assert_eq!(
@@ -245,8 +243,7 @@ mod tests {
         gst::init().unwrap();
         for codec in [Codec::H264, Codec::H265, Codec::Av1] {
             let name = codec.rtp_payloader();
-            if gst::ElementFactory::find(name).is_none() {
-                eprintln!("skipping {name}: not in this GStreamer");
+            if !super::super::elements_or_skip(&[name]) {
                 continue;
             }
             let (caps, au) = access_unit(codec);

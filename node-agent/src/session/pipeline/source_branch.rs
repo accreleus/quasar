@@ -435,14 +435,12 @@ mod tests {
     fn encode_src_properties_land_on_the_compositor() {
         gst::init().unwrap();
         let Ok(el) = gst::ElementFactory::make("waylanddisplaysrc").build() else {
-            eprintln!("skipped: no waylanddisplaysrc");
-            return;
+            return super::super::live_skip("this image has no waylanddisplaysrc");
         };
         if el.find_property("ring-depth").is_none()
             || el.find_property("linear-encode-src").is_none()
         {
-            eprintln!("skipped: this waylanddisplaysrc predates ring-depth / linear-encode-src");
-            return;
+            return super::super::live_skip("waylanddisplaysrc predates its encode properties");
         }
         set_encode_src_properties(&el, linear_encode_src_for(Some(GpuVendor::Amd)), Some(2));
         assert!(el.property::<bool>("linear-encode-src"));

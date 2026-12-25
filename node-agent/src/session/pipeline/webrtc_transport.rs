@@ -272,7 +272,7 @@ pub struct WebRtcSlot {
     /// viewer reconnecting over the same path would black out again at the configured size.
     payloader: gst::Element,
     encoder: gst::Element,
-    out_tx: OutTx,
+    pub(crate) out_tx: OutTx,
     devices: Option<Arc<VirtualDevices>>,
     input_state: Arc<InputState>,
     metrics: Arc<SessionMetrics>,
@@ -608,9 +608,25 @@ impl WebRtcSlot {
         else {
             return Ok(None);
         };
+        self.bind_metrics(tap.media());
         self.share_input(Some(tap.media().clone()));
         self.tap_audio_for_stream(Some(tap.audio()));
         Ok(Some(tap))
+    }
+
+    /// Binds a WebTransport sender to the session's metrics: the PyroWave flag (amendment
+    /// 113) and `pong.frames` (amendment 122). Not under `QUASAR_DIAG_NO_OBS`, where no
+    /// encode probe counts: its pong must omit `frames`, never hold a standing zero.
+    pub(crate) fn bind_metrics(&self, media: &crate::webtransport::Media) {
+        if self.observe {
+            media.set_metrics(Arc::downgrade(&self.metrics));
+        }
+    }
+
+    /// No WebTransport sender serves the session: nobody is on PyroWave, whatever flag the
+    /// sender that left, or a rebuilt-away one, set on the metrics (amendments 113, 122).
+    pub(crate) fn clear_pyrowave(&self) {
+        self.metrics.set_pyrowave_active(false);
     }
 
     /// A WebTransport client took the session: `video`'s peer gets no more media. The
@@ -735,6 +751,7 @@ impl WebRtcSlot {
             self.out_tx.clone(),
             PcId::Video,
             self.session_id.clone(),
+            Some((self.ownership.clone(), id)),
         );
         warn_on_fingerprint_mismatch(&webrtc, PcId::Video, self.session_id.clone());
         // Its peer connected: the encoder is mid-GOP, so RTP flows from a keyframe on,
@@ -784,6 +801,8 @@ impl WebRtcSlot {
                     cfg.stream.width,
                     cfg.stream.height,
                     input_channel_mode,
+                    // As `bind_metrics`: no `frames` under QUASAR_DIAG_NO_OBS.
+                    self.observe.then(|| Arc::downgrade(&self.metrics)),
                 );
                 tracing::info!(
                     "created 'input' DataChannel ({input_channel_mode}, agent side, encode pipeline)"
@@ -843,7 +862,7 @@ impl WebRtcSlot {
             .as_ref()
             .filter(|_| self.webtransport.lock().unwrap().is_none())
         {
-            match devices.release_all() {
+            match devices.release_viewer() {
                 Ok(()) => tracing::info!(
                     token = "transport-replaced-input-released",
                     "video PC: the previous transport is down; keys and buttons its peer \
@@ -1018,6 +1037,7 @@ impl WebRtcSlot {
             self.out_tx.clone(),
             PcId::Audio,
             self.session_id.clone(),
+            Some((self.ownership.clone(), audio_id)),
         );
         warn_on_fingerprint_mismatch(&audio_webrtc, PcId::Audio, self.session_id.clone());
         audio_pipe

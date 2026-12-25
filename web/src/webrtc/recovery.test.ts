@@ -161,7 +161,20 @@ describe("RecoveryController", () => {
     vi.runAllTimers();
 
     expect(retry).not.toHaveBeenCalled();
-    expect(states.at(-1)?.message).toBe("Recovery cancelled");
+    expect(states.at(-1)).toMatchObject({ phase: "failed", failureKind: "cancelled", message: "Recovery cancelled" });
+  });
+
+  it("reports a cancel after a lost path has stopped it, but not after a takeover", () => {
+    const states: RecoveryState[] = [];
+    const recovery = new RecoveryController({ onRetry: vi.fn(), onState: (state) => states.push(state) });
+
+    recovery.terminal("path lost");
+    recovery.cancel();
+    expect(states.at(-1)).toMatchObject({ phase: "failed", failureKind: "cancelled" });
+
+    recovery.superseded("taken over");
+    recovery.cancel();
+    expect(states.at(-1)?.phase).toBe("superseded");
   });
 
   describe("#128 — signalling health is tracked apart from media health", () => {

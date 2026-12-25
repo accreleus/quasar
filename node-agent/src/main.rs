@@ -570,7 +570,7 @@ fn exercise_virtual_input() -> Result<(), String> {
         "created: keyboard={}, mouse={}, gamepad={}",
         devices.keyboard_path.display(),
         devices.mouse_path.display(),
-        devices.gamepad_path.display()
+        devices.pads[0].path.display()
     );
 
     let step = |name: &str, result: anyhow::Result<()>| -> Result<(), String> {
@@ -605,8 +605,8 @@ fn exercise_virtual_input() -> Result<(), String> {
     )?;
     step(
         "gamepad A + left stick",
-        write_if_grabbed(ExclusiveGrab::take(&devices.gamepad_path), || {
-            devices.gamepad(&[1.0], &[0.5, -0.5])
+        write_if_grabbed(ExclusiveGrab::take(&devices.pads[0].path), || {
+            devices.gamepad(0, &[1.0], &[0.5, -0.5])
         }),
     )?;
     Ok(())

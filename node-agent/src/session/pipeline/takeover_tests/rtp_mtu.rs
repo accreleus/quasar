@@ -106,7 +106,7 @@ fn accept_rtx(sdp: String) -> String {
         )
 }
 
-fn accept_red_ulpfec_rtx(sdp: String) -> String {
+pub(super) fn accept_red_ulpfec_rtx(sdp: String) -> String {
     sdp.replace("RTP/SAVPF 96\r\n", "RTP/SAVPF 96 97 98 99 100\r\n")
         .replace(
             "a=rtpmap:96 H264/90000\r\n",

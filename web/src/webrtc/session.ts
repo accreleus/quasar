@@ -12,7 +12,7 @@
 // No React here so it can be instantiated in a useEffect and cleaned up on unmount.
 
 import { applyPlayout, resolveInitialPlayoutMs } from "./playout";
-import { RecoveryController, type RecoveryState } from "./recovery";
+import { FRAME_REFUSED_ADVICE, FRAME_REFUSED_TITLE, RecoveryController, type RecoveryState } from "./recovery";
 import { DETECTION_BOUND_MS, REBUILD_BUDGET_MS, RecoveryEpisode } from "./recoveryEpisode";
 
 export type StatusHandler = (msg: string) => void;
@@ -51,6 +51,10 @@ export const WS_CLOSE_TAKEN_OVER = 4410;
  * legitimately succeed against an expired one — that path is unchanged.
  */
 export const WS_CLOSE_TOKEN_REJECTED = 4401;
+
+/** The relay refused a frame this client sent and forwarded nothing
+ *  (control-plane/internal/signal/handler.go, `validateBrowserFrame`). */
+export const WS_CLOSE_UNSUPPORTED_DATA = 1003;
 
 /**
  * #128 — close codes that end the in-place re-attach loop, because another
@@ -603,6 +607,13 @@ export class QuasarSession {
       }
       if (this.ended) {
         this.onHostGone?.();
+        return;
+      }
+      // Final: every retry would send the same frame. A rebuild's socket before its first
+      // frame is C17c's, which retries whatever the code.
+      if (e.code === WS_CLOSE_UNSUPPORTED_DATA && !this.attachUnproven) {
+        const why = `${e.code}: ${e.reason || "unsupported data"}`;
+        this.recovery.terminal(`${FRAME_REFUSED_TITLE}. ${FRAME_REFUSED_ADVICE} (${why})`, "refused", why);
         return;
       }
       // A rebind attempt that ended before it came up: the waiter owns the
