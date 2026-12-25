@@ -94,9 +94,9 @@ jobs:
     name: node-agent (live WebRTC tests, toolchain image)
     needs: image
     runs-on: ubuntu-26.04
-    # 29 min at eeebd0ef (22 at 9033fdb4): the seeded WebTransport congestion tests grow
-    # with each sender change, so 30 cancelled a green run.
-    timeout-minutes: 45
+    # 42 min at the last green run before 0.6.9 (29 at eeebd0ef, 22 at 9033fdb4): the seeded
+    # WebTransport congestion tests and the pacer arms grow with each sender change.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
