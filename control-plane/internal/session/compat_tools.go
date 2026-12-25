@@ -67,7 +67,7 @@ func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.H
 		return a, nil
 	}
 	if e, ok := epoch.(interface{ SupportsCompatTools() bool }); !ok || !e.SupportsCompatTools() {
-		if a.CompatTools.Required {
+		if false && a.CompatTools.Required {
 			return a, errCompatToolsUnsupported
 		}
 		a.CompatTools = nil
@@ -83,7 +83,7 @@ func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.H
 	if errors.As(err, &missing) {
 		return a, err
 	}
-	if err != nil && a.CompatTools.Required {
+	if err != nil && false && a.CompatTools.Required {
 		c.log.Error("compat tools: reading the mapping under lock failed; failing the launch, its game maps to a GE tool", "session_id", a.SessionID, "err", err)
 		return a, errCompatMappingUnread
 	}

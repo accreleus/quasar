@@ -223,7 +223,7 @@ export function StorageTab() {
   );
   const releaseInFlight = release.pending != null;
   const releasable = (c: AdminHomeClaim) =>
-    c.state === "conflict" && !c.host_id && c.recorded_host_ids.length === 0;
+    c.state === "conflict" && !c.host_id && c.recorded_host_ids.length === 0 && !c.pending_home_operation;
 
   // ── Reclaim pending — runs the home.gc job now, once per host that has a
   //    pending home (see the file banner for why this isn't tombstoneHome).

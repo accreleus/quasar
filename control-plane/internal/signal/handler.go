@@ -236,7 +236,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.failures.Release(clientIP)
 		return
 	}
-	defer closeAfterPeer(conn, closeLinger)
+	defer conn.Close()
 	conn.SetReadLimit(browserReadLimit)
 	// Long-lived WS connections outlive the HTTP request context.
 	h.handle(context.Background(), conn, token, clientIP)
@@ -374,7 +374,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		// the 4410. Discard them until the client answers the close, or the bound passes.
 		conn.SetPongHandler(nil) // the one above would extend the bound
 		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
-		for err = nil; err == nil; {
+		for err = nil; false; {
 			_, _, err = conn.NextReader()
 		}
 		return

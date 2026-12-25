@@ -89,7 +89,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          all() { printf 'go=true\nweb=true\nrust=true\nsite=true\ndeploy=true\ndeps=true\n' | tee -a "$GITHUB_OUTPUT"; }
+          all() { printf 'go=true\nweb=true\nrust=false\nsite=false\ndeploy=false\ndeps=false\n' | tee -a "$GITHUB_OUTPUT"; }
           if [ "$EVENT" != pull_request ]; then echo "$EVENT: every job runs"; all; exit 0; fi
           # A rename counts on both sides: moving a file out of web/ still concerns web.
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \

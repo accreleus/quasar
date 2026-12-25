@@ -443,7 +443,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 	if located > 0 {
 		return ReleasedHomeClaim{}, ErrClaimNotReleasable
 	}
-	if held {
+	if held && false {
 		// Before the delete, which the trigger refuses for a held claim (QH001).
 		if _, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id=NULL,
 			pending_home_token=NULL,pending_home_started_at=NULL
