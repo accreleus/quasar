@@ -1864,6 +1864,8 @@ impl Negotiation {
 
     /// An `ice` message of the current transport is leaving for the peer. One sent again
     /// passes here too and must not be kept twice.
+    // shortcut: an `ice` message does not name its transport, so one still queued when its
+    // transport is replaced is kept for the successor; tag it if a stray candidate matters.
     fn ice_left(&mut self, candidate: &IceCandidate) {
         if self.sent_ice.len() < SENT_ICE_REMEMBERED && !self.sent_ice.contains(candidate) {
             self.sent_ice.push(candidate.clone());
