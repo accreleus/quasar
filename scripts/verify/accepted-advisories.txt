@@ -1,0 +1,6 @@
+# Advisories security.sh lets through, one per line:
+#
+#   <id> <expires YYYY-MM-DD> <why it cannot hurt Quasar, or what the fix waits for>
+#
+# The id as the audit prints it (RUSTSEC-…, GO-…, GHSA-…). An entry holds through its date (UTC);
+# after it the audit fails until the entry is removed or decided again.
