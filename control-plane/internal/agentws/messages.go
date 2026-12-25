@@ -29,15 +29,17 @@ type RegisterMsg struct {
 	AdoptRestreamV1       bool           `json:"adopt_restream_v1,omitempty"` // amendment 59
 	// AdoptRestreamTransportV1: an adoption also moves the runtime to the play session's
 	// transport (amendment 106). Read only beside AdoptRestreamV1.
-	AdoptRestreamTransportV1 bool            `json:"adopt_restream_transport_v1,omitempty"`
-	CompatToolsV1            bool            `json:"compat_tools_v1,omitempty"`
-	SessionLifecycleV1       bool            `json:"session_lifecycle_v1,omitempty"` // #1760
-	ConfigPolicyVersions     map[string]int  `json:"config_policy_versions,omitempty"`
-	ConfigPolicyGroups       []string        `json:"config_policy_groups"`
-	Type                     string          `json:"type"`
-	NodeName                 string          `json:"node_name"`
-	AgentVersion             string          `json:"agent_version"`
-	Auth                     json.RawMessage `json:"auth"`
+	AdoptRestreamTransportV1 bool `json:"adopt_restream_transport_v1,omitempty"`
+	CompatToolsV1            bool `json:"compat_tools_v1,omitempty"`
+	SessionLifecycleV1       bool `json:"session_lifecycle_v1,omitempty"` // #1760
+	// IdleReapStoppingV1: read only beside SessionLifecycleV1 (amendment 123).
+	IdleReapStoppingV1   bool            `json:"idle_reap_stopping_v1,omitempty"`
+	ConfigPolicyVersions map[string]int  `json:"config_policy_versions,omitempty"`
+	ConfigPolicyGroups   []string        `json:"config_policy_groups"`
+	Type                 string          `json:"type"`
+	NodeName             string          `json:"node_name"`
+	AgentVersion         string          `json:"agent_version"`
+	Auth                 json.RawMessage `json:"auth"`
 	// Images (image-management P2) is a wholesale snapshot of the agent's managed
 	// images. Keep-if-absent: nil ⇒ key absent, stored host_images rows untouched;
 	// an explicit [] is a real "I have none" and flips ready rows to absent.
@@ -100,6 +102,9 @@ type RegisteredMsg struct {
 	// Echo of register.session_lifecycle_v1: the control plane reads the agent's
 	// session_lifecycle snapshots.
 	SessionLifecycleV1 bool `json:"session_lifecycle_v1,omitempty"`
+	// Echo of register.idle_reap_stopping_v1: the store keeps the never-connected
+	// reap's `failed` on a stopping row (session.keepsNeverConnectedFailure).
+	IdleReapStoppingV1 bool `json:"idle_reap_stopping_v1,omitempty"`
 }
 
 type ConfigPolicyStateMsg struct {

@@ -1839,6 +1839,7 @@ fn register_message_with(
         // The runner, `capacity.compat_tools` and the mounts all need the usable tools directory.
         compat_tools_v1: crate::compat_tools::supported().then_some(true),
         session_lifecycle_v1: Some(true),
+        idle_reap_stopping_v1: Some(true),
         node_name: cfg.node_name.clone(),
         agent_version: crate::buildinfo::version().to_string(),
         auth: choose_auth(cfg, prefer_enrollment_token)?,
@@ -1865,12 +1866,14 @@ fn register_message_with(
 }
 
 /// What `registered` settled: host id, heartbeat interval, the RH05 policy identity and
-/// groups, and whether the control plane echoed `session_lifecycle_v1`.
+/// groups, and whether the control plane echoed `session_lifecycle_v1` and, beside it,
+/// `idle_reap_stopping_v1`.
 type Registration = (
     String,
     u64,
     Option<(String, String)>,
     Option<Vec<String>>,
+    bool,
     bool,
 );
 
@@ -1909,6 +1912,7 @@ where
             connection_incarnation,
             config_policy_groups,
             session_lifecycle_v1,
+            idle_reap_stopping_v1,
         } => {
             // A returned node_secret IS the enrollment signal: reconnect never mints one.
             let enrolled = node_secret.is_some();
@@ -1930,6 +1934,8 @@ where
                 boot_incarnation.zip(connection_incarnation),
                 config_policy_groups,
                 session_lifecycle_v1 == Some(true),
+                // agent-api.md §register: read only beside `session_lifecycle_v1`.
+                session_lifecycle_v1 == Some(true) && idle_reap_stopping_v1 == Some(true),
             ))
         }
         ControlMsg::Error { code, message } => Err(register_reject_error(
@@ -2062,7 +2068,7 @@ async fn diagnostic_connection(
     crate::buildinfo::set_install_facts(install.clone());
 
     let (mut tx, mut rx) = dial(cfg).await?;
-    let (_host_id, heartbeat_interval_ms, _policy_identity, _policy_groups, _lifecycle) =
+    let (_host_id, heartbeat_interval_ms, _policy_identity, _policy_groups, _lifecycle, _reap) =
         register_and_await_registered(
             cfg,
             &mut tx,
@@ -2303,22 +2309,28 @@ async fn connect_and_run(
     let _release_upstream_guard = release_mgr.attach_upstream(release_tx);
 
     // --- Steps 1 and 2: send register, receive registered ---
-    let (host_id, heartbeat_interval_ms, policy_identity, policy_groups, lifecycle_v1) =
-        register_and_await_registered(
+    let (
+        host_id,
+        heartbeat_interval_ms,
+        policy_identity,
+        policy_groups,
+        lifecycle_v1,
+        idle_reap_stopping,
+    ) = register_and_await_registered(
+        cfg,
+        &mut tx,
+        &mut rx,
+        register_message(
             cfg,
-            &mut tx,
-            &mut rx,
-            register_message(
-                cfg,
-                prefer_enrollment_token,
-                images,
-                &install,
-                sessions.mgr.home_cleanup.is_some(),
-                true,
-                Some(image_mgr),
-            )?,
-        )
-        .await?;
+            prefer_enrollment_token,
+            images,
+            &install,
+            sessions.mgr.home_cleanup.is_some(),
+            true,
+            Some(image_mgr),
+        )?,
+    )
+    .await?;
     let path = std::path::PathBuf::from(format!("{}.policy.json", cfg.node_secret_path));
     let advertised = crate::policy::PolicyAgent::advertised_groups(&path);
     let mut baseline = crate::session::settings::RuntimeSettings::baseline();
@@ -2357,6 +2369,7 @@ async fn connect_and_run(
     sessions.mgr.policy_agent = Some(policy);
     // #1771: the snapshots go out after `capacity`, the handshake's next message.
     let lifecycle_resend = sessions.mgr.lifecycle_connected(lifecycle_v1);
+    sessions.mgr.idle_reap_stopping = idle_reap_stopping;
     health.set_connected(true);
     // #128: the control plane is back, so the sessions held across the outage are
     // safe. Disarmed HERE rather than at the top of the reconnect loop: doing it
@@ -3065,11 +3078,7 @@ async fn connect_and_run(
                     };
                 // Which host probes could explain this, and the GPU it ran on — captured
                 // before `relay` drops the `running` entry.
-                let launch_failure = match &event {
-                    SessionEvent::Failed(reason) if live => Some((reason.clone(), false)),
-                    SessionEvent::AppFailed { reason, .. } if live => Some((reason.clone(), true)),
-                    _ => None,
-                };
+                let launch_failure = launch_failure(&event).filter(|_| live);
                 let failed_on = mgr
                     .running
                     .get(&session_id)
@@ -3415,6 +3424,8 @@ struct SessionManager {
     hold_owner: u64,
     /// This connection's control plane echoed `session_lifecycle_v1` (#1763).
     lifecycle_v1: bool,
+    /// This connection's control plane echoed `idle_reap_stopping_v1` (#1862).
+    idle_reap_stopping: bool,
     /// `QUASAR_HOTLOAD_CROSS_TRANSPORT` (#1214): default off. When false, step (d) is
     /// unreachable even if a cross-transport adoption arrives.
     hotload_cross_transport: bool,
@@ -3668,6 +3679,22 @@ impl UndeliveredProof {
             self.swap_id.as_deref(),
             lifecycle_v1,
         )
+    }
+}
+
+/// A failure's text and whether the app caused it, for `host_probe::launch_failure::explains`.
+fn launch_failure(event: &SessionEvent) -> Option<(String, bool)> {
+    match event {
+        SessionEvent::Failed(reason) => Some((reason.clone(), false)),
+        SessionEvent::AppFailed {
+            reason,
+            reason_code,
+            ..
+        } => Some((
+            reason.clone(),
+            *reason_code != crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+        )),
+        _ => None,
     }
 }
 
@@ -4161,6 +4188,7 @@ impl SessionManager {
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
             lifecycle_v1: false,
+            idle_reap_stopping: false,
             hotload_cross_transport: crate::session::settings::hotload_cross_transport(),
             #[cfg(test)]
             on_adopt_relabel: None,
@@ -6623,6 +6651,11 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
+        // A control plane that did not echo `idle_reap_stopping_v1` stores a `failed` after a
+        // `stopping` as `stopped`, so this one must never reach it (agent-api.md, amendment 123).
+        if matches!(event, SessionEvent::StoppingUnconnected) && !self.idle_reap_stopping {
+            return Vec::new();
+        }
         if let Some(h) = self.running.get_mut(session_id) {
             if h.proof_blocked() {
                 h.parked_report = Some(event);
@@ -6638,6 +6671,7 @@ impl SessionManager {
             event,
             SessionEvent::Stopping
                 | SessionEvent::StoppingFor(_)
+                | SessionEvent::StoppingUnconnected
                 | SessionEvent::StoppingWith(_)
                 | SessionEvent::Stopped { .. }
                 | SessionEvent::Failed(_)
@@ -7177,7 +7211,9 @@ impl SessionManager {
             SessionEvent::NotDisplaying(why) => {
                 ("running", Some(format!("not displaying: {why}")), None)
             }
-            SessionEvent::Stopping | SessionEvent::StoppingFor(_) => {
+            SessionEvent::Stopping
+            | SessionEvent::StoppingFor(_)
+            | SessionEvent::StoppingUnconnected => {
                 ("stopping", Some("tearing down".to_string()), None)
             }
             SessionEvent::StoppingWith(why) => ("stopping", Some(why.to_string()), None),
@@ -15168,6 +15204,89 @@ mod tests {
             .collect()
     }
 
+    /// #1795: what the control plane receives for the idle reap of a session nobody
+    /// connected to: one `failed` with its code, and no app probe is asked for.
+    #[test]
+    fn a_never_connected_reap_reaches_the_control_plane_as_one_failed_with_its_code() {
+        let never = || SessionEvent::AppFailed {
+            reason: "idle: transport never established".to_string(),
+            reason_code: crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+            app_log_tail: Vec::new(),
+        };
+        for negotiated in [true, false] {
+            let (mut mgr, warm) = warm_manager();
+            mgr.lifecycle_v1 = negotiated;
+            let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+            assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+            warm.started.recv_timeout(WAIT).unwrap();
+            mgr.relay("p0", SessionEvent::Running);
+            let out = as_wire(mgr.relay("p0", never()));
+            let states: Vec<_> = out
+                .iter()
+                .filter(|m| m["type"] == "session_state")
+                .collect();
+            assert_eq!(states.len(), 1, "{out:?}");
+            let failed = states[0];
+            assert_eq!(failed["state"], "failed");
+            assert_eq!(failed["error"], "idle: transport never established");
+            assert_eq!(failed["reason_code"], "client_never_connected");
+            assert!(failed.get("app_log_tail").is_none(), "{failed}");
+            if negotiated {
+                assert_eq!(failed["end_reason"], "idle_timeout");
+            } else {
+                assert!(failed.get("end_reason").is_none(), "{failed}");
+            }
+        }
+        let (reason, app_failed) = launch_failure(&never()).unwrap();
+        assert!(!app_failed, "an absent client is no fault of the app");
+        assert!(host_probe::launch_failure::explains(&reason, app_failed).is_empty());
+    }
+
+    /// #1862: the never-connected reap's `stopping` goes out only where the control plane
+    /// echoed `idle_reap_stopping_v1`, and a stop during the teardown still ends it `failed`.
+    #[test]
+    fn a_never_connected_reap_reports_stopping_only_where_the_control_plane_echoed_it() {
+        let states = |out: Vec<AgentMsg>| -> Vec<serde_json::Value> {
+            as_wire(out)
+                .into_iter()
+                .filter(|m| m["type"] == "session_state")
+                .collect()
+        };
+        for echoed in [true, false] {
+            let (mut mgr, warm) = warm_manager();
+            mgr.lifecycle_v1 = true;
+            mgr.idle_reap_stopping = echoed;
+            let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+            assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+            warm.started.recv_timeout(WAIT).unwrap();
+            mgr.relay("p0", SessionEvent::Running);
+
+            let stopping = states(mgr.relay("p0", SessionEvent::StoppingUnconnected));
+            if echoed {
+                assert_eq!(stopping.len(), 1, "{stopping:?}");
+                assert_eq!(stopping[0]["state"], "stopping");
+                assert_eq!(stopping[0]["end_reason"], "idle_timeout");
+                assert!(stopping[0]["error"].is_null(), "{stopping:?}");
+                assert!(stopping[0]["reason_code"].is_null(), "{stopping:?}");
+            } else {
+                assert!(stopping.is_empty(), "{stopping:?}");
+            }
+
+            stop(&mut mgr, &warm, "p0");
+            let failed = states(mgr.relay(
+                "p0",
+                SessionEvent::AppFailed {
+                    reason: "idle: transport never established".to_string(),
+                    reason_code: crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+                    app_log_tail: Vec::new(),
+                },
+            ));
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0]["state"], "failed");
+            assert_eq!(failed[0]["reason_code"], "client_never_connected");
+        }
+    }
+
     /// What the control plane receives for the runner's held exit, in order: the old
     /// viewer's bye, then the held stop, and no `stopping` (a `stopping` row is never parked).
     #[test]
@@ -15711,10 +15830,50 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(register).unwrap()["session_lifecycle_v1"],
-            true
-        );
+        let register = serde_json::to_value(register).unwrap();
+        assert_eq!(register["session_lifecycle_v1"], true);
+        assert_eq!(register["idle_reap_stopping_v1"], true);
+    }
+
+    /// Amendment 123: the echo of `idle_reap_stopping_v1` counts only beside
+    /// `session_lifecycle_v1`.
+    #[tokio::test]
+    async fn the_idle_reap_echo_is_read_only_beside_session_lifecycle_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let cfg = test_cfg(path.to_str().unwrap(), Some("enrollment-token"));
+        for (lifecycle, reap) in [(true, true), (true, false), (false, true)] {
+            let registered = serde_json::json!({
+                "type": "registered", "host_id": "h1", "node_secret": null,
+                "heartbeat_interval_ms": 5000,
+                "session_lifecycle_v1": lifecycle, "idle_reap_stopping_v1": reap,
+            });
+            let mut tx = Box::pin(futures_util::sink::unfold((), |(), _msg: Message| async {
+                Ok::<(), tungstenite::Error>(())
+            }));
+            let mut rx = futures_util::stream::iter([Ok::<_, tungstenite::Error>(Message::Text(
+                registered.to_string().into(),
+            ))]);
+            let register = register_message(
+                &cfg,
+                false,
+                Vec::new(),
+                &crate::buildinfo::InstallFacts::default(),
+                true,
+                true,
+                None,
+            )
+            .unwrap();
+            let (.., lifecycle_v1, idle_reap_stopping) =
+                register_and_await_registered(&cfg, &mut tx, &mut rx, register)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (lifecycle_v1, idle_reap_stopping),
+                (lifecycle, lifecycle && reap),
+                "{registered}"
+            );
+        }
     }
 
     /// #1771: on a (re)connect with a live session the control plane's handshake reads
@@ -15750,7 +15909,7 @@ mod tests {
             let mut ws = tungstenite::accept(stream).unwrap();
             assert_eq!(next_type(&mut ws), "register");
             ws.send(Message::Text(
-                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000,"session_lifecycle_v1":true}"#
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000,"session_lifecycle_v1":true,"idle_reap_stopping_v1":true}"#
                     .into(),
             ))
             .unwrap();
@@ -15794,6 +15953,10 @@ mod tests {
         assert!(
             capacity.is_some() && capacity < snapshot,
             "capacity must come first after registered: {types:?}"
+        );
+        assert!(
+            sessions.mgr.idle_reap_stopping,
+            "the echo never reached the manager"
         );
         sessions.mgr.stop_all();
     }
@@ -16661,7 +16824,7 @@ mod tests {
         assert!(await_adopted_release(&released, &AtomicBool::new(false), later).is_none());
     }
 
-    // #1214 round 2 (must 4): agent-initiated stop (`StoppingFor` / `StoppingWith`) must end
+    // #1214 round 2 (must 4): agent-initiated stop (any `Stopping*` event) must end
     // the WebTransport entry immediately (`session_ended`), even while teardown (e.g. cloud
     // sync wait in `stop_source`) holds the runner open before terminal `Stopped`.
     #[test]
@@ -16674,6 +16837,7 @@ mod tests {
         for (sid, stop_event) in [
             ("p-idle", SessionEvent::StoppingFor("idle_timeout")),
             ("p-disc", SessionEvent::StoppingFor("client_disconnected")),
+            ("p-unseen", SessionEvent::StoppingUnconnected),
             (
                 "p-game",
                 SessionEvent::StoppingWith(crate::session::runner::GAME_EXITED_DETAIL),
@@ -16693,6 +16857,7 @@ mod tests {
             let teardown_release = Arc::new(AtomicBool::new(false));
             let teardown_gate = teardown_release.clone();
             let (mut mgr, _warm) = warm_manager();
+            mgr.idle_reap_stopping = true;
             mgr.runner = Arc::new(move |_, _, _, _, _, _, _, _, _, _, _| {
                 // Hold teardown open (simulating cloud sync wait in `stop_source`).
                 while !teardown_gate.load(Ordering::Acquire) {
@@ -16721,7 +16886,7 @@ mod tests {
                 &diagnostic_sender(),
             )));
 
-            // Runner emits StoppingFor / StoppingWith while still blocked in teardown (no Stopped yet).
+            // Runner emits its `stopping` event while still blocked in teardown (no Stopped yet).
             let out = mgr.relay(sid, stop_event);
             assert!(
                 out.iter().any(

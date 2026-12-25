@@ -382,6 +382,12 @@ func (c *Coordinator) stopAs(ctx context.Context, sessionID string, only rowGuar
 	}
 
 	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, nil, &reason, &endReason)
+	if errors.Is(err, ErrInvalidTransition) {
+		// The session ended between the read and the row lock: already terminal, as above.
+		if cur, getErr := c.store.Get(ctx, sessionID); getErr == nil && cur.State.IsTerminal() {
+			return cur, nil
+		}
+	}
 	if err != nil {
 		return Session{}, err
 	}
