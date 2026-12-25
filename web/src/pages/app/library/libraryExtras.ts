@@ -65,8 +65,8 @@ export function buildExtras(apps: readonly App[], history: readonly PlayHistoryI
   return out;
 }
 
-/** Null until the library and the play history have both loaded, and after
- *  either failed: every consumer then degrades to what `App` alone has (A–Z
+/** Null until the library and the play history have both loaded, and while the
+ *  library read is failed: every consumer then degrades to what `App` alone has (A–Z
  *  only, no Genre menu, no captions, no history). */
 export function useLibraryExtras(): ExtrasMap | null {
   const catalog = useOptionalLibraryCatalog();
