@@ -1429,6 +1429,195 @@ impl crate::session::teardown::Sidecar for NoSound {
     fn stop(&mut self) {}
 }
 
+/// A swap's replacement that shares a Steam home, at the point the swap launches it. The
+/// spec's network is one the launch refuses before it asks the engine for anything, so an
+/// error that names it came from past the mount check.
+struct SharingSource {
+    source: crate::session::source::AppSource,
+    _res: crate::session::source::SessionResources,
+    shared: std::path::PathBuf,
+    outside: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl SharingSource {
+    fn new(tag: &str) -> Self {
+        Self::with_session_root(tag, None)
+    }
+
+    /// `session_root`: a root other than the one the mounts are under.
+    fn with_session_root(tag: &str, session_root: Option<&str>) -> Self {
+        use crate::session::source::{AppSource, SessionResources};
+        crate::session::home::ENGINE_FOR_TEST.set(Some(crate::buildinfo::EngineIdentity {
+            engine: Some("podman".into()),
+            engine_version: None,
+            engine_mode: Some("rootless".into()),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let shared = homes.join("u/steam/.local/share/Steam");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut cfg = super::host_cfg(false);
+        cfg.home_root = session_root.unwrap_or(homes.to_str().unwrap()).to_string();
+        let spec = ContainerSpec {
+            image: "desktop".into(),
+            network: Some("refused-by-the-test".into()),
+            mounts: vec![
+                format!("{}:/home/quasar:rw", homes.join("u/kde").display()),
+                format!("{}:/home/quasar/.local/share/Steam:rw", shared.display()),
+            ],
+            ..Default::default()
+        };
+        let res = SessionResources::with_sidecar(tag, Box::new(NoSound));
+        let sink = format!("{tag}-{}", std::process::id());
+        let mut source =
+            AppSource::new(&cfg, tag, &sink, &sink, &res, Some(spec)).expect("app source");
+        source.defer_app_launch();
+        source.on_bus_message(&gstreamer::message::Application::new(
+            gstreamer::Structure::builder("wayland.src")
+                .field("WAYLAND_DISPLAY", "wayland-test")
+                .build(),
+        ));
+        assert!(source.compositor_socket_ready());
+        SharingSource {
+            source,
+            _res: res,
+            shared,
+            outside,
+            _dir: dir,
+        }
+    }
+
+    fn make_shared_mount_invalid(&self) {
+        std::fs::remove_dir(&self.shared).unwrap();
+        std::os::unix::fs::symlink(&self.outside, &self.shared).unwrap();
+    }
+
+    fn launch(&mut self) -> String {
+        self.source.launch_deferred_app();
+        self.source.take_launch_error().expect("a launch error")
+    }
+}
+
+const NOT_USABLE: &str = "the shared library folder .local/share/Steam is not usable";
+
+/// Both texts come only from `ContainerRuntime::run`.
+fn reached_the_runtime(error: &str) -> bool {
+    error.contains("refused-by-the-test") || error.contains("unverified host mounts")
+}
+
+#[test]
+fn nested_mount_is_validated_at_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut sharing = SharingSource::new("nested-swap");
+    sharing.make_shared_mount_invalid();
+    let error = sharing.launch();
+    assert!(error.contains(NOT_USABLE), "{error}");
+}
+
+#[test]
+fn nested_mount_is_validated_at_relaunch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut sharing = SharingSource::new("nested-relaunch");
+    let first = sharing.launch();
+    assert!(reached_the_runtime(&first), "{first}");
+    sharing.make_shared_mount_invalid();
+    let error = sharing.source.relaunch_app().unwrap_err();
+    assert!(error.contains(NOT_USABLE), "{error}");
+}
+
+#[test]
+fn valid_nested_mount_launches_and_relaunches() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut sharing = SharingSource::new("nested-plain");
+    let first = sharing.launch();
+    assert!(reached_the_runtime(&first), "{first}");
+    let again = sharing.source.relaunch_app().unwrap_err();
+    assert!(reached_the_runtime(&again), "{again}");
+}
+
+/// The session's own root is another one, and the root comes with the spec the container
+/// was given last.
+#[test]
+fn nested_mount_is_validated_under_the_root_of_the_spec_set_last() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut sharing = SharingSource::with_session_root("nested-root", Some("/nonexistent"));
+    let homes = sharing._dir.path().join("homes");
+    let first = sharing.launch();
+    assert!(reached_the_runtime(&first), "{first}");
+    let mut spec = sharing.source.launch_spec().unwrap();
+    spec.home_root = Some(homes.to_str().unwrap().into());
+    sharing.source.set_app_spec(spec);
+    sharing.make_shared_mount_invalid();
+    let error = sharing.source.relaunch_app().unwrap_err();
+    assert!(error.contains(NOT_USABLE), "{error}");
+}
+
+/// The swap is refused with the running game untouched: no command reaches its helper.
+#[test]
+fn nested_mount_is_validated_before_a_swap_quits_the_game() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (_runtime, mut session, mut a, mut helper) = running_620("nested-before-quit");
+    let dir = tempfile::tempdir().unwrap();
+    let homes = dir.path().join("homes");
+    let steam = homes.join("u/steam/.local/share");
+    std::fs::create_dir_all(&steam).unwrap();
+    std::os::unix::fs::symlink(dir.path(), steam.join("Steam")).unwrap();
+    session
+        .swap
+        .send(SwapRequest {
+            container: Some(ContainerSpec {
+                image: "desktop".into(),
+                home_root: Some(homes.to_str().unwrap().into()),
+                mounts: vec![
+                    format!("{}:/home/quasar:rw", homes.join("u/kde").display()),
+                    format!(
+                        "{}:/home/quasar/.local/share/Steam:rw",
+                        steam.join("Steam").display()
+                    ),
+                ],
+                ..Default::default()
+            }),
+            in_place: false,
+        })
+        .unwrap();
+    let refused = |s: &Session| {
+        s.log.iter().find_map(|e| match e {
+            SessionEvent::SwapRolledBack(reason) => Some(reason.clone()),
+            _ => None,
+        })
+    };
+    assert!(session.pump(&mut a, Duration::from_secs(40), |s, _| refused(s).is_some()));
+    // The runner's thread has no engine to name, so a root test process is refused for that.
+    let reason = refused(&session).unwrap();
+    assert!(
+        reason.contains(NOT_USABLE) || reason.contains("engine could not be identified"),
+        "{reason}"
+    );
+    assert_eq!(helper.sent(), Vec::<String>::new());
+    assert!(session.ended.is_none(), "ended: {:?}", session.ended);
+    session.stop.store(true, Ordering::SeqCst);
+    assert_eq!(helper.command(&mut session, &mut a), "quit 620");
+    synced_then_ended(session, &mut a, &helper, None);
+}
+
 /// After an adoption or an in-place swap the container runs another app; a rollback's
 /// relaunch must hand the engine that app, not the one the container was built for.
 #[test]
