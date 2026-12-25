@@ -61,7 +61,8 @@
   container-type: inline-size;
 }
 
-.hosts-page .exp-row > td > .note {
+.hosts-page .exp-row > td > .note,
+.hosts-page .exp-row > td > .form-error {
   position: sticky;
   left: 44px; /* the drawer's text column */
   max-width: calc(100cqw - 44px - var(--s5));
@@ -105,6 +106,12 @@
   overflow-wrap: anywhere;
 }
 
+/* One box, so a wrapped id's second line does not paint over the first. */
+.hosts-page .exp-fact .cell-id,
+.host-detail-page .host-facts .cell-id {
+  display: inline-block;
+}
+
 /* The drawer's storage bars sit above the facts and need the same rhythm. */
 .hosts-page .exp-in .bar-row {
   padding: var(--s1) 0;
@@ -132,9 +139,8 @@
 
 /* ── Jobs ─────────────────────────────────────────────────────────── */
 
-/* The one wrapping cell in the console's tables: `.qtable tbody td` is nowrap,
-   and a job description is long enough to push every later column off the end
-   of `.table-wrap`. */
+/* `.qtable tbody td` is nowrap, and a job description is long enough to push
+   every later column off the end of `.table-wrap`. */
 .jobs-page .qtable td.job-cell {
   white-space: normal;
 }

@@ -528,6 +528,16 @@
   overflow-wrap: anywhere;
 }
 
+/* Outranks `.cset > div:last-child`, which sends a row's control to the right. */
+.cset > .idle-review:last-child {
+  justify-self: stretch;
+}
+
+/* An update's state and its reason: a sentence, so it wraps in a nowrap table cell. */
+.attempt-progress {
+  white-space: normal;
+}
+
 /* ── Streaming: launch and stream profiles ─────────────────── */
 .lp-body {
   padding: var(--s3) var(--card-pad) var(--card-pad);

@@ -45,18 +45,18 @@ export function AttemptProgress({ attempt }: { attempt: PlatformApplyAttempt }) 
   const waiting = attempt.state === "waiting_sessions";
   const ended = isRolledBack(attempt.reason) ? "neutral" : "danger";
   return (
-    <span>
+    <span className="attempt-progress">
       <Chip variant={attempt.state === "failed" ? ended : "info"}>
         {attemptStateText(attempt.state, attempt.reason)}
-      </Chip>{" "}
+      </Chip>
       {waiting && attempt.sessions_remaining != null && (
-        <span className="muted">
+        <span className="muted ml2">
           waiting on {attempt.sessions_remaining} session
           {attempt.sessions_remaining === 1 ? "" : "s"}
         </span>
       )}
       {attempt.state === "failed" && attempt.reason && (
-        <span className="muted"> {failureText(attempt.reason)}</span>
+        <span className="muted ml2">{failureText(attempt.reason)}</span>
       )}
     </span>
   );

@@ -442,10 +442,10 @@ export function FleetRunPanel({
       // migration; otherwise the step never enters this state.
       render: (a) =>
         a.target === "control_plane" && a.state === "waiting_sessions" ? (
-          <span>
-            <Chip variant="info">Waiting for sessions to end</Chip>{" "}
+          <span className="attempt-progress">
+            <Chip variant="info">Waiting for sessions to end</Chip>
             {a.sessions_remaining != null && (
-              <span className="muted">
+              <span className="muted ml2">
                 waiting on {a.sessions_remaining} session
                 {a.sessions_remaining === 1 ? "" : "s"} across the fleet
               </span>

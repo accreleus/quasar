@@ -32,9 +32,16 @@ describe("hosts drawer", () => {
   it("keeps a drawer note as wide as the card while the table scrolls", () => {
     expect(rule(".hosts-page .table-wrap")).toMatch(/container-type:\s*inline-size/);
     expect(rule(".hosts-page .exp-row > td > .note")).toMatch(/max-width:\s*calc\(100cqw/);
+    expect(rule(".hosts-page .exp-row > td > .note")).toContain(".exp-row > td > .form-error");
   });
 
   it("breaks a long remediation token rather than overflowing the card", () => {
     expect(rule(".hosts-page .exp-readiness code")).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+});
+
+describe("host facts table", () => {
+  it("lets a long CPU name or node id wrap (override 18)", () => {
+    expect(rule(".host-detail-page .host-facts td")).toMatch(/white-space:\s*normal/);
   });
 });
