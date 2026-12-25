@@ -289,7 +289,7 @@ func TestR5NoDisplacementBetweenTheCurrentCheckAndTheAddressedWrite(t *testing.T
 		once.Do(func() {
 			landed := make(chan struct{})
 			go func() {
-				relay.Register(sess.ID, make(chan agentws.RelayFrame, 4))
+				_, _ = relay.RegisterSocket(context.Background(), sess.ID, time.Now().Add(time.Hour), make(chan agentws.RelayFrame, 4), nil)
 				close(landed)
 			}()
 			select {
@@ -599,7 +599,7 @@ func TestR11NoDisplacementBetweenTheCurrentCheckAndTheForward(t *testing.T) {
 		once.Do(func() {
 			landed := make(chan struct{})
 			go func() {
-				relay.Register(sess.ID, make(chan agentws.RelayFrame, 4))
+				_, _ = relay.RegisterSocket(context.Background(), sess.ID, time.Now().Add(time.Hour), make(chan agentws.RelayFrame, 4), nil)
 				close(landed)
 			}()
 			select {

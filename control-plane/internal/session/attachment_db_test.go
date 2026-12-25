@@ -481,7 +481,7 @@ func TestSignalingTokenCarriesItsDevice(t *testing.T) {
 	p.TokenHash, p.TokenExpires = launchTok.Hash, launchTok.ExpiresAt
 	sess, err := store.ScheduleAndCreate(ctx, p)
 	must(t, err)
-	if _, got, err := store.ConsumeSignalingToken(ctx, launchTok.Plaintext); err != nil || got != device {
+	if _, got, _, err := store.ConsumeSignalingToken(ctx, launchTok.Plaintext); err != nil || got != device {
 		t.Fatalf("launch token: device %q err %v, want %q", got, err, device)
 	}
 
@@ -495,7 +495,7 @@ func TestSignalingTokenCarriesItsDevice(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: mint: %v", tc.name, err)
 		}
-		if _, got, err := store.ConsumeSignalingToken(ctx, tok.Plaintext); err != nil || got != tc.want {
+		if _, got, _, err := store.ConsumeSignalingToken(ctx, tok.Plaintext); err != nil || got != tc.want {
 			t.Fatalf("%s: device %q err %v, want %q", tc.name, got, err, tc.want)
 		}
 	}
@@ -505,7 +505,7 @@ func TestSignalingTokenCarriesItsDevice(t *testing.T) {
 	must(t, err)
 	_, err = pool.Exec(ctx, `DELETE FROM user_devices WHERE id = $1::uuid`, device)
 	must(t, err)
-	if _, got, err := store.ConsumeSignalingToken(ctx, tok.Plaintext); err != nil || got != "" {
+	if _, got, _, err := store.ConsumeSignalingToken(ctx, tok.Plaintext); err != nil || got != "" {
 		t.Fatalf("token of a deleted device: device %q err %v, want none", got, err)
 	}
 }
@@ -577,7 +577,7 @@ func TestAttachmentNeverServesADeviceIdentity(t *testing.T) {
 		Signaling struct{ Token string }
 	}
 	must(t, json.Unmarshal([]byte(body), &minted))
-	_, attachedDevice, err := store.ConsumeSignalingToken(ctx, minted.Signaling.Token)
+	_, attachedDevice, _, err := store.ConsumeSignalingToken(ctx, minted.Signaling.Token)
 	must(t, err)
 	if attachedDevice != devB {
 		t.Fatalf("the token minted by device B carries %q, want %q", attachedDevice, devB)

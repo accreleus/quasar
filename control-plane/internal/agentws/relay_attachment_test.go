@@ -488,7 +488,7 @@ func TestRegisterAbortsAStalledAddressedWriteAndLandsWithinItsBound(t *testing.T
 	bus := quietBus()
 	aborted := make(chan struct{})
 	chA := make(chan RelayFrame, 1)
-	a, _ := bus.RegisterSocket(context.Background(), "s", chA, sync.OnceFunc(func() { close(aborted) }))
+	a, _ := bus.RegisterSocket(context.Background(), "s", time.Time{}, chA, sync.OnceFunc(func() { close(aborted) }))
 	parked := make(chan struct{})
 	writeErr := make(chan error, 1)
 	go func() {
@@ -601,20 +601,20 @@ func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testin
 	bus := quietBus()
 	bus.DisplaceWait = time.Minute // the bound passes first
 	aborted := false
-	a, _ := bus.RegisterSocket(context.Background(), "s", make(chan RelayFrame, 1), func() { aborted = true })
+	a, _ := bus.RegisterSocket(context.Background(), "s", time.Time{}, make(chan RelayFrame, 1), func() { aborted = true })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type result struct {
 		signals BrowserSignals
-		ok      bool
+		err     error
 	}
 	done := make(chan result, 1)
 	ran := bus.WhileCurrent("s", a.AttachmentID, func() {
 		started := make(chan struct{})
 		go func() {
 			close(started)
-			s, ok := bus.RegisterSocket(ctx, "s", make(chan RelayFrame, 1), nil)
-			done <- result{s, ok}
+			s, err := bus.RegisterSocket(ctx, "s", time.Time{}, make(chan RelayFrame, 1), nil)
+			done <- result{s, err}
 		}()
 		select {
 		case <-started:
@@ -626,8 +626,8 @@ func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testin
 		cancel() // the bound passes while the write is still admitted
 		select {
 		case r := <-done:
-			if r.ok || r.signals.AttachmentID != "" {
-				t.Errorf("past its bound the registration returned %+v, %v; want nothing registered", r.signals, r.ok)
+			if !errors.Is(r.err, context.Canceled) || r.signals.AttachmentID != "" {
+				t.Errorf("past its bound the registration returned %+v, %v; want nothing registered and its bound's error", r.signals, r.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Error("the registration outlived its bound behind the admitted write")
@@ -644,7 +644,7 @@ func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testin
 	}
 
 	// A bound that has already passed does not refuse a registration that need not wait.
-	if b, ok := bus.RegisterSocket(ctx, "s", make(chan RelayFrame, 1), nil); !ok || !bus.Current("s", b.AttachmentID) {
+	if b, err := bus.RegisterSocket(ctx, "s", time.Time{}, make(chan RelayFrame, 1), nil); err != nil || !bus.Current("s", b.AttachmentID) {
 		t.Fatal("a registration with nothing to wait for was refused because its bound had passed")
 	}
 }
