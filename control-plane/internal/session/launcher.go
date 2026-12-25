@@ -1120,7 +1120,12 @@ func (c *Coordinator) dispatchAssignStartWithTopology(sess Session, runtimeSpec 
 		Kind:           sess.Kind,
 		AdoptSessionID: sess.AdoptSessionID,
 	}
-	assign.CompatTools = c.compatToolsFor(sess.AppID, hostID)
+	if sess.mapsGETool && sess.AdoptSessionID == "" {
+		// fitCompatTools fills it under lock; no advisory read here whose failure could drop the tool.
+		assign.CompatTools = &agentws.CompatToolsSpec{Required: true}
+	} else {
+		assign.CompatTools = c.compatToolsFor(sess.AppID, hostID)
+	}
 	if sess.wt != nil {
 		exp := sess.wt.ExpiresAt
 		assign.Transport, assign.WTTokenHash, assign.WTTokenExpiresAt = transportWebTransport, sess.wt.Hash, &exp
