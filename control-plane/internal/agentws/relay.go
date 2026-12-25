@@ -178,11 +178,6 @@ func (b *RelayBus) RegisterSocket(ctx context.Context, sessionID string, mintedA
 			break
 		}
 		b.mu.Unlock()
-		// R1c: before lockAdmit, which can abort the current socket's write, and again on every
-		// pass, because a later token can register during the wait.
-		if old.mintedAt.After(mintedAt) {
-			return BrowserSignals{}, ErrLaterMintAttached
-		}
 		if !old.lockAdmit(ctx, b.DisplaceWait) {
 			return BrowserSignals{}, ctx.Err()
 		}
