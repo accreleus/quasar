@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -422,4 +423,61 @@ func TestRegistrationsQueuedBehindAnAdmittedWriteAllLand(t *testing.T) {
 	if current != 1 {
 		t.Fatalf("%d registrations are current, want 1", current)
 	}
+}
+
+// R1 keeps its bound behind a stalled addressed write: a displacement waits displaceWait, then
+// aborts the write and lands. fn is the blocked writer: it returns only once its socket is
+// closed. Without the abort, the registration waits for the write itself.
+func TestRegisterAbortsAStalledAddressedWriteAndLandsWithinItsBound(t *testing.T) {
+	bus := quietBus()
+	aborted := make(chan struct{})
+	chA := make(chan RelayFrame, 1)
+	a := bus.RegisterSocket("s", chA, sync.OnceFunc(func() { close(aborted) }))
+	parked := make(chan struct{})
+	writeErr := make(chan error, 1)
+	go func() {
+		var err error
+		bus.WhileCurrent("s", a.AttachmentID, func() {
+			close(parked)
+			select {
+			case <-aborted:
+				err = errors.New("write on a closed connection")
+			case <-time.After(10 * time.Second):
+			}
+		})
+		writeErr <- err
+	}()
+	select {
+	case <-parked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the addressed write was never admitted")
+	}
+
+	chB := make(chan RelayFrame, 1)
+	landed := make(chan BrowserSignals, 1)
+	go func() { landed <- bus.Register("s", chB) }()
+	var b BrowserSignals
+	select {
+	case b = <-landed:
+	case <-time.After(displaceWait + 3*time.Second):
+		t.Fatal("the registration did not land within its bound behind a stalled addressed write")
+	}
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("the stalled write returned without an error: it was not aborted")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the stalled write never returned")
+	}
+	if b.AttachmentID == "" || b.AttachmentID == a.AttachmentID || !bus.Current("s", b.AttachmentID) {
+		t.Fatalf("new socket's id %q (old %q) is not the session's current one", b.AttachmentID, a.AttachmentID)
+	}
+	select {
+	case <-a.Displaced:
+	default:
+		t.Fatal("the previous socket was not told it was displaced")
+	}
+	empty(t, "the displaced socket", chA)
+	empty(t, "the new socket", chB)
 }

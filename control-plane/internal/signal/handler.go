@@ -306,7 +306,9 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// --- 2. Register on relay bus; any buffered agent frames are drained on
 	//        register (the offer may already be waiting from pipeline start) ---
 	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
-	signals := h.relay.Register(sess.ID, fromAgent)
+	// The abort lets a later attach fail an addressed write stalled on this socket instead of
+	// waiting out browserWriteTimeout; the pump then exits on the failed write.
+	signals := h.relay.RegisterSocket(sess.ID, fromAgent, func() { _ = conn.Close() })
 	defer h.relay.Unregister(sess.ID, fromAgent)
 
 	// #505: which PCs have an offer outstanding on THIS socket. See
