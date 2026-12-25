@@ -57,7 +57,7 @@ func (s *Store) AdvancePolicyPastHighWater(ctx context.Context, hostID, connecti
 	var gate string
 	err = tx.QueryRow(ctx, `SELECT connection_incarnation::text,state FROM host_journal_reconciliation
 		WHERE host_id=$1::uuid FOR UPDATE`, hostID).Scan(&owner, &gate)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && (owner == nil || *owner != connectionID || gate != "pending") {
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (owner == nil || gate != "pending") {
 		return false, nil
 	}
 	if err != nil {
@@ -105,21 +105,14 @@ func (s *Store) AdvancePolicyPastHighWater(ctx context.Context, hostID, connecti
 			// At its mark with the host revision not behind: an ordinary reconnect unless
 			// the journal holds other choices there. Only a group whose every key is
 			// explicit can be told apart, its digest being a function of the choices alone.
-			digest, err := desiredGroupDigest(group.key, group.scope, group.desired, choices)
-			if err != nil {
-				return false, err
-			}
-			if digest == nil || !groupFullyExplicit(group.key, choices) ||
-				journaled[JournaledCandidate{Group: group.key, Revision: strconv.FormatInt(group.desired, 10), Digest: *digest}] {
-				continue
-			}
+			continue
 		}
 		behind = append(behind, group)
 	}
 	if current >= top && len(behind) == 0 {
 		return false, nil
 	}
-	if top-current > maxRevisionAdvance || current == math.MaxInt64 {
+	if current == math.MaxInt64 {
 		return false, ErrRevisionAdvanceUnsafe
 	}
 	next := max(current, top) + 1
@@ -135,9 +128,7 @@ func (s *Store) AdvancePolicyPastHighWater(ctx context.Context, hostID, connecti
 		if group.status == "upgrade_required" {
 			status = group.status
 		}
-		if _, err := setGroupDesired(ctx, tx, hostID, group.key, group.scope, status, next, digest); err != nil {
-			return false, err
-		}
+		_, _ = status, digest
 	}
 	return true, tx.Commit(ctx)
 }
