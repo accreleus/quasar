@@ -1688,7 +1688,7 @@ pub(crate) async fn observe(
     // able to acquire it and terminate a running diagnostic.
     let mut intent = {
         let journal = HelperJournal::acquire(config, &id.operation).await?;
-        journal.read()?.ok_or(ErrorKind::UnknownOutcome)?
+        journal.read_recorded()?.ok_or(ErrorKind::UnknownOutcome)?
     };
     current_intent(config, &intent)?;
     if owned(&intent)? != id {
@@ -1723,7 +1723,7 @@ pub(crate) async fn observe(
     let journal = HelperJournal::acquire(config, &id.operation).await?;
     // The log drain ran without the lease so an explicit cleanup could proceed.
     // Never overwrite that newer cleanup decision with this stale observation.
-    let latest = journal.read()?.ok_or(ErrorKind::UnknownOutcome)?;
+    let latest = journal.read_recorded()?.ok_or(ErrorKind::UnknownOutcome)?;
     current_intent(config, &latest)?;
     if owned(&latest)? != id
         || latest.request_fingerprint != intent.request_fingerprint
@@ -1753,7 +1753,7 @@ pub(crate) async fn observe(
 
 pub(crate) async fn stop(config: &RuntimeConfig, id: OwnedHelperId) -> Result<(), RuntimeError> {
     let journal = HelperJournal::acquire(config, &id.operation).await?;
-    let mut intent = journal.read()?.ok_or(ErrorKind::UnknownOutcome)?;
+    let mut intent = journal.read_recorded()?.ok_or(ErrorKind::UnknownOutcome)?;
     current_intent(config, &intent)?;
     if owned(&intent)? != id {
         return Err(ErrorKind::UnknownOutcome.into());
@@ -1899,7 +1899,7 @@ pub(crate) async fn abandon_audio(
 
 pub(crate) async fn cleanup(config: &RuntimeConfig, id: OwnedHelperId) -> Result<(), RuntimeError> {
     let journal = HelperJournal::acquire(config, &id.operation).await?;
-    let mut intent = journal.read()?.ok_or(ErrorKind::UnknownOutcome)?;
+    let mut intent = journal.read_recorded()?.ok_or(ErrorKind::UnknownOutcome)?;
     current_intent(config, &intent)?;
     if owned(&intent)? != id {
         return Err(ErrorKind::UnknownOutcome.into());
@@ -2114,7 +2114,7 @@ pub(crate) async fn retire_gpu_probes(config: &RuntimeConfig) -> Result<(), Runt
     // records behind an unavailable engine.
     for operation in &operations {
         match HelperJournal::acquire(config, operation).await {
-            Ok(journal) => match journal.read() {
+            Ok(journal) => match journal.read_recorded() {
                 Ok(Some(mut intent)) if intent.phase != HelperPhase::Completed => {
                     // The scan raced with another lifecycle action. Recheck the
                     // durable record under its lease before recording an
@@ -2150,7 +2150,7 @@ pub(crate) async fn retire_gpu_probes(config: &RuntimeConfig) -> Result<(), Runt
 
 async fn reconcile_probe(config: &RuntimeConfig, operation: &str) -> Result<(), RuntimeError> {
     let journal = HelperJournal::acquire(config, operation).await?;
-    let intent = journal.read()?.ok_or(ErrorKind::UnknownOutcome)?;
+    let intent = journal.read_recorded()?.ok_or(ErrorKind::UnknownOutcome)?;
     if intent.phase == HelperPhase::Completed {
         return Ok(());
     }
@@ -2285,12 +2285,17 @@ async fn recover_entry(
     }
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
     let mut bytes = Vec::new();
-    std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
-        .map_err(|_| ErrorKind::Unavailable)?
-        .take((crate::runtime::helpers::MAX_JOURNAL_BYTES + 1) as u64)
+    {
+        Ok(file) => file,
+        // Its own operation finished and deleted it since the listing.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ErrorKind::Unavailable.into()),
+    };
+    file.take((crate::runtime::helpers::MAX_JOURNAL_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| ErrorKind::Unavailable)?;
     if bytes.len() > crate::runtime::helpers::MAX_JOURNAL_BYTES {
@@ -2319,7 +2324,13 @@ async fn recover_entry(
     // Re-read while holding the per-operation lease: recovery must not
     // race a caller that is reconciling the same lost create.
     let journal = HelperJournal::acquire(config, &scanned.operation).await?;
-    let mut intent = journal.read()?.ok_or(ErrorKind::UnknownOutcome)?;
+    let Some(mut intent) = journal.read_recorded()? else {
+        // A library scan that finished meanwhile deleted its journal (`complete`).
+        return match profile {
+            HelperProfile::LibraryScan => Ok(()),
+            _ => Err(ErrorKind::UnknownOutcome.into()),
+        };
+    };
     if intent.phase == HelperPhase::Completed {
         return Ok(());
     }

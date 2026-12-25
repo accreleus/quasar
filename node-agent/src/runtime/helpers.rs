@@ -287,7 +287,7 @@ impl HelperJournal {
         use std::{
             os::{
                 fd::AsRawFd,
-                unix::fs::{DirBuilderExt, OpenOptionsExt},
+                unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
             },
             time::Duration,
         };
@@ -305,25 +305,40 @@ impl HelperJournal {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let lease = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join(format!("{key}.lock")))
-            .map_err(|_| super::ErrorKind::Unavailable)?;
-        loop {
-            // SAFETY: lease remains open until this operation releases the lock.
-            if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
+        let lock = root.join(format!("{key}.lock"));
+        let lease = loop {
+            let lease = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock)
+                .map_err(|_| super::ErrorKind::Unavailable)?;
+            loop {
+                // SAFETY: lease remains open until this operation releases the lock.
+                if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+                    return Err(super::ErrorKind::Unavailable.into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
-                return Err(super::ErrorKind::Unavailable.into());
+            // The holder before us may have deleted the lock file, and another operation
+            // made and locked a new one. Only a lock on the file at the path excludes it,
+            // and only its holder may delete it.
+            let held = lease
+                .metadata()
+                .map_err(|_| super::ErrorKind::Unavailable)?;
+            match std::fs::symlink_metadata(&lock) {
+                Ok(m) if (m.dev(), m.ino()) == (held.dev(), held.ino()) => break lease,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(super::ErrorKind::Unavailable.into()),
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        };
         Ok(Self {
             path: root.join(key),
             _lease: lease,
@@ -351,6 +366,15 @@ impl HelperJournal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(super::ErrorKind::Unavailable.into()),
         }
+    }
+    /// [`Self::read`] for an operation recorded earlier. `None` when its journal is gone;
+    /// the lock file `acquire` made again for it is then deleted.
+    pub fn read_recorded(&self) -> Result<Option<HelperIntent>, super::RuntimeError> {
+        let intent = self.read()?;
+        if intent.is_none() {
+            self.delete_completed()?;
+        }
+        Ok(intent)
     }
     pub fn write(&self, intent: &HelperIntent) -> Result<(), super::RuntimeError> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};

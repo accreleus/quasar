@@ -10,7 +10,7 @@
 
 use super::{
     collect_manifests_from_fd, open_rel_dir_nofollow, DirResolveFd, ManifestEntry, MountReadError,
-    MountReadOutcome, MountReadRequest, MountReader,
+    MountReadOutcome, MountReadRequest, MountReader, OnUnusable,
 };
 use crate::runtime::{
     DiagnosticHelper, LibraryScanRun, LibraryScanStart, OwnedHelperId, ReadOnlyHostBind,
@@ -134,6 +134,7 @@ fn walk(base: &Path, req: &HelperRequest, deadline: Instant) -> HelperReply {
                         budget,
                         req.max_manifest_bytes,
                         MAX_FIELD_JSON_BYTES,
+                        OnUnusable::Count,
                         deadline,
                     ) {
                         Ok(skips) => {
