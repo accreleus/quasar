@@ -155,6 +155,9 @@ pub enum AgentMsg {
         /// Amendment 108: the agent sends `session_lifecycle` once the control plane echoes it.
         #[serde(skip_serializing_if = "Option::is_none")]
         session_lifecycle_v1: Option<bool>,
+        /// Amendment 123: the never-connected idle reap reports `stopping` once echoed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        idle_reap_stopping_v1: Option<bool>,
     },
     ConfigPolicyState {
         attempt_id: String,
@@ -1161,6 +1164,9 @@ pub enum ControlMsg {
         /// Amendment 108: the echo of `register.session_lifecycle_v1`.
         #[serde(default)]
         session_lifecycle_v1: Option<bool>,
+        /// Amendment 123: the echo of `register.idle_reap_stopping_v1`.
+        #[serde(default)]
+        idle_reap_stopping_v1: Option<bool>,
     },
     /// Reserve + prepare a placed session (P1-6).
     SessionAssign {
@@ -2267,6 +2273,7 @@ mod tests {
             engine_version: None,
             engine_mode: None,
             session_lifecycle_v1: None,
+            idle_reap_stopping_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"], serde_json::json!([]));
@@ -2306,6 +2313,7 @@ mod tests {
             engine_version: None,
             engine_mode: None,
             session_lifecycle_v1: None,
+            idle_reap_stopping_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         for key in [
@@ -2353,6 +2361,7 @@ mod tests {
             engine_version: None,
             engine_mode: None,
             session_lifecycle_v1: None,
+            idle_reap_stopping_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(
@@ -2399,6 +2408,7 @@ mod tests {
             engine_version: None,
             engine_mode: None,
             session_lifecycle_v1: None,
+            idle_reap_stopping_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"][0]["image_id"], "steam");

@@ -108,6 +108,17 @@ describe("launchFailureFromSession", () => {
     expect(v?.logTail).toBeUndefined();
   });
 
+  it("gives no verdict while an idle reap tears down, and one once it has ended (#1862)", () => {
+    const reaping = { ...s("stopping", "tearing down"), end_reason: "idle_timeout" as const };
+    expect(launchFailureFromSession(reaping)).toBeNull();
+    expect(launchFailureFromSession({ ...reaping, state: "stopped" })?.title).toBe(
+      "The session ended before it started",
+    );
+    expect(launchFailureFromSession({ ...s("stopping"), end_reason: "user_stopped" })?.kind).toBe(
+      "ended",
+    );
+  });
+
   it("says nobody connected for client_never_connected, in its own words and not the host's", () => {
     const v = launchFailureFromSession(
       s("failed", null, "idle: transport never established", "client_never_connected"),

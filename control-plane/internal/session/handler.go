@@ -53,6 +53,10 @@ type Handler struct {
 // few times inside that window.
 const capacityExhaustedRetryAfterSeconds = "5"
 
+// homeStoppingRetryAfterSeconds is the Retry-After on a launch's 409 home_in_use
+// whose holder is already stopping.
+const homeStoppingRetryAfterSeconds = "2"
+
 const stopWriteHeadroom = time.Second
 
 // WithPublicBaseURL hands a proxied client a signaling address it can reach.
@@ -603,6 +607,12 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// running session instead of showing a generic failure for an app the user did
 	// not click. Absent rather than empty when the guard named none.
 	case errors.Is(err, ErrHomeInUse):
+		// A stopping holder clears by itself. A swap sends no Retry-After.
+		// semantics: control-api.md §Session lifecycle fields (amendment 123)
+		var hiu *HomeInUseError
+		if errors.As(err, &hiu) && hiu.Stopping {
+			w.Header().Set("Retry-After", homeStoppingRetryAfterSeconds)
+		}
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return
 	case errors.Is(err, ErrHomeConflict):

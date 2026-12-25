@@ -1727,6 +1727,7 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		NodeSecret:          result.NodeSecret,
 		HeartbeatIntervalMs: heartbeatIntervalMs,
 		SessionLifecycleV1:  reg.SessionLifecycleV1,
+		IdleReapStoppingV1:  reg.IdleReapStoppingV1 && reg.SessionLifecycleV1,
 	}
 	policyTyped := reg.ConfigPolicyVersions["typed_settings"] == 2
 	connectionID := newPolicyUUID()

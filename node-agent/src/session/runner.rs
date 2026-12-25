@@ -437,6 +437,9 @@ pub enum SessionEvent {
     },
     /// `Stopping` the runner started itself, with the amendment 108 `end_reason`.
     StoppingFor(&'static str),
+    /// `Stopping` for the idle reap of a session nobody connected to (`idle_timeout`). The
+    /// manager relays it only where the control plane echoed `idle_reap_stopping_v1`.
+    StoppingUnconnected,
 }
 
 fn serialized_property(element: &gst::Element, name: &str) -> Option<String> {
@@ -5102,11 +5105,11 @@ pub fn run_blocking(
                 app_presented_at.is_some()
             );
             report_switches(&transports, running, &emit);
-            // No `stopping` for a session nobody connected to: the control plane stores a
-            // `failed` that follows one as `stopped`.
-            if streamed {
-                emit(SessionEvent::StoppingFor("idle_timeout"));
-            }
+            emit(if streamed {
+                SessionEvent::StoppingFor("idle_timeout")
+            } else {
+                SessionEvent::StoppingUnconnected
+            });
             stop_source(&mut current_source, &transports, res.launch());
             super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
             transports.audio_pipeline.finish();

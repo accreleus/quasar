@@ -135,6 +135,10 @@ export function launchFailureFromSession(s: SessionVerdictInput): LaunchFailure 
   }
   const exited = gameExitedFailure(s);
   if (exited) return exited;
+  // An idle reap still tearing down can end `failed` (client_never_connected), which has its
+  // own verdict; the verdict is sticky, so wait for the terminal state.
+  // semantics: control-api.md §Session lifecycle fields (amendment 123)
+  if (s.state === "stopping" && s.end_reason === "idle_timeout") return null;
   if (s.state === "stopping" || s.state === "stopped") {
     return {
       kind: "ended",

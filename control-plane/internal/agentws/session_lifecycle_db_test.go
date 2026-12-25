@@ -52,7 +52,7 @@ func TestSessionLifecycleCapability(t *testing.T) {
 			}
 		}
 		must(conn.WriteJSON(map[string]any{"type": "register", "node_name": "lifecycle-host", "agent_version": "dev",
-			"auth": auth, "session_lifecycle_v1": v1}))
+			"auth": auth, "session_lifecycle_v1": v1, "idle_reap_stopping_v1": true}))
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		var reg RegisteredMsg
 		if err := conn.ReadJSON(&reg); err != nil || reg.HostID == "" {
@@ -63,6 +63,9 @@ func TestSessionLifecycleCapability(t *testing.T) {
 		}
 		if reg.SessionLifecycleV1 != v1 {
 			t.Fatalf("v1=%v: registered echoed %v", v1, reg.SessionLifecycleV1)
+		}
+		if reg.IdleReapStoppingV1 != v1 {
+			t.Fatalf("v1=%v: idle_reap_stopping_v1 echoed %v, want it only beside session_lifecycle_v1", v1, reg.IdleReapStoppingV1)
 		}
 		must(conn.WriteJSON(map[string]any{"type": "capacity", "gpus": []any{}}))
 		const sid = "11111111-1111-4111-8111-111111111111"

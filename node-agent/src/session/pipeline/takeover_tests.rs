@@ -4337,8 +4337,8 @@ fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
     );
 }
 
-/// #1795 through the runner: nobody ever connects, so the reap sends no `stopping` and the
-/// session ends as a failed launch.
+/// #1795 through the runner: nobody ever connects, so the reap sends no ordinary `stopping`
+/// and the session ends as a failed launch.
 #[test]
 fn a_session_nobody_connected_to_is_reaped_as_a_failed_launch() {
     if !live_webrtc_available() {
@@ -4365,6 +4365,11 @@ fn a_session_nobody_connected_to_is_reaped_as_a_failed_launch() {
         "a `stopping` went out first: {:?}",
         session.log
     );
+    // The manager relays this one only to a control plane that keeps the `failed` (#1862).
+    assert!(session
+        .log
+        .iter()
+        .any(|e| matches!(e, SessionEvent::StoppingUnconnected)));
 }
 
 /// The session's first transport, never answered by anyone: a stop ends it on `develop`

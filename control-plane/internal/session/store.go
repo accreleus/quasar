@@ -793,11 +793,11 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	var curDetail *string
 	var assignedHost *string
 	var sessionUser, sessionApp string
-	var boundHome, boundDigest, adopts *string
+	var boundHome, boundDigest, adopts, curEndReason *string
 	err = tx.QueryRow(ctx, `SELECT state,state_detail,host_id::text,user_id::text,app_id::text,
-		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text
+		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,end_reason
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
-		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts)
+		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &curEndReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, "", ErrNotFound
 	}
@@ -823,7 +823,8 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	// `stopping` row is a clean stop. Record `stopped`, keep non-SCTP evidence in
 	// state_detail, discard the expected SCTP teardown signature, and clear errMsg
 	// so the session is not user-visibly a failure.
-	if eff := CoerceReport(cur, to); eff != to {
+	keep := reportHostID != "" && keepsNeverConnectedFailure(curEndReason, failureCode)
+	if eff := CoerceReport(cur, to); eff != to && !keep {
 		if errMsg != nil && *errMsg != "" && detail == nil && !isExpectedSCTPTeardown(*errMsg) {
 			detail = errMsg
 		}
