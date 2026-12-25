@@ -142,12 +142,12 @@ pub const TAKEOVER_RATE_LIMITED: &str = "takeover_rate_limited";
 pub const TAKEN_OVER: &str = "taken_over";
 
 impl SignalMsg {
-    /// An offer as `webrtcbin` made it; the runner's outbound pump numbers it.
-    pub fn offer(sdp: String, pc: PcId) -> Self {
+    /// An offer as `webrtcbin` made it; `offer_seq` is `None` outside a session runtime.
+    pub fn offer(sdp: String, pc: PcId, offer_seq: Option<u64>) -> Self {
         SignalMsg::Offer {
             sdp,
             pc: Some(pc),
-            offer_seq: None,
+            offer_seq,
         }
     }
 
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn offer_with_pc_serializes_pc_field() {
-        let m = SignalMsg::offer("v=0\r\n".to_string(), PcId::Audio);
+        let m = SignalMsg::offer("v=0\r\n".to_string(), PcId::Audio, None);
         let json = m.to_json().unwrap();
         assert_eq!(json, r#"{"type":"offer","sdp":"v=0\r\n","pc":"audio"}"#);
     }

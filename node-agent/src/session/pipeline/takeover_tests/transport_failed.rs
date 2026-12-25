@@ -21,12 +21,12 @@ fn restart_video(host: &mut Host) {
 fn next_video_offer(host: &mut Host) -> Option<(String, Option<u64>)> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        while let Ok(mut msg) = host.sig_rx.try_recv() {
+        while let Ok(msg) = host.sig_rx.try_recv() {
             if matches!(msg, SignalMsg::Error { .. }) {
                 host.errors.push(msg);
                 continue;
             }
-            if !host.transports.number_offer(&mut msg) {
+            if !host.transports.offer_leaves(&msg) {
                 continue;
             }
             if let SignalMsg::Offer {
@@ -95,11 +95,23 @@ fn g5_a_resent_restart_offer_keeps_its_offer_seq_byte_for_byte() {
     restart_video(&mut host);
     let cached = next_video_offer(&mut host).expect("G1's offer");
     assert_eq!(cached.1, Some(2));
+    let cached_sdp = cached.0.clone();
     restart_video(&mut host);
     assert_eq!(next_video_offer(&mut host), Some(cached.clone()), "G5");
     restart_video(&mut host);
     assert_eq!(next_video_offer(&mut host), Some(cached), "G5 again");
     assert_eq!(next_video_offer(&mut host), None, "one offer per request");
+
+    // G7: the lapse lets go of the cached offer and leaves `ans` alone.
+    let lapsed = Instant::now() + crate::session::runner::RESTART_ANSWER_BOUND;
+    host.transports
+        .expire_restarts(lapsed, &host.sig_tx, None, None);
+    let ans = |host: &Host| host.transports.ownership.lock().answerable(PcId::Video);
+    assert_eq!(ans(&host), Some(2), "G7");
+    restart_video(&mut host);
+    let next = next_video_offer(&mut host).expect("G1 after the lapse");
+    assert_eq!(next.1, Some(3));
+    assert_ne!(next.0, cached_sdp, "a new offer, not the cached one");
 }
 
 /// O3 (#1837 "restart-gate reset timing"): an answer whose `offer_seq` names a
@@ -390,8 +402,18 @@ fn h5_a_failed_transport_is_reported_once_and_the_host_leaves_it_standing() {
     assert_eq!(
         session.offers,
         [1, 1],
-        "§3, H7: the host offered again by itself"
+        "§3: the host offered again by itself"
     );
+    // H7: the client's `restart_ice` on the failed transport gets rows G, never a report.
+    session.send_signal(SignalMsg::RestartIce {
+        pc: Some(PcId::Video),
+    });
+    let offered = session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.offers[PcId::Video as usize] == 2
+    });
+    assert!(offered, "G1: restart_ice made no offer");
+    session.pump(&mut nobody, Duration::from_secs(2), |_, _| false);
+    assert_eq!(reports(&session, PcId::Video).len(), 1, "H7");
     assert!(
         session.ended.is_none(),
         "§3: the host ended the session by itself: {:?}",

@@ -92,8 +92,8 @@ pub(crate) use webrtc::{
     accepts_video, answer_from, apply_remote_description, build_answerer_pipeline,
     committed_refuses_video, configured_rtcp_interval, dtls_started, has_offered, ice_ufrag,
     names_a_peer, promise_still_in_flight, read_video_stats_checked,
-    remote_description_failure_reason, AnswerFrom, OnConfirmed, RemoteDescriptionApplied,
-    RemoteDescriptionFailure, SrdFailTx, SrdOkTx, VideoStatsRead,
+    remote_description_failure_reason, AnswerFrom, OfferNumbering, OnConfirmed,
+    RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx, SrdOkTx, VideoStatsRead,
 };
 use webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,
@@ -533,7 +533,7 @@ pub fn build_session_pipeline(
     connect_ice_candidate(&webrtc, out_tx.clone(), PcId::Video);
     // Demo path: no virtual devices and no trace_tx (no control-plane WS to relay to).
     connect_state_logging(&webrtc, None, None, None, None, String::new());
-    connect_negotiation_needed(&webrtc, out_tx, PcId::Video, String::new());
+    connect_negotiation_needed(&webrtc, out_tx, PcId::Video, String::new(), None);
 
     // webrtcbin must be at least READY before create-data-channel (it is "closed" in
     // NULL). READY does not fire negotiation-needed (that waits for PLAYING), so the

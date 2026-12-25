@@ -13733,6 +13733,115 @@ mod tests {
         mgr.stop_all();
     }
 
+    /// Amendment 111 H1, H11 over a real socket: an answer relayed on a connection names
+    /// it while it is up, and the socket closing ends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn h11_a_relayed_answer_names_its_connection_until_the_socket_closes() {
+        let _facts = crate::buildinfo::INSTALL_FACTS_TEST_LOCK.lock().await;
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let runner: RunnerFn = Arc::new(
+            move |sid, cfg, _evt, _diag, stop, sig_in_rx, _swap, _display, _cap, _m, _adopt| {
+                let _ = started_tx.send((sid.clone(), cfg.kind));
+                while !stop.load(Ordering::Relaxed) {
+                    while let Ok(sig) = sig_in_rx.try_recv() {
+                        let up = sig.connection.strong_count() > 0;
+                        let _ = seen_tx.send((sig, up));
+                        let _ = got_tx.send(());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let warm = Warm {
+            started,
+            adopted: std::sync::mpsc::channel().1,
+            swaps: std::sync::mpsc::channel().1,
+            evt_tx,
+            _evt_rx,
+        };
+        parked(&mut mgr, &warm, "s1", (1920, 1080));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let secret = dir.path().join("secret");
+        let cfg = Config {
+            control_plane_url: format!("ws://{}", cp.local_addr().unwrap()),
+            ..test_cfg(secret.to_str().unwrap(), Some("enrollment-token"))
+        };
+        std::thread::spawn(move || {
+            fn next_text(ws: &mut tungstenite::WebSocket<std::net::TcpStream>) -> String {
+                loop {
+                    if let Message::Text(t) = ws.read().expect("the agent stays connected") {
+                        return t.to_string();
+                    }
+                }
+            }
+            let (stream, _) = cp.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            assert!(next_text(&mut ws).contains(r#""type":"register""#));
+            ws.send(Message::Text(
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000}"#
+                    .into(),
+            ))
+            .unwrap();
+            while !next_text(&mut ws).contains(r#""type":"capacity""#) {}
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "signaling", "session_id": "s1", "attachment_id": "att-7",
+                    "msg": {"type": "answer", "pc": "video", "offer_seq": 1,
+                        "accepts": ["transport_failed"], "sdp": "v=0"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+            let _ = got_rx.recv_timeout(Duration::from_secs(30));
+            // Dropping `ws` closes the socket, which ends the attempt.
+        });
+
+        let health = HealthState::new();
+        let image_mgr = test_image_mgr();
+        let release_mgr = test_release_mgr();
+        let mut sessions = HostSessions::new(
+            LiveRefs::default(),
+            health.clone(),
+            String::new(),
+            image_mgr.clone(),
+            release_mgr.clone(),
+        );
+        sessions.mgr = mgr;
+        let attempt = connect_and_run(
+            &cfg,
+            &health,
+            "",
+            "test",
+            &image_mgr,
+            &release_mgr,
+            &mut sessions,
+            false,
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(60), attempt).await;
+        assert!(ended.is_ok(), "the attempt outlived its socket");
+        let (sig, up) = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the runner got the relayed answer");
+        assert_eq!(sig.attachment_id.as_deref(), Some("att-7"));
+        assert!(up, "H1: the answer named no live connection");
+        assert_eq!(
+            sig.connection.strong_count(),
+            0,
+            "H11: the connection outlived its socket"
+        );
+        sessions.mgr.stop_all();
+    }
+
     /// Amendment 111 H5, H11 at the write: a `transport_failed` leaves with its
     /// attachment on the envelope, only on the connection its binding names and only
     /// while that binding stands. Other signaling carries no `attachment_id`.

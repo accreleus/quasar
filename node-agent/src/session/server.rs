@@ -205,6 +205,7 @@ fn handle_inbound(
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
     on_confirmed: Option<pipeline::OnConfirmed>,
+    numbering: pipeline::OfferNumbering,
 ) -> Result<()> {
     match msg {
         SignalMsg::Answer { sdp, pc, .. } => {
@@ -317,7 +318,7 @@ fn handle_inbound(
             // This demo/relay-shared transport never threads a session id through
             // to here; a rare ICE-restart offer's "offer created" line stays
             // untagged (session="").
-            pipeline::restart_ice(target, out_tx.clone(), pc, String::new());
+            pipeline::restart_ice(target, out_tx.clone(), pc, String::new(), numbering);
         }
         SignalMsg::Error { message, .. } => tracing::warn!(
             token = "signaling-peer-error",
@@ -450,6 +451,7 @@ pub(crate) fn apply_inbound_as_offerer(
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
     on_confirmed: Option<pipeline::OnConfirmed>,
+    numbering: pipeline::OfferNumbering,
 ) -> anyhow::Result<()> {
     handle_inbound(
         msg,
@@ -460,6 +462,7 @@ pub(crate) fn apply_inbound_as_offerer(
         srd_fail_tx,
         srd_ok_tx,
         on_confirmed,
+        numbering,
     )
 }
 
@@ -510,6 +513,7 @@ where
                                 msg, webrtc, audio_webrtc, role, out_tx, Some(&srd_fail_tx),
                                 // The P1-5 demo/loopback path emits no trace events (it
                                 // has no session id and no control plane to send to).
+                                None,
                                 None,
                                 None,
                             )?,

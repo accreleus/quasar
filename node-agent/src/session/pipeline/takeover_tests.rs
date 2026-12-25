@@ -669,13 +669,13 @@ fn pump_with(
 ) -> bool {
     let deadline = Instant::now() + within;
     loop {
-        while let Ok(mut msg) = host.sig_rx.try_recv() {
+        while let Ok(msg) = host.sig_rx.try_recv() {
             if matches!(msg, SignalMsg::Error { .. }) {
                 host.errors.push(msg);
                 continue;
             }
             // As the runner's outbound pump does.
-            if !host.transports.number_offer(&mut msg) {
+            if !host.transports.offer_leaves(&msg) {
                 continue;
             }
             let pc = match &msg {
@@ -1519,12 +1519,14 @@ fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
     let mut first = None;
     let held = loop {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                 if *pc == video {
                     assert!(first.is_none(), "the joined request made an offer");
                     first = Some(offer_version(sdp));
                 }
-                host.transports.offer_sent(pc.unwrap_or_default(), sdp);
                 a.pc(*pc).inbound(msg);
             }
         }
@@ -3315,9 +3317,11 @@ fn capture_video_answer(host: &mut Host, peer: &mut Peer) -> String {
     let mut got_offer = false;
     while Instant::now() < deadline {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                 let id = pc.unwrap_or_default();
-                host.transports.offer_sent(id, sdp);
                 host.wire.push(("offer", id, sdp.clone()));
                 if id == PcId::Video && !got_offer {
                     got_offer = true;
@@ -3557,10 +3561,12 @@ fn capture_video_answer_with_ice(
     let mut peer_ice = Vec::new();
     while Instant::now() < deadline {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             match &msg {
                 SignalMsg::Offer { sdp, pc, .. } => {
                     let id = pc.unwrap_or_default();
-                    host.transports.offer_sent(id, sdp);
                     host.wire.push(("offer", id, sdp.clone()));
                     if id == PcId::Video && !got_offer {
                         got_offer = true;

@@ -381,12 +381,37 @@ impl IceFailureState {
         };
     }
 
-    /// H10: the binding goes and the previous viewer's failure with it; what the host
-    /// observed of the transport (`dtls`, `told`) stays the transport's.
+    /// H10: the binding goes and the previous viewer's failure with it, and `told`, whose
+    /// entries name the ended session's attachments; `dtls` stays the transport's.
     fn adopted(&mut self) {
         self.unbind();
         self.clear_failed();
         self.pending_log = None;
+        self.told.clear();
+    }
+}
+
+/// One PC's offer numbers (`protocol/signaling-transport-failed.md` O1, O2), kept under the
+/// ownership lock so the thread that makes an offer and the runner that reads an answer
+/// agree on the answerable one.
+#[derive(Debug, Default)]
+struct Offers {
+    /// `offer_seq` of the newest offer on this PC. Never reset for the runtime's life.
+    seq: u64,
+    /// `offer_seq` of the answerable offer.
+    ans: Option<u64>,
+    /// Transport ids rise for the process's life: a transport below this one is retired.
+    floor: u64,
+}
+
+impl Offers {
+    /// O2: every transport below `floor` is retired, and nothing is answerable until a
+    /// later one's first offer.
+    fn retire_below(&mut self, floor: u64) {
+        if floor > self.floor {
+            self.floor = floor;
+            self.ans = None;
+        }
     }
 }
 
@@ -475,6 +500,7 @@ pub(crate) struct Owned {
     pub(crate) lost_since: Option<Instant>,
     video_ice: IceFailureState,
     audio_ice: IceFailureState,
+    offers: [Offers; 2],
     video_rr: VideoRrState,
     /// True when the session's idle window is 0 (D8): no idle deadline is armed and neither
     /// `idle-deadline-started` nor `transport-video-evidence-lost` is logged.
@@ -502,6 +528,7 @@ impl Owned {
     pub(crate) fn set_video_transport(&mut self, transport: u64) {
         let changed = self.current_video != Some(transport);
         self.current_video = Some(transport);
+        self.offers[PcId::Video as usize].retire_below(transport);
         self.video_ice.clear_failed();
         if changed {
             self.video_ice.retire();
@@ -517,6 +544,7 @@ impl Owned {
     pub(crate) fn retire_video_transport(&mut self, transport: u64) {
         if self.current_video == Some(transport) {
             self.current_video = None;
+            self.offers[PcId::Video as usize].retire_below(transport + 1);
             self.video_ice.retire();
             self.video_rr = VideoRrState::default();
         }
@@ -526,6 +554,9 @@ impl Owned {
     pub(crate) fn set_audio_transport(&mut self, transport: Option<u64>) {
         if self.current_audio != transport {
             self.audio_ice.retire();
+            let offers = &mut self.offers[PcId::Audio as usize];
+            offers.retire_below(self.current_audio.map_or(0, |old| old + 1));
+            offers.retire_below(transport.unwrap_or(0));
         }
         self.current_audio = transport;
         self.audio_ice.clear_failed();
@@ -817,6 +848,26 @@ impl Owned {
         slot.fail();
         slot.pending_log = Some(now);
         true
+    }
+
+    /// O1: `pc`'s `transport` made an offer (the thread `webrtcbin` answers `create-offer`
+    /// on). Its `offer_seq`, the answerable one from now; `None` for a retired transport,
+    /// whose offer must not leave (O2). A transport may offer before the runner records it
+    /// as current, so only a later transport's existence retires it here.
+    pub(crate) fn offer_created(&mut self, pc: PcId, transport: u64) -> Option<u64> {
+        let offers = &mut self.offers[pc as usize];
+        if transport < offers.floor {
+            return None;
+        }
+        offers.floor = transport;
+        offers.seq += 1;
+        offers.ans = Some(offers.seq);
+        offers.ans
+    }
+
+    /// `offer_seq` of `pc`'s answerable offer (O3).
+    pub(crate) fn answerable(&self, pc: PcId) -> Option<u64> {
+        self.offers[pc as usize].ans
     }
 
     /// H6: `pc`'s `transport` reported its DTLS handshake complete (the connection-state
@@ -1413,10 +1464,77 @@ mod tests {
             !own.video_ice.failed,
             "the previous viewer's failure went with it"
         );
+        assert!(
+            own.video_ice.told.is_empty(),
+            "told named the ended session's attachments"
+        );
         assert!(own.webrtc_applied(1, own.epoch()));
         declare(&mut own, PcId::Video, 1, &on, "B");
         assert!(fail(&mut own, PcId::Video, 1));
         assert_eq!(own.due_report(PcId::Video).unwrap().attachment_id, "B");
+    }
+
+    /// Amendment 111 H12 on an audio transport, which has no class: once it reads
+    /// routed again its failure is cleared, so the next ICE failure is H4 again; `told`
+    /// is kept.
+    #[test]
+    fn h12_an_audio_transport_that_connects_again_can_fail_again() {
+        use WebRTCICEConnectionState::{Connected, Failed};
+        let (mut own, _up, on) = streaming_peer();
+        declare(&mut own, PcId::Audio, 2, &on, "A");
+        assert!(own.observe_audio_poll(2, Failed, false));
+        assert_eq!(own.due_report(PcId::Audio).unwrap().attachment_id, "A");
+
+        own.observe_audio_poll(2, Connected, true);
+        assert!(!own.audio_ice.failed && !own.audio_ice.dtls_before_failed);
+        assert!(own.observe_audio_poll(2, Failed, false), "H4 again");
+        assert!(own.due_report(PcId::Audio).is_none(), "A was told");
+        declare(&mut own, PcId::Audio, 2, &on, "B");
+        assert_eq!(own.due_report(PcId::Audio).unwrap().attachment_id, "B");
+    }
+
+    /// Amendment 111 O1, O2: every offer on a PC takes the next number as it is made,
+    /// for the runtime's life; a retirement leaves nothing answerable until the successor's
+    /// first offer, and a retired transport's offer gets no number.
+    #[test]
+    fn o1_offer_seq_counts_every_offer_and_is_never_reset() {
+        let mut own = Owned::default();
+        own.set_video_transport(4);
+        own.set_audio_transport(Some(5));
+        assert_eq!(own.offer_created(PcId::Video, 4), Some(1));
+        assert_eq!(own.offer_created(PcId::Video, 4), Some(2));
+        assert_eq!(own.answerable(PcId::Video), Some(2), "O1: at creation");
+        assert_eq!(own.offer_created(PcId::Audio, 5), Some(1), "per PC");
+
+        own.retire_video_transport(4);
+        assert_eq!(own.answerable(PcId::Video), None, "O2");
+        assert_eq!(own.offer_created(PcId::Video, 4), None, "O2: it is retired");
+        assert_eq!(own.answerable(PcId::Video), None);
+
+        // The successor offers before the runner records it, as a rebuild's does.
+        assert_eq!(
+            own.offer_created(PcId::Video, 7),
+            Some(3),
+            "O1: never reset"
+        );
+        own.set_video_transport(7);
+        assert_eq!(own.answerable(PcId::Video), Some(3));
+
+        // A transport replaced before its first offer left: that offer gets no number.
+        own.set_video_transport(9);
+        assert_eq!(
+            own.answerable(PcId::Video),
+            None,
+            "O2: the successor starts"
+        );
+        assert_eq!(own.offer_created(PcId::Video, 7), None);
+        assert_eq!(own.offer_created(PcId::Video, 9), Some(4));
+
+        own.set_audio_transport(None);
+        assert_eq!(own.answerable(PcId::Audio), None, "O2");
+        assert_eq!(own.offer_created(PcId::Audio, 5), None);
+        own.set_audio_transport(Some(11));
+        assert_eq!(own.offer_created(PcId::Audio, 11), Some(2));
     }
 
     /// Amendment 111 H11: when the control-plane connection ends, a binding that names
