@@ -135,7 +135,7 @@ func (s *Store) AdvancePolicyPastHighWater(ctx context.Context, hostID, connecti
 		if group.status == "upgrade_required" {
 			status = group.status
 		}
-		if err := setGroupDesired(ctx, tx, hostID, group.key, group.scope, status, next, digest); err != nil {
+		if _, err := setGroupDesired(ctx, tx, hostID, group.key, group.scope, status, next, digest); err != nil {
 			return false, err
 		}
 	}
