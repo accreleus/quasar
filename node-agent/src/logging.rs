@@ -23,9 +23,9 @@ pub fn host_name() -> &'static str {
 
 /// The span every line belonging to `session_id` is emitted inside. INFO level
 /// so it survives the default filter — DEBUG would drop the session id from
-/// production logs.
+/// production logs. Always a root span: a sender's session is not its builder's.
 pub fn session_span(session_id: &str) -> tracing::Span {
-    tracing::info_span!("session", id = %session_id, host = host_name())
+    tracing::info_span!(parent: None, "session", id = %session_id, host = host_name())
 }
 
 /// Install the process-wide subscriber. `QUASAR_LOG_FORMAT=text` (default) is

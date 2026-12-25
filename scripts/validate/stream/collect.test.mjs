@@ -13,6 +13,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { OLD_SHAPED_RUNNER, validateBundle } from "./bundle.mjs";
+import { agentLogRows } from "./agentlog.mjs";
 import { EXIT, collect, main, redact } from "./collect.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1667,4 +1668,15 @@ test("#1619 without the hook a WebTransport scenario says the agent's stats are 
   assert.match(fact.reason, /log-agent/);
   assert.equal(r.notes.length, 1);
   assert.ok(!fs.existsSync(path.join(dir, SC, "agent-log.jsonl")));
+});
+
+test("#1619 a hostile log line adds no field and no word of its own", () => {
+  const text = [
+    logLine(1, SID, 'x token="webtransport-cc-bound" bound=labhost cut="delay+labhost" usage=Gpuhost recv_kbps=5 labhost=1 n10_20_30_40=1 password=12345678 peer=10.20.30.40 queued=3 rtt_ms=1e999'),
+    JSON.stringify({ timestamp: LOG_AT(2), message: "x", token: "webtransport-video-stalled", bound: "labhost", labhost: 2, stalled_ms: 250, queued: "labhost", span: { id: SID } }),
+  ].join("\n");
+  assert.deepEqual(agentLogRows(text, SID).rows, [
+    { ts_unix_ms: T_START + 1000, event: "webtransport-cc-bound", recv_kbps: 5 },
+    { ts_unix_ms: T_START + 2000, event: "webtransport-video-stalled", stalled_ms: 250 },
+  ]);
 });

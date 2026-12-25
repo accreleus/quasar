@@ -1072,7 +1072,8 @@ impl Tap {
             return Ok(None);
         }
         let pyrowave = match pyrowave {
-            Some((cfg, grant, feed)) => match pyrowave_branch(cfg, grant, feed, &media) {
+            Some((cfg, grant, feed)) => match pyrowave_branch(cfg, grant, feed, &media, session_id)
+            {
                 Ok(encoder) => encoder,
                 Err(error) if adopted && grant.wanted => {
                     registry.drop_adopted(session_id, &media);
@@ -1129,6 +1130,7 @@ fn pyrowave_branch(
     grant: PyroWaveGrant,
     feed: Option<crate::session::pipeline::pyrowave_branch::Feed>,
     media: &Arc<Media>,
+    session_id: &str,
 ) -> anyhow::Result<Option<crate::session::pipeline::pyrowave_branch::Encoder>> {
     let size = feed.as_ref().and_then(|f| f.size()).unwrap_or((
         cfg.stream.width,
@@ -1155,6 +1157,7 @@ fn pyrowave_branch(
     // client's stream loop drives it live (`congestion::PyroRate`).
     let started = crate::session::pipeline::pyrowave_branch::start_encoder(
         cfg,
+        session_id,
         feed,
         congestion::pyro_budget(f64::from(grant.target_kbps)),
         move || gate.upgrade().is_some_and(|m| m.pyrowave_active()),

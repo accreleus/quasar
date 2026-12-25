@@ -310,8 +310,9 @@ make e2e-collect BUNDLE=<bundle-dir> HOST=<role> HOOKS=<dir>     # or QUASAR_E2E
 - **Kept.** `agent-log.jsonl` beside `session.json`: one row per `webtransport-client-quic-stats`,
   `webtransport-cc-bound`, `webtransport-video-stalled`, `pyrowave-congestion-step-down` or
   `pyrowave-encode-stats` line that names that session, with `ts_unix_ms` (the host's clock), `event` (the
-  token), the line's numbers and booleans, `bound`, `cut`, `usage`, and `from_kbps`/`to_kbps` from an estimate
-  move. Nothing else of the line is copied, so no host name, address or message text can come with it.
+  token), the numbers and booleans that token is known to write, `bound`, `cut` and `usage` only as the agent's
+  own words, and `from_kbps`/`to_kbps` from an estimate move. Nothing else of the line is copied, so no host
+  name, address or message text can come with it.
 - **Recorded.** `host-half.json` `agent_log`: `lines`, `quic_stats_lines`, and `unattributed_lines` (wanted lines
   that name no session, which is how an agent from before #1619 writes them: they are not kept). A WebTransport
   session with no stats line is said on stderr (`NOTE`). Without the hook a WebTransport scenario reads

@@ -1,18 +1,28 @@
 // The agent log lines a bundle keeps for one session (#1619, docs/testing-e2e-suite.md "The agent's log").
 // The control plane holds none of them, so the operator's `log:agent` hook reads them off the host.
 // A log line is free text that can name hosts and addresses: none of it is copied. A row holds the line's
-// time and token, its numbers and booleans, and the three words the estimator writes.
+// time and token, the fields that token is known to write, and only the agent's own words for bound, cut and usage.
 import { runHook } from "./hooks.mjs";
 
 export const LOG_HOOK = "log:agent";
 export const QUIC_STATS = "webtransport-client-quic-stats";
-const TOKENS = new Set([QUIC_STATS, "webtransport-cc-bound", "webtransport-video-stalled", "pyrowave-congestion-step-down", "pyrowave-encode-stats"]);
-const WORDS = new Set(["bound", "cut", "usage"]);
-const WORD = /^[A-Za-z+]{1,40}$/;
+const words = (text) => new Set(text.split(" "));
+// Each line's own fields (node-agent: webtransport/mod.rs, congestion.rs, pyrowave_branch.rs).
+// A field added there is not kept until it is listed here.
+const FIELDS = new Map([
+  [QUIC_STATS, words("datagrams_handed_incl_audio_and_resends datagrams_sent units_and_nack_answers_skipped_total held_video_dropped held_video_stale late_discardable_dropped video_datagrams_too_large probe_datagrams_too_large starved_probes governed governed_kbps lost_packets congestion_events cwnd_bytes rtt_ms")],
+  ["webtransport-cc-bound", words("bound cut usage recv_kbps delivered_kbps gap_ms sent_kbps encoder_kbps fill busy app_limited base_kbps loss_pct reading_kbps delay_kbps loss_kbps held_kbps rtt_ms cwnd_bytes quic_congestion_events silent_ms")],
+  ["webtransport-video-stalled", words("queued stalled_ms")],
+  ["pyrowave-congestion-step-down", words("estimate_kbps floor_kbps")],
+  ["pyrowave-encode-stats", words("frames fps p50_ms p95_ms max_ms")],
+]);
+const CUTS = "(delay|loss|drain|silence)";
+const WORDS = {
+  bound: /^(Ceiling|Delay|Loss)$/,
+  usage: /^(Normal|Overusing|Underusing)$/,
+  cut: new RegExp(`^(none|${CUTS}(\\+${CUTS})*)$`),
+};
 const NUMBER = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
-const KEY = /^[a-z][a-z0-9_]{0,63}$/;
-// Where the line came from, never a reading.
-const NOT_FIELDS = new Set(["id", "host", "session_id", "token", "message", "timestamp", "level", "target", "span", "spans", "event", "ts_unix_ms"]);
 const READ_MAX = 8 * 1024 * 1024;
 
 /** One line in either QUASAR_LOG_FORMAT (text or json), or null when it carries no token. */
@@ -36,12 +46,10 @@ function parse(line) {
 }
 
 function reading(key, v) {
-  if (typeof v === "boolean") return v;
-  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
-  if (typeof v !== "string") return undefined;
-  if (v === "true" || v === "false") return v === "true";
-  if (NUMBER.test(v)) return Number(v);
-  return WORDS.has(key) && WORD.test(v) ? v : undefined;
+  if (Object.hasOwn(WORDS, key)) return typeof v === "string" && WORDS[key].test(v) ? v : undefined;
+  if (typeof v === "boolean" || v === "true" || v === "false") return String(v) === "true";
+  const n = typeof v === "number" || (typeof v === "string" && NUMBER.test(v)) ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : undefined;
 }
 
 /**
@@ -53,18 +61,19 @@ export function agentLogRows(text, sessionId) {
   let unattributed = 0;
   for (const line of text.replace(/\x1b\[[0-9;]*m/g, "").split("\n")) {
     const l = parse(line);
-    if (!l || !TOKENS.has(l.token)) continue;
+    const fields = l && FIELDS.get(l.token);
+    if (!fields) continue;
     const named = l.sessions.filter((s) => typeof s === "string").map((s) => s.toLowerCase());
     if (!named.length) unattributed += 1;
     const ts = Date.parse(l.at ?? "");
     if (!named.includes(sessionId) || Number.isNaN(ts)) continue;
     const row = { ts_unix_ms: ts, event: l.token };
     for (const [k, v] of l.fields) {
-      const value = KEY.test(k) && !NOT_FIELDS.has(k) ? reading(k, v) : undefined;
+      const value = fields.has(k) ? reading(k, v) : undefined;
       if (value !== undefined) row[k] = value;
     }
     // webtransport-cc-bound says the estimate's move only in its message.
-    const move = /estimate (\d+) → (\d+) kbps/.exec(String(l.message));
+    const move = l.token === "webtransport-cc-bound" && /estimate (\d+) → (\d+) kbps/.exec(String(l.message));
     if (move) Object.assign(row, { from_kbps: Number(move[1]), to_kbps: Number(move[2]) });
     rows.push(row);
   }
