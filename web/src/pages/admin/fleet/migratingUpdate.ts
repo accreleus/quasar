@@ -81,10 +81,12 @@ function looksLikeRestoreCommand(line: string | null): line is string {
   return line != null && /^docker\s/.test(line) && /\srestore(\s|$)/.test(line);
 }
 
-/** Failure reasons that mean the control plane was never replaced. Amendment 14 names
- *  five of them outright ("each meaning nothing changed"); the rest are refusals before
+/** Failure reasons that leave nothing to restore. For `rolled_back` the restore has
+ *  already run; the others mean the control plane was never replaced: amendment 14 names
+ *  five of them outright ("each meaning nothing changed"), the rest are refusals before
  *  anything was sent or pulled. */
-const NOT_REPLACED = new Set<string>([
+const NOTHING_TO_RESTORE = new Set<string>([
+  "rolled_back",
   "recipe_unsupported",
   "owner_conflict",
   "backup_failed",
@@ -140,7 +142,7 @@ export function failedMigration(
   view: PlatformReleaseView,
 ): FailedMigration | null {
   if (attempt.target !== "control_plane" || attempt.state !== "failed") return null;
-  if (attempt.reason && NOT_REPLACED.has(attempt.reason)) return null;
+  if (attempt.reason && NOTHING_TO_RESTORE.has(attempt.reason)) return null;
   if (!ownedControlPlane(view)) return null;
 
   const release = attempt.release_id

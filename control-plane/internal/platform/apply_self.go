@@ -412,6 +412,10 @@ func (s *SelfApplier) record(ctx context.Context, attemptID string, res SelfResu
 // A restart caused by an operator's `quasar-recovery reconfigure` has no row to
 // adopt, and the control socket never answers with that attempt, so no row
 // takes it for its verdict (guarded by reconfigure_boot_test.go).
+//
+// The boot after a restore of a pre-update dump finds that update's row open
+// again. The actor answers rolled_back for it, and its verdict is taken as it is:
+// only the actor knows a restore ran.
 func (s *SelfApplier) Adopt(ctx context.Context, a Attempt, wantCommit string) bool {
 	requestID, err := s.store.AttemptRequestID(ctx, a.ID)
 	if ctx.Err() != nil {
