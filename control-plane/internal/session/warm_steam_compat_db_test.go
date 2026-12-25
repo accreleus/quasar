@@ -7,10 +7,12 @@ package session
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/compat"
 )
 
@@ -71,10 +73,12 @@ func TestClaimOnAWarmingParkWithUnrecordedToolNamesWaits(t *testing.T) {
 	}
 }
 
+// The assign carries the host's current tools, for the build the agent makes when it declines the
+// adoption; the row keeps what the parked Steam mounted, not what the host has now.
 func TestClaimAdoptsAndCopiesTheParkedToolNames(t *testing.T) {
-	f := newWarmFixture(t, 4)
-	f.disp.compat = true
+	f := compatFixture(t, true)
 	ctx := context.Background()
+	later := installGE(t, f) // on the host now, not mounted by the parked Steam
 	tile := seedTile(t, f.pool, f.steam, "Hades", compatGameID)
 	seedGETool(t, f.pool)
 	hostHasTool(t, f.pool, f.hostID, true)
@@ -84,14 +88,107 @@ func TestClaimAdoptsAndCopiesTheParkedToolNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	if a := f.disp.assignFor(t, res.Session.ID); a.AdoptSessionID != k {
+	a := f.disp.assignFor(t, res.Session.ID)
+	if a.AdoptSessionID != k {
 		t.Fatalf("assign adopts %q, want %s", a.AdoptSessionID, k)
 	}
-	// The assign carries the host's current mount, which the running Steam never saw.
+	if ct := a.CompatTools; ct == nil || !slices.Contains(ct.Mount, geName) || !slices.Contains(ct.Mount, later) ||
+		!slices.Contains(ct.Entries, agentws.CompatToolEntry{AppID: compatGameID, Name: geName}) {
+		t.Errorf("assign compat_tools = %+v, want %s and %s mounted and the game's entry", ct, geName, later)
+	}
 	var names []string
 	must(t, f.pool.QueryRow(ctx, `SELECT compat_tool_names FROM sessions WHERE id = $1::uuid`, res.Session.ID).Scan(&names))
 	if strings.Join(names, ",") != geName {
 		t.Errorf("adopting session compat_tool_names = %v, want [%s]", names, geName)
+	}
+}
+
+// claimedLaunch places a launch of the game appid that adopts a parked Steam which mounted geName,
+// and stops before the dispatch, so a test can break what the dispatch reads.
+func claimedLaunch(t *testing.T, f *warmFixture, appid string) (sess Session, parkedID string, spec []byte) {
+	t.Helper()
+	ctx := context.Background()
+	f.disp.compat = true
+	seedGETool(t, f.pool)
+	hostHasTool(t, f.pool, f.hostID, true)
+	k := parkedMountedWith(t, f, geName)
+	parked := readStream(t, f.pool, k)
+	p := managedLaunchParams(f.seedIDs, seedTile(t, f.pool, f.steam, "Game", appid))
+	p.HomeAppID, p.PinHostID, p.CompatGameID = f.steam, f.hostID, appid
+	p.Width, p.Height, p.FPS, p.BitrateKbps = parked.Width, parked.Height, parked.FPS, parked.BitrateKbps
+	p.Codec, p.H264Profile = parked.Codec, parked.H264Profile
+	p.NeedEncodeSlots = 2
+	p.claim = &parkedClaim{id: k, hostParks: true, restream: true}
+	sess, err := f.store.ScheduleAndCreate(ctx, p)
+	must(t, err)
+	sess.AdoptSessionID = k // as LaunchByProfile does
+	app, err := f.store.GetLaunchApp(ctx, p.AppID)
+	must(t, err)
+	spec, err = f.coord.resolveHomeSpec(ctx, app, f.userID, f.hostID)
+	must(t, err)
+	return sess, k, spec
+}
+
+// The agent may decline a take-over and build the session fresh from the assign, where a missing
+// compat_tools block means Steam's default. So a take-over whose compat reads all fail is refused
+// for a game mapped to a GE tool, and goes on for any other (#1908).
+func TestATakeOverWithNoCompatReadFailsOnlyAGameMappedToAGETool(t *testing.T) {
+	for _, how := range []string{"error", "timeout"} {
+		for _, appid := range []string{compatGameID, "504230"} {
+			t.Run(how+"/"+appid, func(t *testing.T) {
+				f := newWarmFixture(t, 4)
+				sess, k, spec := claimedLaunch(t, f, appid)
+				if how == "timeout" {
+					shortCompatTimeout(t)
+					lockedFor(t, f, `LOCK TABLE compat_tool_mappings IN ACCESS EXCLUSIVE MODE`)
+				} else {
+					must(t, exec(t, f.pool, `ALTER TABLE compat_tool_mappings RENAME TO compat_tool_mappings_gone`))
+					t.Cleanup(func() {
+						_, _ = f.pool.Exec(context.Background(), `ALTER TABLE compat_tool_mappings_gone RENAME TO compat_tool_mappings`)
+					})
+				}
+				f.coord.dispatchAssignStart(sess, spec, nil)
+
+				if appid == compatGameID {
+					awaitCompatFailure(t, f, sess.ID, geName)
+					if f.disp.stopReason(k) == "" {
+						t.Error("the parked Steam the refused launch claimed was not stopped")
+					}
+					return
+				}
+				if a := f.disp.assignFor(t, sess.ID); a.AdoptSessionID != k || a.CompatTools != nil {
+					t.Errorf("assign adopts %q with compat_tools %+v, want %s and none", a.AdoptSessionID, a.CompatTools, k)
+				}
+				f.disp.waitFor(t, "start")
+				if got := readRow(t, f.pool, sess.ID); got.State == "failed" {
+					t.Errorf("session = %+v, want the take-over to go on", got)
+				}
+			})
+		}
+	}
+}
+
+// The mapped tool left the host between the claim and the assign: a fresh build could not mount it.
+func TestATakeOverWhoseMappedToolLeftTheHostIsRefused(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	sess, _, spec := claimedLaunch(t, f, compatGameID)
+	hostHasTool(t, f.pool, f.hostID, false)
+	f.coord.dispatchAssignStart(sess, spec, nil)
+
+	if got := readRow(t, f.pool, sess.ID); got.State != "failed" {
+		t.Errorf("session = %+v, want failed", got)
+	}
+	var msg *string
+	must(t, f.pool.QueryRow(context.Background(), `SELECT error_message FROM sessions WHERE id = $1::uuid`, sess.ID).Scan(&msg))
+	if !strings.HasPrefix(deref(msg), "compat_tool_missing: ") {
+		t.Errorf("error_message = %q, want compat_tool_missing", deref(msg))
+	}
+	f.disp.mu.Lock()
+	defer f.disp.mu.Unlock()
+	for _, a := range f.disp.assigns {
+		if a.SessionID == sess.ID {
+			t.Error("the agent was sent an assign for a take-over whose tool is gone")
+		}
 	}
 }
 

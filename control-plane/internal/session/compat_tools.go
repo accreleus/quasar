@@ -21,7 +21,7 @@ var (
 
 // compatToolsFor is the session_assign.compat_tools of a Steam-family session, nil for any other
 // app. Fail-open: a failed read sends nothing and the session gets Steam's own default. A launch
-// placed for a game mapped to a GE tool therefore never comes here, except as an adoption.
+// placed for a game mapped to a GE tool therefore never comes here.
 // semantics: control-api.md §Compatibility tools, "What the session receives".
 func (c *Coordinator) compatToolsFor(appID, hostID string) *agentws.CompatToolsSpec {
 	if c.store == nil || c.store.pool == nil {
@@ -58,10 +58,11 @@ func compatSpec(entries []compat.Entry, mount []string) *agentws.CompatToolsSpec
 // fitCompatTools keeps compat_tools only on a connection that advertised compat_tools_v1, re-reads
 // it under the tool rows' share locks and records the mounted names on the session in the same
 // transaction (compat.Store.Assign). An adoption keeps the parked session's names, which the claim
-// copied (adoptRuntime): the Steam it adopts mounted them when it started. An error fails the launch,
-// which must not run without its game's mapped GE tool: the tool is no longer usable on the host, or
-// the spec is Required and the read failed or the connection cannot take it. Any other failed read
-// is fail-open: it sends nothing, records nothing, and the session gets Steam's own default.
+// copied (adoptRuntime): the Steam it adopts mounted them when it started. It is re-read only when
+// Required, because the agent may build it fresh. An error fails the launch, which must not run
+// without its game's mapped GE tool: the tool is no longer usable on the host, or the spec is
+// Required and the read failed or the connection cannot take it. Any other failed read is fail-open:
+// it sends nothing, records nothing, and the session gets Steam's own default.
 func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.HomeCommandEpoch, hostID string) (agentws.SessionAssignCmd, error) {
 	if a.CompatTools == nil {
 		return a, nil
@@ -73,7 +74,7 @@ func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.H
 		a.CompatTools = nil
 		return a, nil
 	}
-	if a.AdoptSessionID != "" {
+	if a.AdoptSessionID != "" && !a.CompatTools.Required {
 		return a, nil
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, compatReadTimeout)
