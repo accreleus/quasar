@@ -656,7 +656,7 @@ tc's `15kb` is 15360 bytes. The rows of the capacity campaign:
 | G2 Wi-Fi-like loss | `{"loss_pct":3}` to `6` |
 | Reorder | `{"delay_ms":10,"jitter_ms":5,"reorder":true,"rate_bps":50000000,"burst_bytes":15360,"limit_bytes":1000000}` |
 
-A row script is an ordinary [hook](#hooks): `apply` does the `curl .../shape`, `clear` does the `curl .../clear`
+A row script is an ordinary [hook](#hooks): `apply` does the `curl .../shape` and prints `where=relay`, `clear` does the `curl .../clear`
 (and is safe when nothing was applied). `relay.jsonl` has one line per second per direction (`in`, `out`, `drop`
 by reason `blackout|loss|police|queue`, all cumulative as packets and bytes, plus `queue_bytes`, `queue_ms` and
 `inflight_pkts`) and a `shape` event line with the full body each time a shape is applied, so a row can be
@@ -735,6 +735,30 @@ motion and motion that cancels are different bundles.
 | `nothing_held_at_end` | every key and button the page was sent down was also sent up, as the page received them. The product's own held-key set is not exposed, so a key the page failed to release on the host is not seen here |
 | `input_to_photon_ms` | `pass: null` (no limit is calibrated); `expected` carries the count, median and max of the samples from eight `__qBench.pressKey` rounds. A sample that is not a finite number is not counted; none at all says the marker echoed no key |
 
+### The gamepad matrix (input-gamepad, #1283)
+
+```
+make e2e-run TARGET=... PLAN=gamepad
+```
+
+The page's `navigator.getGamepads` is replaced by one synthetic pad at a time: Xbox, PlayStation
+(DualSense), Nintendo (Switch Pro) and a generic pad (Logitech F310, D mode), with the id and the
+button and axis counts Chrome reports for the client's operating system
+(`testdata/gamepad/chrome-pads.json`, which names its Chromium sources; read from the mapping
+tables, not captured from hardware). Every button, trigger, stick direction and d-pad direction is
+pressed one at a time through the web client's own capture. Chrome's own mapping of a real device
+is not exercised. The test user's **Nintendo layout setting must be off**; the switch itself is
+tested offline (`web/src/input/capture.gamepadMatrix.test.ts`, the same data on all three systems).
+`gamepad-sent.json` holds each step's expected host control and what was sent.
+
+| criterion | judged as |
+|---|---|
+| `pointer_lock_taken` | as for `input-kbm`; the client sends pad state only while it captures input |
+| `wire_matches` | each press sends exactly its host control (the W3C index, as `protocol/input.md` sends it); a button the host's Xbox 360 pad has none for (Share, touchpad click, Capture) sends none. `pass: null` on a WebTransport run that shows no DataChannel message |
+| `host_controls_match` | `pass: null`: the reference app logs no gamepad input. Needs one line per button, trigger, stick and hat change (evdev control name, value, host time), readable per session by the host half |
+| `nothing_held_at_end` | the last `gp` message the client sent holds nothing; the host's pad state is not seen |
+| `input_to_photon_ms` | `pass: null`: bench mode times a keyboard key only |
+
 ### The shaped scenario (stream-shaped, #1286)
 
 ```
@@ -746,6 +770,25 @@ make e2e-run TARGET=... PLAN=c2 HOOKS=<dir>     # needs the hook shape:c2
 `shape_for_s` after the apply, and holds on so the post window keeps its length. `scenario.json`
 gains `windows`: `pre`, `impaired` and `post`, each with `deltas` (`freeze_count`, `packets_lost`)
 and `medians` of the deciding metrics. `null` is never `0`.
+
+**Criteria** (a run with no `verdict`; a `keyed` run has its own). The limits are the plan's, because
+`thresholds.json` has none for them: `c2` and `reorder` set none yet, so their criteria are
+`pass: null` and say what is missing.
+
+| criterion | plan key | judged as |
+|---|---|---|
+| `recovers_after_clear` | `recover_within_s` (shorter than the post window) | from that long after the clear to the hold end: no second under `web.present_cadence.min_samples` fps, none at 1/(2 - `web.present_cadence.doubled_band`) of the pre-apply median rate or less, and fewer than `classifier.hitch_min_samples` seconds with present-interval sd at or above `classifier.hitch_sd_ms`. Without the key, `observed` covers the whole post window |
+| `longest_freeze` | `freeze_max_s` | the longest gap between presented frames, from the end of the warm-up to the hold end, is at most this. `null` where a longer gap sits in a hold with frames that had no image, or the frame list holds fewer frames than the windows count |
+| `abr_follows_mode` | `abr_down: true` (the shape is below the stream's rate) | `null` in the client half; `e2e-review` and `e2e-post` judge it from the `abr_mode` and `abr_setpoint_kbps` of the session's own agent rows (`e2e-collect`). `off`: the setpoint does not change (needs no key; `null` with no setpoint rows). Any other mode: its median is lower while impaired than before |
+
+A missing bench window, or a hidden page, anywhere in a judged span makes `recovers_after_clear` and
+`longest_freeze` `null`. A plan sets both `recover_within_s` and `freeze_max_s` or neither; with them,
+`frameless_seconds` and `present_cadence` judge only the windows before the apply.
+
+`network.json` keeps `shaping` (the level, or the list of levels) and adds `shaping_applied`: one
+`{scenario, shape, where}` per applied shape. `where` is what the hook's `apply` printed as a line
+`where=<place>`: `client`, `host`, `aux` or `relay`, optionally followed by `-ingress`, `-egress` or
+`-loopback`. `null` when it printed none of these.
 
 - **One clock.** `marks.jsonl` (the impair and clear edges), the `/stats` rows and the bench rows
   are all on the browser clock: the bench rows drop their host stamps. The collector moves the
@@ -825,7 +868,7 @@ A directory, zipped when it is handed between machines.
 | `manifest.json` | `format: 1`, `suite_run_id`, the `plan` as run, `started_at_ms` and `ended_at_ms`, the runner's commit (`runner.dirty: true` when tracked files differ from it), which `halves` are present (`client`, `host`), the scenario directories in order, `shaped_rows` (`2` from a runner whose stream-shaped rows post in phase), `not_recorded` (each fact with why), what was `redacted` |
 | `client.json` | the test client: `kind` (`web` or `native`), browser, operating system, CPU, GPU adapter, displays, decode support per codec, power source |
 | `builds.json` | `components`: the exact build of each part (control plane, node agent, web client, app image, reference app, GPU driver, ...). A part that cannot say is `null` and `unknown` gives the reason |
-| `network.json` | `path` facts, and `shaping` (`null` when none was applied) |
+| `network.json` | `path` facts, `shaping` (`null` when none was applied) and, when one was, `shaping_applied` (scenario, shape, where) |
 | `<scenario>/scenario.json` | the scenario as run: `id`, `params`, `status`, `reason` when skipped or in error, `sessions`, `clock_offset_ms`, `criteria` |
 | `<scenario>/timeline.jsonl` | one step or event per line: `ts_unix_ms`, `clock`, `ev` |
 | `<scenario>/metrics.jsonl`, `trace.json`, `session.json`, `conditions.json`, `summary.json` | the series and events, in the run-directory shape `scripts/dx/bench_submit.py` reads. Posting (`e2e-post`, #1276) adds what that script does not take from the directory: the verdict from `status`, and `scenario.json` and `timeline.jsonl` as artifacts |

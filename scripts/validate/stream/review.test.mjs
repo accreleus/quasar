@@ -46,6 +46,34 @@ const structure = (md) =>
     .filter((line) => /^(#|\||- )/.test(line))
     .map((line) => line.replace(/`[^`]*`/g, "`X`"));
 
+test("a shaped run's abr_follows_mode is judged from the session's agent rows (#1286)", () => {
+  const dir = bundle();
+  edit(dir, `${SC}/scenario.json`, (s) => ({
+    ...s,
+    scenario: "stream-shaped",
+    params: { ...s.params, shape: "c2", shape_at_s: 1, shape_for_s: 1, abr_down: true },
+    criteria: [...s.criteria, { id: "abr_follows_mode", pass: null, observed: null, expected: "host half" }],
+    windows: { pre: { from_ms: 0, to_ms: 999 }, impaired: { from_ms: 1000, to_ms: 2000 } },
+  }));
+  // The host's setting at collection says otherwise throughout: only the session's own rows count.
+  fs.writeFileSync(path.join(dir, SC, "conditions.json"), JSON.stringify({ effective: { abr_mode: "off" } }));
+  const judged = (mode, pre, impaired, later = mode) => {
+    const row = (ts, abr_mode, v) => ({ kind: "metric", source: "agent", ts_unix_ms: ts, metrics: { ...(abr_mode === null ? {} : { abr_mode }), ...(v === null ? { bitrate_kbps: 1 } : { abr_setpoint_kbps: v }) } });
+    metrics(dir, [row(500, mode, pre), row(1500, later, impaired)]);
+    return review(dir).scenarios[0].criteria.find((c) => c.id === "abr_follows_mode").pass;
+  };
+  assert.equal(judged("smooth", 8000, 4000), true);
+  assert.equal(judged("smooth", 8000, 8000), false);
+  assert.equal(judged("smooth", 8000, 4000, "off"), null);
+  assert.equal(judged(null, 8000, 4000), null);
+  assert.equal(judged("off", null, null), null);
+  assert.equal(judged("off", 8000, null), null);
+  assert.equal(judged("off", 8000, 8000), true);
+  assert.equal(judged("off", 8000, 4000), false);
+  edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, params: { ...s.params, abr_down: undefined } }));
+  assert.equal(judged("smooth", 8000, 4000), null);
+});
+
 test("the fixture bundle reviews to the committed golden files", () => {
   const dir = bundle();
   const out = run(dir);

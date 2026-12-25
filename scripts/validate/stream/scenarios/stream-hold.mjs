@@ -15,7 +15,7 @@ const TERMINAL = ["stopped", "failed"];
 export const name = "stream-hold";
 const FRAME_DRAIN_EVERY_S = 10;
 // The bench callback seeing fewer frames than the video decoded means the instrument, not the stream, set the cadence (#1304).
-const INSTRUMENT_MIN_SHARE = 0.9;
+export const INSTRUMENT_MIN_SHARE = 0.9;
 
 const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
 const sd = (xs) => Math.sqrt(mean(xs.map((x) => (x - mean(xs)) ** 2)));

@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { OLD_SHAPED_RUNNER, SHAPED_ROWS, validateBundle } from "./bundle.mjs";
 import { EFFECTIVE_UNKNOWN, SHAPES } from "./collect.mjs";
+import { shapedAbrCriteria } from "./review.mjs";
 import { isShapeLevel } from "./scenarios/stream-shaped.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -439,7 +440,9 @@ export function postBundle(
       if (label) all.push(["client", label]);
       if (sc.status === "error") all.push(["status", "error"]);
 
-      const verdict = sc.status === "pass" ? "PASS" : "FAIL";
+      // What only the review can judge is posted as the review judges it, never as the client's null.
+      const reviewed = shapedAbrCriteria(dir, name, sc);
+      const verdict = sc.status === "pass" && !reviewed.some((c) => c.pass === false) ? "PASS" : "FAIL";
       const artifacts = [...common, ...scenarioArtifacts(dir, name)];
       // The archive rides on the first run the server accepts, and on no other.
       if (bundleArchive && out.posted === 0) artifacts.push(bundleArchive.dest);
@@ -453,7 +456,7 @@ export function postBundle(
         "--repo", REPO,
         "--commit", commit,
         "--verdict", verdict,
-        "--notes", criteriaNotes(sc.criteria),
+        "--notes", criteriaNotes((sc.criteria ?? []).map((c) => reviewed.find((r) => r.id === c.id) ?? c)),
         // bench_submit.py derives this from THIS checkout; the run is of the bundle's build.
         "--tag", `git_quasar=${commit}`,
         // The same for the protocol pin, which the bundle does not hold.

@@ -27,7 +27,6 @@ import { FORMAT, parseWebBuild, SHAPED_ROWS, validateBundle } from "./bundle.mjs
 import { declaredHooks, Hooks, LEDGER } from "./hooks.mjs";
 import { Recorder, ScenarioRecorder } from "./record.mjs";
 import { errorReason } from "./scenarios/stream-common.mjs";
-import { isShapeLevel } from "./scenarios/stream-shaped.mjs";
 import { loadWebDist, serveWebDist, webBuild } from "./webdist.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -63,6 +62,12 @@ export function loadPlan(arg) {
   return plan;
 }
 
+/**
+ * The line a shape hook's apply prints to say where it shaped, for network.json. A closed set of
+ * roles, so a host name can never ride into the bundle through it.
+ */
+const SHAPED_AT = /^where=((?:client|host|aux|relay)(?:-(?:ingress|egress|loopback))?)$/m;
+
 /** The product's own numbers (docs/session-trace/thresholds.json); a missing or non-numeric one stops the run before it starts. */
 export function readThresholds(file = path.join(ROOT, "docs/session-trace/thresholds.json")) {
   const t = JSON.parse(fs.readFileSync(file, "utf8")).thresholds;
@@ -76,6 +81,7 @@ export function readThresholds(file = path.join(ROOT, "docs/session-trace/thresh
     hitch_min_samples: get("classifier.hitch_min_samples"),
     warmup_exclude_s: get("classifier.warmup_exclude_s"),
     present_min_samples: get("web.present_cadence.min_samples"),
+    doubled_band: get("web.present_cadence.doubled_band"),
   };
 }
 
@@ -342,7 +348,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     const counts = { pass: 0, fail: 0, error: 0, skipped: 0 };
     const dirs = [];
     const reportedWeb = new Set(); // the web builds the scenarios' pages reported through bench mode, as JSON
-    const shapes = new Set(); // sanitized symbolic shaping names applied during the run (e.g. "c2")
+    const applied = []; // each shape hook that was applied: its scenario, level and where the hook says it shapes
     let interrupted = false;
     abort.then(() => { interrupted = true; });
     for (const e of entries) {
@@ -389,7 +395,9 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
             });
             const hook = async (name, phase) => {
               if (!names.includes(name)) throw new Error(`the scenario did not declare hook ${JSON.stringify(String(name)).slice(0, 50)}`);
-              await hooks.call(name, phase, { scenario: e.id, transport: e.params.transport, session: [...launches.owned].at(-1) }, (ev, d) => rec.step(ev, d));
+              const said = await hooks.call(name, phase, { scenario: e.id, transport: e.params.transport, session: [...launches.owned].at(-1) }, (ev, d) => rec.step(ev, d));
+              // Recorded here, not from the scenario's result: a scenario that errors after the apply still ran shaped.
+              if (phase === "apply" && name.startsWith("shape:")) applied.push({ scenario: e.id, shape: name.slice("shape:".length), where: SHAPED_AT.exec(said)?.[1] ?? null });
             };
             out = await scenario.run(page, { baseUrl, params: e.params, rec, api, creds, client, thresholds, secrets, launches, now, sleep: racedSleep, clockOffset: () => clock.offset, hook });
           }
@@ -422,7 +430,6 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       }
       counts[["pass", "fail", "skipped"].includes(out.status) ? out.status : "error"] += 1;
       const reason = typeof out.reason === "string" && out.reason.trim() ? out.reason : out.status === "error" ? "error with no message" : null;
-      if (isShapeLevel(out.shaping)) shapes.add(out.shaping);
       rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [], ...("fallback_after_shape_s" in out ? { fallback_after_shape_s: out.fallback_after_shape_s } : {}), ...(out.windows ? { windows: out.windows } : {}) });
       if (out.status === "skipped") rec.step("skipped", { reason: out.reason });
     }
@@ -446,8 +453,9 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       components: { browser: client.browser, os: client.os, web, control_plane: null, node_agent: null, encoder: null, reference_app: null, gpu_driver: null },
       unknown: Object.fromEntries(Object.keys(why).filter((k) => !(k === "web" && web)).map((k) => [k, info[k] ?? why[k]])),
     });
-    const shaping = shapes.size === 0 ? null : shapes.size === 1 ? [...shapes][0] : [...shapes].sort();
-    bundle.json("network.json", { path: { rtt_ms: null }, shaping, tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
+    const shapes = [...new Set(applied.map((a) => a.shape))].sort();
+    const shaping = shapes.length === 0 ? null : shapes.length === 1 ? shapes[0] : shapes;
+    bundle.json("network.json", { path: { rtt_ms: null }, shaping, ...(applied.length ? { shaping_applied: applied } : {}), tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
     bundle.json("manifest.json", {
       format: FORMAT,
       shaped_rows: SHAPED_ROWS,

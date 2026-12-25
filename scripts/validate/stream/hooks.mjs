@@ -202,10 +202,10 @@ export class Hooks {
       try {
         const r = await a.applying;
         if (!ok(r)) throw new Error(`hook ${name} apply failed (${this.redact(why(r))})`);
+        return r.stdout;
       } finally {
         delete a.applying;
       }
-      return;
     }
     const a = this.applied.get(name);
     if (!a) throw new Error(`hook ${name} is not applied`);

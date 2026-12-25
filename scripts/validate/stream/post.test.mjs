@@ -96,6 +96,26 @@ function postCapturingStderr(dir, opts) {
   }
 }
 
+test("a shaped run posts the review's abr_follows_mode, and FAIL when it is false (#1286)", () => {
+  const posted = (impaired) => {
+    const dir = shapedBundle();
+    edit(dir, `${SC}/scenario.json`, (sc) => ({
+      ...sc,
+      params: { ...SHAPED, abr_down: true },
+      criteria: [...sc.criteria, { id: "abr_follows_mode", pass: null, observed: null, expected: "host half" }],
+      windows: { pre: { from_ms: 1786940000000, to_ms: 1786940025000 }, impaired: { from_ms: 1786940025000, to_ms: 1786940085000 } },
+    }));
+    const row = (ts_unix_ms, abr_setpoint_kbps) => JSON.stringify({ kind: "metric", source: "agent", ts_unix_ms, metrics: { abr_mode: "smooth", abr_setpoint_kbps } });
+    fs.writeFileSync(path.join(dir, SC, "metrics.jsonl"), `${row(1786940010000, 8000)}\n${row(1786940050000, impaired)}\n`);
+    const rec = recorder();
+    assert.equal(postBundle(dir, { host: HOST, spawn: rec.spawn }).posted, 1);
+    const [{ args }] = rec.submitted();
+    return [after(args, "--verdict"), after(args, "--notes").split("\n").find((l) => l.startsWith("abr_follows_mode"))];
+  };
+  assert.deepEqual(posted(8000), ["FAIL", "abr_follows_mode fail ?"]);
+  assert.deepEqual(posted(4000), ["PASS", "abr_follows_mode pass ?"]);
+});
+
 test("a pass scenario is one run with the bundle's build, tags and artifacts", () => {
   const dir = bundle();
   const rec = recorder();

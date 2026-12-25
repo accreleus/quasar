@@ -1,0 +1,61 @@
+{
+  "about": "Pads as Chrome reports them, for the input matrix (#1283). Read by web/src/input/capture.gamepadMatrix.test.ts and scripts/validate/stream/scenarios/input-gamepad.mjs.",
+  "source": "Chromium a046f2fc, device/gamepad/, read not captured: id format gamepad_data_fetcher.cc; Windows Xbox xinput_data_fetcher_win.cc; button and axis counts gamepad_standard_mappings{,_linux,_mac,_win}.{cc,mm,h}. Xbox and DualSense product names are the ones web/src/input/capture.test.ts uses; a name shown as 'name not sourced' is the device's own string, which Chromium does not carry. The client reads vendor and product only. playstation/linux is the DualSense under the kernel's hid-playstation driver (5.12+), which Chrome maps with MapperPs4Ps5: 17 buttons, no touchpad.",
+  "host_note": "host and host_axes: what node-agent/src/session/virtual_input.rs (PAD_BUTTONS, PAD_TRIGGERS, PAD_HATS, PAD_AXES) makes of each W3C index on the session's Xbox 360 pad. Nothing ties this table to that file: no test compares them, so a change there is copied here by hand.",
+  "host": ["BTN_A", "BTN_B", "BTN_X", "BTN_Y", "BTN_TL", "BTN_TR", "ABS_Z", "ABS_RZ", "BTN_SELECT", "BTN_START", "BTN_THUMBL", "BTN_THUMBR", "ABS_HAT0Y-", "ABS_HAT0Y+", "ABS_HAT0X-", "ABS_HAT0X+", "BTN_MODE"],
+  "host_axes": ["ABS_X", "ABS_Y", "ABS_RX", "ABS_RY"],
+  "sticks": [
+    ["left stick left", 0, -1], ["left stick right", 0, 1], ["left stick up", 1, -1], ["left stick down", 1, 1],
+    ["right stick left", 2, -1], ["right stick right", 2, 1], ["right stick up", 3, -1], ["right stick down", 3, 1]
+  ],
+  "families": {
+    "xbox": {
+      "os": {
+        "win": { "id": "Xbox 360 Controller (XInput STANDARD GAMEPAD)", "buttons": 17 },
+        "mac": { "id": "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)", "buttons": 18 },
+        "linux": { "id": "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)", "buttons": 18 }
+      },
+      "controls": [
+        ["A", "BTN_A"], ["B", "BTN_B"], ["X", "BTN_X"], ["Y", "BTN_Y"], ["LB", "BTN_TL"], ["RB", "BTN_TR"], ["LT", "ABS_Z"], ["RT", "ABS_RZ"],
+        ["View", "BTN_SELECT"], ["Menu", "BTN_START"], ["left stick click", "BTN_THUMBL"], ["right stick click", "BTN_THUMBR"],
+        ["d-pad up", "ABS_HAT0Y-"], ["d-pad down", "ABS_HAT0Y+"], ["d-pad left", "ABS_HAT0X-"], ["d-pad right", "ABS_HAT0X+"], ["Guide", "BTN_MODE"], ["Share", null]
+      ]
+    },
+    "playstation": {
+      "os": {
+        "win": { "id": "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)", "buttons": 18 },
+        "mac": { "id": "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)", "buttons": 18 },
+        "linux": { "id": "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)", "buttons": 17 }
+      },
+      "controls": [
+        ["Cross", "BTN_A"], ["Circle", "BTN_B"], ["Square", "BTN_X"], ["Triangle", "BTN_Y"], ["L1", "BTN_TL"], ["R1", "BTN_TR"], ["L2", "ABS_Z"], ["R2", "ABS_RZ"],
+        ["Create", "BTN_SELECT"], ["Options", "BTN_START"], ["L3", "BTN_THUMBL"], ["R3", "BTN_THUMBR"],
+        ["d-pad up", "ABS_HAT0Y-"], ["d-pad down", "ABS_HAT0Y+"], ["d-pad left", "ABS_HAT0X-"], ["d-pad right", "ABS_HAT0X+"], ["PS", "BTN_MODE"], ["touchpad click", null]
+      ]
+    },
+    "nintendo": {
+      "os": {
+        "win": { "id": "name not sourced (STANDARD GAMEPAD Vendor: 057e Product: 2009)", "buttons": 18 },
+        "mac": { "id": "name not sourced (STANDARD GAMEPAD Vendor: 057e Product: 2009)", "buttons": 18 },
+        "linux": { "id": "name not sourced (STANDARD GAMEPAD Vendor: 057e Product: 2009)", "buttons": 18 }
+      },
+      "controls": [
+        ["B", "BTN_A"], ["A", "BTN_B"], ["Y", "BTN_X"], ["X", "BTN_Y"], ["L", "BTN_TL"], ["R", "BTN_TR"], ["ZL", "ABS_Z"], ["ZR", "ABS_RZ"],
+        ["Minus", "BTN_SELECT"], ["Plus", "BTN_START"], ["left stick click", "BTN_THUMBL"], ["right stick click", "BTN_THUMBR"],
+        ["d-pad up", "ABS_HAT0Y-"], ["d-pad down", "ABS_HAT0Y+"], ["d-pad left", "ABS_HAT0X-"], ["d-pad right", "ABS_HAT0X+"], ["Home", "BTN_MODE"], ["Capture", null]
+      ]
+    },
+    "generic": {
+      "os": {
+        "win": { "id": "name not sourced (STANDARD GAMEPAD Vendor: 046d Product: c216)", "buttons": 16 },
+        "mac": { "id": "name not sourced (STANDARD GAMEPAD Vendor: 046d Product: c216)", "buttons": 16 },
+        "linux": { "id": "name not sourced (STANDARD GAMEPAD Vendor: 046d Product: c216)", "buttons": 16 }
+      },
+      "controls": [
+        ["bottom face", "BTN_A"], ["right face", "BTN_B"], ["left face", "BTN_X"], ["top face", "BTN_Y"], ["left bumper", "BTN_TL"], ["right bumper", "BTN_TR"], ["left trigger", "ABS_Z"], ["right trigger", "ABS_RZ"],
+        ["Back", "BTN_SELECT"], ["Start", "BTN_START"], ["left stick click", "BTN_THUMBL"], ["right stick click", "BTN_THUMBR"],
+        ["d-pad up", "ABS_HAT0Y-"], ["d-pad down", "ABS_HAT0Y+"], ["d-pad left", "ABS_HAT0X-"], ["d-pad right", "ABS_HAT0X+"]
+      ]
+    }
+  }
+}
