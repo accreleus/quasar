@@ -114,6 +114,34 @@ fn g5_a_resent_restart_offer_keeps_its_offer_seq_byte_for_byte() {
     assert_ne!(next.0, cached_sdp, "a new offer, not the cached one");
 }
 
+/// O1 at the host's outbound queue: `ans` moves when an offer is made, so an offer a
+/// newer one replaced before it left does not leave. Its answer would be refused (O3).
+#[test]
+fn o1_an_offer_replaced_before_it_left_does_not_leave() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("superseded");
+    let _a = first_attach(&mut host);
+    let made = |host: &Host, seq: u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while host.transports.ownership.lock().answerable(PcId::Video) != Some(seq) {
+            assert!(Instant::now() < deadline, "offer {seq} was never made");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    restart_video(&mut host);
+    made(&host, 2);
+    // As an adoption: the next request makes its own offer.
+    host.transports.forget_restarts();
+    restart_video(&mut host);
+    made(&host, 3);
+    let left = next_video_offer(&mut host).expect("the newer offer");
+    assert_eq!(left.1, Some(3), "O1: the replaced offer left");
+    assert_eq!(next_video_offer(&mut host), None);
+}
+
 /// O3 (#1837 "restart-gate reset timing"): an answer whose `offer_seq` names a
 /// superseded offer is dropped before it is read as a peer, spends none of amendment
 /// 27's bound and does not end the restart exchange waiting on the newer offer (G6).

@@ -443,6 +443,7 @@ pub(crate) fn classify_inbound(
 /// the P1-7 relay path (runner.rs drains inbound relay messages and calls this).
 /// Only the offerer applies answers; offers are ignored (we created the offer).
 /// `audio_webrtc` routes `pc: "audio"` messages to the audio webrtcbin (#304).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_inbound_as_offerer(
     msg: SignalMsg,
     webrtc: &gst::Element,
