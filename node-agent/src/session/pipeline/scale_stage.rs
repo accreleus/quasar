@@ -464,7 +464,7 @@ pub(super) fn build_scale_stage(
             if supported {
                 let f = tail_filter()?;
                 let scale = make("vulkanscale")?;
-                let linear = super::source_branch::linear_encode_src(cfg);
+                let linear = !super::source_branch::linear_encode_src(cfg);
                 super::source_branch::set_encode_src_properties(&scale, linear, None);
                 (tail_chain(vec![scale], f.clone()), Some(f))
             } else {

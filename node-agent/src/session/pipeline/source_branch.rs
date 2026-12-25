@@ -47,6 +47,7 @@ fn ring_depth_from(quasar: Option<&str>, wolf: Option<&str>, default: Option<u32
                     value,
                     "the ring depth is not a number; ignoring this variable"
                 );
+                return default;
             }
             depth
         })
@@ -65,7 +66,7 @@ fn clamp_ring_depth(depth: u32, pspec: &gst::glib::ParamSpec) -> u32 {
 /// This session's `linear-encode-src`, for the compositor and the scaler alike. The first
 /// call looks the vendor up and logs the choice; the session's later ones reuse it.
 pub(crate) fn linear_encode_src(cfg: &SessionConfig) -> bool {
-    let vendor = *cfg.encode_src_vendor.get_or_init(|| {
+    let vendor = cfg.encode_src_vendor.get().copied().unwrap_or_else(|| {
         let detected = crate::gpu_vendor::detect_render_node(&cfg.render_node);
         let vendor = detected.map(|(vendor, _)| vendor);
         if vendor.is_none() {
@@ -105,7 +106,7 @@ fn set_vulkan_output(el: &gst::Element, cfg: &SessionConfig) {
     tracing::info!(
         "VK-05: waylanddisplaysrc vulkan=true (emit memory:VulkanImage NV12 for vulkanh264enc)"
     );
-    set_encode_src_properties(el, linear_encode_src(cfg), source_ring_depth());
+    set_encode_src_properties(el, !linear_encode_src(cfg), source_ring_depth());
 }
 
 /// The encode-src settings the agent relies on, for `waylanddisplaysrc` and `vulkanscale`:

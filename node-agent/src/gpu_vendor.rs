@@ -119,7 +119,7 @@ fn detect_render_node_at(
         "nvidia-drm" | "nouveau" => GpuVendor::Nvidia,
         "amdgpu" | "radeon" => GpuVendor::Amd,
         "i915" | "xe" => GpuVendor::Intel,
-        _ => return None,
+        _ => GpuVendor::Nvidia,
     };
     Some((vendor, DetectSource::DrmDriver))
 }
