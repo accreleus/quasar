@@ -2,6 +2,9 @@ package images
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -38,4 +41,73 @@ func TestInstallRejectsAMountOverAReservedLibraryDriveRoot(t *testing.T) {
 	if _, err := env.store.Install(ctx, imgID, false); err != nil {
 		t.Fatalf("install once the root is released: %v", err)
 	}
+}
+
+// Install and update answer the drive refusals as 409 with their reason, and a sync that would
+// write such a preset fails as a whole (its answer stays 200 with sync_error). The managed preset's
+// own old mounts do not count. Red when writeActionError loses its ConflictError case, or
+// materializePreset its Declarer's ImageID.
+func TestImageDoorsRespectTheDeclaredMountRules(t *testing.T) {
+	t.Setenv("QUASAR_HOME_ROOT", "/data/homes")
+	env, hosts := newActionsEnv(t, "drive-host")
+	ctx := context.Background()
+	t.Cleanup(func() { _, _ = env.pool.Exec(context.Background(), `DELETE FROM library_drives`) })
+	if _, err := env.pool.Exec(ctx, `INSERT INTO library_drives
+		(name, host_id, host_path, aliases, container_path, enabled, retired_at)
+		VALUES ('Old games', $1::uuid, '/mnt/games', '{/mnt/pool/games}', '/games', false, now())`, hosts[0]); err != nil {
+		t.Fatalf("seed retired drive: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `INSERT INTO runtime_presets (name, image, mounts)
+		VALUES ('Shared', 'img:1', '["/opt/shared:/s"]')`); err != nil {
+		t.Fatal(err)
+	}
+	runtime := func(mount string) string { return `{"preset_name":"Steam","mounts":["` + mount + `"]}` }
+	refused := func(what, action, reason, names string) {
+		t.Helper()
+		code, body := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/"+action, "")
+		var got struct {
+			Error struct{ Code, Reason, Message string } `json:"error"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s: %s: %v", what, body, err)
+		}
+		if code != http.StatusConflict || got.Error.Code != "conflict" || got.Error.Reason != reason || !strings.Contains(got.Error.Message, names) {
+			t.Errorf("%s: got %d %s, want 409 conflict reason %q naming %s", what, code, body, reason, names)
+		}
+	}
+	mounts := func(want string) {
+		t.Helper()
+		if p, _ := readManagedPreset(t, env, imgID); p.Mounts != `["`+want+`"]` {
+			t.Errorf("managed preset mounts = %s, want %s", p.Mounts, want)
+		}
+	}
+
+	seedCatalogRuntime(t, env, imgVer, imgDigest, "", runtime("/mnt/pool/games/roms:/roms:ro"))
+	refused("install under an alias", "install", "", "one of its aliases")
+	seedCatalogRuntime(t, env, imgVer, imgDigest, "", runtime("/opt/shared/roms:/roms:ro"))
+	refused("install under a preset's source", "install", "mount_under_mount", `the runtime preset "Shared"`)
+	seedCatalogRuntime(t, env, imgVer, imgDigest, "", runtime("/opt/mine:/m"))
+	if code, body := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/install", ""); code != http.StatusCreated {
+		t.Fatalf("a clean install: %d %s", code, body)
+	}
+
+	seedCatalogRuntime(t, env, imgVer2, imgDigest2, "", runtime("/data/homes/u:/h:ro"))
+	refused("update under the homes root", "update", "mount_overlaps_homes", "/data/homes")
+	mounts("/opt/mine:/m")
+	seedCatalogRuntime(t, env, imgVer2, imgDigest2, "", runtime("/opt/mine/sub:/m"))
+	if code, body := env.do(t, http.MethodPost, "/v1/admin/images/"+imgID+"/update", ""); code != http.StatusOK {
+		t.Fatalf("an update under the image's own old source: %d %s", code, body)
+	}
+
+	manifest := steamManifestAtVersion(imgVer2, runtime("/opt/shared/roms:/roms:ro"))
+	syncStore := NewStoreWithFetcher(env.pool, fixtureFetcher{data: []byte(manifest)})
+	syncStore.SetLogger(testLog())
+	got, err := syncStore.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if got.SyncError == nil || !strings.Contains(*got.SyncError, "/opt/shared/roms") {
+		t.Errorf("sync_error = %v, want the mount it refused", got.SyncError)
+	}
+	mounts("/opt/mine/sub:/m")
 }

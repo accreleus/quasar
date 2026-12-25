@@ -48,6 +48,7 @@ type Drive struct {
 	HostID        string    `json:"host_id"`
 	HostNodeName  string    `json:"host_node_name"`
 	HostPath      string    `json:"host_path"`
+	Aliases       []string  `json:"aliases"` // byte order, never nil
 	ContainerPath string    `json:"container_path"`
 	Enabled       bool      `json:"enabled"`
 	Supported     bool      `json:"supported"`
@@ -56,13 +57,14 @@ type Drive struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-// RetiredRoot is a retired drive's row: its root stays reserved until it is released.
+// RetiredRoot is a retired drive's row: its names stay reserved until it is released.
 type RetiredRoot struct {
 	ID           string    `json:"id"`
 	Name         string    `json:"name"`
 	HostID       string    `json:"host_id"`
 	HostNodeName string    `json:"host_node_name"`
 	HostPath     string    `json:"host_path"`
+	Aliases      []string  `json:"aliases"`
 	RetiredAt    time.Time `json:"retired_at"`
 }
 
@@ -75,10 +77,18 @@ type Folder struct {
 	DetachedAt *time.Time `json:"detached_at"`
 }
 
-// Write is LibraryDriveWrite, already past path rules 1 to 6 and the name rule.
+// Write is LibraryDriveWrite, already past path rules 1 to 6, the name rule and the alias list's.
 type Write struct {
 	Name, AppID, HostID, HostPath, ContainerPath string
+	Aliases                                      []string
 	Enabled                                      bool
+}
+
+// Change is LibraryDrivePatch, validated as Write is; no name is in both lists.
+type Change struct {
+	Name                      *string
+	Enabled                   *bool
+	AddAliases, RemoveAliases []string
 }
 
 type Store struct{ pool *pgxpool.Pool }
@@ -86,7 +96,7 @@ type Store struct{ pool *pgxpool.Pool }
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 const driveSelect = `SELECT d.id::text, d.name, d.app_id::text, a.name, d.host_id::text, h.node_name,
-		d.host_path, d.container_path, d.enabled, d.created_at, d.updated_at,
+		d.host_path, d.aliases, d.container_path, d.enabled, d.created_at, d.updated_at,
 		COALESCE((SELECT json_agg(json_build_object('subject_type', s.subject_type,
 				'subject_id', s.subject_id::text, 'subject_username', u.username)
 				ORDER BY (s.subject_type = 'all') DESC, u.username)
@@ -99,7 +109,7 @@ func scanDrive(row pgx.CollectableRow) (Drive, error) {
 	var d Drive
 	var subjects []byte
 	if err := row.Scan(&d.ID, &d.Name, &d.AppID, &d.AppName, &d.HostID, &d.HostNodeName,
-		&d.HostPath, &d.ContainerPath, &d.Enabled, &d.CreatedAt, &d.UpdatedAt, &subjects); err != nil {
+		&d.HostPath, &d.Aliases, &d.ContainerPath, &d.Enabled, &d.CreatedAt, &d.UpdatedAt, &subjects); err != nil {
 		return Drive{}, err
 	}
 	return d, json.Unmarshal(subjects, &d.Subjects)
@@ -127,7 +137,7 @@ func (s *Store) List(ctx context.Context) ([]Drive, []RetiredRoot, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("list library drives: %w", err)
 	}
-	rows, err = s.pool.Query(ctx, `SELECT d.id::text, d.name, d.host_id::text, h.node_name, d.host_path, d.retired_at
+	rows, err = s.pool.Query(ctx, `SELECT d.id::text, d.name, d.host_id::text, h.node_name, d.host_path, d.aliases, d.retired_at
 		FROM library_drives d JOIN hosts h ON h.id = d.host_id
 		WHERE d.retired_at IS NOT NULL ORDER BY h.node_name, d.host_path`)
 	if err != nil {
@@ -135,7 +145,7 @@ func (s *Store) List(ctx context.Context) ([]Drive, []RetiredRoot, error) {
 	}
 	retired, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (RetiredRoot, error) {
 		var r RetiredRoot
-		err := row.Scan(&r.ID, &r.Name, &r.HostID, &r.HostNodeName, &r.HostPath, &r.RetiredAt)
+		err := row.Scan(&r.ID, &r.Name, &r.HostID, &r.HostNodeName, &r.HostPath, &r.Aliases, &r.RetiredAt)
 		return r, err
 	})
 	if err != nil {
@@ -258,58 +268,18 @@ const (
 	inUseUnproven = "that runtime's session is over but its cleanup was never proven: only its agent's proof clears this"
 )
 
-// checkRoot is the reserved-roots rules a POST holds its root to, under the drive lock and
-// the host's row lock.
-func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
-	roots, err := ReservedRoots(ctx, tx, hostID)
-	if err != nil {
-		return fmt.Errorf("read reserved roots: %w", err)
-	}
-	for _, other := range roots {
-		if Overlaps(root, other) {
-			return conflict("overlaps_root", "host_path overlaps another library drive root on this host, which may be a retired one")
-		}
-	}
-	// Whole specs, read through SpecMounts: a `Mounts` key is a mount to a Go reader.
-	rows, err := tx.Query(ctx, `SELECT runtime_spec FROM apps WHERE runtime_spec <> '{}'::jsonb
-		UNION ALL SELECT jsonb_build_object('mounts', mounts) FROM runtime_presets WHERE mounts <> '[]'::jsonb`)
-	if err != nil {
-		return fmt.Errorf("read declared mounts: %w", err)
-	}
-	declared, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-	if err != nil {
-		return fmt.Errorf("read declared mounts: %w", err)
-	}
-	for _, raw := range declared {
-		for _, src := range MountSources(SpecMounts(raw)) {
-			if Overlaps(root, src) {
-				return conflict("overlaps_mount", "host_path overlaps the source of a mount declared on an app or a runtime preset")
-			}
-		}
-	}
-	var home bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM user_homes
-		WHERE host_id = $1::uuid AND provider = 'local' AND `+sqlOverlaps("ref", "$2::text")+`)`,
-		hostID, root).Scan(&home); err != nil {
-		return fmt.Errorf("read managed homes: %w", err)
-	}
-	if home {
-		return conflict("overlaps_home", "host_path overlaps a managed home recorded for this host")
-	}
-	if err := checkNotInUse(ctx, tx, boundSQL,
-		"a runtime on this host may still be bound to a path that overlaps host_path", hostID, root); err != nil {
-		return err
-	}
-	if len(roots) >= maxRootsPerHost {
-		return conflict("too_many_roots", fmt.Sprintf("the host already has %d reserved roots; release one first", maxRootsPerHost))
-	}
-	return nil
-}
-
 // recordTx writes a drive write's audit row in its transaction, all five kinds: a drive says
 // which users reach which host path. guarded by TestDriveWritesCommitWithTheirAuditRow
 func recordTx(ctx context.Context, tx pgx.Tx, actorID, action, id string, details map[string]any) error {
 	return audit.RecordTx(ctx, tx, actorID, "library_drive."+action, "library_drive", id, details)
+}
+
+// withAliases adds a drive's aliases to an audit row's details when it has any.
+func withAliases(details map[string]any, aliases []string) map[string]any {
+	if len(aliases) > 0 {
+		audit.CapIDs(details, "aliases", aliases)
+	}
+	return details
 }
 
 // Create declares a drive. It takes the drive lock, then the host's row FOR UPDATE, so it and
@@ -368,7 +338,14 @@ func (s *Store) Create(ctx context.Context, actorID string, w Write) (Drive, err
 	if err := checkCollides(app, w.ContainerPath); err != nil {
 		return Drive{}, err
 	}
-	if err := checkRoot(ctx, tx, w.HostID, w.HostPath); err != nil {
+	held, err := ReservedRoots(ctx, tx, w.HostID)
+	if err != nil {
+		return Drive{}, fmt.Errorf("read reserved names: %w", err)
+	}
+	aliases := append([]string{}, w.Aliases...)
+	slices.Sort(aliases)
+	added := append([]newName{{what: "host_path", path: w.HostPath}}, aliasNames(aliases)...)
+	if err := checkNames(ctx, tx, w.HostID, held, added, 0, true); err != nil {
 		return Drive{}, err
 	}
 	if w.Enabled {
@@ -377,9 +354,9 @@ func (s *Store) Create(ctx context.Context, actorID string, w Write) (Drive, err
 		}
 	}
 	var id string
-	err = tx.QueryRow(ctx, `INSERT INTO library_drives (name, app_id, host_id, host_path, container_path, enabled)
-		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6) RETURNING id::text`,
-		w.Name, w.AppID, w.HostID, w.HostPath, w.ContainerPath, w.Enabled).Scan(&id)
+	err = tx.QueryRow(ctx, `INSERT INTO library_drives (name, app_id, host_id, host_path, container_path, enabled, aliases)
+		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7::text[]) RETURNING id::text`,
+		w.Name, w.AppID, w.HostID, w.HostPath, w.ContainerPath, w.Enabled, aliases).Scan(&id)
 	if err != nil {
 		return Drive{}, fmt.Errorf("insert library drive: %w", err)
 	}
@@ -387,17 +364,19 @@ func (s *Store) Create(ctx context.Context, actorID string, w Write) (Drive, err
 	if err != nil {
 		return Drive{}, err
 	}
-	if err := recordTx(ctx, tx, actorID, "create", id, map[string]any{
+	if err := recordTx(ctx, tx, actorID, "create", id, withAliases(map[string]any{
 		"name": d.Name, "app_id": d.AppID, "host_id": d.HostID,
-		"host_path": d.HostPath, "container_path": d.ContainerPath, "enabled": d.Enabled}); err != nil {
+		"host_path": d.HostPath, "container_path": d.ContainerPath, "enabled": d.Enabled}, d.Aliases)); err != nil {
 		return Drive{}, err
 	}
 	return d, tx.Commit(ctx)
 }
 
-// Patch changes name and enabled. A repeat of the current values writes nothing; the audit
-// row of a change holds the changed fields with their previous values.
-func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, enabled *bool) (Drive, error) {
+// Patch changes name, enabled and the aliases, whole or not at all. A repeat of the current
+// values writes nothing; the audit row of a change holds the changed fields with their previous
+// values. Adding an alias takes the host's row FOR UPDATE before the drive's, for Create's reason
+// and in scheduling's order. guarded by TestAliasPatchTakesTheHostBeforeTheDrive
+func (s *Store) Patch(ctx context.Context, actorID, id string, c Change) (Drive, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Drive{}, fmt.Errorf("begin drive update: %w", err)
@@ -406,11 +385,23 @@ func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, ena
 	if err := Lock(ctx, tx); err != nil {
 		return Drive{}, err
 	}
+	if len(c.AddAliases) > 0 {
+		var locked string
+		err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = (SELECT host_id FROM library_drives
+			WHERE id = $1::uuid AND retired_at IS NULL) FOR UPDATE`, id).Scan(&locked)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Drive{}, ErrNotFound
+		}
+		if err != nil {
+			return Drive{}, fmt.Errorf("lock drive host: %w", err)
+		}
+	}
 	var curName, appID, hostID, containerPath string
 	var curEnabled bool
-	err = tx.QueryRow(ctx, `SELECT name, enabled, app_id::text, host_id::text, container_path
+	var curAliases []string
+	err = tx.QueryRow(ctx, `SELECT name, enabled, app_id::text, host_id::text, container_path, aliases
 		FROM library_drives WHERE id = $1::uuid AND retired_at IS NULL FOR UPDATE`, id).
-		Scan(&curName, &curEnabled, &appID, &hostID, &containerPath)
+		Scan(&curName, &curEnabled, &appID, &hostID, &containerPath, &curAliases)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Drive{}, ErrNotFound
 	}
@@ -419,13 +410,24 @@ func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, ena
 	}
 	details := map[string]any{}
 	newName, newEnabled := curName, curEnabled
-	if name != nil && *name != curName {
-		newName = *name
+	if c.Name != nil && *c.Name != curName {
+		newName = *c.Name
 		details["name"], details["previous_name"] = newName, curName
 	}
-	if enabled != nil && *enabled != curEnabled {
-		newEnabled = *enabled
+	if c.Enabled != nil && *c.Enabled != curEnabled {
+		newEnabled = *c.Enabled
 		details["enabled"], details["previous_enabled"] = newEnabled, curEnabled
+	}
+	isCurrent := func(a string) bool { return slices.Contains(curAliases, a) }
+	isRemoved := func(a string) bool { return slices.Contains(c.RemoveAliases, a) }
+	added := slices.DeleteFunc(slices.Clone(c.AddAliases), isCurrent)
+	kept := slices.DeleteFunc(slices.Clone(curAliases), isRemoved)
+	aliases := append(slices.Clone(kept), added...)
+	slices.Sort(aliases)
+	slices.Sort(added)
+	if removed := len(curAliases) - len(kept); len(added)+removed > 0 {
+		audit.CapIDs(details, "aliases", aliases)
+		audit.CapIDs(details, "previous_aliases", curAliases)
 	}
 	if len(details) == 0 {
 		return getDrive(ctx, tx, id)
@@ -443,8 +445,10 @@ func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, ena
 			return Drive{}, conflict("name_taken", "the app already has a drive with this name on this host")
 		}
 	}
-	// Disabling is always accepted; only an enable re-runs the checks.
-	if newEnabled && !curEnabled {
+	// Disabling is always accepted; only an enable re-runs these checks. The count comes after
+	// the aliases' refusals (the contract's order).
+	enabling := newEnabled && !curEnabled
+	if enabling {
 		app, err := readProviderApp(ctx, tx, appID)
 		if err != nil {
 			return Drive{}, err
@@ -452,11 +456,25 @@ func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, ena
 		if err := checkCollides(app, containerPath); err != nil {
 			return Drive{}, err
 		}
+	}
+	if len(added) > 0 {
+		held, err := ReservedRoots(ctx, tx, hostID)
+		if err != nil {
+			return Drive{}, fmt.Errorf("read reserved names: %w", err)
+		}
+		// No two names of a host are equal, so a removed alias takes out its own entry only.
+		held = slices.DeleteFunc(held, func(n string) bool { return isCurrent(n) && isRemoved(n) })
+		if err := checkNames(ctx, tx, hostID, held, aliasNames(added), len(curAliases)-len(kept), false); err != nil {
+			return Drive{}, err
+		}
+	}
+	if enabling {
 		if err := checkEnabledCount(ctx, tx, appID, hostID, id); err != nil {
 			return Drive{}, err
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE library_drives SET name = $2, enabled = $3 WHERE id = $1::uuid`, id, newName, newEnabled); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE library_drives SET name = $2, enabled = $3, aliases = $4::text[]
+		WHERE id = $1::uuid`, id, newName, newEnabled, aliases); err != nil {
 		return Drive{}, fmt.Errorf("update library drive: %w", err)
 	}
 	d, err := getDrive(ctx, tx, id)
@@ -469,7 +487,7 @@ func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, ena
 	return d, tx.Commit(ctx)
 }
 
-// Retire is DELETE: the row stays as a retired root and keeps its root reserved.
+// Retire is DELETE: the row stays as a retired root and keeps its names reserved.
 func (s *Store) Retire(ctx context.Context, actorID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -480,10 +498,11 @@ func (s *Store) Retire(ctx context.Context, actorID, id string) error {
 		return err
 	}
 	var name, appID, hostID, hostPath, containerPath string
+	var aliases []string
 	err = tx.QueryRow(ctx, `UPDATE library_drives SET retired_at = now()
 		WHERE id = $1::uuid AND retired_at IS NULL
-		RETURNING name, app_id::text, host_id::text, host_path, container_path`, id).
-		Scan(&name, &appID, &hostID, &hostPath, &containerPath)
+		RETURNING name, app_id::text, host_id::text, host_path, container_path, aliases`, id).
+		Scan(&name, &appID, &hostID, &hostPath, &containerPath, &aliases)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -493,8 +512,8 @@ func (s *Store) Retire(ctx context.Context, actorID, id string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM library_drive_assignments WHERE drive_id = $1::uuid`, id); err != nil {
 		return fmt.Errorf("delete drive assignments: %w", err)
 	}
-	if err := recordTx(ctx, tx, actorID, "delete", id, map[string]any{"name": name, "app_id": appID,
-		"host_id": hostID, "host_path": hostPath, "container_path": containerPath}); err != nil {
+	if err := recordTx(ctx, tx, actorID, "delete", id, withAliases(map[string]any{"name": name, "app_id": appID,
+		"host_id": hostID, "host_path": hostPath, "container_path": containerPath}, aliases)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -514,8 +533,9 @@ func (s *Store) Release(ctx context.Context, actorID, id string) error {
 	}
 	var name, hostID, hostPath string
 	var retired bool
-	err = tx.QueryRow(ctx, `SELECT name, host_id::text, host_path, retired_at IS NOT NULL
-		FROM library_drives WHERE id = $1::uuid FOR UPDATE`, id).Scan(&name, &hostID, &hostPath, &retired)
+	var aliases []string
+	err = tx.QueryRow(ctx, `SELECT name, host_id::text, host_path, retired_at IS NOT NULL, aliases
+		FROM library_drives WHERE id = $1::uuid FOR UPDATE`, id).Scan(&name, &hostID, &hostPath, &retired, &aliases)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -536,8 +556,8 @@ func (s *Store) Release(ctx context.Context, actorID, id string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM library_drives WHERE id = $1::uuid`, id); err != nil {
 		return fmt.Errorf("release library drive: %w", err)
 	}
-	if err := recordTx(ctx, tx, actorID, "release", id, map[string]any{"name": name, "host_id": hostID,
-		"host_path": hostPath, "folders": folders}); err != nil {
+	if err := recordTx(ctx, tx, actorID, "release", id, withAliases(map[string]any{"name": name, "host_id": hostID,
+		"host_path": hostPath, "folders": folders}, aliases)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

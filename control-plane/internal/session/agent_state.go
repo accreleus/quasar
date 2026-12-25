@@ -190,6 +190,9 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// auditing what the agent said would call an operator stop an app crash.
 	if sess.State == StateFailed {
 		c.recordSessionFailed(ctx, sess, "agent", code, "")
+		if deref(sess.FailureCode) == failureDriveUnavailable {
+			c.recordDriveRefused(hostID, sess.ID, m.LibraryDrive)
+		}
 	}
 
 	if sess.State.IsTerminal() {

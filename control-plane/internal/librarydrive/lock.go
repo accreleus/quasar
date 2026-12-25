@@ -2,8 +2,6 @@ package librarydrive
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -20,8 +18,9 @@ type Querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// ErrMountOverlapsRoot: a declared mount source overlaps a reserved root (409 conflict).
-var ErrMountOverlapsRoot = errors.New("a mount source is equal to, under or containing a library drive root")
+// ErrMountOverlapsRoot: a declared mount source overlaps a reserved name. A ConflictError with no
+// reason: the contract gives this refusal none.
+var ErrMountOverlapsRoot = conflict("", "a mount source is equal to, under or containing a library drive's root or one of its aliases")
 
 // Lock takes the drive lock for the transaction: every drive write, every write of `mounts`
 // on an app or a runtime preset, and every app, host and user delete (auth.deleteUser takes
@@ -32,35 +31,6 @@ func Lock(ctx context.Context, tx Querier) error {
 		return fmt.Errorf("take the drive lock: %w", err)
 	}
 	return nil
-}
-
-// GuardMounts takes the drive lock and refuses a mounts write whose source overlaps a
-// reserved root of any host, retired roots included: a declared mount is tied to no host.
-func GuardMounts(ctx context.Context, tx Querier, mounts []string) error {
-	if err := Lock(ctx, tx); err != nil {
-		return err
-	}
-	sources := MountSources(mounts)
-	if len(sources) == 0 {
-		return nil
-	}
-	roots, err := scanStrings(tx.Query(ctx, `SELECT DISTINCT host_path FROM library_drives`))
-	if err != nil {
-		return fmt.Errorf("read reserved roots: %w", err)
-	}
-	for _, root := range roots {
-		for _, src := range sources {
-			if Overlaps(src, root) {
-				return ErrMountOverlapsRoot
-			}
-		}
-	}
-	return nil
-}
-
-// GuardSpecMounts is GuardMounts for a runtime_spec being written.
-func GuardSpecMounts(ctx context.Context, tx Querier, spec json.RawMessage) error {
-	return GuardMounts(ctx, tx, SpecMounts(spec))
 }
 
 // RetireForApp retires the drives of an app that is being deleted, so their roots stay

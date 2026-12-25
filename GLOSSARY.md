@@ -86,6 +86,13 @@ is released. No app or preset mount may overlap one, and a host is sent
 sessions only while its agent can be told its roots. Deleting a drive *retires*
 it: the root stays reserved, with its folder records, until an admin releases it.
 
+**Alias** — another host path the admin says leads to a library drive's root or
+into it (a symlink, a second mount, a pooled path). It is reserved as the root
+is and does nothing else: never bound, never checked on the host. It can be
+added or removed until the drive is retired.
+
+**Reserved name** — a reserved root or an alias. A host has at most 64.
+
 **Scheduled set** — the library drives a session carries, fixed by the
 transaction that schedules it (`sessions.library_drives`). A live session keeps
 its set whatever is edited later; a claim or a park needs the same set.

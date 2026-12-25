@@ -1219,6 +1219,40 @@ daemon restart is one way to establish that no old request remains; it is not
 performed automatically. This conservative recovery path preserves uncertainty
 across agent restarts without adding a compose setting.
 
+### Library drives: names and aliases (admin setting, not an env var)
+
+A library drive is one directory on a host that each assigned user gets a folder of
+(`/v1/admin/library-drives`; rules in `protocol/control-api.md` "Library drives"). Quasar keeps a
+drive's directory out of every app by comparing paths as written. It follows no symlink and cannot
+see that two paths lead to the same place, so the names are yours to get right.
+
+Before you declare a drive:
+
+1. Wait until the host has no session, a parked (Hot Loading) one included, and no app container
+   still shutting down. A container that started before the host's first drive is judged only by the
+   names it was given.
+2. Declare the directory by its real path, not a symlink.
+3. Find every other path on the host that leads to it or to part of it (a symlink, a second mount of
+   the same disk, a pooled path beside the path on one disk) and declare each as an **alias**. Look
+   at each one on the host first: a wrong alias protects nothing, and Quasar cannot tell.
+
+An app with a mount under a name you did not declare gives everyone who uses that app every user's
+folder on the drive.
+
+- Aliases can be added and removed later (`add_aliases`, `remove_aliases` on the `PATCH`), but not
+  after the drive is deleted: add missing ones first.
+- A host holds at most 64 names: the roots and aliases of its drives, deleted but not released ones
+  included. Removing an alias frees its name; releasing a deleted drive frees its root and aliases.
+- While any host has a drive, declared or deleted and not released, two more rules hold for the
+  mounts of every app and runtime preset, enabled or not. A mount's source may not be under another's
+  that is read-write (`mount_under_mount`), and may not be in a host's homes root or be a read-write
+  directory that contains one (`mount_overlaps_homes`). Declaring the first drive is refused until
+  the mounts pass; the message names the app or preset and both paths.
+- When a host refuses a drive over one of these names, the activity log has a `library_drive.refused`
+  row with the drive the name was declared on, the path and the reason. For an alias of a declared
+  drive, remove the alias. For a root, or an alias of a deleted drive, delete that drive and release
+  it. Disabling a drive frees no name.
+
 ### Runtime endpoint, migration and recovery
 
 For an existing host, the socket mount remains unchanged; a host using the default

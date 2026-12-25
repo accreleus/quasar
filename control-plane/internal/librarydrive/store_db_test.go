@@ -392,7 +392,7 @@ func TestCreateAnswersTheBareDriveAndAudits(t *testing.T) {
 }
 
 // Each 409 of the POST with its reason word, and the order between two that both apply.
-// Red when a check is dropped from Create or checkRoot, or when their order changes.
+// Red when a check is dropped from Create or checkNames, or when their order changes.
 func TestCreateRefusalsCarryTheirReason(t *testing.T) {
 	h := newHarness(t)
 	post := func(name, hostPath, containerPath string) (int, map[string]any) {
@@ -405,7 +405,7 @@ func TestCreateRefusalsCarryTheirReason(t *testing.T) {
 		t.Fatalf("retire: %d", status)
 	}
 	h.exec(`INSERT INTO runtime_presets (name, image, mounts) VALUES ('p', 'img:1', '["/srv/shared/data:/data"]')`)
-	// Go's decoder reads this key as mounts; red when checkRoot reads runtime_spec->'mounts' only.
+	// Go's decoder reads this key as mounts; red when readDeclared reads runtime_spec->'mounts' only.
 	h.exec(`INSERT INTO apps (name, runtime_spec) VALUES ('caps', '{"image":"img:1","Mounts":["/srv/caps:/caps"]}')`)
 	h.exec(`INSERT INTO user_homes (user_id, app_id, host_id, provider, ref) VALUES ($1::uuid, $2::uuid, $3::uuid, 'local', '/srv/homes/u1/steam')`,
 		h.userID, h.steam, h.host)
@@ -798,7 +798,7 @@ func TestDriveWritesCommitWithTheirAuditRow(t *testing.T) {
 			}
 			return err
 		}, `SELECT EXISTS (SELECT 1 FROM library_drives WHERE $1::text = '' OR id::text = $1::text)`},
-		{"update", func() error { _, err := h.store.Patch(ctx, "", id, &renamed, nil); return err },
+		{"update", func() error { _, err := h.store.Patch(ctx, "", id, Change{Name: &renamed}); return err },
 			`SELECT name = 'Fast disk' FROM library_drives WHERE id::text = $1::text`},
 		{"assign", func() error { _, err := h.store.Assign(ctx, "", id, []Subject{{Type: "all"}}); return err },
 			`SELECT EXISTS (SELECT 1 FROM library_drive_assignments WHERE drive_id::text = $1::text)`},
@@ -960,7 +960,7 @@ func TestGuardMountsRefusesAReservedRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx) //nolint:errcheck
-		return GuardMounts(ctx, tx, mounts)
+		return GuardMounts(ctx, tx, Declarer{}, mounts)
 	}
 	if err := guard("/mnt/games/sub:/x"); err != nil {
 		t.Fatalf("with no drive: %v", err)
@@ -977,7 +977,7 @@ func TestGuardMountsRefusesAReservedRoot(t *testing.T) {
 			t.Errorf("mount %q: %v, want accepted", m, err)
 		}
 	}
-	if err := GuardSpecMounts(ctx, h.pool, json.RawMessage(`{"mounts":["/mnt/games:/x"]}`)); !errors.Is(err, ErrMountOverlapsRoot) {
+	if err := GuardSpecMounts(ctx, h.pool, Declarer{}, json.RawMessage(`{"mounts":["/mnt/games:/x"]}`)); !errors.Is(err, ErrMountOverlapsRoot) {
 		t.Errorf("a runtime_spec over a root: %v", err)
 	}
 }

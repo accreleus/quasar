@@ -79,6 +79,26 @@ func driveFailureText(set []agentws.LibraryDriveBind, payload json.RawMessage) s
 	return fmt.Sprintf("Library drive %s is not available (%s).", p.ID, p.Reason)
 }
 
+// recordDriveRefused puts the reserved name an agent refused in the activity log, for the two
+// reasons that carry one. On its own goroutine: the session's terminal event is held until the
+// report is handled and must not wait for this. A path that is not a string is no path.
+func (c *Coordinator) recordDriveRefused(hostID, sessionID string, payload json.RawMessage) {
+	var p struct {
+		Path   string `json:"path"`
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(payload, &p) != nil || p.Path == "" || (p.Reason != "overlaps_host_root" && p.Reason != "root_in_use") {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := librarydrive.RecordRefused(ctx, c.store.pool, hostID, sessionID, p.Path, p.Reason); err != nil {
+			c.log.Error("library drive refusal not recorded", "session_id", sessionID, "err", err)
+		}
+	}()
+}
+
 func (p CreateParams) driveCarry(hostID string) librarydrive.Carry {
 	return librarydrive.Carry{UserID: p.UserID, HostID: hostID, AppID: p.AppID, HomeAppID: p.homeAppID(), SharedAppID: p.SharedHomeAppID}
 }

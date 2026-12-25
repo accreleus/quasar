@@ -2,6 +2,7 @@ package images
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -152,7 +153,9 @@ func materializePreset(ctx context.Context, tx dbExecutor, imageID, displayName,
 		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	// The caller took the drive lock when its transaction began (librarydrive.Lock).
-	if err := librarydrive.GuardMounts(ctx, tx, mounts); err != nil {
+	// The name must never be blank (0035 unique name).
+	by := librarydrive.Declarer{Preset: true, ImageID: imageID, Name: cmp.Or(rt.PresetName, displayName, imageID)}
+	if err := librarydrive.GuardMounts(ctx, tx, by, mounts); err != nil {
 		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	// Shared vocabulary with the admin CRUD write path: same column, two doors,
@@ -176,20 +179,12 @@ func materializePreset(ctx context.Context, tx dbExecutor, imageID, displayName,
 		return "", fmt.Errorf("marshal runtime mounts for image %q: %w", imageID, err)
 	}
 
-	desired := rt.PresetName // preset_name, then display name, then id — must never be blank (0035 unique name)
-	if desired == "" {
-		desired = displayName
-	}
-	if desired == "" {
-		desired = imageID
-	}
-
 	homePath := rt.HomeContainerPath
 	if homePath == "" {
 		homePath = defaultHomeContainerPath
 	}
 
-	return insertManagedPreset(ctx, tx, imageID, desired, adoptedRef, argsJSON, envJSON, mountsJSON, rt.ManagedHome, homePath, rt.Network)
+	return insertManagedPreset(ctx, tx, imageID, by.Name, adoptedRef, argsJSON, envJSON, mountsJSON, rt.ManagedHome, homePath, rt.Network)
 }
 
 const maxPresetNameAttempts = 8

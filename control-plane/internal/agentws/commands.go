@@ -303,7 +303,7 @@ type SessionStateMsg struct {
 	SwapID    *string `json:"swap_id"`
 	// Set by the handler from the reporting connection's session_lifecycle_v1.
 	LifecycleV1 bool `json:"-"`
-	// Amendment 116: {id, reason} beside reason_code library_drive_unavailable. Raw, so a
+	// Amendments 116 and 143: {id, reason, path} beside reason_code library_drive_unavailable. Raw, so a
 	// malformed value cannot drop the report.
 	LibraryDrive json.RawMessage `json:"library_drive"`
 }

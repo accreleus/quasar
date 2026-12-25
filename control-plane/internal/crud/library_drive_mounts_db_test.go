@@ -3,6 +3,7 @@ package crud
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -66,8 +67,8 @@ func TestMountWritesRespectReservedLibraryDriveRoots(t *testing.T) {
 	refused := func(what string, resp *http.Response, got map[string]any) {
 		t.Helper()
 		e, _ := got["error"].(map[string]any)
-		if resp.StatusCode != http.StatusConflict || e["code"] != "conflict" {
-			t.Errorf("%s: want 409 conflict, got %d (%v)", what, resp.StatusCode, got)
+		if resp.StatusCode != http.StatusConflict || e["code"] != "conflict" || e["reason"] != nil {
+			t.Errorf("%s: want 409 conflict with no reason, got %d (%v)", what, resp.StatusCode, got)
 		}
 	}
 
@@ -129,4 +130,83 @@ func TestMountWritesRespectReservedLibraryDriveRoots(t *testing.T) {
 	}
 	resp, got = post(t, srv.URL+"/v1/admin/runtime-presets", map[string]any{"name": "Emu preset 3", "mounts": []string{under}}, bearer)
 	refused("preset create under a retired drive's root", resp, got)
+}
+
+// Both doors refuse the two rules between declared mounts with their reason, only while a host
+// has a reserved name, and compare what the write leaves (control-api.md §Library drives, "Which
+// names are compared"). Red when a door drops its Declarer's id or name, or its error mapping the
+// reason.
+func TestMountWritesRespectTheDeclaredMountRules(t *testing.T) {
+	t.Setenv("QUASAR_HOME_ROOT", "/data/homes")
+	pool := testDB(t)
+	srv, authSvc := newTestServer(t, pool)
+	ctx := context.Background()
+	bearer := adminBearer(t, ctx, pool, authSvc, "admin@mounts.test", "mountsadmin")
+	const apps, presets = "/v1/apps", "/v1/admin/runtime-presets"
+	app := func(name string, mounts ...string) map[string]any {
+		return map[string]any{"name": name, "runtime_spec": map[string]any{"image": "emu:1", "mounts": mounts}}
+	}
+	preset := func(name string, mounts ...string) map[string]any {
+		return map[string]any{"name": name, "mounts": mounts}
+	}
+	created := func(url string, body map[string]any, key string) string {
+		t.Helper()
+		resp, got := post(t, srv.URL+url, body, bearer)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST %s %v: want 201, got %d (%v)", url, body, resp.StatusCode, got)
+		}
+		return got[key].(map[string]any)["id"].(string)
+	}
+	// With no drive every one of these is accepted.
+	shared := created(presets, preset("Shared", "/srv/shared:/s"), "runtime_preset")
+	emu := created(apps, app("Emu", "/srv/emu:/e"), "app")
+	created(apps, app("Nested before", "/srv/shared/x:/x"), "app")
+	created(presets, preset("Homes before", "/data/homes/u:/h:ro"), "runtime_preset")
+	if _, err := pool.Exec(ctx, `DELETE FROM apps WHERE name = 'Nested before'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM runtime_presets WHERE name = 'Homes before'`); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM library_drives`) })
+	if _, err := pool.Exec(ctx, `WITH h AS (INSERT INTO hosts (node_name, status, capacity_detection)
+			VALUES ('mounts-host', 'online', 'ok') RETURNING id)
+		INSERT INTO library_drives (name, host_id, host_path, container_path, enabled, retired_at)
+		SELECT 'Old', id, '/mnt/user/games', '/games', false, now() FROM h`); err != nil {
+		t.Fatalf("seed retired drive: %v", err)
+	}
+	refused := func(what string, resp *http.Response, got map[string]any, reason string, names ...string) {
+		t.Helper()
+		e, _ := got["error"].(map[string]any)
+		if resp.StatusCode != http.StatusConflict || e["code"] != "conflict" || e["reason"] != reason {
+			t.Errorf("%s: want 409 conflict %s, got %d (%v)", what, reason, resp.StatusCode, got)
+		}
+		msg, _ := e["message"].(string)
+		for _, name := range names {
+			if !strings.Contains(msg, name) {
+				t.Errorf("%s: message %q does not hold %q", what, msg, name)
+			}
+		}
+	}
+	resp, got := post(t, srv.URL+apps, app("Emu 2", "/srv/shared/roms:/r:ro"), bearer)
+	refused("app create", resp, got, "mount_under_mount", `the app "Emu 2"`, `the runtime preset "Shared"`, "/srv/shared/roms")
+	resp, got = patch(t, srv.URL+apps+"/"+emu, map[string]any{"runtime_spec": map[string]any{"image": "emu:1", "mounts": []string{"/srv/shared/roms:/r"}}}, bearer)
+	refused("app patch", resp, got, "mount_under_mount", `the app "Emu"`)
+	resp, got = post(t, srv.URL+presets, preset("P2", "/srv:/all"), bearer)
+	refused("preset create", resp, got, "mount_under_mount", `the runtime preset "P2"`)
+	resp, got = patch(t, srv.URL+presets+"/"+shared, map[string]any{"mounts": []string{"/srv/emu/x:/x"}}, bearer)
+	refused("preset patch", resp, got, "mount_under_mount", `the runtime preset "Shared"`, `the app "Emu"`)
+	resp, got = post(t, srv.URL+apps, app("Emu 3", "/data/homes/u:/h:ro"), bearer)
+	refused("app create under the homes root", resp, got, "mount_overlaps_homes", "/data/homes")
+	resp, got = patch(t, srv.URL+presets+"/"+shared, map[string]any{"mounts": []string{"/data:/d"}}, bearer)
+	refused("preset patch over the homes root", resp, got, "mount_overlaps_homes", "/data/homes")
+
+	// The row's own old mounts are gone, so each may move under them.
+	if resp, got := patch(t, srv.URL+apps+"/"+emu, map[string]any{"runtime_spec": map[string]any{"image": "emu:1", "mounts": []string{"/srv/emu/sub:/e"}}}, bearer); resp.StatusCode != http.StatusOK {
+		t.Errorf("app patch under its own old source: want 200, got %d (%v)", resp.StatusCode, got)
+	}
+	if resp, got := patch(t, srv.URL+presets+"/"+shared, map[string]any{"mounts": []string{"/srv/shared/sub:/s"}}, bearer); resp.StatusCode != http.StatusOK {
+		t.Errorf("preset patch under its own old source: want 200, got %d (%v)", resp.StatusCode, got)
+	}
 }
