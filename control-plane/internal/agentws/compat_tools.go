@@ -3,9 +3,12 @@ package agentws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // The capacity.compat_tools grammar (agent-api.md §capacity, amendment 56); a tool outside it is
@@ -49,6 +52,15 @@ func (s *agentStore) upsertHostCompatTools(ctx context.Context, hostID string, r
 		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// Host row first, the order host delete and readinessgate use: taking tool rows first
+	// deadlocks (40P01) with a delete's cascade (#1835). A deleted host has no set to replace.
+	err = tx.QueryRow(ctx, `SELECT 1 FROM hosts WHERE id = $1::uuid FOR NO KEY UPDATE`, hostID).Scan(new(int))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	rows, err := tx.Query(ctx, `SELECT name || '/' || sha512 FROM host_compat_tools WHERE host_id = $1::uuid ORDER BY 1`, hostID)
 	if err != nil {
 		return false, err
