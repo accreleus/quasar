@@ -8,7 +8,7 @@
 // decodable rung; the server picks at launch). An explicit codec: one row per
 // profile's FIRST rung matching that codec (mirrors the launch resolver's clamp-0
 // rule, control-plane rung.go), deduped by (width,height,fps); eligibility is
-// rung-level here.
+// the rung's, held back by the profile's own playback history.
 //
 // fps segment and resolution list always render the FIXED union of rows across
 // every codec, disabling combos the current selection doesn't reach.
@@ -127,10 +127,29 @@ const RETRY_DUE: ProfileReason = { code: "performance_retry_due", message: "" };
 
 /** A profile due a retry carries PERF_FAILED on top of its top rung's own reasons; one whose
  * top rung merely failed to decode only repeats that rung's, and Auto starts below it (#1830). */
-function autoReasons(p: LaunchProfileEvaluation, top: ProfileEvaluation | undefined): ProfileReason[] {
+function retryDue(p: LaunchProfileEvaluation, top: ProfileEvaluation | undefined): boolean {
   const count = (rs: readonly ProfileReason[] = []) => rs.filter((r) => r.code === PERF_FAILED).length;
-  if (p.eligibility !== "risky" || count(p.reasons) <= count(top?.reasons)) return p.reasons;
-  return [RETRY_DUE, ...p.reasons.filter((r) => r.code !== PERF_FAILED)];
+  return p.eligibility === "risky" && count(p.reasons) > count(top?.reasons);
+}
+
+function autoReasons(p: LaunchProfileEvaluation, top: ProfileEvaluation | undefined): ProfileReason[] {
+  return retryDue(p, top) ? [RETRY_DUE, ...p.reasons.filter((r) => r.code !== PERF_FAILED)] : p.reasons;
+}
+
+/** A hand-picked codec's verdict: its rung's, unless the profile itself is refused or due a retry.
+ * The profile's other reasons are its top rung's, so they never speak for this one (#1849).
+ * The server's eligibility gate skips admins, so a refused profile only warns them. */
+function codecVerdict(
+  p: LaunchProfileEvaluation,
+  rung: ProfileEvaluation,
+  top: ProfileEvaluation | undefined,
+  isAdmin: boolean,
+): Pick<OptionEntry, "eligibility" | "reasons"> {
+  if (rung.eligibility !== "ineligible") {
+    if (p.eligibility === "ineligible") return { eligibility: isAdmin ? "risky" : "ineligible", reasons: p.reasons };
+    if (retryDue(p, top)) return { eligibility: "risky", reasons: [RETRY_DUE, ...rung.reasons] };
+  }
+  return { eligibility: rung.eligibility, reasons: rung.reasons };
 }
 
 /** The most PyroWave uses at a stream height and frame rate: the formula of
@@ -160,6 +179,7 @@ export function buildOptionSpace(
   profiles: LaunchProfileEvaluation[],
   codecCaps: CodecCapabilities,
   recommendedId: string,
+  isAdmin = false,
 ): OptionSpace {
   const autoEntries: OptionEntry[] = profiles.map((p) => {
     const rungs = orderedRungs(p);
@@ -195,16 +215,23 @@ export function buildOptionSpace(
     // Dedup by (w,h,fps): several chains land on the same first C-rung. Credit
     // the NATURAL chain (profile's own nominal matches the rung) so profile_id
     // reflects what actually streams, not an unrelated higher chain — admin
-    // observability reads profile_id at face value. Falls back to first-seen.
+    // observability reads profile_id at face value. Falls back to first-seen,
+    // except that a refused chain gives way to one that can launch the rung.
     const byKey = new Map<string, { entry: OptionEntry; natural: boolean }>();
     const order: string[] = [];
     for (const p of profiles) {
-      const rung = orderedRungs(p).find((r) => r.codec === codec);
+      const rungs = orderedRungs(p);
+      const rung = rungs.find((r) => r.codec === codec);
       if (!rung) continue;
+      const verdict = codecVerdict(p, rung, rungs[0], isAdmin);
       const key = `${rung.width}x${rung.height}x${rung.fps}`;
       const natural = p.nominal.height === rung.height && p.nominal.fps === rung.fps;
       const existing = byKey.get(key);
-      if (existing && (existing.natural || !natural)) continue;
+      const keep =
+        existing?.natural === natural
+          ? existing.entry.eligibility !== "ineligible" || verdict.eligibility === "ineligible"
+          : existing?.natural;
+      if (keep) continue;
       if (!existing) order.push(key);
       byKey.set(key, {
         natural,
@@ -215,8 +242,7 @@ export function buildOptionSpace(
           fps: rung.fps,
           bitrateKbps: rung.nominal_bitrate_kbps,
           profileId: p.id,
-          eligibility: rung.eligibility,
-          reasons: rung.reasons,
+          ...verdict,
           recommended: false,
           viaPyroWave: false,
         },
@@ -591,7 +617,7 @@ export function optionsFor(input: {
   isAdmin: boolean;
 }): LaunchOptionsModel {
   const { app, data, caps, isAdmin } = input;
-  const space = buildOptionSpace(data.profiles, caps, data.recommended_id);
+  let space = buildOptionSpace(data.profiles, caps, data.recommended_id, isAdmin);
 
   // The pin must actually resolve before it disables anything: a forced app
   // with a null or ineligible `default_profile_id` would otherwise lock the
@@ -603,12 +629,12 @@ export function optionsFor(input: {
       (e) => e.profileId === wanted && e.eligibility !== "ineligible",
     );
   const pinnedProfileId = resolves ? wanted : null;
-  // A pinned app launches its own profile only, so only that profile can offer PyroWave.
+  // A pinned app launches its own profile only, so every codec row is that profile's.
+  // Auto keeps them all: the frozen columns and the recommendation line show them.
   if (pinnedProfileId) {
-    space.entriesByCodec.set(
-      "pyrowave",
-      (space.entriesByCodec.get("pyrowave") ?? []).filter((e) => e.profileId === pinnedProfileId),
-    );
+    const own = buildOptionSpace(data.profiles.filter((p) => p.id === pinnedProfileId), caps, data.recommended_id);
+    own.entriesByCodec.set("auto", space.entriesByCodec.get("auto") ?? []);
+    space = own;
   }
 
   // A pinned app seeds from its own profile, not the per-device

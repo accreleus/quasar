@@ -338,6 +338,107 @@ describe("verdict", () => {
   });
 });
 
+// What GET /v1/me/profiles sends for a recorded playback failure (profile/launch.go
+// EvaluateLaunchProfile): on the profile alone, every rung keeping its own verdict.
+describe("a profile's playback history reaches every codec tab (#1849)", () => {
+  const FAILED = { code: "historical_client_performance_failed", message: "this client previously failed" };
+  const RETRY = "This didn't run well on this device last time. You can try it again.";
+  const HELD = "This device couldn't keep up with this option last time it ran. Pick a lower quality.";
+  const chain = (h264: ReturnType<typeof rung> = rung("h264", 2560, 1440, 60, 20000, "eligible", [], 3)) => [
+    rung("av1", 2560, 1440, 60, 12000),
+    rung("hevc", 2560, 1440, 60, 15000, "eligible", [], 2),
+    h264,
+  ];
+  const response = (...profiles: ReturnType<typeof profile>[]) =>
+    ({ recommended_id: "", confidence: "high", notes: [], profiles }) as unknown as ProfilesResponse;
+
+  const states = [
+    ["fine", profile("p", chain()), { enabled: true }, { tone: "ok" }],
+    ["retry due", profile("p", chain(), "risky", [FAILED]), { enabled: true, tags: ["risky"], why: RETRY }, { tone: "risky", text: RETRY }],
+    ["hidden", profile("p", chain(), "ineligible", [FAILED]), { enabled: false, sub: HELD }, { tone: "off", text: HELD }],
+  ] as const;
+  const tabs = ["auto", "h264", "hevc", "av1"] as const;
+
+  describe.each(states)("%s", (_, p, row, foot) => {
+    it.each(tabs)("on %s: the row, the footer and what Play resolves to agree", (codec) => {
+      const space = spaceOf(response(p));
+      // Picking the codec by hand is an edit of the Auto draft.
+      const picked = heal(space, draft({ codec }), "codec");
+      const at = optionColumns(space, picked).resolution.find((r) => r.value === 1440)!;
+      expect({ enabled: at.enabled, tags: at.tags, why: at.why, sub: at.enabled ? undefined : at.sub }).toEqual(row);
+      expect(verdict(space, picked)).toMatchObject(foot);
+      expect(resolveSelection(space, picked)).toMatchObject({ profileId: "p", eligibility: p.eligibility });
+    });
+  });
+
+  it("keeps a refused rung's own reason, and leads with the retry line over a rung's soft one", () => {
+    const refused = rung("h264", 2560, 1440, 60, 20000, "ineligible", [{ code: "host_encoder_not_supported", message: "" }], 3);
+    const soft = rung("h264", 2560, 1440, 60, 20000, "risky", BANDWIDTH, 3);
+    const at = (h264: ReturnType<typeof rung>, verdictOf: "risky" | "ineligible") =>
+      resolveSelection(spaceOf(response(profile("p", chain(h264), verdictOf, [FAILED]))), draft({ codec: "h264" }));
+    for (const v of ["risky", "ineligible"] as const) {
+      expect(at(refused, v)).toMatchObject({ eligibility: "ineligible", reasons: [{ code: "host_encoder_not_supported" }] });
+    }
+    expect(at(soft, "risky")?.reasons.map((r) => r.code)).toEqual(["performance_retry_due", "bandwidth_too_low"]);
+  });
+
+  it("leaves the other codecs clean when only the top rung failed to decode", () => {
+    const [, hevc, h264] = chain();
+    const top = rung("av1", 2560, 1440, 60, 12000, "ineligible", [FAILED]);
+    const space = spaceOf(response(profile("p", [top, hevc, h264], "risky", [FAILED])));
+    expect(resolveSelection(space, draft({ codec: "hevc" }))).toMatchObject({ eligibility: "eligible", reasons: [] });
+    expect(resolveSelection(space, draft({ codec: "av1" }))?.eligibility).toBe("ineligible");
+  });
+
+  it("credits a shared lower rung to a chain that can launch it, but never around its own hidden profile", () => {
+    const floor = (position: number) => rung("h264", 1920, 1080, 60, 8000, "eligible", [], position);
+    const hidden4k = profile("p-4k", [rung("av1", 3840, 2160, 60, 20000), floor(2)], "ineligible", [FAILED]);
+    const p1440 = profile("p-1440", [rung("av1", 2560, 1440, 60, 12000), floor(2)]);
+    const hidden1080 = profile("p-1080", [floor(1)], "ineligible", [FAILED]);
+    const at1080 = (...ps: ReturnType<typeof profile>[]) =>
+      resolveSelection(spaceOf(response(...ps)), draft({ codec: "h264", height: 1080 }));
+    expect(at1080(hidden4k, p1440)).toMatchObject({ profileId: "p-1440", eligibility: "eligible" });
+    expect(at1080(p1440, hidden4k)).toMatchObject({ profileId: "p-1440", eligibility: "eligible" });
+    expect(at1080(p1440, hidden1080)).toMatchObject({ profileId: "p-1080", eligibility: "ineligible" });
+  });
+
+  it("warns an admin of a hidden profile on a codec tab instead of refusing it: the server's gate skips admins", () => {
+    const data = response(profile("p", chain(), "ineligible", [FAILED]));
+    const spaceFor = (isAdmin: boolean) =>
+      optionsFor({ app: { profile_policy: "inherit" } as never, data, caps: CAPS, isAdmin }).space;
+    for (const codec of ["h264", "hevc", "av1"] as const) {
+      const picked = draft({ codec });
+      const at = optionColumns(spaceFor(true), picked).resolution.find((r) => r.value === 1440)!;
+      expect({ enabled: at.enabled, tags: at.tags, why: at.why }).toEqual({ enabled: true, tags: ["risky"], why: HELD });
+      expect(verdict(spaceFor(true), picked)).toEqual({ tone: "risky", text: HELD });
+      expect(resolveSelection(spaceFor(false), picked)?.eligibility).toBe("ineligible");
+    }
+    expect(resolveSelection(spaceFor(true), draft())?.eligibility).toBe("ineligible"); // Auto is unchanged
+    // A refused rung stays refused for an admin, as before.
+    const refused = rung("h264", 2560, 1440, 60, 20000, "ineligible", [FAILED], 3);
+    const space = buildOptionSpace(response(profile("p", chain(refused), "ineligible", [FAILED])).profiles, CAPS, "", true);
+    expect(resolveSelection(space, draft({ codec: "h264" }))?.eligibility).toBe("ineligible");
+  });
+
+  it("judges a pinned app's codecs by the pinned profile, the one Play sends", () => {
+    const pinnedTo = (id: string, ...ps: ReturnType<typeof profile>[]) => {
+      const app = { profile_policy: "force", default_profile_id: id } as never;
+      return optionsFor({ app, data: response(...ps), caps: CAPS, isAdmin: false }).space;
+    };
+    const floor = rung("h264", 1920, 1080, 60, 8000, "eligible", [], 2);
+    const pin = profile("p-pin", [rung("av1", 2560, 1440, 60, 12000), floor]);
+    const at1080 = draft({ codec: "h264", height: 1080 });
+    const beside = pinnedTo("p-pin", profile("p-1080", [floor], "ineligible", [FAILED]), pin);
+    expect(resolveSelection(beside, at1080)).toMatchObject({ profileId: "p-pin", eligibility: "eligible" });
+    const due = pinnedTo("p-pin", profile("p-1080", [floor]), { ...pin, eligibility: "risky", reasons: [FAILED] });
+    expect(resolveSelection(due, at1080)).toMatchObject({ profileId: "p-pin", eligibility: "risky" });
+    // Not in the pinned chain: the server answers 400, so the tab is not offered.
+    expect(pinnedTo("p-pin", profile("p-hevc", [rung("hevc", 2560, 1440, 60, 15000)]), pin).codecs).toEqual([
+      "auto", "h264", "av1", "pyrowave",
+    ]);
+  });
+});
+
 describe("heal", () => {
   const space = spaceOf();
 
