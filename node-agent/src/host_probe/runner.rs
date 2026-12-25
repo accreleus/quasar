@@ -216,12 +216,8 @@ async fn run_media(
 
     let run = |spec| {
         let run = exec.run_media(warmup.clone(), spec, preempt.clone());
-        async move {
-            match run.await {
-                Ok(end) => Some(end),
-                Err(GateRefusal::Busy | GateRefusal::HostBusy { .. }) => None,
-            }
-        }
+        // Both refusals mean busy: the run is deferred.
+        async move { run.await.ok() }
     };
     let deadline = media_deadline(codec);
     let outcome = match codec {
