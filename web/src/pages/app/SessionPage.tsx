@@ -18,7 +18,7 @@ import "../../styles/hud.css";
 import { getSession, listApps, mintSignalingToken, mintTransportToken, stopSession } from "../../api/library";
 import { ApiError } from "../../api/client";
 import { PartialLoadError } from "../../api/paginate";
-import type { AppsResponse, ICEServer, WebTransportCoords } from "../../api/types";
+import type { AppsResponse, ICEServer, Session, WebTransportCoords } from "../../api/types";
 import { useAuth } from "../../auth/context";
 import {
   keyboardLockSupported,
@@ -65,6 +65,7 @@ import { accessRevokedFailure, isBannerVerdict, isRevealReady, takenOverFailure,
 import {
   isRecoveryActive,
   isSessionOver,
+  isTerminalState,
   loaderExitStops,
   loaderSessionState,
   resumeDecision,
@@ -897,6 +898,16 @@ function SessionPageBody() {
       setRuntimeSnap(IDLE_SNAPSHOT);
     };
   }, [signalCoords, webtransport, resumedPyrowave, recoveryEpisode]);
+  // Below the runtime's effect, and re-run with it: a runtime built after the terminal read is
+  // told too. The status hook subscribed first, so the page's own verdict is already in.
+  useEffect(() => {
+    if (!sessionObserver) return;
+    const note = (s: Session | null) => {
+      if (s && isTerminalState(s.state)) runtimeRef.current?.noteSessionEnded();
+    };
+    note(sessionObserver.latest());
+    return sessionObserver.subscribe(note);
+  }, [sessionObserver, signalCoords, webtransport, resumedPyrowave, recoveryEpisode]);
   // After the runtime's own teardown: this is for a re-seat the page left before it committed.
   useEffect(() => () => recoveryEpisode.dispose(), [recoveryEpisode]);
 

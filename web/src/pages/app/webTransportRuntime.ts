@@ -987,6 +987,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     cancelRecovery() {
       if (recovering) fail("stream_lost", true, "Connection recovery cancelled.");
     },
+    noteSessionEnded: () => fail("session_ended"),
     hasMicSlot: () => micSlot && !failed && !destroyed,
     async attachMicTrack(track) {
       // Nothing may start after stop(): the transport is closed and nobody would tear it down.
