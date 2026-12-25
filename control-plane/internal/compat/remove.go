@@ -135,10 +135,6 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 	if err != nil {
 		return out, err
 	}
-	// Last, so a session created before the mark is one a launch committed before this lock.
-	if _, err := tx.Exec(ctx, `UPDATE compat_tools SET force_remove_pending_at = clock_timestamp() WHERE id = $1::uuid`, id); err != nil {
-		return out, err
-	}
 	rows, err := tx.Query(ctx, `SELECT id::text FROM hosts ORDER BY id`)
 	if err != nil {
 		return out, err
@@ -153,17 +149,24 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 	if err != nil {
 		return out, err
 	}
+	// Last, so a session created before the mark is one a launch committed before this lock.
+	if _, err := tx.Exec(ctx, `UPDATE compat_tools SET force_remove_pending_at = clock_timestamp() WHERE id = $1::uuid`, id); err != nil {
+		return out, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, err
 	}
 	after()
+	// The removal stands, so a client hanging up must not cut its stops off.
+	ctx = context.WithoutCancel(ctx)
 	if out.StoppedIDs, err = s.stopTool(ctx, id); err != nil {
+		details["sessions_stop_failed"] = true
 		slog.Warn("compat tools: force-remove stop step incomplete; it is retried", "tool_id", id, "err", err)
 	}
 	out.SessionsStopped = len(out.StoppedIDs)
 	details["sessions_stopped"] = out.SessionsStopped
 	audit.CapIDs(details, "stopped_session_ids", out.StoppedIDs)
-	if err := audit.SetDetails(context.WithoutCancel(ctx), s.pool, auditID, details); err != nil {
+	if err := audit.SetDetails(ctx, s.pool, auditID, details); err != nil {
 		slog.Warn("compat tools: the force-remove audit row lacks its stopped sessions", "tool_id", id, "err", err)
 	}
 	return out, nil

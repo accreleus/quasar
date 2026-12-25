@@ -249,7 +249,7 @@ func TestUpdateUserRollsBackWhenAuditFails(t *testing.T) {
 	}
 	var unchanged bool
 	if err := pool.QueryRow(context.Background(),
-		`SELECT role = 'user' AND NOT disabled FROM users WHERE id::text = $1`, subjectID).Scan(&unchanged); err != nil {
+		`SELECT role = 'user' AND disabled_at IS NULL FROM users WHERE id::text = $1`, subjectID).Scan(&unchanged); err != nil {
 		t.Fatalf("read user: %v", err)
 	}
 	if !unchanged {

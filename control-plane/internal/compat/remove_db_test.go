@@ -106,6 +106,10 @@ func TestTheStopStepIsRetriedUntilEveryHolderEnds(t *testing.T) {
 	if code, out := h.forceRemove(id, h.admin); code != http.StatusOK || out["sessions_stopped"] != 0.0 {
 		t.Fatalf("force-remove with a failing stop: %d %v", code, out)
 	}
+	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.force_remove' AND target_id = $1
+		AND details->>'sessions_stop_failed' = 'true' AND (details->>'sessions_stopped')::int = 0`, id); n != 1 {
+		t.Errorf("%d force_remove audit rows say the stop failed, want 1", n)
+	}
 	if err := h.store.StopHolders(context.Background()); err == nil {
 		t.Error("a failed stop is not reported")
 	}
@@ -125,6 +129,30 @@ func TestTheStopStepIsRetriedUntilEveryHolderEnds(t *testing.T) {
 	}
 	if n := h.count(`SELECT count(*) FROM compat_tools WHERE id = $1::uuid AND force_remove_pending_at IS NOT NULL`, id); n != 0 {
 		t.Error("the mark stayed after every session it targets ended")
+	}
+}
+
+// A client that hangs up once the removal has committed does not leave its sessions running.
+func TestForceRemoveStopsHoldersAfterTheClientHangsUp(t *testing.T) {
+	h := newHarness(t)
+	id, _, name := h.ge()
+	holder := h.session("running", time.Now().Add(-time.Minute), name)
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	stop := h.store.Stopper
+	h.store.Stopper = func(ctx context.Context, sessionID string) error {
+		hangUp()
+		return stop(ctx, sessionID)
+	}
+	if _, err := h.store.ForceRemove(ctx, "", id); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.sessionState(holder); s != "stopped" {
+		t.Errorf("the holder is %s, want stopped", s)
+	}
+	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.force_remove' AND target_id = $1
+		AND (details->>'sessions_stopped')::int = 1 AND NOT details ? 'sessions_stop_failed'`, id); n != 1 {
+		t.Errorf("%d force_remove audit rows with the stopped session, want 1", n)
 	}
 }
 

@@ -7,7 +7,8 @@
 //     (including an accepted order to delete later) use RecordTx, in the
 //     transaction that makes the change, inside the store function that owns it.
 //     A failed audit insert fails the change: the row is often the only trace of
-//     who did it, or of what was there.
+//     who did it, or of what was there. Clearing the admin home layout is a delete;
+//     setting it is recorded the same way, because one function does both.
 //   - Everything else (settings, starts, retries, reports) uses TryRecord after the
 //     change: the state it describes can still be read back.
 //   - An effect outside the database (an agent command, a file) never runs inside
