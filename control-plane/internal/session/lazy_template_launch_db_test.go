@@ -211,11 +211,41 @@ func TestAssignTimeoutServedOnceTheAssignBegins(t *testing.T) {
 	if assigned.State != StateAssigned || got == nil || *got != want {
 		t.Fatalf("after the assign began: state %s, assign_timeout_s %v, want assigned and %d", assigned.State, intOrNil(got), want)
 	}
-	if assigned.Revision <= preparing.Revision {
-		t.Fatalf("revision %d served both null and %d", assigned.Revision, want)
+	// This fixture's app has no managed home, so the dispatch bind writes nothing
+	// and the clock's bump is the only write between the two reads.
+	if assigned.Revision != preparing.Revision+1 {
+		t.Fatalf("revision %d after %d, want exactly one bump for null -> %d", assigned.Revision, preparing.Revision, want)
 	}
 	l.coord.AgentState(ctx, l.hostID, agentws.SessionStateMsg{SessionID: l.sessionID, State: "starting"})
 	if starting, got := read(); starting.State != StateStarting || got != nil {
 		t.Fatalf("past assigned: state %s, assign_timeout_s %v, want starting and null", starting.State, intOrNil(got))
+	}
+}
+
+// The assign retries call startAssignClock again: only the first call may bump
+// the revision, and a session's end drops its entry.
+func TestStartAssignClockBumpsOnceAndIsForgotten(t *testing.T) {
+	l := startLazyTemplateLaunch(t) // preparation held: nothing else writes the row
+	ctx := context.Background()
+	revision := func() int64 {
+		t.Helper()
+		sess, err := l.store.Get(ctx, l.sessionID)
+		must(t, err)
+		return sess.Revision
+	}
+	began := func() bool {
+		l.coord.life.stateMu.RLock()
+		defer l.coord.life.stateMu.RUnlock()
+		return l.coord.life.assigning[l.sessionID]
+	}
+	before := revision()
+	l.coord.startAssignClock(l.sessionID)
+	l.coord.startAssignClock(l.sessionID)
+	if got := revision(); got != before+1 || !began() {
+		t.Fatalf("two calls: revision %d after %d, entry %v; want one bump and an entry", got, before, began())
+	}
+	l.coord.forgetAppLaunchState(l.sessionID)
+	if began() {
+		t.Fatal("entry kept after the session's terminal cleanup")
 	}
 }

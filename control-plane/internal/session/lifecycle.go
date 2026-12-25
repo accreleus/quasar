@@ -486,6 +486,8 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 // (control-api.md §Session lifecycle fields). Call it last before the first of
 // the waits assignTimeout sums: the bound counts from a read, so work between a
 // read that served it and that wait is time the bound does not cover.
+// A session that ends between the dispatch bind and this call keeps its entry
+// until restart; it is never served, the state gate in deriveLifecycle sees to that.
 func (c *Coordinator) startAssignClock(sessionID string) {
 	key := strings.ToLower(sessionID)
 	unlock := c.life.sessLocks.lock(key)
@@ -498,6 +500,12 @@ func (c *Coordinator) startAssignClock(sessionID string) {
 		return
 	}
 	err := c.store.bumpRevision(c.ctx, sessionID)
+	if err != nil {
+		// Serve null rather than the number under the revision that served null.
+		c.life.stateMu.Lock()
+		delete(c.life.assigning, key)
+		c.life.stateMu.Unlock()
+	}
 	unlock()
 	if err != nil {
 		c.log.Warn("bump revision for assign_timeout_s failed", "session_id", sessionID, "err", err)
