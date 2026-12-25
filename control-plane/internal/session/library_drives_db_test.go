@@ -539,9 +539,11 @@ func TestALaunchWithoutItsDriveCarriesTheNoticeAndLogsNoPath(t *testing.T) {
 	if res.Session.SharedHomeAppID == nil {
 		t.Fatal("the desktop does not share the Steam library, so no drive was a candidate")
 	}
-	if res.Notice != noticeDriveNotUsed || len(f.driveSetOf(t, res.Session.ID)) != 0 {
-		t.Errorf("notice=%q set=%+v, want the library_drive_not_used notice and no drive",
-			res.Notice, f.driveSetOf(t, res.Session.ID))
+	// Red on the code when the scheduler sets the message without it: the 201 then answers
+	// steam_library_not_shared.
+	if res.Notice != noticeDriveNotUsed || res.NoticeCode != noticeCodeLibraryDriveNotUsed || len(f.driveSetOf(t, res.Session.ID)) != 0 {
+		t.Errorf("notice=%q code=%q set=%+v, want the library_drive_not_used notice and no drive",
+			res.Notice, res.NoticeCode, f.driveSetOf(t, res.Session.ID))
 	}
 	out := logs.String()
 	if !strings.Contains(out, "session_id="+res.Session.ID) || !strings.Contains(out, "drive_id="+drive) ||
