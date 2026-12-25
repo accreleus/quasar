@@ -6,7 +6,7 @@
 //
 // A criterion with no evidence source today is `pass: null` and says what is missing; nothing is invented.
 import { check as holdCheck } from "./stream-hold.mjs";
-import { cannotRun, crit, errorReason, finite, firstFrameCriterion, openCdp, keyEvent, play, probe, shotCovered, signIn, skipped, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
+import { cannotRun, crit, errorReason, finite, firstFrameCriterion, noteBenchMode, openCdp, keyEvent, play, probe, shotCovered, signIn, skipped, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
 
 export const name = "transport-fallback";
 export const HOOK = "fault:webtransport-block";
@@ -170,6 +170,7 @@ export default {
       const firstFrameAt = await waitFirstFrame(page, ctx, tClick);
       const firstFrameS = firstFrameAt === null ? null : (firstFrameAt - tClick) / 1000;
       rec.step("first-frame", { first_frame_s: firstFrameS });
+      await noteBenchMode(page, ctx);
       await shot(firstFrameAt === null ? "no-frame" : "first-frame");
 
       let postedBefore = 0;

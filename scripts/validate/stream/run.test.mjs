@@ -152,7 +152,7 @@ function world({ wins = windows(50), session = {}, failScreenshotAt = null, webt
       const hidden = hiddenBetween && w.t >= hiddenBetween[0] && w.t < hiddenBetween[1];
       // On WebTransport the first .session-video is a hidden <video> and the picture is a canvas (SessionPage.tsx); after the fallback it is the <video>.
       const hiddenVideo = { tagName: "VIDEO", videoWidth: 0, getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }) };
-      const canvas = { tagName: "CANVAS", getBoundingClientRect: () => ({ left: 100, top: 50, width: 800, height: 600 }) };
+      const canvas = { tagName: "CANVAS", dataset: { avOffsetMs: w.avOffset?.(w.t) }, getBoundingClientRect: () => ({ left: 100, top: 50, width: 800, height: 600 }) };
       const video = { tagName: "VIDEO", videoWidth: 1920, getVideoPlaybackQuality: () => ({ totalVideoFrames: w.t < w.videoStart ? 0 : Math.round(((w.t - w.videoStart) / 1000) * videoRate) }), getBoundingClientRect: () => ({ left: 100, top: 50, width: 800, height: 600 }) };
       const surfaceEls = noFrame || w.noSurface ? [] : w.t < w.videoStart ? [hiddenVideo, canvas] : [video];
       const doc = { pointerLockElement: w.locked && w.t >= w.lockAt ? { classList: { contains: (c) => c === "session-video" } } : null, visibilityState: hidden ? "hidden" : "visible", hasFocus: () => true, querySelectorAll: () => surfaceEls, querySelector: (sel) => (sel === ".session-video" ? surfaceEls[0] ?? null : /Capture input/.test(sel) ? (hudUp() ? { getBoundingClientRect: () => ({ left: hudButton.x - 20, top: hudButton.y - 20, width: 40, height: 40 }) } : null) : /session-play/.test(sel) ? (layerUp() ? { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }) } : null) : /sl-root/.test(sel) ? (loader ? matches(sel, loader) : revealed ? {} : null) : /video/.test(sel) && !noBench && !revealed && !noFrame && !w.noSurface ? video : null) };
@@ -2599,7 +2599,7 @@ test("stream-hold captures page /stats cadence samples so e2e-review checks anom
       kind: "metric",
       source: "browser",
       ts_unix_ms: 1800000001234,
-      metrics: { present_interval_sd_ms: 2.5, present_interval_p95_ms: 17.1, is_hidden: 0 },
+      metrics: { rtt_ms: 4.2, present_interval_sd_ms: 2.5, present_interval_p95_ms: 17.1, is_hidden: 0 },
     },
     {
       kind: "metric",
@@ -2661,7 +2661,7 @@ test("stream-hold captures page /stats cadence samples so e2e-review checks anom
   const healthyMetrics = read(healthy.dir, "01-stream-hold/metrics.jsonl").trim().split("\n").map((l) => JSON.parse(l));
   const healthyStatsRows = healthyMetrics.filter((r) => "present_interval_sd_ms" in r.metrics);
   assert.equal(healthyStatsRows.length, healthyBatch.length, "duplicate ts deduplicated and foreign session/origin ignored");
-  assert.ok(healthyStatsRows.every((r) => !("stray_text" in r.metrics) && !("fps" in r.metrics)), "only the three projected keys are written");
+  assert.ok(healthyStatsRows.every((r) => !("stray_text" in r.metrics) && !("fps" in r.metrics)), "only the projected keys are written");
 
   // End-to-end 2: degraded runner bundle with a frameless second and degraded /stats samples ->
   // review names the frameless second in Worst Windows AND fires all three anomaly rules;
@@ -4391,4 +4391,81 @@ test("input-gamepad: nothing sent is a failure on WebRTC and not judged on WebTr
   assert.equal(heldControls([]), null);
   assert.equal(heldControls(["not json"]), null);
   assert.deepEqual(["Windows", "macOS", "Linux x86_64", "Android"].map(osKey), ["win", "mac", "linux", null]);
+});
+
+// ── #1287: facts the client already sees, and the two privacy points ──────────
+
+const rows = (r, ev) => r.timeline().filter((s) => s.ev === ev);
+
+test("#1287: the timeline says whether bench mode was asked for and whether the page had it", async () => {
+  const missing = await run(world({ noBench: true }));
+  assert.deepEqual(missing.result.errors, []);
+  assert.deepEqual(rows(missing, "bench-mode").map((s) => [s.asked, s.present]), [[true, false]]);
+  assert.deepEqual(rows(await run(world()), "bench-mode").map((s) => [s.asked, s.present]), [[true, true]]);
+});
+
+test("#1287: every picture in shots/ has a shot row, and the bench's final stats are one row", async () => {
+  const w = world();
+  const newPage = w.host.newPage;
+  const url = `data:image/png;base64,${Buffer.from("picture").toString("base64")}`;
+  w.host.newPage = async () => {
+    const p = await newPage();
+    const evaluate = p.evaluate;
+    p.evaluate = async (fn, arg) => (fn === keepTicks ? true : fn === keptTicks ? [[600, url]] : evaluate(fn, arg));
+    return p;
+  };
+  const r = await run(w, PLAN({ frame_every: 600 }));
+  const files = fs.readdirSync(path.join(r.dir, "01-stream-hold/shots")).map((f) => f.replace(/\.png$/, "")).sort();
+  assert.deepEqual(files, ["end", "tick-600"]);
+  assert.deepEqual(rows(r, "shot").map((s) => s.label).sort(), files);
+  assert.ok(rows(r, "shot").every((s) => s.time === "written at"));
+  assert.deepEqual(rows(r, "shot").filter((s) => s.drawn).map((s) => s.label), ["tick-600"]);
+  assert.deepEqual(rows(r, "bench-stats").map((s) => s.stats), [{ frames: 100, decoded: 100 }]);
+});
+
+test("#1287: the page's posted rtt_ms becomes network.json's median; without one it is null with a reason", async () => {
+  const samples = [10, 30, 20].map((rtt_ms, i) => ({ ts_unix_ms: T0 + i * 1000, metrics: { rtt_ms } }));
+  const notRecorded = (r) => JSON.parse(read(r.dir, "manifest.json")).not_recorded.map((n) => n.fact);
+  const path_ = (r) => JSON.parse(read(r.dir, "network.json")).path;
+  const measured = await run(world({ onPlay: (w) => w.emit("request", statsPost(samples)) }));
+  assert.deepEqual(measured.result.errors, []);
+  assert.deepEqual(path_(measured), { rtt_ms: 20, rtt_samples: 3, scenarios: [{ scenario: "01-stream-hold", rtt_ms: 20, samples: 3 }] });
+  assert.ok(!notRecorded(measured).includes("path_rtt_ms"));
+  const none = await run(world());
+  assert.equal(path_(none).rtt_ms, null);
+  assert.ok(path_(none).why);
+  assert.deepEqual(path_(none).scenarios.map((s) => [s.rtt_ms, s.samples, typeof s.why]), [[null, 0, "string"]]);
+  assert.ok(notRecorded(none).includes("path_rtt_ms"));
+  // A measured round trip differs from run to run, and an older bundle has none: neither is a changed run.
+  assert.equal(compare(none.dir, measured.dir).runs.changed, false);
+});
+
+test("#1287: the audio/video offset is read from the stream canvas; an absent attribute or WebRTC is not measured, never 0", async () => {
+  const wt = async (avOffset) => {
+    const w = world({ session: { transport: "webtransport" } });
+    w.videoStart = Infinity; // the canvas stays the stream surface
+    w.avOffset = avOffset;
+    return run(w, PLAN({ transport: "webtransport" }));
+  };
+  const listed = (r) => JSON.parse(read(r.dir, "manifest.json")).not_recorded.some((n) => n.fact === "audio_video_offset_ms");
+  const some = await wt((t) => String(10 + 10 * (Math.floor(t / 1000) % 3)));
+  const [row] = rows(some, "av-offset");
+  assert.deepEqual([row.median_ms, row.min_ms, row.max_ms, row.count], [20, 10, 30, 30]);
+  assert.ok(!listed(some));
+  for (const r of [await wt(undefined), await run(world())]) {
+    const [none] = rows(r, "av-offset");
+    assert.deepEqual([none.result, none.count, "median_ms" in none], ["not measured", 0, false]);
+    assert.ok(listed(r));
+  }
+});
+
+test("#1287: the power state is read again at the end of the hold", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { getBattery: async () => ({ charging: false, level: 0.5 }) } });
+  try {
+    const r = await run(world());
+    assert.deepEqual(rows(r, "power-at-end").map((s) => s.power), [{ source: "battery", level: 0.5 }]);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", saved);
+  }
 });

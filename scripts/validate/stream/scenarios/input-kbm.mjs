@@ -7,7 +7,7 @@
 // known here. input-sent.json holds what was sent and what the page received, for the host half to compare.
 import { benchRows } from "../benchfold.mjs";
 import { check as holdCheck } from "./stream-hold.mjs";
-import { LOCK_WAIT_S, cannotRun, crit, errorReason, finite, firstFrameCriterion, keyEvent, mouseEvent, openCdp, play, shotCovered, signIn, skipped, streamCentre, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
+import { LOCK_WAIT_S, cannotRun, crit, errorReason, finite, firstFrameCriterion, noteBenchMode, keyEvent, mouseEvent, openCdp, play, shotCovered, signIn, skipped, streamCentre, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
 
 export const name = "input-kbm";
 const STEP_MS = 60; // between two steps of the sequence
@@ -137,6 +137,7 @@ export default {
       const firstFrameAt = await waitFirstFrame(page, ctx, tClick);
       const firstFrameS = firstFrameAt === null ? null : (firstFrameAt - tClick) / 1000;
       rec.step("first-frame", { first_frame_s: firstFrameS });
+      await noteBenchMode(page, ctx);
       await shot(firstFrameAt === null ? "no-frame" : "first-frame");
 
       const seen = { locked: false, lockClicks: 0, lockHud: null, motion: null, sequenceRan: false, held: null, i2p: [], i2pMissed: 0 };

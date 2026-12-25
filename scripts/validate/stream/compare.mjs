@@ -72,8 +72,9 @@ function canon(value) {
 }
 
 // The facts that are of one run rather than of the thing under test: two runs always differ in
-// these, so "nothing a reader would care about differs" ignores them.
-const PER_RUN = new Set(["manifest.suite_run_id", "manifest.started_at_ms", "manifest.ended_at_ms"]);
+// these, so "nothing a reader would care about differs" ignores them. The round trip is measured
+// each run, and a bundle from an older runner has none (#1287).
+const PER_RUN = new Set(["manifest.suite_run_id", "manifest.started_at_ms", "manifest.ended_at_ms", "network.path.rtt_ms"]);
 
 const doc = (dir) => ({
   manifest: readJson(path.join(dir, "manifest.json")),
