@@ -993,7 +993,7 @@ func (l *lockedLog) String() string {
 // Lock order against a host delete (host row, then the cascade to its host_images rows): an
 // image report takes the host row before its host_images row, so it waits on the delete
 // holding nothing. Both report paths log a lost deadlock and carry on, so the log is the witness.
-func TestImageReportsWaitOnAHostDelete(t *testing.T) {
+func TestImageReportWaitsOnAHostDelete(t *testing.T) {
 	for name, report := range map[string]func(context.Context, *Ensurer, string){
 		"image_state": func(ctx context.Context, e *Ensurer, h string) {
 			e.AgentImageState(ctx, h, agentws.ImageStateMsg{ImageID: imgID, Version: imgVer, State: "ready"})
