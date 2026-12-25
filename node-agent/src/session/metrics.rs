@@ -322,6 +322,11 @@ impl ForcedKeyframeTracker {
         }
         false
     }
+
+    /// The next frame out is the GOP's scheduled keyframe (or that one is overdue).
+    pub(crate) fn key_due(&self) -> bool {
+        self.seen_first_key && self.frames_since_key + 1 >= self.gop
+    }
 }
 
 // ── Live per-session state ──────────────────────────────────────────────────────
@@ -346,6 +351,8 @@ pub struct SessionMetrics {
     /// schedule, whether PyroWave is currently active (suppresses reporting), and the
     /// session's cumulative count of forced keyframes.
     forced_keyframes_measured: AtomicBool,
+    /// `ForcedKeyframeTracker::key_due` after the encoder's last frame out.
+    gop_key_due: AtomicBool,
     pyrowave_active: AtomicBool,
     encoder_forced_keyframes: AtomicU64,
     /// Amendment 79: the governor's unclamped link rate in kbit/s, published once per
@@ -546,6 +553,7 @@ impl SessionMetrics {
             fec_video_bytes: AtomicU64::new(0),
             fec_repair_bytes: AtomicU64::new(0),
             forced_keyframes_measured: AtomicBool::new(false),
+            gop_key_due: AtomicBool::new(false),
             pyrowave_active: AtomicBool::new(false),
             encoder_forced_keyframes: AtomicU64::new(0),
             abr_link_rate: Mutex::new((0, 0.0)),
@@ -944,6 +952,20 @@ impl SessionMetrics {
     pub fn set_forced_keyframes_measured(&self, measured: bool) {
         self.forced_keyframes_measured
             .store(measured, Ordering::Relaxed);
+    }
+
+    pub fn forced_keyframes_measured(&self) -> bool {
+        self.forced_keyframes_measured.load(Ordering::Relaxed)
+    }
+
+    /// The encoder's next frame is its GOP's scheduled keyframe (#1798): a bitrate write that
+    /// costs a keyframe costs none there. Written by the encoder's output probe.
+    pub fn set_gop_key_due(&self, due: bool) {
+        self.gop_key_due.store(due, Ordering::Relaxed);
+    }
+
+    pub fn gop_key_due(&self) -> bool {
+        self.gop_key_due.load(Ordering::Relaxed)
     }
 
     /// Amendment 113: mark whether the session is currently streaming PyroWave (every
@@ -2346,13 +2368,17 @@ mod tests {
         assert!(ForcedKeyframeTracker::new(1).is_none());
 
         let mut t = ForcedKeyframeTracker::new(5).unwrap();
+        assert!(!t.key_due(), "no GOP yet");
         // Initial keyframe starts the GOP: never counted as forced.
         assert!(!t.observe(true));
         // Frames 1..=4 are delta, frame 5 is due on schedule: not forced.
-        for _ in 0..4 {
+        for i in 0..4 {
+            assert!(!t.key_due(), "frame {i}");
             assert!(!t.observe(false));
         }
+        assert!(t.key_due(), "after the GOP's last delta frame");
         assert!(!t.observe(true));
+        assert!(!t.key_due());
 
         // Forced keyframe after only 2 frames (frame 2 of GOP): counted, and restarts GOP.
         assert!(!t.observe(false));

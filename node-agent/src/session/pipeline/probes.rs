@@ -477,6 +477,7 @@ pub(super) fn attach_encode_probes(
         }
     });
     state.set_forced_keyframes_measured(tracker.is_some());
+    state.set_gop_key_due(false);
     let Some(sink) = encoder.static_pad("sink") else {
         tracing::warn!(
             token = "encode-metrics-no-sink-pad",
@@ -518,6 +519,7 @@ pub(super) fn attach_encode_probes(
                 if t.observe(keyframe) {
                     state.record_forced_keyframe();
                 }
+                state.set_gop_key_due(t.key_due());
             }
             if latency_probe {
                 state.probe_record_enc_out(now);
