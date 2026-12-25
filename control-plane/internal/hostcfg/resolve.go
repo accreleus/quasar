@@ -66,6 +66,9 @@ func validateValue(k Knob, v any) error {
 		if !ok {
 			return fmt.Errorf("%q must be a string", k.Key)
 		}
+		if strings.ContainsRune(s, 0) { // jsonb cannot store it
+			return fmt.Errorf("%q must not contain a NUL character", k.Key)
+		}
 		if k.AbsPathOrEmpty && s != "" && !path.IsAbs(s) {
 			return fmt.Errorf("%q must be empty or an absolute path", k.Key)
 		}

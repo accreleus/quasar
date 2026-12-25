@@ -566,8 +566,9 @@ func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID, actor st
 			return empty, err
 		}
 	}
-	var group string
-	if err := tx.QueryRow(ctx, `SELECT state,group_key FROM host_config_approvals WHERE host_id=$1::uuid AND id=$2::uuid FOR UPDATE`, hostID, attemptID).Scan(&state, &group); err != nil {
+	// The audit row carries the ids as stored, whatever spelling the caller used.
+	var rowHost, rowAttempt, group string
+	if err := tx.QueryRow(ctx, `SELECT host_id::text,id::text,state,group_key FROM host_config_approvals WHERE host_id=$1::uuid AND id=$2::uuid FOR UPDATE`, hostID, attemptID).Scan(&rowHost, &rowAttempt, &state, &group); err != nil {
 		return empty, err
 	}
 	var cancelledTo string
@@ -606,8 +607,8 @@ func (s *Store) CancelIdleApply(ctx context.Context, hostID, attemptID, actor st
 		return empty, ErrIdleAttemptConflict
 	}
 	if cancelledTo != "" {
-		if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.cancel", "host", hostID,
-			map[string]any{"group": group, "attempt_id": attemptID, "phase": cancelledTo}); err != nil {
+		if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.cancel", "host", rowHost,
+			map[string]any{"group": group, "attempt_id": rowAttempt, "phase": cancelledTo}); err != nil {
 			return empty, err
 		}
 	}
@@ -640,8 +641,8 @@ func (s *Store) ApproveIdleApply(ctx context.Context, hostID, group string, revi
 		return empty, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	var status string
-	if err := tx.QueryRow(ctx, `SELECT status FROM hosts WHERE id=$1::uuid FOR UPDATE`, hostID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+	var rowHost, status string
+	if err := tx.QueryRow(ctx, `SELECT id::text,status FROM hosts WHERE id=$1::uuid FOR UPDATE`, hostID).Scan(&rowHost, &status); errors.Is(err, pgx.ErrNoRows) {
 		return empty, ErrHostNotFound
 	} else if err != nil {
 		return empty, err
@@ -758,7 +759,7 @@ func (s *Store) ApproveIdleApply(ctx context.Context, hostID, group string, revi
 			return empty, err
 		}
 	}
-	if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.approve", "host", hostID,
+	if err := audit.RecordTx(ctx, tx, actor, "host.idle_apply.approve", "host", rowHost,
 		map[string]any{"group": group, "attempt_id": id, "revision": review.ExpectedRevision, "content_sha256": review.ContentSHA256}); err != nil {
 		return empty, err
 	}

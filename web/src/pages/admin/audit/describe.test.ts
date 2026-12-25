@@ -69,7 +69,11 @@ describe("actionSentence", () => {
   });
 
   it.each([
-    ["host.policy.update", "changed host policy settings on"],
+    ["host.policy.update", "changed policy settings on"],
+    ["host.policy.retry", "retried a settings group on"],
+    ["host.readiness_override.set", "overrode a readiness check on"],
+    ["host.readiness_override.cleared", "cleared a readiness override on"],
+    ["host.readiness_override.lapsed", "ended a readiness override no longer needed on"],
     ["host.idle_apply.approve", "approved an idle apply on"],
     ["host.idle_apply.cancel", "cancelled an idle apply on"],
   ])("says what %s did to the host", (action, verb) => {
