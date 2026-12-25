@@ -694,6 +694,10 @@ func TestConsoleReconnectInsideThePowerOffGraceKeepsItsClock(t *testing.T) {
 	h.events = stopEv
 	processConsoleCapacity(t, h, first, dp4Off)
 	armed := runningConsoleGrace(t, h, hostID)
+	// Stopped here, so a report that restarts it shows below as a running timer.
+	if !armed.timer.Stop() {
+		t.Fatal("the grace timer was not running")
+	}
 
 	second := &conn{hostID: hostID}
 	for _, report := range []string{"first (before config_update)", "configured"} {
@@ -701,6 +705,9 @@ func TestConsoleReconnectInsideThePowerOffGraceKeepsItsClock(t *testing.T) {
 		if got := runningConsoleGrace(t, h, hostID); got != armed || len(stopEv.reasons()) != 0 {
 			t.Fatalf("after the %s report: grace=%+v stops=%v, want %+v kept and no stop", report, got, stopEv.reasons(), armed)
 		}
+	}
+	if armed.timer.Stop() {
+		t.Fatal("a report on the new connection restarted the grace timer")
 	}
 
 	// The whole grace has now passed, and the timer from the off read fires.
