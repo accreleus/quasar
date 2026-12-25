@@ -2333,12 +2333,7 @@ func TestReconcileWaitsOnAUserOrAppDelete(t *testing.T) {
 				_, err := f.store.Reconcile(ctx, scan, f.host, []ReportEntry{{ExternalID: "620", Name: "Portal 2"}}, nil, 0)
 				reconciled <- err
 			}()
-			for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
-				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
-					t.Fatalf("waiting for the reconcile to wait on the delete's row lock: %v", err)
-				}
-			}
+			awaitLockWait(t, ctx, pool, "the reconcile")
 			if _, err := del.Exec(ctx, `DELETE FROM `+table+` WHERE id::text = $1`, id); err != nil {
 				t.Fatalf("delete from %s while a scan report of it reconciles: %v", table, err)
 			}
@@ -2355,35 +2350,50 @@ func TestReconcileWaitsOnAUserOrAppDelete(t *testing.T) {
 	}
 }
 
-// Tiles are shared by every user of a library, so two users' scans create and fill the same
-// ones. Both write them in id order: while a scan waits on the first tile, it holds no other.
+// Tiles are shared by every user of a library, so two users' scans create, disable and fill the
+// same ones. Each scan locks them in external_id order: while it waits on the first tile, it
+// holds no other.
 func TestConcurrentScansWriteSharedTilesInOneOrder(t *testing.T) {
 	const first = "10"
 	entries := []ReportEntry{}
-	details := map[string]AppDetail{first: {IsGame: true, ShortDescription: "text"}}
+	details := map[string]AppDetail{}
 	for i := 59; i >= 20; i-- { // highest id first, so report order is not id order
 		id := strconv.Itoa(i)
 		entries = append(entries, ReportEntry{ExternalID: id, Name: "Game " + id})
 		details[id] = AppDetail{IsGame: true, ShortDescription: "text"}
 	}
 	entries = append(entries, ReportEntry{ExternalID: first, Name: "Game " + first})
+	// The first tile to fill, every later one to disable: two steps of one scan.
+	suppressing := map[string]AppDetail{first: {IsGame: true, ShortDescription: "text"}}
+	for id := range details {
+		suppressing[id] = AppDetail{}
+	}
 
-	for _, step := range []string{"create", "backfill"} {
+	for _, step := range []string{"create", "backfill", "suppress"} {
 		t.Run(step, func(t *testing.T) {
 			pool := testDB(t)
 			f := newFixture(t, pool)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			if step == "backfill" {
-				_, err := f.store.Reconcile(ctx, f.claimedScan(t, f.user), f.host, entries, nil, 0)
+			var before, during map[string]AppDetail
+			switch step {
+			case "backfill":
+				during = map[string]AppDetail{first: suppressing[first]}
+				for id, d := range details {
+					during[id] = d
+				}
+			case "suppress":
+				before, during = details, suppressing
+			}
+			if step != "create" {
+				_, err := f.store.Reconcile(ctx, f.claimedScan(t, f.user), f.host, entries, before, 0)
 				must(t, err)
 			}
 			scan := f.claimedScan(t, f.user)
 			other, err := pool.Begin(ctx)
 			must(t, err)
 			defer other.Rollback(context.Background()) //nolint:errcheck
-			// The other scan's lock on one tile, as steps 3 and 6 take it. A lock and not an
-			// UPDATE for step 6: step 3's ON CONFLICT would already wait on an updated tile.
+			// The other scan's lock on one tile: its insert, or the lock in front of its updates.
 			lock := func(id string) error {
 				var err error
 				if step == "create" {
@@ -2398,15 +2408,10 @@ func TestConcurrentScansWriteSharedTilesInOneOrder(t *testing.T) {
 			must(t, lock(first))
 			reconciled := make(chan error, 1)
 			go func() {
-				_, err := f.store.Reconcile(ctx, scan, f.host, entries, details, 0)
+				_, err := f.store.Reconcile(ctx, scan, f.host, entries, during, 0)
 				reconciled <- err
 			}()
-			for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
-				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
-					t.Fatalf("waiting for the scan to wait on the other scan's tile: %v", err)
-				}
-			}
+			awaitLockWait(t, ctx, pool, "the scan")
 			for _, e := range entries[:len(entries)-1] {
 				if err := lock(e.ExternalID); err != nil {
 					t.Fatalf("lock tile %s while a scan waits on tile %s: %v", e.ExternalID, first, err)
@@ -2415,5 +2420,59 @@ func TestConcurrentScansWriteSharedTilesInOneOrder(t *testing.T) {
 			must(t, other.Commit(ctx))
 			must(t, <-reconciled)
 		})
+	}
+}
+
+// awaitLockWait returns once some backend of this database waits on a lock.
+func awaitLockWait(t *testing.T, ctx context.Context, pool *pgxpool.Pool, what string) {
+	t.Helper()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for %s to wait on a lock: %v", what, err)
+		}
+	}
+}
+
+// A scan revokes a suppressed tile's entitlements and its user's stale ones in one (app, user)
+// order: while it waits on the lower app's, it holds none of the higher one's.
+func TestScanRevokesEntitlementsInOneOrder(t *testing.T) {
+	pool := testDB(t)
+	f := newFixture(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// The stale tile has the lower id: the report below leaves it out and suppresses the other.
+	const stale, suppressed = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	for id, external := range map[string]string{stale: "10", suppressed: "20"} {
+		must(t, execT(ctx, pool, `INSERT INTO apps (id, name, kind, parent_app_id, external_source, external_id, origin)
+			VALUES ($1::uuid, 'tile', 'game', $2::uuid, 'steam', $3, 'discovered')`, id, f.parent, external))
+		must(t, execT(ctx, pool, `INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by)
+			VALUES ('user', $1::uuid, $2::uuid, 'provider')`, f.user, id))
+	}
+	scan := f.claimedScan(t, f.user)
+	other, err := pool.Begin(ctx)
+	must(t, err)
+	defer other.Rollback(context.Background()) //nolint:errcheck
+	lock := func(app string) error {
+		_, err := other.Exec(ctx, `SELECT 1 FROM entitlements WHERE app_id = $1::uuid FOR UPDATE`, app)
+		return err
+	}
+	must(t, lock(stale))
+	reconciled := make(chan error, 1)
+	go func() {
+		_, err := f.store.Reconcile(ctx, scan, f.host, []ReportEntry{{ExternalID: "20", Name: "Game 20"}},
+			map[string]AppDetail{"20": {}}, 0)
+		reconciled <- err
+	}()
+	awaitLockWait(t, ctx, pool, "the scan")
+	if err := lock(suppressed); err != nil {
+		t.Fatalf("lock the suppressed tile's entitlement while a scan waits on the stale one: %v", err)
+	}
+	must(t, other.Commit(ctx))
+	must(t, <-reconciled)
+	var left int
+	must(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM entitlements WHERE app_id IN ($1::uuid, $2::uuid)`, stale, suppressed).Scan(&left))
+	if left != 0 {
+		t.Fatalf("%d entitlements left on a stale and a suppressed tile, want 0", left)
 	}
 }
