@@ -272,7 +272,7 @@ func TestOnlyTheFailedAdoptersOwnProofClearsItsStop(t *testing.T) {
 // The deleted host takes the failed adopter's row and mark with it, so nobody can prove its
 // cleanup any more. The hold that is left keeps the claim and the user, until an admin
 // releases the claim and names the hold (#347).
-func TestDeletingTheHostLeavesTheFailedAdoptersHoldOnAnUnreleasableClaim(t *testing.T) {
+func TestDeletingTheHostLeavesTheFailedAdoptersHoldUntilAnAdminReleasesIt(t *testing.T) {
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
 	k, q := f.lostStartAck(t)
