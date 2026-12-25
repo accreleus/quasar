@@ -72,6 +72,7 @@ own; the two do not move together, and that is deliberate.
 - **Classic layout is gone (#857).** It was deprecated in 0.5.1. If you still had it on, you now get the current library, game page, search and single account page, with nothing to do; the Account ▸ Appearance section, which held only its switch, went with it, and a bookmark to it opens the account page. The stored choice is ignored.
 
 ### Fixed
+- Reconnecting to a session that has ended or is stopping now answers `409 session_not_reconnectable` from `POST /v1/sessions/{id}/signaling-token`, as the API contract says, instead of `409 conflict`. A stopping session whose host agent is away gets that `409` too, not a `503` that told the client to keep retrying (#1844).
 - Home no longer shows the standard sections for a moment before your own layout loads: the shelves, the featured rail and the banner wait for the server's answer, and a failed re-read keeps the layout you had (#1703).
 - A Home section title takes 64 characters as the server counts them, so an emoji counts as one, not two; a longer title is marked and cannot be saved (#1703).
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
