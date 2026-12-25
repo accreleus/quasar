@@ -3717,29 +3717,62 @@ pub(crate) struct Window {
 /// Builds a connection's [`Window`]; its handle is the connection's [`Governor`].
 pub(crate) struct WindowFactory(pub(crate) Governor);
 
-/// A keyframe's room past the governed window ([`Governor::keyframe`]): when it was handed over,
-/// and the bytes of it not yet given back.
+/// A keyframe's room past the governed window ([`Governor::keyframe`]).
+#[derive(Default)]
+struct Room {
+    /// When the last keyframe given room was handed over.
+    at: Option<Instant>,
+    /// Its bytes not given back, and when the last of them were.
+    left: u64,
+    spent: Option<Instant>,
+    /// When QUIC last lost a packet sent with room.
+    lost: Option<Instant>,
+}
+
 #[derive(Clone, Default)]
-struct KeyRoom(Arc<Mutex<Option<(Instant, u64)>>>);
+struct KeyRoom(Arc<Mutex<Room>>);
 
 impl KeyRoom {
-    fn set(&self, room: Option<(Instant, u64)>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = room;
+    fn lock(&self) -> std::sync::MutexGuard<'_, Room> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn left(&self) -> u64 {
-        let room = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        room.map_or(0, |(_, left)| left)
+        self.lock().left
+    }
+
+    fn give(&self, now: Instant, bytes: u64) -> bool {
+        let mut room = self.lock();
+        let refused = room
+            .lost
+            .is_some_and(|at| now.saturating_duration_since(at) < HOLD);
+        if refused || bytes == 0 {
+            return false;
+        }
+        (room.at, room.left, room.spent) = (Some(now), bytes, None);
+        true
     }
 
     /// A packet sent at `sent` was acknowledged: whatever it carried, so nothing sent behind the
     /// keyframe keeps its room.
-    fn acked(&self, sent: Instant, bytes: u64) {
-        let mut room = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, left)) = room.as_mut() {
-            if sent >= *at {
-                *left = left.saturating_sub(bytes);
-            }
+    fn acked(&self, now: Instant, sent: Instant, bytes: u64) {
+        let mut room = self.lock();
+        if room.left > 0 && room.at.is_some_and(|at| sent >= at) {
+            room.left = room.left.saturating_sub(bytes);
+            room.spent = (room.left == 0).then_some(now);
+        }
+    }
+
+    /// A packet sent at `sent` was lost. Judged on when it was sent, not on `left`: quinn counts an
+    /// ACK's packets, headers and all, before it declares the losses, so a keyframe that lost only
+    /// its last few datagrams has given its room back by then.
+    fn lost(&self, now: Instant, sent: Instant) {
+        let mut room = self.lock();
+        if room.at.is_some_and(|at| sent >= at) && room.spent.is_none_or(|end| sent <= end) {
+            room.lost = Some(now);
+        }
+        if room.left > 0 {
+            (room.left, room.spent) = (0, Some(now));
         }
     }
 }
@@ -3789,11 +3822,13 @@ impl Governor {
     /// ([`Estimator::keyframe_room`]): the governed window is that much wider, and quinn, which
     /// paces at 1.25 × window / RTT, that much faster, until as much is acknowledged or any packet
     /// is lost (#1792). At most the window again (at the 100 ms RTT floor), never added to the room
-    /// of the keyframe before.
-    pub(crate) fn keyframe(&self, now: Instant, bytes: u64) {
+    /// of the keyframe before. `false`, and no room, for `HOLD` after QUIC lost a packet sent with
+    /// some: a buffer just under the faster keyframe drops a datagram or two of each, which no
+    /// report's `LOSS_LOW` shows.
+    pub(crate) fn keyframe(&self, now: Instant, bytes: u64) -> bool {
         let bps = self.0.load(Ordering::Relaxed) as f64;
         let most = WINDOW_GAIN * bps / 8.0 * WINDOW_RTT_MIN.as_secs_f64();
-        self.4.set(Some((now, bytes.min(most as u64))));
+        self.4.give(now, bytes.min(most as u64))
     }
 
     /// Packets QUIC newly acknowledged: proof the path carries what is sent. Never quinn's count
@@ -3895,7 +3930,7 @@ impl Window {
     /// What [`Self::on_ack`] reads of one acknowledged packet besides the smoothed RTT.
     fn acknowledged(&mut self, now: Instant, sent: Instant, bytes: u64, idle: bool) {
         self.rtt_sample(now, now.saturating_duration_since(sent), idle);
-        self.key.acked(sent, bytes);
+        self.key.acked(now, sent, bytes);
     }
 
     /// The governed window at `bps`: on the RTT floor, not the smoothed RTT, which a queue at the
@@ -3966,7 +4001,7 @@ impl Controller for Window {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        self.key.set(None);
+        self.key.lost(now, sent);
         self.sync(now);
         self.cubic
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);

@@ -2448,6 +2448,7 @@ async fn stream(
     // Every datagram given to quinn: what it put on the wire is in its stats.
     let mut handed = 0u64;
     let mut starved_probes = 0u64;
+    let mut keyframes_given_room = 0u64;
     let mut probe_tick = tokio::time::interval(STARVED_PROBE_INTERVAL);
     probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut control_tick = tokio::time::interval(congestion::REPORT_EVERY);
@@ -2685,7 +2686,8 @@ async fn stream(
                         }
                         datagrams.extend(repairs);
                         if unit.keyframe && !unit.pyrowave && control.estimator.keyframe_room(now) {
-                            governor.keyframe(now, datagrams.iter().map(|d| d.len() as u64).sum());
+                            let bytes = datagrams.iter().map(|d| d.len() as u64).sum();
+                            keyframes_given_room += u64::from(governor.keyframe(now, bytes));
                         }
                     }
                     let logged = if unit.pyrowave { pyro.is_some() } else { control.is_some() };
@@ -2883,6 +2885,7 @@ async fn stream(
         video_datagrams_too_large = video.too_large,
         probe_datagrams_too_large = video.probes_too_large,
         starved_probes,
+        keyframes_given_room,
         governed = governor.governs(),
         governed_kbps = governor.kbps(),
         lost_packets = quic.path.lost_packets,

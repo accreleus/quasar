@@ -1553,7 +1553,9 @@ impl Sim {
                 };
                 w.acknowledged(at, at - rtt, bytes as u64, idle);
             } else {
-                quic.window.0.key.set(None);
+                let sent = self.start + Duration::from_micros(sent);
+                let at = self.start + Duration::from_micros(done);
+                quic.window.0.key.lost(at, sent);
             }
             quic.in_flight -= quic.flight.pop_front().unwrap().2;
         }
@@ -3117,11 +3119,47 @@ fn a_keyframes_room_is_its_own_bytes_until_they_are_acknowledged() {
     assert_eq!(w.window(), 200_000);
     governor.keyframe(at(300), 5_000_000);
     assert_eq!(w.window(), 400_000, "at most the window again");
-    w.on_congestion_event(at(360), at(301), false, 1200);
+    // A packet sent before the keyframe: no sign its room was too much.
+    w.on_congestion_event(at(360), at(299), false, 1200);
     assert_eq!(w.window(), 200_000, "a loss takes it back");
     governor.keyframe(at(400), 145_000);
+    assert_eq!(w.window(), 345_000);
     governor.release();
     assert_eq!(w.window(), w.seed(), "Cubic gets none");
+}
+
+/// #1792: QUIC losing a packet sent with room refuses the next keyframes any for `HOLD`, also when
+/// the room was given back by then: quinn counts the ACK's packets, headers and all, before it
+/// declares the keyframe's last datagrams lost. A packet sent before or after the room says nothing.
+#[test]
+fn a_loss_among_packets_sent_with_room_refuses_the_next_keyframes() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let governor = Governor::default();
+    let mut w = window(&governor, start);
+    acked(&mut w, Duration::from_millis(57), Duration::from_millis(50));
+    governor.govern(8000.0);
+    let hold = super::HOLD.as_millis() as u64;
+
+    assert!(governor.keyframe(at(100), 145_000));
+    w.on_congestion_event(at(130), at(99), false, 1200);
+    assert!(governor.keyframe(at(1100), 145_000), "sent before it");
+    w.acknowledged(at(1157), at(1100), 146_000, false);
+    w.on_congestion_event(at(1300), at(1200), false, 1200);
+    assert!(governor.keyframe(at(2100), 145_000), "sent after the room");
+
+    w.acknowledged(at(2157), at(2100), 146_000, false);
+    assert_eq!(w.window(), 200_000, "all given back");
+    w.on_congestion_event(at(2157), at(2130), false, 1200);
+    assert!(!governor.keyframe(at(3100), 145_000), "its last datagram");
+    assert_eq!(w.window(), 200_000);
+    assert!(!governor.keyframe(at(2157 + hold - 1), 145_000));
+    assert!(governor.keyframe(at(2157 + hold), 145_000));
+    w.on_congestion_event(at(2200 + hold), at(2160 + hold), false, 1200);
+    assert!(
+        !governor.keyframe(at(3157 + hold), 145_000),
+        "with room left"
+    );
 }
 
 /// #1792: room for a keyframe only with nothing bounding the sender, the last arrival at the floor
@@ -9763,7 +9801,8 @@ fn audio_late_at(s: &Sim, from: f64, to: f64, q: f64) -> u64 {
 fn key_spans(s: &Sim, from: f64, to: f64) -> Vec<u64> {
     let c = s.client.as_ref().unwrap();
     let due = |f: &&(u64, bool, u32, u32)| f.1 && (from..to).contains(&(f.0 as f64 / 1e6));
-    c.frames
+    let spans: Vec<u64> = c
+        .frames
         .iter()
         .filter(due)
         .filter_map(|f| {
@@ -9772,7 +9811,12 @@ fn key_spans(s: &Sim, from: f64, to: f64) -> Vec<u64> {
             let at = at?;
             Some(at.iter().max()? - at.iter().min()?)
         })
-        .collect()
+        .collect();
+    assert!(
+        !spans.is_empty(),
+        "no keyframe arrived whole from {from} to {to} s"
+    );
+    spans
 }
 
 /// `netem delay 50ms 10ms rate 100Mbit` on `s` (#1218's RTT50J10 row): a 50 ms round trip with
@@ -9786,22 +9830,29 @@ fn rtt50j10(s: &mut Sim) {
 /// host (138 KB) and on the AMD one (103 KB).
 const RTT50J10_KEYS: [f64; 2] = [8.3, 6.2];
 
+/// #1792's rows compare the same seed with and without room, so a few seeds do: each row is about
+/// ten minutes of simulated stream.
+const KEY_ROOM_SEEDS: std::ops::Range<u64> = 0..5;
+
 /// #1792: quinn paces at 1.25 × window / RTT, so at 57 ms a 200 KB window spreads a 138 KB keyframe
 /// over about 30 ms, and the audio due meanwhile waits behind it. With the keyframe's own bytes on
 /// the window the median span is at least 15 % shorter and audio's p99 lateness lower, at the median
-/// seed, with no more freezes.
+/// seed, with no more freezes. Expect less of a lab: the sim resizes its pacer's burst bucket on every
+/// call and runs it each 1 ms tick, where quinn resizes it only as the window or the MTU changes and
+/// sleeps on a 1 ms timer between bursts.
 #[test]
 fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
-    for key_ratio in RTT50J10_KEYS {
-        let rows = over_seeds(|k| {
+    let [nvidia, amd] = RTT50J10_KEYS;
+    for (legacy, key_ratio) in [(true, nvidia), (true, amd), (false, nvidia)] {
+        let rows = over(KEY_ROOM_SEEDS, |k| {
             [false, true].map(|on| {
-                let mut s = seeded(Sim::lab_vulkan(true, key_ratio, on), k);
+                let mut s = seeded(Sim::lab_vulkan(legacy, key_ratio, on), k);
                 rtt50j10(&mut s);
-                s.run(60.0);
+                s.run(40.0);
                 (
-                    median(key_spans(&s, 10.0, 59.0)),
-                    audio_late_at(&s, 10.0, 60.0, 0.99),
-                    freezes_between(&s, 10.0, 60.0),
+                    median(key_spans(&s, 10.0, 39.0)),
+                    audio_late_at(&s, 10.0, 40.0, 0.99),
+                    freezes_between(&s, 10.0, 40.0),
                 )
             })
         });
@@ -9812,7 +9863,10 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
                 rows.iter().map(|r| r[i].2).sum::<usize>(),
             )
         });
-        eprintln!("key ratio {key_ratio}: (span µs, audio p99 ms, freezes) {off:?}, now {on:?}");
+        eprintln!(
+            "legacy {legacy}, key ratio {key_ratio}: (span µs, audio p99 ms, freezes) {off:?}, \
+             with room {on:?}"
+        );
         assert!(on.0 * 100 <= off.0 * 85, "span: {on:?} against {off:?}");
         assert!(on.1 < off.1, "audio: {on:?} against {off:?}");
         assert!(on.2 <= off.2, "freezes: {on:?} against {off:?}");
@@ -9820,11 +9874,20 @@ fn a_large_keyframe_and_the_audio_behind_it_go_sooner_at_a_50_ms_round_trip() {
 }
 
 /// #1792: where the link has no room, the keyframe's costs nothing. Per row, with it against without:
-/// freezes over `SEEDS`, and at the median seed audio's p99 lateness and the most the link queued (on
-/// the links a little over the rate, which take the keyframe faster than they carry it, up to 15 ms
-/// more). The first five also on capacity `v2`.
+/// over the seeds no more freezes or forced keyframes, and at the median seed no later audio at its
+/// p99, no more queued on the link at most (on links a little over the rate, which take the keyframe
+/// faster than they carry it, up to 15 ms more) and the mean setpoint within 1 %. The first seven also
+/// on capacity `v2`. The first two have a buffer the keyframe fits at the old pace and not at the new
+/// one: QUIC's loss of a packet sent with room is what refuses the next.
 #[test]
 fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() {
+    const WHAT: [&str; 5] = [
+        "freezes",
+        "forced keys",
+        "audio p99 ms",
+        "queue ms",
+        "setpoint",
+    ];
     let faster = |kbps: f64, queue: f64| {
         move |s: &mut Sim, _: u64| {
             (s.cap_kbps, s.queue_bytes) = (kbps, queue);
@@ -9832,7 +9895,16 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
         }
     };
     type Shape<'a> = Box<dyn Fn(&mut Sim, u64) + Sync + 'a>;
-    let rows: [(&str, u64, Shape); 10] = [
+    let rows: [(&str, u64, Shape); 12] = [
+        ("20 Mbit/s, 87 kB", 0, Box::new(faster(20_000.0, 87_000.0))),
+        (
+            "policed 20 Mbit/s, 90 kB",
+            0,
+            Box::new(|s, k| {
+                faster(20_000.0, 256_000.0)(s, k);
+                s.bucket_bytes = Some(90_000.0);
+            }),
+        ),
         ("5 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 5000.0))),
         ("2 Mbit/s", 0, Box::new(|s, _| keyed_cap(s, 2000.0))),
         ("shallow 5 Mbit/s", 0, Box::new(|s, _| shallow(s))),
@@ -9868,9 +9940,9 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
         ("20 Mbit/s, 60 kB", 0, Box::new(faster(20_000.0, 60_000.0))),
     ];
     let mut bad = Vec::new();
-    for (legacy, rows) in [(true, &rows[..]), (false, &rows[..5])] {
+    for (legacy, rows) in [(true, &rows[..]), (false, &rows[..7])] {
         for (name, queue_ms, shape) in rows {
-            let runs = over_seeds(|k| {
+            let runs = over(KEY_ROOM_SEEDS, |k| {
                 [false, true].map(|on| {
                     let mut s = seeded(Sim::lab_vulkan(legacy, RTT50J10_KEYS[0], on), k);
                     s.run(10.0);
@@ -9878,26 +9950,36 @@ fn room_for_a_keyframe_costs_a_slow_shallow_reordering_or_shared_link_nothing() 
                     (s.tokens, s.tokens_at) = (15_000.0, s.t);
                     s.run(60.0);
                     let queue = s.waits.iter().filter(|w| w.0 >= 10.0).map(|w| w.1 / 1000);
-                    (
+                    let set = s.setpoints.iter().filter(|w| w.0 >= 10.0);
+                    let set: Vec<u64> = set.map(|w| u64::from(w.1)).collect();
+                    [
                         freezes_between(&s, 10.0, 70.0) as u64,
+                        s.forced_keys.iter().filter(|&&t| t >= 10.0).count() as u64,
                         audio_late_at(&s, 10.0, 70.0, 0.99),
                         queue.max().unwrap(),
-                    )
+                        set.iter().sum::<u64>() / set.len() as u64,
+                    ]
                 })
             });
-            let [off, on] = [0usize, 1].map(|i| {
-                (
-                    runs.iter().map(|r| r[i].0).sum::<u64>(),
-                    median(runs.iter().map(|r| r[i].1).collect()),
-                    median(runs.iter().map(|r| r[i].2).collect()),
-                )
-            });
-            let row = format!(
-                "{name}, legacy {legacy}: (freezes, audio p99 ms, queue ms) {off:?}, now {on:?}"
-            );
-            eprintln!("{row}");
-            if on.0 > off.0 || on.1 > off.1 || on.2 > off.2 + queue_ms {
-                bad.push(row);
+            let of = |on: usize, i: usize| {
+                let seeds = runs.iter().map(|r| r[on][i]);
+                match i {
+                    0 | 1 => seeds.sum::<u64>(),
+                    _ => median(seeds.collect()),
+                }
+            };
+            for (i, what) in WHAT.iter().enumerate() {
+                let (off, on) = (of(0, i), of(1, i));
+                let row = format!("{name}, legacy {legacy}, {what}: {off}, with room {on}");
+                eprintln!("{row}");
+                let worse = match i {
+                    3 => on > off + queue_ms,
+                    4 => on * 100 < off * 99,
+                    _ => on > off,
+                };
+                if worse {
+                    bad.push(row);
+                }
             }
         }
     }
