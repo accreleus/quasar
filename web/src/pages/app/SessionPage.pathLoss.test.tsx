@@ -57,8 +57,8 @@ const session = (over: Record<string, unknown> = {}) => ({
 });
 const advance = (ms = 0) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 
-/** Streaming on the launch connections, with the loader gone. */
-async function streaming() {
+/** Streaming on the launch connections, with the loader gone; or, with no `offer`, waiting. */
+async function streaming(offer = true) {
   const state = { signalingUrl: "wss://cp.test/v1/signal", signalingToken: "tok", appName: "Portal 2", appId: "a1", tier: "1920×1080@60" };
   const view = render(
     <MemoryRouter initialEntries={[{ pathname: "/app/session/s1", state }]}>
@@ -75,12 +75,14 @@ async function streaming() {
   );
   await advance(1_000);
   const ws = Ws.all[0];
-  await connect(ws, advance);
+  if (offer) await connect(ws, advance);
+  else ws.open();
   await advance(3_000);
   return { ws, unmount: view.unmount };
 }
 
 beforeEach(() => {
+  mintSignalingToken.mockReset();
   vi.useFakeTimers({ shouldAdvanceTime: true });
   installSignalingFakes();
   getSession.mockImplementation(async () => ({ session: session() }));
@@ -154,5 +156,48 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     const banner = screen.getByText("Recovering connection").closest(".banner");
     expect(banner?.textContent).toContain("Connection lost. Reconnecting…");
     expect(screen.queryByText(/Your stream is still running/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("still offers Cancel on the recovery's own attempts", async () => {
+    await streaming();
+    await act(async () => Pc.all.at(-2)!.ice("disconnected"));
+    await advance(6_000);
+    expect(screen.getByRole("button", { name: "Cancel" })).not.toBeNull();
+  });
+});
+
+describe("SessionPage — a launch that has had no offer", () => {
+  /** The page before the host's first offer, its socket lost and the host's agent away. */
+  async function launching() {
+    getSession.mockImplementation(async () => ({ session: session({ state: "starting", state_detail: null }) }));
+    const page = await streaming(false);
+    mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
+    await act(async () => page.ws.end(1006));
+    return page;
+  }
+
+  it("keeps attaching past the recovery limit while the session is starting", async () => {
+    await launching();
+    await advance(200_000);
+    expect(screen.queryByText(/Reconnect failed/)).toBeNull();
+    const mints = mintSignalingToken.mock.calls.length;
+    await advance(17_000);
+    expect(mintSignalingToken.mock.calls.length).toBeGreaterThan(mints);
+  });
+
+  it("ends as soon as the session read says it failed", async () => {
+    await launching();
+    await advance(150_000);
+    getSession.mockImplementation(async () => ({
+      session: session({ state: "failed", error_message: "The game image could not be started." }),
+    }));
+    mintSignalingToken.mockRejectedValue(new ApiError(409, "session_not_reconnectable", "session is not reconnectable"));
+    await advance(6_000);
+    expect(screen.getAllByText(/The game image could not be started/).length).toBeGreaterThan(0);
+    await advance(16_000);
+    const mints = mintSignalingToken.mock.calls.length;
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
   });
 });

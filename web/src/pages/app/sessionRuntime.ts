@@ -457,6 +457,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
    *  cancel it instead of leaving a timer armed past teardown. */
   let mintRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let mintRetryWake: (() => void) | null = null;
+  /** The controller's last state, while that is `signaling-lost`. */
+  let signalingLost: RecoveryState | null = null;
   /** Armed by the host's `bye`, until its socket closes. */
   let byeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -701,6 +703,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       finishEpisode(true);
     },
     onHostBye: () => void sessionEnded(),
+    onMediaBack: () => {
+      if (signalingLost) publishRecovery(signalingLost);
+    },
   };
 
   /** C14b: a normal end. The page asks the control plane why (#753). */
@@ -736,9 +741,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
      *  abandoned (C17d): a late mint or rebind result must be discarded, never acted on. */
     const halted = (): boolean => destroyed || reconnectGaveUp || run !== mintRun;
     let elapsedBackoffMs = 0;
-    /** A rebuild's bound is `E` alone (C14). */
+    /** A rebuild's bound is `E` alone (C14); a launch's is the session's own end. */
     const withinBudget = (delay: number) =>
-      episode.replacing || elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS;
+      episode.replacing || episode.launching || elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS;
     if (afterFailure) await mintRetryWait(episode.nextBackoff());
     for (;;) {
       if (halted()) return;
@@ -752,6 +757,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
           return;
         }
         if (halted()) return;
+        episode.mintFailed();
         const delay = episode.nextBackoff();
         if (isTransientMintError(err) && withinBudget(delay)) {
           elapsedBackoffMs += delay;
@@ -763,6 +769,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         return;
       }
       if (halted()) return;
+      episode.minted();
       // apiFetch resolves a bodyless 2xx to undefined; a malformed reconnect
       // response is a failed reconnect, not a TypeError at the user.
       const signaling = res?.signaling;
@@ -773,8 +780,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // L1' — the intent is read HERE, not where the mint was requested, so a
       // rebind whose media path died mid-flight re-seats instead.
       if (currentIntent() === "reseat") {
-        // A launch that never connected is rebuilt too, from here on under the episode.
-        if (!episode.replacing) transport?.chooseRebuild?.();
+        // A launch that had its offer and never connected is rebuilt too, from here on under
+        // the episode. One still waiting for it starts over as a launch.
+        if (!episode.replacing && !episode.launching) transport?.chooseRebuild?.();
         handoff = true; // L4 — latch BEFORE the page re-seats coords
         cfg.callbacks.onReplacementSignaling({
           url: signaling.url,
@@ -837,14 +845,20 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
 
 
-  function handleRecovery(next: RecoveryState): void {
-    // Until the host answers an attach, no picture is live: `signaling-lost` would say one is.
+  /** `signaling-lost` says that the picture is live. It is not during a media recovery, or
+   *  before the host has answered an attach. */
+  function publishRecovery(next: RecoveryState): void {
     set({
       recovery:
-        next.phase === "signaling-lost" && episode.attaching
-          ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…" }
+        next.phase === "signaling-lost" && (episode.attaching || episode.running)
+          ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…", noCancel: true }
           : next,
     });
+  }
+
+  function handleRecovery(next: RecoveryState): void {
+    signalingLost = next.phase === "signaling-lost" ? next : null;
+    publishRecovery(next);
     // L6 — `superseded` must never reach the mint below; the controller has
     // already latched itself stopped, so this notification arrives once.
     if (next.phase === "superseded") {
@@ -867,6 +881,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
     // #128 / L1' — signalling is down but media is not. Re-attach in place.
     if (next.phase === "signaling-lost") {
+      if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
+      signalingStableTimer = null;
       if (mintInFlight) return;
       // A launch or rebuild that has not attached is bounded by its back-off and `E`.
       if (!episode.attaching) {
@@ -901,7 +917,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     // upgrades any in-flight rebind.
     reconnectIntent = "reseat";
     if (mintInFlight) return;
-    startReconnect();
+    startReconnect(episode.launching);
   }
 
   function startReconnect(afterFailure = false): void {

@@ -34,6 +34,8 @@ export interface EpisodeOwner {
   onAttachExpired(): void;
   onTakenOver(): void;
   onHostBye(): void;
+  /** Media ended the episode (C13). */
+  onMediaBack(): void;
 }
 
 export class RecoveryEpisode {
@@ -47,11 +49,15 @@ export class RecoveryEpisode {
   attaching = false;
   /** Nor has the socket in use. */
   socketUnproven = false;
+  /** This page view has had no offer yet. There is no stream to recover, so no episode and no
+   *  `E`: the launch attaches again for as long as the session lives. */
+  launching = false;
 
   /** Mints and attaches that failed since the last one that worked. The next runtime carries
    *  the back-off on. */
   private failures = 0;
   private quickRetries = 0;
+  private mintDown = false;
   private deadlineAt = 0;
   private deadline: ReturnType<typeof setTimeout> | null = null;
   private attachDeadline: ReturnType<typeof setTimeout> | null = null;
@@ -106,15 +112,29 @@ export class RecoveryEpisode {
   /** A launch's or a rebuild's connections exist, and its first socket is next. */
   attachStarted(launch: boolean): void {
     this.attaching = true;
-    if (launch) this.quickRetries = LAUNCH_QUICK_RETRIES;
+    if (!launch || this.launching) return;
+    this.launching = true;
+    this.quickRetries = LAUNCH_QUICK_RETRIES;
   }
 
   /** The host sent a frame on the socket in use, or a quiet re-attach stayed up. */
   attachProven(): void {
     this.attaching = false;
+    this.launching = false;
     this.socketUnproven = false;
     this.failures = 0;
     this.quickRetries = 0;
+  }
+
+  mintFailed(): void {
+    this.mintDown = true;
+  }
+
+  /** The control plane or the host is back: what failed while it was away says nothing about
+   *  the attaches that follow. */
+  minted(): void {
+    if (this.mintDown) this.failures = 0;
+    this.mintDown = false;
   }
 
   /** The wait before the next mint, after one more failure. */
@@ -169,7 +189,9 @@ export class RecoveryEpisode {
   mediaArrived(): void {
     this.droppedTakeovers = [];
     if (this.rebuild) this.rebuild.videoAnswerOn = null; // applied: no refusal is left to come
+    const ended = this.running;
     this.endEpisode();
+    if (ended) this.owner?.onMediaBack();
   }
 
   /** C11, and its exceptions C11b, C14b and C14d. */
@@ -226,6 +248,7 @@ export class RecoveryEpisode {
     this.finished = false;
     this.verdict = null;
     this.attachProven();
+    this.mintDown = false;
   }
 
   /** Each rebuild has its own `R`. The next one is chosen as the last is abandoned, and has

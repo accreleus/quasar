@@ -1174,24 +1174,115 @@ describe("a host or control plane from before the amendment", () => {
     expect(page.seen.failed).not.toHaveBeenCalled();
   });
 
-  it.each([4500, 4404, 4401])("C12b, C14: a launch closed %i before it connected is rebuilt under one E", async (code) => {
+  it.each([4500, 4404, 4401, 1006])("a launch closed %i again and again attaches past E, for as long as the session lives", async (code) => {
+    const page = startPage();
+    const from = performance.now();
+    while (performance.now() - from < 3 * E) {
+      if (page.ws().readyState === 0) {
+        page.ws().open();
+        await tick(10);
+        page.ws().end(code);
+      }
+      await tick(100);
+    }
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
+    expect(page.mint.mock.calls.length).toBeLessThanOrEqual(3 + 5 + (3 * E) / 16_000);
+    expect(Pc.all.slice(0, -1).every((pc) => pc.closed)).toBe(true);
+    for (let t = 0; t <= 16_000 && page.ws().readyState !== 0; t += 100) await tick(100);
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    page.refuseMint("session_not_reconnectable");
+    video.ice("failed");
+    await tick();
+    expect(page.runtime().getSnapshot().recovery?.message).toBe("The session has ended.");
+  });
+
+  it("a slow launch whose socket drops once at 10 s takes its first offer at 180 s", async () => {
     const page = startPage();
     page.ws().open();
-    page.ws().end(code);
-    await tick(code === 4500 ? 250 : 0);
+    await tick(10_000);
+    page.ws().end(1006);
+    await tick(250);
+    page.ws().open();
+    await tick(169_750);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
     expect(page.seen.reseats).toBe(1);
-    expect(page.episode.running).toBe(true);
-    for (let t = 0; t < E - 1; t += 1_000) {
-      if (page.ws().readyState === 0) page.ws().open();
-      else if (t % 5_000 === 0) page.ws().end(4500);
-      await tick(Math.min(1_000, E - 1 - t));
+  });
+
+  it("and so does one whose control plane is away for 170 s, however long the mints fail", async () => {
+    const page = startPage();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    page.ws().open();
+    await tick(10_000);
+    page.ws().end(1006);
+    await tick(170_000);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    page.mint.mockImplementation(async () => ({ signaling: { url: "wss://cp.test/v1/signal", token: "back" } }));
+    for (let t = 0; t <= 16_000 && page.ws().readyState !== 0; t += 100) await tick(100);
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it("a re-attach of a launch whose handshake hangs is given up after 10 s", async () => {
+    const page = startPage();
+    page.ws().end(1006);
+    await tick(250);
+    const hung = page.ws();
+    await tick(10_250);
+    expect(hung.readyState).toBe(Ws.CLOSED);
+    expect(page.ws()).not.toBe(hung);
+  });
+
+  it("a launch ends at once when its mint says the session is over", async () => {
+    const page = startPage();
+    page.ws().open();
+    page.refuseMint("session_not_reconnectable");
+    await tick(150_000);
+    page.ws().end(4404);
+    await tick(250);
+    expect(page.runtime().getSnapshot().recovery?.message).toBe("The session has ended.");
+    expect(page.seen.poll).toHaveBeenCalled();
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+  });
+
+  it("a frame other than an offer does not reset a launch's back-off", async () => {
+    const page = startPage();
+    for (let t = 0; t < 30_000; t += 100) {
+      if (page.ws().readyState === 0) {
+        page.ws().open();
+        page.ws().get({ type: "error", message: "not started" });
+        await tick(10);
+        page.ws().end(4500);
+      }
+      await tick(100);
     }
+    expect(page.mint.mock.calls.length).toBeLessThanOrEqual(8);
+  });
+
+  it("C12b, C14: a launch lost after its first offer is rebuilt under one E", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    page.mint.mockResolvedValueOnce({ signaling: { url: "wss://cp.test/v1/signal", token: "t" } });
+    page.ws().end(1006);
+    await tick();
+    expect(page.episode.running).toBe(true);
+    page.ws().end(1006);
+    await tick(E - 1);
     expect(page.seen.failed).not.toHaveBeenCalled();
     await tick(1);
     expect(page.seen.failed).toHaveBeenCalledTimes(1);
-    const mints = page.mint.mock.calls.length;
-    await tick(E);
-    expect(page.mint).toHaveBeenCalledTimes(mints);
   });
 
   it("a launch whose control plane is away has chosen no rebuild before it has a token", async () => {
@@ -1645,6 +1736,22 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
     }
   });
 
+  it("nor when path and socket are both lost before a rebuild, until media is back", async () => {
+    const { page, ws, video } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    video.lose();
+    await tick();
+    ws.end(1006);
+    await tick();
+    const recovery = () => page.runtime().getSnapshot().recovery;
+    expect(recovery()).toMatchObject({ phase: "reconnecting", noCancel: true });
+    video.up();
+    video.stream();
+    await tick(2_000);
+    expect(page.episode.running).toBe(false);
+    expect(recovery()?.phase).toBe("signaling-lost"); // the picture is live again
+  });
+
   it("nor while a launch does", async () => {
     const page = startPage();
     await refuse(page.ws(), 4409);
@@ -1694,6 +1801,45 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
     expect(page.mint).toHaveBeenCalledTimes(12);
     expect(performance.now() - from).toBeGreaterThan(100_000);
   });
+
+  it("a re-attach dropped every 55 s reaches the longest back-off", async () => {
+    const { page, ws } = await live();
+    ws.end(1006);
+    const waits: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const from = performance.now();
+      while (page.ws().readyState !== 0) await tick(10);
+      waits.push(Math.round((performance.now() - from) / 1_000));
+      page.ws().open();
+      await tick(55_000);
+      page.ws().end(1006);
+      await tick();
+    }
+    expect(waits).toEqual([0, 1, 2, 4, 8, 16]);
+  });
+
+  it.each(["the mints fail", "the mints fail, then a quiet re-attach"])(
+    "an outage that is over does not slow the next attach (%s)",
+    async (how) => {
+      const { page, ws, video } = await live();
+      page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+      ws.end(1006);
+      if (!how.includes("quiet")) video.lose();
+      await tick(40_000);
+      page.mint.mockImplementation(async () => ({ signaling: { url: "wss://cp.test/v1/signal", token: "back" } }));
+      while (page.ws().readyState !== 0) await tick(10);
+      if (how.includes("quiet")) {
+        page.ws().open();
+        await tick(5_000);
+        video.ice("failed");
+        await tick();
+      }
+      const mints = page.mint.mock.calls.length;
+      await refuse(page.ws(), 4500);
+      await tick(1_000);
+      expect(page.mint).toHaveBeenCalledTimes(mints + 1);
+    },
+  );
 
   it.each([0, 3])("#128: twelve sockets that each worked and dropped are the last (after %i refused attaches)", async (refused) => {
     const { page, ws } = await live();

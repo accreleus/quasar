@@ -36,6 +36,8 @@ export interface RecoveryState {
   message: string;
   /** Set on `phase: "failed"` for a non-rebuildable client-side failure. */
   failureKind?: RecoveryFailureKind;
+  /** There is no attempt a user could stop: the notice offers no Cancel. */
+  noCancel?: true;
 }
 
 export interface RecoveryControllerOptions {

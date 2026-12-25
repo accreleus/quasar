@@ -337,7 +337,7 @@ export class QuasarSession {
     };
 
     this.attachSocket(signalingUrl, token, requestOfferOnOpen);
-    if (this.rebuild) {
+    if (this.rebuild || requestOfferOnOpen) {
       // A black-holed connect fires neither `open` nor `close` for minutes.
       this.handshakeTimer = setTimeout(() => {
         this.retireSocket();
@@ -662,7 +662,7 @@ export class QuasarSession {
         this.episode.retiredSocketFrame(ws, msg);
         return;
       }
-      this.episode.attachProven();
+      if (msg.type === "offer" || !this.episode.launching) this.episode.attachProven();
       // After a failed recovery a takeover and the session's end are still news; nothing else is.
       if (this.over && msg.type !== "bye" && msg.code !== "taken_over") return;
 
