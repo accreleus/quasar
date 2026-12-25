@@ -3599,7 +3599,7 @@ fn rebuild_encode(
     to: &super::StreamParams,
     webtransport: Option<&WtAdopt>,
     old_pipe: &gst::Pipeline,
-    old_transports: &SessionTransports,
+    old_transports: &mut SessionTransports,
     sink: &str,
     defer: bool,
     stop: &AtomicBool,
@@ -3638,7 +3638,9 @@ fn rebuild_encode(
     if super::nvenc_defer::others_encoding(defer) {
         return Err(drain());
     }
-    pipeline::Transport::release(old_transports);
+    // Its last reading first, as a restream does (#1803).
+    old_transports.retire_video();
+    pipeline::Transport::release(&*old_transports);
     if !super::nvenc_defer::destroy_if_alone(old_pipe, defer) {
         return Err(drain());
     }
@@ -4343,7 +4345,7 @@ pub fn run_blocking(
                             to,
                             req.webtransport.as_ref(),
                             &encode_pipe,
-                            &transports,
+                            &mut transports,
                             &sink,
                             defer_encode_teardown,
                             &stop,
