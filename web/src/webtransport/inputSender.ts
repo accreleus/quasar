@@ -16,7 +16,7 @@ export interface InputWire {
   controlDesiredSize?(): number | null;
 }
 
-/** After this long without another datagram, a pad's or the pointer's latest state is sent again reliably. */
+/** After this long without another datagram, or without another `gp` after a reliable one that replaced a datagram, the latest state is sent again reliably. */
 export const SETTLE_MS = 100;
 
 const encoder = new TextEncoder();
@@ -25,7 +25,7 @@ const full = (size: number | null | undefined) => size != null && size <= 0;
 export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): InputSender & { dispose(): void } {
   /** The last button values sent per pad; every one is a value, triggers are analog. */
   const pads = new Map<number, number[]>();
-  /** The latest state of what was last sent as a datagram, until it has been repeated reliably. */
+  /** The latest state of what was last sent as a datagram, or of a reliable `gp` that replaced one, until it has been repeated reliably. */
   const settling = new Map<string, { msg: InputMsg; timer: ReturnType<typeof setTimeout> }>();
   let pendingMotion: InputMsg | undefined;
   let scheduledReady: Promise<void> | undefined;
@@ -134,7 +134,12 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
       const abs = drop("ma");
       if (abs) wire.reliable(abs);
     } else if (msg.t === "ma") drop("ma");
-    else if (msg.t === "gp") drop(padKey(msg)); // this reliable state is the newest
+    else if (msg.t === "gp") {
+      // A reliable gp that replaces a settling datagram: a datagram sent before it can still
+      // arrive after it, and the host keeps a datagram's axes, so repeat the reliable state
+      // after the settle window to correct a late datagram.
+      if (drop(padKey(msg))) settleLater(padKey(msg), JSON.parse(JSON.stringify(msg)) as InputMsg);
+    }
     wire.reliable(msg);
   }
 

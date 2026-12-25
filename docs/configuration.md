@@ -124,6 +124,27 @@ then arrive as files.
 | `QUASAR_PLATFORM_WEBHOOK_HOSTS` | unset | Optional comma-separated host allowlist **narrowing** where a release notification may be POSTed (#123). Unset means "whatever host the admin configured", which is already contained: delivery is **https only**, refuses a URL carrying credentials, **follows no redirect**, **refuses at dial any host resolving to a non-public address** (loopback, private, link-local, multicast, unspecified, carrier-grade NAT `100.64.0.0/10` such as a Tailscale `100.x`, NAT64 to such a range, documentation and reserved ranges; delivery to a `100.x` or tailnet receiver worked before #1107 and is now refused), and bounds the response body — the same `internal/outbound` containment `QUASAR_IMAGE_REGISTRY_HOSTS` uses. Set it when the destination should be pinned independently of whoever holds an admin token; a URL whose host is not on the list is refused by name, and the refusal names this variable. `PATCH /v1/admin/settings` refuses such a host when the URL is saved too (`400 validation_failed`). **It cannot re-open the private-address guard:** a LAN, tailnet or loopback receiver is unreachable by design, so a script on the same box needs a public https endpoint (a tunnel, a reverse proxy) in front of it. **The control plane connects directly: `HTTPS_PROXY` / `HTTP_PROXY` are ignored (#1107)** for release-notification delivery, so a control plane that reaches the internet only through a proxy cannot use it. |
 | `QUASAR_TELEMETRY_RETAIN_INTERVAL` | unset; job default `5m` | How often the `telemetry.retain` job applies the two rules above. A standard job `EnvOverride`: a Go duration that is **authoritative over the admin Jobs page** while it is set (and shown as env-locked there), `0` is the kill switch that stops the job being scheduled at all, and a malformed value falls back to the job row rather than failing startup. One pass deletes in bounded batches, logs one `INFO` line with the counts, and `WARN`s if it took over 30s or could not drain its backlog. **This job is the only thing that deletes session telemetry** — no ingest path prunes, and reaching a terminal state prunes nothing, so with it disabled telemetry grows without bound. |
 
+### Relay URLs in `QUASAR_ICE_SERVERS`
+
+Write a relay as `turn:<host>:<port>?transport=udp`. Without the `transport` parameter a browser
+uses UDP only, while a GStreamer-based client (the desktop native client) also tries TCP to the
+relay.
+
+`turns:` is protected by TLS between a browser and the relay. A GStreamer-based client reaches the
+same URL over TCP without TLS, the same as `turn:...?transport=tcp`, so list a `turns:` or TCP
+relay only for networks that block UDP. Name a `turns:` relay by host name, not by IP address, and
+give it no `transport` parameter.
+
+Video, audio and input are encrypted between the client and the host whichever relay is used, and
+a relay cannot read them. What a leg without TLS leaves readable is the TURN exchange (the
+username, the realm, the values that prove knowledge of the credential, and the addresses of the
+client and the host) and what the path of a direct session already shows (handshakes, packet
+headers, sizes and timing).
+
+The `username` and `credential` you set are one static pair per entry, sent to every user who
+launches a session and valid until you change them. Give the relay an account used for nothing
+else, make the credential long and random, and change the pair when a user leaves.
+
 ### Console disconnect grace (`QUASAR_CONSOLE_DISCONNECT_GRACE`)
 
 | Variable | Default | Meaning |
