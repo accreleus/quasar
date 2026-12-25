@@ -163,6 +163,28 @@ describe("SessionPage — a session that ended after the reveal without a reason
   });
 });
 
+describe("SessionPage — a rebuild whose new track never shows a frame (#1861)", () => {
+  it("holds the old picture, and the recovery limit still ends in a verdict over it", async () => {
+    const { ws } = await streaming();
+    const video = document.querySelector<HTMLVideoElement>("video.session-video")!;
+    const held = document.querySelector<HTMLCanvasElement>("canvas.session-held-picture")!;
+    expect(held.hidden).toBe(true);
+    video.play = async () => {};
+    Object.defineProperties(video, { readyState: { value: 4 }, videoWidth: { value: 1920 }, videoHeight: { value: 1080 } });
+    held.getContext = (() => ({ drawImage() {} })) as never;
+
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(100);
+    const [replacement] = await connect(Ws.all.at(-1)!, advance);
+    await act(async () => replacement.ontrack!({ track: { kind: "video" }, streams: [{}] }));
+    expect(held.hidden).toBe(false);
+
+    await advance(125_000);
+    expect(held.hidden).toBe(false);
+    expect(screen.getAllByText("Back to library").length).toBeGreaterThan(0);
+  });
+});
+
 describe("SessionPage — while a rebuild fails to attach", () => {
   it("does not say that the stream is running", async () => {
     const { ws } = await streaming();

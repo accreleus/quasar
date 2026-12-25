@@ -817,7 +817,7 @@ describe("nextDisplayEpochMs", () => {
 });
 
 describe("createWebTransportRuntime", () => {
-  function setup(opts: { draws?: boolean; noWebGpu?: boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
+  function setup(opts: { draws?: boolean; noWebGpu?: boolean; heldEl?: HTMLCanvasElement; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
     const agent = new FakeAgent();
     agent.replies = [[helloAck(0, avcC())]];
     const decoders: FakeDecoder[] = [];
@@ -838,6 +838,7 @@ describe("createWebTransportRuntime", () => {
       authToken: "auth",
       coords: COORDS,
       canvas,
+      heldEl: opts.heldEl,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -1400,6 +1401,36 @@ describe("createWebTransportRuntime", () => {
     rt.start();
     await vi.waitFor(() => expect(callbacks.onFallback).toHaveBeenCalledWith("decoder_unsupported", expect.any(String)));
     expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "a fallback after a picture holds it, before the GPU device goes", draws: true, end: "fatal", held: true },
+    { name: "a fallback before any picture holds nothing", draws: false, end: "fatal", held: false },
+    { name: "the session's own end holds nothing", draws: true, end: "ended", held: false },
+  ])("$name (#1861)", async ({ draws, end, held }) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const heldEl = document.createElement("canvas");
+    heldEl.hidden = true;
+    const drawImage = vi.fn();
+    heldEl.getContext = (() => ({ drawImage })) as never;
+    const { agent, callbacks, canvas, presented, presenter, presenterFatal, rt } = setup({ draws, heldEl });
+    rt.start();
+    await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+    agent.last.datagrams(packetize({ configId: 0, frameSeq: 0, keyframe: true, data: bytes(10, 0) }));
+    await vi.waitFor(() => expect(presented).toHaveLength(1));
+    await vi.waitFor(() => expect(rt.getSnapshot().firstFrame).toBe(draws));
+    if (end === "fatal") presenterFatal()("the GPU device was lost");
+    else agent.last.closeWith(4404);
+    await vi.waitFor(() =>
+      expect(end === "fatal" ? callbacks.onFallback : callbacks.onTransportFailed).toHaveBeenCalledTimes(1),
+    );
+    expect(heldEl.hidden).toBe(!held);
+    expect(drawImage).toHaveBeenCalledTimes(held ? 1 : 0);
+    if (held) {
+      expect(drawImage).toHaveBeenCalledWith(canvas, 0, 0);
+      expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(presenter.destroy).mock.invocationCallOrder[0]);
+    }
+    rt.destroy();
   });
 
   it("reports a presenter failure, and counts no frame it did not draw", async () => {

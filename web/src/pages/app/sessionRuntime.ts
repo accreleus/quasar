@@ -37,6 +37,7 @@
 
 import { mintSignalingToken } from "../../api/library";
 import { ApiError } from "../../api/client";
+import { dropHeldPicture, holdPicture } from "./heldPicture";
 import type { ICEServer } from "../../api/types";
 import { setupCapture, type GamepadIdentity } from "../../input/capture";
 import type { VirtualPadState } from "../../input/virtualPad";
@@ -346,6 +347,8 @@ export interface SessionRuntimeConfig {
   signaling: { url: string; token: string; replacement: boolean; iceServers?: ICEServer[] };
   /** The page renders the <video>; the runtime is handed the node. */
   videoEl: HTMLVideoElement;
+  /** Shows the last picture over `videoEl` while a new track has no frame yet. */
+  heldEl?: HTMLCanvasElement | null;
   playout0Ms?: number;
   /** `?playout=` — when present the adaptive controller stays off, because the
    *  measurement instrument is absolute. */
@@ -970,6 +973,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // arrives; its frames are not this generation's.
       const inherited = cfg.videoEl.srcObject;
       const onFirstFrame = () => {
+        // Any frame will do, the retired connection's too: the element has a picture again.
+        dropHeldPicture(cfg.heldEl);
         if (inherited && cfg.videoEl.srcObject === inherited) {
           rvfcHandle = video.requestVideoFrameCallback?.(onFirstFrame) ?? null;
           return;
@@ -1011,6 +1016,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         episode,
 
         onTrack: (stream) => {
+          holdPicture(cfg.heldEl, cfg.videoEl);
           cfg.videoEl.srcObject = stream;
           // No Cast/AirPlay probing on a WebRTC-fed element.
           cfg.videoEl.disableRemotePlayback = true;
@@ -1118,6 +1124,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       audioCleanup = null;
       firstFrameCleanup?.();
       firstFrameCleanup = null;
+      // After a handoff the next runtime's first frame drops it.
+      if (!handoff) dropHeldPicture(cfg.heldEl);
       // L4 — a replacement rebuilds the browser transports while deliberately
       // leaving the host session and its app alive; an ordinary unmount says bye.
       transport?.close(!handoff);

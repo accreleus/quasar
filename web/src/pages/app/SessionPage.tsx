@@ -229,6 +229,8 @@ function SessionPageBody() {
   const videoRef = useRef<HTMLVideoElement>(null);
   // WebTransport draws here; the <video> stays mounted and empty.
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // The runtimes show and hide it (heldPicture.ts).
+  const heldRef = useRef<HTMLCanvasElement>(null);
   // Set when WebTransport gave up and the session carries on over WebRTC.
   // A reload of a session that already fell back goes straight to WebRTC.
   const [remembered] = useState(() => rememberedFallback(sessionId));
@@ -833,6 +835,7 @@ function SessionPageBody() {
           authToken: token ?? "",
           coords: webtransport,
           canvas: canvasRef.current,
+          heldEl: heldRef.current,
           pyrowave: launchState?.pyrowave === true || resumedPyrowave,
           tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           counters: postedCountersRef.current,
@@ -851,6 +854,7 @@ function SessionPageBody() {
       authToken: token ?? "",
       signaling: signalCoords,
       videoEl: videoRef.current,
+      heldEl: heldRef.current,
       playout0Ms: launchState?.playout0Ms,
       // `?playout=` pins the buffer and keeps the adaptive controller off.
       playoutOverrideMs: launchState?.playoutOverride ?? playoutOverride(),
@@ -1520,6 +1524,7 @@ function SessionPageBody() {
             data-compositor-h={compositorSize?.h}
           />
         )}
+        <canvas ref={heldRef} className="session-held-picture" data-scaling-mode={scalingMode} aria-hidden="true" hidden />
       </div>
 
       {/* The launch/status line stays bottom-anchored and click-through. */}

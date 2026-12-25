@@ -103,13 +103,26 @@ textarea:focus-visible,
 .session-video[hidden] {
   display: none;
 }
-.session-video[data-scaling-mode="cover"] {
+/* The last picture, over the stream surface while a new connection has no frame yet. No class of
+   the surface's own: input and the test harness find the surface by `.session-video`. */
+.session-held-picture {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+.session-video[data-scaling-mode="cover"],
+.session-held-picture[data-scaling-mode="cover"] {
   object-fit: cover;
 }
-.session-video[data-scaling-mode="stretch"] {
+.session-video[data-scaling-mode="stretch"],
+.session-held-picture[data-scaling-mode="stretch"] {
   object-fit: fill;
 }
-.session-video[data-scaling-mode="integer"] {
+.session-video[data-scaling-mode="integer"],
+.session-held-picture[data-scaling-mode="integer"] {
   object-fit: contain;
   image-rendering: pixelated;
 }
