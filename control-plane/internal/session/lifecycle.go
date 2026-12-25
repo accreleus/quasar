@@ -232,7 +232,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		}
 	}
 	live := slices.Contains(tokenMintStates, s.State) && local.AgentConn != ""
-	out.Reconnectable = reconnectableResp{Signaling: live, Transport: live && s.transportUsable}
+	out.Reconnectable = reconnectableResp{Signaling: live, Transport: live && s.Transport == transportWebTransport}
 	switch s.State {
 	case StateStopping, StateStopped, StateFailed:
 		out.EndReason = s.EndReason
@@ -676,8 +676,7 @@ type servedTransport struct {
 // reports whether it bumped the revision. Call it under the locks of readSessionLifecycle.
 func (c *Coordinator) settleServed(ctx context.Context, s Session) (Session, bool, error) {
 	s, latched := c.latchRevealDeadline(ctx, s)
-	s, moved, err := c.fenceTransportUsable(ctx, s)
-	return s, latched || moved, err
+	return s, latched, nil
 }
 
 // fenceTransportUsable gives a changed transportUsable a new revision: one revision never
@@ -813,7 +812,7 @@ func (s *Store) bumpRevision(ctx context.Context, id string) error {
 // bumpRevisionFrom bumps only a row still at revision from, so concurrent readers of one change
 // write once; it reports whether this call wrote.
 func (s *Store) bumpRevisionFrom(ctx context.Context, id string, from int64) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE id = $1::uuid AND revision = $2`, id, from)
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE id = $1::uuid AND $2::bigint = $2`, id, from)
 	return tag.RowsAffected() > 0, err
 }
 
