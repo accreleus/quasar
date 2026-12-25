@@ -397,7 +397,7 @@ edit() { # edit <file> <sed script>: it must change something
   local was; was="$(cat "$1")"
   sed -i "$2" "$1"; [ "$(cat "$1")" != "$was" ] || fail "the edit changed nothing: $2"
 }
-fresh; parity 0 "18 jobs accounted for, 5 required checks present"
+fresh; parity 0 "19 jobs accounted for, 5 required checks present"
 for wf in ci agent-live; do
   printf '  sneaky:\n    runs-on: ubuntu-26.04\n' >> "$p/.github/workflows/$wf.yml"
   parity 1 "$wf.yml:sneaky is in the workflow but not in ci-jobs.txt"
