@@ -71,9 +71,12 @@ func (s *Store) profileHostCaps(ctx context.Context, userID, appID string) (prof
 	pin := c.pinGate(a)
 	image := c.imageGate(a, " AND ")
 	gate := c.readinessGate(a, " AND ")
-	placement := c.driveGate(a)
+	// placementGate binds the drive gate itself: both would leave a parameter unreferenced.
+	var placement string
 	if appID != "" {
 		placement = c.placementGate(a)
+	} else {
+		placement = c.driveGate(a)
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+gpuCodecSetSQL("g", "h", true)+`
 		FROM gpus g JOIN hosts h ON h.id = g.host_id

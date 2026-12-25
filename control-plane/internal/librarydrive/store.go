@@ -239,9 +239,9 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 			return conflict("overlaps_root", "host_path overlaps another library drive root on this host, which may be a retired one")
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT runtime_spec->'mounts' FROM apps
-			WHERE jsonb_typeof(runtime_spec->'mounts') = 'array' AND runtime_spec->'mounts' <> '[]'::jsonb
-		UNION ALL SELECT mounts FROM runtime_presets WHERE mounts <> '[]'::jsonb`)
+	// Whole specs, read through SpecMounts: a `Mounts` key is a mount to a Go reader.
+	rows, err := tx.Query(ctx, `SELECT runtime_spec FROM apps WHERE runtime_spec <> '{}'::jsonb
+		UNION ALL SELECT jsonb_build_object('mounts', mounts) FROM runtime_presets WHERE mounts <> '[]'::jsonb`)
 	if err != nil {
 		return fmt.Errorf("read declared mounts: %w", err)
 	}
@@ -250,7 +250,7 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 		return fmt.Errorf("read declared mounts: %w", err)
 	}
 	for _, raw := range declared {
-		for _, src := range MountSources(decodeMounts(raw)) {
+		for _, src := range MountSources(SpecMounts(raw)) {
 			if Overlaps(root, src) {
 				return conflict("overlaps_mount", "host_path overlaps the source of a mount declared on an app or a runtime preset")
 			}

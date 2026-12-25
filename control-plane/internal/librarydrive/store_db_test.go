@@ -395,6 +395,8 @@ func TestCreateRefusalsCarryTheirReason(t *testing.T) {
 		t.Fatalf("retire: %d", status)
 	}
 	h.exec(`INSERT INTO runtime_presets (name, image, mounts) VALUES ('p', 'img:1', '["/srv/shared/data:/data"]')`)
+	// Go's decoder reads this key as mounts; red when checkRoot reads runtime_spec->'mounts' only.
+	h.exec(`INSERT INTO apps (name, runtime_spec) VALUES ('caps', '{"image":"img:1","Mounts":["/srv/caps:/caps"]}')`)
 	h.exec(`INSERT INTO user_homes (user_id, app_id, host_id, provider, ref) VALUES ($1::uuid, $2::uuid, $3::uuid, 'local', '/srv/homes/u1/steam')`,
 		h.userID, h.steam, h.host)
 
@@ -411,6 +413,7 @@ func TestCreateRefusalsCarryTheirReason(t *testing.T) {
 		{"H at a retired root", "B", "/mnt/old", "/mnt/b", "overlaps_root"},
 		{"H under an app's mount source", "B", "/srv/roms/sub", "/mnt/b", "overlaps_mount"},
 		{"H containing a preset's mount source", "B", "/srv/shared", "/mnt/b", "overlaps_mount"},
+		{"H under a source under a Mounts key", "B", "/srv/caps/sub", "/mnt/b", "overlaps_mount"},
 		{"H containing a managed home", "B", "/srv/homes", "/mnt/b", "overlaps_home"},
 		// The order: the first that applies is the one reported.
 		{"name before root", "Games", "/mnt/games", "/mnt/b", "name_taken"},

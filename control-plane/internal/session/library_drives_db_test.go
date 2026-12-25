@@ -500,6 +500,19 @@ func TestAFolderIsBoundAtFirstRunningAndDetachedWhenItNeverRan(t *testing.T) {
 		}
 	})
 
+	// Red when reapSessions stops calling detachUnboundFolders.
+	t.Run("its host is reaped", func(t *testing.T) {
+		f, drive := newDriveFixture(t)
+		f.mustLaunch(t, f.steam)
+		f.disp.waitFor(t, "start")
+		if _, err := f.store.ReapHost(ctx, f.hostID, "host agent connection lost"); err != nil {
+			t.Fatalf("reap: %v", err)
+		}
+		if folders := f.foldersOf(t, drive); len(folders) != 1 || folders[0].Bound || !folders[0].Detached {
+			t.Fatalf("folder records after the reap = %+v, want the one record detached", folders)
+		}
+	})
+
 	t.Run("ran", func(t *testing.T) {
 		f, drive := newDriveFixture(t)
 		res := f.mustLaunch(t, f.steam)
@@ -707,57 +720,112 @@ func TestASwapKeepsTheDriveSetOrIsRefused(t *testing.T) {
 }
 
 // An unknown mount record (NULL, which overlaps every root) stays unknown when a runtime is
-// adopted or a source is added. Red when adoptRuntime or appendMountSources concatenates
-// without mountSourcesPlus: in Postgres NULL || array is the array, so the row reads as known
+// adopted or a source is added. Red when adoptRuntime, the dispatch bind or the placement
+// guard concatenates without mountSourcesPlus: in Postgres NULL || array is the array, so the row reads as known
 // and a root can be declared over a mount its runtime still holds.
 func TestAnUnknownMountRecordStaysUnknown(t *testing.T) {
 	ctx := context.Background()
-	unknown := func(t *testing.T, f *warmFixture, id string) bool {
+	unknown := func(t *testing.T, pool *pgxpool.Pool, id string) bool {
 		t.Helper()
 		var null bool
-		must(t, f.pool.QueryRow(ctx, `SELECT mount_sources IS NULL FROM sessions WHERE id = $1::uuid`, id).Scan(&null))
+		must(t, pool.QueryRow(ctx, `SELECT mount_sources IS NULL FROM sessions WHERE id = $1::uuid`, id).Scan(&null))
 		return null
 	}
-	forget := func(t *testing.T, f *warmFixture, id string) {
+	forget := func(t *testing.T, pool *pgxpool.Pool, id string) {
 		t.Helper()
-		must(t, exec(t, f.pool, `UPDATE sessions SET mount_sources = NULL WHERE id = $1::uuid`, id))
+		must(t, exec(t, pool, `UPDATE sessions SET mount_sources = NULL WHERE id = $1::uuid`, id))
 	}
 
 	t.Run("a claim of a parked runtime", func(t *testing.T) {
 		f, _ := newDriveFixture(t)
 		tile := seedTile(t, f.pool, f.steam, "Hades", "1145360")
 		k := f.park(t)
-		forget(t, f, k)
+		forget(t, f.pool, k)
 		res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: tile, DeviceID: f.deviceID, Mic: true})
 		if err != nil {
 			t.Fatalf("claim: %v", err)
 		}
-		if !unknown(t, f, res.Session.ID) {
+		if !unknown(t, f.pool, res.Session.ID) {
 			t.Error("the claiming row's mount record reads as known; the parked runtime's was unknown")
 		}
 	})
 	t.Run("a park at game exit", func(t *testing.T) {
 		f, _ := newDriveFixture(t)
 		play := f.runningTile(t)
-		forget(t, f, play)
+		forget(t, f.pool, play)
 		f.coord.AgentState(ctx, f.hostID, heldStop(play))
 		k := f.parkedID(t)
 		if k == "" {
 			t.Fatal("no parked session")
 		}
-		if !unknown(t, f, k) {
+		if !unknown(t, f.pool, k) {
 			t.Error("the parked row's mount record reads as known; the ended play's was unknown")
 		}
 	})
-	t.Run("a later source", func(t *testing.T) {
-		f, _ := newDriveFixture(t)
-		sess := f.startedLaunch(t, f.steam)
-		forget(t, f, sess)
-		must(t, appendMountSources(ctx, f.pool, sess, []string{"/srv/extra"}))
-		if !unknown(t, f, sess) {
-			t.Error("appending a source made an unknown mount record known")
+	t.Run("a dispatch bind", func(t *testing.T) {
+		pool := testDB(t)
+		s := seed(t, pool, 2)
+		appID := seedManagedApp(t, pool, `{}`)
+		seedHome(t, pool, s.userID, appID, s.hostID)
+		store := NewStore(pool)
+		p := managedLaunchParams(s, appID)
+		p.PinHostID = s.hostID
+		sess, err := store.ScheduleAndCreate(ctx, p)
+		must(t, err)
+		var ref string
+		must(t, pool.QueryRow(ctx, `SELECT ref FROM user_homes WHERE user_id=$1::uuid AND app_id=$2::uuid`, s.userID, appID).Scan(&ref))
+		forget(t, pool, sess.ID)
+		must(t, store.BindManagedHomeDispatch(ctx, sess.ID, []byte(`{"mounts":["`+extraMount+`","`+ref+`:/home/quasar:rw"]}`)))
+		if !unknown(t, pool, sess.ID) {
+			t.Error("the dispatch bind made an unknown mount record known")
 		}
 	})
+	t.Run("a swap guard", func(t *testing.T) {
+		pool := testDB(t)
+		s := seed(t, pool, 4)
+		store := NewStore(pool)
+		sess := runningSession(t, store, s)
+		target := insertApp(t, pool, "target", 512, 1)
+		must(t, exec(t, pool, `UPDATE apps SET runtime_spec = $2::jsonb WHERE id = $1::uuid`, target, `{"image":"target:1","mounts":["`+extraMount+`"]}`))
+		app, err := store.GetLaunchApp(ctx, target)
+		must(t, err)
+		forget(t, pool, sess.ID)
+		must(t, store.GuardPlacementForSwap(ctx, sess.ID, app, s.hostID))
+		if !unknown(t, pool, sess.ID) {
+			t.Error("the swap guard made an unknown mount record known")
+		}
+	})
+}
+
+// Red when profileHostCaps binds the drive gate beside placementGate, which has it: the first
+// parameter is then unreferenced (42P18) and every profile menu loses its host codecs.
+func TestHostCapsWithADriveBlockedHost(t *testing.T) {
+	f := newWarmFixture(t, 8) // the connection does not support drives
+	seedDrive(t, f)
+	for _, appID := range []string{f.steam, ""} {
+		if _, err := f.store.profileHostCaps(context.Background(), f.userID, appID); err != nil {
+			t.Errorf("host caps for app %q with a drive-blocked host: %v", appID, err)
+		}
+	}
+}
+
+// Red when a session with no drive is told about drives after a failed roots read, or when a
+// session that carries one loses the drive text.
+func TestDriveWithheldText(t *testing.T) {
+	carries := []agentws.LibraryDriveBind{{ID: "d"}}
+	for _, tc := range []struct {
+		set      []agentws.LibraryDriveBind
+		rootsErr error
+		want     string
+	}{
+		{nil, errors.New("read failed"), hostStateUnreadText},
+		{nil, nil, driveUnsupportedText},
+		{carries, errors.New("read failed"), driveUnsupportedText},
+	} {
+		if got := driveWithheldText(tc.set, tc.rootsErr); got != tc.want {
+			t.Errorf("driveWithheldText(%d drives, %v) = %q, want %q", len(tc.set), tc.rootsErr, got, tc.want)
+		}
+	}
 }
 
 // sessionWrites is a session row's update count (sessions.revision) and its mount record.
