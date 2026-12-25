@@ -615,7 +615,6 @@ fn write_encoder_bitrate_with(
         // keeps 2 s of the old one, which is 20 s after a 10x step down.
         EncoderChoice::Va => {
             set_u32("bitrate", kbps); // kbit/s
-            set_u32("cpb-size", cpb); // kbits
         }
         EncoderChoice::Nvenc => {
             // nvcudah264enc wants property_from_str, matching make_nvenc_encoder.
