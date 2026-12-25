@@ -507,7 +507,7 @@ func TestAMappedGameFailsWhenEveryCompatReadFails(t *testing.T) {
 	must(t, exec(t, f.pool, `INSERT INTO compat_tool_mappings (provider, external_id, tool_id)
 		SELECT 'steam', $1, id FROM compat_tools WHERE steam_name = $2`, compatGameID, tool))
 	p := compatLaunch(f.seedIDs, compatGameID)
-	p.AppID = seedTile(t, f.pool, f.steam, "Game", compatGameID)
+	p.AppID = f.steam
 	sess, err := f.store.ScheduleAndCreate(context.Background(), p)
 	must(t, err)
 	must(t, exec(t, f.pool, `ALTER TABLE compat_tool_mappings RENAME TO compat_tool_mappings_gone`))
@@ -516,6 +516,21 @@ func TestAMappedGameFailsWhenEveryCompatReadFails(t *testing.T) {
 	})
 	f.coord.dispatchAssignStart(sess, []byte(`{}`), nil)
 	awaitCompatFailure(t, f, sess.ID)
+}
+
+// The connection was replaced by one without compat_tools_v1 after placement: a game mapped to a GE
+// tool fails instead of starting without it; any other launch goes on with no compat block (#1886).
+func TestAConnectionWithoutCompatToolsRefusesOnlyARequiredTool(t *testing.T) {
+	c := &Coordinator{}
+	var old struct{ agentws.HomeCommandEpoch }
+	in := agentws.SessionAssignCmd{CompatTools: &agentws.CompatToolsSpec{Required: true}}
+	if _, err := c.fitCompatTools(in, old, ""); !errors.Is(err, errCompatToolsUnsupported) {
+		t.Errorf("fit = %v for a mapped game, want errCompatToolsUnsupported", err)
+	}
+	in.CompatTools = &agentws.CompatToolsSpec{Mount: []string{}}
+	if out, err := c.fitCompatTools(in, old, ""); err != nil || out.CompatTools != nil {
+		t.Errorf("fit = %+v, %v for an unmapped launch, want no block and no error", out.CompatTools, err)
+	}
 }
 
 // A replaced mapping takes a new revision, so the swap guard's commit-order comparison sees the

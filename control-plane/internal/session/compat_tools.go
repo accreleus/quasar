@@ -13,8 +13,11 @@ import (
 // A var so a test can shorten it.
 var compatReadTimeout = 2 * time.Second
 
-// errCompatMappingUnread becomes the session's error_message, so it is written for the user.
-var errCompatMappingUnread = errors.New("the compatibility tool setting for this game could not be read; try launching it again")
+// These become the session's error_message, so they are written for the user.
+var (
+	errCompatMappingUnread    = errors.New("the compatibility tool setting for this game could not be read; try launching it again")
+	errCompatToolsUnsupported = errors.New("the host's agent is too old to use the compatibility tool this game needs; an admin must update that host")
+)
 
 // compatToolsFor is the session_assign.compat_tools of a Steam-family session, nil for any other
 // app. Fail-open: a failed read sends nothing and the session gets Steam's own default. A launch whose
@@ -57,13 +60,16 @@ func compatSpec(entries []compat.Entry, mount []string) *agentws.CompatToolsSpec
 // transaction (compat.Store.Assign). An adoption keeps the parked session's names, which the claim
 // copied (adoptRuntime): the Steam it adopts mounted them when it started. An error fails the launch,
 // which must not run without its game's mapped GE tool: the tool is no longer usable on the host, or
-// the read failed and the spec is Required. Any other failed read is fail-open: it sends nothing,
-// records nothing, and the session gets Steam's own default.
+// the spec is Required and the read failed or the connection cannot take it. Any other failed read
+// is fail-open: it sends nothing, records nothing, and the session gets Steam's own default.
 func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.HomeCommandEpoch, hostID string) (agentws.SessionAssignCmd, error) {
 	if a.CompatTools == nil {
 		return a, nil
 	}
 	if e, ok := epoch.(interface{ SupportsCompatTools() bool }); !ok || !e.SupportsCompatTools() {
+		if a.CompatTools.Required {
+			return a, errCompatToolsUnsupported
+		}
 		a.CompatTools = nil
 		return a, nil
 	}
