@@ -133,7 +133,7 @@ own; the two do not move together, and that is deliberate.
 - **Restoring a pre-update dump** puts back only the control plane, and can leave a host on hold or a setting change pending. See "After restoring a pre-update dump" in `docs/upgrading.md` (#1865, #1870, #1875).
 - **The update dialog can name the wrong hosts.** For a release that changes the database, it can say "Will be skipped and stay on the old release" for hosts that are then updated right after the control plane (#1872).
 - **Activity log gap:** changing a host's settings in Fleet, and approving or cancelling a hardware change there, writes no activity-log entry (#1869).
-- **Changing your password in `/play`:** entering a wrong current password takes you to the sign-in page instead of showing an error. Your password is not changed; sign in and try again.
+- **Changing your password:** entering a wrong current password takes you to the sign-in page instead of showing an error, in the web client (as in 0.6.7) and in `/play`. Your password is not changed; sign in and try again.
 
 ## 0.6.7 — 2026-12-06
 
