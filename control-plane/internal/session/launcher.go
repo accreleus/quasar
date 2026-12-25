@@ -1223,7 +1223,7 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 				if errors.Is(err, errReservedRootsUnread) {
 					c.log.Error("reserved roots read failed", "session_id", sess.ID, "err", err)
 					if drivesEpoch(epoch) {
-						c.failStart(sess, hostID, hostStateUnreadText)
+						c.failStart(sess, hostID, "red")
 					} else {
 						c.failStartUnsupported(sess, hostID, err)
 					}
@@ -1385,7 +1385,7 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			}
 			if errors.Is(sendErr, errReservedRootsUnread) {
 				c.log.Error("reserved roots read failed", "session_id", sessionID, "err", sendErr)
-				c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, hostStateUnreadText)
+				c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "red")
 				return false
 			}
 			if errors.Is(sendErr, errDriveCommandWithheld) {

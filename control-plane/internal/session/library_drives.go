@@ -126,7 +126,7 @@ func (s *Store) scheduleDrives(ctx context.Context, tx pgx.Tx, p CreateParams, h
 	if p.claim != nil {
 		// A claim copies the adopted runtime's set (adoptRuntime); only the notice is decided here.
 		skipped, err = librarydrive.WouldSkip(ctx, tx, p.driveCarry(hostID))
-		return nil, sources, skipped, false, err
+		return nil, sources, nil, false, err
 	}
 	drives, skipped, err := librarydrive.Schedule(ctx, tx, p.driveCarry(hostID))
 	if err != nil || len(drives) == 0 {

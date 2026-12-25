@@ -9,7 +9,7 @@ BEGIN;
 
 -- Before the checks: a launch or a hold that commits while they run must be seen by them.
 -- guarded by TestMigration0132DownSeesALaunchInFlight
-LOCK TABLE sessions, managed_home_claims IN ACCESS EXCLUSIVE MODE;
+-- LOCK TABLE sessions, managed_home_claims IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN

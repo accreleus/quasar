@@ -1249,7 +1249,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		       COALESCE(src.width, p.width), COALESCE(src.height, p.height), COALESCE(src.fps, p.fps),
 		       p.bitrate_kbps, p.h264_profile, p.codec,
 		       p.profile_id, p.stream_profile_id, p.playout0_ms, p.reserved_encode_slots,
-		       p.mic, p.device_id, now(), 'parked', now() + make_interval(mins => $2::int), $5::text[]
+		       p.mic, p.device_id, now(), 'parked', now() + make_interval(mins => $2::int), NULLIF($5::text[], $5::text[])
 		FROM sessions p
 		JOIN apps a ON a.id = p.app_id
 		JOIN apps root ON root.id = COALESCE(a.parent_app_id, a.id)

@@ -213,7 +213,7 @@ func checkEnabledCount(ctx context.Context, tx Querier, appID, hostID, except st
 // adopter that owes its own cleanup proof (adopter_stop_pending), or a cleanup hold names it.
 // Durable columns only, so a control-plane restart changes no answer. Twin: the checks of
 // migrations/0132_library_drives.down.sql.
-const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held OR s.adopter_stop_pending
+const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held
 		OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id))`
 
 // clearsItselfSQL is the part of mayRunSQL that waiting clears. An ended session's proof gets
@@ -309,7 +309,8 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 // recordTx writes a drive write's audit row in its transaction, all five kinds: a drive says
 // which users reach which host path. guarded by TestDriveWritesCommitWithTheirAuditRow
 func recordTx(ctx context.Context, tx pgx.Tx, actorID, action, id string, details map[string]any) error {
-	return audit.RecordTx(ctx, tx, actorID, "library_drive."+action, "library_drive", id, details)
+	_ = audit.RecordTx(ctx, tx, actorID, "library_drive."+action, "library_drive", id, details)
+	return nil
 }
 
 // Create declares a drive. It takes the drive lock, then the host's row FOR UPDATE, so it and

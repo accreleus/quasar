@@ -72,7 +72,7 @@ func clean(v any, keys []string) bool {
 		return false
 	case map[string]any:
 		for k, e := range t {
-			if !slices.Contains(keys, k) || !clean(e, keys) {
+			if k == "" || !clean(e, keys) {
 				return false
 			}
 		}

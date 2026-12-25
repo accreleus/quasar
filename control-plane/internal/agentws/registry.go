@@ -440,8 +440,8 @@ func (e *homeCommandEpoch) SendWithAckOrdered(ctx context.Context, id string, bu
 	ch := make(chan AckResult, 1)
 	var queued bool
 	var enqueueErr error
+	v, release, err := build()
 	current := r.withCurrent(c, func() {
-		v, release, err := build()
 		if err != nil {
 			enqueueErr = err
 			return
