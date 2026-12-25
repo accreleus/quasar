@@ -1540,20 +1540,7 @@ mod tests {
             missing.push("a directory at $XDG_RUNTIME_DIR");
         }
         if !missing.is_empty() {
-            if std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_some() {
-                panic!(
-                    "the media probe's software path cannot run: {missing:?} missing, and \
-                     QUASAR_REQUIRE_LIVE_WEBRTC is set"
-                );
-            }
-            // Past libtest's capture, like the live WebRTC tests' skip: a skip nobody sees
-            // reads as a pass.
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP — session::probe_media (#289): the media probe's software-path test did \
-                 NOT run, {missing:?} missing; it runs in the quasar-agent-dev container"
-            );
+            crate::session::pipeline::live_skip(&format!("the media probe lacks {missing:?}"));
             return None;
         }
 

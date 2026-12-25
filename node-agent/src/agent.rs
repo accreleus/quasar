@@ -12366,7 +12366,7 @@ mod tests {
             |_sid, _cfg, _evt, _diag, _stop, _sig, _swap, _display, _capture, _metrics, _adopt| {},
         ));
         let idle = mgr.encoders_to_preload(EncoderChoice::Openh264, &[], true);
-        if gstreamer::ElementFactory::find("openh264enc").is_some() {
+        if crate::session::pipeline::elements_or_skip(&["openh264enc"]) {
             assert_eq!(
                 idle,
                 ["openh264enc"],
@@ -16029,7 +16029,7 @@ mod tests {
     fn an_unreal_layout_reaches_neither_the_app_nor_the_compositor() {
         // Without xkeyboard-config the agent cannot tell a real layout from `zz`.
         if !std::path::Path::new("/usr/share/X11/xkb").is_dir() {
-            return;
+            return crate::test_skip::self_skip("no xkeyboard-config here");
         }
         let app: AppSpec = serde_json::from_value(serde_json::json!({
             "image": "steam", "env": {"XKB_DEFAULT_LAYOUT": "zz", "XKB_DEFAULT_VARIANT": ""}

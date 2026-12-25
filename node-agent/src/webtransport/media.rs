@@ -2741,7 +2741,7 @@ mod tests {
     ) -> Option<(Attached, gstreamer_app::AppSrc, gst::Pipeline, Arc<Media>)> {
         gst::init().unwrap();
         let pipeline = gst::parse::launch(description)
-            .map_err(|e| eprintln!("skipping: {e}"))
+            .map_err(|e| crate::session::pipeline::live_skip(&e.to_string()))
             .ok()?
             .downcast::<gst::Pipeline>()
             .unwrap();

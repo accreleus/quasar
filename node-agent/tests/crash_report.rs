@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+#[path = "../src/test_skip.rs"]
+mod test_skip;
+
 const CHILD_ENV: &str = "QUASAR_CRASH_TEST_CHILD";
 const FIFO_ENV: &str = "QUASAR_CRASH_TEST_FIFO";
 /// 15 bytes at most: the kernel keeps no more of a thread's name.
@@ -501,8 +504,7 @@ fn as_a_namespace_init_a_trap_still_ends_the_process() {
     ];
     let allowed = namespace_probe(&unshare);
     if !allowed {
-        eprintln!("SKIP: no user and PID namespace here, so no process can be made PID 1");
-        return;
+        return test_skip::self_skip("no user and PID namespace here");
     }
     let end = finish(spawn(&unshare, "trap", None));
     let stderr = &end.stderr;

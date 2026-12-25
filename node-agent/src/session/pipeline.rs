@@ -901,24 +901,68 @@ const ABS_CAPTURE_TIME_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext
 /// from TWCC's 5. webrtcbin derives `a=extmap:6 <URI>` from the payloader caps.
 const ABS_CAPTURE_TIME_EXT_ID: u32 = 6;
 
-/// gst-interpipe is a third-party RidgeRun plugin built from source in the runtime/dev
-/// images, absent from the `quasar-devtools` image `make test-rust` runs in. Tests needing
-/// a real interpipe element gate on this and print a loud SKIP (which
-/// `scripts/verify/agent.sh` restates) rather than failing. Keep it narrow: never widen
-/// into a general "skip when any element is missing" — a test that quietly stops running
-/// is the hidden-coverage-loss class CLAUDE.md calls out for the DB tests.
+/// How a test that needs the toolchain image's GStreamer returns where that is missing
+/// (`make test-rust`'s devtools image, CI's node-agent job): named in the run's summary, or
+/// failed when `QUASAR_REQUIRE_LIVE_WEBRTC` is set (#571, #1785). Never for an element that
+/// registers only with a GPU (`vulkanscale`): CI sets the flag on runners that have none, so
+/// such a test calls `self_skip("needs a GPU: ...")`.
 #[cfg(test)]
-pub(crate) fn interpipe_available() -> bool {
+pub(crate) fn live_skip(why: &str) {
+    assert!(
+        std::env::var_os("QUASAR_REQUIRE_LIVE_WEBRTC").is_none(),
+        "{why}, and QUASAR_REQUIRE_LIVE_WEBRTC is set"
+    );
+    crate::test_skip::self_skip(&format!("needs the toolchain image: {why}"));
+}
+
+/// Whether this image has every element the calling test needs; [`live_skip`]s if not.
+#[cfg(test)]
+pub(crate) fn elements_or_skip(needed: &[&str]) -> bool {
     gstreamer::init().unwrap();
-    let ok = gstreamer::ElementFactory::find("interpipesink").is_some()
-        && gstreamer::ElementFactory::find("interpipesrc").is_some();
-    if !ok {
-        eprintln!(
-            "SKIP — gst-interpipe is not installed in this image; the interpipe-backed \
-             regression test did not run (it does run in the quasar-agent-dev container)"
-        );
+    let missing: Vec<_> = needed
+        .iter()
+        .filter(|name| gstreamer::ElementFactory::find(name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        live_skip(&format!("this image has no {missing:?}"));
     }
-    ok
+    missing.is_empty()
+}
+
+#[cfg(test)]
+mod self_skip_tests {
+    #[test]
+    #[ignore = "child process of a_missing_element_is_named_and_fails_under_the_require_flag"]
+    fn child_needs_a_missing_element() {
+        assert!(!super::elements_or_skip(&["quasar-no-such-element"]));
+    }
+
+    /// In a child process: the flag is process-wide, and the line goes past libtest's capture.
+    #[test]
+    fn a_missing_element_is_named_and_fails_under_the_require_flag() {
+        let name = "session::pipeline::self_skip_tests::child_needs_a_missing_element";
+        let run = |required: bool| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", name, "--ignored"]);
+            child.env_remove("QUASAR_REQUIRE_LIVE_WEBRTC");
+            if required {
+                child.env("QUASAR_REQUIRE_LIVE_WEBRTC", "1");
+            }
+            let out = child.output().unwrap();
+            let text = [out.stdout, out.stderr].concat();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&text).into_owned(),
+            )
+        };
+        let why = "needs the toolchain image: this image has no [\"quasar-no-such-element\"]";
+        let line = format!("SELF-SKIP {name}: {why}\n");
+        let (passed, text) = run(false);
+        assert!(passed && text.contains(&line), "{text}");
+        let (passed, text) = run(true);
+        assert!(!passed && !text.contains(&line), "{text}");
+        assert!(text.contains("LIVE_WEBRTC is set"), "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -935,7 +979,7 @@ mod source_interpipe_tests {
     /// `drop=true` is also load-bearing: a not-yet-switched source must never block.
     #[test]
     fn source_sink_does_not_retain_last_sample() {
-        if !super::interpipe_available() {
+        if !super::elements_or_skip(&["interpipesink", "interpipesrc"]) {
             return;
         }
         let sink = build_source_interpipe_sink("g1-retention-test").unwrap();
@@ -976,12 +1020,9 @@ mod source_interpipe_tests {
     fn external_resize_supported_matches_the_scale_stage_matrix() {
         use crate::session::Codec;
         if super::scale_stage::vulkanscale_present() {
-            eprintln!(
-                "SKIP external_resize_supported_matches_the_scale_stage_matrix: this registry \
-                 carries vulkanscale (#533) — the Vulkan x h264/h265 rows below assume it is \
-                 absent; see scale_stage's paired \"_with_vulkanscale\" tests for that case"
-            );
-            return;
+            // The Vulkan x h264/h265 rows below assume it is absent (#533); see
+            // scale_stage's paired "_with_vulkanscale" tests for that case.
+            return crate::test_skip::self_skip("this registry carries vulkanscale");
         }
         for (encoder, codec, want) in [
             (EncoderChoice::Openh264, Codec::H264, true),

@@ -2723,7 +2723,7 @@ pub(crate) mod tests {
     fn unreadable_steamapps_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let steamapps = dir.path().join("steamapps");
@@ -2751,7 +2751,7 @@ pub(crate) mod tests {
     fn unreadable_ancestor_met_during_discovery_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let hidden = dir.path().join("hidden");
@@ -2825,7 +2825,7 @@ pub(crate) mod tests {
     fn unreadable_directory_past_the_depth_cap_is_not_a_failure() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let mut deep = dir.path().to_path_buf();
@@ -2844,7 +2844,7 @@ pub(crate) mod tests {
     fn unreadable_manifest_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let steamapps = dir.path().join("steamapps");
@@ -2861,7 +2861,7 @@ pub(crate) mod tests {
     fn unreadable_ancestor_of_a_requested_root_fails_the_scan() {
         use std::os::unix::fs::PermissionsExt;
         if running_as_root() {
-            return;
+            return crate::test_skip::self_skip("root ignores file modes");
         }
         let dir = tempfile::tempdir().unwrap();
         let share = dir.path().join(".local/share");

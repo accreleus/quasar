@@ -700,7 +700,7 @@ mod tests {
             .name("quasar-video-encoder")
             .build()
         else {
-            return; // no software encoder in this image
+            return super::super::live_skip("this image has no openh264enc");
         };
         let pipeline = gst::Pipeline::new();
         let src = gst::ElementFactory::make("videotestsrc")
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn probed_elements_finalize_after_real_buffer_flow() {
         init();
-        if !crate::session::pipeline::interpipe_available() {
+        if !super::super::elements_or_skip(&["interpipesink", "interpipesrc"]) {
             return;
         }
         let src_pipe = gst::parse::launch(

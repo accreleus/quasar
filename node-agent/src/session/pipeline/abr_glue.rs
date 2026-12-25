@@ -2719,7 +2719,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = smooth_rung_cfg(8000);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let stage = super::super::scale_stage::build_scale_stage(&cfg, None).unwrap();
         assert!(stage.supported, "the software arm always carries the lever");
@@ -2789,7 +2789,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = smooth_rung_cfg(8000);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let stage = super::super::scale_stage::build_scale_stage(&cfg, None).unwrap();
         let lever = Arc::new(EncodeResolutionLever::new(stage, encoder.clone(), |_| {}));
@@ -2860,7 +2860,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = smooth_rung_cfg(8000);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let stage = super::super::scale_stage::build_scale_stage(&cfg, None).unwrap();
         assert!(stage.supported, "the software arm always carries the lever");
@@ -2979,7 +2979,7 @@ mod tests {
         let mut cfg = cfg_with_floors(0, Some(500));
         cfg.abr_governor.min_interval_ms = 1;
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client =
             feedback_abr(&encoder, &cfg, metrics.clone(), trace, "q".into(), None).unwrap();
@@ -3048,7 +3048,7 @@ mod tests {
         let mut cfg = cfg_with_floors(0, Some(500));
         cfg.abr_governor.min_interval_ms = 1;
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let choice = cfg.encoder;
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
@@ -3108,7 +3108,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = cfg_with_floors(0, Some(500));
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
             .expect("this encoder takes live writes");
@@ -3141,7 +3141,7 @@ mod tests {
             crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
         let cfg = cfg_with_floors(0, Some(500));
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
             .expect("this encoder takes live writes");
@@ -3174,7 +3174,7 @@ mod tests {
         let mut cfg = cfg_with_floors(0, Some(500));
         cfg.abr_governor.min_interval_ms = 1;
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let client = feedback_abr(&encoder, &cfg, metrics.clone(), trace, SESSION.into(), None)
             .expect("this encoder takes live writes");
@@ -3910,7 +3910,7 @@ mod tests {
             .property("bitrate", launch_bps / 4)
             .build()
         else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let lever = software_lever((cfg.stream.width, cfg.stream.height));
         lever.set_rung(1280, 720).unwrap();
@@ -3959,7 +3959,7 @@ mod tests {
         init();
         let cfg = cfg_with_floors(0, None);
         let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
-            return; // openh264 unavailable: skip
+            return super::super::live_skip("this image has no openh264enc");
         };
         let lever = software_lever((cfg.stream.width, cfg.stream.height));
         lever.set_rung(1280, 720).unwrap();
@@ -3990,10 +3990,7 @@ mod tests {
     fn lever_on_an_unsupported_path_errors() {
         init();
         if super::super::scale_stage::vulkanscale_present() {
-            eprintln!(
-                "SKIP lever_on_an_unsupported_path_errors: this registry carries vulkanscale (#533)"
-            );
-            return;
+            return crate::test_skip::self_skip("this registry carries vulkanscale");
         }
         let mut settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
         settings.encoder = EncoderChoice::Vulkan;
@@ -4497,7 +4494,7 @@ mod tests {
         init();
         let enc = match gst::ElementFactory::make("openh264enc").build() {
             Ok(e) => e,
-            Err(_) => return, // openh264 unavailable: skip
+            Err(_) => return super::super::live_skip("this image has no openh264enc"),
         };
         write_encoder_bitrate(&enc, EncoderChoice::Openh264, 6000, 60);
         let got: u32 = enc.property("bitrate");
@@ -4517,7 +4514,7 @@ mod tests {
             .build()
         {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => return super::super::live_skip("this image has no openh264enc"),
         };
         write_encoder_bitrate(&enc, EncoderChoice::Openh264, 3000, 30);
         assert_eq!(enc.property::<u32>("bitrate"), 3_000_000);
@@ -4530,7 +4527,7 @@ mod tests {
     fn writable_openh264_true_when_bitrate_present() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(
             encoder_abr_writable(&enc, EncoderChoice::Openh264),
@@ -4544,7 +4541,7 @@ mod tests {
     fn writable_va_gate_disarms_when_cpb_property_missing() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(
             !encoder_abr_writable(&enc, EncoderChoice::Va),
@@ -4557,7 +4554,7 @@ mod tests {
     fn writable_nvenc_gate_disarms_when_vbv_property_missing() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(
             !encoder_abr_writable(&enc, EncoderChoice::Nvenc),
@@ -4571,7 +4568,7 @@ mod tests {
     fn write_bitrate_is_a_noop_for_missing_hardware_properties() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         write_encoder_bitrate(&enc, EncoderChoice::Va, 5000, 60);
         write_encoder_bitrate(&enc, EncoderChoice::Nvenc, 5000, 60);
@@ -4584,7 +4581,7 @@ mod tests {
     fn speed_bias_writable_false_for_openh264() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         assert!(!encoder_speed_bias_writable(&enc, EncoderChoice::Openh264));
         // And the VA/NVENC gates disarm too (openh264 lacks target-usage / preset).
@@ -4597,7 +4594,7 @@ mod tests {
     fn write_speed_bias_is_panic_safe_on_missing_props() {
         init();
         let Ok(enc) = gst::ElementFactory::make("openh264enc").build() else {
-            return;
+            return super::super::live_skip("this image has no openh264enc");
         };
         write_encoder_speed_bias(&enc, EncoderChoice::Openh264, 2, 4); // inert
         write_encoder_speed_bias(&enc, EncoderChoice::Va, 2, 4); // target-usage absent → guarded
