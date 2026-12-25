@@ -42,7 +42,7 @@ export function holdoutText(target: PlatformReleaseTarget): string {
 }
 
 /** Reasons the control-plane step clears: the run reads the view again after it
- *  (apply_fleet.go hostPhase). Every other reason still stands then. */
+ *  (apply_fleet.go hostPhase). The control-plane step clears no other reason. */
 const CLEARED_BY_CONTROL_PLANE = new Set<string>([
   "release_above_control_plane",
   "control_plane_not_first",

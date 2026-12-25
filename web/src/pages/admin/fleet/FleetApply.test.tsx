@@ -206,7 +206,7 @@ describe("FleetApplyButton", () => {
     expect(within(dialog).getByText(/then 3 eligible hosts, to/)).toBeInTheDocument();
     // With its version prefix, as the restore card names releases.
     expect(within(dialog).getByText("v0.3.0")).toBeInTheDocument();
-    expect(within(dialog).getByText(/ends every live session on 3 hosts/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/ends every live session on the instance/)).toBeInTheDocument();
     expect(within(dialog).getByText(/lose contact for about 20 seconds/)).toBeInTheDocument();
   });
 
@@ -277,6 +277,7 @@ describe("FleetApplyButton", () => {
 
   it("says one eligible host in the singular", async () => {
     const v = view({
+      available: [release({ schema_version: 74, migrates: false })],
       targets: [
         { kind: "control_plane", host_id: null, node_name: null, eligible: true, reason: null },
         { kind: "host", host_id: "h1", node_name: "gpu-host-01", eligible: true, reason: null },
@@ -302,15 +303,18 @@ describe("FleetApplyButton", () => {
     return v;
   }
 
-  it.each(["release_above_control_plane", "control_plane_not_first"] as const)(
+  it.each([
+    ["release_above_control_plane", /ends every live session on the instance/],
+    ["control_plane_not_first", /ends every live session on 2 hosts/],
+  ] as const)(
     "counts hosts that read %s as following the control plane, and skips none",
-    async (reason) => {
+    async (reason, force) => {
       renderButton(waitingView(reason));
       screen.getByRole("button", { name: "Update Quasar" }).click();
 
       const dialog = await screen.findByRole("dialog");
       expect(within(dialog).getByText(/then 2 eligible hosts, to/)).toBeInTheDocument();
-      expect(within(dialog).getByText(/ends every live session on 2 hosts/)).toBeInTheDocument();
+      expect(within(dialog).getByText(force)).toBeInTheDocument();
       expect(within(dialog).queryByTestId("fleet-will-skip")).not.toBeInTheDocument();
     },
   );
@@ -336,6 +340,22 @@ describe("FleetApplyButton", () => {
     expect(note).toHaveTextContent("gpu-host-02 127.0.0.1:9091 is taken by pid 4121");
     expect(note).toHaveTextContent("gpu-host-04 The host's agent is not connected.");
     expect(note).not.toHaveTextContent("gpu-host-01");
+  });
+
+  it.each([
+    ["migrates", true],
+    ["does not say whether it migrates", undefined],
+  ])("says force ends a skipped host's sessions too, for a release that %s", async (_, migrates) => {
+    const v = view({ available: [release({ migrates })] });
+    v.targets[4] = { ...v.targets[4], reason: "install_mode_source" };
+    renderButton(v);
+    screen.getByRole("button", { name: "Update Quasar" }).click();
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByTestId("fleet-will-skip")).toHaveTextContent("gpu-host-04");
+    expect(
+      within(dialog).getByRole("checkbox", { name: /ends every live session on the instance$/ }),
+    ).toBeInTheDocument();
   });
 
   it("sends force false by default", async () => {
@@ -373,6 +393,17 @@ describe("FleetApplyButton", () => {
 });
 
 describe("FleetRunPanel", () => {
+  /** view()'s targets as a server sends them mid-run: nothing reads eligible. */
+  function midRunTargets(
+    ...reasons: PlatformReleaseView["targets"][number]["reason"][]
+  ): PlatformReleaseView["targets"] {
+    const [cp, ...hosts] = view().targets;
+    return [
+      { ...cp, eligible: false, reason: "up_to_date" },
+      ...hosts.map((t, i) => ({ ...t, eligible: false, reason: reasons[i] })),
+    ];
+  }
+
   it("names the current target and renders a state per attempt", () => {
     renderPanel(
       run({
@@ -440,10 +471,11 @@ describe("FleetRunPanel", () => {
 
   it("cancel is offered while targets are still queued, and stops the run", async () => {
     mocked.cancelPlatformApplyRun.mockResolvedValue({ run: run({ cancel_requested: true }) });
-    renderPanel(run());
+    renderPanel(run(), midRunTargets("attempt_in_flight", "run_active", "run_active", "host_offline"));
 
     const cancel = screen.getByRole("button", { name: "Cancel" });
     expect(cancel).toBeEnabled();
+    expect(screen.queryByText(/The last target is already updating/)).not.toBeInTheDocument();
     cancel.click();
 
     await waitFor(() =>
@@ -465,7 +497,10 @@ describe("FleetRunPanel", () => {
           attempt({ id: "at-h2", host_id: "h2", node_name: "gpu-host-02", state: "succeeded" }),
           attempt({ id: "at-h3", host_id: "h3", node_name: "gpu-host-03", state: "pulling" }),
         ],
+        skipped: [{ host_id: "h4", node_name: "gpu-host-04", reason: "host_offline" }],
       }),
+      // h2 is done but has not reported its new build; h4 came back after it was skipped.
+      midRunTargets("up_to_date", "run_active", "attempt_in_flight", "run_active"),
     );
 
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();

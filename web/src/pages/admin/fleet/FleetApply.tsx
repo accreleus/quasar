@@ -107,8 +107,9 @@ export function FleetApplyButton({
   );
 }
 
-/** Force is the operator agreeing to end every live session on N hosts, so the
- *  confirmation names N (control-api.md §"Platform-release apply"). */
+/** Force is the operator agreeing to end live sessions, so the confirmation names whose:
+ *  the updated hosts', or the whole instance's when the release migrates
+ *  (apply_fleet.go stopFleetSessions; control-api.md §"Platform-release apply"). */
 function FleetApplyModal({
   view,
   onClose,
@@ -248,7 +249,7 @@ function FleetApplyModal({
       )}
       <label className="rowflex">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
-        <span>Update now — ends every live session on {hostCount(hosts)}</span>
+        <span>Update now — ends every live session on {migrates ? "the instance" : hostCount(hosts)}</span>
       </label>
       <p className="hint">
         {migrates
@@ -359,15 +360,18 @@ function currentTargetName(run: PlatformApplyRun): string | null {
  * Cancel stops the run before its next target and never interrupts an
  * in-flight attempt, so once the last target has started there is nothing left
  * for it to stop. `targets` is what makes "last" knowable; without it only the
- * flag disables the button.
+ * flag disables the button. A host the run has yet to reach reads `run_active`
+ * (plan.go hostReason).
  */
 function nothingLeftToStop(run: PlatformApplyRun, targets: PlatformReleaseTarget[] | undefined): boolean {
   if (!targets || run.current_target !== "host") return false;
-  return willBeUpdated(targets).every(
-    (t) =>
-      run.attempts.some((a) => a.host_id === t.host_id) ||
-      run.skipped.some((s) => s.host_id === t.host_id),
-  );
+  return targets
+    .filter((t) => t.kind === "host" && (t.eligible || t.reason === "run_active"))
+    .every(
+      (t) =>
+        run.attempts.some((a) => a.host_id === t.host_id) ||
+        run.skipped.some((s) => s.host_id === t.host_id),
+    );
 }
 
 export function FleetRunPanel({
