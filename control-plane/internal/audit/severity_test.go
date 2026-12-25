@@ -27,8 +27,11 @@ func TestSeverityBoundaries(t *testing.T) {
 		"app.delete":              SeverityWarn,
 		"app.library.rule.delete": SeverityWarn,
 		"session.launched":        SeverityInfo,
-		"":                        SeverityInfo,
-		"something.entirely.new":  SeverityInfo,
+		// The outcome of a removal, not the removal: neither is a warning.
+		"app.entitlement.sessions_stopped": SeverityInfo,
+		"compat_tool.sessions_stopped":     SeverityInfo,
+		"":                                 SeverityInfo,
+		"something.entirely.new":           SeverityInfo,
 	}
 	for action, want := range cases {
 		if got := Severity(action); got != want {

@@ -251,7 +251,7 @@ func TestDeleteStreamProfileInUseIs409(t *testing.T) {
 	store := NewStore(pool)
 	ctx := context.Background()
 
-	if err := store.DeleteStreamProfile(ctx, "1080p60-h264"); err != ErrProfileInUse {
+	if err := store.DeleteStreamProfile(ctx, "", "1080p60-h264", nil); err != ErrProfileInUse {
 		t.Fatalf("delete an in-use rung: got %v, want ErrProfileInUse", err)
 	}
 
@@ -260,10 +260,10 @@ func TestDeleteStreamProfileInUseIs409(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM launch_profile_rungs WHERE stream_profile_id = '1080p60-h264'`); err != nil {
 		t.Fatalf("detach: %v", err)
 	}
-	if err := store.DeleteStreamProfile(ctx, "1080p60-h264"); err != nil {
+	if err := store.DeleteStreamProfile(ctx, "", "1080p60-h264", nil); err != nil {
 		t.Fatalf("delete an unreferenced rung: %v", err)
 	}
-	if err := store.DeleteStreamProfile(ctx, "1080p60-h264"); err != ErrProfileUnknown {
+	if err := store.DeleteStreamProfile(ctx, "", "1080p60-h264", nil); err != ErrProfileUnknown {
 		t.Fatalf("delete a missing rung: got %v, want ErrProfileUnknown", err)
 	}
 }
@@ -325,7 +325,7 @@ func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 	}
 
 	// (a) the gate refuses with a 409-shaped error, NOT an FK error mapped to 500.
-	if err := store.DeleteStreamProfile(ctx, "orphan-h264"); err != ErrProfileInUse {
+	if err := store.DeleteStreamProfile(ctx, "", "orphan-h264", nil); err != ErrProfileInUse {
 		t.Fatalf("delete a rung named by session history: got %v, want ErrProfileInUse "+
 			"(anything else is the raw sessions_stream_profile_id_fkey violation → 500)", err)
 	}
@@ -348,7 +348,7 @@ func TestDeleteStreamProfileReferencedBySessionIs409(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE stream_profile_id = 'orphan-h264'`); err != nil {
 		t.Fatalf("clear session history: %v", err)
 	}
-	if err := store.DeleteStreamProfile(ctx, "orphan-h264"); err != nil {
+	if err := store.DeleteStreamProfile(ctx, "", "orphan-h264", nil); err != nil {
 		t.Fatalf("delete an unreferenced rung: %v", err)
 	}
 }
@@ -371,7 +371,7 @@ func TestDeleteLaunchProfileInUseIs409(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE apps SET default_profile_id = 'spare' WHERE id::text = $1`, s.appID); err != nil {
 		t.Fatalf("point app: %v", err)
 	}
-	if err := store.DeleteLaunchProfile(ctx, "spare"); err != ErrLaunchProfileInUse {
+	if err := store.DeleteLaunchProfile(ctx, "", "spare", nil); err != ErrLaunchProfileInUse {
 		t.Fatalf("delete with an app referencing it: got %v, want ErrLaunchProfileInUse", err)
 	}
 	used, _ := store.LaunchProfileUsedByFor(ctx, "spare")
@@ -386,7 +386,7 @@ func TestDeleteLaunchProfileInUseIs409(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE stream_profile_policy SET global_default_profile_id = 'spare' WHERE id = true`); err != nil {
 		t.Fatalf("point policy: %v", err)
 	}
-	if err := store.DeleteLaunchProfile(ctx, "spare"); err != ErrLaunchProfileInUse {
+	if err := store.DeleteLaunchProfile(ctx, "", "spare", nil); err != ErrLaunchProfileInUse {
 		t.Fatalf("delete with the global policy referencing it: got %v, want ErrLaunchProfileInUse", err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE stream_profile_policy SET global_default_profile_id = NULL WHERE id = true`); err != nil {
@@ -397,14 +397,14 @@ func TestDeleteLaunchProfileInUseIs409(t *testing.T) {
 	if _, err := store.UpdateUserProfilePreferences(ctx, s.userID, strptr("spare")); err != nil {
 		t.Fatalf("point user preference: %v", err)
 	}
-	if err := store.DeleteLaunchProfile(ctx, "spare"); err != ErrLaunchProfileInUse {
+	if err := store.DeleteLaunchProfile(ctx, "", "spare", nil); err != ErrLaunchProfileInUse {
 		t.Fatalf("delete with a user preference referencing it: got %v, want ErrLaunchProfileInUse", err)
 	}
 	if _, err := store.UpdateUserProfilePreferences(ctx, s.userID, strptr("")); err != nil {
 		t.Fatalf("unpoint user preference: %v", err)
 	}
 
-	if err := store.DeleteLaunchProfile(ctx, "spare"); err != nil {
+	if err := store.DeleteLaunchProfile(ctx, "", "spare", nil); err != nil {
 		t.Fatalf("delete an unreferenced launch profile: %v", err)
 	}
 }

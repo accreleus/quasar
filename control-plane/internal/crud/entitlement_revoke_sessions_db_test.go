@@ -4,6 +4,7 @@
 package crud
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/session"
 )
@@ -135,7 +138,7 @@ func TestRevokeRouteStopsTheSessionsItLeftUnentitled(t *testing.T) {
 	if reason == nil || *reason != "entitlement_revoked" {
 		t.Errorf("stop_reason recorded by the revoke route: %v, want entitlement_revoked", reason)
 	}
-	details, _ := auditDetails(t, pool, "app.entitlement.revoke")
+	details, _ := auditDetails(t, pool, "app.entitlement.sessions_stopped")
 	if details["sessions_stopped"] != float64(1) {
 		t.Errorf("audit sessions_stopped = %v, want 1", details["sessions_stopped"])
 	}
@@ -182,9 +185,74 @@ func TestEntitlementModeStopsDerivedTileSessions(t *testing.T) {
 	if got := stateOf(t, pool, onTile); got != "stopping" {
 		t.Errorf("tile session after its parent was restricted: %s, want stopping", got)
 	}
-	details, _ := auditDetails(t, pool, "app.entitlement.set_mode")
+	details, _ := auditDetails(t, pool, "app.entitlement.sessions_stopped")
 	if details["sessions_stopped"] != float64(1) {
 		t.Errorf("audit sessions_stopped = %v, want 1", details["sessions_stopped"])
+	}
+}
+
+// The outcome is a row of its own, written also when nothing was stopped, and losing
+// it touches neither the revoke nor the revoke's row.
+func TestTheStopOutcomeIsASecondRow(t *testing.T) {
+	const revoke, outcome = "app.entitlement.revoke", "app.entitlement.sessions_stopped"
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%t", refused), func(t *testing.T) {
+			pool := testDB(t)
+			ctx := context.Background()
+			revokeRow := func() (id int64, details string) {
+				if err := pool.QueryRow(ctx, `SELECT id, details::text FROM admin_activity WHERE action = $1`, revoke).
+					Scan(&id, &details); err != nil {
+					t.Errorf("read the revoke's row: %v", err)
+				}
+				return id, details
+			}
+			var id int64
+			var before string
+			srv, tok := newRevokerTestServer(t, pool, func(context.Context, string) ([]string, error) {
+				id, before = revokeRow()
+				return nil, nil
+			})
+			var appID string
+			must43(t, pool.QueryRow(ctx, `INSERT INTO apps (name) VALUES ('app') RETURNING id::text`).Scan(&appID))
+			entitlement := grant(t, pool, appID, nil)
+			var logs bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(old) })
+			if refused {
+				audittest.Refuse(t, pool, outcome)
+			}
+
+			if resp := deleteReq(t, srv.URL+"/v1/admin/apps/"+appID+"/entitlements/"+entitlement, tok); resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("revoke: got %d, want 204", resp.StatusCode)
+			}
+			var left int
+			must43(t, pool.QueryRow(ctx, `SELECT count(*) FROM entitlements WHERE id::text = $1`, entitlement).Scan(&left))
+			if left != 0 {
+				t.Error("the revoke did not stand")
+			}
+			if _, after := revokeRow(); after != before {
+				t.Errorf("the revoke's details changed after it committed: %s, then %s", before, after)
+			}
+			if refused {
+				if n := audittest.Count(t, pool, outcome, appID); n != 0 {
+					t.Fatalf("%d outcome rows, want the write refused", n)
+				}
+				for _, want := range []string{outcome, appID, fmt.Sprintf("activity_id:%d sessions_stopped:0", id)} {
+					if !strings.Contains(logs.String(), want) {
+						t.Errorf("the log lacks %q: %s", want, logs.String())
+					}
+				}
+				return
+			}
+			var n int
+			must43(t, pool.QueryRow(ctx, `SELECT count(*) FROM admin_activity o JOIN admin_activity r ON r.id = $1
+				WHERE o.action = $2 AND o.actor_user_id = r.actor_user_id AND o.target_type = r.target_type AND o.target_id = r.target_id
+				  AND o.details = jsonb_build_object('activity_id', r.id, 'sessions_stopped', 0)`, id, outcome).Scan(&n))
+			if n != 1 {
+				t.Errorf("%d outcome rows naming the revoke with 0 stopped, want 1", n)
+			}
+		})
 	}
 }
 
@@ -213,7 +281,7 @@ func TestRevokeFlagsAStopThatDidNotReachTheAgent(t *testing.T) {
 	if got := stateOf(t, pool, sid); got != "stopping" {
 		t.Errorf("session whose stop was not delivered: %s, want stopping", got)
 	}
-	details, _ := auditDetails(t, pool, "app.entitlement.revoke")
+	details, _ := auditDetails(t, pool, "app.entitlement.sessions_stopped")
 	if details["sessions_stopped"] != float64(1) || details["sessions_stop_failed"] != true {
 		t.Errorf("audit details = %v, want sessions_stopped 1 and sessions_stop_failed", details)
 	}
@@ -240,7 +308,7 @@ func TestRevokeRecordsAFailedStopAndBoundsTheAuditList(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("revoke with a failed stop: got %d, want 204", resp.StatusCode)
 	}
-	details, _ := auditDetails(t, pool, "app.entitlement.revoke") // fails over 4096 bytes
+	details, _ := auditDetails(t, pool, "app.entitlement.sessions_stopped") // fails over 4096 bytes
 	if details["sessions_stopped"] != float64(60) || details["sessions_stop_failed"] != true {
 		t.Errorf("audit details = %v, want sessions_stopped 60 and sessions_stop_failed", details)
 	}

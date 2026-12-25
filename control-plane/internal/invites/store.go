@@ -17,6 +17,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // codeBytes is the entropy of an opaque invite code. 32 bytes = 256 bits (>= the
@@ -118,7 +120,8 @@ type MintParams struct {
 }
 
 // Mint inserts a new invite and returns the persisted row plus the plaintext code
-// (shown to the admin exactly once; only its hash is stored).
+// (shown to the admin exactly once; only its hash is stored). The audit row commits
+// with it.
 func (s *Store) Mint(ctx context.Context, p MintParams) (Invite, string, error) {
 	role := p.Role
 	if role == "" {
@@ -141,8 +144,13 @@ func (s *Store) Mint(ctx context.Context, p MintParams) (Invite, string, error) 
 		return Invite{}, "", err
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Invite{}, "", fmt.Errorf("begin mint invite: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	inv := Invite{CodePrefix: hash[:8], Role: role, MaxUses: maxUses, UsedCount: 0, Note: note}
-	err = s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO invites (code_hash, created_by, role, max_uses, expires_at, note)
 		VALUES ($1, $2::uuid, $3, $4, $5, $6)
 		RETURNING id::text, role, max_uses, used_count, expires_at, revoked_at, note, created_at
@@ -150,6 +158,18 @@ func (s *Store) Mint(ctx context.Context, p MintParams) (Invite, string, error) 
 		Scan(&inv.ID, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.ExpiresAt, &inv.RevokedAt, &inv.Note, &inv.CreatedAt)
 	if err != nil {
 		return Invite{}, "", fmt.Errorf("insert invite: %w", err)
+	}
+	// Never the code: this row is readable by every admin forever, and the
+	// plaintext is shown exactly once, to the minter.
+	details := map[string]any{"role": inv.Role, "max_uses": inv.MaxUses}
+	if inv.ExpiresAt != nil {
+		details["expires_at"] = inv.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if err := audit.RecordTx(ctx, tx, p.CreatedBy, "invite.minted", "invite", inv.ID, details); err != nil {
+		return Invite{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Invite{}, "", fmt.Errorf("commit invite: %w", err)
 	}
 	return inv, plaintext, nil
 }
@@ -192,15 +212,22 @@ func (s *Store) List(ctx context.Context, filter StateFilter) ([]Invite, error) 
 
 // Revoke marks an invite revoked (revoked_at = now()). Idempotent: revoking an absent or
 // already-revoked invite is not an error — the invite simply stops redeeming immediately.
-func (s *Store) Revoke(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `
+func (s *Store) Revoke(ctx context.Context, actorUserID, id string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin revoke invite: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	if _, err := tx.Exec(ctx, `
 		UPDATE invites SET revoked_at = now()
 		WHERE id = $1::uuid AND revoked_at IS NULL
-	`, id)
-	if err != nil {
+	`, id); err != nil {
 		return fmt.Errorf("revoke invite: %w", err)
 	}
-	return nil
+	if err := audit.RecordTx(ctx, tx, actorUserID, "invite.revoked", "invite", id, nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Redeem atomically consumes one use of the invite matching plaintextCode, returning the

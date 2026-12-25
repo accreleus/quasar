@@ -751,14 +751,6 @@ func (h *Handler) handleSetRule(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not write appid rule")
 		return
 	}
-	// Audited: an Ignore revokes entitlements fleet-wide. Identifiers and counts only, to
-	// stay inside admin_activity's 4096-byte CHECK.
-	h.recordActivity(r, "app.library.rule.set", "app", appID, map[string]any{
-		"external_id": externalID,
-		"rule":        req.Rule,
-		"disabled":    res.Disabled,
-		"revoked":     res.Revoked,
-	})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"rule":     res.Rule,
 		"disabled": res.Disabled,
@@ -779,7 +771,7 @@ func (h *Handler) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	if source == "" {
 		source = SourceSteam
 	}
-	err := h.store.DeleteRule(r.Context(), appID, source, externalID)
+	err := h.store.DeleteRule(r.Context(), appID, source, externalID, actorID(r))
 	if errors.Is(err, ErrNotAProvider) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, errNotAProviderMsg)
 		return
@@ -795,7 +787,6 @@ func (h *Handler) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not delete appid rule")
 		return
 	}
-	h.recordActivity(r, "app.library.rule.delete", "app", appID, map[string]any{"external_id": externalID})
 	w.WriteHeader(http.StatusNoContent)
 }
 

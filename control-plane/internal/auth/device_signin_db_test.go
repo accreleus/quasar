@@ -16,7 +16,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/ratelimit"
 )
@@ -58,7 +57,7 @@ func newDeviceEnv(t *testing.T, minClient string) *deviceEnv {
 	svc := testService(t, pool)
 	logs := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	h := NewHandler(svc, audit.NewStore(pool)).WithVersionPolicy(minClient, "").WithLogger(log)
+	h := NewHandler(svc).WithVersionPolicy(minClient, "").WithLogger(log)
 	mux := http.NewServeMux()
 	h.Register(mux)
 	// The access log too, so the device_code check covers every log line a request makes.
@@ -601,7 +600,7 @@ func TestDeviceSignInUnknownDeviceCodeLimit(t *testing.T) {
 }
 
 func TestDeviceSignInUnknownDeviceCodeLimitBySource(t *testing.T) {
-	h := NewHandler(testService(t, testDB(t)), nil)
+	h := NewHandler(testService(t, testDB(t)))
 	mux := http.NewServeMux()
 	h.Register(mux)
 	poll := func(addr string) int {

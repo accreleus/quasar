@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // Origin names where the value in effect came from. Surfaced to the admin UI so
@@ -145,7 +147,12 @@ func (s *Store) Set(ctx context.Context, name, plaintext, updatedBy string) erro
 	if updatedBy != "" {
 		by = updatedBy
 	}
-	_, err = s.db.Exec(ctx, `
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin store secret: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO instance_secrets (name, ciphertext, nonce, key_version, hint, updated_by, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6::uuid, now())
 		ON CONFLICT (name) DO UPDATE
@@ -154,12 +161,15 @@ func (s *Store) Set(ctx context.Context, name, plaintext, updatedBy string) erro
 		        key_version = EXCLUDED.key_version,
 		        hint        = EXCLUDED.hint,
 		        updated_by  = EXCLUDED.updated_by
-	`, name, ct, nonce, version, Hint(plaintext), by)
-	if err != nil {
+	`, name, ct, nonce, version, Hint(plaintext), by); err != nil {
 		// %w on the driver error is safe: the plaintext was never an argument.
 		return fmt.Errorf("secrets: store %q: %w", name, err)
 	}
-	return nil
+	// Audited by NAME only. The value is never a detail on an audit row.
+	if err := audit.RecordTx(ctx, tx, updatedBy, "instance.secret.set", "secret", name, nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Get returns the decrypted secret. THE ONLY method that yields a plaintext.
@@ -188,14 +198,22 @@ func (s *Store) Get(ctx context.Context, name string) (string, error) {
 
 // Delete removes a secret. Deleting one that is not there is not an error: the
 // caller asked for "no secret stored under this name" and that is the outcome.
-func (s *Store) Delete(ctx context.Context, name string) error {
+func (s *Store) Delete(ctx context.Context, actorUserID, name string) error {
 	if _, ok := s.reg.Lookup(name); !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownSecret, name)
 	}
-	if _, err := s.db.Exec(ctx, `DELETE FROM instance_secrets WHERE name = $1`, name); err != nil {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete secret: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	if _, err := tx.Exec(ctx, `DELETE FROM instance_secrets WHERE name = $1`, name); err != nil {
 		return fmt.Errorf("secrets: delete %q: %w", name, err)
 	}
-	return nil
+	if err := audit.RecordTx(ctx, tx, actorUserID, "instance.secret.cleared", "secret", name, nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Status reports whether a secret is configured and readable, with a masked

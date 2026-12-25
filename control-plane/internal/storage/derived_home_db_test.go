@@ -90,7 +90,7 @@ func TestHomeRuleSite3TombstoneGuardSeesDerivedTileSession(t *testing.T) {
 	// steamapps tree.
 	sessID := insertRunningSession(t, pool, user, tile, host)
 
-	if _, err := mgr.TombstoneHome(ctx, homeID); !errors.Is(err, ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(ctx, "", homeID); !errors.Is(err, ErrHomeInUse) {
 		t.Fatalf("TombstoneHome with a live DERIVED-TILE session: err = %v, want ErrHomeInUse.\n"+
 			"This is §2 site 3: the guard joined uh.app_id = s.app_id, which never matches a tile, "+
 			"so an admin could tombstone (and the reaper then delete) a home being actively written to.", err)
@@ -107,7 +107,7 @@ func TestHomeRuleSite3TombstoneGuardSeesDerivedTileSession(t *testing.T) {
 	// Once the session is terminal the home is tombstonable, so the fix is not
 	// simply "always refuse".
 	must(t, exec(ctx, pool, `UPDATE sessions SET state = 'stopped' WHERE id::text = $1`, sessID))
-	if _, err := mgr.TombstoneHome(ctx, homeID); err != nil {
+	if _, err := mgr.TombstoneHome(ctx, "", homeID); err != nil {
 		t.Fatalf("TombstoneHome after the tile's session ended: %v, want success", err)
 	}
 }
@@ -126,7 +126,7 @@ func TestHomeRuleSite3OrdinaryAppUnchanged(t *testing.T) {
 	homeID := insertHome(t, pool, user, app, host)
 	insertRunningSession(t, pool, user, app, host)
 
-	if _, err := mgr.TombstoneHome(ctx, homeID); !errors.Is(err, ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(ctx, "", homeID); !errors.Is(err, ErrHomeInUse) {
 		t.Fatalf("TombstoneHome with a live ordinary-app session: err = %v, want ErrHomeInUse", err)
 	}
 }

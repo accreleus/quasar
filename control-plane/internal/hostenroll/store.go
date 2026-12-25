@@ -25,6 +25,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // tokenBytes is the entropy behind a minted token. 32 bytes: this is a bearer credential
@@ -109,7 +111,7 @@ type MintParams struct {
 }
 
 // Mint inserts a token and returns the row plus the plaintext, which is shown to the admin
-// exactly once and never persisted.
+// exactly once and never persisted. The audit row commits with it.
 func (s *Store) Mint(ctx context.Context, p MintParams) (Enrollment, string, error) {
 	maxUses := p.MaxUses
 	if maxUses <= 0 {
@@ -133,8 +135,14 @@ func (s *Store) Mint(ctx context.Context, p MintParams) (Enrollment, string, err
 		return Enrollment{}, "", err
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Enrollment{}, "", fmt.Errorf("begin mint host enrollment: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+
 	var e Enrollment
-	err = s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO host_enrollments (token_hash, created_by, node_name, max_uses, expires_at, note)
 		VALUES ($1, $2::uuid, $3, $4, $5, $6)
 		RETURNING id::text, left(token_hash, 8), node_name, max_uses, used_count,
@@ -144,6 +152,20 @@ func (s *Store) Mint(ctx context.Context, p MintParams) (Enrollment, string, err
 			&e.ExpiresAt, &e.RevokedAt, &e.LastUsedAt, &e.Note, &e.CreatedAt)
 	if err != nil {
 		return Enrollment{}, "", fmt.Errorf("insert host enrollment: %w", err)
+	}
+	// Never the token: the audit row is readable by every admin forever.
+	details := map[string]any{"max_uses": e.MaxUses}
+	if e.NodeName != nil {
+		details["node_name"] = *e.NodeName
+	}
+	if e.ExpiresAt != nil {
+		details["expires_at"] = e.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if err := audit.RecordTx(ctx, tx, p.CreatedBy, "host_enrollment.minted", "host_enrollment", e.ID, details); err != nil {
+		return Enrollment{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Enrollment{}, "", fmt.Errorf("commit host enrollment: %w", err)
 	}
 	return e, plaintext, nil
 }
@@ -212,15 +234,22 @@ func EnsureLocal(ctx context.Context, db Execer, plaintext, nodeName string) (in
 }
 
 // Revoke makes a token unusable. Idempotent: revoking twice keeps the first timestamp.
-func (s *Store) Revoke(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `
+func (s *Store) Revoke(ctx context.Context, actorUserID, id string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin revoke host enrollment: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	if _, err := tx.Exec(ctx, `
 		UPDATE host_enrollments SET revoked_at = COALESCE(revoked_at, now())
 		WHERE id = $1::uuid
-	`, id)
-	if err != nil {
+	`, id); err != nil {
 		return fmt.Errorf("revoke host enrollment: %w", err)
 	}
-	return nil
+	if err := audit.RecordTx(ctx, tx, actorUserID, "host_enrollment.revoked", "host_enrollment", id, nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Redeem atomically consumes one use of the token matching plaintext, for nodeName.
