@@ -833,7 +833,7 @@ func (m *Manager) hasLiveSessionForHomeTx(ctx context.Context, tx pgx.Tx, homeID
 		                  AND (uh.app_id = COALESCE(a.parent_app_id, a.id)
 		                       OR uh.app_id = s.shared_home_app_id)
 		WHERE uh.id::text = $1
-		  AND s.state NOT IN ('stopped','failed')
+		  AND (s.state NOT IN ('stopped','failed') OR s.teardown_held)
 	`, homeID).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("check live session for home: %w", err)

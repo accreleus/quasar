@@ -14,9 +14,10 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::mpsc;
 
+use super::webrtc::{connect_ice_candidate, connect_state_logging, make_webrtcbin};
 use super::{
-    apply_remote_description, build_answerer_pipeline, build_encode_pipeline,
-    build_source_pipeline, resolve_effective_encoder, EncodePipeline, OutTx,
+    apply_remote_description, build_encode_pipeline, build_source_pipeline,
+    resolve_effective_encoder, EncodePipeline, OutTx,
 };
 use crate::session::metrics::SessionMetrics;
 use crate::session::owner::{Owner, PEER_REJOIN_GRACE};
@@ -25,6 +26,69 @@ use crate::session::signaling::{
     IceCandidate, PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED, TRANSPORT_FAILED,
 };
 use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
+
+/// A minimal answerer pipeline: a `webrtcbin` consuming incoming media into fakesinks.
+/// Reaches ICE connected and receives the tracks and the DataChannel without a browser.
+fn build_answerer_pipeline(out_tx: OutTx) -> anyhow::Result<(gst::Pipeline, gst::Element)> {
+    let pipeline = gst::Pipeline::new();
+    let webrtc = make_webrtcbin()?;
+    pipeline.add(&webrtc)?;
+
+    connect_ice_candidate(&webrtc, out_tx, PcId::Video);
+    // A loopback test peer: no virtual input devices, no control-plane WS.
+    connect_state_logging(&webrtc, None, None, None, None, String::new());
+
+    // Consume incoming media so the transport negotiates and the pipeline doesn't stall on
+    // an unlinked pad.
+    let pipeline_weak = pipeline.downgrade();
+    webrtc.connect_pad_added(move |_webrtc, pad| {
+        if pad.direction() != gst::PadDirection::Src {
+            return;
+        }
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
+        let sink = match gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("async", false)
+            .build()
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    token = "answerer-fakesink-build-failed",
+                    "answerer: fakesink build failed: {e}"
+                );
+                return;
+            }
+        };
+        if pipeline.add(&sink).is_err() {
+            return;
+        }
+        let _ = sink.sync_state_with_parent();
+        if let Some(sink_pad) = sink.static_pad("sink") {
+            if let Err(e) = pad.link(&sink_pad) {
+                tracing::warn!(
+                    token = "answerer-pad-link-failed",
+                    "answerer: failed to link incoming pad: {e:?}"
+                );
+            } else {
+                tracing::info!("answerer: incoming media linked to fakesink");
+            }
+        }
+    });
+
+    // Proves the agent's DataChannel arrived in the offer.
+    webrtc.connect("on-data-channel", false, |values| {
+        if let Ok(dc) = values[1].get::<glib::Object>() {
+            let label: String = dc.property("label");
+            tracing::info!("answerer: received DataChannel '{label}'");
+        }
+        None
+    });
+
+    Ok((pipeline, webrtc))
+}
 
 /// The dev/runtime image has libnice, gst-interpipe and openh264; the devtools image
 /// `make test-rust` runs in has no gst-interpipe, and a CI runner may lack more.
@@ -2501,6 +2565,38 @@ impl crate::session::teardown::Sidecar for SoundServer {
             sound_server_lost(&self.capture);
         }
     }
+}
+
+/// agent-api.md, amendment 124: the transport release is inside the teardown deadline, so
+/// a session end starts the deadline before it lets the transport go.
+#[test]
+fn a_session_end_starts_its_deadline_before_it_releases_the_transport() {
+    use crate::session::source::{AppSource, SessionResources};
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let host = Host::start("deadline-end");
+    let res = SessionResources::with_sidecar(
+        "takeover-deadline-end",
+        Box::new(SoundServer {
+            capture: audio_capture(&host),
+            at_stop: Arc::new(Mutex::new(None)),
+        }),
+    );
+    let sink = format!("takeover-deadline-end-app-{}", std::process::id());
+    let mut source = AppSource::new(&host.cfg, "takeover-deadline-end", &sink, &sink, &res, None)
+        .expect("app source");
+
+    let log = logged(|| crate::session::runner::stop_source(&mut source, &host.transports, None));
+    crate::session::teardown::forget("takeover-deadline-end");
+
+    let started = log.find("session-end-deadline");
+    let released = log.find("session-transport-released");
+    assert!(
+        matches!((started, released), (Some(started), Some(released)) if started < released),
+        "the deadline starts before the transport is released:\n{log}"
+    );
 }
 
 /// #588: every session end stops the sound server under a capture that is still PLAYING

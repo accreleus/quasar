@@ -234,6 +234,23 @@ runs after a restore is the older one. A restore back to 0.6.8 or earlier has ne
 held host needs the manual steps in the 0.6.8 release notes ("Known limits"), and setting
 changes are refused until enough later edits pass the agent's numbering.
 
+After a restore, **Apply history** shows an update that had worked as failed: "The update worked
+and was then rolled back", reason `rolled_back` in the API. The dump holds that update still in
+progress, so the restored control plane asks the recovery actor how it ended. The actor is not
+part of the restore and stays on the newer release, so what counts is **its** version:
+
+- **Going back from 0.6.9 or later**, to any release: the history is right. A console older than
+  0.6.9 has no text of its own for this and words it "Failed · not restored". Nothing more to
+  do; do not run the restore again.
+- **Going back from 0.6.8 or older**: the history still says the update succeeded. The version
+  shown for the control plane is right in every case.
+
+The actor keeps its last 16 finished attempts; for an older update the history says it did not
+finish in time.
+
+For a fleet update that was in progress in the dump, the run ends failed and lifts its own hold
+on the hosts.
+
 **On Podman, a restore back to 0.4.1 or earlier (or an older `edge` build) ends `unhealthy`
 after 300 s although it worked.** Those control planes have no health check of their own and
 Podman keeps none from a published image, so the restore cannot see one report healthy

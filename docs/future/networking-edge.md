@@ -47,9 +47,8 @@ even at N>1.** What's missing is keeping that host address *private* over the in
 ## Today (LAN): direct host candidates
 
 ICE produces **host candidates** = the node-agent's private LAN IP; the browser, on the
-same network, connects straight to it. The node-agent's `webrtcbin` currently has
-`stun-server` plumbable but set to `None` for production sessions (LAN-only). Fine for LAN,
-unroutable from a remote browser.
+same network, connects straight to it. The node-agent configures no STUN server on
+its `webrtcbin`. Fine for LAN, unroutable from a remote browser.
 
 ## Why STUN alone is not enough
 

@@ -12,6 +12,9 @@ use super::{AbrMode, EncoderChoice};
 #[derive(Debug, Clone)]
 pub struct RuntimeSettings {
     pub encoder: EncoderChoice,
+    /// `encoder` is the auto-selected default, not an operator's or admin's choice: only
+    /// then may a GPU use an [`EncoderFallback`].
+    pub encoder_auto: bool,
     pub render_node: String,
     /// host-observability-2: the raw `render_node` value as configured (the
     /// `env ← overrides` overlay, verbatim — e.g. a `/dev/dri/by-path/...` value
@@ -120,6 +123,41 @@ fn encoder_default_for_vendor(v: Option<GpuVendor>) -> EncoderChoice {
         Some(GpuVendor::Amd) => AMD_AUTO_DEFAULT,
         Some(GpuVendor::Intel) => EncoderChoice::Va,
         None => EncoderChoice::Openh264,
+    }
+}
+
+/// The auto-selected encoder died on a signal in its media probe on one GPU, and `encoder`
+/// takes its place there (#1784).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderFallback {
+    pub crashed: EncoderChoice,
+    pub signal: &'static str,
+    pub encoder: EncoderChoice,
+}
+
+impl EncoderFallback {
+    /// The vendor's own hardware encoder in place of the auto-selected Vulkan one. `None`
+    /// when the operator chose the encoder, or the default is not Vulkan.
+    pub fn candidate(
+        settings: &RuntimeSettings,
+        gpu: &crate::messages::GpuCapacity,
+        signal: &'static str,
+    ) -> Option<Self> {
+        let encoder = match (gpu.vendor.as_str(), settings.encoder) {
+            ("nvidia", EncoderChoice::Vulkan) => EncoderChoice::Nvenc,
+            ("amd" | "intel", EncoderChoice::Vulkan) => EncoderChoice::Va,
+            _ => return None,
+        };
+        settings.encoder_auto.then_some(EncoderFallback {
+            crashed: settings.encoder,
+            signal,
+            encoder,
+        })
+    }
+
+    /// Still the candidate under `settings`: an operator's choice made since then wins.
+    pub fn applies(&self, settings: &RuntimeSettings, gpu: &crate::messages::GpuCapacity) -> bool {
+        Self::candidate(settings, gpu, self.signal) == Some(*self)
     }
 }
 
@@ -309,6 +347,7 @@ impl RuntimeSettings {
             lookup("QUASAR_RENDER_NODE").unwrap_or_else(|| "software".into());
         RuntimeSettings {
             encoder: resolve_encoder_choice_with(lookup),
+            encoder_auto: lookup("QUASAR_ENCODER").is_none_or(|raw| raw.trim().is_empty()),
             render_node: canonicalize_render_node(&render_node_configured),
             render_node_configured,
             cuda_device_id: lookup("QUASAR_CUDA_DEVICE")
@@ -347,12 +386,22 @@ impl RuntimeSettings {
         }
     }
 
+    /// These settings on `encoder`, as a fixed choice: a crash there never falls back again.
+    pub fn with_encoder(&self, encoder: EncoderChoice) -> Self {
+        RuntimeSettings {
+            encoder,
+            encoder_auto: false,
+            ..self.clone()
+        }
+    }
+
     /// Overlay a control-plane resolved-settings JSON object. Unknown keys and
     /// type-mismatched values are ignored (the control plane already validated;
     /// this is defensive). Each key maps to one field.
     pub fn apply_json(&mut self, v: &serde_json::Value) {
         if let Some(x) = v.get("encoder").and_then(|x| x.as_str()) {
             self.encoder = parse_encoder(x);
+            self.encoder_auto = false;
         }
         if let Some(x) = v.get("render_node").and_then(|x| x.as_str()) {
             self.render_node = canonicalize_render_node(x);
@@ -541,7 +590,7 @@ impl RuntimeSettings {
 }
 
 /// The hostcfg catalog's `encoder` enum string for an `EncoderChoice`.
-fn encoder_str(e: EncoderChoice) -> &'static str {
+pub(crate) fn encoder_str(e: EncoderChoice) -> &'static str {
     match e {
         EncoderChoice::Openh264 => "openh264",
         EncoderChoice::Va => "va",
@@ -1337,6 +1386,60 @@ mod tests {
                 .map(String::as_str),
             Some("")
         );
+    }
+
+    fn fallback_gpu(vendor: &str) -> crate::messages::GpuCapacity {
+        crate::messages::GpuCapacity {
+            index: 0,
+            vendor: vendor.into(),
+            model: "test".into(),
+            vram_mb_total: 8192,
+            encode_slots_total: 2,
+            render_node: None,
+            device_path: None,
+            driver_identity: None,
+            codecs: None,
+            vulkan_encode_excluded: false,
+        }
+    }
+
+    #[test]
+    fn only_an_unset_encoder_is_auto_selected() {
+        let auto = |raw: Option<&str>| {
+            RuntimeSettings::baseline_with(&|k| {
+                (k == "QUASAR_ENCODER")
+                    .then(|| raw.map(String::from))
+                    .flatten()
+            })
+            .encoder_auto
+        };
+        assert!(auto(None));
+        assert!(auto(Some(" ")), "compose passes a blank through");
+        assert!(!auto(Some("vulkan")));
+        assert!(!auto(Some("bogus")));
+
+        let mut s = RuntimeSettings::baseline_with(&|_| None);
+        s.apply_json(&serde_json::json!({ "gop": 90 }));
+        assert!(s.encoder_auto);
+        s.apply_json(&serde_json::json!({ "encoder": "vulkan" }));
+        assert!(!s.encoder_auto, "an admin override is a choice");
+    }
+
+    #[test]
+    fn only_an_auto_selected_vulkan_falls_back_to_the_vendors_encoder() {
+        use EncoderChoice::*;
+        let mut s = RuntimeSettings::baseline_with(&|_| None);
+        let mut pick = |encoder, vendor, auto| {
+            s.encoder = encoder;
+            s.encoder_auto = auto;
+            EncoderFallback::candidate(&s, &fallback_gpu(vendor), "SIGABRT").map(|f| f.encoder)
+        };
+        assert_eq!(pick(Vulkan, "nvidia", true), Some(Nvenc));
+        assert_eq!(pick(Vulkan, "amd", true), Some(Va));
+        assert_eq!(pick(Vulkan, "nvidia", false), None, "operator's choice");
+        assert_eq!(pick(Nvenc, "nvidia", true), None);
+        assert_eq!(pick(Va, "intel", true), None);
+        assert_eq!(pick(Vulkan, "software", true), None);
     }
 
     // VK-05: "vulkan" resolves to EncoderChoice::Vulkan via the same config_update/

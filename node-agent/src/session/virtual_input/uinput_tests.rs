@@ -127,7 +127,7 @@ fn rel(code: i32, value: i32) -> (u16, u16, i32) {
 }
 
 /// The launch path itself: this is the call the `UI_SET_PHYS` bug failed, and
-/// what `session/host.rs` treats as fatal. With four pads each has its own node and `phys`,
+/// what `session/source.rs` treats as fatal. With four pads each has its own node and `phys`,
 /// and a write to pad 1 reads back on pad 1 only (#1466).
 #[test]
 #[ignore = "needs /dev/uinput and root: make test-uinput"]

@@ -31,8 +31,7 @@ pub const PULSE_NAME_PREFIX: &str = "quasar-pulse-";
 /// The session's output sink, baked into the daemon config
 /// (`module-null-sink sink_name=…`) and injected into app containers as `PULSE_SINK`, so a
 /// client enumerating sinks by name routes here instead of a phantom/`auto_null` sink.
-/// Public so both app dispatch sites (`host.rs`, `source.rs`) inject the same literal the
-/// daemon config uses.
+/// Public so app dispatch (`source.rs`) injects the same literal the daemon config uses.
 pub const QUASAR_SINK_NAME: &str = "quasar_output";
 
 /// The monitor source of [`QUASAR_SINK_NAME`], recorded by the host-audio capture

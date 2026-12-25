@@ -284,9 +284,12 @@ func (s *Store) ScheduleAndCreate(ctx context.Context, p CreateParams) (Session,
 			if s.awaitHomeHoldRelease(ctx, p, settling.holder, settleUntil) {
 				continue
 			}
-			err = ErrHomeConflict
+			if !settling.teardown {
+				err = ErrHomeConflict
+			}
 		}
-		if p.ManagedHome && errors.Is(err, ErrHomeConflict) {
+		// An unfinished teardown is no fault of the claim: nothing to diagnose.
+		if p.ManagedHome && errors.Is(err, ErrHomeConflict) && (settling == nil || !settling.teardown) {
 			if diagnosisErr := s.persistHomeConflict(ctx, p); diagnosisErr != nil {
 				return Session{}, diagnosisErr
 			}

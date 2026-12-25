@@ -21,6 +21,7 @@ use crate::capacity;
 use crate::config::Config;
 use crate::health::HealthState;
 use crate::host_probe;
+use crate::host_probe::outcome::{ProbeOutcome, FALLBACK_CHECK_PREFIX};
 use crate::images::ImageManager;
 use crate::messages::{
     AgentMsg, AppSpec, Auth, CodecThroughput, ControlMsg, LaunchProgress, SessionKind, StreamSpec,
@@ -91,6 +92,7 @@ fn default_runner() -> RunnerFn {
          capture_rx,
          metrics,
          adopt_rx| {
+            let runtime = session_id.clone();
             run_blocking(
                 session_id,
                 cfg,
@@ -104,6 +106,9 @@ fn default_runner() -> RunnerFn {
                 metrics,
                 adopt_rx,
             );
+            // A deadline the runner started after the manager dropped its handle has no
+            // one else to forget it.
+            crate::session::teardown::forget(&runtime);
         },
     )
 }
@@ -1227,6 +1232,26 @@ async fn preload_encoders(elements: Vec<String>) {
     }
 }
 
+/// The encoder of a GPU or of the whole host changed: re-probe what the host advertises,
+/// load what its sessions will build, and give the next warm-up the same encoder.
+async fn refresh_encoder_plan(mgr: &mut SessionManager) {
+    if mgr.host_codecs_stale() {
+        let settings = mgr.codec_stack().host_settings();
+        let encoder = settings.encoder;
+        let nvidia_host = mgr.gpu_inventory.iter().any(|g| g.vendor == "nvidia");
+        mgr.host_codec_report =
+            offload_probe(move || probe_host_codecs(&settings, nvidia_host)).await;
+        mgr.probed_encoder = Some(encoder);
+        info!(
+            "effective encoder changed to {encoder:?}; re-probed codecs: {:?}",
+            mgr.host_codec_report
+        );
+    }
+    mgr.sync_warmup_settings();
+    let preload = mgr.encoders_to_preload(&mgr.codec_stack());
+    preload_encoders(preload).await;
+}
+
 /// A restart marker is proved before registration. This uses fresh device
 /// inventory and a bounded media child in the new process; prior connection
 /// probe results are deliberately not reused as startup proof.
@@ -1241,10 +1266,9 @@ async fn verify_hardware_boot(settings: crate::session::settings::RuntimeSetting
     let inventory = offload_probe(detect_capacity_blocking).await.gpus;
     verify_boot_device_with(&settings, &inventory, |spec| async move {
         let (_sender, preempt) = tokio::sync::watch::channel(false);
-        matches!(
-            crate::host_probe::media::run(None, spec, preempt).await,
-            Ok(crate::host_probe::outcome::ChildEnd::Exited { code: 0, .. })
-        )
+        crate::host_probe::media::run(None, spec, preempt)
+            .await
+            .ok()
     })
     .await
 }
@@ -1255,8 +1279,8 @@ async fn verify_boot_device_with<F, Fut>(
     probe: F,
 ) -> bool
 where
-    F: FnOnce(crate::host_probe::child::ChildSpec) -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    F: FnMut(crate::host_probe::child::ChildSpec) -> Fut,
+    Fut: std::future::Future<Output = Option<crate::host_probe::outcome::ChildEnd>>,
 {
     let mut matching = inventory.iter().filter(|gpu| {
         (gpu.render_node.as_deref() == Some(settings.render_node_configured.as_str())
@@ -1277,23 +1301,25 @@ where
     if std::fs::File::open(gpu.device_path.as_deref().unwrap_or(&settings.render_node)).is_err() {
         return false;
     }
-    let spec = match crate::host_probe::media::child_spec(
+    let outcome = crate::host_probe::media::probe_floor(
         settings,
         inventory,
         gpu.index,
         None,
         Duration::from_secs(45),
-    ) {
-        Ok(spec) => spec,
-        Err(error) => {
+        probe,
+    )
+    .await;
+    match outcome {
+        Some(ProbeOutcome::Pass { .. } | ProbeOutcome::PassOnFallback { .. }) => true,
+        other => {
             warn!(
-                token = "policy-boot-probe-unavailable",
-                "cannot construct hardware startup probe: {error:#}"
+                token = "policy-boot-probe-not-passed",
+                "the hardware startup probe did not pass: {other:?}"
             );
-            return false;
+            false
         }
-    };
-    probe(spec).await
+    }
 }
 
 /// Why a vulkan codec plan is degraded, which decides the log line.
@@ -1486,6 +1512,7 @@ struct CodecStack<'a> {
     agent_image: &'a str,
     gpus: &'a [crate::messages::GpuCapacity],
     settings: &'a crate::session::settings::RuntimeSettings,
+    evidence: &'a crate::host_probe::outcome::CodecEvidence,
     /// `gst::init` succeeded (the host-level probe returned a report): without it there
     /// is no registry to plan from, and every GPU is H.264-only.
     registry: bool,
@@ -1493,11 +1520,76 @@ struct CodecStack<'a> {
 }
 
 impl CodecStack<'_> {
+    fn fallback(
+        &self,
+        gpu: &crate::messages::GpuCapacity,
+    ) -> Option<crate::session::settings::EncoderFallback> {
+        self.evidence
+            .fallback(gpu.index)
+            .filter(|f| f.applies(self.settings, gpu))
+    }
+
+    /// The encoder sessions on `gpu` get (#1784). Whatever describes a GPU asks here, never
+    /// `settings.encoder`, which stays what was configured.
+    fn encoder(&self, gpu: &crate::messages::GpuCapacity) -> EncoderChoice {
+        self.fallback(gpu)
+            .map_or(self.settings.encoder, |f| f.encoder)
+    }
+
+    fn settings_on(&self, gpu_index: i32) -> crate::session::settings::RuntimeSettings {
+        let gpu = self.gpus.iter().find(|g| g.index == gpu_index);
+        match gpu.and_then(|g| self.fallback(g)) {
+            Some(f) => self.settings.with_encoder(f.encoder),
+            None => self.settings.clone(),
+        }
+    }
+
+    /// The settings for what the host reports or runs as a whole, where the wire has one
+    /// encoder: the one every usable GPU is on, else the configured one.
+    /// shortcut: a host whose GPUs differ reports the default for all, until the contract
+    /// carries an encoder per GPU.
+    fn host_settings(&self) -> crate::session::settings::RuntimeSettings {
+        match self.shared_encoder() {
+            Some(encoder) if encoder != self.settings.encoder => {
+                self.settings.with_encoder(encoder)
+            }
+            _ => self.settings.clone(),
+        }
+    }
+
+    /// The encoder every usable GPU is on. `None` when they differ.
+    fn shared_encoder(&self) -> Option<EncoderChoice> {
+        let mut encoders = self
+            .gpus
+            .iter()
+            .filter(|g| g.encode_slots_total > 0)
+            .map(|g| self.encoder(g));
+        let first = encoders.next().unwrap_or(self.settings.encoder);
+        encoders.all(|e| e == first).then_some(first)
+    }
+
+    /// `report` as sent: a fallback's warning goes as soon as the fallback no longer
+    /// applies, not when the re-probe concludes.
+    fn readiness(
+        &self,
+        report: &crate::readiness::report::ReadinessReport,
+    ) -> Vec<crate::messages::ReadinessCheck> {
+        let current: Vec<String> = self
+            .gpus
+            .iter()
+            .filter(|g| self.fallback(g).is_some())
+            .map(|g| format!("{FALLBACK_CHECK_PREFIX}{}", g.index))
+            .collect();
+        let mut checks = report.merged();
+        checks.retain(|c| !c.id.starts_with(FALLBACK_CHECK_PREFIX) || current.contains(&c.id));
+        checks
+    }
+
     fn plan(&self, gpu: &crate::messages::GpuCapacity) -> BTreeSet<Codec> {
         if !self.registry {
             return BTreeSet::new();
         }
-        (self.layers.plan)(self.settings.encoder, gpu_render_node_for_plan(gpu))
+        (self.layers.plan)(self.encoder(gpu), gpu_render_node_for_plan(gpu))
     }
 
     fn pyrowave(&self) -> bool {
@@ -1554,7 +1646,12 @@ impl CodecStack<'_> {
             agent_image: self.agent_image.to_string(),
             driver: driver_parts.join(","),
             gpus,
-            settings: probe_relevant_settings(&self.settings.effective_map()),
+            // `encoder_auto`: the default made explicit is a new question for the probe.
+            settings: format!(
+                "{},encoder_auto={}",
+                probe_relevant_settings(&self.settings.effective_map()),
+                self.settings.encoder_auto
+            ),
             codecs: BTreeMap::new(),
         }
     }
@@ -1567,8 +1664,8 @@ impl CodecStack<'_> {
 fn gpu_codec_sets(
     stack: &CodecStack<'_>,
     report: &crate::readiness::report::ReadinessReport,
-    evidence: &crate::host_probe::outcome::CodecEvidence,
 ) -> GpuCodecSets {
+    let evidence = stack.evidence;
     let identity = stack.identity();
     let pyrowave = stack
         .gpus
@@ -2449,20 +2546,37 @@ async fn connect_and_run(
     // capacity report already carries the auto-detected value. Matches what
     // `SessionManager::new` seeds; the first config_update re-sends the overlay view.
     let first_settings = sessions.mgr.runtime_settings.clone();
+    // A host-probe result produced while disconnected: pure in-memory work, and it decides
+    // the encoder everything below describes.
+    while let Ok(update) = sessions.probe_updates.try_recv() {
+        crate::host_probe::orchestrator::apply(
+            &mut sessions.mgr.readiness,
+            &mut sessions.mgr.codec_evidence,
+            update,
+        );
+    }
+    // Not yet `mgr`'s stack (`begin_connection` adopts it below), so built from the same
+    // locals the first capacity message reports.
+    let mut first_stack = CodecStack {
+        agent_image: agent_image_identity,
+        gpus: &gpu_inventory,
+        settings: &first_settings,
+        evidence: &sessions.mgr.codec_evidence,
+        registry: false,
+        layers: sessions.mgr.codec_layers,
+    };
+    let first_host_settings = first_stack.host_settings();
     // Probed once (the gst registry is process-stable) and reused in every capacity
     // re-send below.
     let nvidia_host = cap.gpus.iter().any(|g| g.vendor == "nvidia");
     let host_codec_report = {
-        let settings = first_settings.clone();
+        let settings = first_host_settings.clone();
         offload_probe(move || probe_host_codecs(&settings, nvidia_host)).await
     };
+    first_stack.registry = host_codec_report.is_some();
     // Before the first capacity report, so before any assignment is handled.
-    preload_encoders(sessions.mgr.encoders_to_preload(
-        first_settings.encoder,
-        &gpu_inventory,
-        host_codec_report.is_some(),
-    ))
-    .await;
+    let preload = sessions.mgr.encoders_to_preload(&first_stack);
+    preload_encoders(preload).await;
     // The host readiness check set: advisory only, reported and logged, never gating.
     // Every input is already paid for (the vendor read, the #375 lib32 probe, the
     // codec probe above), so nothing here re-probes or launches a container.
@@ -2487,29 +2601,8 @@ async fn connect_and_run(
         .mgr
         .readiness
         .refreshed(readiness.clone(), SystemTime::now());
-    // A host-probe result produced while disconnected: pure in-memory work, so it is
-    // safe inside the handshake window, unlike everything above it.
-    while let Ok(update) = sessions.probe_updates.try_recv() {
-        crate::host_probe::orchestrator::apply(
-            &mut sessions.mgr.readiness,
-            &mut sessions.mgr.codec_evidence,
-            update,
-        );
-    }
     sessions.mgr.agent_image_identity = agent_image_identity.to_string();
-    // Not yet `mgr`'s stack (`begin_connection` adopts it below), so built from the same
-    // locals this message reports.
-    let first_gpu_codec_sets = gpu_codec_sets(
-        &CodecStack {
-            agent_image: agent_image_identity,
-            gpus: &gpu_inventory,
-            settings: &first_settings,
-            registry: host_codec_report.is_some(),
-            layers: sessions.mgr.codec_layers,
-        },
-        &sessions.mgr.readiness,
-        &sessions.mgr.codec_evidence,
-    );
+    let first_gpu_codec_sets = gpu_codec_sets(&first_stack, &sessions.mgr.readiness);
     let first_codecs = Some(host_codecs_from_sets(&first_gpu_codec_sets));
     apply_gpu_codecs(&mut cap.gpus, &first_gpu_codec_sets);
     let capacity_msg = AgentMsg::Capacity {
@@ -2524,10 +2617,10 @@ async fn connect_and_run(
         gpu_detection: cap.gpu_detection,
         gpu_detection_reason: cap.gpu_detection_reason,
         console_capabilities: Some(cap.console),
-        effective_settings: Some(capacity_effective_settings(&first_settings)),
+        effective_settings: Some(capacity_effective_settings(&first_host_settings)),
         codecs: first_codecs,
         codec_throughput: advertised_codec_throughput(&host_codec_report),
-        readiness: Some(sessions.mgr.readiness.merged()),
+        readiness: Some(first_stack.readiness(&sessions.mgr.readiness)),
     };
     send(&mut tx, &capacity_msg).await?;
     info!("capacity report sent");
@@ -2593,7 +2686,7 @@ async fn connect_and_run(
     // Cached with the encoder it was probed for, so capacity re-sends reuse it unless
     // a config_update flips the effective encoder and marks it stale.
     mgr.host_codec_report = host_codec_report.clone();
-    mgr.probed_encoder = Some(first_settings.encoder);
+    mgr.probed_encoder = Some(first_host_settings.encoder);
 
     // #488: the golden-home warm-up. Scheduled by the control plane and claimed over
     // the additive `/v1/agent/jobs/*` HTTP pull, so `protocol/agent-api.md` is
@@ -2621,7 +2714,7 @@ async fn connect_and_run(
         warmup_store.clone(),
         Arc::new(crate::session::warmup::host::AgentWarmupHost::new(
             ContainerRuntime::from_env(),
-            mgr.runtime_settings.clone(),
+            mgr.warmup_settings.clone(),
         )),
         warmup_control.clone(),
         warmup_activity.clone(),
@@ -2925,24 +3018,7 @@ async fn connect_and_run(
                             // either hides a codec or routes (say) an h265 session to a
                             // host whose live encoder cannot produce it, which fails it.
                             if mgr.host_codecs_stale() {
-                                let settings = mgr.runtime_settings.clone();
-                                let nvidia_host =
-                                    mgr.gpu_inventory.iter().any(|g| g.vendor == "nvidia");
-                                mgr.host_codec_report = offload_probe(move || {
-                                    probe_host_codecs(&settings, nvidia_host)
-                                })
-                                .await;
-                                mgr.probed_encoder = Some(mgr.runtime_settings.encoder);
-                                preload_encoders(mgr.encoders_to_preload(
-                                    mgr.runtime_settings.encoder,
-                                    &mgr.gpu_inventory,
-                                    mgr.host_codec_report.is_some(),
-                                ))
-                                .await;
-                                info!(
-                                    "effective encoder changed by config_update; re-probed codecs: {:?}",
-                                    mgr.host_codec_report
-                                );
+                                refresh_encoder_plan(&mut *mgr).await;
                             }
                             let cap = offload_probe(detect_capacity_blocking).await;
                             mgr.adopt_inventory(cap.gpus.clone(), cap.vram_targets);
@@ -2970,10 +3046,10 @@ async fn connect_and_run(
                                 gpu_detection: cap.gpu_detection,
                                 gpu_detection_reason: cap.gpu_detection_reason,
                                 console_capabilities: Some(cap.console),
-                                effective_settings: Some(capacity_effective_settings(&mgr.runtime_settings)),
+                                effective_settings: Some(capacity_effective_settings(&mgr.codec_stack().host_settings())),
                                 codecs: Some(host_codecs_from_sets(&gpu_sets)),
                                 codec_throughput: advertised_codec_throughput(&mgr.host_codec_report),
-                                readiness: Some(mgr.readiness.merged()),
+                                readiness: Some(mgr.codec_stack().readiness(&mgr.readiness)),
                             };
                             send(&mut tx, &capacity_msg).await?;
                             info!("re-sent capacity after config_update (fresh effective_settings)");
@@ -3030,10 +3106,10 @@ async fn connect_and_run(
                         gpu_detection: cap.gpu_detection,
                         gpu_detection_reason: cap.gpu_detection_reason,
                         console_capabilities: Some(cap.console),
-                        effective_settings: Some(capacity_effective_settings(&mgr.runtime_settings)),
+                        effective_settings: Some(capacity_effective_settings(&mgr.codec_stack().host_settings())),
                         codecs: Some(host_codecs_from_sets(&gpu_sets)),
                         codec_throughput: advertised_codec_throughput(&mgr.host_codec_report),
-                        readiness: Some(mgr.readiness.merged()),
+                        readiness: Some(mgr.codec_stack().readiness(&mgr.readiness)),
                     };
                     send(&mut tx, &capacity_msg).await?;
                 }
@@ -3245,7 +3321,11 @@ async fn connect_and_run(
             // forgotten. Applying is pure in-memory work; the result reaches the
             // control plane on the next capacity message, per spec #252.
             Some(update) = probe_updates.recv() => {
+                let before = mgr.gpu_encoders();
                 host_probe::orchestrator::apply(&mut mgr.readiness, &mut mgr.codec_evidence, update);
+                if mgr.gpu_encoders() != before {
+                    refresh_encoder_plan(&mut *mgr).await;
+                }
                 send_fresh_capacity(&mut tx, &mut *mgr).await?;
             }
         }
@@ -3537,7 +3617,8 @@ struct SessionManager {
     agent_image_identity: String,
     /// #301 layers 1 and 2, read live from the current inventory at every send.
     codec_layers: CodecLayers,
-    /// Which stack each held codec-probe pass was proven under; lives beside `readiness`.
+    /// Which stack each held codec-probe pass was proven under, and each GPU's encoder
+    /// fallback; lives beside `readiness`.
     codec_evidence: crate::host_probe::outcome::CodecEvidence,
     /// What the scheduler was last told, so a refresh re-notifies only on a change.
     notified_probe_inputs: Option<crate::host_probe::decision::ProbeInputs>,
@@ -3545,9 +3626,11 @@ struct SessionManager {
     /// checks survive a control-plane restart; registration and the 15 s refresh only
     /// replace the locally computed set.
     readiness: crate::readiness::report::ReadinessReport,
-    /// The encoder `host_codec_report` was probed for; compared against
-    /// `runtime_settings.encoder` to decide staleness.
+    /// The encoder `host_codec_report` was probed for; compared against the host's
+    /// effective one to decide staleness.
     probed_encoder: Option<crate::session::EncoderChoice>,
+    /// What the next template warm-up runs with, shared with its host. `None`: skip it.
+    warmup_settings: Arc<Mutex<Option<crate::session::settings::RuntimeSettings>>>,
     /// True once a GPU-global Vulkan fault is detected: new assigns are rejected and
     /// every running session is signalled to stop, then the guarded restart exits for a
     /// clean `gst::init`.
@@ -3956,6 +4039,18 @@ impl RunningHandle {
         self.held.is_none()
     }
 
+    /// Stop the runtime as one no session will adopt. Its id has ended at the control plane:
+    /// what it reports from here is the release, as for a held runtime. The closed adoption
+    /// channel tells its runner so (`runner::reported_bytes_used`), and closes before the stop.
+    fn release(&mut self) {
+        self.adopt = std::sync::mpsc::channel().0;
+        self.stop.store(true, Ordering::Relaxed);
+        self.held = Some(Held {
+            since: self.held.map_or_else(Instant::now, |held| held.since),
+            released: true,
+        });
+    }
+
     /// True while a declined runtime's terminal proof has not yet been delivered.
     fn proof_blocked(&self) -> bool {
         self.proof_gate
@@ -4040,11 +4135,7 @@ struct Restreaming {
 /// bind-mounts them while it stops (#1160).
 fn decline(owner: u64, id: &str, h: &mut RunningHandle) {
     crate::compat_tools::rehold(id, h.compat_tools.clone(), false, owner);
-    h.stop.store(true, Ordering::Relaxed);
-    h.held = Some(Held {
-        since: h.held.map_or_else(Instant::now, |held| held.since),
-        released: true,
-    });
+    h.release();
 }
 
 fn media_client(report: ClientReport) -> AgentMsg {
@@ -4236,6 +4327,7 @@ impl SessionManager {
         let mut runtime_settings = crate::session::settings::RuntimeSettings::baseline();
         seed_nvidia_lib32(&mut runtime_settings, &nvidia_lib32_probed);
         let deployment_baseline = runtime_settings.clone();
+        let warmup_settings = Arc::new(Mutex::new(Some(runtime_settings.clone())));
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
             lifecycle_v1: false,
@@ -4277,6 +4369,7 @@ impl SessionManager {
             notified_probe_inputs: None,
             readiness: Default::default(),
             probed_encoder: None,
+            warmup_settings,
             draining: false,
             runner: default_runner(),
             warmup_activity: None,
@@ -4332,15 +4425,9 @@ impl SessionManager {
     /// host-wide and on each GPU, whose plan (#301) can fall back to another vendor's
     /// plugin. Empty while a session or a warm-up is held, because a plugin's init
     /// beside a live compositor is the overlap the preload exists to avoid; the runner
-    /// then loads it ahead of its own source. `registry` is false when GStreamer did
-    /// not initialise.
-    fn encoders_to_preload(
-        &self,
-        encoder: EncoderChoice,
-        gpus: &[crate::messages::GpuCapacity],
-        registry: bool,
-    ) -> Vec<String> {
-        if !registry
+    /// then loads it ahead of its own source.
+    fn encoders_to_preload(&self, stack: &CodecStack<'_>) -> Vec<String> {
+        if !stack.registry
             || !self.pending.is_empty()
             || !self.running.is_empty()
             || self.warmup_reserved()
@@ -4348,9 +4435,14 @@ impl SessionManager {
             return Vec::new();
         }
         let knobs = crate::session::pipeline::EncoderKnobs::from_env();
-        std::iter::once("software")
-            .chain(gpus.iter().map(gpu_render_node_for_plan))
-            .flat_map(|node| {
+        std::iter::once((stack.host_settings().encoder, "software"))
+            .chain(
+                stack
+                    .gpus
+                    .iter()
+                    .map(|g| (stack.encoder(g), gpu_render_node_for_plan(g))),
+            )
+            .flat_map(|(encoder, node)| {
                 crate::session::pipeline::probe_codec_support(encoder, knobs, node).elements
             })
             .collect()
@@ -4364,10 +4456,26 @@ impl SessionManager {
             .unwrap_or(false)
     }
 
+    fn sync_warmup_settings(&self) {
+        let stack = self.codec_stack();
+        *self
+            .warmup_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            stack.shared_encoder().map(|_| stack.host_settings());
+    }
+
+    /// The encoder sessions on each GPU get, in inventory order.
+    fn gpu_encoders(&self) -> Vec<EncoderChoice> {
+        let stack = self.codec_stack();
+        stack.gpus.iter().map(|g| stack.encoder(g)).collect()
+    }
+
     /// Refresh what a probe run reads. Called before every `registered`/
     /// `inputs_observed` send so a `Start` the orchestrator issues right after always
     /// sees the settings/inventory this exact message describes.
     fn set_probe_context(&self) {
+        self.sync_warmup_settings();
         if let Some(runner) = &self.probe_runner {
             runner.set_context(crate::host_probe::runner::ProbeContext {
                 settings: self.runtime_settings.clone(),
@@ -4418,6 +4526,7 @@ impl SessionManager {
             agent_image: &self.agent_image_identity,
             gpus: &self.gpu_inventory,
             settings: &self.runtime_settings,
+            evidence: &self.codec_evidence,
             registry: self.host_codec_report.is_some(),
             layers: self.codec_layers,
         }
@@ -4427,7 +4536,7 @@ impl SessionManager {
     /// `advertised_codecs` (the host union) and `apply_gpu_codecs` (the per-GPU wire
     /// field) both derive from.
     fn gpu_codec_sets(&self) -> GpuCodecSets {
-        gpu_codec_sets(&self.codec_stack(), &self.readiness, &self.codec_evidence)
+        gpu_codec_sets(&self.codec_stack(), &self.readiness)
     }
 
     /// `capacity.codecs` for the current stack (#301). Test-only: a real capacity send
@@ -4511,7 +4620,7 @@ impl SessionManager {
     /// True when the cached report was probed for a different encoder than the current
     /// effective one, so it must be re-probed before the next capacity report.
     fn host_codecs_stale(&self) -> bool {
-        self.probed_encoder != Some(self.runtime_settings.encoder)
+        self.probed_encoder != Some(self.codec_stack().host_settings().encoder)
     }
 
     fn bind_assignment(&self, gpu_index: i32, cfg: &mut SessionConfig) -> anyhow::Result<()> {
@@ -5008,7 +5117,7 @@ impl SessionManager {
                     }
                 };
                 let mut cfg = SessionConfig::for_assignment_with(
-                    &self.runtime_settings,
+                    &self.codec_stack().settings_on(gpu_index),
                     params,
                     container.clone(),
                 );
@@ -5486,6 +5595,7 @@ impl SessionManager {
                 }
                 if let Some(h) = self.running.get_mut(&session_id) {
                     h.stop.store(true, Ordering::Relaxed);
+                    crate::session::teardown::deadline(&h.runtime_id);
                     if let Some(held) = h.held.as_mut() {
                         // Amendment 39: a stop for an ended session releases its runtime.
                         held.released = true;
@@ -6063,7 +6173,18 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) -> Vec<AgentMsg> {
         let mut abandoned: Vec<String> = Vec::new();
+        let mut overdue: Vec<(String, String, u32)> = Vec::new();
         for (sid, h) in self.running.iter_mut() {
+            // A stop the agent decided itself (drain, shutdown, a declined runtime) starts
+            // its deadline here; `session_stop` already started its own.
+            if h.stop.load(Ordering::Relaxed) {
+                crate::session::teardown::deadline(&h.runtime_id);
+            }
+            if !h.runner_finished() {
+                if let Some(attempt) = crate::session::teardown::kill_due(&h.runtime_id, now) {
+                    overdue.push((sid.clone(), h.runtime_id.clone(), attempt));
+                }
+            }
             // A restream in flight is bounded by its own deadline, not the held TTL.
             let restreaming = h.restreaming.is_some();
             if let Some(held) = h.held.as_mut().filter(|held| {
@@ -6110,6 +6231,9 @@ impl SessionManager {
                     }
                 }
             }
+        }
+        for (sid, runtime_id, attempt) in overdue {
+            self.force_overdue_teardown(&sid, runtime_id, attempt);
         }
         let mut out = Vec::with_capacity(abandoned.len());
         for sid in abandoned {
@@ -6286,13 +6410,7 @@ impl SessionManager {
                 "session {session_id}: not adopting the runtime of {from} ({why}); it is torn \
                  down and the session is built fresh"
             );
-            h.stop.store(true, Ordering::Relaxed);
-            // Its id has ended at the control plane: what it reports from here is the
-            // release, as for a held runtime.
-            h.held = Some(Held {
-                since: h.held.map_or_else(Instant::now, |held| held.since),
-                released: true,
-            });
+            h.release();
             // Amendment 59 via 106: on a cleanup-capable agent the fresh build must wait for
             // the old runtime's qualified terminal proof (verified source removal + durable
             // retirement), not merely thread exit.
@@ -6986,6 +7104,62 @@ impl SessionManager {
         None
     }
 
+    /// A teardown past its bound whose runner has not finished: stop the runtime's
+    /// containers from here, off the control loop. The entry stays in `running`, so it is
+    /// still listed in heartbeats and no terminal is sent: the runner may hold the GPU,
+    /// and a container that would not stop holds the home (agent-api.md, amendment 124).
+    /// `attempt` counts from 1; one follows every 30 s while the runner has not ended.
+    fn force_overdue_teardown(&self, session_id: &str, runtime_id: String, attempt: u32) {
+        if attempt == 1 {
+            error!(
+                token = "session-teardown-overdue",
+                "session {session_id}: teardown has not finished within {}s; stopping its \
+                 containers and holding its report until the runner ends",
+                crate::session::teardown::TEARDOWN_BOUND.as_secs()
+            );
+        }
+        let retire = self.home_source_retire.clone();
+        let session_id = session_id.to_string();
+        let unspawned = runtime_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quasar-td-kill".into())
+            .spawn(move || {
+                let kill = crate::session::teardown::KillAttempt {
+                    runtime: runtime_id,
+                };
+                let gone = retire.as_ref().map_or_else(
+                    || {
+                        crate::runtime::configured()
+                            .and_then(|runtime| {
+                                runtime.retire_session_applications(&kill.runtime).wait()
+                            })
+                            .is_ok()
+                    },
+                    |retire| retire(&kill.runtime),
+                );
+                if gone {
+                    info!(
+                        token = "session-teardown-containers-gone",
+                        "session {session_id}: no container of the overdue teardown is left \
+                         (attempt {attempt}); checking again while its runner has not ended"
+                    );
+                } else {
+                    warn!(
+                        token = "session-teardown-containers-unverified",
+                        "session {session_id}: the overdue teardown's containers could not \
+                         be proven gone (attempt {attempt}); asking again"
+                    );
+                }
+            });
+        if let Err(e) = spawned {
+            warn!(
+                token = "session-teardown-kill-unspawned",
+                "could not start the overdue teardown's container stop for {unspawned}: {e}"
+            );
+            crate::session::teardown::kill_done(&unspawned);
+        }
+    }
+
     /// Remove a terminal session from `running` and free its home refs from the
     /// shared live set (#175), so the GC reaper may reap a now-tombstoned home.
     /// The one place a session's handle goes, however it ended (a terminal report, its proof,
@@ -6995,6 +7169,7 @@ impl SessionManager {
     fn drop_running(&mut self, session_id: &str) {
         if let Some(h) = self.running.remove(session_id) {
             end_webtransport(session_id);
+            crate::session::teardown::forget(&h.runtime_id);
             self.labels.remove(&h.runtime_id);
             self.remove_live_refs(&h.home_refs);
             crate::compat_tools::release(session_id);
@@ -7112,13 +7287,6 @@ impl SessionManager {
         }
         let backstop = self.pending_home_terminal_backstop_interval();
         let handle = self.running.get_mut(session_id)?;
-        // Once the runner has unwound its body (all locals dropped), join it here so the
-        // primary wake never loses a microsecond race against `JoinHandle::is_finished()`.
-        if handle.exited.load(Ordering::Acquire) {
-            if let Some(thread) = handle.thread.take() {
-                let _ = thread.join();
-            }
-        }
         if !handle.runner_finished() {
             handle.pending_home_terminal = Some((event, raw_swap_id));
             if handle.pending_home_terminal_retry.is_none() {
@@ -7175,7 +7343,8 @@ impl SessionManager {
             );
             return None;
         }
-        if let Some(thread) = handle.thread.take() {
+        // `runner_finished` can hold just before the thread itself ends; it then ends detached.
+        if let Some(thread) = handle.thread.take_if(|t| t.is_finished()) {
             let _ = thread.join();
         }
         let released = handle.home_released.clone();
@@ -8283,10 +8452,12 @@ where
         gpu_detection: cap.gpu_detection,
         gpu_detection_reason: cap.gpu_detection_reason,
         console_capabilities: Some(cap.console),
-        effective_settings: Some(capacity_effective_settings(&mgr.runtime_settings)),
+        effective_settings: Some(capacity_effective_settings(
+            &mgr.codec_stack().host_settings(),
+        )),
         codecs: Some(host_codecs_from_sets(&gpu_sets)),
         codec_throughput: advertised_codec_throughput(&mgr.host_codec_report),
-        readiness: Some(mgr.readiness.merged()),
+        readiness: Some(mgr.codec_stack().readiness(&mgr.readiness)),
     };
     send(sink, &msg).await
 }
@@ -8459,14 +8630,44 @@ mod tests {
             vulkan_encode_excluded: false,
         };
         let inventory = [gpu];
-        assert!(verify_boot_device_with(&settings, &inventory, |_| async { true }).await);
-        assert!(!verify_boot_device_with(&settings, &inventory, |_| async { false }).await);
+        use crate::host_probe::outcome::ChildEnd;
+        let exited = |code| {
+            Some(ChildEnd::Exited {
+                code,
+                stdout: String::new(),
+                remediation: None,
+            })
+        };
+        assert!(
+            verify_boot_device_with(&settings, &inventory, |_| std::future::ready(exited(0))).await
+        );
+        assert!(
+            !verify_boot_device_with(&settings, &inventory, |_| std::future::ready(exited(1)))
+                .await
+        );
+        // A crash is proof against a chosen encoder; the auto-selected one gets the
+        // vendor's other encoder, as it does once connected (#1784).
+        let crash_then_pass = |auto: bool| {
+            let mut settings = settings.clone();
+            settings.encoder = EncoderChoice::Vulkan;
+            settings.encoder_auto = auto;
+            let inventory = inventory.clone();
+            async move {
+                let mut ends = vec![exited(0), Some(ChildEnd::Signaled(libc::SIGABRT))];
+                verify_boot_device_with(&settings, &inventory, |_| {
+                    std::future::ready(ends.pop().flatten())
+                })
+                .await
+            }
+        };
+        assert!(!crash_then_pass(false).await);
+        assert!(crash_then_pass(true).await);
         std::fs::remove_file(device).unwrap();
         let called = std::cell::Cell::new(false);
         assert!(
             !verify_boot_device_with(&settings, &inventory, |_| {
                 called.set(true);
-                async { true }
+                std::future::ready(exited(0))
             })
             .await
         );
@@ -10820,6 +11021,198 @@ mod tests {
         );
     }
 
+    const TO_VA: crate::session::settings::EncoderFallback =
+        crate::session::settings::EncoderFallback {
+            crashed: EncoderChoice::Vulkan,
+            signal: "SIGABRT",
+            encoder: EncoderChoice::Va,
+        };
+
+    /// The media probe of `gpu` concludes: on the fallback, or on the default again.
+    fn conclude_media(mgr: &mut SessionManager, gpu: i32, on_fallback: bool) {
+        let summary = "ok".to_string();
+        crate::host_probe::orchestrator::apply(
+            &mut mgr.readiness,
+            &mut mgr.codec_evidence,
+            crate::host_probe::orchestrator::ReportUpdate::Record {
+                target: crate::host_probe::ProbeTarget::gpu(
+                    crate::host_probe::ProbeKind::Media,
+                    gpu,
+                ),
+                outcome: if on_fallback {
+                    ProbeOutcome::PassOnFallback {
+                        summary,
+                        fallback: TO_VA,
+                    }
+                } else {
+                    ProbeOutcome::Pass { summary }
+                },
+                observed_at: SystemTime::now(),
+                evidence: None,
+            },
+        );
+    }
+
+    /// An AMD host on the auto-selected Vulkan encoder. AMD because binding NVENC asks
+    /// `nvidia-smi` for the CUDA ordinal.
+    fn auto_vulkan_mgr(gpus: Vec<crate::messages::GpuCapacity>) -> SessionManager {
+        let mut mgr = codec_mgr(gpus, plan_all);
+        mgr.runtime_settings.encoder = EncoderChoice::Vulkan;
+        mgr.runtime_settings.encoder_auto = true;
+        mgr.runtime_settings.render_node = String::new();
+        mgr
+    }
+
+    fn reported_encoder(mgr: &SessionManager) -> String {
+        capacity_effective_settings(&mgr.codec_stack().host_settings())["encoder"].clone()
+    }
+
+    fn warmup_encoder(mgr: &SessionManager) -> Option<EncoderChoice> {
+        mgr.sync_warmup_settings();
+        let settings = mgr.warmup_settings.lock().unwrap();
+        settings.as_ref().map(|s| s.encoder)
+    }
+
+    fn fallback_warnings(mgr: &SessionManager) -> Vec<String> {
+        mgr.codec_stack()
+            .readiness(&mgr.readiness)
+            .into_iter()
+            .filter(|c| c.status == crate::readiness::WARN)
+            .map(|c| c.id)
+            .collect()
+    }
+
+    fn assigned_cfg(mgr: &mut SessionManager, session_id: &str, gpu_index: i32) -> SessionConfig {
+        let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(1);
+        let reply = mgr.handle_control(
+            session_assign_msg_codec(session_id, gpu_index, "h264"),
+            &evt_tx,
+            &diagnostic_sender(),
+        );
+        assert!(
+            matches!(reply, Some(AgentMsg::Ack { ok: true, .. })),
+            "{reply:?}"
+        );
+        mgr.pending[session_id].cfg.clone()
+    }
+
+    /// #1784: after a fallback every reader of the encoder sees the same one.
+    #[test]
+    fn after_a_fallback_every_reader_sees_the_same_encoder() {
+        let mut mgr = auto_vulkan_mgr(vec![gpu(0, "amd", Some("/dev/dri/renderD128"))]);
+        // The plan tells which encoder it was asked for.
+        mgr.codec_layers.plan = |encoder, _| match encoder {
+            EncoderChoice::Va => BTreeSet::from([Codec::H264, Codec::H265]),
+            _ => BTreeSet::from([Codec::H264, Codec::Av1]),
+        };
+        mgr.probed_encoder = Some(EncoderChoice::Vulkan);
+        assert!(!mgr.host_codecs_stale());
+        let before = probe_inputs(&mgr);
+
+        conclude_media(&mut mgr, 0, true);
+
+        assert_eq!(fallback_warnings(&mgr), ["encoder_fallback_gpu0"]);
+        assert_eq!(reported_encoder(&mgr), "va");
+        assert!(mgr.host_codecs_stale(), "the flat codec report is Vulkan's");
+        assert_eq!(warmup_encoder(&mgr), Some(EncoderChoice::Va));
+        let after = probe_inputs(&mgr);
+        assert_eq!(
+            after.codecs[&0],
+            BTreeSet::from([crate::host_probe::ProbeCodec::H265])
+        );
+        assert_eq!(
+            after.settings, before.settings,
+            "a fallback must not look like a settings change: it would re-probe for ever"
+        );
+        let cfg = assigned_cfg(&mut mgr, "s1", 0);
+        // `configured_encoder` too: a running session rebuilds on it.
+        assert_eq!(
+            (cfg.encoder, cfg.configured_encoder),
+            (EncoderChoice::Va, EncoderChoice::Va)
+        );
+
+        // A later probe passes on the default. New sessions go back to it.
+        conclude_media(&mut mgr, 0, false);
+        assert!(fallback_warnings(&mgr).is_empty());
+        assert_eq!(reported_encoder(&mgr), "vulkan");
+        assert_eq!(
+            assigned_cfg(&mut mgr, "s2", 0).encoder,
+            EncoderChoice::Vulkan
+        );
+        assert_eq!(
+            mgr.pending["s1"].cfg.encoder,
+            EncoderChoice::Va,
+            "a session keeps the encoder it was assigned with"
+        );
+    }
+
+    #[test]
+    fn a_fallback_moves_only_its_own_gpu() {
+        let mut mgr = auto_vulkan_mgr(vec![
+            gpu(0, "amd", Some("/dev/dri/renderD128")),
+            gpu(1, "amd", Some("/dev/dri/renderD129")),
+        ]);
+        conclude_media(&mut mgr, 0, false);
+        conclude_media(&mut mgr, 1, true);
+        assert_eq!(
+            mgr.gpu_encoders(),
+            [EncoderChoice::Vulkan, EncoderChoice::Va]
+        );
+        assert_eq!(
+            assigned_cfg(&mut mgr, "s0", 0).encoder,
+            EncoderChoice::Vulkan
+        );
+        assert_eq!(assigned_cfg(&mut mgr, "s1", 1).encoder, EncoderChoice::Va);
+        assert_eq!(
+            reported_encoder(&mgr),
+            "vulkan",
+            "the GPUs differ, so the host reports what is configured"
+        );
+        assert_eq!(warmup_encoder(&mgr), None, "and warms nothing up");
+        conclude_media(&mut mgr, 0, true);
+        assert_eq!(reported_encoder(&mgr), "va");
+    }
+
+    /// The choice wins at once, before the re-probe it causes has concluded; making the
+    /// default explicit counts as one.
+    #[test]
+    fn an_operators_choice_ends_the_fallback_and_reruns_the_probe() {
+        let mut mgr = auto_vulkan_mgr(vec![gpu(0, "amd", Some("/dev/dri/renderD128"))]);
+        conclude_media(&mut mgr, 0, true);
+        let auto = probe_inputs(&mgr).settings;
+        mgr.runtime_settings
+            .apply_json(&serde_json::json!({ "encoder": "vulkan" }));
+        assert_ne!(probe_inputs(&mgr).settings, auto);
+        assert_eq!(mgr.gpu_encoders(), [EncoderChoice::Vulkan]);
+        assert!(fallback_warnings(&mgr).is_empty());
+    }
+
+    /// The re-probe can wait behind live sessions for hours; what crashed must not come
+    /// back in the meantime.
+    #[test]
+    fn a_fallback_holds_until_the_re_probe_concludes() {
+        let mut mgr = auto_vulkan_mgr(vec![gpu(0, "amd", Some("/dev/dri/renderD128"))]);
+        conclude_media(&mut mgr, 0, true);
+        crate::host_probe::orchestrator::apply(
+            &mut mgr.readiness,
+            &mut mgr.codec_evidence,
+            crate::host_probe::orchestrator::ReportUpdate::Forget(
+                crate::host_probe::ProbeTarget::gpu(crate::host_probe::ProbeKind::Media, 0),
+            ),
+        );
+        assert_eq!(mgr.gpu_encoders(), [EncoderChoice::Va]);
+        assert_eq!(fallback_warnings(&mgr), ["encoder_fallback_gpu0"]);
+
+        // Another device under the same index never crashed anything.
+        crate::host_probe::orchestrator::apply(
+            &mut mgr.readiness,
+            &mut mgr.codec_evidence,
+            crate::host_probe::orchestrator::ReportUpdate::GpuGone(0),
+        );
+        assert_eq!(mgr.gpu_encoders(), [EncoderChoice::Vulkan]);
+        assert!(mgr.readiness.retained("encoder_fallback_gpu0").is_none());
+    }
+
     fn wire(codecs: &[&str]) -> Option<Vec<String>> {
         Some(codecs.iter().map(|c| c.to_string()).collect())
     }
@@ -12365,7 +12758,9 @@ mod tests {
         let (mut mgr, _live_refs) = manager_with_runner(Arc::new(
             |_sid, _cfg, _evt, _diag, _stop, _sig, _swap, _display, _capture, _metrics, _adopt| {},
         ));
-        let idle = mgr.encoders_to_preload(EncoderChoice::Openh264, &[], true);
+        mgr.runtime_settings.encoder = EncoderChoice::Openh264;
+        mgr.host_codec_report = Some(HostCodecReport::default());
+        let idle = mgr.encoders_to_preload(&mgr.codec_stack());
         if crate::session::pipeline::elements_or_skip(&["openh264enc"]) {
             assert_eq!(
                 idle,
@@ -12373,18 +12768,19 @@ mod tests {
                 "an idle agent preloads what it would build"
             );
         }
+        let no_registry = CodecStack {
+            registry: false,
+            ..mgr.codec_stack()
+        };
         assert!(
-            mgr.encoders_to_preload(EncoderChoice::Openh264, &[], false)
-                .is_empty(),
+            mgr.encoders_to_preload(&no_registry).is_empty(),
             "no registry, nothing to resolve"
         );
 
         let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(8);
         start_seam_session(&mut mgr, "live", &evt_tx);
         assert_eq!(mgr.running.len(), 1, "setup: one running session");
-        assert!(mgr
-            .encoders_to_preload(EncoderChoice::Openh264, &[], true)
-            .is_empty());
+        assert!(mgr.encoders_to_preload(&mgr.codec_stack()).is_empty());
     }
 
     /// #128: a new connection must not disturb the sessions the agent carried
@@ -12587,6 +12983,147 @@ mod tests {
                 .is_empty());
         }
         assert!(mgr.running.contains_key("live-sess"));
+        hold.store(true, Ordering::Relaxed);
+    }
+
+    /// agent-api.md, amendment 124: past the bound the sweep stops the containers of a
+    /// teardown whose runner is stuck, and reports nothing while that runner still goes.
+    #[test]
+    fn an_overdue_teardown_has_its_containers_stopped_and_stays_listed() {
+        let hold = Arc::new(AtomicBool::new(false));
+        let hold2 = hold.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered2 = entered.clone();
+        let (mut mgr, _live_refs) = manager_with_runner(Arc::new(
+            move |_sid,
+                  _cfg,
+                  _evt,
+                  _diag,
+                  _stop,
+                  _sig,
+                  _swap,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt| {
+                entered2.store(true, Ordering::Relaxed);
+                // Stuck in a step no stop flag reaches.
+                while !hold2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        ));
+        let forced = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = forced.clone();
+        mgr.home_source_retire = Some(Arc::new(move |id: &str| {
+            seen.lock().unwrap().push(id.to_string());
+            true
+        }));
+        let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(8);
+        start_seam_session(&mut mgr, "stuck-sess", &evt_tx);
+        // A stop that lands before the runner is entered ends its thread at once.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Relaxed) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::Relaxed), "the runner never started");
+        let reply = mgr.handle_control(
+            ControlMsg::SessionStop {
+                id: "stop".into(),
+                session_id: "stuck-sess".into(),
+                reason: "user".into(),
+            },
+            &evt_tx,
+            &diagnostic_sender(),
+        );
+        assert!(matches!(reply, Some(AgentMsg::Ack { ok: true, .. })));
+        let asked = Instant::now();
+        std::thread::sleep(Duration::from_millis(10));
+        let bound = crate::session::teardown::TEARDOWN_BOUND;
+        assert!(
+            crate::session::teardown::deadline("stuck-sess") <= asked + bound,
+            "session_stop did not start the deadline"
+        );
+        let sweep = |mgr: &mut SessionManager, after: Duration| {
+            mgr.reconcile(
+                Instant::now() + after,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender(),
+            )
+        };
+
+        assert!(sweep(&mut mgr, bound - Duration::from_secs(5)).is_empty());
+        assert!(
+            forced.lock().unwrap().is_empty(),
+            "containers were forced inside the bound"
+        );
+
+        let reported = sweep(&mut mgr, bound + Duration::from_secs(1));
+        assert!(
+            reported.is_empty(),
+            "a terminal was reported for a runner still going: {reported:?}"
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while forced.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*forced.lock().unwrap(), vec!["stuck-sess".to_string()]);
+        assert!(
+            mgr.running_ids().contains(&"stuck-sess".to_string()),
+            "the heartbeat must still list a session whose runner has not finished"
+        );
+        hold.store(true, Ordering::Relaxed);
+    }
+
+    /// A stop the agent decides itself gets no `session_stop`: the sweep starts its
+    /// deadline. Dropping the handle forgets the deadline with it.
+    #[test]
+    fn a_stop_the_agent_decided_starts_its_deadline_at_the_sweep_and_ends_it_with_the_handle() {
+        let hold = Arc::new(AtomicBool::new(false));
+        let hold2 = hold.clone();
+        let (mut mgr, _live_refs) = manager_with_runner(Arc::new(
+            move |_sid,
+                  _cfg,
+                  _evt,
+                  _diag,
+                  _stop,
+                  _sig,
+                  _swap,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt| {
+                while !hold2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        ));
+        let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(8);
+        start_seam_session(&mut mgr, "self-stop", &evt_tx);
+        mgr.running["self-stop"].stop.store(true, Ordering::Relaxed);
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        let swept = Instant::now();
+        std::thread::sleep(Duration::from_millis(10));
+        let first = crate::session::teardown::deadline("self-stop");
+        assert!(
+            first <= swept + crate::session::teardown::TEARDOWN_BOUND,
+            "the sweep did not start the deadline of a stop the agent decided"
+        );
+
+        mgr.drop_running("self-stop");
+        assert!(
+            crate::session::teardown::deadline("self-stop") > first,
+            "the dropped handle's deadline was kept"
+        );
+        crate::session::teardown::forget("self-stop");
         hold.store(true, Ordering::Relaxed);
     }
 
@@ -13146,7 +13683,12 @@ mod tests {
         /// completion with no GPU, container or child in sight.
         struct PassAllRunner;
         impl ProbeRunner for PassAllRunner {
-            fn run(&self, _: ProbeTarget, _: watch::Receiver<bool>) -> BoxFuture<RunEnd> {
+            fn run(
+                &self,
+                _: ProbeTarget,
+                _: Option<crate::session::settings::EncoderFallback>,
+                _: watch::Receiver<bool>,
+            ) -> BoxFuture<RunEnd> {
                 Box::pin(async move {
                     RunEnd::Concluded {
                         outcome: ProbeOutcome::Pass {
@@ -18520,6 +19062,96 @@ mod tests {
             true,
         )
         .await;
+    }
+
+    /// #1800: a runner thread that has marked its exit and not ended yet does not hold up the
+    /// terminal proof.
+    #[test]
+    fn the_terminal_proof_does_not_wait_for_a_thread_past_its_exit_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _refs) = manager_with_runner(Arc::new(|_, _, _, _, _, _, _, _, _, _, _| {}));
+        let mut ledger = crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+            dir.path().join("ledger"),
+        )
+        .unwrap();
+        assert!(ledger.record_active("p0").unwrap());
+        mgr.home_cleanup = Some(ledger);
+        mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+        let (tx, _rx) = mpsc::channel(8);
+        start_seam_session(&mut mgr, "p0", &tx);
+        wait_for_finished_thread(&mgr, "p0");
+
+        // Stands in for the thread between the two; it ends by itself so that a join fails
+        // the test instead of hanging it.
+        let (let_go, held_open) = std::sync::mpsc::channel::<()>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let ended_flag = ended.clone();
+        let handle = mgr.running.get_mut("p0").unwrap();
+        assert!(handle.exited.load(Ordering::Acquire));
+        handle.thread = Some(std::thread::spawn(move || {
+            let _ = held_open.recv_timeout(WAIT);
+            ended_flag.store(true, Ordering::Release);
+        }));
+
+        let proof = mgr.prove_home_terminal(
+            "p0",
+            SessionEvent::Stopped {
+                bytes_used: None,
+                detail: None,
+            },
+            None,
+        );
+        assert!(
+            !ended.load(Ordering::Acquire),
+            "the proof waited for the thread to end"
+        );
+        assert!(
+            matches!(proof, Some(AgentMsg::SessionState { ref state, .. }) if state == "stopped")
+        );
+        assert!(!mgr.running.contains_key("p0"));
+        drop(let_go);
+    }
+
+    /// #1800: declining a parked runtime closes its adoption channel before its runner sees
+    /// the stop, which is how the runner knows not to measure a home nobody reads. A session's
+    /// own stop leaves the channel open.
+    #[test]
+    fn a_declined_parked_runtimes_runner_finds_its_adoption_channel_closed() {
+        use std::sync::mpsc::TryRecvError;
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let runner: RunnerFn = Arc::new(
+            move |sid, cfg, _evt, _diag, stop, _sig, _swap, _display, _cap, _m, adopt_rx| {
+                let _ = started_tx.send((sid.clone(), cfg.kind));
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = ended_tx.send((sid, adopt_rx.try_recv().err()));
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let warm = Warm {
+            started,
+            adopted: std::sync::mpsc::channel().1,
+            swaps: std::sync::mpsc::channel().1,
+            evt_tx,
+            _evt_rx,
+        };
+        parked(&mut mgr, &warm, "k1", (1280, 720));
+        // Larger than k1 was built: declined, and p1 is built fresh.
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 730", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p1", cfg, Some("k1"))));
+        assert_eq!(
+            ended.recv_timeout(WAIT).unwrap(),
+            ("k1".to_string(), Some(TryRecvError::Disconnected))
+        );
+        assert_eq!(warm.started.recv_timeout(WAIT).unwrap().0, "p1");
+        assert!(acked(stop(&mut mgr, &warm, "p1")));
+        assert_eq!(
+            ended.recv_timeout(WAIT).unwrap(),
+            ("p1".to_string(), Some(TryRecvError::Empty))
+        );
     }
 
     // #1214 U1: the fast backstop retry for `pending_home_terminal` is bounded and disarms

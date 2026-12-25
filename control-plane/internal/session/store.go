@@ -1066,6 +1066,10 @@ func (s *Store) commitSwap(ctx context.Context, id, newAppID, newSharedAppID, de
 // StateDetail: decoding more would let one unreadable row block the reap of the
 // whole host. `where` is a literal of this file and may use $4 onward.
 // endReason is recorded only on a row it fails; a stopping row keeps its own, else other.
+//
+// A `stopping` row it ends is held (teardown_held): its host was already tearing
+// it down and may still be. That host's next session list, or its own end
+// report, releases it (#1880).
 func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, where string, args ...any) ([]Session, error) {
 	if !isValidUUID(hostID) {
 		return nil, nil // no such host's sessions to reap
@@ -1079,7 +1083,8 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    error_message = CASE WHEN state = 'stopping' THEN error_message ELSE $2 END,
 		    ended_at      = now(),
 		    launch_progress = NULL,
-		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
+		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END,
+		    teardown_held = (sessions.state = 'stopping')
 		FROM t WHERE sessions.id = t.id
 		RETURNING sessions.id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)
@@ -1312,19 +1317,26 @@ func (s *Store) NonTerminalSessionIDsOnHost(ctx context.Context, hostID string) 
 //     counts, through either home: the agent proves the outgoing container's
 //     exit before the target starts (control-api.md §Storage, amendment 62).
 //
+//  4. A session that ended before its host said so still holds the home while
+//     that host lists it (sessions.teardown_held): its container may still be
+//     mounted.
+//
 // It returns the conflicting SESSION ID, not a count (§2.1's 409 body carries
 // it), with its kind and whether it is stopping (homeInUse). $3 (excludeID) is
 // "" at the launch call site, so the exclusion must stay a short-circuited text
 // comparison: an unconditional `::uuid` cast would error on the empty string
 // instead of being the always-true no-op that path needs.
 const liveHomeSessionSQL = `
-	SELECT s.id::text, s.kind, s.state = 'stopping', COALESCE(a.parent_app_id, a.id) <> $2::uuid
+	SELECT s.id::text, s.kind, s.state = 'stopping', COALESCE(a.parent_app_id, a.id) <> $2::uuid,
+	       s.teardown_held,
+	       COALESCE((SELECT h.status IN ('online','draining') FROM hosts h WHERE h.id = s.host_id), false)
 	FROM sessions s
 	JOIN apps a ON a.id = s.app_id
 	WHERE s.user_id = $1::uuid
 	  AND (COALESCE(a.parent_app_id, a.id) = $2::uuid OR s.shared_home_app_id = $2::uuid)
 	  AND ($3 = '' OR s.id != $3::uuid)
-	  AND s.state IN ('pending','assigned','starting','running','stopping')
+	  AND (s.state IN ('pending','assigned','starting','running','stopping') OR s.teardown_held)
+	ORDER BY s.teardown_held
 	LIMIT 1`
 
 // HasLiveUserAppSession is the swap-path single-writer guard (P5-04): the
@@ -1363,13 +1375,23 @@ func (s *Store) HasLiveUserAppSession(ctx context.Context, userID, homeAppID, ex
 // parked holder is never named (control-api.md §Warm Steam, "Claim").
 func homeInUse(ctx context.Context, q rowQuerier, userID, homeAppID, excludeID string) (*HomeInUseError, error) {
 	var id, kind string
-	var stopping, shares bool
-	err := q.QueryRow(ctx, liveHomeSessionSQL, userID, homeAppID, excludeID).Scan(&id, &kind, &stopping, &shares)
+	var stopping, shares, held, connected bool
+	err := q.QueryRow(ctx, liveHomeSessionSQL, userID, homeAppID, excludeID).Scan(&id, &kind, &stopping, &shares, &held, &connected)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if held {
+		slog.WarnContext(ctx, "home refused: its last session ended, and the host has not finished ending it",
+			"session_id", id, "user_id", userID, "home_app_id", homeAppID, "host_connected", connected)
+		// Ended, so nothing to go to. A connected host frees it with its next
+		// heartbeat or end report: waited out as a settling hold is.
+		if connected {
+			return nil, &homeHoldSettlingError{holder: id, teardown: true}
+		}
+		return nil, ErrHomeConflict
 	}
 	if kind == KindParked {
 		return &HomeInUseError{Stopping: stopping, parkedID: id}, nil

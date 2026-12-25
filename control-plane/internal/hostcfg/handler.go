@@ -120,7 +120,9 @@ func (h *Handler) policyViewForConnection(ctx context.Context, hostID string, vi
 				group.Fresh = group.Status == "applied" && group.EvidenceConnection != nil && *group.EvidenceConnection == connection
 				view.Groups[key] = group
 			}
-			if hardware := view.Groups["hardware"]; hardware.Fresh && baselineErr == nil && baseline != nil {
+			hardware := view.Groups["hardware"]
+			sameConnection := hardware.EvidenceConnection != nil && *hardware.EvidenceConnection == connection
+			if (hardware.Fresh || hardware.Reoffered && sameConnection) && baselineErr == nil && baseline != nil {
 				if effective, err := h.store.GetEffective(ctx, hostID); err == nil {
 					resolved, verified := verifiedHardwareValues(hardware, view.Choices, baseline, effective)
 					if verified {
@@ -163,6 +165,10 @@ func (h *Handler) handlePatchPolicy(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid policy edit")
 		return
 	}
+	if !canonicalAttemptID.MatchString(r.PathValue("id")) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid host ID")
+		return
+	}
 	view, err := h.store.SavePolicy(r.Context(), r.PathValue("id"), req.ExpectedRevision, req.Changes, adminUserID(r))
 	if errors.Is(err, ErrHostNotFound) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "host not found")
@@ -186,16 +192,18 @@ func (h *Handler) handlePatchPolicy(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusConflict, "upgrade_required", "The agent has not confirmed typed ownership of this setting group.")
 		return
 	}
-	if err != nil {
-		code := httpx.CodeValidationFailed
-		var invalid *PolicyValidationError
-		if errors.As(err, &invalid) {
-			code = invalid.Code
-			if code == "home_conflict" {
-				code = httpx.CodeValidationFailed
-			}
+	var invalid *PolicyValidationError
+	if errors.As(err, &invalid) {
+		code := invalid.Code
+		if code == "home_conflict" {
+			code = httpx.CodeValidationFailed
 		}
 		httpx.WriteError(w, http.StatusBadRequest, code, err.Error())
+		return
+	}
+	if err != nil {
+		slog.Error("save host policy failed", "host_id", r.PathValue("id"), "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not save host policy")
 		return
 	}
 	h.nudgeNextSessionOffers(r.PathValue("id"))

@@ -251,6 +251,107 @@ fn a_parked_session_is_never_reaped_or_revealed_and_a_claim_streams_on_it() {
     end(session, &mut b);
 }
 
+/// #1800: a parked runtime the agent declined ends with no size, as nobody reads it; one that
+/// ends by itself reports its home's.
+#[test]
+fn a_declined_parked_session_ends_without_measuring_its_home() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, declined, size) in [("kept", false, Some(128)), ("declined", true, None)] {
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::write(runtime.path().join("quasar-launch-helper"), b"").unwrap();
+        let homes = tempfile::tempdir().unwrap();
+        let home = homes.path().join("u1");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("save"), [0u8; 128]).unwrap();
+        let mut session = Session::start_with(tag, Duration::from_secs(60), |cfg| {
+            cfg.runtime_dir = runtime.path().to_str().unwrap().into();
+            cfg.kind = Some(SessionKind::Parked);
+            cfg.home_root = homes.path().to_str().unwrap().into();
+            cfg.container = Some(ContainerSpec {
+                mounts: vec![format!("{}:/home/quasar:rw", home.display())],
+                ..app("-silent")
+            });
+        });
+        session.mute = true;
+        let mut nobody = Peer::new();
+        let offered = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+            s.offers == [1, 1]
+        });
+        assert!(offered, "{tag}: offers per PC: {:?}", session.offers);
+
+        if declined {
+            // As `RunningHandle::release` does: the channel closes before the stop.
+            session.adopt = std::sync::mpsc::channel().0;
+        }
+        session.stop.store(true, Ordering::SeqCst);
+        match session.ends_within(Duration::from_secs(20)) {
+            Some(SessionEvent::Stopped { bytes_used, .. }) => assert_eq!(bytes_used, size, "{tag}"),
+            other => panic!("{tag}: ended with {other:?}"),
+        }
+    }
+}
+
+/// Amendment 111 G10 through the runner: a restart offer the parked session's client never
+/// answered is not what the adopting session is sent. It gets an offer of its own.
+#[test]
+fn an_adoption_sends_a_new_offer_not_the_previous_clients_waiting_one() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (runtime, mut session) = steam_session(
+        "g10runner",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    session.mute = true;
+    let video = PcId::Video as usize;
+    let mut nobody = Peer::new();
+    let offered = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.offers == [1, 1]
+    });
+    assert!(offered, "offers per PC: {:?}", session.offers);
+    // Past G2: a candidate leaves only once `webrtcbin` holds its first offer, so the request
+    // makes the next one.
+    let holds_its_offer = session.pump(&mut nobody, Duration::from_secs(10), |s, _| {
+        s.log.iter().any(|e| {
+            matches!(
+                e,
+                SessionEvent::Signaling(SignalMsg::Ice {
+                    pc: Some(PcId::Video),
+                    ..
+                })
+            )
+        })
+    });
+    assert!(holds_its_offer, "the video transport sent no candidate");
+    session.send_signal(SignalMsg::RestartIce {
+        pc: Some(PcId::Video),
+    });
+    let waiting = session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.offers[video] == 2
+    });
+    assert!(waiting, "restart_ice made no offer");
+
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    adopt(&mut session, "-applaunch 730");
+    assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    let sent = session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.offers[video] > 2
+    });
+    assert!(sent, "the adopting session was sent no offer");
+    assert_eq!(
+        session.offer_seqs[video],
+        [Some(1), Some(2), Some(3)],
+        "G10: offer 2 again is the previous client's"
+    );
+    end(session, &mut nobody);
+}
+
 /// The host's `QUASAR_VIRTUAL_PADS` for one test, unset however the test ends.
 struct HostPads;
 
@@ -321,7 +422,11 @@ fn an_adopted_runtime_keeps_its_pads_and_a_fresh_one_has_the_hosts() {
     assert!(session.pump(&mut c, Duration::from_secs(5), |_, p| {
         p.video.pongs.load(Ordering::Relaxed) > 0
     }));
-    assert_eq!(pad(1).len(), 1, "the take-over lost the second pad or the new viewer's press");
+    assert_eq!(
+        pad(1).len(),
+        1,
+        "the take-over lost the second pad or the new viewer's press"
+    );
     assert!(pad(0).is_empty(), "a dropped number reached pad 0");
     assert!(!runtime.path().join("pad2").exists());
     assert!(
@@ -1360,11 +1465,9 @@ fn a_relaunch_after_set_app_spec_launches_the_app_the_container_now_runs() {
     assert!(bare.launch_spec().is_none());
 }
 
-/// Both launch paths, the runner's source and the standalone host, ask the engine for every
-/// virtual input node of a session with two pads (#1466).
+/// A launch asks the engine for every virtual input node of a session with two pads (#1466).
 #[test]
 fn a_launch_asks_for_every_pad_of_the_session() {
-    use crate::session::host::SessionHost;
     use crate::session::source::{AppSource, SessionResources};
     if !live_webrtc_available() {
         return;
@@ -1377,18 +1480,11 @@ fn a_launch_asks_for_every_pad_of_the_session() {
             .field("WAYLAND_DISPLAY", "wayland-9")
             .build(),
     );
-    let input_nodes = |launch: &mut dyn FnMut()| -> Vec<_> {
-        launched_devices(launch)
-            .iter()
-            .filter_map(|node| node.strip_prefix(dir.path()).ok())
-            .map(|name| name.display().to_string())
-            .collect()
-    };
 
     let mut cfg = super::host_cfg(false);
     cfg.container = Some(app("-silent"));
     let mut res = SessionResources::with_sidecar("launch-pads", Box::new(NoSound));
-    res.devices = Some(devices.clone());
+    res.devices = Some(devices);
     let sink = format!("launch-pads-{}", std::process::id());
     let name = "quasar-sess-launch-pads";
     let mut source = AppSource::new(
@@ -1400,12 +1496,12 @@ fn a_launch_asks_for_every_pad_of_the_session() {
         cfg.container.clone(),
     )
     .expect("app source");
-    let want = ["keyboard", "mouse", "pad0", "pad1"];
-    assert_eq!(input_nodes(&mut || source.on_bus_message(&announced)), want);
-
-    let (mut host, _) = SessionHost::prepare("launch-pads", &cfg).expect("session host");
-    host.devices = Some(devices);
-    assert_eq!(input_nodes(&mut || host.on_bus_message(&announced)), want);
+    let input_nodes: Vec<_> = launched_devices(|| source.on_bus_message(&announced))
+        .iter()
+        .filter_map(|node| node.strip_prefix(dir.path()).ok())
+        .map(|name| name.display().to_string())
+        .collect();
+    assert_eq!(input_nodes, ["keyboard", "mouse", "pad0", "pad1"]);
 }
 
 // Amendment 59: a restream whose session the agent gave up on while it ran (its deadline,

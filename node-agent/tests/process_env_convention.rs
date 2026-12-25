@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 /// at agent start. It runs once, before GStreamer, EGL or a session exists, beside the
 /// runtime's workers, the health server and the homes sweeper.
 const WRITES: &[(&str, usize)] = &[
-    ("main.rs", 2),
+    ("main.rs", 1),
     ("nvidia_volume.rs", 1),
     ("session/mod.rs", 3),
 ];

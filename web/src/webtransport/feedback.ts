@@ -20,7 +20,7 @@ export const REORDER_MIN_SAMPLES = 8;
 const REORDER_PERCENTILE = 0.99;
 /** Below this many fills `ceil(0.99 * n) === n` (the single largest fill); the reorder judge uses
  *  the 2nd-largest instead so one outlier in a sparse second cannot mark the path severe (#1446). */
-const REORDER_PERCENTILE_MIN_SAMPLES = 100;
+export const REORDER_PERCENTILE_MIN_SAMPLES = 100;
 const BUCKET_MS = 5;
 /** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
  *  (#1446), a multiple of {@link BUCKET_MS}. Lab pass 2: `delay 10ms 10ms` measured 17-19 ms,
