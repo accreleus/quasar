@@ -48,6 +48,7 @@ own; the two do not move together, and that is deliberate.
 - Session reads serve `budgets.assign_timeout_s`: how long the control plane waits for a session to leave `assigned` once it has started the assign (the two agent acknowledgements plus the start watchdog, 110 s today), so a client can time that state against the server. It is `null` before that (while the host builds or pulls the image), after `assigned`, and after a control-plane restart (accreleus/photon#113, amendment 118).
 
 ### Changed
+- **Dev tooling:** a console power-off grace test no longer fails on a slow machine, where the grace could end under its database reads; three sibling tests built the same way are changed with it (#1786). No product change.
 - **Dev tooling:** a web test pins the raw button and D-pad layout reported in #348: scrambled with a notice while the remap table has no entry for the pad, every reported control in its place with one. No controller behaves differently yet; the table still waits for a real capture.
 - The WebRTC pacer's default leak ceiling is now 10 ms (`max-queue-ms=10`, was 30 in 0.6.7). The new WebRTC pacer default is no worse than 0.6.7 under packet loss, but the lab did not show the hoped-for drop in freezes against 0.6.6; burst-loss tuning continues in #1826. `QUASAR_WEBRTC_PACER=max-queue-ms=30` restores 0.6.7 (#1755).
 - The agent now hands freed memory back to the system at each session end by default, so memory no longer climbs over many sessions (#1788); set `QUASAR_MALLOC_TRIM=0` to turn it off.
@@ -74,6 +75,7 @@ own; the two do not move together, and that is deliberate.
 - **Classic layout is gone (#857).** It was deprecated in 0.5.1. If you still had it on, you now get the current library, game page, search and single account page, with nothing to do; the Account ▸ Appearance section, which held only its switch, went with it, and a bookmark to it opens the account page. The stored choice is ignored.
 
 ### Fixed
+- Reconnecting to a session that has ended or is stopping now answers `409 session_not_reconnectable` from `POST /v1/sessions/{id}/signaling-token`, as the API contract says, instead of `409 conflict`. A stopping session whose host agent is away gets that `409` too, not a `503` that told the client to keep retrying (#1844).
 - Session reads no longer serve a `budgets` value outside the contract (an integer of at least 1, or `null`). A host with `QUASAR_STEAM_REVEAL_CAP_SECS=0` made `budgets.reveal_cap_s` read `0`, which a strict client rejects along with the whole session; it now reads `null`, the contract's value for a cap that is off. In the web client the "still starting" notice during app boot then follows the app boot timeout on such a host, not a 0 s budget (accreleus/photon#113).
 - Home no longer shows the standard sections for a moment before your own layout loads: the shelves, the featured rail and the banner wait for the server's answer, and a failed re-read keeps the layout you had (#1703).
 - A Home section title takes 64 characters as the server counts them, so an emoji counts as one, not two; a longer title is marked and cannot be saved (#1703).
