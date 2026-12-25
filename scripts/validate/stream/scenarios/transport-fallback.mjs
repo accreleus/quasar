@@ -1,7 +1,8 @@
 // Scenario transport-fallback: a WebTransport session whose transport is made to fail through the hook
 // fault:webtransport-block, either mid-stream (when: "mid") or before the launch (when: "connect"), and what the
 // client does about it (control-api.md §Transport fallback, issue #1260). Reads only what the product exposes
-// (the session row, the events the page itself posts, the <video> the page shows); wraps no browser API.
+// (the session row, the events the page itself posts, the <video> the page shows) and what the browser reports over
+// the DevTools protocol; wraps no browser API.
 //
 // A criterion with no evidence source today is `pass: null` and says what is missing; nothing is invented.
 import { check as holdCheck } from "./stream-hold.mjs";
@@ -34,13 +35,39 @@ export function fallbackEvents(postData) {
     .map((e) => ({ ts_unix_ms: finite(e.ts_unix_ms) ? e.ts_unix_ms : null, reason: e.payload.reason }));
 }
 
+/** Records, in the order the browser reports them, the page's WebTransport sessions opening and closing and its signaling socket. */
+async function watchTransports(cdp, net) {
+  cdp.on("Network.webTransportCreated", (e) => net.push({ what: "open", id: e.transportId }));
+  cdp.on("Network.webTransportClosed", (e) => net.push({ what: "closed", id: e.transportId }));
+  // The URL carries the signaling token: only its path is read, and nothing of it is kept.
+  cdp.on("Network.webSocketCreated", (e) => { if (/\/v1\/signal(\?|$)/.test(e.url)) net.push({ what: "signaling" }); });
+  await cdp.send("Network.enable");
+}
+
+/**
+ * Close first (control-api.md §Transport fallback), from what `watchTransports` recorded. Chrome reports a transport
+ * closed inside close() itself (or when its connection is lost), so a blocked path does not delay the report.
+ */
+export function closeFirst(net) {
+  const id = "webtransport_closed_first";
+  const opens = (list) => list.filter((e) => e.what === "open");
+  const at = net.findIndex((e) => e.what === "signaling");
+  if (!opens(net).length) return crit(id, null, null, "not judged: the DevTools protocol reported no WebTransport from this page");
+  if (at < 0) return crit(id, null, null, "not judged: the page opened no signaling socket, so it never turned to WebRTC");
+  const before = net.slice(0, at);
+  const closed = new Set(before.filter((e) => e.what === "closed").map((e) => e.id));
+  const stillOpen = opens(before).filter((e) => !closed.has(e.id)).length;
+  const late = opens(net.slice(at)).length;
+  return crit(id, !stillOpen && !late, `${opens(net).length} WebTransport session(s): ${stillOpen} not closed when the signaling socket was made, ${late} opened after it`, "every WebTransport session of the page is closed before it makes its signaling socket, and none is opened after (as the browser reports them over the DevTools protocol)");
+}
+
 /**
  * The criteria. `seen` holds what the run observed: `row` (the session row at the end), `fallbackReason` (from the row),
  * `posted` (events the page posted AFTER the fault, from this session's trace endpoint), `videoAfterS` (seconds from the fault to the
  * first <video> frame, or null), `tail` ({ before, after } <video> frame counts across the tail, or null), `keyHeld` (a key was held
  * across the fault), `faultApplied` (the hook ran), `watched` (a first frame was seen, so the stream was watched after the fault),
  * `freezeS` (mid only: the longest span, in seconds, of one-second samples between the fault and the first <video> frame in which neither
- * the bench frames nor the <video> advanced; null when not known).
+ * the bench frames nor the <video> advanced; null when not known), `net` (see `watchTransports`).
  */
 export function judge({ params, firstFrameS, seen }) {
   const when = params.when ?? "mid";
@@ -59,7 +86,7 @@ export function judge({ params, firstFrameS, seen }) {
   }
   return [
     firstFrameCriterion(firstFrameS),
-    crit("webtransport_closed_first", null, null, "not judged: no source today. The page does not expose when its WebTransport session closed relative to opening WebRTC, the trace has no event for it, and the agent logs nothing of its own for a lost WebTransport client (#1260). It needs a client trace event or bench field for the close time, or an agent log line, in the host half"),
+    s.watched ? closeFirst(s.net ?? []) : crit("webtransport_closed_first", null, null, unwatched),
     continues,
     !s.watched ? crit("fallback_event", null, null, unwatched) : crit("fallback_event", reason !== null, reason === null ? `none within ${params.hold_s} s of ${from}` : `${reason} (${s.fallbackReason ? "the session row" : "the page's own post only: the session row has none"}${s.fallbackReason && s.posted.length ? "; the page also posted it" : ""})`, `a transport.fallback event with a reason matching ${REASON}, as the session row's transport_fallback_reason or the event the page posts to the stack`),
     !s.watched ? crit("frame_after_fallback", null, null, unwatched) : crit("frame_after_fallback", finite(s.videoAfterS), s.videoAfterS === null ? `no <video> frame within ${params.hold_s} s of ${from}` : `${s.videoAfterS} s after the fault${finite(s.freezeS) ? `; no frame advanced for ${s.freezeS} s of it` : s.freezeReason ? `; freeze not measured (${s.freezeReason})` : ""}`, "a frame decoded by the <video> (the WebRTC path) after the fault was applied (a <video> already decoding before it ends the run: the fallback happened at connect)"),
@@ -69,7 +96,7 @@ export function judge({ params, firstFrameS, seen }) {
       : !s.watched
       ? crit("held_key_released", null, null, unwatched)
       : s.keyHeld
-      ? crit("held_key_released", null, null, "not judged: the client cannot see the host's key state. A key was held across the fallback (timeline key-held / key-released); whether the host released it needs the host half (an agent input log) or the reference app logging individual keys")
+      ? crit("held_key_released", null, null, "not judged: the client cannot see the host's key state. A key was held across the fallback (timeline key-held / key-released); whether the host released it needs the reference app logging each key's down and up, read by the host half")
       : crit("held_key_released", null, null, "not judged: no key could be held (the pointer lock was not taken, through the \"Click to play\" layer or the HUD's Capture input button)"),
   ];
 }
@@ -102,6 +129,7 @@ export default {
     let stage = "sign-in";
     let cdp = null;
     let keyDown = false;
+    const net = [];
     const cleanup = [];
     // Releases the held key once; a release that fails is a step and a "left behind" line, never swallowed. Returns whether the key is up.
     const release = async (by) => {
@@ -123,6 +151,9 @@ export default {
       stage = "the launch";
       const app = (await api.apps()).find((a) => a.name === params.app);
       if (!app) return skipped(`app "${params.app}" is not in this user's catalog`);
+      // Before the launch: the session's first WebTransport must be in the record.
+      cdp = await openCdp(page);
+      await watchTransports(cdp, net);
 
       let tFault = null;
       let faultApplied = false;
@@ -153,7 +184,6 @@ export default {
         const p0 = await probe(page);
         if (early !== null || (finite(p0.videoFrames) && p0.videoFrames > 0)) throw new Error(`fell back at connect (${early ?? "no reason reported"}) before the fault; the mid-stream fallback was not exercised`);
         // The pointer lock through the product's own layer, then a key held across the fault (only when the lock is held).
-        cdp = await openCdp(page);
         const lock = await takeLock(page, cdp, ctx);
         rec.step("pointer-lock", { held: lock.held, clicks: lock.clicks, hud: lock.hud });
         if (lock.held) {
@@ -170,7 +200,7 @@ export default {
         rec.step("fault-applied", { when });
       }
 
-      const seen = { row: undefined, fallbackReason: null, posted: [], videoAfterS: null, tail: null, keyHeld, faultApplied, watched: firstFrameAt !== null, freezeS: null, freezeReason: null };
+      const seen = { row: undefined, fallbackReason: null, posted: [], videoAfterS: null, tail: null, keyHeld, faultApplied, watched: firstFrameAt !== null, freezeS: null, freezeReason: null, net };
       let waitedS = null;
       let waitEndedBy = null;
       if (firstFrameAt !== null) {
@@ -230,7 +260,7 @@ export default {
 
       // The release is part of the record: fallback.json does not claim a clean release that did not happen.
       const released = await release("the runner, at the end: the host half must read the host's key state before this");
-      rec.json("fallback.json", { when, fault_applied: faultApplied, reason: seen.fallbackReason, posted_events: seen.posted, video_after_fault_s: seen.videoAfterS, no_frame_advance_before_video_s: seen.freezeS, ...(seen.freezeReason ? { no_frame_advance_reason: seen.freezeReason } : {}), wait_ended_by: waitEndedBy, waited_s: waitedS, tail_video_frames: seen.tail, key_held: keyHeld, key_released_by_runner: released });
+      rec.json("fallback.json", { when, fault_applied: faultApplied, reason: seen.fallbackReason, posted_events: seen.posted, video_after_fault_s: seen.videoAfterS, no_frame_advance_before_video_s: seen.freezeS, ...(seen.freezeReason ? { no_frame_advance_reason: seen.freezeReason } : {}), wait_ended_by: waitEndedBy, waited_s: waitedS, tail_video_frames: seen.tail, transport_order: net.map((e) => e.what), key_held: keyHeld, key_released_by_runner: released });
       result = { criteria: judge({ params, firstFrameS, seen }), clock_offset_ms: null };
       if (seen.row && TERMINAL.includes(seen.row.state)) result = { ...result, status: "error", reason: `the session ended during the run (it was ${seen.row.state} before this run stopped it)` };
     } catch (err) {
