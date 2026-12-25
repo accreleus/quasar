@@ -521,9 +521,9 @@ func TestCheckedMeansSent(t *testing.T) {
 // well before the ack deadline, so the acks of other sessions on the host are not held up.
 // Red when sendAppCommand reads on the caller's ctx.
 func TestABlockedRootsReadGivesUpBeforeTheAckDeadline(t *testing.T) {
+	f := newWarmFixture(t, 8)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*rootsReadTimeout)
 	defer cancel()
-	f := newWarmFixture(t, 8)
 	epoch, _ := f.disp.CurrentHomeCommandEpoch(f.hostID)
 	tx, err := f.pool.Begin(ctx)
 	must(t, err)
