@@ -1216,3 +1216,148 @@ func TestSwapPlacementGuardWaitsOnAHostDelete(t *testing.T) {
 		t.Fatalf("swap guard beside a host delete: %v", err)
 	}
 }
+
+// Red when ReservedRoots leaves out the aliases, or a retired drive's.
+func TestReservedRootsOnTheWireHoldTheAliases(t *testing.T) {
+	f, drive := newDriveFixture(t)
+	must(t, exec(t, f.pool, `UPDATE library_drives SET aliases = '{/mnt/a/games,/mnt/pool/games}' WHERE id = $1::uuid`, drive))
+	must(t, exec(t, f.pool, `INSERT INTO library_drives (name, host_id, host_path, aliases, container_path, enabled, retired_at)
+		VALUES ('Old', $1::uuid, '/mnt/old', '{/mnt/b/old}', '/old', false, now())`, f.hostID))
+	id := f.mustLaunch(t, f.steam).Session.ID
+	f.disp.waitFor(t, "start")
+	a := f.disp.assignFor(t, id)
+	if want := []string{"/mnt/a/games", "/mnt/b/old", driveRoot, "/mnt/old", "/mnt/pool/games"}; !slices.Equal(a.ReservedRoots, want) {
+		t.Errorf("reserved_roots = %v, want %v", a.ReservedRoots, want)
+	}
+	if len(a.LibraryDrives) != 1 || a.LibraryDrives[0].HostPath != driveRoot {
+		t.Errorf("library_drives = %+v, want the root alone: an alias is never bound", a.LibraryDrives)
+	}
+}
+
+// The path an agent refused goes to the activity log, on the drive that declared it, and never to
+// the user. Red when AgentState stops calling recordDriveRefused, calls it for a report the
+// transition discards (a stored failure code is not enough), or driveFailureText names the path or the other drive.
+func TestAnAgentsRefusedNameIsRecordedForTheAdmin(t *testing.T) {
+	ctx := context.Background()
+	text := "library drive unavailable"
+	report := func(f *warmFixture, id, payload string) {
+		code := failureDriveUnavailable
+		f.coord.AgentState(ctx, f.hostID, agentws.SessionStateMsg{SessionID: id, State: "failed",
+			Error: &text, ReasonCode: &code, LibraryDrive: json.RawMessage(payload)})
+	}
+	launched := func(t *testing.T, f *warmFixture) string {
+		t.Helper()
+		must(t, exec(t, f.pool, `DELETE FROM admin_activity WHERE action = 'library_drive.refused'`))
+		id := f.mustLaunch(t, f.steam).Session.ID
+		f.disp.waitFor(t, "start")
+		return id
+	}
+	refusals := func(t *testing.T, f *warmFixture) (n int) {
+		t.Helper()
+		must(t, f.pool.QueryRow(ctx, `SELECT count(*) FROM admin_activity WHERE action = 'library_drive.refused'`).Scan(&n))
+		return n
+	}
+
+	t.Run("another drive's alias, without waiting for the row", func(t *testing.T) {
+		f, drive := newDriveFixture(t)
+		var old string
+		must(t, f.pool.QueryRow(ctx, `INSERT INTO library_drives (name, host_id, host_path, aliases, container_path, enabled, retired_at)
+			VALUES ('Old', $1::uuid, '/mnt/old', '{/mnt/pool/old}', '/old', false, now()) RETURNING id::text`, f.hostID).Scan(&old))
+		id := launched(t, f)
+
+		// Holds up the refused row alone: this fixture has no audit recorder, so no session.failed
+		// row is written, which AgentState does write inline. Red when recordDriveRefused loses its
+		// goroutine.
+		held, err := f.pool.Begin(ctx)
+		must(t, err)
+		defer held.Rollback(ctx) //nolint:errcheck
+		_, err = held.Exec(ctx, `LOCK TABLE admin_activity IN ACCESS EXCLUSIVE MODE`)
+		must(t, err)
+		handled := make(chan struct{})
+		go func() {
+			defer close(handled)
+			report(f, id, `{"id":"`+drive+`","reason":"root_in_use","path":"/mnt/pool/old"}`)
+		}()
+		select {
+		case <-handled:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the failed report waits for the refused row")
+		}
+		got := f.get(t, id)
+		if want := "Library drive " + drive + " is not available (root_in_use)."; got.State != StateFailed || deref(got.ErrorMessage) != want {
+			t.Errorf("row state=%s error=%q, want failed and %q", got.State, deref(got.ErrorMessage), want)
+		}
+		must(t, held.Rollback(ctx))
+		deadline := time.Now().Add(10 * time.Second)
+		for refusals(t, f) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		var ok bool
+		must(t, f.pool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(actor_user_id IS NULL AND target_id = $1
+				AND details->>'path' = '/mnt/pool/old' AND (details->>'is_alias')::boolean AND details->>'session_id' = $2)
+			FROM admin_activity WHERE action = 'library_drive.refused'`, old, id).Scan(&ok))
+		if !ok {
+			t.Error("no single refused row that names the retired drive, its alias and the session")
+		}
+	})
+	// AgentState drops a report for a row it reads as ended, so the row fails between that read and
+	// the transition, which then discards the classification.
+	t.Run("a session another report failed on a drive first", func(t *testing.T) {
+		f, drive := newDriveFixture(t)
+		id := launched(t, f)
+		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		first, err := f.pool.Begin(wait)
+		must(t, err)
+		defer first.Rollback(ctx) //nolint:errcheck
+		_, err = first.Exec(wait, `UPDATE sessions SET state = 'failed', ended_at = now(), failure_code = $2 WHERE id = $1::uuid`,
+			id, failureDriveUnavailable)
+		must(t, err)
+		handled := make(chan struct{})
+		go func() {
+			defer close(handled)
+			report(f, id, `{"id":"`+drive+`","reason":"root_in_use","path":"`+driveRoot+`"}`)
+		}()
+		untilBlockedOnALock(t, wait, f.pool, "the second report")
+		must(t, first.Commit(wait))
+		select {
+		case <-handled:
+		case <-wait.Done():
+			t.Fatal("the second report was never handled")
+		}
+		time.Sleep(200 * time.Millisecond)
+		if n := refusals(t, f); n != 0 {
+			t.Errorf("%d refused rows for a report on a row that had failed, want none", n)
+		}
+	})
+	// recordDriveRefused returns before it starts anything for each of these.
+	for what, payload := range map[string]string{
+		"a reason that carries no path": `{"id":"%s","reason":"marker_missing","path":"/mnt/games"}`,
+		"no path":                       `{"id":"%s","reason":"root_in_use"}`,
+		"a path that is no string":      `{"id":"%s","reason":"root_in_use","path":7}`,
+	} {
+		t.Run(what, func(t *testing.T) {
+			f, drive := newDriveFixture(t)
+			id := launched(t, f)
+			report(f, id, strings.Replace(payload, "%s", drive, 1))
+			got := f.get(t, id)
+			if msg := deref(got.ErrorMessage); got.State != StateFailed || !strings.HasPrefix(msg, "Library drive "+drive+" is not available (") {
+				t.Errorf("row state=%s error=%q, want failed with the drive's text", got.State, msg)
+			}
+			time.Sleep(200 * time.Millisecond)
+			if n := refusals(t, f); n != 0 {
+				t.Errorf("%d refused rows, want none", n)
+			}
+		})
+	}
+	t.Run("a session that carries no drive", func(t *testing.T) {
+		f, drive := newDriveFixture(t)
+		must(t, exec(t, f.pool, `UPDATE library_drives SET enabled = false`))
+		id := launched(t, f)
+		report(f, id, `{"id":"`+drive+`","reason":"root_in_use","path":"`+driveRoot+`"}`)
+		time.Sleep(200 * time.Millisecond)
+		if n := refusals(t, f); n != 0 {
+			t.Errorf("%d refused rows for a report whose classification is discarded, want none", n)
+		}
+	})
+}

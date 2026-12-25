@@ -2,8 +2,10 @@ package librarydrive
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -118,6 +120,22 @@ func writeError(w http.ResponseWriter, err error, what string) {
 	}
 }
 
+// validAliases holds a list of aliases to the path rules a root is held to and to its own limits.
+func validAliases(field string, aliases []string) error {
+	if len(aliases) > maxAliases {
+		return fmt.Errorf("%s must hold at most %d paths", field, maxAliases)
+	}
+	for i, a := range aliases {
+		if err := ValidHostPath(a); err != nil {
+			return fmt.Errorf("%s entry %q %w", field, a, err)
+		}
+		if slices.Contains(aliases[:i], a) {
+			return fmt.Errorf("%s holds %q twice", field, a)
+		}
+	}
+	return nil
+}
+
 func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	drives, retired, err := h.store.List(r.Context())
 	if err != nil {
@@ -136,14 +154,15 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name          *string `json:"name"`
-		AppID         *string `json:"app_id"`
-		HostID        *string `json:"host_id"`
-		HostPath      *string `json:"host_path"`
-		ContainerPath *string `json:"container_path"`
-		Enabled       *bool   `json:"enabled"`
+		Name          *string  `json:"name"`
+		AppID         *string  `json:"app_id"`
+		HostID        *string  `json:"host_id"`
+		HostPath      *string  `json:"host_path"`
+		Aliases       []string `json:"aliases"`
+		ContainerPath *string  `json:"container_path"`
+		Enabled       *bool    `json:"enabled"`
 	}
-	if !decodeBody(w, r, &req, "name", "app_id", "host_id", "host_path", "container_path", "enabled") {
+	if !decodeBody(w, r, &req, "name", "app_id", "host_id", "host_path", "aliases", "container_path", "enabled") {
 		return
 	}
 	if req.Name == nil || req.AppID == nil || req.HostID == nil || req.HostPath == nil || req.ContainerPath == nil {
@@ -162,12 +181,16 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		invalid(w, "host_path "+err.Error())
 		return
 	}
+	if err := validAliases("aliases", req.Aliases); err != nil {
+		invalid(w, err.Error())
+		return
+	}
 	if err := ValidContainerPath(*req.ContainerPath); err != nil {
 		invalid(w, "container_path "+err.Error())
 		return
 	}
 	in := Write{Name: *req.Name, AppID: *req.AppID, HostID: *req.HostID,
-		HostPath: *req.HostPath, ContainerPath: *req.ContainerPath, Enabled: req.Enabled == nil || *req.Enabled}
+		HostPath: *req.HostPath, Aliases: req.Aliases, ContainerPath: *req.ContainerPath, Enabled: req.Enabled == nil || *req.Enabled}
 	d, err := h.store.Create(r.Context(), user.ID, in)
 	if err != nil {
 		writeError(w, err, "no such app or host")
@@ -182,14 +205,17 @@ func (h *Handler) handlePatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name    *string `json:"name"`
-		Enabled *bool   `json:"enabled"`
+		Name          *string  `json:"name"`
+		Enabled       *bool    `json:"enabled"`
+		AddAliases    []string `json:"add_aliases"`
+		RemoveAliases []string `json:"remove_aliases"`
 	}
-	if !decodeBody(w, r, &req, "name", "enabled") {
+	if !decodeBody(w, r, &req, "name", "enabled", "add_aliases", "remove_aliases") {
 		return
 	}
-	if req.Name == nil && req.Enabled == nil {
-		invalid(w, "at least one of name and enabled is required")
+	// An empty list is present and changes nothing: only an absent key leaves the slice nil.
+	if req.Name == nil && req.Enabled == nil && req.AddAliases == nil && req.RemoveAliases == nil {
+		invalid(w, "at least one of name, enabled, add_aliases and remove_aliases is required")
 		return
 	}
 	if req.Name != nil {
@@ -198,7 +224,18 @@ func (h *Handler) handlePatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	d, err := h.store.Patch(r.Context(), user.ID, id, req.Name, req.Enabled)
+	if err := cmp.Or(validAliases("add_aliases", req.AddAliases), validAliases("remove_aliases", req.RemoveAliases)); err != nil {
+		invalid(w, err.Error())
+		return
+	}
+	for _, a := range req.AddAliases {
+		if slices.Contains(req.RemoveAliases, a) {
+			invalid(w, fmt.Sprintf("%q is in both add_aliases and remove_aliases", a))
+			return
+		}
+	}
+	d, err := h.store.Patch(r.Context(), user.ID, id, Change{Name: req.Name, Enabled: req.Enabled,
+		AddAliases: req.AddAliases, RemoveAliases: req.RemoveAliases})
 	if err != nil {
 		writeError(w, err, "no such library drive")
 		return

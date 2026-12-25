@@ -19,7 +19,8 @@ import (
 
 const (
 	maxPathBytes     = 1024
-	maxRootsPerHost  = 64
+	maxNamesPerHost  = 64 // reserved names: roots and aliases, live and retired
+	maxAliases       = maxNamesPerHost - 1
 	maxEnabledPerApp = 4
 	maxSubjects      = 500
 )
@@ -68,7 +69,7 @@ func pathForm(p string) error {
 	return nil
 }
 
-// ValidHostPath applies path rules 1, 2, 4 and 5 to a drive's root.
+// ValidHostPath applies path rules 1, 2, 4 and 5 to a drive's root or alias.
 func ValidHostPath(h string) error {
 	if err := pathForm(h); err != nil {
 		return err

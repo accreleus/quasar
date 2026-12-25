@@ -185,7 +185,11 @@ func (s *store) createRuntimePreset(ctx context.Context, w presetWrite) (Runtime
 	}
 	q := fmt.Sprintf(`INSERT INTO runtime_presets (%s) VALUES (%s) RETURNING id::text`,
 		strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-	id, err := s.writePreset(ctx, w.Mounts, q, args)
+	by := librarydrive.Declarer{Preset: true}
+	if w.Name != nil {
+		by.Name = *w.Name
+	}
+	id, err := s.writePreset(ctx, by, w.Mounts, q, args)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return RuntimePreset{}, ErrPresetNameTaken
@@ -196,9 +200,9 @@ func (s *store) createRuntimePreset(ctx context.Context, w presetWrite) (Runtime
 }
 
 // writePreset runs one preset write and returns the row's id. A write of mounts holds the
-// drive lock for its transaction and is refused over a reserved root (control-api.md
-// §Library drives, "Reserved roots", rule 1).
-func (s *store) writePreset(ctx context.Context, mounts json.RawMessage, q string, args []any) (string, error) {
+// drive lock for its transaction and is refused by librarydrive.GuardMounts (control-api.md
+// §Library drives, "Which names are compared").
+func (s *store) writePreset(ctx context.Context, by librarydrive.Declarer, mounts json.RawMessage, q string, args []any) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", err
@@ -207,7 +211,7 @@ func (s *store) writePreset(ctx context.Context, mounts json.RawMessage, q strin
 	if len(mounts) > 0 {
 		var m []string
 		_ = json.Unmarshal(mounts, &m) // validate() already required an array of strings
-		if err := librarydrive.GuardMounts(ctx, tx, m); err != nil {
+		if err := librarydrive.GuardMounts(ctx, tx, by, m); err != nil {
 			return "", err
 		}
 	}
@@ -316,7 +320,11 @@ func (s *store) updateRuntimePreset(ctx context.Context, id string, w presetWrit
 	args = append(args, id)
 	q := fmt.Sprintf(`UPDATE runtime_presets SET %s WHERE id::text = $%d RETURNING id::text`,
 		strings.Join(setClauses, ", "), len(args))
-	outID, err := s.writePreset(ctx, w.Mounts, q, args)
+	by := librarydrive.Declarer{Preset: true, ID: id, Name: old.Name}
+	if w.Name != nil {
+		by.Name = *w.Name
+	}
+	outID, err := s.writePreset(ctx, by, w.Mounts, q, args)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RuntimePreset{}, ErrNotFound
@@ -650,6 +658,7 @@ func isStringMap(raw json.RawMessage) bool {
 }
 
 func writePresetErr(w http.ResponseWriter, err error, fallback string) {
+	var mountConflict librarydrive.ConflictError
 	switch {
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "runtime preset not found")
@@ -658,8 +667,8 @@ func writePresetErr(w http.ResponseWriter, err error, fallback string) {
 			"runtime preset is in use by one or more apps — point them elsewhere first")
 	case errors.Is(err, ErrPresetNameTaken):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "a runtime preset with that name already exists")
-	case errors.Is(err, librarydrive.ErrMountOverlapsRoot):
-		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, librarydrive.ErrMountOverlapsRoot.Error())
+	case errors.As(err, &mountConflict):
+		httpx.WriteErrorReason(w, http.StatusConflict, httpx.CodeConflict, mountConflict.Reason, mountConflict.Message)
 	case errors.Is(err, ErrManagedPresetImageInvalid):
 		httpx.WriteError(w, http.StatusUnprocessableEntity, httpx.CodeManagedPresetImageInvalid,
 			"this preset is managed by a catalog image — its image value must be a digest ref or the image's own "+

@@ -583,6 +583,7 @@ func (s *Store) upsert(ctx context.Context, m *Manifest, prov ManifestProvenance
 
 	now := time.Now().UTC()
 	ids := make([]string, 0, len(m.Images))
+	rewritten := map[string][]string{} // image id -> its managed preset's new mounts
 	for _, img := range m.Images {
 		ids = append(ids, img.ID)
 
@@ -654,7 +655,14 @@ func (s *Store) upsert(ctx context.Context, m *Manifest, prov ManifestProvenance
 		// runtime write above isn't cosmetic — it's the operator's live app
 		// going stale. Detect and repair now, in this transaction.
 		old, ok := installed[img.ID]
-		if err := reconcileRuntimeDrift(ctx, tx, s.log, img.ID, img, old, ok); err != nil {
+		rewritten[img.ID], err = reconcileRuntimeDrift(ctx, tx, s.log, img.ID, img, old, ok)
+		if err != nil {
+			return prov, err
+		}
+	}
+	// Judged as the whole sync leaves them, so the manifest's order decides nothing.
+	for _, img := range m.Images {
+		if err := guardManagedMounts(ctx, tx, img.ID, rewritten[img.ID]); err != nil {
 			return prov, err
 		}
 	}

@@ -47,7 +47,8 @@ job names a drive.
   sources it was given. Admin routes under `/v1/admin/library-drives` own it, behind
   `RequireAuth → RequireAdmin`. The page is a "Library drives" section on Library ▸ Sources, under
   the provider it belongs to.
-- **Host, paths and app are fixed at creation.** Only `name` and `enabled` change later.
+- **Host, paths and app are fixed at creation.** Only `name`, `enabled` and the
+  aliases (other host paths that lead to the root, reserved with it) change later.
 - **A root stays reserved until an admin releases it.** Deleting a drive retires it: the root and
   its folder records are kept, and no app mount may overlap the root. A new root, or a release, is
   refused while a runtime on the host may still be bound to it. The end of a session's row is not

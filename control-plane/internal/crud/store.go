@@ -664,7 +664,7 @@ func (s *store) createApp(ctx context.Context, name, desc string, coverURL, kind
 			return App{}, err
 		}
 	}
-	if err := librarydrive.GuardSpecMounts(ctx, tx, runtimeSpec); err != nil {
+	if err := librarydrive.GuardSpecMounts(ctx, tx, librarydrive.Declarer{Name: name}, runtimeSpec); err != nil {
 		return App{}, err
 	}
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
@@ -1041,7 +1041,11 @@ func (s *store) updateApp(ctx context.Context, id string, name, desc *string, co
 		}
 	}
 	if len(runtimeSpec) > 0 {
-		if err := librarydrive.GuardSpecMounts(ctx, tx, runtimeSpec); err != nil {
+		by := librarydrive.Declarer{ID: id}
+		if name != nil {
+			by.Name = *name
+		}
+		if err := librarydrive.GuardSpecMounts(ctx, tx, by, runtimeSpec); err != nil {
 			return App{}, err
 		}
 	}
@@ -1775,8 +1779,9 @@ func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived
 // row, holds the drive lock; that is every drive route and every app, host and user delete.
 // Scheduling holds no drive lock: it share-locks drive rows under the host row and the app
 // lock, and it and a session transition lock folder rows in folder order. A drive is declared
-// under its host's row FOR UPDATE, so a key share on the host is enough to read its reserved
-// roots.
+// under its host's row FOR UPDATE, and so is an alias added to one (host, then drive row, as
+// scheduling takes them), so a key share on the host is enough to read its reserved names. A
+// removed alias takes no host row: a reader that still sees it only refuses more.
 //
 // Commands (#1831): session_assign, session_start and session_swap_app enter a connection's
 // queue under the host's lifecycle gate (agentws withCurrent), which is in process and comes

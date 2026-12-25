@@ -523,7 +523,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	// P5-02: the provider setting and each host's effective home root (hostcfg
 	// override → agent effective_settings → QUASAR_HOME_ROOT) resolve fresh per
 	// launch, so a UI flip needs no restart.
-	homeRootEnv := strings.TrimSpace(os.Getenv("QUASAR_HOME_ROOT"))
+	homeRootEnv := hostcfg.HomeRootEnv()
 	homeProvider := storage.New(pool, settingsStore,
 		storage.HostRootResolverFuncs{
 			Read: func(ctx context.Context, hostID string) (string, error) {

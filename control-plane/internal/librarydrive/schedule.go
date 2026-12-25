@@ -212,10 +212,10 @@ func SameSet(a, b []agentws.LibraryDriveBind) bool {
 	return true
 }
 
-// ReservedRoots is the host's reserved roots, retired ones included, for reserved_roots.
+// ReservedRoots is the host's reserved names, for reserved_roots: an alias is one more entry.
 func ReservedRoots(ctx context.Context, q Querier, hostID string) ([]string, error) {
-	return scanStrings(q.Query(ctx, `SELECT host_path FROM library_drives
-		WHERE host_id = $1::uuid ORDER BY host_path COLLATE "C"`, hostID))
+	return scanStrings(q.Query(ctx, `SELECT n FROM `+namesSQL+`
+		WHERE d.host_id = $1::uuid ORDER BY n COLLATE "C"`, hostID))
 }
 
 // HostsWithRoots lists every host that has a reserved root.

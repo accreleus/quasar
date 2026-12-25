@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -105,6 +107,15 @@ func (s *Store) HomeRootTx(ctx context.Context, tx pgx.Tx, hostID, envFallback s
 	if err != nil {
 		return "", fmt.Errorf("query home root: %w", err)
 	}
+	return ResolveHomeRoot(overridesRaw, effectiveRaw, envFallback)
+}
+
+// HomeRootEnv is the control plane's own QUASAR_HOME_ROOT, the last fallback.
+func HomeRootEnv() string { return strings.TrimSpace(os.Getenv("QUASAR_HOME_ROOT")) }
+
+// ResolveHomeRoot is HomeRoot's precedence over a host's stored host_settings.overrides and
+// hosts.effective_settings, either of which may be empty.
+func ResolveHomeRoot(overridesRaw, effectiveRaw []byte, envFallback string) (string, error) {
 	if len(overridesRaw) > 0 {
 		var overrides map[string]any
 		if err := json.Unmarshal(overridesRaw, &overrides); err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 var hostUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -304,7 +305,10 @@ func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 // control-api.md documents; unrecognized is a 500, never dressed up as a
 // client mistake.
 func (h *Handler) writeActionError(w http.ResponseWriter, action, id string, err error) {
+	var mountConflict librarydrive.ConflictError
 	switch {
+	case errors.As(err, &mountConflict):
+		httpx.WriteErrorReason(w, http.StatusConflict, httpx.CodeConflict, mountConflict.Reason, mountConflict.Message)
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "no such image in the catalog")
 	case errors.Is(err, ErrNotInstalled):

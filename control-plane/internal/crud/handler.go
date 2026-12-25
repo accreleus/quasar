@@ -1102,6 +1102,7 @@ func derivedProviderConflict(derived bool, libraryProvider *string) bool {
 // writeAppConstraintError turns the two apps CHECK constraints into a 4xx
 // naming what the operator can fix, rather than a 500 that blames the server.
 func writeAppConstraintError(w http.ResponseWriter, err error) bool {
+	var mountConflict librarydrive.ConflictError
 	switch {
 	case errors.Is(err, ErrDerivedShape):
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, errDerivedShape)
@@ -1115,8 +1116,8 @@ func writeAppConstraintError(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, ErrProviderAppExists):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, errProviderAppExists)
 		return true
-	case errors.Is(err, librarydrive.ErrMountOverlapsRoot):
-		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, librarydrive.ErrMountOverlapsRoot.Error())
+	case errors.As(err, &mountConflict):
+		httpx.WriteErrorReason(w, http.StatusConflict, httpx.CodeConflict, mountConflict.Reason, mountConflict.Message)
 		return true
 	case errors.Is(err, ErrLastProviderAppWhileDiscoveryOn):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeProviderEnabled, errProviderClearWhileDiscoveryOn)
