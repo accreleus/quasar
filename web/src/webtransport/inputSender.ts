@@ -85,7 +85,6 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
       pendingMotion = undefined;
     }
     if (msg.t === "mm" || msg.t === "ma") {
-      if (msg.t === "mm") takeAbsolute(); // repeating the older position would undo this move
       if (msg.t === "mm" && pendingMotion?.t === "mm") {
         msg = {
           ...msg,
@@ -151,8 +150,6 @@ export function webTransportInputSender(wire: InputWire, settleMs = SETTLE_MS): 
     dispose() {
       disposed = true;
       pendingMotion = undefined;
-      for (const s of settling.values()) clearTimeout(s.timer);
-      settling.clear();
     },
   };
 }
