@@ -7448,6 +7448,77 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
     );
 }
 
+/// Both `SendTimes` tests call it directly. Its wiring in `stream` and `feed` (the `queued` call,
+/// the `handed` call, the resend filter, where `lead` is read) is not covered: the summary leaves
+/// only as a debug log line, which no stream test here captures.
+#[test]
+fn send_times_summarise_encoder_output_to_each_frames_first_and_last_hand_over() {
+    let t0 = std::time::Instant::now();
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    let mut times = SendTimes::default();
+    // Frame i: queued 1 ms after encoder output, its first datagram handed 0.1 ms × i later and
+    // its last 2 ms after that. A frame is counted when the next one's first datagram goes, so
+    // frame 101's closes frame 100, over 5 s after frame 1's closed frame 0.
+    let mut closed = Vec::new();
+    for i in 0..=101u64 {
+        let queued = t0 + ms(i * 50);
+        times.queued(queued, ms(1));
+        let first = queued + us(i * 100);
+        if let Some(summary) = times.handed(queued, first) {
+            closed.push((i, summary));
+        }
+        assert_eq!(times.handed(queued, first + ms(2)), None);
+    }
+    assert_eq!(closed.len(), 1, "one window in 5 s: {closed:?}");
+    let (at, s) = &closed[0];
+    assert_eq!((*at, s.frames), (101, 101));
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    // First: 1.0..=11.0 ms in 0.1 ms steps; p50, p98 and max are ranks 50, 98 and 100.
+    assert!(near(s.first, [6.0, 10.8, 11.0]), "{s:?}");
+    assert!(near(s.last, [8.0, 12.8, 13.0]), "{s:?}");
+    // The next window starts empty: frame 101 is still open.
+    assert!(times.first_ms.is_empty() && times.last_ms.is_empty());
+}
+
+#[test]
+fn send_times_count_only_frames_named_and_handed() {
+    let t0 = std::time::Instant::now();
+    let (ms, s) = (Duration::from_millis, Duration::from_secs);
+    let mut times = SendTimes::default();
+    // A datagram of no named frame: a PyroWave slice, a probe repair.
+    assert_eq!(times.handed(t0, t0 + ms(1)), None);
+    // A is never handed over (skipped or expired); B goes at once.
+    times.queued(t0, ms(9));
+    let b = t0 + ms(10);
+    times.queued(b, ms(1));
+    assert_eq!(times.handed(b, b), None);
+    assert!(times.pending.is_empty(), "A went with B");
+    // An unnamed datagram between B's own does not end B or move its times.
+    assert_eq!(times.handed(t0 + ms(500), t0 + ms(600)), None);
+    // D closes B and starts the window; its last datagram waits 4 ms.
+    let d = t0 + s(2);
+    times.queued(d, ms(3));
+    assert_eq!(times.handed(d, d), None);
+    assert_eq!(times.handed(d, d + ms(4)), None);
+    // E, 6 s on, closes D and the window: B and D.
+    let e = t0 + s(8);
+    times.queued(e, ms(1));
+    let summary = times.handed(e, e).expect("the window is over 5 s old");
+    assert_eq!(
+        summary,
+        SendSummary {
+            frames: 2,
+            first: [1.0, 1.0, 3.0],
+            last: [1.0, 1.0, 7.0],
+        }
+    );
+    // Frames queued and never handed over are forgotten past the bound.
+    for i in 0..200u64 {
+        times.queued(e + ms(i + 1), ms(1));
+    }
+    assert_eq!(times.pending.len(), SEND_TIMES_PENDING);
+}
+
 /// Amendment 106 (d), #1214 review: the registration belongs to the play session. A tap an
 /// adoption staged, dropped with its runtime (a declined adoption), lets its client go to
 /// reconnect and leaves the session's entry and tokens for the fresh build; it never ends them.

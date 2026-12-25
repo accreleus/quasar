@@ -15,7 +15,7 @@ mod retransmit;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2015,6 +2015,122 @@ fn note_spread(pacing: &mut Pacing, spread: &mut SliceSpread, fps: i32, tails: (
     );
 }
 
+/// How often the send-time summary is logged.
+const SEND_TIMES_EVERY: Duration = Duration::from_secs(5);
+
+/// Frames [`SendTimes`] remembers between their push and their first hand-over.
+const SEND_TIMES_PENDING: usize = 64;
+
+/// Per video frame, the time from encoder output (`Unit::capture_us`) to its first and its last
+/// datagram handed to QUIC, FEC repairs included (#1818). quinn reports no per-datagram socket
+/// time, so what its pacer and window add after the hand-over is not in these. A hand-over is
+/// timed at the start of its `feed` call, so a frame that goes in one call has first = last.
+#[derive(Default)]
+struct SendTimes {
+    /// Whose frames: the log line's `session_id` and `client`.
+    session_id: String,
+    client: u64,
+    /// Frames pushed and not yet handed over: their `queued_at`, and encoder output to it.
+    pending: VecDeque<(std::time::Instant, Duration)>,
+    open: Option<OpenFrame>,
+    since: Option<std::time::Instant>,
+    first_ms: Vec<f64>,
+    last_ms: Vec<f64>,
+}
+
+/// The frame being handed over: encoder output to its first and last hand-over so far.
+struct OpenFrame {
+    queued_at: std::time::Instant,
+    lead: Duration,
+    first: Duration,
+    last: Duration,
+}
+
+/// One window of [`SendTimes`]: the frames, and p50, p98 and max of each time in ms.
+#[derive(Debug, PartialEq)]
+struct SendSummary {
+    frames: usize,
+    first: [f64; 3],
+    last: [f64; 3],
+}
+
+impl SendTimes {
+    /// A frame's datagrams are about to be pushed with this `queued_at`, `lead` after the
+    /// encoder put the frame out.
+    fn queued(&mut self, queued_at: std::time::Instant, lead: Duration) {
+        if self.pending.len() == SEND_TIMES_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((queued_at, lead));
+    }
+
+    /// A datagram queued at `queued_at` went to QUIC at `now`. One of no frame `queued` named
+    /// (a PyroWave slice, a probe repair) is not counted. A frame is done when the next one's
+    /// first datagram goes; the window that then closes is returned.
+    fn handed(
+        &mut self,
+        queued_at: std::time::Instant,
+        now: std::time::Instant,
+    ) -> Option<SendSummary> {
+        let waited = now.saturating_duration_since(queued_at);
+        if let Some(open) = self.open.as_mut().filter(|o| o.queued_at == queued_at) {
+            open.last = open.lead + waited;
+            return None;
+        }
+        let at = self.pending.iter().position(|(q, _)| *q == queued_at)?;
+        // Frames queued before it were never handed over: skipped or expired.
+        let (_, lead) = self.pending.drain(..=at).next_back()?;
+        let time = lead + waited;
+        let done = self.open.replace(OpenFrame {
+            queued_at,
+            lead,
+            first: time,
+            last: time,
+        })?;
+        self.first_ms.push(done.first.as_secs_f64() * 1e3);
+        self.last_ms.push(done.last.as_secs_f64() * 1e3);
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) < SEND_TIMES_EVERY {
+            return None;
+        }
+        self.since = Some(now);
+        let summary = SendSummary {
+            frames: self.first_ms.len(),
+            first: quantiles(&mut self.first_ms),
+            last: quantiles(&mut self.last_ms),
+        };
+        self.first_ms.clear();
+        self.last_ms.clear();
+        Some(summary)
+    }
+}
+
+/// p50, p98 and max of a non-empty `ms`, nearest rank below as [`SliceSpread`]; sorts it.
+fn quantiles(ms: &mut [f64]) -> [f64; 3] {
+    ms.sort_unstable_by(f64::total_cmp);
+    let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
+    [at(0.5), at(0.98), at(1.0)]
+}
+
+/// Read with `RUST_LOG=info,quasar.wt.send_times=debug`.
+fn log_send_times(times: &SendTimes, s: &SendSummary) {
+    let ms = |v: f64| format!("{v:.3}");
+    tracing::debug!(
+        target: "quasar.wt.send_times",
+        token = "webtransport-send-times",
+        session_id = %times.session_id,
+        client = times.client,
+        frames = s.frames,
+        first_p50_ms = ms(s.first[0]),
+        first_p98_ms = ms(s.first[1]),
+        first_max_ms = ms(s.first[2]),
+        last_p50_ms = ms(s.last[0]),
+        last_p98_ms = ms(s.last[1]),
+        last_max_ms = ms(s.last[2]),
+        "WebTransport video frames, encoder output to the first and the last datagram handed to QUIC"
+    );
+}
+
 /// The payload bytes of video datagrams: what amendment 85's FEC share is measured against.
 fn video_payload(datagrams: &[bytes::Bytes]) -> u64 {
     datagrams
@@ -2042,6 +2158,7 @@ fn feed(
     fec: bool,
     backlog: &mut congestion::Backlog,
     governor: &congestion::Governor,
+    times: &mut SendTimes,
 ) -> bool {
     let rates = control.as_ref().map_or((None, None), |c| {
         congestion::video_rates(&c.governor, &c.estimator, pyrowave)
@@ -2067,7 +2184,13 @@ fn feed(
             return congestion::Handed::Skipped;
         }
         let resend = held.resend.then(|| held.datagram.clone());
+        let (fresh, queued_at) = (!held.resend, held.queued_at);
         let result = hand_over(session.send_datagram(held.datagram), handed);
+        if fresh && matches!(result, congestion::Handed::Sent) {
+            if let Some(summary) = times.handed(queued_at, now) {
+                log_send_times(times, &summary);
+            }
+        }
         if let (congestion::Handed::Sent, Some(d)) = (&result, resend) {
             sent.charge(&d);
             // A retransmit is video sent in the window too (amendment 85), counted
@@ -2364,6 +2487,7 @@ async fn authenticate(
         fec,
         hello.audio_red,
         governor,
+        &hello.session_id,
     )
     .await;
 }
@@ -2509,6 +2633,7 @@ async fn stream(
     fec: bool,
     audio_red: bool,
     governor: congestion::Governor,
+    session_id: &str,
 ) {
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(16);
     let reader = tokio::spawn(async move {
@@ -2575,6 +2700,11 @@ async fn stream(
     #[cfg(test)]
     let mut pacing_timer = pacing_timer::PacingTimer::coarse();
     let mut slice_spread = SliceSpread::default();
+    let mut send_times = SendTimes {
+        session_id: session_id.to_owned(),
+        client: client.id,
+        ..SendTimes::default()
+    };
     // What ends the stream: an optional last message, the close code and its reason.
     const QUIET: (Option<Value>, u32, &str) = (None, CLOSE_NORMAL, "");
     let mut idle = pin!(tokio::time::sleep(CONTROL_IDLE));
@@ -2647,7 +2777,7 @@ async fn stream(
                     for datagram in slice {
                         video.push(congestion::Held { datagram, logged: pyro.is_some(), resend: false, queued_at: now, keyframe: true }, DATAGRAM_BUFFER);
                     }
-                    if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor) {
+                    if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor, &mut send_times) {
                         break QUIET;
                     }
                 }
@@ -2680,7 +2810,7 @@ async fn stream(
                 None => audio_open = false,
             },
             () = &mut drain, if !video.is_empty() => {
-                if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor) {
+                if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor, &mut send_times) {
                     break QUIET;
                 }
                 drain.as_mut().reset(Instant::now() + DRAIN_EVERY);
@@ -2740,6 +2870,9 @@ async fn stream(
                         );
                     }
                     let now = std::time::Instant::now();
+                    // Wall clock at both ends, as `capture_us` is; read beside `now`, so the
+                    // packetizing and FEC that follow count once.
+                    let lead = Duration::from_micros(media::now_us().saturating_sub(unit.capture_us));
                     let max = session.max_datagram_size().min(media::MAX_DATAGRAM);
                     pkt_seq = video.next_seq();
                     let Some(mut datagrams) = media::packetize(&unit, &current, max, &mut pkt_seq) else {
@@ -2822,10 +2955,13 @@ async fn stream(
                         datagrams.extend(pacing.pop(Instant::now()).unwrap_or_default());
                         note_spread(&mut pacing, &mut slice_spread, current.fps, (pacing_rushed, pacing_dropped));
                     }
+                    if !unit.pyrowave {
+                        send_times.queued(now, lead);
+                    }
                     for datagram in datagrams {
                         video.push(congestion::Held { datagram, logged, resend: false, queued_at: now, keyframe }, DATAGRAM_BUFFER);
                     }
-                    if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor) {
+                    if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor, &mut send_times) {
                         break QUIET;
                     }
                     drain.as_mut().reset(Instant::now() + DRAIN_EVERY);
@@ -2902,7 +3038,7 @@ async fn stream(
                                     for datagram in answer.resend {
                                         video.push(congestion::Held { datagram, logged, resend: true, queued_at: now, keyframe: false }, DATAGRAM_BUFFER);
                                     }
-                                    if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor) {
+                                    if !feed(session, &mut video, control.as_mut(), pyro.as_mut(), current.codec == "pyrowave", &mut sent, media, &mut handed, fec, &mut backlog, &governor, &mut send_times) {
                                         break QUIET;
                                     }
                                     drain.as_mut().reset(Instant::now() + DRAIN_EVERY);

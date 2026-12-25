@@ -1379,7 +1379,7 @@ impl Media {
 }
 
 /// The encoder-output wall clock, Unix µs: `capture_us` (erratum quasar-protocol#29 item 13).
-fn now_us() -> u64 {
+pub(super) fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)
