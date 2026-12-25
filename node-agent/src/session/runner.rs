@@ -29,7 +29,8 @@ use super::{pipeline, SessionConfig};
 mod direct_display;
 use super::launch_helper::{HelperCommand, LaunchReports, STEAM_CLIENT_APPID};
 use super::owner::{
-    ice_is_connected, Owned, Owner, Ownership, VideoReading, VideoStatsReading, PEER_REJOIN_GRACE,
+    ice_is_connected, Binding, Connection, Owned, Owner, Ownership, VideoReading,
+    VideoStatsReading, PEER_REJOIN_GRACE,
 };
 use crate::messages::{AppExitPolicy, SessionKind, VideoTopology};
 
@@ -398,6 +399,12 @@ pub enum SessionEvent {
     },
     /// A signaling message (offer/ICE) to relay to the control plane.
     Signaling(SignalMsg),
+    /// Amendment 111 H5: `pc`'s transport failed, for the attachment `to` names. The agent
+    /// loop writes it only while `to` still stands on its connection (H1, H2, H8–H11).
+    TransportFailed {
+        pc: PcId,
+        to: Binding,
+    },
     /// Swap in progress; `session_state{running, detail:"swapping"}`.
     Swapping,
     /// Swap succeeded: the new app is the source AND has presented at least one frame
@@ -1042,6 +1049,11 @@ impl AdoptDecision {
 pub struct RelaySignal {
     pub session_id: String,
     pub msg: SignalMsg,
+    /// The envelope's `attachment_id` (agent-api.md §Signaling relay), when it is a
+    /// non-empty string.
+    pub attachment_id: Option<String>,
+    /// The control-plane connection that carried it.
+    pub connection: Connection,
 }
 
 /// A `session_assign` that adopts this runner's runtime (amendment 39, `adopt_session_id`).
@@ -1712,8 +1724,8 @@ pub(crate) const RESTART_ANSWER_BOUND: Duration = Duration::from_secs(15);
 struct RestartGate {
     /// When the outstanding restart offer was asked of `webrtcbin`.
     outstanding: Option<Instant>,
-    /// That offer, once it went out.
-    sent: Option<String>,
+    /// That offer's wire form, once it went out: its SDP and `offer_seq` (G4).
+    sent: Option<(String, u64)>,
     /// A request joined it before it went out.
     queued: bool,
 }
@@ -1726,7 +1738,7 @@ enum RestartAction {
     Join,
     /// Send the waiting offer again, unchanged: the request may come over a socket that
     /// never got it, and `webrtcbin` is not touched.
-    Resend(String),
+    Resend(String, u64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1745,7 +1757,7 @@ impl RestartGate {
             return RestartAction::Offer;
         }
         match &self.sent {
-            Some(sdp) => RestartAction::Resend(sdp.clone()),
+            Some((sdp, seq)) => RestartAction::Resend(sdp.clone(), *seq),
             None => {
                 self.queued = true;
                 RestartAction::Join
@@ -1762,9 +1774,9 @@ impl RestartGate {
     }
 
     /// A new offer (never a resend) for the PC went out: the outstanding one, if any.
-    fn offer_sent(&mut self, sdp: &str) {
+    fn offer_sent(&mut self, sdp: &str, seq: u64) {
         if self.outstanding.is_some() && self.sent.is_none() {
-            self.sent = Some(sdp.to_string());
+            self.sent = Some((sdp.to_string(), seq));
         }
     }
 
@@ -1806,6 +1818,25 @@ struct Negotiation {
     restart: RestartGate,
     /// The `o=` version of the newest offer the transport sent: a resend repeats one.
     offer_version: u64,
+    /// The `o=` session id of the transport's offers: `webrtcbin` draws one at random for
+    /// its first offer and keeps it.
+    origin: Option<String>,
+    /// Those of this PC's retired transports, newest last.
+    retired: Vec<String>,
+    /// `offer_seq` of the newest offer on this PC. Never reset for the runtime's life (O1).
+    seq: u64,
+    /// `offer_seq` of the current transport's answerable offer (O1, O2).
+    ans: Option<u64>,
+}
+
+/// `o=<user> <session id> <version> ...` of an offer.
+fn offer_origin(sdp: &str) -> Option<(&str, Option<u64>)> {
+    let mut o = sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("o="))?
+        .split_whitespace()
+        .skip(1);
+    Some((o.next()?, o.next().and_then(|v| v.parse().ok())))
 }
 
 impl Negotiation {
@@ -1822,19 +1853,33 @@ impl Negotiation {
         }
     }
 
-    fn offer_sent(&mut self, sdp: &str) {
-        // `o=<user> <session id> <version> ...`: `webrtcbin` raises the version per offer.
-        let version = sdp
-            .lines()
-            .find_map(|l| l.strip_prefix("o="))
-            .and_then(|o| o.split_whitespace().nth(2)?.parse::<u64>().ok());
-        if let Some(version) = version {
-            if version <= self.offer_version {
-                return;
-            }
-            self.offer_version = version;
+    /// A new offer (never a resend, which keeps its number) is leaving for the peer. O1:
+    /// its `offer_seq`, now the answerable one. `None` for an offer a retired transport
+    /// made: it must not leave, and makes nothing answerable (O2).
+    fn offer_sent(&mut self, sdp: &str) -> Option<u64> {
+        let (origin, version) = offer_origin(sdp).unzip();
+        if origin.is_some_and(|o| self.retired.iter().any(|gone| gone == o)) {
+            return None;
         }
-        self.restart.offer_sent(sdp);
+        if origin.is_some() && self.origin.as_deref() != origin {
+            // The current transport's first offer: versions are per transport.
+            self.origin = origin.map(str::to_string);
+            self.offer_version = 0;
+        } else if version.flatten().is_some_and(|v| v <= self.offer_version) {
+            // `webrtcbin` raises the version per offer, so this one already went out.
+            return self.ans;
+        }
+        self.offer_version = version.flatten().unwrap_or(self.offer_version);
+        self.seq += 1;
+        self.ans = Some(self.seq);
+        self.restart.offer_sent(sdp, self.seq);
+        self.ans
+    }
+
+    /// O3: does an answer naming `offer_seq` name an offer that is not the answerable one?
+    /// One that names none is read as before amendment 111 (O5).
+    fn names_another_offer(&self, offer_seq: Option<u64>) -> bool {
+        offer_seq.is_some() && offer_seq != self.ans
     }
 
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
@@ -1842,6 +1887,12 @@ impl Negotiation {
         self.reoffered = false;
         self.restart = RestartGate::default();
         self.offer_version = 0;
+        // O2, before the successor's first offer: nothing is answerable. `seq` goes on.
+        self.ans = None;
+        self.retired.extend(self.origin.take());
+        if self.retired.len() > DISPLACED_REMEMBERED {
+            self.retired.remove(0);
+        }
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -2239,9 +2290,33 @@ impl SessionTransports {
         }
     }
 
-    /// An offer for `pc` left for the peer (the runner's outbound pump).
-    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
-        self.negotiation[pc as usize].offer_sent(sdp);
+    /// A new offer for `pc` is leaving for the peer (the runner's outbound pump): its
+    /// `offer_seq`, or `None` for one a retired transport made, which is not sent.
+    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) -> Option<u64> {
+        self.negotiation[pc as usize].offer_sent(sdp)
+    }
+
+    /// The outbound pump's whole step for `msg`: an offer `webrtcbin` made gets its
+    /// `offer_seq`; a resend already carries its own. False for a message that must not
+    /// leave.
+    pub(crate) fn number_offer(&mut self, msg: &mut SignalMsg) -> bool {
+        if let SignalMsg::Offer {
+            sdp,
+            pc,
+            offer_seq: offer_seq @ None,
+        } = msg
+        {
+            *offer_seq = self.offer_sent(pc.unwrap_or_default(), sdp);
+            if offer_seq.is_none() {
+                tracing::info!(
+                    token = "signaling-offer-from-retired-transport",
+                    "{} PC: dropped an offer its retired transport made",
+                    pc.unwrap_or_default()
+                );
+                return false;
+            }
+        }
+        true
     }
 
     fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
@@ -2462,6 +2537,9 @@ impl SessionTransports {
             if let Some(gone) = old.negotiation[i].replaced() {
                 old.displaced[i].push(gone);
             }
+            // O1: the runtime's counter outlives the transports; O2 left `ans` none.
+            self.negotiation[i].seq = old.negotiation[i].seq;
+            self.negotiation[i].retired = std::mem::take(&mut old.negotiation[i].retired);
             let displaced = &mut old.displaced[i];
             while displaced.len() > DISPLACED_REMEMBERED {
                 displaced.remove(0);
@@ -2502,7 +2580,28 @@ impl SessionTransports {
 
     pub(crate) fn inbound(
         &mut self,
+        msg: SignalMsg,
+        out_tx: &pipeline::OutTx,
+        srd_fail_tx: Option<&pipeline::SrdFailTx>,
+        srd_ok_tx: Option<&pipeline::SrdOkTx>,
+    ) -> anyhow::Result<Option<PcId>> {
+        self.inbound_from(
+            msg,
+            None,
+            &Connection::new(),
+            out_tx,
+            srd_fail_tx,
+            srd_ok_tx,
+        )
+    }
+
+    /// [`Self::inbound`] for a relayed message: `attachment_id` is its envelope's, and
+    /// `connection` the control-plane connection that carried it (amendment 111 H1).
+    pub(crate) fn inbound_from(
+        &mut self,
         mut msg: SignalMsg,
+        attachment_id: Option<&str>,
+        connection: &Connection,
         out_tx: &pipeline::OutTx,
         srd_fail_tx: Option<&pipeline::SrdFailTx>,
         srd_ok_tx: Option<&pipeline::SrdOkTx>,
@@ -2514,6 +2613,19 @@ impl SessionTransports {
             _ => PcId::Video,
         };
         let i = pc as usize;
+        // O3, ahead of everything an answer can change: this one is not a new peer, spends
+        // none of amendment 27's bound and does not end a restart exchange (G6).
+        if let SignalMsg::Answer { offer_seq, .. } = &msg {
+            if self.negotiation[i].names_another_offer(*offer_seq) {
+                tracing::info!(
+                    token = "signaling-answer-names-another-offer",
+                    "{pc} PC: dropped an answer to offer_seq {offer_seq:?}; the answerable \
+                     offer is {:?}",
+                    self.negotiation[i].ans
+                );
+                return Ok(None);
+            }
+        }
         let target = match pc {
             PcId::Video => Some(&self.video.webrtc),
             PcId::Audio => self.audio_webrtc.as_ref(),
@@ -2675,13 +2787,17 @@ impl SessionTransports {
                             );
                             return Ok(None);
                         }
-                        RestartAction::Resend(sdp) => {
+                        RestartAction::Resend(sdp, seq) => {
                             tracing::info!(
                                 token = "signaling-restart-resent",
                                 "{pc} PC: ICE restart requested again while the restart offer \
                                  awaits its answer — sending that offer again"
                             );
-                            let _ = out_tx.send(SignalMsg::Offer { sdp, pc: Some(pc) });
+                            let _ = out_tx.send(SignalMsg::Offer {
+                                sdp,
+                                pc: Some(pc),
+                                offer_seq: Some(seq),
+                            });
                             return Ok(None);
                         }
                     }
@@ -2691,16 +2807,33 @@ impl SessionTransports {
                 }
             }
         }
-        let answer = match &msg {
-            SignalMsg::Answer { sdp, .. } => Some(sdp.clone()),
-            _ => None,
+        let (answer, declared) = match &msg {
+            SignalMsg::Answer { sdp, accepts, .. } => (
+                Some(sdp.clone()),
+                attachment_id.filter(|_| accepts.iter().any(|a| a == signaling::TRANSPORT_FAILED)),
+            ),
+            _ => (None, None),
         };
-        let confirm = answer
+        let selects = answer
             .as_deref()
             .filter(|sdp| {
                 pc == PcId::Video && pipeline::names_a_peer(sdp) && pipeline::accepts_video(sdp)
             })
             .map(|_| self.on_confirmed());
+        let transport = match pc {
+            PcId::Video => Some(self.video.id),
+            PcId::Audio => self.audio_id,
+        };
+        // H1 before H13, both once webrtcbin applied the answer.
+        let confirm = answer.as_ref().and(transport).map(|transport| {
+            let binds = self.on_applied(pc, transport, connection, declared);
+            Box::new(move || {
+                binds();
+                if let Some(selects) = selects {
+                    selects();
+                }
+            }) as pipeline::OnConfirmed
+        });
         match server::apply_inbound_as_offerer(
             msg,
             &self.video.webrtc,
@@ -2723,6 +2856,27 @@ impl SessionTransports {
             ),
         }
         Ok(None)
+    }
+
+    /// What runs once webrtcbin applied an answer on `pc`'s `transport` (amendment 111
+    /// H1–H3): the transport is bound to the answer's attachment if it declared
+    /// `transport_failed`, and unbound if not. Read against this adoption, as
+    /// [`Self::on_confirmed`].
+    fn on_applied(
+        &self,
+        pc: PcId,
+        transport: u64,
+        connection: &Connection,
+        declared: Option<&str>,
+    ) -> pipeline::OnConfirmed {
+        let ownership = self.ownership.clone();
+        let epoch = ownership.lock().epoch();
+        let (connection, declared) = (connection.clone(), declared.map(str::to_string));
+        Box::new(move || {
+            ownership
+                .lock()
+                .answer_applied(pc, transport, epoch, &connection, declared);
+        })
     }
 
     /// What runs once webrtcbin applied a video answer naming a peer and accepting video
@@ -4432,7 +4586,10 @@ pub fn run_blocking(
         // live. The running-transition is single-shot via the `!running` guard, and
         // `AppSource::first_frame` is an idempotent `AtomicBool` store rather than a
         // one-shot promise, so there is no double-satisfy crash path.
-        while let Ok(msg) = sig_rx.try_recv() {
+        while let Ok(mut msg) = sig_rx.try_recv() {
+            if !transports.number_offer(&mut msg) {
+                continue;
+            }
             if matches!(msg, SignalMsg::Offer { .. }) && !running {
                 running = true;
                 running_since = Some(Instant::now());
@@ -4484,9 +4641,6 @@ pub fn run_blocking(
                         cfg.stream.fps,
                     ),
                 });
-            }
-            if let SignalMsg::Offer { sdp, pc } = &msg {
-                transports.offer_sent(pc.unwrap_or_default(), sdp);
             }
             emit(SessionEvent::Signaling(msg));
         }
@@ -4644,6 +4798,8 @@ pub fn run_blocking(
         while let Ok(RelaySignal {
             session_id: relay_sid,
             msg,
+            attachment_id,
+            connection,
         }) = sig_in_rx.try_recv()
         {
             if held_since.is_some() {
@@ -4658,7 +4814,14 @@ pub fn run_blocking(
                 );
                 continue;
             }
-            match transports.inbound(msg, &sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx)) {
+            match transports.inbound_from(
+                msg,
+                attachment_id.as_deref(),
+                &connection,
+                &sig_tx,
+                Some(&srd_fail_tx),
+                Some(&srd_ok_tx),
+            ) {
                 Ok(None) => {}
                 // The idle reap watches the new video transport, which has yet to connect.
                 Ok(Some(PcId::Video)) => {
@@ -5051,12 +5214,15 @@ pub fn run_blocking(
         // as it is now (#1781). A parked or held runtime has no viewer to wait for, and
         // neither does a session inside its peer-rejoin grace (amendment 92): that grace owns
         // its own deadline.
+        // Amendment 111 H5. Emitted outside the owner lock: the event lane can block.
+        let mut reports = Vec::new();
         let reaped = held_since.is_none().then(|| {
             let now = Instant::now();
             let readings = transports.readings(now);
             let ownership = transports.ownership.clone();
             let mut own = ownership.lock();
             transports.note_failed_transports(&mut own, &readings, now);
+            reports = own.due_reports();
             let since = running_since
                 .filter(|_| own.grace.is_none() && kind != Some(SessionKind::Parked))?;
             let ice = readings.0.ice;
@@ -5089,6 +5255,14 @@ pub fn run_blocking(
             own.fire_idle_reap(age, "idle_timeout", reason);
             Some((reason, own.ever_connected, running_for))
         });
+        for (pc, to) in reports {
+            tracing::info!(
+                token = "transport-failed-reported",
+                "{pc} PC: ICE failed; told attachment {}",
+                to.attachment_id
+            );
+            emit(SessionEvent::TransportFailed { pc, to });
+        }
         if let Some((reason, ever_connected, running_for)) = reaped.flatten() {
             tracing::warn!(
                 token = "session-teardown-summary",
@@ -10004,7 +10178,7 @@ mod tests {
                 RestartAction::Join
             ]
         );
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 7);
         gate.answered();
         assert_eq!(
             gate.expire(now + RESTART_ANSWER_BOUND),
@@ -10025,7 +10199,7 @@ mod tests {
         assert_eq!(gate.request(now), RestartAction::Offer);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Join);
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 7);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Offer);
     }
@@ -10037,9 +10211,12 @@ mod tests {
         let mut gate = RestartGate::default();
         let t0 = Instant::now();
         assert_eq!(gate.request(t0), RestartAction::Offer);
-        gate.offer_sent("v=0 offer");
-        gate.offer_sent("v=0 other");
-        assert_eq!(gate.request(t0), RestartAction::Resend("v=0 offer".into()));
+        gate.offer_sent("v=0 offer", 7);
+        gate.offer_sent("v=0 other", 8);
+        assert_eq!(
+            gate.request(t0),
+            RestartAction::Resend("v=0 offer".into(), 7)
+        );
         assert_eq!(
             gate.expire(t0 + RESTART_ANSWER_BOUND),
             RestartExpiry::GaveUp
@@ -10060,8 +10237,55 @@ mod tests {
         negotiation.offer_sent(&offer(3));
         assert_eq!(
             negotiation.restart.request(now),
-            RestartAction::Resend(offer(3))
+            RestartAction::Resend(offer(3), 2),
+            "G5: with the number it went out under"
         );
+    }
+
+    fn offer_from(origin: u64, version: u32) -> String {
+        format!("v=0\r\no=- {origin} {version} IN IP4 0.0.0.0\r\n")
+    }
+
+    /// Amendment 111 O1, O2: every new offer on a PC takes the next number, on a
+    /// retired transport's successor too, and nothing is answerable from a retirement
+    /// until the successor's first offer.
+    #[test]
+    fn o1_offer_seq_counts_every_offer_and_is_never_reset() {
+        let mut negotiation = Negotiation::default();
+        assert_eq!(negotiation.offer_sent(&offer_from(42, 0)), Some(1));
+        assert_eq!(negotiation.offer_sent(&offer_from(42, 1)), Some(2));
+        assert_eq!(negotiation.ans, Some(2), "O1");
+
+        negotiation.replaced();
+        assert_eq!(negotiation.ans, None, "O2");
+        assert!(
+            negotiation.names_another_offer(Some(2)),
+            "O3: the retired one's"
+        );
+        // An offer the retired transport made on its way out must not become answerable.
+        assert_eq!(negotiation.offer_sent(&offer_from(42, 2)), None);
+        assert_eq!(negotiation.ans, None);
+
+        // The successor's `o=` version starts at 0 again, under its own session id.
+        assert_eq!(
+            negotiation.offer_sent(&offer_from(77, 0)),
+            Some(3),
+            "O1: never reset"
+        );
+        assert_eq!(negotiation.ans, Some(3));
+    }
+
+    /// Amendment 111 O3, O4, O5: an answer passes if it names the answerable offer or
+    /// names none.
+    #[test]
+    fn o3_only_an_answer_to_the_answerable_offer_passes() {
+        let mut negotiation = Negotiation::default();
+        negotiation.offer_sent(&offer_from(42, 0));
+        negotiation.offer_sent(&offer_from(42, 1));
+        assert!(negotiation.names_another_offer(Some(1)), "O3: superseded");
+        assert!(negotiation.names_another_offer(Some(3)), "O3: never sent");
+        assert!(!negotiation.names_another_offer(Some(2)), "O4");
+        assert!(!negotiation.names_another_offer(None), "O5");
     }
 
     #[test]

@@ -134,10 +134,7 @@ fn create_offer_with_options(
             text.contains("transport-cc"),
             text.contains(super::ABS_CAPTURE_TIME_URI),
         );
-        let _ = out_tx.send(SignalMsg::Offer {
-            sdp: text,
-            pc: Some(pc),
-        });
+        let _ = out_tx.send(SignalMsg::offer(text, pc));
     });
     webrtc.emit_by_name::<()>("create-offer", &[&options, &promise]);
 }
@@ -233,10 +230,7 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
             }
         };
         tracing::info!("answer created ({} bytes) — sending to agent", text.len());
-        let _ = out_tx.send(SignalMsg::Answer {
-            sdp: text,
-            pc: None,
-        });
+        let _ = out_tx.send(SignalMsg::answer(text, None));
     });
     webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
 }
@@ -937,6 +931,7 @@ pub(super) fn connect_state_logging(
 ) {
     let ice_trace = trace_tx.clone();
     let ice_sid = session_id.clone();
+    let dtls_owner = ice_owner.clone();
     // Survives ICE restarts: a failure after the first connection is a dropped session.
     let connected_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     webrtc.connect_notify(Some("ice-connection-state"), move |webrtc, _pspec| {
@@ -988,6 +983,11 @@ pub(super) fn connect_state_logging(
         tracing::info!("peer connection state: {state:?}");
         if state == gstreamer_webrtc::WebRTCPeerConnectionState::Connected {
             tracing::info!("✅ PEER CONNECTION CONNECTED");
+            // `connected` needs the DTLS handshake complete (amendment 111 H6). Recorded
+            // under the lock the ICE failure edge takes, so the two observations are ordered.
+            if let Some((ref ownership, pc, transport)) = dtls_owner {
+                ownership.lock().record_dtls(pc, transport);
+            }
         }
         if matches!(
             state,

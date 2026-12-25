@@ -2550,6 +2550,10 @@ async fn connect_and_run(
         register_prep: _,
     } = sessions;
     mgr.begin_connection(gpu_inventory, vram_targets);
+    // Amendment 111 H11: dropped on every way out of this function, which ends each
+    // binding that names this connection and each report not yet written to it.
+    let connection_up = Arc::new(());
+    mgr.connection = Arc::downgrade(&connection_up);
     // #175: home refs mounted by live sessions. The GC reaper consults it so it
     // can never reap a backing store an active session is using. Hoisted with the
     // map: a fresh set would let the next connection's GC reap a home a surviving
@@ -3438,6 +3442,8 @@ struct SessionManager {
     /// (GPU, codec, H.264 profile) whose encoder rebuild failed deterministically on this
     /// connection epoch: a later adoption needing it builds fresh at once (amendment 59).
     failed_rebuilds: std::collections::HashSet<RebuildKey>,
+    /// The control-plane connection now up (amendment 111 `C`); dead between connections.
+    connection: crate::session::owner::Connection,
     /// Keyed by the session id the control plane addresses, held runtimes included.
     running: HashMap<String, RunningHandle>,
     /// Amendment 39: a runner reports under its runtime's first session id
@@ -4171,6 +4177,7 @@ impl SessionManager {
             lifecycle_out: Vec::new(),
             pending: HashMap::new(),
             failed_rebuilds: Default::default(),
+            connection: Default::default(),
             running: HashMap::new(),
             labels: HashMap::new(),
             runtime_settings,
@@ -5540,7 +5547,11 @@ impl SessionManager {
                     }
                 }
             }
-            ControlMsg::Signaling { session_id, msg } => {
+            ControlMsg::Signaling {
+                session_id,
+                attachment_id,
+                msg,
+            } => {
                 if let Some(h) = self.running.get(&session_id).filter(|h| h.live()) {
                     let raw = serde_json::to_string(&msg).unwrap_or_default();
                     match SignalMsg::from_json(&raw) {
@@ -5549,6 +5560,13 @@ impl SessionManager {
                                 .send(RelaySignal {
                                     session_id: session_id.clone(),
                                     msg: sig,
+                                    // Anything but a non-empty string is an unstamped
+                                    // envelope, never a refused frame (amendment 111 H2).
+                                    attachment_id: attachment_id
+                                        .as_str()
+                                        .filter(|a| !a.is_empty())
+                                        .map(str::to_string),
+                                    connection: self.connection.clone(),
                                 })
                                 .is_err()
                             {
@@ -6623,6 +6641,10 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
+        // No session state: it must not park over, or wait behind, a held report.
+        if matches!(event, SessionEvent::TransportFailed { .. }) {
+            return self.relay_event(session_id, event, None, None);
+        }
         if let Some(h) = self.running.get_mut(session_id) {
             if h.proof_blocked() {
                 h.parked_report = Some(event);
@@ -6702,8 +6724,20 @@ impl SessionManager {
         match event {
             SessionEvent::Signaling(sig_msg) => vec![AgentMsg::Signaling {
                 session_id: session_id.to_string(),
+                attachment_id: None,
                 msg: serde_json::to_value(&sig_msg).unwrap_or(serde_json::Value::Null),
             }],
+            // H5: written only while its binding stands on this connection (H1, H2, H8–H11).
+            SessionEvent::TransportFailed { pc, to } => to
+                .writable(&self.connection)
+                .then(|| AgentMsg::Signaling {
+                    session_id: session_id.to_string(),
+                    attachment_id: Some(to.attachment_id),
+                    msg: serde_json::to_value(SignalMsg::transport_failed(pc))
+                        .unwrap_or(serde_json::Value::Null),
+                })
+                .into_iter()
+                .collect(),
             // P5-03: pre-terminal bytes_used must arrive BEFORE session_state{stopped} so the
             // control plane still sees the session as running when it processes the metric.
             SessionEvent::Stopped { bytes_used, detail } => {
@@ -7219,7 +7253,9 @@ impl SessionManager {
                 ("running", Some("app booting".to_string()), None)
             }
             SessionEvent::AppPresented => ("running", Some("app presented".to_string()), None),
-            SessionEvent::Signaling(_) => unreachable!("Signaling handled in event loop"),
+            SessionEvent::Signaling(_) | SessionEvent::TransportFailed { .. } => {
+                unreachable!("Signaling handled in event loop")
+            }
             SessionEvent::EffectiveMedia(_) => {
                 unreachable!("EffectiveMedia handled in event loop")
             }
@@ -13594,6 +13630,7 @@ mod tests {
         mgr.handle_control(
             ControlMsg::Signaling {
                 session_id: "s1".into(),
+                attachment_id: serde_json::Value::Null,
                 msg: serde_json::json!({"type": "restart_ice", "pc": "video"}),
             },
             &warm.evt_tx,
@@ -13615,6 +13652,7 @@ mod tests {
         mgr.handle_control(
             ControlMsg::Signaling {
                 session_id: "s2".into(),
+                attachment_id: serde_json::Value::Null,
                 msg: serde_json::json!({"type": "restart_ice", "pc": "video"}),
             },
             &warm.evt_tx,
@@ -13624,6 +13662,116 @@ mod tests {
         assert_eq!(queued2.session_id, "s2");
 
         mgr.stop_all();
+    }
+
+    /// Amendment 111 on the agent socket (agent-api.md §Signaling relay), in the shapes
+    /// a 0.6.9 control plane writes: a stamped answer reaches the runner with its
+    /// attachment and this connection (R7, H1); anything else is an unstamped envelope
+    /// (B2, H2); unknown fields are ignored (B3, B4).
+    #[test]
+    fn a_relayed_answer_carries_its_envelopes_attachment_to_the_runner() {
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let runner: RunnerFn = Arc::new(
+            move |sid, cfg, _evt, _diag, stop, sig_in_rx, _swap, _display, _cap, _m, _adopt| {
+                let _ = started_tx.send((sid.clone(), cfg.kind));
+                while !stop.load(Ordering::Relaxed) {
+                    while let Ok(sig) = sig_in_rx.try_recv() {
+                        let _ = sig_tx.send(sig);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        );
+        let (mut mgr, _refs) = manager_with_runner(runner);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let warm = Warm {
+            started,
+            adopted: std::sync::mpsc::channel().1,
+            swaps: std::sync::mpsc::channel().1,
+            evt_tx,
+            _evt_rx,
+        };
+        parked(&mut mgr, &warm, "s1", (1920, 1080));
+        let control_plane = Arc::new(());
+        mgr.connection = Arc::downgrade(&control_plane);
+        let mut relay = |frame: serde_json::Value| {
+            let msg: ControlMsg = serde_json::from_value(frame).expect("the frame parses");
+            mgr.handle_control(msg, &warm.evt_tx, &diagnostic_sender());
+            sig_rx.recv_timeout(WAIT).expect("the runner got it")
+        };
+        let answer = serde_json::json!({
+            "type": "answer", "pc": "video", "offer_seq": 7,
+            "accepts": ["transport_failed", "some_later_capability"],
+            "sdp": "v=0", "some_later_field": {"x": 1},
+        });
+
+        let stamped = relay(serde_json::json!({
+            "type": "signaling", "session_id": "s1", "attachment_id": "att-7",
+            "some_later_field": true, "msg": answer,
+        }));
+        assert_eq!(stamped.attachment_id.as_deref(), Some("att-7"));
+        assert!(stamped.connection.ptr_eq(&Arc::downgrade(&control_plane)));
+        assert!(matches!(
+            &stamped.msg,
+            SignalMsg::Answer { offer_seq: Some(7), accepts, .. } if accepts.len() == 2
+        ));
+
+        for unstamped in [
+            serde_json::json!({"type": "signaling", "session_id": "s1", "msg": answer}),
+            serde_json::json!({"type": "signaling", "session_id": "s1", "attachment_id": "", "msg": answer}),
+            serde_json::json!({"type": "signaling", "session_id": "s1", "attachment_id": 7, "msg": answer}),
+            serde_json::json!({"type": "signaling", "session_id": "s1", "attachment_id": null, "msg": answer}),
+        ] {
+            let got = relay(unstamped.clone());
+            assert_eq!(got.attachment_id, None, "{unstamped}");
+            assert!(
+                matches!(got.msg, SignalMsg::Answer { .. }),
+                "the answer is kept"
+            );
+        }
+        mgr.stop_all();
+    }
+
+    /// Amendment 111 H5, H11 at the write: a `transport_failed` leaves with its
+    /// attachment on the envelope, only on the connection its binding names and only
+    /// while that binding stands. Other signaling carries no `attachment_id`.
+    #[test]
+    fn a_transport_failed_is_written_only_to_the_connection_it_is_bound_to() {
+        use crate::session::owner::Binding;
+        use crate::session::signaling::PcId;
+        let (mut mgr, _warm) = warm_manager();
+        let control_plane = Arc::new(());
+        mgr.connection = Arc::downgrade(&control_plane);
+        let report = |mgr: &SessionManager| SessionEvent::TransportFailed {
+            pc: PcId::Video,
+            to: Binding::new("att-7".into(), mgr.connection.clone()),
+        };
+
+        let event = report(&mgr);
+        assert_eq!(
+            as_wire(mgr.relay("s1", event)),
+            [serde_json::json!({
+                "type": "signaling", "session_id": "s1", "attachment_id": "att-7",
+                "msg": {"type": "transport_failed", "pc": "video", "reason": "ice_failed"},
+            })]
+        );
+        let plain = serde_json::to_value(AgentMsg::Signaling {
+            session_id: "s1".into(),
+            attachment_id: None,
+            msg: serde_json::json!({"type": "bye"}),
+        })
+        .unwrap();
+        assert_eq!(plain.get("attachment_id"), None);
+
+        // H11: queued for a connection that ended, then relayed on the next one.
+        let queued = report(&mgr);
+        drop(control_plane);
+        assert!(mgr.relay("s1", queued).is_empty(), "the connection is down");
+        let queued = report(&mgr);
+        let next = Arc::new(());
+        mgr.connection = Arc::downgrade(&next);
+        assert!(mgr.relay("s1", queued).is_empty(), "another connection");
     }
 
     #[test]
