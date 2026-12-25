@@ -286,6 +286,17 @@ type SessionStateMsg struct {
 	LifecycleV1 bool `json:"-"`
 }
 
+// MediaClientMsg reports a WebTransport client attaching to a session or leaving it
+// (agent-api.md §media_client, amendment 121).
+type MediaClientMsg struct {
+	Type      string `json:"type,omitempty"` // "media_client"
+	SessionID string `json:"session_id"`
+	Transport string `json:"transport"`
+	State     string `json:"state"`
+	// TokenHash must never reach a client. Empty on a detached that reports a clientless session.
+	TokenHash string `json:"token_hash,omitempty"`
+}
+
 // SessionLifecycleMsg is the agent's full lifecycle snapshot of one session
 // (#1760), stamped with the last swap_id it received (nil before any swap).
 type SessionLifecycleMsg struct {

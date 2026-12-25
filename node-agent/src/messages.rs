@@ -158,6 +158,9 @@ pub enum AgentMsg {
         /// Amendment 123: the never-connected idle reap reports `stopping` once echoed.
         #[serde(skip_serializing_if = "Option::is_none")]
         idle_reap_stopping_v1: Option<bool>,
+        /// Amendment 121: the agent sends `media_client` once the control plane echoes it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_client_v1: Option<bool>,
     },
     ConfigPolicyState {
         attempt_id: String,
@@ -290,6 +293,16 @@ pub enum AgentMsg {
         /// Amendment 108: why the session ends, where the agent knows; omitted on a `session_stop`.
         #[serde(skip_serializing_if = "Option::is_none")]
         end_reason: Option<&'static str>,
+    },
+    /// Amendment 121: a WebTransport connection whose `hello` was accepted, or its end. Sent
+    /// only to a control plane that echoed `media_client_v1`. `token_hash` names the
+    /// connection; `None` on the `detached` that reports a session with no client.
+    MediaClient {
+        session_id: String,
+        transport: &'static str,
+        state: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token_hash: Option<String>,
     },
     /// Amendment 108: the session's lifecycle facts, whole, stamped with the last `swap_id`
     /// received (`null` before any swap). Sent only to a control plane that echoed
@@ -1170,6 +1183,9 @@ pub enum ControlMsg {
         /// Amendment 123: the echo of `register.idle_reap_stopping_v1`.
         #[serde(default)]
         idle_reap_stopping_v1: Option<bool>,
+        /// Amendment 121: the echo of `register.media_client_v1`.
+        #[serde(default)]
+        media_client_v1: Option<bool>,
     },
     /// Reserve + prepare a placed session (P1-6).
     SessionAssign {
@@ -2281,6 +2297,7 @@ mod tests {
             engine_mode: None,
             session_lifecycle_v1: None,
             idle_reap_stopping_v1: None,
+            media_client_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"], serde_json::json!([]));
@@ -2321,6 +2338,7 @@ mod tests {
             engine_mode: None,
             session_lifecycle_v1: None,
             idle_reap_stopping_v1: None,
+            media_client_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         for key in [
@@ -2369,6 +2387,7 @@ mod tests {
             engine_mode: None,
             session_lifecycle_v1: None,
             idle_reap_stopping_v1: None,
+            media_client_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(
@@ -2416,6 +2435,7 @@ mod tests {
             engine_mode: None,
             session_lifecycle_v1: None,
             idle_reap_stopping_v1: None,
+            media_client_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"][0]["image_id"], "steam");
@@ -2890,5 +2910,29 @@ mod tests {
             serde_json::json!({"step": "shaders", "percent": 42})
         );
         assert_eq!(LaunchProgress::shaders(250).percent, 100);
+    }
+
+    /// agent-api.md §media_client: the wire shape; a clientless `detached` has no `token_hash`.
+    #[test]
+    fn media_client_wire_shape() {
+        let msg = |token_hash| {
+            serde_json::to_value(AgentMsg::MediaClient {
+                session_id: "s1".into(),
+                transport: "webtransport",
+                state: "detached",
+                token_hash,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            msg(Some("ab".to_string())),
+            serde_json::json!({"type": "media_client", "session_id": "s1",
+                "transport": "webtransport", "state": "detached", "token_hash": "ab"})
+        );
+        assert_eq!(
+            msg(None),
+            serde_json::json!({"type": "media_client", "session_id": "s1",
+                "transport": "webtransport", "state": "detached"})
+        );
     }
 }

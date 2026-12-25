@@ -10904,6 +10904,7 @@ export interface components {
             end_reason?: "user_stopped" | "admin_stopped" | "entitlement_revoked" | "host_draining" | "host_lost" | "start_timed_out" | "session_lost" | "launch_failed" | "signaling_failed" | "stream_unsustainable" | "game_exited" | "app_exited" | "idle_timeout" | "client_disconnected" | "agent_restarted" | "other" | null;
             reconnectable?: components["schemas"]["SessionReconnectable"];
             budgets?: components["schemas"]["SessionBudgets"];
+            attachment?: components["schemas"]["SessionAttachment"];
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -10936,6 +10937,13 @@ export interface components {
         SessionReconnectable: {
             signaling: boolean;
             transport: boolean;
+        };
+        /** @description Amendment 121, optional: an older server omits it. Whether a client is attached to the session now, and whether that client is the caller's device. It never carries a device id, name, address or user agent. */
+        SessionAttachment: {
+            /** @description true while a client signaling WebSocket is attached to the session, or its host reports a WebTransport client attached. false when neither is, and on a pending, parked, stopping or ended session. null when the server cannot tell: a live WebTransport session with no signaling attachment that its host has not reported on over its current agent connection. */
+            attached: boolean | null;
+            /** @description true when the attached client is the caller's device, false when it is another one. null when no client is attached, when the caller is not the session's owner, or when the caller's token or the attached client's token has no device binding. */
+            this_device: boolean | null;
         };
         /** @description Amendment 108. The server's clocks, in seconds, so a client times its copy against them. */
         SessionBudgets: {

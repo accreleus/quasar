@@ -371,7 +371,11 @@ func (h *Handler) lockedSessionResp(ctx context.Context, id string) (Session, se
 		sess, err := h.store.Get(ctx, id)
 		return sess, toSessionResp(sess), err
 	}
-	return h.coord.readSessionLifecycle(ctx, id, h.sessionRespHeld)
+	sess, resp, err := h.coord.readSessionLifecycle(ctx, id, h.sessionRespHeld)
+	user, _ := auth.UserFromContext(ctx)
+	device, _ := auth.TokenDeviceIDFromContext(ctx)
+	resp.Attachment.forCaller(user.ID, device, sess.UserID)
+	return sess, resp, err
 }
 
 func toSessionRespExt(s Session, ext externalState, haveExt bool, local lifecycleLocal) sessionResp {
@@ -803,7 +807,8 @@ func (h *Handler) handleSignalingToken(w http.ResponseWriter, r *http.Request) {
 			"the host agent is reconnecting; retry shortly")
 		return
 	}
-	token, err := h.store.MintSignalingToken(r.Context(), id)
+	deviceID, _ := auth.TokenDeviceIDFromContext(r.Context())
+	token, err := h.store.MintSignalingToken(r.Context(), id, deviceID)
 	if errors.Is(err, ErrSessionTerminal) {
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeSessionNotReconnectable, "session is not reconnectable")
 		return
@@ -870,7 +875,8 @@ func (h *Handler) handleTransportToken(w http.ResponseWriter, r *http.Request) {
 			"the host agent is reconnecting; retry shortly")
 		return
 	}
-	opts, err := h.coord.MintReconnectTransport(r.Context(), sess)
+	deviceID, _ := auth.TokenDeviceIDFromContext(r.Context())
+	opts, err := h.coord.MintReconnectTransport(r.Context(), sess, deviceID)
 	switch {
 	case errors.Is(err, ErrSessionTerminal):
 		notReconnectable()

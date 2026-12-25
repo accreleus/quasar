@@ -328,6 +328,13 @@ func (b *RelayBus) WhileCurrent(sessionID, attachmentID string, fn func()) bool 
 	return true
 }
 
+// CurrentAttachment is the attachment id of the session's current browser socket, "" for none.
+func (b *RelayBus) CurrentAttachment(sessionID string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.browsers[sessionID].attachmentID
+}
+
 // DeliverTo queues a frame the node addressed to one attachment, for that socket only, and
 // reports whether it did. It never buffers, never blocks and never fails: any other case drops
 // the frame. semantics: protocol/signaling-transport-failed.md R5, R6

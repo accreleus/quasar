@@ -455,13 +455,41 @@ struct Entry {
     /// Kept for a token's lifetime after the session ends, so a late `hello` reads
     /// `session_ended` rather than `session_not_ready`.
     ended_at: Option<SystemTime>,
+    /// The token hash of the last connection whose `hello` was accepted, until it ends. A
+    /// connection it displaced is never the client again (agent-api.md §media_client).
+    client: Option<String>,
 }
+
+/// One `media_client` (agent-api.md §media_client). No hash: the session has no client.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClientReport {
+    pub(crate) session_id: String,
+    pub(crate) token_hash: Option<String>,
+    pub(crate) attached: bool,
+}
+
+impl ClientReport {
+    /// Where a session stands: its client, or that it has none.
+    pub(crate) fn standing(session_id: &str, client: Option<String>) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            attached: client.is_some(),
+            token_hash: client,
+        }
+    }
+}
+
+type ClientReports = tokio::sync::mpsc::UnboundedSender<ClientReport>;
 
 /// The WebTransport sessions this agent holds: their unredeemed token hashes and, once
 /// the encode chain exists, their video.
 #[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<String, Entry>>,
+    /// The current control-plane connection's queue, `None` when it takes no `media_client`.
+    /// Lock order: `sessions`, then this; sent to only under `sessions`, so the queue has the
+    /// order the clients came and went in.
+    reports: Mutex<Option<ClientReports>>,
 }
 
 /// Why a `hello` was refused: its `error.code`, and the close code that follows.
@@ -546,6 +574,27 @@ impl Registry {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The caller holds `sessions`. Never blocks: a queue nobody reads any more takes nothing.
+    fn report(&self, report: ClientReport) {
+        let reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reports) = &*reports {
+            let _ = reports.send(report);
+        }
+    }
+
+    /// A new control-plane connection takes the reports from here on: returns where every live
+    /// session stands. One step under the lock, so `reports` gets exactly what the snapshot
+    /// does not cover, and nothing queued for the last connection reaches this one.
+    pub(crate) fn report_to(&self, reports: Option<ClientReports>) -> Vec<ClientReport> {
+        let sessions = self.lock();
+        *self.reports.lock().unwrap_or_else(|e| e.into_inner()) = reports;
+        sessions
+            .iter()
+            .filter(|(_, entry)| entry.ended_at.is_none())
+            .map(|(id, entry)| ClientReport::standing(id, entry.client.clone()))
+            .collect()
+    }
+
     /// `session_assign` with `transport: "webtransport"`: the session and its first token.
     pub fn assign(&self, session_id: &str, hash: &str, expires_at: SystemTime) {
         let mut sessions = self.lock();
@@ -564,6 +613,7 @@ impl Registry {
                 ..Entry::default()
             },
         );
+        self.report(ClientReport::standing(session_id, None));
     }
 
     /// `session_transport_token`: false for a session this agent does not hold.
@@ -858,7 +908,45 @@ impl Registry {
                 Refused::RateLimited => Refusal::RateLimited,
             })?;
         entry.tokens.remove(index);
+        // Under the lock that ordered the attach: a takeover's report follows the one it
+        // displaced.
+        entry.client = Some(hash.clone());
+        self.report(ClientReport::standing(&hello.session_id, Some(hash)));
         Ok((media, attached))
+    }
+
+    /// A connection whose `hello` was accepted ended: the one `detached` its `attached` is
+    /// owed. Nothing for a session that ended, which owes none.
+    fn client_left(&self, session_id: &str, hash: &str) {
+        let mut sessions = self.lock();
+        let Some(entry) = sessions
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none())
+        else {
+            return;
+        };
+        if entry.client.as_deref() == Some(hash) {
+            entry.client = None;
+        }
+        self.report(ClientReport {
+            session_id: session_id.to_string(),
+            token_hash: Some(hash.to_string()),
+            attached: false,
+        });
+    }
+}
+
+/// An accepted `hello`'s connection: its end is reported on drop, so a panic or an aborted
+/// task reports it too.
+struct AcceptedClient<'a> {
+    registry: &'a Registry,
+    session_id: &'a str,
+    hash: String,
+}
+
+impl Drop for AcceptedClient<'_> {
+    fn drop(&mut self) {
+        self.registry.client_left(self.session_id, &self.hash);
     }
 }
 
@@ -866,6 +954,7 @@ impl Registry {
 /// staged are returned, to be ended outside the lock.
 fn end_entry(entry: &mut Entry) -> [Option<Arc<Media>>; 2] {
     entry.tokens.clear();
+    entry.client = None;
     entry.ended_at.get_or_insert_with(SystemTime::now);
     entry.adopting = false;
     [entry.media.take(), entry.staged.take()]
@@ -2223,6 +2312,11 @@ async fn authenticate(
             return;
         }
     };
+    let accepted = AcceptedClient {
+        registry,
+        session_id: &hello.session_id,
+        hash: token_hash(&hello.token),
+    };
     // #1294: the takeover displaces a loop that still owns the encoder, here rather than
     // under the registry lock `redeem` holds (the reset writes the encoder, and a rung
     // restore restarts its session), and before this client's `hello_ack` lets it feed.
@@ -2254,6 +2348,8 @@ async fn authenticate(
         Ok(Ok(()))
     ) {
         media.detach(client.id);
+        // Before the close, which waits on the peer.
+        drop(accepted);
         close_session(session, CLOSE_PROTOCOL, b"control stream stalled").await;
         return;
     }

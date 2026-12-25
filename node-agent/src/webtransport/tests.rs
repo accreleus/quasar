@@ -7784,3 +7784,162 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
     );
     let _ = raw_pipe.set_state(gst::State::Null);
 }
+
+fn attached_as(token: &str) -> ClientReport {
+    ClientReport::standing(SESSION, Some(token_hash(token)))
+}
+
+fn detached_as(token: &str) -> ClientReport {
+    ClientReport {
+        attached: false,
+        ..attached_as(token)
+    }
+}
+
+fn no_client() -> ClientReport {
+    ClientReport::standing(SESSION, None)
+}
+
+type Reports = tokio::sync::mpsc::UnboundedReceiver<ClientReport>;
+
+fn queued(rx: &mut Reports) -> Vec<ClientReport> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+/// agent-api.md §media_client: a clientless report at the assign, one `attached` per accepted
+/// `hello` and one `detached` per connection end, in the order they happened, whatever the
+/// session's runner is doing.
+#[test]
+fn accepted_hellos_and_their_ends_are_reported_in_order() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(registry.report_to(Some(tx)).is_empty());
+    registry.assign(SESSION, &token_hash("t1"), later);
+    assert_eq!(queued(&mut rx), [no_client()], "before any runner exists");
+    assert!(registry.add_token(SESSION, &token_hash("t2"), later));
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+
+    assert_eq!(registry.probe_hello(SESSION, "refused"), Err("auth_failed"));
+    assert!(queued(&mut rx).is_empty());
+
+    // A takeover: the second hello is accepted before the first connection ends.
+    registry.probe_hello(SESSION, "t1").unwrap();
+    registry.probe_hello(SESSION, "t2").unwrap();
+    registry.client_left(SESSION, &token_hash("t1"));
+    assert_eq!(
+        queued(&mut rx),
+        [attached_as("t1"), attached_as("t2"), detached_as("t1")]
+    );
+
+    // An ended session owes no `detached`, and a registration reports nothing for it.
+    registry.end(SESSION);
+    registry.client_left(SESSION, &token_hash("t2"));
+    assert!(queued(&mut rx).is_empty());
+    assert!(registry.report_to(None).is_empty());
+}
+
+/// agent-api.md §media_client, case 4: a connection a takeover displaced is not the client
+/// again when the one that displaced it leaves first, live or in the snapshot.
+#[test]
+fn a_displaced_connection_is_never_the_client_again() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash("t1"), later);
+    assert!(registry.add_token(SESSION, &token_hash("t2"), later));
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+    registry.probe_hello(SESSION, "t1").unwrap();
+    registry.probe_hello(SESSION, "t2").unwrap();
+    assert_eq!(registry.report_to(None), [attached_as("t2")]);
+    registry.client_left(SESSION, &token_hash("t2"));
+    assert_eq!(registry.report_to(None), [no_client()]);
+}
+
+/// agent-api.md §media_client, case 4: a new control-plane connection gets where the session
+/// stands and then only what happened after, nothing the last connection never read.
+#[test]
+fn a_new_connection_gets_no_report_its_snapshot_covers() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash("t1"), later);
+    for token in ["t2", "t3"] {
+        assert!(registry.add_token(SESSION, &token_hash(token), later));
+    }
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+    let (tx, old) = tokio::sync::mpsc::unbounded_channel();
+    registry.report_to(Some(tx));
+    registry.probe_hello(SESSION, "t1").unwrap();
+    // The control plane is gone: a reconnect of the client, then another, unread.
+    registry.client_left(SESSION, &token_hash("t1"));
+    registry.probe_hello(SESSION, "t2").unwrap();
+    drop(old);
+    registry.client_left(SESSION, &token_hash("t2"));
+    registry.probe_hello(SESSION, "t3").unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert_eq!(registry.report_to(Some(tx)), [attached_as("t3")]);
+    assert!(queued(&mut rx).is_empty());
+    registry.client_left(SESSION, &token_hash("t3"));
+    assert_eq!(queued(&mut rx), [detached_as("t3")]);
+}
+
+/// The production wiring over real connections: an accepted `hello`, a takeover and a close
+/// each reach the control-plane connection's queue, with nothing driving the session's runner.
+#[tokio::test]
+async fn a_connections_hello_and_its_end_are_reported() {
+    async fn next(rx: &mut Reports) -> ClientReport {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("no report")
+            .unwrap()
+    }
+    let agent = agent().await;
+    let registry = agent.listener.registry();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert_eq!(registry.report_to(Some(tx)), [no_client()]);
+
+    let (first, _send, _recv, ack) = agent.hello(TOKEN).await;
+    assert_eq!(ack["type"], "hello_ack");
+    assert_eq!(next(&mut rx).await, attached_as(TOKEN));
+
+    assert!(registry.add_token(
+        SESSION,
+        &token_hash("reconnect"),
+        SystemTime::now() + TOKEN_TTL
+    ));
+    let (_second, mut send, _recv2, _) = agent.hello("reconnect").await;
+    assert_eq!(close_code(&first).await, Some(CLOSE_TAKEN_OVER));
+    assert_eq!(next(&mut rx).await, attached_as("reconnect"));
+    assert_eq!(next(&mut rx).await, detached_as(TOKEN));
+
+    write_message(
+        &mut send,
+        &json!({"type": "bye", "reason": "client_closed"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next(&mut rx).await, detached_as("reconnect"));
+    assert!(queued(&mut rx).is_empty());
+    assert_eq!(registry.report_to(None), [no_client()]);
+}
+
+/// A connection task that panics or is aborted still reports its client gone.
+#[test]
+fn a_connection_that_panics_reports_its_client_gone() {
+    let registry = Registry::default();
+    registry.assign(SESSION, &token_hash("t1"), SystemTime::now() + TOKEN_TTL);
+    assert!(registry.set_ready_synthetic(SESSION).is_some());
+    registry.probe_hello(SESSION, "t1").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    registry.report_to(Some(tx));
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _accepted = AcceptedClient {
+            registry: &registry,
+            session_id: SESSION,
+            hash: token_hash("t1"),
+        };
+        panic!("the connection died");
+    }));
+    assert!(died.is_err());
+    assert_eq!(queued(&mut rx), [detached_as("t1")]);
+}

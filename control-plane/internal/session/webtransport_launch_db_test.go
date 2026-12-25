@@ -455,11 +455,11 @@ func TestReconnectSendsOnlyTransportHashes(t *testing.T) {
 		}
 	}
 	// A fresh signaling token minted after is still a signaling credential.
-	sig, err := f.store.MintSignalingToken(context.Background(), id)
+	sig, err := f.store.MintSignalingToken(context.Background(), id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
+	if _, _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
 		t.Errorf("signaling token after a transport mint: %v", err)
 	}
 }
@@ -651,5 +651,50 @@ func TestTransportTokenConcurrentMintsAreIndependent(t *testing.T) {
 	}
 	if rows := tokenRows(t, f.pool, id); len(rows["transport"]) != 3 {
 		t.Errorf("transport rows = %v, want the launch's and both mints", rows["transport"])
+	}
+}
+
+// Amendment 121: a transport token records the device of the bearer token that minted it, on
+// the reconnect route and at the launch; an unbound caller's records none.
+func TestTransportTokensRecordTheMintingDevice(t *testing.T) {
+	f := newWTFixture(t, "webtransport")
+	ctx := context.Background()
+	_, launched := f.launch(t, map[string]any{})
+	f.waitDispatched(t)
+	id := launched["session"].(map[string]any)["id"].(string)
+	bound := loginTokWithDevice(t, f.authSvc, "wt@test.local", "quasar-fixture-pw-04", "wt-device")
+	var device string
+	must(t, f.pool.QueryRow(ctx, `SELECT id::text FROM user_devices WHERE user_id = $1::uuid AND device_key = 'wt-device'`,
+		f.userID).Scan(&device))
+	deviceOf := func(body map[string]any) string {
+		t.Helper()
+		token := body["transport_options"].(map[string]any)["webtransport"].(map[string]any)["token"].(string)
+		var d string
+		must(t, f.pool.QueryRow(ctx, `SELECT COALESCE(device_id::text, '') FROM session_tokens
+			WHERE token_hash = $1 AND kind = 'transport'`, hashToken(token)).Scan(&d))
+		return d
+	}
+	if got := deviceOf(launched); got != "" {
+		t.Errorf("an unbound caller's launch token carries device %q", got)
+	}
+	for _, tc := range []struct{ who, bearer, want string }{
+		{"a device-bound caller", bound, device},
+		{"an unbound caller", f.userTok, ""},
+	} {
+		status, body := f.transportToken(t, id, tc.bearer)
+		if status != http.StatusCreated {
+			t.Fatalf("%s: mint: %d %v", tc.who, status, body)
+		}
+		if got := deviceOf(body); got != tc.want {
+			t.Errorf("%s: the route's token carries device %q, want %q", tc.who, got, tc.want)
+		}
+	}
+	f.userTok = bound
+	status, second := f.launch(t, map[string]any{})
+	if status != http.StatusCreated {
+		t.Fatalf("launch as the bound caller: %d %v", status, second)
+	}
+	if got := deviceOf(second); got != device {
+		t.Errorf("a device-bound caller's launch token carries device %q, want %q", got, device)
 	}
 }

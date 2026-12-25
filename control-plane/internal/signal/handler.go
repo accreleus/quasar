@@ -145,6 +145,19 @@ type Handler struct {
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour, correct for a direct-LAN deployment).
 	trustedProxies []*net.IPNet
+
+	// attach is told which socket is a session's attached client; nil in tests that do not serve it.
+	attach attachments
+}
+
+// attachments is the session read's view of the relay. semantics: control-api.md §attachment
+type attachments interface {
+	ClientAttached(sessionID, attachmentID, deviceID string, holder func() string) (detach func())
+}
+
+func (h *Handler) WithAttachments(a attachments) *Handler {
+	h.attach = a
+	return h
 }
 
 // WithTrustedProxies configures which direct peers are reverse proxies whose
@@ -289,7 +302,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// registration; past it the socket is closed.
 	attachCtx, cancelAttach := context.WithTimeout(ctx, h.validationTimeout)
 	defer cancelAttach()
-	sess, err := h.store.ConsumeSignalingToken(attachCtx, token)
+	sess, deviceID, err := h.store.ConsumeSignalingToken(attachCtx, token)
 	h.failures.Release(clientIP)
 	if errors.Is(err, session.ErrTokenInvalid) {
 		// The only outcome that is actual evidence of a bad/guessed
@@ -351,6 +364,21 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		wsClose(wsCloseNotFound, "internal error", "register-timed-out")
 		return
 	}
+	cancelAttach()
+	if h.attach != nil {
+		// Off this goroutine: each record waits on a database write, which must hold neither
+		// the first offer nor the socket's place in the relay.
+		closed := make(chan struct{})
+		defer close(closed)
+		go func() {
+			detach := h.attach.ClientAttached(sess.ID, signals.AttachmentID, deviceID, func() string {
+				return h.relay.CurrentAttachment(sess.ID)
+			})
+			<-closed
+			detach()
+		}()
+	}
+	// Deferred last, so it runs before the detach is recorded.
 	defer h.relay.Unregister(sess.ID, fromAgent)
 
 	// #505: which PCs have an offer outstanding on THIS socket. See

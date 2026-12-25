@@ -92,7 +92,7 @@ func attachNext(t *testing.T, srv *httptest.Server, relay *agentws.RelayBus, poo
 // dialNext dials one more socket for the session. It returns at the upgrade, before R1.
 func dialNext(t *testing.T, srv *httptest.Server, pool *pgxpool.Pool, sess session.Session) *websocket.Conn {
 	t.Helper()
-	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID)
+	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID, "")
 	if err != nil {
 		t.Fatalf("mint next token: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestR1bConsumeAndRegistrationShareOneBound(t *testing.T) {
 
 	// Mint first: the held rows are the session's tokens, the new one among them.
 	ctx := context.Background()
-	tok, err := session.NewStore(pool).MintSignalingToken(ctx, sess.ID)
+	tok, err := session.NewStore(pool).MintSignalingToken(ctx, sess.ID, "")
 	must(t, err)
 	tx, err := pool.Begin(ctx)
 	must(t, err)

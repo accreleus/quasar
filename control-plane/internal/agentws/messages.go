@@ -90,6 +90,7 @@ type RegisterMsg struct {
 	AdoptRestreamTransportV1 bool `json:"adopt_restream_transport_v1,omitempty"`
 	CompatToolsV1            bool `json:"compat_tools_v1,omitempty"`
 	SessionLifecycleV1       bool `json:"session_lifecycle_v1,omitempty"` // #1760
+	MediaClientV1            bool `json:"media_client_v1,omitempty"`      // amendment 121
 	// IdleReapStoppingV1: read only beside SessionLifecycleV1 (amendment 123).
 	IdleReapStoppingV1   bool            `json:"idle_reap_stopping_v1,omitempty"`
 	ConfigPolicyVersions map[string]int  `json:"config_policy_versions,omitempty"`
@@ -163,6 +164,8 @@ type RegisteredMsg struct {
 	// Echo of register.idle_reap_stopping_v1: the store keeps the never-connected
 	// reap's `failed` on a stopping row (session.keepsNeverConnectedFailure).
 	IdleReapStoppingV1 bool `json:"idle_reap_stopping_v1,omitempty"`
+	// Echo of register.media_client_v1 (amendment 121).
+	MediaClientV1 bool `json:"media_client_v1,omitempty"`
 }
 
 type ConfigPolicyStateMsg struct {
