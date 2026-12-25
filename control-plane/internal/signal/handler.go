@@ -142,7 +142,7 @@ type Handler struct {
 
 // attachments is the session read's view of the relay. semantics: control-api.md §attachment
 type attachments interface {
-	ClientAttached(sessionID, deviceID string, current func() bool) (detach func())
+	ClientAttached(sessionID, attachmentID, deviceID string, holder func() string) (detach func())
 }
 
 func (h *Handler) WithAttachments(a attachments) *Handler {
@@ -316,12 +316,21 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	//        register (the offer may already be waiting from pipeline start) ---
 	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
 	signals := h.relay.Register(sess.ID, fromAgent)
-	defer h.relay.Unregister(sess.ID, fromAgent)
 	if h.attach != nil {
-		defer h.attach.ClientAttached(sess.ID, deviceID, func() bool {
-			return h.relay.Current(sess.ID, signals.AttachmentID)
-		})()
+		// Off this goroutine: each record waits on a database write, which must hold neither
+		// the first offer nor the socket's place in the relay.
+		closed := make(chan struct{})
+		defer close(closed)
+		go func() {
+			detach := h.attach.ClientAttached(sess.ID, signals.AttachmentID, deviceID, func() string {
+				return h.relay.CurrentAttachment(sess.ID)
+			})
+			<-closed
+			detach()
+		}()
 	}
+	// Deferred last, so it runs before the detach is recorded.
+	defer h.relay.Unregister(sess.ID, fromAgent)
 
 	// #505: which PCs have an offer outstanding on THIS socket. See
 	// negotiation.go for why the relay tracks it.

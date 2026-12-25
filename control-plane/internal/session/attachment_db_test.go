@@ -99,13 +99,47 @@ func TestAttachmentForCaller(t *testing.T) {
 	}
 }
 
+// fakeRelay holds one session's current socket, as agentws.RelayBus does.
+type fakeRelay struct {
+	coord     *Coordinator
+	sessionID string
+	held      string
+	n         int
+}
+
+func (r *fakeRelay) current() string { return r.held }
+
+// register makes a new socket current without recording it; the returned id names it.
+func (r *fakeRelay) register() string {
+	r.n++
+	r.held = "socket-" + strconv.Itoa(r.n)
+	return r.held
+}
+
+// unregister drops id, as RelayBus.Unregister: a no-op for a displaced socket.
+func (r *fakeRelay) unregister(id string) {
+	if r.held == id {
+		r.held = ""
+	}
+}
+
+// attach is a socket's whole life in the signaling handler's order.
+func (r *fakeRelay) attach(deviceID string) (detach func()) {
+	id := r.register()
+	settle := r.coord.ClientAttached(r.sessionID, id, deviceID, r.current)
+	return func() {
+		r.unregister(id)
+		settle()
+	}
+}
+
 // attached follows the relay's current socket through attach, takeover, a host
 // disconnect, a restart and the session's end; each change is a new revision.
 func TestAttachmentFollowsTheSocket(t *testing.T) {
 	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
-	current := func() bool { return true }
+	relay := &fakeRelay{coord: coord, sessionID: sess.ID}
 	read := func(what, wantAttached, wantDevice string) lifecycleResp {
 		t.Helper()
 		got := served(t, h, sess.ID)
@@ -117,14 +151,14 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 	}
 
 	before := read("no client yet", "false", "")
-	detachA := coord.ClientAttached(sess.ID, "dev-a", current)
+	detachA := relay.attach("dev-a")
 	a := read("first socket", "true", "dev-a")
 	if a.Revision <= before.Revision {
 		t.Fatalf("attach kept revision %d (was %d)", a.Revision, before.Revision)
 	}
 
 	// Takeover: the later socket is current at once, and the displaced one closing changes nothing.
-	detachB := coord.ClientAttached(sess.ID, "dev-b", current)
+	detachB := relay.attach("dev-b")
 	b := read("takeover", "true", "dev-b")
 	if b.Revision <= a.Revision {
 		t.Fatalf("takeover kept revision %d (was %d)", b.Revision, a.Revision)
@@ -135,7 +169,7 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 	}
 
 	// A socket the relay no longer holds when it reports in records nothing.
-	detachLate := coord.ClientAttached(sess.ID, "dev-late", func() bool { return false })
+	detachLate := coord.ClientAttached(sess.ID, "late", "dev-late", relay.current)
 	read("late loser of a register race", "true", "dev-b")
 	detachLate()
 	read("late loser closed", "true", "dev-b")
@@ -160,7 +194,7 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 	}
 
 	// Stopping and ended read false while a socket is still closing.
-	detachC := coord.ClientAttached(sess.ID, "dev-a", current)
+	detachC := relay.attach("dev-a")
 	defer detachC()
 	read("re-attached", "true", "dev-a")
 	if _, err := store.Transition(ctx, sess.ID, StateStopping, nil, nil); err != nil {
@@ -171,6 +205,91 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 		t.Fatalf("-> stopped: %v", err)
 	}
 	read("stopped", "false", "")
+}
+
+// The two sockets of a takeover record from two goroutines: whichever order they run in, the
+// takeover never reads as nobody attached, and no socket outlives itself in the record.
+func TestAttachmentTakeoverInAnyOrder(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	sess := runningSession(t, store, s)
+	relay := &fakeRelay{coord: coord, sessionID: sess.ID}
+	want := func(what, attached, device string) {
+		t.Helper()
+		got := served(t, h, sess.ID).Attachment
+		if triState(got.Attached) != attached || got.device != device {
+			t.Fatalf("%s: attached = %s device %q, want %s %q", what, triState(got.Attached), got.device, attached, device)
+		}
+	}
+
+	detachA := relay.attach("dev-a")
+	b := relay.register()
+	detachA()
+	want("A's detach ran before B recorded itself", "true", "dev-a")
+	settleB := coord.ClientAttached(sess.ID, b, "dev-b", relay.current)
+	want("B recorded", "true", "dev-b")
+
+	// C displaces B and is gone before its own record runs.
+	c := relay.register()
+	relay.unregister(b)
+	settleB()
+	relay.unregister(c)
+	settleC := coord.ClientAttached(sess.ID, c, "dev-c", relay.current)
+	want("C came and went", "false", "")
+	settleC()
+	want("C's detach", "false", "")
+}
+
+// A change whose revision bump fails is undone, so no value is served under a revision that
+// served another; a client whose device cannot be read reads unknown, not the old "no client".
+func TestAttachmentWhenTheDatabaseFails(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	_, err := store.pool.Exec(ctx, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, sess.ID)
+	must(t, err)
+	grant, err := store.MintTransportToken(ctx, sess.ID, "")
+	must(t, err)
+	report := func(ctx context.Context, state, hash string) {
+		coord.AgentMediaClient(ctx, s.hostID, agentws.MediaClientMsg{
+			SessionID: sess.ID, Transport: "webtransport", State: state, TokenHash: hash})
+	}
+	read := func(what, want string) lifecycleResp {
+		t.Helper()
+		got := served(t, h, sess.ID)
+		if triState(got.Attachment.Attached) != want {
+			t.Fatalf("%s: attached = %s, want %s", what, triState(got.Attachment.Attached), want)
+		}
+		return got
+	}
+	unreadable, cancel := context.WithCancel(ctx)
+	cancel()
+
+	coord.AgentReconnected(ctx, s.hostID)
+	report(ctx, "detached", "")
+	none := read("no client", "false")
+	report(unreadable, "attached", grant.Hash)
+	unknown := read("an attached whose device read failed", "null")
+	if unknown.Revision <= none.Revision {
+		t.Fatalf("a failed device read kept revision %d (was %d)", unknown.Revision, none.Revision)
+	}
+	report(ctx, "attached", grant.Hash)
+	on := read("the client attached", "true")
+	report(unreadable, "detached", grant.Hash)
+	off := read("a detached needs no device", "false")
+	if off.Revision <= on.Revision {
+		t.Fatalf("detached kept revision %d (was %d)", off.Revision, on.Revision)
+	}
+
+	coord.cancel() // every bump fails from here on
+	report(ctx, "attached", grant.Hash)
+	if got := read("an attached whose bump failed", "false"); got.Revision != off.Revision {
+		t.Fatalf("revision moved %d -> %d", off.Revision, got.Revision)
+	}
+	relay := &fakeRelay{coord: coord, sessionID: sess.ID}
+	relay.attach("dev-a")
+	if got := read("a socket whose bump failed", "false"); got.Revision != off.Revision {
+		t.Fatalf("revision moved %d -> %d", off.Revision, got.Revision)
+	}
 }
 
 // A WebTransport session's attachment follows its host's media_client reports.
@@ -267,7 +386,8 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 	wt := read("reported again", "true", device)
 
 	// Both kinds of client: the later attach governs, and its detach falls back to the other.
-	detach := coord.ClientAttached(sess.ID, "dev-socket", func() bool { return true })
+	relay := &fakeRelay{coord: coord, sessionID: sess.ID}
+	detach := relay.attach("dev-socket")
 	read("a signaling socket attached later", "true", "dev-socket")
 	report(s.hostID, "attached", unbound.Hash)
 	read("a WebTransport client attached later still", "true", "")
@@ -276,7 +396,7 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 	detach()
 	read("the socket closed too", "false", "")
 	report(s.hostID, "attached", bound.Hash)
-	detach = coord.ClientAttached(sess.ID, "dev-socket", func() bool { return true })
+	detach = relay.attach("dev-socket")
 	detach()
 	if got := read("the later socket closed, the WebTransport client stays", "true", device); got.Revision <= wt.Revision {
 		t.Fatalf("the socket closing kept revision %d", got.Revision)
@@ -299,6 +419,13 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 	coord.life.stateMu.RUnlock()
 	if kept != bound.Hash {
 		t.Fatalf("a stopping session took a new client: %q", kept)
+	}
+	report(s.hostID, "detached", bound.Hash)
+	coord.life.stateMu.RLock()
+	kept = coord.life.wtClients[strings.ToLower(sess.ID)].tokenHash
+	coord.life.stateMu.RUnlock()
+	if kept != bound.Hash {
+		t.Fatal("a stopping session's detached was not dropped")
 	}
 }
 
@@ -421,7 +548,8 @@ func TestAttachmentNeverServesADeviceIdentity(t *testing.T) {
 	if attachedDevice != devB {
 		t.Fatalf("the token minted by device B carries %q, want %q", attachedDevice, devB)
 	}
-	defer coord.ClientAttached(sess.ID, attachedDevice, func() bool { return true })()
+	relay := &fakeRelay{coord: coord, sessionID: sess.ID}
+	defer relay.attach(attachedDevice)()
 
 	identities := []string{devA, devB, devAdmin, "key-alpha-1867", "key-beta-1867", "key-admin-1867",
 		"AlphaAgent", "BetaAgent", "GammaAgent", "AdminAgent", "Beta Living Room"}
