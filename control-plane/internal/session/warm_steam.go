@@ -1075,8 +1075,7 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	end, err := scanSession(tx.QueryRow(ctx, `UPDATE sessions SET state = 'stopped',
 		    state_detail = COALESCE($2, state_detail), launch_progress = NULL,
 		    ended_at = COALESCE(ended_at, now()),
-		    end_reason = COALESCE(end_reason, $3, $4),
-		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
+		    end_reason = COALESCE(end_reason, $3, $4)
 		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail, endReason, EndReasonOther))
 	if err != nil {
 		return nil, nil, fmt.Errorf("stop held session: %w", err)

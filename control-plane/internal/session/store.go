@@ -891,7 +891,7 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 			                              THEN now() + make_interval(secs => $8) ELSE reveal_deadline_at END,
 			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END,
 			    adopter_stop_pending = adopter_stop_pending
-			        OR ($9::boolean AND $2 IN ('stopped','failed') AND `+adopterOwesProofSQL+`)
+			        OR (NOT $9::boolean AND $2 IN ('stopped','failed') AND `+adopterOwesProofSQL+`)
 			WHERE id = $1::uuid
 		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds(), proofOwed)
 		if err != nil {
@@ -1092,8 +1092,7 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    error_message = CASE WHEN state = 'stopping' THEN error_message ELSE $2 END,
 		    ended_at      = now(),
 		    launch_progress = NULL,
-		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END,
-		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
+		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
 		WHERE host_id = $1::uuid AND `+where+`
 		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)
