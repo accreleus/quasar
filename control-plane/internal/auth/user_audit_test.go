@@ -150,6 +150,9 @@ func TestUserMutationsAreAudited(t *testing.T) {
 	if got := rows[3].Details["max_concurrent_sessions"]; got != float64(5) {
 		t.Errorf("user.quota_changed details = %v, want max_concurrent_sessions 5", rows[3].Details)
 	}
+	if got := rows[4].Details["username"]; got != "subjectuser" {
+		t.Errorf("user.deleted details.username = %v, want subjectuser", got)
+	}
 	// Nothing that could be a credential ever reaches details.
 	for _, r := range rows {
 		for _, k := range []string{"password", "password_hash", "email", "token"} {
@@ -202,4 +205,32 @@ func rowActions(rows []auditRow) []string {
 		out = append(out, r.Action)
 	}
 	return out
+}
+
+// TestDeleteUserRollsBackWhenAuditFails (#1852): the row is the only record of
+// whose account it was, so a delete that cannot write it must not happen.
+func TestDeleteUserRollsBackWhenAuditFails(t *testing.T) {
+	srv, pool, tok, _, subjectID := newAuditedUserServer(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `ALTER TABLE admin_activity
+		ADD CONSTRAINT test_refuse_user_deleted CHECK (action <> 'user.deleted')`); err != nil {
+		t.Fatalf("make the audit insert fail: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `ALTER TABLE admin_activity DROP CONSTRAINT test_refuse_user_deleted`); err != nil {
+			t.Errorf("drop the test constraint: %v", err)
+		}
+	})
+
+	resp, _ := do(t, req(t, http.MethodDelete, srv.URL+"/v1/users/"+subjectID, nil, tok))
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("DELETE with a failing audit write: got %d, want 500", resp.StatusCode)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE id::text = $1`, subjectID).Scan(&n); err != nil {
+		t.Fatalf("count user: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("the user was deleted without an audit record")
+	}
 }

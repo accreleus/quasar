@@ -76,6 +76,7 @@ const ACTION_VERBS: Record<string, string> = {
   "user.deleted": "deleted",
   "user.disabled": "disabled",
   "user.enabled": "enabled",
+  "user.performance_history_cleared": "cleared the playback failures of",
   "user.quota_changed": "changed the session quota for",
   "user.role_changed": "changed the role of",
 };
