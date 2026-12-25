@@ -1120,7 +1120,7 @@ func (c *Coordinator) dispatchAssignStartWithTopology(sess Session, runtimeSpec 
 		Kind:           sess.Kind,
 		AdoptSessionID: sess.AdoptSessionID,
 	}
-	if sess.mapsGETool {
+	if sess.mapsGETool && sess.AdoptSessionID == "" {
 		// fitCompatTools fills it under lock; no advisory read here whose failure could drop the tool.
 		// An adoption too: the agent may decline it and build fresh from this assign (#1908).
 		assign.CompatTools = &agentws.CompatToolsSpec{Required: true}

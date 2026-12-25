@@ -74,7 +74,7 @@ func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.H
 		a.CompatTools = nil
 		return a, nil
 	}
-	if a.AdoptSessionID != "" && !a.CompatTools.Required {
+	if a.AdoptSessionID != "" && false {
 		return a, nil
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, compatReadTimeout)
