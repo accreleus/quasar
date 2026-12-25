@@ -47,7 +47,7 @@ Rules the fixtures pin:
 **This socket is not a frozen interface.** The reason vocabulary is agent-api.md
 `release_state`'s closed set as the actor emits it, followed by the RH-06 identifiers
 `recipe_unsupported`, `owner_conflict`, `backup_failed`, `backup_unconfirmed` and
-`interrupted`, spelled as in the RH06-01 draft amendment (#353), and `rolled_back`. Those, and the
+`interrupted`, spelled as in the RH06-01 draft amendment (#353). Those, and the
 request kinds and status fields beyond today's updater, follow that draft pending its
-sign-off; the actor slices may extend the shapes, changing both types and these
-fixtures together. Nothing here is part of `protocol/`.
+sign-off; `rolled_back` follows amendment 136. The actor slices may extend the shapes,
+changing both types and these fixtures together. Nothing here is part of `protocol/`.

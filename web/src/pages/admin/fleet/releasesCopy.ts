@@ -98,7 +98,14 @@ const ATTEMPT_STATE_TEXT: Record<string, string> = {
   cancelled: "Cancelled",
 };
 
-export function attemptStateText(state: string): string {
+/** The update itself worked and an operator's restore undid it, so its `failed` state
+ *  is not shown as a failure (amendment 136). */
+export function isRolledBack(reason: string | null | undefined): boolean {
+  return reason === "rolled_back";
+}
+
+export function attemptStateText(state: string, reason?: string | null): string {
+  if (isRolledBack(reason)) return "Rolled back";
   return ATTEMPT_STATE_TEXT[state] ?? state;
 }
 

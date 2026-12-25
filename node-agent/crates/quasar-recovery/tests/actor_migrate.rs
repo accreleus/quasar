@@ -1329,6 +1329,9 @@ fn a_restored_dump_is_not_restored_again_without_force_again() {
     );
     assert_eq!(again.state, State::Succeeded, "{again:?}");
     assert_eq!(m.db().schema_version, OLD_SCHEMA);
+    // Both restores name the dump: the first is no update that the second undid.
+    let first = m.actor().status_operator(Some(&nth_id(2))).result.unwrap();
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
 }
 
 /// What the control plane reads on its own socket for the update it sent as `id`.

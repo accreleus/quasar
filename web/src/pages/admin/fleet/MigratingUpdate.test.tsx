@@ -397,7 +397,9 @@ describe("Releases after a migrating control-plane update went wrong", () => {
       attempts: [cpAttempt({ reason: "rolled_back" as never, output: "This update succeeded and was then rolled back" })],
     });
     renderTab();
-    expect(await screen.findByText(/was then rolled back: a restore put the database/)).toBeInTheDocument();
+    const row = await screen.findByText(/was then rolled back: a restore put the database/);
+    expect(row).toHaveTextContent("· Rolled back ·");
+    expect(screen.queryByText(/Update failed/)).not.toBeInTheDocument();
     expect(screen.queryByText(/not restored/)).not.toBeInTheDocument();
     expect(screen.queryByTestId(/restore-/)).not.toBeInTheDocument();
   });

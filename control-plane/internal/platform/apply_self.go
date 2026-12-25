@@ -414,9 +414,8 @@ func (s *SelfApplier) record(ctx context.Context, attemptID string, res SelfResu
 // takes it for its verdict (guarded by reconfigure_boot_test.go).
 //
 // The boot after a restore of a pre-update dump finds that update's row open
-// again. The actor answers rolled_back for it, so its verdict is taken as it is:
-// a check against this build's identity would only guess, and could call a real
-// success rolled back where a commit is missing.
+// again. The actor answers rolled_back for it, and its verdict is taken as it is:
+// only the actor knows a restore ran.
 func (s *SelfApplier) Adopt(ctx context.Context, a Attempt, wantCommit string) bool {
 	requestID, err := s.store.AttemptRequestID(ctx, a.ID)
 	if ctx.Err() != nil {

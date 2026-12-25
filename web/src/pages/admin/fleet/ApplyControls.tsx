@@ -23,7 +23,14 @@ import { ResourceStates } from "../../../components/ResourceStates";
 import { relativeTime } from "../../../lib/format/relativeTime";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
-import { attemptStateText, failureText, releaseLabel, shortDigest, attemptKindText } from "./releasesCopy";
+import {
+  attemptKindText,
+  attemptStateText,
+  failureText,
+  isRolledBack,
+  releaseLabel,
+  shortDigest,
+} from "./releasesCopy";
 
 /** The open attempt for one target — null host_id is the control plane. */
 export function attemptForTarget(
@@ -36,10 +43,11 @@ export function attemptForTarget(
 
 export function AttemptProgress({ attempt }: { attempt: PlatformApplyAttempt }) {
   const waiting = attempt.state === "waiting_sessions";
+  const ended = isRolledBack(attempt.reason) ? "neutral" : "danger";
   return (
     <span>
-      <Chip variant={attempt.state === "failed" ? "danger" : "info"}>
-        {attemptStateText(attempt.state)}
+      <Chip variant={attempt.state === "failed" ? ended : "info"}>
+        {attemptStateText(attempt.state, attempt.reason)}
       </Chip>{" "}
       {waiting && attempt.sessions_remaining != null && (
         <span className="muted">
@@ -234,7 +242,7 @@ function ApplyHistoryRow({
         <span className="hint rel-history-failed">{status}</span>
       ) : (
         <span className="hint">
-          <span>{attemptKindText(a.kind)}</span> · {attemptStateText(a.state)}
+          <span>{attemptKindText(a.kind)}</span> · {attemptStateText(a.state, a.reason)}
           {a.reason && ` · ${failureText(a.reason)}`}
         </span>
       )}
