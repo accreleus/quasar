@@ -20,11 +20,13 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-// Serves a password form at `path` that posts to another origin, clicks it, and says what that
+// Serves a password form that posts to another origin, clicks it, and says what that
 // origin received. `formAction: false` takes the directive out, to show the post can be seen.
-export const formPost: BrowserCommand<[path: string, formAction: boolean]> = async ({ context }, path, formAction) => {
+export const formPost: BrowserCommand<[formAction: boolean]> = async ({ context }, formAction) => {
   const real = appPolicy();
   const policy = formAction ? real : real.replace(/form-action [^;]*; /, "");
+  // A context of our own, so nothing set on vitest's (such as bypassCSP) applies.
+  const fresh = await context.browser()!.newContext();
   let posted = 0;
   const other = createServer((req, res) => {
     if (req.method === "POST") posted++;
@@ -39,8 +41,6 @@ export const formPost: BrowserCommand<[path: string, formAction: boolean]> = asy
     );
   });
   const origin = await listen(app);
-  // A context of our own, so nothing set on vitest's (such as bypassCSP) applies.
-  const fresh = await context.browser()!.newContext();
   try {
     const page = await fresh.newPage();
     const violated: string[] = [];
@@ -50,7 +50,7 @@ export const formPost: BrowserCommand<[path: string, formAction: boolean]> = asy
     await page.addInitScript({
       content: "addEventListener('securitypolicyviolation', (e) => console.log('violated ' + e.effectiveDirective), true)",
     });
-    await page.goto(origin + path);
+    await page.goto(origin);
     const arrived = new Promise<void>((done) => other.once("request", () => done()));
     await page.click("button");
     await Promise.race([arrived, page.waitForTimeout(2000)]);

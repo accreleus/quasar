@@ -16,7 +16,7 @@ go-session     file            1611          0
 udprelay       go              =10           0
 vitest-1       vitest          2735          0
 vitest-2       vitest          2695          0
-webgpu         vitest          66            1
+webgpu         vitest          68            1
 site           node            =67           0
 engines        engines         =10           3
 lint           file            =18           0
