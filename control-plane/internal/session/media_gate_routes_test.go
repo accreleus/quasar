@@ -2,7 +2,6 @@ package session
 
 import (
 	"net/http"
-	"sort"
 	"testing"
 )
 
@@ -21,9 +20,10 @@ type mediaGated struct{}
 
 func (mediaGated) ServeHTTP(http.ResponseWriter, *http.Request) {}
 
-// The media engine gate wraps exactly the routes that hand out a stream, inside
-// the auth middleware (control-api.md §Media engine).
-func TestMediaEngineGateWrapsOnlyTheStreamRoutes(t *testing.T) {
+// The media engine gate wraps the launch and no other route, inside the auth
+// middleware: gating a mint would let a floor end a running session
+// (control-api.md §Media engine).
+func TestMediaEngineGateWrapsOnlyTheLaunch(t *testing.T) {
 	routes := recordingRouter{}
 	requireAuth := func(next http.Handler) http.Handler { return authWrapped{next} }
 	h := (&Handler{}).WithMediaEngineGate(func(http.Handler) http.Handler { return mediaGated{} })
@@ -37,18 +37,10 @@ func TestMediaEngineGateWrapsOnlyTheStreamRoutes(t *testing.T) {
 			}
 		}
 	}
-	sort.Strings(gated)
-	want := []string{
-		"POST /v1/sessions",
-		"POST /v1/sessions/{id}/signaling-token",
-		"POST /v1/sessions/{id}/transport-token",
+	if len(gated) != 1 || gated[0] != "POST /v1/sessions" {
+		t.Fatalf("gated routes = %v, want only POST /v1/sessions", gated)
 	}
-	if len(gated) != len(want) {
-		t.Fatalf("gated routes = %v, want %v", gated, want)
-	}
-	for i := range want {
-		if gated[i] != want[i] {
-			t.Fatalf("gated routes = %v, want %v", gated, want)
-		}
+	if len(routes) < 10 {
+		t.Fatalf("only %d routes registered: the check above saw too little", len(routes))
 	}
 }

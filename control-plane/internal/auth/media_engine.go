@@ -36,14 +36,19 @@ func ValidMediaEngineName(s string) bool {
 	return true
 }
 
-// parseMediaEngine reads "<name>[/<version>]". ok is false for an absent or
-// unreadable name; the version comes back verbatim (at most 32 bytes) and is
-// validated only where a floor compares it.
-func parseMediaEngine(header string) (name, version string, ok bool) {
-	name, version, _ = strings.Cut(strings.TrimSpace(header), "/")
+// parseMediaEngine reads "<name>[/<version>]" up to the first comma. stated is
+// false for an absent header. A name outside the grammar comes back "": an
+// unknown engine, which no rule applies to.
+func parseMediaEngine(header string) (name, version string, stated bool) {
+	value, _, _ := strings.Cut(header, ",")
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", "", false
+	}
+	name, version, _ = strings.Cut(value, "/")
 	name = strings.ToLower(name)
 	if !ValidMediaEngineName(name) {
-		return "", "", false
+		return "", "", true
 	}
 	if len(version) > 32 {
 		version = ""
@@ -51,13 +56,16 @@ func parseMediaEngine(header string) (name, version string, ok bool) {
 	return name, version, true
 }
 
-// mediaEngineOf resolves the engine a request plays with. With no readable
-// statement, a request carrying the client version header is a native client
-// (GStreamer, version unknown) and any other is a browser: the web client sends
-// neither header.
+// mediaEngineOf resolves the engine a launch plays with. With no statement, a
+// request carrying Origin is a page in a browser (native builds send none), then
+// one carrying the client version header is a native build: GStreamer, version
+// unknown.
 func mediaEngineOf(r *http.Request) (name, version string) {
-	if name, version, ok := parseMediaEngine(r.Header.Get(mediaEngineHeader)); ok {
-		return name, version
+	if n, v, stated := parseMediaEngine(r.Header.Get(mediaEngineHeader)); stated {
+		return n, v
+	}
+	if r.Header.Get("Origin") != "" {
+		return MediaEngineBrowser, ""
 	}
 	if r.Header.Get(clientVersionHeader) != "" {
 		return MediaEngineGStreamer, ""
@@ -66,15 +74,15 @@ func mediaEngineOf(r *http.Request) (name, version string) {
 }
 
 // mediaEngineBelowFloor is the gate decision. Only GStreamer has a floor; a
-// version that is absent or not MAJOR.MINOR.PATCH cannot be shown to meet it.
-// A floor that does not parse is no floor (config refuses one at startup).
+// version that is absent or not strict MAJOR.MINOR.PATCH is below it. A floor
+// that does not parse is no floor (config refuses one at startup).
 func mediaEngineBelowFloor(name, version, minGStreamer string) bool {
-	min, ok := semver.Parse(minGStreamer)
+	floor, ok := semver.ParseStrict(minGStreamer)
 	if !ok || name != MediaEngineGStreamer {
 		return false
 	}
-	v, ok := semver.Parse(version)
-	return !ok || semver.Compare(v, min) < 0
+	v, ok := semver.ParseStrict(version)
+	return !ok || semver.Compare(v, floor) < 0
 }
 
 // WithMediaEngineFloor sets QUASAR_MIN_GSTREAMER_VERSION; empty is no floor.
@@ -83,10 +91,11 @@ func (h *Handler) WithMediaEngineFloor(minGStreamerVersion string) *Handler {
 	return h
 }
 
-// RequireMediaEngine answers 426 media_engine_too_old to a request whose media
+// RequireMediaEngine answers 426 media_engine_too_old to a launch whose media
 // engine is below the operator's floor. It must be composed inside RequireAuth
-// and wraps only the routes that hand out a stream (launch, the two reconnect
-// mints). The statement is the client's own: it never authorizes anything.
+// and must wrap POST /v1/sessions only: no other route may refuse for the media
+// engine, or a floor would end running sessions. The statement is the client's
+// own: it never authorizes anything.
 func (h *Handler) RequireMediaEngine(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.minGStreamerVersion == "" {
@@ -107,8 +116,8 @@ func (h *Handler) RequireMediaEngine(next http.Handler) http.Handler {
 }
 
 func (h *Handler) writeMediaEngineTooOld(w http.ResponseWriter, reported string) {
-	had := "this client did not report a version it can read"
-	if _, ok := semver.Parse(reported); ok {
+	had := "this client did not report its GStreamer version"
+	if _, ok := semver.ParseStrict(reported); ok {
 		had = "this client reported " + reported
 	}
 	body := map[string]any{

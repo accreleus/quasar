@@ -526,8 +526,8 @@ func Load() (*Config, error) {
 	// Fails startup for the same reason as the client floor: a floor that does
 	// not parse would let every client through unnoticed.
 	c.MinGStreamerVersion = os.Getenv("QUASAR_MIN_GSTREAMER_VERSION")
-	if c.MinGStreamerVersion != "" && !semver.Valid(c.MinGStreamerVersion) {
-		return nil, fmt.Errorf("QUASAR_MIN_GSTREAMER_VERSION %q: must be MAJOR.MINOR.PATCH", c.MinGStreamerVersion)
+	if _, ok := semver.ParseStrict(c.MinGStreamerVersion); c.MinGStreamerVersion != "" && !ok {
+		return nil, fmt.Errorf("QUASAR_MIN_GSTREAMER_VERSION %q: must be MAJOR.MINOR.PATCH with no leading v", c.MinGStreamerVersion)
 	}
 
 	c.ArtworkDir = envOr("QUASAR_ARTWORK_DIR", "/var/lib/quasar-control/artwork")

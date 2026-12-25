@@ -11,25 +11,30 @@ import (
 func TestParseMediaEngine(t *testing.T) {
 	for _, tc := range []struct {
 		header, name, version string
-		ok                    bool
+		stated                bool
 	}{
 		{"gstreamer/1.28.8", "gstreamer", "1.28.8", true},
 		{"gstreamer", "gstreamer", "", true},
 		{" GStreamer/1.28.8 ", "gstreamer", "1.28.8", true},
 		{"browser", "browser", "", true},
+		{"none", "none", "", true},
 		{"some-engine_2.x/9.9.9", "some-engine_2.x", "9.9.9", true},
 		{"gstreamer/not a version", "gstreamer", "not a version", true},
 		{"gstreamer/" + strings.Repeat("1", 33), "gstreamer", "", true},
+		{"browser, browser", "browser", "", true},
+		{"gstreamer/1.28.8, gstreamer/0.1.0", "gstreamer", "1.28.8", true},
+		// A name outside the grammar is stated, and unknown.
+		{"/1.28.8", "", "", true},
+		{"-gstreamer", "", "", true},
+		{"gst reamer/1.28.8", "", "", true},
+		{strings.Repeat("a", 33), "", "", true},
 		{"", "", "", false},
-		{"/1.28.8", "", "", false},
-		{"-gstreamer", "", "", false},
-		{"gst reamer/1.28.8", "", "", false},
-		{strings.Repeat("a", 33), "", "", false},
+		{"   ", "", "", false},
 	} {
-		name, version, ok := parseMediaEngine(tc.header)
-		if name != tc.name || version != tc.version || ok != tc.ok {
+		name, version, stated := parseMediaEngine(tc.header)
+		if name != tc.name || version != tc.version || stated != tc.stated {
 			t.Errorf("parseMediaEngine(%q) = %q, %q, %v; want %q, %q, %v",
-				tc.header, name, version, ok, tc.name, tc.version, tc.ok)
+				tc.header, name, version, stated, tc.name, tc.version, tc.stated)
 		}
 	}
 }
@@ -37,40 +42,48 @@ func TestParseMediaEngine(t *testing.T) {
 // The gate's whole decision table (control-api.md §Media engine).
 func TestRequireMediaEngine(t *testing.T) {
 	const floor = "1.28.8"
+	const origin = "https://quasar.example"
 	for _, tc := range []struct {
 		name          string
 		floor         string
 		engine        string // X-Quasar-Media-Engine; "" is absent
+		origin        string // Origin; "" is absent
 		clientVersion string // X-Quasar-Client-Version; "" is absent
 		refused       bool
 	}{
-		{"no floor: an old GStreamer proceeds", "", "gstreamer/0.10.0", "0.6.0", false},
-		{"no floor: a native client that states nothing proceeds", "", "", "0.6.0", false},
-		{"at the floor", floor, "gstreamer/1.28.8", "0.7.0", false},
-		{"above the floor", floor, "gstreamer/1.30.0", "0.7.0", false},
-		{"the name is read without regard to case", floor, "GStreamer/1.28.8", "0.7.0", false},
-		{"below the floor", floor, "gstreamer/1.28.7", "0.7.0", true},
-		{"below the floor, no client version header", floor, "gstreamer/1.26.2", "", true},
-		{"GStreamer with no version", floor, "gstreamer", "0.7.0", true},
-		{"GStreamer with an unreadable version", floor, "gstreamer/1.28", "0.7.0", true},
-		{"a browser is never hit", floor, "browser", "0.7.0", false},
-		{"a browser with a low version is never hit", floor, "browser/0.0.1", "0.7.0", false},
-		{"an unknown engine is accepted", floor, "other-engine/0.0.1", "0.7.0", false},
-		{"nothing stated, client version header: a native build from before the field", floor, "", "0.6.0", true},
-		{"nothing stated, no client version header: the web client", floor, "", "", false},
-		{"an unreadable name is read as absent: native", floor, "gst reamer/9.9.9", "0.6.0", true},
-		{"an unreadable name is read as absent: web", floor, "gst reamer/9.9.9", "", false},
+		{"no floor: an old GStreamer proceeds", "", "gstreamer/0.10.0", "", "0.6.0", false},
+		{"no floor: a native client that states nothing proceeds", "", "", "", "0.6.0", false},
+		{"at the floor", floor, "gstreamer/1.28.8", "", "0.7.0", false},
+		{"above the floor", floor, "gstreamer/1.30.0", "", "0.7.0", false},
+		{"the name is read without regard to case", floor, "GStreamer/1.28.8", "", "0.7.0", false},
+		{"below the floor", floor, "gstreamer/1.28.7", "", "0.7.0", true},
+		{"below the floor, no client version header", floor, "gstreamer/1.26.2", "", "", true},
+		{"a stated GStreamer is not excused by an Origin", floor, "gstreamer/1.26.2", origin, "0.7.0", true},
+		{"GStreamer with no version", floor, "gstreamer", "", "0.7.0", true},
+		{"GStreamer with an unreadable version", floor, "gstreamer/1.28", "", "0.7.0", true},
+		{"a leading v is not a version", floor, "gstreamer/v1.30.0", "", "0.7.0", true},
+		{"a stated browser proceeds", floor, "browser", "", "0.7.0", false},
+		{"a stated browser with a low version proceeds", floor, "browser/0.0.1", "", "0.7.0", false},
+		{"a build with no media proceeds", floor, "none", "", "0.7.0", false},
+		{"an unknown engine proceeds", floor, "other-engine/0.0.1", "", "0.7.0", false},
+		{"a name outside the grammar is an unknown engine", floor, "gst reamer/9.9.9", "", "0.6.0", false},
+		{"read up to the first comma", floor, "browser, gstreamer/0.1.0", "", "0.7.0", false},
+		{"nothing stated, client version header: every released native build", floor, "", "", "0.6.0", true},
+		{"nothing stated, Origin and client version header: a /play bundle from before the header", floor, "", origin, "0.6.0", false},
+		{"nothing stated, Origin only: the web client", floor, "", origin, "", false},
+		{"no header at all", floor, "", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := (&Handler{}).WithMediaEngineFloor(tc.floor)
 			reached := false
 			gated := h.RequireMediaEngine(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
 			r := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
-			if tc.engine != "" {
-				r.Header.Set(mediaEngineHeader, tc.engine)
-			}
-			if tc.clientVersion != "" {
-				r.Header.Set(clientVersionHeader, tc.clientVersion)
+			for header, value := range map[string]string{
+				mediaEngineHeader: tc.engine, "Origin": tc.origin, clientVersionHeader: tc.clientVersion,
+			} {
+				if value != "" {
+					r.Header.Set(header, value)
+				}
 			}
 			rr := httptest.NewRecorder()
 			gated.ServeHTTP(rr, r)
@@ -122,7 +135,7 @@ func TestWriteMediaEngineTooOldBody(t *testing.T) {
 
 	// Only a version that parsed is echoed: the reported text is the client's.
 	body, msg = decode(t, &Handler{minGStreamerVersion: "1.28.8"}, "<b>1.2</b>")
-	if strings.Contains(msg, "<b>") || !strings.Contains(msg, "did not report a version") {
+	if strings.Contains(msg, "<b>") || !strings.Contains(msg, "did not report its GStreamer version") {
 		t.Errorf("message = %q, want no echo of an unreadable version", msg)
 	}
 	if _, ok := body["latest_client_version"]; ok {

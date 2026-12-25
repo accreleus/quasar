@@ -90,6 +90,7 @@ func TestSanitizeMediaEngine(t *testing.T) {
 	for _, tc := range []struct{ in, engine, version string }{
 		{`{"media_engine":"gstreamer","media_engine_version":"1.28.8"}`, "gstreamer", "1.28.8"},
 		{`{"media_engine":"browser"}`, "browser", ""},
+		{`{"media_engine":"none","media_engine_version":"v1.28.8"}`, "none", ""},
 		{`{"media_engine":"other-engine_2.x"}`, "other-engine_2.x", ""},
 		{`{"media_engine":"GStreamer 1.28","media_engine_version":"1.28"}`, "", ""},
 		{`{"media_engine":7,"media_engine_version":{"a":1}}`, "", ""},
@@ -104,6 +105,12 @@ func TestSanitizeMediaEngine(t *testing.T) {
 		if _, kept := m["media_engine"]; kept != (tc.engine != "") {
 			t.Errorf("input %s: media_engine kept = %v", tc.in, kept)
 		}
+	}
+
+	// Not modelled: stored as any other key is.
+	m := mustSanitize(t, `{"ice_library":"libnice","ice_library_version":"0.1.22+git"}`)
+	if m["ice_library"] != "libnice" || m["ice_library_version"] != "0.1.22+git" {
+		t.Errorf("ice_library, ice_library_version = %v, %v, want them stored as sent", m["ice_library"], m["ice_library_version"])
 	}
 }
 

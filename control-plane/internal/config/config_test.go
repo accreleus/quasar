@@ -225,13 +225,6 @@ func TestLoadValidatesClientVersions(t *testing.T) {
 	}
 }
 
-// TestLoadVramAdmissionKnobs covers the #383 §4.3 knobs. These are interpolated
-// into admission SQL (`make_interval(secs => $n)`), so a bad value must fail
-// STARTUP: reaching the query, an empty or non-numeric value would either 500
-// every launch or — worse — make the whole veto clause NULL, which HAVING treats
-// as false and which silently fails CLOSED, inverting the design's central
-// fail-open property (review finding #12).
-
 func TestLoadMinGStreamerVersion(t *testing.T) {
 	for _, tc := range []struct {
 		value   string
@@ -241,6 +234,7 @@ func TestLoadMinGStreamerVersion(t *testing.T) {
 		{"1.28.8", false},
 		{"1.28", true},
 		{"1.28.8.1", true},
+		{"v1.28.8", true},
 		{"gstreamer=1.28.8", true},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
@@ -257,6 +251,12 @@ func TestLoadMinGStreamerVersion(t *testing.T) {
 	}
 }
 
+// TestLoadVramAdmissionKnobs covers the #383 §4.3 knobs. These are interpolated
+// into admission SQL (`make_interval(secs => $n)`), so a bad value must fail
+// STARTUP: reaching the query, an empty or non-numeric value would either 500
+// every launch or — worse — make the whole veto clause NULL, which HAVING treats
+// as false and which silently fails CLOSED, inverting the design's central
+// fail-open property (review finding #12).
 func TestLoadVramAdmissionKnobs(t *testing.T) {
 	base := func(t *testing.T) {
 		t.Setenv("DATABASE_URL", "postgres://test")
