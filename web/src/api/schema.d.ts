@@ -1974,7 +1974,7 @@ export interface paths {
                 400: components["responses"]["ValidationFailed"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
-                /** @description #534 AMENDMENT (2026-08-25), ADDITIVE: code `library_discovery_disabled` - the request would create a library-provider app (non-empty library_provider) while library_discovery_enabled is false. Refused rather than created-then-suspended: discovery is a fail-closed, fleet-wide, privacy-relevant setting (it walks user homes), so an app create must not flip it as a side effect, and a 201 followed by a silent reconciler suspension reads as data loss. Enable library discovery in Settings first. Mirrors the existing 409 `provider_enabled` refusal on DELETE /v1/admin/images/{id}/install. Amendment 21: code `conflict` - another app already has this library_provider; one app per provider (edit that app instead). */
+                /** @description #534 AMENDMENT (2026-08-25), ADDITIVE: code `library_discovery_disabled` - the request would create a library-provider app (non-empty library_provider) while library_discovery_enabled is false. Refused rather than created-then-suspended: discovery is a fail-closed, fleet-wide, privacy-relevant setting (it walks user homes), so an app create must not flip it as a side effect, and a 201 followed by a silent reconciler suspension reads as data loss. Enable library discovery in Settings first. Mirrors the existing 409 `provider_enabled` refusal on DELETE /v1/admin/images/{id}/install. Amendment 21: code `conflict` - another app already has this library_provider; one app per provider (edit that app instead). Amendment 116: code `conflict` - a source in `mounts` is equal to, containing or under a reserved root of a library drive, retired ones included (control-api.md §Library drives, "Reserved roots"). Possible only while a drive or a retired root exists; a write of `mounts` takes the drive lock defined there. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -2148,7 +2148,7 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                /** @description #534 AMENDMENT (2026-08-25), ADDITIVE: code `library_discovery_disabled` - the edit would set a non-empty library_provider, or enable a reconciler-suspended provider app, while library_discovery_enabled is false (either write would be immediately reverted by the reconciler). The ways out are deliberate: clear library_provider, keep the app disabled, or enable library discovery in Settings. See the POST /v1/apps 409 for the rationale. Amendment 21: code `conflict` - the edit sets a library_provider another app already has (an app that already has it may keep it). Code `provider_enabled` - the edit clears library_provider on that provider's only app while library discovery is enabled; disable library discovery in Settings first. */
+                /** @description #534 AMENDMENT (2026-08-25), ADDITIVE: code `library_discovery_disabled` - the edit would set a non-empty library_provider, or enable a reconciler-suspended provider app, while library_discovery_enabled is false (either write would be immediately reverted by the reconciler). The ways out are deliberate: clear library_provider, keep the app disabled, or enable library discovery in Settings. See the POST /v1/apps 409 for the rationale. Amendment 21: code `conflict` - the edit sets a library_provider another app already has (an app that already has it may keep it). Code `provider_enabled` - the edit clears library_provider on that provider's only app while library discovery is enabled; disable library discovery in Settings first. Amendment 116: code `conflict` - a source in `mounts` is equal to, containing or under a reserved root of a library drive, retired ones included (control-api.md §Library drives, "Reserved roots"). Possible only while a drive or a retired root exists; a write of `mounts` takes the drive lock defined there. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -2224,7 +2224,15 @@ export interface paths {
                 400: components["responses"]["ValidationFailed"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
-                409: components["responses"]["Conflict"];
+                /** @description conflict - a name collision (pre-existing). Amendment 116: code `conflict` - a source in `mounts` is equal to, containing or under a reserved root of a library drive, retired ones included (control-api.md §Library drives, "Reserved roots"). Possible only while a drive or a retired root exists; a write of `mounts` takes the drive lock defined there. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -2338,7 +2346,15 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                409: components["responses"]["Conflict"];
+                /** @description conflict - a name collision (pre-existing). Amendment 116: code `conflict` - a source in `mounts` is equal to, containing or under a reserved root of a library drive, retired ones included (control-api.md §Library drives, "Reserved roots"). Possible only while a drive or a retired root exists; a write of `mounts` takes the drive lock defined there. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
             };
         };
         trace?: never;
@@ -4257,7 +4273,7 @@ export interface paths {
                     };
                 };
                 404: components["responses"]["NotFound"];
-                /** @description session_not_swappable / swap_exceeds_reservation / conflict (pre-existing), or (Phase 3) home_not_provisioned - the target tile's parent has no home on THIS session's host - or parent_app_disabled. RH05 home_conflict takes precedence for a conflicting claim or known tombstone. */
+                /** @description session_not_swappable / swap_exceeds_reservation / conflict (pre-existing), or (Phase 3) home_not_provisioned - the target tile's parent has no home on THIS session's host - or parent_app_disabled. RH05 home_conflict takes precedence for a conflicting claim or known tombstone. Amendment 116: session_not_swappable also when the swap would change which Steam data the session mounts while a library drive is involved, the target would carry a drive while the session holds none, a drive the session holds collides with a mount of the target, or the target does not run as the drive's identity, or the session's host has a reserved library-drive root and its agent does not support library drives. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -6671,7 +6687,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Release a conflicting managed-home claim whose owner host is gone (amendment 15). Bookkeeping only. */
+        /** Release a conflicting managed-home claim whose owner host is gone (amendment 15), and the hold that host left on it. Bookkeeping only. */
         post: {
             parameters: {
                 query?: never;
@@ -6792,6 +6808,364 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/library-drives": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The library drives and the retired roots (amendment 116).
+         * @description Amendment 116. items - every library drive with its host path and subjects, ordered by app_name, host_node_name, then name. retired - the roots of deleted drives, still reserved until released, by host_node_name, then host_path. Not paginated. control-api.md §Library drives.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The drives and the retired roots. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["LibraryDriveList"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        /**
+         * Declare a directory on one host as a library drive (amendment 116).
+         * @description Amendment 116. The app must be a root app with library_provider "steam" and an effective managed home (amendment 82). host_path and container_path are held to path rules 1-7 (control-api.md §Library drives, "Path rules"), which the agent applies again every time it is sent the drive. app_id, host_id and both paths are fixed at creation. Every drive is per user - each user gets a folder the control plane names at random, and the directory itself is never bound into a session. Declaring a drive on a connected host whose agent does not support drives removes that host from placement for everyone until it does. From this call until it is forgotten (a release, the delete of its host, or the migration's down) the directory is a reserved root - no app or preset mount and no other drive may be equal to, contain or lie under it. The drive is created with no subjects. No file is touched. A body over 65,536 bytes is 400 validation_failed. Audited as library_drive.create.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["LibraryDriveWrite"];
+                };
+            };
+            responses: {
+                /** @description Created, with no subjects. */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["LibraryDrive"];
+                    };
+                };
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found - no such app or host. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+                /** @description conflict - the name or container_path is taken for this app and host; container_path collides with the home container path or a declared mount destination; host_path is equal to, containing or under another reserved root of the host (retired ones included), the source of a mount declared on any app or runtime preset, the host path of a managed home recorded for that host, or a mount source a runtime on that host may still be bound to (a session that is non-terminal, or ended with teardown_held or adopter_stop_pending true, or the historical session of an unresolved managed-home cleanup hold; a session with no record, and a hold whose session row is missing, count as overlapping); the host already has 64 reserved roots; or the app and host already have 4 enabled drives and the new drive is enabled. The error's reason and message say which. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/library-drives/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                id: components["parameters"]["LibraryDrivePathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Retire a library drive (amendment 116).
+         * @description Amendment 116. Retires the drive - it stops being a drive, its assignments are removed and no session is scheduled with it, but its row stays as a retired root and its directory stays reserved. Its folder records are kept. Always accepted, with no in-use refusal - a live session that carries the drive keeps its bind until it ends, no session is stopped and no file on the host is touched. The root stays reserved until it is forgotten. Audited as library_drive.delete.
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                    id: components["parameters"]["LibraryDrivePathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Retired. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found - no such drive, or already retired. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        /**
+         * Rename, enable or disable a library drive (amendment 116).
+         * @description Amendment 116. name and enabled are the only writable fields. A PATCH that only disables is always accepted and takes the drive out of every session scheduled from then on. No session is stopped, a parked one included - each keeps the drives it was scheduled with. A repeat of the current values is a no-op. A body over 65,536 bytes is 400 validation_failed. Audited as library_drive.update.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                    id: components["parameters"]["LibraryDrivePathId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["LibraryDrivePatch"];
+                };
+            };
+            responses: {
+                /** @description The drive. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["LibraryDrive"];
+                    };
+                };
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found - no such drive, or a retired one. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+                /** @description conflict - the name is taken for this app and host, or enabling fails a check (a collision, or 4 enabled drives already). */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/v1/admin/library-drives/{id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                id: components["parameters"]["LibraryDrivePathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Forget a retired root (amendment 116).
+         * @description Amendment 116. Deletes a retired drive's row and its folder records. The directory is then no longer reserved - an app or preset mount may name it and a new drive may be declared on it, which mints new folders and binds none of the old. What is on disk is the operator's from then on. No body. No file is touched. Audited as library_drive.release.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                    id: components["parameters"]["LibraryDrivePathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Released. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description conflict - the drive is not retired, or a session whose scheduled set names it is non-terminal, or ended with teardown_held or adopter_stop_pending true, or is the historical session of an unresolved managed-home cleanup hold, a hold awaiting repair included, or such a hold on the drive's host names a session whose row is missing. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/library-drives/{id}/assignments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                id: components["parameters"]["LibraryDrivePathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace who a library drive is assigned to (amendment 116).
+         * @description Amendment 116. Replaces the drive's subjects as a whole: everyone ("all"), or named users. An empty list assigns nobody. No session is stopped. A user who is unassigned keeps their folder record and gets the same folder back with the drive. A repeat of the current set is a no-op. A body over 65,536 bytes is 400 validation_failed. Audited as library_drive.assign.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                    id: components["parameters"]["LibraryDrivePathId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["LibraryDriveAssignments"];
+                };
+            };
+            responses: {
+                /** @description The drive, with its new subjects. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["LibraryDrive"];
+                    };
+                };
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found - no such drive, a retired one, or a subject_id that is no user. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorEnvelope"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/library-drives/{id}/folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                id: components["parameters"]["LibraryDrivePathId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The folders minted on a library drive and whose each is (amendment 116).
+         * @description Amendment 116. One item per folder the control plane has minted on the drive, retired or not - by username, then created_at, and last the folders of no user (a deleted account) by created_at. A detached folder keeps its user and carries detached_at. Not paginated. The only read that pairs a folder name with a user.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description Canonical lowercase form; any other spelling names no drive (404 not_found). */
+                    id: components["parameters"]["LibraryDrivePathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The folders. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["LibraryDriveFolderList"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/compat-tools": {
         parameters: {
             query?: never;
@@ -6864,7 +7238,7 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorEnvelope"];
                     };
                 };
-                /** @description compat_tool_unverifiable - the message names release_not_found, asset_not_found, checksum_missing, checksum_malformed or asset_too_large. Nothing is stored. */
+                /** @description compat_tool_unverifiable - the message names release_not_found, asset_not_found, checksum_missing, checksum_malformed, asset_too_large or (amendment 132) redirect_refused. Nothing is stored. */
                 422: {
                     headers: {
                         [name: string]: unknown;
@@ -10168,6 +10542,128 @@ export interface components {
         Codec: "h264" | "h265" | "av1";
         /** @description Amendment 56: the name Steam registers a compatibility tool under (a GE tool's is read from its verified compatibilitytool.vdf). A directory name on hosts and a token in QUASAR_COMPAT_TOOLS. */
         CompatToolSteamName: string;
+        /** @description Amendment 116. The admin's label, by one rule on POST and PATCH - 1-64 Unicode scalar values (minLength and maxLength count those), none of general category Cc (U+0000-U+001F, U+007F-U+009F), and neither the first nor the last a white-space character, which means exactly U+0020, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F and U+3000. A name that breaks it is refused, never trimmed. Unique per app and host among drives that are not retired. */
+        LibraryDriveName: string;
+        /** @description Amendment 116. The drive's root on its host. Path rules 1, 2, 4 and 5 of control-api.md §Library drives - at most 1024 bytes (UTF-8 bytes of the decoded string, where maxLength here counts characters), absolute, not "/", no trailing "/", no empty, "." or ".." component, no control byte, ":", "," or backslash; not under a denied host tree and not a container-runtime socket or its ancestor. Compared byte for byte, never trimmed or normalized. Never bound into a session, and reserved from the POST until an admin releases it. Admin-only - served on no non-admin read. */
+        LibraryDriveHostPath: string;
+        /** @description Amendment 116. Where a session sees its folder of the drive. Path rules 1, 3 and 6 - no "." or ".." component, and not equal to, under or containing a reserved container tree. It is written into QUASAR_LIBRARY_DRIVES and libraryfolders.vdf. */
+        LibraryDriveContainerPath: string;
+        /** @description Amendment 116: one subject a drive is assigned to, in the entitlement's subject vocabulary. Exactly one of the two shapes. */
+        LibraryDriveSubject: {
+            /** @enum {string} */
+            subject_type: "all";
+            subject_id: null;
+            subject_username: null;
+        } | {
+            /** @enum {string} */
+            subject_type: "user";
+            /** Format: uuid */
+            subject_id: string;
+            /** @description Joined for display. */
+            subject_username: string;
+        };
+        /** @description Amendment 116: one subject in a PUT. Exactly one of the two shapes, with no other key. */
+        LibraryDriveSubjectWrite: {
+            /** @enum {string} */
+            subject_type: "all";
+        } | {
+            /** @enum {string} */
+            subject_type: "user";
+            /** Format: uuid */
+            subject_id: string;
+        };
+        /** @description Amendment 116: one library drive. control-api.md §Library drives. */
+        LibraryDrive: {
+            /** Format: uuid */
+            id: string;
+            name: components["schemas"]["LibraryDriveName"];
+            /**
+             * Format: uuid
+             * @description The library provider app the drive serves. Fixed at creation.
+             */
+            app_id: string;
+            app_name: string;
+            /**
+             * Format: uuid
+             * @description The host that holds the directory. Fixed at creation.
+             */
+            host_id: string;
+            host_node_name: string;
+            host_path: components["schemas"]["LibraryDriveHostPath"];
+            container_path: components["schemas"]["LibraryDriveContainerPath"];
+            /** @description A disabled drive is carried by no new session. The limit of 4 per app and host counts enabled drives only. */
+            enabled: boolean;
+            /** @description The host's current agent connection advertised library_drives_v1 and terminal_home_cleanup_v1. false covers two cases - the host is connected with an agent that does not support drives, and the host is not connected at all; a client tells them apart by the host's own status. While it is false and the host has a reserved root, no session is scheduled on that host. */
+            supported: boolean;
+            /** @description The all subject first, then users by username. */
+            subjects: components["schemas"]["LibraryDriveSubject"][];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        LibraryDriveList: {
+            items: components["schemas"]["LibraryDrive"][];
+            /** @description The retired roots - deleted drives whose directory is still reserved until released. */
+            retired: {
+                /**
+                 * Format: uuid
+                 * @description The id the release and folders routes take.
+                 */
+                id: string;
+                name: components["schemas"]["LibraryDriveName"];
+                /** Format: uuid */
+                host_id: string;
+                host_node_name: string;
+                host_path: components["schemas"]["LibraryDriveHostPath"];
+                /** Format: date-time */
+                retired_at: string;
+            }[];
+        };
+        /** @description Amendment 116: the POST body. Everything but name and enabled is fixed at creation. */
+        LibraryDriveWrite: {
+            name: components["schemas"]["LibraryDriveName"];
+            /** Format: uuid */
+            app_id: string;
+            /** Format: uuid */
+            host_id: string;
+            host_path: components["schemas"]["LibraryDriveHostPath"];
+            container_path: components["schemas"]["LibraryDriveContainerPath"];
+            /** @default true */
+            enabled: boolean;
+        };
+        /** @description Amendment 116: the only writable fields. */
+        LibraryDrivePatch: {
+            name?: components["schemas"]["LibraryDriveName"];
+            enabled?: boolean;
+        };
+        /** @description Amendment 116: the whole set of subjects, replacing the current one. */
+        LibraryDriveAssignments: {
+            subjects: components["schemas"]["LibraryDriveSubjectWrite"][];
+        };
+        /** @description Amendment 116: the folders minted on one drive. Admin-only. */
+        LibraryDriveFolderList: {
+            items: {
+                /**
+                 * Format: uuid
+                 * @description The directory name in the drive's root - random, minted by the control plane, canonical lowercase.
+                 */
+                folder: string;
+                /**
+                 * Format: uuid
+                 * @description Whose folder it is; null only after the account is deleted. Such a folder is never given to anyone.
+                 */
+                user_id: string | null;
+                username: string | null;
+                /** Format: date-time */
+                created_at: string;
+                /**
+                 * Format: date-time
+                 * @description Set when a first launch with the folder ended before any session bound it - the control plane cannot say whether the directory was made. The record keeps its user, is never scheduled again, and the user's next launch mints a new folder. Null otherwise.
+                 */
+                detached_at: string | null;
+            }[];
+        };
         /** @description Amendment 56 (accreleus/quasar#1066): one compatibility tool. control-api.md §Compatibility tools. */
         CompatTool: {
             /** Format: uuid */
@@ -10328,7 +10824,7 @@ export interface components {
             allowed: boolean;
             /** @description Why not allowed: profile_disallows, host_no_pyrowave, device_no_webgpu, gpu_pyrowave_busy (amendment 58: the GPU's PyroWave slots, instance setting pyrowave_max_per_gpu, were all held), not_webtransport (an open string); null when allowed. */
             reason: string | null;
-            /** @description The session wants PyroWave now: the stream plan's launch decision (the user picked it, or Auto picked it on a prefer profile). Cleared by a step-down for rtt_too_high, congestion, client_decode_error or encoder_error. */
+            /** @description The session wants PyroWave now: the stream plan's launch decision (the user picked it, or Auto picked it on a prefer profile). Cleared by a step-down for rtt_too_high, congestion, client_decode_error or encoder_error. Amendment 132: always false when allowed is false. */
             wanted: boolean;
             /**
              * @description Amendment 58: why PyroWave was wanted at launch - explicit (the user picked it in Launch options) or auto (Auto, on a prefer profile); null when not wanted, including an explicit pick the plan refused (reason says why). The plan's record; the client keeps its own record of the user's pick. Always serialized by a server implementing amendment 58.
@@ -10416,7 +10912,7 @@ export interface components {
                 id: string;
                 name: string;
             }[];
-            /** @description Amendment 40 (#602), ADDITIVE: a machine-readable cause under code. On 503 no_host_available, home_host_unavailable: the launch is pinned to the host that holds the caller's home for this app (Amendment 53: or it is pinned to the host of the caller's Steam home for a sharing launch) and that host is offline or no longer enrolled. Only an admin clears it, so a client does not spend its automatic retry on it. Names no host. Amendment 56 (accreleus/quasar#1066), on 503 no_host_available: compat_tool_missing (no online host has the GE compatibility tool the launched game's per-game mapping names; never for the fleet default). Amendment 53 (#1001), on 409 home_in_use: steam_library_open_in_desktop (the holder mounts the Steam library as a shared home) or steam_game_running (the refused launch shares the library and a Steam session holds it); absent when the holder is already stopping. Amendment 59 (accreleus/quasar#1133), on 503 capacity_exhausted: steam_restarting, on every one a launch gets while the caller's parked session is stopping (a claim that fails stops it) or the caller's released runtime holds the home (control-api.md §Warm Steam, "Claim" and "Park on exit"); the client keeps its automatic retry. On 409 home_conflict: teardown_pending (the home's last session ended before its host finished ending it; it clears by itself, control-api.md "The teardown bound"). Open string: a client treats an unknown value as absent. */
+            /** @description Amendment 40 (#602), ADDITIVE: a machine-readable cause under code. On 503 no_host_available, home_host_unavailable: the launch is pinned to the host that holds the caller's home for this app (Amendment 53: or it is pinned to the host of the caller's Steam home for a sharing launch) and that host is offline or no longer enrolled. Only an admin clears it, so a client does not spend its automatic retry on it. Names no host. Amendment 56 (accreleus/quasar#1066), on 503 no_host_available: compat_tool_missing (no online host has the GE compatibility tool the launched game's per-game mapping names; never for the fleet default). Amendment 53 (#1001), on 409 home_in_use: steam_library_open_in_desktop (the holder mounts the Steam library as a shared home) or steam_game_running (the refused launch shares the library and a Steam session holds it); absent when the holder is already stopping. Amendment 59 (accreleus/quasar#1133), on 503 capacity_exhausted: steam_restarting, on every one a launch gets while the caller's parked session is stopping (a claim that fails stops it) or the caller's released runtime holds the home (control-api.md §Warm Steam, "Claim" and "Park on exit"); the client keeps its automatic retry. On 409 home_conflict: teardown_pending (the home's last session ended before its host finished ending it; it clears by itself, control-api.md "The teardown bound"). Amendment 116, on 409 conflict from a library-drive write: name_taken, container_path_taken, container_path_collides, overlaps_root, overlaps_mount, overlaps_home, in_use (a runtime on that host may still be bound to the path; it clears when that runtime's cleanup is proven), too_many_roots, too_many_enabled, and on the release also not_retired; and on 503 no_host_available: library_drives_unsupported (the launch is pinned to a host that placement skips because it has a reserved library-drive root and its agent does not support library drives, or no other host could serve it even with every slot free and a skipped host could; a client does not auto-retry it; names no host, path or user). Open string: a client treats an unknown value as absent. */
             reason?: string;
         };
         ErrorEnvelope: {
@@ -11073,7 +11569,7 @@ export interface components {
             state: components["schemas"]["SessionState"];
             state_detail: string | null;
             error_message: string | null;
-            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early"; amendment 108 documents "app_never_presented" and "answer_rejected" and writes it in the same transaction as the terminal transition. Erratum to amendment 117: also "client_never_connected", the agent's idle reap of a session no client's media transport ever connected to; that session ends failed with end_reason idle_timeout. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
+            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early"; amendment 108 documents "app_never_presented" and "answer_rejected" and writes it in the same transaction as the terminal transition. Erratum to amendment 117: also "client_never_connected", the agent's idle reap of a session no client's media transport ever connected to; that session ends failed with end_reason idle_timeout. Amendment 116 adds "library_drive_unavailable" and "library_drive_unsupported" (control-api.md §Library drives, "At launch"). library_drive_unsupported is written by the control plane alone; library_drive_unavailable by the control plane from the agent's report, accepted only for a session that carries a drive and only with the failed it commits. For both the control plane writes error_message itself and serves nothing the agent wrote. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
             failure_code: string | null;
             /** @description First-run-experience §S5. The app container's own captured log tail (newline-joined, oldest first, ~100 lines bound) - the only surviving copy, since app containers run --rm. Always serialized; null unless a failure warranted capturing it. Rendered preformatted, distinct from error_message's prose rendering. */
             app_log_tail: string | null;
@@ -11255,7 +11751,7 @@ export interface components {
         LaunchRequest: {
             /** Format: uuid */
             app_id: string;
-            /** @description User-facing selector (AS10-03). */
+            /** @description User-facing selector (AS10-03). Absent: the server resolves one, skipping a default this device cannot run (control-api.md §Launch by profile). */
             profile_id?: string;
             /**
              * @description Absent ⇒ browser.
@@ -11282,10 +11778,10 @@ export interface components {
             session: components["schemas"]["Session"];
             signaling: components["schemas"]["SignalingCoords"];
             transport_options?: components["schemas"]["TransportOptions"];
-            /** @description Amendment 53 (#1001): present only when the app shares the user's Steam library and this launch runs without it (the caller has no Steam app, the Steam home is on a host this launch cannot run on, Steam may not run on this launch's host, or the Steam home needs operator review). Omitted, never empty. */
+            /** @description Amendment 53 (#1001): present only when the app shares the user's Steam library and this launch runs without it (the caller has no Steam app, the Steam home is on a host this launch cannot run on, Steam may not run on this launch's host, or the Steam home needs operator review). Amendment 116: also present, with code library_drive_not_used, when the launch was scheduled without a library drive its owner is assigned because this app cannot use it; it names no drive and no path. Omitted, never empty. */
             notice?: {
                 /** @enum {string} */
-                code: "steam_library_not_shared";
+                code: "steam_library_not_shared" | "library_drive_not_used";
                 /** @description Display text; never branch on it. */
                 message: string;
             };
@@ -13982,6 +14478,11 @@ export interface components {
             expected_state: "reserved" | "materialized" | "conflict";
             /** @enum {string} */
             expected_conflict_reason: "legacy_location_uncertain" | "claim_owner_missing" | "location_mismatch" | "gc_pending";
+            /**
+             * @description The claim's pending_home_operation as the admin read it. True also ends that hold without its host's cleanup proof; the admin has checked that nothing on the forgotten machine still uses the home. Send it only for a claim that has a hold: an older control plane refuses the field.
+             * @default false
+             */
+            expected_pending_home_operation: boolean;
             /** @description What the admin checked. Stored in the audit record, never interpreted. */
             attestation: string;
         };
@@ -14071,7 +14572,7 @@ export interface components {
             events: {
                 ts_unix_ms: number;
                 /** @enum {string} */
-                type: "playout.changed" | "client.freeze_detected" | "client.visibility_changed" | "webrtc.state_changed" | "bench.window";
+                type: "playout.changed" | "client.freeze_detected" | "client.visibility_changed" | "webrtc.state_changed" | "bench.window" | "transport.fallback";
                 payload?: {
                     [key: string]: unknown;
                 };
