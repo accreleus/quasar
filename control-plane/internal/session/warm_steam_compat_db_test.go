@@ -130,18 +130,24 @@ func claimedLaunch(t *testing.T, f *warmFixture, appid string) (sess Session, pa
 }
 
 // The agent may decline a take-over and build the session fresh from the assign, where a missing
-// compat_tools block means Steam's default. So a take-over whose compat reads all fail is refused
-// for a game mapped to a GE tool, and goes on for any other (#1908).
+// compat_tools block means Steam's default. So a take-over whose compat reads all fail, or whose
+// agent takes no compat_tools, is refused for a game mapped to a GE tool, and goes on for any other
+// (#1908).
 func TestATakeOverWithNoCompatReadFailsOnlyAGameMappedToAGETool(t *testing.T) {
-	for _, how := range []string{"error", "timeout"} {
+	for _, how := range []string{"error", "timeout", "old agent"} {
 		for _, appid := range []string{compatGameID, "504230"} {
 			t.Run(how+"/"+appid, func(t *testing.T) {
 				f := newWarmFixture(t, 4)
 				sess, k, spec := claimedLaunch(t, f, appid)
-				if how == "timeout" {
+				says := saysMappingUnread
+				switch how {
+				case "old agent": // the connection was replaced after the claim
+					f.disp.compat = false
+					says = saysAgentTooOld
+				case "timeout":
 					shortCompatTimeout(t)
 					lockedFor(t, f, `LOCK TABLE compat_tool_mappings IN ACCESS EXCLUSIVE MODE`)
-				} else {
+				default:
 					must(t, exec(t, f.pool, `ALTER TABLE compat_tool_mappings RENAME TO compat_tool_mappings_gone`))
 					t.Cleanup(func() {
 						_, _ = f.pool.Exec(context.Background(), `ALTER TABLE compat_tool_mappings_gone RENAME TO compat_tool_mappings`)
@@ -150,7 +156,7 @@ func TestATakeOverWithNoCompatReadFailsOnlyAGameMappedToAGETool(t *testing.T) {
 				f.coord.dispatchAssignStart(sess, spec, nil)
 
 				if appid == compatGameID {
-					awaitCompatFailure(t, f, sess.ID, geName)
+					awaitCompatFailure(t, f, sess.ID, says, geName)
 					if f.disp.stopReason(k) == "" {
 						t.Error("the parked Steam the refused launch claimed was not stopped")
 					}
@@ -171,7 +177,7 @@ func TestATakeOverWithNoCompatReadFailsOnlyAGameMappedToAGETool(t *testing.T) {
 // The mapped tool left the host between the claim and the assign: a fresh build could not mount it.
 func TestATakeOverWhoseMappedToolLeftTheHostIsRefused(t *testing.T) {
 	f := newWarmFixture(t, 4)
-	sess, _, spec := claimedLaunch(t, f, compatGameID)
+	sess, k, spec := claimedLaunch(t, f, compatGameID)
 	hostHasTool(t, f.pool, f.hostID, false)
 	f.coord.dispatchAssignStart(sess, spec, nil)
 
@@ -182,6 +188,9 @@ func TestATakeOverWhoseMappedToolLeftTheHostIsRefused(t *testing.T) {
 	must(t, f.pool.QueryRow(context.Background(), `SELECT error_message FROM sessions WHERE id = $1::uuid`, sess.ID).Scan(&msg))
 	if !strings.HasPrefix(deref(msg), "compat_tool_missing: ") {
 		t.Errorf("error_message = %q, want compat_tool_missing", deref(msg))
+	}
+	if f.disp.stopReason(k) == "" {
+		t.Error("the parked Steam the refused launch claimed was not stopped")
 	}
 	f.disp.mu.Lock()
 	defer f.disp.mu.Unlock()
