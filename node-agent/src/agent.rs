@@ -1533,7 +1533,7 @@ impl CodecStack<'_> {
     /// `settings.encoder`, which stays what was configured.
     fn encoder(&self, gpu: &crate::messages::GpuCapacity) -> EncoderChoice {
         self.fallback(gpu)
-            .map_or(self.settings.encoder, |f| f.encoder)
+            .map_or(self.settings.encoder, |_| self.settings.encoder)
     }
 
     fn settings_on(&self, gpu_index: i32) -> crate::session::settings::RuntimeSettings {
