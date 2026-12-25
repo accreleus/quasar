@@ -18,6 +18,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/ice"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
+	"github.com/accreleus/quasar/control-plane/internal/telemetry"
 	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
