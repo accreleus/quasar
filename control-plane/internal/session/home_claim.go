@@ -129,7 +129,7 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 		COALESCE(a.ended_at, k.ended_at, k.updated_at) > now() - ($2::int * interval '1 second'), s.kind,
 		COALESCE(k.stop_reason = $3, false) OR a.id IS NOT NULL
 		  OR (k.state IN ('stopped','failed') AND k.adopt_session_id IS NOT NULL AND k.started_at IS NULL),
-		COALESCE(s.shared_home_app_id = $4::uuid, false), s.teardown_held
+		COALESCE(s.shared_home_app_id = $4::uuid, false), s.teardown_held OR COALESCE(a.teardown_held, false)
 		FROM sessions k
 		LEFT JOIN sessions a ON a.adopt_session_id = k.id
 		JOIN sessions s ON s.id = CASE WHEN a.state NOT IN ('stopped','failed') THEN a.id ELSE k.id END
@@ -148,13 +148,13 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 			return &HomeInUseError{Stopping: state == StateStopping, parkedID: holder}
 		}
 		return &HomeInUseError{SessionID: holder, Stopping: state == StateStopping, holderShares: shares}
+	case host != nil && *host == claimHost && connected && held:
+		// Not bounded by the settle window: the host still lists the session.
+		return &homeHoldSettlingError{holder: holder, teardown: true}
 	case host != nil && *host == claimHost && connected && recent && released:
 		// A released held runtime: Steam is shutting down (control-api.md §Warm
 		// Steam, "Park on exit"), so the launch path answers 503, never a conflict.
 		return &HomeInUseError{Stopping: true, releasedID: holder}
-	case host != nil && *host == claimHost && connected && held:
-		// Not bounded by the settle window: the host still lists the session.
-		return &homeHoldSettlingError{holder: holder, teardown: true}
 	case host != nil && *host == claimHost && connected && recent:
 		return &homeHoldSettlingError{holder: holder}
 	default:

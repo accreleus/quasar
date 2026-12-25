@@ -510,6 +510,35 @@ func TestConsoleHoldReleaseReevaluatesWithoutRecordingTheUserStopAgain(t *testin
 	}
 }
 
+// A hold released before the agent's next display report waits for that report.
+func TestConsoleHoldReleaseWaitsForAReportAfterTheEnd(t *testing.T) {
+	h, pool, ev := selfHealHandler(t)
+	hostID := seedEligibleConsoleHost(t, h, pool)
+	present := []string{"DP-3"}
+	ctx := context.Background()
+	h.handleConsoleAutoStart(ctx, hostID, present)
+	sessionID := trackedSession(h, hostID)
+	h.consoleAuto.mu.Lock()
+	h.consoleAuto.backoffFor(hostID).lastLaunchAt = time.Time{} // ran for hours: no backoff
+	h.consoleAuto.mu.Unlock()
+	ev.mu.Lock()
+	ev.endedAt = time.Now().Add(time.Second)
+	ev.mu.Unlock()
+	h.ConsoleSessionTerminated(ctx, hostID, sessionID)
+
+	h.ConsoleHoldReleased(ctx, hostID)
+	if got := ev.count(); got != 1 {
+		t.Fatalf("launched from a display report older than the end: launch count = %d", got)
+	}
+	h.consoleAuto.mu.Lock()
+	h.consoleAuto.lastReportAt[hostID] = time.Now().Add(2 * time.Second)
+	h.consoleAuto.mu.Unlock()
+	h.ConsoleHoldReleased(ctx, hostID)
+	if got := ev.count(); got != 2 {
+		t.Fatalf("no launch once the report is newer than the end: launch count = %d", got)
+	}
+}
+
 // The crash-loop retry timer follows the same rule as the terminal hook: no
 // relaunch from a report made before the session ended.
 func TestConsoleBackoffRetryWaitsForAReportAfterTheEnd(t *testing.T) {

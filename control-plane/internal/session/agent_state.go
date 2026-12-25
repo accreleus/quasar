@@ -91,17 +91,19 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// proof was handled above; replaying the lifecycle transition would repeat
 	// audit, console and home-usage side effects for an already-ended session.
 	if hs.State.IsTerminal() {
-		// A console relaunch refused as settling (ErrConsoleHomeSettling) waits
-		// on this proof, and no capacity report may follow it (#477). A live
-		// row's own terminal transition fires the re-evaluation instead.
-		if cleared > 0 {
-			c.fireConsoleReeval(&hostID, m.SessionID)
-		}
 		// The host's own end report frees what the row still held, as a
 		// heartbeat without the session does. A held runtime returned above.
+		var held []string
 		if to.IsTerminal() && !m.RuntimeHeld {
-			held, err := c.store.ReleaseTeardownHold(ctx, hostID, m.SessionID)
+			held, err = c.store.ReleaseTeardownHold(ctx, hostID, m.SessionID)
 			c.teardownReleased(hostID, held, err)
+		}
+		// A console relaunch refused as settling (ErrConsoleHomeSettling) waits
+		// on this proof, and no capacity report may follow it (#477). A live
+		// row's own terminal transition fires the re-evaluation instead, and a
+		// released hold has just run its own, which records no end.
+		if cleared > 0 && len(held) == 0 {
+			c.fireConsoleReeval(&hostID, m.SessionID)
 		}
 		return
 	}

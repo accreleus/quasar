@@ -2190,8 +2190,11 @@ func (h *Handler) ConsoleHoldReleased(ctx context.Context, hostID string) {
 	}
 	h.consoleAuto.mu.Lock()
 	connectors := h.consoleAuto.lastConnectors[hostID]
+	endedAt := h.consoleAuto.lastEndAt[hostID]
+	fresh := endedAt.IsZero() || h.consoleAuto.lastReportAt[hostID].After(endedAt)
 	h.consoleAuto.mu.Unlock()
-	if len(connectors) > 0 {
+	// Same rule as the terminal hook: only a report from after the end counts.
+	if fresh && len(connectors) > 0 {
 		h.reevalConsole(ctx, hostID, connectors, false)
 	}
 }
