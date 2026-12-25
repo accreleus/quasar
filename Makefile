@@ -282,7 +282,7 @@ homes-gc: ## Sweep throwaway (agent-*) managed homes on a host NOW — HOST=devb
 # ~/.config/qbench/{url,key} (`qbench doctor` checks both). No default server;
 # never commit either value.
 
-bench-check: ## Landing gate: `qbench check` HEAD vs the last benched ancestor (0 clean, 3 regressed, 4 nothing comparable = NOT a pass) — [BASE=<sha> WINDOW=impaired]
+bench-check: ## Landing gate: `qbench check` HEAD vs the last benched ancestor (0 clean, 3 regressed, 4 nothing comparable = NOT a pass, 6 not like for like = NOT a verdict) — [BASE=<sha> WINDOW=impaired]
 	@bash $(DX)/bench_check.sh check
 
 bench-status: ## Review status of your bench reports when resuming work (read-only) — [SPRINT=<slug>]

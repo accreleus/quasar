@@ -43,6 +43,9 @@ beforeEach(() => {
   nextSeq = 0;
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
   vi.stubGlobal("EncodedAudioChunk", FakeChunk);
+  // jsdom's rAF timestamp has a different time origin than performance.now(), which real browsers share (HTML spec), so Playout would wait out the skew (#1790).
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -1045,6 +1048,51 @@ describe("AudioOut", () => {
     expect(decoders[0].state).toBe("closed");
     expect(ctx.close).toHaveBeenCalled();
   });
+
+  it("measures wt_audio_arrival_p99_ms against the connection floor, counting each packet once and resetting on reconnect", async () => {
+    const { out, at } = setupAudioOut({ running: false });
+    await out.start(STEREO);
+    // Window with no audio packets -> null (absent on the wire).
+    expect(out.stats().arrivalP99Ms).toBeNull();
+
+    // Window 1: clean path, constant offset arrival - capture = 100 ms -> floor = 100 ms, p99 = 0 ms.
+    // Include 0x06 duplicate copies 10 ms later: they must not inflate p99.
+    for (let i = 0; i < 10; i++) {
+      at(100 + i * 10);
+      out.packet({ packetSeq: i, ts48k: i * 480, captureUs: i * 10_000, opus: new Uint8Array([1]) });
+      at(110 + i * 10);
+      out.packet({ packetSeq: i, ts48k: i * 480, captureUs: i * 10_000, opus: new Uint8Array([1]) }); // duplicate 0x06
+    }
+    expect(out.stats().arrivalP99Ms).toBeCloseTo(0, 6);
+
+    // Window 2: standing 500 ms queue for the entire window -> every packet has owd = 600 ms.
+    // A per-window floor would read 0; the connection floor (100 ms) reads 500 ms.
+    for (let i = 10; i < 20; i++) {
+      at(600 + i * 10);
+      out.packet({ packetSeq: i, ts48k: i * 480, captureUs: i * 10_000, opus: new Uint8Array([1]) });
+    }
+    expect(out.stats().arrivalP99Ms).toBeCloseTo(500, 6);
+
+    // Lost 0x02 recovered by 0x06 (first copy arrives late by 25 ms above floor): counted once.
+    at(125 + 20 * 10);
+    out.packet({ packetSeq: 20, ts48k: 20 * 480, captureUs: 20 * 10_000, opus: new Uint8Array([1]) });
+    // Late duplicate 0x02 copy at +200 ms is ignored.
+    at(300 + 20 * 10);
+    out.packet({ packetSeq: 20, ts48k: 20 * 480, captureUs: 20 * 10_000, opus: new Uint8Array([1]) });
+    expect(out.stats().arrivalP99Ms).toBeCloseTo(25, 6);
+
+    // Empty window after packets -> null again.
+    expect(out.stats().arrivalP99Ms).toBeNull();
+
+    // Reconnect: a new AudioOut starts a fresh connection floor at owd = 600 ms -> p99 = 0 ms.
+    const reconnected = setupAudioOut({ running: false });
+    await reconnected.out.start(STEREO);
+    for (let i = 0; i < 10; i++) {
+      reconnected.at(600 + i * 10);
+      reconnected.out.packet({ packetSeq: i, ts48k: i * 480, captureUs: i * 10_000, opus: new Uint8Array([1]) });
+    }
+    expect(reconnected.out.stats().arrivalP99Ms).toBeCloseTo(0, 6);
+  });
 });
 
 // ── MicOut: capture → Opus → 0x05 ────────────────────────────────────────────
@@ -1483,5 +1531,54 @@ describe("createWebTransportRuntime audio and microphone", () => {
     await flush();
     expect(audio.createContext).not.toHaveBeenCalled();
     rt.destroy();
+  });
+
+  it("posts wt_audio_arrival_p99_ms through the runtime and starts a new floor on reconnect", async () => {
+    vi.useFakeTimers();
+    vi.mocked(mintTransportToken).mockResolvedValueOnce({
+      transport_options: { webtransport: { ...COORDS, token: "tok-2" } },
+    } as never);
+    const { agent, rt, metrics } = setup({ ...helloAck(0, avcC()), audio: OPUS, mic: null });
+    rt.start();
+    await vi.advanceTimersByTimeAsync(1_100);
+    // Window 1: no audio arrived -> absent.
+    expect(metrics()).toEqual([]);
+
+    // Send 5 packets at floor (arrival - capture = now - 0 = current time) plus 0x06 repeats 10 ms later.
+    const t0 = performance.now();
+    for (let i = 0; i < 5; i++) {
+      const capUs = Math.round((performance.now() - t0) * 1000);
+      agent.last.datagrams([audioDatagram(i, i * 10, capUs, Uint8Array.from([1]))]);
+      await vi.advanceTimersByTimeAsync(10);
+      const red = audioDatagram(i, i * 10, capUs, Uint8Array.from([1]));
+      red[0] = CHANNEL_AUDIO_RED;
+      agent.last.datagrams([red]); // duplicate 0x06 copy 10 ms later must not inflate p99
+    }
+    await vi.advanceTimersByTimeAsync(950);
+
+    // Next window: standing +300 ms queue (captureUs lags arrival by 300 ms more than floor).
+    for (let i = 5; i < 10; i++) {
+      const capUs = Math.round((performance.now() - t0 - 300) * 1000);
+      agent.last.datagrams([audioDatagram(i, i * 10, capUs, Uint8Array.from([1]))]);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    await vi.advanceTimersByTimeAsync(950);
+
+    // Reconnect: new connection starts a new floor even while packets still have the +300 ms offset.
+    agent.last.closeWith(4400);
+    await vi.advanceTimersByTimeAsync(50);
+    for (let i = 0; i < 5; i++) {
+      const capUs = Math.round((performance.now() - t0 - 300) * 1000);
+      agent.last.datagrams([audioDatagram(i, i * 10, capUs, Uint8Array.from([1]))]);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    rt.destroy();
+
+    const vals = metrics().map((m) => m.wt_audio_arrival_p99_ms);
+    expect(vals[0]).toBeUndefined(); // window 1 had no audio
+    expect(vals[1]).toBeCloseTo(0, 1); // clean floor, 0x06 repeat ignored
+    expect(vals[2]).toBeCloseTo(300, 1); // standing 300 ms queue visible against connection floor
+    expect(vals.at(-1)).toBeCloseTo(0, 1); // reconnect started a fresh floor
   });
 });

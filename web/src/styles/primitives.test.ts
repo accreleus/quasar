@@ -83,8 +83,11 @@ describe("v3 primitives", () => {
     expect(c).not.toMatch(/var\(--shadow-md\)/);
   });
 
-  it("table head sits on the raised surface step", () => {
-    expect(rule(".qtable thead th")).toMatch(/background:\s*color-mix\(in oklch,\s*var\(--surf-raised\)/);
+  it("table head sits on the raised surface step without nested backdrop-filter", () => {
+    const th = rule(".qtable thead th");
+    expect(th).toMatch(/background:\s*var\(--surf-raised\)/);
+    expect(th).not.toMatch(/backdrop-filter:/);
+    expect(th).toMatch(/box-shadow:\s*inset 0 -1px 0 var\(--line-edge\)/);
   });
 
   // One owner per class. The shell chrome moved to shell.css when the v3
@@ -109,6 +112,15 @@ describe("v3 primitives", () => {
 
   it("ships the light appearance", () => {
     expect(css).toMatch(/\[data-theme="light"\]\s*\.card\s*\{/);
+  });
+
+  // Bare `1.35fr 1fr` / `1fr` means `minmax(auto, …)`: a child with a long
+  // line or unbroken token widens its track past the grid and scrolls the
+  // console horizontally (#1821).
+  it("constrains .split tracks and children so wide content cannot blow out the grid (#1821)", () => {
+    expect(rule(".split")).toMatch(/grid-template-columns:\s*minmax\(0,\s*1\.35fr\)\s+minmax\(0,\s*1fr\)/);
+    expect(rule(".split > *")).toMatch(/min-width:\s*0/);
+    expect(css).toMatch(/@media \(max-width: 1240px\)\s*\{\s*\.split\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   });
 
   // The v3 ramp is authored in oklch end to end; a hex is a v1 survivor.

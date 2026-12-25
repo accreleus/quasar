@@ -244,3 +244,57 @@ describe("LoginPage after an expired session", () => {
     expect(screen.queryByText(/Your session expired/)).toBeNull();
   });
 });
+
+describe("LoginPage ?next=", () => {
+  function renderAt(search: string, status: AuthContextValue["status"]) {
+    const value: AuthContextValue = {
+      status,
+      user: null,
+      token: null,
+      isAdmin: false,
+      sessionExpired: false,
+      login: vi.fn(),
+      claim: vi.fn(),
+      logout: vi.fn(),
+    };
+    render(
+      <ThemeProvider>
+        <AuthContext.Provider value={value}>
+          <MemoryRouter initialEntries={[`/login${search}`]}>
+            <Routes>
+              <Route path="/login" element={<LoginPage />} />
+              <Route path="/app" element={<div>library</div>} />
+              <Route path="/app/library" element={<div>shelves</div>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </ThemeProvider>,
+    );
+  }
+
+  function stubReplace() {
+    const replace = vi.fn();
+    vi.stubGlobal("location", { origin: window.location.origin, replace });
+    return replace;
+  }
+
+  it("follows an /app target inside the router", () => {
+    renderAt("?next=%2Fapp%2Flibrary", "authenticated");
+    expect(screen.getByText("shelves")).toBeInTheDocument();
+  });
+
+  it("loads a /play target as a document", () => {
+    const replace = stubReplace();
+    renderAt("?next=%2Fplay%2Fa%3Fx%3D1", "authenticated");
+    expect(replace).toHaveBeenCalledWith("/play/a?x=1");
+    vi.unstubAllGlobals();
+  });
+
+  it("ignores an off-origin target", () => {
+    const replace = stubReplace();
+    renderAt("?next=%2F%2Fevil.example%2Fplay", "authenticated");
+    expect(screen.getByText("library")).toBeInTheDocument();
+    expect(replace).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+});

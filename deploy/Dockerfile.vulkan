@@ -319,7 +319,7 @@ ARG CARGO_C_VERSION
 RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
     && rm -rf /opt/cargo/registry/src
 
-# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-two vendored patches, applied in the order below; the
+# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-three vendored patches, applied in the order below; the
 # order is load-bearing (each was diffed against the tree with its predecessors applied) and is
 # documented per patch in deploy/patches/vulkan/README.md. The fifth (gst-wayland-display's own)
 # shares one GstVulkanQueue per VkQueue, so every submitter on a queue takes one submit lock.
@@ -335,6 +335,9 @@ RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
 # fails the build if any of them still converts kbit/s with 1024.
 # gstreamer-nvenc-kbit-1000.patch (#1721) does the same for the NVENC encoders (sys/nvcodec only,
 # so its place is free); it goes after the Vulkan one, and its grep fails the build the same way.
+# gstreamer-nvenc-h264-bitstream-restriction.patch (#1814) sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::
+# bitstreamRestrictionFlag when there are no B-frames (sys/nvcodec/gstnvh264encoder.cpp only); it
+# applies last after gstreamer-nvenc-kbit-1000.patch.
 ARG GST_VERSION
 ARG GST_TESTS
 
@@ -376,6 +379,7 @@ RUN git clone --depth 1 --branch "${GST_VERSION}" \
     && ! grep -nw 1024 subprojects/gst-plugins-bad/ext/vulkan/vk*enc.c \
     && git apply /tmp/gstreamer-nvenc-kbit-1000.patch \
     && ! grep -nE '(BitRate|vbvBufferSize) = .*\b1024\b' subprojects/gst-plugins-bad/sys/nvcodec/gstnv*encoder.cpp \
+    && git apply /tmp/gstreamer-nvenc-h264-bitstream-restriction.patch \
 # Upstream's docs/meson.build subdir_done() workaround (carried verbatim from
 # games-on-whales/gst-wayland-display's build recipe at the same pin) — with -Ddoc=disabled,
 # some subproject docs/meson.build files still probe for doc tooling before honoring the option;
@@ -543,7 +547,7 @@ COPY deploy/patches/interpipe/*.patch /tmp/interpipe-patches/
 RUN git clone https://github.com/games-on-whales/gst-interpipe.git /opt/gst-interpipe \
     && git -C /opt/gst-interpipe checkout ${GST_INTERPIPE_REF} \
     && cd /opt/gst-interpipe \
-    && for p in /tmp/interpipe-patches/*.patch; do git apply -v "$p"; done \
+    && for p in /tmp/interpipe-patches/*.patch; do git apply -v "$p" || exit 1; done \
     && meson setup build --prefix=/opt/gst --libdir=lib64 -Denable-gtk-doc=false \
     && ninja -C build install \
     && rm -rf /opt/gst-interpipe
@@ -566,7 +570,7 @@ COPY deploy/patches/rtp/*.patch /tmp/rtp-patches/
 RUN git clone --branch 0.15 \
         https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git /opt/gst-plugins-rs \
     && git -C /opt/gst-plugins-rs checkout ${GST_PLUGINS_RS_REF} \
-    && for p in /tmp/rtp-patches/*.patch; do git -C /opt/gst-plugins-rs apply -v "$p"; done \
+    && for p in /tmp/rtp-patches/*.patch; do git -C /opt/gst-plugins-rs apply -v "$p" || exit 1; done \
     && cd /opt/gst-plugins-rs/net/rtp \
     && cargo cinstall --release --prefix=/opt/gst --libdir=/opt/gst/lib64 \
     && rm -rf /opt/gst-plugins-rs /opt/cargo/registry/src /tmp/rtp-patches
@@ -718,7 +722,7 @@ RUN set -eu; \
     && git checkout ${PYROWAVE_REF} \
     && bash checkout_granite.sh \
     && [ "$(git -C Granite rev-parse HEAD)" = "${GRANITE_REF}" ] \
-    && for p in /tmp/pyrowave-patches/*.patch; do git -C Granite apply -v "$p"; done \
+    && for p in /tmp/pyrowave-patches/*.patch; do git -C Granite apply -v "$p" || exit 1; done \
     && cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/gst \
@@ -1099,6 +1103,9 @@ RUN printf '%s\n' \
     '[ -z "$MESA_LOADER_DRIVER_OVERRIDE" ] && unset MESA_LOADER_DRIVER_OVERRIDE' \
     '[ -z "$LIBGL_ALWAYS_SOFTWARE" ] && unset LIBGL_ALWAYS_SOFTWARE' \
     '[ -z "$LIBVA_TRACE" ] && unset LIBVA_TRACE' \
+    '[ -z "$MALLOC_ARENA_MAX" ] && unset MALLOC_ARENA_MAX' \
+    '[ -z "$MALLOC_TRIM_THRESHOLD_" ] && unset MALLOC_TRIM_THRESHOLD_' \
+    '[ -z "$MALLOC_MMAP_THRESHOLD_" ] && unset MALLOC_MMAP_THRESHOLD_' \
     'if command -v avahi-daemon >/dev/null 2>&1 && ! avahi-daemon --check 2>/dev/null; then' \
     '  avahi-daemon --daemonize --no-chroot || echo "WARN: avahi-daemon failed to start; Chrome .local mDNS ICE candidates will not resolve" >&2' \
     'fi' \
@@ -1442,6 +1449,9 @@ RUN printf '%s\n' \
     '[ -z "$MESA_LOADER_DRIVER_OVERRIDE" ] && unset MESA_LOADER_DRIVER_OVERRIDE' \
     '[ -z "$LIBGL_ALWAYS_SOFTWARE" ] && unset LIBGL_ALWAYS_SOFTWARE' \
     '[ -z "$LIBVA_TRACE" ] && unset LIBVA_TRACE' \
+    '[ -z "$MALLOC_ARENA_MAX" ] && unset MALLOC_ARENA_MAX' \
+    '[ -z "$MALLOC_TRIM_THRESHOLD_" ] && unset MALLOC_TRIM_THRESHOLD_' \
+    '[ -z "$MALLOC_MMAP_THRESHOLD_" ] && unset MALLOC_MMAP_THRESHOLD_' \
     'if command -v avahi-daemon >/dev/null 2>&1 && ! avahi-daemon --check 2>/dev/null; then' \
     '  avahi-daemon --daemonize --no-chroot || echo "WARN: avahi-daemon failed to start; Chrome .local mDNS ICE candidates will not resolve" >&2' \
     'fi' \

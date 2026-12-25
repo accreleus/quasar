@@ -10,6 +10,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import * as authApi from "../../../../api/auth";
 import type { Device } from "../../../../api/auth";
 import * as libraryApi from "../../../../api/library";
+import { getSettingsDescriptor, type SettingsDescriptorWire } from "../../../../api/me";
 import { getMyStorage } from "../../../../api/storage";
 import type { MyStorageItem } from "../../../../api/types";
 import { ApiError } from "../../../../api/client";
@@ -18,6 +19,7 @@ import { clearSession } from "../../../../auth/storage";
 import { Button } from "../../../../components/Button";
 import { Modal } from "../../../../components/Modal";
 import { PageHeader } from "../../../../components/PageHeader";
+import { ResourceStates } from "../../../../components/ResourceStates";
 import { SelectField, Switch } from "../../../../components/TextField";
 import { useToast } from "../../../../components/Toast";
 import { useResource } from "../../../../lib/resource/react";
@@ -32,9 +34,8 @@ import { AccountStorage } from "../AccountStorage";
 import { SteamDialogsField } from "../SteamDialogsField";
 import { LaunchFullscreenField } from "../LaunchFullscreenField";
 import { PasswordCard } from "../PasswordCard";
-import { InputSection } from "./InputSection";
 import { buildCapChips, deviceLabel } from "../DeviceCard";
-import { RegionSection } from "./RegionSection";
+import { DEFAULT_SETTINGS_DESCRIPTOR, DescribedFields, describedGroups, type DescribedGroup } from "./DescribedSettings";
 import { ONE_PAGE_SECTIONS, sectionForPath, type OneSectionId } from "./sections";
 
 const DAY = 864e5;
@@ -55,11 +56,9 @@ export function OneSettingsPage() {
     document.querySelector(".os-link.active")?.scrollIntoView({ block: "nearest", inline: "center" });
   }, [target, key]);
 
-  const body: Record<OneSectionId, ReactNode> = {
+  const body: Record<Exclude<OneSectionId, "region" | "input">, ReactNode> = {
     profile: <ProfileStrip />,
     streaming: <StreamSection />,
-    region: <RegionSection />,
-    input: <InputSection />,
     overlay: <AccountOverlay />,
     home: <div className="card sec-card"><HomeLayoutEditor scope="/me/home" /></div>,
     appearance: <AccountAppearance />,
@@ -69,13 +68,25 @@ export function OneSettingsPage() {
     sessions: <AccountSessions />,
   };
 
+  // The server's account of the region and input settings; an older server (404)
+  // or failed read feeds the static default descriptor into the same renderer (B5).
+  const descriptor = useResource<SettingsDescriptorWire>({
+    label: "your settings",
+    fetch: ({ token }) => getSettingsDescriptor(token),
+  });
+  const sections = pageSections(
+    body,
+    descriptor.loading,
+    describedGroups(descriptor.data) ?? DEFAULT_SETTINGS_DESCRIPTOR.groups,
+  );
+
   return (
     <>
       <PageHeader title="Account" sub="All your settings on one page. Pick a section, or search for any setting from the top bar." />
 
       <div className="os-bar">
         <nav className="os-links" aria-label="Settings sections">
-          {ONE_PAGE_SECTIONS.map((s) => (
+          {sections.map((s) => s.to && (
             <Link key={s.id} to={s.to} className={s.id === target ? "os-link active" : "os-link"} aria-current={s.id === target ? "location" : undefined}>
               {s.label}
             </Link>
@@ -83,17 +94,54 @@ export function OneSettingsPage() {
         </nav>
       </div>
 
-      {ONE_PAGE_SECTIONS.map((s) => (
+      {sections.map((s) => (
         <section key={s.id} id={`set-${s.id}`} className={`os-sec os-sec-${s.id}`} aria-labelledby={`set-${s.id}-h`}>
           <div className="os-head">
             <h2 id={`set-${s.id}-h`}>{s.label}</h2>
             <p className="sub">{s.sub}</p>
           </div>
-          {body[s.id]}
+          {s.body}
         </section>
       ))}
     </>
   );
+}
+
+interface PageSection {
+  id: string;
+  label: string;
+  sub: string;
+  /** Absent for a group only the server knows: it has no path of its own. */
+  to?: string;
+  body: ReactNode;
+}
+
+/** The page's sections. Region and Input always render through DescribedFields
+ *  (using the static default descriptor on older servers); any extra group follows Input. */
+function pageSections(
+  body: Record<Exclude<OneSectionId, "region" | "input">, ReactNode>,
+  loading: boolean,
+  groups: DescribedGroup[],
+): PageSection[] {
+  return ONE_PAGE_SECTIONS.flatMap((s): PageSection[] => {
+    if (s.id !== "region" && s.id !== "input") return [{ ...s, body: body[s.id] }];
+    if (loading) return [{ ...s, body: <div className="card sec-card"><ResourceStates loading /></div> }];
+    const group = groups.find((g) => g.id === s.id);
+    // Input stays without a group: the keyboard control is never described.
+    const own: PageSection[] = group || s.id === "input"
+      ? [{
+          ...s,
+          label: group?.title ?? s.label,
+          sub: group?.description ?? s.sub,
+          body: <DescribedFields fields={group?.fields ?? []} keyboard={s.id === "input"} />,
+        }]
+      : [];
+    const others = s.id === "input" ? groups.filter((g) => g.id !== "region" && g.id !== "input") : [];
+    return [
+      ...own,
+      ...others.map((g) => ({ id: `group-${g.id}`, label: g.title, sub: g.description ?? "", body: <DescribedFields fields={g.fields} /> })),
+    ];
+  });
 }
 
 /** Who you are, with the two counts the baseline Profile led with. */

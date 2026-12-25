@@ -1,9 +1,11 @@
 import { useState } from "react";
 import * as adminApi from "../../../../api/admin";
 import { ApiError } from "../../../../api/client";
+import type { GPUAvailability } from "../../../../api/types";
 import { Button } from "../../../../components/Button";
 import { Modal } from "../../../../components/Modal";
 import { ResourceStates } from "../../../../components/ResourceStates";
+import { primaryGpuLabel } from "../../../../lib/gpu";
 import { useAdminAction } from "../../../../lib/resource/action";
 import { useResource } from "../../../../lib/resource/react";
 import { KnobPanel } from "./KnobPanel";
@@ -69,7 +71,7 @@ function reviewDetails(reviewed: Reviewed) {
 }
 
 /** Operator approval and observation for the saved restart group. */
-export function IdleApplyPolicy({ hostId }: { hostId: string | undefined }) {
+export function IdleApplyPolicy({ hostId, gpus = [] }: { hostId: string | undefined; gpus?: GPUAvailability[] }) {
   const resource = useResource<IdleData>({
     label: "idle apply status",
     pollMs: 5000,
@@ -98,6 +100,7 @@ export function IdleApplyPolicy({ hostId }: { hostId: string | undefined }) {
   const displayed = reviewed ?? current;
   const attempt = resource.data?.attempt;
   const waiting = attempt?.phase === "waiting" || attempt?.phase === "offered" || attempt?.phase === "cancel_pending";
+  const warnings = !waiting ? (preview?.warnings ?? []) : [];
 
   const approve = useAdminAction<[Reviewed], adminApi.IdleApplyAttempt>(
     (selection) => resource.mutate(
@@ -183,6 +186,18 @@ export function IdleApplyPolicy({ hostId }: { hostId: string | undefined }) {
           {!preview && group.remedy && !waiting && <p className="hint">{group.remedy}</p>}
           {stale && <p className="form-error" role="alert">The reviewed configuration changed. Review the current values before approving.</p>}
           {actionError && <p className="form-error" role="alert">{actionError}</p>}
+          {warnings.map((warning, i) => {
+            const isVulkanExcluded = warning.code === "vulkan_encode_excluded" && typeof warning.gpu_index === "number";
+            const gpu = isVulkanExcluded ? gpus.find((g) => g.gpu_index === warning.gpu_index) : undefined;
+            const gpuName = gpu ? primaryGpuLabel(gpu.vendor, gpu.model) : "";
+            return <div key={`${warning.code}:${warning.gpu_index ?? i}`} className="note warn mt3" role="status">
+              {isVulkanExcluded && <>
+                <b>{gpuName ? `GPU ${warning.gpu_index} (${gpuName})` : `GPU ${warning.gpu_index}`}</b>
+                {" — "}
+              </>}
+              {warning.message}
+            </div>;
+          })}
           <p className="hint">The agent starts only after current idle and preparation checks pass. Approval never ends a running session.</p>
         </div>
         <div className="acts">

@@ -17,7 +17,8 @@ import "../../styles/session.css";
 import "../../styles/hud.css";
 import { getSession, listApps, mintSignalingToken, mintTransportToken, stopSession } from "../../api/library";
 import { ApiError } from "../../api/client";
-import type { ICEServer, WebTransportCoords } from "../../api/types";
+import { PartialLoadError } from "../../api/paginate";
+import type { AppsResponse, ICEServer, WebTransportCoords } from "../../api/types";
 import { useAuth } from "../../auth/context";
 import {
   keyboardLockSupported,
@@ -41,6 +42,7 @@ import { useToast } from "../../components/Toast";
 import { playoutOverride } from "../../webrtc/playout";
 import { newPostedCounters, type TelemetrySnapshot } from "../../webrtc/telemetry";
 import { Button } from "../../components/Button";
+import { IconClose } from "../../components/icons";
 import { Hud, type HudHandle } from "./hud/Hud";
 import {
   NON_STANDARD_PAD_ADVICE,
@@ -58,12 +60,21 @@ import {
   SessionBannerHost,
 } from "./sessionAlerts";
 import { LOCK_TO_STREAM_MS, SessionLoader } from "./SessionLoader";
-import { accessRevokedFailure, isBannerVerdict, showsAfterReveal, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import { accessRevokedFailure, isBannerVerdict, isRevealReady, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import {
+  isRecoveryActive,
+  isSessionOver,
+  loaderExitStops,
+  loaderSessionState,
+  resumeDecision,
+  showRecoveryBanner,
+} from "./sessionLifecycle";
 import { useOverlaySummon } from "./useOverlaySummon";
 import { useMouseSettings } from "./useMouseSettings";
 import { OnScreenControls } from "./OnScreenControls";
 import type { VirtualPadState } from "../../input/virtualPad";
 import { useSessionStatus } from "./useSessionStatus";
+import type { SessionObserver } from "./sessionObserver";
 import { useDisplayPatch, type ServerDisplay } from "./useDisplayPatch";
 import { enterLaunchFullscreen, leaveLaunchFullscreen } from "../../input/launchFullscreen";
 import { sendEscComboEnabled } from "../../input/summonCombo";
@@ -83,6 +94,51 @@ import { percentileFraction, recommendation } from "./sessionSummary";
 const SWITCHING_STATUS = "Switching to WebRTC…";
 
 /**
+ * Amendment 106 (transport-webtransport.md §Hello): a WebTransport fallback to
+ * WebRTC waits while the session is `assigned` or `starting` (e.g. a fresh build
+ * after a declined adoption), proceeds once `running`, and abandons on `stopping`
+ * or a terminal state.
+ */
+function fallbackAttachDecision(state: string): "proceed" | "abandon" | "wait" {
+  if (state === "running") return "proceed";
+  if (state === "stopping" || state === "stopped" || state === "failed") return "abandon";
+  return "wait";
+}
+
+function waitForFallbackAttachState(
+  observer: SessionObserver,
+  signal: AbortSignal,
+): Promise<"proceed" | "abandon"> {
+  const initial = observer.latest();
+  if (initial) {
+    const decision = fallbackAttachDecision(initial.state);
+    if (decision !== "wait") return Promise.resolve(decision);
+  }
+  if (signal.aborted) return Promise.resolve("abandon");
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (verdict: "proceed" | "abandon") => {
+      if (settled) return;
+      settled = true;
+      unsubscribe();
+      signal.removeEventListener("abort", onAbort);
+      resolve(verdict);
+    };
+    const onAbort = () => finish("abandon");
+    const unsubscribe = observer.subscribe((session) => {
+      const decision = fallbackAttachDecision(session.state);
+      if (decision !== "wait") finish(decision);
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    const latest = observer.latest();
+    if (latest) {
+      const decision = fallbackAttachDecision(latest.state);
+      if (decision !== "wait") finish(decision);
+    }
+  });
+}
+
+/**
  * Stream size out of the tier string ("1920×1080@60" → {w:1920,h:1080}).
  * Null on a session opened without a tier (resume, deep link) — display
  * controls hide rather than guess a ceiling `PATCH .../display` would reject.
@@ -96,19 +152,8 @@ export function parseTierSize(tier: string | undefined): { w: number; h: number 
   return w > 0 && h > 0 ? { w, h } : null;
 }
 
-/** #748: recovery phases that paint the banner, and how long it is held. */
-const RECOVERY_PHASES = ["degraded", "reconnecting", "failed", "signaling-lost"];
+/** #748: how long the recovery banner is held. */
 const RECOVERY_BANNER_GRACE_MS = 500;
-
-/**
- * #524: session states no fresh signaling envelope can rescue; these bounce to
- * the library instead of minting. `stopping` included: mint would likely 409.
- * Pre-`running` states are absent — the loader already renders launch progress.
- * `failed` is absent too: the poller's `launchFailureFromSession` verdict
- * already renders a specific failure screen for it; bouncing here would race
- * that with a worse, generic answer.
- */
-const RESUME_DEAD_STATES: ReadonlySet<string> = new Set(["stopping", "stopped"]);
 
 /**
  * #1490: a resume's transport token may be refused with the contract's retryable
@@ -187,6 +232,11 @@ function SessionPageBody() {
   const [remembered] = useState(() => rememberedFallback(sessionId));
   const [fallbackReason, setFallbackReason] = useState<string | null>(remembered);
   const [fallbackCause, setFallbackCause] = useState(() => rememberedFallbackCause(sessionId));
+  // Latest-value refs for the one-shot resume effect: neither must trigger a re-run.
+  const rememberedRef = useRef(remembered);
+  rememberedRef.current = remembered;
+  const fallbackCauseRef = useRef(fallbackCause);
+  fallbackCauseRef.current = fallbackCause;
   // The status line from the moment WebTransport gives up until WebRTC's signaling is open.
   const [switching, setSwitching] = useState(false);
   // The launch's WebTransport coordinates arrive in router state; a resume (#1415)
@@ -229,6 +279,9 @@ function SessionPageBody() {
   // out); `inputCaptured` is what the chrome reflects (strip/drawer labels).
   // They diverge on a device with no Pointer Lock API.
   const [stopping, setStopping] = useState(false);
+  // #1824: in-memory per-session dismiss for the warning health banner.
+  // SessionPageBody is keyed on `id`, so a new session resets it automatically.
+  const [healthWarningDismissed, setHealthWarningDismissed] = useState(false);
   // AS10-14: scaling mode (persisted) and display refresh estimate (from telemetry).
   const [scalingMode, setScalingMode] = useState<ScalingMode>(
     () => loadDisplayPreferences().scalingMode,
@@ -352,17 +405,17 @@ function SessionPageBody() {
         const { session } = await getSession(authToken, sessionId);
         if (cancelled()) return;
         if (bounceIfRevoked(session)) return;
-        if (RESUME_DEAD_STATES.has(session.state)) {
+        const decision = resumeDecision(session.state);
+        if (decision === "ended") {
           bounce("That session has already ended. Launch it again from your library.");
           return;
         }
-        // A `failed` session is left to the poller's launch-failure verdict
-        // (see RESUME_DEAD_STATES) — no mint, no bounce, no toast.
-        if (session.state === "failed") return;
+        // No mint, no bounce, no toast: the poller's verdict renders it.
+        if (decision === "leave") return;
         // #1415: a session whose plan is WebTransport resumes on it. Minting only
         // WebRTC's token here silently moved every reloaded WebTransport session
         // (PyroWave included) onto WebRTC with nothing said about it.
-        if (!remembered && session.transport === "webtransport") {
+        if (!rememberedRef.current && session.transport === "webtransport") {
           /**
            * The resume's transport token. The contract's `503 agent_not_connected` is retryable
            * (control-api.md §transport-token: the host agent is reconnecting, or did not ack
@@ -429,12 +482,29 @@ function SessionPageBody() {
             const again = await getSession(authToken, sessionId);
             if (cancelled()) return;
             if (bounceIfRevoked(again.session)) return;
-            if (RESUME_DEAD_STATES.has(again.session.state)) {
+            if (resumeDecision(again.session.state) === "ended") {
               bounce("That session has already ended. Launch it again from your library.");
               return;
             }
           }
-          await fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused));
+          fallBackToWebRtc("stream_lost", describeFallback(refused.code, refused), session.app_id);
+          return;
+        }
+        const rememberedReason = rememberedRef.current;
+        if (rememberedReason) {
+          // Reload of a session that already fell back to WebRTC: keep it on the same
+          // state gate (amendment 106) so a reload while `assigned`/`starting` waits
+          // for `running` instead of minting at once.
+          setCurrentApp((prev) => (prev.id ? prev : { id: session.app_id, name: prev.name }));
+          if (fallbackAttachDecision(session.state) === "wait") {
+            setSwitching(true);
+          }
+          setPendingFallback({
+            reason: rememberedReason,
+            cause: fallbackCauseRef.current ?? "",
+            alreadyRemembered: true,
+            appId: session.app_id,
+          });
           return;
         }
         let res: Awaited<ReturnType<typeof mintSignalingToken>>;
@@ -495,6 +565,7 @@ function SessionPageBody() {
   // signaling-relay disconnect polls once to explain itself, a failed
   // reconnect posts its own terminal verdict.
   const {
+    observer: sessionObserver,
     hostLost,
     health,
     startedAt,
@@ -509,6 +580,7 @@ function SessionPageBody() {
     polledRenderSize,
     polledUiScale,
     launchDetail,
+    serverLaunch,
     shaderPercent,
     launchFailure,
     noteFailure,
@@ -517,6 +589,8 @@ function SessionPageBody() {
     sessionRunning,
     pollEndReason,
   } = useSessionStatus(authToken, sessionId, stopping, revealStartedRef);
+  const statusCallbacksRef = useRef({ noteFailure, pollEndReason });
+  statusCallbacksRef.current = { noteFailure, pollEndReason };
 
   // The server's app_id is the truth for the current app: router state survives a
   // reload and a swap's own poll can end unseen.
@@ -535,8 +609,16 @@ function SessionPageBody() {
           // A swap commit the page saw while the lookup ran wins.
           setCurrentApp((prev) => (prev.id === from ? { id: polledAppId, name } : prev));
         },
-        () => {
-          if (live) retry = setTimeout(() => void seat(), 5_000);
+        (err: unknown) => {
+          if (!live) return;
+          if (err instanceof PartialLoadError) {
+            const match = (err.data as AppsResponse).items.find((a) => a.id === polledAppId);
+            if (match) {
+              setCurrentApp((prev) => (prev.id === from ? { id: polledAppId, name: match.name } : prev));
+              return;
+            }
+          }
+          retry = setTimeout(() => void seat(), 5_000);
         },
       );
     void seat();
@@ -574,35 +656,124 @@ function SessionPageBody() {
     runtimeRef.current?.setMouse(mouse);
   }, [mouse]);
 
+  type PendingFallbackAttach = {
+    reason: string;
+    cause: string;
+    /** True when resuming a fallback already recorded in sessionStorage (reload):
+     *  do not emit a second transport.fallback trace or overwrite the stored marker. */
+    alreadyRemembered: boolean;
+    /** Optional app_id discovered during resume before installing signalCoords. */
+    appId?: string;
+  };
+  const [pendingFallback, setPendingFallback] = useState<PendingFallbackAttach | null>(null);
+
   // The runtime has already closed WebTransport (control-api.md §Transport fallback, "Close first").
-  // The launch's signaling token may have expired, so a fresh one is minted.
-  const fallBackToWebRtc = async (reason: string, cause: string) => {
+  // Every WebTransport fallback attach — live onFallback, early mount fallback before the
+  // observer reaches the component, resume 409/503 fallback, and reload of a remembered
+  // fallback — passes through this single state gate (amendment 106, transport-webtransport.md
+  // §Hello): wait while `assigned`/`starting`, persist + mint at `running`, abandon at
+  // `stopping` or a terminal state, and recheck state before installing in-flight coordinates.
+  const fallBackToWebRtc = (reason: string, cause: string, appId?: string) => {
     setSwitching(true);
     // Capture went with the WebTransport connection: ask for it again once WebRTC is up.
     // `||`: a first reveal still owed keeps its "Click to play".
     if (!autoArmedRef.current) resumeFullscreenRef.current = document.fullscreenElement !== null;
     autoArmedRef.current ||= "resume";
-    rememberFallback(sessionId ?? "", reason, cause);
-    new TraceEventEmitter(sessionId ?? "", authToken ?? "").emitTransportFallback(reason);
     // Before the mint: a mint that hangs or fails must not hide why WebTransport gave up.
     setFallbackCause(cause);
-    try {
-      const { signaling } = await mintSignalingToken(authToken ?? "", sessionId ?? "");
-      if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
-      setFallbackReason(reason);
-      setSignalCoords({ url: signaling.url, token: signaling.token, replacement: true, iceServers: signaling.ice_servers ?? [] });
-    } catch (err) {
-      setSwitching(false);
-      noteFailure(unreachableFailure(err instanceof ApiError ? err.message : undefined));
-      void pollEndReason();
-    }
+    setPendingFallback({ reason, cause, alreadyRemembered: false, appId });
   };
+
+  useEffect(() => {
+    if (stopping || !pendingFallback || !sessionObserver || !authToken || !sessionId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let abandonedByState = false;
+    const noteState = (state: string) => {
+      if (fallbackAttachDecision(state) === "abandon") {
+        abandonedByState = true;
+      }
+    };
+    const initial = sessionObserver.latest();
+    if (initial) noteState(initial.state);
+    sessionObserver.setFast("wt-fallback", true);
+    const unsubGuard = sessionObserver.subscribe((s) => noteState(s.state));
+
+    const isAbandoned = () => {
+      if (abandonedByState) return true;
+      const latest = sessionObserver.latest();
+      return latest != null && fallbackAttachDecision(latest.state) === "abandon";
+    };
+
+    void (async () => {
+      const verdict = await waitForFallbackAttachState(sessionObserver, signal);
+      if (signal.aborted) return;
+      if (verdict === "abandon" || isAbandoned()) {
+        setPendingFallback(null);
+        setSwitching(false);
+        void statusCallbacksRef.current.pollEndReason();
+        return;
+      }
+      if (!pendingFallback.alreadyRemembered) {
+        rememberFallback(sessionId, pendingFallback.reason, pendingFallback.cause);
+        new TraceEventEmitter(sessionId, authToken).emitTransportFallback(pendingFallback.reason);
+      }
+      try {
+        const { signaling } = await mintSignalingToken(authToken, sessionId);
+        if (signal.aborted) return;
+        // Recheck state before installing coordinates from an in-flight mint.
+        if (isAbandoned()) {
+          setPendingFallback(null);
+          setSwitching(false);
+          void statusCallbacksRef.current.pollEndReason();
+          return;
+        }
+        if (!signaling?.url || !signaling?.token) throw new Error("no signaling coordinates");
+        setPendingFallback(null);
+        if (pendingFallback.appId) {
+          setCurrentApp((prev) => (prev.id ? prev : { id: pendingFallback.appId, name: prev.name }));
+        }
+        setFallbackReason(pendingFallback.reason);
+        setSignalCoords({
+          url: signaling.url,
+          token: signaling.token,
+          replacement: true,
+          iceServers: signaling.ice_servers ?? [],
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        setPendingFallback(null);
+        setSwitching(false);
+        if (isAbandoned()) {
+          void statusCallbacksRef.current.pollEndReason();
+          return;
+        }
+        statusCallbacksRef.current.noteFailure(
+          unreachableFailure(err instanceof ApiError ? err.message : undefined),
+        );
+        void statusCallbacksRef.current.pollEndReason();
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      unsubGuard();
+      sessionObserver.setFast("wt-fallback", false);
+    };
+  }, [pendingFallback, sessionObserver, authToken, sessionId, stopping]);
+
+  // Latest non-triggering setup values for the runtime effect: changes to
+  // authToken, router state, or toast callbacks must not tear down a live transport.
+  const runtimeSetupRef = useRef({ addToast, authToken, sessionId, state });
+  runtimeSetupRef.current = { addToast, authToken, sessionId, state };
 
   useEffect(() => {
     // A WebTransport view needs no signaling coordinates: a resume (#1415) seats
     // only the transport token, and the <video> stays empty until a fallback mints one.
     if (!webtransport && (!signalCoords.url || !signalCoords.token)) return;
     if (!videoRef.current) return;
+
+    const { authToken: token, sessionId: sid, state: launchState } = runtimeSetupRef.current;
 
     const inputCallbacks: Pick<
       SessionRuntimeCallbacks,
@@ -618,7 +789,7 @@ function SessionPageBody() {
       onKeyboardLockRefused: (error) => {
         reportBestEffortFailure("silent-debug", "session: keyboard.lock", error);
         setKbLockRefused(true);
-        addToast({
+        runtimeSetupRef.current.addToast({
           variant: "danger",
           title: "Esc will leave the game",
           body:
@@ -635,7 +806,7 @@ function SessionPageBody() {
       // button order is going out as if it were the standard layout. Say so
       // once per pad; the Controller & input pane repeats it under the pad.
       onNonStandardGamepad: (pad) => {
-        addToast({
+        runtimeSetupRef.current.addToast({
           variant: "info",
           title: "Controller not recognised by your browser",
           body: `${shortGamepadLabel(pad.id)}: ${NON_STANDARD_PAD_ADVICE}`,
@@ -644,55 +815,59 @@ function SessionPageBody() {
       },
       // #1058: PyroWave stepped down for the rest of the session; say why once.
       onCodecSwitched: (_codec, reason) => {
-        addToast({ variant: "info", title: CODEC_SWITCH_COPY[reason] ?? CODEC_SWITCH_FALLBACK });
+        runtimeSetupRef.current.addToast({
+          variant: "info",
+          title: CODEC_SWITCH_COPY[reason] ?? CODEC_SWITCH_FALLBACK,
+        });
       },
     };
 
     // A replacement re-seat is WebRTC's recovery; it never comes back here as WebTransport.
     const rt = webtransport && canvasRef.current && !signalCoords.replacement
       ? createWebTransportRuntime({
-          sessionId: sessionId ?? "",
-          authToken: authToken ?? "",
+          sessionId: sid ?? "",
+          authToken: token ?? "",
           coords: webtransport,
           canvas: canvasRef.current,
-          pyrowave: state?.pyrowave === true || resumedPyrowave,
-          tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+          pyrowave: launchState?.pyrowave === true || resumedPyrowave,
+          tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           counters: postedCountersRef.current,
           callbacks: {
             ...inputCallbacks,
-            onDisconnectSuspected: () => void pollEndReason(),
-            onSessionTakenOver: () => noteFailure(takenOverFailure()),
+            onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
+            onSessionTakenOver: () => statusCallbacksRef.current.noteFailure(takenOverFailure()),
             // A poll verdict about the session's end outranks this one (settleFailure).
-            onTransportFailed: (detail) => noteFailure(unreachableFailure(detail)),
+            onTransportFailed: (detail) =>
+              statusCallbacksRef.current.noteFailure(unreachableFailure(detail)),
             onFallback: (reason, cause) => void fallBackToWebRtc(reason, cause),
           },
         })
       : createSessionRuntime({
-      sessionId: sessionId ?? "",
-      authToken: authToken ?? "",
+      sessionId: sid ?? "",
+      authToken: token ?? "",
       signaling: signalCoords,
       videoEl: videoRef.current,
-      playout0Ms: state?.playout0Ms,
+      playout0Ms: launchState?.playout0Ms,
       // `?playout=` pins the buffer and keeps the adaptive controller off.
-      playoutOverrideMs: state?.playoutOverride ?? playoutOverride(),
+      playoutOverrideMs: launchState?.playoutOverride ?? playoutOverride(),
       // Parsed from tier "W×H@fps"; undefined falls back to an absolute decode ceiling.
-      tierFps: state?.tier ? parseInt(state.tier.split("@")[1] ?? "", 10) || undefined : undefined,
+      tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
       counters: postedCountersRef.current,
       callbacks: {
         ...inputCallbacks,
-        onDisconnectSuspected: () => void pollEndReason(),
+        onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
         onReplacementSignaling: ({ url, token, iceServers }) =>
           setSignalCoords({ url, token, replacement: true, iceServers }),
         // A refused mint (409) is how a session the control plane stopped
         // looks from here, so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          noteFailure(unreachableFailure(detail));
-          void pollEndReason();
+          statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
+          void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the
         // session and the app are still running, in the tab that took it. The
         // page states it and stops; it must not re-mint (sessionRuntime L6).
-        onSessionTakenOver: () => noteFailure(takenOverFailure()),
+        onSessionTakenOver: () => statusCallbacksRef.current.noteFailure(takenOverFailure()),
       },
     });
     runtimeRef.current = rt;
@@ -728,15 +903,14 @@ function SessionPageBody() {
     };
   }, [signalCoords]);
 
-  // This page can no longer continue the session. `unreachable` and a failed
-  // recovery also fire when only signalling gave up and media still flows, so
-  // they count once the input channel is gone too; the rest are server or
-  // close-code verdicts (a takeover leaves the single-peer agent serving the
-  // other tab).
-  const sessionOver =
-    hostLost ||
-    (launchFailure != null && (launchFailure.kind !== "unreachable" || !channelOpen)) ||
-    (recovery?.phase === "failed" && !channelOpen);
+  // This page can no longer continue the session. A takeover counts too: the
+  // single-peer agent is serving the other tab.
+  const sessionOver = isSessionOver({
+    hostLost,
+    failureKind: launchFailure?.kind ?? null,
+    recoveryPhase: recovery?.phase ?? null,
+    channelOpen,
+  });
 
   // #726: the player quit the game; the session ended normally, so go back to the library.
   const gameExited = launchFailure?.kind === "game_exited";
@@ -744,11 +918,8 @@ function SessionPageBody() {
     if (gameExited) navigate("/app", { replace: true });
   }, [gameExited, navigate]);
 
-  // #748: a stall can fire a beat before the end-reason read lands. Hold the recovery banner
-  // for a short grace so a session already ending (or ended by this page) never paints it.
-  // `failed` with the input channel gone skips the grace (#812): the page has no Exit then, and the
-  // banner's "Back to library" is the only way out. With the channel open the runtime may still re-seat.
-  const recoveryActive = recovery != null && RECOVERY_PHASES.includes(recovery.phase);
+  // #748: a stall can fire a beat before the end-reason read lands (showRecoveryBanner).
+  const recoveryActive = isRecoveryActive(recovery?.phase ?? null);
   const [recoveryGraceDone, setRecoveryGraceDone] = useState(false);
   useEffect(() => {
     setRecoveryGraceDone(false);
@@ -756,8 +927,13 @@ function SessionPageBody() {
     const t = setTimeout(() => setRecoveryGraceDone(true), RECOVERY_BANNER_GRACE_MS);
     return () => clearTimeout(t);
   }, [recoveryActive]);
-  const recoveryShown =
-    recoveryActive && (recoveryGraceDone || (recovery?.phase === "failed" && !channelOpen)) && !gameExited && !stopping;
+  const recoveryShown = showRecoveryBanner({
+    recoveryPhase: recovery?.phase ?? null,
+    graceDone: recoveryGraceDone,
+    channelOpen,
+    gameExited,
+    stopping,
+  });
 
   // Release what leaving the page releases, without destroying the transport:
   // a destroy would say `bye` to a session another tab now owns.
@@ -1101,13 +1277,9 @@ function SessionPageBody() {
   // handoff is 1180ms of lock (quasar collapse + aperture) then a 220ms fade.
   // Unmounting earlier cuts the white iris off mid-wipe.
   const LOADER_UNMOUNT_MS = 1_400;
-  // #484 §3.2: the reveal gate is channelOpen AND appPresented, not
-  // channelOpen alone — the compositor's transport comes up 30-50s before a
-  // cold app draws anything, and revealing on transport alone is the defect.
   // A held verdict the page could not show after the reveal keeps the loader (and
   // its card) up instead; see showsAfterReveal.
-  const revealReady =
-    channelOpen && appPresented && (!launchFailure || showsAfterReveal(launchFailure));
+  const revealReady = isRevealReady(channelOpen, appPresented, launchFailure);
   // Layout, not passive: set synchronously at commit, before any network callback can run.
   useLayoutEffect(() => {
     if (revealReady) revealStartedRef.current = true;
@@ -1278,6 +1450,11 @@ function SessionPageBody() {
   const bannerVerdict = launchFailure && isBannerVerdict(launchFailure) ? launchFailure : null;
   const verdictBanner = loaderInert ? bannerVerdict : null;
 
+  // #1824: warning health banners can be dismissed for the session; critical
+  // banners always show regardless of whether an earlier warning was dismissed.
+  const visibleHealth =
+    health && (health.kind === "critical" || !healthWarningDismissed) ? health : null;
+
   // Whether any of the banner blocks below is on screen. The HUD takes
   // no banner-state input, so it is carried as a class on the shared ancestor
   // instead — `.session-root.banner-on` pushes a top-docked HUD down (hud.css).
@@ -1286,7 +1463,7 @@ function SessionPageBody() {
   const bannerOn =
     verdictBanner != null ||
     (!bannerVerdict &&
-      (health != null ||
+      (visibleHealth != null ||
         clientUnsupported ||
         recoveryShown));
 
@@ -1338,28 +1515,40 @@ function SessionPageBody() {
           top-docked HUD. */}
       {bannerOn && (
         <SessionBannerHost>
-          {/* AS10-06: stream health. Warning (degrading) is non-blocking info;
-              critical (unsustainable) offers Stop / Retry — the user always
-              chooses, the client never auto-acts. */}
-          {health && !bannerVerdict && (
+          {/* AS10-06: stream health. Warning (degrading) is non-blocking info
+              that can be dismissed for the session (#1824); critical
+              (unsustainable) offers Stop / Retry — the user always chooses,
+              the client never auto-acts. */}
+          {visibleHealth && !bannerVerdict && (
             <SessionBanner
-              variant={health.kind === "critical" ? "critical" : "warning"}
-              title={health.title}
-              message={health.message}
+              variant={visibleHealth.kind === "critical" ? "critical" : "warning"}
+              title={visibleHealth.title}
+              message={visibleHealth.message}
               actions={
-                health.actionable && (
-                  <>
-                    <Button variant="ghost" onClick={() => navigate("/app")}>
-                      Retry
-                    </Button>
-                    <Button
-                      variant="primary"
-                      disabled={stopping}
-                      onClick={() => void handleStop()}
-                    >
-                      {stopping ? "Stopping…" : "Stop"}
-                    </Button>
-                  </>
+                visibleHealth.kind === "critical" ? (
+                  visibleHealth.actionable && (
+                    <>
+                      <Button variant="ghost" onClick={() => navigate("/app")}>
+                        Retry
+                      </Button>
+                      <Button
+                        variant="primary"
+                        disabled={stopping}
+                        onClick={() => void handleStop()}
+                      >
+                        {stopping ? "Stopping…" : "Stop"}
+                      </Button>
+                    </>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-icon btn-ghost banner-dismiss"
+                    onClick={() => setHealthWarningDismissed(true)}
+                    aria-label="Dismiss warning"
+                  >
+                    <IconClose />
+                  </button>
                 )
               }
             />
@@ -1451,10 +1640,12 @@ function SessionPageBody() {
           pcConnected={pcConnected}
           firstFrame={firstFrame}
           inputOpen={channelOpen}
-          sessionState={sessionRunning ? "running" : hostAssigned ? "assigned" : "pending"}
-          // The poll's "app booting" is the control plane's app_launch_state
-          // "starting" (#484 §3.2): the app is up, it has not presented.
-          appLaunchState={launchDetail === "app booting" ? "starting" : undefined}
+          sessionState={loaderSessionState(hostAssigned, sessionRunning)}
+          // Booting (#484 §3.2): the app is up and may not be shown yet.
+          appLaunchState={
+            serverLaunch?.phase === "app" || launchDetail === "app booting" ? "starting" : undefined
+          }
+          serverLaunch={serverLaunch}
           shaderPercent={shaderPercent}
           // #482: without these the loader falls back to "finding a host" for
           // anything the status string doesn't recognise.
@@ -1464,14 +1655,11 @@ function SessionPageBody() {
           transport={webtransport ? "webtransport" : "webrtc"}
           takeoverRefused={takeoverRefused}
           // handleStop tears the session down server-side so "Back to
-          // library" from a dead launch never orphans a session. Not for a
-          // takeover: the other tab owns the session, and stopping it ends its stream.
-          // Nor a revoke: the control plane already stopped it. Nor a refused
-          // takeover: the session keeps running (amendment 42).
+          // library" from a dead launch never orphans a session (loaderExitStops).
           onExit={() =>
-            takeoverRefused || (launchFailure && isBannerVerdict(launchFailure))
-              ? navigate("/app")
-              : void handleStop()
+            loaderExitStops(takeoverRefused != null, launchFailure != null && isBannerVerdict(launchFailure))
+              ? void handleStop()
+              : navigate("/app")
           }
         />
       )}
@@ -1486,6 +1674,7 @@ function SessionPageBody() {
         sessionOver={sessionOver}
         sessionId={sessionId}
         authToken={authToken}
+        observer={sessionObserver}
         currentApp={currentApp}
         onCommitted={(appId, appName) => setCurrentApp({ id: appId, name: appName })}
         onToast={pushToast}
@@ -1576,7 +1765,7 @@ function SessionPageBody() {
       </SessionSwapController>
 
       {/* #647: auto-capture was refused or never possible. Under the HUD (z 20),
-          so Exit and the menu stay reachable. */}
+          so End session and the menu stay reachable. */}
       {clickToPlay && !sessionOver && (
         <div className="session-play" onClick={handleClickToPlay}>
           <Button variant="primary" size="lg">

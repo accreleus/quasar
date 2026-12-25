@@ -5,13 +5,14 @@
 // synthetic). It honours `from`/`to` as resolveWindow does, answers empty once telemetry has
 // been deleted, and records every URL it was asked for.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { validateBundle } from "./bundle.mjs";
+import { OLD_SHAPED_RUNNER, validateBundle } from "./bundle.mjs";
 import { EXIT, collect, main, redact } from "./collect.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -391,6 +392,62 @@ test("S1 metrics.jsonl is built from the raw samples: every key, strings too, or
   assert.deepEqual(half.metric_keys_not_in_manifest, ["agent.not_a_manifest_key"]);
   assert.deepEqual(half.sources_not_in_bundle, ["native"]);
   assert.deepEqual(validateBundle(dir), []);
+});
+
+test("#1286 a scenario with marks.jsonl gets the host's rows on the browser clock its marks and series use; others keep host time", async () => {
+  const dir = clientBundle();
+  fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
+  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000 })); // host = browser + 7 s
+  await run(dir);
+  const metrics = rows(dir, `${SC}/metrics.jsonl`);
+  assert.ok(metrics.some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000 - 7000 && r.metrics.encode_ms === 2.4), "the agent's row moves onto the browser clock");
+  assert.ok(!metrics.some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000), "and is not left at host time");
+  assert.ok(!metrics.some((r) => r.source === "browser" && r.metrics.decode_ms === 3.1), "a raw poll with no previous poll is in no judged phase and is not added back");
+  assert.deepEqual(validateBundle(dir), []);
+
+  const plain = clientBundle(); // no marks: unchanged, whatever the offset
+  edit(plain, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000 }));
+  await run(plain);
+  assert.ok(rows(plain, `${SC}/metrics.jsonl`).some((r) => r.source === "agent" && r.ts_unix_ms === 1786940101000));
+});
+
+test("#1286 a marked scenario's collected and posted series stop at its measured hold end, after clock alignment", async (t) => {
+  const holdEnd = 1786940094500; // windows.post.to_ms, browser clock; host = browser + 7 s
+  const dir = clientBundle();
+  fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
+  const windows = { pre: { from_ms: 1786940000000, to_ms: 1786940020000 }, impaired: { from_ms: 1786940020000, to_ms: 1786940040000 }, post: { from_ms: 1786940040000, to_ms: holdEnd } };
+  edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000, windows }));
+  const late = [
+    { source: "browser", ts_unix_ms: holdEnd - 1000, metrics: { decode_ms: 1.1 } }, // a poll across apply and clear: not added back
+    { source: "browser", ts_unix_ms: holdEnd, metrics: { decode_ms: 9.9 } }, // a poll ending exactly at the boundary: kept, at its posted stamp
+    { source: "agent", ts_unix_ms: holdEnd + 7000, metrics: { encode_ms: 6.6 } }, // aligned onto the boundary: kept
+    { source: "browser", ts_unix_ms: holdEnd + 700, metrics: { decode_ms: 8.8, freeze_count: 9 } }, // after it: dropped
+    { source: "agent", ts_unix_ms: holdEnd + 7000 + 700, metrics: { encode_ms: 7.7 } }, // aligned after it: dropped
+  ];
+  await run(dir, world({ samples: [...world().samples, ...late] }));
+  const metrics = rows(dir, `${SC}/metrics.jsonl`);
+  const has = (src, key, v) => metrics.some((r) => r.source === src && r.metrics[key] === v);
+  assert.ok(has("browser", "decode_ms", 9.9) && has("agent", "encode_ms", 6.6), "the boundary samples are kept");
+  assert.ok(metrics.some((r) => r.source === "browser" && r.ts_unix_ms === holdEnd - 1 && r.metrics.decode_ms === 9.9), "the boundary poll at end - 1 ms, as the scenario posts it");
+  assert.ok(!has("browser", "decode_ms", 1.1), "a poll across the edges is not restored");
+  assert.ok(metrics.some((r) => r.source === "agent" && r.ts_unix_ms === holdEnd), "the agent's sample sits at the boundary on the browser clock");
+  assert.ok(!has("browser", "decode_ms", 8.8) && !has("agent", "encode_ms", 7.7), "nothing after the hold end is added back");
+
+  if (spawnSync("python3", ["--version"]).error) return t.skip("python3 is not installed; cannot build bench_submit.py's payload");
+  const py = `
+import importlib.util, json, sys, types
+spec = importlib.util.spec_from_file_location("bench_submit", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+args = types.SimpleNamespace(suite="e2e", scenario="stream-shaped/shape=c2", host="gpu-test", repo="accreleus/quasar", commit="9e3c207f",
+    tags={}, ext_id_salt="", conditions=None, verdict="PASS", settle_secs=0.0, warmup_secs=20.0, extra_artifacts=[])
+p = mod.build_payload(sys.argv[2], sys.argv[3], args)
+print(json.dumps([[s["source"], s["ts_unix_ms"], s["metrics"]] for s in p["samples"]]))
+`;
+  const out = spawnSync("python3", ["-c", py, path.join(DX, "bench_submit.py"), path.join(dir, SC), ROOT], { encoding: "utf8" });
+  assert.equal(out.status, 0, out.stderr);
+  const posted = JSON.parse(out.stdout);
+  const sent = (src, key, v) => posted.some(([s, , m]) => s === src && m[key] === v);
+  assert.ok(sent("browser", "decode_ms", 9.9) && sent("agent", "encode_ms", 6.6), "the posted series keeps the boundary samples");
+  assert.ok(!sent("browser", "decode_ms", 8.8) && !sent("agent", "encode_ms", 7.7), "and posts nothing after the hold end");
 });
 
 test("S2 a host sample joins the client's row per key: the client wins a key both have", async () => {
@@ -1514,4 +1571,30 @@ test("A23 a failure code is never copied, whatever it looks like: the row says o
   const none = clientBundle();
   await run(none, world({ start: null, rowExtra: { state: "failed" } }));
   assert.equal(readJson(none, `${SC}/session.json`).has_failure_code, false);
+});
+
+test("#1286 a marked scenario from a runner before in-phase posting is refused before any request, with what to do; the current runner's is collected", async () => {
+  const windows = { pre: { from_ms: 1786940000000, to_ms: 1786940020000 }, impaired: { from_ms: 1786940020000, to_ms: 1786940040000 }, post: { from_ms: 1786940040000, to_ms: 1786940094500 } };
+  const shaped = (current) => {
+    const dir = clientBundle();
+    fs.writeFileSync(path.join(dir, SC, "marks.jsonl"), '{"ts_unix_ms":1786940020000,"mark":"impair","level":"c2"}\n{"ts_unix_ms":1786940040000,"mark":"clear","level":"c2"}\n');
+    edit(dir, `${SC}/scenario.json`, (sc) => ({ ...sc, clock_offset_ms: 7000, windows }));
+    if (!current) edit(dir, "manifest.json", ({ shaped_rows, ...m }) => m); // what the runner before 556c62bfc wrote
+    return dir;
+  };
+  const old = shaped(false);
+  const before = read(old, `${SC}/metrics.jsonl`);
+  const r = await run(old);
+  assert.equal(r.refusedBefore, true);
+  assert.deepEqual(r.problems, [`${SC}: ${OLD_SHAPED_RUNNER}`]);
+  assert.match(r.problems[0], /re-run the scenario with the current runner/);
+  assert.equal(r.f.calls.length, 0, "nothing was requested");
+  assert.equal(read(old, `${SC}/metrics.jsonl`), before, "its raw polls are not merged with in-phase copies (they would be counted twice)");
+
+  const cur = await run(shaped(true));
+  assert.equal(cur.complete, true, cur.problems.join("; "));
+  // An unmarked scenario from the older runner is unaffected.
+  const plain = clientBundle();
+  edit(plain, "manifest.json", ({ shaped_rows, ...m }) => m);
+  assert.equal((await run(plain)).complete, true);
 });

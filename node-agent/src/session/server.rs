@@ -195,6 +195,7 @@ pub async fn run_answerer(url: &str) -> Result<()> {
 /// lands (it is transport-agnostic). `audio_webrtc` is `None` when audio is
 /// disabled or the demo path didn't create one; `pc: "audio"` messages are then
 /// logged + dropped (the browser shouldn't send them if no audio offer went out).
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound(
     msg: SignalMsg,
     webrtc: &gst::Element,
@@ -203,6 +204,7 @@ fn handle_inbound(
     out_tx: &OutTx,
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
+    on_confirmed: Option<pipeline::OnConfirmed>,
 ) -> Result<()> {
     match msg {
         SignalMsg::Answer { sdp, pc } => {
@@ -229,6 +231,7 @@ fn handle_inbound(
                 pc.unwrap_or_default(),
                 srd_fail_tx.cloned(),
                 srd_ok_tx.cloned(),
+                on_confirmed,
             )?;
         }
         SignalMsg::Offer { sdp, pc } => {
@@ -257,6 +260,7 @@ fn handle_inbound(
                 // An inbound OFFER never carries an answer's m-line disposition — the
                 // agent is the offerer in production, and the demo answerer's own answer
                 // is created below, not received.
+                None,
                 None,
             )?;
         }
@@ -443,6 +447,7 @@ pub(crate) fn apply_inbound_as_offerer(
     out_tx: &OutTx,
     srd_fail_tx: Option<&SrdFailTx>,
     srd_ok_tx: Option<&SrdOkTx>,
+    on_confirmed: Option<pipeline::OnConfirmed>,
 ) -> anyhow::Result<()> {
     handle_inbound(
         msg,
@@ -452,6 +457,7 @@ pub(crate) fn apply_inbound_as_offerer(
         out_tx,
         srd_fail_tx,
         srd_ok_tx,
+        on_confirmed,
     )
 }
 
@@ -502,6 +508,7 @@ where
                                 msg, webrtc, audio_webrtc, role, out_tx, Some(&srd_fail_tx),
                                 // The P1-5 demo/loopback path emits no trace events (it
                                 // has no session id and no control plane to send to).
+                                None,
                                 None,
                             )?,
                             Err(e) => tracing::warn!(

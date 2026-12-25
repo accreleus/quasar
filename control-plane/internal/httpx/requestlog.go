@@ -107,3 +107,9 @@ func (l *logWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 func (l *logWriter) Unwrap() http.ResponseWriter { return l.ResponseWriter }
+
+// FlushError lets http.ResponseController report a flush that failed (an expired
+// write deadline); Flush alone hides it.
+func (l *logWriter) FlushError() error {
+	return http.NewResponseController(l.ResponseWriter).Flush()
+}

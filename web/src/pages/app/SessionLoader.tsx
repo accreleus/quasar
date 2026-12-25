@@ -18,6 +18,7 @@ import { AccretionVisual } from "./AccretionVisual";
 import { GlyphRail } from "./GlyphRail";
 import { useBootLine } from "./gettingReady";
 import { derivePhase, stallPhaseForStep } from "./loaderPhases";
+import type { ServerLaunch } from "./sessionLifecycle";
 import {
   resolveStall,
   statusPhase,
@@ -49,6 +50,8 @@ interface SessionLoaderProps {
   onExit: () => void;
   /** Test seam — overrides the per-phase stall budget. */
   stallMs?: number;
+  /** The typed launch phase and stall budget; null for a server without them. */
+  serverLaunch?: ServerLaunch | null;
   /** #482: host_id set server-side. Once true, no stall may claim nothing picked it up. */
   hostAssigned?: boolean;
   /** #482: control plane reports `state === "running"`. */
@@ -94,6 +97,7 @@ export function SessionLoader({
   inputOpen = false,
   takeoverRefused = null,
   notice,
+  serverLaunch = null,
 }: SessionLoaderProps) {
   const bootLine = useBootLine(appLaunchState === "starting", shaderPercent);
   const { step, word, verb } = derivePhase({
@@ -158,11 +162,15 @@ export function SessionLoader({
   // A stall is never terminal — the loader keeps running; "Keep waiting" re-arms
   // one more full budget on both clocks.
   const [waitAgain, setWaitAgain] = useState(0);
-  // The status string still knows things no signal does (image pull, app boot),
-  // so it keeps the budget where it recognises the phase; the step supplies the
-  // one it cannot, which is how far the transport actually got.
-  const fromStatus = statusPhase(statusMsg);
-  const launchPhase: LaunchPhase = fromStatus === "host" ? stallPhaseForStep(step) : fromStatus;
+  // When the server supplies typed lifecycle fields, never match status prose:
+  // serverLaunch.phase names the server-owned phase, and null ("ready") means
+  // only client stream negotiation remains. Older servers fall back to statusPhase.
+  const launchPhase: LaunchPhase = serverLaunch
+    ? (serverLaunch.phase ?? "stream")
+    : (() => {
+        const fromStatus = statusPhase(statusMsg);
+        return fromStatus === "host" ? stallPhaseForStep(step) : fromStatus;
+      })();
 
   const phaseStartRef = useRef(Date.now());
   const transportStartRef = useRef<number | null>(sessionRunning ? Date.now() : null);
@@ -215,6 +223,7 @@ export function SessionLoader({
           sessionRunning,
           iceState,
           transport,
+          serverStallMs: serverLaunch?.stallMs,
           phaseElapsedMs: now - phaseStartRef.current,
           transportElapsedMs:
             transportStartRef.current === null ? 0 : now - transportStartRef.current,

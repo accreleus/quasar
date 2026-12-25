@@ -2,6 +2,7 @@
 // RequireAdmin; hiding a call from a non-admin UI is not the access control.
 
 import { ApiError, apiFetch } from "./client";
+import { collectCursorEnvelope, collectCursorPages } from "./paginate";
 import type { components } from "./schema";
 import type {
   AdminAppsResponse,
@@ -325,21 +326,19 @@ export function accessCheck(token: string, signal?: AbortSignal): Promise<Access
 
 // ── App catalog (P2-08) ───────────────────────────────────────────────────────
 
-export function listAdminApps(token: string, cursor?: string): Promise<AdminAppsResponse> {
+function fetchAdminAppsPage(token: string, cursor?: string): Promise<AdminAppsResponse> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
   return apiFetch<AdminAppsResponse>(`/admin/apps${params}`, { token });
 }
 
+export function listAdminApps(token: string, cursor?: string): Promise<AdminAppsResponse> {
+  if (cursor !== undefined) return fetchAdminAppsPage(token, cursor);
+  return collectCursorEnvelope((c) => fetchAdminAppsPage(token, c), "listAdminApps");
+}
+
 /** Every catalogue app, following `next_cursor` (a page is 50, newest first). */
-export async function listAllAdminApps(token: string): Promise<AdminApp[]> {
-  const items: AdminApp[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await listAdminApps(token, cursor);
-    items.push(...page.items);
-    cursor = page.next_cursor ?? undefined;
-  } while (cursor);
-  return items;
+export function listAllAdminApps(token: string): Promise<AdminApp[]> {
+  return collectCursorPages((c) => fetchAdminAppsPage(token, c), "listAllAdminApps");
 }
 
 export function getApp(token: string, id: string): Promise<{ app: AdminApp }> {
@@ -378,15 +377,8 @@ export function updateAppPlacement(
 }
 
 /** Every host, following `next_cursor`: the placement read carries host ids only. */
-export async function listAllHosts(token: string): Promise<Host[]> {
-  const items: Host[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await listHosts(token, cursor);
-    items.push(...page.items);
-    cursor = page.next_cursor ?? undefined;
-  } while (cursor);
-  return items;
+export function listAllHosts(token: string): Promise<Host[]> {
+  return collectCursorPages((c) => fetchHostsPage(token, c), "listAllHosts");
 }
 
 export function listAppEntitlements(token: string, appId: string): Promise<EntitlementsResponse> {
@@ -668,9 +660,14 @@ export function retryHostImage(token: string, hostId: string, imageId: string): 
 
 // ── Hosts / capacity (P2-09, P3-07) ─────────────────────────────────────────
 
-export function listHosts(token: string, cursor?: string): Promise<HostsResponse> {
+function fetchHostsPage(token: string, cursor?: string): Promise<HostsResponse> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
   return apiFetch<HostsResponse>(`/hosts${params}`, { token });
+}
+
+export function listHosts(token: string, cursor?: string): Promise<HostsResponse> {
+  if (cursor !== undefined) return fetchHostsPage(token, cursor);
+  return collectCursorEnvelope((c) => fetchHostsPage(token, c), "listHosts");
 }
 
 export function getHost(token: string, id: string): Promise<{ host: Host }> {
@@ -781,9 +778,14 @@ export function getSessionMetrics(
 
 // ── User management (P2-11) ───────────────────────────────────────────────────
 
-export function listUsers(token: string, cursor?: string): Promise<AdminUsersResponse> {
+function fetchUsersPage(token: string, cursor?: string): Promise<AdminUsersResponse> {
   const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
   return apiFetch<AdminUsersResponse>(`/users${params}`, { token });
+}
+
+export function listUsers(token: string, cursor?: string): Promise<AdminUsersResponse> {
+  if (cursor !== undefined) return fetchUsersPage(token, cursor);
+  return collectCursorEnvelope((c) => fetchUsersPage(token, c), "listUsers");
 }
 
 export function updateUser(
@@ -812,9 +814,9 @@ export function deleteHost(token: string, id: string): Promise<void> {
 
 // ── Storage oversight (P5-01 / P5-05) ────────────────────────────────────────
 
-export function listAdminHomes(
+function fetchAdminHomesPage(
   token: string,
-  opts: { userId?: string; appId?: string; pendingGc?: boolean; cursor?: string } = {},
+  opts: { userId?: string; appId?: string; pendingGc?: boolean; cursor?: string },
 ): Promise<AdminHomesResponse> {
   const params = new URLSearchParams();
   if (opts.userId) params.set("user_id", opts.userId);
@@ -823,6 +825,17 @@ export function listAdminHomes(
   if (opts.cursor) params.set("cursor", opts.cursor);
   const qs = params.toString();
   return apiFetch<AdminHomesResponse>(`/admin/storage/homes${qs ? `?${qs}` : ""}`, { token });
+}
+
+export function listAdminHomes(
+  token: string,
+  opts: { userId?: string; appId?: string; pendingGc?: boolean; cursor?: string } = {},
+): Promise<AdminHomesResponse> {
+  if (opts.cursor !== undefined) return fetchAdminHomesPage(token, opts);
+  return collectCursorEnvelope(
+    (c) => fetchAdminHomesPage(token, { ...opts, cursor: c }),
+    "listAdminHomes",
+  );
 }
 
 export function listAdminHomeClaims(

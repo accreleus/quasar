@@ -120,3 +120,46 @@ func TestBuildAgentMetricsPassesThroughLatencyProbe(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildAgentMetricsPassesThroughEncoderForcedKeyframes covers amendment 113:
+// `encoder_forced_keyframes` is decoded from the wire into SessionMetricsMsg and
+// stored verbatim into the metrics JSONB (including 0 when measured with no forced
+// keyframes), and omitted when absent (PyroWave or unmeasurable encoder).
+func TestBuildAgentMetricsPassesThroughEncoderForcedKeyframes(t *testing.T) {
+	var msg agentws.SessionMetricsMsg
+	if err := json.Unmarshal([]byte(`{"type":"session_metrics","session_id":"s1","ts_unix_ms":1000,"encoder_forced_keyframes":3}`), &msg); err != nil {
+		t.Fatal(err)
+	}
+	raw := buildAgentMetrics(msg)
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["encoder_forced_keyframes"] != float64(3) {
+		t.Fatalf("encoder_forced_keyframes = %#v, want 3", got["encoder_forced_keyframes"])
+	}
+
+	var zeroMsg agentws.SessionMetricsMsg
+	if err := json.Unmarshal([]byte(`{"type":"session_metrics","session_id":"s1","ts_unix_ms":1000,"encoder_forced_keyframes":0}`), &zeroMsg); err != nil {
+		t.Fatal(err)
+	}
+	got = map[string]any{}
+	if err := json.Unmarshal(buildAgentMetrics(zeroMsg), &got); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := got["encoder_forced_keyframes"]; !ok || v != float64(0) {
+		t.Fatalf("encoder_forced_keyframes = %#v (present=%v), want 0", v, ok)
+	}
+
+	var absentMsg agentws.SessionMetricsMsg
+	if err := json.Unmarshal([]byte(`{"type":"session_metrics","session_id":"s1","ts_unix_ms":1000}`), &absentMsg); err != nil {
+		t.Fatal(err)
+	}
+	got = map[string]any{}
+	if err := json.Unmarshal(buildAgentMetrics(absentMsg), &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["encoder_forced_keyframes"]; ok {
+		t.Fatal("encoder_forced_keyframes must be omitted when absent on the wire")
+	}
+}

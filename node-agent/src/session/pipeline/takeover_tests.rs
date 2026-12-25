@@ -19,7 +19,8 @@ use super::{
     build_source_pipeline, resolve_effective_encoder, EncodePipeline, OutTx,
 };
 use crate::session::metrics::SessionMetrics;
-use crate::session::runner::{DiagnosticEventTx, SessionEvent, SessionTransports};
+use crate::session::owner::{Owner, PEER_REJOIN_GRACE};
+use crate::session::runner::{DiagnosticEventTx, RelaySignal, SessionEvent, SessionTransports};
 use crate::session::signaling::{PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED};
 use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
 
@@ -92,7 +93,7 @@ fn host_cfg_with(mic: bool, fps_rung: bool) -> SessionConfig {
 /// Each test stands up some forty GStreamer threads and binds UDP ports; one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -126,6 +127,8 @@ struct Host {
     /// RECONFIGURE events that reached the encoder from downstream.
     reconfigures: Arc<AtomicU64>,
     metrics: Arc<SessionMetrics>,
+    /// What the session's WebRTC input channels hand the devices (`delivered`).
+    input_state: Arc<crate::session::input::InputState>,
     _trace_rx: mpsc::Receiver<(String, crate::session::runner::TraceEvent)>,
 }
 
@@ -153,17 +156,20 @@ impl Host {
             Arc::new(AtomicU64::new(0)),
         );
         let metrics = Arc::new(SessionMetrics::new("smooth", cfg.stream.fps as u32));
+        let input_state = Arc::new(crate::session::input::InputState::new());
         let enc = build_encode_pipeline::<SessionTransports>(
             &cfg,
             sig_tx.clone(),
             None,
-            Arc::new(crate::session::input::InputState::new()),
+            input_state.clone(),
             &sink,
             metrics.clone(),
             None,
             trace,
             format!("takeover-{tag}"),
             &resolved.factory,
+            Arc::default(),
+            false,
         )
         .expect("encode pipeline");
 
@@ -236,6 +242,7 @@ impl Host {
             keyframes,
             reconfigures,
             metrics,
+            input_state,
             _trace_rx: trace_rx,
         }
     }
@@ -469,6 +476,7 @@ impl PeerPc {
                 self.id,
                 None,
                 None,
+                None,
             )
             .expect("peer set-remote-description"),
             SignalMsg::Ice { candidate, .. } => self.webrtc.emit_by_name::<()>(
@@ -514,6 +522,13 @@ impl PeerPc {
     fn ping(&self) {
         if let Some(dc) = self.channel.lock().unwrap().as_ref() {
             dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"ping","id":1,"tc":0}"#]);
+        }
+    }
+
+    /// One key press on the input channel, as a page sends it.
+    fn key(&self) {
+        if let Some(dc) = self.channel.lock().unwrap().as_ref() {
+            dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"k","code":30,"pressed":true}"#]);
         }
     }
 
@@ -643,6 +658,8 @@ fn pump_with(
             }
             let pc = match &msg {
                 SignalMsg::Offer { pc, sdp } => {
+                    // As the runner's outbound pump does.
+                    host.transports.offer_sent(pc.unwrap_or_default(), sdp);
                     host.wire
                         .push(("offer", pc.unwrap_or_default(), sdp.clone()));
                     *pc
@@ -823,7 +840,7 @@ fn threads() -> usize {
 }
 
 /// `pc.close()` in a browser: an SCTP ABORT, then the peer connections go — what a page does
-/// on a reload (amendment 92: `runner::PeerRejoinGrace` holds the session for the rejoin).
+/// on a reload (amendment 92: `owner::Owned::grace` holds the session for the rejoin).
 fn close_as_a_browser(session: &mut Session, peer: &mut Peer) {
     let sent = peer.video.abort_sctp();
     let left = session.pump(peer, Duration::from_secs(2), |_, _| {
@@ -1046,6 +1063,80 @@ fn takeover_crosses_between_webrtc_and_webtransport() {
     assert_eq!(host.bus_errors, Vec::<String>::new());
 }
 
+/// Does a key `peer` presses reach the devices within `within`?
+fn key_reaches_devices(host: &mut Host, peer: &mut Peer, within: Duration) -> bool {
+    let before = host.input_state.delivered();
+    peer.video.key();
+    pump(host, peer, within, |h, _| {
+        h.input_state.delivered() > before
+    })
+}
+
+/// Amendment 106 (d) releases the sender of a runtime whose launch transport was never answered
+/// (a WebTransport play that parked; its client opens WebRTC only once WebTransport closes). The
+/// WebRTC peer that answers that transport afterwards is the session's only viewer: its input
+/// reaches the devices.
+#[test]
+fn a_webrtc_peer_answering_after_the_sender_is_released_drives_the_devices() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, _media, _wt) = start_webtransport("released");
+    host.transports.retransport(None).unwrap();
+    let mut a = first_attach(&mut host);
+    assert!(
+        key_reaches_devices(&mut host, &mut a, Duration::from_secs(2)),
+        "the WebRTC peer's input was gated by the released sender"
+    );
+    a.stop();
+}
+
+/// The reverse: (d) attaches a sender to a runtime whose WebRTC transport a peer answered. Once
+/// the WebTransport client holds the session, that peer's input reaches nothing.
+#[test]
+fn a_webrtc_peer_on_a_runtime_given_a_sender_is_gated_by_its_client() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    const PLAY: &str = "takeover-play-gated";
+    let registry = Arc::new(crate::webtransport::Registry::default());
+    registry.assign(
+        PLAY,
+        "00",
+        std::time::SystemTime::now() + Duration::from_secs(60),
+    );
+    *crate::webtransport::TEST_REGISTRY.lock().unwrap() = Some(registry.clone());
+    let _wt = WtRegistry;
+    assert!(registry.begin_adoption(PLAY));
+    let mut host = Host::start("gated");
+    let mut a = first_attach(&mut host);
+    assert!(
+        key_reaches_devices(&mut host, &mut a, Duration::from_secs(2)),
+        "before (d) nothing gates it"
+    );
+    host.transports
+        .retransport(Some(&crate::session::runner::WtAdopt {
+            session_id: PLAY.to_string(),
+            pyrowave: None,
+        }))
+        .unwrap();
+    registry.commit_adoption(PLAY);
+    let media = registry.media_of(PLAY).expect("a sender under the play id");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !media.ready() {
+        assert!(Instant::now() < deadline, "no caps reached the sender");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _client = media.attach(false, Duration::ZERO).expect("hello accepted");
+    assert!(
+        !key_reaches_devices(&mut host, &mut a, Duration::from_secs(1)),
+        "the WebRTC peer's input bypassed the WebTransport client's hold"
+    );
+    a.stop();
+}
+
 /// Seat A A1: a WebTransport client displaces the WebRTC holder while a new WebRTC peer's
 /// replacement transport is still unanswered. The runner's tick stops only the transport whose
 /// peer was displaced, which is retired already, so the new peer's answer makes it the holder
@@ -1083,10 +1174,11 @@ fn a_new_peer_answering_after_a_webtransport_takeover_gets_media() {
     assert!(host.errors.is_empty(), "{:?}", host.errors);
 }
 
-/// #1040: a new WebRTC peer's answer replaces the video transport under a streaming
-/// WebTransport client, which puts the encoder back at launch with no ABR owner, and that
-/// peer never connects. The client still holds the session: its next estimates drive the
-/// encoder again.
+/// #1040 + #1781 S1: a new WebRTC peer's answer replaces the video transport under a
+/// streaming WebTransport client, and that peer never connects. Because the retiring
+/// WebRTC transport does not own ABR, the replacement leaves the WebTransport client's
+/// encoder bitrate and ABR ownership alone, and the client's next estimates keep driving
+/// the encoder.
 #[test]
 fn a_webtransport_client_keeps_its_abr_through_an_abandoned_webrtc_takeover() {
     if !live_webrtc_available() {
@@ -1095,6 +1187,7 @@ fn a_webtransport_client_keeps_its_abr_through_an_abandoned_webrtc_takeover() {
     let _serial = serial();
     let mut cfg = host_cfg(false);
     cfg.abr_governor.min_interval_ms = 1;
+    cfg.abr_governor.down_dwell_ms = 1;
     let (mut host, media, _wt) = start_webtransport_cfg("orphan", cfg);
     let _a = first_attach(&mut host);
     let wt = media
@@ -1112,22 +1205,34 @@ fn a_webtransport_client_keeps_its_abr_through_an_abandoned_webrtc_takeover() {
     };
     (rate.start)();
     congested();
+    let before = bitrate(&host);
+    let wt_abr_owner = host.metrics.abr_owner();
     assert!(
-        bitrate(&host) < launch,
+        before < launch,
         "the client's estimate never moved the encoder"
     );
+    assert_ne!(wt_abr_owner, 0, "the WT client must own ABR");
 
     abandon_a_takeover(&mut host);
     assert!(
         wt.gone.get().is_none() && media.attached(),
         "the client still holds the session"
     );
-    assert_eq!(bitrate(&host), launch, "the replacement starts at launch");
+    assert_eq!(
+        host.metrics.abr_owner(),
+        wt_abr_owner,
+        "the abandoned replacement must leave WT as ABR owner (#1781 S1)"
+    );
+    assert_eq!(
+        bitrate(&host),
+        before,
+        "the abandoned replacement must not reset WT's encoder bitrate to launch (#1781 S1)"
+    );
 
     congested();
     assert!(
-        bitrate(&host) < launch,
-        "the abandoned takeover left the client with no ABR"
+        bitrate(&host) < before,
+        "the abandoned takeover left the client unable to keep driving the encoder"
     );
     assert_eq!(host.bus_errors, Vec::<String>::new());
 }
@@ -1287,8 +1392,10 @@ fn a_peer_that_attaches_after_the_first_is_gone_gets_the_stream() {
 
 /// `restart_ice` from the peer the transport belongs to: media recovery, and an in-place
 /// signaling re-attach that had a retry in flight. Replacing the transport here would
-/// strand that peer's DTLS association. (An in-place re-attach with nothing in flight
-/// sends the agent nothing at all.)
+/// strand that peer's DTLS association: measured (#1775), a `webrtcbin` peer that keeps its
+/// peer connection gets no RTP and no input channel from the new transport, so a Failed ICE
+/// is not rebuilt host-side either. (An in-place re-attach with nothing in flight sends the
+/// agent nothing at all.)
 #[test]
 fn a_restart_from_the_same_peer_keeps_the_transport() {
     if !live_webrtc_available() {
@@ -1309,6 +1416,134 @@ fn a_restart_from_the_same_peer_keeps_the_transport() {
         rtp(&a.video) > before + 20,
         "media stopped across the re-offer"
     );
+    assert!(input_reaches_host(&mut host, &mut a));
+}
+
+fn offers(host: &Host, pc: PcId) -> usize {
+    host.wire
+        .iter()
+        .filter(|(w, p, _)| *w == "offer" && *p == pc)
+        .count()
+}
+
+/// A client in recovery sent three `restart_ice` per PC in one millisecond (#1774). Each
+/// offer replaced the transport's local description; the session never reconnected.
+#[test]
+fn a_burst_of_restart_requests_gets_one_offer_and_keeps_the_stream() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("burst");
+    let mut a = first_attach(&mut host);
+    let before = [PcId::Video, PcId::Audio].map(|pc| offers(&host, pc));
+
+    for _ in 0..3 {
+        request_offers(&mut host);
+    }
+    let media = rtp(&a.video);
+    pump(&mut host, &mut a, Duration::from_secs(3), |_, _| false);
+
+    for (pc, n) in [PcId::Video, PcId::Audio].into_iter().zip(before) {
+        assert_eq!(offers(&host, pc), n + 1, "{pc}: one offer for the burst");
+    }
+    assert_eq!(host.replaced, []);
+    assert!(
+        rtp(&a.video) > media + 20,
+        "media stopped across the re-offer"
+    );
+    assert!(input_reaches_host(&mut host, &mut a));
+
+    // The exchange is over: the next request is served.
+    request_offers(&mut host);
+    pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
+    assert_eq!(offers(&host, PcId::Video), before[0] + 2);
+}
+
+fn offer_version(sdp: &str) -> u64 {
+    let o = sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("o="))
+        .expect("o= line");
+    o.split_whitespace().nth(2).unwrap().parse().unwrap()
+}
+
+/// The peer's answer to a restart offer is held past the bound while a second request
+/// waits on that offer, so the host offers once more; the held answer lands on the newer
+/// offer, the answer to that one after it. The transport keeps its peer and the stream.
+#[test]
+fn a_late_answer_to_a_superseded_restart_offer_keeps_the_stream() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("superseded");
+    let mut a = first_attach(&mut host);
+    let transport = host.transports.video.webrtc.clone();
+    let video = Some(PcId::Video);
+
+    // The second joins: the first's offer has not gone out.
+    host.inbound(SignalMsg::RestartIce { pc: video });
+    host.inbound(SignalMsg::RestartIce { pc: video });
+    // Deliver the restart offer to the peer by hand and hold its answer.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut first = None;
+    let held = loop {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            if let SignalMsg::Offer { pc, sdp } = &msg {
+                if *pc == video {
+                    assert!(first.is_none(), "the joined request made an offer");
+                    first = Some(offer_version(sdp));
+                }
+                host.transports.offer_sent(pc.unwrap_or_default(), sdp);
+                a.pc(*pc).inbound(msg);
+            }
+        }
+        if let Some(SignalMsg::Answer { sdp, .. }) = a.pc_mut(PcId::Video).outbound() {
+            break SignalMsg::Answer { sdp, pc: video };
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the peer never answered the restart offer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let first = first.unwrap();
+
+    let before = offers(&host, PcId::Video);
+    host.transports.expire_restarts(
+        Instant::now() + crate::session::runner::RESTART_ANSWER_BOUND,
+        &host.sig_tx,
+        None,
+        None,
+    );
+    let local = || {
+        transport
+            .property::<Option<gstreamer_webrtc::WebRTCSessionDescription>>("local-description")
+            .and_then(|d| d.sdp().as_text().ok())
+            .map(|t| offer_version(&t))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while local() <= Some(first) {
+        assert!(Instant::now() < deadline, "no re-issued offer was made");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host.inbound(held);
+    let media = rtp(&a.video);
+    pump(&mut host, &mut a, Duration::from_secs(3), |_, _| false);
+
+    let reissued: Vec<_> = host
+        .wire
+        .iter()
+        .filter(|(w, pc, _)| *w == "offer" && *pc == PcId::Video)
+        .skip(before)
+        .map(|(_, _, sdp)| offer_version(sdp))
+        .collect();
+    assert_eq!(reissued.len(), 1, "one re-issued offer: {reissued:?}");
+    assert!(reissued[0] > first, "the re-issue is a newer offer");
+    assert_eq!(host.replaced, [], "a late answer cost a transport");
+    assert_eq!(host.transports.video.webrtc, transport);
+    assert!(rtp(&a.video) > media + 20, "media stopped");
     assert!(input_reaches_host(&mut host, &mut a));
 }
 
@@ -2536,7 +2771,9 @@ fn every_replacement_transport_makes_its_offer() {
 struct Session {
     stop: Arc<std::sync::atomic::AtomicBool>,
     events: mpsc::Receiver<(String, SessionEvent)>,
-    to_host: std::sync::mpsc::Sender<SignalMsg>,
+    to_host: std::sync::mpsc::Sender<RelaySignal>,
+    /// The control-plane session id currently owning this runtime (advances on adoption).
+    active_id: String,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Offers the host sent, per PC.
     offers: [usize; 2],
@@ -2590,6 +2827,7 @@ impl Session {
         let metrics = Arc::new(SessionMetrics::new("smooth", cfg.stream.fps as u32));
         let (id, flag) = (format!("takeover-{tag}"), stop.clone());
         let session_id = id.clone();
+        let active_id = id.clone();
         let runner_metrics = metrics.clone();
         let thread = std::thread::spawn(move || {
             crate::session::runner::run_blocking(
@@ -2610,6 +2848,7 @@ impl Session {
             stop,
             events,
             to_host,
+            active_id,
             thread: Some(thread),
             offers: [0; 2],
             answers: [None, None],
@@ -2624,6 +2863,20 @@ impl Session {
             log: Vec::new(),
             metrics,
         }
+    }
+
+    fn send_signal(&self, msg: SignalMsg) {
+        let _ = self.to_host.send(RelaySignal {
+            session_id: self.active_id.clone(),
+            msg,
+        });
+    }
+
+    fn send_signal_for(&self, session_id: &str, msg: SignalMsg) {
+        let _ = self.to_host.send(RelaySignal {
+            session_id: session_id.to_string(),
+            msg,
+        });
     }
 
     /// Carry signaling between the runner and `peer` until `done` or the deadline.
@@ -2676,7 +2929,7 @@ impl Session {
                     if self.mute {
                         continue;
                     }
-                    let _ = self.to_host.send(msg);
+                    self.send_signal(msg);
                 }
             }
             if done(self, peer) {
@@ -2698,9 +2951,7 @@ impl Session {
         assert!(up, "the first peer never streamed: {}", describe(&a));
         for pc in [PcId::Video, PcId::Audio] {
             let sdp = with_other_ice(session.answers[pc as usize].as_ref().unwrap());
-            let _ = session
-                .to_host
-                .send(SignalMsg::Answer { sdp, pc: Some(pc) });
+            session.send_signal(SignalMsg::Answer { sdp, pc: Some(pc) });
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
         assert!(
@@ -2790,15 +3041,13 @@ impl Session {
         let answers = session.answers.clone();
         for pc in [PcId::Video, PcId::Audio] {
             let sdp = as_b(answers[pc as usize].as_ref().unwrap());
-            let _ = session
-                .to_host
-                .send(SignalMsg::Answer { sdp, pc: Some(pc) });
+            session.send_signal(SignalMsg::Answer { sdp, pc: Some(pc) });
         }
         let replaced = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers == [2, 2]);
         assert!(replaced, "offers per PC: {:?}", session.offers);
 
         let sdp = as_b(&answer(answers[refused as usize].as_ref().unwrap()));
-        let _ = session.to_host.send(SignalMsg::Answer {
+        session.send_signal(SignalMsg::Answer {
             sdp,
             pc: Some(refused),
         });
@@ -2816,7 +3065,7 @@ impl Session {
         );
         let mut next = Peer::new();
         for pc in [PcId::Video, PcId::Audio] {
-            let _ = self.to_host.send(SignalMsg::RestartIce { pc: Some(pc) });
+            self.send_signal(SignalMsg::RestartIce { pc: Some(pc) });
         }
         let up = self.pump(&mut next, Duration::from_secs(20), |_, p| streaming(p));
         assert!(up, "the next peer never streamed: {}", describe(&next));
@@ -2873,7 +3122,7 @@ fn a_first_answer_that_cannot_be_applied_still_fails_the_launch() {
     });
     assert!(answered, "the first peer never answered");
     let sdp = refusing_its_first_m_line(session.answers[PcId::Video as usize].as_ref().unwrap());
-    let _ = session.to_host.send(SignalMsg::Answer {
+    session.send_signal(SignalMsg::Answer {
         sdp,
         pc: Some(PcId::Video),
     });
@@ -2916,7 +3165,7 @@ fn an_answer_naming_no_peer_from_a_second_client_leaves_the_streaming_peer_alone
 
     // The first peer answers nothing more; the second one's offer is the transport's.
     session.mute = true;
-    let _ = session.to_host.send(SignalMsg::RestartIce {
+    session.send_signal(SignalMsg::RestartIce {
         pc: Some(PcId::Video),
     });
     let reoffered = session.pump(&mut a, Duration::from_secs(10), |s, _| s.offers[0] == 2);
@@ -2928,7 +3177,7 @@ fn an_answer_naming_no_peer_from_a_second_client_leaves_the_streaming_peer_alone
     );
 
     let sdp = without_fingerprint(&with_other_ice(&answer));
-    let _ = session.to_host.send(SignalMsg::Answer {
+    session.send_signal(SignalMsg::Answer {
         sdp,
         pc: Some(PcId::Video),
     });
@@ -3029,6 +3278,801 @@ fn a_takeover_answer_that_refuses_video_is_told_it_is_abandoned() {
     }
 }
 
+/// Wait for `host`'s next video offer, hand it to `peer`, and return `peer`'s answer SDP
+/// without applying it to `host` yet.
+fn capture_video_answer(host: &mut Host, peer: &mut Peer) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got_offer = false;
+    while Instant::now() < deadline {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            if let SignalMsg::Offer { pc, sdp } = &msg {
+                let id = pc.unwrap_or_default();
+                host.transports.offer_sent(id, sdp);
+                host.wire.push(("offer", id, sdp.clone()));
+                if id == PcId::Video && !got_offer {
+                    got_offer = true;
+                    peer.pc(*pc).inbound(msg);
+                }
+            }
+        }
+        while let Some(msg) = peer.video.outbound() {
+            if let SignalMsg::Answer { sdp, .. } = msg {
+                return sdp;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("peer never produced a video answer (got_offer={got_offer})");
+}
+
+/// Apply `sdp` as a video answer on `host` and wait for webrtcbin's `set-remote-description`
+/// promise to confirm it was applied (which runs AFTER `on_confirmed` would have fired).
+fn apply_refused_video_answer(host: &mut Host, sdp: String, tag: &str) {
+    let (srd_ok_tx, mut srd_ok_rx) = mpsc::unbounded_channel();
+    let replaced = host
+        .transports
+        .inbound(
+            SignalMsg::Answer {
+                sdp,
+                pc: Some(PcId::Video),
+            },
+            &host.sig_tx,
+            None,
+            Some(&srd_ok_tx),
+        )
+        .expect("inbound refused video answer");
+    assert!(
+        replaced.is_none(),
+        "{tag}: first answer must not replace the launch transport"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let applied = loop {
+        if let Ok(applied) = srd_ok_rx.try_recv() {
+            break applied;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{tag}: webrtcbin never applied the refused video answer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(applied.pc, PcId::Video, "{tag}");
+    let parsed = crate::session::sdp_answer::parse_answer(&applied.sdp);
+    assert!(
+        parsed
+            .m_lines
+            .iter()
+            .any(|m| m.kind == "video" && m.rejected),
+        "{tag}: applied answer did not refuse video: {}",
+        applied.sdp
+    );
+}
+
+fn assert_refused_video_answer_leaves_owner_and_webtransport_untouched(
+    tag: &str,
+    refuse: fn(&str) -> String,
+) {
+    // 1. Fresh session with no owner yet: a refused video answer leaves the owner unselected
+    //    (and ICE failure on that transport starts no idle deadline).
+    {
+        let mut host = Host::start(&format!("refused-none-{tag}"));
+        assert_eq!(host.transports.owner(), Owner::None);
+        let mut peer = Peer::new();
+        let answer = capture_video_answer(&mut host, &mut peer);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        assert_eq!(
+            host.transports.owner(),
+            Owner::None,
+            "{tag}: a refused video answer must not select the session owner"
+        );
+        let video_id = host.transports.video.id;
+        let mut own = host.transports.ownership.lock();
+        assert!(
+            !own.record_ice_failed(PcId::Video, video_id, Instant::now()),
+            "{tag}: unowned transport's ICE failure must not be recorded"
+        );
+        assert_eq!(
+            own.deadline, None,
+            "{tag}: unowned transport's ICE failure must not start an idle deadline"
+        );
+    }
+
+    // 2. WebTransport client owns the session: a refused video answer leaves ownership on the
+    //    WT client and does NOT displace or close it (no 4410 / Gone::TakenOver, no
+    //    `webrtc_attached`). A subsequent accepted video answer still takes over normally.
+    {
+        let (mut host, media, _wt) = start_webtransport(&format!("refused-wt-{tag}"));
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        let wt_owner = host.transports.owner();
+        assert!(
+            matches!(wt_owner, Owner::Wt { left: false, .. }),
+            "{tag}: expected WT owner, got {wt_owner:?}"
+        );
+        assert!(media.attached(), "{tag}: WT client must be attached");
+        assert_eq!(wt.gone.get(), None, "{tag}: WT client must not be closed");
+
+        let mut peer = Peer::new();
+        let answer = capture_video_answer(&mut host, &mut peer);
+        let lines = crate::test_log::logged(|| {
+            apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        });
+
+        assert_eq!(
+            host.transports.owner(),
+            wt_owner,
+            "{tag}: a refused video answer must leave ownership on the WT client"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            None,
+            "{tag}: a refused video answer must not close the WT client with 4410"
+        );
+        assert!(
+            media.attached(),
+            "{tag}: webrtc_attached must not run for a refused video answer"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("webtransport-taken-over-by-webrtc")),
+            "{tag}: unexpected WT takeover log: {lines:?}"
+        );
+
+        // Positive control: a subsequent peer whose answer accepts video DOES take ownership
+        // and closes the WT client with 4410 (Gone::TakenOver).
+        let _valid = attach_as(&mut host, Peer::another_browser());
+        assert_eq!(
+            host.transports.owner(),
+            Owner::WebRtc(host.transports.video.id),
+            "{tag}: accepted video answer must select the new WebRTC owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            Some(&crate::webtransport::Gone::TakenOver),
+            "{tag}: accepted video answer must displace the WT client with 4410"
+        );
+        assert!(
+            !media.attached(),
+            "{tag}: accepted video answer must detach the WT client"
+        );
+    }
+}
+
+/// #1781 (amendment 111 §0 / H13): a video answer that refuses the video m-line with port 0
+/// must not select the session owner or displace an attached WebTransport client (no 4410).
+#[test]
+fn a_refused_video_answer_at_port_zero_leaves_owner_and_webtransport_untouched() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    assert_refused_video_answer_leaves_owner_and_webtransport_untouched(
+        "port0",
+        video_at_port_zero,
+    );
+}
+
+/// #1781 (amendment 111 §0 / H13): a video answer that refuses the video m-line with
+/// `a=inactive` must not select the session owner or displace an attached WebTransport
+/// client (no 4410).
+#[test]
+fn an_inactive_video_answer_leaves_owner_and_webtransport_untouched() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    assert_refused_video_answer_leaves_owner_and_webtransport_untouched("inactive", video_inactive);
+}
+
+/// #1781 (amendment 111 H13, "the first answer that does not refuse"): a refused answer
+/// does not use up the selection, so the same peer's later accepting answer on the same
+/// transport selects the owner and takes the session from the WebTransport client.
+#[test]
+fn the_same_peers_accepting_answer_after_a_refused_one_selects_the_owner() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("port0", video_at_port_zero as fn(&str) -> String),
+        ("inactive", video_inactive),
+    ] {
+        let (mut host, media, _wt) = start_webtransport(&format!("refused-then-accepted-{tag}"));
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        let mut peer = Peer::new();
+        let answer = capture_video_answer(&mut host, &mut peer);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        assert!(
+            matches!(host.transports.owner(), Owner::Wt { left: false, .. }),
+            "{tag}: the refused answer must leave the WT owner"
+        );
+        let transport = host.transports.video.id;
+
+        // The same peer asks again and answers the new offer without refusing video.
+        let peer = attach_as(&mut host, peer);
+        assert!(streaming(&peer), "{tag}");
+        assert_eq!(
+            host.replaced,
+            [],
+            "{tag}: the same peer must keep its transport"
+        );
+        assert_eq!(
+            host.transports.video.id, transport,
+            "{tag}: the same transport answers"
+        );
+        assert_eq!(
+            host.transports.owner(),
+            Owner::WebRtc(transport),
+            "{tag}: the accepting answer after a refused one must select the owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            Some(&crate::webtransport::Gone::TakenOver),
+            "{tag}: the accepting answer must take the session from the WT client"
+        );
+    }
+}
+
+/// Capture `peer`'s video answer while buffering ICE candidates from both sides so the
+/// caller can apply a munged (refused) video answer and still let ICE + DTLS reach
+/// `Connected` on the shared BUNDLE transport.
+fn capture_video_answer_with_ice(
+    host: &mut Host,
+    peer: &mut Peer,
+) -> (String, Vec<SignalMsg>, Vec<SignalMsg>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got_offer = false;
+    let mut host_ice = Vec::new();
+    let mut peer_ice = Vec::new();
+    while Instant::now() < deadline {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            match &msg {
+                SignalMsg::Offer { pc, sdp } => {
+                    let id = pc.unwrap_or_default();
+                    host.transports.offer_sent(id, sdp);
+                    host.wire.push(("offer", id, sdp.clone()));
+                    if id == PcId::Video && !got_offer {
+                        got_offer = true;
+                        peer.pc(*pc).inbound(msg);
+                    }
+                }
+                SignalMsg::Ice { pc, .. } if pc.unwrap_or_default() == PcId::Video => {
+                    host_ice.push(msg);
+                }
+                _ => {}
+            }
+        }
+        while let Some(msg) = peer.video.outbound() {
+            match msg {
+                SignalMsg::Answer { sdp, .. } => return (sdp, host_ice, peer_ice),
+                SignalMsg::Ice { candidate, .. } => {
+                    peer_ice.push(SignalMsg::Ice {
+                        candidate,
+                        pc: Some(PcId::Video),
+                    });
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("peer never produced a video answer (got_offer={got_offer})");
+}
+
+/// Replay buffered video ICE candidates and pump until `host`'s video PC reaches
+/// `Connected` (or return false at timeout).
+fn connect_video_pc(
+    host: &mut Host,
+    peer: &mut Peer,
+    host_ice: Vec<SignalMsg>,
+    peer_ice: Vec<SignalMsg>,
+) -> bool {
+    for msg in host_ice {
+        peer.video.inbound(msg);
+    }
+    for msg in peer_ice {
+        host.inbound(msg);
+    }
+    pump(host, peer, Duration::from_secs(10), |h, _| {
+        h.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+            == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+    })
+}
+
+/// Count `GstForceKeyUnit` upstream events (`resize::force_idr`) delivered to `encoder`'s
+/// src pad from any thread (including `webrtcbin`'s `connection-state` thread).
+fn count_forced_idrs(encoder: &gst::Element) -> Arc<AtomicU64> {
+    let count = Arc::new(AtomicU64::new(0));
+    let seen = count.clone();
+    encoder.static_pad("src").expect("encoder src").add_probe(
+        gst::PadProbeType::EVENT_UPSTREAM,
+        move |_, info| {
+            if info
+                .event()
+                .and_then(|e| e.structure())
+                .is_some_and(|s| s.name() == "GstForceKeyUnit")
+            {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    count
+}
+
+/// #1781 round 2 (amendment 111 §0 / H13): a WebRTC video transport whose peer refused the
+/// video m-line (port 0 or `a=inactive`) on the session's original offer while WebTransport
+/// owns the session must not touch the shared encoder — no ABR claim/take-over, no forced
+/// IDR, and no tail open even once ICE/DTLS reaches `Connected`. When the same peer later
+/// answers with video accepted, normal behaviour resumes on the same transport.
+#[test]
+fn a_refused_first_answer_never_touches_encoder_until_same_peer_accepts() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("port0", video_at_port_zero as fn(&str) -> String),
+        ("inactive", video_inactive),
+    ] {
+        let name = format!("refused-first-enc-{tag}");
+        let session_id = format!("takeover-{name}");
+        let (mut host, media, _wt) = start_webtransport(&name);
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        (media.rate().expect("WT ABR rate").start)();
+        let wt_owner = host.transports.owner();
+        let wt_abr_owner = host.metrics.abr_owner();
+        assert!(
+            matches!(wt_owner, Owner::Wt { left: false, .. }),
+            "{tag}: expected WT owner, got {wt_owner:?}"
+        );
+        assert_ne!(
+            wt_abr_owner, 0,
+            "{tag}: WT ABR loop must own the encoder before the refusing peer answers"
+        );
+
+        let forced_idrs = count_forced_idrs(&host.encoder);
+        let abr_claimed = Arc::new(AtomicBool::new(false));
+        let hit = abr_claimed.clone();
+        super::abr_glue::start_pause::arm(
+            &session_id,
+            super::abr_glue::start_pause::Step::BeforeClaim,
+            move || {
+                hit.store(true, Ordering::SeqCst);
+            },
+        );
+
+        let mut peer = Peer::new();
+        let (answer, host_ice, peer_ice) = capture_video_answer_with_ice(&mut host, &mut peer);
+        let transport = host.transports.video.id;
+        let idrs_before = forced_idrs.load(Ordering::SeqCst);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        let connected = connect_video_pc(&mut host, &mut peer, host_ice, peer_ice);
+        assert!(
+            connected,
+            "{tag}: refusing peer's PC must still reach Connected on its data-channel BUNDLE"
+        );
+        // Settle briefly so any deferred encoder probe or ABR callback would have fired.
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(
+            host.transports.owner(),
+            wt_owner,
+            "{tag}: refused first answer must leave WT as session owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            None,
+            "{tag}: refused first answer must not close the WT client"
+        );
+        assert!(
+            media.attached(),
+            "{tag}: WT client must stay attached after a refused first answer"
+        );
+        assert_eq!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: refused first answer must not claim/take over the encoder ABR from WT"
+        );
+        assert!(
+            !abr_claimed.load(Ordering::SeqCst),
+            "{tag}: abr_glue::start must not be entered for a refusing transport"
+        );
+        assert!(
+            !host.transports.video.sending(),
+            "{tag}: refused first answer must not open the RTP tail"
+        );
+        assert_eq!(
+            forced_idrs.load(Ordering::SeqCst),
+            idrs_before,
+            "{tag}: refused first answer must not force an IDR on the shared encoder"
+        );
+
+        // Same peer now answers a fresh offer accepting video: normal behaviour resumes
+        // on the same transport — claim ABR, force IDR, open tail, displace WT, stream.
+        let peer = attach_as(&mut host, peer);
+        assert!(streaming(&peer), "{tag}: peer must stream once accepted");
+        assert_eq!(
+            host.replaced,
+            [],
+            "{tag}: the same peer must keep its transport"
+        );
+        assert_eq!(
+            host.transports.video.id, transport,
+            "{tag}: the same transport must serve the accepting answer"
+        );
+        assert_eq!(
+            host.transports.owner(),
+            Owner::WebRtc(transport),
+            "{tag}: accepting answer must select WebRTC owner"
+        );
+        assert_eq!(
+            wt.gone.get(),
+            Some(&crate::webtransport::Gone::TakenOver),
+            "{tag}: accepting answer must displace the WT client"
+        );
+        assert!(
+            abr_claimed.load(Ordering::SeqCst),
+            "{tag}: abr_glue::start must run once the same peer accepts video"
+        );
+        assert_ne!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: WebRTC ABR must own the encoder after accepting video"
+        );
+        assert_ne!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: WebRTC ABR must have taken the encoder from WT"
+        );
+        assert!(
+            host.transports.video.sending(),
+            "{tag}: RTP tail must open once the same peer accepts video"
+        );
+        assert!(
+            forced_idrs.load(Ordering::SeqCst) > idrs_before,
+            "{tag}: accepting answer on an already-connected transport must force an IDR"
+        );
+    }
+}
+
+/// #1781 round 2: the same encoder-access invariant covers REPLACEMENT transports too. A
+/// replacement PC whose peer refuses video (`a=inactive` or port 0) and reaches `Connected`
+/// must neither claim ABR, force an IDR, nor open its tail.
+#[test]
+fn a_refused_replacement_answer_never_opens_tail_forces_idr_or_claims_abr() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("inactive", video_inactive as fn(&str) -> String),
+        ("port0", video_at_port_zero),
+    ] {
+        let name = format!("refused-repl-enc-{tag}");
+        let session_id = format!("takeover-{name}");
+        let mut host = Host::start(&name);
+        let _first = first_attach(&mut host);
+        let first_id = host.transports.video.id;
+        assert!(host.transports.video.sending(), "{tag}: first peer sending");
+        assert_ne!(host.metrics.abr_owner(), 0, "{tag}: first peer claimed ABR");
+
+        // Second browser triggers replacement of the video transport.
+        let mut peer_b = Peer::another_browser();
+        request_offers(&mut host);
+        let trigger = capture_video_answer(&mut host, &mut peer_b);
+        let replaced = host
+            .transports
+            .inbound(
+                SignalMsg::Answer {
+                    sdp: trigger,
+                    pc: Some(PcId::Video),
+                },
+                &host.sig_tx,
+                None,
+                None,
+            )
+            .expect("new peer triggers replacement");
+        assert_eq!(
+            replaced,
+            Some(PcId::Video),
+            "{tag}: new peer must replace video transport"
+        );
+        let repl_id = host.transports.video.id;
+        assert_ne!(
+            repl_id, first_id,
+            "{tag}: replacement gets a new transport id"
+        );
+        assert_eq!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: replace_video resets ABR owner to 0 before the replacement peer accepts"
+        );
+
+        let forced_idrs = count_forced_idrs(&host.encoder);
+        let abr_claimed = Arc::new(AtomicBool::new(false));
+        let hit = abr_claimed.clone();
+        super::abr_glue::start_pause::arm(
+            &session_id,
+            super::abr_glue::start_pause::Step::BeforeClaim,
+            move || {
+                hit.store(true, Ordering::SeqCst);
+            },
+        );
+
+        // Fresh peer on the replacement transport answers refusing video and connects ICE.
+        let mut peer_b = Peer::another_browser();
+        let (answer, host_ice, peer_ice) = capture_video_answer_with_ice(&mut host, &mut peer_b);
+        let idrs_before = forced_idrs.load(Ordering::SeqCst);
+        apply_refused_video_answer(&mut host, refuse(&answer), tag);
+        let connected = connect_video_pc(&mut host, &mut peer_b, host_ice, peer_ice);
+        assert!(
+            connected,
+            "{tag}: refusing replacement PC must reach Connected on its data-channel BUNDLE"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_ne!(
+            host.transports.owner(),
+            Owner::WebRtc(repl_id),
+            "{tag}: refusing replacement must not become session owner"
+        );
+        assert_eq!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: refusing replacement must not claim the encoder ABR"
+        );
+        assert!(
+            !abr_claimed.load(Ordering::SeqCst),
+            "{tag}: abr_glue::start must not be entered for a refusing replacement transport"
+        );
+        assert!(
+            !host.transports.video.sending(),
+            "{tag}: refusing replacement must not open the RTP tail"
+        );
+        assert_eq!(
+            forced_idrs.load(Ordering::SeqCst),
+            idrs_before,
+            "{tag}: refusing replacement must not force an IDR on the shared encoder"
+        );
+
+        // Positive control: a third browser accepting video replaces it, claims ABR, and streams.
+        let peer_c = attach_as(&mut host, Peer::another_browser());
+        assert!(streaming(&peer_c), "{tag}: third peer must stream");
+        assert!(
+            abr_claimed.load(Ordering::SeqCst),
+            "{tag}: accepting replacement must enter abr_glue::start"
+        );
+        assert_ne!(
+            host.metrics.abr_owner(),
+            0,
+            "{tag}: accepting replacement must claim ABR"
+        );
+        assert!(
+            host.transports.video.sending(),
+            "{tag}: accepting replacement must open the tail"
+        );
+        assert!(
+            forced_idrs.load(Ordering::SeqCst) > idrs_before,
+            "{tag}: accepting replacement must force an IDR"
+        );
+    }
+}
+
+/// #1781 S1: when a WebTransport viewer owns ABR, replacing the WebRTC video transport for
+/// a new (refusing) peer must not reset the shared encoder (`reset_to_launch`), drop WT's
+/// ABR ownership/hooks, or overwrite the encoder bitrate or published setpoint.
+#[test]
+fn a_refusing_replacement_while_wt_owns_abr_leaves_encoder_and_owner_untouched() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, refuse) in [
+        ("inactive", video_inactive as fn(&str) -> String),
+        ("port0", video_at_port_zero),
+    ] {
+        let name = format!("refused-repl-wt-abr-{tag}");
+        let (mut host, media, _wt) = start_webtransport(&name);
+        let wt = media
+            .attach(false, Duration::ZERO)
+            .expect("the WebTransport hello is accepted");
+        (media.rate().expect("WT ABR rate").start)();
+        let wt_owner = host.transports.owner();
+        let wt_abr_owner = host.metrics.abr_owner();
+        assert!(
+            matches!(wt_owner, Owner::Wt { left: false, .. }),
+            "{tag}: expected WT owner, got {wt_owner:?}"
+        );
+        assert_ne!(wt_abr_owner, 0, "{tag}: WT must own ABR");
+        assert_eq!(
+            host.metrics.hooks_armed(),
+            (true, true),
+            "{tag}: WT drain and window hooks must be armed"
+        );
+
+        // Move the encoder and published setpoint off launch (2000 → 1000 kbps) so any
+        // `reset_to_launch` or `arm()` setpoint overwrite is immediately observable.
+        let adapted_kbps = 1_000u32;
+        let launch_kbps = host.cfg.stream.bitrate_kbps;
+        assert_ne!(adapted_kbps, launch_kbps, "{tag}: need distinct bitrate");
+        host.encoder.set_property("bitrate", adapted_kbps * 1000);
+        host.metrics.set_abr_setpoint(adapted_kbps);
+        assert_eq!(host.encoder.property::<u32>("bitrate"), adapted_kbps * 1000);
+
+        // First WebRTC peer refuses video on the original transport (records its identity
+        // in `negotiation[Video]` without displacing WT).
+        let mut peer_a = Peer::new();
+        let answer_a = capture_video_answer(&mut host, &mut peer_a);
+        apply_refused_video_answer(&mut host, refuse(&answer_a), tag);
+        let first_id = host.transports.video.id;
+
+        // Second browser sends an answer → triggers `NewPeer` → `replace_video`.
+        let mut peer_b_trigger = Peer::another_browser();
+        request_offers(&mut host);
+        let trigger = capture_video_answer(&mut host, &mut peer_b_trigger);
+        let replaced = host
+            .transports
+            .inbound(
+                SignalMsg::Answer {
+                    sdp: trigger,
+                    pc: Some(PcId::Video),
+                },
+                &host.sig_tx,
+                None,
+                None,
+            )
+            .expect("new peer triggers replacement");
+        assert_eq!(
+            replaced,
+            Some(PcId::Video),
+            "{tag}: second peer must trigger video transport replacement"
+        );
+        assert_ne!(
+            host.transports.video.id, first_id,
+            "{tag}: replacement must build a new video transport"
+        );
+
+        // Immediately after `replace_video` (before any answer on the replacement): WT's
+        // ABR ownership, hooks, encoder bitrate, and setpoint must all be untouched.
+        assert_eq!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: replace_video must leave WT as ABR owner"
+        );
+        assert_eq!(
+            host.metrics.hooks_armed(),
+            (true, true),
+            "{tag}: replace_video must not drop WT's ABR hooks"
+        );
+        assert_eq!(
+            host.encoder.property::<u32>("bitrate"),
+            adapted_kbps * 1000,
+            "{tag}: replace_video must not write the launch bitrate while WT owns ABR"
+        );
+        assert_eq!(
+            host.metrics.drain_window(Instant::now()).abr_setpoint_kbps,
+            Some(f64::from(adapted_kbps)),
+            "{tag}: replace_video must not overwrite WT's live abr_setpoint"
+        );
+
+        // The replacement peer now answers refusing video and connects ICE: still no
+        // encoder disturbance.
+        let forced_idrs = count_forced_idrs(&host.encoder);
+        let idrs_before = forced_idrs.load(Ordering::SeqCst);
+        let mut peer_b = Peer::another_browser();
+        let (answer_b, host_ice, peer_ice) = capture_video_answer_with_ice(&mut host, &mut peer_b);
+        apply_refused_video_answer(&mut host, refuse(&answer_b), tag);
+        assert!(
+            connect_video_pc(&mut host, &mut peer_b, host_ice, peer_ice),
+            "{tag}: refusing replacement PC must reach Connected"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(
+            host.transports.owner(),
+            wt_owner,
+            "{tag}: WT must remain session owner"
+        );
+        assert_eq!(wt.gone.get(), None, "{tag}: WT client must stay open");
+        assert_eq!(
+            host.metrics.abr_owner(),
+            wt_abr_owner,
+            "{tag}: refusing replacement must leave WT as ABR owner"
+        );
+        assert_eq!(
+            host.encoder.property::<u32>("bitrate"),
+            adapted_kbps * 1000,
+            "{tag}: refusing replacement must leave WT's encoder bitrate untouched"
+        );
+        assert!(!host.transports.video.sending(), "{tag}: tail stays gated");
+        assert_eq!(
+            forced_idrs.load(Ordering::SeqCst),
+            idrs_before,
+            "{tag}: refusing replacement must not force an IDR"
+        );
+    }
+}
+
+/// #1781 S1 positive control: when the retiring WebRTC transport's own ABR loop owns the
+/// encoder, `replace_video` still resets the encoder back to its launch operating point
+/// and clears ABR ownership/hooks.
+#[test]
+fn a_webrtc_owned_replacement_still_resets_the_encoder_to_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("webrtc-owned-reset");
+    let _first = first_attach(&mut host);
+    let first_abr_owner = host.metrics.abr_owner();
+    assert_ne!(first_abr_owner, 0, "first WebRTC peer must own ABR");
+    assert_eq!(host.metrics.hooks_armed(), (true, true));
+
+    // Move the encoder off launch (2000 → 1000 kbps) as if the retiring WebRTC ABR loop
+    // had stepped it down.
+    let adapted_kbps = 1_000u32;
+    let launch_kbps = host.cfg.stream.bitrate_kbps;
+    assert_ne!(adapted_kbps, launch_kbps);
+    host.encoder.set_property("bitrate", adapted_kbps * 1000);
+    host.metrics.set_abr_setpoint(adapted_kbps);
+    assert_eq!(host.encoder.property::<u32>("bitrate"), adapted_kbps * 1000);
+
+    // Second browser triggers `replace_video` while the retiring WebRTC loop owns ABR.
+    let mut peer_b = Peer::another_browser();
+    request_offers(&mut host);
+    let trigger = capture_video_answer(&mut host, &mut peer_b);
+    let replaced = host
+        .transports
+        .inbound(
+            SignalMsg::Answer {
+                sdp: trigger,
+                pc: Some(PcId::Video),
+            },
+            &host.sig_tx,
+            None,
+            None,
+        )
+        .expect("new peer triggers replacement");
+    assert_eq!(replaced, Some(PcId::Video));
+
+    assert_eq!(
+        host.metrics.abr_owner(),
+        0,
+        "WebRTC-owned replacement must clear ABR owner to 0"
+    );
+    assert_eq!(
+        host.metrics.hooks_armed(),
+        (false, false),
+        "WebRTC-owned replacement must clear the retiring loop's hooks"
+    );
+    assert_eq!(
+        host.encoder.property::<u32>("bitrate"),
+        launch_kbps * 1000,
+        "WebRTC-owned replacement must write the launch bitrate back to the encoder"
+    );
+    assert_eq!(
+        host.metrics.drain_window(Instant::now()).abr_setpoint_kbps,
+        Some(f64::from(launch_kbps)),
+        "WebRTC-owned replacement must publish the launch setpoint"
+    );
+
+    // Accepting peer on the replacement transport claims ABR and streams cleanly.
+    let peer_b = attach_as(&mut host, Peer::another_browser());
+    assert!(streaming(&peer_b));
+    assert_ne!(host.metrics.abr_owner(), 0);
+    assert_ne!(host.metrics.abr_owner(), first_abr_owner);
+}
+
 /// Amendments 42 and 43 together: a peer-less answer on a transport that replaced another
 /// and has a peer is dropped without a word, not reported as an abandoned takeover.
 #[test]
@@ -3042,7 +4086,7 @@ fn a_peerless_answer_on_a_taken_over_transport_is_dropped_without_an_error() {
     let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
     assert!(up, "the first peer never streamed: {}", describe(&a));
     for pc in [PcId::Video, PcId::Audio] {
-        let _ = session.to_host.send(SignalMsg::RestartIce { pc: Some(pc) });
+        session.send_signal(SignalMsg::RestartIce { pc: Some(pc) });
     }
     let mut b = Peer::new();
     let up = session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p));
@@ -3051,14 +4095,14 @@ fn a_peerless_answer_on_a_taken_over_transport_is_dropped_without_an_error() {
     let offers = session.offers[PcId::Video as usize];
 
     session.mute = true;
-    let _ = session.to_host.send(SignalMsg::RestartIce {
+    session.send_signal(SignalMsg::RestartIce {
         pc: Some(PcId::Video),
     });
     let reoffered = session.pump(&mut b, Duration::from_secs(10), |s, _| {
         s.offers[PcId::Video as usize] > offers
     });
     assert!(reoffered, "offers per PC: {:?}", session.offers);
-    let _ = session.to_host.send(SignalMsg::Answer {
+    session.send_signal(SignalMsg::Answer {
         sdp: without_fingerprint(&with_other_ice(&answer)),
         pc: Some(PcId::Video),
     });
@@ -3119,6 +4163,180 @@ fn an_abandoned_takeover_is_reaped_when_idle() {
     );
 }
 
+/// A peer that vanishes leaves the host's ICE `connected` until consent lapses, 30 s later
+/// (measured on 1.28.8, no `disconnected` in between). True once `host`'s video transport
+/// reads `failed`.
+fn video_ice_fails(host: &Host) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let failed = || {
+        host.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCICEConnectionState>("ice-connection-state")
+            == gstreamer_webrtc::WebRTCICEConnectionState::Failed
+    };
+    while !failed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    failed()
+}
+
+/// #1781: a transport whose ICE failed after the runner last read it, and that a takeover
+/// retires before the next read, still starts the failure-held deadline.
+#[test]
+fn a_failure_is_read_from_the_transport_a_takeover_retires() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("retire-failed");
+    let a = first_attach(&mut host);
+    a.stop();
+    assert!(video_ice_fails(&host), "the host's ICE never failed");
+    assert_eq!(
+        host.transports.failure_since(),
+        None,
+        "nothing has read it yet"
+    );
+
+    for pc in [PcId::Video, PcId::Audio] {
+        let sdp = with_other_ice(&last_answer(&host, pc));
+        host.inbound(SignalMsg::Answer { sdp, pc: Some(pc) });
+    }
+
+    assert_eq!(host.replaced, [PcId::Video, PcId::Audio]);
+    assert!(
+        host.transports.failure_since().is_some(),
+        "the retired transport's failure was lost with it"
+    );
+}
+
+/// #1781 Must 2: the video m-line is read from the description webrtcbin holds. A duplicate
+/// answer keeping video never reaches webrtcbin (the transport is `stable`), so a peer that
+/// refused video, connected over the bundled data channel, still holds the deadline.
+#[test]
+fn a_duplicate_answer_keeping_video_leaves_the_deadline_armed() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("dup-refused");
+    let a = first_attach(&mut host);
+    a.stop();
+    assert!(video_ice_fails(&host), "the host's ICE never failed");
+    host.transports.note_failures();
+    assert!(host.transports.failure_since().is_some(), "not armed");
+
+    // A second page takes over, refusing video; ICE and DTLS come up for its data channel.
+    host.munge_answer = Some(|a: String| {
+        if a.contains("m=video") {
+            video_inactive(&a)
+        } else {
+            a
+        }
+    });
+    request_offers(&mut host);
+    let mut b = Peer::new();
+    let connected = |h: &Host| {
+        let webrtc = &h.transports.video.webrtc;
+        webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
+            == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+    };
+    let up = pump(&mut host, &mut b, Duration::from_secs(20), |h, _| {
+        connected(h)
+    });
+    assert!(up, "the refusing peer never connected: {}", describe(&b));
+    assert_eq!(host.replaced.first(), Some(&PcId::Video));
+    // Past the keyframe that opens the tail to it.
+    pump(&mut host, &mut b, Duration::from_secs(2), |_, _| false);
+    host.transports.note_failures();
+    assert!(
+        host.transports.failure_since().is_some(),
+        "no video route yet"
+    );
+
+    host.munge_answer = None;
+    let duplicate = last_answer(&host, PcId::Video).replacen("a=inactive", "a=recvonly", 1);
+    assert_eq!(
+        host.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCSignalingState>("signaling-state"),
+        gstreamer_webrtc::WebRTCSignalingState::Stable,
+        "the duplicate-answer gate drops it"
+    );
+    host.inbound(SignalMsg::Answer {
+        sdp: duplicate,
+        pc: Some(PcId::Video),
+    });
+    pump(&mut host, &mut b, Duration::from_secs(1), |_, _| false);
+    host.transports.note_failures();
+    assert!(
+        host.transports.failure_since().is_some(),
+        "an answer webrtcbin never took ended the deadline"
+    );
+}
+
+/// #1781 through the runner: the peer vanishes, its video transport's ICE fails and is
+/// logged once, and the session ends a window after the failure although a takeover
+/// replaced the transport since.
+#[test]
+fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let window = Duration::from_secs(10);
+    let mut session = Session::start("ice-failed", window);
+    let mut a = Peer::new();
+    let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
+    assert!(up, "the first peer never streamed: {}", describe(&a));
+    let said = || {
+        crate::test_log::warnings()
+            .iter()
+            .filter(|l| l.contains("transport-ice-failed") && l.contains("video PC"))
+            .count()
+    };
+    let before = said();
+    a.stop();
+    // Nobody answers the takeover's new transports.
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let failed = session.pump(&mut nobody, Duration::from_secs(45), |_, _| said() > before);
+    assert!(failed, "the runner never logged the failure");
+    let failed_at = Instant::now();
+    session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
+    for pc in [PcId::Video, PcId::Audio] {
+        let sdp = with_other_ice(session.answers[pc as usize].as_ref().unwrap());
+        session.send_signal(SignalMsg::Answer { sdp, pc: Some(pc) });
+    }
+
+    let reaped = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::StoppingFor("idle_timeout")))
+    });
+    let after = failed_at.elapsed();
+    assert!(reaped, "the session was not reaped: {:?}", session.ended);
+    assert_eq!(
+        session.offers[PcId::Video as usize],
+        2,
+        "the takeover's transport offered"
+    );
+    // The takeover 4 s after the failure would have given its transport a window of its own.
+    // The lower bound allows the runner's 100 ms tick and this pump's polling.
+    assert!(
+        after + Duration::from_millis(500) >= window && after < window + Duration::from_secs(2),
+        "reaped {after:?} after the failure"
+    );
+    assert_eq!(said(), before + 1, "the failure is logged once");
+    let ended = session.ends_within(Duration::from_secs(15));
+    assert!(
+        matches!(&ended, Some(SessionEvent::Failed(reason)) if reason.starts_with("idle:")),
+        "{ended:?}"
+    );
+}
+
 /// The session's first transport, never answered by anyone: a stop ends it on `develop`
 /// too, and still does.
 #[test]
@@ -3168,7 +4386,7 @@ fn a_reload_inside_the_peer_rejoin_grace_rejoins_the_same_session() {
     // its peer connections, sending one `restart_ice` for each inside the grace.
     let mut b = Peer::new();
     for pc in [PcId::Video, PcId::Audio] {
-        let _ = session.to_host.send(SignalMsg::RestartIce { pc: Some(pc) });
+        session.send_signal(SignalMsg::RestartIce { pc: Some(pc) });
     }
     let up = session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p));
     assert!(
@@ -3244,7 +4462,7 @@ fn a_reload_that_never_comes_ends_the_session_after_the_peer_rejoin_grace() {
         session
             .log
             .iter()
-            .any(|e| matches!(e, SessionEvent::Stopping)),
+            .any(|e| matches!(e, SessionEvent::StoppingFor("client_disconnected"))),
         "the grace ends with Stopping first"
     );
     assert!(
@@ -3341,10 +4559,10 @@ fn a_game_exit_during_the_peer_rejoin_grace_never_ends_the_held_runtime() {
     );
     assert!(session.ended.is_none());
     assert!(
-        !session
-            .log
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::Stopped { .. })),
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::Stopped { .. }
+        )),
         "the grace emitted Stopping/Stopped after Held: {:?}",
         session.log
     );
@@ -3420,10 +4638,10 @@ fn a_webtransport_takeover_inside_the_peer_rejoin_grace_keeps_the_session() {
         session.ended
     );
     assert!(
-        !session
-            .log
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::Stopped { .. })),
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::Stopped { .. }
+        )),
         "the grace emitted Stopping/Stopped after the takeover: {:?}",
         session.log
     );
@@ -3433,6 +4651,978 @@ fn a_webtransport_takeover_inside_the_peer_rejoin_grace_keeps_the_session() {
     assert!(
         matches!(ended, Some(SessionEvent::Stopped { .. })),
         "the session did not stop: {ended:?}"
+    );
+}
+
+/// #1781 Must 3 through the runner: the peer vanishes and its ICE failure (which also ends
+/// its hold on the media) starts the deadline; a WebTransport client then attaches and
+/// leaves between two ticks. It took the media, so the deadline ends and the window runs
+/// from its leaving.
+#[test]
+fn a_webtransport_client_between_ticks_ends_a_failure_held_deadline() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let registry = webtransport_registry("wt-failed");
+    let window = Duration::from_secs(10);
+    let mut session = Session::start_with("wt-failed", window, |cfg| {
+        cfg.webtransport = true;
+    });
+    let mut a = Peer::new();
+    assert!(
+        session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)),
+        "the first peer never streamed: {}",
+        describe(&a)
+    );
+    let media = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(media) = registry.media_of(&session.id) {
+                break media;
+            }
+            assert!(Instant::now() < deadline, "the tap never registered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let said = || {
+        crate::test_log::warnings()
+            .iter()
+            .filter(|l| l.contains("transport-ice-failed") && l.contains("video PC"))
+            .count()
+    };
+    let before = said();
+    a.stop();
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let failed = session.pump(&mut nobody, Duration::from_secs(45), |_, _| said() > before);
+    assert!(failed, "the runner never logged the failure");
+    session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
+
+    let client = media
+        .attach(false, Duration::ZERO)
+        .expect("the WebTransport hello is accepted");
+    media.detach(client.id);
+    let left = Instant::now();
+
+    let reaped = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::StoppingFor("idle_timeout")))
+    });
+    let after = left.elapsed();
+    assert!(reaped, "the session was not reaped: {:?}", session.ended);
+    // The failure's own deadline was 6 s after the client left.
+    assert!(
+        after + Duration::from_millis(500) >= window && after < window + Duration::from_secs(2),
+        "reaped {after:?} after the client left"
+    );
+    let ended = session.ends_within(Duration::from_secs(15));
+    assert!(
+        matches!(&ended, Some(SessionEvent::Failed(reason)) if reason.starts_with("idle:")),
+        "{ended:?}"
+    );
+}
+
+/// #1781 finding 1: only an answer webrtcbin applied makes its peer the session's owner. After
+/// an adoption nobody owns it; a duplicate the gate drops and an answer webrtcbin refuses
+/// leave it so, and the viewer's answer to the next offer takes it.
+#[test]
+fn an_answer_owns_the_session_only_once_webrtcbin_applied_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("owner-confirmed");
+    let mut a = first_attach(&mut host);
+    let video = host.transports.video.id;
+    assert_eq!(host.transports.owner(), Owner::WebRtc(video));
+    host.transports.adopted();
+    assert_eq!(host.transports.owner(), Owner::None);
+    let answer = last_answer(&host, PcId::Video);
+    host.inbound(SignalMsg::Answer {
+        sdp: answer.clone(),
+        pc: Some(PcId::Video),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(host.transports.owner(), Owner::None, "a dropped duplicate");
+
+    host.inbound(SignalMsg::RestartIce {
+        pc: Some(PcId::Video),
+    });
+    let webrtc = host.transports.video.webrtc.clone();
+    let offering = move || {
+        webrtc.property::<gstreamer_webrtc::WebRTCSignalingState>("signaling-state")
+            == gstreamer_webrtc::WebRTCSignalingState::HaveLocalOffer
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !offering() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(offering(), "no restart offer");
+    // One m-line short of the offer: webrtcbin refuses it, and it still names A.
+    let short = answer[..answer.rfind("m=").expect("two m-lines")].to_string();
+    host.inbound(SignalMsg::Answer {
+        sdp: short,
+        pc: Some(PcId::Video),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(offering(), "webrtcbin took the short answer");
+    assert_eq!(host.transports.owner(), Owner::None, "a refused answer");
+
+    let owned = pump(&mut host, &mut a, Duration::from_secs(10), |h, _| {
+        h.transports.owner() == Owner::WebRtc(video)
+    });
+    assert!(
+        owned,
+        "the viewer's applied answer did not take the session"
+    );
+}
+
+/// #1781 Must 1: a WebTransport `hello` accepted while the runner is sleeping inside the
+/// 1 s `SCTP_STOP_RACE_GRACE` wait must not have amendment 92's peer-rejoin grace armed
+/// behind it (which would reap the live WebTransport client 10 s later).
+#[test]
+fn a_webtransport_hello_during_the_sctp_stop_race_wait_is_not_reaped() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let registry = webtransport_registry("sctp-race-wt");
+    let mut session = Session::start_with("sctp-race-wt", Duration::from_secs(600), |cfg| {
+        cfg.webtransport = true;
+    });
+    let mut a = Peer::new();
+    assert!(
+        session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)),
+        "the first peer never streamed: {}",
+        describe(&a)
+    );
+    let media = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(media) = registry.media_of(&session.id) {
+                break media;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the session's WebTransport tap never registered"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            *crate::session::runner::SCTP_STOP_RACE_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _guard = HookGuard;
+    let (hook_tx, hook_rx) = std::sync::mpsc::channel();
+    *crate::session::runner::SCTP_STOP_RACE_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook_tx);
+
+    // Abort A's SCTP association and wait until the runner has passed the pre-wait check
+    // and entered the 1 s stop-race wait.
+    let sent = a.video.abort_sctp();
+    let left = session.pump(&mut a, Duration::from_secs(2), |_, _| {
+        sent.load(Ordering::SeqCst)
+    });
+    assert!(left, "the ABORT never left peer A");
+    a.stop();
+    let mut nobody = Peer::new();
+    let in_wait = session.pump(&mut nobody, Duration::from_secs(10), |_, _| {
+        hook_rx.try_recv().is_ok()
+    });
+    assert!(
+        in_wait,
+        "the runner never entered the 1 s SCTP stop-race wait"
+    );
+
+    // Accept a WebTransport hello DURING the 1 s wait.
+    let _wt = media
+        .attach(false, Duration::ZERO)
+        .expect("WebTransport hello during 1 s stop-race wait must be accepted");
+    assert!(media.attached(), "WebTransport client is not attached");
+    drop(a);
+
+    // Past the 1 s stop-race wait + 10 s peer-rejoin grace: the WT client must survive.
+    assert!(
+        !session.pump(&mut nobody, Duration::from_secs(13), |s, _| s
+            .ended
+            .is_some()),
+        "a stale SCTP error armed grace over the WT client and reaped the session: {:?}",
+        session.ended
+    );
+    assert!(
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::Stopped { .. }
+        )),
+        "grace emitted Stopping/Stopped while WT client streamed: {:?}",
+        session.log
+    );
+
+    session.stop.store(true, Ordering::SeqCst);
+    let ended = session.ends_within(Duration::from_secs(10));
+    assert!(
+        matches!(ended, Some(SessionEvent::Stopped { .. })),
+        "the session did not stop cleanly: {ended:?}"
+    );
+}
+
+/// #1781 Must 3: a rejected first SDP on a replacement transport must not consume its
+/// first-answer ownership transition; a valid second SDP from that peer must take
+/// ownership off the retired transport.
+#[test]
+fn a_rejected_first_answer_does_not_consume_ownership_for_a_valid_second_answer() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("reject-first-apply-second");
+    let _a = first_attach(&mut host);
+    let launch = host.transports.video.id;
+    assert_eq!(host.transports.owner(), Owner::WebRtc(launch));
+
+    // Trigger replacement of the video transport with a new peer identity (Peer B).
+    let trigger = with_another_certificate(with_other_ice(&last_answer(&host, PcId::Video)));
+    host.inbound(SignalMsg::Answer {
+        sdp: trigger,
+        pc: Some(PcId::Video),
+    });
+    let replacement = host.transports.video.id;
+    assert_ne!(replacement, launch, "video transport was not replaced");
+    assert_eq!(
+        host.transports.owner(),
+        Owner::WebRtc(launch),
+        "ownership stays on the retired transport until the replacement confirms an answer"
+    );
+
+    // Wait for the replacement's offer and let Peer B generate a real valid answer for it.
+    let mut b = Peer::another_browser();
+    let got_offer = pump(&mut host, &mut b, Duration::from_secs(10), |h, _| {
+        h.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCSignalingState>("signaling-state")
+            == gstreamer_webrtc::WebRTCSignalingState::HaveLocalOffer
+    });
+    assert!(got_offer, "replacement transport never made an offer");
+
+    // Extract Peer B's real answer without letting pump() deliver it to the host yet.
+    let mut valid_b_answer = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while valid_b_answer.is_none() && Instant::now() < deadline {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            if let SignalMsg::Offer { pc, .. } = &msg {
+                if pc.unwrap_or_default() == PcId::Video {
+                    b.pc(*pc).inbound(msg);
+                }
+            }
+        }
+        while let Some(msg) = b.video.outbound() {
+            if let SignalMsg::Answer { sdp, .. } = msg {
+                valid_b_answer = Some(sdp);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let valid_b_answer = valid_b_answer.expect("Peer B never produced a valid answer");
+
+    // First: send a rejected SDP naming Peer B (one m-line short of the offer).
+    let short_b = valid_b_answer[..valid_b_answer.rfind("m=").expect("two m-lines")].to_string();
+    host.inbound(SignalMsg::Answer {
+        sdp: short_b,
+        pc: Some(PcId::Video),
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        host.transports
+            .video
+            .webrtc
+            .property::<gstreamer_webrtc::WebRTCSignalingState>("signaling-state"),
+        gstreamer_webrtc::WebRTCSignalingState::HaveLocalOffer,
+        "webrtcbin must reject the short SDP"
+    );
+    assert_eq!(
+        host.transports.owner(),
+        Owner::WebRtc(launch),
+        "rejected SDP must not take ownership"
+    );
+
+    // Second: send Peer B's valid answer. It must apply and take ownership.
+    host.inbound(SignalMsg::Answer {
+        sdp: valid_b_answer,
+        pc: Some(PcId::Video),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.transports.owner() != Owner::WebRtc(replacement) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        host.transports.owner(),
+        Owner::WebRtc(replacement),
+        "valid second answer after a rejected first must take ownership"
+    );
+}
+
+/// #1781 Must 5: ICE failure is recorded at the `notify::ice-connection-state` edge with
+/// that edge's timestamp (not poll time), so a blocking swap neither extends the idle
+/// window nor hides a failure that cleared before the poll ran.
+#[test]
+fn an_ice_failure_is_timestamped_at_the_notify_edge_and_logs_even_if_cleared_before_poll() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("ice-edge-time");
+    let a = first_attach(&mut host);
+    let said = || {
+        crate::test_log::warnings()
+            .iter()
+            .filter(|l| l.contains("transport-ice-failed") && l.contains("video PC"))
+            .count()
+    };
+    let before = said();
+    a.stop();
+    // Wait for real webrtcbin ICE to enter Failed WITHOUT calling note_failures() (no poll).
+    assert!(video_ice_fails(&host), "the host's ICE never failed");
+    let edge_observed_at = Instant::now();
+
+    // Simulate a blocking container swap delaying the runner's poll by 3 s, during which
+    // ICE moved off Failed to Checking before the poll ran.
+    std::thread::sleep(Duration::from_secs(3));
+    let ownership = host.transports.ownership.clone();
+    let poll_at = Instant::now();
+    host.transports.note_failed_transports(
+        &mut ownership.lock(),
+        &(
+            crate::session::owner::VideoReading {
+                ice: gstreamer_webrtc::WebRTCICEConnectionState::Checking,
+                connected: false,
+                video_kept: false,
+                sending: false,
+                stats: None,
+            },
+            (gstreamer_webrtc::WebRTCICEConnectionState::Checking, false),
+        ),
+        poll_at,
+    );
+    assert_eq!(
+        said(),
+        before + 1,
+        "a failure that moved off Failed before the poll must still log transport-ice-failed once"
+    );
+    let recorded = host
+        .transports
+        .failure_since()
+        .expect("runner must arm the failure deadline from the notify handler's record");
+    assert!(
+        recorded <= edge_observed_at,
+        "failure deadline was stamped at poll time instead of the ICE notify edge ({:?} later)",
+        recorded.saturating_duration_since(edge_observed_at)
+    );
+}
+
+/// #1781 R4 live check: a real streaming `webrtcbin` exposes an advancing video
+/// `remote-inbound-rtp` receiver report and a selected candidate pair (`local` and `remote`
+/// `address:port`) through `pipeline::read_video_stats`.
+#[test]
+fn live_video_stats_reads_advancing_rr_and_selected_pair() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-rr-stats");
+    // Give the in-process test peer realistic video-session RTCP bandwidth and a short
+    // regular RR cadence so the test observes two advancing receiver reports in ~2 s
+    // rather than waiting on RFC 3550's default 64 kbps bandwidth throttle.
+    let mut a = Peer::new();
+    if let Some(rtpbin) = a
+        .video
+        .webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    {
+        rtpbin.connect_element_added(|_, element| {
+            if element.factory().is_some_and(|f| f.name() == "rtpsession") {
+                element.set_property("bandwidth", 2_000_000.0f64);
+                element.set_property("rtcp-min-interval", 500_000_000u64);
+            }
+        });
+    }
+    assert!(
+        pump(&mut host, &mut a, Duration::from_secs(20), |_, p| {
+            streaming(p)
+        }),
+        "peer never streamed: {}",
+        describe(&a)
+    );
+
+    // Wait for the first RR sample on the live video webrtcbin.
+    let mut first = None;
+    let got_first = pump(&mut host, &mut a, Duration::from_secs(15), |h, _| {
+        if let Some(stats) = super::read_video_stats(&h.transports.video.webrtc) {
+            if let Some(rr) = stats.rr {
+                assert!(
+                    stats.selected_pair.is_some(),
+                    "connected webrtcbin should expose a selected candidate pair"
+                );
+                let pair = stats.selected_pair.unwrap();
+                assert!(
+                    pair.local.contains(':') && pair.remote.contains(':'),
+                    "expected address:port endpoints, got {pair:?}"
+                );
+                first = Some(rr);
+                return true;
+            }
+        }
+        false
+    });
+    let first = first.filter(|_| got_first).expect(
+        "live streaming video webrtcbin never reported a remote-inbound-rtp receiver report",
+    );
+    assert!(
+        first.has_initial_evidence(),
+        "initial RR sample must carry receipt evidence: {first:?}"
+    );
+
+    // Wait for a subsequent RR that strictly advances past the first.
+    let mut second = None;
+    let got_second = pump(&mut host, &mut a, Duration::from_secs(15), |h, _| {
+        if let Some(stats) = super::read_video_stats(&h.transports.video.webrtc) {
+            if let Some(rr) = stats.rr {
+                if rr.advanced_from(&first) {
+                    second = Some(rr);
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    assert!(
+        got_second && second.is_some(),
+        "live streaming video webrtcbin RR never advanced past {first:?}"
+    );
+}
+
+/// Drop outgoing RTCP packets on the peer's video `rtpsession` `send_rtcp_src` pad(s) while
+/// keeping ICE connectivity checks and video RTP untouched. Also hooks `rtpbin`
+/// `element-added` and `rtpsession` `pad-added` so calling this on a fresh `Peer::new()`
+/// before negotiation drops outgoing RTCP from the very first packet (#1781 R6 S3 / A4).
+fn drop_peer_video_rtcp(peer: &Peer) -> usize {
+    fn hook_rtpsession(elem: &gst::Element) -> usize {
+        let mut hooked = 0;
+        for pad in elem.src_pads() {
+            if pad.name().starts_with("send_rtcp_src") {
+                pad.add_probe(
+                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                    |_pad, _info| gst::PadProbeReturn::Drop,
+                );
+                hooked += 1;
+            }
+        }
+        elem.connect_pad_added(|_, pad| {
+            if pad.name().starts_with("send_rtcp_src") {
+                pad.add_probe(
+                    gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                    |_pad, _info| gst::PadProbeReturn::Drop,
+                );
+            }
+        });
+        hooked
+    }
+
+    let mut hooked = 0;
+    if let Some(rtpbin) = peer
+        .video
+        .webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    {
+        let mut iter = rtpbin.iterate_elements();
+        while let Ok(Some(elem)) = iter.next() {
+            if elem.factory().is_some_and(|f| f.name() == "rtpsession") {
+                hooked += hook_rtpsession(&elem);
+            }
+        }
+        rtpbin.connect_element_added(|_, elem| {
+            if elem.factory().is_some_and(|f| f.name() == "rtpsession") {
+                let _ = hook_rtpsession(elem);
+            }
+        });
+    }
+    hooked
+}
+
+/// #1781 R5 Item 10 live test 1 / R6 S3 / A4: a non-reporting GStreamer `webrtcbin` peer
+/// (outgoing video RTCP dropped from the start via `drop_peer_video_rtcp`, class (b) by
+/// construction). Playing for 5 minutes starts no idle deadline and never reaps the session;
+/// logs `idle-evidence-rule` `rule=legacy` once.
+#[test]
+fn live_untuned_peer_plays_5_min_without_starting_deadline() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-untuned-5min");
+    let mut a = Peer::new();
+    // Hook outgoing video RTCP drop before negotiation so the peer is class (b) by
+    // construction and never sends a stray RTCP receiver report.
+    drop_peer_video_rtcp(&a);
+    assert!(
+        pump(&mut host, &mut a, Duration::from_secs(20), |_, p| {
+            streaming(p)
+        }),
+        "the first peer never received media: {}",
+        describe(&a)
+    );
+    assert!(
+        drop_peer_video_rtcp(&a) > 0,
+        "peer rtpsession send_rtcp_src pad must exist"
+    );
+
+    // Confirm the untuned peer really produces no video RR on the live webrtcbin.
+    pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
+    let initial = super::read_video_stats(&host.transports.video.webrtc)
+        .expect("connected live webrtcbin must yield readable get-stats");
+    assert_eq!(
+        initial.rr, None,
+        "untuned GStreamer peer is expected to produce no video RR block on the harness stream"
+    );
+
+    let rtp_before = rtp(&a.video);
+    let t0 = Instant::now();
+    let idle_window = Duration::from_secs(120);
+    let mut reaped = None;
+    let lines = crate::test_log::logged(|| {
+        // Drive 5 minutes (300 s) of runner reap ticks using real live webrtcbin readings,
+        // refreshing live stats every 30 s of simulated time while pumping real media.
+        let mut readings = host.transports.readings(t0);
+        for secs in 0..=300u64 {
+            let now = t0 + Duration::from_secs(secs);
+            if secs > 0 && secs.is_multiple_of(60) {
+                pump(&mut host, &mut a, Duration::from_millis(250), |_, _| false);
+                readings = host.transports.readings(now);
+                assert_eq!(
+                    readings.0.stats.as_ref().and_then(|s| s.rr.as_ref()),
+                    None,
+                    "untuned peer stayed non-reporting at +{secs}s"
+                );
+            }
+            if let Some(reason) = host.transports.apply_reap_tick(
+                &readings,
+                now,
+                Duration::from_secs(secs),
+                idle_window,
+            ) {
+                reaped = Some((secs, reason));
+                break;
+            }
+            assert_eq!(
+                host.transports.failure_since(),
+                None,
+                "untuned peer must not start an idle deadline at +{secs}s"
+            );
+        }
+    });
+
+    assert_eq!(reaped, None, "untuned peer must never be reaped over 5 min");
+    assert!(
+        rtp(&a.video) > rtp_before + 20,
+        "untuned peer must keep receiving live video"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("idle-deadline-started")),
+        "untuned peer must start zero deadlines over 5 min: {lines:?}"
+    );
+    let legacy_rules = lines
+        .iter()
+        .filter(|l| {
+            l.contains("idle-evidence-rule")
+                && (l.contains("rule=legacy") || l.contains("rule=\"legacy\""))
+        })
+        .count();
+    assert_eq!(
+        legacy_rules, 1,
+        "idle-evidence-rule rule=legacy must log once for the untuned transport: {lines:?}"
+    );
+}
+
+/// #1781 R5 Item 10 live test 2: an UNTUNED peer has a real ICE failure and a successful
+/// rebuild onto a new untuned peer — the deadline arms on the failure, clears once the
+/// rebuilt transport is routed (without waiting for an RR it will never send), and play
+/// continues.
+#[test]
+fn live_untuned_peer_recovers_from_ice_failure_via_rebuild() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-untuned-rebuild");
+    let a = first_attach(&mut host);
+    host.transports.note_failures();
+    assert_eq!(host.transports.failure_since(), None);
+
+    // Drop peer A and wait for real webrtcbin ICE Failed.
+    a.stop();
+    assert!(video_ice_fails(&host), "host video ICE never failed");
+
+    let mut cleared_lines = Vec::new();
+    let lines = crate::test_log::logged(|| {
+        host.transports.note_failures();
+        assert!(
+            host.transports.failure_since().is_some(),
+            "ICE failure on untuned peer must arm the idle deadline"
+        );
+
+        // Rebuild onto a fresh untuned peer (another browser certificate triggers replace).
+        // Hook outgoing video RTCP drop before negotiation so `b` is class (b) by
+        // construction and never sends a stray RTCP receiver report (#1781 R7 A8).
+        let peer_b = Peer::another_browser();
+        drop_peer_video_rtcp(&peer_b);
+        let mut b = attach_as(&mut host, peer_b);
+        assert!(
+            drop_peer_video_rtcp(&b) > 0,
+            "rebuilt peer rtpsession send_rtcp_src pad must exist"
+        );
+        let stats_b = super::read_video_stats(&host.transports.video.webrtc)
+            .expect("rebuilt webrtcbin must yield readable get-stats");
+        assert_eq!(
+            stats_b.rr, None,
+            "rebuilt untuned peer produces no video RR block"
+        );
+        // Advance past the 1 Hz stats cache so the poll reads fresh stats on transport B.
+        let now = Instant::now() + Duration::from_secs(2);
+        let readings = host.transports.readings(now);
+        let reaped = host.transports.apply_reap_tick(
+            &readings,
+            now,
+            Duration::from_secs(2),
+            Duration::from_secs(120),
+        );
+        assert_eq!(reaped, None);
+        assert_eq!(
+            host.transports.failure_since(),
+            None,
+            "rebuilt untuned transport (class b) must clear the deadline"
+        );
+        assert!(
+            receives_media(&mut host, &mut b),
+            "rebuilt untuned peer must continue playing: {}",
+            describe(&b)
+        );
+        b.stop();
+    });
+    cleared_lines.extend(
+        lines
+            .iter()
+            .filter(|l| l.contains("idle-deadline-cleared"))
+            .cloned(),
+    );
+    assert_eq!(
+        cleared_lines.len(),
+        1,
+        "expected one idle-deadline-cleared line on rebuild recovery: {lines:?}"
+    );
+}
+
+/// #1781 R5 Item 10 live test 3 + Item 11: a TUNED peer reports advancing video RRs (moves
+/// to class (a), `rule=rr`), then its outgoing RTCP is blocked while ICE stays Connected —
+/// M2 detects the loss after the 30 s floor and reaps 120 s after detection.
+#[test]
+fn live_tuned_peer_stops_reporting_and_is_reaped_after_detection_plus_window() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("live-tuned-stop-rr");
+    let mut a = Peer::new();
+    if let Some(rtpbin) = a
+        .video
+        .webrtc
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("rtpbin"))
+        .and_then(|e| e.downcast::<gst::Bin>().ok())
+    {
+        rtpbin.connect_element_added(|_, element| {
+            if element.factory().is_some_and(|f| f.name() == "rtpsession") {
+                element.set_property("bandwidth", 2_000_000.0f64);
+                element.set_property("rtcp-min-interval", 500_000_000u64);
+            }
+        });
+    }
+    assert!(
+        pump(&mut host, &mut a, Duration::from_secs(20), |_, p| {
+            streaming(p)
+        }),
+        "tuned peer never streamed: {}",
+        describe(&a)
+    );
+
+    // Wait for two advancing real RRs observed through SessionTransports so the transport
+    // moves permanently to class (a) (`rule=rr`) with a measured ~1 s RR cadence.
+    let mut clock = Instant::now();
+    let mut last_rr_sample = None;
+    let mut advances = 0usize;
+    let idle_window = Duration::from_secs(120);
+    let mut reaped: Option<(u64, &'static str)> = None;
+    let mut detected_sec: Option<u64> = None;
+
+    let lines = crate::test_log::logged(|| {
+        let rr_deadline = Instant::now() + Duration::from_secs(15);
+        while advances < 2 && Instant::now() < rr_deadline {
+            pump(&mut host, &mut a, Duration::from_millis(200), |_, _| false);
+            clock += Duration::from_secs(1);
+            let readings = host.transports.readings(clock);
+            let rr_now = readings.0.stats.as_ref().and_then(|s| s.rr.clone());
+            let _ = host.transports.apply_reap_tick(
+                &readings,
+                clock,
+                Duration::from_secs(10),
+                idle_window,
+            );
+            if let Some(rr) = rr_now {
+                let advanced = match last_rr_sample.as_ref() {
+                    None => rr.has_initial_evidence(),
+                    Some(prev) => rr.advanced_from(prev),
+                };
+                if advanced {
+                    last_rr_sample = Some(rr);
+                    advances += 1;
+                }
+            }
+        }
+        assert!(
+            advances >= 2,
+            "tuned live peer never produced two advancing RRs (got {advances})"
+        );
+        assert_eq!(host.transports.failure_since(), None);
+
+        // Now drop all outgoing RTCP from the peer while keeping ICE + RTP alive.
+        assert!(
+            drop_peer_video_rtcp(&a) > 0,
+            "peer rtpsession send_rtcp_src pad must exist"
+        );
+        pump(&mut host, &mut a, Duration::from_secs(2), |_, _| false);
+
+        // Take a fresh live reading: ICE must still be connected and RR frozen.
+        clock += Duration::from_millis(1100);
+        let frozen_readings = host.transports.readings(clock);
+        assert!(
+            crate::session::owner::ice_is_connected(frozen_readings.0.ice),
+            "ICE must remain connected when only RTCP is dropped, got {:?}",
+            frozen_readings.0.ice
+        );
+        let baseline_rr = last_rr_sample.as_ref().unwrap();
+        let after_drop_rr = frozen_readings
+            .0
+            .stats
+            .as_ref()
+            .and_then(|s| s.rr.as_ref())
+            .expect("remote-inbound-rtp entry remains present with frozen counters");
+        // One in-flight RR may have landed before the drop probe settled; feed it once so
+        // `last_rr` matches the exact frozen counter.
+        if after_drop_rr.advanced_from(baseline_rr) {
+            let _ = host.transports.apply_reap_tick(
+                &frozen_readings,
+                clock,
+                Duration::from_secs(12),
+                idle_window,
+            );
+        }
+        // Confirm a second live read 1.5 s later shows zero further advance.
+        pump(&mut host, &mut a, Duration::from_millis(1500), |_, _| false);
+        clock += Duration::from_millis(1100);
+        let still_frozen = host.transports.readings(clock);
+        assert!(
+            !still_frozen
+                .0
+                .stats
+                .as_ref()
+                .and_then(|s| s.rr.as_ref())
+                .is_some_and(|rr| rr.advanced_from(after_drop_rr)),
+            "RR must be frozen once peer RTCP is dropped"
+        );
+
+        // Step the real runner reap tick forward 1 s at a time using the frozen live reading.
+        let t_drop = clock;
+        for secs in 1..=240u64 {
+            let now = t_drop + Duration::from_secs(secs);
+            if let Some(reason) = host.transports.apply_reap_tick(
+                &still_frozen,
+                now,
+                Duration::from_secs(15 + secs),
+                idle_window,
+            ) {
+                reaped = Some((secs, reason));
+                break;
+            }
+            if detected_sec.is_none() && host.transports.failure_since().is_some() {
+                detected_sec = Some(secs);
+            }
+        }
+    });
+
+    let det = detected_sec.expect("M2 must arm the deadline once evidence window elapses");
+    let floor = crate::session::owner::VIDEO_RR_EVIDENCE_FLOOR.as_secs();
+    assert!(
+        det >= floor - 2 && det <= floor + 2,
+        "detection must fire after the ~{floor}s evidence floor, fired at +{det}s"
+    );
+    assert_eq!(
+        reaped,
+        Some((det + 120, "idle: transport lost")),
+        "tuned peer whose reports stop must be reaped 120 s after detection (+{det}s)"
+    );
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("idle-evidence-rule") && (l.contains("rule=rr") || l.contains("rule=\"rr\""))
+        }),
+        "tuned peer must log idle-evidence-rule rule=rr: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("transport-video-evidence-lost")),
+        "expected transport-video-evidence-lost warning: {lines:?}"
+    );
+    a.stop();
+}
+
+/// #1781 finding 2: a `hello` and the grace's expiry are ordered under the owner lock. One
+/// accepted before the runner checks the expiry ends the grace; one after it decided is
+/// refused.
+#[test]
+fn a_hello_and_the_grace_expiry_are_ordered_under_the_owner_lock() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (host, media, _wt) = start_webtransport("hello-expiry");
+    let lapsed = Instant::now()
+        .checked_sub(PEER_REJOIN_GRACE)
+        .expect("monotonic clock past the grace");
+    host.transports.ownership.lock().grace = Some(lapsed);
+    let client = media
+        .attach(false, Duration::ZERO)
+        .expect("a hello before the expiry check is accepted");
+    assert!(
+        !host.transports.ownership.lock().grace_ends(Instant::now()),
+        "the expiry ended a session its client had taken"
+    );
+    media.detach(client.id);
+
+    host.transports.ownership.lock().grace = Some(lapsed);
+    assert!(host.transports.ownership.lock().grace_ends(Instant::now()));
+    assert!(
+        matches!(
+            media.attach(false, Duration::ZERO),
+            Err(crate::webtransport::Refused::Ended)
+        ),
+        "a hello after the expiry was decided"
+    );
+}
+
+/// #1781 finding 2: a `hello` inside the grace ends it at its acceptance, whoever owns the
+/// session after it: here a WebRTC peer that takes it before the runner's next tick.
+#[test]
+fn a_hello_ends_the_grace_though_a_webrtc_peer_takes_the_session_after_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, media, _wt) = start_webtransport("hello-then-webrtc");
+    let _a = first_attach(&mut host);
+    let launch = host.transports.video.id;
+    // A's data channel ended.
+    host.transports.ownership.lock().grace = Some(Instant::now());
+    let _client = media
+        .attach(false, Duration::ZERO)
+        .expect("the hello is accepted");
+    assert_eq!(
+        host.transports.ownership.lock().grace,
+        None,
+        "the hello left the grace armed"
+    );
+
+    let _b = attach(&mut host);
+    assert_ne!(host.transports.video.id, launch);
+    assert_eq!(
+        host.transports.owner(),
+        Owner::WebRtc(host.transports.video.id)
+    );
+    assert!(!host
+        .transports
+        .ownership
+        .lock()
+        .grace_ends(Instant::now() + PEER_REJOIN_GRACE));
+}
+
+/// #1781 finding 4 through the runner: WebRTC never connected (nothing the peer says reaches
+/// the host), and a WebTransport client attaches and leaves between two ticks. It was the
+/// session's client: the window runs from its leaving, not from the session's start.
+#[test]
+fn a_webtransport_client_between_ticks_starts_the_window_from_its_leaving() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let registry = webtransport_registry("wt-between");
+    let window = Duration::from_secs(10);
+    let started = Instant::now();
+    let mut session = Session::start_with("wt-between", window, |cfg| {
+        cfg.webtransport = true;
+    });
+    session.mute = true;
+    let mut nobody = Peer::new();
+    let media = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            session.pump(&mut nobody, Duration::from_millis(20), |_, _| false);
+            if let Some(media) = registry.media_of(&session.id) {
+                if media.ready() {
+                    break media;
+                }
+            }
+            assert!(Instant::now() < deadline, "the tap never got caps");
+        }
+    };
+    session.pump(&mut nobody, Duration::from_secs(4), |_, _| false);
+
+    let client = media
+        .attach(false, Duration::ZERO)
+        .expect("the WebTransport hello is accepted");
+    media.detach(client.id);
+    let left = Instant::now();
+    assert!(
+        left.duration_since(started) + Duration::from_secs(2) < window,
+        "too slow a start to tell the windows apart"
+    );
+
+    let reaped = session.pump(&mut nobody, window * 2, |s, _| {
+        s.log
+            .iter()
+            .any(|e| matches!(e, SessionEvent::StoppingFor("idle_timeout")))
+    });
+    let after = left.elapsed();
+    assert!(reaped, "the session was not reaped: {:?}", session.ended);
+    assert!(
+        after + Duration::from_millis(500) >= window && after < window + Duration::from_secs(2),
+        "reaped {after:?} after the client left"
+    );
+    let ended = session.ends_within(Duration::from_secs(15));
+    assert!(
+        matches!(&ended, Some(SessionEvent::Failed(reason)) if reason == "idle: transport lost"),
+        "{ended:?}"
     );
 }
 
@@ -3875,7 +6065,8 @@ mod audio_opening;
 mod fake_transport;
 /// #1134: packets shrink live on a path that drops the full-size ones.
 mod mtu_shrink;
-/// #1715: rtpgccbwe pacer headroom and active pacing under capped budget_offset.
+/// #1715 / #1755: rtpgccbwe pacer headroom, active pacing under capped budget_offset, and
+/// retransmissions ahead of queued media.
 mod pacer_queue;
 /// #1131: every RTP packet fits `QUASAR_RTP_MTU`.
 mod rtp_mtu;

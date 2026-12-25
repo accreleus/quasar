@@ -44,7 +44,7 @@ mod mtu_shrink;
 mod probes;
 use probes::{
     attach_bitstream_capture, attach_encode_probes, attach_encoder_pts_trace, attach_queue_probes,
-    attach_vulkan_parent_meta_probe,
+    attach_vulkan_parent_meta_probe, forced_keyframe_gop_for,
 };
 mod encoders;
 pub use encoders::preload_encoder_plugins;
@@ -85,11 +85,15 @@ pub use abr_glue::{trigger, EncodeResolutionLever, ResolutionLever};
 mod ice_interfaces;
 mod webrtc;
 use ice_interfaces::restrict_ice_gathering;
+#[cfg(test)]
+pub(crate) use webrtc::read_video_stats;
 pub(crate) use webrtc::restart_ice;
 pub(crate) use webrtc::{
-    answer_from, apply_remote_description, build_answerer_pipeline, dtls_started, has_offered,
-    ice_ufrag, names_a_peer, remote_description_failure_reason, AnswerFrom,
-    RemoteDescriptionApplied, RemoteDescriptionFailure, SrdFailTx, SrdOkTx,
+    accepts_video, answer_from, apply_remote_description, build_answerer_pipeline,
+    committed_refuses_video, configured_rtcp_interval, dtls_started, has_offered, ice_ufrag,
+    names_a_peer, promise_still_in_flight, read_video_stats_checked,
+    remote_description_failure_reason, AnswerFrom, OnConfirmed, RemoteDescriptionApplied,
+    RemoteDescriptionFailure, SrdFailTx, SrdOkTx, VideoStatsRead,
 };
 use webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,
@@ -99,7 +103,7 @@ pub(crate) mod pyrowave_branch;
 mod transport;
 pub use transport::{EncodedSession, Transport};
 mod webrtc_transport;
-pub use webrtc_transport::{VideoTransport, WebRtcSlot};
+pub use webrtc_transport::{AudioTransport, VideoTransport, WebRtcSlot};
 
 /// Outbound signaling messages produced by GStreamer callback threads, drained
 /// by whatever transport is driving this session (WS server / control relay).
@@ -141,6 +145,11 @@ pub(crate) fn audio_disabled() -> bool {
         std::env::var("QUASAR_AUDIO_DISABLED").ok().as_deref(),
         Some("1") | Some("true") | Some("TRUE")
     )
+}
+
+fn capture_path_from(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    crate::env_value::non_blank(lookup("QUASAR_CAPTURE_BITSTREAM"))
+        .or_else(|| crate::env_value::non_blank(lookup("QUASAR_CAPTURE_H264")))
 }
 
 /// Host-level microphone kill switch (`QUASAR_MIC_DISABLED`), flippable without touching
@@ -523,7 +532,7 @@ pub fn build_session_pipeline(
     // Wire the video callbacks before any state change, or negotiation-needed is missed.
     connect_ice_candidate(&webrtc, out_tx.clone(), PcId::Video);
     // Demo path: no virtual devices and no trace_tx (no control-plane WS to relay to).
-    connect_state_logging(&webrtc, None, None, None, String::new());
+    connect_state_logging(&webrtc, None, None, None, None, String::new());
     connect_negotiation_needed(&webrtc, out_tx, PcId::Video, String::new());
 
     // webrtcbin must be at least READY before create-data-channel (it is "closed" in
@@ -706,6 +715,8 @@ pub fn build_encode_pipeline<T: Transport>(
     trace_tx: TraceTx,
     session_id: String,
     encoder_factory: &str,
+    ownership: Arc<crate::session::owner::Ownership>,
+    count_first_keyframe: bool,
 ) -> Result<EncodePipeline<T>> {
     // `cfg.encoder` is already the effective encoder (the runner ran
     // `resolve_effective_encoder` first), so every arm below keys on it, and
@@ -791,7 +802,14 @@ pub fn build_encode_pipeline<T: Transport>(
         .map(|v| v == "1")
         .unwrap_or(false);
     if !diag_no_obs {
-        attach_encode_probes(&encoder, session_metrics.clone(), cfg.latency_probe);
+        let forced_gop = forced_keyframe_gop_for(cfg.encoder, &encoder);
+        attach_encode_probes(
+            &encoder,
+            session_metrics.clone(),
+            cfg.latency_probe,
+            forced_gop,
+            count_first_keyframe,
+        );
         attach_queue_probes(&queue, session_metrics.clone());
     }
 
@@ -815,15 +833,10 @@ pub fn build_encode_pipeline<T: Transport>(
     // profile/colorimetry) or feed the harness's strict ffmpeg decode gate. Knob:
     // QUASAR_CAPTURE_BITSTREAM=<path>, with QUASAR_CAPTURE_H264 as a legacy alias;
     // BITSTREAM wins if both are set.
-    let capture_path = std::env::var("QUASAR_CAPTURE_BITSTREAM")
-        .ok()
-        .or_else(|| std::env::var("QUASAR_CAPTURE_H264").ok());
-    if let Some(path) = capture_path {
-        if !path.is_empty() {
-            // Probe the ENCODER src, not the parser src: the parser src showed 0 buffers
-            // despite vaBeginPicture>0.
-            attach_bitstream_capture(&encoder, &path);
-        }
+    if let Some(path) = capture_path_from(&|k| std::env::var(k).ok()) {
+        // Probe the ENCODER src, not the parser src: the parser src showed 0 buffers
+        // despite vaBeginPicture>0.
+        attach_bitstream_capture(&encoder, &path);
     }
 
     // The resolution lever is built here, not in the runner, because the ABR ladder
@@ -832,18 +845,18 @@ pub fn build_encode_pipeline<T: Transport>(
     let resolution_lever = resolution_lever_with_echo(scale, encoder.clone(), &session_metrics);
     // A PyroWave grant takes the raw frames, at the launch stream size, off the queue ahead
     // of the scale stage, by a probe: the encode graph is the same with or without it.
-    let pyrowave_feed = (cfg.webtransport && cfg.pyrowave.is_some())
-        .then_some(())
-        .and_then(|()| {
-            pyrowave_branch::feed_at(queue.static_pad("src")?, &raw_caps)
-                .map_err(|e| {
-                    tracing::warn!(
-                        token = "pyrowave-feed-unavailable",
-                        "no PyroWave for this session on this encode path: {e:#}"
-                    )
-                })
-                .ok()
-        });
+    // A grant rides only a WebTransport assign; an adoption's rebuild keeps it without the
+    // sender, which the adoption attaches after (amendment 106 (d)).
+    let pyrowave_feed = cfg.pyrowave.is_some().then_some(()).and_then(|()| {
+        pyrowave_branch::feed_at(queue.static_pad("src")?, &raw_caps)
+            .map_err(|e| {
+                tracing::warn!(
+                    token = "pyrowave-feed-unavailable",
+                    "no PyroWave for this session on this encode path: {e:#}"
+                )
+            })
+            .ok()
+    });
     let transport = T::attach(EncodedSession {
         cfg: cfg.clone(),
         pipeline: pipeline.clone(),
@@ -858,6 +871,7 @@ pub fn build_encode_pipeline<T: Transport>(
         session_id,
         observe: !diag_no_obs,
         pyrowave_feed,
+        ownership,
     })?;
 
     Ok(EncodePipeline {
@@ -996,5 +1010,105 @@ mod source_interpipe_tests {
             EncoderChoice::Nvenc,
             crate::session::Codec::H264
         )));
+    }
+}
+
+#[cfg(test)]
+mod capture_path_tests {
+    use super::capture_path_from;
+
+    #[test]
+    fn a_blank_capture_path_does_not_shadow_the_legacy_alias() {
+        for blank in ["", "  "] {
+            let lookup = crate::test_env::lookup(&[
+                ("QUASAR_CAPTURE_BITSTREAM", blank),
+                ("QUASAR_CAPTURE_H264", "/tmp/a.h264"),
+            ]);
+            assert_eq!(capture_path_from(&lookup).as_deref(), Some("/tmp/a.h264"));
+        }
+        let lookup = crate::test_env::lookup(&[("QUASAR_CAPTURE_H264", " ")]);
+        assert_eq!(capture_path_from(&lookup), None);
+    }
+}
+
+#[cfg(test)]
+mod forced_keyframe_gop_tests {
+    use super::*;
+    use crate::session::{Codec, SessionConfig, StreamParams};
+
+    #[test]
+    fn tracker_gop_reads_encoder_property_at_non_60_fps() {
+        gst::init().unwrap();
+        let mut settings = crate::session::settings::RuntimeSettings::baseline_with(&|_| None);
+        settings.encoder = EncoderChoice::Openh264;
+        settings.gop = 60;
+        let stream = StreamParams {
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_kbps: 8000,
+            h264_profile: "constrained-baseline".to_string(),
+            codec: Codec::H264,
+            abr_floor_kbps: 0,
+            mic: false,
+        };
+        let cfg = SessionConfig::for_assignment_with(&settings, stream, None);
+        // `build_encoder_element` writes `effective_gop(60, 120) = 120` to `openh264enc`'s
+        // `gop-size` property (the same property name NVENC exposes).
+        let encoder = build_encoder_element(&cfg, Codec::H264, None, "openh264enc")
+            .expect("build encoder element");
+        let gop = forced_keyframe_gop_for(EncoderChoice::Nvenc, &encoder);
+        assert_eq!(
+            gop,
+            Some(120),
+            "tracker GOP at 120 fps must come from the element (120), not raw cfg.gop (60)"
+        );
+
+        // Drive the tracker probe with the read-back GOP: a keyframe at frame 90 is forced
+        // (< 120), whereas using raw cfg.gop = 60 would misclassify it as scheduled (>= 60).
+        let src = gstreamer_app::AppSrc::builder().build();
+        let probe_el = gst::ElementFactory::make("identity").build().unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        let pipe = gst::Pipeline::new();
+        pipe.add_many([src.upcast_ref::<gst::Element>(), &probe_el, &sink])
+            .unwrap();
+        gst::Element::link_many([src.upcast_ref::<gst::Element>(), &probe_el, &sink]).unwrap();
+        let metrics = Arc::new(SessionMetrics::new("off", 120));
+        attach_encode_probes(&probe_el, metrics.clone(), false, gop, false);
+
+        pipe.set_state(gst::State::Playing).unwrap();
+        // Frame 0: initial K; frames 1..=89: D; frame 90: K (forced under GOP=120);
+        // frames 91..=209: D (119 deltas); frame 210: K (scheduled at +120).
+        let mut pattern = vec![true];
+        pattern.extend(std::iter::repeat_n(false, 89));
+        pattern.push(true);
+        pattern.extend(std::iter::repeat_n(false, 119));
+        pattern.push(true);
+        for is_key in pattern {
+            let mut buf = gst::Buffer::with_size(64).unwrap();
+            if !is_key {
+                buf.get_mut()
+                    .unwrap()
+                    .set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+            src.push_buffer(buf).unwrap();
+        }
+        src.end_of_stream().unwrap();
+        let bus = pipe.bus().unwrap();
+        let msg = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        assert!(matches!(
+            msg.as_ref().map(|m| m.view()),
+            Some(gst::MessageView::Eos(_))
+        ));
+        pipe.set_state(gst::State::Null).unwrap();
+
+        let w = metrics.drain_window(std::time::Instant::now());
+        assert_eq!(w.encoder_forced_keyframes, Some(1));
     }
 }

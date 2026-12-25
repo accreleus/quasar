@@ -736,6 +736,27 @@ func TestSweepDevicePairings(t *testing.T) {
 	}
 }
 
+func TestDevicePairingForeignKeyIndexes(t *testing.T) {
+	pool := testDB(t)
+	for _, definition := range []string{
+		"USING btree (user_id)",
+		"USING btree (started_by_token_id)",
+		"USING btree (issued_device_id) WHERE (issued_device_id IS NOT NULL)",
+	} {
+		var indexed bool
+		err := pool.QueryRow(context.Background(), `SELECT EXISTS (
+			SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'device_pairings'
+			AND indexdef LIKE $1
+		)`, "% "+definition).Scan(&indexed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !indexed {
+			t.Errorf("device_pairings missing index %s", definition)
+		}
+	}
+}
+
 // The starting token ends (logout, device revoke) between lockPairing's read and the
 // transition write, which neither lock covers: every move must lose, and the poll
 // must answer expired_token with no token minted.

@@ -28,6 +28,7 @@ import { ThemeProvider } from "../../settings/ThemeContext";
 const getSession = vi.fn();
 const stopSession = vi.fn();
 const mintSignalingToken = vi.fn();
+const mintTransportToken = vi.fn();
 const updateSessionDisplay = vi.fn();
 const listApps = vi.fn();
 vi.mock("../../api/library", () => ({
@@ -35,6 +36,7 @@ vi.mock("../../api/library", () => ({
   listApps: (...a: unknown[]) => listApps(...a),
   stopSession: (...a: unknown[]) => stopSession(...a),
   mintSignalingToken: (...a: unknown[]) => mintSignalingToken(...a),
+  mintTransportToken: (...a: unknown[]) => mintTransportToken(...a),
   updateSessionDisplay: (...a: unknown[]) => updateSessionDisplay(...a),
 }));
 
@@ -114,6 +116,8 @@ const emitTransportFallback = vi.fn();
 
 /** The WebTransport runtime's callbacks, so a test plays its verdict without a QUIC connection. */
 let lastWtCallbacks: { onFallback(reason: string, cause: string): void } | null = null;
+/** Optional hook invoked synchronously from `runtime.start()`, before observer state re-renders. */
+let onWtStart: ((cb: { onFallback(reason: string, cause: string): void }) => void) | null = null;
 vi.mock("./webTransportRuntime", async () => {
   const { IDLE_SNAPSHOT } = await import("./sessionRuntime");
   return {
@@ -122,7 +126,9 @@ vi.mock("./webTransportRuntime", async () => {
       return {
         getSnapshot: () => IDLE_SNAPSHOT,
         subscribe: () => () => {},
-        start() {},
+        start() {
+          onWtStart?.(cfg.callbacks);
+        },
         destroy() {},
         engage: () => null,
         release() {},
@@ -313,6 +319,10 @@ beforeEach(() => {
   lastOnRecovery = null;
   lastTransport = null;
   lastWtCallbacks = null;
+  onWtStart = null;
+  mintTransportToken.mockRejectedValue(
+    new ApiError(409, "transport_unavailable", "the session's transport is webrtc"),
+  );
   lastDrawerProps = null;
   lastStripProps = null;
   lastCurrentApp = undefined;
@@ -1374,6 +1384,12 @@ describe("SessionPage — post-session summary", () => {
 describe("SessionPage — WebTransport falls back to WebRTC (A11)", () => {
   const wt = { url: "https://agent/wt", token: "w", expires_at: "2026-11-06T12:01:00Z", cert_hashes: [] };
 
+  beforeEach(() => {
+    // Amendment 106 keys fallback attach on lifecycle state: while `assigned`/`starting`
+    // the attach waits for `running`; the baseline fallback tests exercise an already-running session.
+    currentSession = makeSession({ state: "running" });
+  });
+
   it("reports the reason, mints a fresh signaling token and carries on over WebRTC", async () => {
     mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
     renderPage({ webtransport: wt });
@@ -1460,6 +1476,159 @@ describe("SessionPage — WebTransport falls back to WebRTC (A11)", () => {
     expect(hud.transport).toBe("webrtc");
     expect(hud.transportFallbackReason).toBe("internal");
     expect(hud.transportFallbackCause).toBe("internal: TypeError: reader failed");
+  });
+
+  it("keeps the WebRTC fallback attach pending while assigned/starting and proceeds at running (amendment 106)", async () => {
+    currentSession = makeSession({ state: "assigned" });
+    mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    // Still assigned, then starting: no signaling mint or WebRTC attach yet.
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+    expect(screen.getAllByText("Switching to WebRTC…").length).toBeGreaterThan(0);
+
+    currentSession = makeSession({ state: "starting" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+
+    // Server moves the session to running: the pending attach proceeds.
+    currentSession = makeSession({ state: "running" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).toHaveBeenCalledWith("t", "s1");
+    expect(lastTransport).not.toBeNull();
+  });
+
+  it.each(["stopping", "stopped", "failed"] as const)(
+    "abandons a pending WebRTC fallback attach when the session reaches %s (amendment 106)",
+    async (endState) => {
+      currentSession = makeSession({ state: "starting" });
+      mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+      renderPage({ webtransport: wt });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      await act(async () => {
+        lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+      });
+      expect(mintSignalingToken).not.toHaveBeenCalled();
+
+      currentSession = makeSession({ state: endState });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_100);
+      });
+      expect(mintSignalingToken).not.toHaveBeenCalled();
+      expect(lastTransport).toBeNull();
+      expect(screen.queryByText("Switching to WebRTC…")).toBeNull();
+    },
+  );
+
+  it("gates an early fallback before the observer reaches the component (amendment 106)", async () => {
+    currentSession = makeSession({ state: "starting" });
+    mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    // Fire onFallback synchronously inside runtime.start(), on the first commit before
+    // useSessionStatus's setObserver re-render delivers the observer to SessionPage.
+    onWtStart = (cb) => {
+      onWtStart = null;
+      cb.onFallback("connect_timeout", "connect_timeout: early");
+    };
+    renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+    expect(sessionStorage.getItem("quasar.wt-fallback.s1")).toBeNull();
+
+    currentSession = makeSession({ state: "running" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).toHaveBeenCalledWith("t", "s1");
+    expect(sessionStorage.getItem("quasar.wt-fallback.s1")).toBe("connect_timeout");
+    expect(lastTransport).not.toBeNull();
+  });
+
+  it("does not persist the fallback marker before waiting and gates a reload during a declined build (amendment 106)", async () => {
+    currentSession = makeSession({ transport: "webtransport", state: "starting" });
+    mintSignalingToken.mockResolvedValue({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    const first = renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+    });
+    // Still waiting for running: marker must NOT be persisted yet.
+    expect(sessionStorage.getItem("quasar.wt-fallback.s1")).toBeNull();
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    first.unmount();
+
+    // Reload during the declined build (no router state, still starting): even if a
+    // fallback marker were already stored, resume must stay gated on `running`.
+    sessionStorage.setItem("quasar.wt-fallback.s1", "connect_timeout");
+    render(
+      <MemoryRouter initialEntries={["/app/session/s1"]}>
+        <ThemeProvider>
+          <ToastProvider>
+            <Routes>
+              <Route path="/app/session/:id" element={<SessionPage />} />
+              <Route path="/app" element={<SummaryProbe />} />
+            </Routes>
+          </ToastProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+    expect(lastTransport).toBeNull();
+
+    currentSession = makeSession({ transport: "webtransport", state: "running" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(mintSignalingToken).toHaveBeenCalledWith("t", "s1");
+    expect(lastTransport).not.toBeNull();
+  });
+
+  it("rechecks state before installing coordinates when the session stops during an in-flight mint (amendment 106)", async () => {
+    currentSession = makeSession({ state: "running" });
+    let resolveMint!: (v: unknown) => void;
+    mintSignalingToken.mockReturnValue(new Promise((r) => (resolveMint = r)));
+    renderPage({ webtransport: wt });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout");
+    });
+    expect(mintSignalingToken).toHaveBeenCalledTimes(1);
+
+    // Session moves to stopping while mintSignalingToken is still in flight.
+    currentSession = makeSession({ state: "stopping" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    await act(async () => {
+      resolveMint({ signaling: { url: "wss://fresh", token: "fresh", ice_servers: [] } });
+    });
+    expect(lastTransport).toBeNull();
+    expect(screen.queryByText("Switching to WebRTC…")).toBeNull();
   });
 });
 
@@ -1557,28 +1726,197 @@ describe("SessionPage — the server's app_id is the current app (#1230)", () =>
   });
 
   it("ignores a poll answer older than one already applied", async () => {
-    currentSession = makeSession({ state: "running", state_detail: "app presented" });
+    currentSession = makeSession({ state: "running", state_detail: "app presented", revision: 2 });
     renderPage();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    // Every read from here on hangs until released, newest released first.
-    const held: Array<(v: unknown) => void> = [];
-    getSession.mockImplementation(() => new Promise((r) => held.push(r)));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000);
+    // A newer revision commits app_id=a2; a later stale revision must not move it back.
+    getSession.mockResolvedValueOnce({
+      session: makeSession({ app_id: "a2", state: "running", state_detail: "swap complete", revision: 5 }),
     });
-    expect(held.length).toBeGreaterThanOrEqual(2);
-    const newest = held.pop()!;
     await act(async () => {
-      newest({ session: makeSession({ app_id: "a2", state: "running", state_detail: "swap complete" }) });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(lastCurrentApp).toEqual({ id: "a2", name: "Desktop" });
+    getSession.mockResolvedValueOnce({
+      session: makeSession({ app_id: "a1", state: "running", state_detail: "app presented", revision: 4 }),
+    });
     await act(async () => {
-      for (const r of held) r({ session: makeSession({ state: "running", state_detail: "app presented" }) });
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(lastCurrentApp).toEqual({ id: "a2", name: "Desktop" });
+  });
+});
+
+describe("SessionPage — warning health banner dismiss (#1824)", () => {
+  function renderWithNav(initialId = "s1") {
+    let nav: ReturnType<typeof useNavigate> | null = null;
+    function NavHarness() {
+      nav = useNavigate();
+      return null;
+    }
+    const result = render(
+      <MemoryRouter
+        initialEntries={[
+          {
+            pathname: `/app/session/${initialId}`,
+            state: {
+              signalingUrl: "wss://host/v1/signal",
+              signalingToken: "tok",
+              appName: "Portal 2",
+              appId: "a1",
+              tier: "1920×1080@60",
+            },
+          },
+        ]}
+      >
+        <ThemeProvider>
+          <ToastProvider>
+            <NavHarness />
+            <Routes>
+              <Route path="/app/session/:id" element={<SessionPage />} />
+              <Route path="/app" element={<SummaryProbe />} />
+            </Routes>
+          </ToastProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    return {
+      ...result,
+      navigateToSession: (id: string) =>
+        nav!(`/app/session/${id}`, {
+          state: {
+            signalingUrl: "wss://host/v1/signal",
+            signalingToken: "tok",
+            appName: "Portal 2",
+            appId: "a1",
+            tier: "1920×1080@60",
+          },
+        }),
+    };
+  }
+
+  async function mountWithHealth(health_state: string, id = "s1") {
+    currentSession = makeSession({
+      id,
+      state: "running",
+      state_detail: "app presented",
+      health_state,
+    });
+    const view = renderWithNav(id);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    return view;
+  }
+
+  it("shows a dismiss button on the warning banner; clicking it hides the banner and drops banner-on", async () => {
+    await mountWithHealth("network_degrading");
+
+    expect(screen.getByText("Reduced stream quality")).not.toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+
+    const dismiss = screen.getByRole("button", { name: "Dismiss warning" });
+    expect(dismiss).not.toBeNull();
+    expect(dismiss.classList.contains("banner-dismiss")).toBe(true);
+    fireEvent.click(dismiss);
+
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+    expect(document.querySelector(".banner")).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
+  });
+
+  it("keeps the warning dismissed if it clears and returns in the same session", async () => {
+    await mountWithHealth("network_degrading");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+
+    currentSession = makeSession({
+      id: "s1",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "healthy",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+
+    currentSession = makeSession({
+      id: "s1",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "network_degrading",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
+  });
+
+  it("shows the warning banner again in a new session (new id)", async () => {
+    const { navigateToSession } = await mountWithHealth("network_degrading", "s1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+
+    currentSession = makeSession({
+      id: "s2",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "network_degrading",
+    });
+    await act(async () => {
+      navigateToSession("s2");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    expect(screen.getByText("Reduced stream quality")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss warning" })).not.toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+  });
+
+  it("shows Stop and Retry with no dismiss button on the critical banner", async () => {
+    await mountWithHealth("unsustainable");
+
+    const banner = screen
+      .getByText("Stream quality is unsustainable on your network")
+      .closest(".banner") as HTMLElement | null;
+    expect(banner).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Stop" })).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Retry" })).not.toBeNull();
+    expect(within(banner!).queryByRole("button", { name: /dismiss/i })).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
+  });
+
+  it("shows the critical banner even after an earlier warning was dismissed", async () => {
+    await mountWithHealth("network_degrading");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
+    expect(screen.queryByText("Reduced stream quality")).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(false);
+
+    currentSession = makeSession({
+      id: "s1",
+      state: "running",
+      state_detail: "app presented",
+      health_state: "unsustainable",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+
+    const banner = screen
+      .getByText("Stream quality is unsustainable on your network")
+      .closest(".banner") as HTMLElement | null;
+    expect(banner).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Stop" })).not.toBeNull();
+    expect(within(banner!).getByRole("button", { name: "Retry" })).not.toBeNull();
+    expect(within(banner!).queryByRole("button", { name: /dismiss/i })).toBeNull();
+    expect(document.querySelector(".session-root")?.classList.contains("banner-on")).toBe(true);
   });
 });

@@ -1070,3 +1070,55 @@ test("missing_indices is not ranked on rows whose bench_decoded is 0, while lega
     [[3000, "missing_indices", 5]],
   );
 });
+
+test("keyed verdict in review requires host-half and settled audio evidence (#1287, #1694)", () => {
+  const dir = bundle();
+  edit(dir, `${SC}/scenario.json`, (s) => ({
+    ...s,
+    scenario: "stream-shaped",
+    params: { ...s.params, shape: "m5", shape_at_s: 30, shape_for_s: 210, verdict: "keyed" },
+    windows: {
+      impaired_settled: {
+        deltas: { wt_audio_underruns: 0 },
+        medians: { wt_audio_buffer_ms: 42 },
+        rates: { wt_audio_underruns_per_min: 0 },
+      },
+    },
+  }));
+  // Even if scenario.json claims pass, missing host-half + wire telemetry withholds pass in review.
+  const out = run(dir);
+  assert.equal(out.status, 1, out.stderr);
+  const s = review(dir).scenarios[0];
+  assert.equal(s.passed, false);
+  const byId = Object.fromEntries(s.criteria.map((c) => [c.id, c]));
+  assert.equal(byId["review.keyed_host_collected"]?.pass, false);
+  assert.equal(byId["review.keyed_effective_encoder"]?.pass, false);
+  assert.equal(byId["review.keyed_effective_abr_mode"]?.pass, false);
+  assert.equal(byId["review.keyed_effective_pacing"]?.pass, false);
+  assert.equal(byId["review.keyed_abr_writes"]?.pass, false);
+  assert.equal(byId["review.keyed_encoder_forced_keyframes"]?.pass, false);
+  assert.equal(byId["review.keyed_audio_arrival_p99"]?.pass, false);
+  assert.equal(byId["review.keyed_audio_underruns_settled"]?.pass, true);
+
+  // Adding a collected host half with va + smooth + abr.retarget satisfies those checks, while
+  // missing wire fields (effective pacing, encoder_forced_keyframes, audio arrival p99) still withhold pass.
+  fs.writeFileSync(path.join(dir, SC, "host-half.json"), JSON.stringify({ collected: true }));
+  fs.writeFileSync(
+    path.join(dir, SC, "conditions.json"),
+    JSON.stringify({ effective: { encoder: "va", abr_mode: "smooth" } }),
+  );
+  fs.writeFileSync(
+    path.join(dir, SC, "trace.json"),
+    JSON.stringify({ events: [{ ts_unix_ms: 1000, type: "abr.retarget", source: "agent" }] }),
+  );
+  const s2 = review(dir).scenarios[0];
+  assert.equal(s2.passed, false);
+  const byId2 = Object.fromEntries(s2.criteria.map((c) => [c.id, c]));
+  assert.equal(byId2["review.keyed_host_collected"]?.pass, true);
+  assert.equal(byId2["review.keyed_effective_encoder"]?.pass, true);
+  assert.equal(byId2["review.keyed_effective_abr_mode"]?.pass, true);
+  assert.equal(byId2["review.keyed_abr_writes"]?.pass, true);
+  assert.equal(byId2["review.keyed_effective_pacing"]?.pass, false);
+  assert.equal(byId2["review.keyed_encoder_forced_keyframes"]?.pass, false);
+  assert.equal(byId2["review.keyed_audio_arrival_p99"]?.pass, false);
+});

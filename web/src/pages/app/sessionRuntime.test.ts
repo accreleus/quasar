@@ -18,9 +18,9 @@ import {
 } from "./sessionRuntime";
 import type { TelemetrySnapshot } from "../../webrtc/telemetry";
 import type { ICEServer } from "../../api/types";
-import type { RebindOutcome } from "../../webrtc/session";
+import { QuasarSession, type RebindOutcome } from "../../webrtc/session";
 import { ApiError } from "../../api/client";
-import { RecoveryController } from "../../webrtc/recovery";
+import { RecoveryController, type RecoveryFailureKind } from "../../webrtc/recovery";
 
 // ── fakes ───────────────────────────────────────────────────────────────────
 
@@ -99,8 +99,10 @@ class FakeTransport implements TransportLike {
   fireChannel(ch: FakeChannel) {
     this.opts.onChannel(ch as unknown as RTCDataChannel);
   }
-  fireRecovery(phase: string, message = "…") {
-    this.opts.onRecoveryState({ phase, message } as never);
+  fireRecovery(phase: string, message = "…", failureKind?: RecoveryFailureKind) {
+    this.opts.onRecoveryState(
+      (failureKind ? { phase, message, failureKind } : { phase, message }) as never,
+    );
   }
 }
 
@@ -1132,5 +1134,301 @@ describe("session sound", () => {
     expect(document.body.querySelectorAll("audio")).toHaveLength(1);
     h.runtime.destroy();
     expect(audioEl()).toBeNull();
+  });
+});
+
+// #1789 round 2 (amendment 110 / 111 C15, C15b, C17): DTLS failure is reported
+// as a client-side fatal error with no rebuild, keyed on structured `failureKind`
+// (never message prose); path loss and ICE `failed` still rebuild at once.
+describe("DTLS vs path-loss recovery in sessionRuntime (#1789)", () => {
+  it("uses structured failureKind (not message prose) to decide DTLS vs rebuild", async () => {
+    const mint = vi.fn(async () => ({ signaling: { url: "wss://new", token: "tok-2" } }));
+    // Without failureKind: "dtls", even a message containing "DTLS" still rebuilds.
+    const hRebuild = harness({ mint });
+    hRebuild.runtime.start();
+    hRebuild.transport.fireRecovery("failed", "Peer connection failed (DTLS)");
+    await flush();
+    await flush();
+    expect(mint).toHaveBeenCalledTimes(1);
+    expect(hRebuild.callbacks.onReplacementSignaling).toHaveBeenCalledTimes(1);
+    expect(hRebuild.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+
+    // With failureKind: "dtls", no rebuild occurs regardless of wording.
+    mint.mockClear();
+    const hDtls = harness({ mint });
+    hDtls.runtime.start();
+    hDtls.transport.fireRecovery("failed", "custom client failure text", "dtls");
+    await flush();
+    await flush();
+    expect(mint).not.toHaveBeenCalled();
+    expect(hDtls.callbacks.onReplacementSignaling).not.toHaveBeenCalled();
+    expect(hDtls.callbacks.onReconnectFailed).toHaveBeenCalledTimes(1);
+    expect(hDtls.callbacks.onReconnectFailed).toHaveBeenCalledWith("custom client failure text");
+    expect(hDtls.runtime.getSnapshot().status).toBe("custom client failure text");
+  });
+
+  it("cancels an in-flight signaling-lost rebind when a DTLS failure arrives", async () => {
+    const gate: { release: (() => void) | undefined } = { release: undefined };
+    const parked = new Promise<void>((r) => {
+      gate.release = r;
+    });
+    const mint = vi.fn(async () => {
+      await parked;
+      return { signaling: { url: "wss://new", token: "tok-2" } };
+    });
+    const h = harness({ mint });
+    h.runtime.start();
+    h.transport.fireIce("connected");
+    h.transport.fireRecovery("signaling-lost");
+    await flush();
+    expect(mint).toHaveBeenCalledTimes(1);
+
+    h.transport.fireRecovery("failed", "Peer connection failed (DTLS) — the media path cannot be recovered", "dtls");
+    gate.release?.();
+    await flush();
+    await flush();
+
+    expect(h.transport.rebinds).toEqual([]);
+    expect(h.callbacks.onReplacementSignaling).not.toHaveBeenCalled();
+    expect(h.callbacks.onReconnectFailed).toHaveBeenCalledTimes(1);
+  });
+
+  // End-to-end runtime + real QuasarSession tests for T1, T2, T3, T7.
+  describe("wired with real QuasarSession (T1, T2, T3, T7)", () => {
+    class StubPC {
+      static all: StubPC[] = [];
+      iceConnectionState = "new";
+      connectionState = "new";
+      ontrack: unknown = null;
+      ondatachannel: unknown = null;
+      onicecandidate: unknown = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      closed = false;
+      constructor() {
+        StubPC.all.push(this);
+      }
+      setRemoteDescription() {
+        return Promise.resolve();
+      }
+      createAnswer() {
+        return Promise.resolve({ type: "answer", sdp: "v=0" });
+      }
+      setLocalDescription() {
+        return Promise.resolve();
+      }
+      addIceCandidate() {
+        return Promise.resolve();
+      }
+      getTransceivers() {
+        return [];
+      }
+      getReceivers() {
+        return [];
+      }
+      getStats() {
+        return Promise.resolve({} as RTCStatsReport);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    class StubWS {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static last: StubWS | null = null;
+      readyState = StubWS.OPEN;
+      sent: Array<{ type: string; pc?: string }> = [];
+      onopen: (() => void) | null = null;
+      onclose: ((e: { code: number }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((e: MessageEvent<string>) => void) | null = null;
+      constructor(public url: string) {
+        StubWS.last = this;
+      }
+      send(data: string) {
+        this.sent.push(JSON.parse(data));
+      }
+      close() {
+        this.readyState = StubWS.CLOSED;
+      }
+      deliver(msg: unknown) {
+        this.onmessage?.({ data: JSON.stringify(msg) } as MessageEvent<string>);
+      }
+    }
+
+    const g = globalThis as unknown as Record<string, unknown>;
+    let realPc: unknown;
+    let realWs: unknown;
+
+    beforeEach(() => {
+      realPc = g.RTCPeerConnection;
+      realWs = g.WebSocket;
+      g.RTCPeerConnection = StubPC;
+      g.WebSocket = StubWS;
+      StubPC.all = [];
+      StubWS.last = null;
+    });
+
+    afterEach(() => {
+      g.RTCPeerConnection = realPc;
+      g.WebSocket = realWs;
+    });
+
+    function wiredHarness(replacement = false) {
+      let session!: QuasarSession;
+      const mint = vi.fn(async () => ({
+        signaling: { url: "wss://new", token: "tok-2" },
+      }));
+      const callbacks = {
+        onSummonOverlay: vi.fn(),
+        onDisconnectSuspected: vi.fn(),
+        onReplacementSignaling: vi.fn(),
+        onReconnectFailed: vi.fn(),
+        onSessionTakenOver: vi.fn(),
+      };
+      const video = videoEl();
+      const runtime = createSessionRuntime({
+        sessionId: "sess-1",
+        authToken: "auth-1",
+        signaling: { url: "wss://old", token: "tok-1", replacement },
+        videoEl: video,
+        callbacks,
+        deps: {
+          createTransport: (o) => {
+            session = new QuasarSession(
+              o.url,
+              o.token,
+              o.onTrack,
+              o.onStatus,
+              o.onChannel,
+              o.initialPlayoutMs,
+              o.onRecoveryState,
+              o.requestOfferOnOpen,
+              o.iceServers,
+            );
+            return session as unknown as TransportLike;
+          },
+          createTracer: () => ({
+            start: vi.fn(),
+            stop: vi.fn(),
+            emitPlayoutChanged: vi.fn(),
+            emitFreezeDetected: vi.fn(),
+            emitWebRtcStateChanged: vi.fn(),
+            emitBenchWindow: vi.fn(),
+          }),
+          mintSignalingToken: mint as never,
+          isBenchModeEnabled: () => false,
+        },
+      });
+      runtime.start();
+      const ws = StubWS.last!;
+      const pc = StubPC.all[0]!;
+      return { runtime, session, ws, pc, mint, callbacks, video };
+    }
+
+    const setIce = (pc: StubPC, s: string) => {
+      pc.iceConnectionState = s;
+      pc.oniceconnectionstatechange?.();
+    };
+    const setConn = (pc: StubPC, s: string) => {
+      pc.connectionState = s;
+      pc.onconnectionstatechange?.();
+    };
+
+    it("T1: path loss (restart_ice -> disconnected -> connectionState failed) starts a rebuild", async () => {
+      const { session, ws, pc, mint, callbacks } = wiredHarness();
+      setIce(pc, "connected");
+      setConn(pc, "connected");
+
+      session.recoverMediaPath();
+      vi.advanceTimersByTime(0);
+      ws.deliver({ type: "offer", pc: "video", sdp: "v=0" });
+      setIce(pc, "disconnected");
+      vi.advanceTimersByTime(5_000);
+      setConn(pc, "failed");
+
+      await flush();
+      await flush();
+
+      expect(mint).toHaveBeenCalledTimes(1);
+      expect(callbacks.onReplacementSignaling).toHaveBeenCalledTimes(1);
+      expect(callbacks.onReconnectFailed).not.toHaveBeenCalled();
+    });
+
+    it("T2: DTLS (ICE connected, no restart pending, connectionState failed) reports DTLS with no rebuild", async () => {
+      const { runtime, ws, pc, mint, callbacks } = wiredHarness();
+      setIce(pc, "connected");
+      setConn(pc, "connected");
+
+      setConn(pc, "failed");
+      await flush();
+      await flush();
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(mint).not.toHaveBeenCalled();
+      expect(callbacks.onReplacementSignaling).not.toHaveBeenCalled();
+      expect(callbacks.onReconnectFailed).toHaveBeenCalledTimes(1);
+      expect(callbacks.onReconnectFailed).toHaveBeenCalledWith(expect.stringContaining("DTLS"));
+      expect(runtime.getSnapshot().recovery).toMatchObject({
+        phase: "failed",
+        failureKind: "dtls",
+      });
+      expect(runtime.getSnapshot().recovery?.message).toContain("DTLS");
+      expect(runtime.getSnapshot().status).toContain("DTLS");
+
+      // Session ended as client failure (not a replacement handoff): destroy sends bye.
+      runtime.destroy();
+      expect(ws.sent.some((m) => m.type === "bye")).toBe(true);
+    });
+
+    it("T3: ICE failed event still rebuilds at once (regression pin)", async () => {
+      const { pc, mint, callbacks } = wiredHarness();
+      setIce(pc, "connected");
+      setIce(pc, "failed");
+
+      await flush();
+      await flush();
+
+      expect(mint).toHaveBeenCalledTimes(1);
+      expect(callbacks.onReplacementSignaling).toHaveBeenCalledTimes(1);
+      expect(callbacks.onReconnectFailed).not.toHaveBeenCalled();
+    });
+
+    it("T7: after a rebuild, replacement ICE connected with its own ladder active -> DTLS, no rebuild, ladder cancelled", async () => {
+      const { runtime, session, ws, pc, mint, callbacks } = wiredHarness(true);
+      ws.onopen?.();
+      expect(ws.sent.filter((m) => m.type === "restart_ice").map((m) => m.pc)).toEqual([
+        "video",
+        "audio",
+      ]);
+
+      setIce(pc, "connected");
+      // Replacement's own recovery ladder is active before replacement media arrives.
+      session.recoverMediaPath();
+      vi.advanceTimersByTime(0);
+      const restartsBeforeFail = ws.sent.filter((m) => m.type === "restart_ice").length;
+
+      setConn(pc, "failed");
+      await flush();
+      await flush();
+
+      expect(runtime.getSnapshot().recovery).toMatchObject({
+        phase: "failed",
+        failureKind: "dtls",
+      });
+      expect(runtime.getSnapshot().recovery?.message).toContain("DTLS");
+      expect(mint).not.toHaveBeenCalled();
+      expect(callbacks.onReplacementSignaling).not.toHaveBeenCalled();
+      expect(callbacks.onReconnectFailed).toHaveBeenCalledTimes(1);
+      expect(callbacks.onReconnectFailed).toHaveBeenCalledWith(expect.stringContaining("DTLS"));
+
+      // Ladder is cancelled: advancing timers produces no more restart_ice and no rebuild.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ws.sent.filter((m) => m.type === "restart_ice")).toHaveLength(restartsBeforeFail);
+      expect(mint).not.toHaveBeenCalled();
+      expect(callbacks.onReplacementSignaling).not.toHaveBeenCalled();
+    });
   });
 });

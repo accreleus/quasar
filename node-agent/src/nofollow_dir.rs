@@ -51,13 +51,87 @@ pub(crate) fn mkdir_at(dir: &File, name: &OsStr, mode: libc::mode_t) -> io::Resu
     Ok(())
 }
 
+/// Opens the one entry `name` of `dir` if it is a regular file, returning `None`
+/// for anything else, a symlink included.
+///
+/// No symlink is followed at any component; what is read is the inode that was
+/// checked as a regular file (reopened through `/proc/self/fd/<fd>`, never by
+/// re-resolving `name`), and a post-open `fstat` check refuses anything else.
+/// Fails closed with an error if `/proc/self/fd` cannot be opened.
+pub(crate) fn open_file_at(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+    open_file_at_with_hook(dir, name, "/proc/self/fd", |_| {})
+}
+
+fn open_file_at_with_hook<F>(
+    dir: &File,
+    name: &OsStr,
+    proc_fd_dir: &str,
+    after_type_check: F,
+) -> io::Result<Option<File>>
+where
+    F: FnOnce(&File),
+{
+    let name = entry_name(name)?;
+    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both
+    // alive for the call; the returned descriptor is owned by `handle`.
+    let path_fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if path_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `path_fd` was just returned by openat and nothing else owns it.
+    let handle = unsafe { File::from_raw_fd(path_fd) };
+    if !handle.metadata()?.is_file() {
+        return Ok(None);
+    }
+    after_type_check(&handle);
+    let proc_path = CString::new(format!("{proc_fd_dir}/{}", handle.as_raw_fd()))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `proc_path` is a NUL-terminated path pointing to `handle`, which stays
+    // open for the duration of the call; the returned descriptor is owned by `file`.
+    // Omit `O_NOFOLLOW`: `/proc/self/fd/<fd>` is a magic symlink that resolves
+    // directly to the inode pinned by `handle` without re-resolving `name`.
+    let fd = unsafe {
+        libc::open(
+            proc_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        // `name` already resolved via `O_PATH | O_NOFOLLOW` to a regular file; a
+        // missing or unresolvable `/proc/self/fd/<fd>` must never look like an
+        // absent entry (`NotFound`) or symlink (`ELOOP`) to callers that skip those.
+        if err.kind() == io::ErrorKind::NotFound || matches!(err.raw_os_error(), Some(libc::ELOOP))
+        {
+            return Err(io::Error::other(format!(
+                "cannot reopen checked inode via {proc_fd_dir}: {err}"
+            )));
+        }
+        return Err(err);
+    }
+    // SAFETY: `fd` was just returned by open and nothing else owns it.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// Lists the open directory `dir` through its own descriptor (`/proc/self/fd`),
+/// never re-resolving its path.
+pub(crate) fn read_dir(dir: &File) -> io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
 /// Whether the open directory `dir` has no entries, read through its own descriptor.
 pub(crate) fn is_empty(dir: &File) -> io::Result<bool> {
-    Ok(
-        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
-            .next()
-            .is_none(),
-    )
+    Ok(read_dir(dir)?.next().is_none())
 }
 
 /// True for the errors an `O_NOFOLLOW | O_DIRECTORY` open gives on a symlink or a
@@ -98,5 +172,92 @@ mod tests {
         assert!(open_dir(&d.path().join("link")).is_err());
         assert!(open_dir_at(&dir, OsStr::new("../x")).is_err());
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn open_file_at_reopens_the_checked_inode_not_the_name() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("target");
+        let replacement = d.path().join("replacement");
+        std::fs::write(&target, b"checked-original").unwrap();
+        std::fs::write(&replacement, b"swapped-in").unwrap();
+        let dir = open_dir(d.path()).unwrap();
+
+        // Direct open_file_at returns the same (st_dev, st_ino) as the checked file.
+        let direct_meta = std::fs::symlink_metadata(&target).unwrap();
+        let direct = open_file_at(&dir, OsStr::new("target")).unwrap().unwrap();
+        let direct_opened = direct.metadata().unwrap();
+        assert_eq!(
+            (direct_opened.dev(), direct_opened.ino()),
+            (direct_meta.dev(), direct_meta.ino())
+        );
+
+        // If `target` is atomically replaced in the window between the O_PATH type check
+        // and reopening, the reopened fd must still refer to the checked O_PATH inode,
+        // never the replacement resolved by name.
+        let mut checked_inode = None;
+        let mut file =
+            open_file_at_with_hook(&dir, OsStr::new("target"), "/proc/self/fd", |path_handle| {
+                let m = path_handle.metadata().unwrap();
+                checked_inode = Some((m.dev(), m.ino()));
+                std::fs::rename(&replacement, &target).unwrap();
+            })
+            .unwrap()
+            .unwrap();
+        let opened = file.metadata().unwrap();
+        assert_eq!(
+            Some((opened.dev(), opened.ino())),
+            checked_inode,
+            "opened fd must match the O_PATH fd's (st_dev, st_ino)"
+        );
+        let mut body = String::new();
+        file.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "checked-original");
+    }
+
+    #[test]
+    fn open_file_at_fails_closed_when_proc_fd_is_unavailable() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("target");
+        std::fs::write(&target, b"hello").unwrap();
+        let dir = open_dir(d.path()).unwrap();
+        let missing_proc = d.path().join("no-proc-fd");
+        let missing_proc_str = missing_proc.to_str().unwrap();
+
+        let err = open_file_at_with_hook(&dir, OsStr::new("target"), missing_proc_str, |_| {})
+            .expect_err("must fail closed when /proc/self/fd is unavailable");
+        assert_ne!(
+            err.kind(),
+            io::ErrorKind::NotFound,
+            "missing /proc must not be reported as NotFound (callers treat NotFound as absent file): {err}"
+        );
+        assert_ne!(
+            err.raw_os_error(),
+            Some(libc::ELOOP),
+            "missing /proc must not be reported as ELOOP: {err}"
+        );
+    }
+
+    #[test]
+    fn open_file_at_returns_none_for_non_regular_entries() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("real"), b"ok").unwrap();
+        std::fs::create_dir(d.path().join("subdir")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let fifo = d.path().join("pipe");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        let dir = open_dir(d.path()).unwrap();
+        assert!(open_file_at(&dir, OsStr::new("subdir")).unwrap().is_none());
+        assert!(open_file_at(&dir, OsStr::new("link")).unwrap().is_none());
+        assert!(open_file_at(&dir, OsStr::new("pipe")).unwrap().is_none());
+        assert_eq!(
+            open_file_at(&dir, OsStr::new("absent")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

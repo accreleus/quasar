@@ -109,7 +109,7 @@ func TestStopReasonReadsBackForARevokeOnly(t *testing.T) {
 		t.Errorf("owner's own stop: state %s, stop_reason %v; want stopping, null", state, reason)
 	}
 
-	if _, err := store.TransitionFromHost(ctx, byRoute, s.hostID, StateStopped, strptr("pipeline stopped"), nil); err != nil {
+	if _, err := store.TransitionFromHost(ctx, byRoute, s.hostID, StateStopped, strptr("pipeline stopped"), nil, nil); err != nil {
 		t.Fatalf("agent's stopped report: %v", err)
 	}
 	if state, reason := read(byRoute); state != "stopped" || reason != StopReasonEntitlementRevoked {
@@ -122,7 +122,7 @@ func TestStopReasonReadsBackForARevokeOnly(t *testing.T) {
 
 	// The host is lost before the agent reports the teardown: the stop still ends
 	// the session `stopped`, and keeps its reason (amendment 24).
-	if _, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected"); err != nil {
+	if _, err := store.ReapHostExceptRunning(ctx, s.hostID, "agent reconnected", EndReasonAgentRestarted); err != nil {
 		t.Fatalf("reap host: %v", err)
 	}
 	if state, reason := read(bySweep); state != "stopped" || reason != StopReasonEntitlementRevoked {

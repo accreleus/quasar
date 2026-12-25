@@ -179,11 +179,6 @@
       "count": 1
     }
   },
-  "src/pages/app/SessionPage.tsx": {
-    "react-hooks/exhaustive-deps": {
-      "count": 2
-    }
-  },
   "src/pages/app/account/onepage/TimezonePicker.tsx": {
     "react-hooks/exhaustive-deps": {
       "count": 1
@@ -201,19 +196,6 @@
   },
   "src/pages/app/libraryCatalog.tsx": {
     "react-hooks/exhaustive-deps": {
-      "count": 1
-    }
-  },
-  "src/pages/app/useSessionStatus.ts": {
-    "no-restricted-syntax": {
-      "count": 2
-    },
-    "react-hooks/exhaustive-deps": {
-      "count": 2
-    }
-  },
-  "src/pages/app/useSwapTransition.tsx": {
-    "no-restricted-syntax": {
       "count": 1
     }
   },

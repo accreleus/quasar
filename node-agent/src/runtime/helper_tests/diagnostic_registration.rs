@@ -70,6 +70,7 @@ fn register() -> AgentMsg {
         terminal_home_cleanup_v1: None,
         parked_sessions_v1: None,
         adopt_restream_v1: None,
+        adopt_restream_transport_v1: None,
         compat_tools_v1: None,
         node_name: "fixture".into(),
         agent_version: "test".into(),
@@ -90,6 +91,7 @@ fn register() -> AgentMsg {
         engine: None,
         engine_version: None,
         engine_mode: None,
+        session_lifecycle_v1: None,
     }
 }
 

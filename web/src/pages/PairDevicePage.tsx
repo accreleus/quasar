@@ -226,7 +226,10 @@ function Pairing({ started, onRestart }: { started: Started; onRestart: () => vo
   }
   if (gone) {
     return (
-      <Ended onRestart={onRestart}>This pairing was started in another session. Start a new one here.</Ended>
+      <Ended onRestart={onRestart}>
+        This pairing is no longer available. It may have expired, or been started in another session.
+        Start a new one here.
+      </Ended>
     );
   }
 

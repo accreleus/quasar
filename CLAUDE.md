@@ -170,6 +170,8 @@ harness-neutral statement of these rules; keep the two identical in meaning.
   client presentation): runs for the new commit are posted, then `make bench-check`
   (`qbench check`). Exit 3 blocks landing until each regressed metric is explained or
   fixed. Exit 4 (nothing comparable) is not a pass and is said so in the summary.
+  Exit 6 (not like for like) is not a verdict: a paired base and head run differ in
+  transport asked, fallback part-way or clear method; re-run the unlike side or pass `BASE=`.
 - **Every harness run carries `--repo accreleus/quasar --commit <sha>`** (the repo's
   bench scripts send both). Mark a bad run `contaminated` with a reason; never delete it.
 - **At sprint end**, publish a sprint report (`qbench sprint put`) with before/after runs,

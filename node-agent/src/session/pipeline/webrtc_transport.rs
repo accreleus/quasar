@@ -11,7 +11,7 @@
 //! and the same DTLS association. A new peer therefore gets a new `webrtcbin`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -47,6 +47,196 @@ use crate::session::SessionConfig;
 /// Ids for video transports, unique in the process: the session's holder names one.
 static NEXT_TRANSPORT: AtomicU64 = AtomicU64::new(1);
 
+/// One audio transport: its unique id and `webrtcbin` element.
+pub struct AudioTransport {
+    pub id: u64,
+    pub webrtc: gst::Element,
+}
+
+/// Deferred ABR start registered by `request-aux-sender` while the transport's peer has
+/// not yet applied an answer accepting video.
+type AbrStarter = Box<dyn FnOnce(&VideoEncoderGate) + Send>;
+
+/// Weak targets needed to open the RTP tail at a keyframe and force an IDR once the
+/// transport's peer has both accepted video and connected.
+struct TailTarget {
+    encoder: glib::WeakRef<gst::Element>,
+    tail: glib::WeakRef<gst::Pad>,
+    session_id: String,
+}
+
+struct VideoEncoderGateState {
+    /// The probe dropping RTP at the tail until opened at a keyframe (or retired). An
+    /// unconnected `webrtcbin` holds what is pushed into it, which parks the encode
+    /// chain's streaming thread: anything serialized behind it (the allocation query of a
+    /// size step or an app swap) then waits for a peer that may never come.
+    probe: Option<gst::PadProbeId>,
+    /// True once `SessionTransports::on_confirmed` confirmed a video-accepting answer.
+    accepted: bool,
+    /// Latest `connection-state == Connected` observation from `webrtcbin`.
+    connected: bool,
+    /// Deferred ABR start from `request-aux-sender` while `!accepted` (weak `bwe` only,
+    /// so holding it here never cycles with `webrtcbin`).
+    pending_abr: Option<AbrStarter>,
+    /// One-shot tail-open target, consumed once `accepted && connected`.
+    tail_target: Option<TailTarget>,
+}
+
+/// Single per-transport gate for the shared encoder (#1781, amendment 111 §0 / H13):
+/// a WebRTC video transport claims ABR, forces an IDR, or opens its RTP tail only once
+/// its peer has applied an answer accepting video (`SessionTransports::on_confirmed`).
+pub(crate) struct VideoEncoderGate {
+    retired: Arc<AtomicBool>,
+    state: Mutex<VideoEncoderGateState>,
+}
+
+impl VideoEncoderGate {
+    fn new(
+        retired: Arc<AtomicBool>,
+        probe: Option<gst::PadProbeId>,
+        tail_target: TailTarget,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            retired,
+            state: Mutex::new(VideoEncoderGateState {
+                probe,
+                accepted: false,
+                connected: false,
+                pending_abr: None,
+                tail_target: Some(tail_target),
+            }),
+        })
+    }
+
+    /// Pre-opened gate for unit tests that exercise `abr_glue::enable_abr` directly
+    /// without a `VideoTransport` or SDP negotiation.
+    #[cfg(test)]
+    pub(super) fn accepted_for_test() -> Arc<Self> {
+        Arc::new(Self {
+            retired: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(VideoEncoderGateState {
+                probe: None,
+                accepted: true,
+                connected: false,
+                pending_abr: None,
+                tail_target: None,
+            }),
+        })
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().probe.is_none()
+    }
+
+    fn take_probe(&self) -> Option<gst::PadProbeId> {
+        self.state.lock().unwrap().probe.take()
+    }
+
+    /// Run `start` now if this transport's peer has already applied a video-accepting
+    /// answer; otherwise hold it until [`Self::accept_video`] runs.
+    pub(super) fn arm_abr(&self, start: impl FnOnce(&Self) + Send + 'static) {
+        let run = {
+            let mut st = self.state.lock().unwrap();
+            if self.is_retired() {
+                None
+            } else if st.accepted {
+                Some(start)
+            } else {
+                st.pending_abr = Some(Box::new(start));
+                None
+            }
+        };
+        if let Some(start) = run {
+            start(self);
+        }
+    }
+
+    /// Record a `connection-state` transition; open the tail and force an IDR once the
+    /// peer has both accepted video and reached `Connected`.
+    fn on_connection_state(self: &Arc<Self>, connected: bool) {
+        let target = {
+            let mut st = self.state.lock().unwrap();
+            st.connected = connected;
+            if connected && st.accepted && !self.is_retired() && st.probe.is_some() {
+                st.tail_target.take()
+            } else {
+                None
+            }
+        };
+        if let Some(target) = target {
+            self.trigger_tail_open(target);
+        }
+    }
+
+    /// Unblock shared-encoder access for this transport once `webrtcbin` has applied a
+    /// video answer naming a peer and accepting video (`SessionTransports::on_confirmed`).
+    pub(crate) fn accept_video(self: &Arc<Self>) {
+        let (abr, target) = {
+            let mut st = self.state.lock().unwrap();
+            if self.is_retired() || st.accepted {
+                return;
+            }
+            st.accepted = true;
+            let abr = st.pending_abr.take();
+            let target = if st.connected && st.probe.is_some() {
+                st.tail_target.take()
+            } else {
+                None
+            };
+            (abr, target)
+        };
+        if let Some(start) = abr {
+            start(self);
+        }
+        if let Some(target) = target {
+            self.trigger_tail_open(target);
+        }
+    }
+
+    /// Drop any deferred ABR starter / tail target without removing the tail probe
+    /// (used by [`VideoTransport::release`] during teardown).
+    fn disarm(&self) {
+        let (_abr, _target) = {
+            let mut st = self.state.lock().unwrap();
+            (st.pending_abr.take(), st.tail_target.take())
+        };
+    }
+
+    /// Retire the transport: drop deferred closures outside the lock and return the tail
+    /// probe for removal.
+    fn retire(&self) -> Option<gst::PadProbeId> {
+        let (probe, _abr, _target) = {
+            let mut st = self.state.lock().unwrap();
+            (
+                st.probe.take(),
+                st.pending_abr.take(),
+                st.tail_target.take(),
+            )
+        };
+        probe
+    }
+
+    fn trigger_tail_open(self: &Arc<Self>, target: TailTarget) {
+        if self.is_retired() || self.is_open() {
+            return;
+        }
+        if let Some(encoder) = target.encoder.upgrade() {
+            tracing::info!(
+                token = "transport-peer-connected",
+                session_id = %target.session_id,
+                "video PC: the transport's peer connected; forcing a keyframe and \
+                 sending from it"
+            );
+            open_at_keyframe(&encoder, &target.tail, self, &target.session_id);
+            resize::force_idr(&encoder);
+        }
+    }
+}
+
 /// One video transport: the `webrtcbin` carrying video and the `"input"` DataChannel.
 pub struct VideoTransport {
     pub id: u64,
@@ -55,11 +245,14 @@ pub struct VideoTransport {
     pub data_channel: Option<glib::Object>,
     bin: gst::Bin,
     retired: Arc<AtomicBool>,
-    /// The probe dropping RTP at the tail until this transport's peer has connected. An
-    /// unconnected `webrtcbin` holds what is pushed into it, which parks the encode
-    /// chain's streaming thread: anything serialized behind it (the allocation query of a
-    /// size step or an app swap) then waits for a peer that may never come.
-    gate: Arc<Mutex<Option<gst::PadProbeId>>>,
+    /// Single per-transport gate for the shared encoder (tail DROP probe, ABR claim, and
+    /// forced IDR) — stays closed until `SessionTransports::on_confirmed` confirms a
+    /// video-accepting answer (#1781).
+    gate: Arc<VideoEncoderGate>,
+    /// This transport's ABR loop id (`abr_glue::enable_abr`), if ABR was armed. Checked
+    /// against `SessionMetrics::abr_owner()` on replacement so retiring this transport
+    /// resets the encoder only when its own loop owns it (#1781 S1).
+    abr_loop: Option<u64>,
     /// The probe dropping RTP at the tail since a WebTransport client took the session
     /// from this transport's peer. Kept apart from `gate`, which the peer reconnecting
     /// would lift.
@@ -91,10 +284,13 @@ pub struct WebRtcSlot {
     observe: bool,
     /// The session's WebTransport media client, when it has one: each WebRTC transport's
     /// input and releases go through it, keyed by that transport (§Takeover).
-    webtransport: Option<Arc<crate::webtransport::Media>>,
+    /// An adoption sets or clears it (amendment 106 (d)).
+    webtransport: crate::webtransport::MediaCell,
     /// The session's WebTransport audio: every audio pipeline this slot builds is tapped
     /// at its Opus encoder (`build_audio`), the first and each replacement.
-    stream_audio: OnceLock<Arc<crate::webtransport::Audio>>,
+    stream_audio: Mutex<Option<Arc<crate::webtransport::Audio>>>,
+    /// The session's media owner, so ICE notify handlers record failure edges at the edge.
+    ownership: Arc<crate::session::owner::Ownership>,
 }
 
 /// Give a `webrtcbin` sink pad the MediaStream id this PC always uses. Left unset,
@@ -158,12 +354,12 @@ const KEYFRAME_WAIT: Duration = Duration::from_secs(1);
 fn open_at_keyframe(
     encoder: &gst::Element,
     tail: &glib::WeakRef<gst::Pad>,
-    gate: &Arc<Mutex<Option<gst::PadProbeId>>>,
+    gate: &Arc<VideoEncoderGate>,
     session_id: &str,
 ) {
     let (tail, gate, session_id) = (tail.clone(), gate.clone(), session_id.to_string());
     let open = move |keyframe: bool| {
-        let Some(gate) = gate.lock().unwrap().take() else {
+        let Some(gate) = gate.take_probe() else {
             return; // retired meanwhile, or opened already
         };
         if let Some(tail) = tail.upgrade() {
@@ -216,17 +412,27 @@ impl VideoTransport {
     /// chain's push, and a source waiting on that chain never reaches NULL.
     pub fn release(&self) {
         self.retired.store(true, Ordering::SeqCst);
+        self.gate.disarm();
         let _ = self.webrtc.set_state(gst::State::Null);
+    }
+
+    /// Handle for `SessionTransports::on_confirmed` to unblock shared-encoder access once
+    /// `webrtcbin` has applied a video-accepting answer for this transport.
+    pub(crate) fn encoder_gate(&self) -> Arc<VideoEncoderGate> {
+        self.gate.clone()
+    }
+
+    /// The host sends this transport the stream: the tail opened for its peer and no
+    /// WebTransport client has taken the session from it. Routing state, not frames.
+    pub(crate) fn sending(&self) -> bool {
+        self.gate.is_open() && self.muted.lock().unwrap().is_none()
     }
 
     /// Tear the transport down under a live encode chain. The caller holds RTP at `tail`.
     fn retire(&self, tail: &gst::Pad, pipeline: &gst::Pipeline) {
         self.retired.store(true, Ordering::SeqCst);
         // Its replacement brings its own.
-        let probes = [
-            self.gate.lock().unwrap().take(),
-            self.muted.lock().unwrap().take(),
-        ];
+        let probes = [self.gate.retire(), self.muted.lock().unwrap().take()];
         for probe in probes.into_iter().flatten() {
             tail.remove_probe(probe);
         }
@@ -258,6 +464,7 @@ impl WebRtcSlot {
             session_id,
             observe,
             pyrowave_feed: _,
+            ownership,
         } = session;
         let codec = cfg.stream.codec;
         let pay = build_video_payloader(codec, cfg.rtp_mtu)?;
@@ -343,15 +550,67 @@ impl WebRtcSlot {
             capture_times,
             lever,
             observe,
-            webtransport: None,
-            stream_audio: OnceLock::new(),
+            webtransport: Arc::default(),
+            stream_audio: Mutex::new(None),
+            ownership,
         })
     }
 
-    /// Route this session's WebRTC input and releases through its WebTransport side. Set
-    /// before the first transport is attached.
-    pub(crate) fn share_input(&mut self, media: Arc<crate::webtransport::Media>) {
-        self.webtransport = Some(media);
+    /// Route this session's WebRTC input and releases through its WebTransport side, on every
+    /// transport, the ones already built included.
+    pub(crate) fn share_input(&self, media: Option<Arc<crate::webtransport::Media>>) {
+        *self.webtransport.lock().unwrap() = media;
+    }
+
+    /// Amendment 106 (d): a WebTransport sender for `session_id` on this live encode chain,
+    /// built as a launch builds one, with the session's input and audio shared through it.
+    /// `Ok(None)` when the session is not assigned WebTransport here; `Err` when a wanted
+    /// PyroWave branch fails to construct synchronously.
+    pub(crate) fn attach_webtransport(
+        &self,
+        video: &gst::Pad,
+        session_id: &str,
+        pyrowave: Option<(
+            crate::webtransport::PyroWaveGrant,
+            Option<super::pyrowave_branch::Feed>,
+        )>,
+    ) -> anyhow::Result<Option<crate::webtransport::Tap>> {
+        let Some(registry) = crate::webtransport::registry() else {
+            return Ok(None);
+        };
+        let mut cfg = self.cfg.lock().unwrap().clone();
+        cfg.webtransport = true;
+        cfg.pyrowave = pyrowave.as_ref().map(|(grant, _)| *grant);
+        let rate = abr_glue::feedback_abr(
+            &self.encoder,
+            &cfg,
+            self.metrics.clone(),
+            self.trace_tx.clone(),
+            self.session_id.clone(),
+            Some(self.lever.clone()),
+        );
+        let Some(tap) = crate::webtransport::Tap::attach_adopted(
+            &registry,
+            video,
+            &self.encoder,
+            session_id,
+            crate::webtransport::Input::devices(
+                self.devices.clone(),
+                self.input_state.clone(),
+                cfg.stream.width,
+                cfg.stream.height,
+            ),
+            crate::webtransport::Tap::plan(&cfg),
+            pyrowave.map(|(grant, feed)| (&cfg, grant, feed)),
+            rate,
+            self.ownership.clone(),
+        )?
+        else {
+            return Ok(None);
+        };
+        self.share_input(Some(tap.media().clone()));
+        self.tap_audio_for_stream(Some(tap.audio()));
+        Ok(Some(tap))
     }
 
     /// A WebTransport client took the session: `video`'s peer gets no more media. The
@@ -364,8 +623,8 @@ impl WebRtcSlot {
     }
 
     /// Tap the session's audio for its WebTransport client; before the first `build_audio`.
-    pub(crate) fn tap_audio_for_stream(&self, audio: Arc<crate::webtransport::Audio>) {
-        let _ = self.stream_audio.set(audio);
+    pub(crate) fn tap_audio_for_stream(&self, audio: Option<Arc<crate::webtransport::Audio>>) {
+        *self.stream_audio.lock().unwrap() = audio;
     }
 
     /// Build a video transport on the tail. `replacement` is false for the session's
@@ -379,15 +638,21 @@ impl WebRtcSlot {
         gate: Option<gst::PadProbeId>,
     ) -> Result<VideoTransport> {
         let cfg = &self.cfg.lock().unwrap().clone();
-        let gate = Arc::new(Mutex::new(gate.or_else(|| self.hold_rtp())));
+        let retired = Arc::new(AtomicBool::new(false));
+        let gate = VideoEncoderGate::new(
+            retired.clone(),
+            gate.or_else(|| self.hold_rtp()),
+            TailTarget {
+                encoder: self.encoder.downgrade(),
+                tail: self.tail.downgrade(),
+                session_id: self.session_id.clone(),
+            },
+        );
         let id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
-        let side = self
-            .webtransport
-            .clone()
-            .map(|media| crate::webtransport::WebRtcSide {
-                media,
-                transport: Some(id),
-            });
+        let side = Some(crate::webtransport::WebRtcSide {
+            cell: self.webtransport.clone(),
+            transport: Some(id),
+        });
         let webrtc = make_webrtcbin(cfg.stun.as_deref())?;
         restrict_ice_gathering(&webrtc, PcId::Video);
         // Signals webrtcbin emits while it builds its send session: connect them first.
@@ -407,7 +672,6 @@ impl WebRtcSlot {
                 cfg.latency_probe.then(|| self.metrics.clone()),
             );
         }
-        let retired = Arc::new(AtomicBool::new(false));
         let bin = transport_bin(&webrtc, &retired)?;
         self.pipeline.add(&bin)?;
         let sink = bin
@@ -447,7 +711,7 @@ impl WebRtcSlot {
         // Arm the in-session ABR governor on the send path. Must be wired before the
         // offer so rtpgccbwe is part of the negotiated send session. No-op only when
         // rtpgccbwe is absent or the encoder rejects live writes.
-        abr_glue::enable_abr(
+        let abr_loop = abr_glue::enable_abr(
             &webrtc,
             &self.encoder,
             cfg,
@@ -455,12 +719,14 @@ impl WebRtcSlot {
             self.trace_tx.clone(),
             self.session_id.clone(),
             Some(self.lever.clone()).filter(|l| l.stage().supported),
+            gate.clone(),
         );
         connect_ice_candidate(&webrtc, self.out_tx.clone(), PcId::Video);
         connect_state_logging(
             &webrtc,
             self.devices.clone(),
             side.clone(),
+            Some((self.ownership.clone(), PcId::Video, id)),
             Some(self.trace_tx.clone()),
             self.session_id.clone(),
         );
@@ -471,29 +737,16 @@ impl WebRtcSlot {
             self.session_id.clone(),
         );
         warn_on_fingerprint_mismatch(&webrtc, PcId::Video, self.session_id.clone());
-        // Its peer connected: the encoder is mid-GOP, so RTP flows from a keyframe on.
-        // Once per transport; the same peer reconnecting needs neither.
-        let encoder = self.encoder.downgrade();
-        let session_id = self.session_id.clone();
-        let (tail, held) = (self.tail.downgrade(), gate.clone());
+        // Its peer connected: the encoder is mid-GOP, so RTP flows from a keyframe on,
+        // once the peer has also applied an answer accepting video (#1781). Once per
+        // transport; the same peer reconnecting needs neither.
+        let conn_gate = gate.clone();
         webrtc.connect_notify(Some("connection-state"), move |webrtc, _| {
             let state =
                 webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state");
-            if state != gstreamer_webrtc::WebRTCPeerConnectionState::Connected
-                || held.lock().unwrap().is_none()
-            {
-                return;
-            }
-            if let Some(encoder) = encoder.upgrade() {
-                tracing::info!(
-                    token = "transport-peer-connected",
-                    session_id = %session_id,
-                    "video PC: the transport's peer connected; forcing a keyframe and \
-                     sending from it"
-                );
-                open_at_keyframe(&encoder, &tail, &held, &session_id);
-                resize::force_idr(&encoder);
-            }
+            conn_gate.on_connection_state(
+                state == gstreamer_webrtc::WebRTCPeerConnectionState::Connected,
+            );
         });
 
         // webrtcbin must be at least READY before create-data-channel, and the channel
@@ -562,6 +815,7 @@ impl WebRtcSlot {
             bin,
             retired,
             gate,
+            abr_loop,
             muted: Mutex::new(None),
         })
     }
@@ -587,7 +841,7 @@ impl WebRtcSlot {
         if let Some(devices) = self
             .devices
             .as_ref()
-            .filter(|_| self.webtransport.is_none())
+            .filter(|_| self.webtransport.lock().unwrap().is_none())
         {
             match devices.release_all() {
                 Ok(()) => tracing::info!(
@@ -601,8 +855,17 @@ impl WebRtcSlot {
                 ),
             }
         }
-        let cfg = self.cfg.lock().unwrap().clone();
-        abr_glue::reset_to_launch(&self.encoder, &cfg, Some(&self.lever), &self.metrics);
+        // #1781 S1: reset the shared encoder only when the retiring transport's own ABR
+        // loop owns it. If a WebTransport viewer (or any other loop) owns the encoder,
+        // replacing the WebRTC tail before any answer accepts video must leave the encoder
+        // and its ABR owner alone.
+        if video
+            .abr_loop
+            .is_some_and(|owner| self.metrics.abr_owner() == owner)
+        {
+            let cfg = self.cfg.lock().unwrap().clone();
+            abr_glue::reset_to_launch(&self.encoder, &cfg, Some(&self.lever), &self.metrics);
+        }
         *video = self.attach_video(true, gate)?;
         // The pipeline handed its latency to the first transport on the way to PLAYING;
         // one added later has to be told.
@@ -655,7 +918,7 @@ impl WebRtcSlot {
     /// #304: the audio webrtcbin MUST live in its own gst::Pipeline. Two webrtcbins in one
     /// pipeline never reach PLAYING (the aggregate state transition stalls), and the split
     /// also stops the browser's A/V sync from inflating video playout.
-    pub fn build_audio(&self) -> Result<(Option<gst::Element>, Option<gst::Pipeline>)> {
+    pub fn build_audio(&self) -> Result<(Option<AudioTransport>, Option<gst::Pipeline>)> {
         #[cfg(test)]
         AUDIO_BUILDS.lock().unwrap().push(self.session_id.clone());
         let cfg = &self.cfg.lock().unwrap().clone();
@@ -680,7 +943,7 @@ impl WebRtcSlot {
         let audio_pipe = gst::Pipeline::new();
         audio_health::watch_bus(&audio_pipe, &self.session_id);
         let audio_tail = add_audio_chain(&audio_pipe, cfg, &self.session_id)?;
-        if let Some(audio) = self.stream_audio.get() {
+        if let Some(audio) = self.stream_audio.lock().unwrap().clone() {
             if let Some(opus) = audio_pipe.by_name(super::audio_branch::OPUS_ENC_NAME) {
                 audio.tap(&opus);
             }
@@ -732,18 +995,18 @@ impl WebRtcSlot {
         if cfg.mic_enabled() {
             add_mic_branch(&audio_pipe, &audio_webrtc, cfg.pulse_server.as_deref())?;
         }
+        let audio_id = NEXT_TRANSPORT.fetch_add(1, Ordering::Relaxed);
         // The audio webrtcbin gets its own negotiation/ICE/state callbacks (PcId::Audio).
         connect_ice_candidate(&audio_webrtc, self.out_tx.clone(), PcId::Audio);
         // Pass devices so release_all fires on audio-PC disconnect too.
         connect_state_logging(
             &audio_webrtc,
             self.devices.clone(),
-            self.webtransport
-                .clone()
-                .map(|media| crate::webtransport::WebRtcSide {
-                    media,
-                    transport: None,
-                }),
+            Some(crate::webtransport::WebRtcSide {
+                cell: self.webtransport.clone(),
+                transport: None,
+            }),
+            Some((self.ownership.clone(), PcId::Audio, audio_id)),
             None,
             String::new(),
         );
@@ -760,7 +1023,13 @@ impl WebRtcSlot {
         audio_pipe
             .set_state(gst::State::Ready)
             .context("audio pipeline failed to reach READY")?;
-        Ok((Some(audio_webrtc), Some(audio_pipe)))
+        Ok((
+            Some(AudioTransport {
+                id: audio_id,
+                webrtc: audio_webrtc,
+            }),
+            Some(audio_pipe),
+        ))
     }
 }
 

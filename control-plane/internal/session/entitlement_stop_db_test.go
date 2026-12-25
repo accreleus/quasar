@@ -450,7 +450,7 @@ func TestUncertainUnmanagedSwapAckKeepsTheSwapPending(t *testing.T) {
 			must(t, err)
 			must(t, store.GuardPlacementForSwap(ctx, sess.ID, targetApp, s.hostID))
 			swap.pendingSwaps[sess.ID] = target
-			swap.dispatchSwap(s.hostID, sess.ID, []byte(`{}`), false, false, s.userID, target, nil, nil)
+			swap.dispatchSwap(s.hostID, sess.ID, []byte(`{}`), false, false, s.userID, target, nil, nil, "")
 
 			got, err := store.Get(ctx, sess.ID)
 			must(t, err)

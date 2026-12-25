@@ -110,6 +110,8 @@ type parkedClaim struct {
 	id        string
 	hostParks bool
 	restream  bool
+	// restreamTransport is adopt_restream_transport_v1 (amendment 106) for that host.
+	restreamTransport bool
 	// transport is what the launch's stream plan chose on the parked GPU.
 	transport string
 }
@@ -225,6 +227,9 @@ func (s *Store) ScheduleAndCreate(ctx context.Context, p CreateParams) (Session,
 			if diagnosisErr := s.persistHomeConflict(ctx, p); diagnosisErr != nil {
 				return Session{}, diagnosisErr
 			}
+		}
+		if err == nil {
+			s.notifyWake(sess.ID)
 		}
 		return sess, err
 	}
@@ -608,6 +613,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	sess.notice = sharedNotice
 	if claimed != nil {
 		sess.restream = claimed.restream
+		sess.AdoptTransport = claimed.transport
 	}
 	return sess, false, nil
 }

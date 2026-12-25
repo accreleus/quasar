@@ -455,12 +455,11 @@ export async function createWebGpuPresenter(
   let lateDraws = 0;
   let behindWindows: boolean[] = [];
   const judgeSubmit = (sharpened: boolean) => {
-    if (sharpenDropped || opts.oldSharpen) return;
+    // A draw without the pass says nothing about the pass, so it costs no completion callback (#1754).
+    if (!sharpened || sharpenDropped || opts.oldSharpen) return;
     const now = performance.now();
-    if (sharpened) {
-      sharpenDraws++;
-      if (unfinished.length > 0 && now - unfinished[0] >= lateMs) lateDraws++;
-    }
+    sharpenDraws++;
+    if (unfinished.length > 0 && now - unfinished[0] >= lateMs) lateDraws++;
     unfinished.push(now);
     // Submits complete in order. A lost device abandons them: settle either way.
     const done = () => void unfinished.shift();

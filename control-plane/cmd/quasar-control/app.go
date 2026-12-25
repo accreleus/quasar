@@ -577,6 +577,13 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 			}
 			return jobsDispatcher.ReclaimHostRuns(ctx, hostID, reason)
 		}))
+	bumpCtx, bumpCancel := context.WithTimeout(context.Background(), time.Minute)
+	bumpErr := coordinator.BumpRevisions(bumpCtx)
+	bumpCancel()
+	if bumpErr != nil {
+		janitorStop()
+		return nil, fmt.Errorf("bump session revisions: %w", bumpErr)
+	}
 
 	// #128: the backstop for the grace window. HostDisconnected and
 	// AgentReconnected no longer reap `running` rows -- the agent may be holding
@@ -653,6 +660,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 		WithTrustedProxies(cfg.TrustedProxies)
 	agentHandler := agentws.NewHandler(pool, log, agentRegistry, coordinator, relayBus, cfgStore, consoleStore, idleBoot).
 		WithTrustedProxies(cfg.TrustedProxies).
+		WithRegisterTimeout(cfg.AgentRegisterTimeout).
 		WithAuditor(auditStore)
 	if cfg.ConsoleDisconnectGraceSet {
 		agentHandler.WithConsoleDisconnectGrace(cfg.ConsoleDisconnectGrace)
@@ -1488,6 +1496,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 		return s.authHandler.RequireAuth(s.authHandler.RequireAdmin(next))
 	}
 	s.settingsHandler.Register(mux, admin)
+	s.settingsHandler.RegisterDescriptor(mux, s.authHandler.RequireAuth)
 	s.invitesHandler.Register(mux, admin)
 	s.compatHandler.Register(mux, admin)
 	s.enrollHandler.Register(mux, admin)
@@ -1523,7 +1532,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 	// routing; in dev the Vite proxy does this instead (vite.config.ts).
 	if s.cfg.WebRoot != "" {
 		s.log.Info("serving SPA", "root", s.cfg.WebRoot)
-		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot))
+		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument))
 		pins := s.enrollPins
 		if pins == nil {
 			static := s.cfg.EnrollPins.Or(s.cfg.EnrollFallback)

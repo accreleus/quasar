@@ -15,9 +15,8 @@
    console) and assets/quasar.css + home-v3.css (the home topbar); see
    docs/superpowers/specs/2026-08-28-ui-v3/handoff-v3-spec.md §A.0/§B/§F.
 
-   EVERY `backdrop-filter` IS WRITTEN TWICE — see the canonical note in
-   components.css: `web/` ships no autoprefixer, and an unpaired blur is
-   silently dropped on the iPad class of device Quasar targets.
+   `backdrop-filter` is written unprefixed — see the canonical note in
+   components.css: the build emits the `-webkit-` form, and checks both.
    ============================================================ */
 
 /* ---------- THE GRID ---------- */
@@ -31,6 +30,7 @@
   grid-template-columns: var(--rail-w) 1fr;
   grid-template-rows: var(--topbar-h) 1fr;
   height: 100vh;
+  height: 100dvh;
   transition: grid-template-columns 0.16s ease;
 }
 
@@ -41,6 +41,7 @@
   flex-direction: column;
   height: auto;
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 /* ---------- TOPBAR ---------- */
@@ -53,7 +54,6 @@
   padding: 0 var(--s5);
   background: color-mix(in oklch, var(--surf-chrome) 88%, transparent);
   backdrop-filter: blur(26px) saturate(112%);
-  -webkit-backdrop-filter: blur(26px) saturate(112%);
   border-bottom: 1px solid var(--glass-border);
   box-shadow: 0 1px 0 var(--topbar-shadow);
   position: relative;
@@ -146,7 +146,6 @@
   border-radius: var(--r-control);
   background: color-mix(in oklch, var(--surf-inset) 76%, transparent);
   backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   color: var(--text-3);
   font-size: var(--t-sm);
   cursor: pointer;
@@ -249,9 +248,9 @@
   z-index: 80;
   width: 248px;
   padding: var(--s2);
-  background: color-mix(in oklch, var(--surf-raised) 90%, transparent);
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
+  /* Opaque --pop-bg (--surf-raised dark, --surf-panel light) instead of nested
+     backdrop-filter inside .topbar, which drops out or flickers in WebKit. */
+  background: var(--pop-bg);
   border: 1px solid var(--glass-border);
   border-radius: var(--r-panel);
   box-shadow: inset 0 1px 0 var(--glass-highlight), 0 1.5rem 3.5rem var(--pop-shadow);
@@ -374,7 +373,6 @@
      without a second hairline — the same trick the topbar's bottom uses. */
   box-shadow: inset -1px 0 0 var(--line-faint);
   backdrop-filter: blur(26px) saturate(112%);
-  -webkit-backdrop-filter: blur(26px) saturate(112%);
   display: flex;
   flex-direction: column;
   padding: var(--s3) var(--s2);
@@ -601,6 +599,7 @@
     top: 0;
     left: 0;
     height: 100vh;
+    height: 100dvh;
     width: 264px;
     z-index: 56;
     transform: translateX(-100%);
@@ -624,7 +623,6 @@
     z-index: 55;
     background: var(--rail-scrim);
     backdrop-filter: blur(3px);
-    -webkit-backdrop-filter: blur(3px);
   }
 
   /* The pill row is the wide expression of this nav; the tab bar is the
@@ -645,7 +643,6 @@
     align-items: stretch;
     background: color-mix(in oklch, var(--surf-chrome) 88%, transparent);
     backdrop-filter: blur(26px) saturate(112%);
-    -webkit-backdrop-filter: blur(26px) saturate(112%);
     border-top: 1px solid var(--glass-border);
     /* iOS home-indicator gutter: extends the glass, not the touch target. */
     padding-bottom: env(safe-area-inset-bottom, 0px);
@@ -765,7 +762,6 @@
 }
 
 [data-theme="light"] .user-pop {
-  background: var(--light-pop-bg);
   box-shadow: var(--shadow-lg);
 }
 

@@ -25,8 +25,10 @@ func TestAgentMetricsStructMatchesManifest(t *testing.T) {
 			tags[tag] = true
 		}
 	}
-	// Envelope fields, not metrics.
-	envelope := map[string]bool{"type": true, "session_id": true, "ts_unix_ms": true, "ts": true, "bytes_used": true, "window_ms": true}
+	// Envelope fields, and app_launch_state, which is held in memory, never stored
+	// (agent-api.md §session_metrics, amendment 108).
+	envelope := map[string]bool{"type": true, "session_id": true, "ts_unix_ms": true, "ts": true, "bytes_used": true, "window_ms": true,
+		"app_launch_state": true}
 
 	for _, e := range telemetry.Manifest().Metrics {
 		if e.Source != "agent" || !e.IsStored() {

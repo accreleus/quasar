@@ -46,7 +46,6 @@
   border: 1px solid var(--d-glass-line);
   color: var(--d-ink-strong);
   backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   box-shadow: none;
 }
 .gp-hero .gp-back:hover,

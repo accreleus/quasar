@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -142,6 +143,25 @@ type Store struct {
 	// table and the trust boundary, internal/telemetry owns observability storage
 	// and its retention.
 	tel telemetry.Store
+	// onWake is wired by Coordinator to wake open SSE streams directly after any
+	// successful session row write (outside locks / after commit).
+	onWake atomic.Pointer[func(string)]
+}
+
+func (s *Store) setWake(fn func(string)) {
+	if s == nil {
+		return
+	}
+	s.onWake.Store(&fn)
+}
+
+func (s *Store) notifyWake(sessionID string) {
+	if s == nil || sessionID == "" {
+		return
+	}
+	if fn := s.onWake.Load(); fn != nil && *fn != nil {
+		(*fn)(sessionID)
+	}
 }
 
 // NewStore defaults to PolicySpread with the live free-VRAM veto disabled.
@@ -244,6 +264,9 @@ type Session struct {
 	// AdoptSessionID is the runtime a dispatch asks the agent to adopt (a claim
 	// or a park on exit). Not persisted.
 	AdoptSessionID string
+	// AdoptTransport is the assigned transport of the session AdoptSessionID
+	// names (amendment 106). Not persisted.
+	AdoptTransport string
 	Width          int32
 	Height         int32
 	FPS            int32
@@ -303,6 +326,15 @@ type Session struct {
 	// PyroWaveSlot is sessions.pyrowave_slot, the scheduler's reservation.
 	PyroWave     *PyroWaveRecord
 	PyroWaveSlot bool
+	// Lifecycle columns (migration 0123); read by deriveLifecycle.
+	EndReason        *string
+	AgentLifecycle   json.RawMessage
+	Generation       int32
+	SwapID           *string
+	LastSwap         json.RawMessage
+	Revision         int64
+	RevealDeadlineAt *time.Time
+	RevealReason     *string
 	// wt is the first transport token, for the assign dispatch and the 201. Not persisted:
 	// only its hash is, in session_tokens.
 	wt *transportGrant
@@ -687,41 +719,73 @@ func (s *Store) ListAll(ctx context.Context, cursor string, limit int32, filter 
 // failed. ErrInvalidTransition if the move is not permitted, ErrNotFound if the
 // row is gone; a same-state report is an idempotent no-op.
 func (s *Store) Transition(ctx context.Context, id string, to State, detail, errMsg *string) (Session, error) {
-	return s.transition(ctx, id, "", nil, to, detail, errMsg, nil)
+	return s.transition(ctx, id, "", nil, to, detail, errMsg, nil, nil, nil)
 }
 
 // TransitionFromHost is the authenticated agent variant. It checks the
 // reporting host while the session row is locked, so a different agent cannot
 // supply lifecycle or managed-home materialization evidence for this session.
-func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg *string) (Session, error) {
-	var sess Session
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		sess, err = s.transition(ctx, id, hostID, nil, to, detail, errMsg, nil)
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
-			return sess, err
-		}
-	}
+// failureCode is written with a `failed` transition, never after it.
+func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode *string) (Session, error) {
+	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil)
 	return sess, err
 }
 
+// transitionFromHost also records the agent's end_reason, first writer wins.
+// probeAdopted is the ended (or missing) adopted runtime session id to probe
+// with a one-shot session_stop after commit, fired on the adopter's first
+// non-terminal transition or when its managed-home hold moves (empty otherwise).
+func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string) (Session, string, error) {
+	var sess Session
+	var probeAdopted string
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
+			return sess, probeAdopted, err
+		}
+	}
+	return sess, probeAdopted, err
+}
+
 // rowGuard is the row state a caller decided a transition on, re-checked under
-// the row lock so a swap that commits in between cannot be acted on stale.
-type rowGuard func(appID string, stateDetail *string) bool
+// the row lock so a swap or state change that commits in between cannot be acted on stale.
+type rowGuard func(row lockedRow) bool
+
+type lockedRow struct {
+	state       State
+	hostID      *string
+	appID       string
+	stateDetail *string
+}
+
+// stillStartingOn holds while the session is pre-running on hostID: the
+// stuck-start watchdog must not fail a session that reached running (#1761).
+func stillStartingOn(hostID string) rowGuard {
+	return func(r lockedRow) bool {
+		return (r.state == StateAssigned || r.state == StateStarting) && r.hostID != nil && *r.hostID == hostID
+	}
+}
 
 var errSessionMoved = errors.New("session no longer in the state the transition was decided on")
 
 // A non-nil only applies the transition while it still holds for the locked
 // row, and is errSessionMoved otherwise. stopReason is recorded with a state
-// change and never rewritten: a repeated stop keeps the first reason.
-func (s *Store) transition(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, stopReason *string) (Session, error) {
+// change and never rewritten: a repeated stop keeps the first reason. endReason
+// is recorded the same way, once the row is stopping or terminal.
+func (s *Store) transition(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, error) {
+	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason)
+	return sess, err
+}
+
+func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, string, error) {
 	if !isValidUUID(id) {
-		return Session{}, ErrNotFound
+		return Session{}, "", ErrNotFound
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Session{}, fmt.Errorf("begin tx: %w", err)
+		return Session{}, "", fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
@@ -735,16 +799,16 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
 		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Session{}, ErrNotFound
+		return Session{}, "", ErrNotFound
 	}
 	if err != nil {
-		return Session{}, fmt.Errorf("lock session: %w", err)
+		return Session{}, "", fmt.Errorf("lock session: %w", err)
 	}
 	if reportHostID != "" && (assignedHost == nil || *assignedHost != reportHostID) {
-		return Session{}, ErrNotFound
+		return Session{}, "", ErrNotFound
 	}
-	if only != nil && !only(sessionApp, curDetail) {
-		return Session{}, errSessionMoved
+	if only != nil && !only(lockedRow{state: cur, hostID: assignedHost, appID: sessionApp, stateDetail: curDetail}) {
+		return Session{}, "", errSessionMoved
 	}
 	// A restart loses swapper.pendingSwaps but not this durable guard. A stop
 	// request or any nonterminal agent detail cannot clear it: the target may
@@ -768,18 +832,19 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 	}
 
 	if !CanTransition(cur, to) {
-		return Session{}, fmt.Errorf("%w: %s → %s", ErrInvalidTransition, cur, to)
+		return Session{}, "", fmt.Errorf("%w: %s → %s", ErrInvalidTransition, cur, to)
 	}
 
 	// Same-state reports update detail without churning lifecycle timestamps,
 	// carrying launch sub-stages while the state stays `starting`.
-	if cur == to && detail != nil {
+	if cur == to && (detail != nil || endReason != nil) {
 		// launch_progress lives only while the detail is `app booting`.
-		_, err = tx.Exec(ctx, `UPDATE sessions SET state_detail = $2,
-			launch_progress = CASE WHEN $2 = 'app booting' THEN launch_progress END
-			WHERE id = $1::uuid`, id, detail)
+		_, err = tx.Exec(ctx, `UPDATE sessions SET state_detail = COALESCE($2, state_detail),
+			launch_progress = CASE WHEN COALESCE($2, state_detail) = 'app booting' THEN launch_progress END,
+			end_reason = CASE WHEN state IN ('stopping','stopped','failed') THEN COALESCE(end_reason, $3) ELSE end_reason END
+			WHERE id = $1::uuid`, id, detail, endReason)
 		if err != nil {
-			return Session{}, fmt.Errorf("update state detail: %w", err)
+			return Session{}, "", fmt.Errorf("update state detail: %w", err)
 		}
 	} else if cur != to {
 		_, err = tx.Exec(ctx, `
@@ -787,40 +852,60 @@ func (s *Store) transition(ctx context.Context, id, reportHostID string, only ro
 			    state         = $2,
 			    state_detail  = COALESCE($3, state_detail),
 			    error_message = CASE WHEN $2 = 'failed' THEN $4 ELSE error_message END,
+			    failure_code  = CASE WHEN $2 = 'failed' THEN COALESCE($6, failure_code) ELSE failure_code END,
 			    stop_reason   = COALESCE(stop_reason, $5),
+			    end_reason    = CASE WHEN $2 IN ('stopping','stopped','failed') THEN COALESCE(end_reason, $7) ELSE end_reason END,
 			    launch_progress = CASE WHEN $2 = 'running' AND COALESCE($3, state_detail) = 'app booting'
 			                           THEN launch_progress END,
 			    started_at    = CASE WHEN $2 = 'running' AND started_at IS NULL THEN now() ELSE started_at END,
+			    reveal_deadline_at = CASE WHEN $2 = 'running' AND kind = 'play' AND reveal_deadline_at IS NULL
+			                              THEN now() + make_interval(secs => $8) ELSE reveal_deadline_at END,
 			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END
 			WHERE id = $1::uuid
-		`, id, string(to), detail, errMsg, stopReason)
+		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds())
 		if err != nil {
-			return Session{}, fmt.Errorf("update state: %w", err)
+			return Session{}, "", fmt.Errorf("update state: %w", err)
 		}
 	}
 	// The agent reports under an adopting id only once the runtime is adopted
 	// or the old one has exited, so the hold moves here and not at the assign
 	// (control-api.md §Warm Steam). A terminal first report proves neither.
+	// Key the immediate adopted-runtime stop on the adopter's first non-terminal
+	// transition (or a hold move) so apps without a managed home get the same
+	// one-shot stop without repeating on later reports (#1794).
+	var probeAdopted string
 	if reportHostID != "" && adopts != nil && !to.IsTerminal() {
-		if _, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id = $1::uuid
-			WHERE pending_home_session_id = $2::uuid AND host_id = $3::uuid`, id, *adopts, reportHostID); err != nil {
-			return Session{}, fmt.Errorf("move adopted home hold: %w", err)
+		tag, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id = $1::uuid
+			WHERE pending_home_session_id = $2::uuid AND host_id = $3::uuid`, id, *adopts, reportHostID)
+		if err != nil {
+			return Session{}, "", fmt.Errorf("move adopted home hold: %w", err)
+		}
+		firstNonTerminal := (cur == StatePending || cur == StateAssigned) && to != cur && to != StateAssigned
+		if firstNonTerminal || tag.RowsAffected() > 0 {
+			var adoptedState State
+			err := tx.QueryRow(ctx, `SELECT state FROM sessions WHERE id = $1::uuid`, *adopts).Scan(&adoptedState)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && adoptedState.IsTerminal()) {
+				probeAdopted = *adopts
+			} else if err != nil {
+				return Session{}, "", fmt.Errorf("check adopted session state: %w", err)
+			}
 		}
 	}
 	if reportHostID != "" && cur != StateRunning && to == StateRunning {
 		if err := materializeRunningHome(ctx, tx, sessionUser, sessionApp, reportHostID, boundHome, boundDigest); err != nil {
-			return Session{}, err
+			return Session{}, "", err
 		}
 	}
 
 	sess, err := scanSession(tx.QueryRow(ctx, selectSessionSQL+` WHERE id = $1::uuid`, id))
 	if err != nil {
-		return Session{}, err
+		return Session{}, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Session{}, fmt.Errorf("commit: %w", err)
+		return Session{}, "", fmt.Errorf("commit: %w", err)
 	}
-	return sess, nil
+	s.notifyWake(sess.ID)
+	return sess, probeAdopted, nil
 }
 
 func isExpectedSCTPTeardown(message string) bool {
@@ -838,7 +923,7 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 	if !isValidUUID(id) {
 		return ErrNotFound
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions
 		SET failure_code = COALESCE($2, failure_code),
 		    app_log_tail = COALESCE($3, app_log_tail)
@@ -846,6 +931,9 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 	`, id, failureCode, appLogTail)
 	if err != nil {
 		return fmt.Errorf("set session failure detail: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -857,13 +945,16 @@ func (s *Store) SetStateDetail(ctx context.Context, id, detail string) error {
 	if !isValidUUID(id) {
 		return nil // no such row to update; mirrors the 0-rows-affected no-op below
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET state_detail = $2,
 		    launch_progress = CASE WHEN $2 = 'app booting' THEN launch_progress END
 		WHERE id = $1::uuid AND state NOT IN ('stopped','failed')
 	`, id, detail)
 	if err != nil {
 		return fmt.Errorf("set state_detail: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -878,6 +969,21 @@ func (s *Store) SetStateDetail(ctx context.Context, id, detail string) error {
 // (control-api.md §Storage, "A shared Steam library"). The state stays
 // `running` and the reservation is unchanged; it applies only while `running`.
 func (s *Store) CommitSwappedApp(ctx context.Context, id, newAppID, newSharedAppID, detail string) error {
+	return s.commitSwap(ctx, id, newAppID, newSharedAppID, detail, swapCommit{})
+}
+
+// swapCommit is what a commit records for the lifecycle fields (#1760): the swap
+// becomes the committed swap_id, the generation moves on and its reveal restarts,
+// open at once when OpenReveal (a legacy agent's container swap).
+// errSwapNotInProgress: the commit named a swap that is not the in-progress one.
+var errSwapNotInProgress = errors.New("swap not in progress")
+
+type swapCommit struct {
+	SwapID     string
+	OpenReveal bool
+}
+
+func (s *Store) commitSwap(ctx context.Context, id, newAppID, newSharedAppID, detail string, sc swapCommit) error {
 	if !isValidUUID(id) {
 		return nil // no such row to update; mirrors the 0-rows-affected no-op below
 	}
@@ -907,12 +1013,24 @@ func (s *Store) CommitSwappedApp(ctx context.Context, id, newAppID, newSharedApp
 			return fmt.Errorf("release swapped-out shared home hold: %w", err)
 		}
 	}
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE sessions SET app_id = $2::uuid, shared_home_app_id = NULLIF($3, '')::uuid,
-			state_detail = $4, launch_progress = NULL
+			state_detail = $4, launch_progress = NULL,
+			generation = generation + 1,
+			swap_id = NULLIF($5, '')::uuid,
+			last_swap = CASE WHEN last_swap->>'swap_id' = $5
+				THEN jsonb_set(jsonb_set(last_swap, '{outcome}', '"completed"'), '{generation}', to_jsonb(generation + 1))
+				ELSE last_swap END,
+			reveal_reason = CASE WHEN $6 THEN 'legacy' END,
+			reveal_deadline_at = now() + make_interval(secs => $7)
 		WHERE id = $1::uuid AND state = 'running'
-	`, id, newAppID, newSharedAppID, detail); err != nil {
+		  AND ($5 = '' OR last_swap->>'outcome' = 'in_progress' AND last_swap->>'swap_id' = $5)
+	`, id, newAppID, newSharedAppID, detail, sc.SwapID, sc.OpenReveal, revealDeadline.Seconds())
+	if err != nil {
 		return fmt.Errorf("commit swapped app: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return errSwapNotInProgress // the shared-home release above rolls back with it
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit swapped app: %w", err)
@@ -930,8 +1048,9 @@ func (s *Store) CommitSwappedApp(ctx context.Context, id, newAppID, newSharedApp
 //
 // The returned Sessions carry only ID, UserID, AppID, HostID, State and
 // StateDetail: decoding more would let one unreadable row block the reap of the
-// whole host. `where` is a literal of this file and may use $3 onward.
-func (s *Store) reapSessions(ctx context.Context, hostID, reason, where string, args ...any) ([]Session, error) {
+// whole host. `where` is a literal of this file and may use $4 onward.
+// endReason is recorded only on a row it fails; a stopping row keeps its own, else other.
+func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, where string, args ...any) ([]Session, error) {
 	if !isValidUUID(hostID) {
 		return nil, nil // no such host's sessions to reap
 	}
@@ -941,10 +1060,11 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, where string, 
 		    state_detail  = CASE WHEN state = 'stopping' THEN state_detail ELSE 'host_lost' END,
 		    error_message = CASE WHEN state = 'stopping' THEN error_message ELSE $2 END,
 		    ended_at      = now(),
-		    launch_progress = NULL
+		    launch_progress = NULL,
+		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
 		WHERE host_id = $1::uuid AND `+where+`
 		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
-		append([]any{hostID, reason}, args...)...)
+		append([]any{hostID, reason, endReason}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("reap sessions: %w", err)
 	}
@@ -962,7 +1082,7 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, where string, 
 // ReapHost ends every non-terminal session on a host (schema.md invariant #3: the
 // control plane must not depend on a callback a dead agent cannot send).
 func (s *Store) ReapHost(ctx context.Context, hostID, reason string) ([]Session, error) {
-	return s.reapSessions(ctx, hostID, reason, `state NOT IN ('stopped','failed')`)
+	return s.reapSessions(ctx, hostID, reason, EndReasonHostLost, `state NOT IN ('stopped','failed')`)
 }
 
 // ReapHostExceptRunning ends a host's non-terminal sessions EXCEPT the
@@ -981,16 +1101,16 @@ func (s *Store) ReapHost(ctx context.Context, hostID, reason string) ([]Session,
 // forgetting a live session's relay entry closes its browser's signalling
 // connection with "session is terminal" (#402's Forget path), which would end the
 // very stream the grace window exists to preserve.
-func (s *Store) ReapHostExceptRunning(ctx context.Context, hostID, reason string) ([]Session, error) {
-	return s.reapSessions(ctx, hostID, reason, `state NOT IN ('stopped','failed','running')`)
+func (s *Store) ReapHostExceptRunning(ctx context.Context, hostID, reason, endReason string) ([]Session, error) {
+	return s.reapSessions(ctx, hostID, reason, endReason, `state NOT IN ('stopped','failed','running')`)
 }
 
 // ReapHeartbeatMissing atomically terminalizes running rows and started stops
 // omitted by an explicit heartbeat; pre-running stops remain launch-in-flight.
 func (s *Store) ReapHeartbeatMissing(ctx context.Context, hostID string, running []string) ([]Session, error) {
-	return s.reapSessions(ctx, hostID, "agent no longer running this session",
+	return s.reapSessions(ctx, hostID, "agent no longer running this session", EndReasonSessionLost,
 		`(state = 'running' OR (state = 'stopping' AND started_at IS NOT NULL))
-		  AND NOT (id::text = ANY($3::text[]))`, running)
+		  AND NOT (id::text = ANY($4::text[]))`, running)
 }
 
 // RunningSessionIDsOnHost lists only the `running` rows — the exact set the
@@ -1041,10 +1161,14 @@ func (s *Store) EndUnstartedStop(ctx context.Context, id string) (Session, error
 	if !isValidUUID(id) {
 		return Session{}, ErrNotFound
 	}
-	return scanSession(s.pool.QueryRow(ctx, `
+	sess, err := scanSession(s.pool.QueryRow(ctx, `
 		UPDATE sessions SET state = 'stopped', ended_at = now(), launch_progress = NULL
 		WHERE id = $1::uuid AND state = 'stopping' AND started_at IS NULL
 		RETURNING `+sessionCols, id))
+	if err == nil {
+		s.notifyWake(sess.ID)
+	}
+	return sess, err
 }
 
 // Host mirrors the schema.md `hosts` columns; the response DTO is built from it.
@@ -1569,9 +1693,12 @@ func (s *Store) UpdateSessionCodec(ctx context.Context, id, codec string) error 
 	if !isValidUUID(id) {
 		return nil // no such row to update
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE sessions SET codec = $2 WHERE id = $1::uuid`, id, codec)
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET codec = $2 WHERE id = $1::uuid`, id, codec)
 	if err != nil {
 		return fmt.Errorf("update session codec: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -1584,7 +1711,7 @@ func (s *Store) ApplyPyroWaveSwitch(ctx context.Context, id string, active bool,
 	if !isValidUUID(id) {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions
 		SET pyrowave = pyrowave || jsonb_build_object(
 		        'active', $2::bool,
@@ -1599,6 +1726,9 @@ func (s *Store) ApplyPyroWaveSwitch(ctx context.Context, id string, active bool,
 	if err != nil {
 		return fmt.Errorf("apply pyrowave switch: %w", err)
 	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
+	}
 	return nil
 }
 
@@ -1612,12 +1742,15 @@ func (s *Store) UpdateSessionNegotiatedCodec(ctx context.Context, id, codec stri
 	if !isValidUUID(id) {
 		return nil // no such row to update
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET negotiated_codec = $2
 		WHERE id = $1::uuid AND state NOT IN ('stopped','failed')
 	`, id, codec)
 	if err != nil {
 		return fmt.Errorf("update session negotiated codec: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }
@@ -1641,7 +1774,9 @@ const sessionCols = `id::text, user_id::text, app_id::text, host_id::text, gpu_i
 	created_at, assigned_at, started_at, ended_at,
 	shared_home_app_id::text,
 	transport, transport_reason, transport_fallback_reason,
-	pyrowave, pyrowave_slot`
+	pyrowave, pyrowave_slot,
+	end_reason, agent_lifecycle, generation, swap_id::text, last_swap,
+	revision, reveal_deadline_at, reveal_reason`
 
 // selectSessionSQL is the column list + FROM shared by all session reads.
 const selectSessionSQL = `SELECT ` + sessionCols + ` FROM sessions`
@@ -1704,6 +1839,8 @@ func scanSessionRow(r row, extra ...any) (Session, error) {
 		&s.SharedHomeAppID,
 		&s.Transport, &s.TransportReason, &s.TransportFallbackReason,
 		&pyrowave, &s.PyroWaveSlot,
+		&s.EndReason, &s.AgentLifecycle, &s.Generation, &s.SwapID, &s.LastSwap,
+		&s.Revision, &s.RevealDeadlineAt, &s.RevealReason,
 	}
 	if err := r.Scan(append(dest, extra...)...); err != nil {
 		return Session{}, err
@@ -1728,7 +1865,7 @@ func (s *Store) UpdateHealthState(ctx context.Context, id string, hs HealthState
 	if !isValidUUID(id) {
 		return nil // no such row to update
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE sessions SET
 			health_state = $2,
 			health_state_reason = $3,
@@ -1737,6 +1874,9 @@ func (s *Store) UpdateHealthState(ctx context.Context, id string, hs HealthState
 	`, id, string(hs), reason)
 	if err != nil {
 		return fmt.Errorf("update health state: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		s.notifyWake(id)
 	}
 	return nil
 }

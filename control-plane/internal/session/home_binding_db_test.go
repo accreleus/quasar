@@ -33,15 +33,15 @@ func TestManagedHomeDispatchBindingMaterializesOnlyFirstVerifiedRunning(t *testi
 
 	// An unassigned agent's callback is rejected before it can become evidence.
 	otherHost, _ := seedSecondHost(t, pool, 16384, 2)
-	if _, err := store.TransitionFromHost(ctx, sess.ID, otherHost, StateRunning, nil, nil); !errors.Is(err, ErrNotFound) {
+	if _, err := store.TransitionFromHost(ctx, sess.ID, otherHost, StateRunning, nil, nil, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other host running report: %v, want not found", err)
 	}
 	assertClaimState(t, pool, s.userID, appID, "reserved")
-	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil)
+	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil, nil)
 	must(t, err)
 	assertClaimState(t, pool, s.userID, appID, "materialized")
 	// Repeated running cannot make another home row materialized.
-	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil)
+	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil, nil)
 	must(t, err)
 }
 
@@ -143,7 +143,7 @@ func TestManagedHomeBindingRejectsChangedPayloadAndUnboundRunning(t *testing.T) 
 	must(t, err)
 	// A session can report running after a crash before durable binding; it is
 	// still running, but does not prove this managed home was mounted.
-	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil)
+	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil, nil)
 	must(t, err)
 	assertClaimState(t, pool, s.userID, appID, "reserved")
 
@@ -170,7 +170,7 @@ func TestManagedHomeBindingRejectsChangedPayloadAndUnboundRunning(t *testing.T) 
 	// A changed live home row cannot retroactively prove the old dispatch.
 	_, err = pool.Exec(ctx, `UPDATE user_homes SET ref='replacement' WHERE user_id=$1::uuid AND app_id=$2::uuid AND host_id=$3::uuid`, s.userID, appID, s.hostID)
 	must(t, err)
-	_, err = store.TransitionFromHost(ctx, second.ID, s.hostID, StateRunning, nil, nil)
+	_, err = store.TransitionFromHost(ctx, second.ID, s.hostID, StateRunning, nil, nil, nil)
 	must(t, err)
 	assertClaimState(t, pool, s.userID, appID, "reserved")
 }
@@ -231,7 +231,7 @@ func TestManagedHomeBindingUsesEffectivePresetTarget(t *testing.T) {
 	var ref string
 	must(t, pool.QueryRow(ctx, `SELECT ref FROM user_homes WHERE user_id=$1::uuid AND app_id=$2::uuid AND host_id=$3::uuid`, s.userID, appID, s.hostID).Scan(&ref))
 	must(t, store.BindManagedHomeDispatch(ctx, sess.ID, []byte(`{"mounts":["`+ref+`:/alternate/home:rw"]}`)))
-	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil)
+	_, err = store.TransitionFromHost(ctx, sess.ID, s.hostID, StateRunning, nil, nil, nil)
 	must(t, err)
 	assertClaimState(t, pool, s.userID, appID, "materialized")
 }

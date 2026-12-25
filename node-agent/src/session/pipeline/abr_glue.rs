@@ -202,6 +202,7 @@ impl AbrLoop {
     /// and publish it. `from_notify` marks real-feedback observations vs tick re-observes.
     /// `share`: WebTransport FEC's repair share (`abr::Governor::set_share`), 0 on WebRTC;
     /// `queue`: the estimate is WebTransport legacy's queue bound (`abr::Governor::set_queue_bound`).
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
     fn observe(
         &self,
         est_kbps: f64,
@@ -209,9 +210,9 @@ impl AbrLoop {
         queue: bool,
         from_notify: bool,
         now: std::time::Instant,
-    ) {
+    ) -> bool {
         if !self.owns_encoder() {
-            return;
+            return false;
         }
         if from_notify
             && !self
@@ -245,8 +246,10 @@ impl AbrLoop {
         // In `Off` the governor still tracks, but its output is discarded. `Protective`
         // and `Smooth` both retarget; they differ only in the pure governor's down policy.
         if let Some(new_kbps) = retarget.filter(|_| self.mode != AbrMode::Off) {
-            self.retarget(prev_setpoint, new_kbps, est_kbps, fec_bound);
+            return self.retarget(prev_setpoint, new_kbps, est_kbps, fec_bound)
+                && new_kbps < prev_setpoint;
         }
+        false
     }
 
     /// Write a new setpoint to the encoder and publish it (log, metric, `abr.retarget`).
@@ -254,14 +257,15 @@ impl AbrLoop {
     /// write lock: an observe that passed `owns_encoder` before a takeover cleared it must
     /// not write after the reset put launch back (#1489).
     /// `fec_bound`: written only because the FEC share lowered the ceiling, not for the estimate.
-    fn retarget(&self, prev_setpoint: u32, new_kbps: u32, est_kbps: f64, fec_bound: bool) {
+    /// Returns `true` when the encoder bitrate write ran.
+    fn retarget(&self, prev_setpoint: u32, new_kbps: u32, est_kbps: f64, fec_bound: bool) -> bool {
         let Some(m) = self.metrics.upgrade() else {
-            return;
+            return false;
         };
         {
             let _guard = m.lock_abr_write();
             if m.abr_owner() != self.id {
-                return;
+                return false;
             }
             write_encoder_bitrate(&self.encoder, self.choice, new_kbps, self.fps());
             m.set_abr_setpoint(new_kbps);
@@ -300,6 +304,7 @@ impl AbrLoop {
                 },
             );
         }
+        true
     }
 
     /// Per-report loop (#1376), once per WebTransport receiver report, after its estimate
@@ -307,9 +312,10 @@ impl AbrLoop {
     /// path, then the resolution rung. A reading taken while a step is in flight or within
     /// `LadderPlanner::STEP_SETTLE` of a step or a manual resize is the encoder restart's
     /// pause and keyframe burst, not the link, so it counts as none.
-    fn report(&self, reading: Option<f64>, now: std::time::Instant) {
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
+    fn report(&self, reading: Option<f64>, now: std::time::Instant) -> bool {
         if !self.per_report || self.mode == AbrMode::Off || !self.owns_encoder() {
-            return;
+            return false;
         }
         let rungs = self.rungs.lock().unwrap().clone();
         let settling = rungs.is_some_and(|r| {
@@ -330,18 +336,23 @@ impl AbrLoop {
             start_pause::run(&self.session_id, start_pause::Step::BeforeRateStore);
             m.set_abr_link_rate(self.id, rate);
         }
+        let mut wrote_down = false;
         if let Some(kbps) = cut {
-            self.retarget(prev, kbps, reading.unwrap_or_default(), false);
+            if self.retarget(prev, kbps, reading.unwrap_or_default(), false) && kbps < prev {
+                wrote_down = true;
+            }
         }
-        self.step_rung(now);
+        wrote_down |= self.step_rung(now);
+        wrote_down
     }
 
     /// Per-report loop, once per WebTransport receiver report before its reading: the hold's line
     /// (`webtransport::Rate::held`) bounds the governor's rate and setpoint at once, settling or
     /// not, and holds the resolution rung (`LadderPlanner::set_held`).
-    fn hold(&self, line: Option<f64>, now: std::time::Instant) {
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
+    fn hold(&self, line: Option<f64>, now: std::time::Instant) -> bool {
         if !self.per_report || self.mode == AbrMode::Off || !self.owns_encoder() {
-            return;
+            return false;
         }
         // Lock order as `step_rung`'s: rungs, then the governor.
         if let Some(rungs) = self.rungs.lock().unwrap().clone() {
@@ -354,23 +365,25 @@ impl AbrLoop {
         }
         let Some(line) = line else {
             self.governor.lock().unwrap().hold_off(now);
-            return;
+            return false;
         };
         let (prev, cut) = {
             let mut gov = self.governor.lock().unwrap();
             (gov.setpoint_kbps(), gov.hold_to(line, now))
         };
         if let Some(kbps) = cut {
-            self.retarget(prev, kbps, line, false);
+            return self.retarget(prev, kbps, line, false) && kbps < prev;
         }
+        false
     }
 
     /// Per-report loop (#1376): the resolution rung from the governor's rate
     /// ([`ladder::LadderPlanner::observe_rate`]), with the floor, the setpoint and the
     /// encoder's bitrate moved in the same action. WebRTC never calls this.
-    fn step_rung(&self, now: std::time::Instant) {
+    /// Returns `true` when a bitrate write lowered the encoder's setpoint.
+    fn step_rung(&self, now: std::time::Instant) -> bool {
         let Some(rungs) = self.rungs.lock().unwrap().clone() else {
-            return;
+            return false;
         };
         // Lock order as the window hook's: rungs, then the governor.
         let mut guard = rungs.state.lock().unwrap();
@@ -379,7 +392,7 @@ impl AbrLoop {
         if st.in_flight {
             // A step not negotiated yet: the encoder is restarting.
             if live != st.planner.res_size() {
-                return;
+                return false;
             }
             st.in_flight = false;
         }
@@ -395,7 +408,7 @@ impl AbrLoop {
         st.planner.set_pinned(rungs.lever.pinned());
         let rate = self.governor.lock().unwrap().rate_kbps();
         let Some(planned) = st.planner.observe_rate(rate, now) else {
-            return;
+            return false;
         };
         #[cfg(test)]
         start_pause::run(&self.session_id, start_pause::Step::BeforeRungWrite);
@@ -403,10 +416,10 @@ impl AbrLoop {
         // takeover that cleared the owner after `report`'s early check must not let this
         // step land on the launch point that takeover just wrote back.
         let Some(actuated) = self.as_owner(|| actuate(st, &*rungs.lever, planned)) else {
-            return;
+            return false;
         };
         let Some(ladder::PlannedStep::Resolution(d)) = actuated else {
-            return;
+            return false;
         };
         let (w, h) = st.planner.res_size();
         let floor_now = self.set_floor(
@@ -419,8 +432,11 @@ impl AbrLoop {
             let mut gov = self.governor.lock().unwrap();
             (gov.setpoint_kbps(), gov.cut_to(rate, now))
         };
+        let mut wrote_down = false;
         if let Some(kbps) = cut {
-            self.retarget(prev, kbps, rate, false);
+            if self.retarget(prev, kbps, rate, false) && kbps < prev {
+                wrote_down = true;
+            }
         }
         let setpoint = self.governor.lock().unwrap().setpoint_kbps();
         // #1599: a takeover that claimed the encoder between the rung write (as_owner, above)
@@ -461,6 +477,7 @@ impl AbrLoop {
                 },
             );
         }
+        wrote_down
     }
 }
 
@@ -482,11 +499,16 @@ fn keyed(encoder: EncoderChoice) -> bool {
     !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
-/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request (#1694).
-fn audio_pacing(setting: crate::session::settings::WtAudioPacing, encoder: EncoderChoice) -> bool {
+/// `webtransport::Rate::audio_pacing`: where a bitrate write costs a keyframe, only on request and
+/// under `smooth` (#1694): `protective`'s window loop ignores the queue bound the drain needs.
+fn audio_pacing(
+    setting: crate::session::settings::WtAudioPacing,
+    encoder: EncoderChoice,
+    mode: AbrMode,
+) -> bool {
     use crate::session::settings::WtAudioPacing::{Keyed, Off};
     match keyed(encoder) {
-        true => setting == Keyed,
+        true => setting == Keyed && mode == AbrMode::Smooth,
         false => setting != Off,
     }
 }
@@ -515,11 +537,57 @@ fn encoder_abr_writable(encoder: &gst::Element, choice: EncoderChoice) -> bool {
     }
 }
 
+/// #1805: NVENC VBV-update rule when `QUASAR_NVENC_SOFT_RETARGET` is on.
+///
+/// In GStreamer 1.28.8 nvcodec (`gstnv{h264,h265,av1}encoder.cpp`), writing
+/// `vbv-buffer-size` sets `rc_param_updated` (`RECONFIGURE_FULL`: drain + new session +
+/// IDR), whereas writing `bitrate` alone takes `RECONFIGURE_BITRATE`
+/// (`NvEncReconfigureEncoder`, no IDR).
+///
+/// Leave `current_vbv` untouched while it stays in `[target_cpb, 2 * target_cpb]`:
+/// - `current_vbv >= target_cpb`: never below one frame at the new rate (prevents VBV
+///   starvation on ramp-up and `NV_ENC_ERR_INVALID_PARAM`).
+/// - `current_vbv <= 2 * target_cpb`: worst-case step-down burst is capped at 2 frames
+///   (33.3 ms at 60 fps, 16.7 ms at 120 fps).
+///
+/// Outside that band (or when `current_vbv == 0`), re-center at `1.4 * target_cpb`
+/// (`target_cpb * 7 / 5`, geometric midpoint of `[1, 2]`), leaving +40% upward and −30%
+/// downward headroom so no single ABR wobble chatters VBV.
+fn nvenc_vbv_for_retarget(current_vbv: u32, target_cpb: u32) -> Option<u32> {
+    let target = target_cpb.max(1);
+    let cur = u64::from(current_vbv);
+    let tgt = u64::from(target);
+    if cur >= tgt && cur <= tgt * 2 {
+        return None;
+    }
+    let recentered = (tgt * 7 / 5).max(tgt).min(u64::from(u32::MAX)) as u32;
+    Some(recentered)
+}
+
 /// Apply a retarget: the new CBR `kbps` plus the single-frame VBV/CPB cap
 /// (`cpb = kbps / fps`, SO-02), in the encoder's native unit. Every write is
 /// writability-guarded so a read-only property never panics. The rate-control mode is
 /// never touched — CBR stays CBR.
 fn write_encoder_bitrate(encoder: &gst::Element, choice: EncoderChoice, kbps: u32, fps: u32) {
+    write_encoder_bitrate_with(
+        encoder,
+        choice,
+        kbps,
+        fps,
+        crate::session::settings::nvenc_soft_retarget(),
+    );
+}
+
+/// Pure-knob core of [`write_encoder_bitrate`]: `nvenc_soft_retarget` selects whether
+/// NVENC keeps `vbv-buffer-size` untouched within `[cpb, 2 * cpb]` (`QUASAR_NVENC_SOFT_RETARGET`,
+/// #1805).
+fn write_encoder_bitrate_with(
+    encoder: &gst::Element,
+    choice: EncoderChoice,
+    kbps: u32,
+    fps: u32,
+    nvenc_soft_retarget: bool,
+) {
     let set_u32 = |name: &str, v: u32| {
         if encoder
             .find_property(name)
@@ -548,7 +616,21 @@ fn write_encoder_bitrate(encoder: &gst::Element, choice: EncoderChoice, kbps: u3
         EncoderChoice::Nvenc => {
             // nvcudah264enc wants property_from_str, matching make_nvenc_encoder.
             set_str("bitrate", &kbps.to_string()); // kbit/s
-            set_str("vbv-buffer-size", &cpb.to_string()); // kbits — one-frame VBV
+            let vbv_write = if nvenc_soft_retarget {
+                let current_vbv = encoder
+                    .find_property("vbv-buffer-size")
+                    .filter(|p| p.flags().contains(glib::ParamFlags::READABLE))
+                    .and_then(|_| encoder.property_value("vbv-buffer-size").get::<u32>().ok());
+                match current_vbv {
+                    Some(cur) => nvenc_vbv_for_retarget(cur, cpb),
+                    None => Some(cpb),
+                }
+            } else {
+                Some(cpb)
+            };
+            if let Some(vbv) = vbv_write {
+                set_str("vbv-buffer-size", &vbv.to_string()); // kbits
+            }
         }
         // No VBV/CPB property to retune.
         EncoderChoice::Vulkan => set_u32("bitrate", kbps),
@@ -819,6 +901,58 @@ fn emit_ladder_step(
     );
 }
 
+const WEBRTC_PACER_PROPS: [&str; 4] = [
+    "pacing-factor",
+    "max-carry-ticks",
+    "max-queue-ms",
+    "rtx-lead",
+];
+
+/// Applies the configured `QUASAR_WEBRTC_PACER` properties to `rtpgccbwe`, checking that all
+/// four properties exist first so an older plugin image never gets a partial override or a
+/// false "applied" log. Returns `true` when all four properties were written.
+pub(super) fn apply_webrtc_pacer(
+    bwe: &gst::Element,
+    pacer: crate::session::settings::WebRtcPacer,
+    session_id: &str,
+) -> bool {
+    let missing: Vec<&str> = WEBRTC_PACER_PROPS
+        .into_iter()
+        .filter(|name| bwe.find_property(name).is_none())
+        .collect();
+    if !missing.is_empty() {
+        if pacer != crate::session::settings::WebRtcPacer::default() {
+            tracing::warn!(
+                token = "abr-webrtc-pacer-unsupported",
+                session_id = %session_id,
+                missing = ?missing,
+                pacing_factor = pacer.pacing_factor,
+                max_carry_ticks = pacer.max_carry_ticks,
+                max_queue_ms = pacer.max_queue_ms,
+                rtx_lead = pacer.rtx_lead,
+                "AS-03: rtpgccbwe lacks pacer properties; skipping QUASAR_WEBRTC_PACER override"
+            );
+        }
+        return false;
+    }
+    bwe.set_property("pacing-factor", pacer.pacing_factor);
+    bwe.set_property("max-carry-ticks", pacer.max_carry_ticks);
+    bwe.set_property("max-queue-ms", pacer.max_queue_ms);
+    bwe.set_property("rtx-lead", pacer.rtx_lead);
+    if pacer != crate::session::settings::WebRtcPacer::default() {
+        tracing::info!(
+            token = "abr-webrtc-pacer",
+            session_id = %session_id,
+            pacing_factor = pacer.pacing_factor,
+            max_carry_ticks = pacer.max_carry_ticks,
+            max_queue_ms = pacer.max_queue_ms,
+            rtx_lead = pacer.rtx_lead,
+            "AS-03: applying QUASAR_WEBRTC_PACER override"
+        );
+    }
+    true
+}
+
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
 /// `QUASAR_ABR`, `QUASAR_ABR_MODE`.
 ///
@@ -826,6 +960,7 @@ fn emit_ladder_step(
 /// image, or when the encoder won't take live bitrate+CPB writes — each disarm logs once.
 /// Otherwise `request-aux-sender` hands webrtcbin a per-session `rtpgccbwe` bound to
 /// `[floor, ceiling]` and each `estimated-bitrate` notification runs the governor.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enable_abr(
     webrtc: &gst::Element,
     encoder: &gst::Element,
@@ -836,7 +971,8 @@ pub(super) fn enable_abr(
     // The session's external-resolution lever, or `None` when this encode path has no
     // live-resize (Vulkan) — then the resolution rung is inert and says so once.
     lever: Option<Arc<EncodeResolutionLever>>,
-) {
+    encoder_gate: Arc<super::webrtc_transport::VideoEncoderGate>,
+) -> Option<u64> {
     let mode = cfg.abr_mode;
     // #502: a rung armed on this host that this session's mode cannot run is the last
     // silent ladder gate — say it before any early return, in the log of the session that
@@ -883,9 +1019,11 @@ pub(super) fn enable_abr(
              stays at static CBR",
             mode.as_str()
         );
-        return;
+        return None;
     }
-    let Some((abr_loop, plan)) = arm(
+    let pacer = cfg.webrtc_pacer;
+    let pacer_session_id = session_id.clone();
+    let (abr_loop, plan) = arm(
         encoder,
         cfg,
         session_metrics,
@@ -893,9 +1031,8 @@ pub(super) fn enable_abr(
         session_id,
         lever,
         RTPGCCBWE,
-    ) else {
-        return;
-    };
+    )?;
+    let loop_id = abr_loop.id;
     let choice = cfg.encoder;
     let codec = cfg.stream.codec;
     let fps = abr_loop.fps();
@@ -918,6 +1055,7 @@ pub(super) fn enable_abr(
                 return None;
             }
         };
+        apply_webrtc_pacer(&bwe, pacer, &pacer_session_id);
         // Keep the estimator's own search within the tier bounds (bps); guarded in case a
         // future plugin rev renames these.
         if bwe.find_property("min-bitrate").is_some() {
@@ -951,28 +1089,41 @@ pub(super) fn enable_abr(
                 std::time::Instant::now(),
             );
         });
-        let tick_bwe = bwe.clone();
-        let armed = start(
-            &abr_loop,
-            &plan,
-            Box::new(move || tick_bwe.property::<u32>("estimated-bitrate") as f64 / 1000.0),
-            Claim::Take,
-        );
-        // Only when it really took the encoder and registered its hooks: a start can be
-        // refused (a teardown won the race), and then no ABR exists to claim.
-        if armed {
-            tracing::info!(
-                "AS-03 ABR armed (mode={}): rtpgccbwe → {:?} encoder, codec={}, bounds [{}, {}] kbps @ {} fps",
-                mode.as_str(),
-                choice,
-                codec.as_str(),
-                floor_bps / 1000,
-                ceiling_bps / 1000,
-                fps
+        // Weak ref inside the deferred starter so holding it on `encoder_gate` before an
+        // answer accepts video never cycles with `webrtcbin` (its parent bin).
+        let tick_bwe = bwe.downgrade();
+        let abr_loop = abr_loop.clone();
+        let plan = plan.clone();
+        encoder_gate.arm_abr(move |gate| {
+            if gate.is_retired() {
+                return;
+            }
+            let Some(tick_bwe) = tick_bwe.upgrade() else {
+                return;
+            };
+            let armed = start(
+                &abr_loop,
+                &plan,
+                Box::new(move || tick_bwe.property::<u32>("estimated-bitrate") as f64 / 1000.0),
+                Claim::Take,
             );
-        }
+            // Only when it really took the encoder and registered its hooks: a start can be
+            // refused (a teardown won the race), and then no ABR exists to claim.
+            if armed {
+                tracing::info!(
+                    "AS-03 ABR armed (mode={}): rtpgccbwe → {:?} encoder, codec={}, bounds [{}, {}] kbps @ {} fps",
+                    mode.as_str(),
+                    choice,
+                    codec.as_str(),
+                    floor_bps / 1000,
+                    ceiling_bps / 1000,
+                    fps
+                );
+            }
+        });
         Some(bwe.to_value())
     });
+    Some(loop_id)
 }
 
 /// The resolution/fps rungs' lever, config and sizes, when either rung is armed.
@@ -1112,9 +1263,12 @@ fn arm(
     // Cloned before `trace_tx` / `session_id` move into the `AbrLoop` below.
     let trace_tx_for_ladder = trace_tx.clone();
     let session_id_for_ladder = session_id.clone();
-    // Publish the ceiling as the initial setpoint so the admin chart shows ABR state from
-    // the first window, before any retarget.
-    session_metrics.set_abr_setpoint(abr_cfg.ceiling_kbps);
+    // Publish the ceiling as the initial setpoint when no other loop currently owns the
+    // encoder (launch or post-reset), so building a replacement WebRTC transport while
+    // WebTransport owns ABR does not overwrite the active owner's live setpoint (#1781 S1).
+    if session_metrics.abr_owner() == 0 {
+        session_metrics.set_abr_setpoint(abr_cfg.ceiling_kbps);
+    }
     let codec = cfg.stream.codec;
     let abr_loop = Arc::new(AbrLoop {
         governor: Mutex::new(abr::Governor::new(abr_cfg, std::time::Instant::now())),
@@ -1295,7 +1449,7 @@ fn start(
     if !m.set_on_drain(
         abr_loop.id,
         Box::new(move || {
-            tick_loop.observe(estimate(), 0.0, false, false, std::time::Instant::now())
+            tick_loop.observe(estimate(), 0.0, false, false, std::time::Instant::now());
         }),
     ) {
         // Refused only when a teardown (or another loop) took the encoder while this one was
@@ -1697,7 +1851,11 @@ fn feedback_abr_armed(
                 f64::from(setpoint_loop.governor.lock().unwrap().setpoint_kbps())
             }),
             capacity: crate::session::settings::wt_capacity(),
-            audio_pacing: audio_pacing(crate::session::settings::wt_audio_pacing(), cfg.encoder),
+            audio_pacing: audio_pacing(
+                crate::session::settings::wt_audio_pacing(),
+                cfg.encoder,
+                mode,
+            ),
             keyed: keyed(cfg.encoder),
             retargets: mode != AbrMode::Off,
             // Each client starts afresh: it takes the encoder over (a WebRTC peer that started
@@ -1723,7 +1881,7 @@ fn feedback_abr_armed(
                 if observe_loop.orphaned() {
                     retake();
                 }
-                observe_loop.observe(kbps, share, queue, true, std::time::Instant::now());
+                observe_loop.observe(kbps, share, queue, true, std::time::Instant::now())
             }),
             measured: Box::new(move |reading| {
                 report_loop.report(reading, std::time::Instant::now())
@@ -2752,10 +2910,24 @@ mod tests {
             (EncoderChoice::Va, true),
         ] {
             assert_eq!(keyed(encoder), want, "{encoder:?}");
-            use crate::session::settings::WtAudioPacing::{Keyed, Off, On};
-            assert_eq!(audio_pacing(On, encoder), !want, "{encoder:?}: the default");
-            assert!(audio_pacing(Keyed, encoder), "{encoder:?}: opted in");
-            assert!(!audio_pacing(Off, encoder), "{encoder:?}: off");
+            use crate::session::settings::{
+                parse_wt_audio_pacing,
+                WtAudioPacing::{Keyed, Off},
+            };
+            let (default, smooth) = (parse_wt_audio_pacing(None), AbrMode::Smooth);
+            assert_eq!(
+                audio_pacing(default, encoder, smooth),
+                !want,
+                "{encoder:?}: the default"
+            );
+            assert!(
+                audio_pacing(Keyed, encoder, smooth),
+                "{encoder:?}: opted in"
+            );
+            assert!(!audio_pacing(Off, encoder, smooth), "{encoder:?}: off");
+            // `protective` keeps the 0.6.4 sender on NVENC and VA, opted in or not.
+            let protective = audio_pacing(Keyed, encoder, AbrMode::Protective);
+            assert_eq!(protective, !want, "{encoder:?}: protective");
         }
     }
 
@@ -3535,6 +3707,44 @@ mod tests {
         assert!(wt.events("abr.ladder.step").is_empty());
     }
 
+    /// #1694 round 3 must 1: when a receiver report does not write via `observe_report` (e.g.
+    /// setpoint already clamped at the launch floor) but triggers `step_rung`, which lowers the
+    /// floor and cuts the setpoint via `cut_to`, `AbrLoop::report` must return `true` so
+    /// `Control::feed` spends the active drain's write budget before the subsequent encoder
+    /// restart.
+    #[test]
+    fn abr_report_returns_true_when_step_rung_cuts_down() {
+        let mut wt = Wt::new(true);
+        wt.link(0, 5000, |_| 20_000.0);
+        // Drop link below 1440p's 3000 kbps floor: `observe_report` clamps setpoint at 3000.
+        wt.link(5000, 6000, |_| 1500.0);
+        assert_eq!(wt.size(), (2560, 1440));
+        assert_eq!(wt.setpoint(), 3000);
+        // Feed reports with `reading = None` (so `observe_report` cannot write) until `step_rung`
+        // steps down, lowers the floor, and cuts setpoint via `cut_to`.
+        let mut saw_step_write_down = false;
+        for ms in (6000..7000).step_by(100) {
+            let before_sp = wt.setpoint();
+            let before_size = wt.size();
+            let now = wt.t0 + std::time::Duration::from_millis(ms);
+            let wrote_down = wt.abr_loop.report(None, now);
+            if wt.size() != before_size {
+                assert!(
+                    wt.setpoint() < before_sp,
+                    "step_rung must lower setpoint via cut_to (before {before_sp}, after {})",
+                    wt.setpoint()
+                );
+                assert!(
+                    wrote_down,
+                    "AbrLoop::report must return true when step_rung cuts the setpoint down"
+                );
+                saw_step_write_down = true;
+                break;
+            }
+        }
+        assert!(saw_step_write_down, "expected rung step down with cut_to");
+    }
+
     // ---- ResolutionLever ----
 
     fn software_lever(launch: (i32, i32)) -> EncodeResolutionLever {
@@ -4294,5 +4504,367 @@ mod tests {
         write_encoder_speed_bias(&enc, EncoderChoice::Openh264, 2, 4); // inert
         write_encoder_speed_bias(&enc, EncoderChoice::Va, 2, 4); // target-usage absent → guarded
         write_encoder_speed_bias(&enc, EncoderChoice::Nvenc, 2, 4); // preset absent → guarded
+    }
+
+    /// Test-only element carrying only three of the four pacer properties (omitting `rtx-lead`)
+    /// so we can prove `apply_webrtc_pacer` refuses partial application atomically.
+    mod partial_pacer_elem {
+        use std::sync::{LazyLock, Mutex};
+
+        use glib::subclass::prelude::*;
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        #[derive(Debug)]
+        struct Props {
+            pacing_factor: f64,
+            max_carry_ticks: i32,
+            max_queue_ms: u32,
+        }
+
+        impl Default for Props {
+            fn default() -> Self {
+                Self {
+                    pacing_factor: 1.25,
+                    max_carry_ticks: 1,
+                    max_queue_ms: 30,
+                }
+            }
+        }
+
+        #[derive(Default)]
+        pub struct PartialPacerImp {
+            props: Mutex<Props>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for PartialPacerImp {
+            const NAME: &'static str = "QuasarTestPartialPacerElem";
+            type Type = PartialPacerElem;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for PartialPacerImp {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecDouble::builder("pacing-factor")
+                            .minimum(0.5)
+                            .maximum(10.0)
+                            .default_value(1.25)
+                            .build(),
+                        glib::ParamSpecInt::builder("max-carry-ticks")
+                            .minimum(-1)
+                            .maximum(i32::MAX)
+                            .default_value(1)
+                            .build(),
+                        glib::ParamSpecUInt::builder("max-queue-ms")
+                            .minimum(0)
+                            .maximum(10_000)
+                            .default_value(30)
+                            .build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                let mut props = self.props.lock().unwrap();
+                match pspec.name() {
+                    "pacing-factor" => props.pacing_factor = value.get().unwrap(),
+                    "max-carry-ticks" => props.max_carry_ticks = value.get().unwrap(),
+                    "max-queue-ms" => props.max_queue_ms = value.get().unwrap(),
+                    _ => unimplemented!(),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                let props = self.props.lock().unwrap();
+                match pspec.name() {
+                    "pacing-factor" => props.pacing_factor.to_value(),
+                    "max-carry-ticks" => props.max_carry_ticks.to_value(),
+                    "max-queue-ms" => props.max_queue_ms.to_value(),
+                    _ => unimplemented!(),
+                }
+            }
+        }
+
+        impl GstObjectImpl for PartialPacerImp {}
+        impl ElementImpl for PartialPacerImp {}
+
+        glib::wrapper! {
+            pub struct PartialPacerElem(ObjectSubclass<PartialPacerImp>) @extends gst::Element, gst::Object;
+        }
+
+        pub fn new_element() -> gst::Element {
+            glib::Object::new::<PartialPacerElem>().upcast()
+        }
+    }
+
+    #[test]
+    fn apply_webrtc_pacer_skips_all_and_warns_with_session_id_when_any_property_is_missing() {
+        init();
+        let elem = partial_pacer_elem::new_element();
+        let override_cfg = crate::session::settings::WebRtcPacer {
+            pacing_factor: 1.5,
+            max_carry_ticks: 4,
+            max_queue_ms: 10,
+            rtx_lead: false,
+        };
+        let lines = crate::test_log::logged(|| {
+            assert!(
+                !apply_webrtc_pacer(&elem, override_cfg, "sess-partial-pacer"),
+                "partial element must refuse override"
+            );
+        });
+        assert_eq!(
+            elem.property::<f64>("pacing-factor"),
+            1.25,
+            "pacing-factor must remain untouched when another pacer property is missing"
+        );
+        assert_eq!(
+            elem.property::<i32>("max-carry-ticks"),
+            1,
+            "max-carry-ticks must remain untouched when another pacer property is missing"
+        );
+        assert_eq!(
+            elem.property::<u32>("max-queue-ms"),
+            30,
+            "max-queue-ms must remain untouched when another pacer property is missing"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("abr-webrtc-pacer-unsupported") && l.contains("sess-partial-pacer")
+            }),
+            "expected warn with token and session_id, got {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("applying QUASAR_WEBRTC_PACER override")),
+            "must not log override as applied when properties are missing: {lines:?}"
+        );
+
+        let default_lines = crate::test_log::logged(|| {
+            assert!(!apply_webrtc_pacer(
+                &elem,
+                crate::session::settings::WebRtcPacer::default(),
+                "sess-default-pacer"
+            ));
+        });
+        assert!(
+            default_lines.is_empty(),
+            "default pacer with no override must stay quiet on an older image: {default_lines:?}"
+        );
+    }
+
+    // ---- #1805: NVENC soft retarget (vbv-buffer-size band) ----
+
+    /// Minimal `gst::Element` stand-in exposing writable+readable `bitrate`, `vbv-buffer-size`
+    /// and `cpb-size` (u32, matching GStreamer 1.28.8 nvcodec/va) and logging every property
+    /// write so tests assert exact property-write counts without a GPU.
+    mod prop_recorder {
+        use std::sync::{LazyLock, Mutex};
+
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        #[derive(Default)]
+        pub(super) struct Inner {
+            bitrate: Mutex<u32>,
+            vbv: Mutex<u32>,
+            cpb: Mutex<u32>,
+            writes: Mutex<Vec<(&'static str, u32)>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Inner {
+            const NAME: &'static str = "QuasarTestPropRecorderEncoder";
+            type Type = Recorder;
+            type ParentType = gst::Element;
+        }
+
+        glib::wrapper! {
+            pub(super) struct Recorder(ObjectSubclass<Inner>)
+                @extends gst::Element, gst::Object;
+        }
+
+        impl ObjectImpl for Inner {
+            fn properties() -> &'static [glib::ParamSpec] {
+                static PROPS: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+                    vec![
+                        glib::ParamSpecUInt::builder("bitrate").build(),
+                        glib::ParamSpecUInt::builder("vbv-buffer-size").build(),
+                        glib::ParamSpecUInt::builder("cpb-size").build(),
+                    ]
+                });
+                PROPS.as_ref()
+            }
+
+            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+                let v: u32 = value.get().unwrap();
+                match pspec.name() {
+                    "bitrate" => {
+                        *self.bitrate.lock().unwrap() = v;
+                        self.writes.lock().unwrap().push(("bitrate", v));
+                    }
+                    "vbv-buffer-size" => {
+                        *self.vbv.lock().unwrap() = v;
+                        self.writes.lock().unwrap().push(("vbv-buffer-size", v));
+                    }
+                    "cpb-size" => {
+                        *self.cpb.lock().unwrap() = v;
+                        self.writes.lock().unwrap().push(("cpb-size", v));
+                    }
+                    other => unreachable!("unexpected property {other}"),
+                }
+            }
+
+            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+                match pspec.name() {
+                    "bitrate" => (*self.bitrate.lock().unwrap()).to_value(),
+                    "vbv-buffer-size" => (*self.vbv.lock().unwrap()).to_value(),
+                    "cpb-size" => (*self.cpb.lock().unwrap()).to_value(),
+                    other => unreachable!("unexpected property {other}"),
+                }
+            }
+        }
+
+        impl GstObjectImpl for Inner {}
+        impl ElementImpl for Inner {}
+
+        impl Recorder {
+            pub(super) fn new(launch_kbps: u32, launch_vbv: u32) -> Self {
+                let obj: Self = glib::Object::new();
+                obj.set_property("bitrate", launch_kbps);
+                obj.set_property("vbv-buffer-size", launch_vbv);
+                obj.set_property("cpb-size", launch_vbv);
+                obj.clear_writes();
+                obj
+            }
+
+            pub(super) fn clear_writes(&self) {
+                self.imp().writes.lock().unwrap().clear();
+            }
+
+            pub(super) fn writes(&self) -> Vec<(&'static str, u32)> {
+                self.imp().writes.lock().unwrap().clone()
+            }
+
+            pub(super) fn writes_for(&self, name: &str) -> Vec<u32> {
+                self.writes()
+                    .into_iter()
+                    .filter_map(|(k, v)| (k == name).then_some(v))
+                    .collect()
+            }
+        }
+    }
+
+    // #1805: the band's edges are exact. Both are inclusive; one past either edge re-centres to 1.4 x cpb.
+    #[test]
+    fn nvenc_vbv_band_edges_are_exact() {
+        assert_eq!(nvenc_vbv_for_retarget(166, 166), None);
+        assert_eq!(nvenc_vbv_for_retarget(332, 166), None);
+        assert_eq!(nvenc_vbv_for_retarget(165, 166), Some(232));
+        assert_eq!(nvenc_vbv_for_retarget(333, 166), Some(232));
+    }
+
+    // #1805: with `QUASAR_NVENC_SOFT_RETARGET` on, NVENC ABR retargets within `[cpb, 2 * cpb]`
+    // write `bitrate` only and never touch `vbv-buffer-size` (so nvcodec takes
+    // `RECONFIGURE_BITRATE` instead of `RECONFIGURE_FULL` + IDR).
+    #[test]
+    fn nvenc_soft_retarget_skips_vbv_within_factor_band() {
+        init();
+        // Launch 20 Mbit/s @ 60 fps → launch 1-frame VBV = 333 kbit.
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+        assert!(encoder_abr_writable(&enc, EncoderChoice::Nvenc));
+
+        // Moves down to >50% of launch and back up stay inside `[cpb, 2 * cpb]`.
+        for kbps in [18_000, 15_000, 10_500, 14_000, 20_000] {
+            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, true);
+        }
+
+        assert_eq!(
+            rec.writes_for("bitrate"),
+            vec![18_000, 15_000, 10_500, 14_000, 20_000],
+            "every retarget still writes bitrate"
+        );
+        assert!(
+            rec.writes_for("vbv-buffer-size").is_empty(),
+            "soft NVENC retargets within 2x must not write vbv-buffer-size, got {:?}",
+            rec.writes_for("vbv-buffer-size")
+        );
+        assert_eq!(enc.property::<u32>("vbv-buffer-size"), 333);
+    }
+
+    // #1805: a step beyond the 2x factor writes `vbv-buffer-size` ONCE (re-centered to
+    // `1.4 * cpb`), stays silent across subsequent wobbles in the new band, and raises VBV
+    // once on ramp-up before `vbv < cpb` so the encoder is never VBV-starved.
+    #[test]
+    fn nvenc_soft_retarget_writes_vbv_once_beyond_factor_and_recovers_without_starvation() {
+        init();
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+
+        // 20 → 5 Mbit/s (4x drop, cpb = 83, 333 > 2 * 83): writes VBV once to 116 (1.4 * 83).
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 5_000, 60, true);
+        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![116]);
+
+        // Repeating 5 Mbit/s and wobbling within [3.5, 7.0] Mbit/s writes VBV zero more times.
+        for kbps in [5_000, 4_000, 6_500, 5_000, 6_250] {
+            write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, kbps, 60, true);
+        }
+        assert_eq!(
+            rec.writes_for("vbv-buffer-size"),
+            vec![116],
+            "wobbles inside the re-centered band must not write vbv-buffer-size again"
+        );
+
+        // Ramp-up to 7.8 Mbit/s (cpb = 130 > 116): raises VBV once to 182 so VBV >= 1 frame.
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 7_800, 60, true);
+        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![116, 182]);
+
+        // Next step to 9.8 Mbit/s (cpb = 163 <= 182) stays soft.
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 9_800, 60, true);
+        assert_eq!(rec.writes_for("vbv-buffer-size"), vec![116, 182]);
+    }
+
+    // #1805: with `QUASAR_NVENC_SOFT_RETARGET` off (the default), NVENC keeps today's
+    // behaviour — writing both `bitrate` and 1-frame `vbv-buffer-size` on every retarget.
+    #[test]
+    fn nvenc_soft_retarget_off_writes_vbv_on_every_retarget() {
+        init();
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 18_000, 60, false);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Nvenc, 15_000, 60, false);
+
+        assert_eq!(rec.writes_for("bitrate"), vec![18_000, 15_000]);
+        assert_eq!(
+            rec.writes_for("vbv-buffer-size"),
+            vec![cpb_size_kbits(18_000, 60), cpb_size_kbits(15_000, 60)],
+            "default (knob off) keeps writing 1-frame VBV on every retarget"
+        );
+    }
+
+    // #1805: VA is untouched by the NVENC soft-retarget knob (cpb-size is still written).
+    #[test]
+    fn va_retarget_still_writes_cpb_size_regardless_of_nvenc_knob() {
+        init();
+        let rec = prop_recorder::Recorder::new(20_000, cpb_size_kbits(20_000, 60));
+        let enc: gst::Element = rec.clone().upcast();
+
+        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 18_000, 60, true);
+        write_encoder_bitrate_with(&enc, EncoderChoice::Va, 15_000, 60, false);
+
+        assert_eq!(rec.writes_for("bitrate"), vec![18_000, 15_000]);
+        assert_eq!(
+            rec.writes_for("cpb-size"),
+            vec![cpb_size_kbits(18_000, 60), cpb_size_kbits(15_000, 60)]
+        );
     }
 }

@@ -75,7 +75,7 @@ func stopRacingDispatch(t *testing.T, capable bool, site string, stop func(*test
 	switch site {
 	case "bind":
 		assign := agentws.SessionAssignCmd{Type: "session_assign", ID: "test-command", SessionID: sess.ID}
-		if coord.sendHomeBoundAssign(s.hostID, sess.ID, spec, assign, &expected) {
+		if coord.sendHomeBoundAssign(s.hostID, sess.ID, spec, assign, &expected, adoptCrossesTransport(sess, assign.Transport)) {
 			t.Fatal("a stopped row was dispatched")
 		}
 	case "state check":
@@ -149,13 +149,13 @@ func TestUnsentStopOnALedgerlessAgentAndALateStart(t *testing.T) {
 		must(t, err)
 		return sess
 	}
-	assign := func(id string) bool {
-		cmd := agentws.SessionAssignCmd{Type: "session_assign", ID: "test-command", SessionID: id}
-		return coord.sendHomeBoundAssign(s.hostID, id, spec, cmd, &expected)
+	assign := func(sess Session) bool {
+		cmd := agentws.SessionAssignCmd{Type: "session_assign", ID: "test-command", SessionID: sess.ID}
+		return coord.sendHomeBoundAssign(s.hostID, sess.ID, spec, cmd, &expected, adoptCrossesTransport(sess, cmd.Transport))
 	}
 
 	inFlight := launch()
-	if !assign(inFlight.ID) {
+	if !assign(inFlight) {
 		t.Fatal("assign not sent")
 	}
 	if _, err := coord.Stop(ctx, inFlight.ID, stopReasonUserRequested); err != nil {
@@ -171,7 +171,7 @@ func TestUnsentStopOnALedgerlessAgentAndALateStart(t *testing.T) {
 	if _, err := coord.Stop(ctx, unsent.ID, stopReasonUserRequested); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if assign(unsent.ID) {
+	if assign(unsent) {
 		t.Fatal("a stopped row was dispatched")
 	}
 	coord.AgentState(ctx, s.hostID, agentws.SessionStateMsg{SessionID: unsent.ID, State: "running"})
@@ -212,7 +212,7 @@ func TestDispatchOfAnUnexpectedStateStillFailsLoudly(t *testing.T) {
 	d := &homeEpochDispatcher{fakeDispatcher: newFakeDispatcher(true), epochs: []*scriptedHomeEpoch{{capable: true, queued: true, result: agentws.AckResult{OK: true}}}}
 	coord := newTestCoordinator(t, store, d, testLogger(), WithAuditor(audit.NewStore(pool)))
 	assign := agentws.SessionAssignCmd{Type: "session_assign", ID: "test-command", SessionID: sess.ID}
-	if coord.sendHomeBoundAssign(s.hostID, sess.ID, []byte(`{"mounts":["`+ref+`:/home/quasar:rw"]}`), assign, &expected) {
+	if coord.sendHomeBoundAssign(s.hostID, sess.ID, []byte(`{"mounts":["`+ref+`:/home/quasar:rw"]}`), assign, &expected, adoptCrossesTransport(sess, assign.Transport)) {
 		t.Fatal("a starting row was dispatched")
 	}
 	if got := readRow(t, pool, sess.ID); got.State != string(StateFailed) {

@@ -22,6 +22,13 @@ import (
 // four missed 15 s reports. It must match session.defaultReadinessStaleSecs.
 const defaultReadinessStaleSecs = 60
 
+// The pre-auth register window bounds (#674). Never 0 or unbounded: it is how long an
+// unauthenticated socket may hold an admission slot.
+const (
+	defaultAgentRegisterTimeoutS = 5
+	maxAgentRegisterTimeoutS     = 30
+)
+
 // Config holds control-plane configuration read from the environment.
 // Defaults and accepted values: docs/configuration.md.
 type Config struct {
@@ -68,6 +75,9 @@ type Config struct {
 
 	// Non-empty serves the built SPA on non-API paths: same-origin, no proxy.
 	WebRoot string // QUASAR_WEB_ROOT (e.g. /app/web pointing at web/dist)
+	// The off switch for the /play document (#1766): false serves the app there
+	// even when the web root holds play.html.
+	PlayDocument bool // QUASAR_PLAY_DOCUMENT (default true)
 
 	// The images /enroll-host.sh and the Add host stack install, by digest.
 	EnrollPins enrollscript.Pins // QUASAR_ENROLL_SEED_IMAGE, QUASAR_ENROLL_AGENT_IMAGE
@@ -99,6 +109,10 @@ type Config struct {
 	// the contract defines no way to switch the gate off, so this must never
 	// become one.
 	ReadinessStaleSecs int32 // QUASAR_READINESS_STALE_SECS (default 60)
+
+	// How long an agent socket may stay silent before its register (#674). Outside
+	// 5..30 s warns and keeps the default.
+	AgentRegisterTimeout time.Duration // QUASAR_AGENT_REGISTER_TIMEOUT_S (default 5)
 
 	// Seeds instance_settings.registration_mode on first boot only (LP-SEC-01).
 	RegistrationMode string // REGISTRATION_MODE
@@ -342,6 +356,11 @@ func Load() (*Config, error) {
 	c.BootstrapAdminUsername = os.Getenv("BOOTSTRAP_ADMIN_USERNAME")
 	c.BootstrapAdminPassword = os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")
 	c.WebRoot = os.Getenv("QUASAR_WEB_ROOT")
+	playDocument, err := envBool("QUASAR_PLAY_DOCUMENT", true)
+	if err != nil {
+		return nil, err
+	}
+	c.PlayDocument = playDocument
 	c.EnrollPins = enrollscript.Pins{
 		SeedImage:  strings.TrimSpace(os.Getenv("QUASAR_ENROLL_SEED_IMAGE")),
 		AgentImage: strings.TrimSpace(os.Getenv("QUASAR_ENROLL_AGENT_IMAGE")),
@@ -404,6 +423,18 @@ func Load() (*Config, error) {
 				"value", v, "using_default_secs", defaultReadinessStaleSecs)
 		} else {
 			c.ReadinessStaleSecs = int32(n)
+		}
+	}
+
+	c.AgentRegisterTimeout = defaultAgentRegisterTimeoutS * time.Second
+	// Trimmed like the recovery actor's check, so an owned install and Compose agree.
+	if v := strings.TrimSpace(os.Getenv("QUASAR_AGENT_REGISTER_TIMEOUT_S")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < defaultAgentRegisterTimeoutS || n > maxAgentRegisterTimeoutS {
+			slog.Warn("ignoring QUASAR_AGENT_REGISTER_TIMEOUT_S: not whole seconds from 5 to 30",
+				"value", v, "using_default_secs", defaultAgentRegisterTimeoutS)
+		} else {
+			c.AgentRegisterTimeout = time.Duration(n) * time.Second
 		}
 	}
 

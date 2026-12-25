@@ -3,7 +3,7 @@
 // frame decodes with its coverage and is drawn by the presenter, no keyframe is asked for, and a
 // decoder that cannot go on falls back once to the standard codec.
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { blockLayout, parsePwv1 } from "./bitstream";
@@ -13,6 +13,11 @@ import { WebTransportMedia } from "../webtransport/webTransportMedia";
 import { createWebTransportRuntime, type WebTransportRuntimeDeps } from "../pages/app/webTransportRuntime";
 import { avcC, b64, COORDS, FakeAgent, FakeChunk, FakeDecoder, helloAck, packPyroWave, packetize, pyroWaveDatagrams, bytes } from "../webtransport/testSupport";
 
+beforeEach(() => {
+  // jsdom's rAF timestamp has a different time origin than performance.now(), which real browsers share (HTML spec), so Playout would wait out the skew (#1790).
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+});
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();

@@ -86,7 +86,7 @@ impl LaunchProgress {
 // Ack/SessionState) are written for the wire but never read back by Rust,
 // which rustc's dead_code lint flags even though serde serializes them.
 #[allow(dead_code)]
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMsg {
     Register {
@@ -146,9 +146,15 @@ pub enum AgentMsg {
         /// Amendment 59: an adoption moves the runtime to the new stream.
         #[serde(skip_serializing_if = "Option::is_none")]
         adopt_restream_v1: Option<bool>,
+        /// Amendment 106: an adoption also moves the runtime to the play session's transport.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        adopt_restream_transport_v1: Option<bool>,
         /// Amendment 56: the agent applies `session_assign.compat_tools`.
         #[serde(skip_serializing_if = "Option::is_none")]
         compat_tools_v1: Option<bool>,
+        /// Amendment 108: the agent sends `session_lifecycle` once the control plane echoes it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_lifecycle_v1: Option<bool>,
     },
     ConfigPolicyState {
         attempt_id: String,
@@ -275,6 +281,21 @@ pub enum AgentMsg {
         /// Amendment 39: Steam's shader progress, on `running` / `app booting` only.
         #[serde(skip_serializing_if = "Option::is_none")]
         launch_progress: Option<LaunchProgress>,
+        /// Amendment 108: on the reports a swap causes, its `swap_id`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        swap_id: Option<String>,
+        /// Amendment 108: why the session ends, where the agent knows; omitted on a `session_stop`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end_reason: Option<&'static str>,
+    },
+    /// Amendment 108: the session's lifecycle facts, whole, stamped with the last `swap_id`
+    /// received (`null` before any swap). Sent only to a control plane that echoed
+    /// `session_lifecycle_v1`.
+    SessionLifecycle {
+        session_id: String,
+        swap_id: Option<String>,
+        #[serde(flatten)]
+        facts: crate::session::lifecycle::Facts,
     },
     /// P1-7 signaling relay: wrap a Phase 0 inner message (offer/ice/…) for the
     /// control-plane relay, which unwraps and forwards it to the browser.
@@ -344,6 +365,10 @@ pub enum AgentMsg {
         wt_fec_overhead_pct: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         wt_fec_kbps: Option<f64>,
+        /// Amendment 113: cumulative keyframes produced off the encoder's GOP schedule.
+        /// Absent on PyroWave and on encoders that cannot tell forced from scheduled apart.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encoder_forced_keyframes: Option<u64>,
         /// Amendment 79: the governor's UNCLAMPED link rate (kbit/s), present only while
         /// the per-report loop runs (WebTransport in `smooth`). Absent ⇒ not measured.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -523,6 +548,7 @@ impl AgentMsg {
             abr_floor_kbps: w.abr_floor_kbps,
             wt_fec_overhead_pct: w.wt_fec_overhead_pct,
             wt_fec_kbps: w.wt_fec_kbps,
+            encoder_forced_keyframes: w.encoder_forced_keyframes,
             abr_link_rate_kbps: w.abr_link_rate_kbps,
             gcc_estimate_kbps: w.gcc_estimate_kbps,
             abr_mode: w.abr_mode,
@@ -690,7 +716,7 @@ impl ReadinessCheck {
 }
 
 /// The auth credential in a `register` message.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum Auth {
     Enrollment { enrollment_token: String },
@@ -756,6 +782,10 @@ pub struct GpuCapacity {
     /// its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codecs: Option<Vec<String>>,
+    /// True when the agent excludes Vulkan video encode on this GPU for the driver
+    /// loaded now (`agent-api.md` amendment 112, #1793). Absent means `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vulkan_encode_excluded: bool,
 }
 
 /// Per-session stream parameters in a `session_assign` (mirrors the sessions
@@ -1128,6 +1158,9 @@ pub enum ControlMsg {
         connection_incarnation: Option<String>,
         #[serde(default)]
         config_policy_groups: Option<Vec<String>>,
+        /// Amendment 108: the echo of `register.session_lifecycle_v1`.
+        #[serde(default)]
+        session_lifecycle_v1: Option<bool>,
     },
     /// Reserve + prepare a placed session (P1-6).
     SessionAssign {
@@ -1196,6 +1229,9 @@ pub enum ControlMsg {
         /// Amendment 39: switch games inside the running Steam when the agent can.
         #[serde(default)]
         in_place: bool,
+        /// Amendment 108: minted by the control plane at acceptance; echoed on the reports.
+        #[serde(default)]
+        swap_id: Option<String>,
     },
     /// Change a running session's compositor-side `wl_output` mode and/or
     /// `preferred_scale` without touching the encode/stream path. Partial: an
@@ -1541,6 +1577,7 @@ mod tests {
             abr_floor_kbps: None,
             wt_fec_overhead_pct: None,
             wt_fec_kbps: None,
+            encoder_forced_keyframes: None,
             abr_link_rate_kbps: None,
             gcc_estimate_kbps: None,
             abr_mode: "off",
@@ -1751,6 +1788,7 @@ mod tests {
                 device_path: None,
                 driver_identity: None,
                 codecs: None,
+                vulkan_encode_excluded: false,
             }],
             gpu_detection: "ok".to_string(),
             gpu_detection_reason: None,
@@ -1809,6 +1847,7 @@ mod tests {
                 device_path: Some("/dev/dri/renderD128".to_string()),
                 driver_identity: None,
                 codecs: Some(vec!["h264".to_string(), "h265".to_string()]),
+                vulkan_encode_excluded: false,
             }],
             gpu_detection: "ok".to_string(),
             gpu_detection_reason: None,
@@ -1897,6 +1936,7 @@ mod tests {
             device_path: None,
             driver_identity: None,
             codecs: Some(vec![]),
+            vulkan_encode_excluded: false,
         };
         let json = serde_json::to_value(&gpu).unwrap();
         assert!(
@@ -1920,6 +1960,8 @@ mod tests {
             home_seed: None,
             runtime_held: None,
             launch_progress: None,
+            swap_id: None,
+            end_reason: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         let obj = json.as_object().unwrap();
@@ -1944,6 +1986,8 @@ mod tests {
             }),
             runtime_held: None,
             launch_progress: None,
+            swap_id: None,
+            end_reason: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(
@@ -1964,6 +2008,8 @@ mod tests {
             home_seed: None,
             runtime_held: None,
             launch_progress: None,
+            swap_id: None,
+            end_reason: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["reason_code"], "app_exited_early");
@@ -2199,6 +2245,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2219,6 +2266,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"], serde_json::json!([]));
@@ -2236,6 +2284,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2256,6 +2305,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         for key in [
@@ -2280,6 +2330,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2301,6 +2352,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(
@@ -2321,6 +2373,7 @@ mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "gpu-host-01".to_string(),
             agent_version: "0.1.0".to_string(),
@@ -2345,6 +2398,7 @@ mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"][0]["image_id"], "steam");
@@ -2542,6 +2596,7 @@ mod tests {
             abr_floor_kbps: Some(3000.0),
             wt_fec_overhead_pct: Some(5.0),
             wt_fec_kbps: Some(320.0),
+            encoder_forced_keyframes: Some(4),
             abr_link_rate_kbps: Some(2400.0),
             gcc_estimate_kbps: Some(11800.0),
             render_width: Some(1280),
@@ -2585,6 +2640,7 @@ mod tests {
                 "encode_ms_max",
                 "encode_ms_p50",
                 "encode_ms_p95",
+                "encoder_forced_keyframes",
                 "external_owner",
                 "external_resize_supported",
                 "fps",
@@ -2639,6 +2695,7 @@ mod tests {
         assert_eq!(v["ladder_res_rung"], 1);
         assert_eq!(v["ladder_fps"], 60);
         assert_eq!(v["external_owner"], "auto");
+        assert_eq!(v["encoder_forced_keyframes"], 4);
         assert_eq!(v["app_launch_state"], "game_running");
     }
 
@@ -2800,6 +2857,8 @@ mod tests {
                 home_seed: None,
                 runtime_held,
                 launch_progress,
+                swap_id: None,
+                end_reason: None,
             })
             .unwrap()
         };

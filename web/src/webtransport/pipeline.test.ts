@@ -685,6 +685,33 @@ describe("DecodeStage", () => {
     expect(avcCodecString(avcC(0x34))).toBe("avc1.42e034");
   });
 
+  it("tags decoded output frames with keyframe=true for IDR chunks and false for deltas (#1790)", async () => {
+    const flags: boolean[] = [];
+    const decoders: FakeDecoder[] = [];
+    const s = new DecodeStage({
+      onFrame: (f, keyframe) => {
+        flags.push(keyframe);
+        f.close();
+      },
+      requestKeyframe: () => {},
+      onFatal: () => {},
+      createDecoder: (init) => {
+        const d = new FakeDecoder(init);
+        decoders.push(d);
+        return d as unknown as VideoDecoder;
+      },
+      isConfigSupported: async (c) => ({ supported: true, config: c }),
+    });
+    s.config({ configId: 0, codec: "h264", width: 1920, height: 1080, fps: 60, description: avcC(0x1f) });
+    await Promise.resolve();
+    await Promise.resolve();
+    s.unit({ configId: 0, frameSeq: 0, keyframe: true, ts90k: 90, captureUs: 1000, data: new Uint8Array([1]) });
+    s.unit({ configId: 0, frameSeq: 1, keyframe: false, ts90k: 180, captureUs: 2000, data: new Uint8Array([2]) });
+    s.unit({ configId: 0, frameSeq: 2, keyframe: true, ts90k: 270, captureUs: 3000, data: new Uint8Array([3]) });
+    expect(flags).toEqual([true, false, true]);
+    s.close();
+  });
+
   /** An hvcC record: profile space/tier/idc byte, compat flags, six constraint bytes, level. */
   const hvcC = (profileByte: number, compat: number, constraint0: number, level: number) => {
     const r = new Uint8Array(23);
@@ -1379,9 +1406,11 @@ describe("createWebGpuPresenter", () => {
         vi.spyOn(performance, "now").mockImplementation(() => now);
         const g = fakeGpu(false);
         let free = 0;
+        let waits = 0;
         const running: { at: number; done: () => void }[] = [];
         g.device.queue.onSubmittedWorkDone = () =>
           new Promise<void>((done) => {
+            waits++;
             free = Math.max(free, now) + opts.gpuMs;
             running.push({ at: free, done });
           });
@@ -1416,7 +1445,7 @@ describe("createWebGpuPresenter", () => {
           p.present(frame(1280, 720) as unknown as VideoFrame);
           return g.drawn.at(-1)!.includes(SHARPEN);
         };
-        return { ...g, p, play, sharpens };
+        return { ...g, p, play, sharpens, waits: () => waits };
       };
 
       /** `fps` on time. */
@@ -1468,6 +1497,15 @@ describe("createWebGpuPresenter", () => {
         const s = await session({ fps: 120, gpuMs: 12 });
         await s.play(SHARPEN_WINDOW_S, steady(120), "backgrounded_or_hidden");
         expect(s.sharpens()).toBe(true);
+      });
+
+      it("tracks no submit completions while the pass is not drawn (#1754)", async () => {
+        const s = await session({ fps: 60, gpuMs: 4, off: true });
+        await s.play(3, steady(60), "smooth");
+        expect(s.waits()).toBe(0);
+        delete s.canvas.dataset.upscaleSharpen;
+        s.sharpens();
+        expect(s.waits()).toBe(1);
       });
 
       it("does not count windows the pass did not draw in", async () => {

@@ -106,6 +106,20 @@ func run() error {
 		return fmt.Errorf("database: %w", preflightErr)
 	}
 
+	// One control plane per database (#1760): its lifecycle state is process-local.
+	// Taken before migrations, so a second instance migrates nothing; lost after
+	// transient retries (or to another holder) means another may now be writing,
+	// so exit rather than drain.
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	instanceLock, err := db.AcquireInstanceLock(lockCtx, cfg.DatabaseURL, 2*time.Minute, 5*time.Second,
+		db.WithInstanceLockLogger(log))
+	lockCancel()
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer instanceLock.Release()
+	go watchInstanceLock(instanceLock.Lost(), log, os.Exit)
+
 	// --- Migrations ----------------------------------------------------------
 	log.Info("running migrations")
 	if err := migrate.Run(migrations.FS, cfg.DatabaseURL); err != nil {
@@ -230,12 +244,15 @@ func run() error {
 		log.Info("http→https redirect enabled", "redirect_port", cfg.TLSRedirectPort)
 	}
 	srv := newServer(cfg.ListenAddr, httpx.WarnUnlistedProxy(httpHandler, log, cfg.TrustedProxies))
+	// Event streams never end on their own; Shutdown would wait them out.
+	srv.RegisterOnShutdown(svc.coordinator.CloseEventStreams)
 
 	// Optional HTTPS listener (#376): the same handler over TLS so the browser
 	// gets a secure context. Fatal on misconfiguration when QUASAR_TLS != off.
 	var tlsSrv *http.Server
 	if cfg.TLSEnabled() {
 		tlsSrv = newServer(cfg.TLSAddr, handler)
+		tlsSrv.RegisterOnShutdown(svc.coordinator.CloseEventStreams)
 		// The certificate comes from a callback, not a file pair — the indirection
 		// that lets POST /v1/admin/tls/certificate take effect without a restart
 		// (§S6d): the next handshake picks up the swapped pointer, no rebind.
@@ -363,6 +380,13 @@ func resolveTLSCert(cfg *config.Config, log *slog.Logger) (certPath, keyPath, so
 	log.Info("TLS self-signed: browsers show a one-time warning; accept the exception to reach the secure-context web client")
 	log.Info("TLS: the certificate is downloadable at GET /v1/tls/certificate.pem — compare its fingerprint against the value logged above before trusting it")
 	return certPath, keyPath, access.SourceSelfSigned, nil
+}
+
+func watchInstanceLock(lost <-chan error, log *slog.Logger, exit func(int)) {
+	if err, ok := <-lost; ok {
+		log.Error("instance advisory lock lost; exiting", "err", err)
+		exit(1)
+	}
 }
 
 func newLogger(level string) *slog.Logger {

@@ -11,7 +11,12 @@ import {
 import type { InputMsg } from "../input/inputSender";
 import type { Presenter } from "./presenter";
 import { TransportError, type MediaSink, type MediaTransport, type TransportEnd } from "./transport";
-import { createWebTransportRuntime as createRuntime, MEDIA_SILENCE_MS, type WebTransportRuntimeDeps } from "../pages/app/webTransportRuntime";
+import {
+  createWebTransportRuntime as createRuntime,
+  MEDIA_SILENCE_MS,
+  nextDisplayEpochMs,
+  type WebTransportRuntimeDeps,
+} from "../pages/app/webTransportRuntime";
 import type { BenchDeps } from "../bench/benchController";
 import { ApiError } from "../api/client";
 import { getSession, mintTransportToken } from "../api/library";
@@ -43,6 +48,9 @@ const createWebTransportRuntime: typeof createRuntime = (cfg) => {
 
 beforeEach(() => {
   vi.stubGlobal("EncodedVideoChunk", FakeChunk);
+  // jsdom's rAF timestamp has a different time origin than performance.now(), which real browsers share (HTML spec), so Playout would wait out the skew (#1790).
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
 });
 afterEach(() => {
   for (const rt of live.splice(0)) rt.destroy();
@@ -770,6 +778,44 @@ describe("WebTransportMedia receiver feedback", () => {
 
 // ── The runtime, end to end against the fake agent ─────────────────────────
 
+describe("nextDisplayEpochMs", () => {
+  it("resolves on the second rAF at timeOrigin + t, never at submit or the first rAF (#1791)", async () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb);
+    const origin = 1_700_000_000_000;
+
+    let resolved: number | null = null;
+    const p = nextDisplayEpochMs(raf, origin).then((v) => {
+      resolved = v;
+      return v;
+    });
+
+    await flush();
+    expect(resolved).toBeNull();
+    expect(queue).toHaveLength(1);
+
+    queue.shift()!(100.5);
+    await flush();
+    expect(resolved).toBeNull();
+    expect(queue).toHaveLength(1);
+
+    queue.shift()!(117.2);
+    await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
+  });
+
+  it("resolves on the first rAF when called from inside a rAF callback (#1790)", async () => {
+    const queue: FrameRequestCallback[] = [];
+    const raf = (cb: FrameRequestCallback) => queue.push(cb);
+    const origin = 1_700_000_000_000;
+
+    const p = nextDisplayEpochMs(raf, origin, true);
+    expect(queue).toHaveLength(1);
+    queue.shift()!(117.2);
+    await expect(p).resolves.toBeCloseTo(origin + 117.2, 6);
+    expect(queue).toHaveLength(0);
+  });
+});
+
 describe("createWebTransportRuntime", () => {
   function setup(opts: { draws?: boolean; noWebGpu?: boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
     const agent = new FakeAgent();
@@ -785,12 +831,13 @@ describe("createWebTransportRuntime", () => {
       },
       destroy: vi.fn(),
     };
+    const canvas = document.createElement("canvas");
     const callbacks = { onDisconnectSuspected: vi.fn(), onSessionTakenOver: vi.fn(), onTransportFailed: vi.fn(), onFallback: vi.fn() };
     const rt = createWebTransportRuntime({
       sessionId: "s1",
       authToken: "auth",
       coords: COORDS,
-      canvas: document.createElement("canvas"),
+      canvas,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -812,7 +859,7 @@ describe("createWebTransportRuntime", () => {
         ...opts.deps,
       },
     });
-    return { agent, decoders, presented, presenter, callbacks, rt, presenterFatal: () => presenterFatal! };
+    return { agent, canvas, decoders, presented, presenter, callbacks, rt, presenterFatal: () => presenterFatal! };
   }
 
   it("in bench mode gives the marker reader each decoded frame before the presenter takes it, and posts its windows through the trace (#1035)", async () => {
@@ -853,6 +900,246 @@ describe("createWebTransportRuntime", () => {
     rt.destroy();
     expect(windows).toEqual([{ n: 2 }]);
     expect(tracer.stop).toHaveBeenCalledTimes(1);
+    delete (window as unknown as Record<string, unknown>).__qBench;
+  });
+
+  it("in bench mode stamps displayTime on the second rAF after submit (#1791)", async () => {
+    let benchDeps: BenchDeps | null = null;
+    class FakeBench {
+      constructor(deps: BenchDeps) {
+        benchDeps = deps;
+      }
+      start() {}
+      stop() {}
+      handle() {
+        return { enabled: true };
+      }
+    }
+    const { rt } = setup({
+      deps: {
+        isBenchModeEnabled: () => true,
+        loadBench: async () => ({ BenchController: FakeBench as never }),
+        // Avoid setupCapture's gamepad rAF loop sharing the stubbed global requestAnimationFrame.
+        setupCapture: (() => ({ cleanup: vi.fn(), getMetrics: () => null })) as never,
+      },
+    });
+    rt.start();
+    await vi.waitFor(() => expect(benchDeps).not.toBeNull());
+
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => rafQueue.push(cb)),
+    );
+
+    expect(benchDeps!.displayTime).toBeDefined();
+    let resolved: number | null = null;
+    const p = benchDeps!.displayTime!().then((v) => {
+      resolved = v;
+      return v;
+    });
+
+    // Never at submit.
+    await flush();
+    expect(resolved).toBeNull();
+    expect(rafQueue).toHaveLength(1);
+
+    // Never at the first rAF (the frame the picture is drawn in).
+    rafQueue.shift()!(200.25);
+    await flush();
+    expect(resolved).toBeNull();
+    expect(rafQueue).toHaveLength(1);
+
+    // Resolves at the start of the display frame after the draw frame (second rAF).
+    rafQueue.shift()!(216.95);
+    await expect(p).resolves.toBeCloseTo(performance.timeOrigin + 216.95, 6);
+
+    rt.destroy();
+    delete (window as unknown as Record<string, unknown>).__qBench;
+  });
+
+  it("in bench mode stamps displayTime on 2 rAFs outside rAF (clean link) and 1 rAF inside Playout's rAF (paced) (#1790)", async () => {
+    vi.useFakeTimers();
+    const depsBox: { current: BenchDeps | null } = { current: null };
+    const rafQueue: { id: number; cb: FrameRequestCallback }[] = [];
+    let nextRafId = 1;
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, cb });
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        const i = rafQueue.findIndex((r) => r.id === id);
+        if (i >= 0) rafQueue.splice(i, 1);
+      }),
+    );
+    const drainRaf = (t: number) => {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const r of batch) r.cb(t);
+    };
+    const microtasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    let captureNext = false;
+    let pendingStamp: Promise<number> | null = null;
+    class FakeBench {
+      constructor(deps: BenchDeps) {
+        depsBox.current = deps;
+      }
+      start() {}
+      stop() {}
+      handle() {
+        return { enabled: true };
+      }
+      onFrame() {
+        if (!captureNext || !depsBox.current?.displayTime) return;
+        captureNext = false;
+        pendingStamp = depsBox.current.displayTime();
+      }
+    }
+
+    const { agent, rt } = setup({
+      deps: {
+        isBenchModeEnabled: () => true,
+        loadBench: async () => ({ BenchController: FakeBench as never }),
+        setupCapture: (() => ({ cleanup: vi.fn(), getMetrics: () => null })) as never,
+      },
+    });
+    try {
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(depsBox.current).not.toBeNull();
+
+      // 1. Clean link (cushion 0, show runs outside rAF): displayTime must take 2 rAFs.
+      const pkt = { n: 0 };
+      let seq = 0;
+      const send = () => {
+        agent.last.datagrams(packetize({ configId: 0, frameSeq: seq, keyframe: seq++ === 0, data: bytes(10, seq) }, pkt));
+      };
+      captureNext = true;
+      send();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pendingStamp).not.toBeNull();
+      let cleanResolved: number | null = null;
+      void pendingStamp!.then((v) => {
+        cleanResolved = v;
+      });
+      drainRaf(100);
+      await microtasks();
+      expect(cleanResolved).toBeNull(); // still waiting for the 2nd rAF
+      drainRaf(116.7);
+      await expect(pendingStamp!).resolves.toBeCloseTo(performance.timeOrigin + 116.7, 6);
+
+      // 2. Jittery link (cushion > 0, show runs inside Playout's rAF): displayTime must take 1 rAF.
+      for (let i = 0; i < 40; i++) {
+        send();
+        await vi.advanceTimersByTimeAsync(i % 2 ? 5 : 28);
+        drainRaf(performance.now());
+      }
+      pendingStamp = null;
+      captureNext = true;
+      send();
+      await vi.advanceTimersByTimeAsync(50);
+      drainRaf(performance.now());
+      expect(pendingStamp).not.toBeNull();
+      let pacedResolved: number | null = null;
+      void pendingStamp!.then((v) => {
+        pacedResolved = v;
+      });
+      // One rAF resolves it immediately (the display frame after this rAF's draw).
+      drainRaf(500.25);
+      await microtasks();
+      expect(pacedResolved).toBeCloseTo(performance.timeOrigin + 500.25, 6);
+    } finally {
+      rt.destroy();
+      delete (window as unknown as Record<string, unknown>).__qBench;
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("exposes cumulative playout drop counts on canvas.dataset and per-window deltas in bench extraWindowFields (#1790)", async () => {
+    vi.useFakeTimers();
+    const depsBox: { current: BenchDeps | null } = { current: null };
+    class FakeBench {
+      constructor(deps: BenchDeps) {
+        depsBox.current = deps;
+      }
+      start() {}
+      stop() {}
+      handle() {
+        return { enabled: true };
+      }
+      onFrame() {}
+    }
+    const { agent, canvas, rt } = setup({
+      deps: {
+        isBenchModeEnabled: () => true,
+        loadBench: async () => ({ BenchController: FakeBench as never }),
+        setupCapture: (() => ({ cleanup: vi.fn(), getMetrics: () => null })) as never,
+      },
+    });
+    rt.start();
+    await vi.advanceTimersByTimeAsync(10);
+    const pkt = { n: 0 };
+    let seq = 0;
+    const send = () => {
+      agent.last.datagrams(packetize({ configId: 0, frameSeq: seq, keyframe: seq++ === 0, data: bytes(10, seq) }, pkt));
+    };
+    // Establish a cushion, then burst 12 frames in one instant so MAX_QUEUED (6) overflows.
+    for (let i = 0; i < 40; i++) {
+      send();
+      await vi.advanceTimersByTimeAsync(i % 2 ? 5 : 28);
+    }
+    for (let i = 0; i < 12; i++) send();
+    await vi.advanceTimersByTimeAsync(1_100);
+    const sup = Number(canvas.dataset.wtPlayoutSupersededDrops);
+    const ovf = Number(canvas.dataset.wtPlayoutOverflowDrops);
+    const reasonDataset = {
+      three_or_more_due: Number(canvas.dataset.wtPlayoutSupersededThreeOrMoreDue),
+      rate_gate: Number(canvas.dataset.wtPlayoutSupersededRateGate),
+      age_bound: Number(canvas.dataset.wtPlayoutSupersededAgeBound),
+      not_in_raf: Number(canvas.dataset.wtPlayoutSupersededNotInRaf),
+      inversion: Number(canvas.dataset.wtPlayoutSupersededInversion),
+    };
+    expect(Number.isFinite(sup)).toBe(true);
+    expect(
+      reasonDataset.three_or_more_due +
+        reasonDataset.rate_gate +
+        reasonDataset.age_bound +
+        reasonDataset.not_in_raf +
+        reasonDataset.inversion,
+    ).toBe(sup);
+    expect(ovf).toBeGreaterThan(0);
+    const extra1 = depsBox.current?.extraWindowFields?.();
+    expect(extra1).toMatchObject({
+      wt_playout_superseded_drops: sup,
+      wt_playout_superseded_three_or_more_due: reasonDataset.three_or_more_due,
+      wt_playout_superseded_rate_gate: reasonDataset.rate_gate,
+      wt_playout_superseded_age_bound: reasonDataset.age_bound,
+      wt_playout_superseded_not_in_raf: reasonDataset.not_in_raf,
+      wt_playout_superseded_inversion: reasonDataset.inversion,
+      wt_playout_overflow_drops: ovf,
+    });
+    // Next window with no new drops reports 0 delta.
+    const extra2 = depsBox.current?.extraWindowFields?.();
+    expect(extra2).toMatchObject({
+      wt_playout_superseded_drops: 0,
+      wt_playout_superseded_three_or_more_due: 0,
+      wt_playout_superseded_rate_gate: 0,
+      wt_playout_superseded_age_bound: 0,
+      wt_playout_superseded_not_in_raf: 0,
+      wt_playout_superseded_inversion: 0,
+      wt_playout_overflow_drops: 0,
+    });
+    rt.destroy();
     delete (window as unknown as Record<string, unknown>).__qBench;
   });
 
@@ -1479,30 +1766,44 @@ describe("createWebTransportRuntime fallback", () => {
 
   describe("a path that reorders and damages the picture (#1330)", () => {
     /** Up with a known round trip and retransmit window (the reorder window opens only then), then
-     *  60 fps, a keyframe every 30 frames: `swap` sends each pair of frames second one first; `lose`
-     *  drops one delta in ten, which the client gives up and asks a keyframe for. Runs `ms` or until
-     *  the connection closes; returns how long it ran. */
-    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean; lose: boolean | ((ms: number) => boolean) }, from = { seq: 0, pkt: { n: 0 } }) {
+     *  60 fps, a keyframe every `gop` frames (30): `swap` sends each pair of frames second one first, the first
+     *  that many ms later (`true`: 25 ms, as a 20 ms spread; a function of the time: per pair, `false`
+     *  in order); `lose` drops one delta in ten, which the
+     *  client gives up and asks a keyframe for. Runs `ms` or until the connection closes; returns how
+     *  long it ran. */
+    async function streamFor(s: ReturnType<typeof setup>, ms: number, o: { swap: boolean | number | ((ms: number) => number | false); lose: boolean | ((ms: number) => boolean); gop?: number }, from = { seq: 0, pkt: { n: 0 } }) {
       let ran = 0;
       for (; ran < ms && s.rt.getSnapshot().channelOpen; ran += 33) {
         const lose = typeof o.lose === "function" ? o.lose(ran) : o.lose;
+        const swap = typeof o.swap === "function" ? o.swap(ran) : o.swap;
+        const lateMs = swap === true ? 25 : Number(swap);
         const pair = [from.seq, from.seq + 1].filter((q) => !(lose && q % 10 === 3));
         from.seq += 2;
-        const d = pair.flatMap((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % 30 === 0, data: bytes(10, q) }, from.pkt));
-        s.agent.last.datagrams(o.swap ? d.reverse() : d);
-        await vi.advanceTimersByTimeAsync(33);
+        const d = pair.map((q) => packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % (o.gop ?? 30) === 0, data: bytes(10, q) }, from.pkt));
+        if (swap === false || d.length < 2) {
+          s.agent.last.datagrams(d.flat());
+          await vi.advanceTimersByTimeAsync(33);
+          continue;
+        }
+        s.agent.last.datagrams(d[1]);
+        await vi.advanceTimersByTimeAsync(lateMs);
+        if (!s.rt.getSnapshot().channelOpen) break;
+        s.agent.last.datagrams(d[0]);
+        await vi.advanceTimersByTimeAsync(33 - lateMs);
       }
       return ran;
     }
-    async function up() {
+    async function up(rttMs = 20) {
       vi.useFakeTimers();
       const s = setup();
       s.agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
       s.rt.start();
       await vi.advanceTimersByTimeAsync(10);
-      s.agent.last.control({ type: "pong", id: 1, tc: performance.now() - 20, ts: 0, tw: 0 });
+      s.agent.last.control({ type: "pong", id: 1, tc: performance.now() - rttMs, ts: 0, tw: 0 });
       return s;
     }
+    /** One second the reorder rule counted, as its cause names it. */
+    const SECOND = String.raw`\d+ late p99 (\d+|\?) ms \d+ kf`;
 
     it("falls back with a reorder: cause, without the reconnect, once the picture has been up 5 s and frames are given up 3 seconds running", async () => {
       const s = await up();
@@ -1511,7 +1812,7 @@ describe("createWebTransportRuntime fallback", () => {
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       await streamFor(s, 2_000, { swap: true, lose: true }, from);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: \d+ late \d+ kf, /));
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: ${SECOND}, `)));
       expect(s.agent.sent("hello")).toHaveLength(1);
       s.rt.destroy();
     });
@@ -1522,14 +1823,151 @@ describe("createWebTransportRuntime fallback", () => {
       const ran = await streamFor(s, 15_000, { swap: true, lose: (ms) => ms % 2_000 >= 1_300 && ms % 2_000 < 1_700 });
       expect(ran).toBeLessThan(15_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
-      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: (\d+ late \d+ kf, ){2}\d+ late \d+ kf$/));
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: (${SECOND}, ){2}${SECOND}$`)));
       s.rt.destroy();
     });
 
-    it("never when frames are given up in 2 of 5 seconds (#1446)", async () => {
+    it("falls back once frames are given up in 3 of 10 seconds, never 3 of 5 (#1446: a 20 ms spread at 360p)", async () => {
       const s = await up();
-      // The same loss in every third second: no five seconds hold three damaged.
-      expect(await streamFor(s, 15_000, { swap: true, lose: (ms) => ms % 3_000 >= 1_300 && ms % 3_000 < 1_700 })).toBeGreaterThanOrEqual(15_000);
+      // The same loss in every fourth second: no five seconds hold three damaged, nine do.
+      const ran = await streamFor(s, 20_000, { swap: true, lose: (ms) => ms % 4_000 >= 1_300 && ms % 4_000 < 1_700 });
+      expect(ran).toBeLessThan(20_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: (${SECOND}, ){2}${SECOND}$`)));
+      s.rt.destroy();
+    });
+
+    it("never on Wi-Fi's few-ms swaps beside interference bursts that lose frames (#1446)", async () => {
+      const s = await up();
+      // 2 ms late in every pair, and a burst losing frames in every fourth second: damaged 3 of 10.
+      expect(await streamFor(s, 30_000, { swap: 2, lose: (ms) => ms % 4_000 >= 1_300 && ms % 4_000 < 1_700 })).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("never on fills 14 ms late, just under REORDER_SEVERE_MS, that lose frames every second (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 15_000, { swap: 14, lose: true })).toBeGreaterThanOrEqual(15_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back within 10 s of the onset on fills 15 ms late, at REORDER_SEVERE_MS, that lose frames (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      expect(await streamFor(s, 10_000, { swap: 15, lose: true }, from)).toBeLessThan(10_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("falls back at a 225 ms round trip, where the NACK budget caps the reorder window near 8 ms (#1446)", async () => {
+      const s = await up(225);
+      const from = { seq: 0, pkt: { n: 0 } };
+      // A keyframe every 10 s: at this round trip a lost frame is given up only at the pending bound,
+      // after a 0.5 s keyframe would already have replaced it.
+      expect(await streamFor(s, 6_000, { swap: false, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      expect(await streamFor(s, 10_000, { swap: true, lose: true, gop: 600 }, from)).toBeLessThan(10_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("falls back when frames keep being lost with too few late fills to judge, once reordering was seen severe (#1446)", async () => {
+      const s = await up();
+      const from = { seq: 0, pkt: { n: 0 } };
+      expect(await streamFor(s, 6_000, { swap: true, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
+      // One late pair in eight: about 4 fills a second, under REORDER_MIN_SAMPLES.
+      expect(await streamFor(s, 10_000, { swap: (ms) => ms % 264 === 0 && 25, lose: true }, from)).toBeLessThan(10_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(new RegExp(`^stream_lost: reorder: .*p99 \\? ms`)));
+      s.rt.destroy();
+    });
+
+    it("never on a synthetic Wi-Fi trace: fills 2 ms late, a 30 ms tail on 1 datagram in 300, a frame lost every 3.5 s (#1446)", async () => {
+      // No real Wi-Fi trace is in the repo: this one is made up to that shape.
+      const s = await up();
+      const pkt = { n: 0 };
+      let tail: Uint8Array[] = [];
+      let tailDue = 0;
+      for (let q = 0, ms = 0; ms < 30_000; q++, ms += 16) {
+        expect(s.rt.getSnapshot().channelOpen).toBe(true);
+        const d = q % 210 === 105 ? [] : packetize({ configId: 0, frameSeq: q & 0xffff, keyframe: q % 30 === 0, data: bytes(8_000, q) }, pkt);
+        const now: Uint8Array[] = [];
+        const later: Uint8Array[] = [];
+        for (const g of d) {
+          const n = new DataView(g.buffer, g.byteOffset).getUint32(1, true);
+          if (n % 300 === 150) (tail = [...tail, g]), (tailDue = ms + 32);
+          else (n % 2 ? later : now).push(g);
+        }
+        s.agent.last.datagrams(now);
+        await vi.advanceTimersByTimeAsync(2);
+        s.agent.last.datagrams(later);
+        if (tail.length && ms >= tailDue) (s.agent.last.datagrams(tail), (tail = []));
+        await vi.advanceTimersByTimeAsync(14);
+      }
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    /** Sparse 396 ms bursts every 3.5 s (12 pairs, ~2 dropped -> ~10 fills per burst, well under
+     *  100/s): `lateCount` non-dropped pairs arrive `lateMs` late, the rest 2 ms late, with loss
+     *  across the burst. */
+    function sparseBursts(lateCount: number, lateMs: number) {
+      let curBurst = -1;
+      let remaining = 0;
+      const inBurst = (ms: number) => {
+        const p = ms % 3_500;
+        return p >= 2_300 && p < 2_696;
+      };
+      return {
+        lose: inBurst,
+        swap: (ms: number): number | false => {
+          if (!inBurst(ms)) return false;
+          const b = Math.floor(ms / 3_500);
+          if (b !== curBurst) {
+            curBurst = b;
+            remaining = lateCount;
+          }
+          // Skip pairs whose second frame is dropped (`q % 10 === 3` hits `seq % 10 === 2`).
+          if (((ms / 33) * 2) % 10 === 2) return 2;
+          if (remaining > 0) {
+            remaining--;
+            return lateMs;
+          }
+          return 2;
+        },
+      };
+    }
+
+    it("never on sparse bursts with a single 20 ms outlier: ~10 fills per burst (one 20 ms, rest 2 ms) and a lost frame every 3.5 s (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 30_000, sparseBursts(1, 20))).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back on sparse bursts when several fills per burst are at least REORDER_SEVERE_MS late (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 30_000, sparseBursts(4, 20))).toBeLessThan(30_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("falls back on sparse bursts at the 2-fill boundary: exactly 2 fills at REORDER_SEVERE_MS mark a sparse second severe (#1446)", async () => {
+      const s = await up();
+      expect(await streamFor(s, 30_000, sparseBursts(2, 15))).toBeLessThan(30_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    it("never when frames are given up in 2 of 10 seconds (#1446)", async () => {
+      const s = await up();
+      // The same loss in every sixth second: no ten seconds hold three damaged.
+      expect(await streamFor(s, 25_000, { swap: true, lose: (ms) => ms % 6_000 >= 1_300 && ms % 6_000 < 1_700 })).toBeGreaterThanOrEqual(25_000);
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       s.rt.destroy();
     });
@@ -1550,6 +1988,72 @@ describe("createWebTransportRuntime fallback", () => {
       expect(s.callbacks.onFallback).not.toHaveBeenCalled();
       vis.mockRestore();
       s.rt.destroy();
+    });
+
+    it("posts wt_reorder_late_samples and wt_reorder_late_p99_ms once per closed second() through the runtime (amendment 113)", async () => {
+      vi.useFakeTimers();
+      let fireSecond: (() => void) | null = null;
+      const posts: { url: string; body: { samples?: { metrics: Record<string, number> }[] } }[] = [];
+      const agent = new FakeAgent();
+      agent.replies = [[{ ...helloAck(0, avcC()), retransmit_window_ms: 250 }]];
+      const { rt } = setup({
+        createTransport: (o) =>
+          new WebTransportMedia({
+            ...o,
+            createWebTransport: agent.create,
+            sleep: async () => {},
+            ticker: (ms, fn) => {
+              if (ms === 1_000) {
+                fireSecond = fn;
+                return () => {
+                  fireSecond = null;
+                };
+              }
+              const id = setInterval(fn, ms);
+              return () => clearInterval(id);
+            },
+          }),
+        telemetry: {
+          fetch: (async (url: string, init: RequestInit) => {
+            posts.push({ url, body: JSON.parse(init.body as string) });
+            return new Response("{}");
+          }) as unknown as typeof fetch,
+        },
+      });
+      rt.start();
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(fireSecond).not.toBeNull();
+
+      // Send an initial in-order keyframe to anchor pkt_seq, then 10 out-of-order datagram pairs
+      // (25 ms late), and close one reorder window via second().
+      const pkt = { n: 0 };
+      agent.last.datagrams(packetize({ configId: 0, frameSeq: 0, keyframe: true, data: bytes(10, 0) }, pkt));
+      await vi.advanceTimersByTimeAsync(16);
+      for (let i = 0; i < 10; i++) {
+        const d0 = packetize({ configId: 0, frameSeq: 1 + i * 2, keyframe: false, data: bytes(10, 1 + i * 2) }, pkt);
+        const d1 = packetize({ configId: 0, frameSeq: 2 + i * 2, keyframe: false, data: bytes(10, 2 + i * 2) }, pkt);
+        agent.last.datagrams(d1);
+        await vi.advanceTimersByTimeAsync(25);
+        agent.last.datagrams(d0);
+        await vi.advanceTimersByTimeAsync(8);
+      }
+      fireSecond!();
+      // Next telemetry tick posts the closed window once.
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Following telemetry tick with no new second() must not post it again.
+      await vi.advanceTimersByTimeAsync(1_000);
+      rt.destroy();
+
+      const samples = posts
+        .filter((p) => p.url.endsWith("/stats"))
+        .flatMap((p) => p.body.samples!.map((m) => m.metrics));
+      const withSamples = samples.filter((m) => m.wt_reorder_late_samples !== undefined);
+      expect(withSamples).toHaveLength(1);
+      expect(withSamples[0].wt_reorder_late_samples).toBe(10);
+      expect(withSamples[0].wt_reorder_late_p99_ms).toBe(25);
+      expect(samples[0].wt_reorder_late_samples).toBeUndefined();
+      expect(samples.at(-1)?.wt_reorder_late_samples).toBeUndefined();
+      expect(samples.at(-1)?.wt_reorder_late_p99_ms).toBeUndefined();
     });
   });
 
@@ -1823,6 +2327,24 @@ describe("createWebTransportRuntime fallback", () => {
       expect(mintTransportToken).not.toHaveBeenCalled();
       expect(agent.conns).toHaveLength(1);
       expect(callbacks.onFallback).not.toHaveBeenCalled();
+    });
+
+    it("falls back to WebRTC when session_not_ready exhausts the reconnect budget on a live session (amendment 106)", async () => {
+      vi.useFakeTimers();
+      const agent = new FakeAgent();
+      agent.replies = [[helloAck(0, avcC())]];
+      const { callbacks, rt } = setup({
+        createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create }),
+      });
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rt.getSnapshot().channelOpen).toBe(true);
+      // Every reconnect attempt gets session_not_ready (e.g. encode-tail rebuild stalled).
+      agent.replies = [{ type: "error", code: "session_not_ready" }].map((r) => [r]);
+      agent.last.closeWith(4400);
+      await vi.advanceTimersByTimeAsync(60_500);
+      expect(callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.any(String));
+      expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
     });
   });
 

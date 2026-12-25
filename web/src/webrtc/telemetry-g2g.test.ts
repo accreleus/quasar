@@ -479,6 +479,29 @@ describe("SessionTelemetry present pacing from RVFC metadata (#552)", () => {
     expect(sample.metrics["present_interval_max_ms"]).toBeCloseTo(33, 5);
   });
 
+  // #1791: once a window has a median, a stall inside a coalesced callback is one long frame.
+  it("shows a stall inside a coalesced callback as one long frame after the first window", async () => {
+    const tm = telemetryWithStats(async () => inboundReport());
+    const t = tm as unknown as PresentInternals;
+    t.overlayRunning = true;
+    let pf = 0;
+    let at = 1000;
+    const frame = (frames: number, ms: number) => {
+      pf += frames;
+      at += ms;
+      t.onDisplayedFrame(metadata({ presentedFrames: pf, expectedDisplayTime: at }));
+    };
+    frame(1, 0);
+    for (let k = 0; k < 30; k++) frame(1, 16.67);
+    await pollOnce(tm);
+    for (let k = 0; k < 30; k++) frame(k === 15 ? 4 : 1, k === 15 ? 100 : 16.67);
+    await pollOnce(tm);
+    const second = t.pendingSamples[1]!.metrics;
+    expect(second["present_n"]).toBe(33);
+    expect(second["present_interval_max_ms"]).toBeCloseTo(100 - 3 * 16.67, 2);
+    expect(second["present_long_frames"]).toBe(1);
+  });
+
   it("does not read a hidden tab's gap as one long frame", async () => {
     const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     const now = vi.spyOn(performance, "now");

@@ -1,7 +1,8 @@
 import { useMemo } from "react";
 import { getRegionInput, type RegionInputWire } from "../../api/me";
 import { listApps } from "../../api/library";
-import type { App } from "../../api/types";
+import { PartialLoadError } from "../../api/paginate";
+import type { App, AppsResponse } from "../../api/types";
 import { resolveMouseSettings, type MouseSettings } from "../../input/mouseScale";
 import { useResource } from "../../lib/resource/react";
 
@@ -14,7 +15,11 @@ export function useMouseSettings(appId: string | undefined): MouseSettings {
     fetch: async ({ token }) => {
       const [input, apps] = await Promise.all([
         getRegionInput(token).catch(() => null),
-        listApps(token).then((r) => r.items, () => [] as App[]),
+        listApps(token).then(
+          (r) => r.items,
+          (err: unknown) =>
+            err instanceof PartialLoadError ? (err.data as AppsResponse).items : ([] as App[]),
+        ),
       ]);
       return { input, apps };
     },

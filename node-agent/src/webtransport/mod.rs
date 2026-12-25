@@ -34,9 +34,10 @@ use web_transport_quinn::{quinn, RecvStream, Request, SendStream, Session};
 pub(crate) use audio::Audio;
 pub use cert::CertReport;
 use cert::{Cert, CertSet};
+pub(crate) use media::Gone;
 pub use media::PyroWaveGrant;
-use media::{Attached, Gone, Out, Refused};
-pub(crate) use media::{Media, WebRtcSide};
+use media::{Attached, Out};
+pub(crate) use media::{Media, MediaCell, Refused, WebRtcSide};
 
 const WT_PROTO: u32 = 1;
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
@@ -168,16 +169,19 @@ pub(crate) struct Rate {
     pub(crate) displaced: Box<dyn Fn() + Send + Sync>,
     /// Every estimate, in kbit/s of video, with the FEC share charged on top of it
     /// (`abr::Governor::set_share`), and whether it is legacy's queue bound
-    /// (`abr::Governor::set_queue_bound`; always false on v2).
-    pub(crate) observe: Box<dyn Fn(f64, f64, bool) + Send + Sync>,
-    /// After `observe`, for every estimate that came from a receiver report, never for the
+    /// (`abr::Governor::set_queue_bound`; always false on v2). Returns `true` when a bitrate
+    /// write lowered the encoder's setpoint.
+    pub(crate) observe: Box<dyn Fn(f64, f64, bool) -> bool + Send + Sync>,
+    /// Before `observe`, for every estimate that came from a receiver report, never for the
     /// silence decay: what the report showed the link carrying when the link held the
-    /// sender back (`congestion::Estimator::measured`), `None` when it did not.
-    pub(crate) measured: Box<dyn Fn(Option<f64>) + Send + Sync>,
+    /// sender back (`congestion::Estimator::measured`), `None` when it did not. Returns `true`
+    /// when a bitrate write lowered the encoder's setpoint.
+    pub(crate) measured: Box<dyn Fn(Option<f64>) -> bool + Send + Sync>,
     /// Before `measured`, for every receiver report's estimate: the hold's line in kbit/s of video
     /// (`congestion::HOLD`), `None` while it is off. The ABR's rate and setpoint never go over it,
-    /// and the resolution rung never steps up while it is on.
-    pub(crate) held: Box<dyn Fn(Option<f64>) + Send + Sync>,
+    /// and the resolution rung never steps up while it is on. Returns `true` when a bitrate write
+    /// lowered the encoder's setpoint.
+    pub(crate) held: Box<dyn Fn(Option<f64>) -> bool + Send + Sync>,
     /// Amendment 85: FEC telemetry — whether this connection's `hello_ack.fec` named a
     /// scheme, and per protected frame the video and repair datagram payload bytes sent.
     /// FEC exists only where this estimate writes the encoder, so it is reported here.
@@ -239,6 +243,7 @@ impl<'a> Control<'a> {
         let mut estimator = congestion::Estimator::new(rate.ceiling_kbps, now);
         estimator.legacy = legacy;
         estimator.probes = !legacy;
+        estimator.fec_probes = fec;
         let mut control = Self {
             rate,
             estimator,
@@ -267,15 +272,15 @@ impl<'a> Control<'a> {
                 token = "webtransport-keyed-sender",
                 on = keyed,
                 codec,
-                "WebTransport video's window on the lowest round trip: {keyed}"
+                "WebTransport keyed sender (own-queue drain): {keyed}"
             );
-            self.governor.keep_floor(keyed);
             if !keyed {
                 self.governor.release();
             }
         }
         self.estimator
             .set_sender(self.rate.audio_pacing && (keyed || !self.rate.keyed), keyed);
+        self.estimator.encoder_restarted();
     }
 
     fn feedback(&mut self, message: &Value, path: congestion::QuicPath, now: std::time::Instant) {
@@ -295,13 +300,7 @@ impl<'a> Control<'a> {
             }
         };
         self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
-        if self.governor.route_found() {
-            self.estimator.route_found();
-        }
         let estimate = self.estimator.on_feedback(&fb, &mut self.log, now, path);
-        if self.estimator.drain {
-            self.governor.drain();
-        }
         // Before the estimate is fed: the encoder's share follows the level this loss sets.
         if let (Some(fec), Some(loss)) = (self.fec.as_mut(), self.estimator.loss()) {
             let was = fec.overhead();
@@ -317,12 +316,20 @@ impl<'a> Control<'a> {
         }
         if let Some(kbps) = estimate.map(|k| self.estimator.hold(k)) {
             self.feed(kbps, true);
+            // What the encoder was just asked for: a drain that ended on this report holds the window
+            // at it, not at the rate before the write.
+            if self.keyed {
+                self.estimator.encoder_kbps =
+                    Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+            }
             // QUIC's loss response is given up only while the estimate drives the encoder
             // from live feedback.
             if self.rate.retargets && self.gone.get().is_none() {
                 let floor = (self.rate.floor_kbps)();
                 self.governor.govern(match self.estimator.legacy {
-                    true => kbps.max(floor),
+                    true => kbps
+                        .max(floor)
+                        .max(self.estimator.drain_window_kbps().unwrap_or(0.0)),
                     false => congestion::governed_kbps(
                         kbps,
                         (self.rate.setpoint_kbps)(),
@@ -375,19 +382,30 @@ impl<'a> Control<'a> {
             let line = self.estimator.held_kbps();
             let fec = self.fec.as_ref().map_or(0.0, fec::Policy::overhead);
             self.hold_fec = line.map_or(0.0, |_| self.hold_fec.max(fec));
-            (self.rate.held)(line.map(|line| line / (1.0 + self.hold_fec.max(self.charged))));
-            (self.rate.measured)(
+            if (self.rate.held)(line.map(|line| line / (1.0 + self.hold_fec.max(self.charged)))) {
+                self.estimator.encoder_kbps =
+                    Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+                self.estimator.note_downward_write();
+            }
+            if (self.rate.measured)(
                 self.estimator
                     .measured()
                     .map(|link| link / (1.0 + self.charged)),
-            );
+            ) {
+                self.estimator.encoder_kbps =
+                    Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+                self.estimator.note_downward_write();
+            }
         }
         let queue = report && self.estimator.follows_queue();
-        (self.rate.observe)(
+        if (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
             queue,
-        );
+        ) {
+            self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
+            self.estimator.note_downward_write();
+        }
     }
 
     /// The repair datagrams that follow one frame's video datagrams. A PyroWave frame gets
@@ -430,6 +448,10 @@ struct Token {
 struct Entry {
     tokens: Vec<Token>,
     media: Option<Arc<Media>>,
+    /// An adoption onto another runtime is in flight (amendment 106 (d)): its sender is
+    /// staged here, unserved, until the agent commits the adoption or gives it up.
+    adopting: bool,
+    staged: Option<Arc<Media>>,
     /// Kept for a token's lifetime after the session ends, so a late `hello` reads
     /// `session_ended` rather than `session_not_ready`.
     ended_at: Option<SystemTime>,
@@ -578,6 +600,81 @@ impl Registry {
         }
     }
 
+    /// The agent starts an adoption that moves a runtime to this session (amendment 106 (d)):
+    /// the sender it attaches is staged, so no `hello` reaches it before the adoption commits.
+    pub(crate) fn begin_adoption(&self, session_id: &str) -> bool {
+        match self
+            .lock()
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none())
+        {
+            Some(entry) => {
+                entry.adopting = true;
+                entry.staged = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// An adoption's sender, wired: staged while its adoption is in flight, refused after.
+    fn stage(&self, session_id: &str, media: Arc<Media>) -> bool {
+        match self
+            .lock()
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none() && e.adopting)
+        {
+            Some(entry) => {
+                entry.staged = Some(media);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The adoption won its deadline: its staged sender, if any, is served from now on.
+    #[cfg(test)]
+    pub(crate) fn commit_adoption(&self, session_id: &str) {
+        let _ = self.commit_adoption_if(session_id, || true);
+    }
+
+    /// Authorize and publish a staged adoption sender atomically under the registry lock
+    /// (lock order: registry, then decision). If `authorize` returns `false` (deadline passed
+    /// or runner left), the staged sender is dropped and nothing is served.
+    pub(crate) fn commit_adoption_if(
+        &self,
+        session_id: &str,
+        authorize: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut sessions = self.lock();
+        if !authorize() {
+            if let Some(entry) = sessions.get_mut(session_id) {
+                entry.adopting = false;
+                entry.staged = None;
+            }
+            return false;
+        }
+        if let Some(entry) = sessions
+            .get_mut(session_id)
+            .filter(|e| e.ended_at.is_none())
+        {
+            entry.adopting = false;
+            if let Some(media) = entry.staged.take() {
+                entry.media = Some(media);
+            }
+        }
+        true
+    }
+
+    /// The adoption was given up (its deadline, a failure, a stop): nothing it staged or
+    /// stages later is served; the fresh build registers next.
+    pub(crate) fn abandon_adoption(&self, session_id: &str) {
+        if let Some(entry) = self.lock().get_mut(session_id) {
+            entry.adopting = false;
+            entry.staged = None;
+        }
+    }
+
     /// Test hook (#1005): the media the session's tap registered, so a live test can send a
     /// `hello` at the session's own client path.
     #[cfg(test)]
@@ -585,25 +682,138 @@ impl Registry {
         self.lock().get(session_id).and_then(|e| e.media.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn staged_of(&self, session_id: &str) -> Option<Arc<Media>> {
+        self.lock().get(session_id).and_then(|e| e.staged.clone())
+    }
+
+    /// An adopted tap's drop, decided under one lock against a racing commit (amendment 106).
+    /// Served (the adoption committed): the session ends with its runtime, true. Staged: only
+    /// that staging goes, and the session's entry, tokens and end stay its own.
+    fn drop_adopted(&self, session_id: &str, own: &Arc<Media>) -> bool {
+        let ended = {
+            let mut sessions = self.lock();
+            let Some(entry) = sessions.get_mut(session_id) else {
+                return false;
+            };
+            if !entry.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
+                if entry.staged.as_ref().is_some_and(|m| Arc::ptr_eq(m, own)) {
+                    entry.staged = None;
+                }
+                return false;
+            }
+            end_entry(entry)
+        };
+        for media in ended.into_iter().flatten() {
+            media.end();
+        }
+        true
+    }
+
     /// The session is stopping: its tokens go, and its client gets `bye session_ended`.
     pub fn end(&self, session_id: &str) {
         self.end_if(session_id, |_| true);
+    }
+
+    /// Test hook: stages a sender for the session's adoption as (d) would, with no pipeline.
+    #[cfg(test)]
+    pub(crate) fn stage_synthetic(&self, session_id: &str) -> bool {
+        gst::init().unwrap();
+        let encoder = gst::ElementFactory::make("identity").build().unwrap();
+        let input = Input {
+            event: Arc::new(|_| {}),
+            release_all: Arc::new(|| {}),
+        };
+        let media = Media::new(
+            &encoder,
+            input,
+            Audio::new(audio::Plan::default()),
+            None,
+            Arc::default(),
+        );
+        self.stage(session_id, media)
+    }
+
+    /// Test hook: a synthetic sender whose video caps are ready so `probe_hello` can redeem
+    /// a play token once published.
+    #[cfg(test)]
+    fn ready_synthetic_media(session_id: &str) -> Arc<Media> {
+        gst::init().unwrap();
+        let encoder = gst::ElementFactory::make("identity").build().unwrap();
+        let input = Input {
+            event: Arc::new(|_| {}),
+            release_all: Arc::new(|| {}),
+        };
+        let media = Media::new(
+            &encoder,
+            input,
+            Audio::new(audio::Plan::default()),
+            None,
+            Arc::default(),
+        );
+        let caps = gst::Caps::builder("video/x-av1")
+            .field("stream-format", "obu-stream")
+            .field("alignment", "tu")
+            .field("width", 640i32)
+            .field("height", 360i32)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build();
+        media.on_caps(&caps, session_id);
+        media
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_ready_synthetic(&self, session_id: &str) -> bool {
+        self.stage(session_id, Self::ready_synthetic_media(session_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready_synthetic(&self, session_id: &str) -> Option<Arc<Media>> {
+        let media = Self::ready_synthetic_media(session_id);
+        self.set_media(session_id, media.clone()).then_some(media)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_hash_for_test(token: &str) -> String {
+        token_hash(token)
+    }
+
+    /// Test hook: runs the real `hello` redemption path and returns `Ok(())` or the wire
+    /// refusal code (`session_not_ready`, `session_ended`, `auth_failed`, ...).
+    #[cfg(test)]
+    pub(crate) fn probe_hello(&self, session_id: &str, token: &str) -> Result<(), &'static str> {
+        let hello = Hello {
+            kind: "hello".to_string(),
+            wt_proto: WT_PROTO,
+            token: token.to_string(),
+            session_id: session_id.to_string(),
+            pyrowave: false,
+            audio_red: false,
+            fec: Value::Null,
+        };
+        self.redeem(&hello, SystemTime::now(), Duration::ZERO)
+            .map(|_| ())
+            .map_err(|r| r.code().0)
+    }
+
+    /// Test hook: whether an adoption for the session is in flight or has a sender staged.
+    #[cfg(test)]
+    pub(crate) fn adoption_of(&self, session_id: &str) -> (bool, bool) {
+        self.lock()
+            .get(session_id)
+            .map_or((false, false), |e| (e.adopting, e.staged.is_some()))
     }
 
     /// `end`, only when `names` holds for the entry's media, checked under the same lock: a
     /// tap dropped after its successor registered under the same id (#1197) must leave that
     /// successor's entry alone.
     fn end_if(&self, session_id: &str, names: impl FnOnce(Option<&Arc<Media>>) -> bool) {
-        let media = self
+        let ended = self
             .lock()
             .get_mut(session_id)
             .filter(|entry| names(entry.media.as_ref()))
-            .and_then(|entry| {
-                entry.tokens.clear();
-                entry.ended_at.get_or_insert_with(SystemTime::now);
-                entry.media.take()
-            });
-        if let Some(media) = media {
+            .map(end_entry);
+        for media in ended.into_iter().flatten().flatten() {
             media.end();
         }
     }
@@ -652,6 +862,15 @@ impl Registry {
     }
 }
 
+/// Ends `entry`: its tokens go, and an adoption in flight with it. The senders it served or
+/// staged are returned, to be ended outside the lock.
+fn end_entry(entry: &mut Entry) -> [Option<Arc<Media>>; 2] {
+    entry.tokens.clear();
+    entry.ended_at.get_or_insert_with(SystemTime::now);
+    entry.adopting = false;
+    [entry.media.take(), entry.staged.take()]
+}
+
 /// The registry a session's transports use when no listener runs: a test's own.
 #[cfg(test)]
 pub(crate) static TEST_REGISTRY: Mutex<Option<Arc<Registry>>> = Mutex::new(None);
@@ -678,6 +897,10 @@ pub(crate) struct Tap {
     /// Behind a lock so `release` can stop it through `&self`, ahead of the source teardown.
     pyrowave: Mutex<Option<crate::session::pipeline::pyrowave_branch::Encoder>>,
     media: Arc<Media>,
+    /// False for a tap an adoption attached (amendment 106 (d)): its drop ends the session's
+    /// registration only once the adoption committed and the entry still serves it; staged or
+    /// replaced, the client is handed over.
+    ends_entry: bool,
 }
 
 impl Tap {
@@ -697,20 +920,90 @@ impl Tap {
             Option<crate::session::pipeline::pyrowave_branch::Feed>,
         )>,
         rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
     ) -> Option<Self> {
-        let media = Media::new(encoder, input, Audio::new(audio), rate);
-        if !registry.set_media(session_id, media.clone()) {
-            return None;
+        // Launch path keeps its encoder fallback (never returns Err for !adopted).
+        Self::attach_as(
+            false, registry, video, encoder, session_id, input, audio, pyrowave, rate, ownership,
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// A tap an adoption attaches to a runtime the session does not own (amendment 106 (d)):
+    /// staged until the agent commits the adoption (`Registry::begin_adoption`), and its drop
+    /// leaves the session's registration in place. `Ok(None)` when no adoption is in flight;
+    /// `Err` when a wanted PyroWave branch fails to construct synchronously.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_adopted(
+        registry: &Arc<Registry>,
+        video: &gst::Pad,
+        encoder: &gst::Element,
+        session_id: &str,
+        input: Input,
+        audio: audio::Plan,
+        pyrowave: Option<(
+            &crate::session::SessionConfig,
+            PyroWaveGrant,
+            Option<crate::session::pipeline::pyrowave_branch::Feed>,
+        )>,
+        rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::attach_as(
+            true, registry, video, encoder, session_id, input, audio, pyrowave, rate, ownership,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_as(
+        adopted: bool,
+        registry: &Arc<Registry>,
+        video: &gst::Pad,
+        encoder: &gst::Element,
+        session_id: &str,
+        input: Input,
+        audio: audio::Plan,
+        pyrowave: Option<(
+            &crate::session::SessionConfig,
+            PyroWaveGrant,
+            Option<crate::session::pipeline::pyrowave_branch::Feed>,
+        )>,
+        rate: Option<Rate>,
+        ownership: Arc<crate::session::owner::Ownership>,
+    ) -> anyhow::Result<Option<Self>> {
+        let media = Media::new(encoder, input, Audio::new(audio), rate, ownership);
+        let registered = if adopted {
+            registry.stage(session_id, media.clone())
+        } else {
+            registry.set_media(session_id, media.clone())
+        };
+        if !registered {
+            return Ok(None);
         }
+        let pyrowave = match pyrowave {
+            Some((cfg, grant, feed)) => match pyrowave_branch(cfg, grant, feed, &media) {
+                Ok(encoder) => encoder,
+                Err(error) if adopted && grant.wanted => {
+                    registry.drop_adopted(session_id, &media);
+                    return Err(error);
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
         media::tap(video, &media, session_id);
-        let pyrowave =
-            pyrowave.and_then(|(cfg, grant, feed)| pyrowave_branch(cfg, grant, feed, &media));
-        Some(Self {
+        // A tap on a live chain (an adoption, amendment 106 (d)): its caps went by already.
+        if let Some(caps) = gst::prelude::PadExt::current_caps(video) {
+            media.on_caps(&caps, session_id);
+        }
+        Ok(Some(Self {
             registry: registry.clone(),
             session_id: session_id.to_string(),
             pyrowave: Mutex::new(pyrowave),
             media,
-        })
+            ends_entry: !adopted,
+        }))
     }
 
     /// The session's audio, for the audio pipeline to tap at its Opus encoder.
@@ -723,7 +1016,8 @@ impl Tap {
         audio::Plan::for_session(cfg)
     }
 
-    /// A client is attached and being sent video: the session's idle reap counts it.
+    /// A client is attached and being sent video.
+    #[cfg(test)]
     pub(crate) fn attached(&self) -> bool {
         self.media.attached()
     }
@@ -735,18 +1029,31 @@ impl Tap {
     }
 }
 
-/// Start the PyroWave encode of a granted session, gated on a PyroWave client. With no feed
-/// or encoder the grant still stands, unusable, so a `hello` reads `encoder_error`.
+/// Start the PyroWave encode of a granted session, gated on a PyroWave client.
+/// A `wanted: false` grant is retained without building an encode branch.
+/// For a wanted grant with no feed or a synchronous encoder construction failure, the grant
+/// is marked unusable (`encoder_error`) and `Err` is returned; launch callers keep the
+/// standard-stream fallback while warm adoptions propagate the error through step (d).
 fn pyrowave_branch(
     cfg: &crate::session::SessionConfig,
     grant: PyroWaveGrant,
     feed: Option<crate::session::pipeline::pyrowave_branch::Feed>,
     media: &Arc<Media>,
-) -> Option<crate::session::pipeline::pyrowave_branch::Encoder> {
-    let size = (cfg.stream.width, cfg.stream.height, cfg.stream.fps);
+) -> anyhow::Result<Option<crate::session::pipeline::pyrowave_branch::Encoder>> {
+    let size = feed.as_ref().and_then(|f| f.size()).unwrap_or((
+        cfg.stream.width,
+        cfg.stream.height,
+        cfg.stream.fps,
+    ));
+    if !grant.wanted {
+        media.grant_pyrowave(grant, size, false);
+        return Ok(None);
+    }
     let Some(feed) = feed else {
         media.grant_pyrowave(grant, size, false);
-        return None;
+        return Err(anyhow::anyhow!(
+            "feed-missing: this encode chain has no PyroWave feed"
+        ));
     };
     media.grant_pyrowave(grant, size, true);
     let (gate, frames, errors) = (
@@ -779,7 +1086,7 @@ fn pyrowave_branch(
     match started {
         Ok(encoder) => {
             media.pyrowave_encoder(encoder.enc.clone());
-            Some(encoder)
+            Ok(Some(encoder))
         }
         Err(error) => {
             tracing::warn!(
@@ -787,7 +1094,7 @@ fn pyrowave_branch(
                 "PyroWave encoder did not start: {error:#}"
             );
             media.switch_off(None, "encoder_error");
-            None
+            Err(error)
         }
     }
 }
@@ -809,10 +1116,18 @@ impl Tap {
 impl Drop for Tap {
     fn drop(&mut self) {
         let own = &self.media;
-        self.registry
-            .end_if(&self.session_id, |m| m.is_some_and(|m| Arc::ptr_eq(m, own)));
-        // Its own media too, which the entry may no longer name.
-        self.media.end();
+        if self.ends_entry {
+            self.registry
+                .end_if(&self.session_id, |m| m.is_some_and(|m| Arc::ptr_eq(m, own)));
+            // Its own media too, which the entry may no longer name.
+            self.media.end();
+        } else if !self.registry.drop_adopted(&self.session_id, own) {
+            // Served (a committed adoption), its end was the session's end. Staged or
+            // replaced, the runtime goes and the session does not: its client reconnects, with
+            // the session's tokens, onto whatever serves it next, as after a rebuild.
+            self.media.hand_over();
+            self.media.audio().end();
+        }
         self.release();
     }
 }
@@ -1826,6 +2141,28 @@ async fn close_session(session: &Session, code: u32, reason: &[u8]) {
     }
 }
 
+/// Write the final control message (`bye` or `error`), finish the control stream and wait
+/// for the peer to acknowledge it, bounded by `deadline`, before sending the close capsule.
+/// Sending `CLOSE_WEBTRANSPORT_SESSION` immediately after `finish()` races it against the
+/// control stream on a separate QUIC stream, so a browser resets the session's streams and
+/// discards the closing message before its reader sees it.
+async fn close_with_message(
+    session: &Session,
+    send: &mut SendStream,
+    message: &Value,
+    deadline: Instant,
+    code: u32,
+    reason: &[u8],
+) {
+    let deliver = async {
+        if write_message(send, message).await.is_ok() && send.finish().is_ok() {
+            let _ = send.stopped().await;
+        }
+    };
+    let _ = timeout_at(deadline, deliver).await;
+    close_session(session, code, reason).await;
+}
+
 fn log_refusal(session_id: &str, code: &str) {
     tracing::debug!(
         token = "webtransport-hello-refused",
@@ -1869,9 +2206,15 @@ async fn authenticate(
             let (code, close) = refusal.code();
             log_refusal(&hello.session_id, code);
             let error = json!({"type": "error", "code": code});
-            let _ = timeout_at(deadline, write_message(&mut send, &error)).await;
-            let _ = send.finish();
-            close_session(session, close, code.as_bytes()).await;
+            close_with_message(
+                session,
+                &mut send,
+                &error,
+                deadline.min(Instant::now() + CONTROL_WRITE),
+                close,
+                code.as_bytes(),
+            )
+            .await;
             return;
         }
     };
@@ -2576,9 +2919,18 @@ async fn stream(
             "WebTransport feedback messages ignored as out of contract"
         );
     }
-    if let Some(message) = message {
-        let _ = tokio::time::timeout(CONTROL_WRITE, write_message(&mut send, &message)).await;
-        let _ = send.finish();
+    match message {
+        Some(message) => {
+            close_with_message(
+                session,
+                &mut send,
+                &message,
+                Instant::now() + CONTROL_WRITE,
+                code,
+                why.as_bytes(),
+            )
+            .await;
+        }
+        None => close_session(session, code, why.as_bytes()).await,
     }
-    close_session(session, code, why.as_bytes()).await;
 }

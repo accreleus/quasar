@@ -130,8 +130,8 @@
       },
 
       "entrypoint_env_guards": {
-        "unset_when_empty": ["LIBVA_TRACE"],
-        "_why": "#94: compose always passes LIBVA_TRACE through (`${LIBVA_TRACE:-}`), so an operator who never set it gets a present-but-empty value. libva treats mere PRESENCE as tracing-on and uses the (empty) value as a file prefix -- one file per encode thread per session, 66GB/1589 files on one deploy that filled the disk and crashed Postgres. Run with the REAL entrypoint (unlike the assertion-program checks above, which bypass it with --entrypoint /bin/sh) and `env` as the command: with the var set empty it must be absent from the output (the entrypoint's `[ -z ] && unset` guard fired); with a non-empty value it must survive unchanged, so a deliberate bounded trace path still works."
+        "unset_when_empty": ["LIBVA_TRACE", "MALLOC_ARENA_MAX", "MALLOC_TRIM_THRESHOLD_", "MALLOC_MMAP_THRESHOLD_"],
+        "_why": "#94: compose always passes LIBVA_TRACE through (`${LIBVA_TRACE:-}`), so an operator who never set it gets a present-but-empty value. libva treats mere PRESENCE as tracing-on and uses the (empty) value as a file prefix -- one file per encode thread per session, 66GB/1589 files on one deploy that filled the disk and crashed Postgres. Run with the REAL entrypoint (unlike the assertion-program checks above, which bypass it with --entrypoint /bin/sh) and `env` as the command: with the var set empty it must be absent from the output (the entrypoint's `[ -z ] && unset` guard fired); with a non-empty value it must survive unchanged, so a deliberate bounded trace path still works. #1188: the same guard for the three glibc MALLOC_* tunables, which the Compose file and the recovery actor's recipe pass empty; glibc reads an empty tunable as 0, and MALLOC_MMAP_THRESHOLD_=0 put every allocation on its own mmap'd pages (~100 MiB more RSS at start, ~0.5 MiB more per encoder rebuild)."
       },
 
       "gst_elements": {
@@ -180,7 +180,8 @@
           "grep -aq quasar-ref-recover /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so && grep -aq num-anchors /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so && grep -aq 'No reference for fn=' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so && grep -aq 'No reference for poc' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so": "#1348: the Vulkan plugin carries the reference recovery control (the num-anchors property and the quasar-ref-* events, deploy/patches/vulkan/*-ref-recovery.patch) on vulkanh264enc, vulkanh265enc and vulkanav1enc; the two No reference strings exist only in the H.264 and HEVC halves, so a build missing either patch fails here. The elements register only with a GPU, so this checks the plugin's strings; scripts/harness/run-ref-recovery.sh checks the property on each element and what it does on hardware.",
           "grep -aq quasar-ref-recover /opt/gst/lib64/gstreamer-1.0/libgstnvcodec.so && grep -aq 'has no AV1 long-term references' /opt/gst/lib64/gstreamer-1.0/libgstnvcodec.so": "#1348: the NVENC encoders (nvh264enc, nvh265enc, nvav1enc) carry the same reference recovery control (deploy/patches/vulkan/gstreamer-nvenc-ref-recovery.patch); the second string exists only in that patch. scripts/harness/run-ref-recovery.sh --encoder nvenc checks what it does on hardware.",
           "grep -aq 'Every second P frame is a non-reference picture' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so": "#1322: vulkanh264enc carries the non-ref-p property (deploy/patches/vulkan/vkh264enc-non-ref-p.patch): QUASAR_NON_REF_P makes every second P frame a non-reference picture the sender may drop late without a keyframe. The string is the property's blurb, so a build missing the patch fails here. The element registers only with a GPU, so this checks the plugin's strings; scripts/harness/run-non-ref-p.sh checks the property and the stream on hardware.",
-          "grep -aq 'H.264 VUI colour description' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so && grep -aq 'AV1 colour description' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so": "#1227: vulkanh264enc and vulkanav1enc write the colour description from their input caps' colorimetry (deploy/patches/vulkan/*-colour-description.patch); without it BT.601 pixels are decoded as BT.709. The strings are the patches' debug messages, so a build missing either fails here. The elements register only with a GPU, so what a stream reads is checked on hardware."
+          "grep -aq 'H.264 VUI colour description' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so && grep -aq 'AV1 colour description' /opt/gst/lib64/gstreamer-1.0/libgstvulkan.so": "#1227: vulkanh264enc and vulkanav1enc write the colour description from their input caps' colorimetry (deploy/patches/vulkan/*-colour-description.patch); without it BT.601 pixels are decoded as BT.709. The strings are the patches' debug messages, so a build missing either fails here. The elements register only with a GPU, so what a stream reads is checked on hardware.",
+          "grep -aq 'H.264 VUI bitstream restriction enabled' /opt/gst/lib64/gstreamer-1.0/libgstnvcodec.so": "#1814: nvh264enc sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::bitstreamRestrictionFlag when there are no B-frames (deploy/patches/vulkan/gstreamer-nvenc-h264-bitstream-restriction.patch), so the SPS VUI signals max_num_reorder_frames=0 instead of letting decoders fall back to the level DPB size. The string is the patch's debug message, so a build missing the patch fails here. The element registers only with an NVIDIA GPU, so the emitted SPS fields are checked on hardware."
         }
       },
 
@@ -291,14 +292,29 @@
         "forbidden": ["go", "node", "npm", "cargo", "gcc"]
       },
       "paths": {
-        "required": ["/app/web/index.html", "/app/web/enroll-host.sh"],
-        "_required_note": "The web root the control plane serves: the SPA, and the operator script a host fetches from it (/enroll-host.sh, #100). web/vite.config.ts fails the build when deploy/ lacks it; this catches a Dockerfile that stops copying it into the web build. /prepare-host.sh is forbidden below: host preparation is written out in the docs, never served for download.",
+        "required": [
+          "/app/web/index.html",
+          "/app/web/enroll-host.sh",
+          "/app/web/play.html",
+          "/app/web/play/assets",
+          "/etc/quasar/photon-play.sha256",
+          "/usr/share/zoneinfo/zone.tab"
+        ],
+        "_required_note": "The web root the control plane serves: the SPA, the operator script a host fetches from it (/enroll-host.sh, #100), and the pinned Photon /play browser bundle (/app/web/play.html, /app/web/play/assets, and /etc/quasar/photon-play.sha256, #1780) so /play survives container recreates. /prepare-host.sh is forbidden below: host preparation is written out in the docs, never served for download.",
         "forbidden": ["/root/.npm", "/go", "/usr/local/go", "/app/web/prepare-host.sh"]
+      },
+      "commands": {
+        "must_succeed": {
+          "sha=$(cat /etc/quasar/photon-play.sha256) && printf '%s' \"$sha\" | grep -Eq '^[0-9a-fA-F]{64}$'": "#1780: /etc/quasar/photon-play.sha256 must hold the verified 64-hex SHA-256 digest of the pinned Photon /play bundle (never pending).",
+          "test -r /app/web/play.html": "#1780: /app/web/play.html must be readable by the unprivileged runtime user (uid 1000).",
+          "find /app/web/play/assets -maxdepth 1 -type f | grep -q .": "#1780: the Photon /play bundle must contain static assets under /app/web/play/assets, not an empty directory."
+        }
       },
       "labels": {
         "required": [
           "org.quasar.image.role",
           "org.quasar.pins.base",
+          "org.quasar.pins.photon-play",
           "org.quasar.source.commit",
           "org.quasar.built.at",
           "org.quasar.schema.version",

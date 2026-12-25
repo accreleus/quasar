@@ -38,7 +38,7 @@ func (c *Coordinator) AgentSignalingFailure(ctx context.Context, hostID, session
 	if err := c.dispatcher.Send(hostID, cmd); err != nil {
 		c.log.Warn("signaling-failure stop dispatch failed", "session_id", sessionID, "err", err)
 	}
-	c.failSession(sessionID, "signaling relay failed: "+reason)
+	c.failSessionIf(sessionID, nil, "signaling relay failed: "+reason, nil, EndReasonSignalingFailed)
 }
 
 // AgentState maps an agent session_state callback onto the state machine. The
@@ -52,6 +52,11 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	default:
 		c.log.Warn("ignoring unknown agent session state", "state", m.State, "session_id", m.SessionID)
 		return
+	}
+	if to.IsTerminal() {
+		// The terminal event waits for SetFailureDetail below (control-api.md §events).
+		c.events.holdTerminal(m.SessionID)
+		defer c.events.release(m.SessionID)
 	}
 	// A held runtime still mounts the home, so this `stopped` is no cleanup
 	// proof (agent-api.md §session_state, runtime_held): it parks the runtime or
@@ -69,8 +74,10 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		c.adopterProven(m.SessionID)
 		n, err := c.store.clearQualifiedHomeHolds(ctx, hostID, m.SessionID, c.adopterStopMarked(m.SessionID))
 		if err != nil {
+			c.recordUnappliedProof(hostID, m.SessionID)
 			c.log.Error("apply home cleanup proof failed", "err", err)
 		} else {
+			c.clearUnappliedProof(hostID, m.SessionID)
 			c.dropAdopterStop(m.SessionID)
 		}
 		cleared = n
@@ -98,6 +105,8 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 			c.log.Warn("invalid_home_seed", "session_id", m.SessionID)
 		} else if err := c.store.SetInitialHomeSeed(ctx, m.SessionID, hostID, seed); err != nil {
 			c.log.Error("record home seed failed", "session_id", m.SessionID, "err", err)
+		} else {
+			c.wakeSession(m.SessionID)
 		}
 	}
 
@@ -116,7 +125,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		errMsg = m.Error
 	}
 
-	sess, err := c.store.TransitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg)
+	sess, probeAdopted, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason))
 	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Warn("agent reported illegal transition", "session_id", m.SessionID, "to", to, "err", err)
 		return
@@ -124,6 +133,9 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	if err != nil {
 		c.log.Error("apply agent state failed", "session_id", m.SessionID, "to", to, "err", err)
 		return
+	}
+	if probeAdopted != "" {
+		c.sendAdoptedRuntimeStop(hostID, probeAdopted, m.HomeCleanupQualified)
 	}
 	c.log.Info("session state", "session_id", sess.ID, "state", sess.State)
 	if len(m.LaunchProgress) != 0 && sess.State == StateRunning && deref(sess.StateDetail) == appDetailBooting {
@@ -133,17 +145,20 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 			c.log.Warn("launch progress write failed", "session_id", sess.ID, "err", err)
 		}
 	}
+	c.latchLegacyReveal(ctx, m, sess)
+	if !sess.State.IsTerminal() {
+		c.wakeSession(sess.ID)
+	}
 	if sess.State == StateStopping {
 		// The agent's own teardown (idle timeout): without this it has no record
 		// and AgentHeartbeat would repeat an `error` stop over it at once.
 		c.noteStopRequested(sess.ID)
 	}
 
-	// Failure classification and log tail, as a separate update outside the
-	// lifecycle transaction: the transition must commit (releasing the GPU
-	// reservation) whether or not this evidence lands, and threading a hundred
-	// lines of app log through it would sit inside the row lock the scheduler
-	// contends on.
+	// failure_code committed with the transition; the log tail is a separate
+	// update so a hundred lines of app log never sit inside the row lock the
+	// scheduler contends on. The code is repeated here (idempotent) to cover a
+	// same-state `failed` report, which the transition records no code for.
 	//
 	// Guarded on the POST-transition state, never on what the agent reported:
 	// Transition coerces a `failed` report on an already-`stopping` row to
@@ -157,13 +172,38 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// Keyed on the POST-transition state for the same reason the block above is:
 	// a `failed` report on an already-`stopping` row is coerced to `stopped`, and
 	// auditing what the agent said would call an operator stop an app crash.
-	// m.ReasonCode, not sess.FailureCode — SetFailureDetail lands after the read.
 	if sess.State == StateFailed {
 		c.recordSessionFailed(ctx, sess, "agent", m.ReasonCode, "")
 	}
 
 	if sess.State.IsTerminal() {
 		c.afterTerminal(sess, "agent")
+	}
+}
+
+// sendAdoptedRuntimeStop sends one session_stop for an ended adopted runtime on
+// the current cleanup-capable agent epoch, strictly after transitionFromHost
+// commits. A declined (retired) id answers with its cleanup proof so
+// adopt_session_id clears; an adopted id is a no-op (agent-api.md:1297-1300).
+// Runs inside Registry.withCurrent, so it reads capability without re-entering
+// withCurrent; register's fallback scan covers a lost send.
+func (c *Coordinator) sendAdoptedRuntimeStop(hostID, runtimeID string, msgQualified bool) {
+	capable := msgQualified
+	if provider, ok := c.dispatcher.(interface {
+		CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
+	}); ok {
+		epoch, connected := provider.CurrentHomeCommandEpoch(hostID)
+		if !connected || epoch == nil || !epoch.SupportsHomeCleanup() {
+			return
+		}
+		capable = true
+	}
+	if !capable {
+		return
+	}
+	cmd := agentws.SessionStopCmd{Type: "session_stop", ID: newCmdID(), SessionID: runtimeID, Reason: "error"}
+	if err := c.dispatcher.Send(hostID, cmd); err != nil {
+		c.log.Warn("adopted runtime stop dispatch failed", "host_id", hostID, "session_id", runtimeID, "err", err)
 	}
 }
 
@@ -186,6 +226,7 @@ func (c *Coordinator) afterTerminal(sess Session, reasonSource string) {
 	c.health.forget(sess.ID)
 	c.display.forget(sess.ID)
 	c.swapper.forget(sess.ID) // #405: any orphaned pending swap
+	c.forgetAppLaunchState(sess.ID)
 	// #402: a headless session never registers a browser, so the relay's
 	// signaling buffer has no other eviction path.
 	c.forgetTerminalSession(sess.ID)
@@ -233,10 +274,13 @@ func (c *Coordinator) AgentMetrics(ctx context.Context, hostID string, m agentws
 	// Fold the external-resolution readback into the cache BEFORE the fallible
 	// insert: the cache validates the next display request and is what the Session
 	// resource serializes, so it must not be hostage to a metrics write.
-	c.display.observe(m.SessionID, m.StreamWidth, m.StreamHeight, m.ExternalResizeSupported, m.ExternalOwner,
-		m.RenderWidth, m.RenderHeight, m.UIScale, hs.Width, hs.Height)
-	c.display.observeConsoleMode(m.SessionID, m.ConsoleMode)
+	c.changeDisplay(m.SessionID, func() {
+		c.display.observe(m.SessionID, m.StreamWidth, m.StreamHeight, m.ExternalResizeSupported, m.ExternalOwner,
+			m.RenderWidth, m.RenderHeight, m.UIScale, hs.Width, hs.Height)
+		c.display.observeConsoleMode(m.SessionID, m.ConsoleMode)
+	})
 
+	c.noteAppLaunchState(ctx, m.SessionID, m.AppLaunchState)
 	metrics := buildAgentMetrics(m)
 	// Append only; retention is the telemetry janitor's job. An ingest that also
 	// issued a DELETE ran ~0.4 near-always-empty deletes a second per session on
@@ -380,6 +424,9 @@ func buildAgentMetrics(m agentws.SessionMetricsMsg) json.RawMessage {
 	}
 	if m.WTFecKbps != nil {
 		obj["wt_fec_kbps"] = *m.WTFecKbps
+	}
+	if m.EncoderForcedKeyframes != nil {
+		obj["encoder_forced_keyframes"] = *m.EncoderForcedKeyframes
 	}
 	// The ladder-followed ABR floor, present only off the launch floor.
 	if m.AbrFloorKbps != nil {

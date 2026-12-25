@@ -25,9 +25,32 @@ they show up on the next scan.
 It does not:
 
 - check that a launch got past Steam's own interface,
-- find games on a second Steam library disk,
 - support more than one Steam account per user,
 - switch games inside a live session.
+
+## Games on another disk
+
+Discovery also finds games on a second Steam library disk, or on a disk mounted
+over the container's `steamapps`.
+
+What you need:
+
+- the disk declared as a mount on the Steam launcher app (or its preset),
+- its host path listed in `QUASAR_APP_MOUNT_ALLOW` on that host.
+
+What to do: add the mount, add the path to `QUASAR_APP_MOUNT_ALLOW`, then scan.
+The scan reads the disk read-only, as the user whose library it is, and only
+for users who can use the launcher app.
+
+If a declared mount's host path doesn't exist (a typo, or a disk that was
+removed), the scan skips that mount and the other mounts are still read. After
+two scheduled scans its games are hidden from the users who had them, the same as
+an uninstalled game; they come back on the first scan after the disk returns. A
+mount that exists but can't be read removes nothing.
+
+Never allow-list a path that reaches the homes root under another name (for
+example a second mount point for the same share). The agent can't tell that it
+leads to the homes root.
 
 ## Turning it on
 

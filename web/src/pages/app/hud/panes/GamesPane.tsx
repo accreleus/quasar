@@ -15,7 +15,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { listApps, swapSession } from "../../../../api/library";
 import { ApiError } from "../../../../api/client";
-import type { App } from "../../../../api/types";
+import { PartialLoadError } from "../../../../api/paginate";
+import type { App, AppsResponse } from "../../../../api/types";
 import { useAuth } from "../../../../auth/context";
 import { artFor, artSrcSet, sizedArt } from "../../../../lib/appArtwork";
 import { appGlyph } from "../../../../lib/appGlyph";
@@ -34,6 +35,8 @@ export interface GamesPaneProps {
   onSwapStart: (target: { id: string; name: string }) => void;
   /** Fired only if the swap REQUEST was rejected (ownership/entitlement/
    *  host-mismatch, network failure) — terminal immediately, nothing to poll. */
+  /** The accepted swap's `swap_id`; null from a server without one. */
+  onSwapAccepted: (swapId: string | null) => void;
   onSwapRejected: (message: string) => void;
 }
 
@@ -58,6 +61,7 @@ export function GamesPane({
   currentAppId,
   swapPending,
   onSwapStart,
+  onSwapAccepted,
   onSwapRejected,
 }: GamesPaneProps) {
   const { token } = useAuth();
@@ -79,7 +83,17 @@ export function GamesPane({
             })),
           );
         }
-      } catch {
+      } catch (err) {
+        if (!cancelled && err instanceof PartialLoadError) {
+          setApps(
+            (err.data as AppsResponse).items.map((a) => ({
+              id: a.id,
+              name: a.name,
+              cover_url: a.cover_url,
+              hero_url: a.hero_url,
+            })),
+          );
+        }
         // An empty rail is a fine degradation; the rest of the shelf works.
       }
     })();
@@ -115,9 +129,9 @@ export function GamesPane({
     // Held from here, not the response — see the file header and useSwapTransition.
     onSwapStart({ id: app.id, name: app.name });
     try {
-      await swapSession(token, sessionId, app.id);
-      // Accepted: state_detail is now "swapping"; the owner's poll watches for
-      // the real outcome.
+      const accepted = await swapSession(token, sessionId, app.id);
+      // The owner's poll watches for the real outcome.
+      onSwapAccepted(accepted?.session.last_swap?.swap_id ?? null);
     } catch (e: unknown) {
       onSwapRejected(explain(e));
     }

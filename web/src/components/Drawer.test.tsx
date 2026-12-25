@@ -28,12 +28,25 @@ describe("Drawer", () => {
   });
 
   it("opens as an accessibly named modal dialog and closes via scrim", () => {
-    const { container } = render(<Harness />);
+    render(<Harness />);
     fireEvent.click(screen.getByText("Open drawer"));
     const dialog = screen.getByRole("dialog", { name: "Host settings" });
     expect(dialog.getAttribute("aria-modal")).toBe("true");
-    fireEvent.click(container.querySelector(".drawer-scrim")!);
+    fireEvent.click(document.querySelector(".drawer-scrim")!);
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("renders into document.body, outside an ancestor .card (#1817)", () => {
+    const { container } = render(
+      <div className="card">
+        <Harness />
+      </div>,
+    );
+    const card = container.querySelector(".card") as HTMLElement;
+    fireEvent.click(screen.getByText("Open drawer"));
+    const dialog = screen.getByRole("dialog", { name: "Host settings" });
+    expect(dialog.parentElement).toBe(document.body);
+    expect(card.contains(dialog)).toBe(false);
   });
 
   it("closes on Escape and returns focus to the opener", () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MIN_CLOCK_SAMPLES } from "../webrtc/clockOffset";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
+import { SUPERSEDED_DROP_REASONS } from "./playout";
 import { isFreeze, WtTelemetry, type WtTelemetryOptions } from "./telemetry";
 
 /** A telemetry on fake clocks: `mono` is performance.now(), `epoch` is Date.now(). */
@@ -455,6 +456,41 @@ describe("WtTelemetry", () => {
     }
   });
 
+  it("exposes WebTransport playout superseded and overflow drops client-side only, never posting them (#1790)", async () => {
+    const h = harness();
+    expect(h.t.playoutDrops()).toBeNull();
+    const before = h.t.tick();
+    expect(before.wtPlayoutSupersededDrops).toBeUndefined();
+    expect(before.wtPlayoutSupersededByReason).toBeUndefined();
+    expect(before.wtPlayoutOverflowDrops).toBeUndefined();
+
+    const byReason = {
+      three_or_more_due: 1,
+      rate_gate: 2,
+      age_bound: 0,
+      not_in_raf: 0,
+      inversion: 0,
+    };
+    h.t.setPlayoutDrops({ superseded: 3, supersededByReason: byReason, overflow: 2 });
+    const s1 = h.t.tick();
+    expect(s1).toMatchObject({
+      wtPlayoutSupersededDrops: 3,
+      wtPlayoutSupersededByReason: byReason,
+      wtPlayoutOverflowDrops: 2,
+    });
+    expect(h.t.playoutDrops()).toEqual({ superseded: 3, supersededByReason: byReason, overflow: 2 });
+
+    await h.t.flush();
+    const metrics = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    for (const m of metrics) {
+      expect(m).not.toHaveProperty("wt_playout_superseded_drops");
+      expect(m).not.toHaveProperty("wt_playout_overflow_drops");
+      for (const reason of SUPERSEDED_DROP_REASONS) {
+        expect(m).not.toHaveProperty(`wt_playout_superseded_${reason}`);
+      }
+    }
+  });
+
   it("does not count the gap across a hidden tab or a reconnect as a freeze", () => {
     const h = harness();
     h.frames(30, 16);
@@ -484,5 +520,51 @@ describe("WtTelemetry", () => {
     h.advance(5000);
     await h.t.flush();
     expect(h.posts).toHaveLength(1);
+  });
+
+  it("posts the most recently closed reorder window once, omits p99 under 8 samples, and omits both when no window closed", async () => {
+    const h = harness();
+    // No reorder window closed before tick 1: both keys absent.
+    h.t.tick();
+    // Window closed with fewer than 8 fills: samples posted, p99 absent.
+    h.t.reorderLateness({ samples: 5, p99Ms: null });
+    h.t.tick();
+    // Two windows closed before tick 3: most recently closed wins.
+    h.t.reorderLateness({ samples: 10, p99Ms: 25 });
+    h.t.reorderLateness({ samples: 12, p99Ms: 45 });
+    h.t.tick();
+    // Tick 4 without another window: previous window is not re-posted.
+    h.t.tick();
+    // Defensive guard: even if caller passed a non-null p99Ms with < 8 samples, p99 is omitted.
+    h.t.reorderLateness({ samples: 7, p99Ms: 30 });
+    h.t.tick();
+
+    await h.t.flush();
+    const samples = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    expect(samples[0]).not.toHaveProperty("wt_reorder_late_samples");
+    expect(samples[0]).not.toHaveProperty("wt_reorder_late_p99_ms");
+    expect(samples[1].wt_reorder_late_samples).toBe(5);
+    expect(samples[1]).not.toHaveProperty("wt_reorder_late_p99_ms");
+    expect(samples[2].wt_reorder_late_samples).toBe(12);
+    expect(samples[2].wt_reorder_late_p99_ms).toBe(45);
+    expect(samples[3]).not.toHaveProperty("wt_reorder_late_samples");
+    expect(samples[3]).not.toHaveProperty("wt_reorder_late_p99_ms");
+    expect(samples[4].wt_reorder_late_samples).toBe(7);
+    expect(samples[4]).not.toHaveProperty("wt_reorder_late_p99_ms");
+  });
+
+  it("posts wt_audio_arrival_p99_ms when set for the window and omits it when absent", async () => {
+    const h = harness();
+    h.t.tick();
+    h.t.setAudioArrivalP99(125.5);
+    h.t.tick();
+    // Next tick with no fresh audio measurement omits the key.
+    h.t.tick();
+
+    await h.t.flush();
+    const samples = (h.posts[0].body.samples as { metrics: Record<string, number> }[]).map((s) => s.metrics);
+    expect(samples[0]).not.toHaveProperty("wt_audio_arrival_p99_ms");
+    expect(samples[1].wt_audio_arrival_p99_ms).toBe(125.5);
+    expect(samples[2]).not.toHaveProperty("wt_audio_arrival_p99_ms");
   });
 });

@@ -84,7 +84,7 @@ var (
 	metricUnits      = map[string]bool{"fps": true, "ms": true, "kbps": true, "count": true, "bool": true, "fraction": true, "px": true, "string": true}
 	metricClocks     = map[string]bool{"host_monotonic": true, "host_wall": true, "gst_pts": true, "rtp": true, "client_performance": true, "client_wall": true, "none": true}
 	metricWindows    = map[string]bool{"heartbeat(~5s)": true, "1s": true, "rolling_600": true, "cumulative": true, "snapshot": true, "event": true}
-	metricEstimators = map[string]bool{"mean": true, "median": true, "p50": true, "p95": true, "p10": true, "max": true, "min": true, "sum": true, "count": true, "delta": true, "last": true, "raw": true}
+	metricEstimators = map[string]bool{"mean": true, "median": true, "p50": true, "p95": true, "p99": true, "p10": true, "max": true, "min": true, "sum": true, "count": true, "delta": true, "last": true, "raw": true}
 )
 
 // ParseMetricManifest parses and validates a manifest document. Exported so the

@@ -29,6 +29,21 @@
  */
 
 import { ApiError } from "../../api/client";
+import { PartialLoadError } from "../../api/paginate";
+
+/**
+ * Opt-in partial result thrown by a resource's own `fetch` to keep already-
+ * loaded data (in `T`'s shape) alongside a load error on the initial load.
+ * Raw API-layer `PartialLoadError`s are never adopted as `data` because a
+ * composite fetch can let one escape in the wrong shape.
+ */
+export class PartialData<T = unknown> extends PartialLoadError<T> {}
+
+/** Rewrap an API `PartialLoadError` as `PartialData<U>` in the resource's
+ *  shape; any other error is rethrown untouched. */
+export function rethrowPartialData<T, U>(err: unknown, map: (data: T) => U): never {
+  throw err instanceof PartialLoadError ? new PartialData(map(err.data as T), err.cause) : err;
+}
 
 /** Everything a fetch or a mutation is handed. `token` is non-null: a resource
  *  with no token neither loads nor mutates. */
@@ -245,8 +260,20 @@ export function createResource<T>(spec: ResourceSpec<T>): Resource<T> {
       },
       (error: unknown) => {
         if (g !== gen) return;
+        const isPartial = error instanceof PartialData;
+        const cause = error instanceof PartialLoadError ? error.cause : error;
+        const patch: Partial<ResourceState<T>> = {
+          status: "error",
+          error: cause,
+          errorMessage: friendly(cause, spec.label),
+        };
+        if (isPartial && !loaded) {
+          // Opt-in partial initial load: keep already-loaded rows alongside the error.
+          loaded = true;
+          patch.data = error.data as T;
+        }
         // I3 — data and updatedAt survive; the page keeps its rows.
-        set({ status: "error", error, errorMessage: friendly(error, spec.label) });
+        set(patch);
         armPoll();
       },
     );

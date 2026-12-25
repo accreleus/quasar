@@ -29,6 +29,7 @@ import { LibrarySearchContext } from "./librarySearchContext";
 import { ToastProvider } from "../../components/Toast";
 import * as libraryApi from "../../api/library";
 import { ApiError } from "../../api/client";
+import { PartialLoadError } from "../../api/paginate";
 import type { App, Session } from "../../api/types";
 
 vi.mock("../../api/library");
@@ -1097,6 +1098,31 @@ describe("catalogue failure", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
 
     await waitForGrid(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps already-loaded apps visible alongside the error when page 2 fails", async () => {
+    mocked.listApps.mockRejectedValueOnce(
+      new PartialLoadError(
+        { items: [app("a1", "Portal 2"), app("a2", "Celeste")], next_cursor: null },
+        new ApiError(500, "internal", "page 2 failed"),
+      ),
+    );
+
+    renderHome();
+
+    const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("page 2 failed");
+    await waitForGrid(2);
+    expect(screen.getByText("Portal 2")).toBeInTheDocument();
+    expect(screen.getByText("Celeste")).toBeInTheDocument();
+
+    mocked.listApps.mockResolvedValue({
+      items: [app("a1", "Portal 2"), app("a2", "Celeste"), app("a3", "Hades")],
+    } as never);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    await waitForGrid(3);
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });

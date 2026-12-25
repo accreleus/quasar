@@ -180,12 +180,13 @@ func (c *Coordinator) UncordonHost(ctx context.Context, hostID string) (Host, er
 // grace window, so a brief websocket blip must not end a live stream. If the host
 // never comes back, sweepStaleHosts is the backstop.
 func (c *Coordinator) HostDisconnected(ctx context.Context, hostID string) {
+	c.setHostUp(ctx, hostID, false)
 	// The reap RETURNS the sessions it ended, and only those go through
 	// endReaped (activity row + afterTerminal's in-memory cleanup). Forgetting a
 	// HELD running session here would close its browser's signalling connection
 	// as terminal and end the stream the grace window exists to keep alive (#128).
 	const reason = "host agent connection lost"
-	reaped, err := c.store.ReapHostExceptRunning(ctx, hostID, reason)
+	reaped, err := c.store.ReapHostExceptRunning(ctx, hostID, reason, EndReasonHostLost)
 	if err != nil {
 		c.log.Error("reap host sessions failed", "host_id", hostID, "err", err)
 		return
@@ -212,10 +213,11 @@ func (c *Coordinator) HostDisconnected(ctx context.Context, hostID string) {
 // job_runs_open_per_target single-flight slot until the claim-timeout reaper
 // fires (an hour by default), 409ing every "Run now" in the meantime.
 func (c *Coordinator) AgentReconnected(ctx context.Context, hostID string) {
+	c.setHostUp(ctx, hostID, true)
 	// Only the sessions actually reaped; see HostDisconnected for why a held
 	// running session must keep its in-memory state.
 	const reason = "agent reconnected; in-flight launch not recovered"
-	reaped, err := c.store.ReapHostExceptRunning(ctx, hostID, reason)
+	reaped, err := c.store.ReapHostExceptRunning(ctx, hostID, reason, EndReasonAgentRestarted)
 	if err != nil {
 		c.log.Error("reconcile host sessions failed", "host_id", hostID, "err", err)
 		// The reconcile is the load-bearing half (it releases GPU reservations),

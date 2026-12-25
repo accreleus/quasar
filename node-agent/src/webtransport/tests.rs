@@ -60,7 +60,13 @@ fn ready_media() -> Arc<Media> {
 fn ready_media_with(input: Input) -> Arc<Media> {
     gst::init().unwrap();
     let encoder = gst::ElementFactory::make("identity").build().unwrap();
-    let media = Media::new(&encoder, input, Audio::new(audio::Plan::default()), None);
+    let media = Media::new(
+        &encoder,
+        input,
+        Audio::new(audio::Plan::default()),
+        None,
+        Arc::default(),
+    );
     let caps = gst::Caps::builder("video/x-h264")
         .field("stream-format", "avc")
         .field("width", 64)
@@ -627,6 +633,7 @@ async fn agent_built(
         plan,
         None,
         rate(&encoder),
+        Arc::default(),
     );
     assert!(tap.is_some(), "an assigned session takes the tap");
     pipeline.set_state(gst::State::Playing).unwrap();
@@ -1728,7 +1735,7 @@ async fn governed_agent(stream: Stream) -> Agent {
         "snow",
         |_| {
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 8000.0,
                 floor_kbps: Box::new(|| 4000.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -1739,8 +1746,8 @@ async fn governed_agent(stream: Stream) -> Agent {
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
-                observe: Box::new(|_, _, _| {}),
-                held: Box::new(|_| {}),
+                observe: Box::new(|_, _, _| false),
+                held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
             })
         },
@@ -2272,7 +2279,7 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
         "ball",
         move |_| {
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 4000.0,
                 floor_kbps: Box::new(|| 500.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -2285,8 +2292,9 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
                 displaced: Box::new(|| {}),
                 observe: Box::new(move |_, _, _| {
                     count.fetch_add(1, Ordering::SeqCst);
+                    false
                 }),
-                held: Box::new(|_| {}),
+                held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
             })
         },
@@ -2429,7 +2437,7 @@ async fn audio_alone_never_moves_the_video_estimate() {
     };
     let mut agent = agent_built(Stream::H264, Limits::default(), plan, "ball", move |_| {
         Some(Rate {
-            measured: Box::new(|_| {}),
+            measured: Box::new(|_| false),
             ceiling_kbps: 4000.0,
             floor_kbps: Box::new(|| 500.0),
             setpoint_kbps: Box::new(|| 0.0),
@@ -2440,8 +2448,11 @@ async fn audio_alone_never_moves_the_video_estimate() {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
-            observe: Box::new(move |kbps, _, _| seen.lock().unwrap().push(kbps)),
-            held: Box::new(|_| {}),
+            observe: Box::new(move |kbps, _, _| {
+                seen.lock().unwrap().push(kbps);
+                false
+            }),
+            held: Box::new(|_| false),
             fec: Box::new(|_| {}),
         })
     })
@@ -2479,7 +2490,7 @@ async fn audio_alone_never_moves_the_video_estimate() {
 
 fn rate(retargets: bool) -> Rate {
     Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(|| 4000.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2490,8 +2501,8 @@ fn rate(retargets: bool) -> Rate {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(|_, _, _| {}),
-        held: Box::new(|_| {}),
+        observe: Box::new(|_, _, _| false),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     }
 }
@@ -2615,7 +2626,10 @@ fn the_hold_line_reaches_the_abr_under_the_fec_its_loss_called_for() {
     let log = lines.clone();
     let rate = Rate {
         floor_kbps: Box::new(|| 6000.0),
-        held: Box::new(move |line| log.lock().unwrap().push(line)),
+        held: Box::new(move |line| {
+            log.lock().unwrap().push(line);
+            false
+        }),
         ..rate(true)
     };
     let mut control = Control::new(&rate, Arc::default(), true, congestion::Governor::default());
@@ -2661,17 +2675,22 @@ fn a_v2_hold_with_fec_keeps_video_plus_repairs_under_the_ceiling() {
         held: Box::new(move |line| {
             let mut g = g2.lock().unwrap();
             match line {
-                Some(line) => drop(g.hold_to(line, now())),
-                None => g.hold_off(now()),
+                Some(line) => g.hold_to(line, now()).is_some(),
+                None => {
+                    g.hold_off(now());
+                    false
+                }
             }
         }),
         measured: Box::new(move |reading| {
-            g3.lock().unwrap().observe_report(reading, now());
+            g3.lock().unwrap().observe_report(reading, now()).is_some()
         }),
         observe: Box::new(move |kbps, share, _| {
             let mut g = g4.lock().unwrap();
+            let prev = g.setpoint_kbps();
             g.set_share(share, now());
             g.observe(kbps, now());
+            g.setpoint_kbps() < prev
         }),
         ..rate(true)
     };
@@ -2748,6 +2767,7 @@ fn the_silence_decay_is_never_fed_to_the_collapse_as_a_measured_link() {
     let rate = Rate {
         measured: Box::new(move |_| {
             m.fetch_add(1, SeqCst);
+            false
         }),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(|| 4000.0),
@@ -2761,8 +2781,9 @@ fn the_silence_decay_is_never_fed_to_the_collapse_as_a_measured_link() {
         displaced: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             f.fetch_add(1, SeqCst);
+            false
         }),
-        held: Box::new(|_| {}),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), false, Default::default());
@@ -2799,7 +2820,10 @@ fn a_report_gives_the_abr_its_reading_before_its_estimate() {
     let order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (o, m) = (order.clone(), order.clone());
     let rate = Rate {
-        measured: Box::new(move |_| m.lock().unwrap().push("measured")),
+        measured: Box::new(move |_| {
+            m.lock().unwrap().push("measured");
+            false
+        }),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(|| 4000.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2810,8 +2834,11 @@ fn a_report_gives_the_abr_its_reading_before_its_estimate() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(move |_, _, _| o.lock().unwrap().push("observe")),
-        held: Box::new(|_| {}),
+        observe: Box::new(move |_, _, _| {
+            o.lock().unwrap().push("observe");
+            false
+        }),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), false, Default::default());
@@ -2828,7 +2855,7 @@ fn a_client_that_is_gone_neither_starts_nor_feeds_the_abr() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (started, fed) = (calls.clone(), calls.clone());
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 4000.0,
         floor_kbps: Box::new(|| 500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2843,8 +2870,9 @@ fn a_client_that_is_gone_neither_starts_nor_feeds_the_abr() {
         displaced: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             fed.fetch_add(1, SeqCst);
+            false
         }),
-        held: Box::new(|_| {}),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let gone = Arc::new(OnceLock::new());
@@ -2896,7 +2924,7 @@ fn the_abr_is_fed_the_estimate_less_the_fec_share() {
     let fed = Arc::new(Mutex::new(Vec::new()));
     let seen = fed.clone();
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 6000.0,
         floor_kbps: Box::new(|| 500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -2907,8 +2935,11 @@ fn the_abr_is_fed_the_estimate_less_the_fec_share() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(move |kbps: f64, _, _| seen.lock().unwrap().push(kbps.round())),
-        held: Box::new(|_| {}),
+        observe: Box::new(move |kbps: f64, _, _| {
+            seen.lock().unwrap().push(kbps.round());
+            false
+        }),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -2934,7 +2965,7 @@ async fn lossy_session(retargets: bool) -> (Agent, Arc<crate::session::metrics::
         move |_| {
             let m = fec_metrics.clone();
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 4000.0,
                 floor_kbps: Box::new(|| 500.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -2945,8 +2976,8 @@ async fn lossy_session(retargets: bool) -> (Agent, Arc<crate::session::metrics::
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
-                observe: Box::new(|_, _, _| {}),
-                held: Box::new(|_| {}),
+                observe: Box::new(|_, _, _| false),
+                held: Box::new(|_| false),
                 fec: Box::new(move |event| match event {
                     crate::webtransport::FecEvent::Attached { client, fec } => {
                         m.attach_fec(client, fec);
@@ -3190,7 +3221,7 @@ fn repairs_spend_only_what_the_estimate_leaves_above_the_abr_floor() {
     let fed = Arc::new(Mutex::new(Vec::new()));
     let seen = fed.clone();
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 6000.0,
         floor_kbps: Box::new(|| 2500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -3201,8 +3232,11 @@ fn repairs_spend_only_what_the_estimate_leaves_above_the_abr_floor() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(move |kbps: f64, _, _| seen.lock().unwrap().push(kbps.round())),
-        held: Box::new(|_| {}),
+        observe: Box::new(move |kbps: f64, _, _| {
+            seen.lock().unwrap().push(kbps.round());
+            false
+        }),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -3256,7 +3290,7 @@ fn governed_by(
     let governor = Arc::new(Mutex::new((Governor::new(cfg, base), base)));
     let (floor, setpoint, observed) = (governor.clone(), governor.clone(), governor.clone());
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 8000.0,
         floor_kbps: Box::new(move || f64::from(floor.lock().unwrap().0.floor_kbps())),
         setpoint_kbps: Box::new(move || f64::from(setpoint.lock().unwrap().0.setpoint_kbps())),
@@ -3271,10 +3305,12 @@ fn governed_by(
         observe: Box::new(move |kbps, share, _| {
             let mut governor = observed.lock().unwrap();
             let now = governor.1;
+            let prev = governor.0.setpoint_kbps();
             governor.0.set_share(share, now);
             governor.0.observe(kbps, now);
+            governor.0.setpoint_kbps() < prev
         }),
-        held: Box::new(|_| {}),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -3341,7 +3377,7 @@ fn governed_after_a_report(capacity: crate::session::settings::WtCapacity) -> (f
     assert_eq!(abr.lock().unwrap().setpoint_kbps(), 4500);
     let setpoint = abr.clone();
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 4500.0,
         floor_kbps: Box::new(|| 1000.0),
         setpoint_kbps: Box::new(move || f64::from(setpoint.lock().unwrap().setpoint_kbps())),
@@ -3352,8 +3388,8 @@ fn governed_after_a_report(capacity: crate::session::settings::WtCapacity) -> (f
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(|_, _, _| {}),
-        held: Box::new(|_| {}),
+        observe: Box::new(|_, _, _| false),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let governor = congestion::Governor::default();
@@ -3491,7 +3527,7 @@ fn on_a_constrained_link_video_plus_fec_settles_inside_the_governors_bound() {
 #[test]
 fn a_pyrowave_frame_gets_no_repair_at_any_overhead() {
     let rate = Rate {
-        measured: Box::new(|_| {}),
+        measured: Box::new(|_| false),
         ceiling_kbps: 6000.0,
         floor_kbps: Box::new(|| 500.0),
         setpoint_kbps: Box::new(|| 0.0),
@@ -3502,8 +3538,8 @@ fn a_pyrowave_frame_gets_no_repair_at_any_overhead() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        observe: Box::new(|_, _, _| {}),
-        held: Box::new(|_| {}),
+        observe: Box::new(|_, _, _| false),
+        held: Box::new(|_| false),
         fec: Box::new(|_| {}),
     };
     let mut control = Control::new(&rate, Arc::default(), true, Default::default());
@@ -4115,7 +4151,9 @@ const T2: u64 = 102;
 
 fn webrtc(agent: &Agent, transport: u64) -> WebRtcSide {
     WebRtcSide {
-        media: agent.tap.as_ref().unwrap().media().clone(),
+        cell: Arc::new(Mutex::new(Some(
+            agent.tap.as_ref().unwrap().media().clone(),
+        ))),
         transport: Some(transport),
     }
 }
@@ -4356,6 +4394,80 @@ async fn a_handover_ends_the_client_stream_with_no_bye_and_close_zero() {
         Some(CLOSE_NORMAL),
         "a normal close is a lost connection; 4404 would end the view"
     );
+}
+
+/// A rebuild or a session end removes the client (`hand_over`, `end`) while its socket task,
+/// paused here, still has an event queued and its detach to come. Its hold ends with the
+/// removal: the queued event reaches nothing and the late detach lifts nothing a successor holds.
+#[tokio::test]
+async fn a_removed_clients_queued_input_and_late_detach_reach_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for remove in [Media::hand_over as fn(&Media), Media::end] {
+        let agent = agent().await;
+        let media = agent.tap.as_ref().unwrap().media().clone();
+        let old = media.attach(false, Duration::ZERO).unwrap();
+        let key = |code: u32| json!({"t": "k", "code": code, "pressed": true}).to_string();
+        media.input_event(old.id, &key(30), false);
+        assert_eq!(codes_seen(&agent), [30]);
+        remove(&media);
+        assert_eq!(
+            agent.released.load(SeqCst),
+            1,
+            "its key lifted at the removal"
+        );
+        media.input_event(old.id, &key(31), false);
+        media.detach(old.id);
+        assert_eq!(
+            codes_seen(&agent),
+            [30],
+            "the queued event reached the devices"
+        );
+        assert_eq!(
+            agent.released.load(SeqCst),
+            1,
+            "the late detach released what the successor holds"
+        );
+    }
+}
+
+/// #1214 council round 2, G-5: a removal releases whoever holds input, a WebRTC fallback peer
+/// too, so no key it holds stays pressed in the game the runtime parks with.
+#[tokio::test]
+async fn a_removal_releases_a_key_held_over_webrtc() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for remove in [Media::hand_over as fn(&Media), Media::end] {
+        let agent = agent().await;
+        let media = agent.tap.as_ref().unwrap().media().clone();
+        media.webrtc_attached(T1);
+        webrtc_key(&agent, T1, 30);
+        assert_eq!(codes_seen(&agent), [30]);
+        remove(&media);
+        assert_eq!(agent.released.load(SeqCst), 1, "the WebRTC key stayed held");
+    }
+}
+
+/// #1214 council round 3, R2-4: an adopted tap dropped before the commit takes only its
+/// staging, under the same lock the commit takes: the commit then serves nothing, and the
+/// session's entry stays for the fresh build.
+#[test]
+fn an_adopted_tap_dropped_before_the_commit_is_never_served() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &pipeline, true).unwrap();
+    assert!(
+        !registry.drop_adopted(SESSION, adopted.media()),
+        "ended the session"
+    );
+    registry.commit_adoption(SESSION);
+    assert!(
+        registry.media_of(SESSION).is_none(),
+        "the dropped sender is served"
+    );
+    assert!(registry.add_token(SESSION, &token_hash("fresh"), expires));
 }
 
 /// #1193: the host missed the WebTransport close on a fallback. The WebRTC attach displaces the
@@ -5332,11 +5444,19 @@ struct Chrome {
 
 impl Chrome {
     async fn connect(agent: &Agent, shape: impl FnOnce(&mut quinn::TransportConfig)) -> Self {
+        Self::connect_port(agent.url.clone(), agent.url.port().unwrap(), shape).await
+    }
+
+    async fn connect_port(
+        url: url::Url,
+        port: u16,
+        shape: impl FnOnce(&mut quinn::TransportConfig),
+    ) -> Self {
         use web_transport_quinn::proto::{
             ConnectRequest, ConnectResponse, Settings, StreamUni, VarInt,
         };
         let endpoint = raw_endpoint_with(shape);
-        let addr = SocketAddr::from(([127, 0, 0, 1], agent.url.port().unwrap()));
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let conn = endpoint
             .connect(addr, "quasar-node-agent")
             .unwrap()
@@ -5359,7 +5479,7 @@ impl Chrome {
         let mut agent_control = conn.accept_uni().await.unwrap();
         Settings::read(&mut agent_control).await.unwrap();
         let (mut connect_send, mut connect) = conn.open_bi().await.unwrap();
-        ConnectRequest::new(agent.url.clone())
+        ConnectRequest::new(url)
             .write(&mut connect_send)
             .await
             .unwrap();
@@ -5634,6 +5754,232 @@ async fn a_stalled_control_stream_is_closed_without_stopping_chromes_h3_streams(
     chrome.assert_h3_streams_untouched(false).await;
 }
 
+/// UDP relay that forwards server->client packets immediately while holding client->server
+/// packets (in particular QUIC ACKs) until `release`, so a test can observe whether the agent
+/// sends `CLOSE_WEBTRANSPORT_SESSION` before the peer acknowledges the closing control message.
+struct AckGate {
+    port: u16,
+    mode: Arc<Mutex<AckGateMode>>,
+    notify: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum AckGateMode {
+    Pass,
+    /// Hold client->server packets once a hello-sized client packet is answered by the server.
+    WaitHello,
+    WaitReply,
+    Hold,
+}
+
+impl AckGate {
+    async fn start(agent_port: u16) -> Self {
+        use tokio::net::UdpSocket;
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(("127.0.0.1", agent_port)).await.unwrap();
+        let port = front.local_addr().unwrap().port();
+        let mode = Arc::new(Mutex::new(AckGateMode::Pass));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (m, n) = (mode.clone(), notify.clone());
+        let task = tokio::spawn(async move {
+            let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
+            let mut client = None;
+            let mut queued: Vec<Vec<u8>> = Vec::new();
+            loop {
+                tokio::select! {
+                    r = front.recv_from(&mut up) => {
+                        let Ok((len, from)) = r else { return };
+                        client = Some(from);
+                        let hold = {
+                            let mut guard = m.lock().unwrap();
+                            match *guard {
+                                AckGateMode::Hold => true,
+                                AckGateMode::WaitHello if len >= 100 => {
+                                    *guard = AckGateMode::WaitReply;
+                                    false
+                                }
+                                _ => false,
+                            }
+                        };
+                        if hold {
+                            queued.push(up[..len].to_vec());
+                        } else {
+                            let _ = back.send(&up[..len]).await;
+                        }
+                    }
+                    r = back.recv(&mut down) => {
+                        let Ok(len) = r else { return };
+                        {
+                            let mut guard = m.lock().unwrap();
+                            if matches!(*guard, AckGateMode::WaitReply) {
+                                *guard = AckGateMode::Hold;
+                            }
+                        }
+                        if let Some(to) = client {
+                            let _ = front.send_to(&down[..len], to).await;
+                        }
+                    }
+                    _ = n.notified() => {
+                        let flush = matches!(*m.lock().unwrap(), AckGateMode::Pass);
+                        if flush {
+                            for pkt in queued.drain(..) {
+                                let _ = back.send(&pkt).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            port,
+            mode,
+            notify,
+            task,
+        }
+    }
+
+    fn hold(&self) {
+        *self.mode.lock().unwrap() = AckGateMode::Hold;
+    }
+
+    fn hold_after_hello_reply(&self) {
+        *self.mode.lock().unwrap() = AckGateMode::WaitHello;
+    }
+
+    fn release(&self) {
+        *self.mode.lock().unwrap() = AckGateMode::Pass;
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for AckGate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// §Takeover, WebRTC takes over WebTransport: `bye taken_over` (and control stream FIN) must be
+/// acknowledged by the peer before the agent sends `CLOSE_WEBTRANSPORT_SESSION` (4410), so a
+/// browser does not reset the control stream and discard `bye` before reading it.
+#[tokio::test]
+async fn closing_bye_is_acknowledged_before_the_session_close_capsule() {
+    let agent = agent().await;
+    let gate = AckGate::start(agent.url.port().unwrap()).await;
+    let mut chrome = Chrome::connect_port(agent.url.clone(), gate.port, |_| {}).await;
+    chrome.hello(1, TOKEN, SESSION).await;
+    assert_eq!(chrome.message().await.unwrap()["type"], "hello_ack");
+
+    gate.hold();
+    assert!(agent.tap.as_ref().unwrap().media().webrtc_attached(T1));
+
+    assert_eq!(
+        chrome.message().await,
+        Some(json!({"type": "bye", "reason": "taken_over"})),
+        "bye must arrive on the control stream"
+    );
+    let (_, recv) = chrome.stream.as_mut().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), recv.read(&mut [0u8; 1]))
+            .await
+            .expect("control stream FIN timed out")
+            .unwrap(),
+        None,
+        "control stream must finish after bye"
+    );
+
+    {
+        let mut close = pin!(chrome.close_code());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut close)
+                .await
+                .is_err(),
+            "CLOSE_WEBTRANSPORT_SESSION arrived before the peer acknowledged bye"
+        );
+        gate.release();
+        // Within 1 s of the ACK, not at CONTROL_WRITE: the ACK must be what releases the close.
+        let code = tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("the close must follow the ACK, not the CONTROL_WRITE bound");
+        assert_eq!(code, CLOSE_TAKEN_OVER);
+    }
+    chrome.assert_h3_streams_untouched(false).await;
+}
+
+/// Hello refusal path: the closing `error` message (and control stream FIN) must be acknowledged
+/// by the peer before the agent sends `CLOSE_WEBTRANSPORT_SESSION`.
+#[tokio::test]
+async fn closing_refusal_error_is_acknowledged_before_the_session_close_capsule() {
+    let agent = agent().await;
+    let gate = AckGate::start(agent.url.port().unwrap()).await;
+    let mut chrome = Chrome::connect_port(agent.url.clone(), gate.port, |_| {}).await;
+
+    gate.hold_after_hello_reply();
+    chrome.hello(1, "wrong-token", SESSION).await;
+
+    assert_eq!(
+        chrome.message().await,
+        Some(json!({"type": "error", "code": "auth_failed"})),
+        "refusal error must arrive on the control stream"
+    );
+    let (_, recv) = chrome.stream.as_mut().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), recv.read(&mut [0u8; 1]))
+            .await
+            .expect("control stream FIN timed out")
+            .unwrap(),
+        None,
+        "control stream must finish after error"
+    );
+
+    {
+        let mut close = pin!(chrome.close_code());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut close)
+                .await
+                .is_err(),
+            "CLOSE_WEBTRANSPORT_SESSION arrived before the peer acknowledged error"
+        );
+        gate.release();
+        // Within 1 s of the ACK, not at CONTROL_WRITE: the ACK must be what releases the close.
+        let code = tokio::time::timeout(Duration::from_secs(1), close)
+            .await
+            .expect("the close must follow the ACK, not the CONTROL_WRITE bound");
+        assert_eq!(code, CLOSE_AUTH);
+    }
+    chrome.assert_h3_streams_untouched(false).await;
+}
+
+/// Waiting for the peer to acknowledge the closing `bye` is bounded by `CONTROL_WRITE`, so a
+/// peer that stops acknowledging packets still gets closed and cannot hold the slot.
+#[tokio::test]
+async fn a_peer_that_never_acknowledges_bye_is_still_closed_within_control_write() {
+    let agent = agent().await;
+    let gate = AckGate::start(agent.url.port().unwrap()).await;
+    let mut chrome = Chrome::connect_port(agent.url.clone(), gate.port, |_| {}).await;
+    chrome.hello(1, TOKEN, SESSION).await;
+    assert_eq!(chrome.message().await.unwrap()["type"], "hello_ack");
+
+    gate.hold();
+    let started = Instant::now();
+    assert!(agent.tap.as_ref().unwrap().media().webrtc_attached(T1));
+
+    assert_eq!(
+        chrome.message().await,
+        Some(json!({"type": "bye", "reason": "taken_over"}))
+    );
+    assert_eq!(chrome.close_code().await, CLOSE_TAKEN_OVER);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= CONTROL_WRITE - Duration::from_millis(200),
+        "closed too early ({elapsed:?}); expected wait up to CONTROL_WRITE"
+    );
+    assert!(
+        elapsed < CONTROL_WRITE + Duration::from_secs(2),
+        "stalled peer held close past CONTROL_WRITE ({elapsed:?})"
+    );
+}
+
 /// The PyroWave datagrams of `n` frames, each frame rejoined from its datagrams' packets
 /// (every part of an oversized block in order) after checking the header and coverage rules
 /// of codec-pyrowave.md §Video datagrams. Fails on any non-PyroWave datagram.
@@ -5800,7 +6146,7 @@ async fn pyrowave_feedback_under_the_floor_for_1_s_steps_down_for_congestion() {
         "ball",
         move |_| {
             Some(Rate {
-                measured: Box::new(|_| {}),
+                measured: Box::new(|_| false),
                 ceiling_kbps: 1_000_000.0,
                 floor_kbps: Box::new(|| 500.0),
                 setpoint_kbps: Box::new(|| 0.0),
@@ -5815,9 +6161,10 @@ async fn pyrowave_feedback_under_the_floor_for_1_s_steps_down_for_congestion() {
                     if active.get().is_some_and(|m| m.pyrowave_active()) {
                         pyro_fed.lock().unwrap().push(kbps);
                     }
-                    observed.lock().unwrap().push(kbps)
+                    observed.lock().unwrap().push(kbps);
+                    false
                 }),
-                held: Box::new(|_| {}),
+                held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
             })
         },
@@ -5955,6 +6302,7 @@ fn a_tap_dropped_after_its_session_was_assigned_again_ends_its_own_media() {
         audio::Plan::default(),
         None,
         None,
+        Arc::default(),
     )
     .unwrap();
     tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -5992,6 +6340,7 @@ fn a_rebuilds_tap_takes_over_the_session_id_and_the_old_taps_drop_leaves_it() {
             audio::Plan::default(),
             None,
             None,
+            Arc::default(),
         )
         .unwrap();
         tap.media().on_caps(&streams::av1_caps(640), SESSION);
@@ -6056,6 +6405,7 @@ fn releasing_the_tap_stops_its_pyrowave_encoder_and_keeps_the_tap() {
         audio::Plan::default(),
         None,
         None,
+        Arc::default(),
     )
     .unwrap();
     tap.release(); // no encoder yet: nothing to do
@@ -7040,4 +7390,341 @@ fn slice_spread_summarises_a_second_of_frames_as_fractions_of_the_interval() {
         ),
         None
     );
+}
+
+/// Amendment 106 (d), #1214 review: the registration belongs to the play session. A tap an
+/// adoption staged, dropped with its runtime (a declined adoption), lets its client go to
+/// reconnect and leaves the session's entry and tokens for the fresh build; it never ends them.
+#[test]
+fn an_uncommitted_adoptions_tap_dropped_leaves_the_sessions_registration() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let (declined, fresh) = (synthetic(Stream::Av1), synthetic(Stream::Av1));
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &declined, true).unwrap();
+    let client = adopted.media().attach(false, Duration::ZERO).unwrap();
+
+    drop(adopted);
+    assert_eq!(
+        client.gone.get(),
+        Some(&Gone::Rebuilt),
+        "a lost link, not the end"
+    );
+    assert_eq!(registry.adoption_of(SESSION), (true, false), "unstaged");
+    registry.abandon_adoption(SESSION);
+    assert!(
+        registry.add_token(SESSION, &token_hash("reconnect"), expires),
+        "the runtime's tap ended the play session's registration"
+    );
+
+    // The fresh build registers under the same id and the reconnect attaches to it.
+    let built = synthetic_tap(&registry, &fresh, false).unwrap();
+    built
+        .media()
+        .attach(false, Duration::ZERO)
+        .expect("the reconnect attaches to the fresh build");
+}
+
+/// #1214 council round 2, G-1: once the adoption committed the runtime is the session's, so
+/// its tap's drop (the runner ending, whatever the agent has not yet heard) ends the session
+/// as its own tap's would: `session_ended`, not a lost link, and the registration with it.
+#[test]
+fn a_committed_adoptions_tap_dropped_ends_the_session() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    let expires = SystemTime::now() + TOKEN_TTL;
+    registry.assign(SESSION, &token_hash(TOKEN), expires);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let adopted = synthetic_tap(&registry, &pipeline, true).unwrap();
+    registry.commit_adoption(SESSION);
+    let client = adopted.media().attach(false, Duration::ZERO).unwrap();
+    assert!(
+        registry.add_token(SESSION, &token_hash("live"), expires),
+        "live before the drop"
+    );
+
+    drop(adopted);
+    assert_eq!(client.gone.get(), Some(&Gone::SessionEnded));
+    assert!(
+        !registry.add_token(SESSION, &token_hash("after"), expires),
+        "the session's registration outlived its runtime"
+    );
+}
+
+/// #1214 council round 2, G-3: ending a session ends an adoption in flight with it, and a
+/// commit that comes after serves nothing.
+#[test]
+fn an_ended_session_ends_its_adoption_and_a_late_commit_serves_nothing() {
+    gst::init().unwrap();
+    let registry = Arc::new(Registry::default());
+    registry.assign(SESSION, &token_hash(TOKEN), SystemTime::now() + TOKEN_TTL);
+    let pipeline = synthetic(Stream::Av1);
+    assert!(registry.begin_adoption(SESSION));
+    let staged = synthetic_tap(&registry, &pipeline, true).unwrap();
+    registry.end(SESSION);
+    assert_eq!(registry.adoption_of(SESSION), (false, false));
+    registry.commit_adoption(SESSION);
+    assert!(registry.media_of(SESSION).is_none(), "served after its end");
+    assert!(
+        staged.media().attach(false, Duration::ZERO).is_err(),
+        "the staged sender outlived the session's end"
+    );
+}
+
+/// A tap on a `synthetic` pipeline, its caps seen; `adopted` as amendment 106 (d) attaches one.
+fn synthetic_tap(registry: &Arc<Registry>, pipeline: &gst::Pipeline, adopted: bool) -> Option<Tap> {
+    let video = pipeline
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = pipeline.by_name("enc").unwrap();
+    let tap = if adopted {
+        Tap::attach_adopted(
+            registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+            Arc::default(),
+        )
+        .unwrap()
+    } else {
+        Tap::attach(
+            registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            None,
+            None,
+            Arc::default(),
+        )
+    }?;
+    tap.media().on_caps(&streams::av1_caps(640), SESSION);
+    Some(tap)
+}
+
+/// Amendment 106 (d), #1214 council S-3: a `hello` while an adoption's sender is wired but the
+/// adoption has not committed waits (`session_not_ready`, token kept), so it can never reach a
+/// runtime the deadline then discards. Given up, a late (d) serves nothing, and the same token
+/// redeems on the fresh build.
+#[tokio::test]
+async fn a_hello_before_an_adoption_commits_waits_and_redeems_on_the_fresh_build() {
+    let agent = agent().await;
+    let registry = agent.listener.registry().clone();
+    let play_token = "play-token";
+    registry.assign(
+        SESSION,
+        &token_hash(play_token),
+        SystemTime::now() + TOKEN_TTL,
+    );
+    assert!(registry.begin_adoption(SESSION));
+    let declined = synthetic(Stream::Av1);
+    let adopted = synthetic_tap(&registry, &declined, true).expect("staged");
+
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(
+        reply["code"], "session_not_ready",
+        "a hello reached the adoption's sender before it committed: {reply}"
+    );
+
+    registry.abandon_adoption(SESSION);
+    let late = synthetic(Stream::Av1);
+    assert!(
+        synthetic_tap(&registry, &late, true).is_none(),
+        "a (d) finishing after the adoption was given up staged a sender"
+    );
+    drop(adopted);
+    let fresh = synthetic(Stream::Av1);
+    let _built = synthetic_tap(&registry, &fresh, false).expect("the fresh build registers");
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(reply["type"], "hello_ack", "{reply}");
+}
+
+/// #1214 council S-5: PyroWave encodes the raw frames ahead of the scale stage, so a restream
+/// that moved the stream (here to 320x192@60) leaves them at the compositor's size. The grant,
+/// which `hello_ack` announces, takes the feed's size, never the stream's.
+#[test]
+fn a_pyrowave_grant_announces_the_feeds_size_not_the_restreamed_one() {
+    use crate::session::settings::RuntimeSettings;
+    gst::init().unwrap();
+    let pipeline = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=30/1 \
+         ! queue name=q ! fakesink sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let pad = pipeline.by_name("q").unwrap().static_pad("src").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pad.current_caps().is_none() {
+        assert!(Instant::now() < deadline, "no caps on the queue");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stream = crate::session::StreamParams {
+        width: 320,
+        height: 192,
+        fps: 60,
+        bitrate_kbps: 4000,
+        h264_profile: "constrained-baseline".to_string(),
+        codec: crate::session::Codec::H264,
+        abr_floor_kbps: 0,
+        mic: false,
+    };
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 320i32)
+        .field("height", 192i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw).unwrap();
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        stream,
+        None,
+    );
+    let media = ready_media();
+    let grant = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let _encoder = pyrowave_branch(&cfg, grant, Some(feed), &media);
+    assert_eq!(media.pyrowave_size(), Some((640, 360, 30)));
+    let _ = pipeline.set_state(gst::State::Null);
+}
+
+/// #1214 round 2 (must 2): synchronous PyroWave branch construction failure with a valid feed
+/// must NOT commit a wanted warm adoption (`attach_adopted` returns `Err` and stages nothing);
+/// `wanted: false` retains its grant without building a branch; launch-path `Tap::attach`
+/// keeps its encoder fallback; and after abandoning the failed adoption, the same play token
+/// reaches the fresh build.
+#[tokio::test]
+async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_build() {
+    use crate::session::settings::RuntimeSettings;
+    let agent = agent().await;
+    let registry = agent.listener.registry().clone();
+    let play_token = "pyro-fallback-play-token";
+    registry.assign(
+        SESSION,
+        &token_hash(play_token),
+        SystemTime::now() + TOKEN_TTL,
+    );
+    assert!(registry.begin_adoption(SESSION));
+
+    let raw_pipe = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=60/1 \
+         ! queue name=q ! fakesink sync=false",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 640i32)
+        .field("height", 360i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let pad = raw_pipe.by_name("q").unwrap().static_pad("src").unwrap();
+    // Valid feed with a valid size(), whose synchronous encoder branch build fails because
+    // the download element is absent.
+    let failing_feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw)
+        .unwrap()
+        .with_download_for_test(Some("quasar_nonexistent_download_element"));
+    assert_eq!(failing_feed.size(), Some((640, 360, 60)));
+
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        crate::session::StreamParams::default(),
+        None,
+    );
+    let wanted = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let enc_pipe = synthetic(Stream::Av1);
+    let video_pad = enc_pipe
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = enc_pipe.by_name("enc").unwrap();
+
+    // 1. Wanted warm adoption with synchronous branch failure propagates Err and stages nothing.
+    let err = Tap::attach_adopted(
+        &registry,
+        &video_pad,
+        &enc,
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, wanted, Some(failing_feed.clone()))),
+        None,
+        Arc::default(),
+    );
+    assert!(
+        err.is_err(),
+        "synchronous PyroWave branch failure must fail wanted warm adoption"
+    );
+    assert_eq!(
+        registry.adoption_of(SESSION),
+        (true, false),
+        "failed adoption must not leave a staged sender"
+    );
+
+    // 2. Unwanted grant (`wanted: false`) retains the grant without building a branch.
+    let unwanted = PyroWaveGrant {
+        wanted: false,
+        ..wanted
+    };
+    let unwanted_tap = Tap::attach_adopted(
+        &registry,
+        &video_pad,
+        &enc,
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, unwanted, Some(failing_feed.clone()))),
+        None,
+        Arc::default(),
+    )
+    .expect("wanted:false must not fail on branch build")
+    .expect("staged");
+    assert_eq!(unwanted_tap.media().pyrowave_grant(), Some(unwanted));
+    drop(unwanted_tap);
+
+    // 3. After abandoning the adoption, the fresh build (`Tap::attach`, launch path) keeps its
+    //    encoder fallback and the SAME play token redeems on the fresh build.
+    registry.abandon_adoption(SESSION);
+    let fresh = synthetic(Stream::Av1);
+    let fresh_tap = Tap::attach(
+        &registry,
+        &fresh.by_name("parse").unwrap().static_pad("src").unwrap(),
+        &fresh.by_name("enc").unwrap(),
+        SESSION,
+        no_input(),
+        audio::Plan::default(),
+        Some((&cfg, wanted, Some(failing_feed))),
+        None,
+        Arc::default(),
+    )
+    .expect("launch path must keep standard-stream fallback on PyroWave branch error");
+    fresh_tap.media().on_caps(&streams::av1_caps(640), SESSION);
+
+    let (_s, _send, _recv, reply) = agent.hello(play_token).await;
+    assert_eq!(
+        reply["type"], "hello_ack",
+        "same play token must reach the fresh build: {reply}"
+    );
+    let _ = raw_pipe.set_state(gst::State::Null);
 }

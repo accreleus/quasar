@@ -193,7 +193,7 @@ func TestDisplayStateRenderSize(t *testing.T) {
 
 	// Before anything knows them the resource omits all three: absence means
 	// UNKNOWN, never "the launch size".
-	if got := toSessionRespExt(Session{Width: 1920, Height: 1080}, externalState{}, true).Stream; got.RenderWidth != nil || got.RenderHeight != nil || got.UIScale != nil {
+	if got := toSessionRespExt(Session{Width: 1920, Height: 1080}, externalState{}, true, lifecycleLocal{}).Stream; got.RenderWidth != nil || got.RenderHeight != nil || got.UIScale != nil {
 		t.Fatalf("unknown render state serialized: %+v", got)
 	}
 
@@ -225,7 +225,7 @@ func TestDisplayStateRenderSize(t *testing.T) {
 	if st.RenderW != 1280 || st.RenderH != 720 || st.UIScale != 2 {
 		t.Fatalf("sample values not recorded: %+v", st)
 	}
-	stream := toSessionRespExt(Session{Width: 1920, Height: 1080}, st, true).Stream
+	stream := toSessionRespExt(Session{Width: 1920, Height: 1080}, st, true, lifecycleLocal{}).Stream
 	if stream.RenderWidth == nil || *stream.RenderWidth != 1280 ||
 		stream.RenderHeight == nil || *stream.RenderHeight != 720 ||
 		stream.UIScale == nil || *stream.UIScale != 2 {
@@ -242,7 +242,7 @@ func TestDisplayStateRenderSize(t *testing.T) {
 	// Known-and-default is still PRESENT, which is how a client tells it from
 	// unknown.
 	d.setRender("s1", i32(1920), i32(1080), f64(1))
-	stream = toSessionRespExt(Session{Width: 1920, Height: 1080}, func() externalState { s, _ := d.get("s1"); return s }(), true).Stream
+	stream = toSessionRespExt(Session{Width: 1920, Height: 1080}, func() externalState { s, _ := d.get("s1"); return s }(), true, lifecycleLocal{}).Stream
 	if stream.RenderWidth == nil || *stream.RenderWidth != 1920 || stream.UIScale == nil || *stream.UIScale != 1 {
 		t.Fatalf("known default render state was omitted: %+v", stream)
 	}
@@ -268,7 +268,7 @@ func TestDisplayStateRenderOnlyPatchSizeUnknown(t *testing.T) {
 	stream := toSessionRespExt(Session{Width: 1920, Height: 1080}, func() externalState {
 		s, _ := d.get("s1")
 		return s
-	}(), true).Stream
+	}(), true, lifecycleLocal{}).Stream
 	if stream.ExternalWidth != nil || stream.ExternalHeight != nil {
 		t.Fatalf("render-only state serialized an external size: %+v want external_* absent (unknown)", stream)
 	}
@@ -283,7 +283,7 @@ func TestDisplayStateRenderOnlyPatchSizeUnknown(t *testing.T) {
 	stream = toSessionRespExt(Session{Width: 1920, Height: 1080}, func() externalState {
 		s, _ := d.get("s1")
 		return s
-	}(), true).Stream
+	}(), true, lifecycleLocal{}).Stream
 	if stream.ExternalWidth == nil || *stream.ExternalWidth != 1920 ||
 		stream.ExternalHeight == nil || *stream.ExternalHeight != 1080 {
 		t.Fatalf("a sample reporting the launch size was not served: %+v", stream)

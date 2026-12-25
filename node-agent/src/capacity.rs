@@ -8,6 +8,7 @@
 //! `detect()` runs on the agent's select loop, so every external probe here must be bounded
 //! ([`crate::vram::run_bounded`]) or memoized for the process lifetime.
 
+use crate::env_value::non_blank;
 use crate::gpu_identity::DriverIdentities;
 use crate::messages::{
     ConsoleCapabilities, DrmModeCapability, DrmOutputCapability, GpuCapacity, HostCapacity,
@@ -837,6 +838,26 @@ fn detect_gpus_at_with_access(
     lookup: &dyn Fn(&str) -> Option<String>,
     render_node_accessible: &dyn Fn(&std::path::Path) -> bool,
 ) -> (Vec<GpuCapacity>, Vec<VramTarget>, String, Option<String>) {
+    detect_gpus_at_with_access_and_vram(
+        root,
+        allow_synthetic,
+        mem_mb,
+        identities,
+        lookup,
+        render_node_accessible,
+        &read_vram_mb,
+    )
+}
+
+fn detect_gpus_at_with_access_and_vram(
+    root: &std::path::Path,
+    allow_synthetic: bool,
+    mem_mb: i32,
+    identities: &DriverIdentities,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    render_node_accessible: &dyn Fn(&std::path::Path) -> bool,
+    vram_reader: &dyn Fn(&std::path::Path, &str) -> Option<i32>,
+) -> (Vec<GpuCapacity>, Vec<VramTarget>, String, Option<String>) {
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(err) => {
@@ -879,12 +900,13 @@ fn detect_gpus_at_with_access(
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
-        let vendor = match vendor_id.as_str() {
-            "0x1002" => "amd",
-            "0x10de" => "nvidia",
-            "0x8086" => "intel",
+        let gpu_vendor = match vendor_id.as_str() {
+            "0x1002" => crate::gpu_vendor::GpuVendor::Amd,
+            "0x10de" => crate::gpu_vendor::GpuVendor::Nvidia,
+            "0x8086" => crate::gpu_vendor::GpuVendor::Intel,
             _ => continue,
         };
+        let vendor = gpu_vendor.as_str();
 
         // /sys/class/drm can include cards from the host that are not exposed to this
         // container. A render-node name alone is not evidence that this agent can use it.
@@ -910,7 +932,7 @@ fn detect_gpus_at_with_access(
         let vram_mb_total = if vendor == "intel" {
             read_intel_memory_mb(card_path, mem_mb)
         } else {
-            read_vram_mb(&device_path, vendor)
+            vram_reader(&device_path, vendor)
         };
         let Some(vram_mb_total) = vram_mb_total else {
             tracing::warn!(
@@ -953,6 +975,11 @@ fn detect_gpus_at_with_access(
                 .and_then(|raw| crate::gpu_identity::parse_hex_id(&raw)),
         );
 
+        let vulkan_encode_excluded = crate::encoder_compatibility::vulkan_encode_excluded_for_gpu(
+            gpu_vendor,
+            identities.nvidia_driver(),
+        );
+
         gpus.push(GpuCapacity {
             index: index as i32,
             vendor: vendor.to_string(),
@@ -965,6 +992,7 @@ fn detect_gpus_at_with_access(
             // Stamped later from the codec-probe evidence (`agent::apply_gpu_codecs`);
             // this detection pass only builds the base inventory.
             codecs: None,
+            vulkan_encode_excluded,
         });
     }
 
@@ -1118,7 +1146,7 @@ fn apply_render_node_pin(gpus: &mut [GpuCapacity], lookup: &dyn Fn(&str) -> Opti
 /// so the ceiling applies to every NVIDIA GPU whenever it is set. Malformed or non-positive
 /// values warn and are ignored — never a silently zero or negative advertised capacity.
 fn nvenc_max_sessions_override(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i32> {
-    let raw = lookup("QUASAR_NVENC_MAX_SESSIONS")?;
+    let raw = non_blank(lookup("QUASAR_NVENC_MAX_SESSIONS"))?;
     match raw.trim().parse::<i32>() {
         Ok(n) if n > 0 => Some(n),
         Ok(n) => {
@@ -1169,7 +1197,7 @@ fn configured_vulkan_render_node(lookup: &dyn Fn(&str) -> Option<String>) -> Opt
 /// negative all warn and fall back: a malformed knob must never advertise zero capacity.
 fn vulkan_max_sessions(lookup: &dyn Fn(&str) -> Option<String>) -> i32 {
     const DEFAULT: i32 = 2;
-    match lookup("QUASAR_VULKAN_MAX_SESSIONS") {
+    match non_blank(lookup("QUASAR_VULKAN_MAX_SESSIONS")) {
         None => DEFAULT,
         Some(raw) => match raw.trim().parse::<i32>() {
             Ok(n) if n > 0 => n,
@@ -1587,6 +1615,7 @@ fn detection_failure(
             device_path: None,
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         }],
         vec![VramTarget {
             index: 0,
@@ -1603,6 +1632,21 @@ fn detection_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_session_ceilings_are_unset_without_a_warning() {
+        let lines = crate::test_log::logged(|| {
+            for blank in ["", "  "] {
+                let lookup = crate::test_env::lookup(&[
+                    ("QUASAR_NVENC_MAX_SESSIONS", blank),
+                    ("QUASAR_VULKAN_MAX_SESSIONS", blank),
+                ]);
+                assert_eq!(nvenc_max_sessions_override(&lookup), None);
+                assert_eq!(vulkan_max_sessions(&lookup), vulkan_max_sessions(&|_| None));
+            }
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
 
     fn claimed_output(card: &str, connector: &str) -> DrmOutputCapability {
         DrmOutputCapability {
@@ -2469,6 +2513,7 @@ stepping\t: 2
             device_path: None,
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         }
     }
 
@@ -2675,6 +2720,7 @@ stepping\t: 2
             device_path: Some(device_path),
             driver_identity: None,
             codecs: None,
+            vulkan_encode_excluded: false,
         };
         let base_gpus = vec![amd_gpu(card0_path), amd_gpu(card1_path)];
 
@@ -2729,5 +2775,80 @@ stepping\t: 2
             crate::session::settings::canonicalize_render_node("/dev/dri/renderD128"),
             "/dev/dri/renderD128"
         );
+    }
+
+    /// #1793 / amendment 112: `capacity.gpus[].vulkan_encode_excluded` is per GPU,
+    /// derived from the agent's own compatibility table for the driver loaded now.
+    #[test]
+    fn vulkan_encode_excluded_is_reported_per_gpu_from_compatibility_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let drm_root = dir.path().join("sys/class/drm");
+        std::fs::create_dir_all(&drm_root).unwrap();
+
+        let fake_card = |card: &str, render: &str, pci: &str, vendor_hex: &str| {
+            let target = drm_root.join("devices").join(pci);
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("vendor"), format!("{vendor_hex}\n")).unwrap();
+            let card_dir = drm_root.join(card);
+            std::fs::create_dir_all(&card_dir).unwrap();
+            std::os::unix::fs::symlink(&target, card_dir.join("device")).unwrap();
+            let render_dir = drm_root.join(render);
+            std::fs::create_dir_all(&render_dir).unwrap();
+            std::os::unix::fs::symlink(&target, render_dir.join("device")).unwrap();
+        };
+        fake_card("card0", "renderD128", "0000:01:00.0", "0x10de");
+        fake_card("card1", "renderD129", "0000:04:00.0", "0x1002");
+
+        let nv_dir = dir.path().join("sys/module/nvidia");
+        std::fs::create_dir_all(&nv_dir).unwrap();
+        std::fs::write(nv_dir.join("version"), "620.70.06\n").unwrap();
+
+        let (gpus, _, status, reason) = detect_gpus_at_with_access_and_vram(
+            &drm_root,
+            false,
+            16384,
+            &DriverIdentities::detect(dir.path()),
+            &empty_lookup,
+            &|_| true,
+            &|_, _| Some(8192),
+        );
+        assert_eq!(status, "ok", "{reason:?}");
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].vendor, "nvidia");
+        assert!(
+            gpus[0].vulkan_encode_excluded,
+            "NVIDIA GPU on 620.70.06 must report vulkan_encode_excluded=true"
+        );
+        assert_eq!(gpus[1].vendor, "amd");
+        assert!(
+            !gpus[1].vulkan_encode_excluded,
+            "sibling AMD GPU on the same host must not inherit NVIDIA exclusion"
+        );
+
+        let nv_json = serde_json::to_value(&gpus[0]).unwrap();
+        assert_eq!(nv_json["vulkan_encode_excluded"], serde_json::json!(true));
+        let amd_json = serde_json::to_value(&gpus[1]).unwrap();
+        assert!(
+            !amd_json
+                .as_object()
+                .unwrap()
+                .contains_key("vulkan_encode_excluded"),
+            "false flag is omitted on the wire (absent means false)"
+        );
+
+        // Non-excluded NVIDIA driver clears the flag on the next detect.
+        std::fs::write(nv_dir.join("version"), "615.78.08\n").unwrap();
+        let (gpus, _, status, reason) = detect_gpus_at_with_access_and_vram(
+            &drm_root,
+            false,
+            16384,
+            &DriverIdentities::detect(dir.path()),
+            &empty_lookup,
+            &|_| true,
+            &|_, _| Some(8192),
+        );
+        assert_eq!(status, "ok", "{reason:?}");
+        assert!(!gpus[0].vulkan_encode_excluded);
+        assert!(!gpus[1].vulkan_encode_excluded);
     }
 }

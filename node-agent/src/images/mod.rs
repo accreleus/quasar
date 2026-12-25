@@ -4555,6 +4555,7 @@ pub(crate) mod tests {
             terminal_home_cleanup_v1: None,
             parked_sessions_v1: None,
             adopt_restream_v1: None,
+            adopt_restream_transport_v1: None,
             compat_tools_v1: None,
             node_name: "n".to_string(),
             agent_version: "v".to_string(),
@@ -4575,6 +4576,7 @@ pub(crate) mod tests {
             engine: None,
             engine_version: None,
             engine_mode: None,
+            session_lifecycle_v1: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["images"], serde_json::json!([]));

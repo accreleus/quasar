@@ -17,7 +17,7 @@ beforeEach(() => {
   prefs = DEFAULT_OVERLAY_PREFERENCES;
 });
 
-const ACTION_LABELS = ["Capture input", "Microphone", "Fullscreen", "Exit session"];
+const ACTION_LABELS = ["Capture input", "Microphone", "Fullscreen", "End session"];
 
 describe("OverlayPreview content", () => {
   it("renders the real HUD (not a redrawn copy) with a static, plausible snapshot", () => {

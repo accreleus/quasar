@@ -158,6 +158,11 @@ impl InputState {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
     /// Amendment 80: the node agent presents one pad, `0`. `Some(first)` for a `gp` with any
     /// other number (to be dropped; `first` when this number has not been logged yet in this
     /// session), `None` for pad `0`.

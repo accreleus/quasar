@@ -2,6 +2,7 @@
 // lives in React components.
 
 import { apiFetch } from "./client";
+import { collectCursorEnvelope } from "./paginate";
 import type {
   AppsResponse,
   HighlightsResponse,
@@ -26,8 +27,15 @@ export function getMySessions(token: string): Promise<MySessionsResponse> {
   return apiFetch<MySessionsResponse>("/sessions", { token });
 }
 
+/** Every enabled app the user can see, following `next_cursor` (50 per page). */
 export function listApps(token: string): Promise<AppsResponse> {
-  return apiFetch<AppsResponse>("/apps", { token });
+  return collectCursorEnvelope(
+    (cursor) => {
+      const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      return apiFetch<AppsResponse>(`/apps${params}`, { token });
+    },
+    "listApps",
+  );
 }
 
 /** Ranked and labelled server-side. Render `items` in the order given; never
