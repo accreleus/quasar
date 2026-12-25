@@ -186,12 +186,23 @@ func verifiedHardwareValues(group PolicyGroup, choices map[string]PolicyChoice, 
 			return nil, false
 		}
 	}
-	digest, err := digestJSON(map[string]any{"group": "hardware", "scope": "restart", "revision": group.DesiredRevision,
-		"settings": settings, "resolved_settings": resolved})
-	if err != nil || digest != *group.AppliedDigest {
-		return nil, false
+	matches := func() bool {
+		digest, err := digestJSON(map[string]any{"group": "hardware", "scope": "restart", "revision": group.DesiredRevision,
+			"settings": settings, "resolved_settings": resolved})
+		return err == nil && digest == *group.AppliedDigest
 	}
-	return resolved, true
+	if matches() {
+		return resolved, true
+	}
+	// A host on its fallback encoder reports that one, while its journal holds the vulkan
+	// that was approved (accreleus/quasar#1784).
+	if settings["encoder"].Source == "automatic" {
+		resolved["encoder"] = "vulkan"
+		if matches() {
+			return resolved, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error) {

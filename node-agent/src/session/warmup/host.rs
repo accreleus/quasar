@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::{WarmupHost, WarmupLaunch, WarmupSession, WarmupSessionState};
+use super::{WarmupError, WarmupHost, WarmupLaunch, WarmupSession, WarmupSessionState};
 use crate::messages::AppExitPolicy;
 use crate::session::capture::CaptureRequest;
 use crate::session::container::{ContainerRuntime, ContainerSpec};
@@ -56,14 +56,16 @@ const WARMUP_NETWORK: &str = "bridge";
 /// The production [`WarmupHost`].
 ///
 /// `settings` is the agent's current effective settings, read once per launch: a change
-/// never retunes a warm-up already in flight, and the next one picks it up.
+/// never retunes a warm-up already in flight, and the next one picks it up. `None` while
+/// the host's GPUs are on different encoders (#1784): a warm-up is not placed on a GPU, so
+/// it could run the encoder that crashed.
 pub struct AgentWarmupHost {
     runtime: ContainerRuntime,
-    settings: Arc<Mutex<RuntimeSettings>>,
+    settings: Arc<Mutex<Option<RuntimeSettings>>>,
 }
 
 impl AgentWarmupHost {
-    pub fn new(runtime: ContainerRuntime, settings: Arc<Mutex<RuntimeSettings>>) -> Self {
+    pub fn new(runtime: ContainerRuntime, settings: Arc<Mutex<Option<RuntimeSettings>>>) -> Self {
         AgentWarmupHost { runtime, settings }
     }
 }
@@ -152,7 +154,18 @@ impl WarmupHost for AgentWarmupHost {
         }
     }
 
-    fn launch(&self, req: &WarmupLaunch) -> Result<Box<dyn WarmupSession>, String> {
+    fn launch(&self, req: &WarmupLaunch) -> Result<Box<dyn WarmupSession>, WarmupError> {
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                WarmupError::Skipped(
+                    "this host's GPUs are on different encoders since the default one crashed"
+                        .into(),
+                )
+            })?;
         let container = ContainerSpec {
             image: req.image.clone(),
             // §1.4.4: Big Picture (set by `warmup_env`) is what makes #484's
@@ -178,11 +191,6 @@ impl WarmupHost for AgentWarmupHost {
             compat_tools: Vec::new(),
         };
 
-        let settings = self
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let mut cfg =
             SessionConfig::for_assignment_with(&settings, StreamParams::default(), Some(container));
         // See the module docs for all three.
@@ -246,7 +254,9 @@ impl WarmupHost for AgentWarmupHost {
                     );
                 }
             })
-            .map_err(|e| format!("could not spawn the warm-up session thread: {e}"))?;
+            .map_err(|e| {
+                WarmupError::Failed(format!("could not spawn the warm-up session thread: {e}"))
+            })?;
 
         info!(
             "template: warm-up session {session_id} launched ({} at {})",

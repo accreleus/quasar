@@ -55,6 +55,7 @@ pub enum ReportUpdate {
         observed_at: SystemTime,
     },
     Forget(ProbeTarget),
+    GpuGone(i32),
 }
 
 /// The loop's internal channel. Carries external events plus the results of the
@@ -188,6 +189,10 @@ pub fn apply(
         ReportUpdate::Forget(target) => {
             evidence.forget(target);
             super::outcome::forget(report, target)
+        }
+        ReportUpdate::GpuGone(gpu) => {
+            evidence.forget_gpu(gpu);
+            report.forget(&format!("{}{gpu}", super::outcome::FALLBACK_CHECK_PREFIX))
         }
     }
 }
@@ -343,6 +348,9 @@ pub fn spawn_with_kinds(
                             "forgetting a host probe check"
                         );
                         let _ = update_tx.send(ReportUpdate::Forget(target));
+                    }
+                    Action::GpuGone(gpu) => {
+                        let _ = update_tx.send(ReportUpdate::GpuGone(gpu));
                     }
                 }
             }

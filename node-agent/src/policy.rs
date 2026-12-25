@@ -129,8 +129,8 @@ struct Journal {
     seeded_idle_timeout_secs: Option<u64>,
     #[serde(default)]
     verified_idle_digest: Option<String>,
-    /// Seeded next-session groups whose latched value came from an operator's legacy
-    /// override, not the deployment baseline; the seed itself cannot tell.
+    /// Seeded groups whose latched value (for `hardware`, its encoder) came from an
+    /// operator's legacy override, not the deployment baseline; the seed itself cannot tell.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     seeded_from_override: BTreeSet<String>,
 }
@@ -515,6 +515,10 @@ impl PolicyAgent {
                 }),
             ));
             if resolved.as_object().is_some_and(|values| values.len() == 3) {
+                let overlay = self.journal.legacy_overlay.as_ref();
+                if overlay.is_some_and(|overlay| overlay.get("encoder").is_some()) {
+                    self.journal.seeded_from_override.insert("hardware".into());
+                }
                 self.journal.active_groups.insert(
                     "hardware".into(),
                     ActiveGroup {
@@ -547,28 +551,37 @@ impl PolicyAgent {
         self.mark_ladder_choices(settings);
         if self.journal.ever_accepted_typed.contains("hardware") {
             if let Some(active) = self.journal.active_groups.get("hardware") {
-                self.mark_encoder_choice(settings, &active.digest);
+                self.mark_encoder_choice(settings, active);
             }
         }
         Ok(())
     }
 
     /// `apply_json` takes every typed encoder as chosen. It is still the auto-selected
-    /// default when the hardware record behind `digest` says `automatic`, or `deployment`
-    /// over a blank env: only then may a GPU fall back from it (#1784).
-    /// shortcut: a seeded snapshot has no record, so it counts as chosen and never falls
-    /// back until the hardware group is saved once.
-    fn mark_encoder_choice(&self, settings: &mut RuntimeSettings, digest: &str) {
-        let source = self
-            .journal
-            .records
-            .values()
-            .find(|record| record.group == "hardware" && record.digest == digest)
-            .and_then(|record| record.settings["encoder"]["source"].as_str());
-        settings.encoder_auto = match source {
-            Some("automatic") => true,
-            Some("deployment") => self.deployment_baseline.encoder_auto,
-            _ => false,
+    /// default, which a GPU may fall back from (#1784), when `active` is a recorded
+    /// `automatic` choice, or follows a blank env: a `deployment` choice, or a seed that
+    /// holds the baseline's encoder and that no legacy override supplied.
+    /// shortcut: a seed latched before overrides were recorded for this group reads as
+    /// automatic when it equals the baseline, until the control plane offers the group.
+    fn mark_encoder_choice(&self, settings: &mut RuntimeSettings, active: &ActiveGroup) {
+        let baseline = &self.deployment_baseline;
+        settings.encoder_auto = if active.kind == "seeded" {
+            baseline.encoder_auto
+                && !self.journal.seeded_from_override.contains("hardware")
+                && baseline.deployment_map().get("encoder")
+                    == active.resolved_settings.get("encoder")
+        } else {
+            let source = self
+                .journal
+                .records
+                .values()
+                .find(|record| record.group == "hardware" && record.digest == active.digest)
+                .and_then(|record| record.settings["encoder"]["source"].as_str());
+            match source {
+                Some("automatic") => true,
+                Some("deployment") => baseline.encoder_auto,
+                _ => false,
+            }
         };
     }
 
@@ -821,25 +834,25 @@ impl PolicyAgent {
                     .map(BootPreparation::Complete);
             }
         }
-        let (target, digest) = if recovering {
-            let known_good = record
+        let target = if recovering {
+            record
                 .known_good
-                .as_ref()
-                .ok_or(std::io::Error::other("recovery target missing"))?;
-            (
-                known_good.resolved_settings.clone(),
-                known_good.digest.as_str(),
-            )
+                .clone()
+                .ok_or(std::io::Error::other("recovery target missing"))?
         } else {
-            (record.resolved_settings.clone(), record.digest.as_str())
+            ActiveGroup {
+                kind: "verified".into(),
+                digest: record.digest.clone(),
+                resolved_settings: record.resolved_settings.clone(),
+            }
         };
         let mut next = settings.clone();
-        let result = compose_candidate(&mut next, &record.group, &target);
+        let result = compose_candidate(&mut next, &record.group, &target.resolved_settings);
         if record.group == "hardware" {
-            self.mark_encoder_choice(&mut next, digest);
+            self.mark_encoder_choice(&mut next, &target);
         }
         let readback_ok = result.is_ok()
-            && target.as_object().is_some_and(|values| {
+            && target.resolved_settings.as_object().is_some_and(|values| {
                 let actual = next.deployment_map();
                 values.iter().all(|(key, expected)| {
                     actual
@@ -2843,6 +2856,58 @@ mod tests {
             json!({"source":"explicit","value":"vulkan"}),
             None
         ));
+    }
+
+    /// #1784: the host no operator touched. Its first settings delivery seeds the group,
+    /// the next registration owns it, and it must still be allowed to fall back.
+    #[test]
+    fn a_seeded_encoder_is_auto_selected_unless_the_env_or_an_override_chose_it() {
+        let settled = |env_auto: bool, overlay: Value| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("policy.json");
+            let mut baseline = RuntimeSettings::baseline_with(&|_| None);
+            baseline.encoder = crate::session::EncoderChoice::Vulkan;
+            baseline.encoder_auto = env_auto;
+            let mut runtime = baseline.clone();
+            let mut agent = open_at(&path, &mut runtime);
+            agent
+                .apply_legacy_overlay(&baseline, &mut runtime, &overlay, Some("d1"))
+                .unwrap();
+            let advertised: Vec<String> = agent.journal.groups().into_iter().collect();
+            agent
+                .confirm_groups(&advertised, &["hardware".into()])
+                .unwrap();
+            agent
+                .apply_legacy_overlay(&baseline, &mut runtime, &json!({}), Some("d2"))
+                .unwrap();
+            assert_eq!(agent.journal.active_groups["hardware"].kind, "seeded");
+            let owned = runtime.encoder_auto;
+            // The same seed as the target a failed candidate recovers to.
+            let id = "00000000-0000-4000-8000-000000000111";
+            let mut attempt = record("hardware", "2", "recovery_verifying", 5, json!({}));
+            attempt.scope = "restart".into();
+            attempt.known_good = Some(agent.journal.active_groups["hardware"].clone());
+            agent.journal.records.insert(id.into(), attempt);
+            let outcome = BootOutcome::RecoveryVerify(id.into());
+            let BootPreparation::Verify(readback) = agent.prepare_boot(&outcome, &runtime).unwrap()
+            else {
+                panic!("the recovery target must be proved");
+            };
+            assert_eq!(readback.settings().encoder_auto, owned, "recovery");
+            drop(agent);
+            let mut reopened = baseline.clone();
+            open_at(&path, &mut reopened);
+            assert_eq!(reopened.encoder_auto, owned, "reopen");
+            owned
+        };
+        assert!(settled(true, json!({})));
+        assert!(settled(true, json!({"gop": 90})));
+        assert!(!settled(false, json!({})), "QUASAR_ENCODER is set");
+        assert!(
+            !settled(true, json!({"encoder": "vulkan"})),
+            "an override is a choice, also at the baseline's value"
+        );
+        assert!(!settled(true, json!({"encoder": "va"})));
     }
 
     #[test]

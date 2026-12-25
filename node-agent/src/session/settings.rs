@@ -136,25 +136,20 @@ pub struct EncoderFallback {
 }
 
 impl EncoderFallback {
-    /// The vendor's other hardware encoder for `gpu`. `None` when the operator chose the
-    /// encoder, the vendor has no other one, or the driver excludes it.
+    /// The vendor's own hardware encoder in place of the auto-selected Vulkan one. `None`
+    /// when the operator chose the encoder, or the default is not Vulkan.
     pub fn candidate(
         settings: &RuntimeSettings,
         gpu: &crate::messages::GpuCapacity,
         signal: &'static str,
     ) -> Option<Self> {
-        let crashed = settings.encoder;
-        let encoder = match (gpu.vendor.as_str(), crashed) {
+        let encoder = match (gpu.vendor.as_str(), settings.encoder) {
             ("nvidia", EncoderChoice::Vulkan) => EncoderChoice::Nvenc,
             ("amd" | "intel", EncoderChoice::Vulkan) => EncoderChoice::Va,
-            ("nvidia", EncoderChoice::Nvenc) | ("amd" | "intel", EncoderChoice::Va) => {
-                EncoderChoice::Vulkan
-            }
             _ => return None,
         };
-        let excluded = encoder == EncoderChoice::Vulkan && gpu.vulkan_encode_excluded;
-        (settings.encoder_auto && !excluded).then_some(EncoderFallback {
-            crashed,
+        settings.encoder_auto.then_some(EncoderFallback {
+            crashed: settings.encoder,
             signal,
             encoder,
         })
@@ -1375,7 +1370,7 @@ mod tests {
         );
     }
 
-    fn fallback_gpu(vendor: &str, vulkan_encode_excluded: bool) -> crate::messages::GpuCapacity {
+    fn fallback_gpu(vendor: &str) -> crate::messages::GpuCapacity {
         crate::messages::GpuCapacity {
             index: 0,
             vendor: vendor.into(),
@@ -1386,7 +1381,7 @@ mod tests {
             device_path: None,
             driver_identity: None,
             codecs: None,
-            vulkan_encode_excluded,
+            vulkan_encode_excluded: false,
         }
     }
 
@@ -1413,31 +1408,20 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_is_the_vendors_other_encoder_unless_chosen_or_excluded() {
+    fn only_an_auto_selected_vulkan_falls_back_to_the_vendors_encoder() {
         use EncoderChoice::*;
         let mut s = RuntimeSettings::baseline_with(&|_| None);
-        let mut pick = |encoder, vendor, excluded, auto| {
+        let mut pick = |encoder, vendor, auto| {
             s.encoder = encoder;
             s.encoder_auto = auto;
-            EncoderFallback::candidate(&s, &fallback_gpu(vendor, excluded), "SIGABRT")
-                .map(|f| f.encoder)
+            EncoderFallback::candidate(&s, &fallback_gpu(vendor), "SIGABRT").map(|f| f.encoder)
         };
-        assert_eq!(pick(Vulkan, "nvidia", false, true), Some(Nvenc));
-        assert_eq!(pick(Vulkan, "amd", false, true), Some(Va));
-        assert_eq!(pick(Va, "intel", false, true), Some(Vulkan));
-        assert_eq!(pick(Nvenc, "nvidia", false, true), Some(Vulkan));
-        assert_eq!(
-            pick(Nvenc, "nvidia", true, true),
-            None,
-            "the driver table excludes Vulkan (#1783)"
-        );
-        assert_eq!(
-            pick(Vulkan, "nvidia", false, false),
-            None,
-            "operator's choice"
-        );
-        assert_eq!(pick(Openh264, "nvidia", false, true), None);
-        assert_eq!(pick(Vulkan, "software", false, true), None);
+        assert_eq!(pick(Vulkan, "nvidia", true), Some(Nvenc));
+        assert_eq!(pick(Vulkan, "amd", true), Some(Va));
+        assert_eq!(pick(Vulkan, "nvidia", false), None, "operator's choice");
+        assert_eq!(pick(Nvenc, "nvidia", true), None);
+        assert_eq!(pick(Va, "intel", true), None);
+        assert_eq!(pick(Vulkan, "software", true), None);
     }
 
     // VK-05: "vulkan" resolves to EncoderChoice::Vulkan via the same config_update/

@@ -201,6 +201,8 @@ impl CodecEvidence {
     ) {
         if target.codec.is_none() {
             if let (ProbeKind::Media, Some(gpu)) = (target.kind, target.gpu) {
+                let encoder = |ledger: &Self| ledger.fallback(gpu).map(|f| f.encoder);
+                let before = encoder(self);
                 match outcome {
                     ProbeOutcome::Indeterminate { .. } => {}
                     ProbeOutcome::PassOnFallback { fallback, .. } => {
@@ -209,6 +211,10 @@ impl CodecEvidence {
                     _ => {
                         self.fallbacks.remove(&gpu);
                     }
+                }
+                // A codec proven on one encoder says nothing about the other.
+                if encoder(self) != before {
+                    self.passes.retain(|t, _| t.gpu != Some(gpu));
                 }
             }
             return;
@@ -228,6 +234,12 @@ impl CodecEvidence {
     /// go back to the encoder that crashed.
     pub fn forget(&mut self, target: ProbeTarget) {
         self.passes.remove(&target);
+    }
+
+    /// The device at `gpu` left or was replaced: nothing held describes what is there now.
+    pub fn forget_gpu(&mut self, gpu: i32) {
+        self.fallbacks.remove(&gpu);
+        self.passes.retain(|t, _| t.gpu != Some(gpu));
     }
 
     /// What the last concluded media probe on `gpu` found. The caller checks it still
@@ -286,8 +298,9 @@ fn fallback_check(gpu: i32, fallback: EncoderFallback) -> crate::messages::Readi
             fallback.signal
         ),
         remediation: format!(
-            "Sessions work. The agent tries {crashed} first again after a restart or a driver \
-             or encoder settings change; to stop trying it, set this host's encoder to {encoder}."
+            "Sessions work. Set this host's encoder to {encoder} (recommended): the agent forgets \
+             the fallback when it restarts, and until its first probe ends a session can start on \
+             {crashed} and crash it."
         ),
         observed_at: None,
         source: Some("host_probe".into()),
@@ -693,6 +706,7 @@ mod tests {
         for part in ["vulkan", "SIGABRT", "nvenc", "GPU 1"] {
             assert!(warning.summary.contains(part), "{}", warning.summary);
         }
+        assert!(warning.remediation.contains("encoder to nvenc"));
         assert_eq!(held, Some(fallback));
 
         let (_, warning, held) = conclude(ProbeOutcome::Indeterminate {
@@ -704,6 +718,44 @@ mod tests {
             summary: "ok".into(),
         });
         assert!(warning.is_none() && held.is_none());
+    }
+
+    /// #1784: an HEVC pass on the encoder that crashed is not one on its fallback, and the
+    /// stamp cannot tell them apart.
+    #[test]
+    fn a_change_of_encoder_drops_only_that_gpus_codec_passes() {
+        let media = ProbeTarget::gpu(ProbeKind::Media, 0);
+        let hevc = |gpu| ProbeTarget::codec(gpu, ProbeCodec::H265);
+        let pass = || ProbeOutcome::Pass {
+            summary: "ok".into(),
+        };
+        let on_va = || ProbeOutcome::PassOnFallback {
+            summary: "ok".into(),
+            fallback: EncoderFallback {
+                crashed: crate::session::EncoderChoice::Vulkan,
+                signal: "SIGABRT",
+                encoder: crate::session::EncoderChoice::Va,
+            },
+        };
+        let stamp = crate::host_probe::decision::ProbeInputs {
+            gpus: [(0, "pci-0".to_string())].into(),
+            ..Default::default()
+        }
+        .evidence_stamp(0);
+        let mut evidence = CodecEvidence::default();
+        for gpu in [0, 1] {
+            evidence.note(hevc(gpu), &pass(), stamp.clone());
+        }
+        let held = |e: &CodecEvidence| [0, 1].map(|gpu| e.passes.contains_key(&hevc(gpu)));
+        evidence.note(media, &pass(), None);
+        assert_eq!(held(&evidence), [true, true], "same encoder");
+        evidence.note(media, &on_va(), None);
+        assert_eq!(held(&evidence), [false, true]);
+        evidence.note(hevc(0), &pass(), stamp.clone());
+        evidence.note(media, &on_va(), None);
+        assert_eq!(held(&evidence), [true, true], "still on the fallback");
+        evidence.note(media, &pass(), None);
+        assert_eq!(held(&evidence), [false, true], "back on the default");
     }
 
     /// #301: a pass counts only under the stack it was proven on; an indeterminate rerun

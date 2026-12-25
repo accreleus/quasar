@@ -1544,17 +1544,23 @@ impl CodecStack<'_> {
     /// shortcut: a host whose GPUs differ reports the default for all, until the contract
     /// carries an encoder per GPU.
     fn host_settings(&self) -> crate::session::settings::RuntimeSettings {
+        match self.shared_encoder() {
+            Some(encoder) if encoder != self.settings.encoder => {
+                self.settings.with_encoder(encoder)
+            }
+            _ => self.settings.clone(),
+        }
+    }
+
+    /// The encoder every usable GPU is on. `None` when they differ.
+    fn shared_encoder(&self) -> Option<EncoderChoice> {
         let mut encoders = self
             .gpus
             .iter()
             .filter(|g| g.encode_slots_total > 0)
             .map(|g| self.encoder(g));
-        match encoders.next() {
-            Some(first) if first != self.settings.encoder && encoders.all(|e| e == first) => {
-                self.settings.with_encoder(first)
-            }
-            _ => self.settings.clone(),
-        }
+        let first = encoders.next().unwrap_or(self.settings.encoder);
+        encoders.all(|e| e == first).then_some(first)
     }
 
     /// `report` as sent: a fallback's warning goes as soon as the fallback no longer
@@ -3570,8 +3576,8 @@ struct SessionManager {
     /// The encoder `host_codec_report` was probed for; compared against the host's
     /// effective one to decide staleness.
     probed_encoder: Option<crate::session::EncoderChoice>,
-    /// What the next template warm-up runs with, shared with its host.
-    warmup_settings: Arc<Mutex<crate::session::settings::RuntimeSettings>>,
+    /// What the next template warm-up runs with, shared with its host. `None`: skip it.
+    warmup_settings: Arc<Mutex<Option<crate::session::settings::RuntimeSettings>>>,
     /// True once a GPU-global Vulkan fault is detected: new assigns are rejected and
     /// every running session is signalled to stop, then the guarded restart exits for a
     /// clean `gst::init`.
@@ -4231,7 +4237,7 @@ impl SessionManager {
         let mut runtime_settings = crate::session::settings::RuntimeSettings::baseline();
         seed_nvidia_lib32(&mut runtime_settings, &nvidia_lib32_probed);
         let deployment_baseline = runtime_settings.clone();
-        let warmup_settings = Arc::new(Mutex::new(runtime_settings.clone()));
+        let warmup_settings = Arc::new(Mutex::new(Some(runtime_settings.clone())));
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
             lifecycle_v1: false,
@@ -4357,10 +4363,12 @@ impl SessionManager {
     }
 
     fn sync_warmup_settings(&self) {
+        let stack = self.codec_stack();
         *self
             .warmup_settings
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = self.codec_stack().host_settings();
+            .unwrap_or_else(|e| e.into_inner()) =
+            stack.shared_encoder().map(|_| stack.host_settings());
     }
 
     /// The encoder sessions on each GPU get, in inventory order.
@@ -10821,6 +10829,12 @@ mod tests {
         capacity_effective_settings(&mgr.codec_stack().host_settings())["encoder"].clone()
     }
 
+    fn warmup_encoder(mgr: &SessionManager) -> Option<EncoderChoice> {
+        mgr.sync_warmup_settings();
+        let settings = mgr.warmup_settings.lock().unwrap();
+        settings.as_ref().map(|s| s.encoder)
+    }
+
     fn fallback_warnings(mgr: &SessionManager) -> Vec<String> {
         mgr.codec_stack()
             .readiness(&mgr.readiness)
@@ -10862,11 +10876,7 @@ mod tests {
         assert_eq!(fallback_warnings(&mgr), ["encoder_fallback_gpu0"]);
         assert_eq!(reported_encoder(&mgr), "va");
         assert!(mgr.host_codecs_stale(), "the flat codec report is Vulkan's");
-        mgr.sync_warmup_settings();
-        assert_eq!(
-            mgr.warmup_settings.lock().unwrap().encoder,
-            EncoderChoice::Va
-        );
+        assert_eq!(warmup_encoder(&mgr), Some(EncoderChoice::Va));
         let after = probe_inputs(&mgr);
         assert_eq!(
             after.codecs[&0],
@@ -10920,6 +10930,7 @@ mod tests {
             "vulkan",
             "the GPUs differ, so the host reports what is configured"
         );
+        assert_eq!(warmup_encoder(&mgr), None, "and warms nothing up");
         conclude_media(&mut mgr, 0, true);
         assert_eq!(reported_encoder(&mgr), "va");
     }
@@ -10953,6 +10964,15 @@ mod tests {
         );
         assert_eq!(mgr.gpu_encoders(), [EncoderChoice::Va]);
         assert_eq!(fallback_warnings(&mgr), ["encoder_fallback_gpu0"]);
+
+        // Another device under the same index never crashed anything.
+        crate::host_probe::orchestrator::apply(
+            &mut mgr.readiness,
+            &mut mgr.codec_evidence,
+            crate::host_probe::orchestrator::ReportUpdate::GpuGone(0),
+        );
+        assert_eq!(mgr.gpu_encoders(), [EncoderChoice::Vulkan]);
+        assert!(mgr.readiness.retained("encoder_fallback_gpu0").is_none());
     }
 
     fn wire(codecs: &[&str]) -> Option<Vec<String>> {

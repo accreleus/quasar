@@ -820,15 +820,14 @@ mod tests {
         ends: &[ChildEnd],
         target: ProbeTarget,
         known: Option<EncoderFallback>,
-        change: impl FnOnce(&mut RuntimeSettings, &mut GpuCapacity),
+        change: impl FnOnce(&mut RuntimeSettings),
     ) -> (ProbeOutcome, Vec<String>) {
         let (runner, exec) = runner_with(FakeExec::media(ends));
         let mut settings = settings();
-        let mut device = gpu(0, "amd", Some("/dev/dri/renderD128"));
-        change(&mut settings, &mut device);
+        change(&mut settings);
         runner.set_context(ProbeContext {
             settings,
-            inventory: vec![device],
+            inventory: vec![gpu(0, "amd", Some("/dev/dri/renderD128"))],
             warmup: None,
         });
         let end = tokio::time::timeout(BOUND, runner.run(target, known, never()))
@@ -868,7 +867,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_crash_of_the_default_encoder_passes_on_the_vendors_other_one() {
-        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |_, _| {}).await;
+        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |_| {}).await;
         assert!(
             matches!(outcome, ProbeOutcome::PassOnFallback { fallback, .. } if fallback == TO_VA),
             "{outcome:?}"
@@ -878,7 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_crash_of_a_chosen_encoder_blocks_and_tries_no_other() {
-        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |s, _| {
+        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |s| {
             s.apply_json(&serde_json::json!({ "encoder": "vulkan" }));
         })
         .await;
@@ -904,7 +903,7 @@ mod tests {
             ChildEnd::Signaled(libc::SIGKILL),
         ] {
             let (outcome, ran) =
-                probe_amd(&[end.clone(), passed()], MEDIA_GPU0, None, |_, _| {}).await;
+                probe_amd(&[end.clone(), passed()], MEDIA_GPU0, None, |_| {}).await;
             assert_eq!(outcome, child_outcome(MEDIA_GPU0, end));
             assert_eq!(ran, ["vulkan"]);
         }
@@ -913,7 +912,7 @@ mod tests {
     #[tokio::test]
     async fn when_both_encoders_crash_the_failure_names_both() {
         let ends = [ABORT, ChildEnd::Signaled(libc::SIGSEGV)];
-        let (outcome, ran) = probe_amd(&ends, MEDIA_GPU0, None, |_, _| {}).await;
+        let (outcome, ran) = probe_amd(&ends, MEDIA_GPU0, None, |_| {}).await;
         let ProbeOutcome::Fail { summary, .. } = &outcome else {
             panic!("{outcome:?}")
         };
@@ -923,26 +922,36 @@ mod tests {
         assert_eq!(ran, ["vulkan", "va"]);
     }
 
+    /// The crash was seen, so the GPU is not left on an earlier or unknown verdict because
+    /// the second child told nothing.
     #[tokio::test]
-    async fn an_encoder_the_driver_excludes_is_no_fallback() {
-        let (outcome, ran) = probe_amd(&[ABORT, passed()], MEDIA_GPU0, None, |s, gpu| {
-            s.encoder = crate::session::EncoderChoice::Va;
-            gpu.vulkan_encode_excluded = true;
-        })
-        .await;
-        assert!(matches!(outcome, ProbeOutcome::Fail { .. }), "{outcome:?}");
-        assert_eq!(ran, ["va"]);
+    async fn a_crash_is_a_failure_when_the_other_encoders_probe_does_not_conclude() {
+        for second in [ChildEnd::Deadline(MEDIA_DEADLINE), ChildEnd::Preempted] {
+            let ends = [ABORT, second];
+            let (outcome, ran) = probe_amd(&ends, MEDIA_GPU0, None, |_| {}).await;
+            let ProbeOutcome::Fail { summary, .. } = &outcome else {
+                panic!("{outcome:?}")
+            };
+            for part in ["vulkan", "SIGABRT", "va encoder did not conclude"] {
+                assert!(summary.contains(part), "{part}: {summary}");
+            }
+            assert_eq!(ran, ["vulkan", "va"]);
+        }
+        // With no crash in this run it stays inconclusive.
+        let ends = [ChildEnd::Preempted];
+        let (outcome, _) = probe_amd(&ends, MEDIA_GPU0, Some(TO_VA), |_| {}).await;
+        assert!(matches!(outcome, ProbeOutcome::Indeterminate { .. }));
     }
 
     /// The scheduler hands back a fallback only while the inputs stand, so a re-run after a
     /// failed launch does not go back to the encoder that crashed.
     #[tokio::test]
     async fn a_known_fallback_is_probed_directly_unless_an_operator_chose_since() {
-        let (outcome, ran) = probe_amd(&[passed()], MEDIA_GPU0, Some(TO_VA), |_, _| {}).await;
+        let (outcome, ran) = probe_amd(&[passed()], MEDIA_GPU0, Some(TO_VA), |_| {}).await;
         assert!(matches!(outcome, ProbeOutcome::PassOnFallback { .. }));
         assert_eq!(ran, ["va"]);
 
-        let (outcome, ran) = probe_amd(&[ABORT], MEDIA_GPU0, Some(TO_VA), |_, _| {}).await;
+        let (outcome, ran) = probe_amd(&[ABORT], MEDIA_GPU0, Some(TO_VA), |_| {}).await;
         assert!(
             matches!(&outcome, ProbeOutcome::Fail { summary, .. } if summary.contains("vulkan"))
         );
@@ -952,7 +961,7 @@ mod tests {
             "a crash of the fallback does not go round again"
         );
 
-        let (outcome, ran) = probe_amd(&[passed()], MEDIA_GPU0, Some(TO_VA), |s, _| {
+        let (outcome, ran) = probe_amd(&[passed()], MEDIA_GPU0, Some(TO_VA), |s| {
             s.encoder_auto = false;
         })
         .await;
@@ -963,9 +972,9 @@ mod tests {
     #[tokio::test]
     async fn a_codec_probe_runs_on_the_gpus_fallback_and_never_falls_back_itself() {
         let av1 = ProbeTarget::codec(0, ProbeCodec::Av1);
-        let (_, ran) = probe_amd(&[passed()], av1, Some(TO_VA), |_, _| {}).await;
+        let (_, ran) = probe_amd(&[passed()], av1, Some(TO_VA), |_| {}).await;
         assert_eq!(ran, ["va"]);
-        let (outcome, ran) = probe_amd(&[ABORT, passed()], av1, None, |_, _| {}).await;
+        let (outcome, ran) = probe_amd(&[ABORT, passed()], av1, None, |_| {}).await;
         assert_eq!(outcome, child_outcome(av1, ABORT));
         assert_eq!(ran, ["vulkan"]);
     }

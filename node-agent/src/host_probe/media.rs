@@ -122,7 +122,7 @@ pub(super) fn unbindable(target: ProbeTarget, gpu: i32, error: anyhow::Error) ->
 /// The media probe of `gpu`: the settings' encoder, then, when that one is the auto-selected
 /// default and its child died on a fault signal, the vendor's other encoder (#1784). `known`
 /// is the fallback the GPU already runs on, probed directly. `run` answers `None` when the
-/// encode gate refused the child, and so does this.
+/// encode gate refused the child, and so does this: the probe then runs again from the start.
 pub async fn probe_floor<F, Fut>(
     settings: &RuntimeSettings,
     inventory: &[GpuCapacity],
@@ -151,7 +151,18 @@ where
             };
             let candidate = crash.and_then(|s| EncoderFallback::candidate(settings, device?, s));
             match candidate {
-                Some(fallback) => fallback,
+                Some(fallback) => {
+                    tracing::warn!(
+                        token = "encoder-probe-crashed",
+                        gpu_index = gpu,
+                        crashed = encoder_str(fallback.crashed),
+                        signal = fallback.signal,
+                        fallback = encoder_str(fallback.encoder),
+                        "the default encoder crashed in its media probe; trying the vendor's \
+                         other encoder"
+                    );
+                    fallback
+                }
                 None => return Some(child_outcome(target, end)),
             }
         }
@@ -161,19 +172,20 @@ where
         Ok(spec) => child_outcome(target, run(spec).await?),
         Err(e) => unbindable(target, gpu, e),
     };
-    let outcome = on_fallback(outcome, fallback);
-    if known.is_none() && !matches!(outcome, ProbeOutcome::Indeterminate { .. }) {
-        tracing::warn!(
-            token = "encoder-probe-crashed",
-            gpu_index = gpu,
-            crashed = encoder_str(fallback.crashed),
-            signal = fallback.signal,
-            fallback = encoder_str(fallback.encoder),
-            fallback_passed = matches!(outcome, ProbeOutcome::PassOnFallback { .. }),
-            "the default encoder crashed in its media probe; tried the vendor's other encoder"
-        );
-    }
-    Some(outcome)
+    Some(match on_fallback(outcome, fallback) {
+        // The crash just seen is conclusive, whatever became of the second child.
+        ProbeOutcome::Indeterminate { reason } if known.is_none() => ProbeOutcome::Fail {
+            summary: format!(
+                "The default {} encoder crashed with {} on GPU {gpu}, and the probe of the {} \
+                 encoder did not conclude: {reason}",
+                encoder_str(fallback.crashed),
+                fallback.signal,
+                encoder_str(fallback.encoder)
+            ),
+            remediation: remediation_for(target),
+        },
+        outcome => outcome,
+    })
 }
 
 /// The child's private `XDG_RUNTIME_DIR`: owner-marked when this process holds a

@@ -111,6 +111,9 @@ pub enum Action {
     NotApplicable(ProbeKind),
     /// The target no longer exists: remove its check.
     Forget(ProbeTarget),
+    /// The device at this index left or was replaced; its `Forget`s follow. A `Forget` of
+    /// the media check alone also comes with a settings or driver change.
+    GpuGone(i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +486,7 @@ impl Scheduler {
             }
             self.media_passed.remove(index);
             self.passed_on.remove(index);
+            actions.push(Action::GpuGone(*index));
             for &kind in &per_gpu {
                 self.retire(ProbeTarget::gpu(kind, *index), actions);
             }
@@ -786,6 +790,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
+                Action::GpuGone(1),
                 Action::Forget(gpu(Media, 1)),
                 Action::Forget(gpu(ApplicationGpu, 1)),
             ]
@@ -799,6 +804,7 @@ mod tests {
         assert_eq!(
             first,
             vec![
+                Action::GpuGone(0),
                 Action::Forget(gpu(Media, 0)),
                 Action::Forget(gpu(ApplicationGpu, 0)),
                 Action::Start(gpu(Media, 0)),
@@ -812,6 +818,7 @@ mod tests {
         assert_eq!(
             s.step(Event::InputsObserved(inputs(&[]))),
             vec![
+                Action::GpuGone(0),
                 Action::Forget(gpu(Media, 0)),
                 Action::Forget(gpu(ApplicationGpu, 0)),
                 Action::NotApplicable(Media),
@@ -1160,7 +1167,11 @@ mod tests {
         );
         assert_eq!(
             s.step(Event::InputsObserved(inputs(&[]))),
-            vec![Action::Forget(gpu(Media, 0)), Action::NotApplicable(Media)]
+            vec![
+                Action::GpuGone(0),
+                Action::Forget(gpu(Media, 0)),
+                Action::NotApplicable(Media)
+            ]
         );
     }
 
@@ -1388,6 +1399,7 @@ mod tests {
         assert_eq!(
             actions,
             vec![
+                Action::GpuGone(1),
                 Action::Forget(gpu(Media, 1)),
                 Action::Forget(gpu(ApplicationGpu, 1)),
                 Action::Forget(codec(1, Av1)),
