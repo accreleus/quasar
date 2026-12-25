@@ -2440,8 +2440,9 @@ async fn stream(
     let mut nacks_capped = 0u64;
     let mut warned_oversized = false;
     // `webtransport-keyframe-sent`: every keyframe a request or a new configuration caused, a
-    // periodic (GOP) one at most every `KEYFRAME_LOG_EVERY`; on the keyed sender every keyframe,
-    // so their order under a cap can be read (#1811).
+    // periodic (GOP) one at most every `KEYFRAME_LOG_EVERY`; on the keyed sender every keyframe
+    // (`webtransport-keyframe-skipped` for one the stall guard kept back), so their order under a
+    // cap can be read (#1811).
     let (mut key_logged, mut config_key) = (None::<std::time::Instant>, true);
     let mut last_key = None::<std::time::Instant>;
     // Amendment 85: whether this connection is sent repairs, so the session's windows carry
@@ -2610,8 +2611,8 @@ async fn stream(
             out = client.rx.recv() => match out {
                 Some(Out::Unit(unit)) if unit.config_id != current.config_id => {}
                 Some(Out::Unit(mut unit)) => {
-                    // The encoder is between frames here, the one moment a kept step can land on
-                    // its due keyframe.
+                    // This unit just left the encoder: if its next frame is the GOP's keyframe
+                    // and has not entered it, a kept step is written now (#1798).
                     if let Some(control) = control.as_ref() {
                         control.key_due();
                     }
@@ -2627,15 +2628,26 @@ async fn stream(
                     if let Some(rate) = pyro.as_mut().filter(|_| unit.pyrowave) {
                         rate.offer(unit.data.len());
                     }
+                    let keyed = control.as_ref().is_some_and(|c| c.keyed);
                     match admit(&mut backlog, session, media, unit.keyframe || unit.pyrowave, governor.acks()) {
                         congestion::Admit::Send => {}
                         congestion::Admit::GiveUp => break stalled(),
-                        _ => continue,
+                        _ => {
+                            if keyed && unit.keyframe {
+                                tracing::info!(
+                                    token = "webtransport-keyframe-skipped",
+                                    bytes = unit.data.len(),
+                                    "WebTransport keyframe {} bytes not sent: the datagram queue \
+                                     has not drained",
+                                    unit.data.len()
+                                );
+                            }
+                            continue;
+                        }
                     }
                     let asked = unit.keyframe
                         && (std::mem::take(&mut config_key)
                             || media.last_forced().is_some_and(|at| at.elapsed() < KEYFRAME_ASKED));
-                    let keyed = control.as_ref().is_some_and(|c| c.keyed);
                     let periodic = keyed || key_logged.is_none_or(|at: std::time::Instant| at.elapsed() >= KEYFRAME_LOG_EVERY);
                     let since_key_ms = (unit.keyframe && !unit.pyrowave)
                         .then(|| last_key.replace(std::time::Instant::now()))
