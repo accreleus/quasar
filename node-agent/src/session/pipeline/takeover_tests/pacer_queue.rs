@@ -16,6 +16,8 @@
 //! 5. A burst of repairs leads queued media in arrival order but is still paced, and media
 //!    keeps its share while repairs wait (at most three or four repairs in a row), from a busy
 //!    pacer with no idle credit at 8000 kbps and at 3000 kbps, where a tick is two packets.
+//!    Those two arms raise the leak line to 30 ms to hold a backlog; `loss-burst-8000-default`
+//!    runs the first under the shipped 10 ms, where a burst may leak past the rate (#1826).
 //! 6. Repair j of a burst leaves within two ticks plus 2j packet times (half the rate while
 //!    media waits), down to 1000 and 500 kbps, where a tick's budget is under one packet.
 //! 7. Zero-tick carry (#1752): using `rtpgccbwe`'s own per-tick `TRACE` log, carry-over credit
@@ -297,7 +299,8 @@ impl Run<'_> {
             .copied()
             .filter(|f| repairs(*f).nth(1).is_some())
             .collect();
-        // rtpgccbwe paces at 1.25x and leaks whatever its queue holds past 30 ms.
+        // rtpgccbwe paces at 1.25x and leaks whatever its queue holds past `leak_ms`.
+        let leak_ms = crate::session::settings::parse_webrtc_pacer(arm.pacer).max_queue_ms;
         let pacing_kbps = arm.est_kbps as f64 * 1.25;
         let packet_ms = self.sizes[frames..]
             .first()
@@ -512,9 +515,9 @@ impl Run<'_> {
         }
         if let (Some(limits), false) = (&arm.burst, bursts.is_empty()) {
             // The arm's premise: a leak would send past the budget and hide the split.
-            if queue_ms >= 30.0 {
+            if queue_ms >= f64::from(leak_ms) {
                 return Err(format!(
-                    "{moved}: the queue reached {queue_ms:.1} ms, past the 30 ms leak"
+                    "{moved}: the queue reached {queue_ms:.1} ms, past the {leak_ms} ms leak"
                 ));
             }
             if let Some((f, why)) = bursts.iter().find_map(|f| idle_at(*f).map(|why| (f, why))) {
@@ -978,6 +981,14 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         )
     });
     arms.push(loss_burst_8000());
+    // The same frames and repairs under the shipped leak line, about 10 packets here: a leak
+    // breaks the burst limits by design, and nothing else.
+    arms.push(Arm {
+        name: "loss-burst-8000-default".into(),
+        pacer: None,
+        burst: None,
+        ..loss_burst_8000()
+    });
     // The same at 3000 kbps, where a tick's budget is two packets: a per-tick allowance
     // with whole-packet overshoot gives each tick to repairs while media waits. Three frames
     // over the pacing rate build a backlog; a one-packet frame and five repairs then keep the
@@ -1013,7 +1024,7 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
     });
     // Below a packet per tick (1000 and 500 kbps: a tick is 0.68 and 0.34 of a 1152 B
     // packet), one-packet frames at ~75% of the pacing rate and four repairs every half
-    // second; at 500 kbps the 30 ms leak is two packets, so each burst leaks.
+    // second; the 10 ms leak is about one packet and under one, so each burst leaks.
     for (kbps, fps) in [(1000, 100), (500, 50)] {
         arms.push(Arm {
             fps,
