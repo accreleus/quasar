@@ -364,9 +364,18 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	return preview, nil
 }
 
+// knownAcceptedAttemptsSQL is the one definition of the accepted records the
+// control plane knows on host $1: started attempts, and restored history an
+// administrator accepted, which has no attempt row (#1865). The agent hashes and
+// must report every one, so the accepted_attempts digest and the journal
+// omission check both read this and nothing else.
+const knownAcceptedAttemptsSQL = `(SELECT id::text AS id,group_key,scope,phase FROM host_config_attempts
+		WHERE host_id=$1::uuid AND started_at IS NOT NULL
+		UNION ALL SELECT attempt_id::text,group_key,'restart',phase FROM host_journal_restored_history
+		WHERE host_id=$1::uuid AND accepted_at IS NOT NULL) known`
+
 func acceptedAttemptSetDigest(ctx context.Context, db idleQueryDB, hostID, group string) (string, error) {
-	rows, err := db.Query(ctx, `SELECT id::text,phase FROM host_config_attempts
-		WHERE host_id=$1::uuid AND group_key=$2 AND started_at IS NOT NULL ORDER BY id::text`, hostID, group)
+	rows, err := db.Query(ctx, `SELECT id,phase FROM `+knownAcceptedAttemptsSQL+` WHERE group_key=$2 ORDER BY id`, hostID, group)
 	if err != nil {
 		return "", err
 	}
