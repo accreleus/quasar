@@ -224,6 +224,57 @@ func TestReconnectableTransportChangeIsANewRevision(t *testing.T) {
 		}
 		last = got
 	}
+
+	// No write moves this one: the certificate runs out between two reads.
+	must(t, exec(t, f.pool, `UPDATE hosts SET wt_public_url = NULL, wt_addresses = '["192.0.2.10"]',
+		wt_certificates = jsonb_build_array(jsonb_build_object('sha256', $2::text,
+			'not_before', now() - interval '1 day', 'not_after', now() + interval '2 seconds'))
+		WHERE id = $1::uuid`, f.hostID, wtCertA))
+	if last = served(t, h, sid); !last.Reconnectable.Transport {
+		t.Fatalf("certificate not yet expired: %+v", last.Reconnectable)
+	}
+	time.Sleep(2100 * time.Millisecond)
+	if got := served(t, h, sid); got.Reconnectable.Transport || got.Revision <= last.Revision {
+		t.Errorf("expired certificate: transport %v rev %d -> %d, want false and a new revision",
+			got.Reconnectable.Transport, last.Revision, got.Revision)
+	}
+}
+
+// With the database failing, a read never serves the moved value under the revision that served
+// the old one (#1857).
+func TestReconnectableTransportWhenTheRevisionCannotMove(t *testing.T) {
+	f := newWTFixture(t, "webtransport")
+	h := NewHandler(f.coord, f.store)
+	ctx := context.Background()
+	f.coord.setHostUp(ctx, f.hostID, true)
+	sid := f.insertSession(t, StateRunning, "webtransport")
+	old := served(t, h, sid)
+	row, err := f.store.Get(ctx, sid)
+	must(t, err)
+	must(t, exec(t, f.pool, `UPDATE hosts SET status = 'draining' WHERE id = $1::uuid`, f.hostID))
+
+	// The answer to a committed mutation: its follow-up read fails, and so does the bump.
+	dead, kill := context.WithCancel(ctx)
+	kill()
+	if got := h.rereadSessionResp(dead, row); got.Revision != old.Revision || !got.Reconnectable.Transport {
+		t.Errorf("mutation fallback: transport %v rev %d, want the old true at rev %d",
+			got.Reconnectable.Transport, got.Revision, old.Revision)
+	}
+
+	// Readers of one change write once.
+	for i, want := range []bool{true, false} {
+		if wrote, err := f.store.bumpRevisionFrom(ctx, sid, old.Revision); err != nil || wrote != want {
+			t.Errorf("bump %d from rev %d: wrote %v (%v), want %v", i+1, old.Revision, wrote, err, want)
+		}
+	}
+
+	// A row older than one already served has no value of its own to fall back to.
+	if got := served(t, h, sid); got.Revision <= old.Revision || got.Reconnectable.Transport {
+		t.Fatalf("recovered read: transport %v rev %d", got.Reconnectable.Transport, got.Revision)
+	}
+	if _, _, err := f.coord.fenceTransportUsable(dead, row); err == nil {
+		t.Error("an older row whose re-read failed was served")
+	}
 }
 
 // Concurrent reads across a moving endpoint: one revision never serves both values.

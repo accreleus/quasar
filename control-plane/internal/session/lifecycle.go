@@ -436,7 +436,12 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 				unlockHost()
 				continue
 			}
-			sess, bumped := c.settleServed(ctx, sess)
+			sess, bumped, err := c.settleServed(ctx, sess)
+			if err != nil {
+				unlockSess()
+				unlockHost()
+				return Session{}, sessionResp{}, err
+			}
 			resp := build(sess)
 			unlockSess()
 			unlockHost()
@@ -453,7 +458,11 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 			return Session{}, sessionResp{}, err
 		}
 		if sess.State.IsTerminal() || sess.HostID == nil {
-			sess, bumped := c.settleServed(ctx, sess)
+			sess, bumped, err := c.settleServed(ctx, sess)
+			if err != nil {
+				unlockSess()
+				return Session{}, sessionResp{}, err
+			}
 			resp := build(sess)
 			unlockSess()
 			if bumped {
@@ -472,7 +481,11 @@ func (c *Coordinator) readSessionLifecycle(ctx context.Context, id string, build
 		unlockSess()
 		return Session{}, sessionResp{}, err
 	}
-	sess, bumped := c.settleServed(ctx, sess)
+	sess, bumped, err := c.settleServed(ctx, sess)
+	if err != nil {
+		unlockSess()
+		return Session{}, sessionResp{}, err
+	}
 	resp := build(sess)
 	unlockSess()
 	if bumped {
@@ -661,15 +674,15 @@ type servedTransport struct {
 
 // settleServed makes the changes that only a read notices, before the envelope is derived, and
 // reports whether it bumped the revision. Call it under the locks of readSessionLifecycle.
-func (c *Coordinator) settleServed(ctx context.Context, s Session) (Session, bool) {
+func (c *Coordinator) settleServed(ctx context.Context, s Session) (Session, bool, error) {
 	s, latched := c.latchRevealDeadline(ctx, s)
-	s, moved := c.fenceTransportUsable(ctx, s)
-	return s, latched || moved
+	s, moved, err := c.fenceTransportUsable(ctx, s)
+	return s, latched || moved, err
 }
 
 // fenceTransportUsable gives a changed transportUsable a new revision: one revision never
 // serves both values, whichever of several concurrent reads gets here first.
-func (c *Coordinator) fenceTransportUsable(ctx context.Context, s Session) (Session, bool) {
+func (c *Coordinator) fenceTransportUsable(ctx context.Context, s Session) (Session, bool, error) {
 	key := strings.ToLower(s.ID)
 	bumped := false
 	for !s.State.IsTerminal() && s.Transport == transportWebTransport {
@@ -683,24 +696,23 @@ func (c *Coordinator) fenceTransportUsable(ctx context.Context, s Session) (Sess
 		}
 		c.life.stateMu.Unlock()
 		// The row is older than one already served, or the value moved under one revision.
-		var err error
 		if last.revision == now.revision {
-			err = c.store.bumpRevision(ctx, s.ID)
-			bumped = bumped || err == nil
+			wrote, err := c.store.bumpRevisionFrom(ctx, s.ID, s.Revision)
+			if err != nil {
+				// Serve the old value rather than the new one under the revision that served the old.
+				c.log.Warn("bump revision for a moved webtransport endpoint failed", "session_id", s.ID, "err", err)
+				s.transportUsable = last.usable
+				break
+			}
+			bumped = bumped || wrote
 		}
-		var fresh Session
-		if err == nil {
-			fresh, err = c.store.getServed(ctx, s.ID)
-		}
+		fresh, err := c.store.getServed(ctx, s.ID)
 		if err != nil {
-			// Serve the old value rather than the new one under the revision that served the old.
-			c.log.Warn("revision for a moved webtransport endpoint failed", "session_id", s.ID, "err", err)
-			s.transportUsable = last.usable
-			break
+			return Session{}, false, err
 		}
 		s = fresh
 	}
-	return s, bumped
+	return s, bumped, nil
 }
 
 // latchRevealDeadline opens a running generation's reveal once its deadline has
@@ -796,6 +808,13 @@ func (s *Store) bumpRevision(ctx context.Context, id string) error {
 	}
 	_, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE id = $1::uuid`, id)
 	return err
+}
+
+// bumpRevisionFrom bumps only a row still at revision from, so concurrent readers of one change
+// write once; it reports whether this call wrote.
+func (s *Store) bumpRevisionFrom(ctx context.Context, id string, from int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE id = $1::uuid AND revision = $2`, id, from)
+	return tag.RowsAffected() > 0, err
 }
 
 func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) ([]string, error) {

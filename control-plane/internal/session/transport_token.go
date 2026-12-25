@@ -24,8 +24,9 @@ var (
 // transportTokenAckTimeout is the contract's 5 s.
 const transportTokenAckTimeout = 5 * time.Second
 
-// reconnectEndpoint is where a client of sess could reconnect over WebTransport now, or nil. It
-// is the one decision behind the mint's 409 transport_unavailable and `reconnectable.transport`.
+// reconnectEndpoint is where a client of sess could reconnect over WebTransport now, or nil:
+// the one transport and endpoint check, shared by the mint and `reconnectable.transport`. The
+// agent can still refuse the mint's token, which answers 409 transport_unavailable too.
 func reconnectEndpoint(sess Session, host wtendpoint.Host, now time.Time) *wtendpoint.Endpoint {
 	if sess.Transport != transportWebTransport {
 		return nil
