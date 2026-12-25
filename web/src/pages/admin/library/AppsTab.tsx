@@ -58,7 +58,7 @@ export function AppsTab() {
   const appsRes = useResource({
     label: "apps",
     initialData: [] as AdminApp[],
-    fetch: (ctx) => adminApi.listAllAdminApps(ctx.token),
+    fetch: (ctx) => adminApi.listAllAdminApps(ctx.token, ctx.signal),
   });
   const apps = appsRes.data ?? [];
 

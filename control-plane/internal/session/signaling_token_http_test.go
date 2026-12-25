@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -45,5 +46,47 @@ func TestSignalingTokenOwnerOnly(t *testing.T) {
 	}
 	if got := mint(adminSID, adminTok); got != http.StatusCreated {
 		t.Fatalf("admin minting for own session: got %d want 201", got)
+	}
+}
+
+// A session that is stopping or already over answers 409 session_not_reconnectable even while
+// its host agent is away, where a live one gets the retryable 503. `pending` passes the state
+// check and is refused by the mint itself, the branch a stop landing in between also takes.
+func TestSignalingTokenRefusedWhenNotReconnectable(t *testing.T) {
+	for _, tc := range []struct {
+		state     string
+		agentHere bool
+		status    int
+		code      string
+	}{
+		{"stopping", true, http.StatusConflict, "session_not_reconnectable"},
+		{"stopping", false, http.StatusConflict, "session_not_reconnectable"},
+		{"stopped", false, http.StatusConflict, "session_not_reconnectable"},
+		{"failed", false, http.StatusConflict, "session_not_reconnectable"},
+		{"pending", true, http.StatusConflict, "session_not_reconnectable"},
+		{"running", false, http.StatusServiceUnavailable, "agent_not_connected"},
+	} {
+		name := tc.state + "/agent away"
+		if tc.agentHere {
+			name = tc.state + "/agent connected"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newWTFixture(t, "webrtc")
+			f.coord.agents = fakeAgents(tc.agentHere)
+			sid := sessionForUser(t, f.store, currentSeed(t, f.pool), f.userID)
+			must(t, exec(t, f.pool, `UPDATE sessions SET state = $2 WHERE id = $1::uuid`, sid, tc.state))
+			before := len(tokenRows(t, f.pool, sid)["signaling"])
+
+			resp := doJSON(t, http.MethodPost, f.srv.URL+"/v1/sessions/"+sid+"/signaling-token", f.userTok, nil)
+			defer resp.Body.Close()
+			var body map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&body)
+			if resp.StatusCode != tc.status || errCodeOf(body) != tc.code {
+				t.Errorf("%d %v, want %d %s", resp.StatusCode, body, tc.status, tc.code)
+			}
+			if after := len(tokenRows(t, f.pool, sid)["signaling"]); after != before {
+				t.Errorf("a refused mint left a token: %d rows, want %d", after, before)
+			}
+		})
 	}
 }

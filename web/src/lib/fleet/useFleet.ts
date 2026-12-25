@@ -23,9 +23,9 @@ export function useFleet(): UseResourceResult<Host[]> {
       label: "fleet",
       pollMs: FLEET_POLL_MS,
       initialData: [],
-      fetch: async ({ token }) => {
+      fetch: async ({ token, signal }) => {
         try {
-          return (await adminApi.listHosts(token)).items;
+          return (await adminApi.listHosts(token, undefined, signal)).items;
         } catch (err) {
           rethrowPartialData<HostsResponse, Host[]>(err, (r) => r.items);
         }

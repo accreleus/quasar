@@ -27,6 +27,13 @@ const (
 // fails the session, releasing its reservation, and tells the agent to tear down.
 const defaultStartToRunningTimeout = 90 * time.Second
 
+// assignTimeout is every wait between the start of the assign dispatch and the
+// session leaving `assigned`, served as budgets.assign_timeout_s. A new wait on
+// that path must be added here.
+func (c *Coordinator) assignTimeout() time.Duration {
+	return assignAckTimeout + startAckTimeout + c.startToRunningTimeout
+}
+
 // swapAckTimeout bounds the agent's ack of a session_swap_app command.
 const swapAckTimeout = 10 * time.Second
 

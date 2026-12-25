@@ -91,7 +91,7 @@ export function AppHomeNext() {
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, loading, error, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
+  const { apps, loading, error, stale, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
   // Once the library is up, fetch the pages a tile opens while the browser is idle,
   // so the first open renders at once (lazyPages.ts). No idle callback (Safari):
   // hover and focus on a tile still preload.
@@ -464,6 +464,7 @@ export function AppHomeNext() {
           <LibraryStates
             loading={loading}
             error={error}
+            stale={stale}
             total={apps.length}
             matched={filteredApps.length}
             search={search}
