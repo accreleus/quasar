@@ -194,7 +194,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 		t.Fatal("terminal session row was not cascade-deleted")
 	}
 
-	// Home row must be tombstoned (gc_after set) — app_id nulled by FK SET NULL.
+	// Home row must be tombstoned (gc_after set) and its app_id cleared.
 	var gcAfterIsSet bool
 	_ = pool.QueryRow(ctx, `SELECT gc_after IS NOT NULL FROM user_homes WHERE id::text = $1`, homeID).Scan(&gcAfterIsSet)
 	if !gcAfterIsSet {
@@ -396,5 +396,37 @@ func TestDeleteApp_RefusedWhileASessionSharesItsHome(t *testing.T) {
 	_, err := s.deleteApp(context.Background(), ids.appID, false)
 	if !errors.Is(err, ErrAppHasActiveSessions) {
 		t.Fatalf("delete of an app whose home a live session shares = %v, want ErrAppHasActiveSessions", err)
+	}
+}
+
+// An app delete never takes a host row: deleteHost holds it while it takes the homes.
+func TestDeleteAppDoesNotWaitOnAHostDelete(t *testing.T) {
+	pool := testPool(t)
+	s := &store{pool: pool}
+	ids := seedBasic(t, pool)
+	insertHome(t, pool, ids)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// deleteHost's statements on the host and its homes, in its order.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(context.Background()) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, ids.hostID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.deleteApp(ctx, ids.appID, false); err != nil {
+		t.Fatalf("delete an app while a host delete holds the host of its home: %v", err)
+	}
+	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = now() WHERE host_id::text = $1 AND gc_after IS NULL`, ids.hostID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, ids.hostID); err != nil {
+		t.Fatal(err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

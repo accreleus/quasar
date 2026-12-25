@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -969,5 +970,85 @@ func TestReconcileErrorDispatchesAdoptedImagesDirectly(t *testing.T) {
 	c := fleet.waitEnsure(t)
 	if c.HostID != h || c.ImageID != imgID || c.RegistryRef != imgRef || c.Version != imgVer {
 		t.Fatalf("fallback dispatch: %+v", c)
+	}
+}
+
+type lockedLog struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// Lock order against a host delete (host row, then the cascade to its host_images rows): an
+// image report takes the host row before its host_images row, so it waits on the delete
+// holding nothing. Both report paths log a lost deadlock and carry on, so the log is the witness.
+func TestImageReportWaitsOnAHostDelete(t *testing.T) {
+	for name, report := range map[string]func(context.Context, *Ensurer, string){
+		"image_state": func(ctx context.Context, e *Ensurer, h string) {
+			e.AgentImageState(ctx, h, agentws.ImageStateMsg{ImageID: imgID, Version: imgVer, State: "ready"})
+		},
+		"register": func(ctx context.Context, e *Ensurer, h string) {
+			if err := e.reconcile(ctx, h, []agentws.RegisterImage{{ImageID: imgID, Version: imgVer, State: "ready"}}); err != nil {
+				t.Errorf("register reconcile beside its host's delete: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := ensureDB(t)
+			seedCatalog(t, pool)
+			install(t, pool, false)
+			h := seedHost(t, pool, "host-a")
+			var logs lockedLog
+			e := NewEnsurer(pool, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+			defer e.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			// The cycle needs a stored row (the report's upsert locks it) and no success
+			// history yet (its insert is what references the host).
+			e.AgentImageState(ctx, h, agentws.ImageStateMsg{ImageID: imgID, Version: imgVer, State: "pulling"})
+
+			// crud's deleteHost, its two statements on the host in its order; crud's
+			// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+			del, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer del.Rollback(ctx) //nolint:errcheck
+			if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, h); err != nil {
+				t.Fatal(err)
+			}
+			reported := make(chan struct{})
+			go func() {
+				report(ctx, e, h)
+				close(reported)
+			}()
+			for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+					t.Fatalf("waiting for the report to wait on the delete's host row lock: %v", err)
+				}
+			}
+			if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, h); err != nil {
+				t.Fatalf("delete a host while its image report is stored: %v", err)
+			}
+			if err := del.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			<-reported
+			if out := logs.String(); strings.Contains(out, "40P01") {
+				t.Fatalf("the image report deadlocked with the host delete:\n%s", out)
+			}
+		})
 	}
 }

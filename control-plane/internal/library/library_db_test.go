@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -2263,5 +2264,43 @@ func TestFailedScanLogsTheClassAndStoresTheFullText(t *testing.T) {
 		if strings.Contains(out, leak) {
 			t.Errorf("log carries %q: %q", leak, out)
 		}
+	}
+}
+
+// Lock order against a host delete (host row, then the cascade to its scan rows): reconcile
+// takes the host row before the scan row, so it waits on the delete holding nothing, then
+// finds its scan gone with the host.
+func TestReconcileWaitsOnAHostDelete(t *testing.T) {
+	pool := testDB(t)
+	f := newFixture(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	scan := f.claimedScan(t, f.user)
+
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	must(t, err)
+	defer del.Rollback(ctx) //nolint:errcheck
+	_, err = del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, f.host)
+	must(t, err)
+	reconciled := make(chan error, 1)
+	go func() {
+		// A first sighting: the observation insert is what references the host.
+		_, err := f.store.Reconcile(ctx, scan, f.host, []ReportEntry{{ExternalID: "620", Name: "Portal 2"}}, nil, 0)
+		reconciled <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the reconcile to wait on the delete's host row lock: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, f.host); err != nil {
+		t.Fatalf("delete a host while its scan report reconciles: %v", err)
+	}
+	must(t, del.Commit(ctx))
+	if err := <-reconciled; !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reconcile beside its host's delete = %v, want ErrNotFound (the scan went with the host)", err)
 	}
 }

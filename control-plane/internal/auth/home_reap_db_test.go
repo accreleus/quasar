@@ -210,7 +210,7 @@ func TestDeleteUserNudgesEveryHostHoldingAHome(t *testing.T) {
 		t.Error("home was not tombstoned")
 	}
 	if userID != nil {
-		t.Errorf("home user_id = %v, want NULL (orphaned by the FK)", *userID)
+		t.Errorf("home user_id = %v, want NULL (orphaned)", *userID)
 	}
 }
 
@@ -273,5 +273,41 @@ func TestReapEphemeralNudgesOncePerBatch(t *testing.T) {
 	}
 	if len(fake.hosts) != 1 || len(fake.hosts[0]) != 2 {
 		t.Fatalf("reaper calls = %v, want one call carrying both hosts", fake.hosts)
+	}
+}
+
+// A user delete never takes a host row: crud deleteHost holds it while it takes the homes.
+func TestDeleteUserDoesNotWaitOnAHostDelete(t *testing.T) {
+	pool := testDB(t)
+	svc := testService(t, pool)
+	u, err := svc.Register(context.Background(), "delete-race@test.invalid", "delete-race", "quasar delete race passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := seedHostRow(t, pool, t.Name()+"-host")
+	seedHomeRow(t, pool, u.ID, seedAppRow(t, pool, t.Name()+"-app"), h)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// deleteHost's statements on the host and its homes, in its order.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(context.Background()) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, h); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteUser(ctx, "", u.ID); err != nil {
+		t.Fatalf("delete a user while a host delete holds the host of its home: %v", err)
+	}
+	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = now() WHERE host_id::text = $1 AND gc_after IS NULL`, h); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, h); err != nil {
+		t.Fatal(err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
