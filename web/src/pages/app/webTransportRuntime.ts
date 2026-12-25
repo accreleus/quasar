@@ -53,7 +53,7 @@ export const REORDER_WINDOW_S = 10;
 /** Fills at least REORDER_SEVERE_MS late before a second with under REORDER_PERCENTILE_MIN_SAMPLES
  *  fills can be severe: a sparse loss burst can hold back two or three on a path that does not
  *  reorder (#1836). The simulator's `reorder_verdict` (congestion/tests.rs) is a copy of this rule. */
-const REORDER_SPARSE_SEVERE_FILLS = 4;
+const REORDER_SPARSE_SEVERE_FILLS = 3;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
