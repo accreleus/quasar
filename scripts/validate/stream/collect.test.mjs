@@ -13,6 +13,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { OLD_SHAPED_RUNNER, validateBundle } from "./bundle.mjs";
+import { agentLogRows } from "./agentlog.mjs";
 import { EXIT, collect, main, redact } from "./collect.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -1597,4 +1598,85 @@ test("#1286 a marked scenario from a runner before in-phase posting is refused b
   const plain = clientBundle();
   edit(plain, "manifest.json", ({ shaped_rows, ...m }) => m);
   assert.equal((await run(plain)).complete, true);
+});
+
+// ── #1619: the agent's log lines, through the operator's log:agent hook ─────
+// The lines are the agent's text format (node-agent/src/logging.rs: the session span, then target, message
+// and fields) with each token's own fields (webtransport/mod.rs, congestion.rs, pyrowave_branch.rs).
+const LOG_AT = (s) => new Date(T_START + s * 1000).toISOString().replace("Z", "000Z");
+const logLine = (s, sid, rest) => `${LOG_AT(s)}  INFO ${sid ? `session{id=${sid} host="lab-gpu-host"}: ` : ""}quasar_node_agent::webtransport: ${rest}`;
+const QUIC_LINE = 'WebTransport client left; what quinn did with its datagrams token="webtransport-client-quic-stats" datagrams_sent=1190 held_video_dropped=2 governed=true governed_kbps=8000 lost_packets=3 congestion_events=1 cwnd_bytes=12000 rtt_ms=4';
+const AGENT_LOG = [
+  logLine(9, SID, QUIC_LINE),
+  logLine(2, SID, 'WebTransport estimate 8000 → 6000 kbps token="webtransport-cc-bound" bound=Delay cut="delay+loss" usage=Overusing gap_ms=1.5 app_limited=false peer=10.20.30.40:4433 note="Bearer abc123def456"'),
+  logLine(3, SID, 'WebTransport datagram queue has not drained; video skipped until it does token="webtransport-video-stalled" queued=12 stalled_ms=250'),
+  logLine(4, SID, 'PyroWave estimate under the floor for 1 s; stepping down to the standard codec token="pyrowave-congestion-step-down" estimate_kbps=90000 floor_kbps=100000'),
+  // QUASAR_LOG_FORMAT=json: event fields flattened, open spans under `spans`.
+  JSON.stringify({ timestamp: LOG_AT(5), level: "INFO", message: "PyroWave frames, admission to encoded", token: "pyrowave-encode-stats", frames: 600, fps: "60.0", p50_ms: "1.20", target: "quasar_node_agent", spans: [{ id: SID, host: "lab-gpu-host", name: "session" }] }),
+  logLine(6, SID2, QUIC_LINE), // another session on the same host
+  logLine(7, null, QUIC_LINE), // an agent from before #1619
+  logLine(8, SID, `WebTransport client connected from 10.20.30.40:5000 token="webtransport-client-connected" session_id=${SID}`),
+].join("\n");
+
+function logHooks(script = 'cat log.txt\nenv > env.txt') {
+  const dir = fs.mkdtempSync(path.join(TMP, "hooks-"));
+  fs.writeFileSync(path.join(dir, "log.txt"), `${AGENT_LOG}\n`);
+  fs.writeFileSync(path.join(dir, "log-agent"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return dir;
+}
+const HOOK_ENV = { PATH: process.env.PATH, QUASAR_ADMIN_TOKEN: TOKEN, QUASAR_E2E_PASSWORD: "pw-1619", QUASAR_E2E_HOST: "nvidia" };
+const gather = (dir, hooksDir, over = {}) => collect(dir, { baseUrl: BASE, token: TOKEN, fetch: fake(), now: () => T_END + 3_600_000, hooksDir, env: HOOK_ENV, ...over });
+
+test("#1619 the log:agent hook puts this session's agent lines in the bundle, as readings only", async () => {
+  const dir = clientBundle();
+  const hooks = logHooks();
+  const r = await gather(dir, hooks);
+  assert.equal(r.complete, true);
+  assert.deepEqual(r.problems, []);
+  const got = rows(dir, `${SC}/agent-log.jsonl`);
+  assert.deepEqual(got.map((x) => x.event), ["webtransport-cc-bound", "webtransport-video-stalled", "pyrowave-congestion-step-down", "pyrowave-encode-stats", "webtransport-client-quic-stats"]);
+  assert.deepEqual({ ...got[0] }, { ts_unix_ms: T_START + 2000, event: "webtransport-cc-bound", bound: "Delay", cut: "delay+loss", usage: "Overusing", gap_ms: 1.5, app_limited: false, from_kbps: 8000, to_kbps: 6000 });
+  assert.deepEqual({ ...got[3] }, { ts_unix_ms: T_START + 5000, event: "pyrowave-encode-stats", frames: 600, fps: 60, p50_ms: 1.2 });
+  assert.equal(got[4].lost_packets, 3);
+  assert.equal(got[4].governed, true);
+  assert.deepEqual(readJson(dir, `${SC}/host-half.json`).agent_log, { collected: true, lines: 5, quic_stats_lines: 1, unattributed_lines: 1 });
+  for (const f of [`${SC}/agent-log.jsonl`, `${SC}/host-half.json`]) assert.doesNotMatch(read(dir, f), /lab-gpu-host|Bearer|client left|peer|note/, f);
+  for (const f of walk(dir)) assert.ok(!read(dir, f).includes("10.20.30.40") && !read(dir, f).includes("abc123def456"), f);
+  const env = fs.readFileSync(path.join(hooks, "env.txt"), "utf8");
+  for (const want of [`QUASAR_E2E_SESSION=${SID}`, `QUASAR_E2E_HOST_ID=${HOST_ID}`, "QUASAR_E2E_HOST=nvidia", `QUASAR_E2E_SCENARIO=${SC}`, "QUASAR_E2E_PHASE=read", `QUASAR_E2E_FROM=${iso(T_START - 35_000)}`, `QUASAR_E2E_TO=${iso(T_END + 35_000)}`]) assert.ok(env.includes(want), want);
+  assert.ok(!env.includes(TOKEN) && !env.includes("pw-1619"), "the hook gets no sign-in");
+});
+
+test("#1619 a log:agent hook that fails leaves the scenario uncollected without its stderr, and --resume reads it again", async () => {
+  const dir = clientBundle();
+  const r = await gather(dir, logHooks("echo 'ssh: connect to host lab-gpu-host refused-1619' >&2\nexit 7"));
+  assert.equal(r.complete, false);
+  const half = readJson(dir, `${SC}/host-half.json`);
+  assert.equal(half.collected, false);
+  assert.match(half.reason, /the log:agent hook failed \(exit 7\)$/);
+  for (const f of walk(dir)) assert.ok(!read(dir, f).includes("refused-1619"), f);
+  assert.equal((await gather(dir, logHooks(), { resume: true })).complete, true);
+  assert.equal(rows(dir, `${SC}/agent-log.jsonl`).length, 5);
+});
+
+test("#1619 without the hook a WebTransport scenario says the agent's stats are missing", async () => {
+  const dir = clientBundle();
+  const r = await gather(dir, null);
+  assert.equal(r.complete, true);
+  const fact = readJson(dir, `${SC}/host-half.json`).agent_log;
+  assert.equal(fact.collected, false);
+  assert.match(fact.reason, /log-agent/);
+  assert.equal(r.notes.length, 1);
+  assert.ok(!fs.existsSync(path.join(dir, SC, "agent-log.jsonl")));
+});
+
+test("#1619 a hostile log line adds no field and no word of its own", () => {
+  const text = [
+    logLine(1, SID, 'x token="webtransport-cc-bound" bound=labhost cut="delay+labhost" usage=Gpuhost recv_kbps=5 labhost=1 n10_20_30_40=1 password=12345678 peer=10.20.30.40 queued=3 rtt_ms=1e999'),
+    JSON.stringify({ timestamp: LOG_AT(2), message: "x", token: "webtransport-video-stalled", bound: "labhost", labhost: 2, stalled_ms: 250, queued: "labhost", span: { id: SID } }),
+  ].join("\n");
+  assert.deepEqual(agentLogRows(text, SID).rows, [
+    { ts_unix_ms: T_START + 1000, event: "webtransport-cc-bound", recv_kbps: 5 },
+    { ts_unix_ms: T_START + 2000, event: "webtransport-video-stalled", stalled_ms: 250 },
+  ]);
 });

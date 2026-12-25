@@ -1862,6 +1862,8 @@ async fn governed_at_leave(mut send: SendStream, captured: &Captured) -> (bool, 
             .lines()
             .find(|l| l.contains("webtransport-client-quic-stats"))
         {
+            // #1619: the line names its session, or a collected bundle cannot keep it.
+            assert!(line.contains(&format!("session{{id={SESSION} ")), "{line}");
             let field = |name: &str| {
                 let value = line.split(name).nth(1).expect("logged");
                 value.split(' ').next().unwrap().to_string()
@@ -7725,7 +7727,7 @@ fn a_pyrowave_grant_announces_the_feeds_size_not_the_restreamed_one() {
         floor_kbps: 100_000,
         max_rtt_ms: 10,
     };
-    let _encoder = pyrowave_branch(&cfg, grant, Some(feed), &media);
+    let _encoder = pyrowave_branch(&cfg, grant, Some(feed), &media, SESSION);
     assert_eq!(media.pyrowave_size(), Some((640, 360, 30)));
     let _ = pipeline.set_state(gst::State::Null);
 }
@@ -7854,6 +7856,80 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
         "same play token must reach the fresh build: {reply}"
     );
     let _ = raw_pipe.set_state(gst::State::Null);
+}
+
+/// #1619: an adoption attaches on a runner thread whose span still names the session it started
+/// with; the encode stats line names the session the sender was attached as, and only it.
+#[tokio::test]
+async fn an_adopted_senders_encode_stats_name_the_adopting_session() {
+    use crate::session::settings::RuntimeSettings;
+    gst::init().unwrap();
+    // The element only: no frame is pushed, so no device is opened.
+    let _ = gstpyrowave::plugin_register_static();
+    let registry = Arc::new(Registry::default());
+    registry.assign(SESSION, &token_hash(TOKEN), SystemTime::now() + TOKEN_TTL);
+    assert!(registry.begin_adoption(SESSION));
+
+    let raw_pipe = gst::parse::launch("videotestsrc ! queue name=q ! fakesink")
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let raw = gst::Caps::builder("video/x-raw")
+        .field("width", 640i32)
+        .field("height", 360i32)
+        .field("framerate", gst::Fraction::new(60, 1))
+        .build();
+    let pad = raw_pipe.by_name("q").unwrap().static_pad("src").unwrap();
+    let feed = crate::session::pipeline::pyrowave_branch::feed_at(pad, &raw).unwrap();
+    let cfg = crate::session::SessionConfig::for_assignment_with(
+        &RuntimeSettings::baseline_with(&|_| None),
+        crate::session::StreamParams::default(),
+        None,
+    );
+    let grant = PyroWaveGrant {
+        wanted: true,
+        target_kbps: 200_000,
+        floor_kbps: 100_000,
+        max_rtt_ms: 10,
+    };
+    let enc_pipe = synthetic(Stream::Av1);
+    let video = enc_pipe
+        .by_name("parse")
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    let enc = enc_pipe.by_name("enc").unwrap();
+
+    let lines = crate::test_log::logged(|| {
+        let _runner = crate::logging::session_span("the-first-session").entered();
+        let tap = Tap::attach_adopted(
+            &registry,
+            &video,
+            &enc,
+            SESSION,
+            no_input(),
+            audio::Plan::default(),
+            Some((&cfg, grant, Some(feed))),
+            None,
+            Arc::default(),
+        )
+        .expect("the PyroWave branch builds")
+        .expect("staged");
+        let encoder = tap.pyrowave.lock().unwrap();
+        encoder
+            .as_ref()
+            .expect("a PyroWave branch")
+            .log_encode_stats_now();
+    });
+
+    let line = lines
+        .iter()
+        .find(|l| l.contains("pyrowave-encode-stats"))
+        .expect("logged");
+    assert!(
+        line.contains(&format!("session{{id={SESSION} ")) && !line.contains("the-first-session"),
+        "{line}"
+    );
 }
 
 fn attached_as(token: &str) -> ClientReport {

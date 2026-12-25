@@ -108,6 +108,9 @@ const STATS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 struct EncodeStats {
     since: std::time::Instant,
     times: Vec<u64>,
+    /// `add` runs on a GStreamer thread. `start_encoder` names it, never from `Span::current()`:
+    /// the runner thread's span keeps its first session's id after an adoption.
+    span: tracing::Span,
 }
 
 impl EncodeStats {
@@ -121,6 +124,7 @@ impl EncodeStats {
         self.times.sort_unstable();
         let at = |q: f64| self.times[((self.times.len() - 1) as f64 * q) as usize] as f64 / 1e6;
         tracing::info!(
+            parent: &self.span,
             token = "pyrowave-encode-stats",
             frames = self.times.len(),
             fps = format!("{:.1}", self.times.len() as f64 / span.as_secs_f64()),
@@ -197,6 +201,17 @@ pub(crate) struct Encoder {
     /// The appsrc pad answering context queries, and its probe.
     context_probe: (gst::Pad, Option<gst::PadProbeId>),
     handoff: Arc<Handoff>,
+    stats: Arc<Mutex<EncodeStats>>,
+}
+
+impl Encoder {
+    /// Ends the stats window now, on the calling thread, where a test can capture the line.
+    #[cfg(test)]
+    pub(crate) fn log_encode_stats_now(&self) {
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.since -= STATS_EVERY;
+        stats.add(0);
+    }
 }
 
 impl Drop for Encoder {
@@ -338,6 +353,7 @@ fn zero_copy(caps: Option<&gst::Caps>) -> bool {
 /// the caps are known. `on_frame` gets each encoded frame, `on_error` each error.
 pub(crate) fn start_encoder(
     cfg: &SessionConfig,
+    session_id: &str,
     feed: Feed,
     kbps: u32,
     open: impl Fn() -> bool + Send + Sync + 'static,
@@ -357,7 +373,10 @@ pub(crate) fn start_encoder(
                 .with_context(|| format!("{name} not found"))
         })
         .transpose()?;
-    start_with(feed, download, &enc, open, on_frame, on_error)
+    let encoder = start_with(feed, download, &enc, open, on_frame, on_error)?;
+    encoder.stats.lock().unwrap_or_else(|e| e.into_inner()).span =
+        crate::logging::session_span(session_id);
+    Ok(encoder)
 }
 
 /// Threads for the convert: a small fixed share of the host, never all of it.
@@ -433,14 +452,16 @@ pub(crate) fn start_with(
             gst::PadProbeReturn::Ok
         });
     }
+    let stats = Arc::new(Mutex::new(EncodeStats {
+        since: std::time::Instant::now(),
+        times: Vec::new(),
+        span: tracing::Span::none(),
+    }));
     let encoded = handoff.clone();
     enc.static_pad("src")
         .context("the encoder has no src pad")?
         .add_probe(gst::PadProbeType::BUFFER, {
-            let stats = Mutex::new(EncodeStats {
-                since: std::time::Instant::now(),
-                times: Vec::new(),
-            });
+            let stats = stats.clone();
             move |_, info| {
                 encoded.release();
                 let admitted = cleared.take();
@@ -602,6 +623,7 @@ pub(crate) fn start_with(
         stopped,
         context_probe: (context_pad, Some(context_probe)),
         handoff,
+        stats,
     })
 }
 

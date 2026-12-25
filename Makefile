@@ -333,7 +333,7 @@ validate: ## End-to-end validation report — LEVEL=ui|api|session|all TARGET=lo
 e2e-run: ## Run a plan of the end-to-end streaming suite from this client — TARGET=<stack url> PLAN=<plan> [CDP=<DevTools endpoint> OUT=<dir> CLIENT=<label> HOOKS=<hook dir> WEB_DIST=<web build dir> INSECURE_TLS=1]
 	@bash $(DX)/e2e_run.sh
 
-e2e-collect: ## The host half of a run bundle, by session id — BUNDLE=<dir> [HOST=<role|name>] [RESUME=1: finish a collection this machine started]
+e2e-collect: ## The host half of a run bundle, by session id — BUNDLE=<dir> [HOST=<role|name>] [RESUME=1: finish a collection this machine started] [HOOKS=<hook dir>: log-agent keeps the agent's log lines]
 	@bash $(DX)/e2e_collect.sh
 
 e2e-review: ## The deterministic summary an agent reads first — BUNDLE=<bundle-dir>

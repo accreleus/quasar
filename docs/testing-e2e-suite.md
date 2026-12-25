@@ -303,6 +303,37 @@ the control-plane build again and reads the agent build for the sessions it coll
 already collected keeps its recorded agent build. Finishing an interrupted top-level write also
 reads the control-plane build again.
 
+### The agent's log
+
+The agent's QUIC counters for a WebTransport client exist only as a log line at disconnect; the browser has none,
+and the control plane holds none. `e2e-collect` reads them off the host through a hook of yours:
+
+```
+make e2e-collect BUNDLE=<bundle-dir> HOST=<role> HOOKS=<dir>     # or QUASAR_E2E_HOOKS=<dir>
+```
+
+- **Script.** `<dir>/log-agent`, executable, run once per session that started, with the one argument `read`. It
+  prints the node agent's log for the window to stdout (either `QUASAR_LOG_FORMAT`) and exits 0 within 30 s; up
+  to 8 MiB is read. More than that, a non-zero exit or a timeout leaves the scenario uncollected (exit 3):
+  `RESUME=1` reads it again. Its stderr goes to your console and never into the bundle.
+- **Environment.** Yours, without the admin bearer and the test user's sign-in, plus `QUASAR_E2E_SCENARIO`,
+  `QUASAR_E2E_SESSION`, `QUASAR_E2E_HOST_ID` (the host the session ran on), `QUASAR_E2E_HOST` (the `HOST=` you
+  gave `make`), `QUASAR_E2E_FROM` and `QUASAR_E2E_TO` (RFC 3339, what `docker logs --since`/`--until` take) and
+  `QUASAR_E2E_PHASE=read`. The repository ships no script: a real one knows a lab address. With Docker on the
+  host it is in effect `ssh <that host> docker logs --since "$QUASAR_E2E_FROM" --until "$QUASAR_E2E_TO" <node agent container> 2>&1`
+  (the agent logs to stderr, so keep the `2>&1`).
+- **Kept.** `agent-log.jsonl` beside `session.json`: one row per `webtransport-client-quic-stats`,
+  `webtransport-cc-bound`, `webtransport-video-stalled`, `pyrowave-congestion-step-down` or
+  `pyrowave-encode-stats` line that names that session, with `ts_unix_ms` (the host's clock), `event` (the
+  token), the numbers and booleans that token is known to write, `bound`, `cut` and `usage` only as the agent's
+  own words, and `from_kbps`/`to_kbps` from an estimate move. Nothing else of the line is copied, so no host
+  name, address or message text can come with it.
+- **Recorded.** `host-half.json` `agent_log`: `lines`, `quic_stats_lines`, and `unattributed_lines` (wanted lines
+  that name no session, which is how an agent from before #1619 writes them: they are not kept). A WebTransport
+  session with no stats line is said on stderr (`NOTE`). Without the hook a WebTransport scenario reads
+  `"collected": false` with the reason. Give `HOOKS=` on the first collect: `RESUME=1` does not reopen a
+  scenario that is already collected.
+
 ### What the host half adds
 
 | file | holds |
