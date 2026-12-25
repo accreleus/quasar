@@ -989,10 +989,7 @@ impl FecPacing {
         };
         let this = self.clone();
         bin.connect_deep_element_added(move |_, _, element| {
-            if !element
-                .factory()
-                .is_some_and(|f| f.name() == "rtpulpfecenc")
-            {
+            if element.factory().is_none_or(|f| f.name() != "rtpulpfecenc") {
                 return;
             }
             *this.fec.lock().unwrap() = Some(element.downgrade());
