@@ -87,6 +87,7 @@ own; the two do not move together, and that is deliberate.
 - Deleting a host while its agent reconnects could fail with a database deadlock, or fail the reconnect's compatibility-tool or settings report instead (#1835, #1787).
 - The Home layout editor can save again when the stored layout holds a section kind this server does not know (after a downgrade, say). It names that section, leaves it out of the list and removes it on Save; before, the server refused the whole layout (#1840).
 - Home and Library no longer say "Your library is empty" for a moment before the library starts to load (#1845).
+- During a launch or a reconnect, a session read or a signaling-token request that the server never answers is now given up after 10 s and handled as a network error, so the retry goes on instead of waiting for the browser to give up (#1854).
 - Home no longer draws the library and then pushes it down when your layout arrives: it shows "Loading…" until the layout is known (#1846).
 - The Home layout editor can also save a layout whose section carries extra settings this server does not accept (it keeps the section and clears those settings), and one with only sections it does not know. Its notice says what Save clears or removes, and that a removed section cannot be added back there; screen readers now announce it (#1851).
 - Home no longer pushes the library down when your highlights or play history load late: the featured rail, Jump back in and a remembered sort that miss the first draw wait for your next visit to Home (#1860).

@@ -20,6 +20,7 @@ import type { TelemetrySnapshot } from "../../webrtc/telemetry";
 import type { ICEServer } from "../../api/types";
 import { QuasarSession, type RebindOutcome } from "../../webrtc/session";
 import { ApiError } from "../../api/client";
+import { mintSignalingToken } from "../../api/library";
 import { RecoveryController, type RecoveryFailureKind } from "../../webrtc/recovery";
 
 // ── fakes ───────────────────────────────────────────────────────────────────
@@ -801,6 +802,37 @@ describe("mint retry with backoff (#128)", () => {
       iceServers: [],
     });
     expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+  });
+
+  it("gives up a mint that never answers after 10 s and mints again after the backoff (#1854)", async () => {
+    let mints = 0;
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit): Promise<unknown> =>
+      ++mints === 1
+        ? new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+        : Promise.resolve({
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ signaling: { url: "wss://new", token: "tok-2" } }),
+          }),
+    );
+    try {
+      const h = harness({ mint: mintSignalingToken as unknown as () => Promise<unknown> });
+      h.runtime.start();
+      h.transport.fireRecovery("failed");
+
+      await vi.advanceTimersByTimeAsync(10_999); // the limit, then all but 1 ms of the 1 s backoff
+      expect(mints).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mints).toBe(2);
+      expect(h.callbacks.onReplacementSignaling).toHaveBeenCalledWith({
+        url: "wss://new",
+        token: "tok-2",
+        iceServers: [],
+      });
+      expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("fails fast on a 4xx ApiError, without retrying or burning the budget", async () => {
