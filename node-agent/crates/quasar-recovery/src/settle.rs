@@ -25,7 +25,8 @@
 //! | `handing_back` | restore | yield to the old actor | restore |
 //!
 //! A later component, once the actor's is done, settles by the first table; an old actor
-//! that finds it yields to its successor.
+//! that finds it yields to its successor, or settles it by the first table when that one is
+//! gone.
 
 use crate::journal::{Journal, Phase};
 

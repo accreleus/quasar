@@ -160,6 +160,7 @@ own; the two do not move together, and that is deliberate.
 - The E2E `stream-hold` runner no longer copies the whole bench frame ring and window list out of the page every 10 s: `__qBench.dump(since)` returns only what is new, so the measurement no longer stalls the page it measures as a long hold ages. Windows from holds past 60 minutes are now all kept, not the last 3600.
 - The E2E `stream-hold` runner now launches a 4K profile: `profile: 2160p120` asks the Launch options sheet for its "4K" resolution row instead of "2160p", which it does not have (#1717). `docs/testing-e2e-suite.md` lists the accepted heights.
 - The WebGPU presenter no longer tracks submit completions for frames it draws without the sharpen pass, so the sharpen self-disable check costs nothing while the pass is off (#1754).
+- A previous recovery actor that is started again after its newer replacement is gone no longer stops a running service to go on with an update the newer one had only prepared. The update ends `failed` with `interrupted` and the service keeps running; apply it again once the newer actor is back. The rule is in the previous actor, so it helps only when that actor is from this release or later. An update that had already begun to stop the old service still goes on, and now starts a new container that a reboot stopped before it checks it (#794).
 
 ### Security
 
