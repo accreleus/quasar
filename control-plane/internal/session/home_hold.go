@@ -37,8 +37,9 @@ func (s *Store) ClearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 
 // adopterOwesProofSQL selects the adopters whose end sets adopter_stop_pending, in the same
 // UPDATE: the agent may be building fresh under the row's id, and only the row's own proof
-// (clearQualifiedHomeHolds) says it is not. A row that reported anything non-terminal already
-// has the hold (transitionCore), so one that started needs no mark.
+// (clearQualifiedHomeHolds) says it is not. A row that ran needs no mark: its first non-terminal
+// report moved the hold to it (transitionCore). One that only reported `starting` has the hold
+// too, and is marked all the same; its own proof clears both.
 // A mark left behind cannot strand a home: it holds nothing itself, and a hold it takes over is
 // on a terminal row, whose stop ReconcilePendingHomes repeats until the agent answers.
 const adopterOwesProofSQL = `adopt_session_id IS NOT NULL AND started_at IS NULL`
