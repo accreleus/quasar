@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
@@ -233,16 +234,22 @@ func (s *Store) RungFailures(ctx context.Context, userID, deviceKey string, lp p
 }
 
 // ClearPerformanceFailures deletes every fail row of the user, on all devices,
-// and returns how many. Pass rows restrict nothing and stay. ErrNotFound for an
-// unknown user. semantics: control-api.md
+// and returns how many. Pass rows restrict nothing and stay. The audit row, written
+// when something was cleared, commits with the delete or neither does. ErrNotFound
+// for an unknown user. semantics: control-api.md
 // §DELETE /v1/admin/users/{id}/performance-history
-func (s *Store) ClearPerformanceFailures(ctx context.Context, userID string) (int64, error) {
+func (s *Store) ClearPerformanceFailures(ctx context.Context, actorUserID, userID string) (int64, error) {
 	if !isValidUUID(userID) {
 		return 0, ErrNotFound
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin clear performance failures: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 	var exists bool
 	var cleared int64
-	err := s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		WITH cleared AS (
 			DELETE FROM user_device_profile_history
 			WHERE user_id = $1::uuid AND outcome = 'fail'
@@ -255,6 +262,15 @@ func (s *Store) ClearPerformanceFailures(ctx context.Context, userID string) (in
 	}
 	if !exists {
 		return 0, ErrNotFound
+	}
+	if cleared > 0 {
+		if err := audit.RecordTx(ctx, tx, actorUserID, "user.performance_history_cleared", "user", userID,
+			map[string]any{"cleared": cleared}); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit clear performance failures: %w", err)
 	}
 	return cleared, nil
 }

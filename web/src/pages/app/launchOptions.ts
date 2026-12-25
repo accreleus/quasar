@@ -429,6 +429,9 @@ const REASON_COPY: Record<string, ReasonCopy> = {
   },
   historical_client_performance_failed: {
     hard: "This device couldn't keep up with this option last time it ran. Pick a lower quality.",
+    // Risky covers a profile due a retry and one whose best format failed and starts lower.
+    // Only a run clears the mark, so the line must not steer away from one.
+    soft: "This didn't run well on this device last time. You can try it again.",
   },
   profile_disallows: { hard: "This profile doesn't allow PyroWave." },
   host_no_pyrowave: { hard: "No host here can stream PyroWave right now." },

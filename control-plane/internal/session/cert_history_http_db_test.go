@@ -37,6 +37,7 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 		failAge    time.Duration
 		savedPref  string            // the account's default launch profile
 		menu       map[string]string // launch profile or rung id -> eligibility
+		retryDue   string            // launch profile whose first reason is the recorded fail
 		launches   []launch
 	}{
 		{
@@ -146,6 +147,7 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			fails:      []fail{{"1080p60", ""}},
 			failAge:    PresentationRetryAfter + time.Hour,
 			menu:       map[string]string{"1080p60": "risky"},
+			retryDue:   "1080p60",
 			launches: []launch{
 				{want: http.StatusCreated, wantRung: "1080p60-h264"},
 				{implicit: true, want: http.StatusCreated, wantRung: "1080p60-h264"},
@@ -159,6 +161,7 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			failAge:    PresentationRetryAfter + time.Hour,
 			savedPref:  "1440p60",
 			menu:       map[string]string{"1440p60": "risky"},
+			retryDue:   "1440p60",
 			launches:   []launch{{implicit: true, want: http.StatusCreated, wantRung: "1440p60-hevc"}},
 		},
 		{
@@ -168,6 +171,7 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			fails:      []fail{{"duo", ""}}, // the recommended chain here
 			failAge:    PresentationRetryAfter + time.Hour,
 			menu:       map[string]string{"duo": "risky", "4k60": "eligible"},
+			retryDue:   "duo",
 			launches: []launch{
 				{implicit: true, want: http.StatusCreated, wantRung: "4k60-hevc"},
 				{profile: "duo", want: http.StatusCreated, wantRung: "duo-hevc-2160"},
@@ -247,6 +251,12 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 				}
 				if got != want {
 					t.Errorf("menu %s = %q, want %q", id, got, want)
+				}
+			}
+			if tc.retryDue != "" {
+				lp := launchProfileByID(body, tc.retryDue)
+				if lp == nil || len(lp.Reasons) == 0 || lp.Reasons[0].Code != "historical_client_performance_failed" {
+					t.Errorf("menu %s = %+v, want the recorded fail as its first reason", tc.retryDue, lp)
 				}
 			}
 
@@ -420,6 +430,14 @@ func TestAdminClearPerformanceHistory(t *testing.T) {
 		t.Fatalf("refused calls left %d fails, want 3", n)
 	}
 
+	// An actor the audit insert cannot store fails the insert: nothing is cleared.
+	if _, err := store.ClearPerformanceFailures(ctx, "not-a-uuid", ids["target"]); err == nil {
+		t.Fatal("a failed audit write was ignored")
+	}
+	if n := rows("target", outcomeFail); n != 3 {
+		t.Fatalf("a failed audit write left %d fails, want 3", n)
+	}
+
 	clear(adminTok, ids["target"], http.StatusOK, 3)
 	if got := menu(); got != "eligible" {
 		t.Errorf("menu after the reset = %q, want eligible", got)
@@ -440,4 +458,10 @@ func TestAdminClearPerformanceHistory(t *testing.T) {
 	if n != 1 || actor != ids["admin"] || details != `{"cleared": 3}` {
 		t.Errorf("activity = %d row(s), actor %s, details %s; want one by the admin with cleared 3", n, actor, details)
 	}
+
+	// Another admin's history is no exception.
+	if _, err := pool.Exec(ctx, `UPDATE users SET role = 'admin' WHERE id = $1::uuid`, ids["other"]); err != nil {
+		t.Fatalf("promote other: %v", err)
+	}
+	clear(adminTok, ids["other"], http.StatusOK, 1)
 }
