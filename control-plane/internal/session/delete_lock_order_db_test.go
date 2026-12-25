@@ -203,7 +203,11 @@ func TestMultiSessionWritesLockInIDOrder(t *testing.T) {
 			f := newWarmFixture(t, 4)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			insertHighThenLow(t, f, "running", "running")
+			high := "running"
+			if name == "device revoke" { // its cascade takes the ended sessions too
+				high = "stopped"
+			}
+			insertHighThenLow(t, f, high, "running")
 			held, err := f.pool.Begin(ctx)
 			must(t, err)
 			defer held.Rollback(context.Background()) //nolint:errcheck

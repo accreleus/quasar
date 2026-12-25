@@ -1759,11 +1759,11 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 //   - A launch locks its tile's and its parent's entitlements FOR SHARE in no id order: no
 //     writer of entitlements that can run beside it takes both.
 //
-// Known gaps, each a possible 40P01 for one side: a cascade locks in no
-// order, so a user delete can cross an app delete or a scan that hides a tile;
-// session SupersedeParked locks two session sets; a write that names its admin (updated_by)
-// takes that users row last; the provider-app updates of several apps rows, and an app's
-// launch profiles against a delete of one, are unordered.
+// Known gaps, each a possible 40P01 for one side: a cascade locks in no order, so a user delete
+// can cross an app delete, a scan that hides a tile, or a launch of a tile whose grants that
+// admin made (granted_by_user is SET NULL); session SupersedeParked locks two session sets; a
+// write that names its admin (updated_by) takes that users row last; the provider-app updates
+// of several apps rows, and an app's launch profiles against a delete of one, are unordered.
 //
 // Guarded by TestDeleteHostWaitsForRunningTransitionBeforeTombstone,
 // TestDeleteHostLocksEndedSessionsBeforeClaims and, at each other site, its *Waits* or

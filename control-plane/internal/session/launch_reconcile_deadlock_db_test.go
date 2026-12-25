@@ -27,7 +27,7 @@ const (
 const (
 	// How candidateQuery starts: the launch's last statement before its GPU lock.
 	candidateHead = "SELECT g.id::text, g.host_id::text, g.index"
-	// In the report's entitlement delete, after the CTE that locks the rows in order.
+	// Marks the report's entitlement delete; the gate stops before it runs.
 	staleEntitlementDelete = "DELETE FROM entitlements e"
 	// The report's first statement on a row.
 	reportHostLock = "SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE"

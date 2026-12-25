@@ -2443,7 +2443,9 @@ func TestScanRevokesEntitlementsInOneOrder(t *testing.T) {
 	defer cancel()
 	// The stale tile has the lower id: the report below leaves it out and suppresses the other.
 	const stale, suppressed = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
-	for id, external := range map[string]string{stale: "10", suppressed: "20"} {
+	// Stored higher id first, so an unordered revoke takes that one first.
+	for _, tile := range [][2]string{{suppressed, "20"}, {stale, "10"}} {
+		id, external := tile[0], tile[1]
 		must(t, execT(ctx, pool, `INSERT INTO apps (id, name, kind, parent_app_id, external_source, external_id, origin)
 			VALUES ($1::uuid, 'tile', 'game', $2::uuid, 'steam', $3, 'discovered')`, id, f.parent, external))
 		must(t, execT(ctx, pool, `INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by)
@@ -2474,5 +2476,45 @@ func TestScanRevokesEntitlementsInOneOrder(t *testing.T) {
 	must(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM entitlements WHERE app_id IN ($1::uuid, $2::uuid)`, stale, suppressed).Scan(&left))
 	if left != 0 {
 		t.Fatalf("%d entitlements left on a stale and a suppressed tile, want 0", left)
+	}
+}
+
+// Two scans of one user on two hosts: while this one waits on the other's new grant, it holds no
+// entitlement it revokes, which the other's grant or revoke could want.
+func TestScanGrantsBeforeItRevokes(t *testing.T) {
+	pool := testDB(t)
+	f := newFixture(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	const kept, stale = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	for _, tile := range [][2]string{{kept, "20"}, {stale, "10"}} {
+		must(t, execT(ctx, pool, `INSERT INTO apps (id, name, kind, parent_app_id, external_source, external_id, origin)
+			VALUES ($1::uuid, 'tile', 'game', $2::uuid, 'steam', $3, 'discovered')`, tile[0], f.parent, tile[1]))
+	}
+	const grant = `INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by)
+		VALUES ('user', $1::uuid, $2::uuid, 'provider')`
+	must(t, execT(ctx, pool, grant, f.user, stale))
+	scan := f.claimedScan(t, f.user)
+	other, err := pool.Begin(ctx)
+	must(t, err)
+	defer other.Rollback(context.Background()) //nolint:errcheck
+	_, err = other.Exec(ctx, grant, f.user, kept)
+	must(t, err)
+	reconciled := make(chan error, 1)
+	go func() {
+		_, err := f.store.Reconcile(ctx, scan, f.host, []ReportEntry{{ExternalID: "20", Name: "Game 20"}}, nil, 0)
+		reconciled <- err
+	}()
+	awaitLockWait(t, ctx, pool, "the scan")
+	if _, err := other.Exec(ctx, `SELECT 1 FROM entitlements WHERE app_id = $1::uuid FOR UPDATE`, stale); err != nil {
+		t.Fatalf("lock the stale entitlement while a scan waits on the other's grant: %v", err)
+	}
+	must(t, other.Commit(ctx))
+	must(t, <-reconciled)
+	var left string
+	must(t, pool.QueryRow(ctx, `SELECT string_agg(app_id::text, ',') FROM entitlements WHERE app_id IN ($1::uuid, $2::uuid)`,
+		kept, stale).Scan(&left))
+	if left != kept {
+		t.Fatalf("entitlements left on %s, want only %s", left, kept)
 	}
 }

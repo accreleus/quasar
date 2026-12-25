@@ -162,6 +162,7 @@ func TestRH05ConcurrentImageReferenceSwapsDoNotDeadlock(t *testing.T) {
 func TestAppPatchTakesEntitlementsBeforeTheImageLock(t *testing.T) {
 	pool := testDB(t)
 	srv, authSvc := newTestServer(t, pool)
+	setLibraryDiscovery(t, pool, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	admin := adminBearer(t, ctx, pool, authSvc, "patch-order@test.local", "patch-order")
