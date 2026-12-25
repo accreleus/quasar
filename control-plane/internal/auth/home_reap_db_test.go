@@ -325,10 +325,12 @@ func TestDeleteUserTombstonesHomesInIDOrder(t *testing.T) {
 	}
 	app := seedAppRow(t, pool, t.Name()+"-app")
 	const low, high = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	// Already tombstoned: the cascade touches those homes too.
+	tombstoned := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, id := range []string{high, low} {
-		if _, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, host_id, provider, ref)
-			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'local', '/data/' || $1::text)`,
-			id, u.ID, app, seedHostRow(t, pool, t.Name()+id[:1])); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, host_id, provider, ref, gc_after)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'local', '/data/' || $1::text, $5)`,
+			id, u.ID, app, seedHostRow(t, pool, t.Name()+id[:1]), tombstoned); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -356,5 +358,12 @@ func TestDeleteUserTombstonesHomesInIDOrder(t *testing.T) {
 	}
 	if err := <-deleted; err != nil {
 		t.Fatalf("user delete: %v", err)
+	}
+	var kept int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_homes WHERE gc_after = $1`, tombstoned).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != 2 {
+		t.Fatalf("%d of 2 homes kept their earlier gc_after", kept)
 	}
 }

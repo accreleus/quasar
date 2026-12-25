@@ -631,6 +631,8 @@ func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
 // they hold no other. The higher id is stored first, so an unordered update takes it first.
 func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
 	const low, high = "00000000-0000-4000-8000-000000001871", "ffffffff-0000-4000-8000-000000001871"
+	// Already tombstoned: the cascade touches those homes too.
+	tombstoned := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for name, del := range map[string]func(context.Context, *store, basicIDs) error{
 		"host": func(ctx context.Context, s *store, ids basicIDs) error {
 			_, err := s.deleteHost(ctx, ids.hostID)
@@ -650,8 +652,9 @@ func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
 			mustExec(t, pool.QueryRow(ctx, `INSERT INTO users (email, username, password_hash)
 				VALUES ('u2@crud.test','u2','x') RETURNING id::text`).Scan(&second))
 			for _, home := range [][2]string{{high, ids.userID}, {low, second}} {
-				_, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, host_id, provider, ref)
-					VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'local', '/data/' || $1::text)`, home[0], home[1], ids.appID, ids.hostID)
+				_, err := pool.Exec(ctx, `INSERT INTO user_homes (id, user_id, app_id, host_id, provider, ref, gc_after)
+					VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'local', '/data/' || $1::text, $5)`,
+					home[0], home[1], ids.appID, ids.hostID, tombstoned)
 				mustExec(t, err)
 			}
 			held, err := pool.Begin(ctx)
@@ -668,6 +671,11 @@ func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
 			mustExec(t, held.Rollback(ctx))
 			if err := <-deleted; err != nil {
 				t.Fatalf("%s delete: %v", name, err)
+			}
+			var kept int
+			mustExec(t, pool.QueryRow(ctx, `SELECT count(*) FROM user_homes WHERE gc_after=$1`, tombstoned).Scan(&kept))
+			if kept != 2 {
+				t.Fatalf("%s delete: %d of 2 homes kept their earlier gc_after", name, kept)
 			}
 		})
 	}

@@ -650,8 +650,11 @@ func (s *CleanupService) bumpInventoryFences(ctx context.Context, hostID string)
 	if len(ids) == 0 {
 		return true
 	}
-	if _, err := s.pool.Exec(ctx, `UPDATE host_image_operation_fences SET generation=generation+1
-		WHERE host_id=$1::uuid AND image_id=ANY($2::text[]) AND state='idle'`, hostID, ids); err != nil {
+	if _, err := s.pool.Exec(ctx, `WITH t AS (SELECT host_id,image_id FROM host_image_operation_fences
+		WHERE host_id=$1::uuid AND image_id=ANY($2::text[]) AND state='idle'
+		ORDER BY host_id,image_id FOR UPDATE)
+		UPDATE host_image_operation_fences f SET generation=f.generation+1
+		FROM t WHERE f.host_id=t.host_id AND f.image_id=t.image_id`, hostID, ids); err != nil {
 		snap, _ := s.wire.ImageCleanupSnapshot(hostID)
 		s.mu.Lock()
 		delete(s.inventorySnapshots, hostID)

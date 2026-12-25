@@ -898,9 +898,11 @@ func (m *Manager) ListUserStorage(ctx context.Context, userID string) ([]MyStora
 // Triggered by the storage.home_janitor job (internal/jobs); the count is the
 // run summary.
 func (m *Manager) SweepHomes(ctx context.Context, log *slog.Logger) (int64, error) {
-	const sweep = `DELETE FROM user_homes
+	// In id order (lock order: crud deleteHost).
+	const sweep = `WITH t AS (SELECT id FROM user_homes
 		WHERE ` + gcReapable + `
-		  AND host_id IS NULL`
+		  AND host_id IS NULL ORDER BY id FOR UPDATE)
+		DELETE FROM user_homes USING t WHERE user_homes.id = t.id`
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	tag, err := m.pool.Exec(cctx, sweep)

@@ -291,10 +291,12 @@ func (s *Store) ClearNewHomeHold(ctx context.Context, hold *HomeHoldDecision) er
 	if hold == nil || !hold.Created {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE managed_home_claims SET
+	_, err := s.pool.Exec(ctx, `WITH t AS (SELECT user_id,canonical_app_id FROM managed_home_claims
+		WHERE user_id=$1::uuid AND pending_home_session_id=$2::uuid AND pending_home_token=$3::uuid
+		ORDER BY user_id,canonical_app_id FOR UPDATE)
+		UPDATE managed_home_claims c SET
 		pending_home_session_id=NULL,pending_home_token=NULL,pending_home_started_at=NULL
-		WHERE user_id=$1::uuid
-		  AND pending_home_session_id=$2::uuid AND pending_home_token=$3::uuid`,
+		FROM t WHERE c.user_id=t.user_id AND c.canonical_app_id=t.canonical_app_id`,
 		hold.UserID, hold.SessionID, hold.Token)
 	if err != nil {
 		return fmt.Errorf("release unstarted home operation: %w", err)

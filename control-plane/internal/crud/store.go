@@ -1060,17 +1060,18 @@ func (s *store) updateApp(ctx context.Context, id string, name, desc *string, co
 		}
 		return App{}, fmt.Errorf("update app: %w", err)
 	}
+	// Entitlements before the image lock, as a launch (lock order: deleteHost).
+	if becomesProvider {
+		if _, err := images.ApplyRequestedEntitlementMode(ctx, tx, id, *libraryProvider); err != nil {
+			return App{}, err
+		}
+	}
 	if enabled != nil || len(runtimeSpec) > 0 || runtimePresetID != nil || parentAppID != nil {
 		newRef, err := imageRefForApp(ctx, tx, id)
 		if err != nil {
 			return App{}, fmt.Errorf("read new app image: %w", err)
 		}
 		if err := fenceImageRequirementWrite(ctx, tx, oldRef, newRef); err != nil {
-			return App{}, err
-		}
-	}
-	if becomesProvider {
-		if _, err := images.ApplyRequestedEntitlementMode(ctx, tx, id, *libraryProvider); err != nil {
 			return App{}, err
 		}
 	}
@@ -1699,11 +1700,12 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		}
 	}
 
-	// app_id is cleared here, not left to the FK's SET NULL: a second update of the
-	// row would take its host row (lock order: deleteHost).
+	// app_id is cleared here, on every home, not left to the FK's SET NULL: a second
+	// update of a row would take its host row, and the FK locks in no order (lock
+	// order: deleteHost).
 	if _, err := tx.Exec(ctx,
-		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 AND gc_after IS NULL ORDER BY id FOR UPDATE)
-		UPDATE user_homes SET gc_after = now(), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
+		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 ORDER BY id FOR UPDATE)
+		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
 		return "", fmt.Errorf("tombstone app homes: %w", err)
 	}
 
