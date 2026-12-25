@@ -19,7 +19,7 @@ loop, leaving one **run bundle** that an agent or a person reviews afterwards. S
   file of `KEY=value` lines named by `QUASAR_E2E_CRED_FILE`. No admin token is needed or used. The
   password and the e-mail's local part must each be at least 8 characters: a shorter secret cannot be
   removed from the bundle without damaging unrelated values, so the runner refuses to start with one
-  (exit 2). The account must not have the Classic layout on (the runner needs the game page).
+  (exit 2).
 - The reference app in that user's library (`QUASAR_E2E_APP` names it, default `Quasar Benchapp`).
 - `CLIENT=<label>`: a name for this test client, by role (`mac-test-client`), never a host name.
   Letters, digits, `_`, `.`, `-`.

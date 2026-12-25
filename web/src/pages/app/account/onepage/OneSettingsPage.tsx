@@ -1,9 +1,7 @@
-// The new design's one account page. Every /app/account/* path renders this one
+// The one account page. Every /app/account/* path renders this one
 // scrolling page and scrolls to its section, so old links and the rail keep
 // working; the top bar's search finds any setting on it. Each section edits in
-// place. Overlay, appearance, password, storage and sessions reuse the classic
-// pages as-is; stream quality and devices are rebuilt here (a labelled select
-// that saves on change, devices grouped by use with named actions).
+// place; stream quality and devices live here, the other sections in their own files.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -26,7 +24,6 @@ import { useResource } from "../../../../lib/resource/react";
 import { bytes } from "../../../../lib/format/bytes";
 import { relativeTime } from "../../../../lib/format/relativeTime";
 import "../../../../styles/account-onepage.css";
-import { AccountAppearance } from "../AccountAppearance";
 import { AccountOverlay } from "../AccountOverlay";
 import { HomeLayoutEditor } from "../../home/HomeLayoutEditor";
 import { AccountSessions } from "../AccountSessions";
@@ -34,7 +31,7 @@ import { AccountStorage } from "../AccountStorage";
 import { SteamDialogsField } from "../SteamDialogsField";
 import { LaunchFullscreenField } from "../LaunchFullscreenField";
 import { PasswordCard } from "../PasswordCard";
-import { buildCapChips, deviceLabel } from "../DeviceCard";
+import { capLabels, deviceLabel } from "../device";
 import { DEFAULT_SETTINGS_DESCRIPTOR, DescribedFields, describedGroups, type DescribedGroup } from "./DescribedSettings";
 import { ONE_PAGE_SECTIONS, sectionForPath, type OneSectionId } from "./sections";
 
@@ -61,7 +58,6 @@ export function OneSettingsPage() {
     streaming: <StreamSection />,
     overlay: <AccountOverlay />,
     home: <div className="card sec-card"><HomeLayoutEditor scope="/me/home" /></div>,
-    appearance: <AccountAppearance />,
     devices: <DevicesSection />,
     password: <PasswordCard />,
     storage: <AccountStorage />,
@@ -144,7 +140,7 @@ function pageSections(
   });
 }
 
-/** Who you are, with the two counts the baseline Profile led with. */
+/** Who you are, with the device and storage counts. */
 function ProfileStrip() {
   const { user } = useAuth();
   const devices = useResource<Device[]>({
@@ -374,7 +370,7 @@ function DeviceRow({
 }) {
   const name = deviceLabel(d);
   const [draft, setDraft] = useState<string | null>(null);
-  const cap = d.capabilities ? buildCapChips(d.capabilities)[0]?.label : undefined;
+  const cap = d.capabilities ? capLabels(d.capabilities)[0] : undefined;
   const commit = () => {
     const t = draft?.trim();
     setDraft(null);

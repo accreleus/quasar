@@ -1,7 +1,6 @@
 /**
- * The console topbar is composition. The trigger's label is handed down (the
- * shell derives it from the lists it actually supplies — see
- * paletteSearch.test.ts `paletteScope`), so what is pinned here is only that
+ * The console topbar is composition. The trigger's label is handed down by the
+ * shell, so what is pinned here is only that
  * the topbar renders what it was given and nothing of its own.
  */
 import { describe, expect, it, vi } from "vitest";

@@ -774,34 +774,6 @@
 
 /* `.mk` (the rail's live/fault marker) moved to shell.css — it is chrome. */
 
-/* Capability pills on a device card. */
-.caps {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2);
-}
-
-.cap {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: .04em;
-  padding: var(--s1) var(--s2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-control);
-  color: var(--text-3);
-}
-
-.cap.hl {
-  color: var(--teal);
-  border-color: color-mix(in oklch, var(--teal) 40%, transparent);
-}
-
-.dev-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(288px, 1fr));
-  gap: var(--s4);
-}
-
 /* ------------------------------------------------------------------
    FORM CONTROLS
    Inputs recess into --surf-inset; every control is 4px, --control-h

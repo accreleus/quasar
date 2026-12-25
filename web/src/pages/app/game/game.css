@@ -1,21 +1,19 @@
 /* Game page (GamePage.tsx, parts.tsx).
-   The hero is the detail band (home.css `.detail`) at page scale: same scrim,
-   same pinned-light ink, same glass controls. Only what the band has no
-   answer for is styled here. */
+   The hero's scrim, pinned-light ink and glass controls are home.css's
+   `.detail`; its page scale is styled here. */
 
 .gp {
   padding-bottom: var(--s10);
 }
 
-/* ---- hero: the band, as a page ------------------------------------------ */
+/* ---- hero ---------------------------------------------------------------- */
 
 .gp-hero {
-  grid-column: auto;
   max-width: var(--home-max);
   width: calc(100% - 2 * var(--page-pad));
   margin: var(--s5) auto 0;
 }
-/* Pinned to the box: the band's grid centring lets a short crop float. */
+/* Pinned to the box: `.hero-art`'s grid centring lets a short crop float. */
 .gp-hero .hero-art img {
   position: absolute;
   inset: 0;
@@ -38,7 +36,7 @@
   gap: var(--s4);
 }
 
-/* Glass, as the band's controls on art. */
+/* Glass, as every control on art (home.css). */
 .gp-hero .gp-back,
 .gp-hero .gp-settings .btn,
 .gp-hero .d-actions .icon-btn {

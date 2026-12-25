@@ -363,7 +363,7 @@
 }
 
 /* Launch capability the host cannot meet at all (home/BandNotes.tsx); the
-   detail band tightens it in home.css. */
+   game page's hero restyles it in home.css. */
 .lm-cap-fatal {
   margin: var(--s2) 0 0;
   font-size: var(--t-xs);
