@@ -119,7 +119,7 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 	var host *string
 	var connected, recent bool
 	var kind string
-	var released, shares bool
+	var released, shares, held bool
 	// A hold on a runtime that a row adopts answers as that row while it lives.
 	// Once it ended unadopted the runtime is being released, timed from its end, as is
 	// a failed adopter holding it with its stop in flight (one that never ran: a
@@ -129,13 +129,13 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 		COALESCE(a.ended_at, k.ended_at, k.updated_at) > now() - ($2::int * interval '1 second'), s.kind,
 		COALESCE(k.stop_reason = $3, false) OR a.id IS NOT NULL
 		  OR (k.state IN ('stopped','failed') AND k.adopt_session_id IS NOT NULL AND k.started_at IS NULL),
-		COALESCE(s.shared_home_app_id = $4::uuid, false)
+		COALESCE(s.shared_home_app_id = $4::uuid, false), s.teardown_held
 		FROM sessions k
 		LEFT JOIN sessions a ON a.adopt_session_id = k.id
 		JOIN sessions s ON s.id = CASE WHEN a.state NOT IN ('stopped','failed') THEN a.id ELSE k.id END
 		LEFT JOIN hosts h ON h.id=s.host_id
 		WHERE k.id=$1::uuid`, holder, int(homeHoldSettleWindow/time.Second), stopReasonRuntimeReleased, claimApp).
-		Scan(&holder, &state, &host, &connected, &recent, &kind, &released, &shares)
+		Scan(&holder, &state, &host, &connected, &recent, &kind, &released, &shares, &held)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrHomeConflict
 	}
@@ -152,6 +152,9 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 		// A released held runtime: Steam is shutting down (control-api.md §Warm
 		// Steam, "Park on exit"), so the launch path answers 503, never a conflict.
 		return &HomeInUseError{Stopping: true, releasedID: holder}
+	case host != nil && *host == claimHost && connected && held:
+		// Not bounded by the settle window: the host still lists the session.
+		return &homeHoldSettlingError{holder: holder, teardown: true}
 	case host != nil && *host == claimHost && connected && recent:
 		return &homeHoldSettlingError{holder: holder}
 	default:

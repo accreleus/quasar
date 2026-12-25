@@ -68,9 +68,14 @@ func (r reapServer) heldNow(t *testing.T, when, app, id string) {
 		t.Errorf("%s: same-home launch = %d %q reason %v, want 409 home_conflict %s",
 			when, resp.StatusCode, body.Error.Code, body.Raw["reason"], httpx.ReasonTeardownPending)
 	}
-	// One GPU, held: busy (503 capacity_exhausted with Retry-After), not absent.
-	if err := r.place(t); !errors.Is(err, ErrCapacityExhausted) {
-		t.Errorf("%s: launch onto the held GPU = %v, want capacity_exhausted", when, err)
+	// One GPU, held: busy (503 capacity_exhausted with Retry-After), not absent,
+	// and refused by the pick: one attempt, not the recheck's retry loop.
+	attempts := 0
+	attemptObserver = func(int) { attempts++ }
+	err := r.place(t)
+	attemptObserver = nil
+	if !errors.Is(err, ErrCapacityExhausted) || attempts != 1 {
+		t.Errorf("%s: launch onto the held GPU = %v in %d attempts, want capacity_exhausted in one", when, err, attempts)
 	}
 	if holds := r.gpuHolds(t); len(holds) != 1 || holds[0].SessionID != id || holds[0].Since == "" {
 		t.Errorf("%s: GPU read shows holds %+v, want the one session %s with its end time", when, holds, id)
@@ -202,6 +207,36 @@ func TestTeardownSweepHoldsNothingForARowWithNoHost(t *testing.T) {
 	must(t, err)
 	if got.State != StateStopped || r.held(t, sess.ID) {
 		t.Errorf("row = %s, held %v; want stopped and not held", got.State, r.held(t, sess.ID))
+	}
+}
+
+// A claim of a parked session starts no new runtime, so a hold on its GPU does
+// not refuse it, and the warm Steam is adopted, not stopped.
+func TestAClaimOfAParkedSessionPassesATeardownHoldOnItsGPU(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	tile := seedTile(t, f.pool, f.steam, "Hades", "1145360")
+	k := f.park(t)
+	var other string
+	must(t, f.pool.QueryRow(ctx, `INSERT INTO sessions (user_id, app_id, host_id, gpu_id, state, width, height,
+		fps, bitrate_kbps, h264_profile, reserved_encode_slots, assigned_at, started_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'running', 1920, 1080, 60, 12000, 'constrained-baseline',
+		        1, now(), now()) RETURNING id::text`, f.userID, f.appID, f.hostID, f.gpuID).Scan(&other))
+	must(t, exec(t, f.pool, `UPDATE sessions SET state = 'stopped', ended_at = now(), end_reason = 'other',
+		teardown_held = true WHERE id = $1::uuid`, other))
+
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: tile, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("claim on a GPU with a teardown hold: %v", err)
+	}
+	if a := f.disp.assignFor(t, res.Session.ID); a.AdoptSessionID != k {
+		t.Errorf("assign adopts %q, want the parked session %s", a.AdoptSessionID, k)
+	}
+	if got := readRow(t, f.pool, k); got.State != "stopped" || got.Detail != "claimed" {
+		t.Errorf("parked row %+v, want stopped / claimed", got)
+	}
+	if r := f.disp.stopReason(k); r != "" {
+		t.Errorf("session_stop for the parked session, reason %q; want none", r)
 	}
 }
 

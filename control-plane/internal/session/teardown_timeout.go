@@ -27,10 +27,19 @@ const (
 // teardownHoldSQL keeps new sessions off a GPU while a session that ended before
 // its host said so is still listed by that host (sessions.teardown_held). The
 // whole GPU, not the one slot: what the unfinished teardown holds is unknown.
-// In the pick, recheck and eviction queries only: the explanation reads must
+// In the pick, recheck and eviction queries only (teardownHold): the explanation reads must
 // still count the GPU, so the refusal is capacity_exhausted, not no_host_available.
 const teardownHoldSQL = ` AND NOT EXISTS (
 	SELECT 1 FROM sessions th WHERE th.gpu_id = g.id AND th.teardown_held)`
+
+// teardownHold is teardownHoldSQL for a pick, and nothing for a claim of a parked
+// session: that starts no new runtime on the GPU (control-api.md §Warm Steam).
+func (c candidacy) teardownHold() string {
+	if c.p.claim != nil {
+		return ""
+	}
+	return teardownHoldSQL
+}
 
 // stopAge is how long this process has seen sessionID `stopping`, and whether it
 // has. It starts no clock: the sweep does (sweepOverdueStops).

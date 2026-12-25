@@ -159,6 +159,29 @@ func TestSettlingHoldPastTheWaitIsHomeConflictButNotPersisted(t *testing.T) {
 	}
 }
 
+// #1880: the holder ended well past the settle window, but its host still
+// lists it. The claim hold of a cleanup-capable host answers as the unfinished
+// teardown, not as a home that needs repair.
+func TestClaimHoldOfAnUnfinishedTeardownIsNotAStuckHold(t *testing.T) {
+	pool := testDB(t)
+	store, s, appID, p, first := launchHeldHome(t, pool)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `UPDATE sessions SET state='stopped', ended_at=now()-interval '10 minutes',
+		end_reason='other', teardown_held=true WHERE id=$1::uuid`, first.ID)
+	must(t, err)
+	withHomeHoldSettleWait(t, 0)
+
+	_, err = store.ScheduleAndCreate(ctx, p)
+	var settling *homeHoldSettlingError
+	if !errors.Is(err, ErrHomeConflict) || !errors.As(err, &settling) || !settling.teardown || settling.holder != first.ID {
+		t.Fatalf("launch over a held home whose host has not finished = %v, want home_conflict naming %s as an unfinished teardown",
+			err, first.ID)
+	}
+	if got := claimState(t, pool, s.userID, appID); got == "conflict" {
+		t.Fatal("an unfinished teardown must never be persisted as a claim conflict")
+	}
+}
+
 // A hold that will not clear on its own is refused at once: waiting cannot help.
 func TestStuckHoldIsHomeConflictWithoutWaiting(t *testing.T) {
 	cases := map[string]func(t *testing.T, pool *pgxpool.Pool, s seedIDs, first Session){
