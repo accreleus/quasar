@@ -1963,7 +1963,8 @@ describe("createWebTransportRuntime fallback", () => {
       s.rt.destroy();
     });
 
-    it("a sparse second with 2 or 3 severe fills keeps the last severe verdict (#1836)", async () => {
+    // Passes with and without #1836's floor: it guards against reading 2 or 3 severe fills as a clean second.
+    it("a second with 2 or 3 severe fills does not clear the last severe verdict", async () => {
       const s = await up();
       const from = { seq: 0, pkt: { n: 0 } };
       expect(await streamFor(s, 6_000, { swap: true, lose: false }, from)).toBeGreaterThanOrEqual(6_000);
@@ -1973,6 +1974,48 @@ describe("createWebTransportRuntime fallback", () => {
       expect(await streamFor(s, 10_000, thin, from)).toBeLessThan(10_000);
       await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
       expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/^stream_lost: reorder: /));
+      s.rt.destroy();
+    });
+
+    /** 30 s at 50 fps with a burst every 3.5 s, inside one judged second: 10 frames of 21 datagrams,
+     *  every second one 2 ms late, and one frame lost. 100 fills, `severe` of them 15 ms late. */
+    async function denseBursts(s: Awaited<ReturnType<typeof up>>, severe: number) {
+      const pkt = { n: 0 };
+      let ran = 0;
+      for (let q = 0; ran < 30_000 && s.rt.getSnapshot().channelOpen; q++, ran += 20) {
+        const k = (ran % 3_500) / 20 - 110; // the frame's place in the burst, 0 to 10
+        const burst = k >= 0 && k <= 10;
+        // The keyframe 0.9 s after a burst begins ends the wait its lost frame began.
+        const d = k === 4 ? [] : packetize({ configId: 0, frameSeq: q, keyframe: q === 0 || k === 45, data: bytes(burst ? 21 * 1_100 : 10, q) }, pkt);
+        if (!burst) {
+          s.agent.last.datagrams(d);
+          await vi.advanceTimersByTimeAsync(20);
+          continue;
+        }
+        const held = k < severe ? 1 : -1;
+        s.agent.last.datagrams(d.filter((_, i) => i % 2 === 0));
+        await vi.advanceTimersByTimeAsync(2);
+        s.agent.last.datagrams(d.filter((_, i) => i % 2 === 1 && i !== held));
+        await vi.advanceTimersByTimeAsync(13);
+        s.agent.last.datagrams(d.filter((_, i) => i === held));
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      return ran;
+    }
+
+    it("never on bursts every 3.5 s with 98 fills 2 ms late and 2 fills 15 ms late (#1836)", async () => {
+      const s = await up();
+      expect(await denseBursts(s, 2)).toBeGreaterThanOrEqual(30_000);
+      expect(s.callbacks.onFallback).not.toHaveBeenCalled();
+      s.rt.destroy();
+    });
+
+    it("falls back on the same 100-fill bursts with 4 fills 15 ms late (#1836)", async () => {
+      const s = await up();
+      expect(await denseBursts(s, 4)).toBeLessThan(30_000);
+      await vi.advanceTimersByTimeAsync(BYE_FLUSH_MS + 100);
+      // The count proves the burst is judged as 100 fills, here and in the test above.
+      expect(s.callbacks.onFallback).toHaveBeenCalledWith("stream_lost", expect.stringMatching(/\b100 late p99 15 ms/));
       s.rt.destroy();
     });
 

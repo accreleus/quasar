@@ -8711,26 +8711,25 @@ fn chrome_discards_match_the_lab() {
 const REORDER_SEVERE_US: u64 = 15_000;
 const REORDER_MIN_SAMPLES: usize = 8;
 const REORDER_PERCENTILE_MIN_SAMPLES: usize = 100;
-const REORDER_SPARSE_SEVERE_FILLS: usize = 4;
+const REORDER_SEVERE_FILLS: usize = 4;
 
 /// The web client's verdict on one second's fills (how late each was, µs): severe when the 99th
 /// percentile, or the second-largest under `REORDER_PERCENTILE_MIN_SAMPLES` fills, is at the bar.
-/// `None` keeps the last verdict: under `REORDER_MIN_SAMPLES` fills, or a sparse second over the bar
-/// on under `REORDER_SPARSE_SEVERE_FILLS` of them (#1836).
+/// `None` keeps the last verdict: under `REORDER_MIN_SAMPLES` fills, or a second over the bar on under
+/// `REORDER_SEVERE_FILLS` of them (#1836).
 fn reorder_verdict(mut late_us: Vec<u64>) -> Option<bool> {
     let n = late_us.len();
     if n < REORDER_MIN_SAMPLES {
         return None;
     }
     late_us.sort_unstable();
-    let sparse = n < REORDER_PERCENTILE_MIN_SAMPLES;
-    let rank = if sparse {
+    let rank = if n < REORDER_PERCENTILE_MIN_SAMPLES {
         n - 1
     } else {
         (n * 99).div_ceil(100)
     };
     let over = late_us[rank - 1] >= REORDER_SEVERE_US;
-    if over && sparse && late_us[n - REORDER_SPARSE_SEVERE_FILLS] < REORDER_SEVERE_US {
+    if over && late_us[n - REORDER_SEVERE_FILLS] < REORDER_SEVERE_US {
         return None;
     }
     Some(over)
@@ -8754,9 +8753,16 @@ fn the_sims_reorder_verdict_is_the_web_clients() {
         (99, 3, None),
         (99, 4, Some(true)),
         (100, 1, Some(false)),
-        (100, 2, Some(true)),
+        (100, 2, None),
+        (100, 3, None),
+        (100, 4, Some(true)),
+        (199, 2, None),
         (200, 2, Some(false)),
-        (200, 3, Some(true)),
+        (200, 3, None),
+        (299, 3, None),
+        // From 300 fills the 99th percentile is the fourth-largest or lower: 3 leave it under the bar.
+        (300, 3, Some(false)),
+        (300, 4, Some(true)),
     ] {
         assert_eq!(second(n, severe), want, "{severe} of {n} fills late");
     }
@@ -8833,7 +8839,9 @@ fn reorder_lab_row(
 /// never reach 360p. The old bound (at most 1 seed under 1080p, no freeze) fails here for 0.6.4 too
 /// (idle 10 and 6 freezes; with input 15 seeds under 1080p, Chrome's discards cost frames), so the
 /// defaults are held to 0.6.4's freezes and seconds under 1080p instead (measured equal). 10 and 20 ms:
-/// every sender sits at 360p and the defaults fall back on every seed within 15 s (measured 3-8 s).
+/// every sender sits at 360p and the defaults fall back on every seed within 15 s (3-8 s).
+/// The fallback seconds and seed counts here (3-8 s; 10, 7; 14, 11) were measured under the previous
+/// judge, before `REORDER_SEVERE_FILLS` (#1836): re-measure owed.
 /// v2 (#1757) is held to what it measured: at 5 ms with input 360p for at most 75 s on a seed and 80
 /// freezes (60, 64); idle at 10 ms it falls back on at least 10 seeds, 7 of them within 15 s, with at
 /// most 160 freezes (10, 7, 135), with input on at least 12, 10 of them within 15 s (14, 11; 15 ms
