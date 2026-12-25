@@ -270,6 +270,14 @@ describe("a page kept for Back", () => {
     expect(hidden()).toBe(true);
   });
 
+  it("starts over when it was signed in for this tab only, though the tab's store still says so", async () => {
+    await openPage(first, false);
+    pageEvent("pagehide");
+    pageEvent("pageshow");
+    expect(startOver).toHaveBeenCalledTimes(1);
+    expect(hidden()).toBe(true);
+  });
+
   it("starts over when nobody was signed in on it", async () => {
     await openPage(null);
     pageEvent("pagehide");

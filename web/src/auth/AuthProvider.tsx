@@ -183,8 +183,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // A page the browser kept for Back is hidden before it is kept, and shown again
   // only if the stored token is still the one it holds. Compared by TOKEN: after a
-  // sign-out its own is dead, even if the same person signed in again. A page with
-  // nobody signed in always starts over, so a typed password does not come back.
+  // sign-out its own is dead, even if the same person signed in again. Two pages
+  // always start over: one with nobody signed in, so a typed password does not come
+  // back, and one signed in for this tab only, since a page kept for Back can read an
+  // old copy of sessionStorage (seen in Chrome 159 coming back from /play).
   useEffect(() => {
     const onHide = (e: PageTransitionEvent) => {
       if (e.persisted) hidePage();
@@ -192,7 +194,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const onShow = (e: PageTransitionEvent) => {
       if (!e.persisted) return;
       const stored = loadSession();
-      if (held.current && stored?.token === held.current.token) showPage();
+      if (held.current && isRemembered() && stored?.token === held.current.token) showPage();
       else leave(stored);
     };
     window.addEventListener("pagehide", onHide);
