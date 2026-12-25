@@ -394,6 +394,10 @@ pub struct SessionMetrics {
     compositor_frames: AtomicU64,
     rtp_frames: AtomicU64,
     rtp_bytes: AtomicU64,
+    /// `pong.frames.encoded` (protocol/input.md, amendment 122): frames out of the encoder
+    /// the client is sent. Not `frames_out`: the standard encoder also runs under PyroWave
+    /// and would hide a stalled `pyrowaveenc`.
+    pong_encoded: AtomicU64,
     /// `encoder.stall` (#270): the last instant a raw frame entered / an encoded buffer
     /// left the encoder, in ms since [`Self::start`] **plus one** (0 ⇒ never). Two
     /// relaxed stores per frame on probes that already fire; no lock, no allocation.
@@ -566,6 +570,7 @@ impl SessionMetrics {
             compositor_frames: AtomicU64::new(0),
             rtp_frames: AtomicU64::new(0),
             rtp_bytes: AtomicU64::new(0),
+            pong_encoded: AtomicU64::new(0),
             overflow_drops: AtomicU64::new(0),
             pending: Mutex::new(Pending::default()),
             stage: Mutex::new(StagePending::default()),
@@ -650,11 +655,27 @@ impl SessionMetrics {
             .store(self.flow_stamp(t_out), Ordering::Relaxed);
         self.frames_out.fetch_add(1, Ordering::Relaxed);
         self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+        if !self.pyrowave_active.load(Ordering::Relaxed) {
+            self.pong_encoded.fetch_add(1, Ordering::Relaxed);
+        }
         let mut p = self.pending.lock().unwrap();
         if let Some(t_in) = p.queue.pop_front() {
             let ms = t_out.saturating_duration_since(t_in).as_secs_f64() * 1000.0;
             p.samples.push(ms);
         }
+    }
+
+    /// One frame out of `pyrowaveenc` for the attached PyroWave client.
+    pub fn record_pyrowave_out(&self) {
+        self.pong_encoded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `pong.frames` on both transports (protocol/input.md §`pong.frames`, amendment 122).
+    pub fn pong_frames(&self) -> serde_json::Value {
+        serde_json::json!({
+            "captured": self.compositor_frames.load(Ordering::Relaxed),
+            "encoded": self.pong_encoded.load(Ordering::Relaxed),
+        })
     }
 
     pub fn record_source_commits(&self, count: u64) {
@@ -2149,6 +2170,39 @@ mod tests {
         s.set_ladder_res_rung(0);
         assert_eq!(s.drain_window(Instant::now()).ladder_speed_bias, None);
         assert_eq!(s.drain_window(Instant::now()).ladder_res_rung, None);
+    }
+
+    /// Amendment 122: `captured` counts compositor frames; `encoded` counts the standard
+    /// encoder's frames, or `pyrowaveenc`'s while the client is on PyroWave, and never
+    /// goes back across the switch.
+    #[test]
+    fn pong_frames_count_capture_and_the_encoder_the_client_is_sent() {
+        let s = SessionMetrics::new("off", 60);
+        let t = Instant::now();
+        let count = |s: &SessionMetrics, key: &str| s.pong_frames()[key].as_u64().unwrap();
+        let frames = |s: &SessionMetrics| (count(s, "captured"), count(s, "encoded"));
+        assert_eq!(frames(&s), (0, 0));
+        s.record_compositor_frame(None);
+        s.record_compositor_frame(Some(1));
+        s.record_encode_out(t, 100);
+        assert_eq!(frames(&s), (2, 1));
+
+        // On PyroWave the standard encoder still runs, and is not what the client is sent.
+        s.set_pyrowave_active(true);
+        s.record_encode_out(t, 100);
+        assert_eq!(frames(&s), (2, 1));
+        s.record_pyrowave_out();
+        s.record_pyrowave_out();
+        assert_eq!(frames(&s), (2, 3));
+
+        s.set_pyrowave_active(false);
+        s.record_encode_out(t, 100);
+        assert_eq!(frames(&s), (2, 4));
+        assert_eq!(
+            s.pong_frames(),
+            serde_json::json!({ "captured": 2, "encoded": 4 }),
+            "two unsigned members, nothing else"
+        );
     }
 
     #[test]

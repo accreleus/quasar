@@ -24,6 +24,21 @@ export interface ClockSample {
   offset: number;
 }
 
+/** `pong.frames` (protocol/input.md §`pong.frames`, amendment 122): the host's cumulative frame
+ *  counters. Only their change between two pongs means anything; the semantics are the contract's. */
+export interface HostFrames {
+  captured: number;
+  encoded: number;
+}
+
+/** A pong's `frames`; null when the host sent none (an older host) or it is not two counters. */
+export function parseHostFrames(v: unknown): HostFrames | null {
+  if (typeof v !== "object" || v === null) return null;
+  const { captured, encoded } = v as Record<string, unknown>;
+  const counter = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  return counter(captured) && counter(encoded) ? { captured, encoded } : null;
+}
+
 /** A stable clock-offset estimate, ready to persist. */
 export interface ClockEstimate {
   /** host-clock - client-clock offset (ms); add to a browser ts to get host clock. */

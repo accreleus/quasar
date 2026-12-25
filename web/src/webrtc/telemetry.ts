@@ -9,8 +9,8 @@ import { measureDisplayRefreshHz, type MeasurementHandle } from "./displayRefres
 import { isBenchModeEnabled } from "../bench/benchFlag";
 import { classifyClientHealth, type ClientHealth } from "./clientHealth";
 import { getOrCreateDeviceKey } from "./capability";
-import type { ClockEstimate, PostedClock } from "./clockOffset";
-import { estimateClockOffset, shouldPostClock } from "./clockOffset";
+import type { ClockEstimate, HostFrames, PostedClock } from "./clockOffset";
+import { estimateClockOffset, parseHostFrames, shouldPostClock } from "./clockOffset";
 import { CLOCK_REPOST_DELTA_MS, CLOCK_REPOST_INTERVAL_S, PRESENT_MIN_SAMPLES } from "./thresholds";
 import { summarizePresentWindow, type PresentCadence } from "./presentCadence";
 import {
@@ -127,6 +127,9 @@ export interface TelemetrySnapshot {
    * "none this window" without re-deriving getStats parsing. */
   framesDecodedTotal: number;
   bytesReceivedTotal: number;
+  /** The latest pong's `frames` (clockOffset.ts `HostFrames`). Client snapshot only: no wire or
+   *  stored key. Absent when the host's pong carries none (an older host). */
+  hostFrames?: HostFrames;
   /** Audio the stream did not supply (concealed or silent frames), cumulative for the page view; null until audio is measured. */
   audioConcealedSamples: number | null;
   /** Separate runs of that, cumulative for the page view; null until audio is measured. */
@@ -324,6 +327,7 @@ export class SessionTelemetry {
   private pingSeq = 0;
   private readonly pingSends = new Map<number, number>(); // seq -> Date.now() (epoch ms) at send
   private readonly offsetWindow: Array<{ rtt: number; offset: number }> = [];
+  private hostFrames: HostFrames | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
   /**
    * ST-05: posted to POST /v1/sessions/{id}/trace/clock once stable, re-posted
@@ -553,6 +557,7 @@ export class SessionTelemetry {
       negotiatedCodec: this.negotiatedCodec,
       framesDecodedTotal: this.framesDecodedTotal,
       bytesReceivedTotal: this.bytesReceivedTotal,
+      ...(this.hostFrames ? { hostFrames: this.hostFrames } : {}),
       audioConcealedSamples: this.posted.audioConcealedSamples,
       audioConcealmentEvents: this.posted.audioConcealmentEvents,
       // No audio ring on this transport: a WebRTC session never posts the wt_audio_* keys.
@@ -948,6 +953,7 @@ export class SessionTelemetry {
       const id = msg["id"] as number | undefined;
       const ts = msg["ts"] as number | undefined;
       if (id != null && ts != null) this.onPong(id, ts);
+      this.hostFrames = parseHostFrames(msg["frames"]);
     }
   }
 

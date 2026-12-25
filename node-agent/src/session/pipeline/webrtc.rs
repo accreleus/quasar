@@ -1029,9 +1029,25 @@ pub(super) fn connect_state_logging(
     });
 }
 
+/// The DataChannel `pong` (protocol/input.md §Clock sync), with amendment 122's `frames`
+/// when the session has counters.
+fn data_channel_pong(
+    id: i64,
+    host_ts: i64,
+    frames: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut pong = serde_json::json!({ "t": "pong", "id": id, "ts": host_ts });
+    if let Some(frames) = frames {
+        pong["frames"] = frames;
+    }
+    pong
+}
+
 /// Wire the "input" DataChannel: log open, and translate each inbound message into device
 /// input via `sink` (`None` under `use_test_src`). With `webtransport`, only while this
-/// transport's peer holds the session.
+/// transport's peer holds the session. `metrics` feeds `pong.frames`; it is weak because
+/// the channel belongs to the encode pipeline, whose elements the metrics' hooks hold.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn connect_data_channel_open(
     data_channel: &glib::Object,
     sink: InputSink,
@@ -1040,6 +1056,7 @@ pub(super) fn connect_data_channel_open(
     width: i32,
     height: i32,
     transport_mode: &'static str,
+    metrics: Option<std::sync::Weak<SessionMetrics>>,
 ) {
     let label: String = data_channel.property("label");
 
@@ -1071,8 +1088,11 @@ pub(super) fn connect_data_channel_open(
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as i64;
-                    let pong = serde_json::json!({ "t": "pong", "id": id, "ts": host_ts });
-                    let pong_str = pong.to_string();
+                    let frames = metrics
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .map(|m| m.pong_frames());
+                    let pong_str = data_channel_pong(id, host_ts, frames).to_string();
                     if let Ok(ch) = values[0].get::<glib::Object>() {
                         ch.emit_by_name::<()>("send-string", &[&pong_str]);
                     }
@@ -1622,16 +1642,35 @@ pub(crate) fn apply_remote_description(
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_from, answer_is_duplicate, enable_video_fec, error_is_stale_answer,
-        finish_remote_description, make_webrtcbin, munge_offer_sdp, refuses_video,
-        remote_description_error, remote_description_failure_reason, set_audio_receive_latency,
-        signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
+        answer_from, answer_is_duplicate, data_channel_pong, enable_video_fec,
+        error_is_stale_answer, finish_remote_description, make_webrtcbin, munge_offer_sdp,
+        refuses_video, remote_description_error, remote_description_failure_reason,
+        set_audio_receive_latency, signaling_state_nick, AnswerFrom, PcId, SrdFailureKind,
     };
     use gstreamer as gst;
     use gstreamer::prelude::*;
 
     fn init() {
         gst::init().unwrap();
+    }
+
+    /// Amendment 122: without counters the pong is an older host's, byte for byte in
+    /// meaning; with them it gains `frames` and nothing else.
+    #[test]
+    fn the_data_channel_pong_carries_frames_only_when_the_session_has_counters() {
+        assert_eq!(
+            data_channel_pong(17, 5, None),
+            serde_json::json!({ "t": "pong", "id": 17, "ts": 5 })
+        );
+        let metrics = crate::session::metrics::SessionMetrics::new("off", 60);
+        metrics.record_compositor_frame(None);
+        assert_eq!(
+            data_channel_pong(17, 5, Some(metrics.pong_frames())),
+            serde_json::json!({
+                "t": "pong", "id": 17, "ts": 5,
+                "frames": { "captured": 1, "encoded": 0 },
+            })
+        );
     }
 
     /// A standalone webrtcbin with transceiver 0 realized. webrtcbin creates it lazily on

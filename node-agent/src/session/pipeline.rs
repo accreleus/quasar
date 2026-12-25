@@ -570,6 +570,7 @@ pub fn build_session_pipeline(
                 width,
                 height,
                 input_channel_mode,
+                None, // the demo path keeps no session metrics: its pong has no `frames`
             );
             tracing::info!("created 'input' DataChannel ({input_channel_mode}, agent side)");
         }

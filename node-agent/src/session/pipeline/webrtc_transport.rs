@@ -784,6 +784,7 @@ impl WebRtcSlot {
                     cfg.stream.width,
                     cfg.stream.height,
                     input_channel_mode,
+                    Some(Arc::downgrade(&self.metrics)),
                 );
                 tracing::info!(
                     "created 'input' DataChannel ({input_channel_mode}, agent side, encode pipeline)"

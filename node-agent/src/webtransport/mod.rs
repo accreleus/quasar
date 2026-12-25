@@ -1558,20 +1558,25 @@ enum Violation {
 }
 
 /// The answer to a client `ping` (§Ping and pong): its fields echoed, with this agent's
-/// monotonic clock and its wall clock at the same instant.
-fn pong(ping: &Value) -> Value {
+/// monotonic clock and its wall clock at the same instant, and amendment 122's `frames`
+/// when the session has counters.
+fn pong(ping: &Value, frames: Option<Value>) -> Value {
     let wall_ms = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
         * 1000.0;
-    json!({
+    let mut pong = json!({
         "type": "pong",
         "id": ping.get("id"),
         "tc": ping.get("tc"),
         "ts": crate::session::input::host_monotonic_ms(),
         "tw": wall_ms,
-    })
+    });
+    if let Some(frames) = frames {
+        pong["frames"] = frames;
+    }
+    pong
 }
 
 fn hello_ack(
@@ -2846,7 +2851,7 @@ async fn stream(
                             }
                         }
                         Some("ping") => {
-                            let pong = pong(&message);
+                            let pong = pong(&message, media.pong_frames());
                             let write = write_message(&mut send, &pong);
                             if !matches!(tokio::time::timeout(CONTROL_WRITE, write).await, Ok(Ok(()))) {
                                 break QUIET;

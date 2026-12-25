@@ -628,6 +628,13 @@ impl Media {
         st.metrics = Some(metrics);
     }
 
+    /// `pong.frames` (transport-webtransport.md §Ping and pong, amendment 122); `None`
+    /// before the session's metrics are bound or once they are gone.
+    pub(crate) fn pong_frames(&self) -> Option<serde_json::Value> {
+        let metrics = self.lock().metrics.as_ref()?.upgrade()?;
+        Some(metrics.pong_frames())
+    }
+
     /// A PyroWave client is attached: the encode branch has work.
     pub(crate) fn pyrowave_active(&self) -> bool {
         self.lock()
@@ -1423,6 +1430,9 @@ impl Media {
         let Some(config) = st.client.as_ref().and_then(|c| c.pyrowave.clone()) else {
             return;
         };
+        if let Some(m) = st.metrics.as_ref().and_then(std::sync::Weak::upgrade) {
+            m.record_pyrowave_out();
+        }
         let ts_90khz = buffer.pts().map_or(st.last_ts, |pts| {
             (pts.nseconds() as u128 * 90_000 / 1_000_000_000) as u32
         });
@@ -3259,6 +3269,38 @@ mod tests {
                 .encoder_forced_keyframes,
             Some(1)
         );
+    }
+
+    /// Amendment 122: a PyroWave frame counts as encoded for `pong.frames`, the standard
+    /// encoder's do not while the client is on PyroWave, and the count goes on after the
+    /// switch back.
+    #[test]
+    fn pong_frames_count_pyrowave_frames_while_the_client_is_on_pyrowave() {
+        let (media, _encoder, _) = granted();
+        assert_eq!(media.pong_frames(), None, "no metrics bound yet");
+        let metrics = Arc::new(crate::session::metrics::SessionMetrics::new("off", 60));
+        media.set_metrics(Arc::downgrade(&metrics));
+        let encoded = || media.pong_frames().unwrap()["encoded"].as_u64().unwrap();
+
+        metrics.record_encode_out(Instant::now(), 100);
+        assert_eq!(encoded(), 1, "standard, before any PyroWave client");
+
+        let client = media.attach(true, LAN).unwrap();
+        assert_eq!(client.config.codec, "pyrowave");
+        metrics.record_encode_out(Instant::now(), 100);
+        assert_eq!(encoded(), 1, "the standard stream is not this client's");
+        media.on_pyrowave_frame(&pyro_frame());
+        media.on_pyrowave_frame(&pyro_frame());
+        assert_eq!(encoded(), 3);
+
+        media.switch_off(Some(client.id), "client_decode_error");
+        media.on_pyrowave_frame(&pyro_frame());
+        assert_eq!(encoded(), 3, "a late PyroWave frame has no client");
+        metrics.record_encode_out(Instant::now(), 100);
+        assert_eq!(encoded(), 4);
+
+        drop(metrics);
+        assert_eq!(media.pong_frames(), None, "the session's metrics are gone");
     }
 
     /// #1781 Should 6: WebTransport client ids come from the shared Ownership so a rebuilt

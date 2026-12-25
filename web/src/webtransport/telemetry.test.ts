@@ -106,6 +106,15 @@ describe("WtTelemetry", () => {
     expect(snap.rttMs).toBe(4);
   });
 
+  it("carries the latest pong's host frame counters, and none from a pong without them", () => {
+    const h = harness();
+    expect(h.t.tick().hostFrames).toBeUndefined();
+    h.t.pong(4, undefined, { captured: 120, encoded: 118 });
+    expect(h.t.tick().hostFrames).toEqual({ captured: 120, encoded: 118 });
+    h.t.pong(4); // an older host
+    expect(h.t.tick().hostFrames).toBeUndefined();
+  });
+
   it("takes the offset from the pong with the shortest round trip", () => {
     const h = harness();
     h.sync(500, 40);
