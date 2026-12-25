@@ -402,6 +402,24 @@ describe("a profile's playback history reaches every codec tab (#1849)", () => {
     expect(at1080(p1440, hidden1080)).toMatchObject({ profileId: "p-1080", eligibility: "ineligible" });
   });
 
+  it("warns an admin of a hidden profile on a codec tab instead of refusing it: the server's gate skips admins", () => {
+    const data = response(profile("p", chain(), "ineligible", [FAILED]));
+    const spaceFor = (isAdmin: boolean) =>
+      optionsFor({ app: { profile_policy: "inherit" } as never, data, caps: CAPS, isAdmin }).space;
+    for (const codec of ["h264", "hevc", "av1"] as const) {
+      const picked = draft({ codec });
+      const at = optionColumns(spaceFor(true), picked).resolution.find((r) => r.value === 1440)!;
+      expect({ enabled: at.enabled, tags: at.tags, why: at.why }).toEqual({ enabled: true, tags: ["risky"], why: HELD });
+      expect(verdict(spaceFor(true), picked)).toEqual({ tone: "risky", text: HELD });
+      expect(resolveSelection(spaceFor(false), picked)?.eligibility).toBe("ineligible");
+    }
+    expect(resolveSelection(spaceFor(true), draft())?.eligibility).toBe("ineligible"); // Auto is unchanged
+    // A refused rung stays refused for an admin, as before.
+    const refused = rung("h264", 2560, 1440, 60, 20000, "ineligible", [FAILED], 3);
+    const space = buildOptionSpace(response(profile("p", chain(refused), "ineligible", [FAILED])).profiles, CAPS, "", true);
+    expect(resolveSelection(space, draft({ codec: "h264" }))?.eligibility).toBe("ineligible");
+  });
+
   it("judges a pinned app's codecs by the pinned profile, the one Play sends", () => {
     const pinnedTo = (id: string, ...ps: ReturnType<typeof profile>[]) => {
       const app = { profile_policy: "force", default_profile_id: id } as never;

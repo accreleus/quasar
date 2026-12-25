@@ -137,14 +137,16 @@ function autoReasons(p: LaunchProfileEvaluation, top: ProfileEvaluation | undefi
 }
 
 /** A hand-picked codec's verdict: its rung's, unless the profile itself is refused or due a retry.
- * The profile's other reasons are its top rung's, so they never speak for this one (#1849). */
+ * The profile's other reasons are its top rung's, so they never speak for this one (#1849).
+ * The server's eligibility gate skips admins, so a refused profile only warns them. */
 function codecVerdict(
   p: LaunchProfileEvaluation,
   rung: ProfileEvaluation,
   top: ProfileEvaluation | undefined,
+  isAdmin: boolean,
 ): Pick<OptionEntry, "eligibility" | "reasons"> {
   if (rung.eligibility !== "ineligible") {
-    if (p.eligibility === "ineligible") return { eligibility: "ineligible", reasons: p.reasons };
+    if (p.eligibility === "ineligible") return { eligibility: isAdmin ? "risky" : "ineligible", reasons: p.reasons };
     if (retryDue(p, top)) return { eligibility: "risky", reasons: [RETRY_DUE, ...rung.reasons] };
   }
   return { eligibility: rung.eligibility, reasons: rung.reasons };
@@ -177,6 +179,7 @@ export function buildOptionSpace(
   profiles: LaunchProfileEvaluation[],
   codecCaps: CodecCapabilities,
   recommendedId: string,
+  isAdmin = false,
 ): OptionSpace {
   const autoEntries: OptionEntry[] = profiles.map((p) => {
     const rungs = orderedRungs(p);
@@ -220,7 +223,7 @@ export function buildOptionSpace(
       const rungs = orderedRungs(p);
       const rung = rungs.find((r) => r.codec === codec);
       if (!rung) continue;
-      const verdict = codecVerdict(p, rung, rungs[0]);
+      const verdict = codecVerdict(p, rung, rungs[0], isAdmin);
       const key = `${rung.width}x${rung.height}x${rung.fps}`;
       const natural = p.nominal.height === rung.height && p.nominal.fps === rung.fps;
       const existing = byKey.get(key);
@@ -614,7 +617,7 @@ export function optionsFor(input: {
   isAdmin: boolean;
 }): LaunchOptionsModel {
   const { app, data, caps, isAdmin } = input;
-  let space = buildOptionSpace(data.profiles, caps, data.recommended_id);
+  let space = buildOptionSpace(data.profiles, caps, data.recommended_id, isAdmin);
 
   // The pin must actually resolve before it disables anything: a forced app
   // with a null or ineligible `default_profile_id` would otherwise lock the
