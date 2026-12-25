@@ -127,7 +127,7 @@ func (h *Handler) handlePostTraceFrames(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var req framesChunk
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxFramesBodyBytes)).Decode(&req); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed,
 			"malformed or oversize frame records body")
 		return
@@ -268,8 +268,8 @@ func (ref frameRef) decode(clock *telemetry.Clock) frameResp {
 		View:          ref.view,
 		Seq:           measuredU32(b[0:]),
 		TsUnixMs:      tenths(ref.ts),
-		LastArrivalMs: measuredMs(b[12:]),
-		DecodeInMs:    measuredMs(b[14:]),
+		LastArrivalMs: measuredMs(b[14:]),
+		DecodeInMs:    measuredMs(b[12:]),
 		DecodeMs:      measuredMs(b[16:]),
 		PresentMs:     measuredMs(b[18:]),
 		SizeBytes:     measuredU32(b[20:]),
