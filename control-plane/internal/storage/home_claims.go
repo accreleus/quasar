@@ -335,7 +335,10 @@ type ReleaseHomeClaimReq struct {
 	AppID                  string
 	ExpectedState          string
 	ExpectedConflictReason string
-	Attestation            string // the admin's statement, kept in the audit record
+	// ExpectedPendingHomeOperation is the claim's hold as the admin read it. True also
+	// accepts ending that hold without its host's cleanup proof (amendment 135).
+	ExpectedPendingHomeOperation bool
+	Attestation                  string // the admin's statement, kept in the audit record
 }
 
 // ReleasedHomeClaim is what a release removed.
@@ -352,6 +355,9 @@ type ReleasedHomeClaim struct {
 // agent will ever confirm them and the claim would refuse launch forever.
 // Nothing on disk is touched. A claim with any location on a host that still
 // exists is refused: choosing between live copies is the rest of #347.
+//
+// A hold on such a claim can never get its proof, so the release ends it, but only when the
+// request names it. The checks below run in the contract's order (control-api.md §Storage).
 //
 // Lock order is the GC path's: the per-user advisory lock, then the claim,
 // then its user_homes rows.
@@ -399,8 +405,14 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 		  AND (s.state NOT IN ('stopped','failed') OR s.teardown_held))`, req.UserID, canonical).Scan(&live); err != nil {
 		return ReleasedHomeClaim{}, fmt.Errorf("check live sessions: %w", err)
 	}
-	if held || live {
+	if live {
 		return ReleasedHomeClaim{}, ErrClaimInUse
+	}
+	if held && !req.ExpectedPendingHomeOperation {
+		return ReleasedHomeClaim{}, ErrClaimInUse
+	}
+	if !held && req.ExpectedPendingHomeOperation {
+		return ReleasedHomeClaim{}, ErrClaimChanged
 	}
 	var located int
 	var hostless []string
@@ -431,6 +443,14 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 	if located > 0 {
 		return ReleasedHomeClaim{}, ErrClaimNotReleasable
 	}
+	if held {
+		// Before the delete, which the trigger refuses for a held claim (QH001).
+		if _, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id=NULL,
+			pending_home_token=NULL,pending_home_started_at=NULL
+			WHERE user_id=$1::uuid AND canonical_app_id=$2::uuid`, req.UserID, canonical); err != nil {
+			return ReleasedHomeClaim{}, fmt.Errorf("end home hold: %w", err)
+		}
+	}
 	if len(hostless) > 0 {
 		if _, err := tx.Exec(ctx, `DELETE FROM user_homes WHERE id::text = ANY($1)`, hostless); err != nil {
 			return ReleasedHomeClaim{}, fmt.Errorf("remove host-less homes: %w", err)
@@ -444,6 +464,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 		"user_id": req.UserID, "canonical_app_id": canonical,
 		"previous_state": state, "previous_conflict_reason": *reason,
 		"rows_removed": len(hostless), "attestation": req.Attestation,
+		"pending_home_operation_released": held,
 	}); err != nil {
 		return ReleasedHomeClaim{}, err
 	}

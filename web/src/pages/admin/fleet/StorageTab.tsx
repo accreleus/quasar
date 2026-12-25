@@ -27,10 +27,12 @@ import { IconSearch } from "../../../components/icons";
 import { Modal } from "../../../components/Modal";
 import { ResourceStates } from "../../../components/ResourceStates";
 import { Table, type TableColumn } from "../../../components/Table";
+import { Checkbox } from "../../../components/TextField";
 import { useToast } from "../../../components/Toast";
 import { bytes, bytesFromMb } from "../../../lib/format/bytes";
 import { useFleetContext } from "../../../lib/fleet/FleetContext";
 import { relativeTime } from "../../../lib/format/relativeTime";
+import { useAdminAction } from "../../../lib/resource/action";
 import { rethrowPartialData, useResource } from "../../../lib/resource/react";
 import { useSectionHead } from "../../../components/shell/sectionHead";
 import { runNowErrorMessage } from "./jobsFormat";
@@ -64,6 +66,16 @@ function providerLabel(value: string): string {
   const known = PROVIDER_LABELS[value as StorageProvider];
   if (known) return known;
   return value.length === 0 ? "—" : value[0].toUpperCase() + value.slice(1);
+}
+
+function releaseFailure(e: unknown): string {
+  if (e instanceof ApiError && e.code === "conflict") {
+    return "This claim changed since the page loaded. Close this and check it again.";
+  }
+  if (e instanceof ApiError && e.code === "home_in_use") {
+    return "A session or home operation is using this claim. Stop it first.";
+  }
+  return e instanceof ApiError ? e.message : "Release failed.";
 }
 
 export function StorageTab() {
@@ -111,8 +123,8 @@ export function StorageTab() {
   const [tombstoneInFlight, setTombstoneInFlight] = useState(false);
   const [releasing, setReleasing] = useState<AdminHomeClaim | null>(null);
   const [releaseNote, setReleaseNote] = useState("");
+  const [releaseChecked, setReleaseChecked] = useState(false);
   const [releaseError, setReleaseError] = useState<string | null>(null);
-  const [releaseInFlight, setReleaseInFlight] = useState(false);
   const [reclaimOpen, setReclaimOpen] = useState(false);
   const [reclaiming, setReclaiming] = useState(false);
 
@@ -178,37 +190,40 @@ export function StorageTab() {
 
   // ── Release a claim whose host is gone (amendment 15, #379) ────────────
   // The server decides releasability; the menu only offers it for the shape
-  // it can accept (a conflict with no owner and no recorded host).
-  const closeRelease = () => { setReleasing(null); setReleaseNote(""); setReleaseError(null); };
-  const confirmRelease = async () => {
-    if (!token || !releasing || !releasing.conflict_reason) return;
-    setReleaseInFlight(true);
+  // it can accept (a conflict with no owner and no recorded host). A claim that
+  // still has a hold needs the tick box too (amendment 135, #347).
+  const showRelease = (c: AdminHomeClaim | null) => {
+    setReleaseNote("");
+    setReleaseChecked(false);
     setReleaseError(null);
-    try {
-      await claimsRes.mutate((ctx) => adminApi.releaseHomeClaim(ctx.token, {
-        user_id: releasing.user_id,
-        app_id: releasing.canonical_app_id,
-        expected_state: releasing.state,
-        expected_conflict_reason: releasing.conflict_reason!,
-        attestation: releaseNote.trim(),
-      }));
-      closeRelease();
-      await claimsRes.refresh({ silent: true });
-      await res.refresh({ silent: true });
-    } catch (e: unknown) {
-      if (e instanceof ApiError && e.code === "conflict") {
-        setReleaseError("This claim changed since the page loaded. Close this and check it again.");
-      } else if (e instanceof ApiError && e.code === "home_in_use") {
-        setReleaseError("A session or home operation is using this claim. Stop it first.");
-      } else {
-        setReleaseError(e instanceof ApiError ? e.message : "Release failed.");
-      }
-    } finally {
-      setReleaseInFlight(false);
-    }
+    setReleasing(c);
   };
+  const release = useAdminAction<[AdminHomeClaim, string], void>(
+    (c, attestation) => claimsRes.mutate((ctx) => adminApi.releaseHomeClaim(ctx.token, {
+      user_id: c.user_id,
+      app_id: c.canonical_app_id,
+      expected_state: c.state,
+      expected_conflict_reason: c.conflict_reason!,
+      ...(c.pending_home_operation && { expected_pending_home_operation: true as const }),
+      attestation,
+    })),
+    {
+      failure: releaseFailure,
+      onSuccess: () => {
+        showRelease(null);
+        void claimsRes.refresh({ silent: true });
+        void res.refresh({ silent: true });
+      },
+      onFailure: (e) => {
+        setReleaseError(releaseFailure(e));
+        // So that "check it again" shows the claim as it is now.
+        if (e instanceof ApiError && e.code === "conflict") void claimsRes.refresh({ silent: true });
+      },
+    },
+  );
+  const releaseInFlight = release.pending != null;
   const releasable = (c: AdminHomeClaim) =>
-    c.state === "conflict" && !c.host_id && c.recorded_host_ids.length === 0 && !c.pending_home_operation;
+    c.state === "conflict" && !c.host_id && c.recorded_host_ids.length === 0;
 
   // ── Reclaim pending — runs the home.gc job now, once per host that has a
   //    pending home (see the file banner for why this isn't tombstoneHome).
@@ -405,7 +420,7 @@ export function StorageTab() {
               label: "Release claim",
               variant: "danger",
               disabled: !releasable(c),
-              onClick: () => { setReleaseNote(""); setReleaseError(null); setReleasing(c); },
+              onClick: () => showRelease(c),
             }]}
             label={`Actions for ${c.username ?? "this user"}'s ${c.app_name ?? "app"} claim`}
           />
@@ -606,17 +621,24 @@ export function StorageTab() {
 
       <Modal
         open={!!releasing}
-        onClose={closeRelease}
+        onClose={() => showRelease(null)}
         title="Release home claim"
         footer={
           <>
-            <Button variant="ghost" onClick={closeRelease} disabled={releaseInFlight}>
+            <Button variant="ghost" onClick={() => showRelease(null)} disabled={releaseInFlight}>
               Cancel
             </Button>
             <Button
               variant="danger"
-              onClick={() => void confirmRelease()}
-              disabled={releaseInFlight || releaseNote.trim() === ""}
+              onClick={() => {
+                if (!releasing) return;
+                setReleaseError(null);
+                void release.run(releasing, releaseNote.trim());
+              }}
+              disabled={
+                releaseInFlight || releaseNote.trim() === "" ||
+                (releasing?.pending_home_operation === true && !releaseChecked)
+              }
             >
               {releaseInFlight ? "Releasing…" : "Release"}
             </Button>
@@ -630,6 +652,14 @@ export function StorageTab() {
               {" "}{releasing.app_name ?? "this app"} again with a new home. No files are moved or deleted.
               If the machine comes back with the same storage root, the old home is picked up again.
             </p>
+            {releasing.pending_home_operation && (
+              <div className="note warn">
+                The last session on this home never confirmed that it closed. Release only if that machine is off
+                for good, or nothing on it still uses this home. The user starts with a new, empty home, unless the
+                app runs on that machine again. If its storage root is on a network share that other hosts use too,
+                those hosts reach the same files, and a container left running on it could still write to this home.
+              </div>
+            )}
             <label className="col gap2">
               <span className="muted">What did you check? (kept in the activity log)</span>
               <textarea
@@ -643,6 +673,14 @@ export function StorageTab() {
                 style={{ width: "100%" }}
               />
             </label>
+            {releasing.pending_home_operation && (
+              <Checkbox
+                checked={releaseChecked}
+                onChange={setReleaseChecked}
+                disabled={releaseInFlight}
+                label="I checked that nothing on that machine still uses this home."
+              />
+            )}
             {releaseError && (
               <p className="form-error" role="alert">
                 {releaseError}

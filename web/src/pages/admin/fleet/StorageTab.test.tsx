@@ -125,13 +125,78 @@ describe("StorageTab", () => {
     const dialog = await screen.findByRole("dialog", { name: "Release home claim" });
     const release = within(dialog).getByRole("button", { name: "Release" }) as HTMLButtonElement;
     expect(release.disabled).toBe(true);
+    expect(within(dialog).queryByRole("checkbox")).toBeNull();
     fireEvent.change(within(dialog).getByLabelText("What did you check"), { target: { value: "machine retired" } });
     fireEvent.click(release);
 
-    await waitFor(() => expect(adminApi.releaseHomeClaim).toHaveBeenCalledWith("token", {
+    // Strict: an older control plane answers 400 to a field it does not know.
+    await waitFor(() => expect(vi.mocked(adminApi.releaseHomeClaim).mock.calls).toStrictEqual([["token", {
       user_id: "u-alice", app_id: "a-steam", expected_state: "conflict",
       expected_conflict_reason: "claim_owner_missing", attestation: "machine retired",
-    }));
+    }]]));
+  });
+
+  const heldClaim = {
+    user_id: "u-alice", username: "alice", canonical_app_id: "a-steam", app_name: "Steam",
+    host_id: null, host_name: null, state: "conflict", conflict_reason: "claim_owner_missing",
+    materialized_at: null, recorded_host_ids: [], pending_home_operation: true,
+  };
+  async function openHeldRelease() {
+    fireEvent.click(await screen.findByLabelText(/Actions for alice's Steam claim/));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Release claim" }));
+    const dialog = await screen.findByRole("dialog", { name: "Release home claim" });
+    return {
+      dialog,
+      release: within(dialog).getByRole("button", { name: "Release" }) as HTMLButtonElement,
+      note: within(dialog).getByLabelText("What did you check"),
+      tick: within(dialog).getByRole("checkbox", {
+        name: "I checked that nothing on that machine still uses this home.",
+      }) as HTMLInputElement,
+    };
+  }
+
+  it("ends the hold of a claim whose host is gone, only with the note and the tick", async () => {
+    vi.mocked(adminApi.listAdminHomes).mockResolvedValue({ items: [], next_cursor: null } as never);
+    vi.mocked(adminApi.listAdminHomeClaims).mockResolvedValue({ items: [heldClaim], next_cursor: null } as never);
+    vi.mocked(adminApi.releaseHomeClaim).mockResolvedValue(undefined as never);
+    renderPage();
+
+    const first = await openHeldRelease();
+    expect(within(first.dialog).getByText(/never confirmed that it closed/).textContent).toMatch(/network share/);
+    fireEvent.click(first.tick);
+    expect(first.release.disabled).toBe(true);
+    fireEvent.click(within(first.dialog).getByRole("button", { name: "Cancel" }));
+
+    const { release, note, tick } = await openHeldRelease();
+    expect(tick.checked).toBe(false);
+    fireEvent.change(note, { target: { value: "machine retired" } });
+    expect(release.disabled).toBe(true);
+    fireEvent.click(tick);
+    expect(release.disabled).toBe(false);
+    fireEvent.click(release);
+
+    await waitFor(() => expect(vi.mocked(adminApi.releaseHomeClaim).mock.calls).toStrictEqual([["token", {
+      user_id: "u-alice", app_id: "a-steam", expected_state: "conflict",
+      expected_conflict_reason: "claim_owner_missing", expected_pending_home_operation: true,
+      attestation: "machine retired",
+    }]]));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("keeps the dialog open on a changed claim and reads the claims again", async () => {
+    vi.mocked(adminApi.listAdminHomes).mockResolvedValue({ items: [], next_cursor: null } as never);
+    vi.mocked(adminApi.listAdminHomeClaims).mockResolvedValue({ items: [heldClaim], next_cursor: null } as never);
+    vi.mocked(adminApi.releaseHomeClaim).mockRejectedValue(new ApiError(409, "conflict", "changed"));
+    renderPage();
+
+    const { dialog, release, note, tick } = await openHeldRelease();
+    fireEvent.change(note, { target: { value: "machine retired" } });
+    fireEvent.click(tick);
+    const reads = vi.mocked(adminApi.listAdminHomeClaims).mock.calls.length;
+    fireEvent.click(release);
+
+    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/This claim changed/);
+    await waitFor(() => expect(vi.mocked(adminApi.listAdminHomeClaims).mock.calls.length).toBeGreaterThan(reads));
   });
 
   it("does not offer release for a claim with a recorded host", async () => {

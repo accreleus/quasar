@@ -93,11 +93,14 @@ type releaseHomeClaimReq struct {
 	AppID                  string `json:"app_id"`
 	ExpectedState          string `json:"expected_state"`
 	ExpectedConflictReason string `json:"expected_conflict_reason"`
-	Attestation            string `json:"attestation"`
+	// ExpectedPendingHomeOperation may be left out: false.
+	ExpectedPendingHomeOperation bool   `json:"expected_pending_home_operation"`
+	Attestation                  string `json:"attestation"`
 }
 
 // POST /v1/admin/storage/home-claims/release — amendment 15 (#379): release a
-// conflicting claim whose owner host is gone. Bookkeeping only.
+// conflicting claim whose owner host is gone, and with amendment 135 its hold.
+// Bookkeeping only.
 func (h *Handler) handleReleaseHomeClaim(w http.ResponseWriter, r *http.Request) {
 	var req releaseHomeClaimReq
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
@@ -128,7 +131,8 @@ func (h *Handler) handleReleaseHomeClaim(w http.ResponseWriter, r *http.Request)
 	_, err := h.mgr.ReleaseHomeClaim(r.Context(), ReleaseHomeClaimReq{
 		ActorUserID: user.ID, UserID: req.UserID, AppID: req.AppID,
 		ExpectedState: req.ExpectedState, ExpectedConflictReason: req.ExpectedConflictReason,
-		Attestation: attestation,
+		ExpectedPendingHomeOperation: req.ExpectedPendingHomeOperation,
+		Attestation:                  attestation,
 	})
 	switch {
 	case errors.Is(err, ErrClaimNotFound):
