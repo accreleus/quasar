@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"net/http"
-	"strconv"
 	"testing"
 	"time"
 
@@ -131,36 +130,35 @@ func TestTeardownSweepHoldsNothingForARowWithNoHost(t *testing.T) {
 	}
 }
 
-func TestStoppingRetryAfterIsTheTimeLeft(t *testing.T) {
+func TestStoppingRetryAfterNeverPointsPastTheBound(t *testing.T) {
 	r := newReapServer(t, "teardownretry@test.local", "teardownretry")
 	app := seedManagedApp(t, r.pool, `{"image":"teardown:1"}`)
 	provisionHome(t, r.pool, r.userID, app, r.s.hostID)
 	holder := r.running(t, app, true)
 	r.reapStopping(holder.ID)
 
-	retryAfter := func() int {
+	retryAfter := func() string {
 		t.Helper()
 		resp, body := launchHTTP(t, r.srv.URL, r.token, app)
 		if resp.StatusCode != http.StatusConflict || body.Error.Code != "home_in_use" {
 			t.Fatalf("launch during the teardown: %d %q, want 409 home_in_use", resp.StatusCode, body.Error.Code)
 		}
-		n, err := strconv.Atoi(resp.Header.Get("Retry-After"))
-		if err != nil {
-			t.Fatalf("Retry-After %q is not whole seconds", resp.Header.Get("Retry-After"))
-		}
-		return n
+		return resp.Header.Get("Retry-After")
 	}
-	whole := int((teardownTimeout + teardownSweepInterval).Seconds())
-	if got := retryAfter(); got > whole || got < whole-5 {
-		t.Errorf("at the start Retry-After = %d, want about %d", got, whole)
+	if got := retryAfter(); got != homeStoppingRetryAfterSeconds {
+		t.Errorf("at the start Retry-After = %q, want the interval %q", got, homeStoppingRetryAfterSeconds)
 	}
 	r.coord.stopBegan(holder.ID, teardownTimeout-10*time.Second)
-	if got := retryAfter(); got > 15 || got < 10 {
-		t.Errorf("10 s before the bound Retry-After = %d, want 10 to 15", got)
+	if got := retryAfter(); got != homeStoppingRetryAfterSeconds {
+		t.Errorf("10 s before the bound Retry-After = %q, want the interval %q", got, homeStoppingRetryAfterSeconds)
+	}
+	r.coord.stopBegan(holder.ID, teardownTimeout+teardownSweepInterval-500*time.Millisecond)
+	if got := retryAfter(); got != "1" {
+		t.Errorf("half a second before the holder is ended Retry-After = %q, want 1", got)
 	}
 	r.coord.stopBegan(holder.ID, 2*teardownTimeout)
-	if got := retryAfter(); got != 1 {
-		t.Errorf("past the bound, before the sweep, Retry-After = %d, want 1", got)
+	if got := retryAfter(); got != "1" {
+		t.Errorf("past the bound, before the sweep, Retry-After = %q, want 1", got)
 	}
 }
 

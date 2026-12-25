@@ -43,13 +43,19 @@ func (c *Coordinator) stopAge(sessionID string) time.Duration {
 	return time.Since(at)
 }
 
+// stoppingRetryInterval is homeStoppingRetryAfterSeconds as a duration.
+const stoppingRetryInterval = 2 * time.Second
+
 // stoppingRetryAfter is the Retry-After for a refusal whose holder is `stopping`:
-// the whole seconds until the sweep has ended it, at least 1. "" names no holder.
+// the interval at which to ask again, or the whole seconds until the sweep has
+// ended the holder when that is sooner, at least 1. "" names no holder.
+// Not the time left itself: a client waits Retry-After out before it asks again,
+// and most teardowns end in seconds.
 func (c *Coordinator) stoppingRetryAfter(holder string) string {
 	if c == nil || holder == "" {
 		return ""
 	}
-	left := teardownTimeout + teardownSweepInterval - c.stopAge(holder)
+	left := min(stoppingRetryInterval, teardownTimeout+teardownSweepInterval-c.stopAge(holder))
 	return strconv.Itoa(max(1, int(math.Ceil(left.Seconds()))))
 }
 

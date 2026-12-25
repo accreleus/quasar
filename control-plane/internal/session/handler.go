@@ -55,7 +55,8 @@ type Handler struct {
 const capacityExhaustedRetryAfterSeconds = "5"
 
 // homeStoppingRetryAfterSeconds is the Retry-After on a launch's 409 home_in_use
-// whose stopping holder may not be named to the coordinator's stop clock.
+// whose holder is `stopping`: the interval at which to ask again. Less in the
+// holder's last second (stoppingRetryAfter).
 const homeStoppingRetryAfterSeconds = "2"
 
 const stopWriteHeadroom = time.Second
