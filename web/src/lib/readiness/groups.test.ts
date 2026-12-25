@@ -15,6 +15,7 @@ const AGENT_CHECK_IDS = [
   "health_addr_bindable",
   // Host probes (host_probe.rs).
   "media_probe",
+  "encoder_fallback",
   "application_gpu_probe",
   "input_probe",
   "audio_probe",
@@ -244,6 +245,12 @@ describe("readiness groups (#102)", () => {
     expect(gpu?.checks.map((x) => x.id)).toEqual(["media_probe_gpu0", "media_probe_gpu1", "render_node"]);
     const other = groups.find((g) => g.key === "other");
     expect(other).toBeUndefined();
+  });
+
+  it("places a GPU's encoder fallback warning in the gpu group (#1784)", () => {
+    const { groups } = groupChecks([c("media_probe_gpu0"), c("encoder_fallback_gpu0", "warn")]);
+    expect(groups.map((g) => g.key)).toEqual(["gpu"]);
+    expect(groups[0].checks.map((x) => x.id)).toEqual(["encoder_fallback_gpu0", "media_probe_gpu0"]);
   });
 
   it("folds per-GPU codec probe checks (media_probe_gpu<N>_<codec>) under the media probe in the gpu group", () => {

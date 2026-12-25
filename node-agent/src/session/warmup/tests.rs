@@ -165,9 +165,9 @@ impl WarmupHost for FakeHost {
     fn container_home(&self, _image: &str) -> Option<String> {
         self.container_home.clone()
     }
-    fn launch(&self, req: &WarmupLaunch) -> Result<Box<dyn WarmupSession>, String> {
+    fn launch(&self, req: &WarmupLaunch) -> Result<Box<dyn WarmupSession>, WarmupError> {
         if let Some(e) = &self.launch_err {
-            return Err(e.clone());
+            return Err(WarmupError::Failed(e.clone()));
         }
         self.launched.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeSession {

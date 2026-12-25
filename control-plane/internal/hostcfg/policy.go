@@ -152,6 +152,8 @@ func policyGroup(key string) (string, string) {
 // An Automatic hardware value is shown as applied only when the observed
 // value reconstructs the exact full group digest verified by this connection's
 // agent journal. A retained legacy effective map alone proves nothing.
+// While the host runs an encoder fallback, an Automatic encoder is shown as the
+// approved `vulkan`, not as the observed encoder (amendment 128).
 func verifiedHardwareValues(group PolicyGroup, choices map[string]PolicyChoice, baseline map[string]any, effective map[string]string) (map[string]any, bool) {
 	if group.AppliedDigest == nil || group.AppliedRevision == nil || *group.AppliedRevision != group.DesiredRevision {
 		return nil, false
@@ -186,12 +188,23 @@ func verifiedHardwareValues(group PolicyGroup, choices map[string]PolicyChoice, 
 			return nil, false
 		}
 	}
-	digest, err := digestJSON(map[string]any{"group": "hardware", "scope": "restart", "revision": group.DesiredRevision,
-		"settings": settings, "resolved_settings": resolved})
-	if err != nil || digest != *group.AppliedDigest {
-		return nil, false
+	matches := func() bool {
+		digest, err := digestJSON(map[string]any{"group": "hardware", "scope": "restart", "revision": group.DesiredRevision,
+			"settings": settings, "resolved_settings": resolved})
+		return err == nil && digest == *group.AppliedDigest
 	}
-	return resolved, true
+	if matches() {
+		return resolved, true
+	}
+	// A host on its fallback encoder reports that one, while its journal holds the vulkan
+	// that was approved (accreleus/quasar#1784).
+	if settings["encoder"].Source == "automatic" {
+		resolved["encoder"] = "vulkan"
+		if matches() {
+			return resolved, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error) {

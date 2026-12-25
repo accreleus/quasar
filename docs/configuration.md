@@ -442,7 +442,7 @@ has not been validated live; only the single-GPU-at-a-non-zero-index case has.
 
 | Variable | Default | Values / notes |
 |---|---|---|
-| `QUASAR_ENCODER` | unset → **auto-detect** | Unset or empty → the agent detects the GPU vendor (configured render node's sysfs vendor, then `/dev/nvidia*` device nodes, then a `/dev/dri/renderD*` scan) and defaults **nvidia → `vulkan`, amd → `vulkan`, intel → `va`, no GPU → `openh264`** (nvidia on driver 620.70.06 → `nvenc`, #1783) (logged at startup as `token=encoder-autodetect`). Explicit values select the encoder family (codec compatibility exclusions still apply): `va`/`vaapi` → AMD/Intel VA-API HW; `nvenc`/`nvidia` → NVENC HW; `vulkan` → `vulkanh264enc` (zero-copy NV12 `memory:VulkanImage` from `waylanddisplaysrc vulkan=true`); `openh264` → software. Any other non-empty value falls back to `openh264` with a `token=encoder-env-unrecognized` warn. Compose passes the var through unset by default (`docker-compose.yml`; the NVIDIA overlay sets nothing — see [NVIDIA hosts default to Vulkan](#nvidia-hosts-default-to-vulkan)). An explicit `QUASAR_ENCODER=nvenc` in `deploy/.env` (or an admin host override) selects NVENC for eligible codecs; it does not bypass the known RTX 5090 / 595.99.02 AV1 exclusion below. |
+| `QUASAR_ENCODER` | unset → **auto-detect** | Unset or empty → the agent detects the GPU vendor (configured render node's sysfs vendor, then `/dev/nvidia*` device nodes, then a `/dev/dri/renderD*` scan) and defaults **nvidia → `vulkan`, amd → `vulkan`, intel → `va`, no GPU → `openh264`** (nvidia on driver 620.70.06 → `nvenc`, #1783) (logged at startup as `token=encoder-autodetect`). If a `vulkan` default crashes in a GPU's media probe, the GPU [falls back to the vendor's own encoder](#when-the-default-encoder-crashes). Explicit values select the encoder family (codec compatibility exclusions still apply): `va`/`vaapi` → AMD/Intel VA-API HW; `nvenc`/`nvidia` → NVENC HW; `vulkan` → `vulkanh264enc` (zero-copy NV12 `memory:VulkanImage` from `waylanddisplaysrc vulkan=true`); `openh264` → software. Any other non-empty value falls back to `openh264` with a `token=encoder-env-unrecognized` warn. Compose passes the var through unset by default (`docker-compose.yml`; the NVIDIA overlay sets nothing — see [NVIDIA hosts default to Vulkan](#nvidia-hosts-default-to-vulkan)). An explicit `QUASAR_ENCODER=nvenc` in `deploy/.env` (or an admin host override) selects NVENC for eligible codecs; it does not bypass the known RTX 5090 / 595.99.02 AV1 exclusion below. |
 | `QUASAR_RENDER_NODE` | `software` | DRM render node for the HW compositor/encode. Recommend the stable `/dev/dri/by-path/pci-<addr>-render` form over a raw `/dev/dri/renderD1xx` — render-node numbering is PCI-enumeration order and can flip across reboots (e.g. after a kernel/driver update reorders GPU probing). The agent canonicalizes a `by-path`/symlink value to its resolved `renderD*` target at load (host-observability), logging `render_node <raw> -> <canonical>`; this is what's reported in `effective_settings` and used to pin the VA encoder. Leave `software` only for the SW path. |
 | `QUASAR_REQUIRE_HW_RENDER` | `1` (require) | #378 W2.3 fail-closed knob. The compositor bus can post a **Warning** — not an Error — when it silently falls back to software rendering (gst-wayland-display's `wolf-renderer-degraded` bus marker (the historical `quasar-renderer-degraded` spelling is still matched), emitted only from its dmabuf-import failure path). Default `1`/unset **fails the session closed** on a *repeat* of that signal (debounced: a single marker only warns + arms a 30s window; a second marker within the window trips the fail-closed path — a one-off transient during compositor warmup does not) instead of streaming a silently software-rendered picture (black, for GL clients). `0`/`false` permits the degraded mode and lets the session keep running. The default is global (not gated on GPU assignment) but is safe as such: the marker is only ever emitted from the dmabuf-import path, which a `render-node=software` session's compositor never takes — a software session simply never has anything to trigger on. |
 | `QUASAR_CUDA_DEVICE` | `0` | NVENC GPU index (≥0). Pins the CUDA device for multi-GPU NVENC boxes. |
@@ -637,6 +637,27 @@ What this means in practice:
   unchanged; `QUASAR_ENCODER` is a restart-class knob either way.
 - **Intel hosts auto-detect to `va`; AMD hosts auto-detect to `vulkan`** (set
   `QUASAR_ENCODER=va` in `deploy/.env` to keep an AMD host on VA-API).
+
+#### When the default encoder crashes
+
+When the auto-selected `vulkan` encoder kills its media probe with a signal (SIGABRT, SIGSEGV
+and the like), the agent probes the same GPU again with the vendor's own encoder: `nvenc` on
+NVIDIA, `va` on AMD and Intel (#1784). If that probe passes, the GPU takes sessions on it.
+Readiness shows the warning `encoder_fallback_gpu<N>`, naming the encoder that crashed and the
+signal, and the agent logs `token=encoder-probe-crashed`.
+
+- **Then choose the working encoder yourself** (`QUASAR_ENCODER=nvenc` or `va`, or the host's
+  encoder setting). The agent does not remember a fallback across a restart: it tries `vulkan`
+  first again, and a session that starts before that probe ends can crash the agent.
+- **Only a crash of the default counts.** An encoder you chose is never replaced: if it
+  crashes, the GPU stays blocked. A probe that fails with an error blocks the GPU as before. A
+  probe that times out, or is killed with SIGKILL or SIGTERM, is inconclusive and does not
+  cause a fallback.
+- **If the other encoder does not pass**, the GPU stays blocked and the failed check names both.
+- **It is per GPU.** Another GPU in the same host keeps the default. While the GPUs of a host
+  are on different encoders, template warm-ups are skipped.
+- **A driver or encoder settings change** also tries `vulkan` first again; until that probe
+  ends, new sessions stay on the fallback. Running sessions keep the encoder they started with.
 
 Where each codec ends up on a `vulkan` host:
 
