@@ -47,6 +47,15 @@ fn helper_files(engine: &Engine) -> Vec<String> {
     }
 }
 
+fn lock_file(engine: &Engine, operation: &str) -> std::path::PathBuf {
+    let key: String = Sha256::digest(operation.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let state = engine.config.image_state_path.as_ref().unwrap();
+    state.join("helpers").join(format!("{key}.lock"))
+}
+
 fn only_intent(engine: &Engine) -> HelperIntent {
     let helpers = engine
         .config
@@ -373,6 +382,234 @@ fn a_finished_scan_leaves_no_journal_or_lock_file() {
         assert!(engine.state.lock().unwrap().body.is_none(), "{case}");
         assert_eq!(helper_files(&engine), Vec::<String>::new(), "{case}");
     }
+}
+
+fn start_scan(client: &RuntimeClient) -> OwnedHelperId {
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    client
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .map(started)
+        .unwrap()
+}
+
+/// Waits until this process holds `count` open descriptors on `lock`: the holder's, and
+/// one per operation that is waiting for it.
+fn wait_for_openers(lock: &std::path::Path, count: usize) {
+    use std::os::unix::fs::MetadataExt;
+    let until = deadline(10_000);
+    loop {
+        let want = std::fs::symlink_metadata(lock).map(|m| (m.dev(), m.ino()));
+        let open = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
+            .filter(|m| want.as_ref().is_ok_and(|w| *w == (m.dev(), m.ino())))
+            .count();
+        if open == count {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "{open} openers of {}, want {count}",
+            lock.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A second scan's recovery removes the helper of a first scan that has exited but not
+/// yet cleaned up. The first scan's own stop and cleanup then find no journal.
+#[test]
+fn two_overlapping_scans_leave_no_lock_file() {
+    let engine = Engine::new();
+    reply_logs(&engine, b"{\"mounts\":[]}".to_vec(), 0);
+    let client = engine.client();
+    let first = start_scan(&client);
+    client.recover_library_scans().wait().unwrap();
+    assert!(engine.state.lock().unwrap().body.is_none());
+    drop(Teardown {
+        api: &client,
+        id: first.clone(),
+    });
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
+    assert!(client.observe_diagnostic(first).wait().is_err());
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
+}
+
+/// Runs `sweep` over a running scan's journal. While it waits for that journal's lock, the
+/// scan finishes, deleting both, and the files in `deleted` go too.
+fn sweep_while_a_scan_finishes(
+    engine: &Engine,
+    sweep: fn(&RuntimeClient) -> Operation<()>,
+    deleted: &[std::path::PathBuf],
+) -> Result<(), RuntimeError> {
+    let operation = only_intent(engine).operation;
+    for path in deleted {
+        std::fs::copy(helper_intent_path(engine, &operation), path).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let finishing = rt
+        .block_on(HelperJournal::acquire(&engine.config, &operation))
+        .unwrap();
+    let sweeping = {
+        let client = engine.client();
+        std::thread::spawn(move || sweep(&client).wait())
+    };
+    wait_for_openers(&lock_file(engine, &operation), 2);
+    for path in deleted {
+        std::fs::remove_file(path).unwrap();
+    }
+    finishing.delete_completed().unwrap();
+    drop(finishing);
+    let result = sweeping.join().unwrap();
+    assert_eq!(helper_files(engine), Vec::<String>::new());
+    result
+}
+
+fn engine_with_a_running_scan() -> Engine {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    start_scan(&engine.client());
+    engine
+}
+
+#[test]
+fn recovery_skips_a_scan_that_finishes_while_it_waits_for_the_lock() {
+    let engine = engine_with_a_running_scan();
+    sweep_while_a_scan_finishes(&engine, RuntimeClient::recover_library_scans, &[]).unwrap();
+}
+
+#[test]
+fn boot_retirement_skips_a_scan_that_finishes_while_it_waits_for_the_lock() {
+    let engine = engine_with_a_running_scan();
+    sweep_while_a_scan_finishes(&engine, RuntimeClient::retire_gpu_probes, &[]).unwrap();
+}
+
+/// Recovery opens journals in name order, so the second is listed and not yet open.
+#[test]
+fn recovery_skips_a_journal_deleted_after_the_listing() {
+    let engine = engine_with_a_running_scan();
+    let second = engine.config.image_state_path.as_ref().unwrap();
+    let second = second.join("helpers/second");
+    sweep_while_a_scan_finishes(&engine, RuntimeClient::recover_library_scans, &[second]).unwrap();
+}
+
+#[test]
+fn boot_retirement_deletes_only_lock_files_with_no_journal_and_no_holder() {
+    let engine = engine_with_a_running_scan();
+    let mut completed = only_intent(&engine);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let acquire = |operation: &str| {
+        rt.block_on(HelperJournal::acquire(&engine.config, operation))
+            .unwrap()
+    };
+    completed.phase = HelperPhase::Completed;
+    acquire(&completed.operation).write(&completed).unwrap();
+    let held = acquire("held");
+    drop(acquire("left behind"));
+    let mut kept = helper_files(&engine);
+    let unused = lock_file(&engine, "left behind");
+    kept.retain(|name| !unused.ends_with(name));
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    engine.client().retire_gpu_probes().wait().unwrap();
+    let mut left = helper_files(&engine);
+    kept.sort();
+    left.sort();
+    assert_eq!(left, kept);
+    drop(held);
+}
+
+/// The lock file a waiter was queued on is deleted and a third operation locks a new one:
+/// the waiter queues again, so it can never delete the new holder's file.
+#[test]
+fn a_waiter_on_a_deleted_lock_file_never_deletes_the_next_holders() {
+    let engine = Engine::new();
+    let operation = "library-scan-fixture";
+    let lock = lock_file(&engine, operation);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let acquire = || HelperJournal::acquire(&engine.config, operation);
+    let first = rt.block_on(acquire()).unwrap();
+    let waiter = {
+        let config = engine.config.clone();
+        rt.spawn(async move {
+            let journal = HelperJournal::acquire(&config, operation).await.unwrap();
+            assert!(journal.read_recorded().unwrap().is_none());
+        })
+    };
+    wait_for_openers(&lock, 2);
+    first.delete_completed().unwrap();
+    let next = rt.block_on(acquire()).unwrap();
+    drop(first);
+    wait_for_openers(&lock, 2);
+    assert!(!waiter.is_finished());
+    drop(next);
+    rt.block_on(waiter).unwrap();
+    assert_eq!(helper_files(&engine), Vec::<String>::new());
+}
+
+/// A scan finishes and deletes its journal after a GPU probe listed it: that is no
+/// unreadable record, which would refuse the probe as `Busy`.
+#[test]
+fn a_journal_deleted_after_the_listing_is_not_a_failure() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    let client = engine.client();
+    start_scan(&client);
+    let (records, failure) = docker::helpers::scan_journals_with_hook(&engine.config, |journal| {
+        std::fs::remove_file(journal).unwrap();
+    })
+    .unwrap();
+    assert!(records.is_empty());
+    assert_eq!(failure, None);
+}
+
+/// Runs a scan that must fail after it took its lock and before any create.
+fn assert_failed_start_leaves_nothing(engine: &Engine) {
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    let client = engine.client();
+    client
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .unwrap_err();
+    // The name inspect is the first request made under the lock.
+    assert_eq!(engine.requests("GET /containers/"), 1);
+    assert_eq!(engine.requests("POST /containers/create"), 0);
+    // A cancelled operation is dropped just after its caller hears of the timeout.
+    let until = deadline(2000);
+    while !helper_files(engine).is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(helper_files(engine), Vec::<String>::new());
+}
+
+#[test]
+fn a_scan_whose_image_cannot_be_pinned_leaves_no_lock_file() {
+    let engine = Engine::new();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.podman = true;
+        s.image_missing = true;
+    }
+    assert_failed_start_leaves_nothing(&engine);
+}
+
+#[test]
+fn a_scan_cancelled_before_its_first_journal_leaves_no_lock_file() {
+    let mut engine = Engine::new();
+    engine.config.deadline = Duration::from_millis(500);
+    let gate = Arc::new(LogGate::default());
+    engine.state.lock().unwrap().pause_mutation_reply =
+        Some(("GET /containers/".into(), gate.clone()));
+    assert_failed_start_leaves_nothing(&engine);
+    gate.released.store(true, Ordering::SeqCst);
 }
 
 /// Over-cap output, a failed helper and a timeout each leave the scan ok and incomplete,
