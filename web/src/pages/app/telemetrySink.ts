@@ -24,6 +24,8 @@ export interface TelemetrySinkEffects {
    *  is still restartable — ICE consent failure can lag a full RTP outage by
    *  tens of seconds. */
   recoverMediaPath(): void;
+  /** Every further zero window: input replies may have ended that recovery (C13). */
+  mediaStillStalled(): void;
   mediaPathFlowing(): void;
   /** ST-04 client.freeze_detected. `gapMs` must be the window's longest
    *  MEASURED presentation interval (or null) — never `1000 / freezeCount`,
@@ -84,6 +86,7 @@ export function createTelemetrySink(fx: TelemetrySinkEffects): TelemetrySink {
       if (snap.bitrateKbps === 0 && snap.fps === 0) {
         mediaStallWindows += 1;
         if (mediaStallWindows === 3) fx.recoverMediaPath();
+        else if (mediaStallWindows > 3) fx.mediaStillStalled();
       } else if ((snap.bitrateKbps ?? 0) > 0 || snap.fps > 0) {
         if (mediaStallWindows >= 3) fx.mediaPathFlowing();
         mediaStallWindows = 0;
