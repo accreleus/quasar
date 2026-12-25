@@ -100,8 +100,9 @@ with an exact digest, which `scripts/release/release-preflight.sh` requires.
 ### Rust toolchain (`RUST_VERSION`, currently `1.100.1`)
 
 `RUST_VERSION` in `deploy/pins.env` is the one Rust version (#1838): the toolchain image, the dev and
-devtools containers, the launch-helper and recovery builds, and CI's two Rust jobs (which read it
-from that file). Nothing floats on `stable`, so a new release's clippy lints arrive only with a bump.
+devtools containers, the launch-helper and recovery builds, and CI's two Rust jobs (the
+node-agent job gets it with the toolchain image, or from that file when no image is published).
+Nothing floats on `stable`, so a new release's clippy lints arrive only with a bump.
 **To bump:** in one change of its own, set it in `deploy/pins.env`; repeat it in the `ARG RUST_VERSION`
 default of `deploy/Dockerfile.vulkan`, `RUST_IMAGE` in `scripts/verify/Dockerfile.devtools`, the
 `upstream_pins` entry of `scripts/release/release-manifest.json`, this heading, and the two

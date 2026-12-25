@@ -44,8 +44,8 @@ concurrency:
 # and broke CI until #982 (#985). To move the pin, change every `runs-on:` in
 # .github/workflows/ in ONE pull request (`grep -rn runs-on .github/workflows`), read the
 # "Runner Image" block of its "Set up job" log to confirm the image, and check what the
-# jobs lean on: the runner's GStreamer (node-agent job), Docker and Podman (engine suite),
-# sudo. The apt cache keys on the image version, so the first run on a new image is cold.
+# jobs lean on: the runner's GStreamer (engine suite build, node-agent job's fallback), Docker
+# and Podman (engine suite), sudo. The apt cache keys on the image version, so the first run on a new image is cold.
 #
 # Read-only. No job here publishes anything, so nothing may inherit a write scope —
 # including a job added later. Every third-party action below is pinned to a full
@@ -493,6 +493,10 @@ jobs:
       - name: Build
         run: npm run build
 
+  # In the toolchain image the agent is built from, so the GStreamer it compiles, lints and
+  # tests against is the one that ships (#868). A pull request that changes a pin has no such
+  # image yet: the job then warns and uses the runner's GStreamer packages, as it always did.
+  # The steps run through scripts/verify/ci-rust.sh, which says what differs in the container.
   rust:
     name: node-agent (fmt + clippy + test)
     needs: changes
@@ -509,12 +513,53 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Any failure to get the image falls back: a required check must not wait on the registry
+      # or on an image build. agent-live.yml uses the same lookup and does fail on it.
+      - name: Pull the toolchain image for these pins
+        id: toolchain
+        run: |
+          if ref="$(bash ../scripts/verify/ci-agent-live.sh image 2> >(sed 's/^::error::/::warning::/' >&2))" \
+            && docker pull --quiet "$ref"; then
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=node-agent::No toolchain image for these pins: this run tests against the runner's GStreamer packages, not the one the agent ships."
+          fi
+      - name: The image carries the pinned GStreamer
+        if: steps.toolchain.outputs.ref != ''
+        env:
+          IMAGE: ${{ steps.toolchain.outputs.ref }}
+        run: bash ../scripts/verify/ci-agent-live.sh check-image "$IMAGE"
+      # The same paths as agent-live.yml, so its cache can start this one. This job's own also
+      # holds clippy's build of the dependencies. Only a push saves, as there.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo
+        if: steps.toolchain.outputs.ref != ''
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            node-agent/target
+          key: node-agent-${{ steps.toolchain.outputs.ref }}-${{ hashFiles('node-agent/Cargo.lock') }}
+          restore-keys: |
+            node-agent-${{ steps.toolchain.outputs.ref }}-
+            agent-live-${{ steps.toolchain.outputs.ref }}-
+      - name: Start the toolchain container
+        if: steps.toolchain.outputs.ref != ''
+        env:
+          IMAGE: ${{ steps.toolchain.outputs.ref }}
+          QUASAR_RUST_CONTAINER: node-agent-ci
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-registry"
+          bash ../scripts/verify/ci-rust.sh start "$IMAGE" -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry
+          echo "QUASAR_RUST_CONTAINER=$QUASAR_RUST_CONTAINER" >> "$GITHUB_ENV"
+
+      # The fallback, down to rust-cache: the runner's packages.
       # The .deb set is cached on the package list and the runner image, so a runner upgrade
       # never installs debs the new image's mirror pins have moved past. Only a push to
       # develop saves it (a pull request's save is visible to that pull request alone, and
       # those copies pushed the repository over its 10 GB cache limit, #919).
       - name: Runner image
         id: image
+        if: steps.toolchain.outputs.ref == ''
         run: |
           echo "id=${ImageOS:-}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
           rust="$(grep -E '^RUST_VERSION=' "$GITHUB_WORKSPACE/deploy/pins.env" | cut -d= -f2)"
@@ -522,6 +567,7 @@ jobs:
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: apt
+        if: steps.toolchain.outputs.ref == ''
         with:
           path: ${{ runner.temp }}/apt-debs
           key: apt-debs-node-agent-${{ steps.image.outputs.id }}-${{ hashFiles('.github/ci-apt/node-agent.txt', 'scripts/verify/ci-apt-install.sh') }}
@@ -534,28 +580,32 @@ jobs:
       # The gstreamer-rs sys crates need the GStreamer dev headers; ubuntu-26.04 ships
       # gst 1.28.2. webrtc/sdp live in -bad.
       - name: Install GStreamer dev packages
+        if: steps.toolchain.outputs.ref == ''
         run: bash "$GITHUB_WORKSPACE/scripts/verify/ci-apt-install.sh" "$GITHUB_WORKSPACE/.github/ci-apt/node-agent.txt" "$RUNNER_TEMP/apt-debs"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && steps.apt.outputs.cache-hit != 'true'
+        if: steps.toolchain.outputs.ref == '' && github.event_name == 'push' && steps.apt.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/apt-debs
           key: ${{ steps.apt.outputs.cache-primary-key }}
       # This action picks the toolchain from the REF NAME it was used at, so pinning to a
       # sha means `toolchain:` has to be passed explicitly or nothing selects one.
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: steps.toolchain.outputs.ref == ''
         with:
           toolchain: ${{ steps.image.outputs.rust }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.toolchain.outputs.ref == ''
         with:
           workspaces: node-agent
           save-if: ${{ github.event_name == 'push' }}
+
       - name: rustfmt
-        run: cargo fmt --all --check
+        run: bash ../scripts/verify/ci-rust.sh run cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: bash ../scripts/verify/ci-rust.sh run cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: bash ../scripts/verify/ci-count.sh node-agent cargo test --workspace
+        run: bash ../scripts/verify/ci-rust.sh run bash ../scripts/verify/ci-count.sh node-agent cargo test --workspace
       # The virtual input devices against the runner's real kernel uinput: an
       # ioctl the kernel rejects (the #348 UI_SET_PHYS request number) passes
       # every unit test and fails every session launch. Root is needed for
@@ -566,6 +616,12 @@ jobs:
       - name: Load uinput
         run: sudo modprobe uinput && ls -l /dev/uinput
       - name: Test against the real uinput
+        if: steps.toolchain.outputs.ref != ''
+        env:
+          IMAGE: ${{ steps.toolchain.outputs.ref }}
+        run: bash ../scripts/verify/ci-rust.sh uinput "$IMAGE" -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry
+      - name: Test against the real uinput (runner's packages)
+        if: steps.toolchain.outputs.ref == ''
         # No `sudo -E`: the runner's sudo stopped honouring it (#982), so cargo under root
         # found no rustup default. Hand rustup and cargo their homes explicitly instead, and
         # CARGO_INCREMENTAL so the Test step's binary is reused rather than rebuilt.
@@ -575,6 +631,17 @@ jobs:
           "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
           "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" QUASAR_REQUIRE_UINPUT=1
           cargo test --workspace --lib uinput_ -- --ignored --test-threads=1
+      # After a passing run only: the implicit success() keeps a failed run's target out.
+      - name: Prune the cache to dependencies
+        if: github.event_name == 'push' && steps.toolchain.outputs.ref != '' && steps.cargo.outputs.cache-hit != 'true'
+        run: bash ../scripts/verify/ci-cargo-prune.sh
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && steps.toolchain.outputs.ref != '' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            node-agent/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # RH-07 #408: the runtime's behavioural suite against each engine mode a hosted runner
   # can host. One job per mode; the assertions are the same for all of them. What a

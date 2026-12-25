@@ -262,6 +262,26 @@ image "$three"; expect 0 "a_client_that_falls_back" live webtransport img
 image 'echo 1.0'; expect 1 "is not the GStreamer deploy/pins.env pins" live check-image img
 image 'exit 1'; expect 1 "Could not read the base image" live image
 
+# ── ci-rust.sh ───────────────────────────────────────────────────────────────
+rust() { PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-rust.sh" "$@"; }
+image 'echo "docker $*"; exit 9'
+expect 0 "$repo/node-agent" rust run pwd                              # no container: right here
+expect 9 "docker exec -u ci " env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" \
+  bash "$repo/scripts/verify/ci-rust.sh" run cargo test
+expect 2 "QUASAR_RUST_CONTAINER must name the container" rust start img
+expect 9 "--device /dev/uinput" rust uinput img
+image '[ "$1" != exec ] || { cat > "$0.stdin"; exit 9; }'             # the preparation fails
+expect 9 "" env QUASAR_RUST_CONTAINER=c PATH="$work/bin:$PATH" bash "$repo/scripts/verify/ci-rust.sh" start img
+grep -q '^for element in interpipesink waylanddisplaysrc; do$' "$work/bin/docker.stdin" || fail "ci-rust.sh sent no preparation"
+d="$work/prune/node-agent/target/debug"
+mkdir -p "$work/prune/scripts/verify" "$d"/{incremental,deps,.fingerprint/quasar-a,.fingerprint/serde-b,build}
+cp "$repo/scripts/verify/ci-cargo-prune.sh" "$work/prune/scripts/verify/"
+touch "$d"/{quasar,deps/libserde.rlib,deps/libquasar.rlib}
+for f in "$d"/deps/{a_test,libm.so}; do stub "$f" :; done
+expect 0 "" bash "$work/prune/scripts/verify/ci-cargo-prune.sh"
+[ "$(cd "$d" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "./.fingerprint ./.fingerprint/serde-b ./build ./deps ./deps/libm.so ./deps/libserde.rlib " ] ||
+  fail "ci-cargo-prune.sh left: $(cd "$d" && find . -mindepth 1)"
+
 # ── ci-local.sh ──────────────────────────────────────────────────────────────
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export GIT_CONFIG_GLOBAL="$work/gitconfig" QUASAR_GATE_LOCK="$work/gate.lock"

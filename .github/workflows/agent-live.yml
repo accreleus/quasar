@@ -2,10 +2,11 @@ name: Agent live tests
 
 # The node-agent suite inside the image the repo builds for it (#571).
 #
-# ci.yml's node-agent job compiles against the distribution's GStreamer, which has
-# no gst-interpipe, so every test behind `live_webrtc_available` returns early there
-# and counts as passed: the takeover suite and the #564 leak test with it. Here they
-# run, and QUASAR_REQUIRE_LIVE_WEBRTC turns one that cannot into a failure.
+# ci.yml's node-agent job runs in the same image without Quasar's own plugins (or, with no
+# image for the pins, on the distribution's GStreamer, which has none), so every test behind
+# `live_webrtc_available` returns early there and counts as passed: the takeover suite and the
+# #564 leak test with it. Here they run, and QUASAR_REQUIRE_LIVE_WEBRTC turns one that cannot
+# into a failure.
 #
 # The image is pulled, never built. It is quasar-gst-toolchain:<hash>: the patched
 # GStreamer, gst-interpipe and the compositor that every agent image is built from,
@@ -129,25 +130,14 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cargo-registry"
           bash scripts/verify/ci-agent-live.sh live "$IMAGE" -v "$RUNNER_TEMP/cargo-registry":/opt/cargo/registry
-      # Keep only the compiled dependencies, as rust-cache does in ci.yml: the test and
-      # binary executables and the workspace crates are rebuilt by every run anyway, and
-      # they are most of the 2.9 GB. Inside the image, because its root owns the files.
+      # Keep only the compiled dependencies. Inside the image, because its root owns the files.
       # Only before a save, and only after a passing test: the save step's implicit
       # success() is what keeps a failed run's target out of the cache.
       - name: Prune the cache to dependencies
         if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
         env:
           IMAGE: ${{ needs.image.outputs.ref }}
-        run: |
-          du -sh node-agent/target 2>/dev/null || true
-          docker run --rm -v "$PWD/node-agent":/n "$IMAGE" sh -c '
-            [ -d /n/target/debug ] || exit 0
-            cd /n/target/debug && [ "$(pwd -P)" = /n/target/debug ] || exit 1
-            rm -rf incremental examples
-            find . -maxdepth 1 -type f -delete
-            find deps -maxdepth 1 -type f -perm -u+x ! -name "*.so" -delete
-            find deps .fingerprint build -maxdepth 1 -name "*quasar*" -exec rm -rf {} +'
-          du -sh "$RUNNER_TEMP/cargo-registry" node-agent/target 2>/dev/null || true
+        run: docker run --rm -v "$PWD":/workspace "$IMAGE" bash /workspace/scripts/verify/ci-cargo-prune.sh
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
         with:
