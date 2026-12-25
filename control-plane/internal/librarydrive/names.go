@@ -22,8 +22,7 @@ import (
 const namesSQL = `library_drives d, unnest(array_prepend(d.host_path, d.aliases)) n`
 
 // Declarer is the app or runtime preset whose mounts a write sets. ID is "" on a create;
-// ImageID names a managed preset instead, which its install may be about to create. Name may be
-// "" when the write does not set it.
+// ImageID names a managed preset instead. Name may be "" when the row holds it.
 type Declarer struct {
 	Preset            bool
 	ID, ImageID, Name string
@@ -92,33 +91,39 @@ func readDeclared(ctx context.Context, tx Querier, writing Declarer) ([]declared
 	return out, storedName, nil
 }
 
-// homesRoots are the cleaned effective homes roots of host hostID, or of every host when it is
-// ""; a host without one is left out.
-func homesRoots(ctx context.Context, tx Querier, hostID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT s.overrides, h.effective_settings
+// homesRoot is a host's cleaned effective homes root; host is its node name.
+type homesRoot struct{ host, path string }
+
+// homesRoots are the homes roots of host hostID, or of every host when it is "", by node name; a
+// host without one is left out.
+func homesRoots(ctx context.Context, tx Querier, hostID string) ([]homesRoot, error) {
+	rows, err := tx.Query(ctx, `SELECT h.node_name, s.overrides, h.effective_settings
 		FROM hosts h LEFT JOIN host_settings s ON s.host_id = h.id
-		WHERE $1 = '' OR h.id::text = $1`, hostID)
+		WHERE $1 = '' OR h.id::text = $1 ORDER BY h.node_name`, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("read homes roots: %w", err)
 	}
-	var out []string
+	var out []homesRoot
+	var host string
 	var overrides, effective []byte
-	if _, err := pgx.ForEachRow(rows, []any{&overrides, &effective}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&host, &overrides, &effective}, func() error {
 		root, err := hostcfg.ResolveHomeRoot(overrides, effective, hostcfg.HomeRootEnv())
-		if err == nil && strings.HasPrefix(root, "/") {
-			out = append(out, path.Clean(root))
+		if err != nil {
+			return fmt.Errorf("host %q: %w", host, err)
 		}
-		return err
+		if strings.HasPrefix(root, "/") {
+			out = append(out, homesRoot{host: host, path: path.Clean(root)})
+		}
+		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("read homes roots: %w", err)
 	}
-	slices.Sort(out)
-	return slices.Compact(out), nil
+	return out, nil
 }
 
 // judgeDeclared applies mount_under_mount, then mount_overlaps_homes, to every pair and every
 // source that includes one of set. guarded by TestJudgeDeclared
-func judgeDeclared(set, rest []declaredSource, homes []string) error {
+func judgeDeclared(set, rest []declaredSource, homes []homesRoot) error {
 	nested := func(in, over declaredSource) error {
 		if !over.rw || in.path == over.path || !under(over.path, in.path) {
 			return nil
@@ -139,8 +144,8 @@ func judgeDeclared(set, rest []declaredSource, homes []string) error {
 	}
 	for _, m := range set {
 		for _, home := range homes {
-			if under(home, m.path) || (m.rw && under(m.path, home)) {
-				return conflict("mount_overlaps_homes", fmt.Sprintf("%s mounts %s, which overlaps a host's homes root %s", m.by, m.path, home))
+			if under(home.path, m.path) || (m.rw && under(m.path, home.path)) {
+				return conflict("mount_overlaps_homes", fmt.Sprintf("%s mounts %s, which overlaps the homes root %s of host %q", m.by, m.path, home.path, home.host))
 			}
 		}
 	}
@@ -239,8 +244,8 @@ func checkNames(ctx context.Context, tx Querier, hostID string, held []string, a
 	}
 	for _, n := range added {
 		for _, home := range homes {
-			if Overlaps(n.path, home) {
-				return conflict("overlaps_home", fmt.Sprintf("%s overlaps the host's homes root %s", n.what, home))
+			if Overlaps(n.path, home.path) {
+				return conflict("overlaps_home", fmt.Sprintf("%s overlaps the host's homes root %s", n.what, home.path))
 			}
 		}
 		var recorded bool

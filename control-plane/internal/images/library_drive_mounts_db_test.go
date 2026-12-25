@@ -10,7 +10,7 @@ import (
 
 // The catalog door: a manifest mount over a reserved library-drive root fails the install,
 // a retired drive's root included (control-api.md §Library drives). Red when
-// materializePreset loses its librarydrive.GuardMounts call.
+// materializePreset loses its guardManagedMounts call.
 func TestInstallRejectsAMountOverAReservedLibraryDriveRoot(t *testing.T) {
 	env, hosts := newActionsEnv(t, "drive-host")
 	ctx := context.Background()
@@ -46,7 +46,7 @@ func TestInstallRejectsAMountOverAReservedLibraryDriveRoot(t *testing.T) {
 // Install and update answer the drive refusals as 409 with their reason, and a sync that would
 // write such a preset fails as a whole (its answer stays 200 with sync_error). The managed preset's
 // own old mounts do not count. Red when writeActionError loses its ConflictError case, or
-// materializePreset its Declarer's ImageID.
+// guardManagedMounts its Declarer's ImageID.
 func TestImageDoorsRespectTheDeclaredMountRules(t *testing.T) {
 	t.Setenv("QUASAR_HOME_ROOT", "/data/homes")
 	env, hosts := newActionsEnv(t, "drive-host")
@@ -110,4 +110,74 @@ func TestImageDoorsRespectTheDeclaredMountRules(t *testing.T) {
 		t.Errorf("sync_error = %v, want the mount it refused", got.SyncError)
 	}
 	mounts("/opt/mine/sub:/m")
+}
+
+// A sync that rewrites two managed presets is judged once, on what it leaves, whichever the
+// manifest lists first. Red when upsert judges each image as it is written (the reader-first order
+// is then refused against the owner's old mounts), or not at all.
+func TestSyncJudgesTheMountsItLeaves(t *testing.T) {
+	t.Setenv("QUASAR_HOME_ROOT", "")
+	const reader, owner = "reader", "owner"
+	for _, order := range [][2]string{{reader, owner}, {owner, reader}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			env, hosts := newActionsEnv(t, "drive-host")
+			ctx := context.Background()
+			t.Cleanup(func() { _, _ = env.pool.Exec(context.Background(), `DELETE FROM library_drives`) })
+			if _, err := env.pool.Exec(ctx, `INSERT INTO library_drives (name, host_id, host_path, container_path, enabled, retired_at)
+				VALUES ('Old games', $1::uuid, '/mnt/games', '/games', false, now())`, hosts[0]); err != nil {
+				t.Fatalf("seed retired drive: %v", err)
+			}
+			sync := func(mount map[string]string) string {
+				t.Helper()
+				var images []string
+				for _, id := range order {
+					images = append(images, `{"id":"`+id+`","display_name":"`+id+`","kind":"prebuilt","version":"`+imgVer+`",
+						"registry_ref":"`+imgRef+`","runtime":{"mounts":["`+mount[id]+`"]}}`)
+				}
+				s := NewStoreWithFetcher(env.pool, fixtureFetcher{data: []byte(`{"manifest_version":1,"images":[` + strings.Join(images, ",") + `]}`)})
+				s.SetLogger(testLog())
+				got, err := s.Sync(ctx)
+				if err != nil {
+					t.Fatalf("sync: %v", err)
+				}
+				if got.SyncError == nil {
+					return ""
+				}
+				return *got.SyncError
+			}
+			stored := func(what string, mount map[string]string) {
+				t.Helper()
+				for _, id := range order {
+					if p, _ := readManagedPreset(t, env, id); p.Mounts != `["`+mount[id]+`"]` {
+						t.Errorf("%s: %s mounts = %s, want %s", what, id, p.Mounts, mount[id])
+					}
+				}
+			}
+
+			for _, id := range order {
+				seedCatalogRuntimeID(t, env, id, imgVer, imgDigest, "", `{}`)
+				if _, err := env.pool.Exec(ctx, `INSERT INTO installed_images (image_id, version, registry_ref, lazy)
+					VALUES ($1, $2, $3, true)`, id, imgVer, imgRef); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := map[string]string{reader: "/opt/a:/m", owner: "/opt/shared:/s"}
+			if msg := sync(before); msg != "" {
+				t.Fatalf("first sync: %s", msg)
+			}
+			stored("first sync", before)
+
+			// Legal only with the owner's new mount: its old one holds the reader's new one.
+			after := map[string]string{reader: "/opt/shared/roms:/m", owner: "/opt/own:/s"}
+			if msg := sync(after); msg != "" {
+				t.Fatalf("a sync whose end state is legal: %s", msg)
+			}
+			stored("legal sync", after)
+
+			if msg := sync(map[string]string{reader: "/opt/x/roms:/m", owner: "/opt/x:/s"}); !strings.Contains(msg, "/opt/x/roms") {
+				t.Errorf("a sync whose end state is not: sync_error %q, want the mount it refused", msg)
+			}
+			stored("refused sync", after)
+		})
+	}
 }

@@ -94,7 +94,7 @@ func (c *Coordinator) recordDriveRefused(hostID, sessionID string, payload json.
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := librarydrive.RecordRefused(ctx, c.store.pool, hostID, sessionID, p.Path, p.Reason); err != nil {
-			c.log.Error("library drive refusal not recorded", "session_id", sessionID, "err", err)
+			c.log.Error("library drive refusal not recorded", "session_id", sessionID, "path", p.Path, "reason", p.Reason, "err", err)
 		}
 	}()
 }

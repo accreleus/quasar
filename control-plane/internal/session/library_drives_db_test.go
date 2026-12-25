@@ -1235,8 +1235,8 @@ func TestReservedRootsOnTheWireHoldTheAliases(t *testing.T) {
 }
 
 // The path an agent refused goes to the activity log, on the drive that declared it, and never to
-// the user. Red when AgentState stops calling recordDriveRefused, calls it for a report it
-// discards, or driveFailureText names the path or the other drive.
+// the user. Red when AgentState stops calling recordDriveRefused, calls it for a report the
+// transition discards (a stored failure code is not enough), or driveFailureText names the path or the other drive.
 func TestAnAgentsRefusedNameIsRecordedForTheAdmin(t *testing.T) {
 	ctx := context.Background()
 	text := "library drive unavailable"
@@ -1265,7 +1265,9 @@ func TestAnAgentsRefusedNameIsRecordedForTheAdmin(t *testing.T) {
 			VALUES ('Old', $1::uuid, '/mnt/old', '{/mnt/pool/old}', '/old', false, now()) RETURNING id::text`, f.hostID).Scan(&old))
 		id := launched(t, f)
 
-		// The activity log cannot be written while the report is handled.
+		// Holds up the refused row alone: this fixture has no audit recorder, so no session.failed
+		// row is written, which AgentState does write inline. Red when recordDriveRefused loses its
+		// goroutine.
 		held, err := f.pool.Begin(ctx)
 		must(t, err)
 		defer held.Rollback(ctx) //nolint:errcheck
@@ -1279,7 +1281,7 @@ func TestAnAgentsRefusedNameIsRecordedForTheAdmin(t *testing.T) {
 		select {
 		case <-handled:
 		case <-time.After(10 * time.Second):
-			t.Fatal("the failed report waits for the activity row")
+			t.Fatal("the failed report waits for the refused row")
 		}
 		got := f.get(t, id)
 		if want := "Library drive " + drive + " is not available (root_in_use)."; got.State != StateFailed || deref(got.ErrorMessage) != want {
@@ -1296,6 +1298,36 @@ func TestAnAgentsRefusedNameIsRecordedForTheAdmin(t *testing.T) {
 			FROM admin_activity WHERE action = 'library_drive.refused'`, old, id).Scan(&ok))
 		if !ok {
 			t.Error("no single refused row that names the retired drive, its alias and the session")
+		}
+	})
+	// AgentState drops a report for a row it reads as ended, so the row fails between that read and
+	// the transition, which then discards the classification.
+	t.Run("a session another report failed on a drive first", func(t *testing.T) {
+		f, drive := newDriveFixture(t)
+		id := launched(t, f)
+		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		first, err := f.pool.Begin(wait)
+		must(t, err)
+		defer first.Rollback(ctx) //nolint:errcheck
+		_, err = first.Exec(wait, `UPDATE sessions SET state = 'failed', ended_at = now(), failure_code = $2 WHERE id = $1::uuid`,
+			id, failureDriveUnavailable)
+		must(t, err)
+		handled := make(chan struct{})
+		go func() {
+			defer close(handled)
+			report(f, id, `{"id":"`+drive+`","reason":"root_in_use","path":"`+driveRoot+`"}`)
+		}()
+		untilBlockedOnALock(t, wait, f.pool, "the second report")
+		must(t, first.Commit(wait))
+		select {
+		case <-handled:
+		case <-wait.Done():
+			t.Fatal("the second report was never handled")
+		}
+		time.Sleep(200 * time.Millisecond)
+		if n := refusals(t, f); n != 0 {
+			t.Errorf("%d refused rows for a report on a row that had failed, want none", n)
 		}
 	})
 	// recordDriveRefused returns before it starts anything for each of these.

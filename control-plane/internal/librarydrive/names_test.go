@@ -58,13 +58,17 @@ func TestJudgeDeclared(t *testing.T) {
 		{"at a homes root, but not one it sets", "", []string{"/srv/a:/a"}, []string{"/srv/homes:/h"}},
 		{"both rules: the contract's order", "mount_under_mount", []string{"/srv/homes:/h", "/srv/homes/u:/u"}, nil},
 	} {
-		err := judgeDeclared(declaredSources(app, tc.set), declaredSources(preset, tc.rest), []string{homes})
+		err := judgeDeclared(declaredSources(app, tc.set), declaredSources(preset, tc.rest), []homesRoot{{host: "gpu-1", path: homes}})
 		var c ConflictError
 		if tc.reason == "" && err != nil || tc.reason != "" && (!errors.As(err, &c) || c.Reason != tc.reason) {
 			t.Errorf("%s: %v, want reason %q", tc.what, err, tc.reason)
 		}
 	}
-	err := judgeDeclared(declaredSources(app, []string{"/srv/a/x:/x"}), declaredSources(preset, []string{"/srv/a:/a"}), nil)
+	err := judgeDeclared(declaredSources(app, []string{"/srv/homes:/h"}), nil, []homesRoot{{host: "gpu-1", path: homes}})
+	if err == nil || !strings.Contains(err.Error(), `/srv/homes of host "gpu-1"`) {
+		t.Errorf("message %v does not name the host", err)
+	}
+	err = judgeDeclared(declaredSources(app, []string{"/srv/a/x:/x"}), declaredSources(preset, []string{"/srv/a:/a"}), nil)
 	for _, want := range []string{`the app "Emu"`, `the runtime preset "Shared"`, "/srv/a/x", "under /srv/a,"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("message %v does not hold %q", err, want)

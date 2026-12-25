@@ -119,8 +119,31 @@ func validateMounts(mounts []string) error {
 	return nil
 }
 
-// materializePreset upserts the managed runtime_presets row for imageID and
-// returns its id, or "" if the image carries no runtime block (caller leaves
+// materializePreset is writeManagedPreset for one image's install or update, judged at once.
+func materializePreset(ctx context.Context, tx dbExecutor, imageID, displayName, adoptedRef string, runtimeRaw []byte) (string, error) {
+	id, mounts, err := writeManagedPreset(ctx, tx, imageID, displayName, adoptedRef, runtimeRaw)
+	if err != nil {
+		return "", err
+	}
+	return id, guardManagedMounts(ctx, tx, imageID, mounts)
+}
+
+// guardManagedMounts holds the mounts written for imageID's managed preset to the library-drive
+// rules, against every other mount as the transaction has left it. An error must roll the write
+// back. The caller took the drive lock when its transaction began (librarydrive.Lock).
+func guardManagedMounts(ctx context.Context, tx dbExecutor, imageID string, mounts []string) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	if err := librarydrive.GuardMounts(ctx, tx, librarydrive.Declarer{Preset: true, ImageID: imageID}, mounts); err != nil {
+		return fmt.Errorf("runtime block for image %q: %w", imageID, err)
+	}
+	return nil
+}
+
+// writeManagedPreset upserts the managed runtime_presets row for imageID and
+// returns its id and mounts, which the caller must pass to guardManagedMounts
+// before it commits, or "" if the image carries no runtime block (caller leaves
 // runtime_preset_id NULL). Runs inside the caller's transaction so the preset
 // and the link commit atomically. Idempotent: keyed on managed_image_id
 // (migration 0058 partial unique index); an admin-authored preset is never
@@ -128,55 +151,49 @@ func validateMounts(mounts []string) error {
 // Validates before writing (decodeStringArray/decodeStringMap/validateMounts);
 // a rejection rolls back the whole install/update. adoptedRef is the concrete
 // ref this adoption put on the fleet, and becomes the preset's `image`.
-func materializePreset(ctx context.Context, tx dbExecutor, imageID, displayName, adoptedRef string, runtimeRaw []byte) (string, error) {
+func writeManagedPreset(ctx context.Context, tx dbExecutor, imageID, displayName, adoptedRef string, runtimeRaw []byte) (string, []string, error) {
 	if !hasRuntimeBlock(runtimeRaw) {
-		return "", nil
+		return "", nil, nil
 	}
 	var rt manifestRuntime
 	if err := json.Unmarshal(runtimeRaw, &rt); err != nil {
-		return "", fmt.Errorf("parse runtime block for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("parse runtime block for image %q: %w", imageID, err)
 	}
 
 	args, err := decodeStringArray("args", rt.Args)
 	if err != nil {
-		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	env, err := decodeStringMap("env", rt.Env)
 	if err != nil {
-		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	mounts, err := decodeStringArray("mounts", rt.Mounts)
 	if err != nil {
-		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	if err := validateMounts(mounts); err != nil {
-		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
-	}
-	// The caller took the drive lock when its transaction began (librarydrive.Lock).
-	// The name must never be blank (0035 unique name).
-	by := librarydrive.Declarer{Preset: true, ImageID: imageID, Name: cmp.Or(rt.PresetName, displayName, imageID)}
-	if err := librarydrive.GuardMounts(ctx, tx, by, mounts); err != nil {
-		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	// Shared vocabulary with the admin CRUD write path: same column, two doors,
 	// one list — a second copy here would drift and the laxer door would win.
 	if !runtimeconfig.ValidNetwork(rt.Network) {
-		return "", fmt.Errorf("runtime block for image %q: network %q rejected — %s",
+		return "", nil, fmt.Errorf("runtime block for image %q: network %q rejected — %s",
 			imageID, rt.Network, runtimeconfig.NetworkError)
 	}
 
 	// Re-marshal the validated typed values so stored == what launch reads.
 	argsJSON, err := json.Marshal(args)
 	if err != nil {
-		return "", fmt.Errorf("marshal runtime args for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("marshal runtime args for image %q: %w", imageID, err)
 	}
 	envJSON, err := json.Marshal(env)
 	if err != nil {
-		return "", fmt.Errorf("marshal runtime env for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("marshal runtime env for image %q: %w", imageID, err)
 	}
 	mountsJSON, err := json.Marshal(mounts)
 	if err != nil {
-		return "", fmt.Errorf("marshal runtime mounts for image %q: %w", imageID, err)
+		return "", nil, fmt.Errorf("marshal runtime mounts for image %q: %w", imageID, err)
 	}
 
 	homePath := rt.HomeContainerPath
@@ -184,7 +201,9 @@ func materializePreset(ctx context.Context, tx dbExecutor, imageID, displayName,
 		homePath = defaultHomeContainerPath
 	}
 
-	return insertManagedPreset(ctx, tx, imageID, by.Name, adoptedRef, argsJSON, envJSON, mountsJSON, rt.ManagedHome, homePath, rt.Network)
+	// The name must never be blank (0035 unique name).
+	id, err := insertManagedPreset(ctx, tx, imageID, cmp.Or(rt.PresetName, displayName, imageID), adoptedRef, argsJSON, envJSON, mountsJSON, rt.ManagedHome, homePath, rt.Network)
+	return id, mounts, err
 }
 
 const maxPresetNameAttempts = 8
@@ -311,25 +330,27 @@ type installedAdoption struct {
 // has, since this calls the identical insertManagedPreset upsert. The only
 // protected case (a name collision with a different admin-authored preset) is
 // unchanged.
-func reconcileRuntimeDrift(ctx context.Context, tx dbExecutor, log *slog.Logger, imageID string, img ManifestImage, old installedAdoption, ok bool) error {
+//
+// The returned mounts are not judged yet: upsert does that once every image is written.
+func reconcileRuntimeDrift(ctx context.Context, tx dbExecutor, log *slog.Logger, imageID string, img ManifestImage, old installedAdoption, ok bool) ([]string, error) {
 	if !ok || old.version != img.Version {
-		return nil
+		return nil, nil
 	}
 	newRuntime := normalizeJSONObject(img.Runtime)
 	if runtimeBlocksEqual(old.runtime, newRuntime) {
-		return nil
+		return nil, nil
 	}
 
 	adoptedRef := adoptedImageRef(old.registryRef, old.localTag)
-	presetID, err := materializePreset(ctx, tx, imageID, img.DisplayName, adoptedRef, newRuntime)
+	presetID, mounts, err := writeManagedPreset(ctx, tx, imageID, img.DisplayName, adoptedRef, newRuntime)
 	if err != nil {
-		return fmt.Errorf("materialize runtime preset id=%q: %w", imageID, err)
+		return nil, fmt.Errorf("materialize runtime preset id=%q: %w", imageID, err)
 	}
 	// Same always-re-point rule Update() applies: a dropped runtime block
 	// materializes nothing, so the link must go NULL.
 	if _, err := tx.Exec(ctx,
 		`UPDATE installed_images SET runtime_preset_id = $2 WHERE image_id = $1`, imageID, nullablePresetID(presetID)); err != nil {
-		return fmt.Errorf("link runtime preset id=%q: %w", imageID, err)
+		return nil, fmt.Errorf("link runtime preset id=%q: %w", imageID, err)
 	}
 
 	// #498: a managed-preset rewrite with no admin actor and no audit table is
@@ -345,10 +366,10 @@ func reconcileRuntimeDrift(ctx context.Context, tx dbExecutor, log *slog.Logger,
 		// gained/dropped at the same version can still move a provider app's
 		// image between the managed preset and its own runtime_spec.image.
 		if err := migrateProviderAppOnUpdate(ctx, tx, old.provider, old.presetID, presetID, adoptedRef, adoptedRef); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return stampDirectDisplay(ctx, tx, log, imageID)
+	return mounts, stampDirectDisplay(ctx, tx, log, imageID)
 }
 
 // runtimeBlocksEqual compares semantically, not by bytes: old comes back as

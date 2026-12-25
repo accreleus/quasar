@@ -298,6 +298,9 @@ func TestDeclareJudgesTheDeclaredMounts(t *testing.T) {
 	nest(`["/data:/all"]`)
 	status, out, _ = h.post("Two", "/mnt/two", "/mnt/two")
 	h.refused("a read-write source over another host's homes root", status, out, "mount_overlaps_homes")
+	if !strings.Contains(message(out), `/data/homes of host "drive-host-2"`) {
+		t.Errorf("message %q does not name the host", message(out))
+	}
 	if status, _, raw := h.patchAliases(id, []string{"/mnt/name2"}, nil); status != 200 {
 		t.Errorf("a PATCH is not held to it: %d %s", status, raw)
 	}
@@ -311,14 +314,18 @@ func TestDeclareJudgesTheDeclaredMounts(t *testing.T) {
 }
 
 // The stored override, then the host's reported value, then the control plane's own. Red when
-// homesRoots skips one, or takes a host with none for "/".
+// homesRoots skips one, takes a host with none for "/", or loses a host's name.
 func TestHomesRootsFollowTheHostsPrecedence(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	other := h.addHost("drive-host-2")
 	want := func(what, hostID string, roots ...string) {
 		t.Helper()
-		got, err := homesRoots(ctx, h.pool, hostID)
+		homes, err := homesRoots(ctx, h.pool, hostID)
+		var got []string
+		for _, home := range homes {
+			got = append(got, home.host+" "+home.path)
+		}
 		if err != nil || !slices.Equal(got, roots) {
 			t.Errorf("%s: %v, %v, want %v", what, got, err, roots)
 		}
@@ -326,13 +333,17 @@ func TestHomesRootsFollowTheHostsPrecedence(t *testing.T) {
 	t.Setenv("QUASAR_HOME_ROOT", "")
 	want("no host has one", "")
 	t.Setenv("QUASAR_HOME_ROOT", "/env/homes/")
-	want("the environment's", h.host, "/env/homes")
+	want("the environment's", h.host, "drive-host-1 /env/homes")
 	h.exec(`UPDATE hosts SET effective_settings = '{"home_root":"/reported/homes"}' WHERE id = $1::uuid`, h.host)
-	want("the host's report", h.host, "/reported/homes")
-	want("every host", "", "/env/homes", "/reported/homes")
+	want("the host's report", h.host, "drive-host-1 /reported/homes")
+	want("every host", "", "drive-host-1 /reported/homes", "drive-host-2 /env/homes")
 	h.exec(`INSERT INTO host_settings (host_id, overrides) VALUES ($1::uuid, '{"home_root":"/stored/homes"}')`, h.host)
-	want("the stored override", h.host, "/stored/homes")
-	want("the other host", other, "/env/homes")
+	want("the stored override", h.host, "drive-host-1 /stored/homes")
+	want("the other host", other, "drive-host-2 /env/homes")
+	h.exec(`UPDATE hosts SET effective_settings = '[]' WHERE id = $1::uuid`, other)
+	if _, err := homesRoots(ctx, h.pool, ""); err == nil || !strings.Contains(err.Error(), `"drive-host-2"`) {
+		t.Errorf("settings that do not decode: %v, want an error that names the host", err)
+	}
 }
 
 // While a drive exists, a mounts write is held to the two rules for what it sets and nothing

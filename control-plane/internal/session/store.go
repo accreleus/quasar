@@ -344,6 +344,9 @@ type Session struct {
 	Revision         int64
 	RevealDeadlineAt *time.Time
 	RevealReason     *string
+	// driveFailed: the transition that returned this row ended it on a library drive. False on
+	// every other read, a later report on that row included. Not persisted.
+	driveFailed bool
 	// transportUsable: reconnectEndpoint found an endpoint when the row was read. Set by
 	// getServed only, false on every other read.
 	transportUsable bool
@@ -993,6 +996,7 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 		return Session{}, "", fmt.Errorf("commit: %w", err)
 	}
 	s.notifyWake(sess.ID)
+	sess.driveFailed = driveFailure
 	return sess, probeAdopted, nil
 }
 
