@@ -172,7 +172,7 @@ describe("stream default", () => {
 
     api.updateProfilePreferences.mockResolvedValue({ default_profile_id: null });
     fireEvent.change(select(), { target: { value: "" } });
-    await waitFor(() => expect(status()).toHaveTextContent("Saved. Launches use the admin's default (Fast) again."));
+    await waitFor(() => expect(status()).toHaveTextContent("Saved. Launches ask for the admin's default (Fast) again."));
   });
 
   it("calls the empty choice the recommendation when no global default is set (#814)", async () => {

@@ -118,7 +118,7 @@ function DefaultsCard({
         <div className="row between gap5">
           <div>
             <div className="label">Let users choose a profile</div>
-            <div className="hint">Otherwise every session uses the default</div>
+            <div className="hint">Otherwise the server picks one for each launch</div>
           </div>
           <label className="switch">
             <input

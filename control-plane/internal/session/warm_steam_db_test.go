@@ -557,6 +557,34 @@ func TestHeartbeatCreatesNothingUnlessEveryRuleAllows(t *testing.T) {
 	}
 }
 
+// TestHeartbeatParksOnTheProfilePlayResolves (#1849): with the saved default hidden
+// after a bad run, the park and the Play that claims it both skip to the next one.
+func TestHeartbeatParksOnTheProfilePlayResolves(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	if _, err := f.store.UpdateUserProfilePreferences(ctx, f.userID, strptr("1440p60")); err != nil {
+		t.Fatalf("save default: %v", err)
+	}
+	if _, err := f.store.UpdateProfilePolicy(ctx, strptr("720p60"), true, f.userID); err != nil {
+		t.Fatalf("set global default: %v", err)
+	}
+	if err := f.store.RecordProfileOutcome(ctx, f.userID, "warm-dev", "1440p60", "", outcomeFail, strptr("presentation_degrading")); err != nil {
+		t.Fatalf("record fail: %v", err)
+	}
+
+	parked, err := f.store.Get(ctx, f.park(t))
+	if err != nil {
+		t.Fatalf("get parked: %v", err)
+	}
+	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+	if err != nil {
+		t.Fatalf("play: %v", err)
+	}
+	if got, play := deref(parked.ProfileID), deref(res.Session.ProfileID); got != "720p60" || play != "720p60" {
+		t.Errorf("parked on %q, Play resolved %q, want 720p60 for both", got, play)
+	}
+}
+
 // Two heartbeats at once never leave two warm Steams (the user lock plus
 // sessions_one_parked_per_user).
 func TestConcurrentHeartbeatsCreateOneParkedSession(t *testing.T) {

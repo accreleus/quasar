@@ -486,7 +486,7 @@ func TestUserDefaultProfileIsHonouredOnlyWhileOverridesAllowed(t *testing.T) {
 		if _, err := store.UpdateProfilePolicy(ctx, strptr("1440p60"), overrides, s.userID); err != nil {
 			t.Fatalf("set policy: %v", err)
 		}
-		got, err := store.ResolveDefaultProfile(ctx, s.userID, LaunchApp{}, "4k60", AppProfileRestriction{})
+		got, err := store.ResolveDefaultProfile(ctx, s.userID, LaunchApp{}, "4k60", AppProfileRestriction{}, nil)
 		if err != nil {
 			t.Fatalf("resolve: %v", err)
 		}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
 // ErrProfileOverrideDisabled is returned when a non-admin caller explicitly
@@ -177,10 +179,14 @@ func (s *Store) ProfileOverrideAllowed(ctx context.Context, app LaunchApp, isAdm
 // default outside it is skipped, falling through to the next source (ultimately
 // recommendedID, computed over the filtered catalogue) rather than launching an
 // app-restricted profile at an account/instance default that ignores the
-// restriction. The app's own pin is never skipped.
-func (s *Store) ResolveDefaultProfile(ctx context.Context, userID string, app LaunchApp, recommendedID string, restriction AppProfileRestriction) (string, error) {
+// restriction. So is one `usable` refuses (usableDefaults; nil refuses nothing).
+// The app's own pin is never skipped.
+func (s *Store) ResolveDefaultProfile(ctx context.Context, userID string, app LaunchApp, recommendedID string, restriction AppProfileRestriction, usable func(id string) bool) (string, error) {
 	if (app.ProfilePolicy == "prefer" || app.ProfilePolicy == "force") && app.DefaultProfileID != nil && *app.DefaultProfileID != "" {
 		return *app.DefaultProfileID, nil
+	}
+	takes := func(id *string) bool {
+		return id != nil && *id != "" && restriction.Permits(*id) && (usable == nil || usable(*id))
 	}
 	policy, err := s.GetProfilePolicy(ctx)
 	if err != nil {
@@ -193,16 +199,36 @@ func (s *Store) ResolveDefaultProfile(ctx context.Context, userID string, app La
 		if err != nil {
 			return "", err
 		}
-		if prefs.DefaultProfileID != nil && *prefs.DefaultProfileID != "" && restriction.Permits(*prefs.DefaultProfileID) {
+		if takes(prefs.DefaultProfileID) {
 			return *prefs.DefaultProfileID, nil
 		}
 	}
-	if policy.GlobalDefaultProfileID != nil && *policy.GlobalDefaultProfileID != "" && restriction.Permits(*policy.GlobalDefaultProfileID) {
+	if takes(policy.GlobalDefaultProfileID) {
 		return *policy.GlobalDefaultProfileID, nil
 	}
 	// "" when the filtered catalogue is empty; falls through to the legacy tier
 	// path, capped by app defaults.
 	return recommendedID, nil
+}
+
+// usableDefaults is ResolveDefaultProfile's `usable` for one launch: a default must
+// be user-facing (evals holds only those) and not ineligible for the device. evals
+// must come from lp.evalIn, the gate's own input, so the skip and its 409 agree.
+// A launch with a codec is judged on that codec's rung, by the gate, not here. nil
+// for an admin, whom neither rule stops.
+// semantics: control-api.md §Launch by profile (amendment 129)
+func usableDefaults(evals []profile.LaunchProfileEval, lp LaunchParams) func(id string) bool {
+	if lp.IsAdmin {
+		return nil
+	}
+	return func(id string) bool {
+		for _, pe := range evals {
+			if pe.LaunchProfile.ID == id {
+				return lp.Override.codecOverride() != "" || pe.Eligibility != profile.EligibilityIneligible
+			}
+		}
+		return false
+	}
 }
 
 func strOrEmpty(s *string) string {
