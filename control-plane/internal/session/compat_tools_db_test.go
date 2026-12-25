@@ -282,8 +282,9 @@ func TestAFailingCompatReadLeavesTheLaunchGoingThrough(t *testing.T) {
 	}
 }
 
-// An adoption keeps what the parked Steam mounted when it started: the claim copies the names, and
-// the fit neither re-reads nor overwrites them (control-api.md §Warm Steam, claim).
+// An adoption keeps what the parked Steam mounted when it started: the claim copies the names. An
+// adoption that is not Required is not re-read, and none overwrites them (control-api.md §Warm
+// Steam, claim).
 func TestAnAdoptionKeepsTheParkedSessionsMountedNames(t *testing.T) {
 	f := newSupersedeFixture(t)
 	ctx := context.Background()
@@ -294,6 +295,7 @@ func TestAnAdoptionKeepsTheParkedSessionsMountedNames(t *testing.T) {
 	must(t, tx.Commit(ctx))
 
 	spec := f.coord.compatToolsFor(f.steam, f.hostID)
+	breakAssignRead(t, f.warmFixture, "timeout") // a re-read would drop the block
 	out, err := f.coord.fitCompatTools(agentws.SessionAssignCmd{SessionID: f.play, AdoptSessionID: f.parkedA, CompatTools: spec}, compatEpoch{}, f.hostID)
 	must(t, err)
 	if out.CompatTools == nil {
@@ -394,10 +396,16 @@ func TestALaunchMappedToAnUnusableToolFailsBeforeTheAgent(t *testing.T) {
 	}
 }
 
-// awaitCompatFailure waits for the session to fail because its mapping could not be read, and checks
-// that the message says so and that the agent was sent no assign (#1886). names are the mounted tools
-// the row still records: none, except on a take-over, whose claim copied them.
-func awaitCompatFailure(t *testing.T, f *warmFixture, id string, names ...string) {
+// The parts of a refused launch's message that name its cause.
+const (
+	saysMappingUnread = "could not be read; try"
+	saysAgentTooOld   = "agent is too old"
+)
+
+// awaitCompatFailure waits for the session to fail without its game's GE tool, and checks that the
+// message says why and that the agent was sent no assign (#1886). names are the mounted tools the
+// row still records: none, except on a take-over, whose claim copied them.
+func awaitCompatFailure(t *testing.T, f *warmFixture, id, says string, names ...string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for readRow(t, f.pool, id).State != "failed" {
@@ -409,8 +417,8 @@ func awaitCompatFailure(t *testing.T, f *warmFixture, id string, names ...string
 	var msg *string
 	must(t, f.pool.QueryRow(context.Background(), `SELECT error_message FROM sessions WHERE id = $1::uuid`, id).Scan(&msg))
 	if got := deref(msg); !strings.HasPrefix(got, "compat_tool_missing: ") ||
-		!strings.Contains(got, "could not be read; try") || strings.Contains(got, "not installed") {
-		t.Errorf("error_message = %q, want compat_tool_missing: with an unread setting, not a missing tool", got)
+		!strings.Contains(got, says) || strings.Contains(got, "not installed") {
+		t.Errorf("error_message = %q, want compat_tool_missing: with %q, not a missing tool", got, says)
 	}
 	if got := recordedNames(t, f, id); !slices.Equal(got, names) {
 		t.Errorf("recorded names = %v for a refused launch, want %v", got, names)
@@ -419,7 +427,7 @@ func awaitCompatFailure(t *testing.T, f *warmFixture, id string, names ...string
 	defer f.disp.mu.Unlock()
 	for _, a := range f.disp.assigns {
 		if a.SessionID == id {
-			t.Error("the agent was sent an assign for a launch whose mapping could not be read")
+			t.Error("the agent was sent an assign for a refused launch")
 		}
 	}
 }
@@ -486,7 +494,7 @@ func TestAFailedAssignReadFailsOnlyAGameMappedToAGETool(t *testing.T) {
 					}
 					return
 				}
-				awaitCompatFailure(t, f, res.Session.ID)
+				awaitCompatFailure(t, f, res.Session.ID, saysMappingUnread)
 				restore()
 				again, err := f.coord.LaunchByProfile(ctx, f.userID, lp)
 				if err != nil {
@@ -516,7 +524,7 @@ func TestAMappedGameFailsWhenEveryCompatReadFails(t *testing.T) {
 		_, _ = f.pool.Exec(context.Background(), `ALTER TABLE compat_tool_mappings_gone RENAME TO compat_tool_mappings`)
 	})
 	f.coord.dispatchAssignStart(sess, []byte(`{}`), nil)
-	awaitCompatFailure(t, f, sess.ID)
+	awaitCompatFailure(t, f, sess.ID, saysMappingUnread)
 }
 
 // The connection was replaced by one without compat_tools_v1 after placement: a game mapped to a GE
