@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,12 +30,17 @@ const (
 type stampedFrame struct{ attachmentID, msg string }
 
 // stampedAgentSender records each frame for the node with the attachment_id on its envelope.
-// With a gate it parks the pump inside the first send until released.
+// With a gate it parks the pump once, at the top of the iteration after the first send, until
+// released: there the pump holds no admission, so a takeover can land behind it.
 type stampedAgentSender struct {
 	frames  chan stampedFrame
 	entered chan struct{}
 	release chan struct{}
-	once    sync.Once
+	sent    atomic.Bool
+	parked  atomic.Bool
+	// inSend runs inside every send, before the frame is recorded: the gap between the pump's
+	// current check and the frame being queued for the node.
+	inSend func()
 }
 
 func newStampedAgentSender(gated bool) *stampedAgentSender {
@@ -45,14 +52,21 @@ func newStampedAgentSender(gated bool) *stampedAgentSender {
 }
 
 func (s *stampedAgentSender) SendSignaling(_, _, attachmentID string, innerMsg json.RawMessage) error {
-	s.frames <- stampedFrame{attachmentID, string(innerMsg)}
-	if s.entered != nil {
-		s.once.Do(func() {
-			close(s.entered)
-			<-s.release
-		})
+	if s.inSend != nil {
+		s.inSend()
 	}
+	s.frames <- stampedFrame{attachmentID, string(innerMsg)}
+	s.sent.Store(true)
 	return nil
+}
+
+// pumpGate is the Handler.pumpGate hook of a gated sender. Every socket's pump runs it, so it
+// must not make a second pump wait for the parked one: no sync.Once.
+func (s *stampedAgentSender) pumpGate() {
+	if s.sent.Load() && s.parked.CompareAndSwap(false, true) {
+		close(s.entered)
+		<-s.release
+	}
 }
 
 func (s *stampedAgentSender) next(t *testing.T) stampedFrame {
@@ -74,6 +88,9 @@ func newStampedServer(t *testing.T, pool *pgxpool.Pool, agent agentSender) (*htt
 	if agent != nil {
 		h.registry = agent
 	}
+	if gated, ok := agent.(*stampedAgentSender); ok && gated.entered != nil {
+		h.pumpGate = gated.pumpGate
+	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv, relay, h
@@ -82,6 +99,14 @@ func newStampedServer(t *testing.T, pool *pgxpool.Pool, agent agentSender) (*htt
 // attachNext attaches one more socket to a session that already has one, and returns once it
 // is the current socket. Probes land on the previous socket until then, so keep delivering.
 func attachNext(t *testing.T, srv *httptest.Server, relay *agentws.RelayBus, pool *pgxpool.Pool, sess session.Session) *websocket.Conn {
+	t.Helper()
+	conn := dialNext(t, srv, pool, sess)
+	awaitRegistered(t, relay, sess, conn)
+	return conn
+}
+
+// dialNext dials one more socket for the session. It returns at the upgrade, before R1.
+func dialNext(t *testing.T, srv *httptest.Server, pool *pgxpool.Pool, sess session.Session) *websocket.Conn {
 	t.Helper()
 	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID)
 	if err != nil {
@@ -92,6 +117,12 @@ func attachNext(t *testing.T, srv *httptest.Server, relay *agentws.RelayBus, poo
 		t.Fatalf("dial next: %v", err)
 	}
 	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// awaitRegistered returns once conn has read a probe, which only the current socket gets.
+func awaitRegistered(t *testing.T, relay *agentws.RelayBus, sess session.Session, conn *websocket.Conn) {
+	t.Helper()
 	registered := make(chan struct{})
 	go func() {
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -103,7 +134,7 @@ func attachNext(t *testing.T, srv *httptest.Server, relay *agentws.RelayBus, poo
 		_ = relay.Deliver(sess.ID, []byte(probeFrame))
 		select {
 		case <-registered:
-			return conn
+			return
 		case <-time.After(20 * time.Millisecond):
 			if attempt > 200 {
 				t.Fatal("the next socket never registered")
@@ -186,9 +217,9 @@ func TestR7EveryAnswerCarriesItsSocketsAttachmentID(t *testing.T) {
 // R6: a report queued for a socket that is displaced before the write is dropped. It reaches
 // neither that socket nor its successor.
 //
-// Each round parks the pump in a send, queues a report for the still-current socket, lets a
-// takeover land, and releases. Without the check at the write, the pump writes the report in
-// about half the rounds.
+// Each round parks the pump right after a send, queues a report for the still-current socket,
+// lets a takeover land, and releases. Without the check at the write, the pump writes the
+// report in about half the rounds.
 func TestR6ReportQueuedForASocketDisplacedBeforeTheWriteIsDropped(t *testing.T) {
 	pool := testDB(t)
 	for round := 0; round < 12; round++ {
@@ -237,6 +268,199 @@ func TestR6ReportQueuedForASocketDisplacedBeforeTheWriteIsDropped(t *testing.T) 
 		first.Close()
 		second.Close()
 		srv.Close()
+	}
+}
+
+// R5, R6: no displacement lands between the pump's current check and its write of an addressed
+// frame. The gate sits in that gap: it starts a displacement and gives it a bounded chance to
+// finish before the write. Without the admission, the displacement finishes inside the gate.
+func TestR5NoDisplacementBetweenTheCurrentCheckAndTheAddressedWrite(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	relay := agentws.NewRelayBus(discardLog())
+	relay.DisplaceWait = time.Minute // a slow runner must not fire the abort
+	h := NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
+		origins.NewResolver("", false, nil, discardLog()))
+	h.registry = agent
+	landedInGate := make(chan bool, 1)
+	var once sync.Once
+	h.addressedWriteGate = func() {
+		once.Do(func() {
+			landed := make(chan struct{})
+			go func() {
+				relay.Register(sess.ID, make(chan agentws.RelayFrame, 4))
+				close(landed)
+			}()
+			select {
+			case <-landed:
+				landedInGate <- true
+			case <-time.After(200 * time.Millisecond):
+				landedInGate <- false
+			}
+		})
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	first := attach(t, srv, relay, sess, token)
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`)
+	if !relay.DeliverTo(sess.ID, agent.next(t).attachmentID, []byte(reportFrame)) {
+		t.Fatal("the report for the current socket was not queued")
+	}
+	select {
+	case landed := <-landedInGate:
+		if landed {
+			t.Fatal("a displacement landed between the current check and the write of an addressed frame")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the report never reached the addressed-write gate")
+	}
+	// Admitted while current, so the report is written; the displacement lands after it.
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the socket read %s, want the report it was admitted to", got)
+	}
+	if code := awaitClose(t, first); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+}
+
+// R1 keeps its bound behind a stalled addressed write: the later attach waits a moment, then
+// closes the old socket's connection so the write fails, and registers. The gate is the
+// blocked writer: it returns only once the client has seen its connection dropped. The report
+// reaches neither socket. Without the abort the old socket is never dropped.
+func TestR1LaterAttachAbortsAStalledAddressedWrite(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	relay := agentws.NewRelayBus(discardLog())
+	h := NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
+		origins.NewResolver("", false, nil, discardLog()))
+	h.registry = agent
+	parked, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.addressedWriteGate = func() {
+		once.Do(func() {
+			close(parked)
+			<-release
+		})
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	unpark := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unpark) // a failed run must not leave the pump parked
+
+	const answer = `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`
+	first := attach(t, srv, relay, sess, token)
+	writeBrowserFrame(t, first, answer)
+	a := agent.next(t).attachmentID
+	if !relay.DeliverTo(sess.ID, a, []byte(reportFrame)) {
+		t.Fatal("the report for the current socket was not queued")
+	}
+	select {
+	case <-parked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the report never reached the addressed-write gate")
+	}
+
+	second := dialNext(t, srv, pool, sess)
+	first.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame, err := first.ReadMessage()
+	var timeout net.Error
+	var closed *websocket.CloseError
+	switch {
+	case err == nil:
+		t.Fatalf("the old socket read %s, want its connection dropped", frame)
+	case errors.As(err, &timeout) && timeout.Timeout():
+		t.Fatal("the later attach did not abort the stalled write within its bound")
+	case errors.As(err, &closed) && closed.Code != websocket.CloseAbnormalClosure:
+		t.Fatalf("the old socket got close %d, want its connection dropped with no close frame", closed.Code)
+	}
+	unpark() // the blocked write returns, on a closed connection
+
+	awaitRegistered(t, relay, sess, second)
+	sentinel := `{"type":"ice","pc":"video","candidate":"sentinel"}`
+	if err := relay.Deliver(sess.ID, []byte(sentinel)); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, second, sentinel) // fails on a report before the sentinel
+	writeBrowserFrame(t, second, answer)
+	if b := agent.next(t).attachmentID; b == "" || b == a || !relay.Current(sess.ID, b) {
+		t.Fatalf("new socket's id %q (old %q) is not the session's current one", b, a)
+	}
+}
+
+// R1b: the token consume and the registration share one bound. The consume spends part of it
+// behind a held row, the registration then waits behind a stalled addressed write, and the
+// socket is closed 4404 when the bound passes, not a whole bound after the consume returned.
+// The previous socket stays current and its admitted write completes.
+func TestR1bConsumeAndRegistrationShareOneBound(t *testing.T) {
+	const bound, consumeHeld = 2 * time.Second, 1200 * time.Millisecond
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	relay := agentws.NewRelayBus(discardLog())
+	relay.DisplaceWait = time.Minute // the bound passes before the abort would run
+	h := NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
+		origins.NewResolver("", false, nil, discardLog()))
+	h.registry = agent
+	h.validationTimeout = bound
+	parked, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.addressedWriteGate = func() {
+		once.Do(func() {
+			close(parked)
+			<-release
+		})
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	unpark := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unpark) // a failed run must not leave the pump parked
+
+	first := attach(t, srv, relay, sess, token)
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`)
+	a := agent.next(t).attachmentID
+	if !relay.DeliverTo(sess.ID, a, []byte(reportFrame)) {
+		t.Fatal("the report for the current socket was not queued")
+	}
+	select {
+	case <-parked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the report never reached the addressed-write gate")
+	}
+
+	// Mint first: the held rows are the session's tokens, the new one among them.
+	ctx := context.Background()
+	tok, err := session.NewStore(pool).MintSignalingToken(ctx, sess.ID)
+	must(t, err)
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	unlock := sync.OnceFunc(func() { _ = tx.Rollback(ctx) })
+	t.Cleanup(unlock)
+	_, err = tx.Exec(ctx, `SELECT 1 FROM session_tokens WHERE session_id = $1::uuid FOR UPDATE`, sess.ID)
+	must(t, err)
+
+	start := time.Now()
+	second, _, err := websocket.DefaultDialer.Dial(signalURL(srv, tok.Plaintext), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { second.Close() })
+	defer time.AfterFunc(consumeHeld, unlock).Stop() // the consume returns inside the bound
+
+	if code := awaitClose(t, second); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+	if elapsed := time.Since(start); elapsed >= consumeHeld+bound {
+		t.Fatalf("closed after %v: the registration got a bound of its own after the consume (one bound is %v)", elapsed, bound)
+	}
+	if !relay.Current(sess.ID, a) {
+		t.Fatal("the previous socket is no longer current after an attach that gave up")
+	}
+	unpark()
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the previous socket read %s, want the report it was admitted to", got)
 	}
 }
 
@@ -315,8 +539,8 @@ func TestFieldsTheRelayDoesNotKnowPassVerbatim(t *testing.T) {
 // R6, no current socket: a report still queued when the session ends is dropped by the drain
 // that precedes the 4404, not flushed with the node's last frames.
 //
-// Each round parks the pump in a send, queues a report, ends the session, and releases. Without
-// the check in the drain, the report is written in about half the rounds.
+// Each round parks the pump right after a send, queues a report, ends the session, and
+// releases. Without the check in the drain, the report is written in about half the rounds.
 func TestR6ReportQueuedWhenTheSessionEndsIsNotFlushed(t *testing.T) {
 	pool := testDB(t)
 	for round := 0; round < 12; round++ {
@@ -357,4 +581,211 @@ func TestR6ReportQueuedWhenTheSessionEndsIsNotFlushed(t *testing.T) {
 		conn.Close()
 		srv.Close()
 	}
+}
+
+// R11: no displacement lands between the pump's current check and the frame being queued for
+// the node. inSend is that gap: it starts a displacement and gives it a bounded chance to
+// finish. Without the admission around the forward, the displacement finishes inside the send
+// and the frame is queued for the node after its socket was displaced.
+func TestR11NoDisplacementBetweenTheCurrentCheckAndTheForward(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	srv, relay, _ := newStampedServer(t, pool, agent)
+	relay.DisplaceWait = time.Minute // a slow runner must not fire the abort
+	landedInSend := make(chan bool, 1)
+	var once sync.Once
+	agent.inSend = func() {
+		once.Do(func() {
+			landed := make(chan struct{})
+			go func() {
+				relay.Register(sess.ID, make(chan agentws.RelayFrame, 4))
+				close(landed)
+			}()
+			select {
+			case <-landed:
+				landedInSend <- true
+			case <-time.After(200 * time.Millisecond):
+				landedInSend <- false
+			}
+		})
+	}
+
+	first := attach(t, srv, relay, sess, token)
+	frame := `{"type":"ice","pc":"video","candidate":{"candidate":"c"}}`
+	writeBrowserFrame(t, first, frame)
+	select {
+	case landed := <-landedInSend:
+		if landed {
+			t.Fatal("a displacement landed between the current check and the forward of a client frame")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the client frame never reached the forward")
+	}
+	// Forwarded while current; the displacement lands after it.
+	if got := agent.next(t); got.msg != frame {
+		t.Fatalf("the node received %+v, want the frame its socket forwarded while current", got)
+	}
+	if code := awaitClose(t, first); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+}
+
+// stalledAddressedWrite attaches a socket and parks its pump inside the write of a report it
+// was admitted to, as a client that has stopped reading would. The registration of a later
+// attach waits behind that write, and after displaceWait drops the first socket's connection.
+// unpark lets the write return.
+func stalledAddressedWrite(t *testing.T, pool *pgxpool.Pool, displaceWait time.Duration) (srv *httptest.Server,
+	relay *agentws.RelayBus, h *Handler, sess session.Session, first *websocket.Conn, unpark func()) {
+	t.Helper()
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	relay = agentws.NewRelayBus(discardLog())
+	relay.DisplaceWait = displaceWait
+	h = NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
+		origins.NewResolver("", false, nil, discardLog()))
+	h.registry = agent
+	h.authSettled = make(chan string, 4)
+	parked, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.addressedWriteGate = func() {
+		once.Do(func() {
+			close(parked)
+			<-release
+		})
+	}
+	srv = httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	unpark = sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unpark) // a failed run must not leave the pump parked
+
+	first = attach(t, srv, relay, sess, token)
+	<-h.authSettled // the first socket's consume
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`)
+	if !relay.DeliverTo(sess.ID, agent.next(t).attachmentID, []byte(reportFrame)) {
+		t.Fatal("the report for the current socket was not queued")
+	}
+	select {
+	case <-parked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the report never reached the addressed-write gate")
+	}
+	return srv, relay, h, sess, first, unpark
+}
+
+// endSession ends a session as the coordinator does: the terminal state is stored, and only
+// then is the bus told to forget it.
+func endSession(t *testing.T, pool *pgxpool.Pool, relay *agentws.RelayBus, sess session.Session) {
+	t.Helper()
+	store := session.NewStore(pool)
+	for _, st := range []session.State{
+		session.StateStarting, session.StateRunning, session.StateStopping, session.StateStopped,
+	} {
+		if _, err := store.Transition(context.Background(), sess.ID, st, nil, nil); err != nil {
+			t.Fatalf("transition to %s: %v", st, err)
+		}
+	}
+	relay.Forget(sess.ID)
+}
+
+// A socket whose session ended between its token consume and its registration is closed 4404.
+// The consume sees a live session; the registration then waits behind a stalled write while
+// the session ends, and lands on a session the bus has already forgotten. Without the read
+// after registering, that socket stays open and hears nothing.
+func TestSocketRegisteredAfterTheSessionEndedCloses4404(t *testing.T) {
+	pool := testDB(t)
+	srv, relay, h, sess, _, unpark := stalledAddressedWrite(t, pool, time.Minute)
+
+	second := dialNext(t, srv, pool, sess)
+	select {
+	case <-h.authSettled: // consumed against a live session; it registers next
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second socket's token was never consumed")
+	}
+	endSession(t, pool, relay, sess)
+	unpark()
+
+	if code := awaitClose(t, second); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+}
+
+// Ending a session never waits for a client's socket, so a report admitted to its socket
+// before the session ended is written just after, and the 4404 follows it on that socket.
+// RelayBus.WhileCurrent says why the contract allows that order.
+func TestReportAdmittedBeforeTheSessionEndedPrecedesIts4404(t *testing.T) {
+	pool := testDB(t)
+	_, relay, _, sess, first, unpark := stalledAddressedWrite(t, pool, time.Minute)
+
+	forgot := make(chan struct{})
+	go func() {
+		relay.Forget(sess.ID)
+		close(forgot)
+	}()
+	select {
+	case <-forgot:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ending the session waited for a write stalled on a client's socket")
+	}
+	unpark()
+
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the socket read %s, want the report it was admitted to", got)
+	}
+	if code := awaitClose(t, first); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+}
+
+// awaitDropped returns once the socket's connection is dropped with no close frame: the abort
+// a later attach runs from inside its wait to register. From then on that attach has consumed
+// its token and registers as soon as the stalled write returns.
+func awaitDropped(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame, err := conn.ReadMessage()
+	var timeout net.Error
+	if err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+		t.Fatalf("the later attach never aborted the stalled write (read %q, %v)", frame, err)
+	}
+}
+
+// R1 sends the frames buffered for the session, also to a socket that registers after the
+// session ended: the node's `bye`, buffered while no socket was current, is written before
+// the 4404. Without the drain in that arm the socket is closed with the `bye` unwritten.
+func TestSocketRegisteredAfterTheSessionEndedGetsTheBufferedByeBeforeIts4404(t *testing.T) {
+	pool := testDB(t)
+	srv, relay, _, sess, first, unpark := stalledAddressedWrite(t, pool, 50*time.Millisecond)
+
+	second := dialNext(t, srv, pool, sess)
+	awaitDropped(t, first)
+	endSession(t, pool, relay, sess)
+	const bye = `{"type":"bye"}`
+	if err := relay.Deliver(sess.ID, []byte(bye)); err != nil { // no socket is current: buffered
+		t.Fatal(err)
+	}
+	unpark()
+
+	if got := readBrowserFrame(t, second); got != bye {
+		t.Fatalf("the socket read %s, want the buffered bye", got)
+	}
+	if code := awaitClose(t, second); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+}
+
+// A failed read of the session after registering keeps the socket: the failure does not say
+// the session ended, and the previous socket is already displaced. The handler's own pool is
+// closed once the second socket's token is consumed, so only that read fails.
+func TestSocketIsKeptWhenTheSessionReadAfterRegisteringFails(t *testing.T) {
+	pool := testDB(t)
+	handlerPool := testDB(t)
+	srv, relay, _, sess, first, unpark := stalledAddressedWrite(t, handlerPool, 50*time.Millisecond)
+
+	second := dialNext(t, srv, pool, sess)
+	awaitDropped(t, first)
+	handlerPool.Close()
+	unpark()
+
+	awaitRegistered(t, relay, sess, second) // reads a frame: registered, open and flushing
 }
