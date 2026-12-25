@@ -1277,6 +1277,7 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "managed home dispatch binding failed")
 			return false
 		}
+		c.startAssignClock(sessionID)
 		if epoch == nil {
 			return c.commandOK(hostID, wire.ID, wire, assignAckTimeout, sessionID, "assign")
 		}

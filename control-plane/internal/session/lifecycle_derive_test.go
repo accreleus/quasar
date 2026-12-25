@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 )
@@ -155,4 +156,49 @@ func TestDeriveAppLaunchStateAndNeedsUser(t *testing.T) {
 	if appLaunchState(strptr("other")) != nil {
 		t.Error("app_launch_state has no other")
 	}
+}
+
+// budgets.assign_timeout_s (control-api.md §Session lifecycle fields): the sum of
+// the waits the coordinator runs, only while assigned and only once it began them.
+func TestDeriveAssignTimeout(t *testing.T) {
+	c := &Coordinator{startToRunningTimeout: defaultStartToRunningTimeout}
+	began := lifecycleLocal{AssignTimeout: c.assignTimeout()}
+	want := int((assignAckTimeout + startAckTimeout + defaultStartToRunningTimeout) / time.Second)
+	if got := deriveLifecycle(Session{State: StateAssigned}, began).Budgets.AssignTimeoutS; got == nil || *got != want {
+		t.Fatalf("assigned, waits begun: %v, want %d", intOrNil(got), want)
+	}
+	if got := deriveLifecycle(Session{State: StateAssigned}, lifecycleLocal{}).Budgets.AssignTimeoutS; got != nil {
+		t.Fatalf("assigned, no waits begun (image preparation, a restart): %d, want null", *got)
+	}
+	for _, st := range []State{StatePending, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
+		if got := deriveLifecycle(Session{State: st}, began).Budgets.AssignTimeoutS; got != nil {
+			t.Errorf("%s: %d, want null", st, *got)
+		}
+	}
+	c.startToRunningTimeout = 1500 * time.Millisecond
+	if got := deriveLifecycle(Session{State: StateAssigned}, lifecycleLocal{AssignTimeout: c.assignTimeout()}).Budgets.AssignTimeoutS; got == nil || *got != 22 {
+		t.Fatalf("21.5 s of waits served as %v, want 22: never shorter than the waits", intOrNil(got))
+	}
+}
+
+// Amendment 118 adds one key at the end of budgets; the bytes before it are what
+// a client from before it already read.
+func TestBudgetsBytesBeforeAssignTimeoutUnchanged(t *testing.T) {
+	b, err := json.Marshal(toSessionResp(Session{State: StateRunning}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(b, &m)
+	const want = `{"start_timeout_s":90,"swap_ready_timeout_s":120,"app_boot_timeout_s":null,"reveal_cap_s":null,"assign_timeout_s":null}`
+	if string(m["budgets"]) != want {
+		t.Fatalf("budgets = %s\nwant      %s", m["budgets"], want)
+	}
+}
+
+func intOrNil(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
 }

@@ -107,6 +107,7 @@ type budgetsResp struct {
 	SwapReadyTimeoutS int  `json:"swap_ready_timeout_s"`
 	AppBootTimeoutS   *int `json:"app_boot_timeout_s"`
 	RevealCapS        *int `json:"reveal_cap_s"`
+	AssignTimeoutS    *int `json:"assign_timeout_s"`
 }
 
 // lifecycleResp is embedded in sessionResp. semantics: control-api.md §Session lifecycle
@@ -165,6 +166,9 @@ type lifecycleLocal struct {
 	// while none is connected.
 	AgentConn    string
 	StartTimeout time.Duration
+	// AssignTimeout is the sum of the waits this process began for the session's
+	// assign and start; 0 when it began none (a restart loses them).
+	AssignTimeout time.Duration
 	// AppLaunchState is the last metrics sample's, the fallback with no valid snapshot.
 	AppLaunchState *string
 }
@@ -179,6 +183,11 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			StartTimeoutS:     int(local.StartTimeout / time.Second),
 			SwapReadyTimeoutS: int(swapUnresolvedAfter / time.Second),
 		},
+	}
+	if s.State == StateAssigned && local.AssignTimeout > 0 {
+		// Rounded up: the served value must never be shorter than the waits.
+		n := int((local.AssignTimeout + time.Second - 1) / time.Second)
+		out.Budgets.AssignTimeoutS = &n
 	}
 	if out.LastSwap == nil {
 		out.LastSwap = json.RawMessage("null")
@@ -355,6 +364,7 @@ type lifecycleLock struct {
 	hostConn  map[string]string // canonical host id -> this process's id for its current agent connection
 	appLaunch map[string]string // canonical session id -> last session_metrics.app_launch_state
 	sessHost  map[string]string // canonical session id -> immutable host id (hint for lock order)
+	assigning map[string]bool   // canonical session id -> this process began its assign and start waits
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
@@ -367,6 +377,7 @@ func newLifecycleLock() *lifecycleLock {
 		hostConn:  map[string]string{},
 		appLaunch: map[string]string{},
 		sessHost:  map[string]string{},
+		assigning: map[string]bool{},
 	}
 }
 
@@ -464,8 +475,35 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	if v, ok := c.life.appLaunch[strings.ToLower(s.ID)]; ok {
 		local.AppLaunchState = &v
 	}
+	if c.life.assigning[strings.ToLower(s.ID)] {
+		local.AssignTimeout = c.assignTimeout()
+	}
 	c.life.stateMu.RUnlock()
 	return local
+}
+
+// startAssignClock makes budgets.assign_timeout_s served from here on
+// (control-api.md §Session lifecycle fields). Call it last before the first of
+// the waits assignTimeout sums: the bound counts from a read, so work between a
+// read that served it and that wait is time the bound does not cover.
+func (c *Coordinator) startAssignClock(sessionID string) {
+	key := strings.ToLower(sessionID)
+	unlock := c.life.sessLocks.lock(key)
+	c.life.stateMu.Lock()
+	began := c.life.assigning[key]
+	c.life.assigning[key] = true
+	c.life.stateMu.Unlock()
+	if began {
+		unlock()
+		return
+	}
+	err := c.store.bumpRevision(c.ctx, sessionID)
+	unlock()
+	if err != nil {
+		c.log.Warn("bump revision for assign_timeout_s failed", "session_id", sessionID, "err", err)
+		return
+	}
+	c.wakeSession(sessionID)
 }
 
 // noteAppLaunchState keeps a metrics sample's app_launch_state (an unknown value
@@ -508,6 +546,7 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	c.life.stateMu.Lock()
 	delete(c.life.appLaunch, key)
 	delete(c.life.sessHost, key)
+	delete(c.life.assigning, key)
 	c.life.stateMu.Unlock()
 	unlock()
 }

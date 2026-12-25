@@ -184,3 +184,38 @@ func TestLazyTemplateWaitEndsOnStopWithoutTheLedger(t *testing.T) {
 	}
 	l.assertNeverAssigned(t)
 }
+
+// budgets.assign_timeout_s is null while the image is prepared and the sum of the
+// coordinator's waits once the assign begins (control-api.md §Session lifecycle fields).
+func TestAssignTimeoutServedOnceTheAssignBegins(t *testing.T) {
+	l := startLazyTemplateLaunch(t)
+	ctx := context.Background()
+	read := func() (Session, *int) {
+		t.Helper()
+		sess, resp, err := NewHandler(l.coord, l.store).lockedSessionResp(ctx, l.sessionID)
+		must(t, err)
+		return sess, resp.Budgets.AssignTimeoutS
+	}
+	preparing, got := read()
+	if preparing.State != StateAssigned || got != nil {
+		t.Fatalf("during image preparation: state %s, assign_timeout_s %v, want assigned and null", preparing.State, intOrNil(got))
+	}
+	close(l.prep.release)
+	select {
+	case <-l.disp.sawAssign:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no assignment after preparation")
+	}
+	want := int((assignAckTimeout + startAckTimeout + l.coord.startToRunningTimeout) / time.Second)
+	assigned, got := read()
+	if assigned.State != StateAssigned || got == nil || *got != want {
+		t.Fatalf("after the assign began: state %s, assign_timeout_s %v, want assigned and %d", assigned.State, intOrNil(got), want)
+	}
+	if assigned.Revision <= preparing.Revision {
+		t.Fatalf("revision %d served both null and %d", assigned.Revision, want)
+	}
+	l.coord.AgentState(ctx, l.hostID, agentws.SessionStateMsg{SessionID: l.sessionID, State: "starting"})
+	if starting, got := read(); starting.State != StateStarting || got != nil {
+		t.Fatalf("past assigned: state %s, assign_timeout_s %v, want starting and null", starting.State, intOrNil(got))
+	}
+}
