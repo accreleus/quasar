@@ -758,7 +758,7 @@ and `medians` of the deciding metrics. `null` is never `0`.
 | `abr_follows_mode` | `abr_down: true` (the shape is below the stream's rate) | `null` in the client half; `e2e-review` and `e2e-post` judge it from the `abr_mode` and `abr_setpoint_kbps` of the session's own agent rows (`e2e-collect`). `off`: the setpoint does not change (needs no key; `null` with no setpoint rows). Any other mode: its median is lower while impaired than before |
 
 A missing bench window, or a hidden page, anywhere in a judged span makes `recovers_after_clear` and
-`longest_freeze` `null`. A plan that sets `recover_within_s` or `freeze_max_s` also has
+`longest_freeze` `null`. A plan sets both `recover_within_s` and `freeze_max_s` or neither; with them,
 `frameless_seconds` and `present_cadence` judge only the windows before the apply.
 
 `network.json` keeps `shaping` (the level, or the list of levels) and adds `shaping_applied`: one

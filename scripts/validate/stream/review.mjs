@@ -542,7 +542,7 @@ export function shapedAbrCriteria(dir, name, scenario) {
     return crit(null, null, modes.length > 1 ? "not judged: the session's agent rows name more than one abr_mode" : "not judged: no known abr_mode in the session's agent rows (host half not collected)");
   }
   const [mode] = modes;
-  // The agent's rows are on the windows' clock once collected (marks.jsonl); it reports no setpoint with ABR off.
+  // The agent's rows are on the windows' clock once collected (marks.jsonl); with ABR off the setpoint is constant or absent.
   const read = (phase) => {
     const w = scenario.windows?.[phase];
     const rows = agent.filter((s) => Number.isFinite(w?.from_ms) && s.ts_unix_ms >= w.from_ms && s.ts_unix_ms <= w.to_ms);

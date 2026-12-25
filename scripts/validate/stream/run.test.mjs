@@ -4147,9 +4147,12 @@ test("judgeHold: with a limit in the plan, the two whole-hold cadence criteria r
   const args = { params: {}, session: null, ...shapedBench([[0, 30, 60], [44, 60, 60]]), firstFrameS: 1, stats: null, thresholds: T };
   const by = (params) => Object.fromEntries(judgeHold({ ...args, params }, T0 + 25_000).map((c) => [c.id, c]));
   assert.equal(by({}).frameless_seconds.pass, false);
-  for (const params of [{ freeze_max_s: 15 }, { recover_within_s: 5 }]) {
-    assert.equal(by(params).frameless_seconds.pass, true);
-    assert.match(by(params).present_cadence.expected, /before the shape was applied/);
+  assert.equal(by(LIMITS).frameless_seconds.pass, true);
+  assert.match(by(LIMITS).present_cadence.expected, /before the shape was applied/);
+  const plan = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 60, shape: "c2", shape_at_s: 25, shape_for_s: 15 };
+  assert.equal(checkShaped({ ...plan, ...LIMITS }), null);
+  for (const one of [{ freeze_max_s: 15 }, { recover_within_s: 5 }]) {
+    assert.match(checkShaped({ ...plan, ...one }), /go together/, "one limit alone leaves the later seconds half judged");
   }
 });
 
@@ -4167,6 +4170,6 @@ test("network.json records where a shape was applied, also when the scenario the
   const unnamed = await network('[ "$1" = apply ] && echo where=some-machine');
   assert.equal(unnamed.shaping_applied[0].where, null);
   for (const id of ["recovers_after_clear", "longest_freeze", "abr_follows_mode"]) assert.ok(unnamed.ids.includes(id), `scenario.json has no ${id}`);
-  const limited = await network("true", { freeze_max_s: 15 });
+  const limited = await network("true", LIMITS);
   assert.match(limited.by.frameless_seconds.expected, /before the shape was applied/);
 });

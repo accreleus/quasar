@@ -136,6 +136,9 @@ export function check(p) {
   if (mode === "keyed" && [recover_within_s, freeze_max_s, abr_down].some((v) => v !== undefined)) {
     return "recover_within_s, freeze_max_s and abr_down are not judged for verdict \"keyed\"";
   }
+  if ((recover_within_s === undefined) !== (freeze_max_s === undefined)) {
+    return "recover_within_s and freeze_max_s go together: either one takes the shaped and later seconds out of the hold's own criteria";
+  }
   const base = holdCheck(rest);
   if (base) return base;
   if (recover_within_s !== undefined && recover_within_s >= rest.hold_s - shape_at_s - shape_for_s) {
