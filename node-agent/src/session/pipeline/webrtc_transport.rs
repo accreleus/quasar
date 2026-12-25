@@ -32,7 +32,7 @@ use super::transport::EncodedSession;
 use super::webrtc::{
     connect_data_channel_open, connect_ice_candidate, connect_negotiation_needed,
     connect_state_logging, enable_video_fec, enable_video_rtx, make_webrtcbin,
-    report_fingerprint_mismatch, set_audio_receive_latency, spawn_fec_controller,
+    set_audio_receive_latency, spawn_fec_controller, warn_on_fingerprint_mismatch,
 };
 use super::{
     audio_disabled, audio_health, input_data_channel_init, resize, OutTx, TraceTx,
@@ -736,12 +736,7 @@ impl WebRtcSlot {
             PcId::Video,
             self.session_id.clone(),
         );
-        report_fingerprint_mismatch(
-            &webrtc,
-            PcId::Video,
-            self.trace_tx.clone(),
-            self.session_id.clone(),
-        );
+        warn_on_fingerprint_mismatch(&webrtc, PcId::Video, self.session_id.clone());
         // Its peer connected: the encoder is mid-GOP, so RTP flows from a keyframe on,
         // once the peer has also applied an answer accepting video (#1781). Once per
         // transport; the same peer reconnecting needs neither.
@@ -1024,12 +1019,7 @@ impl WebRtcSlot {
             PcId::Audio,
             self.session_id.clone(),
         );
-        report_fingerprint_mismatch(
-            &audio_webrtc,
-            PcId::Audio,
-            self.trace_tx.clone(),
-            self.session_id.clone(),
-        );
+        warn_on_fingerprint_mismatch(&audio_webrtc, PcId::Audio, self.session_id.clone());
         audio_pipe
             .set_state(gst::State::Ready)
             .context("audio pipeline failed to reach READY")?;

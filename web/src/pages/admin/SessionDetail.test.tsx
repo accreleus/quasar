@@ -550,6 +550,7 @@ describe("SessionDetail — the diagnostic bundle", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -643,5 +644,18 @@ describe("SessionDetail — the diagnostic bundle", () => {
     await mountPage();
     expect(screen.queryByText(/failed a security check/)).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps the note when a later poll cannot read the events", async () => {
+    vi.useFakeTimers();
+    mockedApi.getTraceEvents.mockResolvedValueOnce([failedCheck("video")]);
+    mockedApi.getTraceEvents.mockRejectedValue(new Error("offline"));
+    await mountPage();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    expect(mockedApi.getTraceEvents).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/failed a security check/)).toBeInTheDocument();
   });
 });

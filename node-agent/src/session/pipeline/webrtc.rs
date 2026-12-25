@@ -1405,7 +1405,7 @@ pub(crate) fn dtls_started(webrtc: &gst::Element) -> bool {
 /// place the verdict shows: no property, signal or bus message, and DTLS reads
 /// `connected` either way. One receive bin per `webrtcbin` (`max-bundle`). `None` when
 /// it is not there to ask, which must read as no verdict.
-fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
+pub(crate) fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
     let receive = webrtc
         .downcast_ref::<gst::Bin>()?
         .children()
@@ -1414,48 +1414,9 @@ fn holds_inbound(webrtc: &gst::Element) -> Option<bool> {
     Some(receive.static_pad("rtp_src")?.is_blocked())
 }
 
-/// How often a transport whose peer failed the fingerprint check is reported again. Trace
-/// reads cover the last 5 minutes by default, so one event would drop out of sight while
-/// the peer is still shut out.
-const FINGERPRINT_REPORT_EVERY: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-
-/// Is the peer on `webrtc`'s connected DTLS transport one whose check failed?
-fn fails_fingerprint_check(webrtc: &gst::Element) -> bool {
-    dtls_transport(webrtc)
-        .is_some_and(|t| dtls_state(&t) == gstreamer_webrtc::WebRTCDTLSTransportState::Connected)
-        && holds_inbound(webrtc) == Some(true)
-}
-
-/// The trace event that says `pc`'s peer failed the check. It goes to the control plane, so
-/// it never carries a fingerprint, an ICE credential or an address.
-fn emit_fingerprint_mismatch(trace_tx: &TraceTx, session_id: &str, pc: PcId) {
-    trace_tx.try_emit(
-        session_id.to_string(),
-        TraceEvent {
-            ts_unix_ms: crate::session::runner::now_unix_ms(),
-            event: "webrtc.remote_description_failed",
-            payload: serde_json::json!({
-                "pc": pc.to_string(),
-                "reason": "the certificate the client presented in DTLS does not match its \
-                           answer's a=fingerprint",
-                "kind": "fingerprint_mismatch",
-                "benign": false,
-            }),
-        },
-    );
-}
-
-/// Report a transport whose peer fails the fingerprint check (#577;
-/// `protocol/signaling.md` §The answer's `a=fingerprint`): one warning in the log, and a
-/// trace event now and every [`FINGERPRINT_REPORT_EVERY`] while it lasts (#641). The
-/// session goes on.
-pub(super) fn report_fingerprint_mismatch(
-    webrtc: &gst::Element,
-    pc: PcId,
-    trace_tx: TraceTx,
-    session_id: String,
-) {
+/// Warn, once per transport, when its peer fails the fingerprint check (#577;
+/// `protocol/signaling.md` §The answer's `a=fingerprint`). The session goes on.
+pub(super) fn warn_on_fingerprint_mismatch(webrtc: &gst::Element, pc: PcId, session_id: String) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let watched = AtomicBool::new(false);
     // The DTLS transport exists from the first offer, and connects only after an answer.
@@ -1467,7 +1428,6 @@ pub(super) fn report_fingerprint_mismatch(
             return;
         }
         let (weak, session_id) = (webrtc.downgrade(), session_id.clone());
-        let trace_tx = trace_tx.clone();
         let said = AtomicBool::new(false);
         // `after` puts this behind webrtcbin's own handler within the same emission, and
         // that handler is where it makes the check. The pad read is `rtp_src`: `data_src`
@@ -1487,25 +1447,6 @@ pub(super) fn report_fingerprint_mismatch(
                      reads it. It is sent media and nothing it sends is accepted (no input, \
                      no microphone, no RTCP feedback)"
                 );
-                emit_fingerprint_mismatch(&trace_tx, &session_id, pc);
-                let (weak, trace_tx, session_id) =
-                    (weak.clone(), trace_tx.clone(), session_id.clone());
-                let repeat = std::thread::Builder::new()
-                    .name("quasar-fp-report".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(FINGERPRINT_REPORT_EVERY);
-                        // Weak: a replaced or ended transport stops the reports.
-                        if !weak.upgrade().is_some_and(|w| fails_fingerprint_check(&w)) {
-                            break;
-                        }
-                        emit_fingerprint_mismatch(&trace_tx, &session_id, pc);
-                    });
-                if let Err(e) = repeat {
-                    tracing::warn!(
-                        token = "fingerprint-report-spawn-failed",
-                        "{pc} PC: the failed fingerprint check is reported once only: {e}"
-                    );
-                }
             }
             None
         });
