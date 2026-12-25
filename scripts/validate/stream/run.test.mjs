@@ -1650,15 +1650,20 @@ test("hooks: a hook that hangs is killed at the timeout, which fails the apply; 
   assert.equal(r.timeline().find((s) => s.ev === "hook").timed_out, true);
 });
 
-test("hooks: output is redacted and capped before it reaches the timeline, and a hook gets no shell", async () => {
+test("hooks: output is redacted and capped before it reaches the console, and a hook gets no shell", async () => {
+  notes = [];
   const w = world();
   const hooksDir = mkHooks(`echo "token ${CREDS.password} 10.20.30.40"; i=0; while [ $i -lt 400 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done`);
   const r = await runHooks(w, fake(w), { hooksDir });
   const text = fs.readFileSync(path.join(r.dir, "01-fake/timeline.jsonl"), "utf8");
   assert.ok(!text.includes(CREDS.password));
   assert.ok(!text.includes("10.20.30.40"));
-  assert.match(text, /<credential>/);
-  assert.ok(r.timeline().find((s) => s.ev === "hook").stdout.length <= 2000);
+  const head = "hook fault:webtransport-block apply stdout: ";
+  const said = notes.find((l) => l.startsWith(head));
+  assert.ok(!said.includes(CREDS.password) && !said.includes("10.20.30.40"));
+  assert.match(said, /<credential>/);
+  assert.ok(said.length <= head.length + 2000, String(said.length));
+  assert.ok(r.timeline().filter((s) => s.ev === "hook").every((s) => !("stdout" in s) && !("stderr" in s)));
   // Arguments are one array entry each: the phase is never parsed by a shell.
   assert.deepEqual(r.result.errors, []);
 });
@@ -1666,8 +1671,10 @@ test("hooks: output is redacted and capped before it reaches the timeline, and a
 test("hooks: output is redacted whole and only then cut, so a secret across the cut is not written in part", async () => {
   const w = world();
   const hooksDir = mkHooks(`printf '%1990s' | tr ' ' x; echo " 10.20.30.40 more"; { printf '%1993s' | tr ' ' y; echo " ${CREDS.password} end"; } >&2`);
-  const r = await runHooks(w, fake(w), { hooksDir });
-  const text = fs.readFileSync(path.join(r.dir, "01-fake/timeline.jsonl"), "utf8");
+  notes = [];
+  await runHooks(w, fake(w), { hooksDir });
+  const text = notes.join("\n");
+  assert.match(text, /apply stdout: x/);
   assert.ok(!text.includes("10.20."), "no part of the address");
   assert.ok(!text.includes(CREDS.password.slice(0, 4)), "no part of the password");
 });
@@ -1773,11 +1780,13 @@ test("hooks: a runner killed while its apply is still running: the next run wait
   await assert.rejects(new Hooks({ dir: b.hooksDir, ledgerDir: b.parent }).recover(() => {}), /its process is not known/);
 });
 
-test("hooks: a credential only the hook knows (token=, MY_TOKEN=) does not reach the timeline", async () => {
+test("hooks: a credential only the hook knows (token=, MY_TOKEN=) reaches neither the console nor the timeline", async () => {
+  notes = [];
   const w = world();
   const hooksDir = mkHooks("echo token=hook-only-secret-123; echo MY_TOKEN=abcdef123456 >&2");
   const r = await runHooks(w, fake(w), { hooksDir });
-  const text = fs.readFileSync(path.join(r.dir, "01-fake/timeline.jsonl"), "utf8");
+  const text = `${notes.join("\n")}\n${fs.readFileSync(path.join(r.dir, "01-fake/timeline.jsonl"), "utf8")}`;
+  assert.match(text, /apply stderr: /);
   assert.ok(!text.includes("hook-only-secret-123") && !text.includes("abcdef123456"), text.slice(0, 400));
   assert.deepEqual(r.result.errors, []);
 });
@@ -1815,7 +1824,8 @@ test("hooks: a stale hook that will not clear stops the run before anything star
 });
 
 test("hooks: a spawn-time ledger failure kills the group and reports a failed hook", async (t) => {
-  const h = new Hooks({ dir: mkHooks("exec sleep 30"), ledgerDir: tmp("e2e-parent-") });
+  const said = [];
+  const h = new Hooks({ dir: mkHooks("exec sleep 30"), ledgerDir: tmp("e2e-parent-"), print: (l) => said.push(l) });
   const write = h.writeLedger.bind(h);
   let pid;
   h.writeLedger = (entries) => {
@@ -1830,7 +1840,8 @@ test("hooks: a spawn-time ledger failure kills the group and reports a failed ho
       /hook fault:webtransport-block apply failed \(ledger write failed: disk full\)/);
     assert.ok(kill.mock.calls.some(({ arguments: args }) => args[0] === -pid && args[1] === "SIGKILL"));
     assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
-    assert.equal(timeline[0].stderr, "ledger write failed: disk full");
+    assert.equal(timeline[0].exit_code, null);
+    assert.ok(said.includes(`hook ${BLOCK} apply stderr: ledger write failed: disk full`), said.join("|"));
   } finally {
     if (pid) {
       try { process.kill(-pid, "SIGKILL"); } catch (e) { if (e.code !== "ESRCH") throw e; }
@@ -1944,9 +1955,9 @@ import { fallbackEvents, judge as judgeFallback, check as checkFallback } from "
 import { judge as judgeInput, SEQUENCE, check as checkInput } from "./scenarios/input-kbm.mjs";
 
 /** Runs one real scenario from the plan; the bundle is checked by runSuite itself (result.errors). */
-async function runReal(w, entry, { hooksDir = null, parent = tmp("e2e-parent-"), plan } = {}) {
+async function runReal(w, entry, { hooksDir = null, parent = tmp("e2e-parent-"), plan, onNote = () => {} } = {}) {
   const dir = path.join(parent, "bundle");
-  const result = await runSuite({ plan: plan ?? { name: "t", scenarios: [entry] }, dir, baseUrl: BASE, creds: CREDS, host: w.host, api: w.api, thresholds: T, secrets: w.secrets, now: w.now, sleep: w.sleep, hooksDir, onNote: () => {} });
+  const result = await runSuite({ plan: plan ?? { name: "t", scenarios: [entry] }, dir, baseUrl: BASE, creds: CREDS, host: w.host, api: w.api, thresholds: T, secrets: w.secrets, now: w.now, sleep: w.sleep, hooksDir, onNote });
   const id = (i = 1) => `0${i}-${plan ? plan.scenarios[i - 1].scenario : entry.scenario}`;
   const sc = (i = 1) => JSON.parse(fs.readFileSync(path.join(dir, id(i), "scenario.json"), "utf8"));
   const by = (i = 1) => Object.fromEntries(sc(i).criteria.map((c) => [c.id, c]));
@@ -4468,4 +4479,16 @@ test("#1287: the power state is read again at the end of the hold", async () => 
   } finally {
     Object.defineProperty(globalThis, "navigator", saved);
   }
+});
+
+test("#1287: a hook's own words reach the console and no file of the bundle; network.json still has where", async () => {
+  const said = [];
+  const entry = { scenario: "stream-shaped", params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 30, shape: "c2", shape_at_s: 5, shape_for_s: 5 } };
+  const hooksDir = mkHooks('[ "$1" = apply ] && echo where=client-ingress; echo shaping made-up-box.example.test; echo made-up-gpu >&2', ["shape-c2"]);
+  const r = await runReal(world(), entry, { hooksDir, onNote: (l) => said.push(l) });
+  assert.deepEqual(r.result.errors, []);
+  for (const f of everyFile(r.dir).filter((x) => !x.endsWith(".png"))) assert.doesNotMatch(fs.readFileSync(f, "utf8"), /made-up/, path.relative(r.dir, f));
+  assert.equal(JSON.parse(read(r.dir, "network.json")).shaping_applied[0].where, "client-ingress");
+  assert.match(said.join("\n"), /hook shape:c2 apply stdout: where=client-ingress\nshaping made-up-box\.example\.test/);
+  assert.match(said.join("\n"), /hook shape:c2 apply stderr: made-up-gpu/);
 });

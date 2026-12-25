@@ -310,7 +310,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     const url = new URL(baseUrl);
     const bundle = new Recorder(staging, { now, secrets, literals: [[url.host, "<stack>"], [url.hostname, "<stack>"], [creds.email, "<user>"], [String(creds.email).split("@")[0], "<user>"], [creds.password, "<credential>"]] });
     // Hooks: a runner that died between apply and clear left a ledger beside the bundle; it is cleared before anything else, or the run does not start.
-    const hooks = hooksDir ? new Hooks({ dir: hooksDir, ledgerDir: path.dirname(path.resolve(dir)), timeoutMs: hookTimeoutMs, redact: (s) => bundle.text(s) }) : null;
+    const hooks = hooksDir ? new Hooks({ dir: hooksDir, ledgerDir: path.dirname(path.resolve(dir)), timeoutMs: hookTimeoutMs, redact: (s) => bundle.text(s), print: onNote }) : null;
     // Without HOOKS= nothing here can clear a hook; a ledger beside the bundle says a run left one applied.
     const hookLedgerWarning = !hooks && fs.existsSync(path.join(path.dirname(path.resolve(dir)), LEDGER))
       ? `${LEDGER} beside the bundle says an earlier run left a hook applied; this run has no HOOKS= and cannot clear it`

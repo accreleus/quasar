@@ -683,6 +683,26 @@ test("A2 a value from an answer is never echoed into a reason", async () => {
   assert.doesNotMatch(read(dir, `${SC}/host-half.json`), /secret-value/);
 });
 
+test("#1287: a PCI address is replaced in a by-path device path and an Xid line, with and without its function digit", () => {
+  assert.equal(redact("/dev/dri/by-path/pci-0000:5e:00.0-render"), "/dev/dri/by-path/pci-[pci]-render");
+  assert.equal(redact("NVRM: Xid (PCI:0000:5e:00): 31, pid=7"), "NVRM: Xid (PCI:[pci]): 31, pid=7");
+  assert.equal(redact("0000:5e:00.0: AER on 00000000:AF:00.1"), "[pci]: AER on [pci]");
+  assert.deepEqual({ ...redact({ pci: "0000:5e:00" }) }, { pci: "[pci]" });
+});
+
+test("#1287: an IPv6 address, a MAC address, a time and a digest are not taken for a PCI address", () => {
+  for (const kept of [
+    "2001:db8:ab::1",
+    "2001:db:12:34::",
+    "fd00::5678:12:34",
+    "[2001:db8:1234:12:34]:443",
+    "02:00:5e:10:20:30",
+    "2026-01-02T03:04:05.678Z",
+    "2026:01:02 03:04:05",
+    `sha256:${"0123456789abcdef".repeat(4)}`,
+  ]) assert.equal(redact(kept), kept);
+});
+
 test("prototype pollution: a __proto__ key in an answer reaches no prototype and is kept as a key", () => {
   const evil = JSON.parse('{"__proto__":{"polluted":"yes"},"a":{"__proto__":{"polluted":"deep"}},"constructor":{"x":1}}');
   const out = redact(evil, TOKEN);

@@ -15,7 +15,7 @@ export const HOOK_NAME = /^[a-z]+:[a-z0-9-]{1,40}$/;
 export const LEDGER = ".e2e-hooks-applied.json";
 export const DEFAULT_TIMEOUT_MS = 30_000;
 const PHASES = ["apply", "clear"];
-const OUTPUT_MAX = 2000; // characters of each stream written to the timeline
+const OUTPUT_MAX = 2000; // characters of each stream printed on the console
 const READ_MAX = 64_000; // bytes of each stream kept at all
 const FACT = /^[\w.:-]{1,100}$/;
 
@@ -112,8 +112,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class Hooks {
   /** @param ledgerDir where the ledger of applied hooks lives: the bundle's parent (the staging directory is beside the bundle). */
-  constructor({ dir, ledgerDir, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, redact = (s) => s }) {
+  constructor({ dir, ledgerDir, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, redact = (s) => s, print = (line) => console.error(line) }) {
     this.redact = redact; // the recorder's: output is redacted whole and only then cut, so no secret is cut in half
+    this.print = print;
     this.root = fs.realpathSync(dir);
     this.ledger = path.join(ledgerDir, LEDGER);
     this.env = env;
@@ -183,7 +184,9 @@ export class Hooks {
         r.stderr = r.error;
       }
     }
-    note("hook", { hook: name, phase, exit_code: r.error ? null : r.code, ...(r.signal ? { signal: r.signal } : {}), timed_out: r.timedOut, ms: r.ms, stdout: this.redact(r.stdout).slice(0, OUTPUT_MAX), stderr: this.redact(r.stderr).slice(0, OUTPUT_MAX) });
+    note("hook", { hook: name, phase, exit_code: r.error ? null : r.code, ...(r.signal ? { signal: r.signal } : {}), timed_out: r.timedOut, ms: r.ms });
+    // The script's own words can say what hardware a host has, so they go to the console and never into the bundle (#1287).
+    for (const k of ["stdout", "stderr"]) if (r[k]) this.print(`hook ${name} ${phase} ${k}: ${this.redact(r[k]).slice(0, OUTPUT_MAX)}`);
     return r;
   }
 

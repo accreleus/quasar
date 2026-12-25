@@ -166,8 +166,10 @@ make e2e-run TARGET=... PLAN=... HOOKS=<dir>        # or QUASAR_E2E_HOOKS=<dir>
   `QUASAR_E2E_PASSWORD`, `QUASAR_E2E_CRED_FILE`), plus `QUASAR_E2E_SCENARIO` (the scenario directory name),
   `QUASAR_E2E_SESSION` (only once a session was launched), `QUASAR_E2E_TRANSPORT` and `QUASAR_E2E_PHASE`.
   `clear` must be safe to run when `apply` did nothing or only half of it.
-- **Timeline.** Each run is a `hook` row: hook, phase, exit code, `timed_out`, milliseconds, and the first
-  2000 characters of its output, redacted like everything the bundle holds.
+- **Timeline.** Each run is a `hook` row: hook, phase, exit code, `timed_out` and milliseconds. The hook's
+  output is **not** in the bundle (a script's own words can say what hardware a host has): the first 2000
+  characters of each stream are printed on the runner's console, redacted. Keep that console output to
+  read a failed hook. The one line a bundle takes from it is `where=` (`network.json`).
 - **Cleared on every exit path.** The scenario asks for `apply` when it needs the fault, so it can be
   applied mid-stream. Whatever a scenario does not clear itself, the runner clears when the scenario ends,
   however it ended (a throw, Ctrl-C, SIGTERM). A clear that fails makes the scenario `error`, names the
@@ -283,7 +285,9 @@ agent identity, no trace; `host-half.json` says
 
 **What is and is not stripped.** Credential-named fields are dropped, the admin bearer and
 addresses are replaced wherever they appear, and free text an answer carries (an event's
-message) is passed through the validator's secret patterns. That last step is best effort: no
+message) is passed through the validator's secret patterns. A PCI address (in a by-path device path
+or an Xid line) is written as `[pci]`; a bundle collected before this still holds it, so collect it
+again before sharing it, or leave out `diagnostic-bundle.json` and `trace.json`. That last step is best effort: no
 pattern finds every credential in free text. So every string the collector projects itself into
 `session.json`, `conditions.json`, `host-half.json` and `builds.json` passes a shape check for
 its own field, including closed vocabularies such as session state and transport, or is left out.
