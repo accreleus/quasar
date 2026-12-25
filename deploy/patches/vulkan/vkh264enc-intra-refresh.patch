@@ -1,5 +1,5 @@
 diff --git a/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c b/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
-index 4892e64..af3d3be 100644
+index 02433cfd..886986b7 100644
 --- a/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
 +++ b/subprojects/gst-plugins-bad/ext/vulkan/vkh264enc.c
 @@ -74,6 +74,8 @@ enum
@@ -66,7 +66,7 @@ index 4892e64..af3d3be 100644
    if (!gst_vulkan_encoder_picture_init (&vkframe->picture, self->encoder,
            frame->input_buffer, self->coded_buffer_size)) {
      gst_object_unref (vkframe->encoder);
-@@ -762,6 +791,27 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
+@@ -763,6 +792,27 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
      }
    }
  
@@ -94,7 +94,7 @@ index 4892e64..af3d3be 100644
    if (!gst_vulkan_encoder_start (self->encoder, &self->profile, &quality_props,
            &err)) {
      GST_ELEMENT_ERROR (self, RESOURCE, NOT_FOUND,
-@@ -809,6 +859,23 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
+@@ -810,6 +860,23 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
            self->max_slice_count);
    }
  
@@ -118,7 +118,7 @@ index 4892e64..af3d3be 100644
    GST_LOG_OBJECT (self, "H264 encoder capabilities:\n"
        "    Standard capability flags:\n"
        "        separate_color_plane: %i\n"
-@@ -1388,7 +1455,16 @@ _setup_codec_pic (GstVulkanEncoderPicture * pic, VkVideoEncodeInfoKHR * info,
+@@ -1389,7 +1456,16 @@ _setup_codec_pic (GstVulkanEncoderPicture * pic, VkVideoEncodeInfoKHR * info,
  {
    GstVulkanH264EncoderFrame *vk_frame = (GstVulkanH264EncoderFrame *) pic;
  
@@ -136,7 +136,7 @@ index 4892e64..af3d3be 100644
    pic->dpb_slot.pNext = &vk_frame->vkref_info;
  
    /* *INDENT-OFF* */
-@@ -1734,6 +1810,86 @@ gst_vulkan_h264_encoder_encode_frame (GstH264Encoder * base,
+@@ -1735,6 +1811,86 @@ gst_vulkan_h264_encoder_encode_frame (GstH264Encoder * base,
      ref_pics[i++] = &_GET_FRAME (pic)->picture;
    }
  
@@ -223,7 +223,7 @@ index 4892e64..af3d3be 100644
    if (!_write_headers (self, vk_frame))
      return GST_FLOW_ERROR;
  
-@@ -1773,6 +1929,8 @@ gst_vulkan_h264_encoder_reset (GstH264Encoder * base)
+@@ -1774,6 +1930,8 @@ gst_vulkan_h264_encoder_reset (GstH264Encoder * base)
    _reset_rc_props (self);
  
    self->coded_buffer_size = 0;
@@ -232,7 +232,7 @@ index 4892e64..af3d3be 100644
  }
  
  static gboolean
-@@ -2011,6 +2169,8 @@ gst_vulkan_h264_encoder_init (GTypeInstance * instance, gpointer g_class)
+@@ -2012,6 +2170,8 @@ gst_vulkan_h264_encoder_init (GTypeInstance * instance, gpointer g_class)
    self->prop.ratecontrol = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
    self->prop.quality = 2;
    self->prop.num_slices = 1;
@@ -241,7 +241,7 @@ index 4892e64..af3d3be 100644
  }
  
  static void
-@@ -2051,6 +2211,12 @@ gst_vulkan_h264_encoder_get_property (GObject * object, guint property_id,
+@@ -2052,6 +2212,12 @@ gst_vulkan_h264_encoder_get_property (GObject * object, guint property_id,
      case PROP_NUM_SLICES:
        g_value_set_uint (value, self->prop.num_slices);
        break;
@@ -254,7 +254,7 @@ index 4892e64..af3d3be 100644
      default:
        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
        break;
-@@ -2106,6 +2272,12 @@ gst_vulkan_h264_encoder_set_property (GObject * object, guint property_id,
+@@ -2140,6 +2306,12 @@ gst_vulkan_h264_encoder_set_property (GObject * object, guint property_id,
      case PROP_NUM_SLICES:
        self->prop.num_slices = g_value_get_uint (value);
        break;
@@ -267,7 +267,7 @@ index 4892e64..af3d3be 100644
      default:
        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
        break;
-@@ -2354,6 +2526,44 @@ gst_vulkan_h264_encoder_class_init (gpointer g_klass, gpointer class_data)
+@@ -2406,6 +2578,44 @@ gst_vulkan_h264_encoder_class_init (gpointer g_klass, gpointer class_data)
        1, G_MAXUINT, 1,
        G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_CONSTRUCT);
  
@@ -313,10 +313,10 @@ index 4892e64..af3d3be 100644
  
    /* since GstVulkanEncoder is private API */
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.c b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.c
-index 2931032..44a84f9 100644
+index efe183ba..719df38f 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.c
-@@ -300,6 +300,13 @@ static const struct extension optional_extensions[] = {
+@@ -322,6 +322,13 @@ static const struct extension optional_extensions[] = {
    OPTIONAL_VIDEO_EXTENSION (VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME,
        VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME, none),
  # endif
@@ -331,10 +331,10 @@ index 2931032..44a84f9 100644
    OPTIONAL_VIDEO_EXTENSION (VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME,
        VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, video_maintenance1),
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
-index 11715f0..5b7f27d 100644
+index 40812a3c..3ce61519 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.c
-@@ -58,6 +58,14 @@ struct _GstVulkanEncoderPrivate
+@@ -64,6 +64,14 @@ struct _GstVulkanEncoderPrivate
    gboolean started;
    gboolean session_reset;
  
@@ -349,9 +349,9 @@ index 11715f0..5b7f27d 100644
    gboolean layered_dpb;
    GstBufferPool *dpb_pool;
    GstBuffer *layered_buffer;
-@@ -244,6 +252,11 @@ gst_vulkan_encoder_picture_init (GstVulkanEncoderPicture * pic,
+@@ -253,6 +261,11 @@ gst_vulkan_encoder_picture_init (GstVulkanEncoderPicture * pic,
    }
-   pic->offset = 0;
+   pic->bitstream_header_size = 0;
  
 +  /* PATCH (intra-refresh): g_new (not g_new0) frames leave this uninitialized;
 +   * default to NULL so a picture carries no reference intra-refresh info until
@@ -360,8 +360,8 @@ index 11715f0..5b7f27d 100644
 +
    pic->img_view = gst_vulkan_video_image_create_view (pic->in_buffer,
        priv->layered_dpb, TRUE, NULL);
- 
-@@ -734,6 +747,99 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
+   if (!pic->img_view) {
+@@ -759,6 +772,99 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
        != VK_SUCCESS)
      goto failed;
  
@@ -461,7 +461,7 @@ index 11715f0..5b7f27d 100644
    /* *INDENT-OFF* */
    session_create = (VkVideoSessionCreateInfoKHR) {
      .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
-@@ -748,6 +854,11 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
+@@ -773,6 +879,11 @@ gst_vulkan_encoder_start (GstVulkanEncoder * self,
    };
    /* *INDENT-ON* */
  
@@ -473,7 +473,7 @@ index 11715f0..5b7f27d 100644
    if (!gst_vulkan_video_session_create (&priv->session, self->queue->device,
            &priv->vk, &session_create, error))
      goto failed;
-@@ -1138,8 +1249,16 @@ gst_vulkan_encoder_encode (GstVulkanEncoder * self, GstVideoInfo * info,
+@@ -1189,8 +1300,16 @@ gst_vulkan_encoder_encode (GstVulkanEncoder * self, GstVideoInfo * info,
    };
    /* *INDENT-ON* */
  
@@ -491,7 +491,7 @@ index 11715f0..5b7f27d 100644
  
    ref_slots[nb_refs] = pic->dpb_slot;
    ref_slots[nb_refs].slotIndex = -1;
-@@ -1433,6 +1552,86 @@ gst_vulkan_encoder_request_rc_reset (GstVulkanEncoder * self)
+@@ -1530,6 +1649,86 @@ gst_vulkan_encoder_request_rc_reset (GstVulkanEncoder * self)
      priv->session_reset = TRUE;
  }
  
@@ -579,10 +579,10 @@ index 11715f0..5b7f27d 100644
  gst_vulkan_encoder_rate_control_mode_get_type (void)
  {
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.h b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.h
-index 13661e4..f784f72 100644
+index d0df9a40..f5c74c81 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.h
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkencoder-private.h
-@@ -93,6 +93,14 @@ struct _GstVulkanEncoderPicture
+@@ -96,6 +96,14 @@ struct _GstVulkanEncoderPicture
    VkVideoReferenceSlotInfoKHR dpb_slot;
  
    gpointer codec_rc_info;
@@ -597,7 +597,7 @@ index 13661e4..f784f72 100644
  };
  
  /**
-@@ -177,6 +185,24 @@ void                    gst_vulkan_encoder_set_rc_mode          (GstVulkanEncode
+@@ -183,6 +191,24 @@ void                    gst_vulkan_encoder_request_rc_update    (GstVulkanEncode
  GST_VULKAN_API
  void                    gst_vulkan_encoder_request_rc_reset     (GstVulkanEncoder * self);
  
