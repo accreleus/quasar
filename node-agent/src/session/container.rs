@@ -42,7 +42,7 @@
 //!   - Wayland: only the session's own socket FILE is bind-mounted in, chmod'd 0666 so
 //!     a non-root app UID can `connect()` it.
 //!   - Audio: `PULSE_SERVER`/`PULSE_SINK`/`PULSE_SOURCE` injected by the caller
-//!     (`host.rs`/`source.rs`); `PULSE_SOURCE` points voice chat at the session's
+//!     (`source.rs`); `PULSE_SOURCE` points voice chat at the session's
 //!     remapped mic (`quasar_mic_src`), and catalog env wins for the device names. The
 //!     sidecar socket grants anonymous auth, so no cookie is shared
 //!     (`audio::pulse_run_args`).

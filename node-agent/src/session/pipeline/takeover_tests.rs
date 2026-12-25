@@ -29,7 +29,7 @@ use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
 /// Reaches ICE connected and receives the tracks and the DataChannel without a browser.
 fn build_answerer_pipeline(out_tx: OutTx) -> anyhow::Result<(gst::Pipeline, gst::Element)> {
     let pipeline = gst::Pipeline::new();
-    let webrtc = make_webrtcbin(None)?;
+    let webrtc = make_webrtcbin()?;
     pipeline.add(&webrtc)?;
 
     connect_ice_candidate(&webrtc, out_tx, PcId::Video);

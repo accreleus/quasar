@@ -74,7 +74,7 @@ own; the two do not move together, and that is deliberate.
 - The NVENC and VA sender behind the `QUASAR_WT_AUDIO_PACING=keyed` opt-in is replaced (#1694). The `keyed` WebTransport audio sender is experimental and off by default. In the lab it did worse than the default on AMD (VA) and NVIDIA (NVENC), and on NVENC it can stall (#1811). Do not turn it on for normal use.
 
 ### Removed
-- **Dev tooling:** the node agent's old standalone `session` and `session-answerer` subcommands are gone, with the direct signaling listener they used and its `QUASAR_APP_IMAGE`, `QUASAR_APP_ARGS`, `QUASAR_APP_GPU` and `QUASAR_APP_EXIT_POLICY` launch settings. They dated from before the control plane; a deployed agent never started them, and sessions launched by the control plane are unchanged.
+- **Dev tooling:** the node agent's old standalone `session` and `session-answerer` subcommands are gone, with the direct signaling listener they used and its `QUASAR_APP_IMAGE`, `QUASAR_APP_ARGS`, `QUASAR_APP_GPU` and `QUASAR_APP_EXIT_POLICY` launch settings. They dated from before the control plane; a deployed agent never started them, and sessions launched by the control plane are unchanged. `QUASAR_WIDTH`, `QUASAR_HEIGHT` and `QUASAR_FPS`, which set the default stream size and rate for those subcommands, are gone too.
 - **Classic layout is gone (#857).** It was deprecated in 0.5.1. If you still had it on, you now get the current library, game page, search and single account page, with nothing to do; the Account ▸ Appearance section, which held only its switch, went with it, and a bookmark to it opens the account page. The stored choice is ignored.
 
 ### Fixed

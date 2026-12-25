@@ -127,7 +127,7 @@ fn rel(code: i32, value: i32) -> (u16, u16, i32) {
 }
 
 /// The launch path itself: this is the call the `UI_SET_PHYS` bug failed, and
-/// what `session/host.rs` treats as fatal.
+/// what `session/source.rs` treats as fatal.
 #[test]
 #[ignore = "needs /dev/uinput and root: make test-uinput"]
 fn uinput_create_yields_three_real_evdev_nodes() {

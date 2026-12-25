@@ -9,10 +9,10 @@
 //!
 //! The marker is written, synced, and fsynced to its parent BEFORE the export
 //! directory exists: the durable obligation precedes the thing it obliges. On a
-//! clean stop the caller retires both explicitly (see `session::host` /
-//! `session::source`); on a killed agent neither `Drop` nor an explicit call
-//! ever runs, so [`retire_all_owned`] reconciles at boot — only removing a
-//! marker+directory pair this agent's persistent owner token wrote.
+//! clean stop the caller retires both explicitly (see `session::source`); on a
+//! killed agent neither `Drop` nor an explicit call ever runs, so
+//! [`retire_all_owned`] reconciles at boot — only removing a marker+directory
+//! pair this agent's persistent owner token wrote.
 //!
 //! The sibling-marker mechanics (write-marker-first, bounded symlink-refusing
 //! read, dir-then-marker retire, owner-scoped boot reconcile) live in

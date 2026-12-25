@@ -174,18 +174,13 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
 // Shared element builders + callbacks
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(super) fn make_webrtcbin(stun: Option<&str>) -> Result<gst::Element> {
-    let webrtc = gst::ElementFactory::make("webrtcbin")
+pub(super) fn make_webrtcbin() -> Result<gst::Element> {
+    gst::ElementFactory::make("webrtcbin")
         .name("sendrecv")
         // max-bundle: one transport for everything (video + audio + DataChannel).
         .property_from_str("bundle-policy", "max-bundle")
         .build()
-        .context("webrtcbin not found — is gstreamer1.0-plugins-bad installed?")?;
-    if let Some(stun) = stun {
-        webrtc.set_property("stun-server", stun);
-        tracing::info!("using STUN server: {stun}");
-    }
-    Ok(webrtc)
+        .context("webrtcbin not found — is gstreamer1.0-plugins-bad installed?")
 }
 
 /// #425: set the rtpbin jitter-buffer target (ms) on the AUDIO webrtcbin. NEVER call it on
@@ -849,7 +844,7 @@ fn record_media_evidence(
 /// Log ICE / peer-connection transitions and release held inputs on disconnect (Wolf
 /// #302). The `Connected`/`Completed` line is the transport-established acceptance signal.
 ///
-/// `devices` is `None` on the test-src pipeline and the answerer. When present,
+/// `devices` is `None` on the test-src pipeline and in tests. When present,
 /// `Failed`/`Closed`/`Disconnected` triggers `release_all()` so a key held at disconnect
 /// does not stay stuck in the compositor and game; releasing on a transient `Disconnected`
 /// is intentional, since a stuck key is worse than a dropped hold. With `webtransport` the
@@ -879,8 +874,8 @@ pub(super) fn connect_state_logging(
                     .record_ice_failed(pc, transport, std::time::Instant::now());
             }
         }
-        // RH-07 #403: a real session's settled ICE is the media-path evidence (the demo and
-        // test pipelines carry no trace channel and are not).
+        // RH-07 #403: a real session's settled ICE is the media-path evidence (test
+        // pipelines carry no trace channel and are not).
         if ice_trace.is_some() {
             record_media_evidence(webrtc, state, &connected_once);
         }
@@ -1566,8 +1561,8 @@ mod tests {
     /// the first sink-pad request, mirroring `build_encode_pipeline`'s
     /// `request_pad_simple("sink_%u")`, so `get-transceiver(0)` resolves as in production.
     fn webrtcbin_with_video_transceiver() -> gst::Element {
-        let webrtc = make_webrtcbin(None)
-            .expect("webrtcbin not found — is gstreamer1.0-plugins-bad installed?");
+        let webrtc =
+            make_webrtcbin().expect("webrtcbin not found — is gstreamer1.0-plugins-bad installed?");
         webrtc
             .request_pad_simple("sink_%u")
             .expect("webrtcbin refused a sink pad request");
@@ -1747,8 +1742,8 @@ mod tests {
     #[test]
     fn set_audio_receive_latency_applies_only_to_this_webrtcbin() {
         init();
-        let audio_webrtc = make_webrtcbin(None).expect("webrtcbin not found");
-        let video_webrtc = make_webrtcbin(None).expect("webrtcbin not found");
+        let audio_webrtc = make_webrtcbin().expect("webrtcbin not found");
+        let video_webrtc = make_webrtcbin().expect("webrtcbin not found");
         let video_default = video_webrtc.property::<u32>("latency");
 
         set_audio_receive_latency(&audio_webrtc, 60);
@@ -1770,7 +1765,7 @@ mod tests {
         init();
         // The #425 target is ~50-75 ms; both ends must apply cleanly.
         for ms in [50u32, 60, 75] {
-            let webrtc = make_webrtcbin(None).expect("webrtcbin not found");
+            let webrtc = make_webrtcbin().expect("webrtcbin not found");
             set_audio_receive_latency(&webrtc, ms);
             assert_eq!(webrtc.property::<u32>("latency"), ms);
         }
@@ -2089,7 +2084,7 @@ mod tests {
     #[test]
     fn signaling_state_nick_reads_stable_from_a_real_webrtcbin() {
         init();
-        let webrtc = make_webrtcbin(None).expect("webrtcbin not found");
+        let webrtc = make_webrtcbin().expect("webrtcbin not found");
         assert_eq!(
             signaling_state_nick(&webrtc).as_deref(),
             Some("stable"),

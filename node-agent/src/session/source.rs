@@ -1206,7 +1206,7 @@ impl AppSource {
                 .insert("PULSE_SERVER".to_string(), server_uri.clone());
             // No PULSE_COOKIE: the sidecar socket grants anonymous auth, so a shared
             // cookie is neither needed nor reliable across the pressure-vessel sandbox
-            // (host.rs / audio::pulse_run_args). PULSE_SINK routes name-picking clients
+            // (audio::pulse_run_args). PULSE_SINK routes name-picking clients
             // to the session's baked-in null-sink; an operator PULSE_SINK from the app
             // catalog wins, so only default when the app config did not set one.
             effective_spec

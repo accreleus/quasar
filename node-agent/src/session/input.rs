@@ -123,7 +123,7 @@ pub enum InputSink {
     /// Real evdev virtual devices: keyboard/mouse also reach the compositor via
     /// libinput, the gamepad reaches the container directly.
     Virtual(Arc<VirtualDevices>),
-    /// `--test-src`: videotestsrc accepts no input; messages are parsed and logged.
+    /// `QUASAR_USE_TEST_SRC`: videotestsrc accepts no input; messages are parsed and logged.
     None,
 }
 

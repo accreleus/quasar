@@ -476,7 +476,7 @@ fn run_probe_encoder(codec: &str, width: i32, height: i32, fps: i32, seconds: u6
     };
     // Must init GStreamer exactly as a session does (GST_REGISTRY for VA included), or the
     // probe answers a different question than the one the host will face.
-    let cfg = SessionConfig::from_env(true, None);
+    let cfg = SessionConfig::from_env(true);
     if let Err(e) = session::init_gstreamer(&cfg) {
         eprintln!("gstreamer init failed: {e:#}");
         std::process::exit(1);
@@ -523,7 +523,7 @@ fn run_probe_encoder(codec: &str, width: i32, height: i32, fps: i32, seconds: u6
 }
 
 fn run_inject_selftest() {
-    let cfg = SessionConfig::from_env(false, None);
+    let cfg = SessionConfig::from_env(false);
     if let Err(e) = session::init_gstreamer(&cfg) {
         eprintln!("gstreamer init failed: {e:#}");
         std::process::exit(1);

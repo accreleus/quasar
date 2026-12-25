@@ -318,7 +318,7 @@ pub(super) fn make_vapostproc(
 /// propagation; the interpipe stays system memory.
 ///
 /// A thin view over [`super::scale_stage::build_scale_stage`], which also exposes the tail
-/// capsfilter as the live resolution lever. Only the demo pipeline uses this element-list
+/// capsfilter as the live resolution lever. Only the media probe uses this element-list
 /// view; the split encode pipeline keeps the whole `ScaleStage` so the runner can retarget.
 pub(crate) fn build_gpu_convert_stage(
     cfg: &SessionConfig,
