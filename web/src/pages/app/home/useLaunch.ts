@@ -72,14 +72,13 @@ export interface UseLaunchOptions {
   apps: readonly App[];
   /** The caller's live session, if any — resume beats launch (see quickLaunch). */
   liveSession: Session | null;
-  /** Whether this browser can decode h264 at all. Without it one-click opens the
-   *  band instead: the server's recommendation assumes H.264 always decodes. */
+  /** Whether this browser can decode h264 at all. Without it one-click opens
+   *  the game's options instead: the server's recommendation assumes H.264 always decodes. */
   canDecodeH264: boolean;
-  /** Evaluates launch profiles for `app`; the detail band owns the state, so
-   *  the result lands there as well as here. */
+  /** Evaluates launch profiles for `app`; null when the read failed. */
   fetchProfiles: (app: App) => Promise<ProfilesResponse | null>;
-  /** Opens `app`'s detail band — where a gated launch has to end up. */
-  revealDetail: (app: App, expandOptions: boolean) => void;
+  /** Where a gated launch ends up: the game page, or its options sheet. */
+  revealDetail: (app: App) => void;
 }
 
 export interface UseLaunch {
@@ -180,7 +179,7 @@ export function useLaunch({
       // the first bounce of either retries quietly instead of erroring.
       // `firstBounceAt` anchors the retry budget to the whole wait, not each
       // attempt. `waitingToastId`/`waitingToastReason` cover quickLaunch paths
-      // (tile, rail) with no detail panel open, and let the toast be replaced
+      // (tile, rail) with no game page open, and let the toast be replaced
       // if the reason changes mid-wait.
       let firstBounceAt: number | null = null;
       let firstClosingAt: number | null = null;
@@ -385,7 +384,7 @@ export function useLaunch({
       }
       if (!token || launching || resolvingId) return;
       if (!canDecodeH264) {
-        revealDetail(app, false);
+        revealDetail(app);
         return;
       }
       // #647: the profile fetch below is an await; spend the click first.
@@ -400,7 +399,7 @@ export function useLaunch({
       setResolvingId(null);
       if (!data || !isRecommendationEligible(data)) {
         leaveLaunchFullscreen();
-        revealDetail(app, false);
+        revealDetail(app);
         return;
       }
       await launchApp(app);

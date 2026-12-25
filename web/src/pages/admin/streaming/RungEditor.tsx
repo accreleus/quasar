@@ -4,7 +4,7 @@
 
 import { useId, useState } from "react";
 import type { CatalogCodec, StreamProfile } from "../../../api/types";
-import { IconCross, IconPlus } from "../../../components/icons";
+import { IconArrowDown, IconArrowUp, IconCross, IconPlus } from "../../../components/icons";
 import { formatMbps, isFloorRung } from "./launchProfileHelpers";
 
 const SHORT_CODEC_LABEL: Record<CatalogCodec, string> = {
@@ -12,22 +12,6 @@ const SHORT_CODEC_LABEL: Record<CatalogCodec, string> = {
   hevc: "HEVC",
   h264: "H.264",
 };
-
-export function IconArrowUp() {
-  return (
-    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-      <path d="M2.5 7.5L6 4l3.5 3.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-export function IconArrowDown() {
-  return (
-    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-      <path d="M2.5 4.5L6 8l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
 
 interface RungEditorProps {
   rungs: StreamProfile[];
@@ -135,14 +119,4 @@ export function RungEditor({ rungs, availableToAdd, onMove, onRemove, onAdd, dis
       </p>
     </div>
   );
-}
-
-// Pure array-move helper so callers (the Launch tab's live-editing card and
-// the New drawer's client-side draft) share one implementation of "reorder".
-export function moveRung<T>(list: T[], from: number, to: number): T[] {
-  if (to < 0 || to >= list.length) return list;
-  const next = list.slice();
-  const [entry] = next.splice(from, 1);
-  next.splice(to, 0, entry);
-  return next;
 }

@@ -1,5 +1,6 @@
 // The Home page's structure comes from the server; this file is the client's
 // half of the rules. semantics: control-api.md §Home layout
+import { ApiError } from "../../../api/client";
 import { getHomeLayout, type HomeLayout, type HomeSection } from "../../../api/home";
 
 export type HomeKind = "highlights" | "jump_back_in" | "favourites";
@@ -24,14 +25,14 @@ export const BUILTIN_HOME: HomeLayout = {
   })),
 };
 
-/** The caller's layout, or the built-in one on 404 (an older server) or any other failure. */
-export async function fetchHomeLayout(token: string, signal: AbortSignal): Promise<HomeLayout> {
+/** The caller's layout, or the built-in one on 404 (an older server). Any other failure keeps `current`. */
+export async function fetchHomeLayout(token: string, signal: AbortSignal, current?: HomeLayout): Promise<HomeLayout> {
   try {
     const layout = await getHomeLayout(token, "/me/home", signal);
     return Array.isArray(layout?.sections) ? layout : BUILTIN_HOME;
   } catch (e) {
     if (signal.aborted) throw e;
-    return BUILTIN_HOME;
+    return e instanceof ApiError && e.status === 404 ? BUILTIN_HOME : (current ?? BUILTIN_HOME);
   }
 }
 

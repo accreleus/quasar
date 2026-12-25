@@ -117,7 +117,7 @@ type gatedAgentSender struct {
 	once    sync.Once
 }
 
-func (g *gatedAgentSender) SendSignaling(_, _ string, innerMsg json.RawMessage) error {
+func (g *gatedAgentSender) SendSignaling(_, _, _ string, innerMsg json.RawMessage) error {
 	g.frames <- append([]byte(nil), innerMsg...)
 	g.once.Do(func() {
 		close(g.entered)

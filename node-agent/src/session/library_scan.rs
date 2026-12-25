@@ -4997,23 +4997,10 @@ pub(crate) mod tests {
             max_manifest_bytes: u64,
         }
 
-        // Inlined v115 JSON (testdata/library/scan-task-v115.json not present yet; unit B writes it).
+        // The shared fixture the Go side writes and checks too (unit B).
         let v115_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/library/scan-task-v115.json");
-        let v115_json = fs::read_to_string(&v115_path).unwrap_or_else(|_| {
-            r#"{
-                "scan_id": "00000000-0000-0000-0000-000000000115",
-                "root_path": "/mnt/user/appdata/quasar/homes/opaque",
-                "relative_roots": [".local/share/Steam/steamapps", ".steam/steam/steamapps"],
-                "max_entries": 512,
-                "max_manifest_bytes": 1048576,
-                "home_container_path": "/home/quasar",
-                "scan_mounts": [
-                    { "source": "/mnt/games/steam-library", "destination": "/games" }
-                ]
-            }"#
-            .to_string()
-        });
+        let v115_json = fs::read_to_string(&v115_path).expect("shared v115 scan-task fixture");
 
         let legacy: LegacyScanTask = serde_json::from_str(&v115_json).unwrap();
         assert!(!legacy.scan_id.is_empty());
@@ -5025,7 +5012,8 @@ pub(crate) mod tests {
         let modern: ScanTask = serde_json::from_str(&v115_json).unwrap();
         assert_eq!(modern.scan_id, legacy.scan_id);
         assert_eq!(modern.home_container_path.as_deref(), Some("/home/quasar"));
-        assert_eq!(modern.scan_mounts.len(), 1);
+        assert_eq!(modern.scan_mounts.len(), 2);
+        assert_eq!(modern.scan_mounts[0].destination, "/games");
 
         let old_json = r#"{
             "scan_id": "00000000-0000-0000-0000-000000000001",
