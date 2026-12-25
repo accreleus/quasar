@@ -863,7 +863,9 @@ func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 // it serves differs under the same row. Terminal envelopes are pure-row and
 // stay untouched.
 func (c *Coordinator) BumpRevisions(ctx context.Context) error {
-	_, err := c.store.pool.Exec(ctx, `UPDATE sessions SET revision = revision WHERE state NOT IN ('stopped','failed')`)
+	_, err := c.store.pool.Exec(ctx, `WITH t AS (SELECT id FROM sessions
+		WHERE state NOT IN ('stopped','failed') ORDER BY id FOR UPDATE)
+		UPDATE sessions SET revision = revision FROM t WHERE sessions.id = t.id`)
 	return err
 }
 
@@ -989,8 +991,9 @@ func (s *Store) bumpHostRevisions(ctx context.Context, hostID string) ([]string,
 	if !isValidUUID(hostID) {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `UPDATE sessions SET revision = revision
-		WHERE host_id = $1::uuid AND state NOT IN ('stopped','failed') RETURNING id::text`, hostID)
+	rows, err := s.pool.Query(ctx, `WITH t AS (SELECT id FROM sessions
+		WHERE host_id = $1::uuid AND state NOT IN ('stopped','failed') ORDER BY id FOR UPDATE)
+		UPDATE sessions SET revision = revision FROM t WHERE sessions.id = t.id RETURNING sessions.id::text`, hostID)
 	if err != nil {
 		return nil, err
 	}

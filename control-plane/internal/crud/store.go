@@ -344,7 +344,7 @@ func EntitledSQL(callerExpr string) string {
 // invariant #6 bypass class. GET /v1/admin/apps is the separate admin view.
 //
 // Hand-copied (internal/session cannot import internal/crud) at
-// session/store.go (IsEntitled), session/scheduler.go (scheduleAttempt, + FOR SHARE) and
+// session/store.go (IsEntitled), session/scheduler.go (requireEntitled, + FOR SHARE) and
 // session/app_launch_profiles.go. A future 'group' subject type must be added in
 // all of them. Do not add another copy.
 //
@@ -1060,17 +1060,18 @@ func (s *store) updateApp(ctx context.Context, id string, name, desc *string, co
 		}
 		return App{}, fmt.Errorf("update app: %w", err)
 	}
+	// Entitlements before the image lock, as a launch (lock order: deleteHost).
+	if becomesProvider {
+		if _, err := images.ApplyRequestedEntitlementMode(ctx, tx, id, *libraryProvider); err != nil {
+			return App{}, err
+		}
+	}
 	if enabled != nil || len(runtimeSpec) > 0 || runtimePresetID != nil || parentAppID != nil {
 		newRef, err := imageRefForApp(ctx, tx, id)
 		if err != nil {
 			return App{}, fmt.Errorf("read new app image: %w", err)
 		}
 		if err := fenceImageRequirementWrite(ctx, tx, oldRef, newRef); err != nil {
-			return App{}, err
-		}
-	}
-	if becomesProvider {
-		if _, err := images.ApplyRequestedEntitlementMode(ctx, tx, id, *libraryProvider); err != nil {
 			return App{}, err
 		}
 	}
@@ -1636,6 +1637,13 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		}
 	}
 
+	// The app lock (session lockNamespaceApp), before any row: a launch or a managed swap
+	// takes this app's key share and then a claim on it. While this waits for one launch, new
+	// launches of the app and its tiles queue behind it.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(5, hashtext($1::text))`, id); err != nil {
+		return "", fmt.Errorf("lock app: %w", err)
+	}
+
 	// Also refuses on a session against a derived tile: without this,
 	// deleteDerived=true would cascade a tile out from under a running session.
 	// A session mounting this app's home as a shared home counts too.
@@ -1693,10 +1701,12 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		}
 	}
 
-	// app_id is cleared here, not left to the FK's SET NULL: a second update of the
-	// row would take its host row (lock order: deleteHost).
+	// app_id is cleared here, on every home, not left to the FK's SET NULL: a second
+	// update of a row would take its host row, and the FK locks in no order (lock
+	// order: deleteHost).
 	if _, err := tx.Exec(ctx,
-		`UPDATE user_homes SET gc_after = now(), app_id = NULL WHERE app_id::text = $1 AND gc_after IS NULL`, id); err != nil {
+		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 ORDER BY id FOR UPDATE)
+		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
 		return "", fmt.Errorf("tombstone app homes: %w", err)
 	}
 
@@ -1721,14 +1731,43 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // handler layer, where the registry is available). Returns node_name for the
 // audit record.
 //
-// Lock order: the host row first, then rows that reference it (sessions, claims,
-// homes, every cascade). Any transaction that locks a row referencing a host and
-// then takes that host row (an explicit lock, UPDATE hosts, an insert whose FK
-// names the host, or a second update of the same row, which re-checks every FK
-// on it) deadlocks with this one (40P01), so it must take the host row first, in
-// the mode it will end at, or never take it (#1843). Guarded here by
-// TestDeleteHostWaitsForRunningTransitionBeforeTombstone, at each site by its
-// *OnAHostDelete test.
+// Lock order (#1843, #1871). A transaction takes these classes in this order, and several rows
+// of one class in the order given, except as listed below:
+//
+//  1. advisory locks: provider app, admin demote, user (class 1), app (class 5)
+//  2. compat_tools by id, then the GPU advisory lock (class 2)
+//  3. the host row, in the mode the transaction ends at, then its gpus and library_scans rows
+//  4. user_devices, then sessions by id, then session_tokens
+//  5. library_observations, tiles (apps) by external_id, entitlements by (app_id, subject_id),
+//     app_placement
+//  6. the image ref advisory lock (class 4), its fence by (host_id, image_id), host_images
+//  7. managed_home_claims by (user_id, canonical_app_id), then user_homes by id
+//  8. the users or apps row a delete removes, then its cascade
+//
+// An insert takes the rows its foreign keys name. A second update of a row in one transaction
+// checks all of them again, so a transaction updates a row once, or holds that row's host
+// first; a delete clears the key in its own tombstone and leaves nothing to SET NULL.
+//
+// Out of order, and why it is safe:
+//   - Key shares on users and apps come early: under the user and app locks, or before any row
+//     that the cascade of a delete of them takes (a scan, a placement edit).
+//   - A device's key share follows its session (a launch, a park): under the user lock, which a
+//     device revoke takes too.
+//   - A shared home's claim and homes follow the launch's own claim and homes (schema.md
+//     amendment 53): under the user lock, or behind the session row that every taker in
+//     canonical order locks first.
+//   - A launch locks its tile's and its parent's entitlements FOR SHARE in no id order: no
+//     writer of entitlements that can run beside it takes both.
+//
+// Known gaps, each a possible 40P01 for one side: a cascade locks in no order, so a user delete
+// can cross an app delete, a scan that hides a tile, or a launch of a tile whose grants that
+// admin made (granted_by_user is SET NULL); session SupersedeParked locks two session sets; a
+// write that names its admin (updated_by) takes that users row last; the provider-app updates
+// of several apps rows, and an app's launch profiles against a delete of one, are unordered.
+//
+// Guarded by TestDeleteHostWaitsForRunningTransitionBeforeTombstone,
+// TestDeleteHostLocksEndedSessionsBeforeClaims and, at each other site, its *Waits* or
+// *DoNotDeadlock test.
 func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1748,30 +1787,16 @@ func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 		return "", ErrHostIsOwnMachine
 	}
 
-	// The running callback takes session → claim → home locks. Lock every
-	// nonterminal session in ID order before tombstoning this host's homes;
-	// checking a count without row locks would race the callback's transition.
-	rows, err := tx.Query(ctx, `SELECT id::text FROM sessions
-		WHERE host_id::text=$1 AND state NOT IN ('stopped','failed')
-		ORDER BY id FOR UPDATE`, id)
-	if err != nil {
+	// Every session of the host, ended ones too, in id order and before the
+	// claims: a user or app delete and the home-hold cleanup hold an ended
+	// session while they take a claim, and the cascade below takes that session.
+	// Row locks, not a count: the running callback's transition must be waited for.
+	var active int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FILTER (WHERE s.state NOT IN ('stopped','failed')) FROM (
+		SELECT state FROM sessions WHERE host_id::text=$1 ORDER BY id FOR UPDATE) s`, id).Scan(&active); err != nil {
 		return "", fmt.Errorf("lock host sessions: %w", err)
 	}
-	var active bool
-	for rows.Next() {
-		var sessionID string
-		if err := rows.Scan(&sessionID); err != nil {
-			rows.Close()
-			return "", fmt.Errorf("scan host session: %w", err)
-		}
-		active = true
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return "", fmt.Errorf("read host sessions: %w", err)
-	}
-	rows.Close()
-	if active {
+	if active > 0 {
 		return "", ErrHostHasActiveSessions
 	}
 	// Home operations take claim before user_homes. The host row lock blocks
@@ -1796,8 +1821,11 @@ func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 	}
 	claimRows.Close()
 
+	// host_id is cleared here, on every home, not left to the FK's SET NULL: a
+	// second update of a row would take its user and app rows (lock order above).
 	if _, err := tx.Exec(ctx,
-		`UPDATE user_homes SET gc_after = now() WHERE host_id::text = $1 AND gc_after IS NULL`, id); err != nil {
+		`WITH t AS (SELECT id FROM user_homes WHERE host_id::text = $1 ORDER BY id FOR UPDATE)
+		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), host_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
 		return "", fmt.Errorf("tombstone host homes: %w", err)
 	}
 
