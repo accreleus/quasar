@@ -246,7 +246,11 @@ var allowedUnimplemented = map[string]struct{}{}
 // server serves them (the spec carries no x-unimplemented marker for these).
 // Remove each entry in the change that registers the route; a registered entry
 // fails the test so none outlives its handler.
-var pendingImplementation = map[string]string{}
+var pendingImplementation = map[string]string{
+	"POST /v1/admin/library-drives/{}/folders":           "#1887",
+	"POST /v1/admin/library-drives/{}/folders/{}/accept": "#1887",
+	"POST /v1/admin/library-drives/{}/folders/{}/detach": "#1887",
+}
 
 // unimplementedOperation reports whether an OpenAPI operation carries
 // `x-unimplemented: true` — a documented shape the server does not yet serve.
