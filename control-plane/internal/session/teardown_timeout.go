@@ -141,8 +141,7 @@ func (s *Store) EndOverdueStop(ctx context.Context, id string) (Session, error) 
 	sess, err := scanSession(s.pool.QueryRow(ctx, `
 		UPDATE sessions SET state = 'stopped', state_detail = $2, ended_at = now(),
 		    launch_progress = NULL, end_reason = COALESCE(end_reason, 'other'),
-		    teardown_held = host_id IS NOT NULL,
-		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
+		    teardown_held = host_id IS NOT NULL
 		WHERE id = $1::uuid AND state = 'stopping'
 		RETURNING `+sessionCols, id, detailTeardownTimedOut))
 	if err == nil {

@@ -121,10 +121,7 @@ func (s *Store) MintSignalingToken(ctx context.Context, sessionID, deviceID stri
 	}
 	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO session_tokens (session_id, token_hash, expires_at, kind, device_id, created_at)
-		SELECT id, $2, $3, 'signaling', (SELECT d.id FROM user_devices d WHERE d.id = NULLIF($5, '')::uuid), GREATEST(now(), (
-			SELECT max(t.created_at) + interval '1 microsecond' FROM session_tokens t
-			WHERE t.session_id = sessions.id
-		)) FROM sessions
+		SELECT id, $2, $3, 'signaling', (SELECT d.id FROM user_devices d WHERE d.id = NULLIF($5, '')::uuid), now() FROM sessions
 		WHERE id = $1::uuid AND state = ANY($4)
 	`, sessionID, token.Hash, token.ExpiresAt, tokenMintStates, deviceID)
 	if err != nil {

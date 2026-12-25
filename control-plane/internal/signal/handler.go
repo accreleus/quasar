@@ -374,9 +374,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		// the 4410. Discard them until the client answers the close, or the bound passes.
 		conn.SetPongHandler(nil) // the one above would extend the bound
 		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
-		for err = nil; err == nil; {
-			_, _, err = conn.NextReader()
-		}
 		return
 	}
 	if err != nil {
