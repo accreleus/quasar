@@ -182,9 +182,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // sign-out its own is dead, even if the same person signed in again. Two pages
   // always start over: one with nobody signed in, so a typed password does not come
   // back, and one signed in for this tab only, since a page kept for Back can read an
-  // old copy of sessionStorage (seen in Chrome 159 coming back from /play). Then the
-  // old copy also picks the address: person two gets person one's if both used this
-  // tab with "Keep me signed in" unticked.
+  // old copy of sessionStorage (seen in Chrome 159 coming back from /play). That copy
+  // survives the reload: if two people used this tab with "Keep me signed in" unticked
+  // and the first never signed out, Back is signed in as the first.
   useEffect(() => {
     const onHide = (e: PageTransitionEvent) => {
       if (e.persisted) hidePage();

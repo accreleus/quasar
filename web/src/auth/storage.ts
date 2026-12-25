@@ -116,7 +116,9 @@ export function clearSession(): void {
  *  this person signed out. */
 export function announceSignOut(userId: string): void {
   try {
-    localStorage.setItem(signedOutKey(userId), String(Date.now()));
+    // Never earlier than the last one: the clock can be set back.
+    const key = signedOutKey(userId);
+    localStorage.setItem(key, String(Math.max(Date.now(), Number(localStorage.getItem(key)) + 1)));
   } catch {
     /* storage full: the revoke must still go out */
   }

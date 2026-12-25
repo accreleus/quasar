@@ -78,6 +78,16 @@ describe("a tab-only sign-in and a sign-out in another tab", () => {
     expect(loadSession()).toBeNull();
   });
 
+  it("is over after a sign-out made with the clock set back", () => {
+    vi.useFakeTimers();
+    announceSignOut("u1");
+    vi.setSystemTime(Date.now() - 60_000);
+    saveSession(session, { remember: false });
+    announceSignOut("u1");
+    expect(loadSession()).toBeNull();
+    vi.useRealTimers();
+  });
+
   it.each([1000, -60_000])("goes on when it was made after that sign-out, the clock %i ms on", (ms) => {
     vi.useFakeTimers();
     announceSignOut("u1");
