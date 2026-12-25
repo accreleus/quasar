@@ -136,6 +136,9 @@ export class Ws {
   static OPEN = 1;
   static CLOSED = 3;
   static all: Ws[] = [];
+  /** False: a client stack that can still get frames on a handshake it aborted. A browser
+   *  cannot, but the contract has rows for them. */
+  static aborts = true;
   readyState = 0;
   sent: Frame[] = [];
   onopen: (() => void) | null = null;
@@ -148,8 +151,15 @@ export class Ws {
   send(data: string) {
     if (this.readyState === Ws.OPEN) this.sent.push(JSON.parse(data) as Frame);
   }
+  /** On a socket still connecting the browser then fires `error` and `close`. */
   close() {
+    const connecting = this.readyState === 0;
     this.readyState = Ws.CLOSED;
+    if (!connecting || !Ws.aborts) return;
+    setTimeout(() => {
+      this.onerror?.();
+      this.onclose?.({ code: 1006 });
+    });
   }
   /** The 101. The control plane consumes the token after it (signal/handler.go). */
   open() {
@@ -181,6 +191,7 @@ let seq: Record<string, number> = {};
 export function installSignalingFakes(): void {
   Pc.all = [];
   Ws.all = [];
+  Ws.aborts = true;
   seq = { video: 0, audio: 0 }; // the host numbers each connection's offers on their own
   g.RTCPeerConnection = Pc;
   g.WebSocket = Ws;

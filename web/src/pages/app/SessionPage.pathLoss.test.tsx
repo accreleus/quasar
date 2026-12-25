@@ -135,7 +135,7 @@ describe("SessionPage — a session that ended after the reveal without a reason
   it("C14b: so does a mint refused during a rebuild", async () => {
     const { ws } = await streaming();
     getSession.mockImplementation(async () => ({ session: session({ state: "stopped" }) }));
-    mintSignalingToken.mockRejectedValue(new ApiError(409, "session_not_reconnectable", "x"));
+    mintSignalingToken.mockRejectedValue(new ApiError(409, "conflict", "session is not reconnectable"));
     ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
     await advance(1_000);
     leavable();

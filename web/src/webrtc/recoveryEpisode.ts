@@ -35,6 +35,9 @@ export class RecoveryEpisode {
   finished = false;
   /** What a runtime that starts after {@link finish} shows. */
   verdict: RecoveryState | null = null;
+  /** Mints, handshakes and rebuilds that failed since the last attach. Drives the back-off,
+   *  which the next runtime carries on. */
+  failedAttaches = 0;
 
   private deadline: ReturnType<typeof setTimeout> | null = null;
   private attachDeadline: ReturnType<typeof setTimeout> | null = null;
@@ -62,7 +65,10 @@ export class RecoveryEpisode {
   /** C12b. A later trigger does not move the deadline (C12). */
   start(): void {
     if (this.running || this.finished) return;
-    this.deadline = setTimeout(() => this.owner?.onExpired(), EPISODE_DEADLINE_MS);
+    this.deadline = setTimeout(() => {
+      if (this.owner) this.owner.onExpired();
+      else this.finish(null);
+    }, EPISODE_DEADLINE_MS);
   }
 
   /** C7: takes over the retired video connection, and its socket while that is open. */
@@ -72,6 +78,7 @@ export class RecoveryEpisode {
     if (socket) this.retireSocket(socket, false);
     this.rebuilding = true;
     this.handshakeBegun = false;
+    this.failedAttaches = 0;
     this.rebuildFrom = socket;
     this.retiredVideo.push(video);
     const rebuild = { answered: false, videoAnswerOn: null, refused: false };

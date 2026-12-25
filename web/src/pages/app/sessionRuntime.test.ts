@@ -572,7 +572,7 @@ describe("#128 — signalling loss does not destroy a healthy media path", () =>
     // "Reconnecting to the control plane" forever with no way out.
     const h = harness({
       mint: (async () => {
-        throw new ApiError(409, "conflict", "session is not reconnectable");
+        throw new ApiError(404, "not_found", "session not found");
       }) as never,
     });
     h.runtime.start();
@@ -584,6 +584,29 @@ describe("#128 — signalling loss does not destroy a healthy media path", () =>
     expect(h.transport.unrecoverable.length).toBe(1);
     expect(h.callbacks.onReconnectFailed).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["conflict", "session_not_reconnectable"])(
+    "a mint refused 409 %s during a rebind is the session's end, not a failed reconnect (C14b)",
+    async (code) => {
+      const h = harness({
+        mint: (async () => {
+          throw new ApiError(409, code, "session is not reconnectable");
+        }) as never,
+      });
+      h.runtime.start();
+      h.transport.fireIce("connected");
+      h.transport.fireRecovery("signaling-lost");
+      await flush();
+      await flush();
+
+      expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+      expect(h.callbacks.onDisconnectSuspected).toHaveBeenCalledTimes(1);
+      expect(h.runtime.getSnapshot().recovery).toMatchObject({
+        phase: "failed",
+        message: "The session has ended.",
+      });
+    },
+  );
 
   it("forgives the episode count once signalling has held (N4)", async () => {
     // Without the reset, twelve unrelated blips over a long session end it; with

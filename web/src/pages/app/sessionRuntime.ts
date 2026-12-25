@@ -127,6 +127,11 @@ const ICE_UP: readonly string[] = ["connected", "completed"];
 const MINT_RETRY_BUDGET_MS = 120_000;
 const MINT_RETRY_BASE_DELAY_MS = 1_000;
 const MINT_RETRY_MAX_DELAY_MS = 16_000;
+const RECONNECT_FAILED_MESSAGE = "Reconnect failed — this session can no longer be resumed";
+
+/** The page's own reason for the end goes first, but a socket the control plane leaves open
+ *  after the host's `bye` must not leave a frozen picture with no way out. */
+const BYE_CLOSE_WAIT_MS = 5_000;
 
 /**
  * #128: how many separate signalling outages one transport generation will
@@ -454,6 +459,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
    *  cancel it instead of leaving a timer armed past teardown. */
   let mintRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let mintRetryWake: (() => void) | null = null;
+  /** Armed by the host's `bye`, until its socket closes. */
+  let byeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const telemetrySubs = new Set<(snap: TelemetrySnapshot) => void>();
 
@@ -607,9 +614,14 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     return err.status >= 500 && err.status < 600;
   }
 
-  /** C14b: the control plane's proof that the session is over. */
+  /** C14b: the control plane's proof that the session is over, whatever the `409`'s code:
+   *  older ones send `conflict`. */
   function isSessionEnded(err: unknown): boolean {
-    return err instanceof ApiError && err.status === 409 && err.code === "session_not_reconnectable";
+    return err instanceof ApiError && err.status === 409;
+  }
+
+  function nextBackoff(): number {
+    return Math.min(MINT_RETRY_BASE_DELAY_MS * 2 ** episode.failedAttaches++, MINT_RETRY_MAX_DELAY_MS);
   }
 
   /** Resolves after `ms`, or immediately once cancelMintRetryWait() runs (destroy
@@ -643,7 +655,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     if (!(err instanceof ApiError)) {
       reportBestEffortFailure("silent-debug", "session: mint replacement signaling token", err);
     }
-    abandonReconnect("Reconnect failed — this session can no longer be resumed", detail);
+    abandonReconnect(RECONNECT_FAILED_MESSAGE, detail);
   }
 
   /**
@@ -681,13 +693,13 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     // C14
     onExpired: () => {
       cancelMintRetryWait();
-      abandonReconnect("The connection could not be recovered in time");
+      abandonReconnect(RECONNECT_FAILED_MESSAGE);
     },
     // C17d
     onAttachExpired: () => {
-      cancelMintRetryWait();
       transport?.abandonAttach?.();
-      startReconnect();
+      // With nothing under way but a back-off, the next rebuild waits it out.
+      if (mintRetryTimer === null) startReconnect(true);
     },
     // C11b, C14d
     onTakenOver: () => {
@@ -725,12 +737,17 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   // session outright. Only the mint call is retried — a successful response
   // with a malformed envelope is a local bug, not a transient condition, and
   // stays a single, immediate failure (matches the pre-#128 behaviour).
-  async function mintReplacementWithRetry(run: number): Promise<void> {
+  async function mintReplacementWithRetry(run: number, afterFailure: boolean): Promise<void> {
     /** Destroyed, reconnection abandoned (including by a takeover), or this run's rebuild
      *  abandoned (C17d): a late mint or rebind result must be discarded, never acted on. */
     const halted = (): boolean => destroyed || reconnectGaveUp || run !== mintRun;
     let elapsedBackoffMs = 0;
-    for (let attempt = 0; ; attempt++) {
+    /** A rebuild's bound is `E` alone (C14). */
+    const withinBudget = (delay: number) =>
+      episode.replacing || elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS;
+    if (!episode.replacing) episode.failedAttaches = 0;
+    if (afterFailure) await mintRetryWait(nextBackoff());
+    for (;;) {
       if (halted()) return;
       let res: Awaited<ReturnType<typeof deps.mintSignalingToken>>;
       try {
@@ -742,11 +759,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
           return;
         }
         if (halted()) return;
-        const delay = Math.min(
-          MINT_RETRY_BASE_DELAY_MS * 2 ** attempt,
-          MINT_RETRY_MAX_DELAY_MS,
-        );
-        if (isTransientMintError(err) && elapsedBackoffMs + delay <= MINT_RETRY_BUDGET_MS) {
+        const delay = nextBackoff();
+        if (isTransientMintError(err) && withinBudget(delay)) {
           elapsedBackoffMs += delay;
           await mintRetryWait(delay);
           if (halted()) return;
@@ -816,8 +830,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // `retry`: the attach did not come up — the agent may still be
       // re-registering. Another attach needs another single-use token, so this
       // loops back to the mint rather than reusing the one just spent.
-      const delay = Math.min(MINT_RETRY_BASE_DELAY_MS * 2 ** attempt, MINT_RETRY_MAX_DELAY_MS);
-      if (elapsedBackoffMs + delay > MINT_RETRY_BUDGET_MS) {
+      const delay = nextBackoff();
+      if (!withinBudget(delay)) {
         abandonReconnect("The control plane did not come back; this session can no longer be resumed");
         return;
       }
@@ -868,7 +882,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       if (reconnectIntent !== "reseat") {
         reconnectIntent = snapshot.pcConnected || episode.running ? "rebind" : "reseat";
       }
-      startReconnect();
+      startReconnect(episode.replacing); // while replacing, its own handshake failed
       return;
     }
 
@@ -887,10 +901,10 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     startReconnect();
   }
 
-  function startReconnect(): void {
+  function startReconnect(afterFailure = false): void {
     mintInFlight = true;
     const run = ++mintRun;
-    void mintReplacementWithRetry(run).finally(() => {
+    void mintReplacementWithRetry(run, afterFailure).finally(() => {
       if (run === mintRun) mintInFlight = false;
     });
   }
@@ -1011,8 +1025,14 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
       transport.onSignalingOpen = () => set({ wsOpen: true });
       // #753: a game exit says `bye` seconds before media stalling would tell us.
-      transport.onHostBye = () => void hostEnded();
-      transport.onHostGone = () => void sessionEnded();
+      transport.onHostBye = () => {
+        byeTimer ??= setTimeout(() => void sessionEnded(), BYE_CLOSE_WAIT_MS);
+        void hostEnded();
+      };
+      transport.onHostGone = () => {
+        if (byeTimer !== null) clearTimeout(byeTimer);
+        void sessionEnded();
+      };
       transport.onTakeoverRefused = (refusal) => set({ takeoverRefused: refusal });
 
       transport.onWebRtcStateChange = (kind, from, to) => {
@@ -1054,6 +1074,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // #128 — wakes a pending backoff wait so mintReplacementWithRetry sees
       // `destroyed` and returns instead of leaving the timer armed.
       cancelMintRetryWait();
+      if (byeTimer !== null) clearTimeout(byeTimer);
       // #128 — nothing may outlive destroy (L5), including the episode-count reset.
       if (signalingStableTimer !== null) {
         clearTimeout(signalingStableTimer);

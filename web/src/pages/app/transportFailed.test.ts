@@ -134,8 +134,9 @@ function startPage() {
     ws: () => Ws.all.at(-1)!,
     runtime: () => runtime,
     input: () => sendInput!({ type: "key" }),
-    refuseMint: () =>
-      mint.mockRejectedValue(new ApiError(409, "session_not_reconnectable", "session has ended")),
+    /** `conflict` is what a control plane up to 0.6.8 sends. */
+    refuseMint: (code = "conflict") =>
+      mint.mockRejectedValue(new ApiError(409, code, "session is not reconnectable")),
   };
 }
 
@@ -641,7 +642,7 @@ describe("the session ended at the host (C14b)", () => {
 
   it("the page's own reason for the end goes before the notice", async () => {
     const { page, ws } = await live();
-    page.refuseMint();
+    page.refuseMint("session_not_reconnectable");
     let read!: () => void;
     page.seen.poll.mockReturnValue(new Promise<void>((r) => (read = r)));
     ws.end(1006);
@@ -683,10 +684,34 @@ describe("the session ended at the host (C14b)", () => {
     ws.get({ type: "bye" });
     await tick(1_000);
     expect(page.runtime().getSnapshot().recovery?.phase).toBe("connected");
+    page.seen.poll.mockClear();
     ws.end(4404);
-    await tick();
+    await tick(E);
     expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
+    expect(page.seen.poll).toHaveBeenCalledTimes(1);
     expect(page.mint).not.toHaveBeenCalled();
+  });
+
+  it("and says so after 5 s if the socket stays open", async () => {
+    const { page, ws } = await live();
+    ws.get({ type: "bye" });
+    await tick(4_999);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("connected");
+    page.seen.poll.mockClear();
+    await tick(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
+    expect(page.seen.poll).toHaveBeenCalledTimes(1);
+    await tick(E);
+    expect(page.seen.poll).toHaveBeenCalledTimes(1);
+  });
+
+  it("the wait after a bye ends with the page", async () => {
+    const { page, ws } = await live();
+    ws.get({ type: "bye" });
+    page.seen.poll.mockClear();
+    page.runtime().destroy();
+    await tick(E);
+    expect(page.seen.poll).not.toHaveBeenCalled();
   });
 
   it("a 4404 on a current socket that carried frames goes to the mint", async () => {
@@ -701,7 +726,7 @@ describe("the session ended at the host (C14b)", () => {
     const { page, ws } = await live();
     ws.end(1006);
     await tick();
-    page.refuseMint();
+    page.refuseMint("session_not_reconnectable");
     page.ws().end(4404);
     await tick(E);
     expect(page.mint).toHaveBeenCalledTimes(2);
@@ -743,6 +768,7 @@ describe("the rebuild's own attach (C14b, C17, C17b, C17c)", () => {
     const { page, ws2 } = await rebuilding();
     await tick(10_000);
     expect(ws2.readyState).toBe(Ws.CLOSED);
+    await tick(1_000);
     expect(page.ws()).not.toBe(ws2);
     expect(page.seen.reseats).toBe(1);
   });
@@ -954,6 +980,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   }
 
   it("A13c, C14d: a same-peer re-attach that answered does not make an abandoned one's taken_over stale", async () => {
+    Ws.aborts = false;
     const { page, ws, video } = await live();
     ws.end(1006);
     await tick();
@@ -973,6 +1000,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   });
 
   it("C14d: the same with no episode running", async () => {
+    Ws.aborts = false;
     const { page, ws } = await live();
     ws.end(1006);
     await tick();
@@ -982,6 +1010,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
   });
 
   it("A13c, C6: nor does the answer of an earlier rebuild that already streamed", async () => {
+    Ws.aborts = false;
     const { page, ws2 } = await rebuilding();
     const [video2] = await connect(ws2);
     video2.stream();
@@ -1004,6 +1033,7 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
 
   /** A13f up to the second retry's socket: B closed before a frame, B1 abandoned. */
   async function retriedAttach() {
+    Ws.aborts = false;
     const { page, ws, ws2 } = await rebuilding();
     ws2.open();
     ws2.end(4404);
@@ -1063,6 +1093,15 @@ describe("another client takes the session (C11b, C14c, C14d)", () => {
     attach.end(4410);
     await tick();
     expect(page.seen.takenOver).not.toHaveBeenCalled();
+  });
+
+  it("C14: E with no runtime seated ends the episode for good", async () => {
+    const { page, video } = await rebuilding();
+    page.episode.owner = null;
+    await tick(E);
+    expect(page.episode.finished).toBe(true);
+    expect(page.episode.running).toBe(false);
+    expect(video.closed).toBe(true);
   });
 
   it("a finished episode keeps no socket", async () => {
@@ -1195,16 +1234,23 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     expect(page.seen.reseats).toBe(1);
   }
 
+  /** Past the back-off, to the next rebuild's handshake. */
+  async function nextHandshake(page: ReturnType<typeof startPage>) {
+    for (let t = 0; t <= 16 && page.ws().readyState !== 0; t++) await tick(1_000);
+    expect(page.ws().readyState).toBe(0);
+    return page.ws();
+  }
+
   /** The handshake in use at R is abandoned, and the next rebuild has its own. */
-  async function abandoned() {
+  async function abandoned(aborts = true) {
+    Ws.aborts = aborts;
     const s = await rebuilding();
     await tick(R - 1);
     const old = s.page.ws();
     expect(old.readyState).toBe(0);
     await tick(1);
     expect(old.readyState).toBe(Ws.CLOSED);
-    expect(s.page.ws()).not.toBe(old);
-    return { ...s, old, next: s.page.ws() };
+    return { ...s, old, next: await nextHandshake(s.page) };
   }
 
   it("a mint that never answers is given up at R, and its late token is discarded", async () => {
@@ -1212,15 +1258,14 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     let answer = (_: unknown) => {};
     page.mint.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     ws.get(failed());
-    await tick(R - 1);
+    await tick(R);
+    expect(video.closed).toBe(false); // C7
+    answer(granted("late"));
+    await tick(999);
     expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(1);
     await tick(1);
     expect(page.mint).toHaveBeenCalledTimes(2);
-    expect(video.closed).toBe(false); // C7
-    const sockets = Ws.all.length;
-    answer(granted("late"));
-    await tick();
-    expect(Ws.all).toHaveLength(sockets);
     expect(page.ws().url).not.toContain("late");
     await recovers(page);
   });
@@ -1232,7 +1277,9 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     if (next === "pending") page.mint.mockReturnValueOnce(new Promise(() => {}));
     ws.get(failed());
     await tick(R);
-    refuse(new ApiError(409, "session_not_reconnectable", "session has ended"));
+    if (next === "granted") await nextHandshake(page);
+    else await tick(1_000);
+    refuse(new ApiError(409, "conflict", "session is not reconnectable"));
     await tick();
     expect(page.runtime().getSnapshot().recovery?.message).toBe("The session has ended.");
     expect(Pc.all.every((pc) => pc.closed)).toBe(true);
@@ -1249,8 +1296,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     await tick(60_000);
     expect(page.seen.failed).not.toHaveBeenCalled();
     page.mint.mockImplementation(async () => granted("back"));
-    await tick(16_000); // the longest back-off
-    expect(page.ws().url).toContain("back");
+    expect((await nextHandshake(page)).url).toContain("back");
     await recovers(page);
   });
 
@@ -1261,17 +1307,17 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
       if (page.ws().readyState === 0) page.ws().end(1006);
       await tick(1_000);
     }
-    await tick(16_000);
-    expect(page.ws().readyState).not.toBe(Ws.CLOSED);
+    await nextHandshake(page);
     await recovers(page);
     expect(Pc.all).toHaveLength(connections + 1); // audio's comes with its first offer
   });
 
-  it("C14: an outage past E is reported at E, mints failing", async () => {
+  it("C14: an outage past E is reported at E, mints failing, no more of them than 0.6.8 made", async () => {
     const { page, ws } = await live();
     page.mint.mockRejectedValue(down());
     ws.get(failed());
     await endsAtE(page);
+    expect(page.mint).toHaveBeenCalledTimes(11); // at 0, 1, 3, 7, 15, 31, … 111 s
   });
 
   it("C14: an outage past E is reported at E, mints never answering", async () => {
@@ -1279,13 +1325,14 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     page.mint.mockReturnValue(new Promise(() => {}));
     ws.get(failed());
     await endsAtE(page);
-    expect(page.mint).toHaveBeenCalledTimes(5); // at 0, R, 2R, 3R and 4R
+    expect(page.mint).toHaveBeenCalledTimes(5); // one a rebuild
   });
 
   it("C14: an outage past E is reported at E, handshakes never opening", async () => {
     const { page } = await rebuilding();
     await endsAtE(page);
     expect(Ws.all.slice(1).every((w) => w.readyState === Ws.CLOSED)).toBe(true);
+    expect(page.mint).toHaveBeenCalledTimes(7); // the back-off runs on across the rebuilds
   });
 
   it("C14: the last rebuild's own R does not outlast E", async () => {
@@ -1294,13 +1341,30 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     ws.get(failed());
     await tick(LAST_REBUILD);
     page.mint.mockImplementation(async () => granted("back"));
-    await tick(5_000);
+    await tick(8_000);
     expect(page.ws().url).toContain("back");
-    await endsAtE(page, LAST_REBUILD + 5_000);
+    await endsAtE(page, LAST_REBUILD + 8_000);
+  });
+
+  it("C11: the browser's error and close on the abandoned handshake change nothing", async () => {
+    const { page } = await rebuilding();
+    await tick(R - 1);
+    const old = page.ws();
+    const [error, close] = [vi.fn(old.onerror!), vi.fn(old.onclose!)];
+    old.onerror = error;
+    old.onclose = close;
+    const [mints, before] = [page.mint.mock.calls.length, page.runtime().getSnapshot()];
+    await tick(100);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+    expect(page.runtime().getSnapshot()).toEqual(before);
+    await nextHandshake(page);
+    await recovers(page);
   });
 
   it("C11: late frames on the abandoned handshake change nothing", async () => {
-    const { page, old, next } = await abandoned();
+    const { page, old, next } = await abandoned(false);
     const [mints, sockets, before] = [page.mint.mock.calls.length, Ws.all.length, page.runtime().getSnapshot()];
     old.open();
     expect(old.readyState).toBe(Ws.CLOSED);
@@ -1321,7 +1385,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
   });
 
   it("C11b: taken_over on the abandoned handshake ends the next rebuild", async () => {
-    const { page, old, next } = await abandoned();
+    const { page, old, next } = await abandoned(false);
     old.takeOver();
     await tick();
     expect(page.seen.takenOver).toHaveBeenCalledTimes(1);
@@ -1332,7 +1396,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
   });
 
   it("C11, C14d: it is stale once the next rebuild has answered", async () => {
-    const { page, old, next } = await abandoned();
+    const { page, old, next } = await abandoned(false);
     await connect(next);
     old.takeOver();
     await tick();
@@ -1368,6 +1432,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     expect(old.sent).toEqual([]);
     expect(page.episode.replacing).toBe(true);
     await tick(R);
+    await nextHandshake(page);
     await recovers(page);
   });
 
@@ -1379,7 +1444,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     });
     ws.get(failed());
     await tick(R);
-    const next = page.ws();
+    const next = await nextHandshake(page);
     expect(next.url).not.toContain("slow");
     await tick(9_999);
     expect(next.readyState).toBe(0);
@@ -1393,7 +1458,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     page.mint.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     ws2.end(4404);
     await tick(R);
-    const [video] = await connect(page.ws());
+    const [video] = await connect(await nextHandshake(page));
     video.stream();
     await tick(2_000);
     page.mint.mockReturnValueOnce(new Promise(() => {}));
@@ -1419,11 +1484,41 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     expect(page.runtime().getSnapshot()).toEqual(before);
   });
 
+  it("a rebuild chosen after one that attached starts the back-off again", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(down());
+    ws.get(failed());
+    await tick(10_000); // failed at 0, 1, 3 and 7 s
+    page.mint.mockImplementation(async () => granted("back"));
+    await connect(await nextHandshake(page));
+    page.mint.mockRejectedValue(down());
+    await tick(R);
+    const mints = page.mint.mock.calls.length;
+    await tick(1_000);
+    expect(page.mint).toHaveBeenCalledTimes(mints + 1);
+  });
+
+  it("and so does a socket lost while media flows", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(down());
+    ws.end(1006);
+    await tick(10_000);
+    page.mint.mockImplementation(async () => granted("back"));
+    (await nextHandshake(page)).open();
+    await tick();
+    page.mint.mockRejectedValue(down());
+    page.ws().end(1006);
+    await tick();
+    const mints = page.mint.mock.calls.length;
+    await tick(1_000);
+    expect(page.mint).toHaveBeenCalledTimes(mints + 1);
+  });
+
   it("leaves no back-off running when the page goes", async () => {
     const { page, ws } = await live();
     page.mint.mockRejectedValue(down());
     ws.get(failed());
-    await tick(R + 6_000); // past the end of the abandoned rebuild's last wait
+    await tick(R);
     page.runtime().destroy();
     page.episode.dispose();
     await tick(20); // the fake channel's last reply
@@ -1434,7 +1529,7 @@ describe("a rebuild that has not attached within R (C12b, C17d)", () => {
     const { page, ws } = await live();
     page.commit.hold = true;
     ws.get(failed());
-    await tick(R);
+    await tick(R + 1_000);
     page.commit.run!();
     expect(page.ws().url).toContain("t2");
     expect(page.seen.failed).not.toHaveBeenCalled();
