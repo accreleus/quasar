@@ -11,7 +11,7 @@
 # current Mesa/Vulkan userspace out of the box, plus RPM Fusion freeworld for the patent-encumbered
 # VA/Vulkan H.264 encode entrypoints. Matching that on Ubuntu 24.04 would mean hand-rolling both.
 #
-# Why source GStreamer 1.28.8, not the apt/dnf package: `vulkanh264enc` only exists from gst 1.28,
+# Why source GStreamer 1.28.10, not the apt/dnf package: `vulkanh264enc` only exists from gst 1.28,
 # and it needs two carried patches (deploy/patches/vulkan/, vendored verbatim from
 # games-on-whales/gst-wayland-display@43d4c25, PR #37) — see deploy/patches/vulkan/README.md.
 # The DPB-pool patch is MANDATORY: without it, vulkanh264enc asserts the first time an allocation
@@ -58,7 +58,7 @@
 #                                           nv      = runtime + CUDA runtime libs only
 #
 # `toolchain` holds everything pin-keyed and expensive (~40 min): patched GStreamer
-# 1.28.8, gst-interpipe, gst-plugins-rs, gst-wayland-display, Rust, CUDA. `build`
+# 1.28.10, gst-interpipe, gst-plugins-rs, gst-wayland-display, Rust, CUDA. `build`
 # holds only the node-agent compile (~5 min). Set TOOLCHAIN_IMAGE to a published
 # quasar-gst-toolchain tag and the toolchain stage is never instantiated — see the
 # TOOLCHAIN SELECTION block below.
@@ -105,7 +105,7 @@
 # Docker syntax). build-images.sh asserts the agreement on every build and
 # refuses to build on a mismatch, so edit pins.env and mirror it here.
 ARG QUASAR_BASE_IMAGE=ghcr.io/accreleus/quasar-base:latest
-ARG GST_VERSION=1.28.8
+ARG GST_VERSION=1.28.10
 ARG GST_PLUGINS_RS_REF=cee45224cb2d10e1523af4f256d0dd64c8b29491
 ARG GST_INTERPIPE_REF=0c454917
 ARG GST_WAYLAND_DISPLAY_REPO=https://github.com/salty2011/gst-wayland-display.git
@@ -113,7 +113,7 @@ ARG GST_WAYLAND_DISPLAY_REF=8cf90ddb0b8b3becd5f86aa79d4f52f2cfaeac1d
 ARG PYROWAVE_REF=7fe0e2667cd3076b8b2bf04bcb80bc8d691b800b
 ARG GRANITE_REF=53090429539bf3404250d18fe58db971f0907c04
 ARG VULKAN_LOADER_REF=363f465abadab0a8dcfc5c85d2c691e9b0b788d6
-ARG RUST_VERSION=1.94.0
+ARG RUST_VERSION=1.100.1
 ARG CARGO_C_VERSION=0.10.23
 ARG RUSTUP_VERSION=1.29.0
 ARG RUSTUP_INIT_SHA256_X86_64=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
@@ -319,7 +319,7 @@ ARG CARGO_C_VERSION
 RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
     && rm -rf /opt/cargo/registry/src
 
-# Patched GStreamer 1.28.8 -> /opt/gst. Twenty-three vendored patches, applied in the order below; the
+# Patched GStreamer 1.28.10 -> /opt/gst. Twenty-three vendored patches, applied in the order below; the
 # order is load-bearing (each was diffed against the tree with its predecessors applied) and is
 # documented per patch in deploy/patches/vulkan/README.md. The fifth (gst-wayland-display's own)
 # shares one GstVulkanQueue per VkQueue, so every submitter on a queue takes one submit lock.
@@ -335,9 +335,10 @@ RUN cargo install cargo-c --version "${CARGO_C_VERSION}" --locked \
 # fails the build if any of them still converts kbit/s with 1024.
 # gstreamer-nvenc-kbit-1000.patch (#1721) does the same for the NVENC encoders (sys/nvcodec only,
 # so its place is free); it goes after the Vulkan one, and its grep fails the build the same way.
-# gstreamer-nvenc-h264-bitstream-restriction.patch (#1814) sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::
-# bitstreamRestrictionFlag when there are no B-frames (sys/nvcodec/gstnvh264encoder.cpp only); it
-# applies last after gstreamer-nvenc-kbit-1000.patch.
+# gstreamer-nvenc-h264-bitstream-restriction.patch (#1814): upstream sets NV_ENC_CONFIG_H264_VUI_PARAMETERS::
+# bitstreamRestrictionFlag itself from 1.28.10, so the patch only adds the debug message the image
+# contract reads, on upstream's line (sys/nvcodec/gstnvh264encoder.cpp only); it applies last after
+# gstreamer-nvenc-kbit-1000.patch.
 ARG GST_VERSION
 ARG GST_TESTS
 
@@ -821,9 +822,9 @@ RUN cd /src/node-agent \
 # ══ Launch helper (#731) ══════════════════════════════════════════════════════
 # The in-container Steam launch helper runs inside the Steam app image, whatever its
 # libc, so it is a static musl binary, built like deploy/Dockerfile.recovery on the same
-# digest-pinned rust:1.94.0-alpine. The runtime stage ships it beside the agent, which
+# digest-pinned rust:1.100.1-alpine. The runtime stage ships it beside the agent, which
 # copies it into its runtime dir for sessions to mount.
-FROM rust@sha256:ff0adc35894eb79586ce752a1b5a9eadc88b938c56d8f2b4b537b6258ff3fa10 AS launch-helper
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS launch-helper
 RUN apk add --no-cache musl-dev
 COPY node-agent /src/node-agent
 RUN cd /src/node-agent \

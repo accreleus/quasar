@@ -188,6 +188,26 @@ for expected in manifest["upstream_pins"]:
         "pin_status": status,
     })
 
+# One Rust version (#1838): pins.env owns it. A Dockerfile cannot read pins.env, so each
+# repeats it (a FROM's tag, or the ARG); a workflow reads it in its `image` step.
+rust = pins_env_value("RUST_VERSION")
+for rel, pattern, want in (
+    ("deploy/Dockerfile.vulkan", r"^ARG RUST_VERSION=(\S+)", re.escape(rust)),
+    ("deploy/Dockerfile.vulkan", r"^FROM (rust[:@]\S+)", re.escape(f"rust:{rust}-alpine@sha256:") + "[0-9a-f]{64}"),
+    ("deploy/Dockerfile.recovery", r"^FROM (rust[:@]\S+)", re.escape(f"rust:{rust}-alpine@sha256:") + "[0-9a-f]{64}"),
+    ("scripts/verify/Dockerfile.devtools", r"^ARG RUST_IMAGE=(\S+)", re.escape(f"rust:{rust}-bookworm")),
+):
+    found = re.findall(pattern, (root / rel).read_text(), re.MULTILINE)
+    if not found or not all(re.fullmatch(want, value) for value in found):
+        errors.append(f"Rust pin drift: {rel} has {found}, deploy/pins.env RUST_VERSION={rust}")
+for path in sorted((root / ".github/workflows").glob("*.yml")):
+    text = path.read_text()
+    installs = len(re.findall(r"uses: dtolnay/rust-toolchain@", text))
+    pinned = len(re.findall(r"^\s+toolchain: \$\{\{ steps\.image\.outputs\.rust \}\}$", text, re.MULTILINE))
+    if installs != pinned:
+        errors.append(f"Rust pin drift: {path.relative_to(root)} installs Rust {installs} time(s), "
+                      f"{pinned} of them from deploy/pins.env (toolchain: ${{{{ steps.image.outputs.rust }}}})")
+
 patch_report = []
 for rel in manifest["patches"]:
     path = root / rel

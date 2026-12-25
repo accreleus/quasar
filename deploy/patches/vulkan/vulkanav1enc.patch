@@ -3413,12 +3413,12 @@ index 00000000..fb56a309
 +
 +  vk_frame->picture.codec_rc_info = &vk_frame->vkrc_info;
 +
-+  /* trap 3: keep picture.offset at 0 -- the temporal unit is assembled by
++  /* trap 3: keep picture.bitstream_header_size at 0 -- the temporal unit is assembled by
 +   * concatenation in prepare_output() (the gstvaav1enc
 +   * _av1_create_tu_output_buffer route), which sidesteps
 +   * minBitstreamBufferOffsetAlignment padding entirely; AV1 has no filler
 +   * OBU writer. */
-+  vk_frame->picture.offset = 0;
++  vk_frame->picture.bitstream_header_size = 0;
 +
 +  if (!gst_vulkan_encoder_encode (self->encoder, &self->coded_info,
 +          &vk_frame->picture, ref_pics_num, ref_pics)) {
