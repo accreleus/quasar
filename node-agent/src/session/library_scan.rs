@@ -67,6 +67,9 @@ const SCAN_STEAMAPPS_MAX_DEPTH: u32 = 4;
 const MAX_VDF_FOLDERS: usize = 32;
 const MAX_CONTAINER_PATH_BYTES: usize = 4096;
 const MAX_SCAN_MOUNTS: usize = 16;
+/// Cap on a manifest's `name` and `install_dir` as JSON spells them, escapes included.
+/// 512 entries at the cap fit the control plane's 1 MiB frame.
+const MAX_FIELD_JSON_BYTES: usize = 512;
 const MAX_BOUND_MOUNTS: usize = 8;
 
 // ── Wire shapes (protocol/control-api.md, additive HTTP surface) ───────────
@@ -627,15 +630,16 @@ fn scan_root_path_with(
     };
 
     let mut counts = SkipCounts::default();
-    // The descriptor pins the checked inode for the amendment-115 reads only. Unopenable,
-    // they are skipped and the home walk's result stands.
-    let opened = open_home_root(&root_path);
+    // Without the home's descriptor the amendment-115 reads are skipped and the home
+    // walk's result stands.
+    let root = home_walk.root.take();
     #[cfg(test)]
-    let opened = opened.and_then(|o| match env.fail_root_open {
-        true => Err(std::io::ErrorKind::PermissionDenied.into()),
-        false => Ok(o),
-    });
-    let Ok((root_fd, root_owner)) = opened else {
+    let root = root.filter(|_| !env.fail_root_open);
+    let Some((root_fd, root_owner)) = root.and_then(|fd| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fd.metadata().ok()?;
+        Some((fd, (meta.uid(), meta.gid())))
+    }) else {
         counts.home_unopenable += 1;
         return Ok(ScanOutcome {
             entries: home_walk.entries,
@@ -690,17 +694,10 @@ fn probe_dir(path: &Path) -> DirProbe {
     }
 }
 
-/// Open `root_path` with `O_DIRECTORY | O_NOFOLLOW` and read its owner, so the
-/// amendment-115 reads use a handle pinned to one directory inode.
-fn open_home_root(path: &Path) -> std::io::Result<(std::fs::File, (u32, u32))> {
-    use std::os::unix::fs::MetadataExt;
-    let fd = crate::nofollow_dir::open_dir(path)?;
-    let meta = fd.metadata()?;
-    Ok((fd, (meta.uid(), meta.gid())))
-}
-
 #[derive(Default)]
 struct HomeWalkResult {
+    /// The home itself, for the amendment-115 reads. `None` if it was gone.
+    root: Option<std::fs::File>,
     entries: Vec<ManifestEntry>,
     seen_dirs: HashSet<PathBuf>,
     seen_inodes: HashSet<(u64, u64)>,
@@ -803,7 +800,7 @@ fn walk_home_until_with_hook(
             &mut walk.seen_appids,
             max_entries,
             max_manifest_bytes,
-            usize::MAX,
+            OnLongField::Cut,
             OnUnusable::Fail,
             deadline,
         )?;
@@ -849,6 +846,7 @@ fn walk_home_until_with_hook(
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
+    walk.root = Some(root);
     Ok(walk)
 }
 
@@ -1532,6 +1530,15 @@ enum OnUnusable {
     Count,
 }
 
+/// What to do with an entry whose `name` or `install_dir` is over [`MAX_FIELD_JSON_BYTES`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnLongField {
+    /// The home reads: a dropped entry would read as "uninstalled".
+    Cut,
+    /// The helper's reads: count it in [`ManifestSkips`].
+    Drop,
+}
+
 /// Collect `appmanifest_*.acf` entries directly from an open directory descriptor
 /// via `/proc/self/fd` + `openat(..., O_NOFOLLOW)`, never re-resolving path names.
 ///
@@ -1546,7 +1553,7 @@ fn collect_manifests_from_fd(
     seen_appids: &mut HashSet<String>,
     max_entries: usize,
     max_manifest_bytes: u64,
-    field_cap: usize,
+    on_long: OnLongField,
     on_unusable: OnUnusable,
     deadline: Instant,
 ) -> Result<ManifestSkips, ScanError> {
@@ -1619,8 +1626,12 @@ fn collect_manifests_from_fd(
             continue;
         };
         match parse_acf(text) {
-            Ok(parsed) if over_field_cap(&parsed, field_cap) => skips.too_long += 1,
-            Ok(parsed) => {
+            Ok(parsed) if on_long == OnLongField::Drop && has_long_field(&parsed) => {
+                skips.too_long += 1
+            }
+            Ok(mut parsed) => {
+                cut_long_field(&mut parsed.name);
+                cut_long_field(&mut parsed.install_dir);
                 if seen_appids.insert(parsed.external_id.clone()) {
                     out.push(parsed);
                 }
@@ -1639,11 +1650,25 @@ fn collect_manifests_from_fd(
     Ok(skips)
 }
 
-/// Whether `name` or `install_dir`, as the helper's JSON reply spells it (escapes
-/// included), is longer than `cap` bytes. `usize::MAX` is no cap.
-fn over_field_cap(entry: &ManifestEntry, cap: usize) -> bool {
-    let json_len = |s: &str| serde_json::to_string(s).map_or(usize::MAX, |j| j.len());
-    cap != usize::MAX && (json_len(&entry.name) > cap || json_len(&entry.install_dir) > cap)
+fn json_len(s: &str) -> usize {
+    serde_json::to_string(s).map_or(usize::MAX, |j| j.len())
+}
+
+fn has_long_field(entry: &ManifestEntry) -> bool {
+    json_len(&entry.name) > MAX_FIELD_JSON_BYTES
+        || json_len(&entry.install_dir) > MAX_FIELD_JSON_BYTES
+}
+
+fn cut_long_field(field: &mut String) {
+    let mut len = "\"\"".len();
+    let cut = field.char_indices().find_map(|(at, c)| {
+        len += json_len(c.encode_utf8(&mut [0; 4])) - "\"\"".len();
+        (len > MAX_FIELD_JSON_BYTES).then_some(at)
+    });
+    if let Some(at) = cut {
+        // A copy: `truncate` would keep the whole allocation.
+        *field = field[..at].to_owned();
+    }
 }
 
 /// Manifests a descriptor read skipped. `unusable` (over the size cap, not UTF-8,
@@ -2005,7 +2030,7 @@ fn extend_with_library_folders(
                     &mut home_walk.seen_appids,
                     scan.max_entries,
                     scan.max_manifest_bytes,
-                    usize::MAX,
+                    OnLongField::Cut,
                     OnUnusable::Count,
                     env.deadline,
                 ) {
@@ -2372,11 +2397,49 @@ pub(crate) mod tests {
             &mut HashSet::new(),
             max_entries,
             1_048_576,
-            usize::MAX,
+            OnLongField::Cut,
             OnUnusable::Fail,
             deadline,
         )?;
         Ok(out)
+    }
+
+    /// Both home reads: the walk, and a folder `libraryfolders.vdf` names.
+    #[test]
+    fn a_home_entry_with_an_over_long_name_is_cut_and_still_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = dir.path().join("homes");
+        let user_home = homes.join("u1");
+        let steamapps = user_home.join(".local/share/Steam/steamapps");
+        let long = "\u{1}é".repeat(100_000);
+        let manifest = |appid: &str| {
+            format!(r#""AppState" {{ "appid" "{appid}" "name" "{long}" "installdir" "{long}" }}"#)
+        };
+        write(&steamapps.join("appmanifest_1.acf"), &manifest("1"));
+        write(
+            &user_home.join("extra/steamapps/appmanifest_2.acf"),
+            &manifest("2"),
+        );
+        write(
+            &steamapps.join("libraryfolders.vdf"),
+            &vdf_with_paths(&["/home/quasar/extra"]),
+        );
+        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
+        let outcome = scan_root_path_with(&task, &make_env(&homes, ""), &NoopMountReader).unwrap();
+        assert!(!outcome.incomplete);
+        assert_eq!(outcome.counts.entry_too_long, 0);
+        let mut ids: Vec<_> = outcome.entries.iter().map(|e| &e.external_id).collect();
+        ids.sort();
+        assert_eq!(ids, ["1", "2"]);
+        for field in outcome
+            .entries
+            .iter()
+            .flat_map(|e| [&e.name, &e.install_dir])
+        {
+            // `\u0001` and `é` take 6 and 2 bytes: 63 pairs and one more `\u0001`.
+            assert_eq!(*field, format!("{}\u{1}", "\u{1}é".repeat(63)));
+            assert!(field.capacity() <= MAX_FIELD_JSON_BYTES);
+        }
     }
 
     #[test]
@@ -4659,38 +4722,6 @@ pub(crate) mod tests {
         assert_eq!(outcome.entries.len(), 1);
     }
 
-    #[test]
-    fn long_names_are_capped_only_through_the_helper() {
-        let dir = tempfile::tempdir().unwrap();
-        let homes = dir.path().join("homes");
-        let user_home = homes.join("u1");
-        let long = "n".repeat(600);
-        let acf = |appid: &str| {
-            format!(
-                r#""AppState" {{ "appid" "{appid}" "name" "{long}" "installdir" "{long}" "SizeOnDisk" "1" "StateFlags" "4" }}"#
-            )
-        };
-        let steamapps = user_home.join(".local/share/Steam/steamapps");
-        write(&steamapps.join("appmanifest_517710.acf"), &acf("517710"));
-        write(
-            &user_home.join("lib/steamapps/appmanifest_600001.acf"),
-            &acf("600001"),
-        );
-        write(
-            &steamapps.join("libraryfolders.vdf"),
-            &vdf_with_paths(&["/home/quasar/lib"]),
-        );
-        let env = make_env(&homes, "");
-        let task = make_task(&user_home, Some("/home/quasar"), vec![]);
-        let outcome = scan_root_path_with(&task, &env, &NoopMountReader).unwrap();
-        assert_eq!(outcome.entries.len(), 2);
-        assert!(outcome
-            .entries
-            .iter()
-            .all(|e| e.name == long && e.install_dir == long));
-        assert_eq!(outcome.counts.entry_too_long, 0);
-    }
-
     // ── Limits & read order ─────────────────────────────────────────────────
 
     #[test]
@@ -5162,7 +5193,7 @@ pub(crate) mod tests {
             &mut seen,
             512,
             1_048_576,
-            usize::MAX,
+            OnLongField::Cut,
             OnUnusable::Count,
             far_deadline(),
         )

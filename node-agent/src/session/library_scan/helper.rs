@@ -10,7 +10,7 @@
 
 use super::{
     collect_manifests_from_fd, open_rel_dir_nofollow, DirResolveFd, ManifestEntry, MountReadError,
-    MountReadOutcome, MountReadRequest, MountReader, OnUnusable,
+    MountReadOutcome, MountReadRequest, MountReader, OnLongField, OnUnusable, MAX_FIELD_JSON_BYTES,
 };
 use crate::runtime::{
     DiagnosticHelper, LibraryScanRun, LibraryScanStart, OwnedHelperId, ReadOnlyHostBind,
@@ -28,8 +28,6 @@ const AGENT_BINARY: &str = "/usr/local/bin/quasar-node-agent";
 const SCAN_ROOT: &str = "/scan";
 /// The most entries one helper reports, as `max_entries` is (control-api.md).
 const MAX_HELPER_ENTRIES: usize = 512;
-/// Cap on `name` and `install_dir` as the reply spells them, escapes included.
-const MAX_FIELD_JSON_BYTES: usize = 512;
 /// Worst-case JSON bytes of one entry besides its two capped fields.
 const ENTRY_OVERHEAD: usize = 160;
 /// Worst-case JSON bytes of one mount's reply besides its entries.
@@ -133,7 +131,7 @@ fn walk(base: &Path, req: &HelperRequest, deadline: Instant) -> HelperReply {
                         &mut seen_appids,
                         budget,
                         req.max_manifest_bytes,
-                        MAX_FIELD_JSON_BYTES,
+                        OnLongField::Drop,
                         OnUnusable::Count,
                         deadline,
                     ) {

@@ -2062,6 +2062,8 @@ pub(crate) fn scan_journals_with_hook(
                 fail(ErrorKind::Protocol);
                 continue;
             }
+            // Deleted since the listing: its operation is over.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 fail(ErrorKind::Unavailable);
                 continue;
@@ -2079,7 +2081,6 @@ pub(crate) fn scan_journals_with_hook(
                     .read_to_end(&mut bytes)
             }) {
             Ok(_) => {}
-            // Deleted since the listing: its operation is over.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 fail(ErrorKind::Unavailable);
@@ -2160,6 +2161,7 @@ pub(crate) async fn retire_gpu_probes(config: &RuntimeConfig) -> Result<(), Runt
             failure = Some(error.kind);
         }
     }
+    HelperJournal::delete_unused_locks(config);
     failure.map_or(Ok(()), |kind| Err(kind.into()))
 }
 
@@ -2294,12 +2296,12 @@ async fn recover_entry(
     entry: &std::fs::DirEntry,
 ) -> Result<(), RuntimeError> {
     let path = entry.path();
-    if !entry
-        .file_type()
-        .map_err(|_| ErrorKind::Unavailable)?
-        .is_file()
-    {
-        return Err(ErrorKind::Protocol.into());
+    match entry.file_type() {
+        Ok(file_type) if file_type.is_file() => {}
+        Ok(_) => return Err(ErrorKind::Protocol.into()),
+        // Its own operation finished and deleted it since the listing.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ErrorKind::Unavailable.into()),
     }
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
     let mut bytes = Vec::new();
@@ -2309,7 +2311,6 @@ async fn recover_entry(
         .open(&path)
     {
         Ok(file) => file,
-        // Its own operation finished and deleted it since the listing.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(ErrorKind::Unavailable.into()),
     };

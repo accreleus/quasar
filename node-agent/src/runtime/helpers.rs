@@ -281,7 +281,51 @@ pub(crate) struct HelperJournal {
     unwritten: AtomicBool,
     _lease: std::fs::File,
 }
+/// Whether the locked file is still the one at the path. A holder may have deleted it and
+/// another operation made and locked a new one: only a lock on the file at the path
+/// excludes that operation, and only its holder may delete it.
+fn is_at(lease: &std::fs::File, lock: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = lease.metadata()?;
+    match std::fs::symlink_metadata(lock) {
+        Ok(m) => Ok((m.dev(), m.ino()) == (held.dev(), held.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 impl HelperJournal {
+    /// Deletes the lock files a killed agent left: no live holder and no journal.
+    pub fn delete_unused_locks(config: &super::RuntimeConfig) {
+        let root = config.image_state_path.as_ref().map(|p| p.join("helpers"));
+        for entry in root
+            .and_then(|p| p.read_dir().ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let lock = entry.path();
+            if lock.extension().is_none_or(|e| e != "lock") {
+                continue;
+            }
+            use std::os::unix::fs::OpenOptionsExt;
+            let Ok(lease) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock)
+            else {
+                continue;
+            };
+            if lease.try_lock().is_ok() && is_at(&lease, &lock).unwrap_or(false) {
+                let _ = Self {
+                    path: lock.with_extension(""),
+                    unwritten: false.into(),
+                    _lease: lease,
+                }
+                .read_recorded();
+            }
+        }
+    }
     pub async fn acquire(
         config: &super::RuntimeConfig,
         operation: &str,
@@ -290,7 +334,7 @@ impl HelperJournal {
         use std::{
             os::{
                 fd::AsRawFd,
-                unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+                unix::fs::{DirBuilderExt, OpenOptionsExt},
             },
             time::Duration,
         };
@@ -329,17 +373,8 @@ impl HelperJournal {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            // The holder before us may have deleted the lock file, and another operation
-            // made and locked a new one. Only a lock on the file at the path excludes it,
-            // and only its holder may delete it.
-            let held = lease
-                .metadata()
-                .map_err(|_| super::ErrorKind::Unavailable)?;
-            match std::fs::symlink_metadata(&lock) {
-                Ok(m) if (m.dev(), m.ino()) == (held.dev(), held.ino()) => break lease,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(super::ErrorKind::Unavailable.into()),
+            if is_at(&lease, &lock).map_err(|_| super::ErrorKind::Unavailable)? {
+                break lease;
             }
         };
         Ok(Self {

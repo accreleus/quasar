@@ -440,28 +440,87 @@ fn two_overlapping_scans_leave_no_lock_file() {
     assert_eq!(helper_files(&engine), Vec::<String>::new());
 }
 
-/// Recovery listed a scan's journal and waits for its lock while that scan finishes and
-/// deletes both.
-#[test]
-fn recovery_skips_a_scan_that_finishes_while_it_waits_for_the_lock() {
-    let engine = Engine::new();
-    engine.state.lock().unwrap().keep_running = true;
-    let client = engine.client();
-    start_scan(&client);
-    let operation = only_intent(&engine).operation;
+/// Runs `sweep` over a running scan's journal. While it waits for that journal's lock, the
+/// scan finishes, deleting both, and the files in `deleted` go too.
+fn sweep_while_a_scan_finishes(
+    engine: &Engine,
+    sweep: fn(&RuntimeClient) -> Operation<()>,
+    deleted: &[std::path::PathBuf],
+) -> Result<(), RuntimeError> {
+    let operation = only_intent(engine).operation;
+    for path in deleted {
+        std::fs::copy(helper_intent_path(engine, &operation), path).unwrap();
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let finishing = rt
         .block_on(HelperJournal::acquire(&engine.config, &operation))
         .unwrap();
-    let recovery = {
+    let sweeping = {
         let client = engine.client();
-        std::thread::spawn(move || client.recover_library_scans().wait())
+        std::thread::spawn(move || sweep(&client).wait())
     };
-    wait_for_openers(&lock_file(&engine, &operation), 2);
+    wait_for_openers(&lock_file(engine, &operation), 2);
+    for path in deleted {
+        std::fs::remove_file(path).unwrap();
+    }
     finishing.delete_completed().unwrap();
     drop(finishing);
-    recovery.join().unwrap().unwrap();
-    assert_eq!(helper_files(&engine), Vec::<String>::new());
+    let result = sweeping.join().unwrap();
+    assert_eq!(helper_files(engine), Vec::<String>::new());
+    result
+}
+
+fn engine_with_a_running_scan() -> Engine {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    start_scan(&engine.client());
+    engine
+}
+
+#[test]
+fn recovery_skips_a_scan_that_finishes_while_it_waits_for_the_lock() {
+    let engine = engine_with_a_running_scan();
+    sweep_while_a_scan_finishes(&engine, RuntimeClient::recover_library_scans, &[]).unwrap();
+}
+
+#[test]
+fn boot_retirement_skips_a_scan_that_finishes_while_it_waits_for_the_lock() {
+    let engine = engine_with_a_running_scan();
+    sweep_while_a_scan_finishes(&engine, RuntimeClient::retire_gpu_probes, &[]).unwrap();
+}
+
+/// Recovery opens journals in name order, so the second is listed and not yet open.
+#[test]
+fn recovery_skips_a_journal_deleted_after_the_listing() {
+    let engine = engine_with_a_running_scan();
+    let second = engine.config.image_state_path.as_ref().unwrap();
+    let second = second.join("helpers/second");
+    sweep_while_a_scan_finishes(&engine, RuntimeClient::recover_library_scans, &[second]).unwrap();
+}
+
+#[test]
+fn boot_retirement_deletes_only_lock_files_with_no_journal_and_no_holder() {
+    let engine = engine_with_a_running_scan();
+    let mut completed = only_intent(&engine);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let acquire = |operation: &str| {
+        rt.block_on(HelperJournal::acquire(&engine.config, operation))
+            .unwrap()
+    };
+    completed.phase = HelperPhase::Completed;
+    acquire(&completed.operation).write(&completed).unwrap();
+    let held = acquire("held");
+    drop(acquire("left behind"));
+    let mut kept = helper_files(&engine);
+    let unused = lock_file(&engine, "left behind");
+    kept.retain(|name| !unused.ends_with(name));
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    engine.client().retire_gpu_probes().wait().unwrap();
+    let mut left = helper_files(&engine);
+    kept.sort();
+    left.sort();
+    assert_eq!(left, kept);
+    drop(held);
 }
 
 /// The lock file a waiter was queued on is deleted and a third operation locks a new one:
