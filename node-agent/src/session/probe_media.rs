@@ -555,7 +555,7 @@ pub fn run(request: &MediaProbeRequest) -> ProbeVerdict {
 
     // The compositor source, not `use_test_src`: the probe exists to prove the compositor
     // arm the session builds.
-    let mut cfg = SessionConfig::from_env(false, None);
+    let mut cfg = SessionConfig::from_env(false);
     cfg.stream.codec = codec;
     cfg.stream.width = request.width;
     cfg.stream.height = request.height;
@@ -1546,7 +1546,7 @@ mod tests {
 
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let request = MediaProbeRequest::default();
-        let mut cfg = SessionConfig::from_env(false, None);
+        let mut cfg = SessionConfig::from_env(false);
         cfg.encoder = crate::session::EncoderChoice::Openh264;
         cfg.configured_encoder = cfg.encoder;
         cfg.render_node = "software".into();

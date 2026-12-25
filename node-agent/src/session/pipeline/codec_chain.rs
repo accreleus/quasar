@@ -1,8 +1,7 @@
 //! Codec-dispatched bitstream chain: the encoder-output capsfilter → parser pair, which
 //! ends the encode chain at the encoded-frame boundary, plus the WebRTC transport's RTP
-//! payloader for the same codec. The RTP caps stay in the builders (they differ between
-//! the demo and encode paths), taking their encoding-name from
-//! [`Codec::rtp_encoding_name`].
+//! payloader for the same codec. The RTP caps stay in `webrtc_transport`, taking
+//! their encoding-name from [`Codec::rtp_encoding_name`].
 //!
 //! Per spec §4.3:
 //! |         | h264                                               | h265                                                | av1                              |

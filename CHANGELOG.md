@@ -90,6 +90,7 @@ own; the two do not move together, and that is deliberate.
 - **Dev tooling:** CI has a `dependency audit` job: `cargo audit` on every `Cargo.lock`, `govulncheck` on the control plane's source and binary with the Go toolchain that ships, and `npm audit` on `web/` and `site/`. It runs on every push to `develop` and `integration/**`, on pull requests that touch a lock file, and in `make ci`. A new vulnerability advisory fails it, and so does an advisory database it cannot reach; `scripts/verify/accepted-advisories.txt` lists the accepted ones, each for one package tree, with a reason and an expiry date. The node-agent image now builds with `--locked` (#1842).
 
 ### Removed
+- **Dev tooling:** the node agent's old standalone `session` and `session-answerer` subcommands are gone, with the direct signaling listener they used and its `QUASAR_APP_IMAGE`, `QUASAR_APP_ARGS`, `QUASAR_APP_GPU` and `QUASAR_APP_EXIT_POLICY` launch settings. They dated from before the control plane; a deployed agent never started them, and sessions launched by the control plane are unchanged. `QUASAR_WIDTH`, `QUASAR_HEIGHT` and `QUASAR_FPS`, which set the default stream size and rate for those subcommands, are gone too.
 - **Classic layout is gone (#857).** It was deprecated in 0.5.1. If you still had it on, you now get the current library, game page, search and single account page, with nothing to do; the Account ▸ Appearance section, which held only its switch, went with it, and a bookmark to it opens the account page. The stored choice is ignored.
 
 ### Fixed

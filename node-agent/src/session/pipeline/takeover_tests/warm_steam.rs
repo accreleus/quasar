@@ -1364,11 +1364,9 @@ fn a_relaunch_after_set_app_spec_launches_the_app_the_container_now_runs() {
     assert!(bare.launch_spec().is_none());
 }
 
-/// Both launch paths, the runner's source and the standalone host, ask the engine for every
-/// virtual input node of a session with two pads (#1466).
+/// A launch asks the engine for every virtual input node of a session with two pads (#1466).
 #[test]
 fn a_launch_asks_for_every_pad_of_the_session() {
-    use crate::session::host::SessionHost;
     use crate::session::source::{AppSource, SessionResources};
     if !live_webrtc_available() {
         return;
@@ -1381,18 +1379,11 @@ fn a_launch_asks_for_every_pad_of_the_session() {
             .field("WAYLAND_DISPLAY", "wayland-9")
             .build(),
     );
-    let input_nodes = |launch: &mut dyn FnMut()| -> Vec<_> {
-        launched_devices(launch)
-            .iter()
-            .filter_map(|node| node.strip_prefix(dir.path()).ok())
-            .map(|name| name.display().to_string())
-            .collect()
-    };
 
     let mut cfg = super::host_cfg(false);
     cfg.container = Some(app("-silent"));
     let mut res = SessionResources::with_sidecar("launch-pads", Box::new(NoSound));
-    res.devices = Some(devices.clone());
+    res.devices = Some(devices);
     let sink = format!("launch-pads-{}", std::process::id());
     let name = "quasar-sess-launch-pads";
     let mut source = AppSource::new(
@@ -1404,12 +1395,12 @@ fn a_launch_asks_for_every_pad_of_the_session() {
         cfg.container.clone(),
     )
     .expect("app source");
-    let want = ["keyboard", "mouse", "pad0", "pad1"];
-    assert_eq!(input_nodes(&mut || source.on_bus_message(&announced)), want);
-
-    let (mut host, _) = SessionHost::prepare("launch-pads", &cfg).expect("session host");
-    host.devices = Some(devices);
-    assert_eq!(input_nodes(&mut || host.on_bus_message(&announced)), want);
+    let input_nodes: Vec<_> = launched_devices(|| source.on_bus_message(&announced))
+        .iter()
+        .filter_map(|node| node.strip_prefix(dir.path()).ok())
+        .map(|name| name.display().to_string())
+        .collect();
+    assert_eq!(input_nodes, ["keyboard", "mouse", "pad0", "pad1"]);
 }
 
 // Amendment 59: a restream whose session the agent gave up on while it ran (its deadline,

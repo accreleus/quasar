@@ -492,8 +492,8 @@ pub fn discover_install(facts: &dyn ContainerFacts) -> InstallFacts {
 /// Re-discovered before every `register`, not once at boot: a boot-time
 /// snapshot would pin an owned host's `updater_present=false` when its recovery
 /// actor answered after the agent started. Unset reads
-/// as "nothing discovered", the correct answer for the standalone session
-/// subcommands that never register.
+/// as "nothing discovered", the correct answer for the subcommands
+/// that never register.
 static INSTALL_FACTS: std::sync::RwLock<Option<InstallFacts>> = std::sync::RwLock::new(None);
 
 /// Held by every test that writes [`INSTALL_FACTS`] and then reads it back, so two
