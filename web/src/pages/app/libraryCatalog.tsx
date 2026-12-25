@@ -39,6 +39,8 @@ export interface LibraryCatalogValue {
   homeLayout: HomeLayout | null;
   /** Empty while they load and after a failed first read; a failed refresh keeps the last ones. */
   highlights: Highlight[];
+  /** The highlights and the play history have each answered or failed. */
+  optionalSettled: boolean;
   /** Stable, so an effect may depend on it. */
   refreshHighlights: () => Promise<void>;
 }
@@ -70,6 +72,8 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     fetch: async (ctx) => (await libraryApi.getHighlights(ctx.token)).items ?? [],
   });
 
+  const optionalSettled = [history, rail].every((r) => r.status !== "idle" && r.status !== "loading");
+
   const layout = useResource<HomeLayout>({
     label: "home layout",
     fetch: ({ token, signal, current }) => fetchHomeLayout(token, signal, current),
@@ -92,9 +96,10 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       playHistory,
       homeLayout,
       highlights: rail.data ?? [],
+      optionalSettled,
       refreshHighlights: rail.refresh,
     }),
-    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, rail.refresh, rail.data, playHistory, homeLayout],
+    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, rail.refresh, rail.data, optionalSettled, playHistory, homeLayout],
   );
 
   return <LibraryCatalogCtx.Provider value={value}>{children}</LibraryCatalogCtx.Provider>;

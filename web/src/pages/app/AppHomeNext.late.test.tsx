@@ -1,4 +1,4 @@
-// Home when an optional read is late: nothing already on screen moves, and Home does not wait.
+// Home when an optional read is late: it waits 300 ms at most, then nothing already on screen moves.
 
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -152,6 +152,79 @@ describe("Home with late optional reads (#1860)", () => {
     mocked.getHighlights.mockReturnValue(deferred().promise);
     rerender(home());
     expect(rail()).not.toBeNull();
+  });
+
+  describe("the wait, once the library and the layout are in", () => {
+    const tick = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    const after = (ms: number, v: unknown) => () => new Promise<never>((r) => setTimeout(() => r(v as never), ms));
+    const never = () => new Promise<never>(() => {});
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      mocked.listApps.mockResolvedValue(APPS as never);
+    });
+
+    /** Still on "Loading…", with nothing drawn that a rail or a shelf could move. */
+    const expectLoading = () => {
+      expect(screen.getByText("Loading…")).toBeInTheDocument();
+      expect(gridTiles()).toEqual([]);
+      expect(rail()).toBeNull();
+      expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
+    };
+
+    it("draws once, with the rail and the shelf, when both land at 200 ms", async () => {
+      mocked.getHighlights.mockImplementation(after(200, HIGHLIGHTS));
+      mocked.getPlayHistory.mockImplementation(after(200, HISTORY));
+      render(home());
+      await tick(0);
+      expectLoading();
+      await tick(199);
+      expectLoading();
+      await tick(1);
+      expect(gridTiles()).toHaveLength(3);
+      expect(rail()).not.toBeNull();
+      expect(jumpBack()).not.toBeNull();
+      const drawn = page();
+      await tick(1000);
+      expect(page()).toBe(drawn);
+    });
+
+    it.each(["highlights", "history"])("draws at 300 ms with only the %s when they land at 299 ms and the other never does", async (lands) => {
+      const highlightsLand = lands === "highlights";
+      mocked.getHighlights.mockImplementation(highlightsLand ? after(299, HIGHLIGHTS) : never);
+      mocked.getPlayHistory.mockImplementation(highlightsLand ? never : after(299, HISTORY));
+      render(home());
+      await tick(0);
+      await tick(299);
+      expectLoading();
+      await tick(1);
+      expect(gridTiles()).toHaveLength(3);
+      expect(rail() !== null).toBe(highlightsLand);
+      expect(jumpBack() !== null).toBe(!highlightsLand);
+    });
+
+    it("does not wait when both are already in", async () => {
+      mocked.getHighlights.mockResolvedValue(HIGHLIGHTS as never);
+      mocked.getPlayHistory.mockResolvedValue(HISTORY as never);
+      render(home());
+      await tick(0);
+      expect(gridTiles()).toHaveLength(3);
+      expect(rail()).not.toBeNull();
+      expect(jumpBack()).not.toBeNull();
+    });
+
+    it.each(["highlights", "history"])("does not wait for %s that failed", async (fails) => {
+      const highlightsFail = fails === "highlights";
+      if (highlightsFail) mocked.getHighlights.mockRejectedValue(new Error("boom"));
+      else mocked.getHighlights.mockResolvedValue(HIGHLIGHTS as never);
+      if (highlightsFail) mocked.getPlayHistory.mockResolvedValue(HISTORY as never);
+      else mocked.getPlayHistory.mockRejectedValue(new Error("boom"));
+      render(home());
+      await tick(0);
+      expect(gridTiles()).toHaveLength(3);
+      expect(rail() !== null).toBe(!highlightsFail);
+      expect(jumpBack() !== null).toBe(highlightsFail);
+    });
   });
 
   it("draws the built-in layout when the layout read never answers", async () => {

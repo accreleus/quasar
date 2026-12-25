@@ -65,6 +65,9 @@ import { gamePage, sessionPage } from "../lazyPages";
 
 type HomeView = "home" | "library";
 
+/** How long Home, with the library and layout in hand, stays on "Loading…" for the highlights and play history. */
+const OPTIONAL_READS_WAIT_MS = 300;
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -91,11 +94,23 @@ export function AppHomeNext() {
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout, highlights, refreshHighlights } =
+  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout, highlights, refreshHighlights, optionalSettled } =
     useLibraryCatalog();
   // Home also waits for the layout: drawn before it, the library is pushed down by the hero
   // and shelves. Library has neither, and a failed catalogue renders neither.
-  const loading = !settled || (view === "home" && !homeLayout && !error);
+  const unready = !settled || (view === "home" && !homeLayout && !error);
+  // What was missing when this visit to Home first drew the library (null until then). It stays
+  // out until the next visit: arriving late, it would push down what is already on screen.
+  const [late, setLate] = useState<{ rail: boolean; history: boolean } | null>(null);
+  const [waited, setWaited] = useState(false);
+  // `!late`: a library already drawn never goes back to "Loading…".
+  const holding = !unready && view === "home" && !error && apps.length > 0 && !optionalSettled && !waited && !late;
+  useEffect(() => {
+    if (!holding) return;
+    const timer = setTimeout(() => setWaited(true), OPTIONAL_READS_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [holding]);
+  const loading = unready || holding;
   // Once the library is up, fetch the pages a tile opens while the browser is idle,
   // so the first open renders at once (lazyPages.ts). No idle callback (Safari):
   // hover and focus on a tile still preload.
@@ -124,9 +139,6 @@ export function AppHomeNext() {
   // carrying its direction. "none" on first load.
   const [prevView, setPrevView] = useState<HomeView>(view);
   const [enterDir, setEnterDir] = useState<"none" | "right" | "left">("none");
-  // What was missing when this visit to Home first drew the library (null until then). It stays
-  // out until the next visit: arriving late, it would push down what is already on screen.
-  const [late, setLate] = useState<{ rail: boolean; history: boolean } | null>(null);
   if (prevView !== view) {
     setPrevView(view);
     setEnterDir(view === "library" ? "right" : "left");
@@ -256,6 +268,7 @@ export function AppHomeNext() {
    * session's card is the one-press resume control, so it stays even then.
    */
   const showRail =
+    !loading &&
     featured.length > 0 &&
     (apps.length > featured.length || featured.some((c) => Boolean(c.sessionId))) &&
     !late?.rail;
@@ -456,7 +469,7 @@ export function AppHomeNext() {
           // The hero is page chrome: it renders once, at the first highlights
           // section (or first of all, rail-less, when there is none).
           if (section.kind === "highlights") return section === firstHighlights && hero;
-          if (view !== "home" || error) return null;
+          if (view !== "home" || error || loading) return null;
           return section.kind === "favourites" ? (
             <FavouritesShelf key={section.id} id={section.id} title={section.title} apps={filterLibraryApps(sortedApps, "favourite")} tile={shelfTile} />
           ) : (
