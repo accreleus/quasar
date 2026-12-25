@@ -1,0 +1,52 @@
+# Proves the sign-out unit in a normal Google Chrome. This branch only; never merged.
+name: Sign-out proof
+on:
+  push:
+    branches: [proof/0.6.9-signed-out]
+permissions:
+  contents: read
+concurrency:
+  group: signout-proof
+  cancel-in-progress: true
+jobs:
+  proof:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build web/ without and with the change
+        run: |
+          (cd web && npm ci && npm run build && cp -r dist /tmp/with)
+          mkdir /tmp/old && git archive 5a016d0da | tar -x -C /tmp/old && cp -r web/node_modules /tmp/old/web/
+          (cd /tmp/old/web && npm run build && cp -r dist /tmp/without)
+          mkdir /tmp/v068 && git archive dcb15247d | tar -x -C /tmp/v068 && (cd /tmp/v068/web && npm ci && npm run build)
+      - name: ffmpeg
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg xvfb fonts-dejavu-core
+      - name: Chrome, back/forward cache on
+        timeout-minutes: 8
+        run: |
+          xvfb-run -a -s "-screen 0 1600x1000x24" node proof-clips/signout.ts /tmp/without without > without.log 2>&1 & one=$!
+          sleep 1; r=0; xvfb-run -a -s "-screen 0 1600x1000x24" node proof-clips/signout.ts /tmp/with with > with.log 2>&1 || r=1
+          wait $one || r=1
+          xvfb-run -a -s "-screen 0 1600x1000x24" node proof-clips/signout.ts /tmp/v068/web/dist upgrade /tmp/with > upgrade.log 2>&1 || r=1
+          cat without.log with.log upgrade.log; exit $r
+      - name: Join each step's two films
+        if: always()
+        working-directory: proof-clips/out/raw
+        run: |
+          for a in *-1-without.mp4; do
+            n=${a%-1-without.mp4}; [ -f "$n-2-with.mp4" ] || { cp "$a" "../$n.mp4"; continue; }
+            printf "file '%s'\nfile '%s'\n" "$a" "$n-2-with.mp4" > "$n.txt"
+            ffmpeg -v error -y -f concat -i "$n.txt" -c copy "../$n.mp4"
+          done
+          for b in *-2-with.mp4; do n=${b%-2-with.mp4}; [ -f "../$n.mp4" ] || cp "$b" "../$n.mp4"; done
+          cd ..; for v in *.mp4; do ffmpeg -v error -y -i "$v" -vf "fps=1/2,scale=960:-1,tile=2x8" -frames:v 1 "${v%.mp4}-sheet.png"; done; ls -la
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: signout-proof
+          path: proof-clips/out/*.*
+          retention-days: 14
