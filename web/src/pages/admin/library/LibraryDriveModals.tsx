@@ -1,6 +1,6 @@
 // The Library drives section's dialogs.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as adminApi from "../../../api/admin";
 import { ApiError } from "../../../api/client";
 import type {
@@ -94,7 +94,7 @@ export function HostSetupModal({ drive, issue, onAssign, onClose }: HostSetupMod
       <div className="note warn mt4">
         <div>
           <b>
-            Step 5 replaces the host&rsquo;s whole list and restarts its agent. Entries you leave out are lost,
+            Step 6 replaces the host&rsquo;s whole list and restarts its agent. Entries you leave out are lost,
             and the sessions on that host end.
           </b>
         </div>
@@ -106,7 +106,7 @@ export function HostSetupModal({ drive, issue, onAssign, onClose }: HostSetupMod
         />
       </div>
       <div className="mt4">
-        <CopyableCommand label="Put the whole list in this command. It only shows what would change." text={commands.allow} />
+        <CopyableCommand label="6. Put the whole list in this command. As written it only shows what would change." text={commands.allow} />
       </div>
       <p className="hint mt3">
         To apply it, run it again with <code className="mono">--yes</code> in place of{" "}
@@ -116,7 +116,7 @@ export function HostSetupModal({ drive, issue, onAssign, onClose }: HostSetupMod
       {drive.aliases.length > 0 && (
         <div className="mt4">
           <CopyableCommand
-            label="6. Check the aliases. Each must show what is in the drive's directory, or a part of it. If one does not, remove it with Edit: a wrong alias protects nothing."
+            label="7. Check the aliases. Each must show what is in the drive's directory, or a part of it. If one does not, remove it with Edit: a wrong alias protects nothing."
             text={aliasCommand(drive.host_path, drive.aliases)}
           />
         </div>
@@ -279,6 +279,14 @@ export function EditDriveModal({ drive, onSaved, onGone, onClose }: EditDriveMod
   const [confirmed, setConfirmed] = useState(false);
   const [errors, setErrors] = useState<{ name?: string; aliases?: string; other?: string }>({});
   const [saving, setSaving] = useState(false);
+  // Closed before the answer came: the refusal has no field left to show it.
+  const openRef = useRef(true);
+  useEffect(() => {
+    openRef.current = true;
+    return () => {
+      openRef.current = false;
+    };
+  }, []);
 
   const trimmed = name.trim();
   const aliases = parseAliases(aliasText);
@@ -302,6 +310,7 @@ export function EditDriveModal({ drive, onSaved, onGone, onClose }: EditDriveMod
       addToast({ variant: "success", title: `"${saved.name}" saved` });
     } catch (e: unknown) {
       const { field, text } = refusalOf(e, "change", added);
+      if (!openRef.current) addToast({ variant: "danger", title: text });
       setErrors({ [field === "name" || field === "aliases" ? field : "other"]: text });
       if (e instanceof ApiError && e.status === 404) onGone();
     } finally {

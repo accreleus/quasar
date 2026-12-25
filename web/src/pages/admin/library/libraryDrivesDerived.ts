@@ -169,7 +169,7 @@ export function refusalOf(e: unknown, write: DriveWrite, aliases: string[] = [])
   }
   const known = e.reason ? (write === "release" ? RELEASE_REFUSALS : WRITE_REFUSALS).get(e.reason) : undefined;
   if (known) {
-    const aboutAlias = known.field === "hostPath" && (write === "change" || aliases.some((a) => e.message.includes(a)));
+    const aboutAlias = known.field === "hostPath" && (write === "change" || aliases.some((a) => e.message.includes(`alias ${JSON.stringify(a)}`)));
     return {
       text: known.withMessage ? `${known.text} ${sentence(e.message)}` : known.text,
       ...(known.field && { field: aboutAlias ? "aliases" : known.field }),

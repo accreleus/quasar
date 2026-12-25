@@ -1,12 +1,13 @@
 // Add drawer for a library drive. The app, the host and both paths are final once the drive exists.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createLibraryDrive } from "../../../api/admin";
 import type { AdminApp, Host, LibraryDrive } from "../../../api/types";
 import { useAuth } from "../../../auth/context";
 import { Button } from "../../../components/Button";
 import { Drawer } from "../../../components/Drawer";
 import { SelectField, TextField } from "../../../components/TextField";
+import { useToast } from "../../../components/Toast";
 import { LibraryDriveAliases } from "./LibraryDriveAliases";
 import {
   driveFormErrors,
@@ -28,6 +29,7 @@ interface LibraryDriveDrawerProps {
 
 export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }: LibraryDriveDrawerProps) {
   const { token } = useAuth();
+  const { addToast } = useToast();
   const [form, setForm] = useState<DriveForm>({
     name: "",
     appId: apps[0]?.id ?? "",
@@ -40,6 +42,14 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
   const [fieldErrors, setFieldErrors] = useState<DriveFieldErrors>({});
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Closed before the answer came: the refusal has no field left to show it.
+  const openRef = useRef(true);
+  useEffect(() => {
+    openRef.current = true;
+    return () => {
+      openRef.current = false;
+    };
+  }, []);
 
   const set = (key: DriveField, value: string) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -70,7 +80,8 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
       );
     } catch (e: unknown) {
       const refusal = refusalOf(e, "add", aliases);
-      if (refusal.field) setFieldErrors({ [refusal.field]: refusal.text });
+      if (!openRef.current) addToast({ variant: "danger", title: refusal.text });
+      else if (refusal.field) setFieldErrors({ [refusal.field]: refusal.text });
       else setError(refusal.text);
     } finally {
       setSaving(false);
@@ -113,8 +124,8 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
           <ul className="sec t-sm m0">
             <li>The disk is mounted and the directory exists on it.</li>
             <li>
-              For the host&rsquo;s first drive: no session runs there, a parked one included. Quasar cannot
-              check every mount of a session that is already running.
+              For the host&rsquo;s first drive: no session runs there or is still shutting down, a
+              parked one included. Quasar cannot check every mount of a session that is already running.
             </li>
             <li>The directory belongs to the user Steam runs as, and nobody else can write to it.</li>
             <li>

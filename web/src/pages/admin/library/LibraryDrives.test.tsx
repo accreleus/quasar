@@ -73,8 +73,12 @@ function renderSection(steamApps: AdminApp[] = [STEAM]) {
 /** A promise the test settles itself, for an answer that comes late. */
 function later<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => (resolve = r));
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 const enter = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
@@ -295,6 +299,17 @@ describe("add", () => {
     expect(screen.getByLabelText("Directory on the host")).toHaveAttribute("aria-invalid", "false");
   });
 
+  it("still says a refusal that comes after the form was closed", async () => {
+    const answer = later<LibraryDrive>();
+    api.createLibraryDrive.mockReturnValue(answer.promise);
+    renderSection();
+    await fillForm();
+    press("Add drive");
+    press("Cancel");
+    answer.reject(conflict("name_taken"));
+    expect(await screen.findByText(/Choose another name/)).toBeInTheDocument();
+  });
+
   it("asks which Steam app only when there are several", async () => {
     api.createLibraryDrive.mockResolvedValue(drive());
     renderSection([STEAM, steam("steam-2", "Steam (kids)")]);
@@ -370,6 +385,11 @@ describe("refusals", () => {
     const refusal = refusalOf(conflict(reason, message), write);
     expect(refusal.text).toMatch(text);
     expect(refusal.field).toBe(field);
+  });
+
+  it("marks the directory when an alias's text is only part of another path", () => {
+    const refusal = refusalOf(conflict("overlaps_mount", "host_path overlaps /mnt/a, the source of a mount"), "add", ["/m"]);
+    expect(refusal.field).toBe("hostPath");
   });
 
   it("shows the server's message for a reason it does not know", () => {
@@ -540,6 +560,19 @@ describe("edit, on and off", () => {
     expect(await screen.findByText(/already reserves/)).toBeInTheDocument();
     expect(screen.getByLabelText("Aliases")).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByLabelText("Name")).toHaveAttribute("aria-invalid", "false");
+  });
+
+  it("still says a refusal that comes after the dialog was closed", async () => {
+    list([drive()]);
+    const answer = later<LibraryDrive>();
+    api.updateLibraryDrive.mockReturnValue(answer.promise);
+    renderSection();
+    await openMenuItem("Games HDD", "Edit");
+    enter("Name", "Shared SSD");
+    press("Save");
+    press("Cancel");
+    answer.reject(conflict("name_taken"));
+    expect(await screen.findByText(/Choose another name/)).toBeInTheDocument();
   });
 
   it("says so and reloads the list when another admin already retired it", async () => {
