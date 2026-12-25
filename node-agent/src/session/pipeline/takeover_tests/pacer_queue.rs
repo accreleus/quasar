@@ -23,6 +23,8 @@
 //!    a burst under the 30 ms leak leaves packets queued across multiple ticks, and every tick
 //!    that exhausts its budget with packets still queued carries `<= 0` stored allowance
 //!    (preserving whole-packet debt, never positive credit).
+//! 8. With FEC on (#1756) the pacing rate grows by the FEC share, so media plus FEC meets the
+//!    same bound (2), and only for a peer that took ULPFEC.
 //!
 //! All but (1) require `deploy/patches/rtp/rtpgccbwe-pacer-headroom.patch`.
 
@@ -31,7 +33,9 @@ use std::ops::Range;
 use glib::translate::UnsafeFrom;
 use gstreamer_rtp::rtp_buffer::RTPBufferExt;
 
+use super::rtp_mtu::accept_red_ulpfec_rtx;
 use super::*;
+use crate::session::fec::FecMode;
 use crate::session::pipeline::{abr_glue, codec_chain::payloader_mtu};
 
 const KBPS: u32 = 8000;
@@ -75,6 +79,9 @@ struct Arm {
     burst: Option<Burst>,
     /// Optional `QUASAR_WEBRTC_PACER` override applied to `rtpgccbwe` before playing.
     pacer: Option<&'static str>,
+    /// ULPFEC share: the pacer is told of it as in a session, and each frame is followed by
+    /// its FEC packets.
+    fec_pct: u32,
     /// Idle gap before frames start (tests carry-over credit hoarding).
     idle_ms: u64,
     /// Optional mid-run estimate cut: `(frame_index, new_estimated_kbps)`.
@@ -103,6 +110,7 @@ impl Arm {
             rtx_after: Vec::new(),
             burst: None,
             pacer: None,
+            fec_pct: 0,
             idle_ms: 500,
             cut_estimate_at: None,
         }
@@ -455,11 +463,19 @@ fn run(arm: &Arm) -> Run<'_> {
     cfg.stream.fps = arm.fps as i32;
     let payload = payloader_mtu(crate::session::DEFAULT_RTP_MTU) as usize - 12;
     let frames = &arm.frames;
+    // rtpulpfecenc sends a share of the packet count, and each is as long as the longest it
+    // protects.
+    let mut fec_due = 0;
     let mut sizes: Vec<Vec<usize>> = frames
         .iter()
         .map(|(_, bytes)| {
-            (0..bytes.div_ceil(payload))
+            let media = bytes.div_ceil(payload);
+            fec_due += media * arm.fec_pct as usize;
+            let fec = fec_due / 100;
+            fec_due %= 100;
+            (0..media)
                 .map(|p| 12 + payload.min(bytes - p * payload))
+                .chain(std::iter::repeat_n(12 + payload, fec))
                 .collect()
         })
         .collect();
@@ -516,6 +532,19 @@ fn run(arm: &Arm) -> Run<'_> {
     );
     if arm.est_kbps != KBPS {
         bwe.set_property("estimated-bitrate", arm.est_kbps * 1000);
+    }
+    if arm.fec_pct > 0 {
+        // What webrtcbin adds for a peer that took ULPFEC, after the pacer when it bundles.
+        let fec = gst::ElementFactory::make("rtpulpfecenc")
+            .property("pt", 98u32)
+            .property("percentage", arm.fec_pct)
+            .build()
+            .unwrap();
+        webrtc
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .add(&fec)
+            .unwrap();
     }
 
     let out = Arc::new(Mutex::new((vec![Vec::new(); packets_in.len()], 0usize)));
@@ -686,6 +715,20 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
             KBPS,
             true,
             steady(KBPS * 110 / 100, 120, 600),
+        )
+    });
+    // #1756: the overshoot-10 stream with 20 % FEC, about 1.32x the setpoint. Under
+    // `max-queue-ms=30`: the default's 10 ms leak would empty a standing queue, by bursts.
+    arms.push(Arm {
+        fec_pct: 20,
+        pacer: Some("max-queue-ms=30"),
+        // 20 packets on a 1.5x tick, as overshoot-15's 17 on a 1.25x one: two or three ticks.
+        span_ms: PACED.start..2.5 * TICK_MS,
+        ..Arm::paced(
+            "fec-20-overshoot-10".into(),
+            KBPS,
+            true,
+            steady(KBPS * 110 / 100, 60, 300),
         )
     });
     // #1755, under 2% loss: a retransmission for about one packet in fifty. Behind a 6x
@@ -1536,6 +1579,71 @@ fn request_aux_sender_applies_all_four_pacer_properties() {
     assert_eq!(bwe.property::<u32>("max-queue-ms"), 10);
     assert!(!bwe.property::<bool>("rtx-lead"));
     metrics.clear_hooks();
+}
+
+/// #1756 through a real offer and answer, where `webrtcbin` adds the FEC encoder: the pacing
+/// rate follows the FEC share live, and FEC off, or a peer that takes no ULPFEC (it is sent
+/// none), leaves the rate alone.
+#[test]
+fn the_pacing_rate_covers_fec_only_for_a_peer_that_takes_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let element = |host: &Host, factory: &str| {
+        let webrtc = host.transports.video.webrtc.clone();
+        let webrtc = webrtc.downcast::<gst::Bin>().expect("webrtcbin is a bin");
+        webrtc
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == factory))
+    };
+    for (what, mode, takes_fec) in [
+        ("taken", FecMode::Fixed, true),
+        ("refused", FecMode::Fixed, false),
+        ("off", FecMode::Off, false),
+    ] {
+        let mut cfg = host_cfg(false);
+        cfg.fec_mode = mode;
+        cfg.fec_percentage = 20;
+        let media_factor = cfg.webrtc_pacer.pacing_factor;
+        let mut host = Host::start_cfg(&format!("pacer-fec-{what}"), cfg);
+        if takes_fec {
+            host.munge_answer = Some(accept_red_ulpfec_rtx);
+        }
+        let mut peer = Peer::new();
+        assert!(
+            pump(&mut host, &mut peer, Duration::from_secs(20), |h, p| {
+                p.video.dtls_state() == "connected" && element(h, "rtpulpfecenc").is_some()
+            }),
+            "FEC {what}: the peer never connected: {}",
+            describe(&peer)
+        );
+        let bwe = element(&host, "rtpgccbwe").expect("rtpgccbwe in the video transport");
+        let video = host
+            .transports
+            .video
+            .webrtc
+            .emit_by_name::<Option<gstreamer_webrtc::WebRTCRTPTransceiver>>(
+                "get-transceiver",
+                &[&0i32],
+            )
+            .expect("video transceiver");
+        // The launch share, then what the auto controller writes on disarm and arm.
+        for (percentage, write) in [(20u32, false), (0, true), (40, true)] {
+            if write {
+                video.set_property("fec-percentage", percentage);
+            }
+            let share = if takes_fec { percentage } else { 0 };
+            let want = media_factor * f64::from(100 + share) / 100.0;
+            let got = bwe.property::<f64>("pacing-factor");
+            assert!(
+                (got - want).abs() < 1e-9,
+                "FEC {what}, {percentage}%: pacing-factor {got}, want {want}"
+            );
+        }
+    }
 }
 
 /// `pacing_factor * estimated_bitrate` must truncate (not round to nearest) so the default 1.25x
