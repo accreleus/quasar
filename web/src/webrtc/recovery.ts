@@ -36,8 +36,6 @@ export interface RecoveryState {
   message: string;
   /** Set on `phase: "failed"` when no rebuild may follow. */
   failureKind?: RecoveryFailureKind;
-  /** There is no attempt a user could stop: the notice offers no Cancel. */
-  noCancel?: true;
 }
 
 export interface RecoveryControllerOptions {
@@ -223,8 +221,14 @@ export class RecoveryController {
     this.emit("superseded", message);
   }
 
+  /** Delivered even after `failed`: a lost path has stopped this controller, and the rebuild
+   *  that follows it is what the user cancels (#1853). */
   cancel(): void {
-    this.terminal("Recovery cancelled", "cancelled");
+    if (this.takenOver || this.closed) return;
+    this.stopped = true;
+    this.clearPending();
+    this.mediaRetryDeferred = false;
+    this.emit("failed", "Recovery cancelled", "cancelled");
   }
 
   close(): void {

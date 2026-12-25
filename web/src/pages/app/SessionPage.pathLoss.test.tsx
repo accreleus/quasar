@@ -145,6 +145,11 @@ describe("SessionPage — a session that ended after the reveal without a reason
 });
 
 describe("SessionPage — while a rebuild fails to attach", () => {
+  const cancelled = () => {
+    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Recovery cancelled");
+    expect(screen.getByRole("button", { name: "Back to library" })).not.toBeNull();
+  };
+
   it("does not say that the stream is running", async () => {
     const { ws } = await streaming();
     ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
@@ -156,7 +161,14 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     const banner = screen.getByText("Recovering connection").closest(".banner");
     expect(banner?.textContent).toContain("Connection lost. Reconnecting…");
     expect(screen.queryByText(/Your stream is still running/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+
+    // Re-seated, no media yet (#1853).
+    const [mints, sockets] = [mintSignalingToken.mock.calls.length, Ws.all.length];
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+    expect(Ws.all).toHaveLength(sockets);
+    cancelled();
   });
 
   it("still offers Cancel on the recovery's own attempts", async () => {
@@ -174,8 +186,21 @@ describe("SessionPage — while a rebuild fails to attach", () => {
     await advance(60_000);
     expect(mintSignalingToken).not.toHaveBeenCalled();
     expect(Ws.all).toHaveLength(1);
-    expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Recovery cancelled");
-    expect(screen.getByRole("button", { name: "Back to library" })).not.toBeNull();
+    cancelled();
+  });
+
+  it("Cancel is offered while a rebuild's mints fail, and stops them (#1853)", async () => {
+    const { ws } = await streaming();
+    mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
+    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await advance(5_000);
+    expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
+    const mints = mintSignalingToken.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await advance(60_000);
+    expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+    expect(Ws.all).toHaveLength(1);
+    cancelled();
   });
 
   it("says stopped only once it has stopped (#1853)", async () => {

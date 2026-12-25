@@ -664,6 +664,53 @@ describe("the user cancels the recovery (#1853)", () => {
     expect(recovery(page)).toMatchObject(CANCELLED);
   });
 
+  it("during a rebuild whose mints fail: no further mint, and leaving still says bye", async () => {
+    const { page, ws, video } = await live();
+    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    ws.get(failed());
+    await tick(5_000);
+    expect(recovery(page)?.phase).toBe("reconnecting");
+    const mints = page.mint.mock.calls.length;
+    page.runtime().cancelRecovery();
+    expect(recovery(page)).toMatchObject({ ...CANCELLED, failureKind: "cancelled" });
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+    expect(page.seen.reseats).toBe(0);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(video.closed).toBe(true);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+    page.runtime().destroy();
+    expect(ws.of("bye")).toHaveLength(1);
+  });
+
+  it("while a rebuild's mint is pending: the late token opens no socket", async () => {
+    const { page, ws } = await live();
+    let answer = (_: unknown) => {};
+    page.mint.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    ws.get(failed());
+    await tick();
+    page.runtime().cancelRecovery();
+    answer({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } });
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.reseats).toBe(0);
+    expect(Ws.all).toHaveLength(1);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+
+  it("after the rebuild's mint, before the page commits the re-seat: nothing attaches", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick();
+    page.runtime().cancelRecovery();
+    page.commit.run!();
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(1);
+    expect(recovery(page)).toMatchObject(CANCELLED);
+  });
+
   it("on a rebuild that shows no media: no further rebuild", async () => {
     const { page, ws2, video } = await rebuilding();
     await connect(ws2);
@@ -687,7 +734,6 @@ describe("`failed` is shown only once nothing more is tried (#1853)", () => {
     expect(page.runtime().getSnapshot().recovery).toMatchObject({
       phase: "reconnecting",
       message: "Connection lost. Reconnecting…",
-      noCancel: true,
     });
     await tick(1);
     expect(page.runtime().getSnapshot().recovery).toMatchObject({
@@ -1916,7 +1962,7 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
     ws.end(1006);
     await tick();
     const recovery = () => page.runtime().getSnapshot().recovery;
-    expect(recovery()).toMatchObject({ phase: "reconnecting", noCancel: true });
+    expect(recovery()).toMatchObject({ phase: "reconnecting", message: "Connection lost. Reconnecting…" });
     video.up();
     video.stream();
     await tick(2_000);

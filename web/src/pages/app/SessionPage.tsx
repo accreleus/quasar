@@ -1619,7 +1619,7 @@ function SessionPageBody() {
                     <Button variant="primary" onClick={() => navigate("/app")}>
                       Back to library
                     </Button>
-                  ) : recovery.phase === "signaling-lost" || recovery.noCancel ? null : (
+                  ) : recovery.phase === "signaling-lost" ? null : (
                     <Button variant="ghost" onClick={() => runtimeRef.current?.cancelRecovery()}>
                       Cancel
                     </Button>

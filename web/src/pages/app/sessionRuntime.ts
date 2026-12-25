@@ -862,7 +862,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     set({
       recovery:
         rebuildFollows || (next.phase === "signaling-lost" && (episode.attaching || episode.running))
-          ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…", noCancel: true }
+          ? { ...next, phase: "reconnecting", message: "Connection lost. Reconnecting…" }
           : next,
     });
   }
