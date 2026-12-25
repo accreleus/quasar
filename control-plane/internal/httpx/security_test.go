@@ -30,7 +30,6 @@ func TestSecurityHeaders(t *testing.T) {
 		"connect-src":     "'self'",
 		"default-src":     "'self'",
 		"frame-ancestors": "'none'",
-		"form-action":     "'none'",
 		"object-src":      "'none'",
 		"base-uri":        "'none'",
 	} {

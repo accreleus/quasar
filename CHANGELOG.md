@@ -147,7 +147,6 @@ own; the two do not move together, and that is deliberate.
 - **Bench g2g on WebTransport now includes a frame shown over 250 ms late (#1796).** On a visible page a long main-thread stall used to drop exactly the worst frames from g2g. Now a frame gives up only when the page is hidden, or when 120 later frames are waiting on a page that gets no refresh, so g2g p95 and max can read higher than in earlier runs (same manifest version as #1797).
 
 ### Security
-- **The page's Content-Security-Policy now blocks HTML form submission (`form-action 'none'`, #1149).** Markup injected into a page can no longer post a typed password to another site. The web app handles every form in script, so nothing changes in use.
 - **The page's Content-Security-Policy allows WebSockets only to the page's own origin and the signaling origin (#1149).** `connect-src` was `'self' ws: wss: https:`; on a page it is now `'self'`, the signaling origin and `https:`, and on files and API responses at most `'self'`. HTTPS to any host stays allowed on a page, because WebTransport connects to each host's own origin and those are not listed. A signaling origin on another host than the page's must have a plain or punycode name (`docs/operations/hardened-deployment.md`).
 - The host agent itself drops unsupported SDP attributes from a client's session description, as the control plane has since 0.6.8. The messages browsers and the native client send are unchanged.
 

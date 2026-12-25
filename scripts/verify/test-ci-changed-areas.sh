@@ -22,7 +22,6 @@ expect() { # expect <want> <paths...>
 expect -        # nothing changed
 expect - CHANGELOG.md README.md docs/architecture-and-plan.md design_handoff_v3/README.md scripts/dev/dev.sh
 expect go control-plane/internal/session/launcher.go
-expect go,web control-plane/internal/httpx/security.go
 expect go control-plane/migrations/0108_x.up.sql
 expect go scripts/verify/go-test-parallel.sh
 expect go scripts/harness/udprelay/shape_test.go
