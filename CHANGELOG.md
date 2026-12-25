@@ -81,11 +81,17 @@ own; the two do not move together, and that is deliberate.
 - Home no longer shows the standard sections for a moment before your own layout loads: the shelves, the featured rail and the banner wait for the server's answer, and a failed re-read keeps the layout you had (#1703).
 - A Home section title takes 64 characters as the server counts them, so an emoji counts as one, not two; a longer title is marked and cannot be saved (#1703).
 - Deleting a host while its agent reconnects could fail with a database deadlock, or fail the reconnect's compatibility-tool or settings report instead (#1835, #1787).
+- The Home layout editor can save again when the stored layout holds a section kind this server does not know (after a downgrade, say). It names that section, leaves it out of the list and removes it on Save; before, the server refused the whole layout (#1840).
+- **Dev tooling:** the `user-account` validation journey reads the username from the current profile card; it waited for a heading the card no longer has and timed out (#1841).
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
 - A launch profile this device could not present smoothly is offered again after 24 hours, marked risky, instead of staying hidden for 14 days; one smooth session on it clears the mark. It is not recommended while the device has a fresh probe and another profile is fully eligible (#1830).
 - The launch flash was blocky in Safari on large screens (#1819).
 - The web library, the in-session games pane and the account page listed only the first 50 apps; they now list every app (#1823).
 - The admin console's users list, managed homes list, fleet hosts list, command palette and image detail now follow pagination past the first 50 rows instead of silently truncating (#1823).
+- When only part of your library loads, Home, Library and the game page now say "Some of your library didn't load" instead of claiming none of it did; when a later refresh fails with your whole library on screen, they say "Couldn't refresh your library" (#1829).
+- An image's "Used by" card in the admin console no longer says "Nothing points at this image" or "0 apps" before the apps have loaded, or when they fail to load (#1829).
+- When a game, session, account, sign-in, setup or admin page fails to download, "Try again" on the "This view could not be rendered" screen now recovers by reloading; retrying in place never could in Chromium (#1829).
+- Leaving a page, signing out or starting a newer load now stops a long list read instead of fetching the rest of its pages (#1829).
 - **Admin Overview: a long "Needs attention" message now wraps inside its card instead of widening the card and scrolling the page sideways (#1821).**
 - Frosted-glass surfaces now blur in Chrome and Firefox too; the build kept only the Safari form of the rule (#1825).
 - In Safari, avatar initials and the timezone map can no longer be accidentally selected, the console shell and mobile menu fit the live viewport height on iPhone and iPad, and sticky table headers and the user menu no longer lose their border or let underlying text bleed through (#1817).

@@ -158,4 +158,33 @@ describe("listApps", () => {
     expect(partial.cause).toBeInstanceOf(ApiError);
     expect((partial.cause as ApiError).message).toBe("page 2 failed");
   });
+
+  it("stops paging once the caller aborts, and hands the signal to every page", async () => {
+    const ctrl = new AbortController();
+    mockFetch().mockImplementation(async () => {
+      if (mockFetch().mock.calls.length === 2) ctrl.abort();
+      return jsonPage([makeApp(mockFetch().mock.calls.length)], String(mockFetch().mock.calls.length));
+    });
+
+    const err = await listApps("tok", ctrl.signal).catch((e: unknown) => e);
+
+    expect(mockFetch()).toHaveBeenCalledTimes(2);
+    expect(mockFetch().mock.calls.map((c) => (c[1] as RequestInit).signal)).toEqual([ctrl.signal, ctrl.signal]);
+    expect(err).toMatchObject({ name: "AbortError" });
+  });
+
+  it("does not pass an abort in flight off as a partial load", async () => {
+    const ctrl = new AbortController();
+    mockFetch()
+      .mockResolvedValueOnce(jsonPage([makeApp(1)], "50"))
+      .mockImplementationOnce(async () => {
+        ctrl.abort();
+        throw ctrl.signal.reason;
+      });
+
+    const err = await listApps("tok", ctrl.signal).catch((e: unknown) => e);
+
+    expect(err).not.toBeInstanceOf(PartialLoadError);
+    expect(err).toMatchObject({ name: "AbortError" });
+  });
 });

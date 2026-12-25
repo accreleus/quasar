@@ -31,6 +31,8 @@ export interface LibraryCatalogValue {
   /** The first load has finished, with data or an error; `loading` is false before it starts too. */
   settled: boolean;
   error: string | null;
+  /** The whole catalogue has loaded before, so beside `error` the apps are all there, only old. */
+  stale: boolean;
   reload: () => void;
   setApps: (updater: (apps: App[]) => App[]) => void;
   /** Null while it loads or after it failed (an older control plane has no such route). */
@@ -48,7 +50,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     initialData: [] as App[],
     fetch: async (ctx) => {
       try {
-        return (await libraryApi.listApps(ctx.token)).items;
+        return (await libraryApi.listApps(ctx.token, ctx.signal)).items;
       } catch (err) {
         rethrowPartialData<AppsResponse, App[]>(err, (r) => r.items);
       }
@@ -72,6 +74,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       loading: res.loading,
       settled: res.status !== "idle" && res.status !== "loading",
       error: res.errorMessage,
+      stale: res.errorMessage !== null && res.updatedAt !== null,
       reload: () => {
         void res.refresh();
         void history.refresh();
@@ -81,7 +84,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       playHistory,
       homeLayout,
     }),
-    [res.data, res.loading, res.status, res.errorMessage, res.refresh, res.setData, history.refresh, layout.refresh, playHistory, homeLayout],
+    [res.data, res.loading, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, playHistory, homeLayout],
   );
 
   return <LibraryCatalogCtx.Provider value={value}>{children}</LibraryCatalogCtx.Provider>;
