@@ -769,7 +769,7 @@ func (c *Coordinator) ClientAttached(sessionID, attachmentID, deviceID string, h
 			case held == attachmentID && was.id != attachmentID:
 				c.life.attachSeq++
 				c.life.attached[key] = attachedClient{id: attachmentID, deviceID: deviceID, seq: c.life.attachSeq}
-			case held == "" && had:
+			case held != attachmentID && had:
 				delete(c.life.attached, key)
 			default:
 				return nil
