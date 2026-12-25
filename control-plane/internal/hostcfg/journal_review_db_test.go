@@ -327,8 +327,12 @@ func TestAcceptedHistoryDoesNotCoverAnotherOrAChangedEntry(t *testing.T) {
 	if err != nil || review.State != "quarantined" || len(review.Entries) != 1 || review.Entries[0].JournalSequence != "7" {
 		t.Fatalf("a changed accepted entry: review=%+v err=%v", review, err)
 	}
-	if n := countRows(t, pool, countAccepted, hostID); n != 0 {
+	// The row stays, as its attempt ID is still required; its acceptance does not.
+	if n := countRows(t, pool, countAccepted+` AND review='accepted'`, hostID); n != 0 {
 		t.Fatalf("a changed entry kept its acceptance: accepted rows=%d", n)
+	}
+	if n := countRows(t, pool, countAccepted, hostID); n != 1 {
+		t.Fatalf("once-accepted rows = %d, want 1", n)
 	}
 }
 
