@@ -1,5 +1,5 @@
-// The redesigned library section (letter sections, the A–Z index, the Genre and
-// Sort menus, ranked search) and the Classic layout switch that turns it off.
+// The library section: letter sections, the A–Z index, the Genre and Sort
+// menus, ranked search.
 // The play history and genres come from a source that is null in the shipped
 // build, so the tests that need them mock it.
 
@@ -16,8 +16,6 @@ import type { App } from "../../api/types";
 import type { ExtrasMap } from "./library/libraryExtras";
 
 vi.mock("../../api/library");
-const design = vi.hoisted(() => ({ isNew: true }));
-vi.mock("../../settings/OverlayPreferencesContext", () => ({ useNewDesign: () => design.isNew }));
 const extrasSource = vi.hoisted(() => ({ value: null as unknown }));
 vi.mock("./library/libraryExtras", async (orig) => ({
   ...(await orig<typeof import("./library/libraryExtras")>()),
@@ -98,7 +96,6 @@ async function ready() {
 beforeEach(() => {
   cleanup();
   vi.resetAllMocks();
-  design.isNew = true;
   extrasSource.value = null;
   mocked.listApps.mockResolvedValue({ items: apps } as never);
   mocked.getMySessions.mockResolvedValue({ items: [], next_cursor: null } as never);
@@ -106,7 +103,7 @@ beforeEach(() => {
   mocked.getProfiles.mockResolvedValue({ profiles: [], recommended_id: "", confidence: "low" } as never);
 });
 
-describe("library, new design", () => {
+describe("library", () => {
   it("splits a long A–Z list into letter sections with an index that lists every letter", async () => {
     renderLibrary();
     await ready();
@@ -158,7 +155,7 @@ describe("library, new design", () => {
   });
 });
 
-describe("library, new design with play history and genres", () => {
+describe("library with play history and genres", () => {
   beforeEach(() => {
     extrasSource.value = extras;
   });
@@ -182,29 +179,5 @@ describe("library, new design with play history and genres", () => {
     // The one played title leads, with its hours.
     expect(document.querySelector(".lib-tile-surface")).toHaveAttribute("aria-label", "Agame 3");
     expect(document.querySelector(".lib-tile-meta")?.textContent).toMatch(/^2 h · /);
-  });
-});
-
-describe("library, Classic layout", () => {
-  beforeEach(() => {
-    design.isNew = false;
-    extrasSource.value = extras;
-  });
-
-  it("renders the one flat grid, with none of the new controls", async () => {
-    renderLibrary();
-    await ready();
-    expect(sections()).toHaveLength(0);
-    expect(document.querySelector(".lib-index, .lib-menus, .lib-tile-meta")).toBeNull();
-    expect(screen.queryByRole("navigation", { name: "Jump to letter" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /^Sort/ })).toBeNull();
-  });
-
-  it("filters by substring, not by typo", async () => {
-    // Wait for the loaded list first: an empty result only means something then.
-    const { rerender } = renderLibrary("agame 3");
-    await waitFor(() => expect(document.querySelectorAll(".lib-tile").length).toBe(1));
-    rerender(tree("agmae 3"));
-    await waitFor(() => expect(document.querySelectorAll(".lib-tile").length).toBe(0));
   });
 });

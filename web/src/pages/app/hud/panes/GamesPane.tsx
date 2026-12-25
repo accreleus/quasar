@@ -69,11 +69,11 @@ export function GamesPane({
 
   useEffect(() => {
     if (!token) return;
-    let cancelled = false;
+    const load = new AbortController();
     void (async () => {
       try {
-        const res = await listApps(token);
-        if (!cancelled) {
+        const res = await listApps(token, load.signal);
+        if (!load.signal.aborted) {
           setApps(
             res.items.map((a) => ({
               id: a.id,
@@ -84,7 +84,7 @@ export function GamesPane({
           );
         }
       } catch (err) {
-        if (!cancelled && err instanceof PartialLoadError) {
+        if (!load.signal.aborted && err instanceof PartialLoadError) {
           setApps(
             (err.data as AppsResponse).items.map((a) => ({
               id: a.id,
@@ -97,9 +97,7 @@ export function GamesPane({
         // An empty rail is a fine degradation; the rest of the shelf works.
       }
     })();
-    return () => {
-      cancelled = true;
-    };
+    return () => load.abort();
   }, [token]);
 
   // Keyed off NAME-sorted order (libraryGrid.ts's `coverClassAt`, shared with

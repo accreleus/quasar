@@ -14,13 +14,8 @@ import type { TableColumn } from "../../../components/Table";
 import { useResource } from "../../../lib/resource/react";
 import { bytes } from "../../../lib/format/bytes";
 import { relativeTime } from "../../../lib/format/relativeTime";
-import { useSectionHead } from "../../../components/shell/sectionHead";
 
 export function AccountStorage() {
-  useSectionHead({
-    sub: "Managed save-data for your apps, on whichever host ran the session.",
-  });
-
   const res = useResource<MyStorageItem[]>({
     label: "your storage",
     fetch: async ({ token, signal }) => (await getMyStorage(token, signal)).items,

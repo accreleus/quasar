@@ -44,12 +44,12 @@ func TestRelayICEFloodWithNoBrowserKeepsOffersAndStaysBounded(t *testing.T) {
 		}
 	}
 
-	ch := make(chan []byte, relayBufMax)
+	ch := make(chan RelayFrame, relayBufMax)
 	bus.Register("s", ch)
 	close(ch)
 	var got [][]byte
 	for f := range ch {
-		got = append(got, f)
+		got = append(got, f.Msg)
 	}
 	if len(got) != relayBufMax {
 		t.Fatalf("flushed %d frames, want %d", len(got), relayBufMax)

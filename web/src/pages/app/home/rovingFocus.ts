@@ -41,7 +41,7 @@ export function moveRovingFocus(dir: RoveDir, refs: RovingRefs): boolean {
   const railItems = Array.from(
     refs.railTrack?.querySelectorAll<HTMLButtonElement>(".home-feat-surface") ?? [],
   );
-  // Letter sections (new design) are separate regions in reading order: they
+  // Letter sections are separate regions in reading order: they
   // are one list on screen, but each starts a new row, so a flat list would
   // step up/down by the wrong stride across a boundary.
   const sections = Array.from(refs.grids?.querySelectorAll<HTMLElement>("[data-letter-section]") ?? []);

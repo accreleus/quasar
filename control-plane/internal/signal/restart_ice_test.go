@@ -28,7 +28,7 @@ func newFakeAgentSender() *fakeAgentSender {
 	return &fakeAgentSender{frames: make(chan []byte, 16)}
 }
 
-func (f *fakeAgentSender) SendSignaling(_, _ string, innerMsg json.RawMessage) error {
+func (f *fakeAgentSender) SendSignaling(_, _, _ string, innerMsg json.RawMessage) error {
 	f.frames <- append([]byte(nil), innerMsg...)
 	return nil
 }

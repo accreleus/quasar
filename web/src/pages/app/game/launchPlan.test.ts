@@ -50,7 +50,7 @@ const rows: Row[] = [
   { name: "unknown, force pin", policy: "force", pin: "p-ok", want: plan(null, true, "prefs", null) },
   { name: "unknown, risky recommendation", rec: "p-risky", want: plan(null, true, "prefs", null) },
 
-  // No server pick: one-click when the recommendation is eligible and H.264 decodes, else the band.
+  // No server pick: one-click when the recommendation is eligible and H.264 decodes, else the selection is sent.
   { name: "none, eligible recommendation", prefs: L(), want: plan(null, true, null, null) },
   { name: "none, risky recommendation", prefs: L(), rec: "p-risky", want: plan(null, false, null, null) },
   { name: "none, no H.264", prefs: L(), h264: false, want: plan(null, false, null, null) },
@@ -66,12 +66,12 @@ const rows: Row[] = [
   { name: "prefer with no pin falls to the account default", policy: "prefer", pin: null, prefs: L("p-ok"), want: plan("p-ok", true, null, "p-ok") },
   { name: "force pin, eligible", policy: "force", pin: "p-ok", prefs: L(), want: plan("p-ok", true, null, "p-ok") },
 
-  // Risky, or no H.264: the band's request, on the server's pick.
+  // Risky, or no H.264: the selection is sent, on the server's pick.
   { name: "account default, risky", prefs: L("p-risky"), want: plan("p-risky", false, null, "p-risky") },
   { name: "account default, no H.264", prefs: L("p-ok"), h264: false, want: plan("p-ok", false, null, "p-ok") },
   { name: "force pin, risky", policy: "force", pin: "p-risky", prefs: L(), want: plan("p-risky", false, null, "p-risky") },
 
-  // A server pick that cannot stream here, overrides allowed: the band's request on the recommendation.
+  // A server pick that cannot stream here, overrides allowed: the recommendation is sent.
   { name: "account default, ineligible", prefs: L("p-bad"), want: plan("p-bad", false, null, null) },
   { name: "global default, ineligible", prefs: L(undefined, "p-bad"), want: plan("p-bad", false, null, null) },
   { name: "prefer pin, ineligible", policy: "prefer", pin: "p-bad", prefs: L("p-ok"), want: plan("p-bad", false, null, null) },
