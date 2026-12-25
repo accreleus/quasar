@@ -41,7 +41,7 @@ func TestConnectSrc(t *testing.T) {
 			want: "'self' wss://play.example.com:9443 https:"},
 		{name: "proxy rewrites Host, X-Forwarded-Host", host: "cp:8080", headers: forwarded("Play.example.com, inner:8443"),
 			want: "'self' wss://play.example.com https:"},
-		{name: "a forwarded host cannot add a directive", host: "cp:8080", headers: forwarded("a.example;script-src *"), want: "'self' https:"},
+		{name: "a forwarded host cannot add a directive", host: "cp:8080", headers: forwarded("a.example;b"), want: "'self' https:"},
 		{name: "nor a wildcard", host: "cp:8080", headers: forwarded("*"), want: "'self' https:"},
 		{name: "nor can Host", host: "a.example;b", tls: true, want: "'self' https:"},
 		// 'self' covers signaling on these; CSP has no source for them.

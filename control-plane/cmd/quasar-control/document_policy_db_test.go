@@ -12,12 +12,14 @@ import (
 )
 
 // A document is served to anyone, so its policy must not name a host's media origin
-// (#1149). Drives the real wiring, with hosts that have one.
+// (#1149), and must name the signaling origin a launch hands out. Drives the real wiring,
+// with hosts that have a media origin.
 func TestDocumentPolicyNamesNoHost(t *testing.T) {
 	t.Setenv("QUASAR_JOBS", "0")
 	pool := jobsTestDB(t)
 	cfg := jobsTestConfig(t)
 	cfg.WebRoot, cfg.PlayDocument = t.TempDir(), true
+	cfg.PublicBaseURL = "https://play.example.com:9443"
 	for _, name := range []string{"index.html", "play.html"} {
 		if err := os.WriteFile(filepath.Join(cfg.WebRoot, name), []byte("<!doctype html>"), 0o644); err != nil {
 			t.Fatal(err)
@@ -40,12 +42,12 @@ func TestDocumentPolicyNamesNoHost(t *testing.T) {
 
 	for _, path := range []string{"/", "/app/session/abc", "/no/such/page", "/play"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Host = "play.lan:8443"
+		req.Host = "cp.internal:8080" // a proxy that rewrites Host
 		req.Header.Set("X-Forwarded-Proto", "https")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		_, got, _ := strings.Cut(rec.Header().Get("Content-Security-Policy"), "connect-src ")
-		if want := "'self' wss://play.lan:8443 https:"; rec.Code != http.StatusOK || got != want {
+		if want := "'self' wss://play.example.com:9443 https:"; rec.Code != http.StatusOK || got != want {
 			t.Errorf("%s: %d connect-src %q, want 200 %q", path, rec.Code, got, want)
 		}
 	}

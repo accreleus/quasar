@@ -83,7 +83,9 @@ launch a session from the HTTPS origin and confirm its signaling URL upgrades ov
 
 The Content-Security-Policy's `connect-src` on a page is `'self'`, the origin this client signals
 on (the page's own, or `PUBLIC_BASE_URL` / `X-Forwarded-Host` behind a proxy) and `https:` (#1149).
-Files and API responses get `'self'` alone.
+Files and API responses get at most `'self'`. Without `PUBLIC_BASE_URL`, a proxy that rewrites
+`Host` and sends no `X-Forwarded-Host` puts its upstream address in the page's policy, so set one of
+them. Reload open pages after changing `PUBLIC_BASE_URL`.
 
 - **Closed:** WebSockets to any other origin.
 - **Still open:** HTTPS to any host. A WebTransport session connects to the host's own `https:`

@@ -54,7 +54,8 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 			fs.ServeHTTP(w, r)
 		}
 
-		// The signaling origin in a document's policy comes from these headers.
+		// The signaling origin in a document's policy comes from these headers. X-Forwarded-For
+		// is left out: only its presence counts, and naming it would split a cache per client.
 		documentHeaders := func(setPolicy func(http.Header, string)) {
 			w.Header().Add("Vary", "X-Forwarded-Host, X-Forwarded-Proto")
 			setPolicy(w.Header(), connectSrc(r))
