@@ -5292,10 +5292,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (homes, home, _) = home_and_outside(dir.path());
         chmod(dir.path(), 0o755);
-        for path in [&homes, &homes.join("u1")] {
-            chmod(path, 0o711);
-        }
+        let entered = [homes.clone(), homes.join("u1")];
+        // No read bit for the owner either: a non-root test run stays the owner.
+        entered.iter().for_each(|path| chmod(path, 0o311));
         let ids = as_unprivileged(|| scanned_ids(&homes, &home));
+        entered.iter().for_each(|path| chmod(path, 0o755));
         assert_eq!(ids.unwrap(), ["111111"]);
     }
 
