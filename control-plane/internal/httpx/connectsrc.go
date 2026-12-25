@@ -1,12 +1,9 @@
 package httpx
 
 import (
-	"context"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -51,28 +48,20 @@ func SignalingOrigin(r *http.Request, publicBaseURL string) string {
 }
 
 // ConnectSrc returns the connect-src value for a document: 'self', the origin this
-// client signals on, and the fleet's media endpoints (mediaURLs, read per document so a
-// new host or public URL needs only a reload). A page already open keeps its policy; a
-// WebTransport endpoint it does not list falls back to WebRTC.
+// client signals on, and https: for WebTransport, which dials a host's own origin.
+//
+// Never list the hosts' origins here: every document request is anonymous, so the list
+// would tell anyone who can load the sign-in page where the fleet is.
+// Guarded by TestDocumentPolicyNamesNoHost.
 //
 // The signaling origin is listed even when it is the page's own host: 'self' covers
 // wss: only through CSP3 §6.7.2.8 step 4, which older Safari lacks (WebKit bug 235873).
-//
-// shortcut: one source per distinct endpoint origin, fine up to a proxy's response
-// header limit (nginx: 4 KB, about 100 hosts); past that put hosts behind shared names.
-func ConnectSrc(publicBaseURL string, mediaURLs func(context.Context) []string) func(*http.Request) string {
+func ConnectSrc(publicBaseURL string) func(*http.Request) string {
 	return func(r *http.Request) string {
-		sources := []string{"'self'"}
-		add := func(source string) {
-			if source != "" && !slices.Contains(sources, source) {
-				sources = append(sources, source)
-			}
+		if signaling := cspSource(SignalingOrigin(r, publicBaseURL)); signaling != "" {
+			return "'self' " + signaling + " https:"
 		}
-		add(cspSource(SignalingOrigin(r, publicBaseURL)))
-		for _, u := range mediaURLs(r.Context()) {
-			add(mediaSource(u))
-		}
-		return strings.Join(sources, " ")
+		return "'self' https:"
 	}
 }
 
@@ -80,9 +69,10 @@ func ConnectSrc(publicBaseURL string, mediaURLs func(context.Context) []string) 
 // lets ; and , through in a host, so nothing else may enter the policy.
 var cspHost = regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)*$`)
 
-// cspSource is rawURL's origin as a host-source, or "" when CSP cannot express it.
-func cspSource(rawURL string) string {
-	u, err := url.Parse(rawURL)
+// cspSource is origin as a host-source, or "" when CSP cannot express its host (an IPv6
+// address, an underscore, a non-ASCII name). 'self' still covers the page's own host.
+func cspSource(origin string) string {
+	u, err := url.Parse(origin)
 	if err != nil {
 		return ""
 	}
@@ -94,21 +84,4 @@ func cspSource(rawURL string) string {
 		host += ":" + port
 	}
 	return u.Scheme + "://" + host
-}
-
-// mediaSource also covers an IPv6 literal, which the host-source grammar has no form for:
-// it allows any host on that one port rather than breaking an IPv6-only host.
-func mediaSource(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" {
-		return ""
-	}
-	if strings.Contains(u.Hostname(), ":") && net.ParseIP(u.Hostname()) != nil {
-		port := u.Port()
-		if port == "" {
-			port = "443"
-		}
-		return "https://*:" + port
-	}
-	return cspSource(rawURL)
 }

@@ -43,7 +43,6 @@ import (
 	signalpkg "github.com/accreleus/quasar/control-plane/internal/signal"
 	"github.com/accreleus/quasar/control-plane/internal/storage"
 	"github.com/accreleus/quasar/control-plane/internal/telemetry"
-	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -1533,17 +1532,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 	// routing; in dev the Vite proxy does this instead (vite.config.ts).
 	if s.cfg.WebRoot != "" {
 		s.log.Info("serving SPA", "root", s.cfg.WebRoot)
-		connectSrc := httpx.ConnectSrc(s.cfg.PublicBaseURL, func(ctx context.Context) []string {
-			ctx, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			urls, err := wtendpoint.URLs(ctx, s.pool)
-			if err != nil {
-				// The page must load without the database; its sessions then use WebRTC.
-				s.log.Warn("page policy lists no WebTransport endpoint", "err", err)
-			}
-			return urls
-		})
-		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument, connectSrc))
+		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument, httpx.ConnectSrc(s.cfg.PublicBaseURL)))
 		pins := s.enrollPins
 		if pins == nil {
 			static := s.cfg.EnrollPins.Or(s.cfg.EnrollFallback)

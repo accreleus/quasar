@@ -54,6 +54,12 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 			fs.ServeHTTP(w, r)
 		}
 
+		// The signaling origin in a document's policy comes from these headers.
+		documentHeaders := func(setPolicy func(http.Header, string)) {
+			w.Header().Add("Vary", "X-Forwarded-Host, X-Forwarded-Proto")
+			setPolicy(w.Header(), connectSrc(r))
+		}
+
 		if hasPlay && (cleanPath == "/play" || cleanPath == "/play.html" || strings.HasPrefix(cleanPath, "/play/")) {
 			isAsset := strings.HasPrefix(cleanPath, "/play/assets/")
 			isFile := cleanPath != "/play.html" && isRegularFile(candidate)
@@ -62,12 +68,12 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 				return
 			}
 			if !play {
-				setAppPolicy(w.Header(), connectSrc(r))
+				documentHeaders(setAppPolicy)
 				serveDocument(w, r, index)
 				return
 			}
 			if !isFile {
-				setPlayHeaders(w.Header(), connectSrc(r))
+				documentHeaders(setPlayHeaders)
 				serveDocument(w, r, playIndex)
 				return
 			}
@@ -96,7 +102,7 @@ func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string
 
 		if fi, err := os.Stat(candidate); err != nil || fi.IsDir() {
 			w.Header().Set("Cache-Control", cacheNoCache)
-			setAppPolicy(w.Header(), connectSrc(r))
+			documentHeaders(setAppPolicy)
 			http.ServeFile(w, r, index)
 			return
 		}
