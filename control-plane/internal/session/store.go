@@ -758,7 +758,7 @@ func (s *Store) Transition(ctx context.Context, id string, to State, detail, err
 // supply lifecycle or managed-home materialization evidence for this session.
 // failureCode is written with a `failed` transition, never after it.
 func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode *string) (Session, error) {
-	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil)
+	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil, false)
 	return sess, err
 }
 
@@ -766,12 +766,13 @@ func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to St
 // probeAdopted is the ended (or missing) adopted runtime session id to probe
 // with a one-shot session_stop after commit, fired on the adopter's first
 // non-terminal transition or when its managed-home hold moves (empty otherwise).
-func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string) (Session, string, error) {
+// proven: the report is itself the session's cleanup proof.
+func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string, proven bool) (Session, string, error) {
 	var sess Session
 	var probeAdopted string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
+		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason, !proven)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
 			return sess, probeAdopted, err
@@ -806,11 +807,12 @@ var errSessionMoved = errors.New("session no longer in the state the transition 
 // change and never rewritten: a repeated stop keeps the first reason. endReason
 // is recorded the same way, once the row is stopping or terminal.
 func (s *Store) transition(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, error) {
-	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason)
+	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason, true)
 	return sess, err
 }
 
-func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, string, error) {
+// proofOwed false says that ending an adopter here leaves nothing of its own on the host.
+func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string, proofOwed bool) (Session, string, error) {
 	if !isValidUUID(id) {
 		return Session{}, "", ErrNotFound
 	}
@@ -902,9 +904,11 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 			    started_at    = CASE WHEN $2 = 'running' AND started_at IS NULL THEN now() ELSE started_at END,
 			    reveal_deadline_at = CASE WHEN $2 = 'running' AND kind = 'play' AND reveal_deadline_at IS NULL
 			                              THEN now() + make_interval(secs => $8) ELSE reveal_deadline_at END,
-			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END
+			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END,
+			    adopter_stop_pending = adopter_stop_pending
+			        OR ($9::boolean AND $2 IN ('stopped','failed') AND `+adopterOwesProofSQL+`)
 			WHERE id = $1::uuid
-		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds())
+		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds(), proofOwed)
 		if err != nil {
 			return Session{}, "", fmt.Errorf("update state: %w", err)
 		}
@@ -1110,6 +1114,7 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    ended_at      = now(),
 		    launch_progress = NULL,
 		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END,
+		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`),
 		    teardown_held = (sessions.state = 'stopping')
 		FROM t WHERE sessions.id = t.id
 		RETURNING sessions.id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,

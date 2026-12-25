@@ -142,7 +142,7 @@ func TestCleanupProofSeesAnAdopterCommittedWhileItWaited(t *testing.T) {
 	}
 	proved := make(chan proof, 1)
 	go func() {
-		n, err := f.store.clearQualifiedHomeHolds(ctx, f.hostID, k, nil)
+		n, err := f.store.clearQualifiedHomeHolds(ctx, f.hostID, k)
 		proved <- proof{n, err}
 	}()
 	untilBlockedOnALock(t, ctx, f.pool, "the cleanup proof")
@@ -172,7 +172,7 @@ func TestCleanupProofLocksSessionsInIDOrder(t *testing.T) {
 	must(t, err)
 	proved := make(chan error, 1)
 	go func() {
-		_, err := f.store.clearQualifiedHomeHolds(ctx, f.hostID, highSession, nil)
+		_, err := f.store.clearQualifiedHomeHolds(ctx, f.hostID, highSession)
 		proved <- err
 	}()
 	untilBlockedOnALock(t, ctx, f.pool, "the cleanup proof")

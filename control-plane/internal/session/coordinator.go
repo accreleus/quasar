@@ -124,12 +124,6 @@ type Coordinator struct {
 	// stopping row). A restart loses it, which reads as past the grace.
 	stopMu        sync.Mutex
 	stopRequested map[string]time.Time
-	// adopterStops: runtime id -> the adopting row failed on a lost start ack and
-	// its stop sent, until that row's own proof (under stopMu). Entries older than
-	// homeHoldSettleWindow are pruned when one is added. A restart loses it, and
-	// nothing restores a hold that already cleared: heartbeat and reconcile only
-	// resend stops (shortcut: in memory like stopRequested, #1615).
-	adopterStops map[string]adopterStop
 	// unappliedProofs tracks runtime ids whose qualified terminal proof failed
 	// to apply in the DB (hostID -> set of runtime sessionIDs) for the live
 	// process, guarding endHeldPlay against reparking a smaller fresh build at
@@ -165,7 +159,6 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 		log:                   log,
 		startToRunningTimeout: defaultStartToRunningTimeout,
 		stopRequested:         make(map[string]time.Time),
-		adopterStops:          make(map[string]adopterStop),
 		unappliedProofs:       make(map[string]map[string]struct{}),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
@@ -215,53 +208,6 @@ func (c *Coordinator) forgetTerminalSession(sessionID string) {
 			f.Forget(sessionID)
 		}
 	}
-}
-
-type adopterStop struct {
-	adopter string
-	at      time.Time
-}
-
-// noteAdopterStop records that adopter's stop is in flight for the runtime it
-// adopts, pruning records no proof can still need.
-func (c *Coordinator) noteAdopterStop(runtime, adopter string) {
-	c.stopMu.Lock()
-	for rt, a := range c.adopterStops {
-		if time.Since(a.at) > homeHoldSettleWindow {
-			delete(c.adopterStops, rt)
-		}
-	}
-	c.adopterStops[runtime] = adopterStop{adopter, time.Now()}
-	c.stopMu.Unlock()
-}
-
-// adopterStopMarked answers, for a runtime whose proof is arriving, whether a row
-// is its failed adopter with the stop still in flight (its hold passes to that
-// row). It only reads: dropAdopterStop consumes the record after the proof commits.
-func (c *Coordinator) adopterStopMarked(runtime string) func(string) bool {
-	return func(adopter string) bool {
-		c.stopMu.Lock()
-		defer c.stopMu.Unlock()
-		a, ok := c.adopterStops[runtime]
-		return ok && a.adopter == adopter && time.Since(a.at) <= homeHoldSettleWindow
-	}
-}
-
-func (c *Coordinator) dropAdopterStop(runtime string) {
-	c.stopMu.Lock()
-	delete(c.adopterStops, runtime)
-	c.stopMu.Unlock()
-}
-
-// adopterProven drops the records of an adopter that has answered its stop.
-func (c *Coordinator) adopterProven(adopter string) {
-	c.stopMu.Lock()
-	for rt, a := range c.adopterStops {
-		if a.adopter == adopter {
-			delete(c.adopterStops, rt)
-		}
-	}
-	c.stopMu.Unlock()
 }
 
 func (c *Coordinator) recordUnappliedProof(hostID, runtimeID string) {
@@ -606,11 +552,16 @@ func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *st
 // always), and reports whether this call moved the row. An empty endReason
 // leaves end_reason to the derive default.
 func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string, endReason string) bool {
+	return c.failSessionOwing(sessionID, only, reason, detail, endReason, true)
+}
+
+// failSessionOwing is failSessionIf; proofOwed is transitionCore's.
+func (c *Coordinator) failSessionOwing(sessionID string, only rowGuard, reason string, detail *string, endReason string, proofOwed bool) bool {
 	var er *string
 	if endReason != "" {
 		er = &endReason
 	}
-	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er)
+	sess, _, err := c.store.transitionCore(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er, proofOwed)
 	if errors.Is(err, errSessionMoved) {
 		// The guard said no: the expected end of every healthy start watchdog (#1761), so not worth an Info line.
 		c.log.Debug("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
