@@ -48,9 +48,6 @@ func exactMembers(raw []byte, names ...string) (map[string]json.RawMessage, erro
 				if !strings.EqualFold(key, name) {
 					continue
 				}
-				if _, dup := found[name]; dup || key != name {
-					return nil, errAmbiguousMember
-				}
 				found[name] = val
 			}
 		}

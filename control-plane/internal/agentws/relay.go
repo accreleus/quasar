@@ -68,7 +68,6 @@ func (r browserReg) lockAdmit(ctx context.Context, wait time.Duration) bool {
 		case <-ctx.Done():
 			return false
 		case <-t.C:
-			r.abort()
 		}
 	}
 	select {
