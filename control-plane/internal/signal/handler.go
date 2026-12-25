@@ -142,6 +142,10 @@ type Handler struct {
 	// RelayBus.WhileCurrent. nil in production.
 	addressedWriteGate func()
 
+	// Test hook: runs at the top of every pump iteration, where the pump holds no admission.
+	// nil in production.
+	pumpGate func()
+
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour, correct for a direct-LAN deployment).
 	trustedProxies []*net.IPNet
@@ -352,7 +356,9 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 
 	// --- 2. Register on relay bus; any buffered agent frames are drained on
 	//        register (the offer may already be waiting from pipeline start) ---
-	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
+	// Twice the buffer: Register can fill one, and a host frame that finds no room while the
+	// session is re-read below waits 1 s in Deliver on the host's read loop, then fails the session.
+	fromAgent := make(chan agentws.RelayFrame, 2*relayBufSize)
 	// The abort lets a later attach fail an addressed write stalled on this socket instead of
 	// waiting out browserWriteTimeout; the pump then exits on the failed write.
 	signals, registered := h.relay.RegisterSocket(attachCtx, sess.ID, fromAgent, func() {
@@ -444,6 +450,26 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		}
 	}
 
+	// A session that ended between the consume and the registration was forgotten by the bus
+	// before this socket was there to be told. The bus forgets a session only after its
+	// terminal state is stored, so a read from here on sees every end the bus will not signal.
+	// It must stay ahead of the flush: a client that has read a frame takes a 4404 differently.
+	switch cur, err := h.store.Get(attachCtx, sess.ID); {
+	case errors.Is(err, session.ErrNotFound) || (err == nil && cur.State.IsTerminal()):
+		// R1 sends the frames buffered for the session, and the agent's `bye` is among them.
+		if _, err := drainAgentFrames(); err != nil {
+			closedNoFrame("buffered-write-failed", err)
+			return
+		}
+		wsClose(wsCloseNotFound, "session is terminal", "terminal-at-register")
+		return
+	case err != nil:
+		// Not evidence that the session ended, and the previous socket is already displaced:
+		// the socket stays. R1 was complete at the registration, so its bound does not close
+		// this socket even when the read is what ran past it.
+		h.log.Error("read session after registering; keeping the socket", "session_id", sess.ID, "err", err)
+	}
+
 	// --- 2a. Flush the frames Register just drained, before the browser
 	// reader exists (#505 ordering): this makes "was an offer outstanding when
 	// the browser's first frame arrived?" a fact rather than Go's uniform
@@ -499,6 +525,9 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 
 	// --- 4. Pump: agent→browser and browser→agent ---
 	for {
+		if h.pumpGate != nil {
+			h.pumpGate()
+		}
 		select {
 		case f := <-fromAgent:
 			// Agent → browser: raw inner Phase 0 JSON (offer/ice/…).
@@ -530,14 +559,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 				closedNoFrame(reason, res.err)
 				return
 			}
-			// #535: select picks at random when this frame and the takeover are
-			// both ready. A frame from a displaced socket must not reach the agent:
-			// the later attach owns the negotiation, and a stale answer there
-			// costs the new client a transport.
-			if displaced(signals) {
-				takenOver()
-				return
-			}
 			// #505: an ICE restart for a PC whose offer is still outstanding is
 			// the redundant request that made the client answer two offers and
 			// lose the restart. signaling.md already calls duplicate requests
@@ -554,8 +575,24 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 			if kind, _ := classifySignalFrame(res.frame); kind == "answer" {
 				attachmentID = signals.AttachmentID
 			}
-			// Browser → agent: wrap in signaling envelope and send.
-			if err := h.registry.SendSignaling(hostID, sess.ID, attachmentID, res.frame); err != nil {
+			// R11 (protocol/signaling-transport-failed.md), #535: a frame from a displaced socket
+			// must not reach the agent, where a stale answer costs the new client a transport.
+			// select picks at random when this frame and the takeover are both ready, so the bus
+			// decides: it holds a displacement off from the current check until the frame is
+			// queued for the agent. SendSignaling never waits on the agent's connection.
+			var err error
+			if !h.relay.WhileCurrent(sess.ID, signals.AttachmentID, func() {
+				// Browser → agent: wrap in signaling envelope and send.
+				err = h.registry.SendSignaling(hostID, sess.ID, attachmentID, res.frame)
+			}) {
+				if displaced(signals) {
+					takenOver()
+					return
+				}
+				// The session ended: the frame is dropped, and Terminal closes this socket.
+				continue
+			}
+			if err != nil {
 				if errors.Is(err, agentws.ErrAgentNotConnected) {
 					wsClose(wsCloseRelayUnavail, "agent unavailable", "agent-not-connected")
 					return
@@ -599,11 +636,8 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 
 // isTakenOverError reports whether an agent frame is {"type":"error","code":"taken_over"}.
 func isTakenOverError(frame []byte) bool {
-	var f struct {
-		Type string `json:"type"`
-		Code string `json:"code"`
-	}
-	return json.Unmarshal(frame, &f) == nil && f.Type == "error" && f.Code == "taken_over"
+	m, _ := agentws.ExactStrings(frame, "type", "code")
+	return m["type"] == "error" && m["code"] == "taken_over"
 }
 
 // displaced reports, without blocking, whether a later attach has taken this

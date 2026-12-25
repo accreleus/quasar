@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,22 +113,30 @@ func TestTakeoverCloseCodeIsDistinct(t *testing.T) {
 	}
 }
 
-// gatedAgentSender holds its first send until released, so a test can pile a
-// second frame and a takeover up behind the handler's pump.
+// gatedAgentSender parks the handler's pump once, at the top of the iteration after its first
+// send, until released, so a test can pile a second frame and a takeover up behind the pump.
+// Parked inside the send the pump would hold its socket's admission, and no takeover could land.
 type gatedAgentSender struct {
 	frames  chan []byte
 	entered chan struct{}
 	release chan struct{}
-	once    sync.Once
+	sent    atomic.Bool
+	parked  atomic.Bool
 }
 
 func (g *gatedAgentSender) SendSignaling(_, _, _ string, innerMsg json.RawMessage) error {
 	g.frames <- append([]byte(nil), innerMsg...)
-	g.once.Do(func() {
+	g.sent.Store(true)
+	return nil
+}
+
+// pumpGate is the Handler.pumpGate hook. Every socket's pump runs it, so it must not make a
+// second pump wait for the parked one: no sync.Once.
+func (g *gatedAgentSender) pumpGate() {
+	if g.sent.Load() && g.parked.CompareAndSwap(false, true) {
 		close(g.entered)
 		<-g.release
-	})
-	return nil
+	}
 }
 
 // #535 — a displaced socket forwards nothing it had already read.
@@ -138,9 +146,9 @@ func (g *gatedAgentSender) SendSignaling(_, _, _ string, innerMsg json.RawMessag
 // that wins that draw reaches the agent after the new tab attached: an answer
 // there is applied to the transport the agent built for the new tab.
 //
-// Each round parks the pump inside a send, lets a second frame and a takeover
-// arrive behind it, and releases. Unfixed, the second frame is forwarded in
-// about half the rounds.
+// Each round parks the pump right after a send, lets a second frame and a
+// takeover arrive behind it, and releases. Unfixed, the second frame is
+// forwarded in about half the rounds.
 func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 	pool := testDB(t)
 	store := session.NewStore(pool)
@@ -156,6 +164,7 @@ func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 			release: make(chan struct{}),
 		}
 		h.registry = agent
+		h.pumpGate = agent.pumpGate
 		srv := httptest.NewServer(h)
 
 		first, _, err := websocket.DefaultDialer.Dial(signalURL(srv, firstToken), nil)
@@ -168,7 +177,7 @@ func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("round %d: the first frame never reached the agent", round)
 		}
-		// Read by the handler's reader while the pump is parked in the send.
+		// Read by the handler's reader while the pump is parked after the send.
 		writeBrowserFrame(t, first, `{"type":"answer","pc":"video","sdp":"v=0 stale"}`)
 		time.Sleep(50 * time.Millisecond)
 
@@ -315,9 +324,20 @@ func TestOtherAgentErrorsDoNotClose(t *testing.T) {
 	for _, f := range []string{
 		`{"type":"error","code":"other","message":"x"}`, `{"type":"ice"}`, `not json`,
 		`{"type":"offer","code":"taken_over"}`,
+		// Member names in another letter case are not the members a client reads.
+		`{"Type":"error","code":"taken_over"}`, `{"type":"error","Code":"taken_over"}`,
 	} {
 		if isTakenOverError([]byte(f)) {
 			t.Errorf("isTakenOverError(%s) = true", f)
+		}
+	}
+	// A case variant beside the real member does not hide it.
+	for _, f := range []string{
+		`{"type":"error","code":"taken_over","Code":"other"}`,
+		`{"type":"error","Type":"ice","code":"taken_over"}`,
+	} {
+		if !isTakenOverError([]byte(f)) {
+			t.Errorf("isTakenOverError(%s) = false", f)
 		}
 	}
 }

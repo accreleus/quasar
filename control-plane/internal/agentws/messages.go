@@ -64,6 +64,27 @@ func exactMembers(raw []byte, names ...string) (map[string]json.RawMessage, erro
 	return found, nil
 }
 
+// ExactStrings reads the named top-level members of a JSON object as strings, matching each name
+// exactly: a struct decode also matches a name in another letter case, which the decoder the
+// frame is relayed to never reads. A missing or null member reads "", and a repeated one keeps
+// its last value. It reports false, with a nil map, when raw is not an object or a named member
+// is not a string.
+func ExactStrings(raw []byte, names ...string) (map[string]string, bool) {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) != nil {
+		return nil, false
+	}
+	vals := make(map[string]string, len(names))
+	for _, name := range names {
+		var s string
+		if v, ok := members[name]; ok && json.Unmarshal(v, &s) != nil {
+			return nil, false
+		}
+		vals[name] = s
+	}
+	return vals, true
+}
+
 // peekType reads a frame's `type` by its exact member name (exactMembers).
 func peekType(raw []byte) (string, error) {
 	m, err := exactMembers(raw, "type")

@@ -20,6 +20,13 @@ func TestClassifySignalFrame(t *testing.T) {
 		// mistaken for a signaling verb.
 		{"scalar", `null`, "", "video"},
 		{"array", `[1,2]`, "", "video"},
+		// The host's decoder matches member names exactly (node-agent session/signaling.rs), so
+		// a name in another letter case is an unknown member to it, and to the relay.
+		{"Type alone is no type", `{"Type":"answer","sdp":"v=0"}`, "", "video"},
+		{"Type after type does not replace it", `{"type":"ice","Type":"answer","candidate":{}}`, "ice", "video"},
+		{"PC alone is no pc", `{"type":"answer","PC":"audio","sdp":"v=0"}`, "answer", "video"},
+		{"Pc after pc does not replace it", `{"type":"offer","pc":"video","Pc":"audio","sdp":"v=0"}`, "offer", "video"},
+		{"a pc that is not a string", `{"type":"answer","pc":7,"sdp":"v=0"}`, "", "video"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

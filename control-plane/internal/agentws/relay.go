@@ -37,9 +37,9 @@ type browserReg struct {
 	displaced    chan struct{}
 	terminal     chan struct{}
 	// admit is a one-slot lock (send takes it, receive releases it) that serializes this
-	// socket's addressed writes (WhileCurrent) with its displacement (Register). Lock order:
-	// admit, then RelayBus.mu. A holder may be inside a socket write, so nothing may wait for
-	// admit while it holds RelayBus.mu or another registration's admit.
+	// socket's addressed writes and client-frame forwards (WhileCurrent) with its displacement
+	// (Register). Lock order: admit, then RelayBus.mu. A holder may be inside a socket write, so
+	// nothing may wait for admit while it holds RelayBus.mu or another registration's admit.
 	admit chan struct{}
 	// abort fails a write in flight on this socket. It must be safe beside that write and
 	// safe to call twice. nil: a displacement waits for the write.
@@ -48,7 +48,9 @@ type browserReg struct {
 
 // lockAdmit takes r.admit for a displacement, or reports false once ctx is done. An addressed
 // write that holds it past wait is on a socket whose send buffer has stayed full that long, so
-// it is aborted: its report is R6's to drop, and R1 must not wait out the write deadline.
+// it is aborted: its report is R6's to drop, and R1 must not wait out the write deadline. A
+// client-frame forward holds it only across SendSignaling, which never waits on the host's
+// connection.
 //
 // Accepted trade-off: the aborted socket cannot be written to, so it gets a bare drop (1006),
 // not 4410. A live tab reads that as a network drop and may re-attach, the ping-pong 4410
@@ -306,12 +308,17 @@ func (b *RelayBus) Current(sessionID, attachmentID string) bool {
 
 // WhileCurrent runs fn while attachmentID names the session's current browser socket, and
 // reports whether it ran. No later Register displaces that socket until fn returns, so fn is
-// where an addressed frame is written. fn must be bounded and must return once the socket's
-// abort has run: a displacement that has waited DisplaceWait aborts the write and then waits
-// for fn, relying on the write's deadline. fn must not call Register for the session. Forget
-// does not wait for fn: its callers must never block on a client's socket, and that socket's
-// pump writes the session-ended close after fn either way.
-// semantics: protocol/signaling-transport-failed.md R5, R6
+// where an addressed frame is written and where a client frame is queued for the host. fn must
+// be bounded and must return once the socket's abort has run: a displacement that has waited
+// DisplaceWait aborts the write and then waits for fn, relying on the write's deadline. fn must
+// not call Register for the session.
+//
+// Forget does not wait for fn: its callers must never block on a client's socket. A frame
+// admitted before the session ended can therefore be written just after. The contract allows
+// it: §2.2 has no row for a session ending, so the socket stays the session's current one until
+// it is displaced or closed, and its pump writes the session-ended close only after fn returns.
+// The client reads what it would read had the frame left a moment earlier.
+// semantics: protocol/signaling-transport-failed.md R5, R6, R11
 func (b *RelayBus) WhileCurrent(sessionID, attachmentID string, fn func()) bool {
 	b.mu.Lock()
 	reg, ok := b.browsers[sessionID]
@@ -380,11 +387,8 @@ func (b *RelayBus) logDropped(sessionID string, n int) {
 // isCodedError reports whether frame is a host `error` carrying a `code`; the relay
 // reads nothing else of the message.
 func isCodedError(frame []byte) bool {
-	var m struct {
-		Type string `json:"type"`
-		Code string `json:"code"`
-	}
-	return json.Unmarshal(frame, &m) == nil && m.Type == "error" && m.Code != ""
+	m, _ := ExactStrings(frame, "type", "code")
+	return m["type"] == "error" && m["code"] != ""
 }
 
 // SendSignaling wraps innerMsg (raw Phase 0 JSON) in a signaling envelope and
