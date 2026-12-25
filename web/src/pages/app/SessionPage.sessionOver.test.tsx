@@ -1236,8 +1236,8 @@ describe("SessionPage — the reveal waits for a verdict only the loader can sho
     return () => act(async () => pending[1]({ session: makeSession({ state_detail: "app presented" }) }));
   }
 
-  it("ended is held, then a late app-presented: the loader's card stays, with its button", async () => {
-    const late = await heldThenLatePresented({ state: "stopping", state_detail: "stop requested" });
+  it.each(["stopping", "stopped"])("ended is held on a %s read, then a late app-presented: the loader's card stays, with its button", async (state) => {
+    const late = await heldThenLatePresented({ state, state_detail: "stop requested" });
     expect(screen.getByText("The session ended before it started")).not.toBeNull();
     await late();
     await advance(3_000);
