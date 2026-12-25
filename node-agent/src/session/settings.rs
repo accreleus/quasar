@@ -791,7 +791,7 @@ impl Default for WebRtcPacer {
             pacing_factor: 1.25,
             max_carry_ticks: 1,
             max_queue_ms: 10,
-            rtx_lead: true,
+            rtx_lead: false,
             covers_fec: true,
         }
     }
