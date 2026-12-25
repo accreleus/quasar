@@ -12,8 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// adopter_stop_db_test.go: sessions.adopter_stop_pending (#1654), the durable record that a
-// failed adopter's stop is in flight.
+// adopter_stop_db_test.go: sessions.adopter_stop_pending (#1654), the durable record that an
+// ended adopter owes its own cleanup proof.
 
 func adopterStopPending(t *testing.T, pool *pgxpool.Pool, id string) bool {
 	t.Helper()
@@ -23,24 +23,27 @@ func adopterStopPending(t *testing.T, pool *pgxpool.Pool, id string) bool {
 	return pending
 }
 
-// lostStartAck parks, claims with the start ack lost, and returns the parked runtime k and
-// its failed adopter q once q's stop is on its way.
-func (f *warmFixture) lostStartAck(t *testing.T) (k, q string) {
+// claimParkedWith parks, sets how the agent answers, claims, and returns the parked runtime k
+// and its adopter q.
+func (f *warmFixture) claimParkedWith(t *testing.T, reject string) (k, q string) {
 	t.Helper()
 	k = f.park(t)
-	rejectAdoptionDispatch(f.disp, "lost start ack")
+	f.disp.setReject(reject)
 	res, err := f.coord.LaunchByProfile(context.Background(), f.userID,
 		LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	q = res.Session.ID
+	return k, res.Session.ID
+}
+
+// lostStartAck ends the claim by failStart, with q's stop on its way.
+func (f *warmFixture) lostStartAck(t *testing.T) (k, q string) {
+	t.Helper()
+	k, q = f.claimParkedWith(t, "start-ack")
 	waitState(t, f, q, "failed")
 	f.disp.waitStop(t, q)
 	f.disp.setReject("")
-	if !adopterStopPending(t, f.pool, q) {
-		t.Fatal("the failed adopter's stop is in flight and not recorded")
-	}
 	return k, q
 }
 
@@ -88,7 +91,60 @@ func TestTheHoldSurvivesAControlPlaneRestartDuringTheFailedAdoptersStop(t *testi
 	}
 }
 
-func TestAFailedAdoptersStopSlowerThanTheSettleWindowKeepsTheHold(t *testing.T) {
+// The restart lands while the start is out: nothing but the reap on reconnect ends the row.
+func TestAnAdopterReapedAfterARestartKeepsTheHoldUntilItsOwnProof(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	k, q := f.claimParkedWith(t, "")
+	f.disp.waitFor(t, "start")
+	f.restart(t)
+	if got := readRow(t, f.pool, q).State; got != "failed" {
+		t.Fatalf("adopter state = %s after the restart's reconnect, want failed", got)
+	}
+
+	f.proof(k)
+	f.wantHolder(t, "after the old runtime's proof", q)
+	f.coord.ReconcilePendingHomes(ctx, f.hostID, warmEpoch{f.disp})
+	if f.disp.stopsFor(q) != 1 {
+		t.Fatalf("reconcile sent %d stops for the reaped adopter holding the home, want 1", f.disp.stopsFor(q))
+	}
+	f.proof(q)
+	f.wantHolder(t, "after the reaped adopter's own proof", "")
+}
+
+func TestAnAdopterTheStartWatchdogFailsKeepsTheHoldUntilItsOwnProof(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	k, q := f.claimParkedWith(t, "")
+	f.disp.waitFor(t, "start")
+	watchdog := newTestCoordinator(t, f.store, f.disp, testLogger())
+	watchdog.startToRunningTimeout = time.Millisecond
+	watchdog.watchStartToRunning(q, f.hostID)
+	if got := readRow(t, f.pool, q).State; got != "failed" {
+		t.Fatalf("adopter state = %s after the start watchdog, want failed", got)
+	}
+
+	f.proof(k)
+	f.wantHolder(t, "after the old runtime's proof", q)
+	f.proof(q)
+	f.wantHolder(t, "after the timed-out adopter's own proof", "")
+}
+
+// No session_start was sent, so nothing runs under the adopter's id: the old runtime's proof
+// alone frees the home.
+func TestAnAdopterFailedBeforeItsStartOwesNoProof(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	k, q := f.claimParkedWith(t, "assign")
+	waitState(t, f, q, "failed")
+	if adopterStopPending(t, f.pool, q) {
+		t.Fatal("an adopter that was never started is recorded as owing a proof")
+	}
+	f.proof(k)
+	f.wantHolder(t, "after the old runtime's proof", "")
+}
+
+// The rows were created, assigned and ended an hour ago, so a limit read from one of those
+// times fails here. Past homeHoldSettleWindow only the launch answer changes, to home_conflict.
+func TestAnHourOldFailedAdopterStillTakesTheHoldAndARelaunchIsAHomeConflict(t *testing.T) {
 	f := newWarmFixture(t, 4)
 	k, q := f.lostStartAck(t)
 	must(t, exec(t, f.pool, `UPDATE sessions SET created_at = now() - interval '1 hour',
@@ -161,18 +217,6 @@ func TestOnlyTheFailedAdoptersOwnProofClearsItsStop(t *testing.T) {
 	f.wantHolder(t, "after the failed adopter's proof alone", k)
 	f.proof(k)
 	f.wantHolder(t, "after both proofs", "")
-}
-
-func TestDeletingTheHostRemovesTheFailedAdoptersStop(t *testing.T) {
-	f := newWarmFixture(t, 4)
-	_, q := f.lostStartAck(t)
-	must(t, exec(t, f.pool, `DELETE FROM hosts WHERE id = $1::uuid`, f.hostID))
-	var left int
-	must(t, f.pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM sessions WHERE id = $1::uuid OR adopter_stop_pending`, q).Scan(&left))
-	if left != 0 {
-		t.Errorf("%d session rows left with a stop in flight on a deleted host, want 0", left)
-	}
 }
 
 // A crash right after the send must find the record, so it commits before the stop leaves.

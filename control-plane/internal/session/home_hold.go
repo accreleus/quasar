@@ -35,16 +35,13 @@ func (s *Store) ClearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	return err
 }
 
-// markAdopterStop records, before its stop is sent, that a failed adopter owes its own
-// cleanup proof. Only that proof clears it (clearQualifiedHomeHolds). A mark left behind
-// cannot strand a home: it holds nothing itself, and a hold it takes over is on a terminal
-// row, whose stop ReconcilePendingHomes repeats until the agent answers.
-func (s *Store) markAdopterStop(ctx context.Context, sessionID string) error {
-	if _, err := s.pool.Exec(ctx, `UPDATE sessions SET adopter_stop_pending = true WHERE id = $1::uuid`, sessionID); err != nil {
-		return fmt.Errorf("mark adopter stop: %w", err)
-	}
-	return nil
-}
+// adopterOwesProofSQL selects the adopters whose end sets adopter_stop_pending, in the same
+// UPDATE: the agent may be building fresh under the row's id, and only the row's own proof
+// (clearQualifiedHomeHolds) says it is not. A row that reported anything non-terminal already
+// has the hold (transitionCore), so one that started needs no mark.
+// A mark left behind cannot strand a home: it holds nothing itself, and a hold it takes over is
+// on a terminal row, whose stop ReconcilePendingHomes repeats until the agent answers.
+const adopterOwesProofSQL = `adopt_session_id IS NOT NULL AND started_at IS NULL`
 
 // clearQualifiedHomeHolds is ClearQualifiedHomeHolds reporting how many holds
 // it released.
@@ -63,7 +60,7 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		return 0, nil
 	}
 	// The hold passes to a live row adopting the ended runtime, or to a failed one
-	// whose stop is still in flight (#1615): failStart marks the row before failing it.
+	// that still owes its own proof (#1615, adopterOwesProofSQL).
 	adoptRows, err := tx.Query(ctx, `SELECT id::text, state NOT IN ('stopped','failed'), adopter_stop_pending FROM sessions
 		WHERE adopt_session_id=$1::uuid AND host_id=$2::uuid ORDER BY id FOR UPDATE`, sessionID, hostID)
 	if err != nil {
@@ -94,10 +91,10 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 			return 0, fmt.Errorf("clear declined adoption: %w", err)
 		}
 	}
-	// This proof answers the session's own stop, if it was a failed adopter.
+	// The proof an ended adopter owes.
 	if _, err := tx.Exec(ctx, `UPDATE sessions SET adopter_stop_pending = false
 		WHERE id = $1::uuid AND adopter_stop_pending`, sessionID); err != nil {
-		return 0, fmt.Errorf("clear adopter stop: %w", err)
+		return 0, fmt.Errorf("clear owed adopter proof: %w", err)
 	}
 	rows, err := tx.Query(ctx, `SELECT user_id::text,canonical_app_id::text
 		FROM managed_home_claims WHERE pending_home_session_id=$1::uuid

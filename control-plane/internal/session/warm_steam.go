@@ -1223,7 +1223,7 @@ func (c *Coordinator) failBeforeAgent(sessionID, adoptID string, hostID *string,
 		c.log.Info("launch abandoned during a stop; not failing the session",
 			"session_id", sessionID, "reason", reason)
 	} else {
-		c.failSession(sessionID, reason)
+		c.failSessionOwing(sessionID, nil, reason, nil, "", false) // no session_start was sent
 	}
 	if err := c.store.releaseUnusedSharedClaim(context.Background(), sessionID); err != nil {
 		c.log.Warn("releasing an unused shared home claim failed", "session_id", sessionID, "err", err)

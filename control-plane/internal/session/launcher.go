@@ -1214,15 +1214,6 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 
 func (c *Coordinator) failStart(sess Session, hostID, reason string) {
 	stopAdopter := sess.AdoptSessionID != "" && !c.stopInGrace(sess.ID)
-	if stopAdopter {
-		// Committed before the row fails, so the old runtime's proof cannot clear the
-		// hold while this stop is in flight (#1615). Its own write, not part of the
-		// failure: a reconnect may have failed the row already.
-		if err := c.store.markAdopterStop(context.Background(), sess.ID); err != nil {
-			c.log.Error("adopting session stop not recorded; its home may be released early",
-				"session_id", sess.ID, "err", err)
-		}
-	}
 	// Record the failure before a fast stop report can end the row cleanly.
 	c.failCommand(sess.ID, reason)
 	if stopAdopter {

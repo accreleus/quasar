@@ -534,11 +534,16 @@ func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *st
 // always), and reports whether this call moved the row. An empty endReason
 // leaves end_reason to the derive default.
 func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string, endReason string) bool {
+	return c.failSessionOwing(sessionID, only, reason, detail, endReason, true)
+}
+
+// failSessionOwing is failSessionIf; proofOwed is transitionCore's.
+func (c *Coordinator) failSessionOwing(sessionID string, only rowGuard, reason string, detail *string, endReason string, proofOwed bool) bool {
 	var er *string
 	if endReason != "" {
 		er = &endReason
 	}
-	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er)
+	sess, _, err := c.store.transitionCore(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er, proofOwed)
 	if errors.Is(err, errSessionMoved) {
 		// The guard said no: the expected end of every healthy start watchdog (#1761), so not worth an Info line.
 		c.log.Debug("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
