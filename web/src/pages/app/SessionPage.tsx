@@ -357,9 +357,9 @@ function SessionPageBody() {
   // twice and a second mint would burn the first one's token. Ignored once
   // sessionRuntime's own replacement-mint path (L4) re-seats `signalCoords`.
   //
-  // Two tabs, last attach wins, loser is told (#526): the relay's Register
-  // still displaces the incumbent peer, but now via explicit takeover — control
-  // plane closes the displaced socket with 4410 (not 1000), transport maps it
+  // Two tabs, last mint wins, loser is told (#526): this mint is the newest, so
+  // the relay displaces the incumbent peer — control plane closes the loser's
+  // socket with 4410 (not 1000), transport maps it
   // to recovery phase `superseded`, sessionRuntime L6 renders
   // `takenOverFailure()` instead of minting.
   //

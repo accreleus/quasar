@@ -11,7 +11,8 @@
 //	4404  session not found or terminal — at attach, and (#93) mid-session the
 //	      moment the session reaches a terminal state
 //	4409  session not yet assigned to a host (retry shortly)
-//	4410  this attachment was taken over by a later attach (#526)
+//	4410  this attachment was taken over by an attach with a later-minted token,
+//	      or refused because such an attach is current (#526)
 //	4500  relay to agent unavailable (host offline, or its inbound queue is
 //	      saturated — #93)
 //
@@ -47,8 +48,8 @@ const (
 	wsCloseTokenInvalid = 4401
 	wsCloseNotFound     = 4404
 	wsCloseNotAssigned  = 4409
-	// wsCloseTakenOver tells a displaced browser that a LATER attach owns this
-	// session's signaling now (#526). It is terminal by construction: the client
+	// wsCloseTakenOver tells a browser that an attach whose token was minted later
+	// owns this session's signaling (#526). It is terminal by construction: the client
 	// must render "taken over elsewhere" and must NOT mint a replacement token,
 	// because minting is what makes two tabs evict each other forever.
 	wsCloseTakenOver    = 4410
@@ -61,6 +62,7 @@ const (
 	// signaling frame without its nonblocking send dropping the tail.
 	relayBufSize            = 256
 	browserReadLimit        = 256 << 10
+	refusedCloseWait        = 2 * time.Second
 	signalFailureLimit      = 10
 	signalFailureTTL        = time.Minute
 	signalFailureMaxIPs     = 4096
@@ -268,7 +270,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// registration; past it the socket is closed.
 	attachCtx, cancelAttach := context.WithTimeout(ctx, h.validationTimeout)
 	defer cancelAttach()
-	sess, err := h.store.ConsumeSignalingToken(attachCtx, token)
+	sess, mintedAt, err := h.store.ConsumeSignalingToken(attachCtx, token)
 	h.failures.Release(clientIP)
 	if errors.Is(err, session.ErrTokenInvalid) {
 		// The only outcome that is actual evidence of a bad/guessed
@@ -323,11 +325,23 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	fromAgent := make(chan agentws.RelayFrame, 2*relayBufSize)
 	// The abort lets a later attach fail an addressed write stalled on this socket instead of
 	// waiting out browserWriteTimeout; the pump then exits on the failed write.
-	signals, registered := h.relay.RegisterSocket(attachCtx, sess.ID, fromAgent, func() {
+	signals, err := h.relay.RegisterSocket(attachCtx, sess.ID, mintedAt, fromAgent, func() {
 		writeAborted.Store(true)
 		_ = conn.Close()
 	})
-	if !registered {
+	if errors.Is(err, agentws.ErrLaterMintAttached) {
+		// R1c: 4410, not 4404, which would make the client mint again and take the session back.
+		wsClose(wsCloseTakenOver, "session attached from another client", "later-mint-attached")
+		// Closing with client bytes unread resets the connection, and the client can then lose
+		// the 4410. Discard them until the client answers the close, or the bound passes.
+		conn.SetPongHandler(nil) // the one above would extend the bound
+		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
+		for err = nil; err == nil; {
+			_, _, err = conn.NextReader()
+		}
+		return
+	}
+	if err != nil {
 		// The token is spent and the previous socket stays current; the client attaches again.
 		wsClose(wsCloseNotFound, "internal error", "register-timed-out")
 		return
@@ -366,7 +380,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// deaf to agent frames and must tear down now.
 	// #526: close with a code the client can act on; 1000 looked like an
 	// ordinary hang-up, so the displaced tab re-minted and displaced the
-	// displacer, ping-pong forever. Last attach wins and the loser is told it
+	// displacer, ping-pong forever. The last mint wins and the loser is told it
 	// lost. A client's own reconnect also lands here, harmlessly: its old
 	// transport is already torn down, so only a still-live socket — a
 	// different tab — observes this frame.

@@ -74,7 +74,7 @@ func TestRevokingTheAllRowStopsOnlyTheUsersItUncovers(t *testing.T) {
 	if _, err := store.MintSignalingToken(ctx, lost); !errors.Is(err, ErrSessionTerminal) {
 		t.Errorf("signaling token for the stopped session: %v, want ErrSessionTerminal", err)
 	}
-	if _, err := store.ConsumeSignalingToken(ctx, mintedBefore.Plaintext); !errors.Is(err, ErrSessionTerminal) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, mintedBefore.Plaintext); !errors.Is(err, ErrSessionTerminal) {
 		t.Errorf("consuming a token minted before the revoke: %v, want ErrSessionTerminal", err)
 	}
 }
@@ -504,7 +504,7 @@ func TestTokenConsumeWaitsForAStopInFlight(t *testing.T) {
 
 	consumed := make(chan error, 1)
 	go func() {
-		_, err := store.ConsumeSignalingToken(ctx, tok.Plaintext)
+		_, _, err := store.ConsumeSignalingToken(ctx, tok.Plaintext)
 		consumed <- err
 	}()
 	select {

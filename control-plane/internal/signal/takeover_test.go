@@ -46,9 +46,9 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 	// Dial returning only means the upgrade finished — the handler still has
 	// the token consume (DB roundtrips) ahead of it before it reaches
 	// relay.Register. If tab 2 dials now, a loaded runner can register tab 2
-	// FIRST, so tab 1 displaces tab 2 and then waits out its read deadline for
-	// a close that never comes (the 5.07s i/o-timeout flake, issue #36).
-	// "Last attach wins" is defined by Register order, not dial order, so the
+	// FIRST, so tab 1 is refused, not displaced: also 4410, for another reason.
+	// The last mint wins, and tab 2's token does not exist yet, but tab 1 is
+	// only displaced if it registered before tab 2, so the
 	// test must observe tab 1's registration before creating tab 2: a frame
 	// delivered on the agent leg reaches the browser socket only after
 	// Register (buffered frames flush immediately after it), so reading it
