@@ -81,8 +81,17 @@ curl --fail --cacert "$QUASAR_TLS_DIR/fullchain.pem" "https://$QUASAR_PUBLIC_HOS
 Confirm `Strict-Transport-Security`, `Content-Security-Policy`, and `X-Frame-Options` headers, then
 launch a session from the HTTPS origin and confirm its signaling URL upgrades over WSS.
 
-The Content-Security-Policy's `connect-src` allows `'self'`, `ws:`, `wss:` and `https:`. A
-WebTransport session connects to the agent's own `https:` origin (its listener, or the host's public
-URL), which can change after the page loads, and signaling can use the proxy's public origin rather
-than the page's. A reverse proxy that sets its own CSP must allow the same, or WebTransport sessions
-fail to connect (#1147).
+The Content-Security-Policy's `connect-src` on a page is `'self'`, the origin this client signals
+on (the page's own, or `PUBLIC_BASE_URL` / `X-Forwarded-Host` behind a proxy) and `https:` (#1149).
+Files and API responses get at most `'self'`. Without `PUBLIC_BASE_URL`, a proxy that rewrites
+`Host` and sends no `X-Forwarded-Host` puts its upstream address in the page's policy, so set one of
+them. Reload open pages after changing `PUBLIC_BASE_URL`.
+
+- **Closed:** WebSockets to any other origin.
+- **Still open:** HTTPS to any host. A WebTransport session connects to the host's own `https:`
+  origin, and the page is served before sign-in, so listing those origins would show them to anyone.
+- **Use a plain or punycode (`xn--`) name in `PUBLIC_BASE_URL`.** CSP cannot express an IPv6 address,
+  an underscore or a non-ASCII name. A page opened on such an address still signals, because `'self'`
+  covers its own origin (not in older Safari, WebKit bug 235873). If signaling is on a different
+  origin with such a name, the browser blocks it.
+- **A reverse proxy that sets its own policy** must allow the same three, or sessions fail to connect.

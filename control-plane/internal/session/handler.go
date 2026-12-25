@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -38,7 +37,7 @@ type Handler struct {
 		Record(context.Context, string, string, string, string, map[string]any) error
 	}
 	// publicBaseURL is PUBLIC_BASE_URL, consulted only for proxied requests; see
-	// signalingURL.
+	// httpx.SignalingOrigin.
 	publicBaseURL string
 	// iceServers is QUASAR_ICE_SERVERS (#509), handed to the client on every set
 	// of signaling coordinates. Nil is the default and the LAN case; it still
@@ -1250,65 +1249,10 @@ func canAccess(u auth.User, s Session) bool {
 	return s.UserID == u.ID || u.Role == "admin"
 }
 
-// signalingURL derives the ws/wss endpoint from the request, per signaling.md's
-// "derive from origin" rule.
-//
-// A secure page must receive wss:// or the browser blocks it as mixed content —
-// true for the native TLS listener (r.TLS, #376) and behind a TLS-terminating
-// proxy, which reaches us over plain HTTP with X-Forwarded-Proto: https.
-//
-// The HOST half has the same problem: a proxy that rewrites Host to its upstream
-// (the nginx default) makes us hand the browser our own private listener, which
-// the client then dials directly and never reaches — the page loads while
-// signaling silently never starts, reading as a hung launch. So a PROXIED
-// request resolves the host most-authoritative-first: PUBLIC_BASE_URL, the only
-// source a client cannot influence; then X-Forwarded-Host, which is
-// client-settable and therefore used only for the address handed back to that
-// same caller with their own single-use token.
-//
-// A request with no X-Forwarded-* header is not proxied and keeps r.Host, so a
-// PUBLIC_BASE_URL set for invite links cannot break direct LAN access.
+// signalingURL is the signaling address handed to this client. The page's CSP allows
+// the same origin, so both come from httpx.SignalingOrigin.
 func (h *Handler) signalingURL(r *http.Request) string {
-	scheme := "ws"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "wss"
-	}
-	host := r.Host
-	if forwardedHost, forwardedScheme, ok := h.forwardedOrigin(r); ok {
-		host = forwardedHost
-		if forwardedScheme != "" {
-			scheme = forwardedScheme
-		}
-	}
-	return fmt.Sprintf("%s://%s/v1/signal", scheme, host)
-}
-
-// forwardedOrigin returns the host (and, when it comes from PUBLIC_BASE_URL, the
-// ws scheme) the client should be sent back to, or ok=false when the request did
-// not arrive through a proxy and r.Host already is the answer.
-func (h *Handler) forwardedOrigin(r *http.Request) (host, scheme string, ok bool) {
-	xfHost := r.Header.Get("X-Forwarded-Host")
-	if xfHost == "" && r.Header.Get("X-Forwarded-Proto") == "" && r.Header.Get("X-Forwarded-For") == "" {
-		return "", "", false // not proxied
-	}
-	if u, err := url.Parse(h.publicBaseURL); err == nil && u.Host != "" {
-		switch u.Scheme {
-		case "https":
-			return u.Host, "wss", true
-		case "http":
-			return u.Host, "ws", true
-		}
-	}
-	if xfHost != "" {
-		// A comma list means a chain of proxies; the left-most is the client's.
-		if i := strings.IndexByte(xfHost, ','); i >= 0 {
-			xfHost = xfHost[:i]
-		}
-		if xfHost = strings.TrimSpace(xfHost); xfHost != "" {
-			return xfHost, "", true
-		}
-	}
-	return "", "", false
+	return httpx.SignalingOrigin(r, h.publicBaseURL) + "/v1/signal"
 }
 
 func nullable(s string) any {

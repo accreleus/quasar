@@ -1533,7 +1533,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 	// routing; in dev the Vite proxy does this instead (vite.config.ts).
 	if s.cfg.WebRoot != "" {
 		s.log.Info("serving SPA", "root", s.cfg.WebRoot)
-		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument))
+		mux.Handle("/", httpx.SPAHandler(s.cfg.WebRoot, s.cfg.PlayDocument, httpx.ConnectSrc(s.cfg.PublicBaseURL)))
 		pins := s.enrollPins
 		if pins == nil {
 			static := s.cfg.EnrollPins.Or(s.cfg.EnrollFallback)
