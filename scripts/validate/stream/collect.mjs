@@ -4,7 +4,10 @@
 // docs/testing-e2e-suite.md is the guide.
 //
 //   QUASAR_ADMIN_TOKEN=<bearer> node scripts/validate/stream/collect.mjs <bundle-dir> \
-//       --base-url <stack url>
+//       --base-url <stack url> [--hooks <dir> | QUASAR_E2E_HOOKS=<dir>]
+//
+// With an executable `log-agent` in the hooks directory it also keeps each session's agent log
+// lines (agentlog.mjs): the one thing the control plane's answers do not hold.
 //
 // The bearer is read from the environment and never from argv: any local user can
 // read another process's argv out of `ps`. It is never written into the bundle.
@@ -24,6 +27,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { LOG_HOOK, QUIC_STATS, agentLogRows, readAgentLog } from "./agentlog.mjs";
+import { DEFAULT_TIMEOUT_MS, hookScript } from "./hooks.mjs";
 import { OLD_SHAPED_RUNNER, SECRETS, SHAPED_ROWS, SOURCES, isCredentialName, isEncoder, manifestKeys, validateBundle } from "./bundle.mjs";
 import { postedPolls } from "./scenarios/stream-shaped.mjs";
 
@@ -672,9 +677,9 @@ const traceShape = (t) =>
   isObj(t) && (t.events === undefined || (Array.isArray(t.events) && t.events.every(point))) && (t.series === undefined || isObj(t.series));
 
 // Files the collector writes for one session, in a scenario directory (the first) or sessions/<id>/.
-const sessionFiles = (i) => ["diagnostic-bundle.json", "session.json", "conditions.json", "metrics.jsonl", "trace.json", ...(i === 0 ? ["host-half.json"] : [])];
+const sessionFiles = (i) => ["diagnostic-bundle.json", "session.json", "conditions.json", "metrics.jsonl", "trace.json", "agent-log.jsonl", ...(i === 0 ? ["host-half.json"] : [])];
 // Files a client half never has: any of them means the bundle already claims a host half.
-const CLAIM_FILES = ["host-half.json", "diagnostic-bundle.json", "conditions.json"];
+const CLAIM_FILES = ["host-half.json", "diagnostic-bundle.json", "conditions.json", "agent-log.jsonl"];
 
 function claimsHostHalf(scDir) {
   const holds = (d) => CLAIM_FILES.some((f) => fs.existsSync(path.join(d, f)));
@@ -701,6 +706,7 @@ function intact(item) {
       if (session.started_at_ms === undefined) return;
       const diag = readJson(path.join(out, "diagnostic-bundle.json"));
       need(isObj(diag) && isObj(diag.series) && Array.isArray(diag.events), "diagnostic-bundle.json");
+      need(item.prior.agent_log?.collected !== true || fs.existsSync(path.join(out, "agent-log.jsonl")), "agent-log.jsonl");
       need(fs.existsSync(path.join(out, "metrics.jsonl")), "metrics.jsonl");
       readRows(path.join(out, "metrics.jsonl"));
       const trace = readJson(path.join(out, "trace.json"));
@@ -722,7 +728,7 @@ function intact(item) {
  * Returns `{ complete, problems, incomplete, scenarios, sessions, collected }` (`refusedBefore` when
  * the bundle was refused before any request). Throws with `code` "unauthorized", "usage" or "claimed".
  */
-export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis.fetch, now = Date.now, resume = false } = {}) {
+export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis.fetch, now = Date.now, resume = false, hooksDir = null, env = process.env, hookTimeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   if (!token) throw new Error("no admin bearer: QUASAR_ADMIN_TOKEN is empty");
   if (!baseUrl) throw new Error("no --base-url");
   const origin = parseBase(baseUrl);
@@ -805,6 +811,23 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
 
   const { write, commit, discard, put } = writer(dir, token);
   const get = (route) => getJson(origin, token, fetchFn, route);
+  const logHook = hooksDir === null ? null : hookScript(hooksDir, LOG_HOOK);
+  const noLogHook = `no executable log-agent hook (${LOG_HOOK}) was given in HOOKS=`;
+  const notes = [];
+  // The session's agent log through the operator's hook. A hook that was given and fails leaves the
+  // scenario uncollected, so RESUME=1 reads it again.
+  const agentLog = async (scenario, d) => {
+    const r = await readAgentLog(logHook, env, {
+      QUASAR_E2E_SCENARIO: scenario,
+      QUASAR_E2E_SESSION: d.id,
+      QUASAR_E2E_HOST_ID: d.row.host_id,
+      // Wider than the trace window: the client's leave is logged during teardown, on the host's own clock.
+      QUASAR_E2E_FROM: new Date(d.from - 30_000).toISOString(),
+      QUASAR_E2E_TO: new Date(d.to + 30_000).toISOString(),
+    }, hookTimeoutMs);
+    need(r.failed === undefined, `the ${LOG_HOOK} hook failed (${r.failed})`);
+    return agentLogRows(r.text, d.id);
+  };
   const todo = plan.filter((p) => !p.done && p.ids.length);
   const state = new Map(); // scenario -> { collected, agent } once this run is done
   for (const p of plan) state.set(p.name, p.done && p.ids.length ? { collected: true, agent: p.prior.node_agent, encoder: p.prior.encoder ?? null } : { collected: !p.ids.length, agent: undefined, encoder: null });
@@ -847,7 +870,11 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
     };
     let reason = null;
     try {
-      for (const id of p.ids) docs.push(await fetchSession(get, id, now, note));
+      for (const id of p.ids) {
+        const d = await fetchSession(get, id, now, note);
+        if (logHook && !d.never) d.log = await agentLog(p.name, d);
+        docs.push(d);
+      }
     } catch (e) {
       if (!(e instanceof Unreadable)) throw e;
       reason = `session ${p.ids[docs.length]}: ${e.message}`;
@@ -868,6 +895,7 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
         write(path.join(out, "session.json"), sessionRow(d.row, d.never, note));
         write(path.join(out, "conditions.json"), conditions(d.effective, note));
         if (d.never) return;
+        if (d.log) write(path.join(out, "agent-log.jsonl"), d.log.rows);
         write(path.join(out, "diagnostic-bundle.json"), foldDiagnostic(d.reads));
         const measured = d.reads.map((r) => r.diag.clock).find((c) => c.unmeasured !== true);
         write(path.join(out, "trace.json"), {
@@ -889,9 +917,23 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
         leftOut.identity += cpLeftOut.identity;
         cpCounted = true;
       }
+      // Only a session that ran has log lines to read; only a WebTransport one ends with QUIC stats.
+      const ran = docs.filter((d) => !d.never);
+      const wt = ran.filter((d) => d.row.transport === "webtransport");
+      const quic = (d) => d.log.rows.filter((r) => r.event === QUIC_STATS).length;
+      let agentLogFact = null;
+      if (logHook && ran.length) {
+        const sum = (f) => ran.reduce((n, d) => n + f(d), 0);
+        agentLogFact = { collected: true, lines: sum((d) => d.log.rows.length), quic_stats_lines: sum(quic), unattributed_lines: sum((d) => d.log.unattributed) };
+        for (const d of wt.filter((x) => !quic(x))) notes.push(`${p.name}: the agent log held no end-of-session QUIC stats for session ${d.id} (${d.log.unattributed} line(s) named no session)`);
+      } else if (wt.length) {
+        agentLogFact = { collected: false, reason: noLogHook };
+        notes.push(`${p.name}: WebTransport, and the agent's QUIC stats were not collected: ${noLogHook}`);
+      }
       write(path.join(p.scDir, "host-half.json"), {
         collected: true,
         read_at_ms: readAt,
+        ...(agentLogFact ? { agent_log: agentLogFact } : {}),
         node_agent: agent,
         encoder,
         ...(docs.every((d) => d.never) ? { trace: "the session never started" } : {}),
@@ -942,6 +984,7 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
     complete: allDone(),
     incomplete,
     problems: validateBundle(dir),
+    notes,
     scenarios: plan.length,
     sessions: total,
     collected: plan.filter((p) => state.get(p.name).collected).reduce((n, p) => n + p.ids.length, 0),
@@ -949,13 +992,15 @@ export async function collect(dir, { baseUrl, token, fetch: fetchFn = globalThis
 }
 
 function parseArgs(argv) {
-  const args = { dir: null, baseUrl: null, resume: false };
+  const args = { dir: null, baseUrl: null, resume: false, hooks: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--base-url") {
       args.baseUrl = argv[(i += 1)] ?? null;
     } else if (a.startsWith("--base-url=")) {
       args.baseUrl = a.slice("--base-url=".length);
+    } else if (a === "--hooks") {
+      args.hooks = argv[(i += 1)] ?? "";
     } else if (a === "--resume") {
       args.resume = true;
     } else if (a === "-h" || a === "--help") {
@@ -969,7 +1014,7 @@ function parseArgs(argv) {
   return args;
 }
 
-const USAGE = 'usage: QUASAR_ADMIN_TOKEN=<bearer> collect.mjs <bundle-dir> --base-url <stack url> [--resume]';
+const USAGE = 'usage: QUASAR_ADMIN_TOKEN=<bearer> collect.mjs <bundle-dir> --base-url <stack url> [--resume] [--hooks <dir>]';
 
 /** The CLI. Returns the exit code so a test can drive it with a canned `fetch`. */
 export async function main(argv, { fetch: fetchFn = globalThis.fetch, env = process.env } = {}) {
@@ -998,9 +1043,16 @@ export async function main(argv, { fetch: fetchFn = globalThis.fetch, env = proc
     return EXIT.error;
   }
 
+  const hooksDir = args.hooks ?? (env.QUASAR_E2E_HOOKS || null);
+  if (hooksDir !== null && !fs.statSync(hooksDir, { throwIfNoEntry: false })?.isDirectory()) {
+    console.error("HOOKS must be a directory of hook scripts");
+    console.log(`RESULT status=error target=e2e-collect reason=usage`);
+    return EXIT.error;
+  }
+
   let result;
   try {
-    result = await collect(args.dir, { baseUrl: args.baseUrl, token, fetch: fetchFn, resume: args.resume });
+    result = await collect(args.dir, { baseUrl: args.baseUrl, token, fetch: fetchFn, resume: args.resume, hooksDir, env });
   } catch (e) {
     console.error(e.message);
     const reason = { unauthorized: "unauthorized", usage: "usage", claimed: "host-half-present" }[e.code] ?? "collect-failed";
@@ -1008,6 +1060,7 @@ export async function main(argv, { fetch: fetchFn = globalThis.fetch, env = proc
     return EXIT.error;
   }
 
+  for (const n of result.notes ?? []) console.error(`NOTE ${n}`);
   if (result.problems.length) {
     for (const p of result.problems) console.error(p);
     const why = result.refusedBefore ? " reason=invalid-before-collect" : "";

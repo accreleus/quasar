@@ -108,6 +108,8 @@ const STATS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 struct EncodeStats {
     since: std::time::Instant,
     times: Vec<u64>,
+    /// The session's span: `add` runs on a GStreamer thread, which has none of its own.
+    span: tracing::Span,
 }
 
 impl EncodeStats {
@@ -121,6 +123,7 @@ impl EncodeStats {
         self.times.sort_unstable();
         let at = |q: f64| self.times[((self.times.len() - 1) as f64 * q) as usize] as f64 / 1e6;
         tracing::info!(
+            parent: &self.span,
             token = "pyrowave-encode-stats",
             frames = self.times.len(),
             fps = format!("{:.1}", self.times.len() as f64 / span.as_secs_f64()),
@@ -440,6 +443,7 @@ pub(crate) fn start_with(
             let stats = Mutex::new(EncodeStats {
                 since: std::time::Instant::now(),
                 times: Vec::new(),
+                span: tracing::Span::current(),
             });
             move |_, info| {
                 encoded.release();

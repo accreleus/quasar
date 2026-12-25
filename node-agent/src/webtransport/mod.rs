@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio::time::{timeout_at, Instant};
+use tracing::Instrument as _;
 use web_transport_quinn::{quinn, RecvStream, Request, SendStream, Session};
 
 pub(crate) use audio::Audio;
@@ -2489,6 +2490,10 @@ async fn authenticate(
         governor,
         &hello.session_id,
     )
+    // A connection task is outside the runner's session span; without this its lines (the
+    // client's leave, the congestion estimator) name no session, and `e2e-collect` keeps
+    // only the lines that do (#1619).
+    .instrument(crate::logging::session_span(&hello.session_id))
     .await;
 }
 

@@ -42,13 +42,15 @@ export function hookScript(dir, name) {
   }
 }
 
-/** Runs `file phase` with `env`; resolves (never rejects) with the exit, the output as read (the caller redacts, then caps it) and whether the timeout killed it. */
-export function runHook(file, phase, env, timeoutMs, onSpawn = () => {}) {
+/** Runs `file phase` with `env`; resolves (never rejects) with the exit, the output as read (the caller redacts, then caps it) and whether the timeout killed it. `truncated` says stdout went past `readMax`. */
+export function runHook(file, phase, env, timeoutMs, onSpawn = () => {}, readMax = READ_MAX) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const chunks = { stdout: [], stderr: [] };
-    const remaining = { stdout: READ_MAX, stderr: READ_MAX };
+    const remaining = { stdout: readMax, stderr: READ_MAX };
+    let truncated = false;
     const take = (k) => (b) => {
+      if (k === "stdout" && b.length > remaining[k]) truncated = true;
       if (!remaining[k]) return;
       const kept = b.length <= remaining[k] ? b : Buffer.from(b.subarray(0, remaining[k]));
       chunks[k].push(kept);
@@ -64,7 +66,7 @@ export function runHook(file, phase, env, timeoutMs, onSpawn = () => {}) {
       resolve({
         stdout: Buffer.concat(chunks.stdout).toString("utf8"),
         stderr: Buffer.concat(chunks.stderr).toString("utf8"),
-        ms: Date.now() - t0, code: null, signal: null, timedOut: false, ...r,
+        ms: Date.now() - t0, code: null, signal: null, timedOut: false, truncated, ...r,
         ...(ledgerError ? { code: null, error: ledgerError, stderr: ledgerError } : {}),
       });
     };

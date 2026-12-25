@@ -1862,6 +1862,8 @@ async fn governed_at_leave(mut send: SendStream, captured: &Captured) -> (bool, 
             .lines()
             .find(|l| l.contains("webtransport-client-quic-stats"))
         {
+            // #1619: the line names its session, or a collected bundle cannot keep it.
+            assert!(line.contains(&format!("session{{id={SESSION} ")), "{line}");
             let field = |name: &str| {
                 let value = line.split(name).nth(1).expect("logged");
                 value.split(' ').next().unwrap().to_string()
