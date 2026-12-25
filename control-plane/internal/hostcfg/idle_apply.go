@@ -375,9 +375,7 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 // entry changed since stays in it: until that is reviewed the journal gate is not
 // complete and no grant is built, and once complete each row reads as the journal does.
 const knownAcceptedAttemptsSQL = `(SELECT id::text AS id,group_key,scope,phase FROM host_config_attempts
-		WHERE host_id=$1::uuid AND started_at IS NOT NULL
-		UNION ALL SELECT attempt_id::text,group_key,'restart',phase FROM host_journal_restored_history
-		WHERE host_id=$1::uuid AND accepted_at IS NOT NULL) known`
+		WHERE host_id=$1::uuid AND started_at IS NOT NULL) known`
 
 func acceptedAttemptSetDigest(ctx context.Context, db idleQueryDB, hostID, group string) (string, error) {
 	rows, err := db.Query(ctx, `SELECT id,phase FROM `+knownAcceptedAttemptsSQL+` WHERE group_key=$2 ORDER BY id`, hostID, group)
