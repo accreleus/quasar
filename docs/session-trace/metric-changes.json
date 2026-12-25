@@ -24,6 +24,17 @@
         "browser.i2p_p50_ms",
         "browser.i2p_max_ms"
       ]
+    },
+    "2026-12-25.1": {
+      "webtransport": [
+        "browser.g2g_p50_ms",
+        "browser.g2g_p95_ms",
+        "browser.g2g_max_ms",
+        "browser.bench_n",
+        "browser.bench_decoded",
+        "browser.no_image",
+        "browser.missing_indices"
+      ]
     }
   }
 }

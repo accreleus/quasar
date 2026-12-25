@@ -336,6 +336,7 @@ an `AlignedSet` in which every browser/native point sits on the host clock and e
 agent point is untouched (agent stamps **are** the host clock — they are what the
 exercise aligns *to*). `normalizeSeries`, `computeDerivedWindows` and `classify` all
 consume that set, so there is no path on which a rule reads an unaligned point.
+The per-frame read (§11) uses `Clock.ToHost`, unrounded.
 
 Until 2026-08-23 the offset was measured, stored, emitted in the bundle — and applied
 nowhere. Agent points (host wall-clock at drain) and browser points (`Date.now()`)
