@@ -658,6 +658,8 @@ export function StorageTab() {
                 for good, or nothing on it still uses this home. The user starts with a new, empty home, unless the
                 app runs on that machine again. If its storage root is on a network share that other hosts use too,
                 those hosts reach the same files, and a container left running on it could still write to this home.
+                The same goes for that machine itself if it is enrolled again.
+                Quasar cannot check this for you: its record of what ran on that machine was removed with the host.
               </div>
             )}
             <label className="col gap2">

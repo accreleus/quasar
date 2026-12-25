@@ -357,7 +357,8 @@ type ReleasedHomeClaim struct {
 // exists is refused: choosing between live copies is the rest of #347.
 //
 // A hold on such a claim can never get its proof, so the release ends it, but only when the
-// request names it. The checks below run in the contract's order (control-api.md §Storage).
+// request names it. The checks below run in the contract's order (control-api.md
+// §App placement, homes and explicit image cleanup).
 //
 // Lock order is the GC path's: the per-user advisory lock, then the claim,
 // then its user_homes rows.
