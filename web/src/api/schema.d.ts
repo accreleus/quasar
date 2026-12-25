@@ -7742,6 +7742,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/hosts/{id}/journal-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read the journal entries a restored database has no record of.
+         * @description The restart-scope entries of the agent's last complete journal inventory that the database has neither an attempt nor an approval row for. Empty when the quarantine has another cause or more than 256 entries are unknown. Normative behavior: control-api.md section "Accepting restored journal history".
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The current review. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["JournalReview"];
+                    };
+                };
+                /** @description validation_failed: malformed host ID. */
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found: unknown host. */
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/hosts/{id}/journal-review/accept-restored": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept the reviewed journal entries as history of a restored database.
+         * @description The administrator states that the database was restored from an earlier backup and names the reviewed list. The listed final entries are recorded as accepted history and audited once; the journal gate returns to pending. It opens nothing: the host stays restricted until the agent's next complete inventory is reconciled. No attempt is written, no setting changes and nothing is sent to the agent. A repeat on a host that is no longer quarantined answers 200 and writes nothing. Every 4xx writes nothing. Normative behavior: control-api.md section "Accepting restored journal history".
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["JournalAcceptRestoredRequest"];
+                };
+            };
+            responses: {
+                /** @description Accepted, or already accepted; the review as it now reads. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["JournalReview"];
+                    };
+                };
+                /** @description validation_failed: malformed host ID, or a body other than exactly {"acknowledge":"database_restored","review":"<64 lowercase hex>"}. No write. */
+                400: components["responses"]["ValidationFailed"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                /** @description not_found: unknown host. No write. */
+                404: components["responses"]["NotFound"];
+                /** @description journal_not_quarantined: the journal gate is not quarantined and the host has no accepted history. journal_not_repairable: the review is null (another cause, an unfinished or uncertain entry, or nothing listed). journal_review_changed: review does not name the current list. No write. */
+                409: components["responses"]["Conflict"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/hosts/{id}/policy/retry": {
         parameters: {
             query?: never;
@@ -11608,6 +11712,37 @@ export interface components {
             current: components["schemas"]["HostPolicy"];
             /** @description Keys changed since expected_revision. */
             changed_keys: string[];
+        };
+        JournalReview: {
+            /**
+             * @description The host's journal gate.
+             * @enum {string}
+             */
+            state: "pending" | "complete" | "quarantined";
+            /** @description Opaque token naming exactly the listed entries. Null unless the gate is quarantined and every listed entry is final. */
+            review: string | null;
+            entries: components["schemas"]["JournalReviewEntry"][];
+        };
+        JournalReviewEntry: {
+            /** Format: uuid */
+            attempt_id: string;
+            group: string;
+            revision: string;
+            content_sha256: string;
+            /** @description The agent's journal phase. Only applied, recovered and released can be accepted. */
+            phase: string;
+            journal_sequence: string;
+            /** Format: date-time */
+            reported_at: string;
+        };
+        JournalAcceptRestoredRequest: {
+            /**
+             * @description The administrator states that this database was restored from an earlier backup.
+             * @enum {string}
+             */
+            acknowledge: "database_restored";
+            /** @description The review token read from GET journal-review. */
+            review: string;
         };
         HostPolicyRetryRequest: {
             group: string;

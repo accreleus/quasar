@@ -904,6 +904,24 @@ export function cancelHostIdleApply(token: string, hostId: string, attemptId: st
 export function releaseHostRecoveryHold(token: string, hostId: string, attemptId: string): Promise<IdleApplyAttempt> {
   return apiFetch<IdleApplyAttempt>(`/admin/hosts/${hostId}/idle-apply/${attemptId}/release-recovery`, { token, method: "POST", body: { acknowledge: "unverified" } });
 }
+/** Restart-scope entries of a host's agent journal that the database has no record of
+ *  (#1865). Hand-typed until the pinned OpenAPI carries the draft amendment.
+ *  `review` names the listed set and is null when accepting is not possible. */
+export type JournalReview = {
+  state: "pending" | "complete" | "quarantined";
+  review: string | null;
+  entries: {
+    attempt_id: string; group: string; revision: string; content_sha256: string;
+    phase: string; journal_sequence: string; reported_at: string;
+  }[];
+};
+export function getHostJournalReview(token: string, hostId: string, signal?: AbortSignal): Promise<JournalReview> {
+  return apiFetch<JournalReview>(`/admin/hosts/${hostId}/journal-review`, { token, signal });
+}
+/** `acknowledge` says the operator restored this database from an earlier dump. */
+export function acceptHostRestoredJournal(token: string, hostId: string, review: string): Promise<JournalReview> {
+  return apiFetch<JournalReview>(`/admin/hosts/${hostId}/journal-review/accept-restored`, { token, method: "POST", body: { acknowledge: "database_restored", review } });
+}
 /** Re-arm one next-session group whose transient retry budget is exhausted.
  *  A control plane that does not serve the route yet answers 404. */
 export function retryHostPolicyGroup(token: string, hostId: string, group: string): Promise<HostPolicyView> {

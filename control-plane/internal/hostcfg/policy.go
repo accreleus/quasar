@@ -603,79 +603,20 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 		return empty, err
 	}
 	for group, scope := range groups {
-		// A deployment candidate has no digest until current-connection baseline
-		// evidence resolves it. Non-owned groups retain intent for later upgrade
-		// but cannot claim typed execution through the legacy writer.
-		settings := map[string]PolicyChoice{}
-		resolvedSettings := map[string]any{}
-		for key, choice := range allChoices {
-			selected, _ := policyGroup(key)
-			if selected == group {
-				settings[key] = choice
-				if choice.Source == "explicit" {
-					resolvedSettings[key] = choice.Value
-				}
-			}
-		}
-		var digest *string
-		// A partial hardware edit implicitly includes deployment choices for
-		// its omitted dependent keys. Preview resolves those against the live
-		// connection; a digest over only the persisted subset would falsely
-		// mismatch the full reviewed candidate.
-		if len(settings) == len(resolvedSettings) && (group != "hardware" || len(settings) == len(PolicyGroupKeys(group))) {
-			payload := map[string]any{"group": group, "scope": scope, "revision": strconv.FormatInt(next, 10), "settings": settings, "resolved_settings": resolvedSettings}
-			value, e := digestJSON(payload)
-			if e != nil {
-				return empty, e
-			}
-			digest = &value
+		digest, err := desiredGroupDigest(group, scope, next, allChoices)
+		if err != nil {
+			return empty, err
 		}
 		status := "pending"
 		if !owned[group] {
 			status = "upgrade_required"
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO host_setting_groups(host_id,group_key,desired_revision,desired_digest,scope,status) VALUES($1::uuid,$2,$3,$4,$5,$6) ON CONFLICT(host_id,group_key) DO UPDATE SET desired_revision=excluded.desired_revision,desired_digest=excluded.desired_digest,scope=excluded.scope,status=excluded.status`, hostID, group, next, digest, scope, status); err != nil {
+		revoked, err := setGroupDesired(ctx, tx, hostID, group, scope, status, next, digest)
+		if err != nil {
 			return empty, err
 		}
-		if scope == "restart" {
-			if _, err := tx.Exec(ctx, `INSERT INTO host_approval_review_tokens(host_id,group_key,review_id)
-				VALUES($1::uuid,$2,gen_random_uuid()) ON CONFLICT(host_id,group_key) DO NOTHING`, hostID, group); err != nil {
-				return empty, err
-			}
-			// A changed disruptive group invalidates only its own unstarted
-			// approval. An offered grant keeps protection until the agent's
-			// complete journal proves it never accepted the command.
-			var approvalID, approvalState string
-			approvalErr := tx.QueryRow(ctx, `SELECT id::text,state FROM host_config_approvals
-				WHERE host_id=$1::uuid AND group_key=$2 AND state IN ('approved','offered')`, hostID, group).Scan(&approvalID, &approvalState)
-			if approvalErr != nil && !errors.Is(approvalErr, pgx.ErrNoRows) {
-				return empty, approvalErr
-			}
-			if approvalErr == nil {
-				revokedAttempt = approvalID // at most one approval is open per host
-				if err := rotateHostReviewTokens(ctx, tx, hostID); err != nil {
-					return empty, err
-				}
-				if err := tx.QueryRow(ctx, `SELECT state FROM host_config_approvals WHERE id=$1::uuid FOR UPDATE`, approvalID).Scan(&approvalState); err != nil {
-					return empty, err
-				}
-				if approvalState == "approved" {
-					if _, err := tx.Exec(ctx, `UPDATE host_config_approvals SET state='superseded' WHERE id=$1::uuid`, approvalID); err != nil {
-						return empty, err
-					}
-					if _, err := tx.Exec(ctx, `DELETE FROM host_admission_restrictions
-						WHERE host_id=$1::uuid AND owner_kind='idle_apply' AND owner_id=$2::uuid`, hostID, approvalID); err != nil {
-						return empty, err
-					}
-				} else {
-					if _, err := tx.Exec(ctx, `UPDATE host_config_approvals SET state='cancel_pending' WHERE id=$1::uuid`, approvalID); err != nil {
-						return empty, err
-					}
-				}
-			}
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO host_reconcile_obligations(host_id,kind,resource_key,revision,next_attempt_at) VALUES($1::uuid,'setting',$2,$3,now()) ON CONFLICT(host_id,kind,resource_key) DO UPDATE SET revision=excluded.revision,next_attempt_at=now(),retry_count=0`, hostID, group, next); err != nil {
-			return empty, err
+		if revoked != "" {
+			revokedAttempt = revoked // at most one approval is open per host
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE hosts SET status=`+releasedStatusSQL+` WHERE id=$1::uuid AND status='draining'
@@ -701,6 +642,84 @@ func (s *Store) savePolicy(ctx context.Context, hostID, expected string, changes
 		return empty, err
 	}
 	return s.GetPolicy(ctx, hostID)
+}
+
+// desiredGroupDigest is nil until every choice of the group is explicit. A
+// deployment candidate has no digest before current-connection baseline evidence
+// resolves it, and a partial hardware edit implies deployment choices for its
+// omitted keys: a digest over the persisted subset would mismatch the reviewed
+// candidate. The digest covers the whole persisted group, not one edit's keys.
+func desiredGroupDigest(group, scope string, revision int64, allChoices map[string]PolicyChoice) (*string, error) {
+	settings := map[string]PolicyChoice{}
+	resolvedSettings := map[string]any{}
+	for key, choice := range allChoices {
+		selected, _ := policyGroup(key)
+		if selected == group {
+			settings[key] = choice
+			if choice.Source == "explicit" {
+				resolvedSettings[key] = choice.Value
+			}
+		}
+	}
+	if len(settings) != len(resolvedSettings) || group == "hardware" && len(settings) != len(PolicyGroupKeys(group)) {
+		return nil, nil
+	}
+	value, err := digestJSON(map[string]any{"group": group, "scope": scope, "revision": strconv.FormatInt(revision, 10), "settings": settings, "resolved_settings": resolvedSettings})
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+// setGroupDesired moves one group to a new desired revision. The caller holds
+// the host row. Non-owned groups keep intent as upgrade_required: they cannot
+// claim typed execution through the legacy writer.
+func setGroupDesired(ctx context.Context, tx pgx.Tx, hostID, group, scope, status string, next int64, digest *string) (string, error) {
+	revoked := ""
+	if _, err := tx.Exec(ctx, `INSERT INTO host_setting_groups(host_id,group_key,desired_revision,desired_digest,scope,status) VALUES($1::uuid,$2,$3,$4,$5,$6) ON CONFLICT(host_id,group_key) DO UPDATE SET desired_revision=excluded.desired_revision,desired_digest=excluded.desired_digest,scope=excluded.scope,status=excluded.status`, hostID, group, next, digest, scope, status); err != nil {
+		return "", err
+	}
+	if scope == "restart" {
+		if _, err := tx.Exec(ctx, `INSERT INTO host_approval_review_tokens(host_id,group_key,review_id)
+			VALUES($1::uuid,$2,gen_random_uuid()) ON CONFLICT(host_id,group_key) DO NOTHING`, hostID, group); err != nil {
+			return "", err
+		}
+		// A changed disruptive group invalidates only its own unstarted
+		// approval. An offered grant keeps protection until the agent's
+		// complete journal proves it never accepted the command.
+		var approvalID, approvalState string
+		approvalErr := tx.QueryRow(ctx, `SELECT id::text,state FROM host_config_approvals
+			WHERE host_id=$1::uuid AND group_key=$2 AND state IN ('approved','offered')`, hostID, group).Scan(&approvalID, &approvalState)
+		if approvalErr != nil && !errors.Is(approvalErr, pgx.ErrNoRows) {
+			return "", approvalErr
+		}
+		if approvalErr == nil {
+			revoked = approvalID
+			if err := rotateHostReviewTokens(ctx, tx, hostID); err != nil {
+				return "", err
+			}
+			if err := tx.QueryRow(ctx, `SELECT state FROM host_config_approvals WHERE id=$1::uuid FOR UPDATE`, approvalID).Scan(&approvalState); err != nil {
+				return "", err
+			}
+			if approvalState == "approved" {
+				if _, err := tx.Exec(ctx, `UPDATE host_config_approvals SET state='superseded' WHERE id=$1::uuid`, approvalID); err != nil {
+					return "", err
+				}
+				if _, err := tx.Exec(ctx, `DELETE FROM host_admission_restrictions
+					WHERE host_id=$1::uuid AND owner_kind='idle_apply' AND owner_id=$2::uuid`, hostID, approvalID); err != nil {
+					return "", err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `UPDATE host_config_approvals SET state='cancel_pending' WHERE id=$1::uuid`, approvalID); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO host_reconcile_obligations(host_id,kind,resource_key,revision,next_attempt_at) VALUES($1::uuid,'setting',$2,$3,now()) ON CONFLICT(host_id,kind,resource_key) DO UPDATE SET revision=excluded.revision,next_attempt_at=now(),retry_count=0`, hostID, group, next); err != nil {
+		return "", err
+	}
+	return revoked, nil
 }
 
 // SaveLegacyPatch routes a revisionless compatibility edit through the same
