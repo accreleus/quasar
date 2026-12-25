@@ -18,7 +18,8 @@ import type { App } from "../../api/types";
 
 vi.mock("../../api/library");
 vi.mock("../../api/home");
-vi.mock("../../webrtc/capability", () => ({
+vi.mock("../../webrtc/capability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../webrtc/capability")>()),
   probeCodecs: () => ({ h264: true, hevc: true, av1: true }),
 }));
 vi.mock("./library/libraryExtras", async (orig) => ({

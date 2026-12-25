@@ -375,6 +375,13 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		}
 		return LaunchResult{}, err
 	}
+	if lp.IdempotencyKey != "" {
+		// The key is bound from here: a client that has gone must find its launch
+		// live on the repeat, not failed by this request's cancelled reads.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
 	if p.claim != nil {
 		sess.AdoptSessionID = p.claim.id
 		// The claim ended the parked row by SQL, with no afterTerminal to drop its entries.
@@ -473,6 +480,9 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 
 	return LaunchResult{Session: sess, SignalingToken: tok.Plaintext, TokenExpiresAt: tok.ExpiresAt, Notice: sess.notice, Transport: transport}, nil
 }
+
+// keyedLaunchFinishTimeout bounds a keyed launch once it no longer follows its request.
+const keyedLaunchFinishTimeout = 30 * time.Second
 
 // mintLaunchTransport mints the first transport token when the plan chose WebTransport, sets it
 // on sess for the assign dispatch and returns the options for the 201. Nil for a WebRTC session,

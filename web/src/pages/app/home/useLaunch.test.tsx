@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as libraryApi from "../../../api/library";
 import { ApiError } from "../../../api/client";
 import type { App, ProfilesResponse } from "../../../api/types";
+import { AuthContext, type AuthContextValue } from "../../../auth/context";
 import { ToastProvider } from "../../../components/Toast";
 import { useLaunch } from "./useLaunch";
 
@@ -196,6 +197,64 @@ describe("useLaunch idempotency key (#1866)", () => {
 
     expect(libraryApi.launchSession).toHaveBeenCalledTimes(2);
     expect(key(1)).not.toBe(key(0));
+  });
+
+  // GET /v1/me advertised launch_idempotency_v1.
+  function renderLaunchWithCapability() {
+    const auth: AuthContextValue = {
+      status: "authenticated",
+      user: null,
+      token: "tok",
+      isAdmin: false,
+      sessionExpired: false,
+      launchIdempotency: true,
+      login: vi.fn(),
+      claim: vi.fn(),
+      logout: vi.fn(),
+    };
+    return renderHook(
+      () =>
+        useLaunch({
+          token: "tok",
+          apps: [app],
+          liveSession: null,
+          canDecodeH264: true,
+          fetchProfiles: async () => null,
+          revealDetail: () => {},
+        }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <AuthContext.Provider value={auth}>{wrapper({ children })}</AuthContext.Provider>
+        ),
+      },
+    );
+  }
+
+  it("repeats a POST that got no answer, with the same key, when the server advertises the capability", async () => {
+    vi.mocked(libraryApi.launchSession)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce({ session: { id: "made-earlier" } } as never);
+    const { result } = renderLaunchWithCapability();
+
+    act(() => {
+      void result.current.launchApp(app, "1080p60");
+    });
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/app/session/made-earlier"), { timeout: 3000 });
+    expect(libraryApi.launchSession).toHaveBeenCalledTimes(2);
+    expect(key(1)).toBe(key(0));
+  });
+
+  it("does not repeat a POST that got no answer without the capability", async () => {
+    vi.mocked(libraryApi.launchSession).mockRejectedValue(new TypeError("Failed to fetch"));
+    const { result } = renderLaunch();
+
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+
+    expect(libraryApi.launchSession).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Launch failed")).toBeTruthy();
   });
 
   it("joins the session a repeat names, which carries no signaling", async () => {

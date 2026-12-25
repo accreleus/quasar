@@ -477,28 +477,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// omitempty everywhere: the idempotency digest is this struct re-marshalled, and a
-	// member added later must not change the digest of a request that lacks it.
-	var req struct {
-		AppID      string  `json:"app_id"`
-		ProfileID  *string `json:"profile_id,omitempty"`
-		ClientType *string `json:"client_type,omitempty"` // "native" | "browser"; absent ⇒ browser
-		// The launch REQUEST, absent ⇒ false. A plain bool, not a pointer: there
-		// is nothing to distinguish an absent value from an explicit false.
-		Mic bool `json:"mic,omitempty"`
-		// "webrtc" | "webtransport"; absent ⇒ the profile decides.
-		Transport *string `json:"transport,omitempty"`
-		// Amendment 58: Ultra-low latency (PyroWave) picked; a wrong type is a 400 here.
-		PyroWave bool `json:"pyrowave,omitempty"`
-		Stream   *struct {
-			Width       *int32  `json:"width,omitempty"`
-			Height      *int32  `json:"height,omitempty"`
-			FPS         *int32  `json:"fps,omitempty"`
-			BitrateKbps *int32  `json:"bitrate_kbps,omitempty"`
-			H264Profile *string `json:"h264_profile,omitempty"`
-			Codec       *string `json:"codec,omitempty"`
-		} `json:"stream,omitempty"`
-	}
+	var req launchRequest
 	// Present and malformed is a 400, never ignored.
 	idemKey := ""
 	if keys := r.Header.Values("Idempotency-Key"); len(keys) > 0 {
@@ -569,13 +548,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	lp.PyroWave = req.PyroWave
 	if idemKey != "" {
-		canonical, err := json.Marshal(req)
-		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not launch session")
-			return
-		}
-		sum := sha256.Sum256(canonical)
-		lp.IdempotencyKey, lp.RequestHash = idemKey, sum[:]
+		lp.IdempotencyKey, lp.RequestHash = idemKey, req.digest()
 	}
 
 	res, err := h.coord.LaunchByProfile(r.Context(), user.ID, lp)
@@ -719,6 +692,40 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 }
 
 const noticeCodeSteamLibraryNotShared = "steam_library_not_shared"
+
+// launchRequest is the POST /v1/sessions body.
+//
+// omitempty everywhere, and never rename or reorder a member: digest is this
+// struct re-marshalled, and a changed digest turns every stored key into a 409
+// (guarded by TestLaunchRequestDigestIsPinned).
+type launchRequest struct {
+	AppID      string  `json:"app_id"`
+	ProfileID  *string `json:"profile_id,omitempty"`
+	ClientType *string `json:"client_type,omitempty"` // "native" | "browser"; absent ⇒ browser
+	// The launch REQUEST, absent ⇒ false. A plain bool, not a pointer: there
+	// is nothing to distinguish an absent value from an explicit false.
+	Mic bool `json:"mic,omitempty"`
+	// "webrtc" | "webtransport"; absent ⇒ the profile decides.
+	Transport *string `json:"transport,omitempty"`
+	// Amendment 58: Ultra-low latency (PyroWave) picked; a wrong type is a 400 here.
+	PyroWave bool `json:"pyrowave,omitempty"`
+	Stream   *struct {
+		Width       *int32  `json:"width,omitempty"`
+		Height      *int32  `json:"height,omitempty"`
+		FPS         *int32  `json:"fps,omitempty"`
+		BitrateKbps *int32  `json:"bitrate_kbps,omitempty"`
+		H264Profile *string `json:"h264_profile,omitempty"`
+		Codec       *string `json:"codec,omitempty"`
+	} `json:"stream,omitempty"`
+}
+
+// digest identifies the launch for an Idempotency-Key repeat
+// (control-api.md §Launch idempotency key, "The same launch").
+func (r launchRequest) digest() []byte {
+	canonical, _ := json.Marshal(r) // strings, ints and bools only: cannot fail
+	sum := sha256.Sum256(canonical)
+	return sum[:]
+}
 
 // semantics: control-api.md §Launch idempotency key
 var idempotencyKeyRE = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)

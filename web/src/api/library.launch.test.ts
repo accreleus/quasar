@@ -9,10 +9,10 @@ describe("launchSession", () => {
   it("sends the idempotency key as the Idempotency-Key header, not in the body", async () => {
     const fetchMock = vi.fn().mockResolvedValue(answer());
     vi.stubGlobal("fetch", fetchMock);
-    await launchSession("tok", { app_id: "app-1" }, undefined, "0f8fad5b-d9cb-469f-a165-70867728950e");
+    await launchSession("tok", { app_id: "app-1" }, undefined, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toMatch(/\/sessions$/);
-    expect(init.headers["Idempotency-Key"]).toBe("0f8fad5b-d9cb-469f-a165-70867728950e");
+    expect(init.headers["Idempotency-Key"]).toBe("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     expect(JSON.parse(init.body)).toEqual({ app_id: "app-1" });
   });
 

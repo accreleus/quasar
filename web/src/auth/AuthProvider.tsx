@@ -16,6 +16,7 @@ import { reportBestEffortFailure } from "../lib/reportBestEffortFailure";
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [user, setUser] = useState<User | null>(null);
+  const [launchIdempotency, setLaunchIdempotency] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   // True when the session ended because the server rejected the token, as
   // opposed to the user signing out. Read once by /login, then cleared.
@@ -38,9 +39,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     authApi
       .getMe(persisted.token)
-      .then(({ user: fresh }) => {
+      .then(({ user: fresh, launch_idempotency_v1 }) => {
         if (cancelled) return;
         setUser(fresh);
+        setLaunchIdempotency(launch_idempotency_v1 === true);
         // Re-write into whichever store the token came from: a rehydrate must
         // not silently promote a session-only token to a persistent one.
         saveSession({ token: persisted.token, expiresAt: persisted.expiresAt, user: fresh }, { remember: rememberedStore });
@@ -167,6 +169,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     token,
     isAdmin: user?.role === "admin",
     sessionExpired,
+    launchIdempotency,
     login,
     claim,
     logout,
