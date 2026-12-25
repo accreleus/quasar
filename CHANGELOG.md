@@ -113,6 +113,10 @@ own; the two do not move together, and that is deliberate.
 - The E2E `stream-hold` runner now launches a 4K profile: `profile: 2160p120` asks the Launch options sheet for its "4K" resolution row instead of "2160p", which it does not have (#1717). `docs/testing-e2e-suite.md` lists the accepted heights.
 - The WebGPU presenter no longer tracks submit completions for frames it draws without the sharpen pass, so the sharpen self-disable check costs nothing while the pass is off (#1754).
 
+### Security
+
+- serde_json 1.0.157 and rustls-webpki 0.103.16 in the node agent (RUSTSEC-2026-0650, -0649, -0659, -0382). The agent's build was not exploitable through the WebTransport handshake (serde_json's `raw_value` feature is off); this removes the latent case. The agent now rejects distrusted emSign intermediates on its outbound TLS.
+
 ### Known limits
 - **Instance lock during a database outage (#1762):** if a control plane loses its database connection and a second control plane takes over the same database, both can run at once for a short time: about 5 seconds on a clean disconnect, up to about 15 seconds if the first can still reach the database, and up to about 75 seconds if it cannot. During that time the first one's background workers can still send commands to agents before it exits.
 - **WebTransport fallback on sparse reordering (#1446):** a second with only a few datagrams no longer falls back over a single late datagram, but sparse loss bursts that each carry two or more datagrams at least 15 ms late can still switch the session to WebRTC, which 0.6.7 did not do. Whether real Wi-Fi produces this pattern is not known (#1836).
@@ -120,6 +124,7 @@ own; the two do not move together, and that is deliberate.
 - **Protocol amendment 111 scope:** 0.6.8 implements amendment 111's restart gate, the media owner and idle deadline, and the relay rules. It does not implement the transport-failure report path (`transport_failed`, `attachment_id`, `offer_seq`, `accepts`); that is planned for a later release.
 - **Safari release testing waived:** the Safari release-test rows were not run for this release.
 - **WebTransport stays opt-in:** there is no WebTransport default flip in 0.6.8; WebTransport remains opt-in.
+- **Client advisories:** the bundled `/play` preview and the alpha native client carry serde_json 1.0.154, url 2.5.8 and heapless 0.9.3 advisories, reachable only through data from the user's own server; they are fixed in the next client build.
 
 ## 0.6.7 — 2026-12-06
 
