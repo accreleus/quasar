@@ -95,7 +95,10 @@ func (s *Store) GuardPlacementForSwap(ctx context.Context, sessionID string, app
 // instead. The comparison is commit order (mapping revision against the revision the launch read),
 // never updated_at, which is now() at the mapping transaction's START and can predate the session
 // when that transaction waits on mappingCapLock (#1555). A running session with NULL names mounts
-// nothing, and one with no recorded revision carries no mapping. Runs in the guard transaction
+// nothing, and one with no recorded revision carries no mapping. While a session still adopts, its
+// agent may have built it fresh, so the tool must also be in what its assign carried (#1911). The
+// copied revision still decides carried: a mapping at or below it existed before the claim, so the
+// later assign read it too. Runs in the guard transaction
 // after its placement and home checks and before any claim, hold or write.
 // semantics: control-api.md §Compatibility tools, "Placement".
 func compatToolNotMounted(ctx context.Context, q rowQuerier, sessionID string, app LaunchApp) error {
@@ -106,7 +109,8 @@ func compatToolNotMounted(ctx context.Context, q rowQuerier, sessionID string, a
 	var usable, mounted, carried bool
 	err := q.QueryRow(ctx, `
 		SELECT t.tag, t.enabled AND NOT t.name_conflict AND NOT t.pin_conflict,
-		       COALESCE(t.steam_name = ANY(k.compat_tool_names), false),
+		       COALESCE(t.steam_name = ANY(k.compat_tool_names), false)
+		         AND (k.adopt_session_id IS NULL OR COALESCE(t.steam_name = ANY(k.compat_tool_names_sent), false)),
 		       COALESCE(m.revision <= k.compat_mapping_revision, false)
 		FROM sessions k, compat_tool_mappings m JOIN compat_tools t ON t.id = m.tool_id
 		WHERE k.id = $1::uuid AND m.provider = 'steam' AND m.external_id = $2 AND t.family = 'ge'`,

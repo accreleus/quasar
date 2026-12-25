@@ -73,24 +73,37 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	//
 	// The hold passes to a live row adopting the ended runtime, or to a failed one
 	// that still owes its own proof (#1615, adopterOwesProofSQL).
-	adoptRows, err := tx.Query(ctx, `SELECT id::text, id=$1::uuid, host_id::text, state NOT IN ('stopped','failed'), adopter_stop_pending
+	//
+	// The heir adopts the adopter's own runtime: a claim or a park can end the adopter before
+	// this proof arrives. The subquery yields one row at most (sessions_one_adopter).
+	// One generation is enough: this proof is asked for at the adopter's first report, before the
+	// heir's assign, so it is due before the heir runs and can be adopted in turn.
+	adoptRows, err := tx.Query(ctx, `SELECT id::text, id=$1::uuid, adopt_session_id IS NOT DISTINCT FROM $1::uuid,
+		       host_id::text, state NOT IN ('stopped','failed'), adopter_stop_pending
 		FROM sessions WHERE id=$1::uuid OR (adopt_session_id=$1::uuid AND host_id=$2::uuid)
+		   OR (adopt_session_id=(SELECT a.id FROM sessions a WHERE a.adopt_session_id=$1::uuid) AND host_id=$2::uuid)
 		ORDER BY id FOR UPDATE`, sessionID, hostID)
 	if err != nil {
 		return 0, fmt.Errorf("lock cleanup session and its adopters: %w", err)
 	}
-	var adopter *string
+	var adopter, heir *string
 	var adopterLive, foreign bool
 	for adoptRows.Next() {
 		var id string
-		var ended, live, stopPending bool
+		var ended, adopts, live, stopPending bool
 		var owner *string
-		if err := adoptRows.Scan(&id, &ended, &owner, &live, &stopPending); err != nil {
+		if err := adoptRows.Scan(&id, &ended, &adopts, &owner, &live, &stopPending); err != nil {
 			adoptRows.Close()
 			return 0, fmt.Errorf("read cleanup session: %w", err)
 		}
 		if ended {
 			foreign = owner == nil || *owner != hostID
+			continue
+		}
+		if !adopts {
+			if live {
+				heir = &id
+			}
 			continue
 		}
 		if adopter == nil && (live || stopPending) {
@@ -106,10 +119,21 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		return 0, nil
 	}
 	// A live adopter's runtime ended: the agent declined and builds fresh, so it adopts
-	// nothing. A failed adopter keeps the link, which homeHoldRefusal reads as stopping.
+	// nothing and mounts the compat tools its assign carried. A failed adopter keeps the link,
+	// which homeHoldRefusal reads as stopping.
 	if adopter != nil && adopterLive {
-		if _, err := tx.Exec(ctx, `UPDATE sessions SET adopt_session_id = NULL WHERE id = $1::uuid`, *adopter); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET adopt_session_id = NULL,
+			    compat_tool_names = compat_tool_names_sent, compat_mapping_revision = compat_mapping_revision_sent
+			WHERE id = $1::uuid`, *adopter); err != nil {
 			return 0, fmt.Errorf("clear declined adoption: %w", err)
+		}
+	}
+	// The heir copied the ended adopter's names before this proof said they were wrong.
+	if heir != nil {
+		if _, err := tx.Exec(ctx, `UPDATE sessions h SET compat_tool_names = a.compat_tool_names_sent,
+			    compat_mapping_revision = a.compat_mapping_revision_sent
+			FROM sessions a WHERE h.id = $1::uuid AND a.id = h.adopt_session_id`, *heir); err != nil {
+			return 0, fmt.Errorf("correct inherited compat tools: %w", err)
 		}
 	}
 	// The proof an ended adopter owes.

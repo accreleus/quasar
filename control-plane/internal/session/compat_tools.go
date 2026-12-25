@@ -57,9 +57,8 @@ func compatSpec(entries []compat.Entry, mount []string) *agentws.CompatToolsSpec
 
 // fitCompatTools keeps compat_tools only on a connection that advertised compat_tools_v1, re-reads
 // it under the tool rows' share locks and records the mounted names on the session in the same
-// transaction (compat.Store.Assign). An adoption keeps the parked session's names, which the claim
-// copied (adoptRuntime): the Steam it adopts mounted them when it started. It is re-read only when
-// Required, because the agent may build it fresh. An error fails the launch, which must not run
+// transaction (compat.Store.Assign), an adoption's too: the agent may build it fresh, and its row then
+// takes the names recorded here (clearQualifiedHomeHolds). An error fails the launch, which must not run
 // without its game's mapped GE tool: the tool is no longer usable on the host, or the spec is
 // Required and the read failed or the connection cannot take it. Any other failed read is fail-open:
 // it sends nothing, records nothing, and the session gets Steam's own default.
@@ -72,9 +71,6 @@ func (c *Coordinator) fitCompatTools(a agentws.SessionAssignCmd, epoch agentws.H
 			return a, errCompatToolsUnsupported
 		}
 		a.CompatTools = nil
-		return a, nil
-	}
-	if a.AdoptSessionID != "" && !a.CompatTools.Required {
 		return a, nil
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, compatReadTimeout)

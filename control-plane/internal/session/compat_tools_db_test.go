@@ -282,27 +282,37 @@ func TestAFailingCompatReadLeavesTheLaunchGoingThrough(t *testing.T) {
 	}
 }
 
-// An adoption keeps what the parked Steam mounted when it started: the claim copies the names. An
-// adoption that is not Required is not re-read, and none overwrites them (control-api.md §Warm
-// Steam, claim).
+// An adoption keeps what the parked Steam mounted when it started: the claim copies the names, and
+// the assign records what it carries beside them. When that cannot be recorded nothing is sent, and
+// a take-over of a game with no GE mapping goes on (control-api.md §Warm Steam, claim).
 func TestAnAdoptionKeepsTheParkedSessionsMountedNames(t *testing.T) {
 	f := newSupersedeFixture(t)
 	ctx := context.Background()
+	name := installGE(t, f.warmFixture)
 	must(t, exec(t, f.pool, `UPDATE sessions SET compat_tool_names = ARRAY['GE-Proton9-1'] WHERE id = $1::uuid`, f.parkedA))
 	tx, err := f.pool.Begin(ctx)
 	must(t, err)
 	must(t, adoptRuntime(ctx, tx, f.parkedA, f.play))
 	must(t, tx.Commit(ctx))
+	in := agentws.SessionAssignCmd{SessionID: f.play, AdoptSessionID: f.parkedA, CompatTools: f.coord.compatToolsFor(f.steam, f.hostID)}
 
-	spec := f.coord.compatToolsFor(f.steam, f.hostID)
-	breakAssignRead(t, f.warmFixture, "timeout") // a re-read would drop the block
-	out, err := f.coord.fitCompatTools(agentws.SessionAssignCmd{SessionID: f.play, AdoptSessionID: f.parkedA, CompatTools: spec}, compatEpoch{}, f.hostID)
-	must(t, err)
-	if out.CompatTools == nil {
-		t.Error("the adopting assign lost compat_tools")
+	restore := breakAssignRead(t, f.warmFixture, "timeout")
+	if out, err := f.coord.fitCompatTools(in, compatEpoch{}, f.hostID); err != nil || out.CompatTools != nil {
+		t.Errorf("fit = %+v, %v when the read fails, want no block and no error", out.CompatTools, err)
 	}
-	if got := recordedNames(t, f.warmFixture, f.play); len(got) != 1 || got[0] != "GE-Proton9-1" {
-		t.Errorf("adopting session names = %v, want the parked session's [GE-Proton9-1], though that tool is not mounted by a fresh read", got)
+	restore()
+	out, err := f.coord.fitCompatTools(in, compatEpoch{}, f.hostID)
+	must(t, err)
+	if out.CompatTools == nil || !slices.Equal(out.CompatTools.Mount, []string{name}) {
+		t.Errorf("compat_tools = %+v, want %s mounted", out.CompatTools, name)
+	}
+	if got := recordedNames(t, f.warmFixture, f.play); !slices.Equal(got, []string{"GE-Proton9-1"}) {
+		t.Errorf("adopting session names = %v, want the parked session's [GE-Proton9-1]", got)
+	}
+	var sent []string
+	must(t, f.pool.QueryRow(ctx, `SELECT compat_tool_names_sent FROM sessions WHERE id = $1::uuid`, f.play).Scan(&sent))
+	if !slices.Equal(sent, []string{name}) {
+		t.Errorf("names sent = %v, want [%s]", sent, name)
 	}
 }
 
