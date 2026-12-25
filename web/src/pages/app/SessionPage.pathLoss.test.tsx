@@ -145,6 +145,7 @@ describe("SessionPage — a session that ended after the reveal without a reason
 });
 
 describe("SessionPage — while a rebuild fails to attach", () => {
+  const PATH_LOST = { type: "transport_failed", pc: "video", reason: "ice_failed" };
   const cancelled = () => {
     expect(screen.getByText("Connection recovery stopped").closest(".banner")?.textContent).toContain("Recovery cancelled");
     expect(screen.getByRole("button", { name: "Back to library" })).not.toBeNull();
@@ -192,7 +193,7 @@ describe("SessionPage — while a rebuild fails to attach", () => {
   it("Cancel is offered while a rebuild's mints fail, and stops them (#1853)", async () => {
     const { ws } = await streaming();
     mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
-    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await act(async () => ws.get(PATH_LOST)); // rendered before the clock moves, as in a browser
     await advance(5_000);
     expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
     const mints = mintSignalingToken.mock.calls.length;
@@ -206,7 +207,7 @@ describe("SessionPage — while a rebuild fails to attach", () => {
   it("says stopped only once it has stopped (#1853)", async () => {
     const { ws } = await streaming();
     mintSignalingToken.mockRejectedValue(new ApiError(503, "agent_not_connected", "the host agent is reconnecting; retry shortly"));
-    ws.get({ type: "transport_failed", pc: "video", reason: "ice_failed" });
+    await act(async () => ws.get(PATH_LOST)); // rendered before the clock moves, as in a browser
     await advance(5_000);
     expect(screen.queryByText("Connection recovery stopped")).toBeNull();
     expect(screen.getByText("Recovering connection").closest(".banner")?.textContent).toContain("Connection lost. Reconnecting…");
