@@ -346,11 +346,16 @@ func (s *Store) Create(ctx context.Context, actorID string, w Write) (Drive, err
 	}
 	var name, containerPath string
 	var nameTaken, pathTaken bool
-	if _, err = pgx.ForEachRow(rows, []any{&name, &containerPath}, func() error {
+	for rows.Next() {
+		if err := rows.Scan(&name, &containerPath); err != nil {
+			rows.Close()
+			return Drive{}, fmt.Errorf("scan sibling drive: %w", err)
+		}
 		nameTaken = nameTaken || name == w.Name
 		pathTaken = pathTaken || Overlaps(w.ContainerPath, containerPath)
-		return nil
-	}); err != nil {
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
 		return Drive{}, fmt.Errorf("read sibling drives: %w", err)
 	}
 	// The contract's order: the first refusal that applies is the one reported.
@@ -630,15 +635,18 @@ func (s *Store) Folders(ctx context.Context, id string) ([]Folder, error) {
 	var folder *string
 	var f Folder
 	var created *time.Time
-	_, err = pgx.ForEachRow(rows, []any{&folder, &f.UserID, &f.Username, &created, &f.DetachedAt}, func() error {
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(&folder, &f.UserID, &f.Username, &created, &f.DetachedAt); err != nil {
+			return nil, fmt.Errorf("scan drive folder: %w", err)
+		}
 		found = true
 		if folder != nil {
 			f.Folder, f.CreatedAt = *folder, *created
 			out = append(out, f)
 		}
-		return nil
-	})
-	if err != nil {
+	}
+	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list drive folders: %w", err)
 	}
 	if !found {

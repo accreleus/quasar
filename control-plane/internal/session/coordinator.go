@@ -174,7 +174,9 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 	c.events = newEventHub(c.store, c.log)
 	c.store.setWake(c.wakeSession)
 	drives := func(hostID string) bool { return dispatcherDrives(c.dispatcher, hostID, nil) }
-	c.store.drivesSupported.Store(&drives)
+	if c.store != nil {
+		c.store.drivesSupported.Store(&drives)
+	}
 	c.swapper.wake = c.wakeSession
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()

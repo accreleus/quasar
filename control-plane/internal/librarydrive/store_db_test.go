@@ -206,6 +206,9 @@ func (h *harness) auditRows() []string {
 		}
 		out = append(out, l)
 	}
+	if err := rows.Err(); err != nil {
+		h.t.Fatal(err)
+	}
 	return out
 }
 
