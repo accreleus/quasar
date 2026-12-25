@@ -55,10 +55,8 @@ function renderTiles(apps: App[], over: Partial<Parameters<typeof LibraryTile>[0
             isRunning={false}
             isBlocked={false}
             blockedByName={null}
-            isOpen={false}
             isBusy={false}
             coverClass="cv-violet"
-            tileRef={() => {}}
             onOpen={() => {}}
             onPlay={() => {}}
             {...over}
@@ -108,13 +106,12 @@ describe("library tile", () => {
     expect(document.querySelector(".fnm")?.textContent).toBe("Portal 2");
   });
 
-  it("is ONE tab stop that opens the band, with the play control out of the tab order", () => {
+  it("is ONE tab stop that opens the game, with the play control out of the tab order", () => {
     const onOpen = vi.fn();
     const onPlay = vi.fn();
     renderTiles([app("a1", "Portal 2")], { onOpen, onPlay });
 
     const surface = screen.getByRole("button", { name: "Portal 2" });
-    expect(surface).toHaveAttribute("aria-expanded", "false");
     expect(surface.getAttribute("data-app-id")).toBe("a1");
     fireEvent.click(surface);
     expect(onOpen).toHaveBeenCalled();
@@ -125,16 +122,11 @@ describe("library tile", () => {
     expect(onPlay).toHaveBeenCalled();
   });
 
-  it("marks the favourite, the running session and the open state", () => {
-    renderTiles([app("a1", "Portal 2", { favourite: true })], { isRunning: true, isOpen: true });
+  it("marks the favourite and the running session", () => {
+    renderTiles([app("a1", "Portal 2", { favourite: true })], { isRunning: true });
 
     expect(document.querySelector(".lib-tile .fav-marker")).not.toBeNull();
     expect(document.querySelector(".lib-tile .running")?.textContent).toContain("Running");
-    expect(document.querySelector(".lib-tile")?.getAttribute("data-open")).toBe("true");
-    expect(screen.getByRole("button", { name: "Portal 2" })).toHaveAttribute(
-      "aria-expanded",
-      "true",
-    );
     // The live app's own tile resumes rather than launching a second session.
     expect(screen.getByRole("button", { name: "Resume Portal 2" })).toBeEnabled();
   });
@@ -161,12 +153,6 @@ describe("library tile", () => {
     expect(document.querySelector(".lib-tile")?.hasAttribute("data-dimmed")).toBe(false);
   });
 
-  it("renders the detail band as the tile's next sibling", () => {
-    renderTiles([app("a1", "Portal 2")], { detail: <div className="lib-detail" /> });
-    const tile = document.querySelector(".lib-tile")!;
-    expect(tile.nextElementSibling?.className).toBe("lib-detail");
-  });
-
   it("resolves a surface button back to its tile box", () => {
     renderTiles([app("a1", "Portal 2")]);
     const surface = screen.getByRole("button", { name: "Portal 2" });
@@ -175,23 +161,19 @@ describe("library tile", () => {
   });
 });
 
-describe("library tile, new design props", () => {
-  it("without them it is the classic tile: favourite marker, expandable surface", () => {
+describe("library tile, the heart", () => {
+  it("without onFavourite shows the favourite marker, untitled", () => {
     renderTiles([app("a1", "Portal 2", { favourite: true })]);
     expect(document.querySelector(".fav-marker")).not.toBeNull();
     expect(document.querySelector(".tile-heart, .tile-titled")).toBeNull();
-    expect(screen.getByRole("button", { name: "Portal 2" }).getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("with onFavourite it swaps the marker for a heart that toggles, and titles the tile", () => {
+  it("with onFavourite swaps the marker for a heart that toggles, and titles the tile", () => {
     const onFavourite = vi.fn();
-    renderTiles([app("a1", "Portal 2")], { onFavourite, opensPage: true });
+    renderTiles([app("a1", "Portal 2")], { onFavourite });
     expect(document.querySelector(".lib-tile.tile-titled")?.getAttribute("data-title")).toBe("Portal 2");
     expect(document.querySelector(".fav-marker")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Add Portal 2 to favourites" }));
     expect(onFavourite).toHaveBeenCalledOnce();
-    const surface = screen.getByRole("button", { name: "Portal 2" });
-    expect(surface.hasAttribute("aria-expanded")).toBe(false);
-    expect(surface.hasAttribute("aria-controls")).toBe(false);
   });
 });

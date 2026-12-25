@@ -230,8 +230,7 @@ export function IconMore(props: IconProps) {
   );
 }
 
-/** Filled play triangle — also imported by AppHomeNext.tsx via
- * pages/app/libraryDetail.tsx's re-export (same glyph, one definition). */
+/** Filled play triangle. */
 export function IconPlayGlyph(props: IconProps) {
   return (
     <svg {...iconAttrsFilled(props)}>
@@ -339,7 +338,7 @@ export function IconStatusDanger(props: IconProps) {
 
 // ── Shell glyph registry (rail, user menu, command palette) ──────────────────
 //
-// The v3 shell addresses its glyphs by name: `adminNav.ts`/`accountNav.ts`
+// The v3 shell addresses its glyphs by name: `adminNav.ts`/`onepage/sections.ts`
 // describe the IA as data (`icon: "fleet"`), and Rail/CommandPalette turn a
 // name into a glyph. That keeps the nav definitions component-free and
 // testable, and it is the same indirection the mock uses (`I{}` +

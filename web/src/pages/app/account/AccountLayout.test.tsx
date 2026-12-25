@@ -1,5 +1,5 @@
 import { render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AccountLayout } from "./AccountLayout";
 import { AuthContext, type AuthContextValue } from "../../../auth/context";
@@ -28,8 +28,7 @@ const auth: AuthContextValue = {
   logout: vi.fn(),
 };
 
-function renderLayout(classic: boolean) {
-  localStorage.setItem("quasar.ui.classic.u1", classic ? "1" : "0");
+function renderLayout() {
   return render(
     <MemoryRouter initialEntries={["/app/account/profile"]}>
       <AuthContext.Provider value={auth}>
@@ -37,7 +36,7 @@ function renderLayout(classic: boolean) {
           <ThemeProvider>
             <Routes>
               <Route path="/app/account" element={<AccountLayout />}>
-                <Route path="profile" element={<p>tabbed page</p>} />
+                <Route path="profile" element={<p>child route</p>} />
               </Route>
             </Routes>
           </ThemeProvider>
@@ -47,21 +46,11 @@ function renderLayout(classic: boolean) {
   );
 }
 
-beforeEach(() => localStorage.clear());
-
 describe("AccountLayout", () => {
-  it("classic keeps the tabbed pages and the three-row rail", () => {
-    renderLayout(true);
-    expect(screen.getByText("tabbed page")).toBeInTheDocument();
-    expect(screen.queryByText("one page")).toBeNull();
-    expect(screen.getByRole("link", { name: "Preferences" })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Appearance" })).toBeNull();
-  });
-
-  it("the new design renders the one page, with a rail row per section including Appearance", () => {
-    renderLayout(false);
+  it("renders the one page, with a rail row per section", () => {
+    renderLayout();
     expect(screen.getByText("one page")).toBeInTheDocument();
-    expect(screen.queryByText("tabbed page")).toBeNull();
-    expect(screen.getByRole("link", { name: "Appearance" })).toHaveAttribute("href", "/app/account/appearance");
+    expect(screen.queryByText("child route")).toBeNull();
+    expect(screen.getByRole("link", { name: "Devices" })).toHaveAttribute("href", "/app/account/devices");
   });
 });

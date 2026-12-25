@@ -1,5 +1,5 @@
-// The new design's one account page: the stream default, the devices section
-// and the section links. The classic sections it embeds are stubbed.
+// The account page: the stream default, the devices section and the section
+// links. The sections with tests of their own are stubbed.
 
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -42,7 +42,6 @@ vi.mock("../../../../api/library", () => ({
 }));
 vi.mock("../../../../api/storage", () => ({ getMyStorage: api.getMyStorage }));
 vi.mock("../AccountOverlay", () => ({ AccountOverlay: () => <p>overlay stub</p> }));
-vi.mock("../AccountAppearance", () => ({ AccountAppearance: () => <p>appearance stub</p> }));
 vi.mock("../AccountSessions", () => ({ AccountSessions: () => <p>sessions stub</p> }));
 vi.mock("../AccountStorage", () => ({ AccountStorage: () => <p>storage stub</p> }));
 vi.mock("../PasswordCard", () => ({ PasswordCard: () => <p>password stub</p> }));
@@ -281,6 +280,13 @@ describe("devices", () => {
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(api.updateDevice).toHaveBeenCalledWith("t0k3n", "d2", { name: "Den laptop" }));
     expect(await screen.findByText("Den laptop")).toBeInTheDocument();
+  });
+
+  it("sends a trust change to the API", async () => {
+    api.listDevices.mockResolvedValue({ devices: [device("d2", "Laptop", ago(DAY))] });
+    renderPage();
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Trust Laptop" }));
+    await waitFor(() => expect(api.updateDevice).toHaveBeenCalledWith("t0k3n", "d2", { trusted: true }));
   });
 
   it("keeps a long unbroken name inside its row's text block", async () => {

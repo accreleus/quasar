@@ -1,4 +1,4 @@
-// Library hero band launch-options cascade (LibraryDetail.tsx is the only consumer).
+// The game page's launch-options cascade.
 // Derived from ONE `GET /v1/me/profiles` response — profiles[] are launch profiles,
 // each an ordered chain of rungs; no invented CAPS matrix, a walk over real chains.
 //
@@ -31,7 +31,7 @@ import type { CodecCapabilities } from "../../webrtc/capability";
 export type DraftCodec = "auto" | CatalogCodec | "pyrowave";
 
 /** One cascade selection — codec, then fps, then resolution (by height, the
- * same bucket key `fmtResolution` groups on in libraryDetail.tsx). */
+ * same bucket key `fmtResolution` groups on). */
 export interface LaunchDraft {
   codec: DraftCodec;
   fps: number;
@@ -546,7 +546,7 @@ export function isRecommendationEligible(data: ProfilesResponse): boolean {
   return top?.eligibility === "ineligible" && below.find((r) => r.eligibility !== "ineligible")?.eligibility === "eligible";
 }
 
-// ── One call for the whole panel (home/DetailBand + home/LaunchOptions) ──────
+// ── One call for the whole panel (game/useGamePage + home/LaunchOptions) ─────
 
 export interface LaunchOptionsModel {
   space: OptionSpace;

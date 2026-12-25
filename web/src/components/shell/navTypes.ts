@@ -1,6 +1,6 @@
 /**
  * The vocabulary a rail is described in — shared by the two IA modules that
- * produce rails (`pages/admin/adminNav.ts`, `pages/app/account/accountNav.ts`)
+ * produce rails (`pages/admin/adminNav.ts`, `pages/app/account/onepage/sections.ts`)
  * and the one component that consumes them (`./Rail.tsx`).
  *
  * It lives here, in neither of the producers, because a type declared beside

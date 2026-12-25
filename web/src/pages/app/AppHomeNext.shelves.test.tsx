@@ -1,6 +1,5 @@
-// Home under the new design vs the Classic layout switch: the same tile opens
-// the game's page or the band, and the shelves, hearts and `F` key exist only
-// in the new design.
+// Home's tiles, shelves and keys: a tile opens the game's page, the heart and
+// `F` toggle the favourite, and the shelves follow the server's layout.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -17,11 +16,6 @@ import type { App } from "../../api/types";
 
 vi.mock("../../api/library");
 vi.mock("../../api/home");
-const design = vi.hoisted(() => ({ on: true }));
-vi.mock("../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => design.on,
-}));
 vi.mock("../../webrtc/capability", () => ({
   probeCodecs: () => ({ h264: true, hevc: true, av1: true }),
 }));
@@ -72,15 +66,13 @@ const auth: AuthContextValue = {
 function Probe() {
   const loc = useLocation();
   return (
-    <span data-testid="path" data-from={(loc.state as { from?: string } | null)?.from}>
-      {loc.pathname}
-    </span>
+    <span data-testid="path">{loc.pathname}</span>
   );
 }
 
-function renderHome(state?: unknown) {
+function renderHome() {
   return render(
-    <MemoryRouter initialEntries={[{ pathname: "/app", state }]}>
+    <MemoryRouter initialEntries={["/app"]}>
       <AuthContext.Provider value={auth}>
         <LibrarySearchContext.Provider value={{ query: "", setQuery: vi.fn() }}>
           <LibraryCatalogProvider>
@@ -99,7 +91,6 @@ const grid = () => document.querySelector(".lib-grid:not([class*='shelf'])") as 
 
 beforeEach(() => {
   cleanup();
-  design.on = true;
   vi.resetAllMocks();
   mocked.listApps.mockResolvedValue({
     items: [app("a1", "Portal 2"), app("a2", "Hades", { favourite: true }), app("a3", "Celeste")],
@@ -117,22 +108,19 @@ async function waitForGrid() {
   await waitFor(() => expect(grid().querySelectorAll(".lib-tile").length).toBe(3));
 }
 
-describe("Home, new design", () => {
-  it("opens the game's page from a grid tile and never opens the band", async () => {
+describe("Home", () => {
+  it("opens the game's page from a grid tile", async () => {
     renderHome();
     await waitForGrid();
     const surface = within(grid()).getByRole("button", { name: "Portal 2" });
-    expect(surface.hasAttribute("aria-expanded")).toBe(false);
     fireEvent.click(surface);
     expect(screen.getByTestId("path").textContent).toBe("/app/game/a1");
-    expect(document.querySelector(".detail")).toBeNull();
   });
 
   it("gives every tile a resting heart and a title, and toggles on the heart and on F", async () => {
     renderHome();
     await waitForGrid();
     expect(grid().querySelectorAll(".lib-tile.tile-titled")).toHaveLength(3);
-    expect(grid().querySelector(".fav-marker")).toBeNull();
     fireEvent.click(within(grid()).getByRole("button", { name: "Add Portal 2 to favourites" }));
     await waitFor(() => expect(mocked.favouriteApp).toHaveBeenCalledWith("tok", "a1"));
 
@@ -260,54 +248,11 @@ describe("Home, new design", () => {
     expect(mocked.launchSession).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the game's page, not the band, where one-click Play cannot launch", async () => {
+  it("opens the game's page where one-click Play cannot launch", async () => {
     renderHome();
     await waitForGrid();
     fireEvent.click(within(grid()).getByRole("button", { name: "Play Portal 2" }));
     await waitFor(() => expect(screen.getByTestId("path").textContent).toBe("/app/game/a1"));
-    expect(document.querySelector(".detail")).toBeNull();
     expect(mocked.launchSession).not.toHaveBeenCalled();
-  });
-
-  it("gives a Classic redirect back to the game page when the switch has flipped", async () => {
-    renderHome({ openApp: "a3" });
-    await waitFor(() => expect(screen.getByTestId("path").textContent).toBe("/app/game/a3"));
-    expect(screen.getByTestId("path").dataset.from).toBe("home");
-    expect(document.querySelector(".detail")).toBeNull();
-  });
-});
-
-describe("Home, Classic layout", () => {
-  beforeEach(() => {
-    design.on = false;
-  });
-
-  it("keeps the band, the favourite marker and no shelves", async () => {
-    renderHome();
-    await waitForGrid();
-    expect(document.querySelector(".tile-titled, .tile-heart")).toBeNull();
-    expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Jump back in" })).toBeNull();
-    expect(grid().querySelectorAll(".fav-marker")).toHaveLength(1);
-    const surface = within(grid()).getByRole("button", { name: "Portal 2" });
-    expect(surface.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(surface);
-    await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
-    expect(screen.getByTestId("path").textContent).toBe("/app");
-  });
-
-  it("ignores F on a tile", async () => {
-    renderHome();
-    await waitForGrid();
-    const celeste = within(grid()).getByRole("button", { name: "Celeste" });
-    act(() => celeste.focus());
-    fireEvent.keyDown(celeste, { key: "f" });
-    expect(mocked.favouriteApp).not.toHaveBeenCalled();
-  });
-
-  it("opens the band for a game-page URL's redirect, once", async () => {
-    renderHome({ openApp: "a3" });
-    await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
-    expect(document.querySelector(".detail")?.textContent).toContain("Celeste");
   });
 });

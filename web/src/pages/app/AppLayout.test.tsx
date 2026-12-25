@@ -80,8 +80,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   mockedSetup.getSetupStatus.mockResolvedValue({ admin_exists: true, setup_completed: true });
   localStorage.clear();
-  // These pin the shipped layout; the redesign has its own tests.
-  localStorage.setItem("quasar.ui.classic.u1", "1");
   document.body.removeAttribute("data-rail");
   mockedLibrary.listApps.mockResolvedValue({
     items: [
@@ -306,57 +304,10 @@ describe("small-screen tab bar", () => {
 
 // ── Topbar search ────────────────────────────────────────────────────────────
 
-describe("topbar search box", () => {
-  it("appears on /app", async () => {
-    renderApp("/app");
-    expect(await screen.findByRole("textbox", { name: "Search library" })).toBeInTheDocument();
-  });
-
-  it("appears on /app/library — that view has a grid to filter", async () => {
-    renderApp("/app/library");
-    expect(await screen.findByRole("textbox", { name: "Search library" })).toBeInTheDocument();
-  });
-
-  it("is seeded from ?q= so a palette link (or a bookmark) arrives filtered", async () => {
-    renderApp("/app/library?q=Portal");
-    const box = await screen.findByRole("textbox", { name: "Search library" });
-    expect(box).toHaveValue("Portal");
-    await waitFor(() => {
-      expect(document.querySelectorAll(".lib-tile").length).toBe(1);
-    });
-
-    // Typing wins from there — the URL is a seed, not a controller.
-    fireEvent.change(box, { target: { value: "zzz" } });
-    expect(box).toHaveValue("zzz");
-    await waitFor(() => {
-      expect(document.querySelectorAll(".lib-tile").length).toBe(0);
-    });
-  });
-
-  it("a palette hit routes into the library with the name in the box", async () => {
-    renderApp("/app");
-    await screen.findByRole("textbox", { name: "Search library" });
-    fireEvent.keyDown(document, { key: "k", ctrlKey: true });
-    const palette = within(await screen.findByRole("dialog")).getByRole("combobox");
-    fireEvent.change(palette, { target: { value: "Portal" } });
-    fireEvent.click(await screen.findByRole("option", { name: /Portal 2/ }));
-    await waitFor(() => expect(screen.getByRole("textbox", { name: "Search library" })).toHaveValue("Portal 2"));
-    expect(screen.getByTestId("path")).toHaveTextContent("/app/library");
-  });
-});
-
-// ── The same four, in the new design (the default) ───────────────────────────
-//
-// The box is a combobox there (a results popover under it), so these query that
-// role; what they pin is the same shell behaviour.
-
-describe("new design (no Classic layout pin)", () => {
-  beforeEach(() => {
-    localStorage.removeItem("quasar.ui.classic.u1");
-  });
+describe("topbar search and the palette", () => {
   const box = () => screen.findByRole("combobox", { name: "Search library" });
 
-  it("the search box appears on /app and on /app/library", async () => {
+  it("appears on /app and on /app/library", async () => {
     const { unmount } = renderApp("/app");
     expect(await box()).toBeInTheDocument();
     unmount();
@@ -547,67 +498,9 @@ describe("new design (no Classic layout pin)", () => {
   });
 });
 
-// ── The moved Storage route ──────────────────────────────────────────────────
+// ── The account area ─────────────────────────────────────────────────────────
 
-describe("/app/storage", () => {
-  it("redirects into the account area rather than 404ing", async () => {
-    renderApp("/app/storage");
-    // The account shell's Usage section, reached through the account rail.
-    expect(await screen.findByRole("tab", { name: "Storage" })).toBeInTheDocument();
-    expect(screen.queryByText("Page not found")).toBeNull();
-    // The account rail replaced the topbar pill nav, and it carries one row per
-    // section — Storage is the Usage row's first tab, not a rail row.
-    const rail = screen.getByRole("navigation", { name: "Account sections" });
-    expect(rail).toContainElement(screen.getByRole("link", { name: "Usage" }));
-    expect(screen.getByRole("link", { name: "Usage" })).toHaveClass("active");
-    expect(screen.getByRole("tab", { name: "Storage" })).toHaveClass("active");
-  });
-});
-
-// ── The command palette's sources ────────────────────────────────────────────
-//
-// The palette lives in the shell, above the routed page, so its app list has to
-// come from the layout. These mount the real route table, so a layout that
-// stops supplying one would leave the palette answering "No matches" here.
-
-describe("command palette sources", () => {
-  async function openPalette() {
-    fireEvent.keyDown(document, { key: "k", ctrlKey: true });
-    return await screen.findByRole("combobox");
-  }
-
-  it("searches the catalogue on /app and routes a hit into the library", async () => {
-    renderApp("/app");
-    await screen.findByLabelText("Search library");
-
-    const box = await openPalette();
-    expect(box).toHaveAttribute("placeholder", "Search games or jump to a page");
-    fireEvent.change(box, { target: { value: "Portal" } });
-
-    fireEvent.click(await screen.findByRole("option", { name: /Portal 2/ }));
-    await waitFor(() =>
-      expect(screen.getByLabelText("Search library")).toHaveValue("Portal 2"),
-    );
-  });
-
-  it("carries the same catalogue into the account shell, and promises nothing else", async () => {
-    renderApp("/app/account/profile");
-    await screen.findByRole("navigation", { name: "Account sections" });
-
-    const box = await openPalette();
-    expect(box).toHaveAttribute("placeholder", "Search games or jump to a page");
-    fireEvent.change(box, { target: { value: "Portal" } });
-    expect(await screen.findByRole("option", { name: /Portal 2/ })).toBeInTheDocument();
-  });
-});
-
-// ── The account area in the new design ───────────────────────────────────────
-
-describe("account area, new design (no Classic layout pin)", () => {
-  beforeEach(() => {
-    localStorage.removeItem("quasar.ui.classic.u1");
-  });
-
+describe("account area", () => {
   it("keeps the tab bar and the user-menu route back to the library", async () => {
     renderApp("/app/account");
     const bar = await tabBarWhenReady();
@@ -632,8 +525,8 @@ describe("account area, new design (no Classic layout pin)", () => {
     const box = await screen.findByPlaceholderText("Search settings and games");
     fireEvent.change(box, { target: { value: "Portal" } });
     expect(await screen.findByRole("option", { name: /Portal 2/ })).toBeInTheDocument();
-    fireEvent.change(box, { target: { value: "classic" } });
-    expect(await screen.findByRole("option", { name: /Classic layout/ })).toBeInTheDocument();
+    fireEvent.change(box, { target: { value: "timezone" } });
+    expect(await screen.findByRole("option", { name: /Timezone/ })).toBeInTheDocument();
   });
 });
 

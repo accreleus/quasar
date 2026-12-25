@@ -23,32 +23,19 @@ export type KindFilter = "all" | "favourite" | AppKind;
 
 export interface FilterableApp {
   name: string;
-  description?: string | null;
   kind: AppKind;
   /** Per-user favourite flag (AppListItem.favourite). Optional so non-App
    * fixtures and the styleguide can still use this helper. */
   favourite?: boolean;
 }
 
-/** All / Favourites / Games / Desktops filter + free-text search over name/description. */
+/** The kind filter; free-text search is search/useFuzzy's. */
 export function filterLibraryApps<T extends FilterableApp>(
   apps: readonly T[],
   kind: KindFilter,
-  search: string,
 ): T[] {
-  const q = search.trim().toLowerCase();
-  return apps.filter((a) => {
-    if (kind === "favourite") {
-      if (!a.favourite) return false;
-    } else if (kind !== "all" && a.kind !== kind) {
-      return false;
-    }
-    if (!q) return true;
-    return (
-      a.name.toLowerCase().includes(q) ||
-      (a.description ?? "").toLowerCase().includes(q)
-    );
-  });
+  if (kind === "all") return [...apps];
+  return apps.filter((a) => (kind === "favourite" ? !!a.favourite : a.kind === kind));
 }
 
 /** Sortable shape for the library's display order. */
@@ -67,21 +54,6 @@ export function sortLibraryApps<T extends SortableApp>(apps: readonly T[]): T[] 
     if (fa !== fb) return fa - fb;
     return a.name.localeCompare(b.name);
   });
-}
-
-/**
- * Index (within `offsetTops`) of the LAST tile sharing `selectedIndex`'s row.
- * The detail band is inserted immediately after this tile so it reads as
- * that row opening, matching the reference's `last.after(detail)`.
- */
-export function lastIndexInRow(offsetTops: readonly number[], selectedIndex: number): number {
-  if (selectedIndex < 0 || selectedIndex >= offsetTops.length) return selectedIndex;
-  const top = offsetTops[selectedIndex];
-  let last = selectedIndex;
-  for (let i = 0; i < offsetTops.length; i++) {
-    if (offsetTops[i] === top) last = i;
-  }
-  return last;
 }
 
 /** Number of tiles sharing the first tile's row — the up/down jump stride. */

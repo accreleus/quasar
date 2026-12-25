@@ -27,8 +27,7 @@
 
 /* The title strip is the tile's ::after (data-title); the `/ ""` alt text keeps
    it out of the accessibility tree, since the surface button already carries
-   the name. `::after` is otherwise only the detail band's caret, which never
-   opens on a tile that goes to the game page. */
+   the name. */
 .lib-tile.tile-titled::after {
   content: attr(data-title) / "";
   display: block;
