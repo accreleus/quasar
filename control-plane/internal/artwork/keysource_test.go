@@ -78,7 +78,7 @@ func TestProviderPicksUpAUISetKeyWithoutARestart(t *testing.T) {
 	}
 
 	// And clearing it turns the provider back off, again with no restart.
-	if err := store.Delete(ctx, secrets.NameArtworkAPIKey); err != nil {
+	if err := store.Delete(ctx, "", secrets.NameArtworkAPIKey); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if p, info = src.Provider(ctx); p != nil || info.Configured {
@@ -115,7 +115,7 @@ func TestEnvFallbackKeepsWorkingForAnExistingDeployment(t *testing.T) {
 	}
 
 	// Clearing falls BACK to the env var rather than off a cliff.
-	if err := store.Delete(ctx, secrets.NameArtworkAPIKey); err != nil {
+	if err := store.Delete(ctx, "", secrets.NameArtworkAPIKey); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	p, info = src.Provider(ctx)

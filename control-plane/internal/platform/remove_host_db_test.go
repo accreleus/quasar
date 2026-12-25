@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/admission"
 	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
@@ -61,6 +63,7 @@ type removeHarness struct {
 	base       string
 	adminToken string
 	userToken  string
+	logs       bytes.Buffer
 }
 
 func newRemoveHarness(t *testing.T) *removeHarness {
@@ -131,7 +134,7 @@ func newRemoveHarness(t *testing.T) *removeHarness {
 			err := pool.QueryRow(ctx, `SELECT status FROM hosts WHERE id = $1::uuid`, hostID).Scan(&status)
 			return map[string]any{"id": hostID, "status": status}, err
 		},
-	}, audit.NewStore(pool), testLogger())
+	}, audit.NewStore(pool), slog.New(slog.NewTextHandler(&h.logs, nil)))
 	handler.NewRequestID = func() string { return removeRequestID }
 	handler.AckTimeout = 200 * time.Millisecond
 	mux := http.NewServeMux()
@@ -238,6 +241,28 @@ func TestRemoveHostCordonsSendsHostRemoveAndAudits(t *testing.T) {
 	_ = h.pool.QueryRow(context.Background(), `SELECT count(*) FROM platform_apply_attempts`).Scan(&attempts)
 	if attempts != 0 {
 		t.Errorf("a removal wrote %d platform_apply_attempts rows, want none", attempts)
+	}
+}
+
+// The actor has accepted, so a lost audit row cannot refuse the removal: its facts go to the log.
+func TestRemoveHostLogsARecordItCouldNotWrite(t *testing.T) {
+	h := newRemoveHarness(t)
+	audittest.Refuse(t, h.pool, "platform.remove.host")
+	var adminID string
+	if err := h.pool.QueryRow(context.Background(), `SELECT id::text FROM users WHERE email = 'rm-admin@t.local'`).Scan(&adminID); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := h.remove(t, h.adminToken, map[string]any{"force": true}); code != http.StatusAccepted {
+		t.Fatalf("remove = %d (%s), want 202", code, body)
+	}
+	if n := audittest.Count(t, h.pool, "platform.remove.host", h.hostID); n != 0 {
+		t.Fatalf("%d audit rows, want the write refused", n)
+	}
+	logs := h.logs.String()
+	for _, want := range []string{"audit record was lost", "host_id=" + h.hostID, "node_name=gpu-host-4", "force=true", "actor_user_id=" + adminID} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("the log lacks %q: %s", want, logs)
+		}
 	}
 }
 

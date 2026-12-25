@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 )
 
 // forgetHostHoldingHome reproduces #379: a user's home lives on one host, and
@@ -116,9 +118,10 @@ func TestReleaseHomeClaimEndpoint(t *testing.T) {
 	pool := testDB(t)
 	user, app, _ := forgetHostHoldingHome(t, pool)
 	mgr := NewLocal(pool, t.TempDir())
-	rec := &recordingAuditor{}
+	_, err := pool.Exec(context.Background(), `DELETE FROM admin_activity`)
+	must(t, err)
 	mux := http.NewServeMux()
-	NewHandler(mgr, rec).Register(mux, func(h http.Handler) http.Handler { return h }, func(h http.Handler) http.Handler { return h })
+	NewHandler(mgr).Register(mux, func(h http.Handler) http.Handler { return h }, func(h http.Handler) http.Handler { return h })
 	post := func(body string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, httptest.NewRequest("POST", "/v1/admin/storage/home-claims/release", bytes.NewBufferString(body)))
@@ -136,25 +139,24 @@ func TestReleaseHomeClaimEndpoint(t *testing.T) {
 			t.Fatalf("%s = %d %s, want %d", body, rr.Code, rr.Body.String(), want)
 		}
 	}
+	lift := audittest.Refuse(t, pool, "storage.home_claim.release")
+	if rr := post(good); rr.Code != http.StatusInternalServerError {
+		t.Fatalf("release with a failing audit write = %d, want 500", rr.Code)
+	}
+	lift()
+	// 204, not 404: the refused release left the claim in place.
 	if rr := post(good); rr.Code != http.StatusNoContent {
 		t.Fatalf("release = %d %s", rr.Code, rr.Body.String())
 	}
-	if len(rec.actions) != 1 || rec.actions[0] != "storage.home_claim.release" ||
-		rec.details[0]["attestation"] != "host decommissioned, disk wiped" || rec.details[0]["rows_removed"] != 1 {
-		t.Fatalf("audit = %v %v", rec.actions, rec.details)
+	var n int
+	must(t, pool.QueryRow(context.Background(), `SELECT count(*) FROM admin_activity
+		WHERE action = 'storage.home_claim.release' AND target_id = $1
+		  AND details->>'attestation' = 'host decommissioned, disk wiped' AND details->>'rows_removed' = '1'`,
+		user+"/"+app).Scan(&n))
+	if n != 1 {
+		t.Fatalf("%d release audit rows, want 1", n)
 	}
 	if rr := post(good); rr.Code != http.StatusNotFound {
 		t.Fatalf("second release = %d", rr.Code)
 	}
-}
-
-type recordingAuditor struct {
-	actions []string
-	details []map[string]any
-}
-
-func (r *recordingAuditor) Record(_ context.Context, _, action, _, _ string, d map[string]any) error {
-	r.actions = append(r.actions, action)
-	r.details = append(r.details, d)
-	return nil
 }

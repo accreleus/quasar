@@ -370,27 +370,26 @@ func (h *Handler) handleAdminDeleteLaunchProfile(w http.ResponseWriter, r *http.
 	if existing, getErr := h.store.GetLaunchProfile(r.Context(), id); getErr == nil {
 		name = existing.DisplayName
 	}
-	err := h.store.DeleteLaunchProfile(r.Context(), id)
+	details := map[string]any{}
+	if name != "" {
+		// name is the admin-supplied display name, with no length bound of its own.
+		audit.CapText(details, "name", name)
+	}
+	if len(widened) > 0 {
+		names := make([]string, 0, len(widened))
+		for _, a := range widened {
+			names = append(names, a.Name)
+		}
+		// Account-wide and per-app menus both allow-list a profile, so this
+		// list grows with the catalogue; a long one used to push the row past
+		// admin_activity's 4096-byte bound, which drops it. The count keeps the
+		// true width readable past the cap.
+		details["allow_list_widened_app_count"] = len(names)
+		audit.CapIDs(details, "allow_list_widened_apps", names)
+	}
+	err := h.store.DeleteLaunchProfile(r.Context(), actorFromRequest(r), id, details)
 	switch {
 	case err == nil:
-		details := map[string]any{}
-		if name != "" {
-			// name is the admin-supplied display name, with no length bound of its own.
-			audit.CapText(details, "name", name)
-		}
-		if len(widened) > 0 {
-			names := make([]string, 0, len(widened))
-			for _, a := range widened {
-				names = append(names, a.Name)
-			}
-			// Account-wide and per-app menus both allow-list a profile, so this
-			// list grows with the catalogue; a long one used to push the row past
-			// admin_activity's 4096-byte bound, which drops it. The count keeps the
-			// true width readable past the cap.
-			details["allow_list_widened_app_count"] = len(names)
-			audit.CapIDs(details, "allow_list_widened_apps", names)
-		}
-		h.recordActivity(r.Context(), actorFromRequest(r), "launch_profile.delete", "launch_profile", id, details)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrLaunchProfileUnknown):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "launch profile not found")

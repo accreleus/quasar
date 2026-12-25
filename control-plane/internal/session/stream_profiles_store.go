@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
@@ -236,7 +237,7 @@ func (s *Store) UpdateStreamProfile(ctx context.Context, p profile.Profile) (pro
 // concurrent edit cannot slip in a reference. Both dimensions must be counted:
 // sessions.stream_profile_id is a NO ACTION FK, so a historical session alone
 // would otherwise turn this into a 500 instead of the actionable 409.
-func (s *Store) DeleteStreamProfile(ctx context.Context, id string) error {
+func (s *Store) DeleteStreamProfile(ctx context.Context, actorID, id string, details map[string]any) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin delete stream profile tx: %w", err)
@@ -263,6 +264,9 @@ func (s *Store) DeleteStreamProfile(ctx context.Context, id string) error {
 
 	if _, err := tx.Exec(ctx, `DELETE FROM stream_profiles WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("delete stream profile: %w", err)
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "stream_profile.delete", "stream_profile", id, details); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

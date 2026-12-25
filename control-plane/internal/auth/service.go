@@ -385,10 +385,10 @@ func (s *Service) ListUsers(ctx context.Context, cursor string, limit int32) ([]
 	return s.store.listUsers(ctx, cursor, limit)
 }
 
-// UpdateUser applies partial updates to a user. Admin use only. The returned
-// UserChanges says which carried fields actually differed from the stored row.
-func (s *Service) UpdateUser(ctx context.Context, id string, role *string, disabled *bool, maxSessions *int32) (AdminUser, UserChanges, error) {
-	return s.store.updateUser(ctx, id, role, disabled, maxSessions)
+// UpdateUser applies partial updates to a user. Admin use only. actorUserID ("" for
+// none) is who the audit rows name; they commit with the update or neither does.
+func (s *Service) UpdateUser(ctx context.Context, actorUserID, id string, role *string, disabled *bool, maxSessions *int32) (AdminUser, error) {
+	return s.store.updateUser(ctx, actorUserID, id, role, disabled, maxSessions)
 }
 
 // DeleteUser hard-deletes an account (admin only). Terminal session history
