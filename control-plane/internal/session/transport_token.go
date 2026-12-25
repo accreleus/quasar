@@ -24,18 +24,28 @@ var (
 // transportTokenAckTimeout is the contract's 5 s.
 const transportTokenAckTimeout = 5 * time.Second
 
+// reconnectEndpoint is where a client of sess could reconnect over WebTransport now, or nil:
+// the one transport and endpoint check, shared by the mint and `reconnectable.transport`. The
+// agent can still refuse the mint's token, which answers 409 transport_unavailable too.
+func reconnectEndpoint(sess Session, host wtendpoint.Host, now time.Time) *wtendpoint.Endpoint {
+	if sess.Transport != transportWebTransport {
+		return nil
+	}
+	return wtendpoint.Resolve(host, now).Endpoint
+}
+
 // MintReconnectTransport mints a transport token for sess, delivers its hash to the agent and
 // returns the options only after the agent's ack{ok:true}. The endpoint is resolved again so a
 // rotated certificate or a changed override is picked up.
 func (c *Coordinator) MintReconnectTransport(ctx context.Context, sess Session) (*TransportOptions, error) {
-	if sess.Transport != transportWebTransport || sess.HostID == nil {
+	if sess.HostID == nil {
 		return nil, ErrTransportUnavailable
 	}
 	host, err := wtendpoint.Load(ctx, c.store.pool, *sess.HostID)
 	if err != nil {
 		return nil, fmt.Errorf("load host endpoint: %w", err)
 	}
-	endpoint := wtendpoint.Resolve(host, time.Now()).Endpoint
+	endpoint := reconnectEndpoint(sess, host, time.Now())
 	if endpoint == nil {
 		return nil, ErrTransportUnavailable
 	}
