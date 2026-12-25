@@ -191,7 +191,7 @@ export function StorageTab() {
   // ── Release a claim whose host is gone (amendment 15, #379) ────────────
   // The server decides releasability; the menu only offers it for the shape
   // it can accept (a conflict with no owner and no recorded host). A claim that
-  // still has a hold needs the tick box too (amendment 135, #347).
+  // still has a hold needs the tick box too (#347).
   const showRelease = (c: AdminHomeClaim | null) => {
     setReleaseNote("");
     setReleaseChecked(false);

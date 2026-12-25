@@ -99,7 +99,7 @@ type releaseHomeClaimReq struct {
 }
 
 // POST /v1/admin/storage/home-claims/release — amendment 15 (#379): release a
-// conflicting claim whose owner host is gone, and with amendment 135 its hold.
+// conflicting claim whose owner host is gone, and its hold (#347).
 // Bookkeeping only.
 func (h *Handler) handleReleaseHomeClaim(w http.ResponseWriter, r *http.Request) {
 	var req releaseHomeClaimReq

@@ -12,7 +12,7 @@ import (
 )
 
 // forgotten_host_release_db_test.go: an admin ends the home hold a forgotten host left
-// behind (#347, amendment 135), with real launches before and after it.
+// behind (#347), with real launches before and after it.
 
 // forgetHost deletes the fixture's host through DELETE /v1/hosts/{id}.
 func (f *warmFixture) forgetHost(t *testing.T) {

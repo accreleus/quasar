@@ -336,7 +336,7 @@ type ReleaseHomeClaimReq struct {
 	ExpectedState          string
 	ExpectedConflictReason string
 	// ExpectedPendingHomeOperation is the claim's hold as the admin read it. True also
-	// accepts ending that hold without its host's cleanup proof (amendment 135).
+	// accepts ending that hold without its host's cleanup proof (#347).
 	ExpectedPendingHomeOperation bool
 	Attestation                  string // the admin's statement, kept in the audit record
 }
