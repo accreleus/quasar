@@ -107,21 +107,26 @@ func loadJournalReview(ctx context.Context, db idleQueryDB, hostID string) (Jour
 	if err != nil {
 		return review, err
 	}
-	rows, err := db.Query(ctx, `SELECT attempt_id::text,group_key,approved_revision,approved_digest,phase,journal_sequence,reported_at
+	rows, err := db.Query(ctx, `SELECT attempt_id::text,group_key,approved_revision,approved_digest,phase,journal_sequence,reported_at,grant_boot,grant_connection
 		FROM host_journal_restored_history WHERE host_id=$1::uuid AND accepted_at IS NULL`, hostID)
 	if err != nil {
 		return review, err
 	}
 	defer rows.Close()
 	final := true
+	// The token covers every field restoredHistoryAccepted later matches, the two
+	// grant incarnations included although the review does not serve them.
+	grants := map[string]string{}
 	for rows.Next() {
 		var entry JournalReviewEntry
 		var revision, seq int64
-		if err := rows.Scan(&entry.AttemptID, &entry.Group, &revision, &entry.ContentSHA256, &entry.Phase, &seq, &entry.ReportedAt); err != nil {
+		var grantBoot, grantConnection string
+		if err := rows.Scan(&entry.AttemptID, &entry.Group, &revision, &entry.ContentSHA256, &entry.Phase, &seq, &entry.ReportedAt, &grantBoot, &grantConnection); err != nil {
 			return review, err
 		}
 		entry.Revision = strconv.FormatInt(revision, 10)
 		entry.JournalSequence = strconv.FormatInt(seq, 10)
+		grants[entry.AttemptID] = grantBoot + "\x00" + grantConnection
 		final = final && restoredHistoryFinal(entry.Phase)
 		review.Entries = append(review.Entries, entry)
 	}
@@ -134,7 +139,7 @@ func loadJournalReview(ctx context.Context, db idleQueryDB, hostID string) (Jour
 		var listed []byte
 		for _, entry := range review.Entries {
 			listed = append(listed, entry.AttemptID+"\x00"+entry.Group+"\x00"+entry.Revision+"\x00"+
-				entry.ContentSHA256+"\x00"+entry.Phase+"\x00"+entry.JournalSequence+"\n"...)
+				entry.ContentSHA256+"\x00"+entry.Phase+"\x00"+entry.JournalSequence+"\x00"+grants[entry.AttemptID]+"\n"...)
 		}
 		sum := sha256.Sum256(listed)
 		token := hex.EncodeToString(sum[:])

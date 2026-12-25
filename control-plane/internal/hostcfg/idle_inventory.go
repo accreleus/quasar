@@ -357,8 +357,7 @@ func (s *Store) CompleteJournalReconciliation(ctx context.Context, hostID, conne
 			unmatched[entry.AttemptID] = entry
 		}
 	}
-	knownAccepted, err := tx.Query(ctx, `SELECT id::text FROM host_config_attempts
-		WHERE host_id=$1::uuid AND scope='restart' AND started_at IS NOT NULL`, hostID)
+	knownAccepted, err := tx.Query(ctx, `SELECT id FROM `+knownAcceptedAttemptsSQL+` WHERE scope='restart'`, hostID)
 	if err != nil {
 		return err
 	}

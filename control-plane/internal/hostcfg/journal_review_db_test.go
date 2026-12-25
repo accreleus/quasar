@@ -178,6 +178,84 @@ func TestRestoredHistoryIsAcceptedOnceAndTheHostComesBack(t *testing.T) {
 	}
 }
 
+// The frozen rule (agent-api.md): a journal that omits an accepted record the
+// control plane knows stays quarantined. Accepted history is such a record, and
+// the accepted_attempts digest keeps counting it.
+func TestAcceptedHistoryTheJournalNoLongerHoldsQuarantines(t *testing.T) {
+	entry := unknownRestartEntry("", 1, "applied", "6")
+	pool, store, hostID := quarantinedByJournal(t, entry)
+	ctx := context.Background()
+	review, err := store.JournalReview(ctx, hostID)
+	if err != nil || review.Review == nil {
+		t.Fatalf("review=%+v err=%v", review, err)
+	}
+	if _, _, err := store.AcceptRestoredJournalHistory(ctx, hostID, *review.Review, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The agent's journal was reset or rolled back: it reports nothing.
+	reconcileJournal(t, store, hostID, restoredConnection)
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM hosts WHERE id=$1::uuid`, hostID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if gate := journalGate(t, store, hostID); gate != "quarantined" || status != "draining" {
+		t.Fatalf("a journal without the accepted record: gate=%s status=%s, want quarantined and draining", gate, status)
+	}
+	after, err := store.JournalReview(ctx, hostID)
+	if err != nil || after.Review != nil || len(after.Entries) != 0 {
+		t.Fatalf("nothing is acceptable here: review=%+v err=%v", after, err)
+	}
+	if _, _, err := store.AcceptRestoredJournalHistory(ctx, hostID, *review.Review, ""); !errors.Is(err, ErrJournalNotRepairable) {
+		t.Fatalf("accept on an omitted record: %v", err)
+	}
+}
+
+// The agent sorts every record of the group bytewise by attempt id
+// (node-agent policy.rs accepted_attempts_digest), whichever table holds it here.
+func TestAcceptedSetDigestOrdersAttemptsAndAcceptedHistoryTogether(t *testing.T) {
+	low := unknownRestartEntry("", 1, "applied", "6")
+	high := unknownRestartEntry("", 3, "recovered", "9")
+	pool, store, hostID := quarantinedByJournal(t, low, high)
+	ctx := context.Background()
+	var admin string
+	if err := pool.QueryRow(ctx, `INSERT INTO users(email,username,password_hash)
+		VALUES('journal-1865@example.test','journal-1865','x') RETURNING id::text`).Scan(&admin); err != nil {
+		t.Fatal(err)
+	}
+	review, err := store.JournalReview(ctx, hostID)
+	if err != nil || review.Review == nil || len(review.Entries) != 2 {
+		t.Fatalf("review=%+v err=%v", review, err)
+	}
+	if _, _, err := store.AcceptRestoredJournalHistory(ctx, hostID, *review.Review, admin); err != nil {
+		t.Fatal(err)
+	}
+	var acceptedBy, actor *string
+	var acceptedRows int
+	if err := pool.QueryRow(ctx, `SELECT min(accepted_by::text),count(*) FROM host_journal_restored_history
+		WHERE host_id=$1::uuid AND accepted_by=$2::uuid`, hostID, admin).Scan(&acceptedBy, &acceptedRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT actor_user_id::text FROM admin_activity
+		WHERE action='host.journal.accept_restored' AND target_id=$1`, hostID).Scan(&actor); err != nil {
+		t.Fatal(err)
+	}
+	if acceptedRows != 2 || actor == nil || *actor != admin {
+		t.Fatalf("accepted_by rows=%d audit actor=%v, want 2 and %s", acceptedRows, actor, admin)
+	}
+
+	// A started attempt whose id sorts between the two accepted ones.
+	between := unknownRestartEntry(hostID, 2, "applied", "5").AttemptID
+	if _, err := pool.Exec(ctx, `INSERT INTO host_config_attempts
+		(id,host_id,group_key,approved_digest,approved_revision,scope,boot_incarnation,phase,journal_sequence,started_at,terminal_at)
+		VALUES($2::uuid,$1::uuid,'hardware',$3,4,'restart',gen_random_uuid(),'applied',5,now(),now())`, hostID, between, restoredDigest); err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256([]byte(low.AttemptID + "\x00applied\n" + between + "\x00applied\n" + high.AttemptID + "\x00recovered\n"))
+	if got, err := acceptedAttemptSetDigest(ctx, pool, hostID, "hardware"); err != nil || got != hex.EncodeToString(want[:]) {
+		t.Fatalf("accepted set digest = %s err=%v", got, err)
+	}
+}
+
 // Acceptance covers the reviewed entries only. Anything else the database has no
 // record of still quarantines, as it does on a database that was never restored.
 func TestAcceptedHistoryDoesNotCoverAnotherOrAChangedEntry(t *testing.T) {
