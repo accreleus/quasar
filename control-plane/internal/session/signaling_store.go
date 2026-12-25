@@ -118,7 +118,7 @@ func (s *Store) MintSignalingToken(ctx context.Context, sessionID string) (signa
 		INSERT INTO session_tokens (session_id, token_hash, expires_at, kind, created_at)
 		SELECT id, $2, $3, 'signaling', GREATEST(now(), (
 			SELECT max(t.created_at) + interval '1 microsecond' FROM session_tokens t
-			WHERE t.session_id = sessions.id AND t.kind = 'signaling'
+			WHERE t.session_id = sessions.id
 		)) FROM sessions
 		WHERE id = $1::uuid AND state = ANY($4)
 	`, sessionID, token.Hash, token.ExpiresAt, tokenMintStates)
