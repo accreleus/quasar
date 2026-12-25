@@ -1146,15 +1146,20 @@ const END_QUIT_BOUND: Duration = Duration::from_secs(30);
 
 /// Any session end with a Steam game that runs, or that the player just quit (#742, #810), and a
 /// container swap away from one (#809): quit the game the in-place swap's way and wait for
-/// Steam's cloud sync, at most [`END_QUIT_BOUND`]. `when` names the caller in the log lines. No
+/// Steam's cloud sync, at most `bound`: [`END_QUIT_BOUND`], or less where a session end's
+/// deadline leaves less. `when` names the caller in the log lines. No
 /// helper, or no target game (held, parked), returns at once.
-fn quit_game_for_end(launch: Option<&super::launch_helper::LaunchSocket>, when: &str) {
+fn quit_game_for_end(
+    launch: Option<&super::launch_helper::LaunchSocket>,
+    when: &str,
+    bound: Duration,
+) {
     use super::launch_helper::EndQuit;
     let Some(launch) = launch else {
         return;
     };
     let started = Instant::now();
-    let (appid, why) = match launch.quit_running_game(END_QUIT_BOUND) {
+    let (appid, why) = match launch.quit_running_game(bound) {
         EndQuit::NoGame => return,
         EndQuit::Done {
             appid,
@@ -1193,7 +1198,7 @@ fn quit_game_for_end(launch: Option<&super::launch_helper::LaunchSocket>, when: 
         EndQuit::Done { appid, .. } => (appid, "would not quit".to_string()),
         EndQuit::TimedOut { appid } => (
             appid,
-            format!("did not quit and sync within {}s", END_QUIT_BOUND.as_secs()),
+            format!("did not quit and sync within {}s", bound.as_secs()),
         ),
     };
     tracing::warn!(
@@ -2882,7 +2887,16 @@ pub(crate) fn stop_source(
         "video transport released ahead of the source teardown"
     );
     transports.audio_pipeline.stop_reporting();
-    quit_game_for_end(launch, "session end");
+    // The stop may have been asked long before the runner got here (a swap in flight): the
+    // wait then gives way to the container stop, which the deadline has to cover first.
+    let deadline = super::teardown::deadline(source.session_id());
+    let quit = super::teardown::step_allowance(
+        END_QUIT_BOUND,
+        deadline,
+        super::teardown::AFTER_QUIT_RESERVE,
+        Instant::now(),
+    );
+    quit_game_for_end(launch, "session end", quit);
     source.teardown();
 }
 
@@ -5773,7 +5787,7 @@ fn perform_swap(
     // its container goes (#809); the switch screen covers it. The runner loop is paused for up
     // to the bound: a stop flag or a second swap is handled when this returns. The mute below
     // clears the exit this quit makes the helper report.
-    quit_game_for_end(res.launch(), "container swap");
+    quit_game_for_end(res.launch(), "container swap", END_QUIT_BOUND);
 
     // Past here the outgoing game closes because we closed it, not because the player
     // quit: stop reading the helper (#726). A rollback relaunch re-arms it.

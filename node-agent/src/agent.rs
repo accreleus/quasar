@@ -5386,6 +5386,7 @@ impl SessionManager {
                 }
                 if let Some(h) = self.running.get_mut(&session_id) {
                     h.stop.store(true, Ordering::Relaxed);
+                    crate::session::teardown::deadline(&h.runtime_id);
                     if let Some(held) = h.held.as_mut() {
                         // Amendment 39: a stop for an ended session releases its runtime.
                         held.released = true;
@@ -5952,7 +5953,16 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) -> Vec<AgentMsg> {
         let mut abandoned: Vec<String> = Vec::new();
+        let mut overdue: Vec<(String, String)> = Vec::new();
         for (sid, h) in self.running.iter_mut() {
+            // A stop the agent decided itself (drain, shutdown, a declined runtime) starts
+            // its deadline here; `session_stop` already started its own.
+            if h.stop.load(Ordering::Relaxed) {
+                crate::session::teardown::deadline(&h.runtime_id);
+            }
+            if !h.runner_finished() && crate::session::teardown::kill_due(&h.runtime_id, now) {
+                overdue.push((sid.clone(), h.runtime_id.clone()));
+            }
             // A restream in flight is bounded by its own deadline, not the held TTL.
             let restreaming = h.restreaming.is_some();
             if let Some(held) = h.held.as_mut().filter(|held| {
@@ -5999,6 +6009,9 @@ impl SessionManager {
                     }
                 }
             }
+        }
+        for (sid, runtime_id) in overdue {
+            self.force_overdue_teardown(&sid, runtime_id);
         }
         let mut out = Vec::with_capacity(abandoned.len());
         for sid in abandoned {
@@ -6865,9 +6878,60 @@ impl SessionManager {
     /// or a runner reaped with none): its WebTransport registration ends with it. A runtime's
     /// tap never ends it (amendment 106), and the control plane sends no stop for a session
     /// that is already terminal.
+    /// A teardown past its bound whose runner has not finished: stop the runtime's
+    /// containers from here, off the control loop. The entry stays in `running`, so it is
+    /// still listed in heartbeats and no terminal is sent: the runner may hold the GPU,
+    /// and a container that would not stop holds the home (agent-api.md, amendment 124).
+    fn force_overdue_teardown(&self, session_id: &str, runtime_id: String) {
+        error!(
+            token = "session-teardown-overdue",
+            "session {session_id}: teardown has not finished within {}s; stopping its \
+             containers and holding its report until the runner ends",
+            crate::session::teardown::TEARDOWN_BOUND.as_secs()
+        );
+        let retire = self.home_source_retire.clone();
+        let session_id = session_id.to_string();
+        let unspawned = runtime_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quasar-td-kill".into())
+            .spawn(move || {
+                let gone = retire.as_ref().map_or_else(
+                    || {
+                        crate::runtime::configured()
+                            .and_then(|runtime| {
+                                runtime.retire_session_applications(&runtime_id).wait()
+                            })
+                            .is_ok()
+                    },
+                    |retire| retire(&runtime_id),
+                );
+                if gone {
+                    info!(
+                        token = "session-teardown-containers-gone",
+                        "session {session_id}: no container of the overdue teardown is left"
+                    );
+                } else {
+                    warn!(
+                        token = "session-teardown-containers-unverified",
+                        "session {session_id}: the overdue teardown's containers could not \
+                         be proven gone; asking again"
+                    );
+                }
+                crate::session::teardown::kill_done(&runtime_id);
+            });
+        if let Err(e) = spawned {
+            warn!(
+                token = "session-teardown-kill-unspawned",
+                "could not start the overdue teardown's container stop for {unspawned}: {e}"
+            );
+            crate::session::teardown::kill_done(&unspawned);
+        }
+    }
+
     fn drop_running(&mut self, session_id: &str) {
         if let Some(h) = self.running.remove(session_id) {
             end_webtransport(session_id);
+            crate::session::teardown::forget(&h.runtime_id);
             self.labels.remove(&h.runtime_id);
             self.remove_live_refs(&h.home_refs);
             crate::compat_tools::release(session_id);
@@ -12458,6 +12522,88 @@ mod tests {
                 .is_empty());
         }
         assert!(mgr.running.contains_key("live-sess"));
+        hold.store(true, Ordering::Relaxed);
+    }
+
+    /// agent-api.md, amendment 124: past the bound the sweep stops the containers of a
+    /// teardown whose runner is stuck, and reports nothing while that runner still goes.
+    #[test]
+    fn an_overdue_teardown_has_its_containers_stopped_and_stays_listed() {
+        let hold = Arc::new(AtomicBool::new(false));
+        let hold2 = hold.clone();
+        let (mut mgr, _live_refs) = manager_with_runner(Arc::new(
+            move |_sid,
+                  _cfg,
+                  _evt,
+                  _diag,
+                  _stop,
+                  _sig,
+                  _swap,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt| {
+                // Stuck in a step no stop flag reaches.
+                while !hold2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        ));
+        let forced = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = forced.clone();
+        mgr.home_source_retire = Some(Arc::new(move |id: &str| {
+            seen.lock().unwrap().push(id.to_string());
+            true
+        }));
+        let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(8);
+        start_seam_session(&mut mgr, "stuck-sess", &evt_tx);
+        let reply = mgr.handle_control(
+            ControlMsg::SessionStop {
+                id: "stop".into(),
+                session_id: "stuck-sess".into(),
+                reason: "user".into(),
+            },
+            &evt_tx,
+            &diagnostic_sender(),
+        );
+        assert!(matches!(reply, Some(AgentMsg::Ack { ok: true, .. })));
+        let asked = Instant::now();
+        std::thread::sleep(Duration::from_millis(10));
+        let bound = crate::session::teardown::TEARDOWN_BOUND;
+        assert!(
+            crate::session::teardown::deadline("stuck-sess") <= asked + bound,
+            "session_stop did not start the deadline"
+        );
+        let sweep = |mgr: &mut SessionManager, after: Duration| {
+            mgr.reconcile(
+                Instant::now() + after,
+                RUNNER_REAP_GRACE,
+                PENDING_ASSIGNMENT_TTL,
+                &mpsc::channel(8).0,
+                &diagnostic_sender(),
+            )
+        };
+
+        assert!(sweep(&mut mgr, bound - Duration::from_secs(5)).is_empty());
+        assert!(
+            forced.lock().unwrap().is_empty(),
+            "containers were forced inside the bound"
+        );
+
+        let reported = sweep(&mut mgr, bound + Duration::from_secs(1));
+        assert!(
+            reported.is_empty(),
+            "a terminal was reported for a runner still going: {reported:?}"
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while forced.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*forced.lock().unwrap(), vec!["stuck-sess".to_string()]);
+        assert!(
+            mgr.running_ids().contains(&"stuck-sess".to_string()),
+            "the heartbeat must still list a session whose runner has not finished"
+        );
         hold.store(true, Ordering::Relaxed);
     }
 
