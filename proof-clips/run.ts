@@ -12,6 +12,21 @@ const button = (c: Clip, name: string | RegExp, exact = true) => c.page.getByRol
 const text = (c: Clip, t: string | RegExp) => c.page.getByText(t);
 const dialog = (c: Clip) => c.page.getByRole("dialog");
 
+// Override 18: the page never scrolls sideways, and nothing named here is wider than the screen or than itself.
+async function fits(c: Clip, ...selectors: string[]) {
+  for (const selector of selectors) {
+    const bad = await c.page.evaluate((s) => {
+      const all = [...document.querySelectorAll<HTMLElement>(s)];
+      if (document.documentElement.scrollWidth > innerWidth) return `page scrollWidth ${document.documentElement.scrollWidth}`;
+      if (!all.length) return "nothing matches";
+      return all.map((n) => ({ r: n.getBoundingClientRect(), over: n.scrollWidth - n.clientWidth }))
+        .filter(({ r, over }) => r.left < 0 || r.right > innerWidth + 0.5 || over > 1)
+        .map(({ r, over }) => `left ${r.left} right ${r.right} over ${over}`).join("; ");
+    }, selector);
+    if (bad) throw new Error(`${selector} does not fit ${c.page.viewportSize()!.width}: ${bad}`);
+    log("fits", selector, c.page.viewportSize()!.width);
+  }
+}
 const admin = (api: Api = {}): Options => ({ user: f.ADMIN, api: f.adminApi(api) });
 const launchState = { signalingUrl: "ws://quasar.test/v1/signal", signalingToken: "t0", appName: f.APPS[0].name, appId: f.APPS[0].id, tier: "1280×720@60" };
 const player = (api: Api, over: Partial<Options> = {}): Options => ({ user: f.PLAYER, api: f.playerApi(api), size: { width: 1280, height: 800 }, captionBottom: 64, launchState, ...over });
@@ -69,8 +84,10 @@ add("01-1865-stills", async () => {
   await stills("01-1865-still", () => admin(heldHost(false).api), async (c) => {
     await c.goto("/admin/fleet/hosts", "", button(c, "Show capacity and storage for studio-a"), 600);
     await expandHost(c); await c.see(button(c, "Review entries"), "the hold"); await button(c, "Review entries").first().scrollIntoViewIfNeeded(); await sleep(400); await c.still("line");
+    await fits(c, ".exp-row > td > .note");
     await openReview(c); await sleep(500); await c.still("dialog");
     await dialog(c).getByRole("checkbox").check(); await sleep(300); await c.still("ticked");
+    await fits(c, "[role=dialog]");
   });
   await stills("01-1865-still-uncertain", () => admin(heldHost(true).api), async (c) => {
     await c.goto(`/admin/fleet/hosts/${f.HOSTS.a}`, "", button(c, "Review entries"), 600);
@@ -118,7 +135,7 @@ add("02-1879-stream", async () => {
     await c.goto(sessionPath, "The stream starts (a stand-in picture)", c.page.locator("video"), 0);
     await streaming(c.page); await c.say("Streaming", 3000);
     await s.sock!.close({ code: 1003, reason: "text JSON messages required" });
-    await c.see(text(c, "Connection recovery stopped"), "the banner");
+    await c.see(text(c, "The server closed the connection"), "the banner");
     await c.say("The signaling socket closes with code 1003: the banner gives the server's reason", 6000); await c.still("refused");
     await c.say(`No second attempt: ${s.sockets} socket opened in all`, 3000);
   }));
@@ -210,6 +227,12 @@ add("05-1872-counts", async () => {
     await c.say("The same with a release that changes the database: still 2 hosts, 1 skipped", 5500); await c.still("migration");
   });
 });
+add("05-1872-stills", () => stills("05-1872-still", () => admin({ "GET /admin/platform/releases": () => f.releaseView(f.offered(true)) }), async (c) => {
+  await c.goto("/admin/fleet/releases", "", button(c, /Update Quasar/), 800);
+  await c.press(button(c, /Update Quasar/)); await c.see(dialog(c), "the dialog"); await sleep(500); await c.still("dialog");
+  await dialog(c).getByRole("checkbox").last().check(); await sleep(300); await c.still("ticked");
+  await fits(c, "[role=dialog]");
+}));
 add("05-1874-cancel", async () => {
   let active = false, stopping = false, done = false;
   const cp = f.attempt();
@@ -267,6 +290,8 @@ add("06-1880-held-gpu", async () => {
 add("06-1880-stills", () => stills("06-1880-still", () => admin(heldGpu().api), async (c) => {
   await c.goto(`/admin/fleet/hosts/${f.HOSTS.a}`, "", text(c, HELD), 500);
   await text(c, HELD).first().evaluate((n) => n.scrollIntoView({ block: "center" })); await sleep(400); await c.still("capacity");
+  await c.page.locator(".host-facts").evaluate((n) => n.scrollIntoView({ block: "center" })); await sleep(400); await c.still("facts");
+  await fits(c, ".host-facts");
 }));
 
 // ── 7. #1801 ─────────────────────────────────────────────────────────────────
@@ -289,6 +314,9 @@ add("07-1801-drift", async () => {
 add("07-1801-stills", () => stills("07-1801-still", () => admin(hardware(true).api), async (c) => {
   await c.goto(settingsPath, "", text(c, f.DRIFT), 800); await c.still("policy");
   await text(c, "Restart configuration").first().evaluate((n) => n.scrollIntoView({ block: "center" })); await sleep(400); await c.still("approval");
+  await c.press(button(c, "Review this configuration"));
+  await c.page.locator(".idle-review").evaluate((n) => n.scrollIntoView({ block: "center" })); await sleep(400); await c.still("review");
+  await fits(c, ".cset");
 }));
 
 // ── 8. #1870 ─────────────────────────────────────────────────────────────────
@@ -306,7 +334,7 @@ add("08-1870-restored", async () => {
     await c.goto("/admin/fleet/releases", "BEFORE, as the old server answered: 9.1.0 is installed again after a restore,\nyet the update to 9.2.0 still reads as succeeded", history, 0);
     await show(); await sleep(5500); await c.still("before");
     old = false;
-    await c.goto("/admin/fleet/releases", "AFTER, as the server answers now: the last fleet update is not a success", text(c, "Last fleet update"), 5500); await c.still("after-run");
+    await c.goto("/admin/fleet/releases", "AFTER, as the server answers now: the last fleet update reads Rolled back, not Failed", text(c, "Last fleet update"), 5500); await c.still("after-run");
     await show();
     await c.say("The history says it was rolled back, and by what", 6000); await c.still("after-history");
   });

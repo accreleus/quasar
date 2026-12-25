@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install and build web/
         working-directory: web
         run: npm ci && npm run build
@@ -27,7 +28,29 @@ jobs:
         run: web/node_modules/.bin/tsc -p proof-clips
       - name: Record
         timeout-minutes: 10
-        run: node proof-clips/run.ts
+        run: node proof-clips/run.ts 01 02-1879-stream 05 06 07 08
+      - name: Typecheck, as make test-web does
+        if: always()
+        working-directory: web
+        run: npm run typecheck
+      - name: Tests around the touched files
+        if: always()
+        working-directory: web
+        run: npx vitest run src/pages/admin/fleet src/pages/app/SessionPage src/styles
+      - name: Design lint
+        if: always()
+        working-directory: web
+        run: npm run lint:design
+      - name: The tests for items 4 and 5 fail without their change
+        if: always()
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git show e6f46b02d:web/src/pages/app/SessionPage.tsx > web/src/pages/app/SessionPage.tsx
+          git show e6f46b02d:web/src/pages/admin/fleet/FleetApply.tsx > web/src/pages/admin/fleet/FleetApply.tsx
+          cd web
+          if npx vitest run src/pages/app/SessionPage.pathLoss src/pages/admin/fleet/FleetApply.test > reverted.log 2>&1; then echo "passed without the change"; exit 1; fi
+          grep -E "(FAIL|Test Files|Tests )" reverted.log
+          grep -q "#1870" reverted.log && grep -q "#1879" reverted.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
