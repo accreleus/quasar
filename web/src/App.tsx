@@ -8,7 +8,7 @@
 // loading optimisation ONLY — authorization stays server-enforced at the API
 // layer (CLAUDE.md invariant #6); the RequireAdmin guard remains unchanged.
 
-import { lazy, Suspense, type ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { RequireAdmin } from "./auth/RequireAdmin";
 import { RequireAuth } from "./auth/RequireAuth";
@@ -17,7 +17,8 @@ import { RequireClaimedInstance } from "./setup/RequireClaimedInstance";
 import { AppHomeNext } from "./pages/app/AppHomeNext";
 import { AppLayout } from "./pages/app/AppLayout";
 import { RouteErrorBoundary, RouteSkeleton } from "./components/RouteBoundary";
-import { OverlayPreferencesRoute, useOverlayPreferences } from "./settings/OverlayPreferencesContext";
+import { preloadable } from "./lib/preloadable";
+import { OverlayPreferencesRoute } from "./settings/OverlayPreferencesContext";
 import { accountArea, gamePage, loginPage, sessionPage } from "./pages/lazyPages";
 import { loadSession } from "./auth/storage";
 
@@ -28,7 +29,7 @@ import { loadSession } from "./auth/storage";
 // Helper: wrap a lazy-imported component in Suspense with null fallback.
 const lazyPage = (
   loader: () => Promise<{ default: React.ComponentType<any> }>
-) => lazy(loader);
+) => preloadable(loader).component("default");
 
 const Suspended = ({ children }: { children: ReactNode }) => (
   <RouteErrorBoundary>
@@ -77,20 +78,13 @@ const StyleguidePage = lazyPage(() =>
 // into it preloads that chunk from index.html (routePreloads in vite.config.ts),
 // and App starts the import as soon as it loads on an account URL.
 if (typeof location !== "undefined" && location.pathname.startsWith("/app/account")) accountArea.preload();
-const accountPage = accountArea.component;
-const account = {
-  Layout: accountPage("AccountLayout"),
-  AccountSection: accountPage("AccountSection"),
-  PreferencesSection: accountPage("PreferencesSection"),
-  UsageSection: accountPage("UsageSection"),
-  Overlay: accountPage("AccountOverlay"),
-  Profile: accountPage("AccountProfile"),
-  Devices: accountPage("AccountDevices"),
-  Sessions: accountPage("AccountSessions"),
-  Streaming: accountPage("AccountStreaming"),
-  Appearance: accountPage("AccountAppearance"),
-  Storage: accountPage("AccountStorage"),
-};
+const AccountLayout = accountArea.component("AccountLayout");
+
+// Each names a section of the one account page, which reads the path itself.
+// "appearance" has no section any more; an old link to it lands at the top.
+const ACCOUNT_PATHS = [
+  "profile", "streaming", "region", "input", "overlay", "home", "appearance", "devices", "security", "storage", "sessions",
+];
 
 // Admin pages table: each entry is a separate lazy() chunk boundary.
 const adminPages = {
@@ -196,13 +190,6 @@ const adminPages = {
   ),
 };
 
-/** A Classic-only redirect: the new design renders one page for these paths. Waits for the
- *  saved layout, so a stale local mirror cannot redirect a new-design user. */
-function ClassicRedirect({ to }: { to: string }) {
-  const { loaded, newDesign } = useOverlayPreferences();
-  return loaded && !newDesign ? <Navigate to={to} replace /> : null;
-}
-
 /**
  * A legacy path kept alive. Substitutes the matched route params into `to`
  * (`/admin/fleet/hosts/:id/console` -> `/admin/fleet/hosts/:id/console`) and carries
@@ -220,11 +207,6 @@ export function RedirectWithParams({ to }: { to: string }) {
   });
   return <Navigate to={{ pathname, search, hash }} replace />;
 }
-
-// `/app`'s landing page. AppHomeNext (screens/home.html) is the only one —
-// the classic page (screens/library.html) and its build-time rollback flag
-// were retired 2026-08-12 by operator decision.
-const AppIndexPage = AppHomeNext;
 
 export function App() {
   return (
@@ -250,12 +232,12 @@ export function App() {
        <Route path="/app/account/devices/pair" element={<Suspended><PairDevicePage /></Suspended>} />
        <Route element={<OverlayPreferencesRoute />}>
         <Route path="/app" element={<AppLayout />}>
-          <Route index element={<AppIndexPage />} />
+          <Route index element={<AppHomeNext />} />
           {/* The Library view is a REAL route, not component state: the topbar
               nav entries are plain links, the grouped view is bookmarkable, and
               back/forward works. Same component — AppHomeNext reads the route
               to choose its view. */}
-          <Route path="library" element={<AppIndexPage />} />
+          <Route path="library" element={<AppHomeNext />} />
           <Route
             path="game/:id"
             element={
@@ -275,29 +257,8 @@ export function App() {
         {/* /app/account moves OUT of AppLayout: AccountLayout supplies its own
             rail shell (mirroring the admin console), which would conflict with
             AppLayout's topbar pill nav. */}
-        <Route path="/app/account" element={<Suspended><account.Layout /></Suspended>}>
-          <Route index element={<Navigate to="/app/account/profile" replace />} />
-          {/* Three section containers, each owning one head and its tab row
-              (handoff §A.22). The pathless layout routes keep the URLs flat. */}
-          <Route element={<Suspended><account.AccountSection /></Suspended>}>
-            <Route path="profile" element={<Suspended><account.Profile /></Suspended>} />
-            <Route path="devices" element={<Suspended><account.Devices /></Suspended>} />
-          </Route>
-          <Route element={<Suspended><account.PreferencesSection /></Suspended>}>
-            <Route path="overlay" element={<Suspended><account.Overlay /></Suspended>} />
-            <Route path="streaming" element={<Suspended><account.Streaming /></Suspended>} />
-            <Route path="region" element={<ClassicRedirect to="/app/account/streaming" />} />
-            <Route path="input" element={<ClassicRedirect to="/app/account/streaming" />} />
-            <Route path="home" element={<ClassicRedirect to="/app/account/streaming" />} />
-            <Route path="appearance" element={<Suspended><account.Appearance /></Suspended>} />
-          </Route>
-          <Route element={<Suspended><account.UsageSection /></Suspended>}>
-            <Route path="storage" element={<Suspended><account.Storage /></Suspended>} />
-            <Route path="sessions" element={<Suspended><account.Sessions /></Suspended>} />
-          </Route>
-          {/* The password card merges into Profile in v3 (spec §3.3), so
-              /security is a redirect, not a page. */}
-          <Route path="security" element={<ClassicRedirect to="/app/account/profile" />} />
+        <Route path="/app/account" element={<Suspended><AccountLayout /></Suspended>}>
+          {ACCOUNT_PATHS.map((path) => <Route key={path} path={path} />)}
         </Route>
         {/* Full-screen session view — outside AppLayout (no shell nav). */}
         <Route

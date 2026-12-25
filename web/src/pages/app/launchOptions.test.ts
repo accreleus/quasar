@@ -11,6 +11,7 @@ import {
   isRecommendationEligible,
   normalizeDraft,
   pyrowaveTargetKbps,
+  reasonSentences,
   recommendedProfile,
   resolveSelection,
   toWireCodec,
@@ -118,6 +119,22 @@ describe("buildOptionSpace", () => {
     const explicit = resolveSelection(space, { codec: "av1", fps: 120, height: 1440 });
     expect(explicit?.eligibility).toBe("ineligible");
     expect(explicit?.reasons[0].code).toBe("host_encoder_not_supported");
+  });
+
+  it("invites a retry only of a profile due one, not of one whose top rung failed to decode (#1830)", () => {
+    const failed: ProfileReason = { code: "historical_client_performance_failed", message: "" };
+    const line = (topReasons: ProfileReason[], reasons: ProfileReason[]) => {
+      const top = rung("av1", "av1", 2560, 1440, 60, 1, 9000, topReasons.length ? "ineligible" : "eligible", topReasons);
+      const p = profile("p", [top, rung("h264", "h264", 1920, 1080, 60, 2, 8000)], "risky", reasons);
+      const space = buildOptionSpace([p], ALL_CODECS, "");
+      return reasonSentences(resolveSelection(space, { codec: "auto", fps: 60, height: 1440 })?.reasons, "risky");
+    };
+    const retry = ["This didn't run well on this device last time. You can try it again."];
+    expect(line([], [failed])).toEqual(retry);
+    expect(line([failed], [failed, failed])).toEqual(retry); // both: the server lists the code twice
+    expect(line([failed], [failed])).toEqual([
+      "This device couldn't keep up with this option last time it ran. Pick a lower quality.",
+    ]);
   });
 
   it("without H.264, Auto plays a profile through a codec the browser decodes and refuses an H.264-only one (#605)", () => {

@@ -1,9 +1,6 @@
 // The logged-in landing page — built against
 // design_handoff_v3/screens/home.html (spec §B).
 //
-// Sole `/app` landing page; the classic library page was retired (see
-// libraryDetail.tsx header for what survived).
-//
 // THE VIEW IS THE ROUTE, NOT STATE: reads `location.pathname` ("/app" vs
 // "/app/library") so the view is bookmarkable and back/forward works — no
 // in-page view toggle.
@@ -15,16 +12,14 @@
 // Unmounted (not collapsed) across the switch — see Hero.tsx.
 //
 // Composition, not implementation. The parts live in ./home: Hero,
-// FeaturedRail, LibraryGrid, LibraryTile, the three panels, and the two hooks
-// that own launching (useLaunch) and the detail band (useDetailBand). What is
-// left here is the page's own state, its keyboard model, and the wiring.
+// FeaturedRail, LibraryGrid, LibraryTile, the three panels, and the hook that
+// owns launching (useLaunch). What is left here is the page's own state, its
+// keyboard model, and the wiring.
 //
 // DATA HONESTY: the featured rail is ranked and labelled SERVER-SIDE by
 // GET /v1/me/highlights; this page holds no ranker of its own. See homeData.ts.
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import * as libraryApi from "../../api/library";
 import { ApiError } from "../../api/client";
@@ -46,14 +41,12 @@ import {
 } from "./libraryGrid";
 import { useLibraryCatalog } from "./libraryCatalog";
 import { useLibrarySearch } from "./librarySearchContext";
-import { useNewDesign } from "../../settings/OverlayPreferencesContext";
 import { LetterIndex } from "./library/LetterIndex";
 import { sectioned, tileMeta } from "./library/LetterSections";
 import { LibraryToolbar } from "./library/LibraryToolbar";
 import { useOrganised } from "./library/useOrganised";
 import { useFuzzyFilter } from "./search/useFuzzy";
 import type { SessionSummary } from "./sessionSummary";
-import type { DetailBand as DetailBandType } from "./home/DetailBand";
 import { Hero } from "./home/Hero";
 import { FeaturedRail } from "./home/FeaturedRail";
 import { LibraryGrid } from "./home/LibraryGrid";
@@ -61,16 +54,13 @@ import { LibraryTile } from "./home/LibraryTile";
 import { WindowedGrid } from "./home/WindowedGrid";
 import { groupBySource } from "./home/librarySources";
 import { LibraryStates, SessionSummaryCard, StopSessionModal } from "./home/panels";
-import { useDetailBand } from "./home/useDetailBand";
 import { useHomeKeys } from "./home/useHomeKeys";
 import { useLaunch } from "./home/useLaunch";
 import { FavouritesShelf, JumpBackShelf } from "./home/Shelves";
-import { BUILTIN_HOME, fetchHomeLayout, shownSections } from "./home/homeLayout";
-import { useResource } from "../../lib/resource/react";
-import type { OpenBandState } from "./game/GamePage";
+import { shownSections } from "./home/homeLayout";
 import "../../styles/home.css";
 import "../../styles/library-new.css";
-import { detailBand, gamePage, sessionPage } from "../lazyPages";
+import { gamePage, sessionPage } from "../lazyPages";
 
 type HomeView = "home" | "library";
 
@@ -82,16 +72,12 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-// Classic layout only: the new design opens the game page instead. Fetched once the home
-// page is up (below), so a tile click finds it loaded and renders without suspending.
-const DetailBand = detailBand.component("DetailBand") as typeof DetailBandType;
-
 export function AppHomeNext() {
   const { token, isAdmin } = useAuth();
   const navigate = useNavigate();
   const location = useLocation() as {
     pathname: string;
-    state: ({ sessionSummary?: SessionSummary } & OpenBandState) | null;
+    state: { sessionSummary?: SessionSummary } | null;
   };
   const summary = location.state?.sessionSummary;
   // Home vs Library is derived from the URL — see the header. `startsWith` so a
@@ -99,20 +85,16 @@ export function AppHomeNext() {
   const view: HomeView = location.pathname.startsWith("/app/library") ? "library" : "home";
   const { addToast } = useToast();
   const { query: search } = useLibrarySearch();
-  // The hooks below run in both designs (hooks cannot branch); only the new
-  // design reads their results.
-  const newDesign = useNewDesign();
-  useEffect(() => {
-    if (!newDesign) detailBand.preload();
-  }, [newDesign]);
   const organised = useOrganised();
   const fuzzyFilter = useFuzzyFilter();
-  const e01 = newDesign ? organised : null;
 
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, loading, error, reload: loadApps, setApps } = useLibraryCatalog();
+  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
+  // Home also waits for the layout: drawn before it, the library is pushed down by the hero
+  // and shelves. Library has neither, and a failed catalogue renders neither.
+  const loading = !settled || (view === "home" && !homeLayout && !error);
   // Once the library is up, fetch the pages a tile opens while the browser is idle,
   // so the first open renders at once (lazyPages.ts). No idle callback (Safari):
   // hover and focus on a tile still preload.
@@ -128,13 +110,8 @@ export function AppHomeNext() {
     };
   }, [libraryShown]);
   const [mySessions, setMySessions] = useState<Session[]>([]);
-  // Never fails: a 404 (older server) or any error reads as the built-in layout.
-  const homeLayout = useResource({
-    label: "home layout",
-    initialData: BUILTIN_HOME,
-    fetch: ({ token, signal }) => fetchHomeLayout(token, signal),
-  });
-  const sections = useMemo(() => shownSections(homeLayout.data ?? BUILTIN_HOME), [homeLayout.data]);
+  // No rail or shelf until the layout is known: a guess would flash the built-in one.
+  const sections = useMemo(() => (homeLayout ? shownSections(homeLayout) : []), [homeLayout]);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [stopping, setStopping] = useState(false);
@@ -217,32 +194,14 @@ export function AppHomeNext() {
   const sortedApps = useMemo(() => sortLibraryApps(appsByName), [appsByName]);
   // Kind + search, before the genre filter (the toolbar counts each genre over it).
   const kindApps = useMemo(
-    () =>
-      newDesign
-        ? fuzzyFilter(filterLibraryApps(sortedApps, kindFilter, ""), search)
-        : filterLibraryApps(sortedApps, kindFilter, search),
-    [sortedApps, kindFilter, search, newDesign, fuzzyFilter],
+    () => fuzzyFilter(filterLibraryApps(sortedApps, kindFilter), search),
+    [sortedApps, kindFilter, search, fuzzyFilter],
   );
-  const arrange = e01?.arrange;
-  const metaFor = e01?.metaFor;
-  const filteredApps = useMemo(() => (arrange ? arrange(kindApps) : kindApps), [kindApps, arrange]);
+  const { arrange, metaFor } = organised;
+  const filteredApps = useMemo(() => arrange(kindApps), [kindApps, arrange]);
 
-  /** The grids currently on screen, in DOM order. Home view is one flat grid;
-   *  Library view is one grid per source group. */
   const sourceGroups = useMemo(() => groupBySource(filteredApps), [filteredApps]);
-  const visibleLists = useMemo(
-    () => (view === "library" ? sourceGroups.map((g) => g.apps) : [filteredApps]),
-    [view, sourceGroups, filteredApps],
-  );
 
-  const detail = useDetailBand({
-    token,
-    visibleLists,
-    onClearFilter: () => setKindFilter("all"),
-    viewKey: `${view}|${kindFilter}|${search}`,
-    smoothScroll: !prefersReducedMotion(),
-  });
-  // New design opens a game's page; the band stays for Classic layout.
   const openGamePage = useCallback(
     (app: App) => navigate(`/app/game/${app.id}`, { state: { from: "home" } }),
     [navigate],
@@ -254,16 +213,21 @@ export function AppHomeNext() {
   useEffect(() => {
     if (searched.current === search) return;
     searched.current = search;
-    const lib = newDesign ? gridsRef.current?.closest<HTMLElement>(".home-lib") : null;
+    const lib = gridsRef.current?.closest<HTMLElement>(".home-lib");
     if (lib && lib.getBoundingClientRect().top < 0) lib.scrollIntoView({ block: "start" });
-  }, [search, newDesign]);
+  }, [search]);
+  // A failed read refuses the launch, which opens the game page: that page says why.
+  const fetchProfiles = useCallback(
+    async (app: App) => (token ? libraryApi.getProfiles(token, app.id).catch(() => null) : null),
+    [token],
+  );
   const launch = useLaunch({
     token,
     apps,
     liveSession,
     canDecodeH264: codecCaps.h264,
-    fetchProfiles: detail.fetchProfiles,
-    revealDetail: newDesign ? openGamePage : detail.reveal,
+    fetchProfiles,
+    revealDetail: openGamePage,
   });
   const busy = launch.launching || launch.resolvingId !== null;
 
@@ -302,7 +266,7 @@ export function AppHomeNext() {
    * disappear underneath the cursor.
    */
   const kindOptions = useMemo(() => {
-    const has = (k: KindFilter) => filterLibraryApps(sortedApps, k, "").length > 0;
+    const has = (k: KindFilter) => filterLibraryApps(sortedApps, k).length > 0;
     return (
       [
         { value: "all" as const, label: "All" },
@@ -362,15 +326,7 @@ export function AppHomeNext() {
     [token, addToast],
   );
 
-  const { openId, optionsOpen, close: closeDetail, setOptionsOpen, optionsToggleRef } = detail;
   const quickLaunch = launch.quickLaunch;
-  // flushSync, not a bare setState: the band's interior is `inert` while the
-  // overlay is open, and focusing an inert element is a no-op — the close has
-  // to reach the DOM before focus returns to Adjust.
-  const closeOptions = useCallback(() => {
-    flushSync(() => setOptionsOpen(false));
-    optionsToggleRef.current?.focus();
-  }, [setOptionsOpen, optionsToggleRef]);
   const launchFromKey = useCallback((app: App) => void quickLaunch(app), [quickLaunch]);
   const resumeFromKey = useCallback(
     (sessionId: string) => navigate(`/app/session/${sessionId}`),
@@ -382,92 +338,17 @@ export function AppHomeNext() {
     blockedIds,
     railTrackRef,
     gridsRef,
-    optionsOpen,
-    bandOpen: openId !== null,
     smoothScroll: !prefersReducedMotion(),
-    onCloseOptions: closeOptions,
-    onCloseBand: closeDetail,
     onLaunch: launchFromKey,
     onResume: resumeFromKey,
-    onFavourite: newDesign ? toggleFavourite : undefined,
+    onFavourite: toggleFavourite,
   });
-
-  const openApp = openId ? appById.get(openId) ?? null : null;
-
-  // A game-page URL under Classic layout lands here asking for that game's band;
-  // if the switch has flipped back meanwhile, the page gets the URL back.
-  const wantedId = location.state?.openApp;
-  const wanted = wantedId ? appById.get(wantedId) : undefined;
-  const { reveal } = detail;
-  useEffect(() => {
-    if (wantedId && newDesign) navigate(`/app/game/${wantedId}`, { replace: true, state: { from: "home" } });
-    else if (wanted) {
-      reveal(wanted, false);
-      navigate("/app", { replace: true, state: null });
-    }
-  }, [wantedId, wanted, newDesign, reveal, navigate]);
-
-  const renderDetail = useCallback(
-    (app: App): ReactNode =>
-      openApp && detail.insertAfterId === app.id ? (
-        <Suspense fallback={null}>
-          <DetailBand
-            // Keyed by app: two apps in one row share this slot, and a carried-over
-            // draft would show app A's selection under app B's name.
-            key={openApp.id}
-            ref={detail.detailRef}
-            app={openApp}
-            codecCaps={codecCaps}
-            launching={launch.launching}
-            waitingForSlot={launch.waitingForSlot}
-            waitingReason={launch.waitingReason}
-            profiles={detail.profilesFor(openApp.id)}
-            optionsOpen={optionsOpen}
-            optionsToggleRef={optionsToggleRef}
-            onToggleOptions={() => setOptionsOpen(!optionsOpen)}
-            onCloseOptions={closeOptions}
-            onRetryProfiles={() => void detail.fetchProfiles(openApp)}
-            onClose={closeDetail}
-            onConfirmProfile={(profileId, streamCodec, pyrowave) =>
-              void launch.launchApp(openApp, profileId, streamCodec, pyrowave)
-            }
-            onToggleFavourite={() => void toggleFavourite(openApp)}
-            isBlocked={blockedIds.has(openApp.id)}
-            blockedByName={blockedByName}
-            sharedLibrary={dimmedIds.has(openApp.id)}
-            liveSessionId={liveSession?.id ?? null}
-            isLive={liveSession?.app_id === openApp.id}
-            onResume={() => {
-              if (liveSession) navigate(`/app/session/${liveSession.id}`);
-            }}
-          />
-        </Suspense>
-      ) : null,
-    [
-      openApp,
-      detail,
-      codecCaps,
-      launch,
-      optionsOpen,
-      setOptionsOpen,
-      optionsToggleRef,
-      closeOptions,
-      closeDetail,
-      toggleFavourite,
-      blockedIds,
-      dimmedIds,
-      blockedByName,
-      liveSession,
-      navigate,
-    ],
-  );
 
   const renderGrid = useCallback(
     (list: readonly App[], key: string) => (
       <WindowedGrid
         key={key}
         list={list}
-        pinIds={[openId, detail.insertAfterId]}
         tile={(app) => (
           <LibraryTile
             key={app.id}
@@ -476,16 +357,12 @@ export function AppHomeNext() {
             isBlocked={blockedIds.has(app.id)}
             blockedByName={blockedByName}
             isDimmed={dimmedIds.has(app.id)}
-            isOpen={openId === app.id}
             isBusy={busy}
             coverClass={coverClassById.get(app.id) ?? coverClassAt(0)}
-            tileRef={detail.setTileRef(app.id)}
-            onOpen={() => (newDesign ? openGamePage(app) : detail.open(app, list))}
+            onOpen={() => openGamePage(app)}
             onPlay={() => void quickLaunch(app)}
-            detail={renderDetail(app)}
             meta={metaFor && tileMeta(metaFor, app)}
-            opensPage={newDesign}
-            onFavourite={newDesign ? () => void toggleFavourite(app) : undefined}
+            onFavourite={() => void toggleFavourite(app)}
           />
         )}
       />
@@ -495,14 +372,10 @@ export function AppHomeNext() {
       blockedIds,
       dimmedIds,
       blockedByName,
-      openId,
       busy,
       coverClassById,
-      detail,
       quickLaunch,
-      renderDetail,
       metaFor,
-      newDesign,
       openGamePage,
       toggleFavourite,
     ],
@@ -520,7 +393,8 @@ export function AppHomeNext() {
   };
 
   const firstHighlights = sections.find((s) => s.kind === "highlights");
-  const hero = showHero && (
+  // Held until the layout is known: it says where the hero goes.
+  const hero = showHero && homeLayout && (
     <Hero key="hero" hasRail={showRail && Boolean(firstHighlights)}>
       {showRail && firstHighlights && (
         <FeaturedRail
@@ -532,7 +406,7 @@ export function AppHomeNext() {
           busy={busy}
           blockedIds={blockedIds}
           dimmedIds={dimmedIds}
-          onOpen={(app) => (newDesign ? openGamePage(app) : detail.reveal(app, false))}
+          onOpen={openGamePage}
           onPlay={(card, app) => {
             if (card.sessionId) navigate(`/app/session/${card.sessionId}`);
             else void quickLaunch(app);
@@ -540,6 +414,22 @@ export function AppHomeNext() {
         />
       )}
     </Hero>
+  );
+
+  const states = (
+    <LibraryStates
+      loading={loading}
+      error={error}
+      stale={stale}
+      total={apps.length}
+      matched={filteredApps.length}
+      search={search}
+      filtered={kindFilter !== "all"}
+      isAdmin={isAdmin}
+      onRetry={loadApps}
+      onAddApps={() => navigate("/admin/library/apps")}
+      onClearFilter={() => setKindFilter("all")}
+    />
   );
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -561,48 +451,41 @@ export function AppHomeNext() {
           // The hero is page chrome: it renders once, at the first highlights
           // section (or first of all, rail-less, when there is none).
           if (section.kind === "highlights") return section === firstHighlights && hero;
-          if (!newDesign || view !== "home" || error) return null;
+          if (view !== "home" || error) return null;
           return section.kind === "favourites" ? (
-            <FavouritesShelf key={section.id} id={section.id} title={section.title} apps={filterLibraryApps(sortedApps, "favourite", "")} tile={shelfTile} />
+            <FavouritesShelf key={section.id} id={section.id} title={section.title} apps={filterLibraryApps(sortedApps, "favourite")} tile={shelfTile} />
           ) : (
             <JumpBackShelf key={section.id} id={section.id} title={section.title} apps={apps} tile={shelfTile} />
           );
         })}
 
-        <LibraryGrid
-          view={view}
-          count={loading || error ? null : filteredApps.length}
-          showFilter={showKindFilter}
-          kindFilter={kindFilter}
-          kindOptions={kindOptions}
-          onKindFilter={setKindFilter}
-          actions={
-            liveSession && (
-              <Button variant="ghost" onClick={() => setStopTarget(liveSession)}>
-                Stop session
-              </Button>
-            )
-          }
-          groups={view === "library" ? sourceGroups : null}
-          apps={filteredApps}
-          renderGrid={e01 ? sectioned(e01.sort, filteredApps.length, renderGrid) : renderGrid}
-          gridsRef={gridsRef}
-          headExtra={e01 && !error && <LibraryToolbar o={e01} apps={kindApps} />}
-          index={e01 && !error && <LetterIndex o={e01} apps={filteredApps} />}
-        >
-          <LibraryStates
-            loading={loading}
-            error={error}
-            total={apps.length}
-            matched={filteredApps.length}
-            search={search}
-            filtered={kindFilter !== "all"}
-            isAdmin={isAdmin}
-            onRetry={loadApps}
-            onAddApps={() => navigate("/admin/library/apps")}
-            onClearFilter={() => setKindFilter("all")}
-          />
-        </LibraryGrid>
+        {loading && view === "home" ? (
+          <div className="home-lib">{states}</div>
+        ) : (
+          <LibraryGrid
+            view={view}
+            count={loading || error ? null : filteredApps.length}
+            showFilter={showKindFilter}
+            kindFilter={kindFilter}
+            kindOptions={kindOptions}
+            onKindFilter={setKindFilter}
+            actions={
+              liveSession && (
+                <Button variant="ghost" onClick={() => setStopTarget(liveSession)}>
+                  Stop session
+                </Button>
+              )
+            }
+            groups={view === "library" ? sourceGroups : null}
+            apps={filteredApps}
+            renderGrid={sectioned(organised.sort, filteredApps.length, renderGrid)}
+            gridsRef={gridsRef}
+            headExtra={!error && <LibraryToolbar o={organised} apps={kindApps} />}
+            index={!error && <LetterIndex o={organised} apps={filteredApps} />}
+          >
+            {states}
+          </LibraryGrid>
+        )}
       </div>
 
       {stopTarget && (

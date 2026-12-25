@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -395,16 +396,17 @@ func (s *Service) UpdateUser(ctx context.Context, id string, role *string, disab
 // tombstoned and orphaned by that call; the nudge here only shortens how long
 // the bytes survive their owner (#92).
 //
-// Returns the deleted account's username so the caller can record it: after
-// this returns, no read can recover it, so an audit row that carries only the
-// id names nobody forever.
-func (s *Service) DeleteUser(ctx context.Context, id string) (string, error) {
-	hosts, username, err := s.store.deleteUser(ctx, id)
+// The user.deleted audit row, by actorUserID ("" for none), commits with the
+// delete or neither does.
+func (s *Service) DeleteUser(ctx context.Context, actorUserID, id string) error {
+	hosts, err := s.store.deleteUser(ctx, id, func(tx pgx.Tx, username string) error {
+		return audit.RecordTx(ctx, tx, actorUserID, "user.deleted", "user", id, map[string]any{"username": username})
+	})
 	if err != nil {
-		return "", err
+		return err
 	}
 	s.reapHomesOn(ctx, hosts)
-	return username, nil
+	return nil
 }
 
 // --- validation --------------------------------------------------------------

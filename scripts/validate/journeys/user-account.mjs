@@ -1,7 +1,7 @@
-// /app/account renders the profile summary (AccountProfile.tsx): a
-// `.sec-card` with an <h3> holding the authenticated user's own username —
-// pulled from GET /v1/me via AuthProvider, so an empty/missing value means
-// the account surface (or auth rehydrate) is broken, not just "page loaded".
+// /app/account opens on the profile card (onepage/OneSettingsPage.tsx), which
+// holds the authenticated user's own username, pulled from GET /v1/me via
+// AuthProvider: an empty or missing value means the account surface (or auth
+// rehydrate) is broken, not just "page loaded".
 export default {
   name: "user-account",
   role: "user",
@@ -17,11 +17,11 @@ export default {
     const card = page.locator(".sec-card").first();
     await card.waitFor({ state: "visible", timeout: 15000 });
 
-    const heading = card.locator("h3").first();
-    await heading.waitFor({ state: "visible", timeout: 15000 });
-    const username = (await heading.textContent())?.trim() ?? "";
+    const name = card.locator(".os-name");
+    await name.waitFor({ state: "visible", timeout: 15000 });
+    const username = (await name.textContent())?.trim() ?? "";
     if (!username) {
-      throw new Error("account profile card rendered but the username <h3> is empty — GET /v1/me rehydrate likely failed");
+      throw new Error("account profile card rendered but the username is empty — GET /v1/me rehydrate likely failed");
     }
 
     await ctx.screenshot(page, "account-profile");

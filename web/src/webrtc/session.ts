@@ -13,6 +13,7 @@
 
 import { applyPlayout, resolveInitialPlayoutMs } from "./playout";
 import { RecoveryController, type RecoveryState } from "./recovery";
+import { DETECTION_BOUND_MS, REBUILD_BUDGET_MS, RecoveryEpisode } from "./recoveryEpisode";
 
 export type StatusHandler = (msg: string) => void;
 
@@ -97,6 +98,30 @@ const DTLS_FAILED_MESSAGE = "Peer connection failed (DTLS) — the media path ca
 /** Amendment 111 C4l / G7: an unanswered `restart_ice` lapses after 15 s (independent timer). */
 const RESTART_ICE_LAPSE_MS = 15_000;
 
+/** Amendment 111 C8: how long an audio report may wait for a pause in the input. */
+const AUDIO_WAIT_MS = 10_000;
+
+/** Amendment 111 C9: no input for this long is a pause. */
+const INPUT_QUIET_MS = 3_000;
+
+/** How often a running recovery episode looks for media (amendment 111 C13). */
+const MEDIA_POLL_MS = 1_000;
+
+/** No reply on the input channel for this long is silence there; pings go every 500 ms. */
+const REPLY_SILENCE_MS = 3_000;
+
+const TAKEN_OVER_MESSAGE = "This session was opened in another tab or window";
+
+/** RTP bytes received. The other half of amendment 110's "media", replies on the input channel,
+ *  is seen on the channel itself: not every stats report counts them. */
+async function rtpReceived(pc: RTCPeerConnection): Promise<number> {
+  let total = 0;
+  (await pc.getStats()).forEach((stat: { type: string; bytesReceived?: number }) => {
+    if (stat.type === "inbound-rtp") total += stat.bytesReceived ?? 0;
+  });
+  return total;
+}
+
 /** Structural minimum of an RTCRtpTransceiver needed to pick the mic slot. */
 interface MidBearing {
   mid: string | null;
@@ -139,7 +164,8 @@ export function micMidFromOffer(offerSdp: string): string | null {
  * Callers create one instance per session and call close() on cleanup.
  */
 export class QuasarSession {
-  private ws!: WebSocket;
+  /** The current socket; null once it is retired, until the next one. */
+  private ws: WebSocket | null = null;
   private pcVideo: RTCPeerConnection;
   private pcAudio: RTCPeerConnection | null = null;
   private closed = false;
@@ -161,6 +187,30 @@ export class QuasarSession {
    */
   private replacementPending: boolean;
 
+  // Amendment 111 (protocol/signaling-transport-failed.md §2.3); row ids at each use.
+  /** This session is a rebuild inside a running episode, not a launch or a resume. */
+  private readonly rebuild: boolean;
+  /** A rebuild was chosen: nothing here may send or act again (C7, C11). */
+  private retired = false;
+  private established = false;
+  /** `dtls(P)`: the handshake has completed at least once. */
+  private readonly dtls: Record<PcId, boolean> = { video: false, audio: false };
+  private readonly answered: Record<PcId, boolean> = { video: false, audio: false };
+  private pathLost = false;
+  /** The recovery or the session is over: nothing here may send again but `bye`. */
+  private over = false;
+  private ended = false;
+  /** `W` (C8), on the performance clock. */
+  private audioWaitUntil: number | null = null;
+  private audioWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastInputAt = -Infinity;
+  private lastReplyAt = -Infinity;
+  /** `D` on the original connection, `R` after C17 on a replacement. */
+  private lossTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private mediaTimer: ReturnType<typeof setTimeout> | null = null;
+  private mediaMark: number | null = null;
+
   constructor(
     /** ws(s)://host/v1/signal URL from the launch response; token appended here. */
     signalingUrl: string,
@@ -181,8 +231,12 @@ export class QuasarSession {
      * host candidates only.
      */
     private readonly iceServers: RTCIceServer[] = [],
+    /** Shared by every session of one page view; see {@link RecoveryEpisode}. */
+    private readonly episode: RecoveryEpisode = new RecoveryEpisode(),
   ) {
     this.replacementPending = requestOfferOnOpen;
+    this.rebuild = episode.replacing;
+    episode.attachStarted(!this.rebuild);
     this.pcVideo = new RTCPeerConnection({
       iceServers: this.iceServers,
     });
@@ -190,13 +244,17 @@ export class QuasarSession {
       // Host is the offerer, so it creates the ICE-restart offer; we keep the
       // existing signaling socket and all media/input/telemetry attachments.
       onRetry: () => this.requestRestart("video"),
+      onSpent: (message) => void this.silent(message),
       onState: (state) => {
+        if (state.phase === "failed" && !state.failureKind && !this.over) this.retireForRebuild();
+        if (state.phase === "superseded") this.stopForGood();
         onStatus(state.message);
         onRecoveryState?.(state);
       },
     });
 
     this.pcVideo.ontrack = (e) => {
+      if (this.inactive) return;
       if (e.track.kind === "video" && e.receiver) {
         this.videoReceiver = e.receiver;
         applyPlayout(e.receiver, this.initialPlayoutMs);
@@ -206,7 +264,9 @@ export class QuasarSession {
     };
 
     this.pcVideo.ondatachannel = (e) => {
-      if (e.channel.label === "input") onChannel(e.channel);
+      if (this.inactive || e.channel.label !== "input") return;
+      e.channel.addEventListener("message", () => this.inputReply());
+      onChannel(e.channel);
     };
 
     this.pcVideo.onicecandidate = (e) => {
@@ -224,16 +284,20 @@ export class QuasarSession {
 
     let prevIceState = "new";
     this.pcVideo.oniceconnectionstatechange = () => {
+      if (this.retired) return;
       const s = this.pcVideo.iceConnectionState;
       if (s === "connected" || s === "completed") {
-        this.recovery.connected();
+        // The original connection's ladder stops here. The episode, and a replacement's
+        // ladder, wait for media (C13, C17).
+        if (!this.rebuild || !this.replacementPending) this.recovery.connected();
+        if (this.episode.running) void this.pollMedia();
       } else if (s === "failed") {
         // #1776, amendment 110: the host never restarts ICE and cannot stand a new
         // transport in under our kept DTLS, so `restart_ice` cannot recover this.
         // `failed` makes the runtime rebuild the peer connections at once.
-        this.recovery.terminal(ICE_PATH_LOST_MESSAGE);
+        this.pathLossDetected();
       } else if (s === "disconnected") {
-        this.recovery.interrupted("Connection degraded — media path interrupted");
+        this.mediaLost("Connection degraded — media path interrupted");
       } else {
         onStatus(`ICE: ${s}`);
       }
@@ -243,7 +307,9 @@ export class QuasarSession {
 
     let prevConnectionState = "new";
     this.pcVideo.onconnectionstatechange = () => {
+      if (this.retired) return;
       const s = this.pcVideo.connectionState;
+      if (s === "connected") this.dtls.video = true;
       this.onWebRtcStateChange?.("connection", prevConnectionState, s);
       prevConnectionState = s;
       // #128 / #1776 / #1789 (amendment 110 / 111 C15, C15b): `connectionState`
@@ -259,20 +325,199 @@ export class QuasarSession {
       const ice = this.pcVideo.iceConnectionState;
       if (s === "failed" && ice !== "failed") {
         const restartPending =
-          !this.replacementPending &&
-          (this.restartPending.video || this.recovery.mediaRecoveryPending());
+          (this.restart.video === "requested" && !this.replacementRequest) ||
+          (!this.replacementPending && this.recovery.mediaRecoveryPending());
         if ((ice === "connected" || ice === "completed") && !restartPending) {
-          this.clearAllRestartPending();
+          this.stopRecoveryTimers();
           this.recovery.terminal(DTLS_FAILED_MESSAGE, "dtls");
         } else {
-          this.recovery.terminal(ICE_PATH_LOST_MESSAGE);
+          this.pathLossDetected();
         }
       }
     };
 
     this.attachSocket(signalingUrl, token, requestOfferOnOpen);
+    if (this.rebuild || requestOfferOnOpen) {
+      // A black-holed connect fires neither `open` nor `close` for minutes.
+      this.handshakeTimer = setTimeout(() => {
+        this.retireSocket();
+        this.recovery.signalingLost("signaling did not open in time");
+      }, REBIND_OPEN_TIMEOUT_MS);
+    }
   }
 
+  /** C15's condition holds: rebuild, unless this is a replacement still inside `R` (C17). */
+  private pathLossDetected(): void {
+    if (this.rebuild && this.replacementPending) return;
+    this.losePath();
+  }
+
+  private losePath(message = ICE_PATH_LOST_MESSAGE): void {
+    this.pathLost = true;
+    this.recovery.terminal(message);
+  }
+
+  /** The silence bound or the attempts are spent. The last poll can be a second old, or much
+   *  older in a hidden tab, so look once more before that is a loss. */
+  private async silent(message?: string): Promise<void> {
+    const loss = this.lossTimer;
+    await this.pollMedia();
+    if (loss !== null && this.lossTimer === loss) this.losePath(message);
+  }
+
+  /** Nothing here may act or send: closed, retired for a rebuild, or over. */
+  private get inactive(): boolean {
+    return this.closed || this.retired || this.over;
+  }
+
+  /** No frame has arrived on a socket of this rebuild yet (C14b, C17c). */
+  private get attachUnproven(): boolean {
+    return this.rebuild && this.episode.attaching;
+  }
+
+  /** A sign of media loss: the episode starts here, or goes on (C12, C12b). */
+  private mediaLost(reason: string): void {
+    if (this.inactive) return;
+    this.watchEpisode(null);
+    this.lossTimer ??= setTimeout(() => void this.silent(), DETECTION_BOUND_MS);
+    this.recovery.interrupted(reason);
+  }
+
+  /** Start the episode if none runs, and look for the media that ends it. */
+  private watchEpisode(mark: number | null): void {
+    this.episode.start();
+    if (this.mediaTimer !== null) return;
+    this.mediaMark = mark;
+    this.pollMediaLater();
+    void this.pollMedia();
+  }
+
+  private pollMediaLater(): void {
+    const timer = setTimeout(() => {
+      void this.pollMedia().then(() => {
+        if (this.mediaTimer === timer) this.pollMediaLater();
+      });
+    }, MEDIA_POLL_MS);
+    this.mediaTimer = timer;
+  }
+
+  private async pollMedia(): Promise<void> {
+    let received: number;
+    try {
+      received = await rtpReceived(this.pcVideo);
+    } catch {
+      return; // stats unavailable: replies, telemetry and the first frame still report media
+    }
+    if (this.inactive || this.mediaTimer === null) return;
+    const before = this.mediaMark;
+    this.mediaMark = received;
+    if (before !== null && received > before && this.dtls.video) this.mediaArrived();
+  }
+
+  private inputReply(): void {
+    this.lastReplyAt = performance.now();
+    if (this.episode.running) this.mediaArrived();
+  }
+
+  /** C13. While `W` is set media stops the video ladder and nothing more. */
+  private mediaArrived(): void {
+    if (this.inactive) return;
+    this.replacementPending = false;
+    if (this.lossTimer !== null) clearTimeout(this.lossTimer);
+    this.lossTimer = null;
+    if (this.audioWaitUntil !== null) {
+      if (this.recovery.mediaRecoveryPending()) this.recovery.connected();
+      return;
+    }
+    this.recovery.connected();
+    if (!this.dtls.video) return;
+    if (this.mediaTimer !== null) clearTimeout(this.mediaTimer);
+    this.mediaTimer = null;
+    this.episode.mediaArrived();
+  }
+
+  /** C7: hand the video connection and the socket over, and stop everything here. */
+  private retireForRebuild(): void {
+    // A launch that never connected has no media to recover; the runtime re-seats it.
+    if (this.episode.running || this.dtls.video || this.pathLost) this.chooseRebuild();
+  }
+
+  /** Also how the runtime re-seats a launch that never connected: a rebuild chosen for any
+   *  reason runs under the episode and `E` (§0). */
+  chooseRebuild(): void {
+    if (this.inactive) return;
+    this.retired = true;
+    this.stopRecoveryTimers();
+    const attaching = this.pendingRebind;
+    const live = this.ws?.readyState === WebSocket.OPEN ? this.ws : null;
+    if (live) this.ws = null;
+    else this.retireSocket();
+    this.episode.rebuildChosen(this.pcVideo, live);
+    attaching?.("retry");
+  }
+
+  /** C17d: gives up the handshake in use. The next rebuild attaches these connections, which
+   *  negotiated nothing. */
+  abandonAttach(): void {
+    if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
+    this.retireSocket();
+  }
+
+  /** §0 "Retired": the current socket is replaced, or its handshake abandoned. Its handlers
+   *  stay, for a `taken_over` or `bye` on it. A handshake is aborted at once; an open socket is
+   *  closed by the relay when the next one registers, or with the episode. */
+  private retireSocket(): void {
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws || ws.readyState === WebSocket.CLOSED) return;
+    this.episode.retireSocket(ws, this.attachUnproven);
+    if (ws.readyState !== WebSocket.OPEN) ws.close();
+  }
+
+  /** C11b, C14, C14b–C14d, C15b: pending work ends here, an answer still being produced and a
+   *  handshake in use among it. An open socket stays, to say `bye` when the page leaves. */
+  private stopForGood(): void {
+    this.over = true;
+    this.stopRecoveryTimers();
+    if (this.ws?.readyState !== WebSocket.OPEN) this.retireSocket();
+    this.pendingRebind?.("terminal");
+  }
+
+  private stopRecoveryTimers(): void {
+    this.endRestart("video");
+    this.endRestart("audio");
+    for (const timer of [this.audioWaitTimer, this.lossTimer, this.handshakeTimer, this.mediaTimer]) {
+      if (timer !== null) clearTimeout(timer);
+    }
+    this.audioWaitTimer = this.lossTimer = this.handshakeTimer = this.mediaTimer = null;
+    this.audioWaitUntil = null;
+  }
+
+  /** C7, C8, C10. Every `reason` is read as `ice_failed`. */
+  private transportFailed(pc: PcId): void {
+    if (!this.dtls[pc]) return;
+    if (pc === "video") {
+      this.losePath();
+    } else if (pc === "audio" && this.audioWaitUntil === null) {
+      this.audioWaitUntil = performance.now() + AUDIO_WAIT_MS;
+      this.watchEpisode(null);
+      this.rebuildOnQuietInput();
+    }
+  }
+
+  /** C9. */
+  private rebuildOnQuietInput(): void {
+    if (this.audioWaitUntil === null) return;
+    const wait = Math.min(this.lastInputAt + INPUT_QUIET_MS, this.audioWaitUntil) - performance.now();
+    if (wait <= 0) this.losePath();
+    else this.audioWaitTimer = setTimeout(() => this.rebuildOnQuietInput(), wait);
+  }
+
+  /** The runtime sent input on the video connection's channel (C9). */
+  noteInputSent(): void {
+    this.lastInputAt = performance.now();
+  }
 
   /**
    * Wire a signalling socket. Called once from the constructor and again by
@@ -281,10 +526,20 @@ export class QuasarSession {
    */
   private attachSocket(signalingUrl: string, token: string, requestOfferOnOpen: boolean): void {
     const wsUrl = `${signalingUrl}?token=${encodeURIComponent(token)}`;
-    this.clearAllRestartPending();
-    this.ws = new WebSocket(wsUrl);
+    this.endRestart("video"); // C6: the old socket's exchanges end
+    this.endRestart("audio");
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+    this.episode.socketUnproven = true;
+    if (this.rebuild) this.episode.handshakeStarted();
 
-    this.ws.onopen = () => {
+    ws.onopen = () => {
+      if (ws !== this.ws) {
+        ws.close(); // abandoned
+        return;
+      }
+      if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
       // The launch screen's first step. A signal, not a status string: the
       // strings are prose and change.
       this.onSignalingOpen?.();
@@ -295,9 +550,22 @@ export class QuasarSession {
             ? "signaling reattached — stream continuing"
             : "ws open — waiting for offer",
       );
+      // The peer connections exist since the constructor (audio's is created by its first
+      // frame), so `open` is C17 and no frame can arrive before it (C17b).
+      if (this.rebuild && !this.established) {
+        this.established = true;
+        this.episode.established();
+        this.watchEpisode(0);
+        this.lossTimer = setTimeout(() => void this.silent(), REBUILD_BUDGET_MS);
+        this.recovery.startReplacement();
+      }
       if (requestOfferOnOpen) {
         this.requestRestart("video");
         this.requestRestart("audio");
+      } else if (this.rebuild && this.replacementPending) {
+        // C14b, C17c: the retried attach asks again for what never got negotiated.
+        if (!this.answered.video) this.requestRestart("video");
+        if (!this.answered.audio) this.requestRestart("audio");
       }
       // #128: clear the signalling outage BEFORE resolving the waiter, so the
       // runtime never observes a resolved rebind against a stale phase.
@@ -316,11 +584,25 @@ export class QuasarSession {
       }
     };
 
-    this.ws.onclose = (e) => {
+    ws.onclose = (e) => {
+      if (ws !== this.ws) {
+        this.episode.retiredSocketClosed(ws, e.code === WS_CLOSE_TAKEN_OVER);
+        return;
+      }
+      if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+      // C14b, C17c: on a rebuild's own socket before its first frame, these are a failed
+      // attach to retry with a new token.
+      const refused = NON_REATTACHABLE_CLOSE_CODES.has(e.code) && !this.attachUnproven;
+      if (e.code === WS_CLOSE_TOKEN_REJECTED && this.attachUnproven) this.episode.attachTokenRefused();
       // #526: terminal but not a fault, so it must not escalate.
       if (e.code === WS_CLOSE_TAKEN_OVER) {
-        this.recovery.superseded("This session was opened in another tab or window");
+        this.recovery.superseded(TAKEN_OVER_MESSAGE);
         this.pendingRebind?.("terminal");
+        return;
+      }
+      if (this.ended) {
+        this.onHostGone?.();
         return;
       }
       // A rebind attempt that ended before it came up: the waiter owns the
@@ -329,10 +611,10 @@ export class QuasarSession {
       // re-attaching cannot fix a refused token or a session the control plane
       // has already ended, and retrying either would just spend tokens.
       if (this.pendingRebind) {
-        if (NON_REATTACHABLE_CLOSE_CODES.has(e.code)) {
+        if (refused) {
           const why = WS_CLOSE_REASONS[e.code];
           this.recovery.terminal(why ? `signaling: ${why}` : `signaling closed (${e.code})`);
-          this.pendingRebind("terminal");
+          this.pendingRebind?.("terminal");
         } else {
           this.pendingRebind("retry");
         }
@@ -346,21 +628,22 @@ export class QuasarSession {
       // refused cannot be re-minted into a working attach.
       const reason = WS_CLOSE_REASONS[e.code];
       const message = reason ? `signaling: ${reason}` : `signaling closed (${e.code})`;
-      if (NON_REATTACHABLE_CLOSE_CODES.has(e.code)) {
+      if (refused) {
         this.recovery.terminal(message);
         return;
       }
       this.recovery.signalingLost(message);
     };
 
-    this.ws.onerror = () => {
+    ws.onerror = () => {
+      if (ws !== this.ws) return;
       // Fires alongside onclose for a failed connect; onclose carries the code,
       // so leave the verdict there rather than racing it with a terminal here.
-      if (this.ws.readyState === WebSocket.CLOSED) return;
+      if (ws.readyState === WebSocket.CLOSED) return;
       this.recovery.signalingLost("Control-plane signaling connection interrupted");
     };
 
-    this.ws.onmessage = (ev: MessageEvent<string>) => {
+    ws.onmessage = (ev: MessageEvent<string>) => {
       let msg: {
         type: string;
         sdp?: string;
@@ -368,6 +651,7 @@ export class QuasarSession {
         message?: string;
         code?: string;
         pc?: PcId;
+        offer_seq?: number;
       };
       try {
         msg = JSON.parse(ev.data) as typeof msg;
@@ -375,17 +659,29 @@ export class QuasarSession {
         return;
       }
 
+      if (ws !== this.ws) {
+        this.episode.retiredSocketFrame(ws, msg);
+        return;
+      }
+      if (msg.type === "offer" || !this.episode.launching) this.episode.attachProven();
+      // After a failed recovery a takeover and the session's end are still news; nothing else is.
+      if (this.over && msg.type !== "bye" && msg.code !== "taken_over") return;
+
       const pc = (msg.pc ?? "video") as PcId;
       if (msg.type === "offer" && msg.sdp) {
-        this.clearRestartPending(pc);
+        this.endRestart(pc);
+        this.restart[pc] = "answering"; // C1
         const sdp = msg.sdp;
         const epoch = ++this.offerEpoch[pc];
-        this.inOrder(pc, () => this.answerOffer(pc, sdp, epoch));
+        const seq = msg.offer_seq;
+        this.inOrder(pc, ws, () => this.answerOffer(pc, sdp, epoch, ws, seq));
+      } else if (msg.type === "transport_failed") {
+        this.transportFailed(pc);
       } else if (msg.type === "ice" && msg.candidate) {
         const candidate = msg.candidate;
         // Behind the offer it followed: applied before that offer, a candidate
         // lands on the transport the offer is about to replace and is lost.
-        this.inOrder(pc, async () => {
+        this.inOrder(pc, ws, async () => {
           try {
             await this.pcFor(pc).addIceCandidate(candidate);
           } catch {
@@ -395,11 +691,18 @@ export class QuasarSession {
       } else if (msg.type === "error") {
         // Amendment 111 C5: an error for this pc (absent pc defaults to "video")
         // ends any pending `restart_ice` so it is no longer pending for C15.
-        this.clearRestartPending(pc);
+        if (this.restart[pc] === "requested") this.endRestart(pc);
+        if (msg.code === "taken_over") {
+          // C11b, C14c; amendment 54: the same verdict as the 4410 that follows it.
+          this.recovery.superseded(TAKEN_OVER_MESSAGE);
+          this.pendingRebind?.("terminal");
+          return;
+        }
         this.onStatus(`host error: ${msg.message ?? ""}`);
         // Amendment 42: the refusal is for the pc it names; a failed audio answer leaves video streaming.
         const refusal = (msg.pc ?? "video") === "video" ? takeoverRefusal(msg.code) : undefined;
         if (refusal) this.onTakeoverRefused?.(refusal);
+        if (refusal === "takeover_rate_limited") this.episode.answerRefused(ws);
       } else if (msg.type === "bye") {
         this.onStatus("host ended the session");
         this.onHostBye?.();
@@ -420,36 +723,55 @@ export class QuasarSession {
    * Run `job` after everything already queued for `pc`. The host can send two
    * offers for one pc a few ms apart (#535: a new transport's offer, then a
    * re-offer); handled on independent chains their steps interleave on the peer
-   * connection. Semantics: signaling.md §Mid-session reconnection.
+   * connection. Semantics: signaling.md §Mid-session reconnection. What `ws` had queued ends
+   * with it (C6).
    */
-  private inOrder(pc: PcId, job: () => Promise<void>): void {
+  private inOrder(pc: PcId, ws: WebSocket, job: () => Promise<void>): void {
     this.inbound[pc] = this.inbound[pc].then(async () => {
-      if (this.closed) return;
+      if (this.inactive || ws !== this.ws) return;
       await job();
     });
   }
 
   /** Apply one offer and answer it, unless a later offer for `pc` arrives first. */
-  private async answerOffer(pc: PcId, sdp: string, epoch: number): Promise<void> {
+  private async answerOffer(
+    pc: PcId,
+    sdp: string,
+    epoch: number,
+    ws: WebSocket,
+    offerSeq: number | undefined,
+  ): Promise<void> {
     // The answer to a superseded offer is never sent: the later offer is next in
-    // the queue and its answer is the one the host is waiting for.
-    const superseded = () => epoch !== this.offerEpoch[pc];
+    // the queue and its answer is the one the host is waiting for. Nor is one whose socket
+    // was replaced or whose session is over (C2b, C6, C14).
+    const stale = () => epoch !== this.offerEpoch[pc] || ws !== this.ws || this.inactive;
     try {
       const target = this.pcFor(pc);
       await target.setRemoteDescription({ type: "offer", sdp });
-      if (superseded()) return;
+      if (stale()) return;
       // Claim the mic transceiver as sendonly BEFORE createAnswer: left at its
       // post-SRD default it answers `inactive` and the slot is gone.
       if (pc === "audio") this.claimMicTransceiver(target, sdp);
       const answer = await target.createAnswer();
-      if (superseded()) return;
+      if (stale()) return;
       await target.setLocalDescription(answer);
-      if (superseded()) return;
-      this.wsSend({ type: "answer", pc, sdp: answer.sdp });
+      if (stale()) return;
+      this.restart[pc] = "idle";
+      if (ws.readyState !== WebSocket.OPEN) return;
+      this.wsSend({
+        type: "answer",
+        pc,
+        offer_seq: offerSeq,
+        accepts: ["transport_failed"],
+        sdp: answer.sdp,
+      });
+      this.answered[pc] = true;
+      this.episode.answerWritten(pc, ws);
       if (pc === "video") {
         this.onStatus("answer sent — awaiting ICE");
       }
     } catch (e) {
+      if (!stale()) this.restart[pc] = "idle"; // C2b
       console.error(`[quasar] ${pc} PC offer/answer failed:`, e);
       this.onStatus(`${pc} PC negotiation failed: ${e}`);
     }
@@ -471,6 +793,10 @@ export class QuasarSession {
           sdpMLineIndex: e.candidate.sdpMLineIndex,
         },
       });
+    };
+    const audio = this.pcAudio;
+    audio.onconnectionstatechange = () => {
+      if (audio.connectionState === "connected") this.dtls.audio = true;
     };
     // Surfaced via onAudioTrack (not the caller's onTrack) so the browser never
     // couples this stream with the video PC's jitter buffer.
@@ -538,47 +864,60 @@ export class QuasarSession {
   /** The host said `bye`: the session is ending, ask the control plane why (#753). */
   onHostBye: (() => void) | null = null;
 
+  /** The socket that carried the host's `bye` closed: the session is over. */
+  onHostGone: (() => void) | null = null;
+
   /** The host will send this page no media: its takeover was refused (amendment 42). */
   onTakeoverRefused: ((refusal: TakeoverRefusal) => void) | null = null;
 
-  /** #1776 / #1774 / #1789: per pc, a `restart_ice` sent on the current socket
-   *  that no offer/error has answered and that has not lapsed (C4l, 15 s). */
-  private restartPending: Record<PcId, boolean> = { video: false, audio: false };
+  /** Amendment 111 `restart(P)`. `requested`: a `restart_ice` sent on the current socket that
+   *  no offer or error has answered and that has not lapsed (C4l). */
+  private restart: Record<PcId, "idle" | "requested" | "answering"> = {
+    video: "idle",
+    audio: "idle",
+  };
+  /** The outstanding video request is from a replacement's ladder. That stays true until the
+   *  request ends (C4l, C5, C6), media or not, so that C15 never counts it. */
+  private replacementRequest = false;
   private restartLapseTimers: Record<PcId, ReturnType<typeof setTimeout> | null> = {
     video: null,
     audio: null,
   };
 
-  private clearRestartPending(pc: PcId): void {
+  private endRestart(pc: PcId): void {
     if (pc !== "video" && pc !== "audio") return;
-    this.restartPending[pc] = false;
+    this.restart[pc] = "idle";
     const timer = this.restartLapseTimers[pc];
-    if (timer !== null) {
-      clearTimeout(timer);
-      this.restartLapseTimers[pc] = null;
-    }
+    if (timer !== null) clearTimeout(timer);
+    this.restartLapseTimers[pc] = null;
   }
 
-  private clearAllRestartPending(): void {
-    this.clearRestartPending("video");
-    this.clearRestartPending("audio");
-  }
-
-  /** Ask the host for an offer on `pc`, at most once while one is unanswered on
-   *  this socket: repeats were the burst in #1774. Lapses independently after
-   *  15 s with no offer or error (amendment 111 C4l / G7). */
+  /** C3, C4: ask the host for an offer on `pc`, unless one is on its way or being answered;
+   *  the attempt is spent either way. Repeats were the burst in #1774. */
   private requestRestart(pc: PcId): void {
-    if (this.closed || this.restartPending[pc] || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.inactive || this.restart[pc] !== "idle") return;
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
     this.wsSend({ type: "restart_ice", pc });
-    this.restartPending[pc] = true;
-    this.restartLapseTimers[pc] = setTimeout(() => {
-      this.restartLapseTimers[pc] = null;
-      this.restartPending[pc] = false;
-    }, RESTART_ICE_LAPSE_MS);
+    this.restart[pc] = "requested";
+    if (pc === "video") this.replacementRequest = this.replacementPending;
+    this.restartLapseTimers[pc] = setTimeout(() => this.endRestart(pc), RESTART_ICE_LAPSE_MS);
   }
 
-  private wsSend(obj: unknown): void {
-    if (this.ws.readyState === WebSocket.OPEN) {
+  /** The runtime stops for good: the session ended at the host (C14b). */
+  hostEnded(): void {
+    this.ended = true;
+    this.stopForGood();
+    this.recovery.close();
+  }
+
+  /** Another client has the session, learned from a retired socket (C11b, C14d). */
+  takenOver(): void {
+    this.recovery.superseded(TAKEN_OVER_MESSAGE);
+  }
+
+  private wsSend(obj: { type: string } & Record<string, unknown>): void {
+    if (this.over && obj.type !== "bye") return;
+    if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(obj));
     }
   }
@@ -604,6 +943,7 @@ export class QuasarSession {
    * leaving the banner reporting an outage nobody is working on any more.
    */
   signalingUnrecoverable(message: string): void {
+    this.stopForGood();
     this.recovery.terminal(message);
   }
 
@@ -615,15 +955,20 @@ export class QuasarSession {
   /** Trigger bounded ICE recovery when media telemetry stalls before the
    * browser's slower consent timer changes iceConnectionState. */
   recoverMediaPath(): void {
-    this.recovery.interrupted("Media stalled — refreshing the network path");
+    this.mediaLost("Media stalled — refreshing the network path");
+  }
+
+  /** The video has stayed silent since {@link recoverMediaPath}. Replies on the input channel
+   *  can have ended that recovery (C13); once they stop too, it is a loss again. */
+  mediaStillStalled(): void {
+    if (performance.now() - this.lastReplyAt >= REPLY_SILENCE_MS) this.recoverMediaPath();
   }
 
   /** Telemetry-level recovery signal for outages shorter than the browser's
    * ICE state transition threshold. Also ends a replacement's startup episode
    * once media arrives (amendment 111 C13). */
   mediaPathFlowing(): void {
-    this.replacementPending = false;
-    this.recovery.connected();
+    this.mediaArrived();
   }
 
   /**
@@ -642,14 +987,12 @@ export class QuasarSession {
    * 4500). The caller owns the retry and its budget.
    */
   rebindSignaling(signalingUrl: string, token: string): Promise<RebindOutcome> {
-    if (this.closed) return Promise.resolve("terminal");
+    if (this.inactive) return Promise.resolve("terminal");
     // Settle any attempt still outstanding rather than overwriting its
     // resolver: the orphan would never resolve, and its timeout would go on to
     // detach the socket this call is about to open.
     this.pendingRebind?.("retry");
-    // Detach before closing: the old socket's handlers must not report this
-    // deliberate close as another signalling loss.
-    this.detachSocket(this.ws);
+    this.retireSocket();
     return new Promise<RebindOutcome>((resolve) => {
       const timer = setTimeout(() => {
         // Neither open nor close arrived. Abandon this socket explicitly —
@@ -657,7 +1000,7 @@ export class QuasarSession {
         // already retried.
         if (!this.pendingRebind) return;
         this.pendingRebind = null;
-        this.detachSocket(this.ws);
+        this.retireSocket();
         resolve("retry");
       }, REBIND_OPEN_TIMEOUT_MS);
       this.pendingRebind = (outcome) => {
@@ -669,30 +1012,18 @@ export class QuasarSession {
     });
   }
 
-  /** Silence and close a socket we are replacing: its handlers must not report
-   *  a deliberate close as another signalling loss. */
-  private detachSocket(ws: WebSocket): void {
-    ws.onopen = null;
-    ws.onclose = null;
-    ws.onerror = null;
-    ws.onmessage = null;
-    try {
-      ws.close();
-    } catch {
-      /* already closing */
-    }
-  }
-
   /** Close the WS and both peer connections. Safe to call multiple times. */
   close(notifyPeer = true): void {
     if (this.closed) return;
     this.closed = true;
-    this.clearAllRestartPending();
+    this.stopRecoveryTimers();
     this.pendingRebind?.("terminal");
     this.recovery.close();
     if (notifyPeer) this.wsSend({ type: "bye" });
-    this.ws.close();
-    this.pcVideo.close();
     this.pcAudio?.close();
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+    if (!this.retired) this.pcVideo.close(); // the episode closes a retired one (C7)
   }
 }

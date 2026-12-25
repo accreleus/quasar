@@ -32,11 +32,13 @@ export interface CursorPage<T> {
  * cursor, and capping at `MAX_CURSOR_PAGES` (warning on cap hit).
  *
  * Page-1 errors throw raw; errors on page 2+ throw `PartialLoadError<T[]>`
- * carrying the deduped items already loaded.
+ * carrying the deduped items already loaded. An aborted `signal` stops the loop
+ * and throws raw: nobody wants the partial rows of a cancelled read.
  */
 export async function collectCursorPages<T extends { id: string }>(
   fetchPage: (cursor: string | undefined) => Promise<CursorPage<T>>,
   label: string,
+  signal?: AbortSignal,
 ): Promise<T[]> {
   const items: T[] = [];
   const seen = new Set<string>();
@@ -44,11 +46,12 @@ export async function collectCursorPages<T extends { id: string }>(
   let cursor: string | undefined;
 
   for (let page = 0; page < MAX_CURSOR_PAGES; page++) {
+    signal?.throwIfAborted();
     let res: CursorPage<T>;
     try {
       res = await fetchPage(cursor);
     } catch (err) {
-      throw page > 0 ? new PartialLoadError(items, err) : err;
+      throw page > 0 && !signal?.aborted ? new PartialLoadError(items, err) : err;
     }
 
     for (const item of res.items) {
@@ -75,9 +78,10 @@ export async function collectCursorPages<T extends { id: string }>(
 export async function collectCursorEnvelope<T extends { id: string }>(
   fetchPage: (cursor: string | undefined) => Promise<CursorPage<T>>,
   label: string,
+  signal?: AbortSignal,
 ): Promise<{ items: T[]; next_cursor: null }> {
   try {
-    return { items: await collectCursorPages(fetchPage, label), next_cursor: null };
+    return { items: await collectCursorPages(fetchPage, label, signal), next_cursor: null };
   } catch (err) {
     throw err instanceof PartialLoadError
       ? new PartialLoadError({ items: err.data as T[], next_cursor: null }, err.cause)

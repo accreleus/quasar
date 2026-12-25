@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 )
@@ -45,5 +46,91 @@ func TestSignalingTokenOwnerOnly(t *testing.T) {
 	}
 	if got := mint(adminSID, adminTok); got != http.StatusCreated {
 		t.Fatalf("admin minting for own session: got %d want 201", got)
+	}
+}
+
+// A session that is stopping or already over answers 409 session_not_reconnectable even while
+// its host agent is away, where a live one gets the retryable 503. `pending` passes the state
+// check and is refused by the mint itself, the branch a stop landing in between also takes.
+func TestSignalingTokenRefusedWhenNotReconnectable(t *testing.T) {
+	for _, tc := range []struct {
+		state     string
+		agentHere bool
+		status    int
+		code      string
+	}{
+		{"stopping", true, http.StatusConflict, "session_not_reconnectable"},
+		{"stopping", false, http.StatusConflict, "session_not_reconnectable"},
+		{"stopped", false, http.StatusConflict, "session_not_reconnectable"},
+		{"failed", false, http.StatusConflict, "session_not_reconnectable"},
+		{"pending", true, http.StatusConflict, "session_not_reconnectable"},
+		{"running", false, http.StatusServiceUnavailable, "agent_not_connected"},
+	} {
+		name := tc.state + "/agent away"
+		if tc.agentHere {
+			name = tc.state + "/agent connected"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newWTFixture(t, "webrtc")
+			f.coord.agents = fakeAgents(tc.agentHere)
+			sid := sessionForUser(t, f.store, currentSeed(t, f.pool), f.userID)
+			must(t, exec(t, f.pool, `UPDATE sessions SET state = $2 WHERE id = $1::uuid`, sid, tc.state))
+			before := len(tokenRows(t, f.pool, sid)["signaling"])
+
+			resp := doJSON(t, http.MethodPost, f.srv.URL+"/v1/sessions/"+sid+"/signaling-token", f.userTok, nil)
+			defer resp.Body.Close()
+			var body map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&body)
+			if resp.StatusCode != tc.status || errCodeOf(body) != tc.code {
+				t.Errorf("%d %v, want %d %s", resp.StatusCode, body, tc.status, tc.code)
+			}
+			if after := len(tokenRows(t, f.pool, sid)["signaling"]); after != before {
+				t.Errorf("a refused mint left a token: %d rows, want %d", after, before)
+			}
+		})
+	}
+}
+
+// TestReconnectableAgreesWithTheMints (#1848): `reconnectable` on a session read
+// predicts what each token route answers, in every state, agent connected or away.
+func TestReconnectableAgreesWithTheMints(t *testing.T) {
+	mintable := map[State]bool{StateAssigned: true, StateStarting: true, StateRunning: true}
+	for _, state := range []State{StatePending, StateAssigned, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
+		for _, agentHere := range []bool{true, false} {
+			name := string(state) + "/agent away"
+			if agentHere {
+				name = string(state) + "/agent connected"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newWTFixture(t, "webtransport")
+				f.coord.agents = fakeAgents(agentHere)
+				f.coord.setHostUp(context.Background(), f.hostID, agentHere)
+				sid := sessionForUser(t, f.store, currentSeed(t, f.pool), f.userID)
+				must(t, exec(t, f.pool, `UPDATE sessions SET state = $2, transport = 'webtransport', host_id = $3::uuid
+					WHERE id = $1::uuid`, sid, string(state), f.hostID))
+
+				resp := doJSON(t, http.MethodGet, f.srv.URL+"/v1/sessions/"+sid, f.userTok, nil)
+				defer resp.Body.Close()
+				var body struct {
+					Session struct {
+						Reconnectable reconnectableResp `json:"reconnectable"`
+					} `json:"session"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("read session: %d %v", resp.StatusCode, err)
+				}
+				want := mintable[state] && agentHere
+				for route, read := range map[string]bool{
+					"signaling-token": body.Session.Reconnectable.Signaling,
+					"transport-token": body.Session.Reconnectable.Transport,
+				} {
+					mint := doJSON(t, http.MethodPost, f.srv.URL+"/v1/sessions/"+sid+"/"+route, f.userTok, nil)
+					mint.Body.Close()
+					if minted := mint.StatusCode == http.StatusCreated; read != minted || minted != want {
+						t.Errorf("%s: the read says %v, the mint answers %d, want both %v", route, read, mint.StatusCode, want)
+					}
+				}
+			})
+		}
 	}
 }

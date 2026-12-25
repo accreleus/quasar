@@ -1,18 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ACCOUNT_TABS } from "../accountNav";
 import { onePageRail, ONE_PAGE_SECTIONS, sectionForPath } from "./sections";
 
 describe("one-page account sections", () => {
-  it("every classic tab path lands on a section, so old links keep working", () => {
-    for (const tab of Object.values(ACCOUNT_TABS).flat()) {
-      expect(sectionForPath(tab.to), tab.to).not.toBeNull();
-    }
+  it("lands an old link on its section, and one with no section left on the page itself", () => {
     expect(sectionForPath("/app/account/security")).toBe("password");
-  });
-
-  it("holds the Classic layout switch in its own section so either layout can turn it back", () => {
-    expect(ONE_PAGE_SECTIONS.map((s) => s.id)).toContain("appearance");
-    expect(sectionForPath("/app/account/appearance")).toBe("appearance");
+    expect(sectionForPath("/app/account/appearance")).toBeNull();
   });
 
   it("puts Region after Stream quality, on its own path", () => {

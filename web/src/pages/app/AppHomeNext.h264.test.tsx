@@ -7,8 +7,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AppHomeNext } from "./AppHomeNext";
+import { GamePageRoute } from "./game/GamePage";
 import { probeH264Decodable } from "../../webrtc/capability";
 import { AuthContext, type AuthContextValue } from "../../auth/context";
 import { LibraryCatalogProvider } from "./libraryCatalog";
@@ -18,11 +19,6 @@ import * as libraryApi from "../../api/library";
 import type { App } from "../../api/types";
 
 vi.mock("../../api/library");
-// This suite drives the detail band, which is the Classic layout.
-vi.mock("../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => false,
-}));
 const mocked = vi.mocked(libraryApi);
 
 const FIREFOX_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
@@ -65,14 +61,18 @@ function stubFirefox(listsH264: boolean, answer: string) {
   );
 }
 
-async function openBand() {
+/** Home, then the game's page through its rail card. */
+async function openGame() {
   render(
     <MemoryRouter initialEntries={["/app"]}>
       <AuthContext.Provider value={auth}>
         <LibrarySearchContext.Provider value={{ query: "", setQuery: vi.fn() }}>
           <LibraryCatalogProvider>
             <ToastProvider>
-              <AppHomeNext />
+              <Routes>
+                <Route path="/app" element={<AppHomeNext />} />
+                <Route path="/app/game/:id" element={<GamePageRoute />} />
+              </Routes>
             </ToastProvider>
           </LibraryCatalogProvider>
         </LibrarySearchContext.Provider>
@@ -81,7 +81,7 @@ async function openBand() {
   );
   await waitFor(() => expect(document.querySelector(".home-feat")).not.toBeNull());
   fireEvent.click(screen.getByRole("button", { name: /Portal 2, Newly added\. Show details/ }));
-  await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
+  await screen.findByRole("heading", { level: 1, name: "Portal 2" });
 }
 
 const rung = (codec: string, position: number) => ({
@@ -113,6 +113,11 @@ beforeEach(() => {
     items: [{ app_id: "a1", reason: "recently_added", session_id: null, session_started_at: null, play_seconds: 0, last_played_at: null }],
   } as never);
   mocked.getProfiles.mockResolvedValue(profiles([H264]));
+  mocked.getProfilePreferences.mockResolvedValue({
+    default_profile_id: null,
+    global_default_profile_id: null,
+    user_overrides_allowed: true,
+  } as never);
 });
 
 afterEach(() => {
@@ -125,14 +130,14 @@ describe("the library and the H.264 probe verdict (#565)", () => {
   it("does not block play when the probe found a listed H.264 undecodable", async () => {
     stubFirefox(true, "m=video 0 UDP/TLS/RTP/SAVPF 120\r\n");
     expect(await probeH264Decodable()).toBe(false); // the verdict is in, as after a login
-    await openBand();
+    await openGame();
     await waitFor(() => expect(play()).toBeEnabled());
     expect(screen.queryByText(NOTE)).toBeNull();
   });
 
   it("still blocks an H.264-only profile when the capability list leaves H.264 out", async () => {
     stubFirefox(false, "m=video 0 UDP/TLS/RTP/SAVPF 120\r\n");
-    await openBand();
+    await openGame();
     expect(await screen.findByText(NOTE)).toBeInTheDocument();
     expect(play()).toBeDisabled();
   });
@@ -140,7 +145,7 @@ describe("the library and the H.264 probe verdict (#565)", () => {
   it("plays a profile with an AV1 rung when the capability list leaves H.264 out (#605)", async () => {
     stubFirefox(false, "m=video 0 UDP/TLS/RTP/SAVPF 120\r\n");
     mocked.getProfiles.mockResolvedValue(profiles([AV1, H264]));
-    await openBand();
+    await openGame();
     await waitFor(() => expect(play()).toBeEnabled());
     expect(screen.queryByText(NOTE)).toBeNull();
   });

@@ -162,6 +162,7 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 		mux.Handle("GET /v1/admin/sessions/{id}/captures/{capture_id}", admin(http.HandlerFunc(h.handleReadCapture)))
 		mux.Handle("GET /v1/admin/profile-policy", admin(http.HandlerFunc(h.handleGetProfilePolicy)))
 		mux.Handle("PATCH /v1/admin/profile-policy", admin(http.HandlerFunc(h.handlePatchProfilePolicy)))
+		mux.Handle("DELETE /v1/admin/users/{id}/performance-history", admin(http.HandlerFunc(h.handleAdminClearPerformanceHistory)))
 		// Stream profiles are the encode RUNGS. DELETE is 409 while any launch
 		// profile lists the rung, server-enforced and never UI-gated.
 		mux.Handle("GET /v1/admin/stream-profiles", admin(http.HandlerFunc(h.handleAdminListStreamProfiles)))
@@ -723,11 +724,11 @@ func (h *Handler) handleSignalingToken(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not get session")
 		return
 	}
-	// Terminal FIRST: a session the stale sweep already failed is dead whether or
+	// Before the agent check: a session that is stopping or over is dead whether or
 	// not its host is connected, and answering the retryable 503 below would make
 	// the client retry a corpse for its whole budget instead of failing fast.
-	if sess.State.IsTerminal() {
-		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "session is not reconnectable")
+	if sess.State.IsTerminal() || sess.State == StateStopping {
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeSessionNotReconnectable, "session is not reconnectable")
 		return
 	}
 	// #128: a session now SURVIVES a control-plane restart, so this row can be
@@ -743,7 +744,7 @@ func (h *Handler) handleSignalingToken(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := h.store.MintSignalingToken(r.Context(), id)
 	if errors.Is(err, ErrSessionTerminal) {
-		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "session is not reconnectable")
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeSessionNotReconnectable, "session is not reconnectable")
 		return
 	}
 	if err != nil {

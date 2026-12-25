@@ -103,7 +103,7 @@ func validateBrowserFrame(messageType int, frame []byte) (int, string, error) {
 // tests use to observe exactly which browser frames reach an agent (the #505
 // suppression is invisible from the browser side by construction).
 type agentSender interface {
-	SendSignaling(hostID, sessionID string, innerMsg json.RawMessage) error
+	SendSignaling(hostID, sessionID, attachmentID string, innerMsg json.RawMessage) error
 }
 
 // Handler serves GET /v1/signal.
@@ -116,6 +116,8 @@ type Handler struct {
 	upgrader    websocket.Upgrader
 	readTimeout time.Duration
 	pingPeriod  time.Duration
+	// validationTimeout is the token-consume bound of signaling-transport-failed.md R1b.
+	validationTimeout time.Duration
 
 	// resolver owns the allow-list (internal/origins); this handler only
 	// enforces. internal/access presents the same instance's Decision, so the
@@ -157,10 +159,11 @@ func NewHandler(store *session.Store, registry *agentws.Registry, relay *agentws
 			"internal/access must present decisions from the SAME instance this handler enforces with")
 	}
 	h := &Handler{store: store, registry: registry, relay: relay, log: log,
-		failures:    ratelimit.NewFailureLimiter(signalFailureLimit, signalFailureTTL, signalFailureMaxIPs),
-		readTimeout: browserReadTimeout,
-		pingPeriod:  browserPingPeriod,
-		resolver:    resolver}
+		failures:          ratelimit.NewFailureLimiter(signalFailureLimit, signalFailureTTL, signalFailureMaxIPs),
+		readTimeout:       browserReadTimeout,
+		pingPeriod:        browserPingPeriod,
+		validationTimeout: signalValidationTimeout,
+		resolver:          resolver}
 	h.upgrader.CheckOrigin = h.originAllowed
 	return h
 }
@@ -246,7 +249,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	}
 
 	// --- 1. Validate + atomically consume the token ---
-	validationCtx, cancelValidation := context.WithTimeout(ctx, signalValidationTimeout)
+	validationCtx, cancelValidation := context.WithTimeout(ctx, h.validationTimeout)
 	sess, err := h.store.ConsumeSignalingToken(validationCtx, token)
 	cancelValidation()
 	h.failures.Release(clientIP)
@@ -298,7 +301,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 
 	// --- 2. Register on relay bus; any buffered agent frames are drained on
 	//        register (the offer may already be waiting from pipeline start) ---
-	fromAgent := make(chan []byte, relayBufSize)
+	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
 	signals := h.relay.Register(sess.ID, fromAgent)
 	defer h.relay.Unregister(sess.ID, fromAgent)
 
@@ -309,6 +312,16 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		negotiations.noteAgentFrame(frame)
 		_ = conn.SetWriteDeadline(time.Now().Add(browserWriteTimeout))
 		return conn.WriteMessage(websocket.TextMessage, frame)
+	}
+	// R5, R6 (protocol/signaling-transport-failed.md): an addressed frame is written only if
+	// this socket is still the session's current one at the write; otherwise it is dropped.
+	stale := func(f agentws.RelayFrame) bool {
+		if f.AttachmentID == "" || h.relay.Current(sess.ID, f.AttachmentID) {
+			return false
+		}
+		h.log.Info("dropped a frame addressed to a socket that is no longer current",
+			"token", "signal-addressed-frame-dropped", "session_id", sess.ID)
+		return true
 	}
 
 	// #415: a later attach owns this session's signaling — this connection is
@@ -332,7 +345,11 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	drainAgentFrames := func() (bool, error) {
 		for {
 			select {
-			case frame := <-fromAgent:
+			case f := <-fromAgent:
+				if stale(f) {
+					continue
+				}
+				frame := f.Msg
 				if err := writeToBrowser(frame); err != nil {
 					return false, err
 				}
@@ -401,8 +418,12 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// --- 4. Pump: agent→browser and browser→agent ---
 	for {
 		select {
-		case frame := <-fromAgent:
+		case f := <-fromAgent:
+			if stale(f) {
+				continue
+			}
 			// Agent → browser: raw inner Phase 0 JSON (offer/ice/…).
+			frame := f.Msg
 			if err := writeToBrowser(frame); err != nil {
 				closedNoFrame("browser-write-failed", err)
 				return
@@ -441,8 +462,13 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 					"session_id", sess.ID, "pc", pc)
 				continue
 			}
+			// R7 (protocol/signaling-transport-failed.md): every answer carries this socket's id.
+			attachmentID := ""
+			if kind, _ := classifySignalFrame(res.frame); kind == "answer" {
+				attachmentID = signals.AttachmentID
+			}
 			// Browser → agent: wrap in signaling envelope and send.
-			if err := h.registry.SendSignaling(hostID, sess.ID, res.frame); err != nil {
+			if err := h.registry.SendSignaling(hostID, sess.ID, attachmentID, res.frame); err != nil {
 				if errors.Is(err, agentws.ErrAgentNotConnected) {
 					wsClose(wsCloseRelayUnavail, "agent unavailable", "agent-not-connected")
 					return

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
@@ -17,14 +18,15 @@ import (
 //
 // Latest-outcome-wins: one row per (user, device, profile, codec). A transient
 // failure must never permanently ban a profile: a later sustained smooth run
-// on the same rung clears it (RecordProfilePass), and a fail stops counting
+// on the same rung clears it (RecordProfilePass), a presentation fail stops
+// hiding its chain after PresentationRetryAfter, and any fail stops counting
 // after ClientPerfFailureExpiry.
 //
 // Codec dimension (migration 0032): decode-side failures key on the wire
 // codec actually streamed, so a broken h265 path never blanks h264. codec =
 // '' is the profile-level verdict, the only one that blocks a whole chain; a
 // codec fail makes only that codec's rung ineligible (ProfileFailures) and
-// skips it at launch (clamp 4, RungFailures). Both read decodeFailures.
+// skips it at launch (clamp 4, RungFailures). Both read activeFailures.
 //
 // Feeds only eligibility/diagnostics, never server ABR.
 
@@ -112,6 +114,15 @@ func (s *Store) RecordProfilePass(ctx context.Context, userID, deviceKey, launch
 // fault (a bad driver, a bad Wi-Fi week) heals on its own.
 const ClientPerfFailureExpiry = 14 * 24 * time.Hour
 
+// PresentationRetryAfter is how long a presentation fail hides its chain. Past
+// it the chain is offered as risky until the fail clears or expires: only a run
+// on that chain can write the clearing pass (#1830). A failing session renews
+// updated_at on every sustained sample, so the chain is hidden again from its
+// last one. Admins and launches with a stream size, fps, bitrate or
+// h264_profile skip the gate and can renew it sooner. Decode fails get no
+// retry: clamp 4 picks rungs unasked, and an undecodable one is a black stream.
+const PresentationRetryAfter = 24 * time.Hour
+
 // activeFailSQL is the predicate, on alias h, for a fail row that still counts:
 // a fail younger than ClientPerfFailureExpiry. Only a pass on the failed rung
 // clears a fail (RecordProfilePass deletes it). A pass on any other rung never
@@ -121,13 +132,17 @@ const ClientPerfFailureExpiry = 14 * 24 * time.Hour
 var activeFailSQL = `h.outcome = 'fail'
 	AND h.updated_at > now() - interval '` + strconv.Itoa(int(ClientPerfFailureExpiry/time.Hour)) + ` hours'`
 
-// ProfileFailures returns the active fails eligibility must hard-fail for (user,
-// device), as two sets so a launch profile and a rung that share an id cannot be
-// confused: EvalInput.HistoricalFailures and HistoricalRungFailures. deviceKey ""
-// is the coarse per-user default.
+// retryDueSQL, on alias h, splits the active presentation fails at PresentationRetryAfter.
+var retryDueSQL = `h.updated_at <= now() - interval '` + strconv.Itoa(int(PresentationRetryAfter/time.Hour)) + ` hours'`
+
+// ProfileFailures returns the active fails eligibility reads for (user, device),
+// as separate sets so a launch profile and a rung that share an id cannot be
+// confused: EvalInput.HistoricalFailures, HistoricalRungFailures and
+// HistoricalRetryDue. deviceKey "" is the coarse per-user default.
 //
 //   - chains: launch profile ids with a presentation (codec "") fail. That is
 //     codec- and resolution-independent, so the whole chain goes ineligible.
+//   - retryDue: the same, once PresentationRetryAfter old; the chain is risky.
 //   - rungs: rung ids with an active decode fail of the rung's current codec.
 //     Only that rung goes ineligible, in every chain that lists it, so a chain
 //     stays launchable through its other codecs (an H.264 decode fail at 1080p60
@@ -139,11 +154,11 @@ var activeFailSQL = `h.outcome = 'fail'
 // eligibility refuses its chain instead when every H.264 rung failed, because
 // with no probe the launch dispatches only H.264 (profile.EvaluateLaunchProfile).
 // Expired fails are ignored (activeFailSQL).
-func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (chains, rungs map[string]bool, err error) {
-	return s.decodeFailures(ctx, userID, deviceKey)
+func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (chains, rungs, retryDue map[string]bool, err error) {
+	return s.activeFailures(ctx, userID, deviceKey)
 }
 
-// decodeFailures reads the active fails for (user, device) once, for both
+// activeFailures reads the active fails for (user, device) once, for both
 // eligibility (ProfileFailures) and clamp 4 (RungFailures), so the menu and the
 // launch ban the same rungs. A decode row bans a rung only while the rung's
 // CURRENT codec is the one that failed: a rung an admin re-codecs (H.264 to
@@ -151,20 +166,20 @@ func (s *Store) ProfileFailures(ctx context.Context, userID, deviceKey string) (
 //   - keyed by the rung itself (0041).
 //   - a pre-UI-P4 row keyed (launch profile, codec): it bans that chain's rungs
 //     of the codec, wherever else they are listed.
-func (s *Store) decodeFailures(ctx context.Context, userID, deviceKey string) (chains, rungs map[string]bool, err error) {
+func (s *Store) activeFailures(ctx context.Context, userID, deviceKey string) (chains, rungs, retryDue map[string]bool, err error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT h.profile_id, h.codec, ''::text AS rung_codec
+		SELECT h.profile_id, h.codec, ''::text AS rung_codec, `+retryDueSQL+` AS retry_due
 		FROM user_device_profile_history h
 		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND h.codec = '' AND `+activeFailSQL+`
 		UNION
-		SELECT sp.id, h.codec, sp.codec::text
+		SELECT sp.id, h.codec, sp.codec::text, false
 		FROM user_device_profile_history h
 		JOIN stream_profiles sp ON sp.id = h.profile_id
 		WHERE h.user_id = $1::uuid AND h.device_key = $2 AND h.codec <> ''
 		  AND sp.codec IS NOT NULL AND `+activeFailSQL+`
 		  AND EXISTS (SELECT 1 FROM launch_profile_rungs r WHERE r.stream_profile_id = sp.id)
 		UNION
-		SELECT r.stream_profile_id, h.codec, sp.codec::text
+		SELECT r.stream_profile_id, h.codec, sp.codec::text, false
 		FROM user_device_profile_history h
 		JOIN launch_profile_rungs r ON r.launch_profile_id = h.profile_id
 		JOIN stream_profiles sp ON sp.id = r.stream_profile_id
@@ -172,18 +187,23 @@ func (s *Store) decodeFailures(ctx context.Context, userID, deviceKey string) (c
 		  AND sp.codec IS NOT NULL AND `+activeFailSQL+`
 	`, userID, deviceKey)
 	if err != nil {
-		return nil, nil, fmt.Errorf("query profile failures: %w", err)
+		return nil, nil, nil, fmt.Errorf("query profile failures: %w", err)
 	}
 	defer rows.Close()
 
-	chains, rungs = map[string]bool{}, map[string]bool{}
+	chains, rungs, retryDue = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for rows.Next() {
 		var id, codec, rungCodec string
-		if err := rows.Scan(&id, &codec, &rungCodec); err != nil {
-			return nil, nil, fmt.Errorf("scan profile failure: %w", err)
+		var due bool
+		if err := rows.Scan(&id, &codec, &rungCodec, &due); err != nil {
+			return nil, nil, nil, fmt.Errorf("scan profile failure: %w", err)
 		}
 		if codec == "" {
-			chains[id] = true
+			if due {
+				retryDue[id] = true
+			} else {
+				chains[id] = true
+			}
 			continue
 		}
 		// catalogToWire is the hevc/h265 bridge: rows carry the wire codec.
@@ -192,13 +212,13 @@ func (s *Store) decodeFailures(ctx context.Context, userID, deviceKey string) (c
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("iterate profile failures: %w", err)
+		return nil, nil, nil, fmt.Errorf("iterate profile failures: %w", err)
 	}
-	return chains, rungs, nil
+	return chains, rungs, retryDue, nil
 }
 
 // RungFailures returns the rung ids this (user, device) may not be given:
-// clamp 4. It is decodeFailures' rung set, the one eligibility reads, so a rung
+// clamp 4. It is activeFailures' rung set, the one eligibility reads, so a rung
 // the menu shows as failed is never dispatched and the reverse. Keyed by rung
 // id, so one read covers every chain of a launch; lp only short-circuits an
 // empty chain. Presentation-side (codec "") fails are chain-level and feed only
@@ -207,9 +227,51 @@ func (s *Store) RungFailures(ctx context.Context, userID, deviceKey string, lp p
 	if len(lp.Rungs) == 0 {
 		return nil, nil
 	}
-	_, rungs, err := s.decodeFailures(ctx, userID, deviceKey)
+	_, rungs, _, err := s.activeFailures(ctx, userID, deviceKey)
 	if err != nil {
 		return nil, fmt.Errorf("rung failures: %w", err)
 	}
 	return rungs, nil
+}
+
+// ClearPerformanceFailures deletes every fail row of the user, on all devices,
+// and returns how many. Pass rows restrict nothing and stay. The audit row, written
+// when something was cleared, commits with the delete or neither does. ErrNotFound
+// for an unknown user. semantics: control-api.md
+// §DELETE /v1/admin/users/{id}/performance-history
+func (s *Store) ClearPerformanceFailures(ctx context.Context, actorUserID, userID string) (int64, error) {
+	if !isValidUUID(userID) {
+		return 0, ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin clear performance failures: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var exists bool
+	var cleared int64
+	err = tx.QueryRow(ctx, `
+		WITH cleared AS (
+			DELETE FROM user_device_profile_history
+			WHERE user_id = $1::uuid AND outcome = 'fail'
+			RETURNING 1
+		)
+		SELECT EXISTS (SELECT 1 FROM users WHERE id = $1::uuid), (SELECT count(*) FROM cleared)
+	`, userID).Scan(&exists, &cleared)
+	if err != nil {
+		return 0, fmt.Errorf("clear performance failures: %w", err)
+	}
+	if !exists {
+		return 0, ErrNotFound
+	}
+	if cleared > 0 {
+		if err := audit.RecordTx(ctx, tx, actorUserID, "user.performance_history_cleared", "user", userID,
+			map[string]any{"cleared": cleared}); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit clear performance failures: %w", err)
+	}
+	return cleared, nil
 }

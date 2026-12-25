@@ -1,8 +1,9 @@
-// Home under the new design vs the Classic layout switch: the same tile opens
-// the game's page or the band, and the shelves, hearts and `F` key exist only
-// in the new design.
+// Home's tiles, shelves and keys: a tile opens the game's page, the heart and
+// `F` toggle the favourite, and the shelves follow the server's layout.
 
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { AppHomeNext } from "./AppHomeNext";
@@ -17,11 +18,6 @@ import type { App } from "../../api/types";
 
 vi.mock("../../api/library");
 vi.mock("../../api/home");
-const design = vi.hoisted(() => ({ on: true }));
-vi.mock("../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => design.on,
-}));
 vi.mock("../../webrtc/capability", () => ({
   probeCodecs: () => ({ h264: true, hevc: true, av1: true }),
 }));
@@ -72,34 +68,32 @@ const auth: AuthContextValue = {
 function Probe() {
   const loc = useLocation();
   return (
-    <span data-testid="path" data-from={(loc.state as { from?: string } | null)?.from}>
-      {loc.pathname}
-    </span>
+    <span data-testid="path">{loc.pathname}</span>
   );
 }
 
-function renderHome(state?: unknown) {
-  return render(
-    <MemoryRouter initialEntries={[{ pathname: "/app", state }]}>
+function home(page: ReactNode = <AppHomeNext />, path = "/app") {
+  return (
+    <MemoryRouter initialEntries={[path]}>
       <AuthContext.Provider value={auth}>
         <LibrarySearchContext.Provider value={{ query: "", setQuery: vi.fn() }}>
           <LibraryCatalogProvider>
             <ToastProvider>
-              <AppHomeNext />
+              {page}
               <Probe />
             </ToastProvider>
           </LibraryCatalogProvider>
         </LibrarySearchContext.Provider>
       </AuthContext.Provider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
 }
+const renderHome = () => render(home());
 
 const grid = () => document.querySelector(".lib-grid:not([class*='shelf'])") as HTMLElement;
 
 beforeEach(() => {
   cleanup();
-  design.on = true;
   vi.resetAllMocks();
   mocked.listApps.mockResolvedValue({
     items: [app("a1", "Portal 2"), app("a2", "Hades", { favourite: true }), app("a3", "Celeste")],
@@ -117,22 +111,19 @@ async function waitForGrid() {
   await waitFor(() => expect(grid().querySelectorAll(".lib-tile").length).toBe(3));
 }
 
-describe("Home, new design", () => {
-  it("opens the game's page from a grid tile and never opens the band", async () => {
+describe("Home", () => {
+  it("opens the game's page from a grid tile", async () => {
     renderHome();
     await waitForGrid();
     const surface = within(grid()).getByRole("button", { name: "Portal 2" });
-    expect(surface.hasAttribute("aria-expanded")).toBe(false);
     fireEvent.click(surface);
     expect(screen.getByTestId("path").textContent).toBe("/app/game/a1");
-    expect(document.querySelector(".detail")).toBeNull();
   });
 
   it("gives every tile a resting heart and a title, and toggles on the heart and on F", async () => {
     renderHome();
     await waitForGrid();
     expect(grid().querySelectorAll(".lib-tile.tile-titled")).toHaveLength(3);
-    expect(grid().querySelector(".fav-marker")).toBeNull();
     fireEvent.click(within(grid()).getByRole("button", { name: "Add Portal 2 to favourites" }));
     await waitFor(() => expect(mocked.favouriteApp).toHaveBeenCalledWith("tok", "a1"));
 
@@ -172,6 +163,99 @@ describe("Home, new design", () => {
     expect(titles).toEqual(["Your picks", "Play again"]);
     expect(screen.queryByText("Continue watching")).toBeNull();
     expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
+  });
+
+  it("shows no hero, rail, shelf or library until the layout is known, and keeps it when Home is opened again (#1703)", async () => {
+    mocked.getHighlights.mockResolvedValue({
+      items: [{ app_id: "a1", reason: "recently_added", session_id: null, session_started_at: null, play_seconds: 0, last_played_at: null }],
+    } as never);
+    let answer!: (v: Awaited<ReturnType<typeof homeApi.getHomeLayout>>) => void;
+    vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise((r) => (answer = r)));
+    const { rerender } = renderHome();
+    await act(async () => {});
+    const regions = () => Array.from(document.querySelectorAll("[class^='shelf-'] h2")).map((h) => h.textContent);
+    expect(regions()).toEqual([]);
+    expect(document.querySelector(".home-hero")).toBeNull();
+    // Drawn now, the library would be pushed down by what the layout puts above it (#1846).
+    expect(document.querySelector(".lib-tile")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Your library" })).toBeNull();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+
+    await act(async () =>
+      answer({ source: "user", sections: [{ id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} }] }),
+    );
+    expect(regions()).toEqual(["Your picks"]);
+    await waitForGrid();
+    expect(document.querySelector(".home-rail")).toBeNull();
+
+    rerender(home(null));
+    expect(document.querySelector(".home")).toBeNull();
+    rerender(home());
+    expect(regions()).toEqual(["Your picks"]);
+    expect(homeApi.getHomeLayout).toHaveBeenCalledTimes(1);
+  });
+
+  it("Library does not wait for the layout, and a failed library read shows at once (#1846)", async () => {
+    vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise(() => {}));
+    const { unmount } = render(home(undefined, "/app/library"));
+    await waitFor(() => expect(document.querySelectorAll(".lib-tile")).toHaveLength(3));
+    unmount();
+    mocked.listApps.mockRejectedValue(new ApiError(503, "unavailable", "restarting"));
+    renderHome();
+    expect(await screen.findByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
+  // A static render runs no effects, so it is the first paint: the read has not started.
+  it.each(["/app", "/app/library"])("%s says Loading, not empty, before the library read starts (#1845)", (path) => {
+    const html = renderToStaticMarkup(home(undefined, path));
+    expect(html).toContain("Loading…");
+    expect(html).not.toContain("Your library is empty");
+  });
+
+  it("puts the hero where the layout puts Highlights, and never above it first (#1703)", async () => {
+    let answer!: (v: homeApi.HomeLayout) => void;
+    vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise((r) => (answer = r)));
+    renderHome();
+    await act(async () => {});
+    expect(document.querySelector(".home-hero")).toBeNull();
+    await act(async () =>
+      answer({
+        source: "user",
+        sections: [
+          { id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} },
+          { id: "hl", kind: "highlights", title: "Highlights", enabled: true, params: {} },
+        ],
+      }),
+    );
+    const hero = document.querySelector(".home-hero") as HTMLElement;
+    const shelf = screen.getByRole("region", { name: "Your picks" });
+    expect(shelf.compareDocumentPosition(hero) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("Try again re-reads the layout with the library, and a failed refocus read keeps it (#1703)", async () => {
+    const layout = vi.mocked(homeApi).getHomeLayout;
+    const down = new ApiError(503, "unavailable", "restarting");
+    mocked.listApps.mockRejectedValueOnce(down);
+    layout.mockRejectedValueOnce(down);
+    renderHome();
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    layout.mockResolvedValue({
+      source: "user",
+      sections: [{ id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} }],
+    });
+    fireEvent.click(retry);
+    await waitForGrid();
+    expect(await screen.findByRole("region", { name: "Your picks" })).toBeTruthy();
+
+    layout.mockRejectedValue(down);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    hidden.mockReturnValue(false);
+    await act(async () => void fireEvent(document, new Event("visibilitychange")));
+    hidden.mockRestore();
+    expect(layout).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("region", { name: "Your picks" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Jump back in" })).toBeNull();
   });
 
   it("leaves Ctrl/Cmd/Alt+F and a held F to the browser", async () => {
@@ -260,54 +344,11 @@ describe("Home, new design", () => {
     expect(mocked.launchSession).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the game's page, not the band, where one-click Play cannot launch", async () => {
+  it("opens the game's page where one-click Play cannot launch", async () => {
     renderHome();
     await waitForGrid();
     fireEvent.click(within(grid()).getByRole("button", { name: "Play Portal 2" }));
     await waitFor(() => expect(screen.getByTestId("path").textContent).toBe("/app/game/a1"));
-    expect(document.querySelector(".detail")).toBeNull();
     expect(mocked.launchSession).not.toHaveBeenCalled();
-  });
-
-  it("gives a Classic redirect back to the game page when the switch has flipped", async () => {
-    renderHome({ openApp: "a3" });
-    await waitFor(() => expect(screen.getByTestId("path").textContent).toBe("/app/game/a3"));
-    expect(screen.getByTestId("path").dataset.from).toBe("home");
-    expect(document.querySelector(".detail")).toBeNull();
-  });
-});
-
-describe("Home, Classic layout", () => {
-  beforeEach(() => {
-    design.on = false;
-  });
-
-  it("keeps the band, the favourite marker and no shelves", async () => {
-    renderHome();
-    await waitForGrid();
-    expect(document.querySelector(".tile-titled, .tile-heart")).toBeNull();
-    expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Jump back in" })).toBeNull();
-    expect(grid().querySelectorAll(".fav-marker")).toHaveLength(1);
-    const surface = within(grid()).getByRole("button", { name: "Portal 2" });
-    expect(surface.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(surface);
-    await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
-    expect(screen.getByTestId("path").textContent).toBe("/app");
-  });
-
-  it("ignores F on a tile", async () => {
-    renderHome();
-    await waitForGrid();
-    const celeste = within(grid()).getByRole("button", { name: "Celeste" });
-    act(() => celeste.focus());
-    fireEvent.keyDown(celeste, { key: "f" });
-    expect(mocked.favouriteApp).not.toHaveBeenCalled();
-  });
-
-  it("opens the band for a game-page URL's redirect, once", async () => {
-    renderHome({ openApp: "a3" });
-    await waitFor(() => expect(document.querySelector(".detail")).not.toBeNull());
-    expect(document.querySelector(".detail")?.textContent).toContain("Celeste");
   });
 });
