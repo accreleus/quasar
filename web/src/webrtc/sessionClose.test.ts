@@ -148,6 +148,15 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
     expect(states.map((s) => s.phase)).not.toContain("signaling-lost");
   });
 
+  it("maps a refused frame (1003) to a final failure that carries the server's reason", () => {
+    const { states, ws } = startSession();
+    ws.onclose!({ code: 1003, reason: "unsupported SDP attribute" } as { code: number });
+
+    expect(states.at(-1)).toMatchObject({ phase: "failed", failureKind: "refused" });
+    expect(states.at(-1)?.message).toContain("(1003: unsupported SDP attribute)");
+    expect(states.map((s) => s.phase)).not.toContain("signaling-lost");
+  });
+
   // #1776: ICE `failed` goes to `failed` (the runtime's rebuild) from the ICE arm,
   // once; the connection-state arm must not report it again as DTLS.
   it("reports an ICE failure once, from the ICE arm, not as DTLS", () => {

@@ -676,6 +676,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   function abandonReconnect(message: string, detail?: string): void {
     if (destroyed) return;
     reconnectGaveUp = true;
+    if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
+    signalingStableTimer = null;
     transport?.signalingUnrecoverable(message);
     set({ status: message });
     // A controller that a path loss already stopped does not report again.
@@ -918,8 +920,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
     if (next.phase !== "failed") return;
     if (next.failureKind) {
-      // A DTLS failure is the client's own (#1789, amendment 110 / 111 C15b), and a Cancel is
-      // the user's: report it and end reconnection with no rebuild.
+      // The client's own failure (#1789, amendment 110 / 111 C15b; #1879) or the user's Cancel:
+      // report it and end reconnection with no rebuild.
       cancelMintRetryWait();
       abandonReconnect(next.message, next.message);
       return;

@@ -23,11 +23,13 @@ export type RecoveryPhase =
   | "signaling-lost";
 
 /**
- * Why recovery reached `phase: "failed"`, when no rebuild may follow: a client-side
- * DTLS failure (#1789, amendment 110 / 111 C15b), or the user's Cancel. Without one,
- * `failed` is a path or signaling loss, which the runtime answers with a rebuild.
+ * Why recovery reached `phase: "failed"`, when no rebuild may follow. `dtls`: a client-side
+ * DTLS failure (#1789, amendment 110 / 111 C15b). `cancelled`: the user's Cancel. `refused`:
+ * the relay refused a frame this client sent (WS close 1003); the same client would send it
+ * again. Without one, `failed` is a path or signaling loss, which the runtime answers with a
+ * rebuild.
  */
-export type RecoveryFailureKind = "dtls" | "cancelled";
+export type RecoveryFailureKind = "dtls" | "cancelled" | "refused";
 
 export interface RecoveryState {
   phase: RecoveryPhase;

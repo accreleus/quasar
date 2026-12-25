@@ -1,7 +1,7 @@
 // Amendment 111 on the real page: SessionPage, its runtime, QuasarSession and RecoveryEpisode.
 // Only the browser's objects, the API and the chrome around the video are doubles.
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api/client";
@@ -256,5 +256,33 @@ describe("SessionPage — a launch that has had no offer", () => {
     const mints = mintSignalingToken.mock.calls.length;
     await advance(60_000);
     expect(mintSignalingToken).toHaveBeenCalledTimes(mints);
+  });
+});
+
+describe("SessionPage — a frame the relay refused (#1879)", () => {
+  it("during a launch, the loader says so and offers the library", async () => {
+    getSession.mockImplementation(async () => ({ session: session({ state: "starting", state_detail: null }) }));
+    const { ws } = await streaming(false);
+    await act(async () => ws.end(1003));
+    await advance(60_000);
+    const loader = within(screen.getByRole("alert", { name: "Session could not start" }));
+    expect(loader.getByRole("heading", { name: "The server refused this browser's connection" })).not.toBeNull();
+    expect(loader.getByRole("button", { name: "Back to library" })).not.toBeNull();
+    expect(screen.queryByText(/Check your network/)).toBeNull();
+    expect(Ws.all).toHaveLength(1);
+    expect(mintSignalingToken).not.toHaveBeenCalled();
+  });
+
+  it("after the reveal, the recovery banner says so and offers the library", async () => {
+    const { ws } = await streaming();
+    await act(async () => ws.end(1003));
+    await advance(60_000);
+    const banner = screen.getByText("Connection recovery stopped").closest(".banner");
+    expect(banner?.textContent).toContain("The server refused a message this browser sent");
+    fireEvent.click(screen.getByRole("button", { name: "Back to library" }));
+    await advance();
+    expect(screen.getByTestId("library")).not.toBeNull();
+    expect(Ws.all).toHaveLength(1);
+    expect(mintSignalingToken).not.toHaveBeenCalled();
   });
 });

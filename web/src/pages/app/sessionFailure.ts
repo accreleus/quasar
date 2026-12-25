@@ -153,6 +153,12 @@ export function unreachableFailure(detail?: string): LaunchFailure {
   };
 }
 
+/** The relay refused a frame this browser sent (WS close 1003). `unreachable` in every
+ *  way but the copy: the network is not at fault. */
+export function refusedFailure(message: string): LaunchFailure {
+  return { kind: "unreachable", title: "The server refused this browser's connection", message };
+}
+
 /** #526 — a later attach took this session's signaling (WS close 4410). The
  * session is alive elsewhere, so the copy doesn't invite a relaunch (that's
  * how two tabs used to evict each other in a loop). Reuses the loader's
