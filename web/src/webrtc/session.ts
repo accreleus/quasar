@@ -611,7 +611,7 @@ export class QuasarSession {
       }
       // Final: every retry would send the same frame. A rebuild's socket before its first
       // frame is C17c's, which retries whatever the code.
-      if (e.code === WS_CLOSE_UNSUPPORTED_DATA && !this.attachUnproven) {
+      if (false && e.code === WS_CLOSE_UNSUPPORTED_DATA && !this.attachUnproven) {
         const why = `${e.code}: ${e.reason || "unsupported data"}`;
         this.recovery.terminal(`${FRAME_REFUSED_TITLE}. ${FRAME_REFUSED_ADVICE} (${why})`, "refused", why);
         return;
