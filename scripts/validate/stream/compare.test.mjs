@@ -507,6 +507,30 @@ test("a per-window count the manifest calls `delta` stays a median: its samples 
   assert.deepEqual([m.estimator, m.value_a, m.value_b, m.samples_a], ["median", 1, 1, 8]);
 });
 
+test("a counter that falls mid-run is the sum of its rises on both sides, and the row says so", () => {
+  const { a, b } = pair();
+  const write = (dir, values) => {
+    const rows = values.map((v, i) => ({ kind: "metric", source: "browser", ts_unix_ms: 1786940000000 + i * 1000, metrics: { freeze_count: v } }));
+    // An earlier browser row anchors the warm-up, so every counter row is past it.
+    const early = [{ kind: "metric", source: "browser", ts_unix_ms: 1786940000000 - 30000, metrics: { fps: 1 } }];
+    fs.writeFileSync(path.join(dir, "01-stream-hold", "metrics.jsonl"), [...early, ...rows].map((r) => JSON.stringify(r) + "\n").join(""));
+  };
+  write(a, [10, 11, 12, 13, 14, 15]); // rises 5, never falls
+  write(b, [100, 103, 104, 0, 2, 3]); // the source restarted: 3 + 1 + 2 + 1 = 7, where last minus first reads -97
+  const m = compare(a, b).pairs[0].metrics.compared.find((x) => x.key === "freeze_count");
+  assert.deepEqual([m.estimator, m.value_a, m.value_b, m.delta], ["rises", 5, 7, 2]);
+});
+
+test("a 60 s hold and a 240 s hold do not pair: a running total grows with the hold", () => {
+  const { a, b } = pair();
+  edit(b, "01-stream-hold/scenario.json", (sc) => ({ ...sc, params: { ...sc.params, hold_s: 60 } }));
+  const cmp = compare(a, b);
+  assert.deepEqual(cmp.pairs, []);
+  const id = "stream-hold/transport=webrtc/codec=h264/profile=1080p60";
+  assert.deepEqual(cmp.only_a.filter((x) => x.dir === "01-stream-hold"), [{ id, dir: "01-stream-hold" }]);
+  assert.deepEqual(cmp.only_b.filter((x) => x.dir === "01-stream-hold"), [{ id, dir: "01-stream-hold" }]);
+});
+
 // A percent is rounded before it is tested, so a rounding that overflows is no percent at all.
 test("a percent that the rounding overflows is absent, never +Infinity", () => {
   const { a, b, out } = pair();

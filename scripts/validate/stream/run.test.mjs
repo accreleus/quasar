@@ -1327,6 +1327,7 @@ test("#1281: a WEB_DIST run keeps naming its served build by digest, whatever th
   const src = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-wd-"));
   fs.writeFileSync(path.join(src, "index.html"), "<html></html>");
   const webDist = loadWebDist(src);
+  webDist.served = 1; // the fake page routes nothing
   const { dir, result } = await run(world({ webBuild: WEB }), PLAN({}), { webDist });
   assert.deepEqual(result.errors, []);
   assert.deepEqual(JSON.parse(read(dir, "builds.json")).components.web, { source: "web-dist", sha256: webDist.sha256, files: 1 });
@@ -1337,6 +1338,10 @@ test("WEB_DIST: the bundle says which web build was served (digest and count, no
   const src = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-wd-secret-name-"));
   fs.writeFileSync(path.join(src, "index.html"), "<html></html>");
   const webDist = loadWebDist(src);
+  const none = await run(world(), PLAN({}), { webDist });
+  assert.equal(none.result.bundle, null, "nothing was served, so no bundle names this build");
+  assert.match(none.result.errors.join(), /no file of it was served/);
+  webDist.served = 1; // the fake page routes nothing
   const { dir, result } = await run(world(), PLAN({}), { webDist });
   assert.deepEqual(result.errors, []);
   const builds = JSON.parse(read(dir, "builds.json"));

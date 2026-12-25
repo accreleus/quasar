@@ -473,6 +473,8 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       ...(hookLedgerWarning ? { warnings: [hookLedgerWarning] } : {}),
     });
     const errors = [...bundle.problems, ...validateBundle(staging)];
+    // A bundle that names a build nothing was served from would compare as that build.
+    if (webDist && !webDist.served) errors.push("WEB_DIST was given and no file of it was served (does the stack's address lead to another origin?): no bundle is written");
     if (!errors.length) { fs.renameSync(staging, dir); committed = true; }
     return { counts, suiteRunId, errors, bundle: committed ? dir : null, recovered };
   } finally {

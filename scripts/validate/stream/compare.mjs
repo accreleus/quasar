@@ -159,13 +159,14 @@ function runDiff(a, b) {
  * The scenarios of one bundle, each under the identity `e2e-post` would post it under: two
  * bundles' scenarios pair exactly when the bench would compare them. A scenario whose name is
  * not a plain name, or whose params `e2e-post` would refuse, has no trustworthy identity, so it
- * takes part in no comparison and is counted. Two scenarios of one bundle may share an identity
- * (a param the identity leaves out, such as `hold_s`): they are kept in plan order, with the
- * place each holds in it.
+ * takes part in no comparison and is counted. The bench name leaves `hold_s` out and the key here
+ * does not: a 60 s and a 240 s hold never pair, since a running total grows with the hold. Two
+ * scenarios of one bundle may still share a key: they are kept in plan order, with the place each
+ * holds in it.
  */
 function scenariosOf(dir, leftOut) {
   const manifest = readJson(path.join(dir, "manifest.json"));
-  const byId = new Map();
+  const byKey = new Map();
   const names = Array.isArray(manifest.scenarios) ? manifest.scenarios : [];
   for (const [at, name] of names.entries()) {
     let scenario;
@@ -184,9 +185,10 @@ function scenariosOf(dir, leftOut) {
       continue;
     }
     leftOut.n += identity.leftOut.length;
-    byId.set(identity.name, [...(byId.get(identity.name) ?? []), { dir: name, scenario, at }]);
+    const key = `${identity.name}\u0000${canon(scenario.params.hold_s ?? null)}`;
+    byKey.set(key, [...(byKey.get(key) ?? []), { id: identity.name, dir: name, scenario, at }]);
   }
-  return byId;
+  return byKey;
 }
 
 /** The class of one criterion's change, from its two sides (a side may lack it). */
@@ -225,7 +227,7 @@ function criteriaOf(scenarioA, scenarioB) {
 /**
  * Every metric key both sides hold for the same source: its value on each side over the samples
  * after the review's warm-up, B minus A and the change. A key the manifest calls a counter — a
- * running total (`window: cumulative`, such as `packets_lost`) — is read as last minus first, never
+ * running total (`window: cumulative`, such as `packets_lost`) — is read as the sum of its rises, never
  * as the median of a running total; every other key is a median, a count already taken per window
  * (the manifest's `estimator: delta`) included, because its samples are already differences. `estimator` on each row says which was used. No judgement
  * and no threshold — the numbers are the report. A side with fewer than MIN_SAMPLES is listed as
@@ -251,11 +253,19 @@ function metricsOf(rowsA, rowsB, warmup) {
     }
     return values;
   };
-  // A counter is differenced over its own samples in time order: the file order is not trusted.
+  // A counter is differenced over its own samples in time order (the file order is not trusted) as the sum of its rises: last
+  // minus first when it never falls. A fall (a restart, or the source revising the total) takes nothing away, and is said.
   const sideValue = (samples, counter) => {
-    if (!counter) return median(samples.map((s) => s.value));
+    if (!counter) return { value: median(samples.map((s) => s.value)), fell: false };
     const byTime = [...samples].sort((x, y) => x.ts - y.ts);
-    return byTime[byTime.length - 1].value - byTime[0].value;
+    let rises = 0;
+    let fell = false;
+    for (let i = 1; i < byTime.length; i += 1) {
+      const step = byTime[i].value - byTime[i - 1].value;
+      if (step > 0) rises += step;
+      else if (step < 0) fell = true;
+    }
+    return { value: rises, fell };
   };
   // Both sides or neither: a warm-up cut on one side only would compare unlike spans.
   const both = warmup.startA !== null && warmup.startB !== null;
@@ -273,15 +283,17 @@ function metricsOf(rowsA, rowsB, warmup) {
     }
     const m = estimators.get(id);
     const counter = m?.window === "cumulative";
-    const a = sideValue(values, counter);
-    const b = sideValue(other, counter);
+    const sideA = sideValue(values, counter);
+    const sideB = sideValue(other, counter);
+    const a = sideA.value;
+    const b = sideB.value;
     // A percent is rounded first and then tested: a rounding that overflows is no percent, and a
     // base of 0 has none either.
     const pct = a === 0 ? null : round(((b - a) / a) * 100, 1);
     compared.push({
       source,
       key,
-      estimator: counter ? "delta" : "median",
+      estimator: !counter ? "median" : sideA.fell || sideB.fell ? "rises" : "delta",
       value_a: round(a, 3),
       value_b: round(b, 3),
       delta: round(b - a, 3),
@@ -359,17 +371,18 @@ export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
   const thresholds = loadThresholds(thresholdsFile);
   const scenariosA = scenariosOf(aDir, leftOut);
   const scenariosB = scenariosOf(bDir, leftOut);
-  // Within one identity the scenarios whose params are exactly equal pair with each other first
-  // (a 60 s hold with the 60 s hold, wherever a plan that gained or lost an entry put it: a
+  // Within one key the scenarios whose params are exactly equal pair with each other first
+  // (wherever a plan that gained or lost an entry put them: a
   // directory name is a plan position, not an identity); the rest pair n-th with n-th in plan order. A scenario with no partner is listed with its directory
   // name, so a repeated identity's extra hold is not just its identity again.
   const ids = [];
   const onlyA = [];
   const onlyB = [];
   const identities = [...scenariosA.keys(), ...[...scenariosB.keys()].filter((id) => !scenariosA.has(id))];
-  for (const id of identities) {
-    const la = scenariosA.get(id) ?? [];
-    const lb = scenariosB.get(id) ?? [];
+  for (const key of identities) {
+    const la = scenariosA.get(key) ?? [];
+    const lb = scenariosB.get(key) ?? [];
+    const { id } = la[0] ?? lb[0];
     const taken = new Set();
     const paired = new Set();
     for (const sa of la) {
@@ -604,11 +617,11 @@ export function renderCompare(cmp, leftOut) {
     L.push("### Metrics");
     if (pair.warmup.applied) {
       L.push(
-        "A median over the samples after the warm-up the review uses (`classifier.warmup_exclude_s` after each scenario's first browser sample, `docs/session-trace/thresholds.json`), except a running total, which is last minus first: the metric manifest marks one with `window: cumulative` (such as `packets_lost`), and the row's `estimator` says which was used.",
+        "A median over the samples after the warm-up the review uses (`classifier.warmup_exclude_s` after each scenario's first browser sample, `docs/session-trace/thresholds.json`), except a running total, which is last minus first: the metric manifest marks one with `window: cumulative` (such as `packets_lost`), and the row's `estimator` says which was used (`rises`: the total fell on a side, so its rises are summed).",
       );
     } else {
       L.push(
-        "No warm-up: the thresholds file states no `classifier.warmup_exclude_s`, or a side has no browser sample to anchor it on, so every sample counts. A median, except a counter, which is last minus first (`estimator` on the row says which).",
+        "No warm-up: the thresholds file states no `classifier.warmup_exclude_s`, or a side has no browser sample to anchor it on, so every sample counts. A median, except a counter, which is last minus first, or the sum of its rises when it fell (`estimator` on the row says which).",
       );
     }
     if (pair.metrics.compared.length) {
@@ -650,6 +663,7 @@ export function renderCompare(cmp, leftOut) {
 
   L.push("", "## Scenarios only in one bundle");
   if (!cmp.only_a.length && !cmp.only_b.length) L.push("Every scenario is in both bundles.");
+  else L.push("Two scenarios pair only when their bench identity and their `hold_s` are the same.");
   for (const s of cmp.only_a) L.push(`- A only: ${code(s.id)} — ${code(s.dir)}`);
   for (const s of cmp.only_b) L.push(`- B only: ${code(s.id)} — ${code(s.dir)}`);
 

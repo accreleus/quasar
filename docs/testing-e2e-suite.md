@@ -481,8 +481,9 @@ two bundles give the same bytes out, in any directory.
   under — the scenario's name, then `transport`, `codec`, `profile`, the app and every other param —
   so two scenarios pair exactly when quasar-bench would compare them, and a scenario whose name or
   params either verb refuses is not paired (the poster's other refusals, such as a file it does not
-  write, do not stop a comparison). Within one identity the scenarios whose params are exactly
-  equal pair first (a 60 s hold with the 60 s hold, wherever each plan put it); the rest pair
+  write, do not stop a comparison), and only when their `hold_s` is the same too, since a running
+  total grows with the hold. Within one identity and hold the scenarios whose params are exactly
+  equal pair first (wherever each plan put them); the rest pair
   n-th with n-th in plan order, and the pairs are listed in A's plan order. A scenario in only one
   bundle is listed with its directory name beside its identity, not compared. Every criterion id in
   either side is one row: A's verdict and observed value,
@@ -496,9 +497,11 @@ two bundles give the same bytes out, in any directory.
   after each side's own first browser sample), so the first seconds of a run do not decide the
   number; when either side has no browser sample to anchor it on, neither side is cut and the page
   says so. A running total is not a median: the manifest marks one with `window: cumulative` (such as
-  `packets_lost`), and it is compared as its last sample minus its first. A count already taken per
+  `packets_lost`), and it is compared as its last sample minus its first. When a total falls on a side
+  (the source restarted, or revised it), both sides are the sum of their rises instead and the row says
+  `rises`; a revision downwards is then not subtracted. A count already taken per
   window (`estimator: delta` in the manifest) stays a median: its samples are already differences. The row's
-  `estimator` column says which was used (`delta` or `median`). A percent is rounded before it is
+  `estimator` column says which was used (`delta`, `rises` or `median`). A percent is rounded before it is
   tested, so a rounding that overflows is no percent: the cell is a dash, never `+Infinity`, and
   `compare.json` has `null`. A key with fewer
   than five samples on a side is listed as too few, not compared.
@@ -578,7 +581,8 @@ file system. The directory is read once at the start, so the bytes served are th
 is refused (exit 2, nothing run) when `index.html` is missing, when anything in it is a link or
 other non-regular file, when it holds more than 200 MB, or when a file has an extension outside the
 table the runner knows (what Vite emits: html, js, css, json, webmanifest, svg, images, fonts, wasm,
-map, txt, sh).
+map, txt, sh). A run that answered no request from the directory writes no bundle (exit 2): the page
+was not reached on the stack's own origin, so the build under test never loaded.
 
 **How to read the result.** `builds.json` says `web: {"source": "web-dist", "sha256": ...,
 "files": N}` and `manifest.json` has `web_build: {"served_by": "runner", "source": "web-dist"}`. The
