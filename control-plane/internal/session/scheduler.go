@@ -598,9 +598,9 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	// Internal launches omit browser signaling; only persist a minted token.
 	if p.TokenHash != "" {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO session_tokens (session_id, token_hash, expires_at)
-			VALUES ($1, $2, $3)
-		`, sess.ID, p.TokenHash, p.TokenExpires); err != nil {
+			INSERT INTO session_tokens (session_id, token_hash, expires_at, device_id)
+			VALUES ($1, $2, $3, NULLIF($4, '')::uuid)
+		`, sess.ID, p.TokenHash, p.TokenExpires, deviceID); err != nil {
 			return Session{}, false, fmt.Errorf("insert signaling token: %w", err)
 		}
 	}

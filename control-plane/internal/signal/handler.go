@@ -135,6 +135,19 @@ type Handler struct {
 	// trustedProxies is the #438 trusted-proxy policy; nil means "key on the
 	// direct peer" (today's behaviour, correct for a direct-LAN deployment).
 	trustedProxies []*net.IPNet
+
+	// attach is told which socket is a session's attached client; nil in tests that do not serve it.
+	attach attachments
+}
+
+// attachments is the session read's view of the relay. semantics: control-api.md §attachment
+type attachments interface {
+	ClientAttached(sessionID, deviceID string, current func() bool) (detach func())
+}
+
+func (h *Handler) WithAttachments(a attachments) *Handler {
+	h.attach = a
+	return h
 }
 
 // WithTrustedProxies configures which direct peers are reverse proxies whose
@@ -250,7 +263,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 
 	// --- 1. Validate + atomically consume the token ---
 	validationCtx, cancelValidation := context.WithTimeout(ctx, h.validationTimeout)
-	sess, err := h.store.ConsumeSignalingToken(validationCtx, token)
+	sess, deviceID, err := h.store.ConsumeSignalingToken(validationCtx, token)
 	cancelValidation()
 	h.failures.Release(clientIP)
 	if errors.Is(err, session.ErrTokenInvalid) {
@@ -304,6 +317,11 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
 	signals := h.relay.Register(sess.ID, fromAgent)
 	defer h.relay.Unregister(sess.ID, fromAgent)
+	if h.attach != nil {
+		defer h.attach.ClientAttached(sess.ID, deviceID, func() bool {
+			return h.relay.Current(sess.ID, signals.AttachmentID)
+		})()
+	}
 
 	// #505: which PCs have an offer outstanding on THIS socket. See
 	// negotiation.go for why the relay tracks it.

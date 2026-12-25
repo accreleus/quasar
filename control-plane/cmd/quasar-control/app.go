@@ -657,7 +657,8 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	// the presence flag an unset var looks "set to empty" and pins the column off.
 	originResolver := origins.NewResolver(cfg.AllowedOrigins, cfg.AllowedOriginsSet, settingsStore, log)
 	signalHandler := signalpkg.NewHandler(sessionStore, agentRegistry, relayBus, log, originResolver).
-		WithTrustedProxies(cfg.TrustedProxies)
+		WithTrustedProxies(cfg.TrustedProxies).
+		WithAttachments(coordinator)
 	agentHandler := agentws.NewHandler(pool, log, agentRegistry, coordinator, relayBus, cfgStore, consoleStore, idleBoot).
 		WithTrustedProxies(cfg.TrustedProxies).
 		WithRegisterTimeout(cfg.AgentRegisterTimeout).

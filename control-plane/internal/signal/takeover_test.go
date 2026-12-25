@@ -63,7 +63,7 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 	// Tab 2 mints its own (independently single-use) token and attaches. This is
 	// exactly the #524 resume path: the mint succeeds, so the second attach is
 	// legitimate as far as the token store is concerned.
-	second, err := store.MintSignalingToken(context.Background(), sess.ID)
+	second, err := store.MintSignalingToken(context.Background(), sess.ID, "")
 	if err != nil {
 		t.Fatalf("mint second token: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 		writeBrowserFrame(t, first, `{"type":"answer","pc":"video","sdp":"v=0 stale"}`)
 		time.Sleep(50 * time.Millisecond)
 
-		second, err := store.MintSignalingToken(context.Background(), sess.ID)
+		second, err := store.MintSignalingToken(context.Background(), sess.ID, "")
 		if err != nil {
 			t.Fatalf("round %d: mint second token: %v", round, err)
 		}

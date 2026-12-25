@@ -455,11 +455,11 @@ func TestReconnectSendsOnlyTransportHashes(t *testing.T) {
 		}
 	}
 	// A fresh signaling token minted after is still a signaling credential.
-	sig, err := f.store.MintSignalingToken(context.Background(), id)
+	sig, err := f.store.MintSignalingToken(context.Background(), id, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
+	if _, _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
 		t.Errorf("signaling token after a transport mint: %v", err)
 	}
 }

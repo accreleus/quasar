@@ -83,7 +83,7 @@ func newStampedServer(t *testing.T, pool *pgxpool.Pool, agent agentSender) (*htt
 // is the current socket. Probes land on the previous socket until then, so keep delivering.
 func attachNext(t *testing.T, srv *httptest.Server, relay *agentws.RelayBus, pool *pgxpool.Pool, sess session.Session) *websocket.Conn {
 	t.Helper()
-	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID)
+	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID, "")
 	if err != nil {
 		t.Fatalf("mint next token: %v", err)
 	}

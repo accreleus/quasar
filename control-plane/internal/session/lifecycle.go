@@ -123,6 +123,41 @@ type lifecycleResp struct {
 	Budgets        budgetsResp       `json:"budgets"`
 	Generation     int32             `json:"generation"`
 	LastSwap       json.RawMessage   `json:"last_swap"`
+	Attachment     attachmentResp    `json:"attachment"`
+}
+
+// attachmentResp. semantics: control-api.md §attachment
+type attachmentResp struct {
+	Attached   *bool `json:"attached"`
+	ThisDevice *bool `json:"this_device"`
+	// device is the attached client's user_devices id. It must never be serialized:
+	// guarded by TestAttachmentNeverServesADeviceIdentity.
+	device string
+}
+
+// forCaller fills this_device for a caller and the user_devices id its token is bound to.
+func (a *attachmentResp) forCaller(callerID, callerDevice, ownerID string) {
+	if a.Attached == nil || !*a.Attached || a.device == "" || callerDevice == "" || callerID != ownerID {
+		return
+	}
+	same := strings.EqualFold(a.device, callerDevice)
+	a.ThisDevice = &same
+}
+
+func deriveAttachment(s Session, local lifecycleLocal) attachmentResp {
+	no := false
+	live := s.State == StateAssigned || s.State == StateStarting || s.State == StateRunning
+	switch {
+	case !live || s.Kind == "parked":
+		return attachmentResp{Attached: &no}
+	case local.Attached:
+		yes := true
+		return attachmentResp{Attached: &yes, device: local.AttachedDevice}
+	case s.Transport == transportWebTransport:
+		// No agent message reports a WebTransport client: unknown, not false.
+		return attachmentResp{}
+	}
+	return attachmentResp{Attached: &no}
 }
 
 // agentSnapshot is the stored session_lifecycle snapshot (sessions.agent_lifecycle):
@@ -171,6 +206,10 @@ type lifecycleLocal struct {
 	AssignTimeout time.Duration
 	// AppLaunchState is the last metrics sample's, the fallback with no valid snapshot.
 	AppLaunchState *string
+	// Attached: a client signaling socket is the session's current one; AttachedDevice
+	// is the user_devices id its token was minted under, "" for none.
+	Attached       bool
+	AttachedDevice string
 }
 
 func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
@@ -242,6 +281,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			}
 		}
 	}
+	out.Attachment = deriveAttachment(s, local)
 	out.LaunchPhase = launchPhase(s, out.ReadyToReveal)
 	if out.LaunchPhase == nil {
 		out.NeedsUser = json.RawMessage("null")
@@ -370,11 +410,12 @@ type lifecycleLock struct {
 	hostLocks *keyedRWMutex
 	sessLocks *keyedRWMutex
 
-	stateMu   sync.RWMutex      // leaf lock protecting the maps below; never held across I/O
-	hostConn  map[string]string // canonical host id -> this process's id for its current agent connection
-	appLaunch map[string]string // canonical session id -> last session_metrics.app_launch_state
-	sessHost  map[string]string // canonical session id -> immutable host id (hint for lock order)
-	assigning map[string]bool   // canonical session id -> this process began its assign and start waits
+	stateMu   sync.RWMutex              // leaf lock protecting the maps below; never held across I/O
+	hostConn  map[string]string         // canonical host id -> this process's id for its current agent connection
+	appLaunch map[string]string         // canonical session id -> last session_metrics.app_launch_state
+	sessHost  map[string]string         // canonical session id -> immutable host id (hint for lock order)
+	assigning map[string]bool           // canonical session id -> this process began its assign and start waits
+	attached  map[string]attachedClient // canonical session id -> its current client signaling socket
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
@@ -388,6 +429,7 @@ func newLifecycleLock() *lifecycleLock {
 		appLaunch: map[string]string{},
 		sessHost:  map[string]string{},
 		assigning: map[string]bool{},
+		attached:  map[string]attachedClient{},
 	}
 }
 
@@ -488,6 +530,9 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	if c.life.assigning[strings.ToLower(s.ID)] {
 		local.AssignTimeout = c.assignTimeout()
 	}
+	if a, ok := c.life.attached[strings.ToLower(s.ID)]; ok {
+		local.Attached, local.AttachedDevice = true, a.deviceID
+	}
 	c.life.stateMu.RUnlock()
 	return local
 }
@@ -568,8 +613,64 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	delete(c.life.appLaunch, key)
 	delete(c.life.sessHost, key)
 	delete(c.life.assigning, key)
+	// Before the relay closes the socket, so its detach finds nothing and bumps nothing.
+	delete(c.life.attached, key)
 	c.life.stateMu.Unlock()
 	unlock()
+}
+
+type attachedClient struct {
+	id       string // this registration: a displaced socket's detach must not clear its successor
+	deviceID string
+}
+
+// ClientAttached records a client signaling socket as the session's attached client and
+// bumps the revision; the returned func records it closing. deviceID is the user_devices
+// id its token was minted under, "" for none. current is read under the session lock and
+// must say whether the relay still holds this socket: two sockets racing through the
+// relay would otherwise record in the wrong order. semantics: control-api.md §attachment
+func (c *Coordinator) ClientAttached(sessionID, deviceID string, current func() bool) (detach func()) {
+	key := strings.ToLower(sessionID)
+	a := attachedClient{id: newCmdID(), deviceID: deviceID}
+	c.changeAttachment(sessionID, func() bool {
+		if !current() {
+			return false
+		}
+		c.life.stateMu.Lock()
+		c.life.attached[key] = a
+		c.life.stateMu.Unlock()
+		return true
+	})
+	return func() {
+		c.changeAttachment(sessionID, func() bool {
+			c.life.stateMu.Lock()
+			defer c.life.stateMu.Unlock()
+			if c.life.attached[key].id != a.id {
+				return false
+			}
+			delete(c.life.attached, key)
+			return true
+		})
+	}
+}
+
+func (c *Coordinator) changeAttachment(sessionID string, change func() bool) {
+	unlock := c.life.sessLocks.lock(strings.ToLower(sessionID))
+	changed := change()
+	var err error
+	if changed {
+		ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+		err = c.store.bumpRevision(ctx, sessionID)
+		cancel()
+	}
+	unlock()
+	if err != nil {
+		c.log.Warn("bump revision for attachment failed", "session_id", sessionID, "err", err)
+		return
+	}
+	if changed {
+		c.wakeSession(sessionID)
+	}
 }
 
 // appLaunchState: an unrecognized value reads as absent (agent-api.md §session_metrics).

@@ -27,7 +27,7 @@ func TestSignalingRedeemRefusesATransportToken(t *testing.T) {
 		t.Fatalf("mint transport token: %v", err)
 	}
 
-	if _, err := store.ConsumeSignalingToken(ctx, transport.Plaintext); !errors.Is(err, ErrTokenInvalid) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, transport.Plaintext); !errors.Is(err, ErrTokenInvalid) {
 		t.Fatalf("a transport token at the signaling redeem: err = %v, want ErrTokenInvalid", err)
 	}
 	var consumed bool
@@ -38,10 +38,10 @@ func TestSignalingRedeemRefusesATransportToken(t *testing.T) {
 	}
 
 	// The signaling token minted at launch is still good, once.
-	if _, err := store.ConsumeSignalingToken(ctx, res.SignalingToken); err != nil {
+	if _, _, err := store.ConsumeSignalingToken(ctx, res.SignalingToken); err != nil {
 		t.Fatalf("the launch's signaling token after the transport attempt: %v", err)
 	}
-	if _, err := store.ConsumeSignalingToken(ctx, res.SignalingToken); !errors.Is(err, ErrTokenInvalid) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, res.SignalingToken); !errors.Is(err, ErrTokenInvalid) {
 		t.Errorf("second redeem of a signaling token: err = %v, want ErrTokenInvalid", err)
 	}
 }
@@ -57,7 +57,7 @@ func TestMintedTokensCarryTheirKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
-	sig, err := store.MintSignalingToken(ctx, res.Session.ID)
+	sig, err := store.MintSignalingToken(ctx, res.Session.ID, "")
 	if err != nil {
 		t.Fatalf("mint signaling: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestMintedTokensCarryTheirKind(t *testing.T) {
 	}
 
 	// A transport token is not a signaling token even when it is the only one the caller holds.
-	if _, err := store.ConsumeSignalingToken(ctx, tr.Plaintext); !errors.Is(err, ErrTokenInvalid) {
+	if _, _, err := store.ConsumeSignalingToken(ctx, tr.Plaintext); !errors.Is(err, ErrTokenInvalid) {
 		t.Errorf("transport token at signaling: err = %v", err)
 	}
 }
