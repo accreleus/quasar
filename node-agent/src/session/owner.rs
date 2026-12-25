@@ -377,7 +377,11 @@ impl IceFailureState {
     /// last reading first (`SessionTransports::retire_video`); an edge nobody read is dropped.
     fn retire(&mut self) {
         self.unbind();
-        *self = Self::default();
+        let pending_log = self.pending_log;
+        *self = Self {
+            pending_log,
+            ..Self::default()
+        };
     }
 
     /// H10: the binding goes and the previous viewer's failure with it, and `told`, whose
