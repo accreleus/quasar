@@ -1,0 +1,37 @@
+# Records proof clips of the web client against a mocked API. This branch only; never merged.
+name: Proof clips
+on:
+  push:
+    branches: [proof/0.6.9-clips]
+permissions:
+  contents: read
+concurrency:
+  group: proof-clips
+  cancel-in-progress: true
+jobs:
+  record:
+    name: record the web client (mocked API)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install and build web/
+        working-directory: web
+        run: npm ci && npm run build
+      - name: Check the mock data against the API types
+        continue-on-error: true
+        run: web/node_modules/.bin/tsc -p proof-clips
+      - name: Record
+        timeout-minutes: 15
+        run: node proof-clips/run.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: proof-clips
+          path: proof-clips/out/*.*
+          retention-days: 14
+          if-no-files-found: error

@@ -1,0 +1,10 @@
+{
+  "extends": "../web/tsconfig.app.json",
+  "compilerOptions": {
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "typeRoots": ["../web/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["*.ts"]
+}
