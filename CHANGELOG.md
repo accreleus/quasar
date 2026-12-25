@@ -75,6 +75,7 @@ own; the two do not move together, and that is deliberate.
 ### Fixed
 - Home no longer shows the standard sections for a moment before your own layout loads: the shelves, the featured rail and the banner wait for the server's answer, and a failed re-read keeps the layout you had (#1703).
 - A Home section title takes 64 characters as the server counts them, so an emoji counts as one, not two; a longer title is marked and cannot be saved (#1703).
+- The Home layout editor can save again when the stored layout holds a section kind this server does not know (after a downgrade, say). It names that section, leaves it out of the list and removes it on Save; before, the server refused the whole layout (#1840).
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
 - The launch flash was blocky in Safari on large screens (#1819).
 - The web library, the in-session games pane and the account page listed only the first 50 apps; they now list every app (#1823).
