@@ -262,7 +262,7 @@ func TestTransportTokenAtSignalClose4401(t *testing.T) {
 	pool := testDB(t)
 	srv := newTestServer(t, pool)
 	sess, signaling := seedAssignedSession(t, pool)
-	transport, err := session.NewStore(pool).MintTransportToken(context.Background(), sess.ID)
+	transport, err := session.NewStore(pool).MintTransportToken(context.Background(), sess.ID, "")
 	if err != nil {
 		t.Fatalf("mint transport token: %v", err)
 	}

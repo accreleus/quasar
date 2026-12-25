@@ -473,7 +473,7 @@ func (c *Coordinator) mintLaunchTransport(ctx context.Context, sess *Session, ps
 	if sess.Transport != transportWebTransport || ps.plan == nil || ps.plan.Endpoint == nil {
 		return nil, nil
 	}
-	grant, err := c.store.MintTransportToken(ctx, sess.ID)
+	grant, err := c.store.MintTransportToken(ctx, sess.ID, deref(sess.DeviceID))
 	if err != nil {
 		return nil, err
 	}

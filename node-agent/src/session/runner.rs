@@ -436,6 +436,12 @@ pub enum SessionEvent {
     },
     /// `Stopping` the runner started itself, with the amendment 108 `end_reason`.
     StoppingFor(&'static str),
+    /// A WebTransport connection's `hello` was accepted, or that connection ended
+    /// (agent-api.md §media_client). No `session_state` goes out for it.
+    MediaClient {
+        token_hash: String,
+        attached: bool,
+    },
 }
 
 fn serialized_property(element: &gst::Element, name: &str) -> Option<String> {
@@ -2895,6 +2901,12 @@ pub(crate) fn report_switches(
             emit(SessionEvent::Trace {
                 event: "codec.switched",
                 payload,
+            });
+        }
+        for (token_hash, attached) in tap.take_client_reports() {
+            emit(SessionEvent::MediaClient {
+                token_hash,
+                attached,
             });
         }
     }

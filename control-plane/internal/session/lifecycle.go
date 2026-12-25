@@ -5,6 +5,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/jackc/pgx/v5"
 )
 
 // revealDeadline opens the reveal of a generation nobody else opened once the
@@ -154,8 +156,8 @@ func deriveAttachment(s Session, local lifecycleLocal) attachmentResp {
 	case local.Attached:
 		yes := true
 		return attachmentResp{Attached: &yes, device: local.AttachedDevice}
-	case s.Transport == transportWebTransport:
-		// No agent message reports a WebTransport client: unknown, not false.
+	case s.Transport == transportWebTransport && !local.MediaClients:
+		// Nothing reports this host's WebTransport clients: unknown, not false.
 		return attachmentResp{}
 	}
 	return attachmentResp{Attached: &no}
@@ -207,10 +209,13 @@ type lifecycleLocal struct {
 	AssignTimeout time.Duration
 	// AppLaunchState is the last metrics sample's, the fallback with no valid snapshot.
 	AppLaunchState *string
-	// Attached: a client signaling socket is the session's current one; AttachedDevice
-	// is the user_devices id its token was minted under, "" for none.
+	// Attached: a client holds the session, by a signaling socket or as the WebTransport
+	// client its host reported; AttachedDevice is the user_devices id its token was minted
+	// under, "" for none.
 	Attached       bool
 	AttachedDevice string
+	// MediaClients: the host's current agent connection negotiated media_client_v1.
+	MediaClients bool
 }
 
 func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
@@ -417,6 +422,9 @@ type lifecycleLock struct {
 	sessHost  map[string]string         // canonical session id -> immutable host id (hint for lock order)
 	assigning map[string]bool           // canonical session id -> this process began its assign and start waits
 	attached  map[string]attachedClient // canonical session id -> its current client signaling socket
+	wtClients map[string]wtClient       // canonical session id -> the WebTransport client its host last reported attached
+	hostMedia map[string]bool           // canonical host id -> its current connection negotiated media_client_v1
+	attachSeq uint64                    // orders attaches across attached and wtClients
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
@@ -431,6 +439,8 @@ func newLifecycleLock() *lifecycleLock {
 		sessHost:  map[string]string{},
 		assigning: map[string]bool{},
 		attached:  map[string]attachedClient{},
+		wtClients: map[string]wtClient{},
+		hostMedia: map[string]bool{},
 	}
 }
 
@@ -524,6 +534,7 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	c.life.stateMu.RLock()
 	if s.HostID != nil {
 		local.AgentConn = c.life.hostConn[strings.ToLower(*s.HostID)]
+		local.MediaClients = c.life.hostMedia[strings.ToLower(*s.HostID)]
 	}
 	if v, ok := c.life.appLaunch[strings.ToLower(s.ID)]; ok {
 		local.AppLaunchState = &v
@@ -531,8 +542,13 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	if c.life.assigning[strings.ToLower(s.ID)] {
 		local.AssignTimeout = c.assignTimeout()
 	}
-	if a, ok := c.life.attached[strings.ToLower(s.ID)]; ok {
+	a, ok := c.life.attached[strings.ToLower(s.ID)]
+	if ok {
 		local.Attached, local.AttachedDevice = true, a.deviceID
+	}
+	// A report from a connection that has ended is forgotten; the later attach wins.
+	if w, wt := c.life.wtClients[strings.ToLower(s.ID)]; wt && w.conn == local.AgentConn && w.seq > a.seq {
+		local.Attached, local.AttachedDevice = true, w.deviceID
 	}
 	c.life.stateMu.RUnlock()
 	return local
@@ -616,6 +632,7 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	delete(c.life.assigning, key)
 	// Before the relay closes the socket, so its detach finds nothing and bumps nothing.
 	delete(c.life.attached, key)
+	delete(c.life.wtClients, key)
 	c.life.stateMu.Unlock()
 	unlock()
 }
@@ -623,6 +640,84 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 type attachedClient struct {
 	id       string // this registration: a displaced socket's detach must not clear its successor
 	deviceID string
+	seq      uint64
+}
+
+// wtClient is a WebTransport client a host reported attached. tokenHash must never be
+// serialized; conn is the agent connection that reported it.
+type wtClient struct {
+	tokenHash, deviceID, conn string
+	seq                       uint64
+}
+
+// AgentMediaClient records a host's report that a WebTransport client attached or left, and
+// bumps the revision when that changes the read. The agentws handler calls it only on the
+// host's current connection that negotiated media_client_v1, for a session placed on that
+// host. semantics: agent-api.md §media_client
+func (c *Coordinator) AgentMediaClient(ctx context.Context, hostID string, m agentws.MediaClientMsg) {
+	attach := m.State == "attached"
+	if m.Transport != transportWebTransport || !attach && m.State != "detached" || !isTokenHash(m.TokenHash) {
+		c.log.Info("media_client dropped", "session_id", m.SessionID, "host_id", hostID, "why", "malformed")
+		return
+	}
+	key := strings.ToLower(m.SessionID)
+	c.changeAttachment(m.SessionID, func() bool {
+		if !attach {
+			c.life.stateMu.Lock()
+			defer c.life.stateMu.Unlock()
+			// Keyed by token: a displaced connection's detach must not clear its successor.
+			if w, ok := c.life.wtClients[key]; !ok || w.tokenHash != m.TokenHash {
+				return false
+			}
+			delete(c.life.wtClients, key)
+			return true
+		}
+		// Read under the session lock: terminal cleanup takes it too, so a session that
+		// ended cannot gain an entry nothing would delete.
+		device, live, err := c.store.mediaClientDevice(ctx, m.SessionID, hostID, m.TokenHash)
+		if err != nil {
+			c.log.Warn("media_client read failed", "session_id", m.SessionID, "err", err)
+			return false
+		}
+		if !live {
+			c.log.Info("media_client dropped", "session_id", m.SessionID, "host_id", hostID, "why", "not this host's live WebTransport session")
+			return false
+		}
+		c.life.stateMu.Lock()
+		defer c.life.stateMu.Unlock()
+		hostKey := strings.ToLower(hostID)
+		conn := c.life.hostConn[hostKey]
+		if w := c.life.wtClients[key]; conn == "" || !c.life.hostMedia[hostKey] || w.tokenHash == m.TokenHash && w.conn == conn {
+			return false
+		}
+		c.life.attachSeq++
+		c.life.wtClients[key] = wtClient{tokenHash: m.TokenHash, deviceID: device, conn: conn, seq: c.life.attachSeq}
+		return true
+	})
+}
+
+func isTokenHash(h string) bool {
+	return len(h) == 64 && strings.Trim(h, "0123456789abcdef") == ""
+}
+
+// mediaClientDevice reads the device the transport token tokenHash was minted under ("" for
+// none or for a hash that is no transport token of the session). live is false unless the
+// session is hostID's live, unparked WebTransport session.
+func (s *Store) mediaClientDevice(ctx context.Context, sessionID, hostID, tokenHash string) (device string, live bool, err error) {
+	if !isValidUUID(sessionID) || !isValidUUID(hostID) {
+		return "", false, nil
+	}
+	err = s.pool.QueryRow(ctx, `
+		SELECT COALESCE((SELECT t.device_id::text FROM session_tokens t
+			WHERE t.session_id = s.id AND t.token_hash = $3 AND t.kind = 'transport'), '')
+		FROM sessions s
+		WHERE s.id = $1::uuid AND s.host_id = $2::uuid AND s.kind <> 'parked'
+			AND s.state IN ('assigned', 'starting', 'running') AND s.transport = 'webtransport'
+	`, sessionID, hostID, tokenHash).Scan(&device)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	return device, err == nil, err
 }
 
 // ClientAttached records a client signaling socket as the session's attached client and
@@ -638,6 +733,8 @@ func (c *Coordinator) ClientAttached(sessionID, deviceID string, current func() 
 			return false
 		}
 		c.life.stateMu.Lock()
+		c.life.attachSeq++
+		a.seq = c.life.attachSeq
 		c.life.attached[key] = a
 		c.life.stateMu.Unlock()
 		return true
@@ -691,16 +788,20 @@ func appLaunchState(v *string) *string {
 // previous connection wrote stops counting.
 func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 	hostKey := strings.ToLower(hostID)
+	media, _ := c.dispatcher.(interface{ SupportsMediaClient(string) bool })
+	reports := up && media != nil && media.SupportsMediaClient(hostID)
 	unlock := c.life.hostLocks.lock(hostKey)
 	c.life.stateMu.Lock()
 	if up {
 		c.life.hostConn[hostKey] = newCmdID()
+		c.life.hostMedia[hostKey] = reports
 	} else if _, ok := c.life.hostConn[hostKey]; !ok {
 		c.life.stateMu.Unlock()
 		unlock()
 		return
 	} else {
 		delete(c.life.hostConn, hostKey)
+		delete(c.life.hostMedia, hostKey)
 	}
 	c.life.stateMu.Unlock()
 	ids, err := c.store.bumpHostRevisions(ctx, hostID)

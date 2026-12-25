@@ -32,6 +32,7 @@ type RegisterMsg struct {
 	AdoptRestreamTransportV1 bool            `json:"adopt_restream_transport_v1,omitempty"`
 	CompatToolsV1            bool            `json:"compat_tools_v1,omitempty"`
 	SessionLifecycleV1       bool            `json:"session_lifecycle_v1,omitempty"` // #1760
+	MediaClientV1            bool            `json:"media_client_v1,omitempty"`      // amendment 121
 	ConfigPolicyVersions     map[string]int  `json:"config_policy_versions,omitempty"`
 	ConfigPolicyGroups       []string        `json:"config_policy_groups"`
 	Type                     string          `json:"type"`
@@ -100,6 +101,8 @@ type RegisteredMsg struct {
 	// Echo of register.session_lifecycle_v1: the control plane reads the agent's
 	// session_lifecycle snapshots.
 	SessionLifecycleV1 bool `json:"session_lifecycle_v1,omitempty"`
+	// Echo of register.media_client_v1 (amendment 121).
+	MediaClientV1 bool `json:"media_client_v1,omitempty"`
 }
 
 type ConfigPolicyStateMsg struct {

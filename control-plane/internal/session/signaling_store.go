@@ -130,8 +130,8 @@ func (s *Store) MintSignalingToken(ctx context.Context, sessionID, deviceID stri
 
 // MintTransportToken creates a WebTransport token (kind 'transport') for a live session. The
 // agent, not this table, enforces its single use, so consumed_at stays NULL. Ownership is
-// checked by the caller.
-func (s *Store) MintTransportToken(ctx context.Context, sessionID string) (transportGrant, error) {
+// checked by the caller. deviceID is the minting bearer token's device, "" for none.
+func (s *Store) MintTransportToken(ctx context.Context, sessionID, deviceID string) (transportGrant, error) {
 	if !isValidUUID(sessionID) {
 		return transportGrant{}, ErrSessionTerminal
 	}
@@ -140,10 +140,10 @@ func (s *Store) MintTransportToken(ctx context.Context, sessionID string) (trans
 		return transportGrant{}, err
 	}
 	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO session_tokens (session_id, token_hash, expires_at, kind)
-		SELECT id, $2, $3, 'transport' FROM sessions
+		INSERT INTO session_tokens (session_id, token_hash, expires_at, kind, device_id)
+		SELECT id, $2, $3, 'transport', (SELECT d.id FROM user_devices d WHERE d.id = NULLIF($5, '')::uuid) FROM sessions
 		WHERE id = $1::uuid AND state = ANY($4)
-	`, sessionID, token.Hash, token.ExpiresAt, tokenMintStates)
+	`, sessionID, token.Hash, token.ExpiresAt, tokenMintStates, deviceID)
 	if err != nil {
 		return transportGrant{}, fmt.Errorf("insert transport token: %w", err)
 	}

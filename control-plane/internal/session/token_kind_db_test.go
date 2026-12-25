@@ -22,7 +22,7 @@ func TestSignalingRedeemRefusesATransportToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
-	transport, err := store.MintTransportToken(ctx, res.Session.ID)
+	transport, err := store.MintTransportToken(ctx, res.Session.ID, "")
 	if err != nil {
 		t.Fatalf("mint transport token: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestMintedTokensCarryTheirKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mint signaling: %v", err)
 	}
-	tr, err := store.MintTransportToken(ctx, res.Session.ID)
+	tr, err := store.MintTransportToken(ctx, res.Session.ID, "")
 	if err != nil {
 		t.Fatalf("mint transport: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestMintTransportTokenRefusesATerminalSession(t *testing.T) {
 		t.Fatalf("launch: %v", err)
 	}
 	must(t, exec(t, pool, `UPDATE sessions SET state = 'stopped' WHERE id = $1::uuid`, res.Session.ID))
-	if _, err := store.MintTransportToken(ctx, res.Session.ID); !errors.Is(err, ErrSessionTerminal) {
+	if _, err := store.MintTransportToken(ctx, res.Session.ID, ""); !errors.Is(err, ErrSessionTerminal) {
 		t.Errorf("mint on a stopped session: err = %v, want ErrSessionTerminal", err)
 	}
 }

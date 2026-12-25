@@ -7728,3 +7728,44 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
     );
     let _ = raw_pipe.set_state(gst::State::Null);
 }
+
+/// agent-api.md §media_client: one `attached` per accepted `hello` and one `detached` per
+/// connection end, in the order they happened, each naming its token's hash.
+#[test]
+fn accepted_hellos_and_their_ends_are_reported_in_order() {
+    let registry = Registry::default();
+    let later = SystemTime::now() + TOKEN_TTL;
+    let (t1, t2) = (token_hash("t1"), token_hash("t2"));
+    registry.assign("s1", &t1, later);
+    assert!(registry.add_token("s1", &t2, later));
+    assert!(registry.set_ready_synthetic("s1").is_some());
+
+    assert_eq!(registry.probe_hello("s1", "refused"), Err("auth_failed"));
+    assert!(registry.take_client_reports("s1").is_empty());
+
+    // A takeover: the second hello is accepted before the first connection ends.
+    registry.probe_hello("s1", "t1").unwrap();
+    registry.probe_hello("s1", "t2").unwrap();
+    assert_eq!(
+        registry.attached_clients(),
+        [
+            ("s1".to_string(), t1.clone()),
+            ("s1".to_string(), t2.clone())
+        ]
+    );
+    registry.client_left("s1", "t1");
+    registry.client_left("s1", "t1");
+    registry.client_left("s1", "refused");
+    assert_eq!(
+        registry.take_client_reports("s1"),
+        [(t1.clone(), true), (t2.clone(), true), (t1, false)]
+    );
+    assert!(registry.take_client_reports("s1").is_empty());
+    assert_eq!(registry.attached_clients(), [("s1".to_string(), t2)]);
+
+    // An ended session owes no `detached`, and a reconnect re-sends nothing for it.
+    registry.end("s1");
+    registry.client_left("s1", "t2");
+    assert!(registry.take_client_reports("s1").is_empty());
+    assert!(registry.attached_clients().is_empty());
+}

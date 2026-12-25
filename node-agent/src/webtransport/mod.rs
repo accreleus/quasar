@@ -455,6 +455,11 @@ struct Entry {
     /// Kept for a token's lifetime after the session ends, so a late `hello` reads
     /// `session_ended` rather than `session_not_ready`.
     ended_at: Option<SystemTime>,
+    /// Token hashes of the connections whose `hello` was accepted and that have not ended,
+    /// oldest first (agent-api.md §media_client).
+    clients: Vec<String>,
+    /// `media_client` reports the runner has yet to take, in order: (token hash, attached).
+    client_reports: Vec<(String, bool)>,
 }
 
 /// The WebTransport sessions this agent holds: their unredeemed token hashes and, once
@@ -858,7 +863,40 @@ impl Registry {
                 Refused::RateLimited => Refusal::RateLimited,
             })?;
         entry.tokens.remove(index);
+        // Under the lock that ordered the attach: a takeover's report follows the one it
+        // displaced.
+        entry.clients.push(hash.clone());
+        entry.client_reports.push((hash, true));
         Ok((media, attached))
+    }
+
+    /// The connection that redeemed `token` ended: the one `detached` its `attached` is owed.
+    /// Nothing for a session that ended, which owes none.
+    fn client_left(&self, session_id: &str, token: &str) {
+        let hash = token_hash(token);
+        if let Some(entry) = self.lock().get_mut(session_id) {
+            if let Some(at) = entry.clients.iter().position(|h| *h == hash) {
+                entry.clients.remove(at);
+                entry.client_reports.push((hash, false));
+            }
+        }
+    }
+
+    /// The session's `media_client` reports since the last call, in order.
+    pub(crate) fn take_client_reports(&self, session_id: &str) -> Vec<(String, bool)> {
+        self.lock()
+            .get_mut(session_id)
+            .map(|entry| std::mem::take(&mut entry.client_reports))
+            .unwrap_or_default()
+    }
+
+    /// Every connection attached now, as (session id, token hash), each session's oldest
+    /// first: the re-send a new control-plane connection is owed.
+    pub(crate) fn attached_clients(&self) -> Vec<(String, String)> {
+        self.lock()
+            .iter()
+            .flat_map(|(id, entry)| entry.clients.iter().map(move |h| (id.clone(), h.clone())))
+            .collect()
     }
 }
 
@@ -866,6 +904,8 @@ impl Registry {
 /// staged are returned, to be ended outside the lock.
 fn end_entry(entry: &mut Entry) -> [Option<Arc<Media>>; 2] {
     entry.tokens.clear();
+    entry.clients.clear();
+    entry.client_reports.clear();
     entry.ended_at.get_or_insert_with(SystemTime::now);
     entry.adopting = false;
     [entry.media.take(), entry.staged.take()]
@@ -1026,6 +1066,12 @@ impl Tap {
     /// injects and releases through.
     pub(crate) fn media(&self) -> &Arc<Media> {
         &self.media
+    }
+
+    /// The session's `media_client` reports since the last call. They are the registry's,
+    /// not this tap's: a rebuild's new tap takes what the old one's clients left behind.
+    pub(crate) fn take_client_reports(&self) -> Vec<(String, bool)> {
+        self.registry.take_client_reports(&self.session_id)
     }
 }
 
@@ -2249,6 +2295,7 @@ async fn authenticate(
         Ok(Ok(()))
     ) {
         media.detach(client.id);
+        registry.client_left(&hello.session_id, &hello.token);
         close_session(session, CLOSE_PROTOCOL, b"control stream stalled").await;
         return;
     }
@@ -2265,6 +2312,7 @@ async fn authenticate(
         governor,
     )
     .await;
+    registry.client_left(&hello.session_id, &hello.token);
 }
 
 fn quic_path(session: &Session) -> congestion::QuicPath {

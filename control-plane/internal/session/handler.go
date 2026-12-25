@@ -814,7 +814,8 @@ func (h *Handler) handleTransportToken(w http.ResponseWriter, r *http.Request) {
 			"the host agent is reconnecting; retry shortly")
 		return
 	}
-	opts, err := h.coord.MintReconnectTransport(r.Context(), sess)
+	deviceID, _ := auth.TokenDeviceIDFromContext(r.Context())
+	opts, err := h.coord.MintReconnectTransport(r.Context(), sess, deviceID)
 	switch {
 	case errors.Is(err, ErrSessionTerminal):
 		notReconnectable()

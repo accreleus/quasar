@@ -1839,6 +1839,7 @@ fn register_message_with(
         // The runner, `capacity.compat_tools` and the mounts all need the usable tools directory.
         compat_tools_v1: crate::compat_tools::supported().then_some(true),
         session_lifecycle_v1: Some(true),
+        media_client_v1: Some(true),
         node_name: cfg.node_name.clone(),
         agent_version: crate::buildinfo::version().to_string(),
         auth: choose_auth(cfg, prefer_enrollment_token)?,
@@ -1865,12 +1866,13 @@ fn register_message_with(
 }
 
 /// What `registered` settled: host id, heartbeat interval, the RH05 policy identity and
-/// groups, and whether the control plane echoed `session_lifecycle_v1`.
+/// groups, and whether the control plane echoed `session_lifecycle_v1` and `media_client_v1`.
 type Registration = (
     String,
     u64,
     Option<(String, String)>,
     Option<Vec<String>>,
+    bool,
     bool,
 );
 
@@ -1909,6 +1911,7 @@ where
             connection_incarnation,
             config_policy_groups,
             session_lifecycle_v1,
+            media_client_v1,
         } => {
             // A returned node_secret IS the enrollment signal: reconnect never mints one.
             let enrolled = node_secret.is_some();
@@ -1930,6 +1933,7 @@ where
                 boot_incarnation.zip(connection_incarnation),
                 config_policy_groups,
                 session_lifecycle_v1 == Some(true),
+                media_client_v1 == Some(true),
             ))
         }
         ControlMsg::Error { code, message } => Err(register_reject_error(
@@ -2062,7 +2066,7 @@ async fn diagnostic_connection(
     crate::buildinfo::set_install_facts(install.clone());
 
     let (mut tx, mut rx) = dial(cfg).await?;
-    let (_host_id, heartbeat_interval_ms, _policy_identity, _policy_groups, _lifecycle) =
+    let (_host_id, heartbeat_interval_ms, _policy_identity, _policy_groups, _lifecycle, _media) =
         register_and_await_registered(
             cfg,
             &mut tx,
@@ -2303,7 +2307,7 @@ async fn connect_and_run(
     let _release_upstream_guard = release_mgr.attach_upstream(release_tx);
 
     // --- Steps 1 and 2: send register, receive registered ---
-    let (host_id, heartbeat_interval_ms, policy_identity, policy_groups, lifecycle_v1) =
+    let (host_id, heartbeat_interval_ms, policy_identity, policy_groups, lifecycle_v1, media_v1) =
         register_and_await_registered(
             cfg,
             &mut tx,
@@ -2356,7 +2360,8 @@ async fn connect_and_run(
     sessions.mgr.policy_inventory_complete = false;
     sessions.mgr.policy_agent = Some(policy);
     // #1771: the snapshots go out after `capacity`, the handshake's next message.
-    let lifecycle_resend = sessions.mgr.lifecycle_connected(lifecycle_v1);
+    let mut lifecycle_resend = sessions.mgr.lifecycle_connected(lifecycle_v1);
+    lifecycle_resend.extend(sessions.mgr.media_clients_connected(media_v1));
     health.set_connected(true);
     // #128: the control plane is back, so the sessions held across the outage are
     // safe. Disarmed HERE rather than at the top of the reconnect loop: doing it
@@ -3415,6 +3420,8 @@ struct SessionManager {
     hold_owner: u64,
     /// This connection's control plane echoed `session_lifecycle_v1` (#1763).
     lifecycle_v1: bool,
+    /// This connection's control plane echoed `media_client_v1` (amendment 121).
+    media_client_v1: bool,
     /// `QUASAR_HOTLOAD_CROSS_TRANSPORT` (#1214): default off. When false, step (d) is
     /// unreachable even if a cross-transport adoption arrives.
     hotload_cross_transport: bool,
@@ -4161,6 +4168,7 @@ impl SessionManager {
         SessionManager {
             hold_owner: crate::compat_tools::new_hold_owner(),
             lifecycle_v1: false,
+            media_client_v1: false,
             hotload_cross_transport: crate::session::settings::hotload_cross_transport(),
             #[cfg(test)]
             on_adopt_relabel: None,
@@ -4582,6 +4590,33 @@ impl SessionManager {
         if let Some(msg) = self.lifecycle_msg(session_id) {
             self.lifecycle_out.push(msg);
         }
+    }
+
+    /// `media_client`, for a control plane that echoed the capability.
+    fn media_client_msg(
+        &self,
+        session_id: &str,
+        token_hash: String,
+        attached: bool,
+    ) -> Option<AgentMsg> {
+        self.media_client_v1.then(|| AgentMsg::MediaClient {
+            session_id: session_id.to_string(),
+            transport: "webtransport",
+            state: if attached { "attached" } else { "detached" },
+            token_hash,
+        })
+    }
+
+    /// A new connection: whether it takes `media_client`, and every client attached now. The
+    /// control plane forgot them with the old connection (agent-api.md §media_client).
+    fn media_clients_connected(&mut self, echoed: bool) -> Vec<AgentMsg> {
+        self.media_client_v1 = echoed;
+        crate::webtransport::registry()
+            .map(|registry| registry.attached_clients())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, hash)| self.media_client_msg(&id, hash, true))
+            .collect()
     }
 
     /// A new connection: whether it takes snapshots, and for each live session its last swap
@@ -6623,6 +6658,19 @@ impl SessionManager {
     /// flushes the diagnostic lane before a terminal report and re-sends capacity after one;
     /// nothing else goes out for it.
     fn relay(&mut self, session_id: &str, event: SessionEvent) -> Vec<AgentMsg> {
+        // No session report: it must never take the one parked-report slot below.
+        let event = match event {
+            SessionEvent::MediaClient {
+                token_hash,
+                attached,
+            } => {
+                return self
+                    .media_client_msg(session_id, token_hash, attached)
+                    .into_iter()
+                    .collect();
+            }
+            other => other,
+        };
         if let Some(h) = self.running.get_mut(session_id) {
             if h.proof_blocked() {
                 h.parked_report = Some(event);
@@ -6741,6 +6789,7 @@ impl SessionManager {
             | SessionEvent::LaunchState(_)
             | SessionEvent::Revealed(_)
             | SessionEvent::Budgets { .. } => Vec::new(),
+            SessionEvent::MediaClient { .. } => unreachable!("handled in relay"),
             swap @ (SessionEvent::Swapping
             | SessionEvent::SwapDone
             | SessionEvent::SwapRolledBack(_)) => {
@@ -7231,6 +7280,7 @@ impl SessionManager {
             | SessionEvent::LaunchState(_)
             | SessionEvent::Revealed(_)
             | SessionEvent::Budgets { .. } => unreachable!("snapshot-only events end in relay"),
+            SessionEvent::MediaClient { .. } => unreachable!("handled in relay"),
         };
         AgentMsg::SessionState {
             session_id: session_id.to_string(),
@@ -15711,10 +15761,29 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(register).unwrap()["session_lifecycle_v1"],
-            true
-        );
+        let register = serde_json::to_value(register).unwrap();
+        assert_eq!(register["session_lifecycle_v1"], true);
+        assert_eq!(register["media_client_v1"], true);
+    }
+
+    /// Amendment 121: `media_client` goes only to a control plane that echoed
+    /// `media_client_v1`, as its own message and never as a session report.
+    #[test]
+    fn media_client_is_sent_only_after_the_capability_echo() {
+        let (mut mgr, _warm) = warm_manager();
+        let report = |attached| SessionEvent::MediaClient {
+            token_hash: "ab".into(),
+            attached,
+        };
+        mgr.media_clients_connected(false);
+        assert!(mgr.relay("p0", report(true)).is_empty());
+        mgr.media_clients_connected(true);
+        let wire = |state: &str| {
+            serde_json::json!({"type": "media_client", "session_id": "p0",
+                "transport": "webtransport", "state": state, "token_hash": "ab"})
+        };
+        assert_eq!(as_wire(mgr.relay("p0", report(true))), [wire("attached")]);
+        assert_eq!(as_wire(mgr.relay("p0", report(false))), [wire("detached")]);
     }
 
     /// #1771: on a (re)connect with a live session the control plane's handshake reads

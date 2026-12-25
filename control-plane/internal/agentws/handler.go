@@ -946,6 +946,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	ac.adoptRestreamV1 = caps.AdoptRestreamV1
 	ac.adoptRestreamTransportV1 = caps.AdoptRestreamTransportV1
 	ac.sessionLifecycleV1 = caps.SessionLifecycleV1
+	ac.mediaClientV1 = caps.MediaClientV1
 	ac.compatToolsV1 = caps.CompatToolsV1
 	if !caps.CompatToolsV1 {
 		if err := h.store.forgetHostCompatTools(bg, hostID); err != nil {
@@ -1217,6 +1218,23 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			lcCtx, lcCancel := context.WithTimeout(bg, agentDBCallTimeout)
 			h.registry.withCurrent(ac, func() { le.AgentLifecycle(lcCtx, hostID, m) })
 			lcCancel()
+		case "media_client":
+			// Fire-and-forget: an unnegotiated, malformed or foreign report is dropped.
+			me, ok := h.events.(MediaClientEvents)
+			if !ok || !ac.mediaClientV1 {
+				continue
+			}
+			var m MediaClientMsg
+			if err := json.Unmarshal(raw, &m); err != nil {
+				h.log.Warn("decode media_client failed", "host_id", hostID, "err", err)
+				continue
+			}
+			if !owners.allows(bg, m.SessionID) {
+				continue
+			}
+			mcCtx, mcCancel := context.WithTimeout(bg, agentDBCallTimeout)
+			h.registry.withCurrent(ac, func() { me.AgentMediaClient(mcCtx, hostID, m) })
+			mcCancel()
 		case "session_metrics":
 			// Fire-and-forget; malformed drops the message, never the connection
 			// (agent-api.md). The coordinator enforces host ownership.
@@ -1607,6 +1625,7 @@ type registerCaps struct {
 	CompatToolsV1         bool
 	RecoveryRelease       bool // config_policy_versions.recovery_release (amendment 51)
 	SessionLifecycleV1    bool
+	MediaClientV1         bool
 	// AdoptRestreamTransportV1 is amendment 106's register capability.
 	AdoptRestreamTransportV1 bool
 }
@@ -1727,6 +1746,7 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 		NodeSecret:          result.NodeSecret,
 		HeartbeatIntervalMs: heartbeatIntervalMs,
 		SessionLifecycleV1:  reg.SessionLifecycleV1,
+		MediaClientV1:       reg.MediaClientV1,
 	}
 	policyTyped := reg.ConfigPolicyVersions["typed_settings"] == 2
 	connectionID := newPolicyUUID()
@@ -1778,8 +1798,8 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 	return result.HostID, result.RegisteredAt, reg.Images, identity.SourceCommit,
 		registerCaps{TerminalHomeCleanupV1: reg.TerminalHomeCleanupV1, ParkedSessionsV1: reg.ParkedSessionsV1, CompatToolsV1: reg.CompatToolsV1,
 			AdoptRestreamV1: reg.AdoptRestreamV1, AdoptRestreamTransportV1: reg.AdoptRestreamTransportV1,
-			SessionLifecycleV1: reg.SessionLifecycleV1,
-			RecoveryRelease:    reg.ConfigPolicyVersions["recovery_release"] == 1},
+			SessionLifecycleV1: reg.SessionLifecycleV1, MediaClientV1: reg.MediaClientV1,
+			RecoveryRelease: reg.ConfigPolicyVersions["recovery_release"] == 1},
 		policyTyped, acceptedGroups, connectionID, cleanupRegister, nil
 }
 

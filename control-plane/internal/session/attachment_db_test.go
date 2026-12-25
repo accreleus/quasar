@@ -11,10 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 )
 
-// Amendment 121: control-api.md §attachment.
+// Amendment 121: control-api.md §attachment, agent-api.md §media_client.
 
 func triState(b *bool) string {
 	if b == nil {
@@ -27,6 +28,8 @@ func triState(b *bool) string {
 func TestDeriveAttachment(t *testing.T) {
 	socket := lifecycleLocal{Attached: true, AttachedDevice: "dev"}
 	none := lifecycleLocal{}
+	reporting := lifecycleLocal{MediaClients: true}
+	reported := lifecycleLocal{Attached: true, AttachedDevice: "dev", MediaClients: true}
 	for _, tc := range []struct {
 		name  string
 		s     Session
@@ -42,6 +45,11 @@ func TestDeriveAttachment(t *testing.T) {
 		{"webtransport, no socket", Session{State: StateRunning, Transport: transportWebTransport}, none, "null"},
 		{"webtransport, assigned, no socket", Session{State: StateAssigned, Transport: transportWebTransport}, none, "null"},
 		{"webtransport, pending", Session{State: StatePending, Transport: transportWebTransport}, none, "false"},
+		{"webtransport, the host reports clients and has none", Session{State: StateRunning, Transport: transportWebTransport}, reporting, "false"},
+		{"webtransport, assigned, the host reports clients and has none", Session{State: StateAssigned, Transport: transportWebTransport}, reporting, "false"},
+		{"webtransport, the host reported a client", Session{State: StateRunning, Transport: transportWebTransport}, reported, "true"},
+		{"webtransport, stopping, the host reported a client", Session{State: StateStopping, Transport: transportWebTransport}, reported, "false"},
+		{"webtransport, parked, the host reports clients", Session{State: StateRunning, Kind: "parked", Transport: transportWebTransport}, reported, "false"},
 		{"parked", Session{State: StateRunning, Kind: "parked"}, socket, "false"},
 		{"parked webtransport", Session{State: StateRunning, Kind: "parked", Transport: transportWebTransport}, none, "false"},
 		{"stopping, socket still closing", Session{State: StateStopping}, socket, "false"},
@@ -165,6 +173,120 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 	read("stopped", "false", "")
 }
 
+// A WebTransport session's attachment follows its host's media_client reports.
+func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
+	store, coord, h, disp, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	_, err := store.pool.Exec(ctx, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, sess.ID)
+	must(t, err)
+	var device string
+	must(t, store.pool.QueryRow(ctx, `INSERT INTO user_devices (user_id, device_key) VALUES ($1::uuid, 'k-wt-1867')
+		RETURNING id::text`, s.userID).Scan(&device))
+	bound, err := store.MintTransportToken(ctx, sess.ID, device)
+	must(t, err)
+	unbound, err := store.MintTransportToken(ctx, sess.ID, "")
+	must(t, err)
+	report := func(host, state, hash string) {
+		coord.AgentMediaClient(ctx, host, agentws.MediaClientMsg{
+			SessionID: sess.ID, Transport: "webtransport", State: state, TokenHash: hash})
+	}
+	read := func(what, wantAttached, wantDevice string) lifecycleResp {
+		t.Helper()
+		got := served(t, h, sess.ID)
+		if triState(got.Attachment.Attached) != wantAttached || got.Attachment.device != wantDevice {
+			t.Fatalf("%s: attached = %s device %q, want %s %q", what,
+				triState(got.Attachment.Attached), got.Attachment.device, wantAttached, wantDevice)
+		}
+		return got
+	}
+	unchanged := func(what string, was lifecycleResp, wantDevice string) {
+		t.Helper()
+		if got := read(what, "true", wantDevice); got.Revision != was.Revision {
+			t.Fatalf("%s moved the revision %d -> %d", what, was.Revision, got.Revision)
+		}
+	}
+
+	read("the host never connected", "null", "")
+	coord.AgentReconnected(ctx, s.hostID)
+	report(s.hostID, "attached", bound.Hash)
+	read("a host without media_client_v1", "null", "")
+	report(s.hostID, "detached", bound.Hash)
+
+	disp.mu.Lock()
+	disp.mediaClientV1 = true
+	disp.mu.Unlock()
+	coord.AgentReconnected(ctx, s.hostID)
+	none := read("a reporting host, no client", "false", "")
+	report(s.hostID, "attached", bound.Hash)
+	a := read("client attached", "true", device)
+	if a.Revision <= none.Revision {
+		t.Fatalf("attach kept revision %d (was %d)", a.Revision, none.Revision)
+	}
+	report(s.hostID, "attached", bound.Hash)
+	unchanged("a repeated attached", a, device)
+
+	// Takeover: attached for the new token, and the displaced connection's detached is late.
+	report(s.hostID, "attached", unbound.Hash)
+	b := read("takeover", "true", "")
+	if b.Revision <= a.Revision {
+		t.Fatalf("takeover kept revision %d (was %d)", b.Revision, a.Revision)
+	}
+	report(s.hostID, "detached", bound.Hash)
+	unchanged("the displaced connection's detached", b, "")
+
+	// Dropped: unknown values, a hash that is not lowercase hex, a host that does not hold the session.
+	for _, m := range []agentws.MediaClientMsg{
+		{SessionID: sess.ID, Transport: "webrtc", State: "attached", TokenHash: bound.Hash},
+		{SessionID: sess.ID, Transport: "webtransport", State: "gone", TokenHash: unbound.Hash},
+		{SessionID: sess.ID, Transport: "webtransport", State: "attached", TokenHash: strings.ToUpper(bound.Hash)},
+		{SessionID: sess.ID, Transport: "webtransport", State: "detached", TokenHash: ""},
+	} {
+		coord.AgentMediaClient(ctx, s.hostID, m)
+	}
+	report("00000000-0000-4000-8000-000000000001", "attached", bound.Hash)
+	unchanged("dropped reports", b, "")
+
+	// A hash that is no transport token of the session is an attach under no device.
+	report(s.hostID, "attached", hashToken("never minted"))
+	read("an unknown token", "true", "")
+
+	// The host's agent connection ends: forgotten until the agent reports again.
+	coord.HostDisconnected(ctx, s.hostID)
+	read("host agent disconnected", "null", "")
+	coord.AgentReconnected(ctx, s.hostID)
+	read("reconnected, before the re-send", "false", "")
+	report(s.hostID, "attached", bound.Hash)
+	wt := read("re-sent", "true", device)
+
+	// Both kinds of client: the later attach governs.
+	detach := coord.ClientAttached(sess.ID, "dev-socket", func() bool { return true })
+	read("fell back to a signaling socket", "true", "dev-socket")
+	detach()
+	if got := read("the socket closed, the WebTransport client stays", "true", device); got.Revision <= wt.Revision {
+		t.Fatalf("the socket closing kept revision %d", got.Revision)
+	}
+
+	report(s.hostID, "detached", bound.Hash)
+	if got := read("the client left", "false", ""); got.Revision <= wt.Revision {
+		t.Fatalf("detached kept revision %d (was %d)", got.Revision, wt.Revision)
+	}
+
+	// An ended session keeps no client, and takes none.
+	report(s.hostID, "attached", bound.Hash)
+	if _, err := store.Transition(ctx, sess.ID, StateStopping, nil, nil); err != nil {
+		t.Fatalf("-> stopping: %v", err)
+	}
+	read("stopping", "false", "")
+	report(s.hostID, "attached", unbound.Hash)
+	coord.life.stateMu.RLock()
+	kept := coord.life.wtClients[strings.ToLower(sess.ID)].tokenHash
+	coord.life.stateMu.RUnlock()
+	if kept != bound.Hash {
+		t.Fatalf("a stopping session took a new client: %q", kept)
+	}
+}
+
 // A signaling token remembers the device that minted it; a deleted device reads as none.
 func TestSignalingTokenCarriesItsDevice(t *testing.T) {
 	pool := testDB(t)
@@ -251,7 +373,9 @@ func TestAttachmentNeverServesADeviceIdentity(t *testing.T) {
 
 	s.userID = owner
 	sess := runningSession(t, store, s)
-	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
+	disp := newFakeDispatcher(true)
+	disp.mediaClientV1 = true
+	coord := newTestCoordinator(t, store, disp, testLogger())
 	authHandler := auth.NewHandler(authSvc)
 	mux := http.NewServeMux()
 	NewHandler(coord, store).Register(mux, authHandler.RequireAuth, authHandler.RequireAdmin)
@@ -289,28 +413,50 @@ func TestAttachmentNeverServesADeviceIdentity(t *testing.T) {
 	identities := []string{devA, devB, devAdmin, "key-alpha-1867", "key-beta-1867", "key-admin-1867",
 		"AlphaAgent", "BetaAgent", "GammaAgent", "AdminAgent", "Beta Living Room"}
 	const ownSessions, adminSessions = "/v1/sessions", "/v1/admin/sessions"
-	for _, tc := range []struct {
+	type reader struct {
 		who, bearer, want string
 		paths             []string
-	}{
-		{"the attached device", tokB, `"attachment":{"attached":true,"this_device":true}`, []string{"/v1/sessions/" + sess.ID, ownSessions}},
-		{"the owner's other device", tokA, `"attachment":{"attached":true,"this_device":false}`, []string{"/v1/sessions/" + sess.ID, ownSessions}},
-		{"the owner with no device binding", unbound.Plaintext, `"attachment":{"attached":true,"this_device":null}`, []string{"/v1/sessions/" + sess.ID, ownSessions}},
-		{"an admin", tokAdmin, `"attachment":{"attached":true,"this_device":null}`, []string{"/v1/sessions/" + sess.ID, adminSessions}},
-	} {
-		for _, path := range tc.paths {
-			code, body := do(http.MethodGet, path, tc.bearer)
-			if code != http.StatusOK {
-				t.Fatalf("%s GET %s: %d %s", tc.who, path, code, body)
-			}
-			if !strings.Contains(body, tc.want) {
-				t.Errorf("%s GET %s: want %s in %s", tc.who, path, tc.want, body)
-			}
-			for _, identity := range identities {
-				if strings.Contains(body, identity) {
-					t.Errorf("%s GET %s: the body carries a device identity %q: %s", tc.who, path, identity, body)
+	}
+	readers := func(attached, other string) []reader {
+		const is, isNot, unknown = `"attachment":{"attached":true,"this_device":true}`,
+			`"attachment":{"attached":true,"this_device":false}`, `"attachment":{"attached":true,"this_device":null}`
+		return []reader{
+			{"the attached device", attached, is, []string{"/v1/sessions/" + sess.ID, ownSessions}},
+			{"the owner's other device", other, isNot, []string{"/v1/sessions/" + sess.ID, ownSessions}},
+			{"the owner with no device binding", unbound.Plaintext, unknown, []string{"/v1/sessions/" + sess.ID, ownSessions}},
+			{"an admin", tokAdmin, unknown, []string{"/v1/sessions/" + sess.ID, adminSessions}},
+		}
+	}
+	check := func(cases []reader) {
+		t.Helper()
+		for _, tc := range cases {
+			for _, path := range tc.paths {
+				code, body := do(http.MethodGet, path, tc.bearer)
+				if code != http.StatusOK {
+					t.Fatalf("%s GET %s: %d %s", tc.who, path, code, body)
+				}
+				if !strings.Contains(body, tc.want) {
+					t.Errorf("%s GET %s: want %s in %s", tc.who, path, tc.want, body)
+				}
+				for _, identity := range identities {
+					if strings.Contains(body, identity) {
+						t.Errorf("%s GET %s: the body carries a device identity %q: %s", tc.who, path, identity, body)
+					}
 				}
 			}
 		}
 	}
+	check(readers(tokB, tokA))
+
+	// The same session over WebTransport: device A's transport token, reported by the host
+	// after the socket attached. The token's hash and plaintext are identities too.
+	_, err = pool.Exec(ctx, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, sess.ID)
+	must(t, err)
+	grant, err := store.MintTransportToken(ctx, sess.ID, devA)
+	must(t, err)
+	coord.AgentReconnected(ctx, s.hostID)
+	coord.AgentMediaClient(ctx, s.hostID, agentws.MediaClientMsg{
+		SessionID: sess.ID, Transport: "webtransport", State: "attached", TokenHash: grant.Hash})
+	identities = append(identities, grant.Hash, grant.Plaintext)
+	check(readers(tokA, tokB))
 }
