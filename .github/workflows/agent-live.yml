@@ -134,6 +134,7 @@ jobs:
       # they are most of the 2.9 GB. Inside the image, because its root owns the files.
       # Only before a save, and only after a passing test: the save step's implicit
       # success() is what keeps a failed run's target out of the cache.
+      # Rust 1.100 puts each package's files, executables too, under build/<package>/.
       - name: Prune the cache to dependencies
         if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'
         env:
@@ -145,8 +146,7 @@ jobs:
             cd /n/target/debug && [ "$(pwd -P)" = /n/target/debug ] || exit 1
             rm -rf incremental examples
             find . -maxdepth 1 -type f -delete
-            find deps -maxdepth 1 -type f -perm -u+x ! -name "*.so" -delete
-            find deps .fingerprint build -maxdepth 1 -name "*quasar*" -exec rm -rf {} +'
+            rm -rf build/*quasar* build/gst-plugin-pyrowave'
           du -sh "$RUNNER_TEMP/cargo-registry" node-agent/target 2>/dev/null || true
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && steps.cargo.outputs.cache-hit != 'true'

@@ -57,8 +57,14 @@ export function AdmissionReasons({ host, className = "note warn" }: { host: Host
         <ul>
           {restrictions.map((hold, index) => (
             <li key={`${hold.owner_kind}:${hold.created_at}:${index}`}>
-              {restrictionLabel(hold)}
-              {hold.reason === "journal_quarantine" && <JournalReviewAction hostId={host.id} />}
+              {hold.reason === "journal_quarantine" ? (
+                <div className="row wrap gap2">
+                  <span>{restrictionLabel(hold)}</span>
+                  <JournalReviewAction hostId={host.id} />
+                </div>
+              ) : (
+                restrictionLabel(hold)
+              )}
               {hold.reason === "legacy_drain" && (
                 <span className="sub">
                   {" · recorded during upgrade at "}

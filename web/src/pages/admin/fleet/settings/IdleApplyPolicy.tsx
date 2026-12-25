@@ -54,7 +54,7 @@ function reviewDetails(reviewed: Reviewed) {
   return <div className="idle-review">
     <p className="hint">Review revision <code>{reviewed.preview.revision}</code>, content digest <code>{reviewed.preview.content_sha256}</code>.</p>
     {automaticHardware && <p className="hint">The host reported an accessible GPU and a passing media probe for its current settings. After the approved restart, the agent probes the exact encoder and device shown below before marking them applied.</p>}
-    <h4>Resolved settings and sources</h4>
+    <h4 className="mt3">Resolved settings and sources</h4>
     <ul>
       {Object.keys(reviewed.preview.resolved).sort().map((key) => <li key={key}>
         <code>{key}</code>: <code>{valueText(reviewed.preview.resolved[key])}</code> (<span>{reviewed.sources[key]}</span>)
@@ -64,7 +64,7 @@ function reviewDetails(reviewed: Reviewed) {
     <p className="hint">Facts digest: <code>{reviewed.preview.prerequisites_sha256}</code></p>
     <ul>
       {reviewed.preview.prerequisites.map((fact) => <li key={`${fact.kind}:${fact.id}`}>
-        <code>{fact.kind}</code>: <code className="idle-fact-id">{fact.id}</code>
+        <code>{fact.kind}</code>: <code>{fact.id}</code>
       </li>)}
     </ul>
   </div>;
@@ -200,7 +200,7 @@ export function IdleApplyPolicy({ hostId, gpus = [] }: { hostId: string | undefi
           })}
           <p className="hint">The agent starts only after current idle and preparation checks pass. Approval never ends a running session.</p>
         </div>
-        <div className="acts">
+        <div className="acts row wrap gap2">
           <Button variant="ghost" disabled={busy} onClick={() => void resource.refresh()}>Refresh status</Button>
           {recoveryHeld && !pendingRelease && attempt && <Button variant="danger" disabled={busy} onClick={() => { setAcknowledged(false); setReleasing(attempt.attempt_id); }}>Release recovery hold</Button>}
           {waiting ? <Button variant="ghost" disabled={busy || attempt?.phase === "cancel_pending"} onClick={() => { if (attempt) void cancel.run(attempt.attempt_id, hostId); }}>
@@ -233,7 +233,7 @@ export function IdleApplyPolicy({ hostId, gpus = [] }: { hostId: string | undefi
         : "Quasar tells the host's agent to set this attempt aside. Once the agent confirms, the host takes new sessions again, unless another hold remains."}
     </div>
     <p>Nothing on the host is repaired. Check its readiness and media probe first, then review and approve the configuration again.</p>
-    <label className="rowflex">
+    <label className="check">
       <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
       <span>I understand this host's configuration is unverified.</span>
     </label>

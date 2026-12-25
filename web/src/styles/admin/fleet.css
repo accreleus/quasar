@@ -55,6 +55,20 @@
   margin-top: var(--s1);
 }
 
+/* The drawer is as wide as its table, which scrolls on its own on a phone. A note
+   in it wraps and stays as wide as the card (DESIGN.md override 18). */
+.hosts-page .table-wrap {
+  container-type: inline-size;
+}
+
+.hosts-page .exp-row > td > .note,
+.hosts-page .exp-row > td > .form-error {
+  position: sticky;
+  left: 44px; /* the drawer's text column */
+  max-width: calc(100cqw - 44px - var(--s5));
+  white-space: normal;
+}
+
 /* `.qtable tbody td` is nowrap so a collapsed row stays on one line, and
    primitives lifts that only for `.exp-in` content — but the readiness card is
    a sibling of `.exp-in`, so every check summary inherited nowrap and ran off
@@ -92,6 +106,12 @@
   overflow-wrap: anywhere;
 }
 
+/* One box, so a wrapped id's second line does not paint over the first. */
+.hosts-page .exp-fact .cell-id,
+.host-detail-page .host-facts .cell-id {
+  display: inline-block;
+}
+
 /* The drawer's storage bars sit above the facts and need the same rhythm. */
 .hosts-page .exp-in .bar-row {
   padding: var(--s1) 0;
@@ -119,9 +139,8 @@
 
 /* ── Jobs ─────────────────────────────────────────────────────────── */
 
-/* The one wrapping cell in the console's tables: `.qtable tbody td` is nowrap,
-   and a job description is long enough to push every later column off the end
-   of `.table-wrap`. */
+/* `.qtable tbody td` is nowrap, and a job description is long enough to push
+   every later column off the end of `.table-wrap`. */
 .jobs-page .qtable td.job-cell {
   white-space: normal;
 }
@@ -230,6 +249,15 @@
 
 .host-detail-page .host-facts {
   border-top: 1px solid var(--line);
+}
+
+/* The facts table has no row to keep on one line: a long CPU name or node id wraps. */
+.host-detail-page .host-facts td {
+  white-space: normal;
+}
+
+.host-detail-page .host-facts td.primary {
+  overflow-wrap: anywhere;
 }
 
 .host-detail-page .host-facts .fact-key {

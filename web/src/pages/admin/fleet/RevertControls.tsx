@@ -171,7 +171,7 @@ export function RevertConfirmModal({
         )}
         . The agent carries no migrations, so only this host moves.
       </p>
-      <label className="rowflex">
+      <label className="check">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
         <span>{forceLabel}</span>
       </label>

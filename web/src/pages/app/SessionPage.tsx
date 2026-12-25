@@ -1631,7 +1631,10 @@ function SessionPageBody() {
                 variant={recovery.phase === "failed" ? "critical" : "warning"}
                 title={
                   recovery.phase === "failed"
-                    ? "Connection recovery stopped"
+                    ? // #1879: a refused message ran no recovery.
+                      recovery.failureKind === "refused"
+                      ? "The server closed the connection"
+                      : "Connection recovery stopped"
                     : // #128: signalling and media are independent. While only
                       // signalling is down the stream is still playing, so the
                       // banner must not imply the picture is at risk.

@@ -154,8 +154,13 @@ async function request<T>(path: string, opts: RequestOptions): Promise<T> {
     //   - only with `opts.token`. The sign-in POST carries none, so a wrong
     //     password stays a form error; the setup claim authenticates with
     //     X-Quasar-Setup-Token and is likewise not a session.
-    if (res.status === 401 && opts.token) notifyUnauthorized(opts.token);
-    throw await parseError(res);
+    //   - not `invalid_credentials`. The change-password POST carries a token and
+    //     answers a wrong current password with it: the session is valid (#1919).
+    const err = await parseError(res);
+    if (res.status === 401 && opts.token && err.code !== "invalid_credentials") {
+      notifyUnauthorized(opts.token);
+    }
+    throw err;
   }
   if (res.status === 204 || res.status === 205) return undefined as T;
 
