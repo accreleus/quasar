@@ -1,30 +1,25 @@
-/* The redesigned library controls (operator-approved from the UX lab): `.lib-head`
+/* The library controls (operator-approved from the UX lab): `.lib-head`
    stays the one row (title, count, the chosen-genre chip, the type tabs, then
    Genre and Sort), the A–Z index is a column in the right page gutter, letter
-   heads and the caption strip belong to the sorted grid. Overrides of shipped
-   classes are scoped to the new design; the rest only exists in its markup. */
-
+   heads and the caption strip belong to the sorted grid. Loaded after home.css:
+   the phone rules override its `.lib-head` rules at equal specificity. */
 
 /* ---- the row ---------------------------------------------------------- */
 
-html[data-design="new"] .lib-head {
-  flex-wrap: nowrap;
-  gap: var(--s3);
-}
-html[data-design="new"] .lib-head > h2,
-html[data-design="new"] .lib-head > .count {
+.lib-head > h2,
+.lib-head > .count {
   flex: none;
   white-space: nowrap;
 }
 /* The tabs give way first: they scroll inside their own box (home.css). */
-html[data-design="new"] .lib-head > .segmented {
+.lib-head > .segmented {
   flex: 0 1 auto;
 }
 /* The menus take the right edge, so the head's spacer is not needed; without
    them (no genre or sort data) the spacer still pushes the link right. The
    phone layout (below) brings the spacer back either way. */
 @media (min-width: 761px) {
-  html[data-design="new"] .lib-head > .lib-menus ~ .grow {
+  .lib-head > .lib-menus ~ .grow {
     display: none;
   }
 }
@@ -272,8 +267,8 @@ html[data-design="new"] .lib-head > .segmented {
   outline-offset: -2px;
 }
 /* No bar on top any more: a jump parks a section just under the topbar. */
-html[data-design="new"] .lib-letter,
-html[data-design="new"] .home-lib {
+.lib-letter,
+.home-lib {
   scroll-margin-top: calc(64px + var(--s3));
 }
 
@@ -293,39 +288,39 @@ html[data-design="new"] .home-lib {
 /* ---- phones: title line, then tabs + the two triggers ---------------------- */
 
 @media (max-width: 760px) {
-  html[data-design="new"] .lib-head {
+  .lib-head {
     flex-wrap: wrap;
     row-gap: var(--s3);
   }
   /* Line 1: title, count, chip, then Home's link (or Stop session) on the right. */
-  html[data-design="new"] .lib-head > h2,
-  html[data-design="new"] .lib-head > .count {
+  .lib-head > h2,
+  .lib-head > .count {
     order: -5;
   }
-  html[data-design="new"] .lib-head > .lib-chip {
+  .lib-head > .lib-chip {
     order: -4;
   }
-  html[data-design="new"] .lib-head > .grow {
+  .lib-head > .grow {
     display: block;
     order: -3;
   }
-  html[data-design="new"] .lib-head > * {
+  .lib-head > * {
     order: -3;
   }
   /* The line break. */
-  html[data-design="new"] .lib-head::after {
+  .lib-head::after {
     content: "";
     order: -2;
     flex-basis: 100%;
   }
   /* Line 2: the tabs take what the two triggers leave and scroll inside. */
-  html[data-design="new"] .lib-head > .segmented {
+  .lib-head > .segmented {
     order: -1;
     flex: 1 1 0;
     margin-left: 0;
   }
   /* After the tabs. */
-  html[data-design="new"] .lib-head > .lib-menus {
+  .lib-head > .lib-menus {
     order: 2;
     margin-left: 0;
   }
@@ -340,7 +335,7 @@ html[data-design="new"] .home-lib {
     text-align: right;
     padding-right: var(--s1);
   }
-  html[data-design="new"] .home-lib:has(> .lib-index) > div:last-child {
+  .home-lib:has(> .lib-index) > div:last-child {
     padding-right: var(--s4);
   }
 }

@@ -50,7 +50,6 @@ const user: AuthContextValue = {
 };
 
 beforeEach(() => {
-  localStorage.setItem("quasar.ui.classic.u1", "0");
   vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } })));
 });
 

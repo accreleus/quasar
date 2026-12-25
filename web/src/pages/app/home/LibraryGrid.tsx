@@ -7,8 +7,8 @@
 // section for a screen reader, so the `<section>` points at it.
 //
 // The tiles themselves are the caller's: `renderGrid` is passed in because a
-// tile needs a dozen pieces of page state (live session, blocked family, busy,
-// the open band) that this component has no business holding.
+// tile needs a dozen pieces of page state (live session, blocked family, busy)
+// that this component has no business holding.
 
 import type { ReactNode, RefObject } from "react";
 import { Link } from "react-router-dom";
@@ -38,9 +38,9 @@ export interface LibraryGridProps {
   gridsRef: RefObject<HTMLDivElement | null>;
   /** Loading / error / empty panels, rendered above the grids. */
   children?: ReactNode;
-  /** New design: controls that join the head row, after the kind filter. */
+  /** Controls that join the head row, after the kind filter. */
   headExtra?: ReactNode;
-  /** New design: the A–Z index, between the head and the grids. */
+  /** The A–Z index, between the head and the grids. */
   index?: ReactNode;
 }
 

@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  palettePlaceholder,
-  paletteScope,
-  paletteTriggerLabel,
   searchPalette,
   PALETTE_ACTIONS,
   USER_PALETTE_ACTIONS,
@@ -121,40 +118,5 @@ describe("searchPalette", () => {
     }
     expect(PALETTE_ACTIONS.find((a) => a.label === "Go to Fleet")?.to).toBe("/admin/fleet/hosts");
     expect(PALETTE_ACTIONS.find((a) => a.label === "Go to Library")?.to).toBe("/admin/library/apps");
-  });
-});
-
-describe("paletteScope", () => {
-  it("names only the lists the shell supplied", () => {
-    expect(paletteScope({ isAdmin: true, hosts, sessions, apps, users })).toEqual([
-      "hosts",
-      "sessions",
-      "apps",
-      "users",
-    ]);
-    // The account area holds a catalogue and nothing else, admin or not.
-    expect(paletteScope({ isAdmin: true, apps })).toEqual(["apps"]);
-  });
-
-  it("counts an empty list as supplied and an absent one as not", () => {
-    expect(paletteScope({ isAdmin: true, hosts: [] })).toEqual(["hosts"]);
-    expect(paletteScope({ isAdmin: true })).toEqual([]);
-  });
-
-  it("hides the admin-only kinds from a user and calls apps games", () => {
-    expect(paletteScope({ isAdmin: false, hosts, sessions, apps, users })).toEqual(["games"]);
-  });
-
-  it("builds both labels from the same scope", () => {
-    const admin = paletteScope({ isAdmin: true, hosts, sessions, apps, users });
-    expect(paletteTriggerLabel(admin)).toBe("Search hosts, sessions, apps, users\u2026");
-    expect(palettePlaceholder(admin)).toBe("Search hosts, sessions, apps, users or jump to a page");
-
-    const user = paletteScope({ isAdmin: false, apps });
-    expect(paletteTriggerLabel(user)).toBe("Search games\u2026");
-    expect(palettePlaceholder(user)).toBe("Search games or jump to a page");
-
-    expect(paletteTriggerLabel([])).toBe("Jump to a page");
-    expect(palettePlaceholder([])).toBe("Jump to a page");
   });
 });

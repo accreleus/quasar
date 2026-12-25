@@ -1,12 +1,10 @@
-// The game page route: the new design renders the page; the Classic layout
-// hands the URL's game to Home's band. gameData is the real module, as a real
-// install has it: no extras, no per-game settings, and no request for either.
+// The game page route. gameData is the real module, as a real install has it:
+// no extras, no per-game settings, and no request for either.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { GamePageRoute } from "./GamePage";
-import { DetailBand } from "../home/DetailBand";
 import { AuthContext, type AuthContextValue } from "../../../auth/context";
 import { LibraryCatalogProvider } from "../libraryCatalog";
 import { ToastProvider } from "../../../components/Toast";
@@ -15,11 +13,7 @@ import { ApiError } from "../../../api/client";
 import type { App } from "../../../api/types";
 
 vi.mock("../../../api/library");
-const design = vi.hoisted(() => ({ on: true }));
-vi.mock("../../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => design.on,
-}));
+vi.mock("../../../api/home");
 const gameData = vi.hoisted(() => ({ putGameSettings: vi.fn() }));
 vi.mock("./gameData", async (orig) => ({ ...(await orig<typeof import("./gameData")>()), ...gameData }));
 const caps = vi.hoisted(() => ({ h264: true, hevc: true, av1: true }));
@@ -104,19 +98,13 @@ function Where() {
   return <span data-testid="where">{loc.pathname}</span>;
 }
 
-function Home() {
-  const loc = useLocation();
-  return <span data-testid="home">{JSON.stringify(loc.state)}</span>;
-}
-
-function renderAt(path: string) {
+function renderAt(path: string, over: Partial<AuthContextValue> = {}) {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <AuthContext.Provider value={auth}>
+      <AuthContext.Provider value={{ ...auth, ...over }}>
         <LibraryCatalogProvider>
           <ToastProvider>
             <Routes>
-              <Route path="/app" element={<Home />} />
               <Route path="/app/game/:id" element={<GamePageRoute />} />
               <Route path="/app/library" element={<span>library</span>} />
               <Route path="/app/session/:id" element={<span>session</span>} />
@@ -185,7 +173,6 @@ const fetchSpy = vi.fn();
 
 beforeEach(() => {
   cleanup();
-  design.on = true;
   Object.assign(caps, { h264: true, hevc: true, av1: true });
   vi.resetAllMocks();
   vi.stubGlobal("fetch", fetchSpy);
@@ -390,7 +377,7 @@ describe("game page", () => {
     expect(sent(2)).toEqual({ app_id: "a1", mic: true, profile_id: "p-1440" });
   });
 
-  it("an account default this device cannot stream: Play and an unchanged Change send the recommendation, as the band does", async () => {
+  it("an account default this device cannot stream: Play and an unchanged Change send the recommendation", async () => {
     mocked.getProfiles.mockResolvedValue(withIneligible4k() as never);
     policy({ default_profile_id: "p-4k" });
     mocked.launchSession.mockRejectedValue(new ApiError(503, "unavailable", "try later"));
@@ -551,7 +538,7 @@ describe("game page", () => {
     expect(sent()).toEqual({ app_id: "a1", mic: true });
   });
 
-  it("a Change with a codec sends the profile and the codec, as the band does", async () => {
+  it("a Change with a codec sends the profile and the codec", async () => {
     mocked.launchSession.mockRejectedValue(new ApiError(503, "unavailable", "try later"));
     await ready();
     const sheet = await openChange();
@@ -565,45 +552,13 @@ describe("game page", () => {
     expect(sent()).toMatchObject({ app_id: "a1", profile_id: expect.any(String), stream: { codec: wire } });
   });
 
-  it("a risky recommendation is launched as the band's Play launches it, and the line names it", async () => {
+  it("a risky recommendation is sent by id, and the line names it", async () => {
     mocked.getProfiles.mockResolvedValue(riskyRecommendation() as never);
     await ready();
     expect(line()).toBe("1440p · 60 fps · 20 Mbps (codec chosen by the server)");
     fireEvent.click(playButton());
     await waitFor(() => expect(mocked.launchSession).toHaveBeenCalled());
     expect(sent()).toEqual({ app_id: "a1", mic: true, profile_id: "p-1440" });
-
-    // The Classic band's Play, on the same profiles.
-    cleanup();
-    const confirm = vi.fn();
-    render(
-      <MemoryRouter>
-        <AuthContext.Provider value={auth}>
-          <DetailBand
-            app={game}
-            codecCaps={{ ...caps, vp9: false }}
-            launching={false}
-            profiles={riskyRecommendation() as never}
-            optionsOpen={false}
-            optionsToggleRef={{ current: null }}
-            onToggleOptions={vi.fn()}
-            onCloseOptions={vi.fn()}
-            onRetryProfiles={vi.fn()}
-            onClose={vi.fn()}
-            onConfirmProfile={confirm}
-            onToggleFavourite={vi.fn()}
-            isBlocked={false}
-            blockedByName={null}
-            liveSessionId={null}
-            isLive={false}
-            onResume={vi.fn()}
-          />
-        </AuthContext.Provider>
-      </MemoryRouter>,
-    );
-    await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: "Play" }));
-    expect(confirm).toHaveBeenCalledWith("p-1440", undefined, false);
   });
 
   it("a forced app launches on its pin: no profile by default or from an unchanged Change, the pin with a codec", async () => {
@@ -761,10 +716,136 @@ describe("game page deep links", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Portal 2" })).toBeTruthy();
   });
+});
 
-  it("under Classic layout hands the game to Home's band", async () => {
-    design.on = false;
+describe("a refused launch", () => {
+  it("shows the server's own message and leaves Play usable", async () => {
+    mocked.launchSession.mockRejectedValue(new ApiError(409, "conflict", "profile overrides are disabled for this launch"));
+    await ready();
+    fireEvent.click(playButton());
+    expect(await screen.findByText(/profile overrides are disabled for this launch/)).toBeTruthy();
+    await waitFor(() => expect(playButton()).toBeEnabled());
+  });
+
+  it("with no free slot, Play says it is waiting for one (#494)", async () => {
+    mocked.launchSession.mockRejectedValue(
+      new ApiError(503, "capacity_exhausted", "all capacity is in use; try again shortly", undefined, undefined, 5),
+    );
+    await ready();
+    const play = playButton(); // held: the sheet's own Play takes the same label
+    fireEvent.click(play);
+    await waitFor(() => expect(play).toHaveTextContent("Waiting for a slot…"));
+    expect(play).toBeDisabled();
+  });
+});
+
+describe("which columns a pinned app freezes", () => {
+  const rows = (sheet: HTMLElement, column: string) =>
+    within(within(sheet).getByRole("radiogroup", { name: column })).getAllByRole<HTMLButtonElement>("radio");
+
+  it("freezes resolution and frame rate, and leaves the codec live", async () => {
+    mocked.listApps.mockResolvedValue({ items: [{ ...game, profile_policy: "force", default_profile_id: "p-1440" }] } as never);
+    await ready();
+    const sheet = await openChange();
+    for (const col of ["Resolution", "Frame rate"]) expect(rows(sheet, col).every((r) => r.disabled)).toBe(true);
+    expect(rows(sheet, "Codec").some((r) => !r.disabled)).toBe(true);
+  });
+
+  it.each([
+    ["the app is not pinned", { profile_policy: "inherit" }, false],
+    ["the user is an admin, whom the server exempts", { profile_policy: "force", default_profile_id: "p-720" }, true],
+  ])("leaves the rows live when %s", async (_, over, isAdmin) => {
+    mocked.listApps.mockResolvedValue({ items: [{ ...game, ...over }] } as never);
+    renderAt("/app/game/a1", { isAdmin });
+    await waitFor(() => expect(playButton()).toBeEnabled());
+    const sheet = await openChange();
+    expect(rows(sheet, "Resolution").some((r) => !r.disabled)).toBe(true);
+    expect(sheet.textContent).not.toContain("Fixed by this app");
+  });
+
+  it("sends the pin, not another profile with the same height and rate", async () => {
+    mocked.getProfiles.mockResolvedValue(
+      response(
+        "p-alt",
+        launchProfile("p-alt", [rung("alt", "h264", 1080, 60, 8000)]),
+        launchProfile("p-pin", [rung("pin", "h264", 1080, 60, 8000)]),
+      ) as never,
+    );
+    mocked.listApps.mockResolvedValue({ items: [{ ...game, profile_policy: "force", default_profile_id: "p-pin" }] } as never);
+    await ready();
+    const sheet = await openChange();
+    fireEvent.click(within(sheet).getByRole("radio", { name: /H\.264/ }));
+    fireEvent.click(within(sheet).getByRole("button", { name: "Play now" }));
+    await waitFor(() => expect(mocked.launchSession).toHaveBeenCalled());
+    expect(sent()).toMatchObject({ profile_id: "p-pin", stream: { codec: "h264" } });
+  });
+});
+
+describe("a risky selection says what makes it risky", () => {
+  const why = () => document.querySelector(".lib-why")?.textContent ?? "";
+  const risky = (codec: string, reason: Reason) =>
+    response("p", launchProfile("p", [rung("r", codec, 1080, 60, 8000, 1, "risky", [reason])], "risky", [reason]));
+
+  it("in the user's words, on the page and on the sheet's row", async () => {
+    const message = "bandwidth is below the recommended headroom; quality may be unstable";
+    mocked.getProfiles.mockResolvedValue(risky("h264", { code: "bandwidth_too_low", message }) as never);
+    await ready();
+    expect(why()).toMatch(/room to spare|wobble/i);
+    expect(why()).toMatch(/use Change/);
+    expect(document.body.textContent).not.toContain("recommended headroom");
+    const sheet = await openChange();
+    expect(sheet.querySelector(".qp-tag.risky")?.getAttribute("title")).toMatch(/room to spare|wobble/i);
+    expect(sheet.querySelector(".qr-why")?.textContent).toMatch(/room to spare|wobble/i);
+  });
+
+  it("says a chain missing the host's codec starts a step lower (#870)", async () => {
+    mocked.getProfiles.mockResolvedValue(
+      risky("av1", { code: "host_encoder_not_supported", message: "no host can encode this codec" }) as never,
+    );
+    await ready();
+    expect(why()).toMatch(/starts one step lower/i);
+    expect(why()).not.toMatch(/no host that can encode/i);
+  });
+
+  it("shows the server's message for a code this build does not know", async () => {
+    mocked.getProfiles.mockResolvedValue(
+      risky("h264", { code: "thermal_budget_exceeded", message: "the host GPU is thermally throttled" }) as never,
+    );
+    await ready();
+    expect(why()).toContain("The host GPU is thermally throttled.");
+    expect(document.body.textContent).not.toContain("thermal_budget_exceeded");
+  });
+});
+
+describe("the sheet's focus round trip", () => {
+  it.each(["Cancel", "Close options", "Escape"])("%s hands focus back to Change", async (how) => {
+    await ready();
+    const sheet = await openChange();
+    expect(document.activeElement).toBe(within(sheet).getByRole("button", { name: "Close options" }));
+    expect(document.querySelector(".gp-page")).toHaveAttribute("inert");
+    if (how === "Escape") fireEvent.keyDown(window, { key: "Escape" });
+    else fireEvent.click(within(sheet).getByRole("button", { name: how }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: /Change/ })));
+    expect(document.querySelector(".gp-page")).not.toHaveAttribute("inert");
+  });
+});
+
+describe("a browser without H.264 (#605)", () => {
+  beforeEach(() => {
+    caps.h264 = false;
+  });
+
+  it("refuses Auto on an H.264-first profile, and an explicit AV1 sends av1", async () => {
+    mocked.getProfiles.mockResolvedValue(
+      response("p", launchProfile("p", [rung("h", "h264", 1080, 60, 8000, 1), rung("a", "av1", 1080, 60, 6000, 2)])) as never,
+    );
     renderAt("/app/game/a1");
-    await waitFor(() => expect(screen.getByTestId("home").textContent).toBe('{"openApp":"a1"}'));
+    expect(await screen.findByText(/Without H\.264 this device cannot play any stream/)).toBeTruthy();
+    expect(playButton()).toBeDisabled();
+    const sheet = await openChange();
+    fireEvent.click(within(sheet).getByRole("radio", { name: /^AV1/ }));
+    fireEvent.click(within(sheet).getByRole("button", { name: "Play now" }));
+    await waitFor(() => expect(mocked.launchSession).toHaveBeenCalled());
+    expect(sent()).toMatchObject({ profile_id: "p", stream: { codec: "av1" } });
   });
 });

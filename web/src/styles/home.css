@@ -8,11 +8,9 @@
    ramp and there is no hex.
 
    SCOPE: the hero, the featured rail, the library head, the grid and
-   its tiles, plus the inline detail band inherited from library.css
-   (retired here — Task 12 replaces the band itself). The shared cover
-   primitive (`.cover` / `.cover-img` / `.cv-*` / `.glyph`) lives in
-   primitives.css: the session quick-switch rail and the admin artwork
-   panel render it too.
+   its tiles. The shared cover primitive (`.cover` / `.cover-img` /
+   `.cv-*` / `.glyph`) lives in primitives.css: the session quick-switch
+   rail and the admin artwork panel render it too.
 
    NAMING: `home-`/`lib-` prefixes where the mock's own class would
    collide with something global — the mock's `.rail`, `.hero`,
@@ -464,9 +462,8 @@
 .lib-head {
   display: flex;
   align-items: center;
-  gap: var(--s4);
+  gap: var(--s3);
   margin: var(--s7) 0 var(--s5);
-  flex-wrap: wrap;
 }
 .lib-head h2 {
   font-size: var(--t-h2);
@@ -590,8 +587,7 @@
   color: var(--home-fnm);
   padding: 0 var(--s3);
 }
-/* The mock's `.playov` scrim. `::before`, since `::after` is the open tile's
-   caret. */
+/* The mock's `.playov` scrim. */
 .lib-tile::before {
   content: "";
   position: absolute;
@@ -654,8 +650,7 @@
   transition: opacity 0.18s ease, transform 0.18s ease, background-color 0.15s ease;
 }
 .lib-tile:hover .lib-tile-play,
-.lib-tile:focus-within .lib-tile-play,
-.lib-tile[data-open="true"] .lib-tile-play {
+.lib-tile:focus-within .lib-tile-play {
   opacity: 1;
   pointer-events: auto;
   transform: translate(-50%, -50%) scale(1);
@@ -743,26 +738,6 @@
 .lib-tile .fav-marker svg {
   width: 18px;
   height: 18px;
-}
-
-/* The open tile: violet edge, ring, and the mock's 8px caret notch pointing at
-   the band below it. */
-.lib-tile[data-open="true"] {
-  border-color: var(--accent-soft-2);
-  box-shadow: 0 0 0 1px var(--accent-soft-2), var(--shadow-lg);
-}
-.lib-tile[data-open="true"]:hover {
-  transform: none;
-}
-.lib-tile[data-open="true"]::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  bottom: -2px;
-  z-index: 6;
-  transform: translateX(-50%);
-  border: 8px solid transparent;
-  border-bottom-color: var(--accent);
 }
 
 /* ---- the not-a-library states ------------------------------------------
@@ -952,19 +927,17 @@
 
 
 /* ============================================================
-   DETAIL BAND + LAUNCH OPTIONS (home/DetailBand, home/LaunchOptions)
+   GAME PAGE HERO + LAUNCH OPTIONS (game/GamePage, home/LaunchOptions)
    design_handoff_v3/screens/home.html §B "Detail view" and
    "Launch options", as the browser computes it.
 
-   The card's interior sits on ARTWORK, not on a theme surface, so
+   The hero's interior sits on ARTWORK, not on a theme surface, so
    its ink and its controls are pinned light in both themes and its
    buttons are glass rather than chrome. The scrim colour itself is
-   sampled per band from the art (heroPalette.ts sets --scrim-rgb).
+   sampled per game from the art (heroPalette.ts sets --scrim-rgb).
    ============================================================ */
 
 .detail {
-  /* Rendered as a sibling of the tiles, inside `.lib-grid`. */
-  grid-column: 1 / -1;
   position: relative;
   border-radius: var(--r-xl);
   overflow: hidden;
@@ -986,17 +959,6 @@
   to {
     opacity: 1;
     transform: none;
-  }
-}
-
-/* The band scrolls itself into view with block:nearest, which lines its bottom up with the
-   viewport's: under the fixed phone tab bar (hiding Play) and the glass topbar. */
-.detail {
-  scroll-margin-top: calc(64px + var(--s4));
-}
-@media (max-width: 820px) {
-  .detail {
-    scroll-margin-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + var(--s4));
   }
 }
 
@@ -1040,13 +1002,6 @@
   );
 }
 
-.detail .d-close {
-  position: absolute;
-  top: 16px;
-  right: 16px;
-  z-index: 3;
-}
-
 .detail .d-inner {
   position: relative;
   z-index: 2;
@@ -1063,50 +1018,6 @@
   letter-spacing: -0.02em;
   color: var(--d-ink-strong);
 }
-.detail .d-kind {
-  font-size: var(--t-xs);
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--d-ink-3);
-  font-weight: 700;
-}
-.detail .d-desc {
-  color: var(--d-ink-2);
-  line-height: 1.55;
-  max-width: 440px;
-}
-
-.d-specs {
-  display: inline-flex;
-  align-items: stretch;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-md);
-  background: var(--detail-well);
-  backdrop-filter: blur(10px);
-  overflow: hidden;
-  align-self: flex-start;
-}
-.d-specs .sp {
-  padding: var(--s3) var(--s4);
-  border-right: 1px solid var(--line);
-}
-.d-specs .sp:last-child {
-  border-right: 0;
-}
-.d-specs .sp .l {
-  font-size: 9px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--d-ink-3);
-  font-weight: 700;
-}
-.d-specs .sp .v {
-  font-family: var(--font-mono);
-  font-size: var(--t-base);
-  margin-top: var(--s1);
-  color: var(--d-ink);
-}
-
 .d-rec {
   display: flex;
   align-items: center;
@@ -1146,7 +1057,7 @@
   border-radius: var(--r-md);
 }
 
-/* The band's notes sit on the scrim as well, so they take its ink. */
+/* The hero's notes sit on the scrim as well, so they take its ink. */
 .detail .note {
   color: var(--d-ink-2);
   background: var(--detail-well);
@@ -1179,8 +1090,7 @@
    over a poster reads as a hole in the picture. */
 .detail .d-rec .btn,
 .detail .lib-why .btn,
-.detail .d-actions .icon-btn,
-.detail .d-close {
+.detail .d-actions .icon-btn {
   background: var(--d-glass);
   border: 1px solid var(--d-glass-line);
   color: var(--d-ink-strong);
@@ -1189,13 +1099,12 @@
 }
 .detail .d-rec .btn:hover:not(:disabled),
 .detail .lib-why .btn:hover:not(:disabled),
-.detail .d-actions .icon-btn:hover,
-.detail .d-close:hover {
+.detail .d-actions .icon-btn:hover {
   background: var(--d-glass-hover);
   border-color: var(--d-glass-line-hover);
   color: var(--d-ink-strong);
 }
-/* Play keeps the accent: it is the one action the band exists for. */
+/* Play keeps the accent: it is the one action the hero exists for. */
 .detail .d-actions .btn-primary {
   background: var(--action);
   border-color: var(--detail-primary-border);
@@ -1272,7 +1181,6 @@
   font-size: var(--t-sm);
   margin-top: var(--s1);
 }
-/* The panel's own close sits where the band's does, over the panel. */
 .lo .d-close {
   background: var(--glass-control);
   border: 1px solid var(--glass-border);
@@ -1446,8 +1354,8 @@
   flex: none;
 }
 
-/* ---- detail band: narrow viewports -------------------------------------
-   The three columns cannot hold their rows side by side, and the band's copy
+/* ---- game page hero and options: narrow viewports ----------------------
+   The three columns cannot hold their rows side by side, and the hero's copy
    column stops being a column. Auto height, since nothing is overlaid on
    artwork any more. */
 @media (max-width: 900px) {
@@ -1467,10 +1375,6 @@
       /* design-lint-allow raw-colour-css: rgb is sampled from the artwork at runtime (--scrim-rgb) */
       rgba(var(--scrim-rgb, var(--detail-scrim-rgb-fallback)), 0.999)
     );
-  }
-  .d-specs {
-    align-self: stretch;
-    flex-wrap: wrap;
   }
   .qp-cols {
     grid-template-columns: 1fr;
