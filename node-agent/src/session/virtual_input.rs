@@ -484,7 +484,7 @@ struct HeldInputs {
 
 /// [`HeldInputs`] for one gamepad: its held buttons, and whether any of its
 /// analogs was last emitted nonzero.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HeldPad {
     buttons: std::collections::BTreeSet<u16>,
     /// True when any trigger, stick or d-pad hat was last written nonzero, so
@@ -1152,12 +1152,25 @@ impl VirtualDevices {
     }
 
     /// Release all currently-held keys, mouse buttons, and gamepad buttons/analogs.
-    /// Called on client disconnect (Wolf #302) and before a launcher<->game swap
-    /// so a key held in one app doesn't bleed into the next.
+    /// Called before a launcher<->game swap so a key held in one app doesn't bleed into the
+    /// next.
     ///
     /// Every device is tried: one failed write is logged and the first is returned at the
     /// end, so it cannot leave the other players' pads held.
+    ///
+    /// The same viewer goes on: a button they still hold is not a new press for the app
+    /// swapped in. For a viewer that left, use [`Self::release_viewer`].
     pub fn release_all(&self) -> Result<()> {
+        self.release(false)
+    }
+
+    /// [`Self::release_all`] for a viewer that left (a disconnect, a take-over): each pad also
+    /// forgets its last state, so a button the next viewer already holds is a press.
+    pub fn release_viewer(&self) -> Result<()> {
+        self.release(true)
+    }
+
+    fn release(&self, viewer_left: bool) -> Result<()> {
         let mut result = Ok(());
         let mut failed = |error: anyhow::Error| {
             tracing::warn!(token = "vinput-release-failed", "{error:#}");
@@ -1183,19 +1196,24 @@ impl VirtualDevices {
         for (num, pad) in self.pads.iter().enumerate() {
             // `last` before `held`, as in `gamepad`.
             let mut last = pad.last.lock().unwrap();
-            let mut evs = pad.held.lock().unwrap().drain_releases();
-            if evs.is_empty() {
-                continue;
+            let mut held = pad.held.lock().unwrap();
+            let before = held.clone();
+            let mut evs = held.drain_releases();
+            if !evs.is_empty() {
+                evs.push(syn());
+                if let Err(e) = pad.handle.write(&evs) {
+                    // Still down on the device: both states stay, so the next `gp` or release
+                    // can lift it.
+                    *held = before;
+                    failed(
+                        anyhow::Error::new(e)
+                            .context(format!("release_all: write gamepad {num} releases")),
+                    );
+                    continue;
+                }
             }
-            evs.push(syn());
-            match pad.handle.write(&evs) {
-                // The pad is at rest, so a button the next `gp` has down is a new press.
-                Ok(_) => *last = PadSnapshot::default(),
-                // Still down on the device: `last` stays, so a `gp` without it releases it.
-                Err(e) => failed(
-                    anyhow::Error::new(e)
-                        .context(format!("release_all: write gamepad {num} releases")),
-                ),
+            if viewer_left {
+                *last = PadSnapshot::default();
             }
         }
         // Drop the fractional remainder so it doesn't bias motion in the next
@@ -1653,9 +1671,32 @@ mod tests {
         assert!(devs.gamepad(4, &[1.0], &[]).is_err());
     }
 
-    /// A button held across a take-over is a new press for the next viewer.
+    /// A button down when a viewer leaves is a new press if the next viewer holds it, also
+    /// when an app swap had already brought the pad to rest.
     #[test]
-    fn a_button_still_down_after_a_release_is_pressed_again() {
+    fn a_button_held_across_a_take_over_is_pressed_again() {
+        for swapped_before in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let devs = VirtualDevices::over_files(dir.path(), 2);
+            for num in 0..2 {
+                devs.gamepad(num, &[1.0], &[]).unwrap();
+            }
+            if swapped_before {
+                devs.release_all().unwrap();
+            }
+            devs.release_viewer().unwrap();
+            for (num, pad) in devs.pads.iter().enumerate() {
+                assert!(held_after(&written(&pad.path)).is_empty());
+                devs.gamepad(num, &[1.0], &[]).unwrap();
+                assert_eq!(held_after(&written(&pad.path)).len(), 1, "pad {num}");
+            }
+        }
+    }
+
+    /// The app swapped in does not see a button the player pressed in the previous one,
+    /// until they let go and press it again.
+    #[test]
+    fn a_button_held_across_an_app_swap_is_not_pressed_again() {
         let dir = tempfile::tempdir().unwrap();
         let devs = VirtualDevices::over_files(dir.path(), 2);
         for num in 0..2 {
@@ -1663,9 +1704,29 @@ mod tests {
         }
         devs.release_all().unwrap();
         for (num, pad) in devs.pads.iter().enumerate() {
-            assert!(held_after(&written(&pad.path)).is_empty());
+            devs.gamepad(num, &[1.0], &[]).unwrap();
+            assert!(held_after(&written(&pad.path)).is_empty(), "pad {num}");
+            devs.gamepad(num, &[0.0], &[]).unwrap();
             devs.gamepad(num, &[1.0], &[]).unwrap();
             assert_eq!(held_after(&written(&pad.path)).len(), 1, "pad {num}");
+        }
+    }
+
+    /// A button whose release could not be written is still down on the device, whoever asked:
+    /// the next state without it lifts it.
+    #[test]
+    fn a_failed_release_leaves_the_button_for_the_next_state_to_lift() {
+        for release in [VirtualDevices::release_all, VirtualDevices::release_viewer] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut devs = VirtualDevices::over_files(dir.path(), 1);
+            devs.gamepad(0, &[1.0], &[]).unwrap();
+            let read_only = File::open(&devs.pads[0].path).unwrap();
+            let working = std::mem::replace(&mut devs.pads[0].handle, UInputHandle::new(read_only));
+            release(&devs).unwrap_err();
+            devs.pads[0].handle = working;
+            assert_eq!(held_after(&written(&devs.pads[0].path)).len(), 1);
+            devs.gamepad(0, &[0.0], &[]).unwrap();
+            assert!(held_after(&written(&devs.pads[0].path)).is_empty());
         }
     }
 

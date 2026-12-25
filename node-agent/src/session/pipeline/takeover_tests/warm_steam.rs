@@ -313,14 +313,15 @@ fn an_adopted_runtime_keeps_its_pads_and_a_fresh_one_has_the_hosts() {
     }
     assert!(session.pump(&mut c, Duration::from_secs(20), |_, p| streaming(p)));
     assert!(pad(1).is_empty(), "the previous viewer's press stayed held");
-    // The channel is ordered: the pong says the drop is behind us.
+    // The button the previous viewer held. The channel is ordered: the pong says the drop is
+    // behind us.
     c.video.input(&press(2, "[0,1]"));
-    c.video.input(&press(1, "[0,1]"));
+    c.video.input(&press(1, "[1]"));
     c.video.ping();
     assert!(session.pump(&mut c, Duration::from_secs(5), |_, p| {
         p.video.pongs.load(Ordering::Relaxed) > 0
     }));
-    assert_eq!(pad(1).len(), 1, "the take-over lost the second pad");
+    assert_eq!(pad(1).len(), 1, "the take-over lost the second pad or the new viewer's press");
     assert!(pad(0).is_empty(), "a dropped number reached pad 0");
     assert!(!runtime.path().join("pad2").exists());
     assert!(

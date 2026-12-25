@@ -90,8 +90,8 @@ below measures 2 and 4. Raising the default is the owner's call on that evidence
    `n = 2`; a `gp` for 1 reaches pad 1's sink.
 3. `session/host.rs`, `session/source.rs`: one accessor for the device node list in place of the
    two copies, with every pad in it. Test: the container arguments carry `n + 2` `--device`.
-4. `docs/configuration.md` (the knob, applies to the next session) and `CHANGELOG.md`. No web
-   change.
+4. `docs/configuration.md` (the knob: read from the agent's environment, so a change recreates the
+   agent and applies to runtimes created after that) and `CHANGELOG.md`. No web change.
 5. Contract: the reworded amendment 80 bullet lands in `quasar-protocol` with sign-off before
    step 1 merges.
 6. Lab row, on the AMD lab host (no GPU dependence), `n` 1, 2 and 4, two real controllers on one

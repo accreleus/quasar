@@ -921,7 +921,7 @@ fn record_media_evidence(
 /// #302). The `Connected`/`Completed` line is the transport-established acceptance signal.
 ///
 /// `devices` is `None` on the test-src pipeline and the answerer. When present,
-/// `Failed`/`Closed`/`Disconnected` triggers `release_all()` so a key held at disconnect
+/// `Failed`/`Closed`/`Disconnected` triggers `release_viewer()` so a key held at disconnect
 /// does not stay stuck in the compositor and game; releasing on a transient `Disconnected`
 /// is intentional, since a stuck key is worse than a dropped hold. With `webtransport` the
 /// release goes through the session's media client: it lifts nothing unless this transport's
@@ -1000,7 +1000,7 @@ pub(super) fn connect_state_logging(
                 .as_ref()
                 .is_some_and(|side| side.disconnected(gone));
             if let Some(d) = devices.as_ref().filter(|_| !gated) {
-                if let Err(e) = d.release_all() {
+                if let Err(e) = d.release_viewer() {
                     tracing::warn!(
                         token = "disconnect-release-all-failed",
                         "release_all on disconnect failed: {e:#}"

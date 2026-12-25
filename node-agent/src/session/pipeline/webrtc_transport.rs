@@ -843,7 +843,7 @@ impl WebRtcSlot {
             .as_ref()
             .filter(|_| self.webtransport.lock().unwrap().is_none())
         {
-            match devices.release_all() {
+            match devices.release_viewer() {
                 Ok(()) => tracing::info!(
                     token = "transport-replaced-input-released",
                     "video PC: the previous transport is down; keys and buttons its peer \
