@@ -25,6 +25,12 @@ var (
 const liveHolder = `t.steam_name IS NOT NULL AND s.compat_tool_names @> ARRAY[t.steam_name]
 	AND s.state NOT IN ('stopped','failed')`
 
+// mayHold is liveHolder or a live session that mounts the tool only if its agent declined the
+// adoption and built it fresh, which no report says until the adopted runtime's cleanup proof
+// (#1911). Such a session is waited on, never stopped: if it did adopt, it does not mount the tool.
+const mayHold = `(` + liveHolder + ` OR (t.steam_name IS NOT NULL AND s.adopt_session_id IS NOT NULL
+	AND s.compat_tool_names_sent @> ARRAY[t.steam_name] AND s.state NOT IN ('stopped','failed')))`
+
 // Delete is DELETE /v1/admin/compat-tools/{id}: a never-enabled GE row, or a stuck pin_conflict
 // nothing uses, removed by one conditional statement after the row lock (control-api.md
 // §Compatibility tools). A removed pin_conflict row is replaced by the shipped entry in the same
@@ -50,7 +56,7 @@ func (s *Store) Delete(ctx context.Context, actorID, id string) error {
 		     AND NOT EXISTS (SELECT 1 FROM compat_tool_mappings m WHERE m.tool_id = t.id)
 		     AND NOT EXISTS (SELECT 1 FROM instance_settings i WHERE i.compat_tool_default_id = t.id)
 		     AND NOT EXISTS (SELECT 1 FROM host_compat_tools h WHERE h.sha512 = t.asset_sha512)
-		     AND NOT EXISTS (SELECT 1 FROM sessions s WHERE `+liveHolder+`)))
+		     AND NOT EXISTS (SELECT 1 FROM sessions s WHERE `+mayHold+`)))
 		RETURNING t.tag, t.asset_sha512, t.pin_conflict`, id).Scan(&tag, &sha, &wasPin)
 	var pgErr *pgconn.PgError
 	switch {
@@ -172,7 +178,8 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 }
 
 // stopTool ends the live sessions that mounted the tool before its mark, then clears the mark once
-// none remain. A session already stopping is waited on, not stopped again. It returns the ids it stopped.
+// none remain that hold it or may (mayHold). A session already stopping is waited on, not stopped
+// again. It returns the ids it stopped.
 func (s *Store) stopTool(ctx context.Context, id string) ([]string, error) {
 	if s.Stopper == nil {
 		return nil, errors.New("no session stopper wired")
@@ -205,7 +212,7 @@ func (s *Store) stopTool(ctx context.Context, id string) ([]string, error) {
 	}
 	_, err = s.pool.Exec(ctx, `UPDATE compat_tools t SET force_remove_pending_at = NULL
 		WHERE t.id = $1::uuid AND t.force_remove_pending_at IS NOT NULL
-		  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE `+liveHolder+` AND s.created_at <= t.force_remove_pending_at)`, id)
+		  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE `+mayHold+` AND s.created_at <= t.force_remove_pending_at)`, id)
 	return stopped, err
 }
 
@@ -246,7 +253,7 @@ func (s *Store) warnStuck(ctx context.Context, id string) {
 	var oldest *string
 	if err := s.pool.QueryRow(ctx, `SELECT count(*), (array_agg(s.id::text ORDER BY s.created_at))[1]
 		FROM sessions s JOIN compat_tools t ON t.id = $1::uuid
-		WHERE `+liveHolder+` AND s.created_at <= t.force_remove_pending_at`, id).Scan(&n, &oldest); err != nil || n == 0 {
+		WHERE `+mayHold+` AND s.created_at <= t.force_remove_pending_at`, id).Scan(&n, &oldest); err != nil || n == 0 {
 		return
 	}
 	slog.Warn("compat tools: a force-remove has waited over "+stuckAfter.String()+" for sessions to end",

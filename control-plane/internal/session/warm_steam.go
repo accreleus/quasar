@@ -680,19 +680,24 @@ func (s *Store) parkKeepsDrives(ctx context.Context, tx pgx.Tx, sessionID, userI
 // known to lack anything, so check 6 passes and the warming rule leaves it to finish; a running
 // park with NULL names mounts nothing.
 // Check 6 runs before check 5 (the placement), so a launch failing both logs compat_tool.
-// The parked names are read unlocked: a running session's never change.
+// A park that still adopts may have been built fresh, so the mapped tool must also be in what its
+// assign carried (#1911).
+// The parked names are read unlocked: only clearQualifiedHomeHolds changes a running session's, and
+// it takes the user lock this transaction holds.
 // semantics: control-api.md §Compatibility tools, "Hot Loading"; lock order §Usable.
 func claimToolMissing(ctx context.Context, tx pgx.Tx, p CreateParams) (bool, error) {
 	var names []string
 	var mappedID *string
-	var unrecorded bool
+	var unrecorded, mappedSent bool
 	err := tx.QueryRow(ctx, `
 		SELECT COALESCE(k.compat_tool_names, '{}'), m.tool_id::text,
-		       k.compat_tool_names IS NULL AND k.state IN ('pending','assigned','starting') AND k.parked_until > now()
+		       k.compat_tool_names IS NULL AND k.state IN ('pending','assigned','starting') AND k.parked_until > now(),
+		       k.adopt_session_id IS NULL OR COALESCE(mt.steam_name = ANY(k.compat_tool_names_sent), false)
 		FROM sessions k
 		LEFT JOIN apps a ON a.id = $2::uuid AND a.parent_app_id IS NOT NULL AND a.external_source = 'steam'
 		LEFT JOIN compat_tool_mappings m ON m.provider = 'steam' AND m.external_id = a.external_id
-		WHERE k.id = $1::uuid`, p.claim.id, p.AppID).Scan(&names, &mappedID, &unrecorded)
+		LEFT JOIN compat_tools mt ON mt.id = m.tool_id
+		WHERE k.id = $1::uuid`, p.claim.id, p.AppID).Scan(&names, &mappedID, &unrecorded, &mappedSent)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil // claimParked's locked read answers a missing row
 	}
@@ -703,7 +708,7 @@ func claimToolMissing(ctx context.Context, tx pgx.Tx, p CreateParams) (bool, err
 		return false, nil
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT steam_name, family, enabled AND NOT name_conflict AND NOT pin_conflict
+		SELECT steam_name, family, enabled AND NOT name_conflict AND NOT pin_conflict, COALESCE(id = $1::uuid, false)
 		FROM compat_tools WHERE id = $1::uuid OR steam_name = ANY($2::text[]) ORDER BY id FOR SHARE`, mappedID, names)
 	if err != nil {
 		return false, fmt.Errorf("lock compat tools: %w", err)
@@ -717,14 +722,14 @@ func claimToolMissing(ctx context.Context, tx pgx.Tx, p CreateParams) (bool, err
 	for rows.Next() {
 		var name *string
 		var family string
-		var usable bool
-		if err := rows.Scan(&name, &family, &usable); err != nil {
+		var usable, mapped bool
+		if err := rows.Scan(&name, &family, &usable, &mapped); err != nil {
 			return false, fmt.Errorf("read compat tool: %w", err)
 		}
 		switch {
 		case name != nil && mounted[*name]:
 			found++
-			missing = missing || !usable
+			missing = missing || !usable || (mapped && !mappedSent)
 		case usable && family == "ge": // the mapped GE tool, not mounted (or never installed)
 			missing = true
 		}
@@ -1170,8 +1175,12 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		    state_detail = COALESCE($2, state_detail), launch_progress = NULL,
 		    ended_at = COALESCE(ended_at, now()),
 		    end_reason = COALESCE(end_reason, $3, $4),
-		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
-		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail, endReason, EndReasonOther))
+		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`),
+		    compat_tool_names = CASE WHEN adopt_session_id::text = ANY($5::text[])
+		                             THEN compat_tool_names_sent ELSE compat_tool_names END,
+		    compat_mapping_revision = CASE WHEN adopt_session_id::text = ANY($5::text[])
+		                                   THEN compat_mapping_revision_sent ELSE compat_mapping_revision END
+		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail, endReason, EndReasonOther, unappliedProofs))
 	if err != nil {
 		return nil, nil, fmt.Errorf("stop held session: %w", err)
 	}
@@ -1215,7 +1224,8 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// set) so a declined adoption whose proof failed to apply cannot repark a
 	// smaller fresh build at the old runtime's size.
 	//
-	// Residual, wrong park size only (#1804): a proof of k this process never applied and no
+	// Residual, wrong park size (#1804; the park's compat tools are wrong too, until
+	// clearQualifiedHomeHolds applies the proof): a proof of k this process never applied and no
 	// longer remembers (a failed apply and then a restart, or a proof the agent wrote to a
 	// connection that was already gone) is asked for again with one session_stop{k}, at the
 	// adopter's first report (#1794) or by the register scan. A held stop that gets here before

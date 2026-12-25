@@ -245,6 +245,12 @@ func TestDeleteOfAStuckPinConflictInsertsTheShippedEntry(t *testing.T) {
 	if code := del(); code != http.StatusConflict {
 		t.Errorf("a tool a live session mounts: %d, want 409", code)
 	}
+	// A take-over whose agent may have built it fresh with the tool (#1911).
+	h.exec(`UPDATE sessions SET compat_tool_names = '{}', compat_tool_names_sent = ARRAY[$2]::text[],
+		adopt_session_id = gen_random_uuid() WHERE id = $1::uuid`, live, name)
+	if code := del(); code != http.StatusConflict {
+		t.Errorf("a tool a live session may mount: %d, want 409", code)
+	}
 	h.exec(`UPDATE sessions SET state = 'stopped' WHERE id = $1::uuid`, live)
 	if code := del(); code != http.StatusNoContent {
 		t.Fatalf("a stuck pin conflict nothing uses: %d, want 204", code)
