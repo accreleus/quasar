@@ -429,9 +429,8 @@ func TestBaselineChangedRejectionKeepsANewerIngestedBaseline(t *testing.T) {
 	}
 }
 
-// A host delete takes the host row, then cascades to its group rows. The reconnect invalidation
-// took group rows first and the host row second (the obligation insert's FK check), which closed
-// that into a deadlock (40P01, #1835). Host row first: it waits on the delete holding nothing.
+// Lock order against a host delete (host row, then the cascade to group rows): the invalidation
+// takes the host row first, so it waits on the delete holding nothing.
 func TestReconnectInvalidationWaitsOnAHostDelete(t *testing.T) {
 	pool := testPool(t)
 	store := NewStore(pool)
@@ -445,7 +444,8 @@ func TestReconnectInvalidationWaitsOnAHostDelete(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 
-	// crud's deleteHost, its two statements on the host in its order.
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
 	del, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -531,8 +531,7 @@ func (s *Store) InvalidateNextSessionEvidenceOnReconnect(ctx context.Context, ho
 		return err
 	}
 	defer tx.Rollback(ctx)
-	// Host row first, as everywhere in this package: group rows first deadlocks (40P01) with a
-	// host delete's cascade (#1835). A deleted host matches nothing below.
+	// Host row first: group rows first deadlocks (40P01) with a host delete's cascade.
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id=$1::uuid FOR NO KEY UPDATE`, hostID); err != nil {
 		return err
 	}

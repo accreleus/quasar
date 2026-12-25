@@ -60,9 +60,8 @@ func TestCapacityCompatToolsReplacesTheHostsSet(t *testing.T) {
 	}
 }
 
-// A host delete takes the host row, then cascades to its tool rows. A replace that took the tool
-// rows first and the host row second closed that into a deadlock (40P01, #1835). Host row first:
-// the replace waits on the delete holding nothing, then skips the host that is gone.
+// Lock order against a host delete (host row, then the cascade to tool rows): the replace takes
+// the host row first, so it waits on the delete holding nothing and skips the host once it is gone.
 func TestCompatToolsReplaceWaitsOnAHostDelete(t *testing.T) {
 	pool := testPool(t)
 	s := storeWithMintedTokens(pool, nil)
@@ -76,7 +75,8 @@ func TestCompatToolsReplaceWaitsOnAHostDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// crud's deleteHost, its two statements on the host in its order.
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
 	del, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
