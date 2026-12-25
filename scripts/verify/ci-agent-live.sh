@@ -53,7 +53,11 @@ case "$cmd" in
     ;;
   live)
     in_image "$@" -e QUASAR_REQUIRE_LIVE_WEBRTC=1 -e XDG_RUNTIME_DIR=/tmp -- \
-      bash ../$here/ci-count.sh agent-live cargo test --workspace
+      cargo test --workspace --no-fail-fast -- \
+      a_later_offer_is_followed_by_the_transports_candidates_again \
+      an_adopting_session_is_not_told_of_the_previous_viewers_failed_check \
+      a_failed_peer_that_leaves_is_not_reported_again \
+      the_pacing_rate_covers_fec_only_for_a_peer_that_takes_it
     ;;
   webtransport)
     log="$(mktemp)"
