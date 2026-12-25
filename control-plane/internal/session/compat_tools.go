@@ -20,8 +20,8 @@ var (
 )
 
 // compatToolsFor is the session_assign.compat_tools of a Steam-family session, nil for any other
-// app. Fail-open: a failed read sends nothing and the session gets Steam's own default. A launch whose
-// game maps to a GE tool therefore never comes here, except as an adoption.
+// app. Fail-open: a failed read sends nothing and the session gets Steam's own default. A launch
+// placed for a game mapped to a GE tool therefore never comes here, except as an adoption.
 // semantics: control-api.md §Compatibility tools, "What the session receives".
 func (c *Coordinator) compatToolsFor(appID, hostID string) *agentws.CompatToolsSpec {
 	if c.store == nil || c.store.pool == nil {
