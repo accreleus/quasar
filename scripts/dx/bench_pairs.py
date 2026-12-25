@@ -17,19 +17,33 @@ printed, naming both runs and the fact:
               (what the lab kits post); else no
   clear       tag `clear` (absent = unset): how the impairment was cleared
 
+A pair's runs may also differ in tag `metrics_manifest` (absent = older than
+any). The metrics whose measurement changed between those two versions are
+listed in docs/session-trace/metric-changes.json; a regression in one of them
+means nothing. When every regression in the check is such a metric, the rc 3
+becomes 6; when some other metric regressed too, the 3 stands and each is
+printed as a NOTE.
+
+The server judges one run per side, so every verdict is printed as n=1.
+
 Exit: the qbench rc when it is not 0 or 3; else 6 when a pair is unlike, 1 when
 the JSON is not the shape a 0 or 3 always has (a non-empty `compare.scenarios`,
-each with `base_run` and `head_run` objects carrying an `id` and `tags`), so a
+each with `base_run` and `head_run` objects carrying an `id` and `tags`, and a
+`deltas` list), so a
 renamed field is never read as "no pairs" or "nothing set"; else the qbench rc.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 
 EXIT_UNLIKE = 6
 NOT_A_FALLBACK = {"", "no", "none", "false", "0"}
+CHANGES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "..", "..", "docs", "session-trace", "metric-changes.json")
 
 
 class Drift(Exception):
@@ -75,6 +89,36 @@ def unlike(compare: dict) -> list[str]:
     return out
 
 
+def version(v: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", v))  # "" sorts before every version
+
+
+def remeasured(compare: dict) -> tuple[list[str], bool]:
+    """Lines naming regressed metrics the two runs measured differently, and
+    whether any regression is left that the two runs measured the same way."""
+    with open(CHANGES, encoding="utf-8") as f:
+        changes = json.load(f)["versions"]
+    out, real = [], False
+    for s in compare["scenarios"]:
+        base, head, deltas = s["base_run"], s["head_run"], s.get("deltas")
+        if not isinstance(deltas, list) or not all(isinstance(d, dict) for d in deltas):
+            raise Drift(f"{where(s)}: deltas is not a list of objects")
+        vb, vh = [(r["tags"] or {}).get("metrics_manifest") or "" for r in (base, head)]
+        lo, hi = sorted((version(vb), version(vh)))
+        changed = {m for v, keys in changes.items() if lo < version(v) <= hi for m in keys}
+        regressed = [d.get("metric") for d in deltas if d.get("regressed")]
+        for m in regressed:
+            if m in changed:
+                out.append(f"{where(s)}: base run {base['id']} vs head run {head['id']}: {m} is measured "
+                           f"differently, metrics_manifest {vb or 'unset'} (base) vs {vh or 'unset'} (head)")
+            else:
+                real = True
+        # A regressed verdict no delta accounts for is not ours to explain away.
+        if not regressed and s.get("verdict") in ("regressed", "mixed"):
+            real = True
+    return out, real
+
+
 def human(d: dict) -> None:
     """qbench's own human view of a check (vendor/qbench cmd_check / print_commit_compare)."""
     if isinstance(d.get("error"), dict):
@@ -118,13 +162,20 @@ def main() -> int:
         if not isinstance(data.get("compare"), dict):
             raise Drift("compare is missing")
         lines = unlike(data["compare"])
+        other, real = remeasured(data["compare"])
     except Drift as e:
         print(f"bench_pairs: the check's JSON is not the shape a verdict has ({e}); qbench and "
               "this reader disagree, so no pair can be vouched for", file=sys.stderr)
         return 1
+    refused = bool(other) and not real
+    for line in other:
+        print(("UNLIKE " if refused else "NOTE not comparable, ignore this one: ") + line)
     for line in lines:
         print(line)
-    return EXIT_UNLIKE if lines else rc
+    # shortcut: the server compares only the newest valid run per side, so this is
+    # always one; count them here if /v1/commits/compare ever pools runs.
+    print("n=1: each pair is one run at base against one at head; quote the verdict as n=1")
+    return EXIT_UNLIKE if lines or refused else rc
 
 
 if __name__ == "__main__":

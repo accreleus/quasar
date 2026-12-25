@@ -2818,7 +2818,7 @@ case "$1 $2" in
   "report url") printf 'http://127.0.0.1:1/reports/stub\n' ;;
   "report put") printf 'http://127.0.0.1:1/reports/stub\n' ;;
   check*) if [ -n "${QB_STUB_JSON:-}" ]; then cat "$QB_STUB_JSON"
-          else printf '%s\n' '{"compare":{"verdict":{"text":"stub verdict text"},"scenarios":[{"suite":"s","scenario":"x","host":"h","base_run":{"id":"b1","tags":{}},"head_run":{"id":"h1","tags":{}},"verdict":"unchanged"}]}}'
+          else printf '%s\n' '{"compare":{"verdict":{"text":"stub verdict text"},"scenarios":[{"suite":"s","scenario":"x","host":"h","base_run":{"id":"b1","tags":{}},"head_run":{"id":"h1","tags":{}},"deltas":[],"verdict":"unchanged"}]}}'
           fi
           exit "${QB_STUB_RC:-0}" ;;
   *) printf 'stub %s\n' "$*" ;;
@@ -2891,8 +2891,8 @@ fi
 # Like for like (#1446): the server pairs by suite/scenario/host only, so a pair whose
 # two runs were made differently must refuse the verdict (rc 6), naming both runs.
 bc_pair() {  # <file> <base tags json> <base summary json> <head tags json> <head summary json>
-  printf '{"compare":{"verdict":{"text":"stub verdict text"},"scenarios":[{"suite":"lab-reorder","scenario":"wt-reord5","host":"lab-amd","base_run":{"id":"run-base-1","tags":%s,"summary":%s},"head_run":{"id":"run-head-2","tags":%s,"summary":%s},"verdict":"regressed"}]}}\n' \
-    "$2" "$3" "$4" "$5" > "$1"
+  printf '{"compare":{"verdict":{"text":"stub verdict text"},"scenarios":[{"suite":"lab-reorder","scenario":"wt-reord5","host":"lab-amd","base_run":{"id":"run-base-1","tags":%s,"summary":%s},"head_run":{"id":"run-head-2","tags":%s,"summary":%s},"deltas":%s,"verdict":"regressed"}]}}\n' \
+    "$2" "$3" "$4" "$5" "${6:-[]}" > "$1"
 }
 WT='{"transport":"webtransport"}'
 bc_pair "$WORK/bc-fallback.json" "$WT" '{"fb_at_s":null}' "$WT" '{"fb_at_s":6.9}'
@@ -2924,6 +2924,33 @@ for case_ in like:3 like:0 fbnone:3; do
     fail "benchcheck:$name-pair-keeps-rc-$want_rc" "rc=$bc_rc $(printf '%s' "$bc_out" | tail -n 3 | tr '\n' ' ')"
   fi
 done
+# Manifest versions (#1813): a regression in a metric the two manifests measure
+# differently is no verdict; any other regression still is one.
+BC_NEW='{"metrics_manifest":"2026-12-14.1"}'
+BC_SD='{"metric":"browser.present_interval_sd_ms","regressed":true}'
+BC_FPS='{"metric":"browser.fps","regressed":true}'
+bc_pair "$WORK/bc-mf.json" '{}' '{}' "$BC_NEW" '{}' "[$BC_SD]"
+bc_pair "$WORK/bc-mfboth.json" '{}' '{}' "$BC_NEW" '{}' "[$BC_SD,$BC_FPS]"
+bc_pair "$WORK/bc-mfother.json" '{}' '{}' "$BC_NEW" '{}' "[$BC_FPS]"
+bc_pair "$WORK/bc-mfsame.json" "$BC_NEW" '{}' "$BC_NEW" '{}' "[$BC_SD]"
+for case_ in "mf:6:UNLIKE " "mfboth:3:NOTE not comparable" "mfother:3:" "mfsame:3:"; do
+  IFS=: read -r name want_rc want_line <<< "$case_"
+  bc_rc=0
+  bc_out="$(env QBENCH="$QB_STUB" QB_STUB_RC=3 QB_STUB_JSON="$WORK/bc-$name.json" bash "$DX/bench_check.sh" check 2>&1)" || bc_rc=$?
+  bc_named="$(printf '%s' "$bc_out" | grep -F 'browser.present_interval_sd_ms is measured differently, metrics_manifest unset (base) vs 2026-12-14.1 (head)' || true)"
+  if [ "$bc_rc" = "$want_rc" ] && printf '%s' "$bc_out" | grep -q '^n=1: ' \
+     && { if [ -n "$want_line" ]; then case "$bc_named" in "$want_line"*) true ;; *) false ;; esac; else [ -z "$bc_named" ]; fi; }; then
+    pass "benchcheck:manifest-$name" "rc $want_rc, labelled n=1"
+  else
+    fail "benchcheck:manifest-$name" "rc=$bc_rc $(printf '%s' "$bc_out" | tail -n 4 | tr '\n' ' ')"
+  fi
+done
+if python3 -c 'import json,sys; a,b=(json.load(open(sys.argv[1]+"/docs/session-trace/"+f)) for f in ("metrics.json","metric-changes.json")); sys.exit(a["version"] not in b["versions"])' "$DX/../.."; then
+  pass "benchcheck:manifest-version-listed" "metric-changes.json has an entry for the current metrics.json version"
+else
+  fail "benchcheck:manifest-version-listed" "metrics.json was bumped: add its changed metrics (or []) to docs/session-trace/metric-changes.json"
+fi
+
 # Shape drift: a renamed field must not read as "no pairs" or "nothing set" (a silent clean).
 printf '%s\n' '{"compare":{"scenarios":[{"suite":"s","scenario":"x","base":{"id":"b","tags":{"clear":"safe-hold"}},"head":{"id":"h","tags":{}}}]}}' > "$WORK/bc-drift-runs.json"
 printf '%s\n' '{"compare":{"scenarios":[{"suite":"s","scenario":"x","base_run":{"id":"b","labels":{"clear":"safe-hold"}},"head_run":{"id":"h","labels":{}}}]}}' > "$WORK/bc-drift-tags.json"

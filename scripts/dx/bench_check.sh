@@ -26,7 +26,11 @@
 #      they asked for, in whether they fell back part-way (tag `fallback`, or
 #      summary `fb_at_s`), or in clear method (tag `clear`) refuses the verdict.
 #      Each such pair is printed with both run ids and the differing fact. Re-run
-#      the unlike side, or pass BASE=<sha> for a base made the same way
+#      the unlike side, or pass BASE=<sha> for a base made the same way.
+#      Also 6, instead of 3, when every regressed metric is one the two runs'
+#      metrics_manifest versions measure differently
+#      (docs/session-trace/metric-changes.json); pass BASE=<sha> for a base
+#      benched on the head's manifest version
 #   1  any other error (the message names the HTTP status and the server's reason),
 #      python3 missing, or JSON that is not the shape a verdict has
 #
@@ -90,7 +94,7 @@ case "$VERB" in
     rm -f "$out"
     printf '\n'
     case "$rc" in
-      0) dx_pass bench-check "clean — quote the verdict text above in the landing summary, with its scope (which scenarios ran at both commits)"
+      0) dx_pass bench-check "clean — quote the verdict text above in the landing summary, with its scope (which scenarios ran at both commits) and n=1"
          result=clean ;;
       3) dx_fail bench-check "REGRESSED — do not land this streaming-path change until each regressed metric is explained (harness mismatch, noise with evidence) or fixed; the quasar-bench-regressions skill walks it"
          result=regressed ;;
@@ -102,7 +106,7 @@ case "$VERB" in
            "WARN bench-check — \"qbench check: nothing comparable\" rather than implying it passed." \
            "WARN bench-check — ======================================================================" >&2
          result=nothing_comparable ;;
-      6) dx_fail bench-check "NOT LIKE FOR LIKE — the UNLIKE pairs above compared runs made differently, so their verdicts mean nothing (qbench's own result, rc $qrc, still stands for the other pairs); re-run the unlike side the same way, or pass BASE=<sha>"
+      6) dx_fail bench-check "NOT LIKE FOR LIKE — the UNLIKE pairs above compared runs made or measured differently, so those verdicts mean nothing (qbench's own result, rc $qrc, still stands for the other pairs); re-run the unlike side the same way, or pass BASE=<sha> (for a manifest difference, a base benched on the head's version)"
          result=unlike ;;
       5) dx_fail bench-check "the bench key is missing or rejected — run \`qbench doctor\`; on a rejected key, ask the operator for one (never retry blindly)"
          result=key ;;
