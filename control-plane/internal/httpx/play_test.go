@@ -20,6 +20,8 @@ const (
 	playDoc = "<!doctype html><title>play</title>"
 )
 
+func testConnectSrc(*http.Request) string { return "'self' wss://doc.example" }
+
 func buildPlayRoot(t *testing.T) string {
 	t.Helper()
 	root := buildWebRoot(t)
@@ -45,7 +47,7 @@ func served(root string, play bool, path string, headers ...string) *httptest.Re
 		req.Header.Set(headers[i], headers[i+1])
 	}
 	rr := httptest.NewRecorder()
-	httpx.SecurityHeaders(httpx.SPAHandler(root, play)).ServeHTTP(rr, req)
+	httpx.SecurityHeaders(httpx.SPAHandler(root, play, testConnectSrc)).ServeHTTP(rr, req)
 	return rr
 }
 
@@ -170,7 +172,7 @@ func TestSlowLargeAssetDownloadCompletes(t *testing.T) {
 		if !withPlay {
 			must(t, os.Remove(filepath.Join(root, "play.html")))
 		}
-		h := httpx.RequestLog(httpx.Compress(httpx.SecurityHeaders(httpx.SPAHandler(root, true))), discardLog(), httpx.AccessLogAll, nil)
+		h := httpx.RequestLog(httpx.Compress(httpx.SecurityHeaders(httpx.SPAHandler(root, true, testConnectSrc))), discardLog(), httpx.AccessLogAll, nil)
 		srv := httptest.NewUnstartedServer(h)
 		srv.Config.WriteTimeout = 200 * time.Millisecond
 		// HTTP/2 is what the TLS listener speaks, with a per-stream deadline.

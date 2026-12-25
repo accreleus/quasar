@@ -81,8 +81,17 @@ curl --fail --cacert "$QUASAR_TLS_DIR/fullchain.pem" "https://$QUASAR_PUBLIC_HOS
 Confirm `Strict-Transport-Security`, `Content-Security-Policy`, and `X-Frame-Options` headers, then
 launch a session from the HTTPS origin and confirm its signaling URL upgrades over WSS.
 
-The Content-Security-Policy's `connect-src` allows `'self'`, `ws:`, `wss:` and `https:`. A
-WebTransport session connects to the agent's own `https:` origin (its listener, or the host's public
-URL), which can change after the page loads, and signaling can use the proxy's public origin rather
-than the page's. A reverse proxy that sets its own CSP must allow the same, or WebTransport sessions
-fail to connect (#1147).
+The Content-Security-Policy's `connect-src` on a page lists `'self'`, the origin this client
+signals on (the page's own, or `PUBLIC_BASE_URL` / `X-Forwarded-Host` behind a proxy) and each
+host's WebTransport origin: its public URL when set, else its first reported address and port
+(#1149). There is no knob. What follows from that:
+
+- **The list is made when the page loads.** After you add a host or change a public URL, reload the
+  page. Until then a WebTransport session on that host falls back to WebRTC.
+- **Anyone who can load the sign-in page can read those origins**, LAN addresses included. Set a
+  host's public URL to show its name instead of its address.
+- **Use a plain or punycode (`xn--`) name in a public URL.** CSP cannot express an underscore, a
+  non-ASCII name or an IPv6 address. The first two are left out, so those sessions use WebRTC; for
+  an IPv6 address the policy allows any host on that one port, so prefer a name.
+- **Do not replace the policy at the proxy.** A second `Content-Security-Policy` header can only
+  narrow this one, and a fixed copy goes stale when the fleet changes.

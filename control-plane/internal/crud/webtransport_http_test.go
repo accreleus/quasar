@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
 func doBody(t *testing.T, method, url, bearer, body string) (*http.Response, []byte) {
@@ -167,4 +170,42 @@ func TestHostWebTransportWebRTCOnlyReadsAsNotReported(t *testing.T) {
 	if m["reported"] != nil || m["reason"] != "not_reported" {
 		t.Errorf("webrtc-only: %v", m)
 	}
+}
+
+// What the page's CSP lists: every host's endpoint, following a public URL set or a host
+// added since (#1149).
+func TestFleetWebTransportURLs(t *testing.T) {
+	pool := testDB(t)
+	srv, adminTok, _, _ := overrideServer(t, pool)
+	ctx := context.Background()
+	add := func(name, status, addr string) (id string) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO hosts (node_name, status, capacity_detection, transports, wt_port, wt_addresses, wt_certificates)
+			VALUES ($1, $2, 'ok', '["webrtc","webtransport"]', 4433, jsonb_build_array($3::text), '[]')
+			RETURNING id::text`, name, status, addr).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	want := func(step string, want ...string) {
+		t.Helper()
+		got, err := wtendpoint.URLs(ctx, pool)
+		slices.Sort(got)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: %v (%v), want %v", step, got, err, want)
+		}
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO hosts (node_name, status, capacity_detection) VALUES ('wt-none','online','ok')`); err != nil {
+		t.Fatal(err)
+	}
+	want("no WebTransport host")
+	a := add("wt-a", "online", "192.0.2.10")
+	add("wt-b", "offline", "192.0.2.11")
+	want("two hosts, one offline", "https://192.0.2.10:4433/wt", "https://192.0.2.11:4433/wt")
+	resp, body := doBody(t, http.MethodPatch, srv.URL+"/v1/admin/hosts/"+a+"/webtransport", adminTok, `{"public_url":"https://play.example.com/wt/a"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH: %d %s", resp.StatusCode, body)
+	}
+	want("public URL set", "https://192.0.2.11:4433/wt", "https://play.example.com/wt/a")
 }

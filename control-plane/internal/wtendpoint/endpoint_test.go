@@ -129,3 +129,25 @@ func TestValidatePublicURLMessagesAreForAdmins(t *testing.T) {
 		}
 	}
 }
+
+// The page's CSP is built from Host.url, so it must name whatever Resolve hands out, and
+// keep naming it while the host is offline or its certificates have lapsed.
+func TestURLIgnoresPassingState(t *testing.T) {
+	dead := cert("CCCC", now.Add(-time.Minute))
+	edge := &Override{PublicURL: "https://play.example.com/wt", Certificate: CertAgent}
+	for _, tc := range []struct {
+		name string
+		host Host
+		want string
+	}{
+		{"offline", Host{Reported: reported([]string{"192.0.2.10"})}, "https://192.0.2.10:4433/wt"},
+		{"lapsed certificate", Host{Online: true, Reported: reported([]string{"192.0.2.10"}, dead)}, "https://192.0.2.10:4433/wt"},
+		{"public URL replaces the address", Host{Reported: reported([]string{"192.0.2.10"}), Override: edge}, "https://play.example.com/wt"},
+		{"no WebTransport", Host{Online: true, Override: edge}, ""},
+		{"no address", Host{Online: true, Reported: reported(nil)}, ""},
+	} {
+		if got := tc.host.url(); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

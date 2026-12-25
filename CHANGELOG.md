@@ -142,6 +142,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Security
 
+- **The page's Content-Security-Policy no longer lets it connect to any host (#1149).** `connect-src` was `'self' ws: wss: https:`; it now lists the page's origin, the signaling origin and each host's WebTransport origin, read from the hosts at every page load. After adding a host or changing its public URL, reload the page, or its WebTransport sessions fall back to WebRTC. The origins, LAN addresses included, are readable by anyone who can load the sign-in page. A host reached by an IPv6 address is allowed by port only (`docs/operations/hardened-deployment.md`).
 - The control plane is built with Go 1.26.12 (was 1.26.8), clearing 19 Go standard-library advisories in net/http, mime/multipart, net/textproto, crypto/tls, crypto/x509 and html/template that its HTTP server can reach (govulncheck on the built binary: 19 before, 0 after). 0.6.7 shipped with the same 1.26.8 builder.
 - serde_json 1.0.157 and rustls-webpki 0.103.16 in the node agent (RUSTSEC-2026-0650, -0649, -0659, -0382). The agent's build was not exploitable through the WebTransport handshake (serde_json's `raw_value` feature is off); this removes the latent case. The agent now rejects distrusted emSign intermediates on its outbound TLS.
 

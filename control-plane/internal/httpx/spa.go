@@ -27,7 +27,10 @@ const (
 // /play/* serve it, its files live under <webRoot>/play/ (hashed ones in
 // play/assets/), and static files may have .br/.gz siblings. play=false answers
 // /play with the app instead. Without play.html none of this applies.
-func SPAHandler(webRoot string, play bool) http.Handler {
+//
+// connectSrc gives a document's connect-src value (ConnectSrc). Its other files keep
+// 'self': hashed ones are cached for a year, and so is the policy a worker script carries.
+func SPAHandler(webRoot string, play bool, connectSrc func(*http.Request) string) http.Handler {
 	fs := http.FileServer(http.Dir(webRoot))
 	index := filepath.Join(webRoot, "index.html")
 	playIndex := filepath.Join(webRoot, "play.html")
@@ -59,14 +62,16 @@ func SPAHandler(webRoot string, play bool) http.Handler {
 				return
 			}
 			if !play {
+				setAppPolicy(w.Header(), connectSrc(r))
 				serveDocument(w, r, index)
 				return
 			}
-			setPlayHeaders(w.Header())
 			if !isFile {
+				setPlayHeaders(w.Header(), connectSrc(r))
 				serveDocument(w, r, playIndex)
 				return
 			}
+			setPlayHeaders(w.Header(), "'self'")
 			if isAsset {
 				w.Header().Set("Cache-Control", cacheImmutable)
 			} else {
@@ -91,6 +96,7 @@ func SPAHandler(webRoot string, play bool) http.Handler {
 
 		if fi, err := os.Stat(candidate); err != nil || fi.IsDir() {
 			w.Header().Set("Cache-Control", cacheNoCache)
+			setAppPolicy(w.Header(), connectSrc(r))
 			http.ServeFile(w, r, index)
 			return
 		}

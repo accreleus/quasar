@@ -107,18 +107,28 @@ func Resolve(h Host, now time.Time) Resolution {
 			return Resolution{Reason: ReasonCertificateExpired}
 		}
 	}
-	if h.Override != nil {
-		mode := ModeDirect
-		if h.Override.Certificate != CertAgent {
-			mode = ModeEdge
-		}
-		return Resolution{Endpoint: &Endpoint{URL: h.Override.PublicURL, Mode: mode, CertHashes: hashes}}
-	}
-	if len(h.Reported.Addresses) == 0 || h.Reported.Port < 1 || h.Reported.Port > 65535 {
+	u := h.url()
+	if u == "" {
 		return Resolution{Reason: ReasonNoAddress}
 	}
-	hostPort := net.JoinHostPort(h.Reported.Addresses[0], strconv.Itoa(h.Reported.Port))
-	return Resolution{Endpoint: &Endpoint{URL: "https://" + hostPort + "/wt", Mode: ModeDirect, CertHashes: hashes}}
+	mode := ModeDirect
+	if h.Override != nil && h.Override.Certificate != CertAgent {
+		mode = ModeEdge
+	}
+	return Resolution{Endpoint: &Endpoint{URL: u, Mode: mode, CertHashes: hashes}}
+}
+
+// url is where a browser would reach the host once it is usable, "" when it has nowhere.
+func (h Host) url() string {
+	switch {
+	case !h.Reported.Serves():
+		return ""
+	case h.Override != nil:
+		return h.Override.PublicURL
+	case len(h.Reported.Addresses) == 0 || h.Reported.Port < 1 || h.Reported.Port > 65535:
+		return ""
+	}
+	return "https://" + net.JoinHostPort(h.Reported.Addresses[0], strconv.Itoa(h.Reported.Port)) + "/wt"
 }
 
 // ValidatePublicURL is the PATCH rule: absolute https with a host, no user info, no fragment.
