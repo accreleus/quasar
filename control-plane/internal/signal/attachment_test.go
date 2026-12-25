@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,12 +30,17 @@ const (
 type stampedFrame struct{ attachmentID, msg string }
 
 // stampedAgentSender records each frame for the node with the attachment_id on its envelope.
-// With a gate it parks the pump inside the first send until released.
+// With a gate it parks the pump once, at the top of the iteration after the first send, until
+// released: there the pump holds no admission, so a takeover can land behind it.
 type stampedAgentSender struct {
 	frames  chan stampedFrame
 	entered chan struct{}
 	release chan struct{}
-	once    sync.Once
+	sent    atomic.Bool
+	parked  atomic.Bool
+	// inSend runs inside every send, before the frame is recorded: the gap between the pump's
+	// current check and the frame being queued for the node.
+	inSend func()
 }
 
 func newStampedAgentSender(gated bool) *stampedAgentSender {
@@ -46,14 +52,21 @@ func newStampedAgentSender(gated bool) *stampedAgentSender {
 }
 
 func (s *stampedAgentSender) SendSignaling(_, _, attachmentID string, innerMsg json.RawMessage) error {
-	s.frames <- stampedFrame{attachmentID, string(innerMsg)}
-	if s.entered != nil {
-		s.once.Do(func() {
-			close(s.entered)
-			<-s.release
-		})
+	if s.inSend != nil {
+		s.inSend()
 	}
+	s.frames <- stampedFrame{attachmentID, string(innerMsg)}
+	s.sent.Store(true)
 	return nil
+}
+
+// pumpGate is the Handler.pumpGate hook of a gated sender. Every socket's pump runs it, so it
+// must not make a second pump wait for the parked one: no sync.Once.
+func (s *stampedAgentSender) pumpGate() {
+	if s.sent.Load() && s.parked.CompareAndSwap(false, true) {
+		close(s.entered)
+		<-s.release
+	}
 }
 
 func (s *stampedAgentSender) next(t *testing.T) stampedFrame {
@@ -74,6 +87,9 @@ func newStampedServer(t *testing.T, pool *pgxpool.Pool, agent agentSender) (*htt
 		origins.NewResolver("", false, nil, discardLog()))
 	if agent != nil {
 		h.registry = agent
+	}
+	if gated, ok := agent.(*stampedAgentSender); ok && gated.entered != nil {
+		h.pumpGate = gated.pumpGate
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
@@ -201,9 +217,9 @@ func TestR7EveryAnswerCarriesItsSocketsAttachmentID(t *testing.T) {
 // R6: a report queued for a socket that is displaced before the write is dropped. It reaches
 // neither that socket nor its successor.
 //
-// Each round parks the pump in a send, queues a report for the still-current socket, lets a
-// takeover land, and releases. Without the check at the write, the pump writes the report in
-// about half the rounds.
+// Each round parks the pump right after a send, queues a report for the still-current socket,
+// lets a takeover land, and releases. Without the check at the write, the pump writes the
+// report in about half the rounds.
 func TestR6ReportQueuedForASocketDisplacedBeforeTheWriteIsDropped(t *testing.T) {
 	pool := testDB(t)
 	for round := 0; round < 12; round++ {
@@ -523,8 +539,8 @@ func TestFieldsTheRelayDoesNotKnowPassVerbatim(t *testing.T) {
 // R6, no current socket: a report still queued when the session ends is dropped by the drain
 // that precedes the 4404, not flushed with the node's last frames.
 //
-// Each round parks the pump in a send, queues a report, ends the session, and releases. Without
-// the check in the drain, the report is written in about half the rounds.
+// Each round parks the pump right after a send, queues a report, ends the session, and
+// releases. Without the check in the drain, the report is written in about half the rounds.
 func TestR6ReportQueuedWhenTheSessionEndsIsNotFlushed(t *testing.T) {
 	pool := testDB(t)
 	for round := 0; round < 12; round++ {
