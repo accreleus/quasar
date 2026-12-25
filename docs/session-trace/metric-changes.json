@@ -1,0 +1,29 @@
+{
+  "_readme": [
+    "Per metrics.json `version`: the bench metrics (`source.key`) whose measurement changed in it,",
+    "listed under the transport it changed on (`webrtc`, `webtransport`; under both if both).",
+    "`make bench-check` does not judge one of these across two runs on either side of that version",
+    "(scripts/dx/bench_pairs.py, #1813). A version bump adds its entry here, {} if nothing changed."
+  ],
+  "versions": {
+    "2026-08-24.1": {},
+    "2026-12-14.1": {
+      "webrtc": [
+        "browser.present_fps_median",
+        "browser.present_interval_median_ms",
+        "browser.present_interval_sd_ms",
+        "browser.present_interval_p95_ms",
+        "browser.present_interval_max_ms",
+        "browser.present_beat_fraction",
+        "browser.present_long_frames"
+      ],
+      "webtransport": [
+        "browser.g2g_p50_ms",
+        "browser.g2g_p95_ms",
+        "browser.g2g_max_ms",
+        "browser.i2p_p50_ms",
+        "browser.i2p_max_ms"
+      ]
+    }
+  }
+}
