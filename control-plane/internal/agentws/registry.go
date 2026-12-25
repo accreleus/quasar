@@ -71,6 +71,8 @@ type conn struct {
 	adoptRestreamTransportV1  bool
 	sessionLifecycleV1        bool
 	compatToolsV1             bool
+	libraryDrivesV1           bool
+	orderMu                   sync.Mutex // SendWithAckOrdered
 	policyTyped               bool
 	consoleReports            atomic.Int32 // capacity reports carrying console_capabilities
 	compatReports             atomic.Int32 // capacity reports on a compat_tools_v1 connection
@@ -363,6 +365,20 @@ func (e *homeCommandEpoch) SupportsAdoptRestreamTransport() bool {
 // SupportsCompatTools is this exact connection's compat_tools_v1.
 func (e *homeCommandEpoch) SupportsCompatTools() bool { return e.conn.compatToolsV1 }
 
+// SupportsLibraryDrives is this exact connection's library_drives_v1.
+func (e *homeCommandEpoch) SupportsLibraryDrives() bool { return e.conn.supportsLibraryDrives() }
+
+// library_drives_v1 without terminal_home_cleanup_v1 is no advertisement
+// (control-api.md §Library drives, "At launch").
+func (c *conn) supportsLibraryDrives() bool { return c.libraryDrivesV1 && c.terminalHomeCleanupV1 }
+
+// SupportsLibraryDrives reports drive support for the host's current connection; a
+// disconnected host has none.
+func (r *Registry) SupportsLibraryDrives(hostID string) bool {
+	c, ok := r.get(hostID)
+	return ok && c.supportsLibraryDrives()
+}
+
 // SupportsParkedSessions reports parked_sessions_v1 for the host's current
 // connection; a disconnected host has none.
 func (r *Registry) SupportsParkedSessions(hostID string) bool {
@@ -406,6 +422,26 @@ func (e *homeCommandEpoch) Send(v any) (bool, error) {
 }
 
 func (e *homeCommandEpoch) SendWithAck(ctx context.Context, id string, v any) (AckResult, bool, error) {
+	return e.sendWithAck(ctx, id, v, func() {})
+}
+
+// SendWithAckOrdered builds the command and enqueues it under the connection's order lock, so
+// commands enter the writer queue in the order their builds ran: reserved_roots must reach the
+// agent in the order the lists were read (control-api.md §Library drives, "Reserved roots").
+func (e *homeCommandEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (AckResult, bool, error) {
+	e.conn.orderMu.Lock()
+	unlock := sync.OnceFunc(e.conn.orderMu.Unlock)
+	defer unlock()
+	v, err := build()
+	if err != nil {
+		return AckResult{}, false, err
+	}
+	return e.sendWithAck(ctx, id, v, unlock)
+}
+
+// sendWithAck calls enqueued once the frame is in the writer queue or was refused, before the
+// ack wait.
+func (e *homeCommandEpoch) sendWithAck(ctx context.Context, id string, v any, enqueued func()) (AckResult, bool, error) {
 	c := e.conn
 	r := e.registry
 	ch := make(chan AckResult, 1)
@@ -429,6 +465,7 @@ func (e *homeCommandEpoch) SendWithAck(ctx context.Context, id string, v any) (A
 		}
 		queued = true
 	})
+	enqueued()
 	if !current {
 		return AckResult{}, false, ErrAgentNotConnected
 	}

@@ -109,6 +109,10 @@ type errorBody struct {
 // admin clears it, so a client does not auto-retry it.
 const ReasonHomeHostUnavailable = "home_host_unavailable"
 
+// ReasonLibraryDrivesUnsupported is the `reason` on a 503 no_host_available when placement
+// skipped a host for its library-drive roots. semantics: control-api.md §Library drives
+const ReasonLibraryDrivesUnsupported = "library_drives_unsupported"
+
 // ReasonCompatToolMissing is the `reason` on a 503 no_host_available when the only thing
 // missing is the GE compatibility tool the launched game's mapping names.
 const ReasonCompatToolMissing = "compat_tool_missing"

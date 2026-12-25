@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/preparation"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -568,6 +569,10 @@ func (s *Store) upsert(ctx context.Context, m *Manifest, prov ManifestProvenance
 		return prov, fmt.Errorf("begin image_catalog upsert: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// reconcileRuntimeDrift can write a managed preset's mounts.
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return prov, err
+	}
 
 	// Must read before the loop overwrites image_catalog.runtime: reconcileRuntimeDrift
 	// needs the OLD block to diff against the new one.

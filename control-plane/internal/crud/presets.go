@@ -26,6 +26,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/mountpolicy"
 	"github.com/accreleus/quasar/control-plane/internal/runtimeconfig"
 )
@@ -185,13 +186,37 @@ func (s *store) createRuntimePreset(ctx context.Context, w presetWrite) (Runtime
 	var id string
 	q := fmt.Sprintf(`INSERT INTO runtime_presets (%s) VALUES (%s) RETURNING id::text`,
 		strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-	if err := s.pool.QueryRow(ctx, q, args...).Scan(&id); err != nil {
+	id, err := s.writePreset(ctx, w.Mounts, q, args)
+	if err != nil {
 		if isUniqueViolation(err) {
 			return RuntimePreset{}, ErrPresetNameTaken
 		}
 		return RuntimePreset{}, fmt.Errorf("insert runtime preset: %w", err)
 	}
 	return s.getRuntimePreset(ctx, id)
+}
+
+// writePreset runs one preset write and returns the row's id. A write of mounts holds the
+// drive lock for its transaction and is refused over a reserved root (control-api.md
+// §Library drives, "Reserved roots", rule 1).
+func (s *store) writePreset(ctx context.Context, mounts json.RawMessage, q string, args []any) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if len(mounts) > 0 {
+		var m []string
+		_ = json.Unmarshal(mounts, &m) // validate() already required an array of strings
+		if err := librarydrive.GuardMounts(ctx, tx, m); err != nil {
+			return "", err
+		}
+	}
+	var id string
+	if err := tx.QueryRow(ctx, q, args...).Scan(&id); err != nil {
+		return "", err
+	}
+	return id, tx.Commit(ctx)
 }
 
 // presetSnapshot is the pre-write read updateRuntimePreset takes before a
@@ -292,8 +317,8 @@ func (s *store) updateRuntimePreset(ctx context.Context, id string, w presetWrit
 	args = append(args, id)
 	q := fmt.Sprintf(`UPDATE runtime_presets SET %s WHERE id::text = $%d RETURNING id::text`,
 		strings.Join(setClauses, ", "), len(args))
-	var outID string
-	if err := s.pool.QueryRow(ctx, q, args...).Scan(&outID); err != nil {
+	outID, err := s.writePreset(ctx, w.Mounts, q, args)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RuntimePreset{}, ErrNotFound
 		}
@@ -635,6 +660,8 @@ func writePresetErr(w http.ResponseWriter, err error, fallback string) {
 			"runtime preset is in use by one or more apps — point them elsewhere first")
 	case errors.Is(err, ErrPresetNameTaken):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "a runtime preset with that name already exists")
+	case errors.Is(err, librarydrive.ErrMountOverlapsRoot):
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, librarydrive.ErrMountOverlapsRoot.Error())
 	case errors.Is(err, ErrManagedPresetImageInvalid):
 		httpx.WriteError(w, http.StatusUnprocessableEntity, httpx.CodeManagedPresetImageInvalid,
 			"this preset is managed by a catalog image — its image value must be a digest ref or the image's own "+

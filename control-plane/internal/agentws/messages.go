@@ -31,6 +31,7 @@ type RegisterMsg struct {
 	// transport (amendment 106). Read only beside AdoptRestreamV1.
 	AdoptRestreamTransportV1 bool            `json:"adopt_restream_transport_v1,omitempty"`
 	CompatToolsV1            bool            `json:"compat_tools_v1,omitempty"`
+	LibraryDrivesV1          bool            `json:"library_drives_v1,omitempty"`    // amendment 116
 	SessionLifecycleV1       bool            `json:"session_lifecycle_v1,omitempty"` // #1760
 	ConfigPolicyVersions     map[string]int  `json:"config_policy_versions,omitempty"`
 	ConfigPolicyGroups       []string        `json:"config_policy_groups"`

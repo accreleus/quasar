@@ -33,6 +33,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/invites"
 	"github.com/accreleus/quasar/control-plane/internal/jobs"
 	"github.com/accreleus/quasar/control-plane/internal/library"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/origins"
 	"github.com/accreleus/quasar/control-plane/internal/platform"
 	"github.com/accreleus/quasar/control-plane/internal/preparation"
@@ -84,6 +85,7 @@ type Services struct {
 	settingsHandler *settings.Handler
 	invitesHandler  *invites.Handler
 	compatHandler   *compat.Handler
+	driveHandler    *librarydrive.Handler
 	enrollHandler   *hostenroll.Handler
 	consoleHandler  *console.Handler
 	platformHandler *platform.Handler
@@ -690,6 +692,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 		return nil, fmt.Errorf("compat tools github client: %w", err)
 	}
 	compatHandler := compat.NewHandler(compatStore, auditStore, compatConv, compatGitHub)
+	driveHandler := librarydrive.NewHandler(librarydrive.NewStore(pool), auditStore, agentRegistry)
 	enrollHandler := hostenroll.NewHandler(hostenroll.NewStore(pool), auditStore)
 	consoleHandler := console.NewHandler(consoleStore, agentRegistry, auditStore)
 	auditHandler := audit.NewHandler(auditStore)
@@ -1449,6 +1452,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 		settingsHandler:  settingsHandler,
 		invitesHandler:   invitesHandler,
 		compatHandler:    compatHandler,
+		driveHandler:     driveHandler,
 		enrollHandler:    enrollHandler,
 		consoleHandler:   consoleHandler,
 		platformHandler:  platformHandler,
@@ -1499,6 +1503,7 @@ func (s *Services) RegisterRoutes(mux httpx.Router) {
 	s.settingsHandler.RegisterDescriptor(mux, s.authHandler.RequireAuth)
 	s.invitesHandler.Register(mux, admin)
 	s.compatHandler.Register(mux, admin)
+	s.driveHandler.Register(mux, admin)
 	s.enrollHandler.Register(mux, admin)
 	s.consoleHandler.Register(mux, admin)
 	s.platformHandler.Register(mux, admin)

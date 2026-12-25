@@ -97,7 +97,17 @@ func (c candidacy) pinGate(a *argset) string {
 // candidate and explanation reads use it; the reservation then locks and rechecks the
 // row so a concurrent removal cannot admit a new session after it commits.
 func (c candidacy) placementGate(a *argset) string {
-	return c.appPlacementGate(a) + c.compatGate(a)
+	return c.appPlacementGate(a) + c.compatGate(a) + c.driveGate(a)
+}
+
+// driveGate skips the hosts that hold a reserved library-drive root while their connection
+// does not support drives, as a cordoned host is skipped (control-api.md §Library drives,
+// "Which sessions carry a drive"). Empty, binding nothing, when there is no such host.
+func (c candidacy) driveGate(a *argset) string {
+	if len(c.p.driveBlocked) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" AND h.id <> ALL($%d::uuid[])", a.add(c.p.driveBlocked))
 }
 
 // compatGate keeps a launch whose game has a per-game GE mapping off hosts where the tool is not

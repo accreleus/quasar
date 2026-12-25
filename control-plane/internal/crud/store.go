@@ -14,6 +14,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/admission"
 	"github.com/accreleus/quasar/control-plane/internal/images"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/managedhome"
 	"github.com/accreleus/quasar/control-plane/internal/readinessgate"
 )
@@ -662,6 +663,9 @@ func (s *store) createApp(ctx context.Context, name, desc string, coverURL, kind
 			return App{}, err
 		}
 	}
+	if err := librarydrive.GuardSpecMounts(ctx, tx, runtimeSpec); err != nil {
+		return App{}, err
+	}
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
 		if translated := appConstraintError(err); translated != nil {
 			return App{}, translated
@@ -1032,6 +1036,11 @@ func (s *store) updateApp(ctx context.Context, id string, name, desc *string, co
 			err = refuseLastProviderAppWhileDiscoveryOn(ctx, tx, id)
 		}
 		if err != nil {
+			return App{}, err
+		}
+	}
+	if len(runtimeSpec) > 0 {
+		if err := librarydrive.GuardSpecMounts(ctx, tx, runtimeSpec); err != nil {
 			return App{}, err
 		}
 	}
@@ -1609,6 +1618,9 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 			return "", err
 		}
 	}
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return "", err
+	}
 	if err := refuseLastProviderAppWhileDiscoveryOn(ctx, tx, id); err != nil {
 		return "", err
 	}
@@ -1696,6 +1708,15 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	if _, err := tx.Exec(ctx,
 		`UPDATE user_homes SET gc_after = now() WHERE app_id::text = $1 AND gc_after IS NULL`, id); err != nil {
 		return "", fmt.Errorf("tombstone app homes: %w", err)
+	}
+
+	// The app's drives are retired, so their roots stay reserved (control-api.md §Library
+	// drives). The app row is locked first: scheduling locks the app before a drive row.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM apps WHERE id::text = $1 FOR UPDATE`, id); err != nil {
+		return "", fmt.Errorf("lock app for delete: %w", err)
+	}
+	if err := librarydrive.RetireForApp(ctx, tx, id); err != nil {
+		return "", err
 	}
 
 	// Delete the app; terminal sessions cascade (migration 0014).

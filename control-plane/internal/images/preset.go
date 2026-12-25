@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/mountpolicy"
 	"github.com/accreleus/quasar/control-plane/internal/runtimeconfig"
 )
@@ -148,6 +149,10 @@ func materializePreset(ctx context.Context, tx dbExecutor, imageID, displayName,
 		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	if err := validateMounts(mounts); err != nil {
+		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
+	}
+	// The caller took the drive lock when its transaction began (librarydrive.Lock).
+	if err := librarydrive.GuardMounts(ctx, tx, mounts); err != nil {
 		return "", fmt.Errorf("runtime block for image %q: %w", imageID, err)
 	}
 	// Shared vocabulary with the admin CRUD write path: same column, two doors,

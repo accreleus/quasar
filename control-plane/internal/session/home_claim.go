@@ -681,6 +681,9 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 			return swapHomeGuard{}, conflict
 		}
 	}
+	if err := swapDrives(ctx, tx, sessionID, hostID, app, p.SharedHomeAppID); err != nil {
+		return swapHomeGuard{}, err
+	}
 	var priorToken *string
 	if err := tx.QueryRow(ctx, `SELECT pending_home_token::text FROM managed_home_claims
 		WHERE user_id=$1::uuid AND canonical_app_id=$2::uuid`, userID, p.homeAppID()).Scan(&priorToken); err != nil {

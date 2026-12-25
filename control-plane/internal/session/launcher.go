@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 	"github.com/accreleus/quasar/control-plane/internal/tier"
 	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
@@ -249,7 +250,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		HomeAppID:   homeAppID(app),
 		// The effective runtime app's image; engages the placement filter only when
 		// it is an installed catalog entry.
-		AppImage: app.Image(),
+		AppImage:  app.Image(),
+		AppMounts: librarydrive.SpecMounts(app.RuntimeSpec),
 		// A PyroWave slot is taken under the scheduler's locks (§The PyroWave ceiling).
 		PyroWaveCandidate: pyrowaveCandidate(launchProfile, lp),
 	}
@@ -1146,7 +1148,10 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 	start := agentws.SessionStartCmd{Type: "session_start", ID: newCmdID(), SessionID: sess.ID}
 	var res agentws.AckResult
 	var err error
-	if crossTransport {
+	// Drive support is read on the epoch that enqueues the start, which may not be the one
+	// that took the assign (control-api.md §Library drives, "At launch").
+	gated := c.store.hostHasRoots(c.ctx, hostID)
+	if crossTransport || gated {
 		provider, epochAware := c.dispatcher.(interface {
 			CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
 		})
@@ -1158,7 +1163,11 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 					c.failStart(sess, hostID, "start dispatch failed: agent not connected")
 					return false
 				}
-				if !dispatcherRestreamsTransport(c.dispatcher, hostID, epoch) {
+				if gated && !dispatcherDrives(c.dispatcher, hostID, epoch) {
+					c.failStartUnsupported(sess, hostID)
+					return false
+				}
+				if crossTransport && !dispatcherRestreamsTransport(c.dispatcher, hostID, epoch) {
 					c.failStart(sess, hostID,
 						"start dispatch failed: the agent connection cannot adopt across transports")
 					return false
@@ -1179,7 +1188,11 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 				return false
 			}
 		} else {
-			if !dispatcherRestreamsTransport(c.dispatcher, hostID, nil) {
+			if gated && !dispatcherDrives(c.dispatcher, hostID, nil) {
+				c.failStartUnsupported(sess, hostID)
+				return false
+			}
+			if crossTransport && !dispatcherRestreamsTransport(c.dispatcher, hostID, nil) {
 				c.failStart(sess, hostID,
 					"start dispatch failed: the agent connection cannot adopt across transports")
 				return false
@@ -1213,6 +1226,18 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 }
 
 func (c *Coordinator) failStart(sess Session, hostID, reason string) {
+	c.failStartCoded(sess, hostID, reason, "")
+}
+
+func (c *Coordinator) failStartUnsupported(sess Session, hostID string) {
+	set, err := c.store.driveSet(c.ctx, sess.ID)
+	if err != nil {
+		set = []agentws.LibraryDriveBind{{}} // an unreadable set is still a set
+	}
+	c.failStartCoded(sess, hostID, driveUnsupportedText, driveWithheldCode(set))
+}
+
+func (c *Coordinator) failStartCoded(sess Session, hostID, reason, code string) {
 	stopAdopter := sess.AdoptSessionID != "" && !c.stopInGrace(sess.ID)
 	if stopAdopter {
 		// Before the row fails, so the old runtime's proof cannot clear the hold
@@ -1220,7 +1245,7 @@ func (c *Coordinator) failStart(sess Session, hostID, reason string) {
 		c.noteAdopterStop(sess.AdoptSessionID, sess.ID)
 	}
 	// Record the failure before a fast stop report can end the row cleanly.
-	c.failCommand(sess.ID, reason)
+	c.failCommandCoded(sess.ID, reason, code)
 	if stopAdopter {
 		// A missing start ack can leave a fresh build running under the new id.
 		cmd := agentws.SessionStopCmd{Type: "session_stop", ID: newCmdID(), SessionID: sess.ID, Reason: "error"}
@@ -1265,6 +1290,18 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "compat_tool_missing: "+err.Error())
 			return false
 		}
+		set, err := c.store.driveSet(c.ctx, sessionID)
+		if err != nil {
+			c.log.Error("scheduled library drives unreadable", "session_id", sessionID, "err", err)
+			c.failBeforeAgentCoded(sessionID, assign.AdoptSessionID, &hostID, driveUnreadableText, failureDriveUnavailable)
+			return false
+		}
+		drives, driveOK := drivesEpoch(epoch)
+		if !driveOK && (len(set) > 0 || c.store.hostHasRoots(c.ctx, hostID)) {
+			// Before the bind: nothing is held for a command that is not sent.
+			c.failBeforeAgentCoded(sessionID, assign.AdoptSessionID, &hostID, driveUnsupportedText, driveWithheldCode(set))
+			return false
+		}
 		capable := epoch != nil && epoch.SupportsHomeCleanup()
 		hold, err := c.store.bindManagedHomeDispatchWithHold(c.ctx, sessionID, app, capable, expected)
 		if errors.Is(err, errSessionNotAssigned) {
@@ -1284,11 +1321,29 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			return c.commandOK(hostID, wire.ID, wire, assignAckTimeout, sessionID, "assign")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), assignAckTimeout)
-		res, queued, sendErr := epoch.SendWithAck(ctx, wire.ID, wire)
+		var res agentws.AckResult
+		var queued bool
+		var sendErr, rootsErr error
+		if driveOK {
+			res, queued, sendErr = drives.SendWithAckOrdered(ctx, wire.ID, func() (any, error) {
+				var roots []string
+				roots, rootsErr = c.store.reservedRoots(ctx, hostID)
+				w := wire
+				w.ReservedRoots, w.LibraryDrives = roots, set
+				return w, rootsErr
+			})
+		} else {
+			res, queued, sendErr = epoch.SendWithAck(ctx, wire.ID, wire)
+		}
 		cancel()
 		if sendErr != nil && !queued {
 			if clearErr := c.store.ClearNewHomeHold(c.ctx, hold); clearErr != nil {
 				c.log.Error("unstarted home hold release failed", "err", clearErr)
+			}
+			if rootsErr != nil {
+				c.log.Error("reserved roots read failed", "session_id", sessionID, "err", rootsErr)
+				c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "assign dispatch failed: the host's reserved roots could not be read")
+				return false
 			}
 			// The chosen epoch vanished before enqueue. Re-read its capability
 			// and bind a new decision; do not send under the stale one.

@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/profile"
 )
 
@@ -335,16 +337,21 @@ func parkAllowed(ctx context.Context, tx pgx.Tx, userID string) (int32, error) {
 	if err != nil {
 		return 0, err
 	}
-	var busy, suppressed, evicted bool
+	// driveFailed: a parked session failed on a drive in the last 5 minutes, so a missing disk
+	// is not probed once a minute (control-api.md §Library drives, "Hot Loading").
+	var busy, suppressed, evicted, driveFailed bool
 	if err := tx.QueryRow(ctx, `SELECT
 		EXISTS (SELECT 1 FROM sessions WHERE user_id = $1::uuid AND state NOT IN ('stopped','failed')),
 		steam_warm_suppressed,
 		EXISTS (SELECT 1 FROM sessions WHERE user_id = $1::uuid AND kind = 'parked'
-		        AND stop_reason = 'parked_evicted' AND COALESCE(ended_at, now()) > now() - $2::interval)
-		FROM users WHERE id = $1::uuid`, userID, parkCooldown).Scan(&busy, &suppressed, &evicted); err != nil {
+		        AND stop_reason = 'parked_evicted' AND COALESCE(ended_at, now()) > now() - $2::interval),
+		EXISTS (SELECT 1 FROM sessions WHERE user_id = $1::uuid AND kind = 'parked' AND state = 'failed'
+		        AND failure_code = ANY($3::text[]) AND ended_at > now() - interval '5 minutes')
+		FROM users WHERE id = $1::uuid`, userID, parkCooldown,
+		[]string{failureDriveUnavailable, failureDriveUnsupported}).Scan(&busy, &suppressed, &evicted, &driveFailed); err != nil {
 		return 0, fmt.Errorf("recheck warm steam: %w", err)
 	}
-	if !w.Enabled || busy || suppressed || evicted {
+	if !w.Enabled || busy || suppressed || evicted || driveFailed {
 		return 0, errParkRefused
 	}
 	return int32(w.IdleMinutes), nil
@@ -440,6 +447,7 @@ const (
 	causeStreamDiffers    = "stream_differs"
 	causeNoRoom           = "no_room"
 	causeCompatTool       = "compat_tool"
+	causeDrivesDiffer     = "library_drives_differ"
 )
 
 // claimStream is the part of a stream that claim check 4 compares. Codec is
@@ -467,7 +475,10 @@ type parkedFacts struct {
 	// ToolMissing: check 6 fails, the launch's mapped GE tool is not mounted in the parked
 	// Steam or a tool it was started with is no longer usable.
 	ToolMissing bool
-	Stream      claimStream
+	// DrivesDiffer: check 7 fails, the parked scheduled set is not the set this launch would
+	// be scheduled with on that host.
+	DrivesDiffer bool
+	Stream       claimStream
 }
 
 type claimOutcome int
@@ -486,7 +497,7 @@ type claimVerdict struct {
 	Restream []string // claimAdopt: what differs from the parked stream
 }
 
-// decideClaim is claim checks 1–4 and 6 (control-api.md §Warm Steam "Claim"); check 5 is the
+// decideClaim is claim checks 1–4, 6 and 7 (control-api.md §Warm Steam "Claim"); check 5 is the
 // pinned placement that follows.
 func decideClaim(k parkedFacts, launch claimStream) claimVerdict {
 	if k.State.IsTerminal() && k.Claimed {
@@ -497,7 +508,7 @@ func decideClaim(k parkedFacts, launch claimStream) claimVerdict {
 	switch {
 	case !k.Family:
 		return claimVerdict{Outcome: claimSupersede}
-	case k.InDeadline && k.HostUp && cause4 == "" && !k.ToolMissing && warmingState:
+	case k.InDeadline && k.HostUp && cause4 == "" && !k.ToolMissing && !k.DrivesDiffer && warmingState:
 		// Only check 2 failing on a session still warming leaves it to finish.
 		return claimVerdict{Outcome: claimWarming}
 	case k.State != StateRunning:
@@ -510,6 +521,8 @@ func decideClaim(k parkedFacts, launch claimStream) claimVerdict {
 		return claimVerdict{Outcome: claimSupersede, Cause: cause4}
 	case k.ToolMissing:
 		return claimVerdict{Outcome: claimSupersede, Cause: causeCompatTool}
+	case k.DrivesDiffer:
+		return claimVerdict{Outcome: claimSupersede, Cause: causeDrivesDiffer}
 	}
 	return claimVerdict{Outcome: claimAdopt, Restream: restream}
 }
@@ -575,8 +588,12 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 	if err != nil {
 		return nil, fmt.Errorf("lock parked session: %w", err)
 	}
-	f.HostUp = f.HostUp && p.claim.hostParks
+	// A host that cannot be told its reserved roots is sent no assign, an adoption's included.
+	f.HostUp = f.HostUp && p.claim.hostParks && !slices.Contains(p.driveBlocked, k.hostID)
 	f.Restream, f.RestreamTransport, f.ToolMissing = p.claim.restream, p.claim.restreamTransport, toolMissing
+	if f.DrivesDiffer, err = claimDrivesDiffer(ctx, tx, p, k); err != nil {
+		return nil, err
+	}
 	v := decideClaim(f, launchClaimStream(p))
 	switch v.Outcome {
 	case claimLost:
@@ -594,6 +611,55 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 	k.restream = v.Restream
 	k.transport = f.Stream.Transport
 	return &k, nil
+}
+
+// claimDrivesDiffer is claim check 7, on the locked parked row. It mints nothing: a drive the
+// owner has no folder on yet makes the sets unequal (control-api.md §Library drives, "Hot Loading").
+func claimDrivesDiffer(ctx context.Context, tx pgx.Tx, p CreateParams, k claimedParked) (bool, error) {
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT library_drives FROM sessions WHERE id = $1::uuid`, k.id).Scan(&raw); err != nil {
+		return false, fmt.Errorf("read parked library drives: %w", err)
+	}
+	parked, err := decodeDriveSet(raw)
+	if err != nil {
+		return true, nil
+	}
+	want, err := librarydrive.WouldCarry(ctx, tx, p.driveCarry(k.hostID))
+	if err != nil {
+		return false, err
+	}
+	return !librarydrive.SameSet(parked, want), nil
+}
+
+// parkKeepsDrives is park-on-exit's drive condition, decided in the transaction that ends the
+// play session: the ended session's set is the set a parked session of that owner would be
+// scheduled with now, and the host can be sent the park's assign.
+func (s *Store) parkKeepsDrives(ctx context.Context, tx pgx.Tx, sessionID, userID, hostID string) (bool, error) {
+	roots, err := librarydrive.ReservedRoots(ctx, tx, hostID)
+	if err != nil {
+		return false, fmt.Errorf("read reserved roots: %w", err)
+	}
+	if len(roots) == 0 {
+		return true, nil
+	}
+	if !s.driveSupported(hostID) {
+		return false, nil
+	}
+	var raw []byte
+	var root string
+	if err := tx.QueryRow(ctx, `SELECT s.library_drives, COALESCE(a.parent_app_id, a.id)::text
+		FROM sessions s JOIN apps a ON a.id = s.app_id WHERE s.id = $1::uuid`, sessionID).Scan(&raw, &root); err != nil {
+		return false, fmt.Errorf("read ended session library drives: %w", err)
+	}
+	set, err := decodeDriveSet(raw)
+	if err != nil {
+		return false, nil
+	}
+	want, err := librarydrive.WouldCarry(ctx, tx, librarydrive.Carry{UserID: userID, HostID: hostID, AppID: root, HomeAppID: root})
+	if err != nil {
+		return false, err
+	}
+	return librarydrive.SameSet(set, want), nil
 }
 
 // claimToolMissing is claim check 6. It share-locks, by id and before any session lock, the
@@ -732,10 +798,17 @@ func (s *Store) adoptedByLive(ctx context.Context, id string) bool {
 // its managed-home binding and mounted compat tools, in the caller's transaction. The hold stays on
 // `from` until `to`'s first agent report (transition) or `from`'s cleanup
 // proof (clearQualifiedHomeHolds): an assign alone adopts nothing.
+//
+// The scheduled library drives are copied with every `created` true, and the mount sources the
+// runtime was built with are kept beside the row's own (schema.md sessions.library_drives,
+// mount_sources): an unknown record (NULL) stays unknown.
 func adoptRuntime(ctx context.Context, tx pgx.Tx, from, to string) error {
 	if _, err := tx.Exec(ctx, `UPDATE sessions t SET adopt_session_id = f.id,
 		    managed_home_id = f.managed_home_id, managed_home_mount_sha256 = f.managed_home_mount_sha256,
-		    compat_tool_names = f.compat_tool_names, compat_mapping_revision = f.compat_mapping_revision
+		    compat_tool_names = f.compat_tool_names, compat_mapping_revision = f.compat_mapping_revision,
+		    library_drives = (SELECT jsonb_agg(e.d || '{"created": true}'::jsonb ORDER BY e.n)
+		                      FROM jsonb_array_elements(f.library_drives) WITH ORDINALITY AS e(d, n)),
+		    mount_sources = f.mount_sources || COALESCE(t.mount_sources, '{}')
 		FROM sessions f WHERE f.id = $1::uuid AND t.id = $2::uuid`, from, to); err != nil {
 		return fmt.Errorf("record adoption: %w", err)
 	}
@@ -1080,6 +1153,9 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	if err != nil {
 		return nil, nil, fmt.Errorf("stop held session: %w", err)
 	}
+	if err := detachUnboundFolders(ctx, tx, sessionID); err != nil {
+		return nil, nil, err
+	}
 
 	w, err := readWarmSteam(ctx, tx)
 	if err != nil {
@@ -1097,6 +1173,11 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 		slog.Info("warm steam: not parking a WebTransport play; no WebTransport launch can adopt a WebRTC-only park",
 			"session_id", sessionID)
 		parkable = false
+	}
+	if parkable {
+		if parkable, err = s.parkKeepsDrives(ctx, tx, sessionID, userID, hostID); err != nil {
+			return nil, nil, err
+		}
 	}
 	if !parkable {
 		if err := releaseHeld(ctx, tx, sessionID); err != nil {
@@ -1218,12 +1299,16 @@ func markReleased(ctx context.Context, tx pgx.Tx, sessionID string) error {
 // session.failed audit). The dispatch is abandoned here, so the row is ended
 // here too where the agent cannot report it (#940).
 func (c *Coordinator) failBeforeAgent(sessionID, adoptID string, hostID *string, reason string) {
+	c.failBeforeAgentCoded(sessionID, adoptID, hostID, reason, "")
+}
+
+func (c *Coordinator) failBeforeAgentCoded(sessionID, adoptID string, hostID *string, reason, code string) {
 	stopped := c.stopInGrace(sessionID)
 	if stopped {
 		c.log.Info("launch abandoned during a stop; not failing the session",
 			"session_id", sessionID, "reason", reason)
 	} else {
-		c.failSession(sessionID, reason)
+		c.failSessionCoded(sessionID, nil, reason, nil, "", code)
 	}
 	if err := c.store.releaseUnusedSharedClaim(context.Background(), sessionID); err != nil {
 		c.log.Warn("releasing an unused shared home claim failed", "session_id", sessionID, "err", err)

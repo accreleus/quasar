@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/console"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 // stopReasonUserRequested is the stop reason of a user's (or admin's) DELETE.
@@ -79,7 +80,8 @@ func (c *Coordinator) LaunchConsoleSession(ctx context.Context, hostID, userID, 
 		// Inert for a non-catalog image. It cannot re-place the console (already
 		// pinned), but it does refuse to auto-start an app whose managed image is
 		// not on that host yet.
-		AppImage: app.Image(),
+		AppImage:  app.Image(),
+		AppMounts: librarydrive.SpecMounts(app.RuntimeSpec),
 		// The console's default_app can be a derived tile, so the single-writer
 		// guard must key on the home-owning app here too. No §5 pin resolution: the
 		// pin below is not negotiable, so a console tile whose home is on another

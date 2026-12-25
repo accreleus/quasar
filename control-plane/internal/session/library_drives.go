@@ -1,0 +1,338 @@
+// library_drives.go is the session half of library drives (accreleus/quasar#1831;
+// control-api.md §Library drives). The scheduled set on sessions.library_drives is written
+// once, by the transaction that schedules the row, and is the authority from then on.
+package session
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
+)
+
+// The two drive failure codes (schema.md sessions.failure_code). Unsupported is the control
+// plane's alone; unavailable is accepted from an agent only under transitionCore's rule.
+const (
+	failureDriveUnsupported = "library_drive_unsupported"
+	failureDriveUnavailable = "library_drive_unavailable"
+
+	driveUnsupportedText = "This host's agent does not support library drives."
+	driveUnreadableText  = "A library drive is not available."
+
+	// noticeDriveNotUsed is the launch 201's notice message for code library_drive_not_used.
+	noticeDriveNotUsed = "A library drive is not used in this app"
+)
+
+// driveReasons is agent-api.md §session_assign, library_drives, "The failure".
+var driveReasons = []string{
+	"invalid", "overlaps_host_root", "overlaps_mount", "not_allowed", "identity", "root_unsafe",
+	"marker_missing", "root_in_use", "folder_exists", "folder_missing", "folder_unsafe",
+	"folder_failed", "helper_failed", "bind_failed", "bind_unverified", "changed",
+}
+
+func isDriveFailureCode(code *string) bool {
+	return code != nil && (*code == failureDriveUnsupported || *code == failureDriveUnavailable)
+}
+
+// decodeDriveSet reads sessions.library_drives back whole or not at all: a session is never
+// sent fewer drives than were recorded. NULL is the empty set.
+func decodeDriveSet(raw []byte) ([]agentws.LibraryDriveBind, error) {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	var set []agentws.LibraryDriveBind
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, fmt.Errorf("decode scheduled library drives: %w", err)
+	}
+	if len(set) == 0 || len(set) > 4 {
+		return nil, errors.New("scheduled library drives: not 1 to 4 entries")
+	}
+	for _, d := range set {
+		if !isValidUUID(d.ID) || !isValidUUID(d.Folder) || d.HostPath == "" || d.ContainerPath == "" {
+			return nil, errors.New("scheduled library drives: an incomplete descriptor")
+		}
+	}
+	return set, nil
+}
+
+// driveFailureText is the public text of an accepted library_drive_unavailable. Only the id
+// and the reason word are taken from the agent, and only when they check out.
+func driveFailureText(set []agentws.LibraryDriveBind, payload json.RawMessage) string {
+	var p struct {
+		ID     string `json:"id"`
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal(payload, &p) != nil || !slices.Contains(driveReasons, p.Reason) ||
+		!slices.ContainsFunc(set, func(d agentws.LibraryDriveBind) bool { return d.ID == p.ID }) {
+		return driveUnreadableText
+	}
+	return fmt.Sprintf("Library drive %s is not available (%s).", p.ID, p.Reason)
+}
+
+func (p CreateParams) driveCarry(hostID string) librarydrive.Carry {
+	return librarydrive.Carry{UserID: p.UserID, HostID: hostID, AppID: p.AppID, HomeAppID: p.homeAppID(), SharedAppID: p.SharedHomeAppID}
+}
+
+// driveSupported is the in-memory drive support of a host's current connection; false until
+// a coordinator wires its dispatcher.
+func (s *Store) driveSupported(hostID string) bool {
+	fn := s.drivesSupported.Load()
+	return fn != nil && (*fn)(hostID)
+}
+
+// driveBlockedHosts are the hosts that hold a reserved root while their connection does not
+// support drives: no session is scheduled there, because that agent protects no root.
+func (s *Store) driveBlockedHosts(ctx context.Context, q librarydrive.Querier) ([]string, error) {
+	hosts, err := librarydrive.HostsWithRoots(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("read hosts with library drive roots: %w", err)
+	}
+	return slices.DeleteFunc(hosts, s.driveSupported), nil
+}
+
+// scheduleDrives runs in the scheduling transaction once the host row is locked and the
+// shared home is decided. It returns the scheduled set as the JSONB to store (nil for none,
+// never []), the mount sources known now, and the drives left out under carry rule 5 or 6.
+// blocked: a root was declared on this host after the candidate pick and its connection does
+// not support drives; the caller retries.
+func (s *Store) scheduleDrives(ctx context.Context, tx pgx.Tx, p CreateParams, hostID string) (set []byte, sources []string, skipped []librarydrive.Skipped, blocked bool, err error) {
+	roots, err := librarydrive.ReservedRoots(ctx, tx, hostID)
+	if err != nil {
+		return nil, nil, nil, false, fmt.Errorf("read reserved roots: %w", err)
+	}
+	if len(roots) > 0 && !s.driveSupported(hostID) {
+		return nil, nil, nil, true, nil
+	}
+	// The dispatched spec was read before this transaction; the declared mounts are read
+	// again under the host lock, and both are recorded so the record covers the command.
+	declared, err := librarydrive.DeclaredSources(ctx, tx, p.AppID)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	sources = mergeSources(declared, librarydrive.MountSources(p.AppMounts))
+	if len(roots) == 0 || p.claim != nil {
+		// A claim copies the adopted runtime's set (adoptRuntime).
+		return nil, sources, nil, false, nil
+	}
+	drives, skipped, err := librarydrive.Schedule(ctx, tx, p.driveCarry(hostID))
+	if err != nil || len(drives) == 0 {
+		return nil, sources, skipped, false, err
+	}
+	set, err = json.Marshal(drives)
+	return set, sources, skipped, false, err
+}
+
+func mergeSources(a, b []string) []string {
+	out := append(slices.Clone(a), b...)
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if out == nil {
+		out = []string{}
+	}
+	return out
+}
+
+// appendMountSources extends sessions.mount_sources before a command carrying those sources
+// is enqueued. NULL stays NULL: an unknown record already overlaps every path.
+func appendMountSources(ctx context.Context, q librarydrive.Querier, sessionID string, sources []string) error {
+	if len(sources) == 0 {
+		return nil
+	}
+	_, err := q.Exec(ctx, `UPDATE sessions SET mount_sources = mount_sources || $2::text[]
+		WHERE id = $1::uuid AND mount_sources IS NOT NULL AND NOT mount_sources @> $2::text[]`, sessionID, sources)
+	if err != nil {
+		return fmt.Errorf("record mount sources: %w", err)
+	}
+	return nil
+}
+
+// markFoldersBound stamps bound_at in the transaction that stores a session's first running.
+func markFoldersBound(ctx context.Context, tx pgx.Tx, sessionID string) error {
+	_, err := tx.Exec(ctx, `UPDATE library_drive_folders f SET bound_at = now()
+		WHERE f.bound_at IS NULL AND f.folder IN (
+			SELECT (e->>'folder')::uuid FROM sessions s, jsonb_array_elements(s.library_drives) e
+			WHERE s.id = $1::uuid)`, sessionID)
+	if err != nil {
+		return fmt.Errorf("mark library drive folders bound: %w", err)
+	}
+	return nil
+}
+
+// detachUnboundFolders runs in the transaction that makes sessions terminal: a folder sent
+// with created false that never reached running may or may not exist on the host, so its
+// record is detached and never scheduled again. managed_home_id is the durable sign that an
+// assign was handed to a connection: the dispatch bind sets it before the first send.
+func detachUnboundFolders(ctx context.Context, q librarydrive.Querier, sessionIDs ...string) error {
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	_, err := q.Exec(ctx, `UPDATE library_drive_folders f SET detached_at = now()
+		WHERE f.bound_at IS NULL AND f.detached_at IS NULL AND f.folder IN (
+			SELECT (e->>'folder')::uuid FROM sessions s, jsonb_array_elements(s.library_drives) e
+			WHERE s.id = ANY($1::uuid[]) AND s.managed_home_id IS NOT NULL
+			  AND s.state IN ('stopped','failed') AND e->>'created' = 'false')`, sessionIDs)
+	if err != nil {
+		return fmt.Errorf("detach unbound library drive folders: %w", err)
+	}
+	return nil
+}
+
+// hostHasRoots reports a reserved root on the host. Fail-closed: a list that cannot be read
+// withholds the command from a connection that does not support drives.
+func (s *Store) hostHasRoots(ctx context.Context, hostID string) bool {
+	roots, err := librarydrive.ReservedRoots(ctx, s.pool, hostID)
+	return err != nil || len(roots) > 0
+}
+
+// driveWithheldCode is the failure_code of a session that waited for a command its host's
+// connection cannot be sent: a drive code only when it carries a drive.
+func driveWithheldCode(set []agentws.LibraryDriveBind) string {
+	if len(set) > 0 {
+		return failureDriveUnsupported
+	}
+	return ""
+}
+
+// driveSet reads a session's scheduled set. It is immutable, so a plain read is exact.
+func (s *Store) driveSet(ctx context.Context, sessionID string) ([]agentws.LibraryDriveBind, error) {
+	var raw []byte
+	if err := s.pool.QueryRow(ctx, `SELECT library_drives FROM sessions WHERE id = $1::uuid`, sessionID).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("read scheduled library drives: %w", err)
+	}
+	return decodeDriveSet(raw)
+}
+
+// reservedRoots reads the host's reserved roots while it holds the host's row lock, so a
+// drive POST is wholly before or wholly after the read. Callers enqueue in the order of
+// these reads (agentws SendWithAckOrdered).
+func (s *Store) reservedRoots(ctx context.Context, hostID string) ([]string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin reserved roots read: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var locked string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR SHARE`, hostID).Scan(&locked); err != nil {
+		return nil, fmt.Errorf("lock host for reserved roots: %w", err)
+	}
+	return librarydrive.ReservedRoots(ctx, tx, hostID)
+}
+
+// errDriveCommandWithheld: the host has a reserved root and the connection does not support
+// drives, so no command that builds an app container is sent on it.
+var errDriveCommandWithheld = errors.New("the agent connection does not support library drives")
+
+// orderedEpoch is a command epoch that supports drives: only such a connection is sent
+// reserved_roots or library_drives.
+type orderedEpoch interface {
+	SupportsLibraryDrives() bool
+	SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (agentws.AckResult, bool, error)
+}
+
+func drivesEpoch(epoch agentws.HomeCommandEpoch) (orderedEpoch, bool) {
+	e, ok := epoch.(orderedEpoch)
+	return e, ok && e.SupportsLibraryDrives()
+}
+
+// swapDrives is the drive half of swap admission (control-api.md §Library drives, "Swaps").
+// It runs in the guard transaction once the target's sharing is decided, holds the host's
+// row lock while it reads the target's mounts, and records their sources. A refusal is
+// ErrSessionNotSwappable and rolls the guard back, so nothing it claimed is kept.
+// Lock order: the host row comes after the user lock and the app rows, as in scheduleAttempt.
+func swapDrives(ctx context.Context, tx pgx.Tx, sessionID, hostID string, app LaunchApp, sharedApp string) error {
+	var locked string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR SHARE`, hostID).Scan(&locked); err != nil {
+		return fmt.Errorf("lock swap host: %w", err)
+	}
+	var raw []byte
+	var userID, curHome string
+	var curShared *string
+	var curSteam bool
+	err := tx.QueryRow(ctx, `SELECT s.library_drives, s.user_id::text, COALESCE(a.parent_app_id, a.id)::text,
+			s.shared_home_app_id::text, COALESCE(p.library_provider, a.library_provider, '') = 'steam'
+		FROM sessions s JOIN apps a ON a.id = s.app_id LEFT JOIN apps p ON p.id = a.parent_app_id
+		WHERE s.id = $1::uuid`, sessionID).Scan(&raw, &userID, &curHome, &curShared, &curSteam)
+	if err != nil {
+		return fmt.Errorf("read swap session drives: %w", err)
+	}
+	set, err := decodeDriveSet(raw)
+	if err != nil {
+		return ErrSessionNotSwappable
+	}
+	declared, err := librarydrive.DeclaredSources(ctx, tx, app.ID)
+	if err != nil {
+		return err
+	}
+	mounts := librarydrive.SpecMounts(app.RuntimeSpec)
+	if err := appendMountSources(ctx, tx, sessionID, mergeSources(declared, librarydrive.MountSources(mounts))); err != nil {
+		return err
+	}
+	if len(set) == 0 {
+		target, err := librarydrive.WouldCarry(ctx, tx, librarydrive.Carry{
+			UserID: userID, HostID: hostID, AppID: app.ID, HomeAppID: homeAppID(app), SharedAppID: sharedApp})
+		if err != nil {
+			return err
+		}
+		// The target would reach Steam without a drive its owner is assigned.
+		if len(target) > 0 {
+			return ErrSessionNotSwappable
+		}
+		return nil
+	}
+	// The session keeps its set, so the target must mount the same Steam data and fit the
+	// set: the drive's identity (rule 5) and no destination at a drive's container path.
+	data := steamData(curHome, deref(curShared), curSteam)
+	if data == "" || data != steamData(homeAppID(app), sharedApp, app.SteamFamily) {
+		return ErrSessionNotSwappable
+	}
+	same, err := librarydrive.SameIdentity(ctx, tx, data, homeAppID(app))
+	if err != nil {
+		return err
+	}
+	if !same {
+		return ErrSessionNotSwappable
+	}
+	dests := librarydrive.MountDests(mounts)
+	if app.ManagedHome {
+		// The shared Steam mount sits under the home path, so the home path covers it.
+		dests = append(dests, path.Clean(app.HomeContainerPath))
+	}
+	for _, d := range set {
+		for _, dst := range dests {
+			if librarydrive.Overlaps(d.ContainerPath, dst) {
+				return ErrSessionNotSwappable
+			}
+		}
+	}
+	return nil
+}
+
+// steamData is the app whose home a session mounts under rule 1: the shared Steam app, else
+// the home-owning app of a Steam-family session, else none.
+func steamData(homeApp, sharedApp string, steamFamily bool) string {
+	switch {
+	case sharedApp != "":
+		return sharedApp
+	case steamFamily:
+		return homeApp
+	}
+	return ""
+}
+
+// dispatcherDrives is drive support on one command epoch, or on the host's current
+// connection when there is no epoch that can say.
+func dispatcherDrives(d Dispatcher, hostID string, epoch agentws.HomeCommandEpoch) bool {
+	if e, ok := epoch.(interface{ SupportsLibraryDrives() bool }); ok {
+		return e.SupportsLibraryDrives()
+	}
+	r, ok := d.(interface{ SupportsLibraryDrives(string) bool })
+	return ok && r.SupportsLibraryDrives(hostID)
+}

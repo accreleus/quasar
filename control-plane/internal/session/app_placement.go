@@ -64,6 +64,9 @@ func (s *Store) GuardPlacementForSwap(ctx context.Context, sessionID string, app
 	if err := compatToolNotMounted(ctx, tx, sessionID, app); err != nil {
 		return err
 	}
+	if err := swapDrives(ctx, tx, sessionID, hostID, app, ""); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+`
 		WHERE id=$1::uuid AND `+swapAdmitSQL, sessionID, swapDetailInProgress, app.ID)
 	if err != nil {

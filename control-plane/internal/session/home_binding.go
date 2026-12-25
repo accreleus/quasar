@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 // resolvedDispatchHome reads the same effective parent and preset policy used
@@ -223,6 +225,10 @@ func (s *Store) bindManagedHomeDispatchWithHold(ctx context.Context, sessionID s
 		if _, err := holdSharedHome(ctx, tx, userID, *shared, sessionID, decision, sharedPending); err != nil {
 			return nil, err
 		}
+	}
+	// The home mounts are added at dispatch, so they join the record before the command leaves.
+	if err := appendMountSources(ctx, tx, sessionID, librarydrive.MountSources(librarydrive.SpecMounts(spec))); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err

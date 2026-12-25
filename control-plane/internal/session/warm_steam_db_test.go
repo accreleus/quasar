@@ -41,6 +41,9 @@ type warmDispatcher struct {
 	// connection incapable: an agent that reconnects without home cleanup
 	// between the swap's guard and its handoff.
 	downgradeSwap bool
+	// drives: the connection supports library drives. epochNoDrives: the epoch a command
+	// is enqueued on does not, as after a reconnect by an older agent since scheduling.
+	drives, epochNoDrives, dropDrivesAfterAssign bool
 	// reject answers one command kind: "assign" or "start" refused, "assign-ack"
 	// or "start-ack" queued with its ack lost, or "swap" refused.
 	reject  string
@@ -84,6 +87,18 @@ func (d *warmDispatcher) setAcrossTransports() {
 func (d *warmDispatcher) setRestream(v bool) {
 	d.mu.Lock()
 	d.restream = v
+	d.mu.Unlock()
+}
+
+func (d *warmDispatcher) SupportsLibraryDrives(string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.drives
+}
+
+func (d *warmDispatcher) setDrives(host, epoch bool) {
+	d.mu.Lock()
+	d.drives, d.epochNoDrives = host, !epoch
 	d.mu.Unlock()
 }
 
@@ -194,6 +209,10 @@ func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckR
 			e.d.dropTransportAfterAssign = false
 			e.d.epochWithoutTransport = true
 		}
+		if e.d.dropDrivesAfterAssign {
+			e.d.dropDrivesAfterAssign = false
+			e.d.epochNoDrives = true
+		}
 		e.d.mu.Unlock()
 	case agentws.SessionStartCmd:
 		switch e.d.rejecting() {
@@ -211,6 +230,20 @@ func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckR
 		}
 	}
 	return agentws.AckResult{OK: true}, true, nil
+}
+
+func (e warmEpoch) SupportsLibraryDrives() bool {
+	e.d.mu.Lock()
+	defer e.d.mu.Unlock()
+	return e.d.drives && !e.d.epochNoDrives
+}
+
+func (e warmEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (any, error)) (agentws.AckResult, bool, error) {
+	v, err := build()
+	if err != nil {
+		return agentws.AckResult{}, false, err
+	}
+	return e.SendWithAck(ctx, id, v)
 }
 
 func (d *warmDispatcher) SendWithAck(_ context.Context, _, _ string, v any) (agentws.AckResult, error) {
