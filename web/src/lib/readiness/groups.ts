@@ -46,7 +46,7 @@ export const READINESS_GROUPS: readonly ReadinessGroupDef[] = [
   {
     key: "nvidia",
     label: "NVIDIA driver",
-    ids: ["nvidia_egl_vendor_json", "nvidia_eglcore_library", "nvidia_lib32_gl", "driver_volume_version", "nvidia_vulkan_av1_compatibility", "nvidia_driver_mount"],
+    ids: ["nvidia_egl_vendor_json", "nvidia_eglcore_library", "nvidia_lib32_gl", "driver_volume_version", "nvidia_vulkan_av1_compatibility", "nvidia_vulkan_encode_compatibility", "nvidia_driver_mount"],
   },
   { key: "input", label: "Input & sandbox", ids: ["input_probe", "uinput", "input_device_access", "user_namespaces", "app_apparmor_profile"] },
   // #259: the audio sidecar host probe.

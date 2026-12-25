@@ -4,9 +4,10 @@
 
 import { useEffect, useState } from "react";
 import * as adminApi from "../../../api/admin";
-import type { AdminHome, AdminUser } from "../../../api/types";
+import { PartialLoadError } from "../../../api/paginate";
+import type { AdminHome, AdminHomesResponse, AdminUser, AdminUsersResponse } from "../../../api/types";
 import { useToast } from "../../../components/Toast";
-import { useResource } from "../../../lib/resource/react";
+import { PartialData, useResource } from "../../../lib/resource/react";
 import { friendlyError } from "./format";
 
 interface UsersData {
@@ -60,7 +61,18 @@ export function useUsersPage(): UsersPageState {
     label: "users",
     initialData: emptyData(),
     fetch: async (ctx) => {
-      const { items } = await adminApi.listUsers(ctx.token);
+      let items: AdminUser[];
+      let partialUsersError: unknown = null;
+      try {
+        ({ items } = await adminApi.listUsers(ctx.token));
+      } catch (err) {
+        if (err instanceof PartialLoadError) {
+          items = (err.data as AdminUsersResponse).items;
+          partialUsersError = err.cause;
+        } else {
+          throw err;
+        }
+      }
 
       // Storage usage is a best-effort secondary read — silently skip (keeping
       // whatever the previous load already had) if P5-05 isn't deployed yet.
@@ -68,9 +80,15 @@ export function useUsersPage(): UsersPageState {
       // this resource's error state, which is the bug #515 fixes.
       let storageByUser = ctx.current?.storageByUser ?? new Map<string, number>();
       try {
-        const { items: homes } = await adminApi.listAdminHomes(ctx.token);
+        let homes: AdminHome[];
+        try {
+          homes = (await adminApi.listAdminHomes(ctx.token)).items;
+        } catch (err) {
+          if (err instanceof PartialLoadError) homes = (err.data as AdminHomesResponse).items;
+          else throw err;
+        }
         const map = new Map<string, number>();
-        for (const h of homes as AdminHome[]) {
+        for (const h of homes) {
           if (h.user_id == null) continue;
           map.set(h.user_id, (map.get(h.user_id) ?? 0) + h.bytes_used);
         }
@@ -79,7 +97,9 @@ export function useUsersPage(): UsersPageState {
         /* endpoint not live yet */
       }
 
-      return { users: items, storageByUser };
+      const data = { users: items, storageByUser };
+      if (partialUsersError !== null) throw new PartialData(data, partialUsersError);
+      return data;
     },
   });
 

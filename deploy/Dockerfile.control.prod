@@ -26,6 +26,89 @@
 #   --build-arg QUASAR_BASE_IMAGE=ghcr.io/accreleus/quasar-base@sha256:<hex>
 ARG QUASAR_BASE_IMAGE=ghcr.io/accreleus/quasar-base:latest
 
+# Photon /play browser bundle (#1780).
+# Defaults live in deploy/photon-play.env so release, CI, and local builds need
+# no flags; these build args only override the checked-in pin file.
+ARG PHOTON_PLAY_REQUIRED=
+ARG PHOTON_PLAY_URL=
+ARG PHOTON_PLAY_SHA256=
+
+# ── Photon /play browser bundle stage ─────────────────────────────────────────
+FROM ${QUASAR_BASE_IMAGE} AS photon-play
+
+ARG PHOTON_PLAY_REQUIRED
+ARG PHOTON_PLAY_URL
+ARG PHOTON_PLAY_SHA256
+COPY deploy/photon-play.env /tmp/photon-play.env
+RUN set -eu; \
+    pin_req=""; pin_url=""; pin_sha=""; \
+    while IFS='=' read -r k v; do \
+      case "$k" in \
+        PHOTON_PLAY_REQUIRED) pin_req="$v" ;; \
+        PHOTON_PLAY_URL)      pin_url="$v" ;; \
+        PHOTON_PLAY_SHA256)   pin_sha="$v" ;; \
+      esac; \
+    done < /tmp/photon-play.env; \
+    rm -f /tmp/photon-play.env; \
+    req="${PHOTON_PLAY_REQUIRED:-${pin_req:-0}}"; \
+    url="${PHOTON_PLAY_URL:-${pin_url}}"; \
+    sha="${PHOTON_PLAY_SHA256:-${pin_sha}}"; \
+    mkdir -p /play-bundle /play-meta; \
+    if [ -z "$url" ] && [ -z "$sha" ] && [ "$req" != "1" ]; then \
+      printf '%s\n' pending > /play-meta/photon-play.sha256; \
+      chmod 0644 /play-meta/photon-play.sha256; \
+      exit 0; \
+    fi; \
+    if [ -z "$url" ] || [ -z "$sha" ]; then \
+      echo "ERROR: PHOTON_PLAY_URL and PHOTON_PLAY_SHA256 must both be set when PHOTON_PLAY_REQUIRED=1 or an override is supplied (#1780)" >&2; \
+      exit 1; \
+    fi; \
+    case "$sha" in \
+      *[!0-9a-fA-F]*) echo "ERROR: PHOTON_PLAY_SHA256 must be a 64-character hex SHA-256 digest" >&2; exit 1 ;; \
+    esac; \
+    if [ "${#sha}" -ne 64 ]; then \
+      echo "ERROR: PHOTON_PLAY_SHA256 must be a 64-character hex SHA-256 digest (got ${#sha} chars)" >&2; \
+      exit 1; \
+    fi; \
+    curl -fsSL --retry 3 --retry-delay 2 -o /tmp/photon-play.tgz "$url"; \
+    printf '%s  %s\n' "$sha" /tmp/photon-play.tgz | sha256sum -c -; \
+    # Validate every archive member BEFORE unpacking: only regular files and
+    # directories at play.html or under play/ (plus macOS AppleDouble ._*
+    # sidecars excluded on extract) are allowed — no symlinks, hardlinks,
+    # absolute paths, .. traversal, or unrelated web-root files.
+    tar -tvzf /tmp/photon-play.tgz | while IFS= read -r line; do \
+      kind="${line%"${line#?}"}"; \
+      case "$kind" in \
+        -|d) ;; \
+        *) echo "ERROR: forbidden tar entry type '$kind' in photon /play bundle: $line" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    tar -tzf /tmp/photon-play.tgz | while IFS= read -r member; do \
+      clean="${member#./}"; \
+      case "$clean" in \
+        ""|.) continue ;; \
+        /*|*../*|*/..|..) echo "ERROR: unsafe tar member path in photon /play bundle: $member" >&2; exit 1 ;; \
+        play.html|play|play/|play/*|._play.html|._play) ;; \
+        *) echo "ERROR: photon /play bundle may only write play.html and play/*, got: $member" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    tar -xzf /tmp/photon-play.tgz --no-same-owner --no-same-permissions --exclude='._*' --exclude='*/._*' -C /play-bundle; \
+    rm -f /tmp/photon-play.tgz; \
+    test -f /play-bundle/play.html; \
+    test -d /play-bundle/play/assets; \
+    find /play-bundle/play/assets -maxdepth 1 -type f | grep -q .; \
+    for entry in /play-bundle/* /play-bundle/.[!.]* /play-bundle/..?*; do \
+      [ -e "$entry" ] || continue; \
+      base="$(basename "$entry")"; \
+      case "$base" in \
+        play.html|play) ;; \
+        *) echo "ERROR: unexpected top-level entry unpacked from photon /play bundle: $base" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    chmod -R a+rX /play-bundle; \
+    printf '%s\n' "$sha" > /play-meta/photon-play.sha256; \
+    chmod 0644 /play-meta/photon-play.sha256
+
 # ── Web build stage ───────────────────────────────────────────────────────────
 FROM node@sha256:a25c9934ff6382cd4f08b6bc26c82bf4ea69b1e6f8dabfb2ead457374127c365 AS web-builder
 
@@ -47,10 +130,10 @@ ARG BUILT_AT=unknown
 RUN npm run build
 
 # ── Go build stage ────────────────────────────────────────────────────────────
-# golang:1.26.8-alpine. Must stay >= control-plane/go.mod's `go` directive
+# golang:1.26.12-alpine. Must stay >= control-plane/go.mod's `go` directive
 # (currently 1.26.0) — the official golang images set GOTOOLCHAIN=local, so a
 # lower pin fails the build instead of auto-downloading the newer toolchain.
-FROM golang@sha256:8ac98ca534ac3f51e1f420a1dd2c15e74c75cfa0f23f3ad27eb5d7236c349a0c AS builder
+FROM golang@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 
 WORKDIR /src
 COPY control-plane/go.mod control-plane/go.sum ./
@@ -85,6 +168,7 @@ FROM ${QUASAR_BASE_IMAGE}
 # Provenance, mirroring the agent image's labels and asserted by
 # deploy/image-contract.json. Re-declared: an ARG does not cross a FROM.
 ARG QUASAR_BASE_IMAGE
+ARG PHOTON_PLAY_SHA256
 ARG SOURCE_COMMIT=unknown
 ARG BUILT_AT=unknown
 # The highest migration this image's binary embeds. The edge channel reads it off
@@ -95,6 +179,7 @@ ARG BUILT_AT=unknown
 ARG SCHEMA_VERSION=unknown
 LABEL org.quasar.image.role="control" \
       org.quasar.pins.base="${QUASAR_BASE_IMAGE}" \
+      org.quasar.pins.photon-play="${PHOTON_PLAY_SHA256:-pending}" \
       org.quasar.source.commit="${SOURCE_COMMIT}" \
       org.quasar.built.at="${BUILT_AT}" \
       org.quasar.schema.version="${SCHEMA_VERSION}"
@@ -102,6 +187,8 @@ LABEL org.quasar.image.role="control" \
 COPY --from=builder /quasar-control /usr/local/bin/quasar-control
 COPY --chmod=0755 deploy/control-entrypoint.sh /usr/local/bin/quasar-control-entrypoint
 COPY --from=web-builder /web/dist /app/web
+COPY --from=photon-play /play-bundle/ /app/web/
+COPY --from=photon-play /play-meta/photon-play.sha256 /etc/quasar/photon-play.sha256
 
 ENV QUASAR_WEB_ROOT=/app/web
 

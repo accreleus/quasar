@@ -134,20 +134,54 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	return cleared, nil
 }
 
-// HeldTerminalSessionIDsOnHost is the recovery scan after a capable register
-// and on each capped retry tick. A lost terminal may have been followed by
-// heartbeat reaping on the same connection, so this cannot be register-only.
-// A runtime a live row is adopting is skipped: stopping it would cold-start
-// that row.
+// HeldTerminalSessionIDsOnHost is the periodic (30 s) recovery scan for
+// terminal managed-home holds with no live adopter. A lost terminal may have
+// been followed by heartbeat reaping on the same connection, so this branch
+// stays on the retry tick. A runtime a live row is adopting is skipped here:
+// stopping it while the adopter is still pending/assigned would cold-start
+// that row, and stopping it every 30 s for a healthy adopter would spam older
+// agents (v0.6.7 logs unknown-id stops at INFO).
 func (s *Store) HeldTerminalSessionIDsOnHost(ctx context.Context, hostID string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT c.pending_home_session_id::text
+	return s.scanHeldTerminalSessionIDs(ctx, hostID, `SELECT DISTINCT c.pending_home_session_id::text
 		FROM managed_home_claims c
 		LEFT JOIN sessions s ON s.id=c.pending_home_session_id
 		WHERE c.host_id=$1::uuid AND c.pending_home_session_id IS NOT NULL
 		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
 		  AND NOT EXISTS (SELECT 1 FROM sessions a WHERE a.adopt_session_id=c.pending_home_session_id
 		        AND a.state NOT IN ('stopped','failed'))
-		ORDER BY c.pending_home_session_id::text`, hostID)
+		ORDER BY 1`)
+}
+
+// HeldTerminalSessionIDsOnHostAtRegister is the one-shot register recovery
+// scan: it adds live adopters in starting/running/stopping whose
+// adopt_session_id still names a terminal or missing row. That UNION branch is
+// the durable fallback when an immediate post-hold-move stop was lost or the
+// control plane restarted mid-flight; it runs only at register (never on the
+// 30 s tick) and is a contract-safe no-op if the runtime was actually adopted
+// (agent-api.md:1297-1300).
+func (s *Store) HeldTerminalSessionIDsOnHostAtRegister(ctx context.Context, hostID string) ([]string, error) {
+	return s.scanHeldTerminalSessionIDs(ctx, hostID, `SELECT id FROM (
+		SELECT c.pending_home_session_id::text AS id
+		FROM managed_home_claims c
+		LEFT JOIN sessions s ON s.id=c.pending_home_session_id
+		WHERE c.host_id=$1::uuid AND c.pending_home_session_id IS NOT NULL
+		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
+		  AND NOT EXISTS (SELECT 1 FROM sessions a WHERE a.adopt_session_id=c.pending_home_session_id
+		        AND a.state NOT IN ('stopped','failed'))
+		UNION
+		SELECT a.adopt_session_id::text AS id
+		FROM sessions a
+		LEFT JOIN sessions s ON s.id=a.adopt_session_id
+		WHERE a.host_id=$1::uuid
+		  AND a.adopt_session_id IS NOT NULL
+		  AND a.state IN ('starting','running','stopping')
+		  AND (s.id IS NULL OR s.state IN ('stopped','failed'))
+	) t
+	ORDER BY id`)
+}
+
+func (s *Store) scanHeldTerminalSessionIDs(ctx context.Context, hostID, query string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, query, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("scan pending home cleanup: %w", err)
 	}
@@ -166,14 +200,34 @@ func (s *Store) HeldTerminalSessionIDsOnHost(ctx context.Context, hostID string)
 	return ids, nil
 }
 
-// ReconcilePendingHomes asks the exact capable epoch to repeat stop until its
-// qualified terminal arrives. A stop ack is deliberately ignored as proof.
-// Running sessions are never stopped just to release a hold.
+// ReconcilePendingHomes runs the periodic (30 s) recovery scan against the
+// exact capable epoch until each terminal hold's qualified proof arrives. A
+// stop ack is deliberately ignored as proof. Running sessions are never
+// stopped just to release a hold.
 func (c *Coordinator) ReconcilePendingHomes(ctx context.Context, hostID string, epoch agentws.HomeCommandEpoch) {
+	c.reconcilePendingHomes(ctx, hostID, epoch, false)
+}
+
+// ReconcilePendingHomesAtRegister runs the one-shot register recovery scan,
+// including live adopters with a terminal adopt_session_id as the durable
+// fallback for a missed declined-runtime proof.
+func (c *Coordinator) ReconcilePendingHomesAtRegister(ctx context.Context, hostID string, epoch agentws.HomeCommandEpoch) {
+	c.reconcilePendingHomes(ctx, hostID, epoch, true)
+}
+
+func (c *Coordinator) reconcilePendingHomes(ctx context.Context, hostID string, epoch agentws.HomeCommandEpoch, atRegister bool) {
 	if epoch == nil || !epoch.SupportsHomeCleanup() {
 		return
 	}
-	ids, err := c.store.HeldTerminalSessionIDsOnHost(ctx, hostID)
+	var (
+		ids []string
+		err error
+	)
+	if atRegister {
+		ids, err = c.store.HeldTerminalSessionIDsOnHostAtRegister(ctx, hostID)
+	} else {
+		ids, err = c.store.HeldTerminalSessionIDsOnHost(ctx, hostID)
+	}
 	if err != nil {
 		c.log.Warn("pending home cleanup scan failed", "host_id", hostID, "err", err)
 		return

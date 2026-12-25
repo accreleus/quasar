@@ -89,6 +89,8 @@ error, exit 2), so a typo cannot silently select a default. `params` may be omit
 `expect_marker: true` (set `false` on a non-marker app so `marker_decoded` is recorded as not judged
 and the scenario is judged on the remaining criteria).
 
+`profile` is `<height>p<fps>` (`1080p60`, `2160p120`). The Launch options sheet is asked for that frame rate and resolution, so the height must be one the sheet lists for the app: `2160` (the sheet's "4K" row, profile id `4k120` at 120 fps), `1440`, `1080` or `720`. The 4K row is offered only on a codec whose ladder has a 4K rung (AV1 or HEVC on the reference profile), so a `2160p…` entry also sets `codec: av1` or `codec: h265`; with H.264 the sheet keeps 4K disabled.
+
 The run ends with one line:
 
 ```
@@ -733,6 +735,41 @@ motion and motion that cancels are different bundles.
 | `nothing_held_at_end` | every key and button the page was sent down was also sent up, as the page received them. The product's own held-key set is not exposed, so a key the page failed to release on the host is not seen here |
 | `input_to_photon_ms` | `pass: null` (no limit is calibrated); `expected` carries the count, median and max of the samples from eight `__qBench.pressKey` rounds. A sample that is not a finite number is not counted; none at all says the marker echoed no key |
 
+### The shaped scenario (stream-shaped, #1286)
+
+```
+make e2e-run TARGET=... PLAN=c2 HOOKS=<dir>     # needs the hook shape:c2
+```
+
+`stream-shaped` is `stream-hold` plus `shape` (a level name, `^[a-z0-9-]{1,40}$`), `shape_at_s` and
+`shape_for_s`. It applies the hook `shape:<shape>` `shape_at_s` after the first frame, clears it
+`shape_for_s` after the apply, and holds on so the post window keeps its length. `scenario.json`
+gains `windows`: `pre`, `impaired` and `post`, each with `deltas` (`freeze_count`, `packets_lost`)
+and `medians` of the deciding metrics. `null` is never `0`.
+
+- **One clock.** `marks.jsonl` (the impair and clear edges), the `/stats` rows and the bench rows
+  are all on the browser clock: the bench rows drop their host stamps. The collector moves the
+  host's rows of a scenario with `marks.jsonl` onto that clock by `clock_offset_ms`.
+- **Windows.** A `/stats` sample covers the time since the previous one. The first has no start
+  and is not windowed. A window across an edge counts in neither phase.
+- **Upload.** `metrics.jsonl` holds only the bench windows and `/stats` polls that sit wholly inside
+  one phase, each stamped 1 ms before its end, so bench files each row in the phase the scenario
+  judged it in. The collector applies the same rule to the control plane's copies, and adds
+  nothing after the hold end.
+- **Flush.** After the hold, the scenario waits up to 8 s for a `/stats` sample at or past the
+  hold end. Samples after the hold end are cut.
+- **Deciding metrics.** `jitter_buffer_ms`, `stage_assembly_mean_ms` and `stage_jb_target_mean_ms`
+  are WebRTC only. A WebTransport run is judged without them.
+- **Errors.** A late hook (over 2 s), a flush timeout, no measured clock offset or a missing
+  deciding metric makes the run an `error`. `e2e-post` does not post a `stream-shaped` run in
+  error: bench_submit.py cannot mark a run invalid, and its samples would land in
+  `window=impaired`.
+- **Posting.** `marks.jsonl` is allowed on `stream-shaped` only, and required there: one `impair`,
+  then one later `clear`, both with the scenario's `shape`, in whole milliseconds. A
+  `stream-shaped` run with no measured `clock_offset_ms` is not posted. A `stream-shaped` scenario
+  whose manifest lacks `shaped_rows: 2` came from an older runner: `e2e-collect` and `e2e-post`
+  refuse it, before any request or file change, and say to re-run it with the current runner.
+
 ### The pack for a remote tester
 
 `make e2e-pack [OUT=<path without extension>]` writes the client half as one archive, `OUT.tar.gz`
@@ -785,7 +822,7 @@ A directory, zipped when it is handed between machines.
 
 | file | holds |
 |---|---|
-| `manifest.json` | `format: 1`, `suite_run_id`, the `plan` as run, `started_at_ms` and `ended_at_ms`, the runner's commit (`runner.dirty: true` when tracked files differ from it), which `halves` are present (`client`, `host`), the scenario directories in order, `not_recorded` (each fact with why), what was `redacted` |
+| `manifest.json` | `format: 1`, `suite_run_id`, the `plan` as run, `started_at_ms` and `ended_at_ms`, the runner's commit (`runner.dirty: true` when tracked files differ from it), which `halves` are present (`client`, `host`), the scenario directories in order, `shaped_rows` (`2` from a runner whose stream-shaped rows post in phase), `not_recorded` (each fact with why), what was `redacted` |
 | `client.json` | the test client: `kind` (`web` or `native`), browser, operating system, CPU, GPU adapter, displays, decode support per codec, power source |
 | `builds.json` | `components`: the exact build of each part (control plane, node agent, web client, app image, reference app, GPU driver, ...). A part that cannot say is `null` and `unknown` gives the reason |
 | `network.json` | `path` facts, and `shaping` (`null` when none was applied) |

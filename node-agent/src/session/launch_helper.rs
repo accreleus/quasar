@@ -133,7 +133,7 @@ pub enum LaunchState {
 }
 
 impl LaunchState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             LaunchState::Starting => "starting",
             LaunchState::ClientOnly => "client_only",
@@ -166,7 +166,7 @@ pub enum NeedsUser {
 }
 
 impl NeedsUser {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             NeedsUser::SignIn => "sign_in",
             NeedsUser::SteamGuard => "steam_guard",
@@ -356,7 +356,7 @@ pub struct LaunchReports {
 /// `QUASAR_STEAM_REVEAL_CAP_SECS`, no higher than the app boot watchdog's budget, or than
 /// that budget's default when the watchdog is off.
 pub fn reveal_cap(raw: Option<String>, boot_budget: Option<Duration>) -> Duration {
-    let secs = match raw {
+    let secs = match crate::env_value::non_blank(raw) {
         Some(v) => v.trim().parse::<u64>().unwrap_or_else(|_| {
             tracing::warn!(
                 token = "knob-invalid-steam-reveal-cap",
@@ -1100,6 +1100,17 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
 
+    #[test]
+    fn a_blank_reveal_cap_is_the_default_without_a_warning() {
+        let lines = crate::test_log::logged(|| {
+            for blank in ["", "  "] {
+                let cap = reveal_cap(Some(blank.into()), None);
+                assert_eq!(cap, reveal_cap(None, None));
+            }
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
     fn env(flags: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("STEAM_STARTUP_FLAGS".to_string(), flags.to_string())])
     }
@@ -1405,13 +1416,23 @@ mod tests {
                 .map(|s| s.as_str().unwrap().to_string())
         }
 
-        fn traces(&mut self) -> Vec<serde_json::Value> {
+        /// What has been emitted so far, waiting up to 5 s for `expect` events: the state is
+        /// written under the lock and its trace emitted after it, so `wait_for` can return first.
+        fn traces(&mut self, expect: usize) -> Vec<serde_json::Value> {
+            let deadline = Instant::now() + Duration::from_secs(5);
             let mut out = Vec::new();
-            while let Ok((sid, event)) = self.trace_rx.try_recv() {
-                assert_eq!((sid.as_str(), event.event), ("s1", "app.launch_state"));
-                out.push(event.payload);
+            loop {
+                match self.trace_rx.try_recv() {
+                    Ok((sid, event)) => {
+                        assert_eq!((sid.as_str(), event.event), ("s1", "app.launch_state"));
+                        out.push(event.payload);
+                    }
+                    Err(_) if out.len() < expect && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return out,
+                }
             }
-            out
         }
 
         fn wait_for(&self, what: impl Fn(&LaunchReports) -> bool) {
@@ -1477,7 +1498,7 @@ mod tests {
         assert_eq!(s.socket().reports().game_window_on_screen, None);
         assert_eq!(s.socket().reports().needs_user, None);
         assert_eq!(s.wire_state().as_deref(), Some("game_exited"));
-        let states: Vec<_> = s.traces().iter().map(|p| p["state"].clone()).collect();
+        let states: Vec<_> = s.traces(4).iter().map(|p| p["state"].clone()).collect();
         assert_eq!(
             states,
             ["starting", "client_only", "game_running", "game_exited"],
@@ -1491,7 +1512,7 @@ mod tests {
         s.connect().write_all(CLIENT_ONLY).unwrap();
         s.wait_for(|r| r.launch_state.is_some());
         assert_eq!(
-            s.traces(),
+            s.traces(1),
             [serde_json::json!({"state": "client_only", "appid": "620"})]
         );
     }
@@ -1518,7 +1539,7 @@ mod tests {
             s.socket().reports().launch_state,
             Some(LaunchState::ClientOnly)
         );
-        assert_eq!(s.traces().len(), 1);
+        assert_eq!(s.traces(1).len(), 1);
     }
 
     #[test]
@@ -1581,7 +1602,7 @@ mod tests {
                 Err(e) => panic!("{e}"),
             }
         }
-        let read = s.traces().len() as u32;
+        let read = s.traces(0).len() as u32;
         assert!(
             held_off,
             "the writer was never held off ({sent} lines sent)"
@@ -1683,7 +1704,7 @@ mod tests {
             Some(LaunchState::GameExited)
         );
         assert_eq!(s.wire_state().as_deref(), Some("game_exited"));
-        let states: Vec<_> = s.traces().iter().map(|p| p["state"].clone()).collect();
+        let states: Vec<_> = s.traces(2).iter().map(|p| p["state"].clone()).collect();
         assert_eq!(states, ["game_running", "game_exited"]);
     }
 
@@ -1696,7 +1717,7 @@ mod tests {
             helper.write_all(&state_line(state)).unwrap();
         }
         s.wait_for(|r| r.launch_state == Some(LaunchState::GameExited));
-        let states: Vec<_> = s.traces().iter().map(|p| p["state"].clone()).collect();
+        let states: Vec<_> = s.traces(3).iter().map(|p| p["state"].clone()).collect();
         assert_eq!(states, ["game_running", "starting", "game_exited"]);
     }
 
@@ -1864,7 +1885,7 @@ mod tests {
         std::thread::sleep(POLL * 2);
         assert_eq!(s.socket().reports(), LaunchReports::default());
         assert_eq!(s.wire_state(), None);
-        assert!(s.traces().is_empty());
+        assert!(s.traces(0).is_empty());
         s.socket = None;
         assert!(!dir.exists() && !marker.exists());
     }
@@ -2114,7 +2135,7 @@ mod tests {
             "watch-only"
         );
         assert_eq!(s.socket().reports().launch_state, None);
-        assert!(s.traces().is_empty());
+        assert!(s.traces(0).is_empty());
 
         mount.arm(Some(620));
         helper.write_all(&state_line("game_running")).unwrap();
@@ -2126,7 +2147,7 @@ mod tests {
             s.socket().reports().helper_connected,
             "arming keeps the connection's word"
         );
-        let traces = s.traces();
+        let traces = s.traces(1);
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0]["appid"], "620");
 

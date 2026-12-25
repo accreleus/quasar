@@ -56,7 +56,14 @@ else
   dx_warn devtools "scripts/verify.sh build failed — containerized test targets will not work yet"
 fi
 
-# ── 4. doctor ────────────────────────────────────────────────────────────────
+# ── 4. git hooks ─────────────────────────────────────────────────────────────
+hooks_out="$(bash "$DX_DIR/hooks.sh" install 2>&1 || true)"
+case "$hooks_out" in
+  *"RESULT status=ok"*) dx_pass hooks "pre-commit and pre-push installed from origin/develop" ;;
+  *) dx_warn hooks "$(printf '%s\n' "$hooks_out" | sed -n 's/^\(WARN\|FAIL\) //p' | tr '\n' ';')" ;;
+esac
+
+# ── 5. doctor ────────────────────────────────────────────────────────────────
 dx_info "--- doctor ---"
 doctor_rc=0
 bash "$DX_DIR/doctor.sh" || doctor_rc=$?

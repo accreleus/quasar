@@ -37,7 +37,7 @@ const ITEM_LABELS: Record<StripItem, string> = {
   metrics: "FPS, latency, bitrate",
   hint: "Menu shortcut hint",
   capture: "Capture input",
-  exit: "Exit session",
+  exit: "End session",
   mic: "Microphone",
   fullscreen: "Fullscreen",
 };
@@ -45,7 +45,7 @@ const ITEM_LABELS: Record<StripItem, string> = {
 /** capture/exit are one-click controls, not status readouts — the five items
  *  above them describe the stream, these two act on it. They get their own
  *  group in the list so the switch above them ("Codec", say) doesn't read as
- *  the same kind of thing as "Exit session". */
+ *  the same kind of thing as "End session". */
 const ACTION_ITEMS: ReadonlySet<StripItem> = new Set(["capture", "exit"]);
 
 /** Auto-hide, in the user's words. The mock's "After 10 seconds" is dropped:

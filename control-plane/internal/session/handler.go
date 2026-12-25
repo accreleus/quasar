@@ -42,6 +42,8 @@ type Handler struct {
 	// of signaling coordinates. Nil is the default and the LAN case; it still
 	// serializes as [] — see newSignalingResp.
 	iceServers []ice.Server
+	// requireAuth is kept so the event stream can re-run it on each heartbeat.
+	requireAuth func(http.Handler) http.Handler
 }
 
 // capacityExhaustedRetryAfterSeconds is the Retry-After on a 503
@@ -93,6 +95,8 @@ func (h *Handler) Register(mux httpx.Router, requireAuth func(http.Handler) http
 	mux.Handle("POST /v1/sessions", requireAuth(http.HandlerFunc(h.handleLaunch)))
 	mux.Handle("GET /v1/sessions", requireAuth(http.HandlerFunc(h.handleList)))
 	mux.Handle("GET /v1/sessions/{id}", requireAuth(http.HandlerFunc(h.handleGet)))
+	h.requireAuth = requireAuth
+	mux.Handle("GET /v1/sessions/{id}/events", requireAuth(http.HandlerFunc(h.handleEvents)))
 	mux.Handle("POST /v1/sessions/{id}/signaling-token", requireAuth(http.HandlerFunc(h.handleSignalingToken)))
 	mux.Handle("POST /v1/sessions/{id}/transport-token", requireAuth(http.HandlerFunc(h.handleTransportToken)))
 	stop := requireAuth(http.HandlerFunc(h.handleStop))
@@ -283,10 +287,11 @@ type sessionResp struct {
 	TransportReason         *string `json:"transport_reason"`
 	TransportFallbackReason *string `json:"transport_fallback_reason"`
 	// Always serialized, null before the stream plan wrote one. semantics: control-api.md §The session's pyrowave
-	PyroWave  *PyroWaveRecord `json:"pyrowave"`
-	CreatedAt time.Time       `json:"created_at"`
-	StartedAt *time.Time      `json:"started_at"`
-	EndedAt   *time.Time      `json:"ended_at"`
+	PyroWave *PyroWaveRecord `json:"pyrowave"`
+	lifecycleResp
+	CreatedAt time.Time  `json:"created_at"`
+	StartedAt *time.Time `json:"started_at"`
+	EndedAt   *time.Time `json:"ended_at"`
 }
 
 type signalingResp struct {
@@ -319,20 +324,48 @@ func (h *Handler) newSignalingResp(r *http.Request, token string, expiresAt time
 // toSessionResp serializes with NO external-resolution overlay, for paths with
 // no coordinator in hand; the HTTP handlers go through h.sessionResp.
 func toSessionResp(s Session) sessionResp {
-	return toSessionRespExt(s, externalState{}, false)
+	return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: defaultStartToRunningTimeout})
 }
 
-// sessionResp is toSessionResp with the coordinator's live external-resolution
-// cache folded in. A nil coordinator degrades to the plain form.
-func (h *Handler) sessionResp(s Session) sessionResp {
+// rereadSessionResp re-reads the row and serializes it under its per-session
+// and per-host lifecycle locks so mutation responses carry the exact revision
+// of their envelope. Falls back to s if the follow-up read fails after the
+// mutation already committed.
+func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp {
+	if h.store != nil {
+		if _, resp, err := h.lockedSessionResp(ctx, s.ID); err == nil {
+			return resp
+		}
+	}
 	if h.coord == nil {
 		return toSessionResp(s)
 	}
-	st, ok := h.coord.ExternalState(s.ID)
-	return toSessionRespExt(s, st, ok)
+	return h.sessionRespHeld(s)
 }
 
-func toSessionRespExt(s Session, ext externalState, haveExt bool) sessionResp {
+// sessionRespHeld builds sessionResp for a caller that holds the session's
+// lifecycle read locks (or for a pure-row terminal session). Terminal envelopes
+// ignore all process-local state.
+func (h *Handler) sessionRespHeld(s Session) sessionResp {
+	if s.State.IsTerminal() {
+		return toSessionRespExt(s, externalState{}, false, lifecycleLocal{StartTimeout: h.coord.startToRunningTimeout})
+	}
+	st, ok := h.coord.ExternalState(s.ID)
+	return toSessionRespExt(s, st, ok, h.coord.lifecycleLocal(s))
+}
+
+// lockedSessionResp reads the row and serializes it under its per-host and
+// per-session read locks, so the revision it serves names exactly this envelope
+// (#1760 rule 6).
+func (h *Handler) lockedSessionResp(ctx context.Context, id string) (Session, sessionResp, error) {
+	if h.coord == nil {
+		sess, err := h.store.Get(ctx, id)
+		return sess, toSessionResp(sess), err
+	}
+	return h.coord.readSessionLifecycle(ctx, id, h.sessionRespHeld)
+}
+
+func toSessionRespExt(s Session, ext externalState, haveExt bool, local lifecycleLocal) sessionResp {
 	stream := streamResp{
 		Width: s.Width, Height: s.Height, FPS: s.FPS,
 		BitrateKbps: s.BitrateKbps, H264Profile: s.H264Profile,
@@ -341,7 +374,7 @@ func toSessionRespExt(s Session, ext externalState, haveExt bool) sessionResp {
 		Mic:        s.Mic,
 		Rungs:      rungPairs(profile.AvailableRungs(s.Width, s.Height)),
 	}
-	if haveExt {
+	if haveExt && !s.State.IsTerminal() {
 		// Emitted whenever the size is KNOWN, including when it equals the launch
 		// size. Suppressing that case would make the poll non-authoritative: a
 		// client holding its last-acked value on absence could never learn that
@@ -368,7 +401,7 @@ func toSessionRespExt(s Session, ext externalState, haveExt bool) sessionResp {
 			stream.UIScale = &scale
 		}
 	}
-	return sessionRespWithStream(s, stream)
+	return sessionRespWithStream(s, stream, local)
 }
 
 // rungPairs flattens the ladder to the wire's [[w,h], …] shape.
@@ -380,7 +413,7 @@ func rungPairs(rungs []profile.Rung) [][2]int32 {
 	return out
 }
 
-func sessionRespWithStream(s Session, stream streamResp) sessionResp {
+func sessionRespWithStream(s Session, stream streamResp, local lifecycleLocal) sessionResp {
 	return sessionResp{
 		ID:              s.ID,
 		UserID:          s.UserID,
@@ -408,6 +441,7 @@ func sessionRespWithStream(s Session, stream streamResp) sessionResp {
 
 		TransportFallbackReason: s.TransportFallbackReason,
 		PyroWave:                s.PyroWave,
+		lifecycleResp:           deriveLifecycle(s, local),
 		Stream:                  stream,
 		CreatedAt:               s.CreatedAt,
 		StartedAt:               s.StartedAt,
@@ -630,7 +664,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	h.recordActivity(r.Context(), user.ID, "session.launched", "session", res.Session.ID, launched)
 
 	body := map[string]any{
-		"session":   h.sessionResp(res.Session),
+		"session":   h.rereadSessionResp(r.Context(), res.Session),
 		"signaling": h.newSignalingResp(r, res.SignalingToken, res.TokenExpiresAt),
 	}
 	if res.Transport != nil {
@@ -660,7 +694,7 @@ func (h *Handler) handleSteamWarm(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 	user, _ := auth.UserFromContext(r.Context())
-	sess, err := h.store.Get(r.Context(), r.PathValue("id"))
+	sess, resp, err := h.lockedSessionResp(r.Context(), r.PathValue("id"))
 	if errors.Is(err, ErrNotFound) || (err == nil && parkedHidden(user, sess, true)) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "session not found")
 		return
@@ -673,7 +707,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusForbidden, httpx.CodeForbidden, "not your session")
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"session": h.sessionResp(sess)})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"session": resp})
 }
 
 func (h *Handler) handleSignalingToken(w http.ResponseWriter, r *http.Request) {
@@ -808,7 +842,19 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]sessionResp, 0, len(sessions))
 	for _, s := range sessions {
-		items = append(items, h.sessionResp(s))
+		if h.coord == nil {
+			items = append(items, toSessionResp(s))
+			continue
+		}
+		if s.State.IsTerminal() {
+			items = append(items, h.sessionRespHeld(s))
+			continue
+		}
+		if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
+			items = append(items, resp)
+		} else if !errors.Is(rerr, ErrNotFound) {
+			items = append(items, h.sessionRespHeld(s))
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }
@@ -839,7 +885,11 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wasTerminal := sess.State.IsTerminal()
-	sess, err = h.coord.Stop(stopCtx, id, stopReasonUserRequested)
+	endReason := EndReasonUserStopped
+	if user.ID != sess.UserID {
+		endReason = EndReasonAdminStopped
+	}
+	sess, err = h.coord.StopAs(stopCtx, id, stopReasonUserRequested, endReason)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return
@@ -854,7 +904,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 	if wasTerminal {
 		status = http.StatusOK
 	}
-	httpx.WriteJSON(w, status, map[string]any{"session": h.sessionResp(sess)})
+	httpx.WriteJSON(w, status, map[string]any{"session": h.rereadSessionResp(r.Context(), sess)})
 }
 
 // handleSwap swaps a running session's source app. Owner-or-admin, validated
@@ -937,7 +987,7 @@ func (h *Handler) handleSwap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.sessionResp(swapped)})
+	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.rereadSessionResp(r.Context(), swapped)})
 }
 
 // handleDisplayUpdate changes a running session's render resolution or UI scale.
@@ -1015,7 +1065,7 @@ func (h *Handler) handleDisplayUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.sessionResp(updated)})
+	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"session": h.rereadSessionResp(r.Context(), updated)})
 }
 
 // --- helpers -----------------------------------------------------------------
@@ -1371,8 +1421,23 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]adminSessionResp, 0, len(sessions))
 	for _, s := range sessions {
+		var sr sessionResp
+		switch {
+		case h.coord == nil:
+			sr = toSessionResp(s.Session)
+		case s.State.IsTerminal():
+			sr = h.sessionRespHeld(s.Session)
+		default:
+			if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
+				sr = resp
+			} else if errors.Is(rerr, ErrNotFound) {
+				continue
+			} else {
+				sr = h.sessionRespHeld(s.Session)
+			}
+		}
 		item := adminSessionResp{
-			sessionResp: h.sessionResp(s.Session),
+			sessionResp: sr,
 			Username:    s.Username,
 			AppName:     s.AppName,
 			HostName:    s.HostName,

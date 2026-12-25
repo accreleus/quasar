@@ -85,6 +85,10 @@ type Coordinator struct {
 	// display owns the per-session external-resolution cache and its mutex.
 	// Ephemeral by design — see displayState.
 	display *displayState
+	// life orders lifecycle reads against process-local changes (lifecycle.go).
+	life *lifecycleLock
+	// events wakes the session event streams (events.go).
+	events *eventHub
 
 	// homes is the P5-02 storage seam; nil means no provider, and managed-home
 	// launches then fail loudly (WithHomeProvider).
@@ -119,6 +123,12 @@ type Coordinator struct {
 	// nothing restores a hold that already cleared: heartbeat and reconcile only
 	// resend stops (shortcut: in memory like stopRequested, #1615).
 	adopterStops map[string]adopterStop
+	// unappliedProofs tracks runtime ids whose qualified terminal proof failed
+	// to apply in the DB (hostID -> set of runtime sessionIDs) for the live
+	// process, guarding endHeldPlay against reparking a smaller fresh build at
+	// the declined runtime's dimensions until a retried proof succeeds (under
+	// stopMu).
+	unappliedProofs map[string]map[string]struct{}
 
 	// forgetters hold per-session in-memory state to drop when a session goes
 	// terminal (#402). Written once at construction, read-only after, so no lock
@@ -142,17 +152,31 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 		startToRunningTimeout: defaultStartToRunningTimeout,
 		stopRequested:         make(map[string]time.Time),
 		adopterStops:          make(map[string]adopterStop),
+		unappliedProofs:       make(map[string]map[string]struct{}),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	for _, o := range opts {
 		o(c)
 	}
 	c.swapper = newSwapper(c.store, c.dispatcher, c.log, c.swapSpec, c.supersedeParkedHolder)
-	c.health = newHealthEvaluator(c.store, c.log, c.failSessionWithDetail)
+	c.health = newHealthEvaluator(c.store, c.log, func(id, reason string, detail *string) {
+		c.failSessionIf(id, nil, reason, detail, EndReasonStreamUnsustainable)
+	})
 	c.display = newDisplayState()
+	c.life = newLifecycleLock()
+	c.events = newEventHub(c.store, c.log)
+	c.store.setWake(c.wakeSession)
+	c.swapper.wake = c.wakeSession
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()
 	return c
+}
+
+// wakeSession notifies any open SSE streams for sessionID directly.
+func (c *Coordinator) wakeSession(sessionID string) {
+	if c.events != nil {
+		c.events.wake(sessionID)
+	}
 }
 
 // Close cancels the lifecycle context, stopping in-flight watchdogs. Idempotent.
@@ -160,6 +184,7 @@ func (c *Coordinator) Close() {
 	if c.cancel != nil {
 		c.cancel()
 	}
+	c.events.Close()
 }
 
 // forgetTerminalSession drops per-session in-memory state from every registered
@@ -225,6 +250,42 @@ func (c *Coordinator) adopterProven(adopter string) {
 	c.stopMu.Unlock()
 }
 
+func (c *Coordinator) recordUnappliedProof(hostID, runtimeID string) {
+	c.stopMu.Lock()
+	set := c.unappliedProofs[hostID]
+	if set == nil {
+		set = make(map[string]struct{})
+		c.unappliedProofs[hostID] = set
+	}
+	set[runtimeID] = struct{}{}
+	c.stopMu.Unlock()
+}
+
+func (c *Coordinator) clearUnappliedProof(hostID, runtimeID string) {
+	c.stopMu.Lock()
+	if set := c.unappliedProofs[hostID]; set != nil {
+		delete(set, runtimeID)
+		if len(set) == 0 {
+			delete(c.unappliedProofs, hostID)
+		}
+	}
+	c.stopMu.Unlock()
+}
+
+func (c *Coordinator) unappliedProofsForHost(hostID string) []string {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	set := c.unappliedProofs[hostID]
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	return out
+}
+
 // noteStopRequested keeps the first time only: a repeated stop must not restart
 // the grace.
 func (c *Coordinator) noteStopRequested(sessionID string) {
@@ -273,13 +334,19 @@ func (c *Coordinator) Launch(ctx context.Context, userID, appID string, ov Strea
 // Stop transitions to stopping and tells the agent to tear down; the agent
 // confirms via AgentState. Idempotent on a terminal session.
 func (c *Coordinator) Stop(ctx context.Context, sessionID, reason string) (Session, error) {
-	return c.stop(ctx, sessionID, nil, reason, true)
+	return c.stopAs(ctx, sessionID, nil, reason, endReasonForStop(reason), true)
+}
+
+// StopAs is Stop recording endReason rather than the one reason implies (an
+// admin stopping another user's session sends user_requested to the agent).
+func (c *Coordinator) StopAs(ctx context.Context, sessionID, reason, endReason string) (Session, error) {
+	return c.stopAs(ctx, sessionID, nil, reason, endReason, true)
 }
 
 // StopByAdmin stops a session as an admin's DELETE /v1/sessions/{id} does, without awaiting the
 // agent's ack.
 func (c *Coordinator) StopByAdmin(ctx context.Context, sessionID string) error {
-	_, err := c.stop(ctx, sessionID, nil, stopReasonUserRequested, false)
+	_, err := c.stopAs(ctx, sessionID, nil, stopReasonUserRequested, EndReasonAdminStopped, false)
 	if errors.Is(err, errStopNotDelivered) {
 		return nil // AgentHeartbeat re-sends it
 	}
@@ -294,6 +361,10 @@ var errStopNotDelivered = errors.New("session_stop not delivered")
 // (errSessionMoved otherwise); see Store.transition. With awaitAck false a failed
 // dispatch returns the committed session together with errStopNotDelivered.
 func (c *Coordinator) stop(ctx context.Context, sessionID string, only rowGuard, reason string, awaitAck bool) (Session, error) {
+	return c.stopAs(ctx, sessionID, only, reason, endReasonForStop(reason), awaitAck)
+}
+
+func (c *Coordinator) stopAs(ctx context.Context, sessionID string, only rowGuard, reason, endReason string, awaitAck bool) (Session, error) {
 	sess, err := c.store.Get(ctx, sessionID)
 	if err != nil {
 		return Session{}, err
@@ -303,11 +374,12 @@ func (c *Coordinator) stop(ctx context.Context, sessionID string, only rowGuard,
 		return sess, nil
 	}
 
-	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, &reason)
+	sess, err = c.store.transition(ctx, sessionID, "", only, StateStopping, strptr("stop requested"), nil, nil, &reason, &endReason)
 	if err != nil {
 		return Session{}, err
 	}
 	c.noteStopRequested(sessionID)
+	c.wakeSession(sessionID)
 
 	if sess.HostID != nil {
 		cmd := agentws.SessionStopCmd{Type: "session_stop", ID: newCmdID(), SessionID: sessionID, Reason: reason}
@@ -494,6 +566,7 @@ func (c *Coordinator) endReaped(ctx context.Context, reaped []Session, reasonSou
 			c.recordSessionFailed(ctx, sess, "control_plane", nil, reason)
 		}
 		c.afterTerminal(sess, reasonSource)
+		c.wakeSession(sess.ID)
 	}
 }
 
@@ -501,20 +574,37 @@ func (c *Coordinator) endReaped(ctx context.Context, reaped []Session, reasonSou
 // keys the client banner on a state_detail prefix, not on error_message. A nil
 // detail leaves it untouched (COALESCE).
 func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *string) {
-	sess, err := c.store.Transition(context.Background(), sessionID, StateFailed, detail, &reason)
+	c.failSessionIf(sessionID, nil, reason, detail, "")
+}
+
+// failSessionIf fails the session only while only holds for the locked row (nil:
+// always), and reports whether this call moved the row. An empty endReason
+// leaves end_reason to the derive default.
+func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string, endReason string) bool {
+	var er *string
+	if endReason != "" {
+		er = &endReason
+	}
+	sess, err := c.store.transition(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er)
+	if errors.Is(err, errSessionMoved) {
+		// The guard said no: the expected end of every healthy start watchdog (#1761), so not worth an Info line.
+		c.log.Debug("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
+		return false
+	}
 	if errors.Is(err, ErrInvalidTransition) {
-		c.log.Info("session already ended; not failing it", "session_id", sessionID, "reason", reason)
-		return
+		c.log.Info("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
+		return false
 	}
 	if err != nil {
 		c.log.Error("fail session", "session_id", sessionID, "reason", reason, "err", err)
-		return
+		return false
 	}
 	// A stop that owned the row coerces the failure to `stopped` (CoerceReport):
 	// that is the stop's end, not a failure.
 	if sess.State != StateFailed {
 		c.afterTerminal(sess, "control_plane")
-		return
+		c.wakeSession(sessionID)
+		return true
 	}
 	c.log.Warn("session failed", "session_id", sessionID, "reason", reason)
 	c.recordSessionFailed(context.Background(), sess, "control_plane", nil, reason)
@@ -524,6 +614,7 @@ func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *st
 	c.health.forget(sessionID)
 	c.display.forget(sessionID)
 	c.swapper.forget(sessionID) // #405: any orphaned pending swap
+	c.forgetAppLaunchState(sessionID)
 	// #402: a failed session's browser may never have attached, so nothing else
 	// evicts the relay's buffered signaling frames.
 	c.forgetTerminalSession(sessionID)
@@ -531,6 +622,8 @@ func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *st
 	// failure would, so re-eval console auto-start now rather than at the next
 	// capacity report. After the transition commits.
 	c.fireConsoleReeval(sess.HostID, sessionID)
+	c.wakeSession(sessionID)
+	return true
 }
 
 // WithAuditor wires the audit store so the terminal-failure edge is recorded.

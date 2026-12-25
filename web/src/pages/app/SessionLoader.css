@@ -2,8 +2,9 @@
    SessionLoader — the launch scene and the stream handoff.
    Source: design_handoff_v3/screens/loading-v3.html +
    loading-to-stream-v3.html (§D of the handoff spec). Geometry,
-   keyframes and timings are the mock's; only the class names are
-   scoped (`sl-`) and the colours re-pointed onto the v3 tokens.
+   keyframes and timings are the mock's, except the aperture flash
+   (DESIGN.md override 19); class names are scoped (`sl-`) and the
+   colours re-pointed onto the v3 tokens.
    ============================================================ */
 
 .sl-root {
@@ -393,20 +394,33 @@
 }
 
 /* ---- Handoff ---- */
+
+/* Animating a 10px disc up to scale(230) makes WebKit stretch a 10px raster
+   bitmap across the viewport (#1819). Instead, fill the viewport and animate
+   the gradient radius directly via a registered length property. */
+@property --sl-ap {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Centre 50% calc(50% - 0.6px) matches the previous 10px box positioned at
+   top: 50%; left: 50%; transform: translate(-50%, -56%). Stop multipliers
+   match the previous box-shadows around the 5px radius disc (first glow
+   peaks right outside the disc, second spread/blur dominates around 7× and
+   fades to transparent by 18×). */
 .sl-aperture {
   position: fixed;
+  inset: 0;
   z-index: 20;
-  top: 50%;
-  left: 50%;
-  width: 10px;
-  aspect-ratio: 1;
-  border-radius: 50%;
   opacity: 0;
-  background: var(--loader-hot);
-  box-shadow:
-    0 0 30px 12px var(--loader-glow-2),
-    0 0 100px 35px var(--accent);
-  transform: translate(-50%, -56%) scale(0);
+  background: radial-gradient(
+    circle at 50% calc(50% - 0.6px),
+    var(--loader-hot) 0 var(--sl-ap),
+    var(--loader-glow-2) calc(var(--sl-ap) * 1.04),
+    var(--accent) calc(var(--sl-ap) * 7),
+    transparent calc(var(--sl-ap) * 18)
+  );
   pointer-events: none;
 }
 
@@ -635,22 +649,22 @@
   0%,
   20% {
     opacity: 0;
-    transform: translate(-50%, -56%) scale(0);
+    --sl-ap: 0px;
   }
 
   37% {
     opacity: 1;
-    transform: translate(-50%, -56%) scale(2);
+    --sl-ap: 10px;
   }
 
   62% {
     opacity: 1;
-    transform: translate(-50%, -56%) scale(180);
+    --sl-ap: 900px;
   }
 
   100% {
     opacity: 0;
-    transform: translate(-50%, -56%) scale(230);
+    --sl-ap: 1150px;
   }
 }
 

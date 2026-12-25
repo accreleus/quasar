@@ -26,6 +26,7 @@ pub mod ddc;
 pub mod diagnostic;
 mod encoder_compatibility;
 pub mod enrollment;
+mod env_value;
 /// The per-GPU codec advertisement rule (#301): registry plan × driver-compatibility
 /// exclusion × codec-probe verdict → each GPU's codec set, and the host union.
 mod gpu_codecs;

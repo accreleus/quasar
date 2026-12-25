@@ -222,38 +222,55 @@ describe("presentedFrameKey", () => {
 // per-frame interval, never one callback-to-callback span read as a long frame.
 describe("feedPresentedFrames (RVFC metadata, #552)", () => {
   type Frame = { presentedFrames: number; displayMs: number };
-  const run = (frames: Frame[]) => {
+  const run = (frames: Frame[], onTimeMs: number | null = null) => {
     let state: PresentFrameMetadataState = INITIAL_PRESENT_FRAME_METADATA_STATE;
-    const out: { frames: number; intervalMs: number | null }[] = [];
+    const out: { frames: number; intervalsMs: number[] }[] = [];
     for (const f of frames) {
-      const r = feedPresentedFrames(state, f.presentedFrames, f.displayMs);
+      const r = feedPresentedFrames(state, f.presentedFrames, f.displayMs, onTimeMs);
       state = r.nextState;
-      out.push({ frames: r.frames, intervalMs: r.intervalMs });
+      out.push({ frames: r.frames, intervalsMs: r.intervalsMs });
     }
     return out;
   };
 
-  it("a presentedFrames delta of 2 in one callback counts 2 frames and one 16.67 ms interval", () => {
-    // Seeded at presentedFrames 10 / display 1000; the next callback coalesced
-    // two presentations, 33.34 ms apart on the display clock.
+  it("a benign coalesce (2 frames over 2 refreshes) is two on-time frames, not one long one", () => {
     const r = run([
       { presentedFrames: 10, displayMs: 1000 },
       { presentedFrames: 12, displayMs: 1033.34 },
-    ]);
-    expect(r[0]).toEqual({ frames: 0, intervalMs: null });
+    ], 16.67);
+    expect(r[0]).toEqual({ frames: 0, intervalsMs: [] });
     expect(r[1]!.frames).toBe(2);
-    expect(r[1]!.intervalMs).toBeCloseTo(16.67, 6);
-    // NOT 33.34: the two presented frames share the span; one long frame was the
-    // callback-cadence bug #552.
-    expect(r[1]!.intervalMs).not.toBeCloseTo(33.34, 6);
+    expect(r[1]!.intervalsMs).toHaveLength(2);
+    for (const iv of r[1]!.intervalsMs) expect(iv).toBeCloseTo(16.67, 2);
   });
 
-  it("counts a deeper coalesce as its presented-frame delta with a per-frame interval", () => {
+  // #1791: the even split read this as seven 23.8 ms frames, σ ≈ 0.
+  it("a stall inside a coalesced callback is one long frame, not spread across its frames", () => {
+    const r = run([
+      { presentedFrames: 0, displayMs: 0 },
+      { presentedFrames: 7, displayMs: 166.7 },
+    ], 16.67);
+    expect(r[1]!.intervalsMs.slice(0, 6)).toEqual(Array(6).fill(16.67));
+    expect(r[1]!.intervalsMs[6]).toBeCloseTo(66.68, 6);
+    expect(summarizePresentWindow(r[1]!.intervalsMs, null, null).maxMs).toBeCloseTo(66.68, 6);
+  });
+
+  it("frames faster than on time share the span evenly", () => {
+    const r = run([
+      { presentedFrames: 0, displayMs: 0 },
+      { presentedFrames: 2, displayMs: 16.67 },
+    ], 16.67);
+    expect(r[1]!.intervalsMs).toEqual([8.335, 8.335]);
+  });
+
+  it("with no on-time estimate yet, a coalesced span is split evenly", () => {
     const r = run([
       { presentedFrames: 0, displayMs: 0 },
       { presentedFrames: 3, displayMs: 50 },
     ]);
-    expect(r[1]).toEqual({ frames: 3, intervalMs: 50 / 3 });
+    expect(r[1]!.frames).toBe(3);
+    expect(r[1]!.intervalsMs).toHaveLength(3);
+    for (const iv of r[1]!.intervalsMs) expect(iv).toBeCloseTo(50 / 3, 9);
   });
 
   it("a duplicate tick (presentedFrames delta 0) yields no sample and preserves state", () => {
@@ -262,8 +279,8 @@ describe("feedPresentedFrames (RVFC metadata, #552)", () => {
       { presentedFrames: 5, displayMs: 10 }, // tick for the same presented frame
       { presentedFrames: 6, displayMs: 33.34 }, // next new frame: full gap, not 10 ms
     ]);
-    expect(r[1]).toEqual({ frames: 0, intervalMs: null });
-    expect(r[2]).toEqual({ frames: 1, intervalMs: 33.34 });
+    expect(r[1]).toEqual({ frames: 0, intervalsMs: [] });
+    expect(r[2]).toEqual({ frames: 1, intervalsMs: [33.34] });
   });
 
   it("reseeds rather than suppressing samples when the UA counter restarts", () => {
@@ -272,29 +289,27 @@ describe("feedPresentedFrames (RVFC metadata, #552)", () => {
       { presentedFrames: 2, displayMs: 100 }, // counter restarted (new element/run)
       { presentedFrames: 3, displayMs: 116.67 },
     ]);
-    expect(r[1]).toEqual({ frames: 0, intervalMs: null });
+    expect(r[1]).toEqual({ frames: 0, intervalsMs: [] });
     expect(r[2]!.frames).toBe(1);
-    expect(r[2]!.intervalMs).toBeCloseTo(16.67, 6);
+    expect(r[2]!.intervalsMs[0]).toBeCloseTo(16.67, 6);
   });
 
   it("a real dropped frame still reads as one long interval (delta 1)", () => {
     const r = run([
       { presentedFrames: 0, displayMs: 0 },
       { presentedFrames: 1, displayMs: 33.34 },
-    ]);
-    expect(r[1]).toEqual({ frames: 1, intervalMs: 33.34 });
+    ], 16.67);
+    expect(r[1]).toEqual({ frames: 1, intervalsMs: [33.34] });
   });
 
-  it("the interval is the elapsed display time per frame, independent of callback run time", () => {
-    // The interval is displayToDisplay / delta; nothing in this function reads a
-    // callback clock, so a delayed callback cannot move it.
+  it("the interval is the elapsed display time, independent of callback run time", () => {
     const r = run([
       { presentedFrames: 0, displayMs: 1000 },
       { presentedFrames: 1, displayMs: 1016.67 },
       { presentedFrames: 2, displayMs: 1033.34 },
     ]);
-    expect(r[1]!.intervalMs).toBeCloseTo(16.67, 6);
-    expect(r[2]!.intervalMs).toBeCloseTo(16.67, 6);
+    expect(r[1]!.intervalsMs[0]).toBeCloseTo(16.67, 6);
+    expect(r[2]!.intervalsMs[0]).toBeCloseTo(16.67, 6);
   });
 });
 

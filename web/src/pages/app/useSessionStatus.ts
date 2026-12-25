@@ -1,43 +1,36 @@
-// Session polling — health/host-lost/launch-progress (AS10-06, #484 §3.2/§3.3).
-// Extracted verbatim out of SessionPage as a behaviour-preserving move: same
-// poll cadences, fail-open rules, and setState ordering.
+// Session status — single revision-gated observer feeding launch progress,
+// stream health, display readback, host-lost detection, and swap transitions (B4).
 //
 // `externalSize`/`externalResizeSupported` are also written from OUTSIDE this
-// hook, by useDisplayPatch.ts on ack/revert (same PATCH endpoint the poll
-// below reads) — their setters are returned raw for that hook to call
-// directly.
+// hook, by useDisplayPatch.ts on ack/revert (same PATCH endpoint the observer
+// reads) — their setters are returned raw for that hook to call directly.
 import { shaderPercent as shaderPercentOf } from "./launchProgress";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { getSession } from "../../api/library";
 import type { Session } from "../../api/types";
-import { reportBestEffortFailure } from "../../lib/reportBestEffortFailure";
 import { healthBanner, type HealthBanner } from "./streamHealth";
 import { accessRevokedFailure, gameExitedFailure, launchFailureFromSession, settleFailure, showsAfterReveal, type LaunchFailure } from "./sessionFailure";
-
-/** #484 §3.3: cap on how long the loader waits for "app presented" after
- * "app booting" before revealing anyway. Build-time constant — the design
- * rejected extending frozen `protocol/signaling.md` for this. Independent of
- * the server-side `QUASAR_APP_BOOT_TIMEOUT_SECS` (default 300s); not read
- * from it. */
-const QUASAR_APP_PRESENT_REVEAL_MAX_MS = 180_000;
+import { isHostLost, serverLaunch, type ServerLaunch } from "./sessionLifecycle";
+import { LEGACY_REVEAL_MAX_MS, legacyLaunch } from "./legacyLifecycle";
+import { createSessionObserver, type SessionObserver } from "./sessionObserver";
 
 export interface SessionStatus {
+  /** Shared revision-gated session observer (SSE first, one adaptive fallback poll). */
+  observer: SessionObserver | null;
   /** Set to true when a host-offline reap is detected (state=failed, state_detail=host_lost). */
   hostLost: boolean;
   /** AS10-06: the latest computed stream-health banner (null = healthy / none). */
   health: HealthBanner | null;
   /** Task 13: session.started_at, for the drawer header's elapsed timer. */
   startedAt: string | null;
-  /** The session's pinned stream WxH, from the 5s poll. Null until the first poll answers. */
+  /** The session's pinned stream WxH, from the observer. Null until the first read answers. */
   polledStreamSize: { w: number; h: number } | null;
-  /** The server's `app_id` from the health poll; null until it answers. Never from an
-   *  answer older than one already applied. */
+  /** The server's `app_id`; null until it answers. Never from an answer older than one already applied. */
   polledAppId: string | null;
   /** Adaptive external resolution (§D5/§D6): what is ENCODED right now; null = still at launch size. */
   externalSize: { w: number; h: number } | null;
   /** Raw setter — also called by useDisplayPatch on ack/revert (see module header). */
   setExternalSize: Dispatch<SetStateAction<{ w: number; h: number } | null>>;
-  /** The server's ordered rung list; null until the first poll answers. */
+  /** The server's ordered rung list; null until the first read answers. */
   streamRungs: [number, number][] | null;
   /** undefined (= supported) unless told otherwise. */
   externalResizeSupported: boolean | undefined;
@@ -52,15 +45,18 @@ export interface SessionStatus {
   /** Amendment 84: the session's live UI scale, null until the control plane
    *  knows it. 1 is the session default. */
   polledUiScale: number | null;
-  /** UX assessment §2.2: the loader's substage copy while a launch is still in progress. */
+  /** UX assessment §2.2: the loader's substage copy while a launch is still in progress.
+   *  Null once a typed read has landed: `serverLaunch` says it instead. */
   launchDetail: string | null;
+  /** The typed launch phase and stall budget; null for a server without them. */
+  serverLaunch: ServerLaunch | null;
   /** Steam's shader progress (0-100) while the app boots; null when the read carries none. */
   shaderPercent: number | null;
   /** UX assessment §2.2: the loader's terminal verdict. Sticky once set. */
   launchFailure: LaunchFailure | null;
   /** The only way the sticky verdict is written — also called by SessionPage's WebRTC callbacks. */
   noteFailure: (next: LaunchFailure) => void;
-  /** #484 §3.2: has the app committed its first presented frame (or do we not need to wait for it)? */
+  /** #484 §3.2: may the stream be shown (`ready_to_reveal`)? Sticky. */
   appPresented: boolean;
   /** #482: has a host accepted this session (`host_id` set, or state past `assigned`)? Sticky. */
   hostAssigned: boolean;
@@ -80,53 +76,33 @@ export function useSessionStatus(
   revealStartedRef: { readonly current: boolean },
 ): SessionStatus {
   const [launchDetail, setLaunchDetail] = useState<string | null>("scheduling host");
-  // Sticky once set; derived only from the control plane's session record
-  // (launch poll below), never a client-side guess.
   const [launchFailure, setLaunchFailure] = useState<LaunchFailure | null>(null);
-  // #484 §3.2: flips true on the first `running` tick whose detail isn't
-  // literally "app booting" — covers both an app session reaching "app
-  // presented" and a no-app/older-agent session on its first running tick
-  // (fail-open rule 1: a stuck loader must be impossible; costs at most one
-  // extra ~1s poll tick, matching the design's "≤1s" reveal-latency bound).
   const [appPresented, setAppPresented] = useState(false);
-  // Steam's shader progress while the app boots (amendment 39): a display hint,
-  // never a state input. Null whenever the read does not carry a known step.
+  const [launch, setLaunch] = useState<ServerLaunch | null>(null);
+  const [serverReveals, setServerReveals] = useState(false);
   const [shaderPercent, setShaderPercent] = useState<number | null>(null);
   const [hostLost, setHostLost] = useState(false);
   const [health, setHealth] = useState<HealthBanner | null>(null);
-  // Not carried in router state (a fresh launch's started_at is still null
-  // there); populated from the 5s health poll below once the server reports it.
   const [startedAt, setStartedAt] = useState<string | null>(null);
-  // Null until first poll answers; the router-state tier string covers that
-  // gap so display controls are usable immediately after launch.
   const [polledStreamSize, setPolledStreamSize] = useState<{ w: number; h: number } | null>(null);
   const [polledAppId, setPolledAppId] = useState<string | null>(null);
-  // Adaptive external resolution (§D5/§D6), all three off the same 5s poll:
-  // streamRungs is null until first poll answers (client 16:9 fallback covers
-  // a pre-amendment control plane in the meantime).
   const [externalSize, setExternalSize] = useState<{ w: number; h: number } | null>(null);
-  // Amendment 84 (#996): what the control plane knows about the render size and
-  // UI scale. Presence-based like externalSize — the fields are absent while it
-  // does not know them, so absence must not be read as "the launch size".
   const [polledRenderSize, setPolledRenderSize] = useState<{ w: number; h: number } | null>(null);
   const [polledUiScale, setPolledUiScale] = useState<number | null>(null);
   const [streamRungs, setStreamRungs] = useState<[number, number][] | null>(null);
   const [externalResizeSupported, setExternalResizeSupported] = useState<boolean | undefined>(
     undefined,
   );
-  // ABR resolution ladder (T6b), off the same poll as externalSize but set
-  // UNCONDITIONALLY (not sticky): there's no acked ownership to preserve
-  // between polls, the ladder can flip it at any time.
   const [externalOwner, setExternalOwner] = useState<"auto" | "pinned" | undefined>(undefined);
-  // #482: both STICKY — once accepted/running stays true, since the launch
-  // poll below stops once running. hostAssigned reads host_id (the field the
-  // UI wrongly ignored per the #482 report), falling back to lifecycle state.
   const [hostAssigned, setHostAssigned] = useState(false);
   const [sessionRunning, setSessionRunning] = useState(false);
+  const [observer, setObserver] = useState<SessionObserver | null>(null);
+  const observerRef = useRef<SessionObserver | null>(null);
+  const appPresentedRef = useRef(appPresented);
+  appPresentedRef.current = appPresented;
+  const revealStartedLatest = useRef(revealStartedRef);
+  revealStartedLatest.current = revealStartedRef;
 
-  // Called from both pollers; sticky and safe only because this hook's
-  // lifetime is one session's (remounts per session id) — a shared/cached
-  // store would need to reset these on session-id change.
   const notePlacement = useCallback((session: Session) => {
     const placed =
       session.host_id != null ||
@@ -136,191 +112,140 @@ export function useSessionStatus(
     if (session.state === "running") setSessionRunning(true);
   }, []);
 
-  // The one writer of the sticky verdict. The control plane's word about the
-  // session's end outranks the page's own "unreachable" guess (settleFailure).
-  // Once the loader's reveal has begun it is inert, so a verdict only the loader
-  // could show (failed, ended) is dropped rather than held with no notice.
-  const noteFailure = useCallback(
-    (next: LaunchFailure) => {
-      if (revealStartedRef.current && !showsAfterReveal(next)) return;
-      setLaunchFailure((prev) => settleFailure(prev, next));
-    },
-    [revealStartedRef],
-  );
+  const noteFailure = useCallback((next: LaunchFailure) => {
+    if (revealStartedLatest.current.current && !showsAfterReveal(next)) return;
+    setLaunchFailure((prev) => settleFailure(prev, next));
+  }, []);
 
-  // When the WebRTC session drops unexpectedly, poll once to find out why — if
-  // the server says failed/host_lost we show a clear "host went offline" message.
-  const pollEndReason = useCallback(async () => {
-    if (!authToken || !sessionId || stopping) return;
-    try {
-      const { session } = await getSession(authToken, sessionId);
-      if (session.state === "failed" && session.state_detail === "host_lost") {
-        setHostLost(true);
-      }
-      const verdict = launchFailureFromSession(session);
-      if (verdict) noteFailure(verdict);
-    } catch (err) {
-      // best-effort; the status bar message is already informative
-      reportBestEffortFailure("silent-debug", "session: host-lost poll", err);
+  // One observer per (authToken, sessionId): SSE first, one adaptive fallback poll.
+  useEffect(() => {
+    if (!authToken || !sessionId) {
+      observerRef.current = null;
+      setObserver(null);
+      return;
     }
-  }, [authToken, sessionId, stopping, noteFailure]);
+    const obs = createSessionObserver(authToken, sessionId);
+    obs.setFast("launch", !appPresentedRef.current);
+    observerRef.current = obs;
+    setObserver(obs);
 
-  // AS10-06: 5s poll for computed stream health. Server computes, client only
-  // displays and lets the user choose.
-  useEffect(() => {
-    if (!authToken || !sessionId) return;
-    let cancelled = false;
-    // The interval does not wait for a slow answer: an answer older than one already
-    // applied must not move the app back (a pre-swap read landing after the commit).
-    let issued = 0;
-    let applied = 0;
-    const poll = async () => {
-      const seq = ++issued;
-      try {
-        const { session } = await getSession(authToken, sessionId);
-        if (cancelled) return;
-        if (seq > applied) {
-          applied = seq;
-          setPolledAppId(session.app_id);
-        }
-        if (session.state === "failed" && session.state_detail === "host_lost") {
-          setHostLost(true);
-          return;
-        }
-        const revoked = accessRevokedFailure(session);
-        if (revoked) noteFailure(revoked);
-        const exited = gameExitedFailure(session);
-        if (exited) noteFailure(exited);
-        notePlacement(session as Session);
-        // #484 §3.2: suppress the non-critical banners while the app hasn't
-        // presented — healthBanner() itself decides which kinds that covers.
-        setHealth(healthBanner(session as Session, appPresented));
-        setStartedAt(session.started_at);
-        // Stream WxH ceiling for `PATCH /v1/sessions/{id}/display` validation.
-        // Read from `session.stream` (contract: "always the truth"), not the
-        // router-state tier string (absent on a resumed/deep-linked session).
-        //
-        // Guarded and LAST in the tick: an unexpectedly absent block must not
-        // silently take the health banner and elapsed timer down with it.
-        const s = session.stream as
-          | {
-              width?: number;
-              height?: number;
-              external_width?: number;
-              external_height?: number;
-              rungs?: [number, number][];
-              external_resize_supported?: boolean;
-              external_owner?: "auto" | "pinned";
-              render_width?: number;
-              render_height?: number;
-              ui_scale?: number;
-            }
-          | undefined;
-        if (s?.width && s.height) setPolledStreamSize({ w: s.width, h: s.height });
-        if (s?.rungs) setStreamRungs(s.rungs);
-        if (s?.external_resize_supported != null) {
-          setExternalResizeSupported(s.external_resize_supported);
-        }
-        // Set only on presence (not sticky-reset): absence means either "back
-        // at launch" or "control plane forgot after restart" (§D5) — keep the
-        // last-acked value rather than flapping the control under the user.
-        if (s?.external_width && s.external_height) {
-          setExternalSize({ w: s.external_width, h: s.external_height });
-        }
-        // Amendment 84 (#996): the live render size and UI scale, which a second
-        // tab (or a takeover) reads instead of assuming the launch size. Same
-        // presence rule as externalSize: absent means the control plane does not
-        // know, so the last known value stands rather than flapping the control
-        // back to its default.
-        if (s?.render_width && s.render_height) setPolledRenderSize({ w: s.render_width, h: s.render_height });
-        if (s?.ui_scale != null) setPolledUiScale(s.ui_scale);
-        // Unconditional: absent = "no known owner", so the drawer must stop
-        // rendering the "Auto ·" chip immediately.
-        setExternalOwner(s?.external_owner);
-      } catch (err) {
-        // best-effort; banner just won't update this tick
-        reportBestEffortFailure("silent-debug", "session: health poll", err);
+    const unsubscribe = obs.subscribe((session) => {
+      // 1. Health, stream metadata, host-lost, and post-reveal end verdicts.
+      setPolledAppId(session.app_id);
+      if (isHostLost(session)) {
+        setHostLost(true);
+        return;
       }
-    };
-    void poll();
-    const t = setInterval(() => void poll(), 5000);
-    return () => {
-      cancelled = true;
-      clearInterval(t);
-    };
-  }, [authToken, sessionId, appPresented, noteFailure]);
+      const revoked = accessRevokedFailure(session);
+      if (revoked) noteFailure(revoked);
+      const exited = gameExitedFailure(session, revealStartedLatest.current.current);
+      if (exited) noteFailure(exited);
+      notePlacement(session);
+      setHealth(healthBanner(session, appPresentedRef.current));
+      setStartedAt(session.started_at);
 
-  // Polls quickly during launch for agent substage detail. #484 §3.2: used to
-  // stop at channelOpen — 30-50s before a cold app draws anything — so this is
-  // gated on `appPresented` instead, reusing the same state_detail poll (no
-  // new endpoint) to drive the loader's post-transport gate.
-  useEffect(() => {
-    if (!authToken || !sessionId || appPresented) return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const { session } = await getSession(authToken, sessionId);
-        if (cancelled) return;
-        // The control plane owns "this launch is over". Ask it, don't guess.
+      const s = session.stream as
+        | {
+            width?: number;
+            height?: number;
+            external_width?: number;
+            external_height?: number;
+            rungs?: [number, number][];
+            external_resize_supported?: boolean;
+            external_owner?: "auto" | "pinned";
+            render_width?: number;
+            render_height?: number;
+            ui_scale?: number;
+          }
+        | undefined;
+      if (s?.width && s.height) setPolledStreamSize({ w: s.width, h: s.height });
+      if (s?.rungs) setStreamRungs(s.rungs);
+      if (s?.external_resize_supported != null) {
+        setExternalResizeSupported(s.external_resize_supported);
+      }
+      if (s?.external_width && s.external_height) {
+        setExternalSize({ w: s.external_width, h: s.external_height });
+      }
+      if (s?.render_width && s.render_height) {
+        setPolledRenderSize({ w: s.render_width, h: s.render_height });
+      }
+      if (s?.ui_scale != null) setPolledUiScale(s.ui_scale);
+      setExternalOwner(s?.external_owner);
+
+      // 2. Pre-reveal failure verdicts and launch progress.
+      if (!revealStartedLatest.current.current) {
         const verdict = launchFailureFromSession(session);
         if (verdict) {
           noteFailure(verdict);
           return;
         }
-        notePlacement(session);
-        setShaderPercent(shaderPercentOf(session));
-        if (session.state === "assigned") setLaunchDetail("scheduling host");
-        else if (session.state === "starting") setLaunchDetail(session.state_detail ?? "building pipeline");
-        else if (session.state === "running" && session.state_detail === "app booting") setLaunchDetail("app booting");
-        else if (session.state === "running" && session.state_detail === "app presented") setAppPresented(true);
-        else if (session.state === "running") {
-          // No app container, or an older agent that never sends "app
-          // booting" — nothing further to wait for. Reveals on the SAME
-          // tick that stops sending progress copy (fail-open rule 1).
-          setLaunchDetail(null);
-          setAppPresented(true);
-        }
-      } catch (err) {
-        reportBestEffortFailure("silent-debug", "session: launch progress", err);
       }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 1_000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [authToken, sessionId, appPresented, noteFailure]);
-
-  // #484 §3.2 fail-open rule 2: bounds how long the loader stays gated on
-  // `appPresented` — armed from mount, disarmed once it flips true. A
-  // well-behaved launch flips within ~1s of `running`, so this rarely fires.
-  // On expiry: reveal anyway + console warning — a stuck loader must be
-  // impossible.
-  const revealCapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (appPresented) {
-      if (revealCapTimerRef.current) {
-        clearTimeout(revealCapTimerRef.current);
-        revealCapTimerRef.current = null;
-      }
-      return;
-    }
-    revealCapTimerRef.current = setTimeout(() => {
-      console.warn(
-        `session: app-present reveal cap (${QUASAR_APP_PRESENT_REVEAL_MAX_MS}ms) reached — revealing the stream anyway`,
+      if (appPresentedRef.current) return;
+      setShaderPercent(shaderPercentOf(session));
+      const typed = serverLaunch(session);
+      setLaunch((prev) =>
+        prev?.phase === typed?.phase && prev?.stallMs === typed?.stallMs ? prev : typed,
       );
-      setAppPresented(true);
-    }, QUASAR_APP_PRESENT_REVEAL_MAX_MS);
-    return () => {
-      if (revealCapTimerRef.current) {
-        clearTimeout(revealCapTimerRef.current);
-        revealCapTimerRef.current = null;
+      if (typed) {
+        setServerReveals(true);
+        setLaunchDetail(null);
+        if (session.ready_to_reveal) setAppPresented(true);
+        return;
       }
+      const legacy = legacyLaunch(session);
+      if (!legacy) return;
+      if (legacy.detail !== undefined) setLaunchDetail(legacy.detail);
+      if (legacy.presented) setAppPresented(true);
+    });
+
+    return () => {
+      unsubscribe();
+      obs.stop();
+      if (observerRef.current === obs) {
+        observerRef.current = null;
+      }
+      setObserver((prev) => (prev === obs ? null : prev));
     };
+  }, [authToken, sessionId, noteFailure, notePlacement]);
+
+  // Drop fallback polling from 1 s to 5 s once the app has presented (and
+  // re-evaluate healthBanner suppression on the latest snapshot).
+  useEffect(() => {
+    const obs = observerRef.current;
+    if (!obs) return;
+    obs.setFast("launch", !appPresented);
+    const latest = obs.latest();
+    if (latest) {
+      setHealth(healthBanner(latest, appPresented));
+    }
   }, [appPresented]);
 
+  // When the WebRTC session drops unexpectedly, trigger one read through the
+  // shared observer to find out why (host lost, access revoked, etc.).
+  const pollEndReason = useCallback(async () => {
+    if (!authToken || !sessionId || stopping) return;
+    const session = await observerRef.current?.pollNow();
+    if (!session) return;
+    if (isHostLost(session)) setHostLost(true);
+    const verdict = launchFailureFromSession(session);
+    if (verdict) noteFailure(verdict);
+  }, [authToken, sessionId, stopping, noteFailure]);
+
+  // Old-server path: bounds how long the loader waits for the reveal, armed from mount
+  // until the app presents or a typed read shows the server holds that clock.
+  useEffect(() => {
+    if (appPresented || serverReveals) return;
+    const t = setTimeout(() => {
+      console.warn(
+        `session: app-present reveal cap (${LEGACY_REVEAL_MAX_MS}ms) reached — revealing the stream anyway`,
+      );
+      setAppPresented(true);
+    }, LEGACY_REVEAL_MAX_MS);
+    return () => clearTimeout(t);
+  }, [appPresented, serverReveals]);
+
   return {
+    observer,
     hostLost,
     health,
     startedAt,
@@ -335,6 +260,7 @@ export function useSessionStatus(
     polledRenderSize,
     polledUiScale,
     launchDetail,
+    serverLaunch: launch,
     shaderPercent,
     launchFailure,
     noteFailure,

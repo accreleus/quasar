@@ -108,11 +108,16 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
   // after that must still reach the runtime, once.
   it("reports a takeover that arrives after recovery already failed", () => {
     const { states, ws, pc } = startSession();
+    pc.iceConnectionState = "connected";
+    (pc.oniceconnectionstatechange as () => void)();
     pc.connectionState = "failed";
     (pc.onconnectionstatechange as () => void)();
     ws.onclose!({ code: WS_CLOSE_TAKEN_OVER });
 
-    expect(states.map((s) => s.phase).filter((p) => p !== "connecting")).toEqual(["failed", "superseded"]);
+    expect(states.map((s) => s.phase).filter((p) => p !== "connecting" && p !== "connected")).toEqual([
+      "failed",
+      "superseded",
+    ]);
   });
 
   // #128: an ordinary close is a SIGNALLING fault, not a session fault. `failed`
@@ -143,29 +148,34 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
     expect(states.map((s) => s.phase)).not.toContain("signaling-lost");
   });
 
-  // #128 MB2: `connectionState` goes `failed` when ANY transport fails, ICE
-  // included. Without the ICE guard this terminalises every ICE failure before
-  // the bounded in-place restart ladder gets its first attempt, turning a
-  // recoverable blip into a teardown.
-  it("does not terminalise an ICE failure through the connection-state arm", () => {
+  // #1776: ICE `failed` goes to `failed` (the runtime's rebuild) from the ICE arm,
+  // once; the connection-state arm must not report it again as DTLS.
+  it("reports an ICE failure once, from the ICE arm, not as DTLS", () => {
     const { states, pc } = startSession();
     pc.iceConnectionState = "failed";
     (pc.oniceconnectionstatechange as () => void)();
     pc.connectionState = "failed";
     (pc.onconnectionstatechange as () => void)();
 
-    expect(states.map((s) => s.phase)).not.toContain("failed");
-    expect(states.at(-1)?.phase).toBe("degraded");
+    expect(states.filter((s) => s.phase === "failed")).toHaveLength(1);
+    expect(states.at(-1)?.message).toContain("ICE failed");
+    expect(states.at(-1)?.failureKind).toBeUndefined();
   });
 
-  it("terminalises a DTLS failure, which an ICE restart cannot fix", () => {
-    const { states, pc } = startSession();
-    pc.connectionState = "failed"; // ICE is NOT failed
-    (pc.onconnectionstatechange as () => void)();
+  it.each(["connected", "completed"] as const)(
+    "terminalises a DTLS failure while ICE is %s with no restart pending",
+    (iceState) => {
+      const { states, pc } = startSession();
+      pc.iceConnectionState = iceState;
+      (pc.oniceconnectionstatechange as () => void)();
+      pc.connectionState = "failed";
+      (pc.onconnectionstatechange as () => void)();
 
-    expect(states.at(-1)?.phase).toBe("failed");
-    expect(states.at(-1)?.message).toContain("DTLS");
-  });
+      expect(states.at(-1)?.phase).toBe("failed");
+      expect(states.at(-1)?.failureKind).toBe("dtls");
+      expect(states.at(-1)?.message).toContain("DTLS");
+    },
+  );
 
   // Media health is independent: ICE reporting connected must not paper over an
   // outstanding signalling outage.

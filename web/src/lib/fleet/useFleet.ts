@@ -11,8 +11,8 @@
  */
 
 import * as adminApi from "../../api/admin";
-import type { Host } from "../../api/types";
-import { useResource, type UseResourceResult } from "../resource/react";
+import type { Host, HostsResponse } from "../../api/types";
+import { rethrowPartialData, useResource, type UseResourceResult } from "../resource/react";
 
 /** Shared by both console polls — the mock's "updated 3 seconds ago" cadence. */
 export const FLEET_POLL_MS = 5000;
@@ -23,7 +23,13 @@ export function useFleet(): UseResourceResult<Host[]> {
       label: "fleet",
       pollMs: FLEET_POLL_MS,
       initialData: [],
-      fetch: async ({ token }) => (await adminApi.listHosts(token)).items,
+      fetch: async ({ token }) => {
+        try {
+          return (await adminApi.listHosts(token)).items;
+        } catch (err) {
+          rethrowPartialData<HostsResponse, Host[]>(err, (r) => r.items);
+        }
+      },
     },
     [],
   );

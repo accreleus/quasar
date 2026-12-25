@@ -4,7 +4,8 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import * as libraryApi from "../../../api/library";
-import type { App, Session } from "../../../api/types";
+import { PartialLoadError } from "../../../api/paginate";
+import type { App, AppsResponse, Session } from "../../../api/types";
 import { ApiError } from "../../../api/client";
 import { useAuth } from "../../../auth/context";
 import { Button } from "../../../components/Button";
@@ -12,7 +13,7 @@ import { ResourceStates } from "../../../components/ResourceStates";
 import { Table } from "../../../components/Table";
 import type { TableColumn } from "../../../components/Table";
 import { useToast } from "../../../components/Toast";
-import { useResource } from "../../../lib/resource/react";
+import { PartialData, useResource } from "../../../lib/resource/react";
 import { durationBetween } from "../../../lib/format/duration";
 import { useSectionHead } from "../../../components/shell/sectionHead";
 
@@ -35,14 +36,24 @@ export function AccountSessions() {
   const res = useResource<MySessions>({
     label: "your sessions",
     fetch: async ({ token: t }) => {
-      const [{ items }, { items: apps }] = await Promise.all([
+      const [{ items }, appsOutcome] = await Promise.all([
         libraryApi.getMySessions(t),
-        libraryApi.listApps(t),
+        libraryApi.listApps(t).then(
+          (res) => ({ items: res.items, error: null as unknown }),
+          (err: unknown) => {
+            if (err instanceof PartialLoadError) {
+              return { items: (err.data as AppsResponse).items, error: err.cause };
+            }
+            throw err;
+          },
+        ),
       ]);
-      return {
+      const data: MySessions = {
         sessions: items.filter((s) => ACTIVE_STATES.has(s.state)),
-        appNames: new Map((apps as App[]).map((a) => [a.id, a.name])),
+        appNames: new Map((appsOutcome.items as App[]).map((a) => [a.id, a.name])),
       };
+      if (appsOutcome.error !== null) throw new PartialData(data, appsOutcome.error);
+      return data;
     },
     initialData: { sessions: [], appNames: new Map() },
   });

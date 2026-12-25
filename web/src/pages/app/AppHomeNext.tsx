@@ -22,7 +22,7 @@
 // DATA HONESTY: the featured rail is ranked and labelled SERVER-SIDE by
 // GET /v1/me/highlights; this page holds no ranker of its own. See homeData.ts.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -53,7 +53,7 @@ import { LibraryToolbar } from "./library/LibraryToolbar";
 import { useOrganised } from "./library/useOrganised";
 import { useFuzzyFilter } from "./search/useFuzzy";
 import type { SessionSummary } from "./sessionSummary";
-import { DetailBand } from "./home/DetailBand";
+import type { DetailBand as DetailBandType } from "./home/DetailBand";
 import { Hero } from "./home/Hero";
 import { FeaturedRail } from "./home/FeaturedRail";
 import { LibraryGrid } from "./home/LibraryGrid";
@@ -70,7 +70,7 @@ import { useResource } from "../../lib/resource/react";
 import type { OpenBandState } from "./game/GamePage";
 import "../../styles/home.css";
 import "../../styles/library-new.css";
-import { gamePage, sessionPage } from "../lazyPages";
+import { detailBand, gamePage, sessionPage } from "../lazyPages";
 
 type HomeView = "home" | "library";
 
@@ -81,6 +81,10 @@ function prefersReducedMotion(): boolean {
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
   );
 }
+
+// Classic layout only: the new design opens the game page instead. Fetched once the home
+// page is up (below), so a tile click finds it loaded and renders without suspending.
+const DetailBand = detailBand.component("DetailBand") as typeof DetailBandType;
 
 export function AppHomeNext() {
   const { token, isAdmin } = useAuth();
@@ -98,6 +102,9 @@ export function AppHomeNext() {
   // The hooks below run in both designs (hooks cannot branch); only the new
   // design reads their results.
   const newDesign = useNewDesign();
+  useEffect(() => {
+    if (!newDesign) detailBand.preload();
+  }, [newDesign]);
   const organised = useOrganised();
   const fuzzyFilter = useFuzzyFilter();
   const e01 = newDesign ? organised : null;
@@ -403,36 +410,38 @@ export function AppHomeNext() {
   const renderDetail = useCallback(
     (app: App): ReactNode =>
       openApp && detail.insertAfterId === app.id ? (
-        <DetailBand
-          // Keyed by app: two apps in one row share this slot, and a carried-over
-          // draft would show app A's selection under app B's name.
-          key={openApp.id}
-          ref={detail.detailRef}
-          app={openApp}
-          codecCaps={codecCaps}
-          launching={launch.launching}
-          waitingForSlot={launch.waitingForSlot}
-          waitingReason={launch.waitingReason}
-          profiles={detail.profilesFor(openApp.id)}
-          optionsOpen={optionsOpen}
-          optionsToggleRef={optionsToggleRef}
-          onToggleOptions={() => setOptionsOpen(!optionsOpen)}
-          onCloseOptions={closeOptions}
-          onRetryProfiles={() => void detail.fetchProfiles(openApp)}
-          onClose={closeDetail}
-          onConfirmProfile={(profileId, streamCodec, pyrowave) =>
-            void launch.launchApp(openApp, profileId, streamCodec, pyrowave)
-          }
-          onToggleFavourite={() => void toggleFavourite(openApp)}
-          isBlocked={blockedIds.has(openApp.id)}
-          blockedByName={blockedByName}
-          sharedLibrary={dimmedIds.has(openApp.id)}
-          liveSessionId={liveSession?.id ?? null}
-          isLive={liveSession?.app_id === openApp.id}
-          onResume={() => {
-            if (liveSession) navigate(`/app/session/${liveSession.id}`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <DetailBand
+            // Keyed by app: two apps in one row share this slot, and a carried-over
+            // draft would show app A's selection under app B's name.
+            key={openApp.id}
+            ref={detail.detailRef}
+            app={openApp}
+            codecCaps={codecCaps}
+            launching={launch.launching}
+            waitingForSlot={launch.waitingForSlot}
+            waitingReason={launch.waitingReason}
+            profiles={detail.profilesFor(openApp.id)}
+            optionsOpen={optionsOpen}
+            optionsToggleRef={optionsToggleRef}
+            onToggleOptions={() => setOptionsOpen(!optionsOpen)}
+            onCloseOptions={closeOptions}
+            onRetryProfiles={() => void detail.fetchProfiles(openApp)}
+            onClose={closeDetail}
+            onConfirmProfile={(profileId, streamCodec, pyrowave) =>
+              void launch.launchApp(openApp, profileId, streamCodec, pyrowave)
+            }
+            onToggleFavourite={() => void toggleFavourite(openApp)}
+            isBlocked={blockedIds.has(openApp.id)}
+            blockedByName={blockedByName}
+            sharedLibrary={dimmedIds.has(openApp.id)}
+            liveSessionId={liveSession?.id ?? null}
+            isLive={liveSession?.app_id === openApp.id}
+            onResume={() => {
+              if (liveSession) navigate(`/app/session/${liveSession.id}`);
+            }}
+          />
+        </Suspense>
       ) : null,
     [
       openApp,

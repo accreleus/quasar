@@ -546,6 +546,13 @@ pub struct ControlInputs {
     /// Seconds of HSTS on the HTTPS listener (`QUASAR_HSTS_MAX_AGE`); needs recipe revision 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hsts_max_age: Option<String>,
+    /// The `/play` off switch (`QUASAR_PLAY_DOCUMENT`); needs recipe revision 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_document: Option<String>,
+    /// The pre-auth agent register window (`QUASAR_AGENT_REGISTER_TIMEOUT_S`); needs recipe
+    /// revision 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_register_timeout_s: Option<String>,
     pub database: DatabaseInputs,
     #[serde(flatten)]
     pub unknown: Unknown,
@@ -728,7 +735,9 @@ impl Book {
             // Revision 3 (#543): the recipe carries the healthcheck, which Podman drops
             // from an OCI image.
             // Revision 4 (#874): `QUASAR_HSTS_MAX_AGE` is an input.
-            Role::ControlPlane => Some(1..=4),
+            // Revision 5 (#1768): `QUASAR_PLAY_DOCUMENT` is an input.
+            // Revision 6 (#674): `QUASAR_AGENT_REGISTER_TIMEOUT_S` is an input.
+            Role::ControlPlane => Some(1..=6),
             // The Postgres image carries no recipe label: its revision is this actor's own
             // (`control::POSTGRES_REVISION`).
             Role::Postgres => Some(1..=1),
@@ -1086,6 +1095,7 @@ pub const AGENT_VARIABLES: &[&str] = &[
     "QUASAR_HOMES_GC_DRY_RUN",
     "QUASAR_HOMES_GC_RETENTION_HOURS",
     "QUASAR_HOME_TEMPLATES",
+    "QUASAR_HOTLOAD_CROSS_TRANSPORT",
     "QUASAR_ICE_INTERFACES",
     "QUASAR_IDLE_TIMEOUT_SECS",
     "QUASAR_IMAGE_SOURCE_HOSTS",
@@ -1106,6 +1116,7 @@ pub const AGENT_VARIABLES: &[&str] = &[
     "QUASAR_NON_REF_P",
     "QUASAR_NVENC_DEFER_TEARDOWN",
     "QUASAR_NVENC_MAX_SESSIONS",
+    "QUASAR_NVENC_SOFT_RETARGET",
     "QUASAR_NVIDIA_DRIVER_RUN",
     "QUASAR_NVIDIA_DRIVER_TRUST_ON_FIRST_USE",
     "QUASAR_NV_LIB32_PATH",
@@ -1132,6 +1143,7 @@ pub const AGENT_VARIABLES: &[&str] = &[
     "QUASAR_VULKAN_HEVC",
     "QUASAR_VULKAN_MAX_SESSIONS",
     "QUASAR_VULKAN_RING",
+    "QUASAR_WEBRTC_PACER",
     "QUASAR_WT_AUDIO_PACING",
     "QUASAR_WT_CAPACITY",
     "QUASAR_WT_PORT",
@@ -1515,6 +1527,12 @@ mod tests {
     #[test]
     fn the_non_reference_p_knob_is_an_agent_variable() {
         assert!(is_agent_variable("QUASAR_NON_REF_P"));
+    }
+
+    /// #1755: `reconfigure` accepts `QUASAR_WEBRTC_PACER` as an agent variable.
+    #[test]
+    fn the_webrtc_pacer_knob_is_an_agent_variable() {
+        assert!(is_agent_variable("QUASAR_WEBRTC_PACER"));
     }
 
     #[test]

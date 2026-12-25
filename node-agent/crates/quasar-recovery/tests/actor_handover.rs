@@ -309,6 +309,9 @@ struct Lab {
     /// The test removed every actor container on purpose: until the seed has looked, a
     /// seed that would create one is right, not racing.
     operator_removed: AtomicBool,
+    /// Bumped when an operator removal starts and when the seed's look ends it: a look at
+    /// the engine that spans a bump may have caught the removal half done.
+    removals: std::sync::atomic::AtomicUsize,
     /// A combined host (its control plane submits on the control socket) rather than a
     /// GPU host (its agent submits on the agent socket).
     combined: bool,
@@ -412,6 +415,7 @@ impl Lab {
             reattach: Mutex::new(None),
             attach_misses: std::sync::atomic::AtomicUsize::new(0),
             operator_removed: AtomicBool::new(false),
+            removals: std::sync::atomic::AtomicUsize::new(0),
             combined,
             holders: Mutex::new(Vec::new()),
             me: me.clone(),
@@ -469,6 +473,7 @@ impl Lab {
     /// The operator removes every recovery-actor container.
     fn remove_every_actor(&self) {
         self.operator_removed.store(true, Ordering::SeqCst);
+        self.removals.fetch_add(1, Ordering::SeqCst);
         for c in self.actors() {
             self.engine.remove_container(&c.id).unwrap();
         }
@@ -477,6 +482,7 @@ impl Lab {
     /// One look by the seed; it ends an operator's removal.
     fn seed_step(&self) -> seed::Outcome {
         let outcome = self.seed().step();
+        self.removals.fetch_add(1, Ordering::SeqCst);
         self.operator_removed.store(false, Ordering::SeqCst);
         outcome
     }
@@ -712,10 +718,17 @@ impl Lab {
 
     /// The seed, looking at the machine right now, must never act beside a hand-over.
     fn check_seed(&self, at: &str) {
+        let removals = self.removals.load(Ordering::SeqCst);
         if self.operator_removed.load(Ordering::SeqCst) {
             return;
         }
         let state = self.engine.state();
+        // The test's own removal may have started between the flag and the look (a poll
+        // on the test thread, the removal on the committing process's): that machine is
+        // the operator's, not the hand-over's.
+        if self.removals.load(Ordering::SeqCst) != removals {
+            return;
+        }
         let containers: Vec<Container> = state.containers.values().map(view).collect();
         let decided = seed::decide(
             &file::read(self.dir.path()),

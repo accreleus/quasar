@@ -3,6 +3,8 @@
 
 import type { HealthState, Session } from "../../api/types";
 import type { SignalQuality } from "../../components/Signal";
+import { legacyUnsustainable } from "./legacyLifecycle";
+import { isTyped } from "./sessionLifecycle";
 // σ bands come from the one golden file (docs/session-trace/thresholds.json via
 // webrtc/thresholds.ts) so the glyph and the playout loop can never disagree.
 import {
@@ -103,12 +105,12 @@ export interface HealthBanner {
  * `unsustainable` is checked first and never suppressed.
  */
 export function healthBanner(
-  session: Pick<Session, "state" | "state_detail" | "health_state" | "health_reason">,
+  session: Pick<Session, "state" | "state_detail" | "health_state" | "health_reason" | "revision" | "end_reason">,
   appPresented = true,
 ): HealthBanner | null {
-  const failedUnsustainable =
-    session.state === "failed" &&
-    (session.state_detail?.startsWith("unsustainable") ?? false);
+  const failedUnsustainable = isTyped(session)
+    ? session.end_reason === "stream_unsustainable"
+    : legacyUnsustainable(session);
 
   if (session.health_state === "unsustainable" || failedUnsustainable) {
     return {

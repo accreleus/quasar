@@ -257,6 +257,7 @@
   height: auto;
   cursor: crosshair;
   touch-action: manipulation;
+  -webkit-user-select: none;
   user-select: none; /* a double-click picks a zone, not the label text */
 }
 

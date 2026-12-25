@@ -13,6 +13,7 @@
  * The component API is unchanged.
  */
 import { useEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { IconClose } from "./icons";
 
@@ -103,7 +104,7 @@ export function Drawer({ open, onClose, title, eyebrow, children, width = 400, f
 
   if (!open) return null;
 
-  return (
+  return createPortal(
     <>
       <div
         className="drawer-scrim open"
@@ -139,6 +140,7 @@ export function Drawer({ open, onClose, title, eyebrow, children, width = 400, f
         <div className="drawer-body">{children}</div>
         {footer && <div className="drawer-foot">{footer}</div>}
       </div>
-    </>
+    </>,
+    document.body,
   );
 }

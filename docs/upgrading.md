@@ -222,6 +222,15 @@ running on it.
 
 Docker is not affected, and neither is a restore between two releases after 0.4.1.
 
+### After restoring a pre-update dump
+
+- **Only the control plane goes back.** Agents and recovery actors stay on the newer release. Revert each host from Fleet afterwards.
+- **The history can mislead.** The update you rolled back can still show as succeeded in Fleet ▸ Releases. The control-plane version shown there is correct (#1870).
+- **A host can stay on hold.** If an administrator approved a hardware change on a host after the dump was taken, Fleet shows "Agent journal review" and the host takes no sessions. Uncordoning it or restarting the control plane does not clear this, and 0.6.8 has no repair in the console (#1865).
+- **A setting change can stay pending.** A group of host settings changed after the dump may refuse new changes with `stale_revision` until its revision passes the one the agent already accepted (#1875).
+
+Before you restore, note which host settings changed since the dump.
+
 ### Reverting an agent
 
 A host row also offers **Revert** once that host has one succeeded update behind it: an apply
@@ -231,9 +240,9 @@ plane's floor. **The control plane is never revertible from the console, at any 
 only way back is a restore of a pre-update dump. Agents never move above the control plane's own
 release (`release_above_control_plane`).
 
-**Before reverting a host to 0.6.4 or older,** unset any of the settings 0.6.4 and 0.6.5 added
-(`QUASAR_WT_CAPACITY`, `QUASAR_WT_REF_RECOVERY`, `QUASAR_NON_REF_P`, `QUASAR_WT_AUDIO_PACING`) on that
-host:
+**Before reverting a host to 0.6.4 or older,** unset any of the settings 0.6.4 and later added
+(`QUASAR_WT_CAPACITY`, `QUASAR_WT_REF_RECOVERY`, `QUASAR_NON_REF_P`, `QUASAR_WT_AUDIO_PACING`,
+`QUASAR_WEBRTC_PACER`) on that host:
 `docker exec -it quasar-recovery quasar-recovery reconfigure --yes QUASAR_WT_CAPACITY=` (one per
 setting you set). The recovery actor of those releases refuses a machine whose saved settings
 name one it does not know, and every later update of that host then fails (`recreate_failed`).
@@ -241,6 +250,8 @@ If a host is already stuck that way, remove the key from the recovery actor's `m
 hand, then apply again. From 0.6.5 the actor skips a setting it does not know (it logs
 `actor-agent-variable-unknown`, does not pass it to the agent, and `reconfigure` can unset it),
 so a revert to 0.6.5 or later needs none of this.
+
+Without reverting: 0.6.8 sends WebRTC with `max-queue-ms=10`; set `QUASAR_WEBRTC_PACER=max-queue-ms=30` to get 0.6.7's pacer back (on an owned install via `quasar-recovery reconfigure`).
 
 ### Installing updates automatically
 
@@ -372,7 +383,8 @@ stack or manager definition that re-creates it.
   recorded in machine state at the first install and change with `quasar-recovery reconfigure`, a
   verified replacement with the same images and new inputs. The role, node name, database and
   images are fixed at install. On a combined or control-only machine it also changes the
-  control plane's inputs (the public host, TLS names, trusted proxies, HSTS, ports), re-creating the
+  control plane's inputs (the public host, TLS names, trusted proxies, HSTS, the `/play` off switch
+  `QUASAR_PLAY_DOCUMENT`, the agent register window `QUASAR_AGENT_REGISTER_TIMEOUT_S`, ports), re-creating the
   control plane first. Naming a reverse proxy, which sign-in through a proxy on the HTTP port
   needs (#604), is one: `docker exec -it quasar-recovery quasar-recovery reconfigure --yes
   QUASAR_TRUSTED_PROXIES=<proxy address>`. Turning on HSTS (opt-in, off by default) is another:

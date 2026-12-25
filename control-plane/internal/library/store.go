@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/crud"
+	"github.com/accreleus/quasar/control-plane/internal/managedhome"
+	"github.com/accreleus/quasar/control-plane/internal/mountpolicy"
 )
 
 // ErrNotFound: a scan id / parent app did not resolve. Maps to 404 either way; a scan the
@@ -45,6 +49,8 @@ func validAppID(id string) bool {
 const (
 	scanMaxEntries       = 512
 	scanMaxManifestBytes = 1 << 20 // 1 MiB
+	scanMaxMounts        = 16      // amendment 115 cap on scan_mounts per job
+	scanMaxPathBytes     = 4096    // amendment 115 byte cap on home_container_path and scan_mounts paths
 	claimBatch           = 50      // caps one pull so a backlog drains over several passes
 	// ClaimTTL (§7.6): the only recovery for an agent that dies mid-walk or a control-plane
 	// restart between claim and report.
@@ -55,8 +61,9 @@ const (
 )
 
 // steamRelativeRoots (§7.4): flatpak/deb and classic paths, de-duplicated by resolved symlink.
-// libraryfolders.vdf is not consulted: it records container-side paths meaningless to a
-// host-side scanner, so libraries on other disks aren't seen (§16, accepted).
+// libraryfolders.vdf is read only when home_container_path is sent (amendment 115). Its
+// container-side paths are mapped back through home_container_path and scan_mounts; a path
+// that maps to neither is skipped and counted in the agent log.
 var steamRelativeRoots = []string{
 	".local/share/Steam/steamapps",
 	".steam/steam/steamapps",
@@ -72,14 +79,24 @@ func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 // --- the pull channel --------------------------------------------------------
 
-// PendingScan is one claimed scan job (§7.3 wire shape). No user id, username, or
-// user-derived field: root_path is opaque, resolved to a person only on receipt.
+// ScanMount is one declared bind mount of the provider app handed to the agent
+// for libraryfolders.vdf mapping (protocol amendment 115).
+type ScanMount struct {
+	Source      string `json:"source"`
+	Destination string `json:"destination"`
+}
+
+// PendingScan is one claimed scan job (§7.3 wire shape, extended by amendment 115).
+// No user id, username, or user-derived field: root_path is opaque, resolved to a
+// person only on receipt; home_container_path and scan_mounts are the provider app's.
 type PendingScan struct {
-	ScanID           string   `json:"scan_id"`
-	RootPath         string   `json:"root_path"`
-	RelativeRoots    []string `json:"relative_roots"`
-	MaxEntries       int      `json:"max_entries"`
-	MaxManifestBytes int64    `json:"max_manifest_bytes"`
+	ScanID            string      `json:"scan_id"`
+	RootPath          string      `json:"root_path"`
+	RelativeRoots     []string    `json:"relative_roots"`
+	MaxEntries        int         `json:"max_entries"`
+	MaxManifestBytes  int64       `json:"max_manifest_bytes"`
+	HomeContainerPath string      `json:"home_container_path,omitempty"`
+	ScanMounts        []ScanMount `json:"scan_mounts,omitempty"`
 }
 
 // ReportEntry is one parsed `appmanifest_*.acf`. The field set is the PII containment
@@ -99,12 +116,13 @@ type ReportEntry struct {
 	StateFlags int64 `json:"state_flags"`
 }
 
-// ScanReport is the POST /v1/agent/library/scan-report body (§7.3).
+// ScanReport is the POST /v1/agent/library/scan-report body (§7.3, amendment 115).
 type ScanReport struct {
-	ScanID  string        `json:"scan_id"`
-	OK      bool          `json:"ok"`
-	Error   string        `json:"error"`
-	Entries []ReportEntry `json:"entries"`
+	ScanID     string        `json:"scan_id"`
+	OK         bool          `json:"ok"`
+	Error      string        `json:"error"`
+	Entries    []ReportEntry `json:"entries"`
+	Incomplete bool          `json:"incomplete,omitempty"`
 }
 
 // ClaimPending claims up to claimBatch pending scans for hostID. FOR UPDATE SKIP LOCKED
@@ -133,10 +151,15 @@ func (s *Store) ClaimPending(ctx context.Context, hostID string) ([]PendingScan,
 			 WHERE sc.id = c.id
 			RETURNING sc.id, sc.user_id, sc.app_id, sc.host_id
 		)
-		SELECT cl.id::text, uh.ref
+		SELECT cl.id::text, uh.ref,
+		       apps.managed_home, apps.home_container_path, apps.runtime_spec,
+		       COALESCE(rp.managed_home, false), COALESCE(rp.home_container_path, ''), rp.mounts,
+		       `+crud.EntitledSQL("cl.user_id")+`
 		  FROM claimed cl
 		  JOIN user_homes uh
 		    ON uh.user_id = cl.user_id AND uh.app_id = cl.app_id AND uh.host_id = cl.host_id
+		  JOIN apps ON apps.id = cl.app_id
+		  LEFT JOIN runtime_presets rp ON rp.id = apps.runtime_preset_id
 	`, hostID, claimBatch)
 	if err != nil {
 		return nil, fmt.Errorf("claim pending scans: %w", err)
@@ -145,16 +168,103 @@ func (s *Store) ClaimPending(ctx context.Context, hostID string) ([]PendingScan,
 
 	out := []PendingScan{}
 	for rows.Next() {
-		var p PendingScan
-		if err := rows.Scan(&p.ScanID, &p.RootPath); err != nil {
+		var (
+			p              PendingScan
+			appManaged     bool
+			appHomePath    string
+			appSpec        json.RawMessage
+			presetManaged  bool
+			presetHomePath string
+			presetMounts   json.RawMessage
+			entitled       bool
+		)
+		if err := rows.Scan(&p.ScanID, &p.RootPath,
+			&appManaged, &appHomePath, &appSpec,
+			&presetManaged, &presetHomePath, &presetMounts,
+			&entitled); err != nil {
 			return nil, fmt.Errorf("scan pending scan: %w", err)
 		}
 		p.RelativeRoots = steamRelativeRoots
 		p.MaxEntries = scanMaxEntries
 		p.MaxManifestBytes = scanMaxManifestBytes
+		_, homePath := managedhome.Merge(appManaged, appHomePath, presetManaged, presetHomePath)
+		if isValidScanPath(homePath) {
+			p.HomeContainerPath = homePath
+			if entitled {
+				p.ScanMounts = extractScanMounts(presetMounts, appSpec)
+			}
+		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// isValidScanPath checks amendment 115's path bounds: absolute, at most 4096 bytes,
+// and free of NUL/newline control characters.
+func isValidScanPath(p string) bool {
+	return len(p) > 0 && len(p) <= scanMaxPathBytes &&
+		strings.HasPrefix(p, "/") && !strings.ContainsAny(p, "\x00\n")
+}
+
+// parseScanMount parses one declared `src:dst[:opts]` mount entry into a ScanMount.
+// Unparsable, non-absolute, control-character-bearing, or >4096-byte entries are skipped.
+func parseScanMount(raw string) (ScanMount, bool) {
+	// The same validator the app's mounts passed at save time; the agent re-checks anyway.
+	if mountpolicy.Validate(raw) != nil {
+		return ScanMount{}, false
+	}
+	parts := strings.SplitN(raw, ":", 3)
+	if len(parts) < 2 {
+		return ScanMount{}, false
+	}
+	if len(parts) == 3 && strings.Contains(parts[2], ":") {
+		return ScanMount{}, false
+	}
+	src, dst := parts[0], parts[1]
+	if !isValidScanPath(src) || !isValidScanPath(dst) {
+		return ScanMount{}, false
+	}
+	return ScanMount{Source: src, Destination: dst}, true
+}
+
+// extractScanMounts builds amendment 115's scan_mounts from the provider app's
+// declared mounts: runtime preset first, then the app's own (matching mergeRuntimePreset),
+// capped at scanMaxMounts, leaving out dispatch-injected mounts (never stored here)
+// and any unparsable or out-of-bounds entry. Returns nil when empty so omitempty drops it.
+func extractScanMounts(presetMounts, appSpec json.RawMessage) []ScanMount {
+	var out []ScanMount
+	appendRaw := func(rawList []json.RawMessage) {
+		for _, elem := range rawList {
+			if len(out) >= scanMaxMounts {
+				return
+			}
+			var s string
+			if err := json.Unmarshal(elem, &s); err != nil {
+				continue
+			}
+			if m, ok := parseScanMount(s); ok {
+				out = append(out, m)
+			}
+		}
+	}
+	if len(presetMounts) > 0 && string(presetMounts) != "null" {
+		var list []json.RawMessage
+		if err := json.Unmarshal(presetMounts, &list); err == nil {
+			appendRaw(list)
+		}
+	}
+	if len(out) < scanMaxMounts && len(appSpec) > 0 && string(appSpec) != "null" {
+		var spec struct {
+			Mounts json.RawMessage `json:"mounts"`
+		}
+		if err := json.Unmarshal(appSpec, &spec); err == nil && len(spec.Mounts) > 0 && string(spec.Mounts) != "null" {
+			var list []json.RawMessage
+			if err := json.Unmarshal(spec.Mounts, &list); err == nil {
+				appendRaw(list)
+			}
+		}
+	}
+	return out
 }
 
 // scanTarget is the (user, provider app, host) triple a scan id resolves to —
@@ -241,9 +351,12 @@ type ReconcileResult struct {
 	Missing int
 	Pruned  int
 	// Capped: the report reached scanMaxEntries, so it is a prefix of the library and not
-	// evidence of absence; no game was pruned or revoked for being absent from it. UserID is for the caller's log.
-	Capped bool
-	UserID string
+	// evidence of absence; no game was pruned or revoked for being absent from it.
+	// Incomplete: the agent reported incomplete=true (amendment 115); reconciled through
+	// the same no-mark/no-prune/no-revoke path as Capped. UserID is for the caller's log.
+	Capped     bool
+	Incomplete bool
+	UserID     string
 	// CreatedAppIDs are the apps.id of the tiles step 3 created — exactly Created of them, in
 	// creation order. The handler hands them to the artwork resolver once the transaction has
 	// committed (#384); an existing tile is never in it, so a re-scan resolves nothing.
@@ -272,6 +385,16 @@ type Candidate struct {
 // interval is the resolved scan interval (Resolver.ScanInterval), the distance step 1's prune
 // needs between the marking scan and the confirming one; <= 0 marks and never prunes.
 func (s *Store) Reconcile(ctx context.Context, scanID, hostID string, entries []ReportEntry, appDetails map[string]AppDetail, interval time.Duration) (ReconcileResult, error) {
+	return s.reconcile(ctx, scanID, hostID, entries, false, appDetails, interval)
+}
+
+// ReconcileReport reconciles a decoded ScanReport, honouring its Incomplete flag
+// (amendment 115) through the same partial-report path as Capped.
+func (s *Store) ReconcileReport(ctx context.Context, hostID string, report ScanReport, appDetails map[string]AppDetail, interval time.Duration) (ReconcileResult, error) {
+	return s.reconcile(ctx, report.ScanID, hostID, report.Entries, report.Incomplete, appDetails, interval)
+}
+
+func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []ReportEntry, incomplete bool, appDetails map[string]AppDetail, interval time.Duration) (ReconcileResult, error) {
 	var res ReconcileResult
 
 	tx, err := s.pool.Begin(ctx)
@@ -307,11 +430,18 @@ func (s *Store) Reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 	res.Observed = len(order)
 	res.Capped = len(entries) >= scanMaxEntries
+	res.Incomplete = incomplete
 	res.UserID = target.UserID
+	// A capped report (prefix at max_entries) or an incomplete report (amendment 115:
+	// unreadable vdf, mapped folder, or scan mount) is not evidence of absence: both route
+	// through one guard that observes/grants listed entries and marks, prunes, or revokes nothing.
+	partial := res.Capped || res.Incomplete
 
 	// An empty report over existing observations is how an unreadable or missing home reads;
 	// a real uninstall omits one appid from a non-empty report. Treated like MarkFailed so the
-	// prune and revoke below never run on it. Guarded by TestEmptyReportOverObservationsKeepsLibrary.
+	// prune and revoke below never run on it — including an empty incomplete report (amendment
+	// 25 runs first). Guarded by TestEmptyReportOverObservationsKeepsLibrary and
+	// TestEmptyIncompleteReportOverKnownLibraryTakesEmptyReportRule.
 	if len(order) == 0 {
 		var held bool
 		if err := tx.QueryRow(ctx, `
@@ -362,9 +492,10 @@ func (s *Store) Reconcile(ctx context.Context, scanID, hostID string, entries []
 	// Guarded by TestNextScheduledScanPrunesAnUninstall and TestScanNowTwiceDoesNotPrune. It reads the
 	// scan's created_at, never now(): a report delivered late is not a later look at the disk.
 	//
-	// A report that hit the agent's cap is a prefix in directory order: it neither marks nor
-	// prunes (guarded by TestCappedReportPrunesAndRevokesNothing).
-	if !res.Capped {
+	// A report that hit the agent's cap or reported incomplete (amendment 115) is not
+	// evidence of absence: it neither marks nor prunes (guarded by
+	// TestCappedReportPrunesAndRevokesNothing and TestIncompleteReportPrunesAndRevokesNothing).
+	if !partial {
 		if interval > 0 {
 			pruned, err := tx.Exec(ctx, `
 				DELETE FROM library_observations
@@ -551,7 +682,7 @@ func (s *Store) Reconcile(ctx context.Context, scanID, hostID string, entries []
 		          AND o.external_source = a.external_source
 		          AND o.external_id = a.external_id
 		   )
-	`, target.UserID, target.ParentID, SourceSteam, res.Capped)
+	`, target.UserID, target.ParentID, SourceSteam, partial)
 	if err != nil {
 		return res, fmt.Errorf("revoke stale entitlements: %w", err)
 	}

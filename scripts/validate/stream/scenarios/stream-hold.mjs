@@ -254,8 +254,15 @@ export default {
       const frames = [];
       let lastPresent = -Infinity;
       let malformedFrames = false;
+      // A full dump every drain stalls the page as the window list grows, so each asks for what is new.
+      const windows = [];
+      let since;
       const pullFrames = async () => {
-        const dump = await page.evaluate(() => window.__qBench?.dump() ?? null);
+        const dump = await page.evaluate((c) => window.__qBench?.dump(c) ?? null, since);
+        if (Array.isArray(dump?.windows)) {
+          // A page without `next` cannot resume: what it returned is the whole list.
+          if (dump.next) { windows.push(...dump.windows); since = dump.next; } else windows.splice(0, windows.length, ...dump.windows);
+        }
         if (dump != null && dump.frames !== undefined && !Array.isArray(dump.frames)) malformedFrames = true;
         for (const f of Array.isArray(dump?.frames) ? dump.frames : []) {
           if (!(f && typeof f === "object" && finite(f.present_ms))) {
@@ -307,8 +314,7 @@ export default {
         }
       }
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
-      const dump = await pullFrames();
-      const windows = Array.isArray(dump?.windows) ? dump.windows : [];
+      await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });

@@ -14,7 +14,8 @@ when-to-use guidance) is [`docs/developer-tooling.md`](docs/developer-tooling.md
 ## Initialize and inspect
 
 ```
-make init          # idempotent first-time setup: protocol submodule, devtools image, doctor
+make init          # idempotent first-time setup: protocol submodule, devtools image, git hooks, doctor
+make hooks         # (re)install the git hooks for every worktree; run it from a checkout you trust
 make doctor        # environment check — docker, go, node, submodule, disk; remote is ADVISORY
 make config-check  # every compose file set parses; .env keys diffed against docs, retired updater keys flagged (advisory)
 make status        # stack state: healthy / degraded / stopped / failed — never guesses
@@ -166,6 +167,9 @@ This section is WHEN.
   `WINDOW=impaired` for an impairment experiment, `BASE=<sha>` to pick the base).
   Exit 3 (regressed) blocks landing until each regressed metric is explained or
   fixed. Exit 4 (nothing comparable) is not a pass: say so in the summary.
+  Exit 6 (not like for like) is not a verdict either: a paired base and head run
+  differ in the transport asked, a fallback part-way or the clear method. Re-run the
+  unlike side the same way, or pass `BASE=<sha>`.
 - **Every harness run carries `--repo accreleus/quasar --commit <sha>`**, the sha
   the host actually ran. `bench_submit.py` and everything built on it (`bench-run`,
   `bench-suite`, `bench-retro`, the nightly job) send both; a run without them is
@@ -215,7 +219,7 @@ there for exactly this, and a filter that changes neither did not apply.
 
 | Target | Script | What it does |
 |---|---|---|
-| `bench-check` / `bench-status` | `scripts/dx/bench_check.sh` | `bench-check` runs `qbench check --repo accreleus/quasar` from the repo root (`BASE=<sha>`, `WINDOW=<phase>`, extra flags via `ARGS`) and passes its exit code through: 0 clean, 3 regressed, 4 nothing comparable (**not a pass**; the message says so), 5 key missing/rejected (run `qbench doctor`), 1 error. `make` itself exits 2 on any of the non-zero codes; the `RESULT` line's `result=` / `rc=` say which. `bench-status` is `qbench sprint status` with `SPRINT=<slug>`, else the repo's recent sprint reports plus every commit report at `changes_requested`. Both are read-only. The CLI is an installed `qbench` (`command -v qbench`), else the vendored `scripts/dx/vendor/qbench`. |
+| `bench-check` / `bench-status` | `scripts/dx/bench_check.sh` | `bench-check` runs `qbench check --repo accreleus/quasar` from the repo root (`BASE=<sha>`, `WINDOW=<phase>`, extra flags via `ARGS`) and passes its exit code through: 0 clean, 3 regressed, 4 nothing comparable (**not a pass**; the message says so), 5 key missing/rejected (run `qbench doctor`), 1 error. It reads the check once as JSON and prints it through `scripts/dx/bench_pairs.py`; on a 0 or 3 it exits 6 (not like for like, **not a verdict**) when a paired base and head run differ in transport asked, fallback part-way or clear method, naming both runs and the fact. `make` itself exits 2 on any of the non-zero codes; the `RESULT` line's `result=` / `rc=` say which. `bench-status` is `qbench sprint status` with `SPRINT=<slug>`, else the repo's recent sprint reports plus every commit report at `changes_requested`. Both are read-only. The CLI is an installed `qbench` (`command -v qbench`), else the vendored `scripts/dx/vendor/qbench`. |
 | `bench-submit` | `scripts/dx/bench_submit.py` | posts ONE soak/observe run directory (the shape `session_soak.sh` writes) as a quasar-bench run: samples from `metrics.jsonl`, events from `trace.json` + `marks.jsonl` + `steps.jsonl` + `harness.mark` phase boundaries, artifacts, `summary.json` as the run summary, and `conditions` (`--conditions FILE`, default `<DIR>/conditions.json`). Tags are derived from `session.json` + the worktree's git shas and overridden by `--tag k=v`. The run is created with `repo` (`--repo`, default `accreleus/quasar`) and `commit` (`--commit`, else the `git_quasar` tag, else HEAD; the full sha when this checkout knows it), the same body `qbench run new` posts, so `qbench check` can find it. **Idempotent** — a deterministic first-class `external_id` makes the service upsert onto the same run (200) instead of creating a second (201). **Exit 3** = posted but MISLABELLED (see mismatches below). |
 | `bench-run` | `scripts/dx/bench_run.sh` | ONE live iteration (`--commit <sha>` = the commit the HOST runs, when it is not this worktree's HEAD): self-launch a session at a **pinned** `--profile` with the headless peer attached, observe for `--secs` (optionally under `--netem <level>`, which delegates to `abr_ladder_netem.sh`), optionally pull app-side files out of the managed home, then submit. Captures the host's `effective` settings **at launch** into `<out>/conditions.json`. Stops its own session on every exit path. |
 | `bench-suite` | `scripts/dx/bench_suite.sh` | the matrix: profiles × abr_mode × ladder × netem × `--iterations`, one run per cell. PATCHes the host's ABR settings per cell and **restores the original overrides on every exit path** (snapshot kept at `<out>/host-settings-before.json`). Tags each cell's INTENT so the mismatch check is not vacuous. Resumable via a state file; `--only` filters cells; `--baseline` pins each ok cell as its scenario's baseline afterwards (default OFF); `--dry-run` prints the plan. |
@@ -279,17 +283,37 @@ Review is governed by `REVIEW.md`: who reviews what, the 3-round budget, and wha
 
 | Change | Required |
 |---|---|
-| Any change | `make verify` (fmt/lint/build all components + shellcheck + DX self-tests) |
-| Go code | + `make test-go`; **DB-touching: + `make test-db`** (green `test-go` alone means DB tests were SKIPPED) |
-| Rust code | + `make test-rust` (runs in the `quasar-agent-dev` container) |
+| Any change, before it lands | `make ci`: every gate CI runs for the areas you changed. Quote its `RESULT` line (`status=ok`, `tree=clean`, your head) |
 | Container runtime (`node-agent/src/runtime*`, `crates/quasar-runtime`) | + `make test-engines` against the engines at hand; CI runs every engine mode, the lab runs the GPU cases (`docs/testing-engine-suite.md`) |
 | Virtual input (`session/virtual_input.rs`, uinput ioctls) | + `make test-uinput` on a host with `/dev/uinput`: it creates the devices in the real kernel and reads them back through evdev. A mock cannot catch an ioctl the kernel rejects. CI runs the same tests on the GitHub runner's kernel |
-| Web code | + `make test-web` — includes a `web/src/api/schema.d.ts` drift check against `protocol/openapi.yaml` (the `npm run gen:api` output; Go's `TestOpenAPIDrift` counterpart); UI surfaces additionally need the design-handoff visual check (CLAUDE.md) |
-| WebGPU code (`web/src/pyrowave/`) | + `make test-webgpu`: decodes the golden fixtures in headless Chromium on SwiftShader, which has `subgroups` but not `shader-f16` (the fast path's f16 storage needs a real GPU) |
-| Pre-merge to develop | `make preflight` |
+| UI surfaces | + the design-handoff visual check (CLAUDE.md) |
+| WebGPU code (`web/src/pyrowave/`) | `make ci` runs it on SwiftShader, which has `subgroups` but not `shader-f16` (the fast path's f16 storage needs a real GPU) |
+| Pre-merge to develop | `make preflight` (doctor + config-check + `make ci`) |
 | Pipeline / encoder / streaming | remote validation on the gpu-test host (`quasar-host`, `quasar-session` skills) — a compiling pipeline is not a working pipeline — **+ `make bench-check`** on runs posted for the new commit before it merges into `develop` (exit 3 blocks; exit 4 is stated in the summary, never called a pass). See "Performance evidence" above |
 | Images / deploy | `quasar-image` skill; contract must pass 150/150 |
 | A candidate app image (steam/kde/xfce/gnome) | `make qa IMAGE=<tag> PROFILE=<name> HOST=<role>` — launches real sessions on a GPU stack and emits one self-contained `report.html` (launch/decode, oracle screenshot, per-device input, clean shutdown, teardown). Repoints the app at the candidate and restores it on exit. |
+
+What each target really runs:
+
+| Target | Runs | Does not run |
+|---|---|---|
+| `make ci` | `lint.sh`, and one gate per CI job of the changed areas (`scripts/verify/ci-jobs.txt`): Go with Postgres, vitest, WebGPU, the web image stage, site, compose, node-agent, the engine suite on rootful Docker, and the live WebRTC and WebTransport suites in the toolchain image | the CI-ONLY list it prints (uinput, three engine modes, version and user differences); leak-scan and image-build workflows; on a clean `origin/develop` only the always-on gates (a push runs every area: `ALL=1`) |
+| `make verify` | the DX tooling's self-tests | any fmt, lint, build or test of a component |
+| `make test-go` | gofmt, build, vet, Go tests | DB tests (they SKIP): `make test-db` |
+| `make test-rust` | fmt, clippy, tests in the devtools image | the live WebRTC tests (they self-skip) |
+| `make test-web` | schema drift, typecheck, vitest, build | WebGPU (`make test-webgpu`), ESLint |
+| pre-commit hook | conflict markers, leak scan, gofmt, rustfmt, shellcheck on what is staged (seconds) | any build or test |
+| pre-push hook | leak scan of the pushed commits (blocks); says whether `make ci` is green for them (does not block) | any build or test |
+
+`make ci` compares with `origin/develop` (`BASE=<branch>`, `ALL=1` for every gate), takes the
+machine-wide gate lock per gate (never wrap it in that lock), and prints each gate's real exit
+code and its executed and skipped test counts. A suite that runs zero tests, fewer than its
+floor, or skips more than its ceiling fails, here and in CI. Both numbers are in
+`scripts/verify/ci-floors.txt`; loosening one is a one-line change the pull request explains.
+None of this can stop a pull request that edits the gate itself: review that change as code.
+A `make test-*` run is for the inner loop: `cargo test <filter>` and `go test -run <x>` exit 0
+when they match nothing, so it is not evidence that a test ran. The `RESULT` line stays in
+`quasar-ci-result` in the worktree's git directory, with the gates' logs in `quasar-ci/`.
 
 A ticket is DONE only when its build + tests pass at the level above. Test before commit;
 commit per unit of work (see CLAUDE.md git contract; branches come off `develop` and merge
@@ -300,7 +324,8 @@ Landing a branch into `develop`, in order:
 1. The verification level above is green, and `CHANGELOG.md` `## Unreleased` has its line.
 2. **Streaming-path change:** runs for the branch head are posted, then `make bench-check`.
    Exit 0: quote the verdict. Exit 3: stop, explain or fix each regressed metric. Exit 4:
-   you may land, but the summary says "qbench check: nothing comparable".
+   you may land, but the summary says "qbench check: nothing comparable". Exit 6: no verdict;
+   re-run the unlike side the same way (or pick `BASE=`) and check again.
 3. Merge into `develop` and push.
 4. Close out: publish or update the report — `make report-publish` for this landing, or
    `qbench sprint put` at sprint end — and cite it by report path in the issue.

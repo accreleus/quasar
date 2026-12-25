@@ -6,6 +6,7 @@
  * focus is restored to whatever was focused before the modal opened.
  */
 import { useEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { IconClose } from "./icons";
 
@@ -80,7 +81,7 @@ export function Modal({ open, onClose, title, children, footer, maxWidth = 460 }
 
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div
       className="scrim"
       onClick={(e) => {
@@ -109,6 +110,7 @@ export function Modal({ open, onClose, title, children, footer, maxWidth = 460 }
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

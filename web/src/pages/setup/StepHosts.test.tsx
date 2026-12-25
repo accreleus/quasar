@@ -11,6 +11,7 @@ import { MemoryRouter } from "react-router-dom";
 import { StepHosts } from "./StepHosts";
 import { AuthContext, type AuthContextValue } from "../../auth/context";
 import { ApiError } from "../../api/client";
+import { PartialLoadError } from "../../api/paginate";
 import type { Host } from "../../api/types";
 
 vi.mock("../../api/admin", () => ({
@@ -440,5 +441,18 @@ describe("StepHosts", () => {
     // "not reported" is an unknown, not a gap — so no gap explanation fires,
     // even though the encoder is the one that has a known gate.
     expect(screen.queryByText(/QUASAR_VULKAN_HEVC/)).not.toBeInTheDocument();
+  });
+
+  it("renders the error line without crashing when listHosts fails on page 2", async () => {
+    vi.mocked(adminApi.listHosts).mockRejectedValue(
+      new PartialLoadError(
+        { items: [makeHost()], next_cursor: null },
+        new ApiError(500, "internal", "page 2 failed"),
+      ),
+    );
+    renderStep();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("page 2 failed");
   });
 });

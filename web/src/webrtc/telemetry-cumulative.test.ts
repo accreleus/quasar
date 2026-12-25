@@ -3,7 +3,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newPostedCounters, SessionTelemetry, type PostedCounters, type TelemetrySnapshot } from "./telemetry";
 
-type Totals = { packetsLost: number; framesDropped: number; freezeCount: number };
+type Totals = {
+  packetsLost: number;
+  framesDropped: number;
+  freezeCount: number;
+  totalFreezesDuration?: number;
+  nackCount?: number;
+  retransmittedPacketsReceived?: number;
+};
 
 /** A telemetry whose getStats answers with `totals.now`, as one peer connection's receiver does. */
 function telemetry(totals: { now: Totals; audio?: { concealedSamples: number; concealmentEvents: number } }, counters?: PostedCounters) {
@@ -113,5 +120,58 @@ describe("SessionTelemetry cumulative counters", () => {
     replacement.t.stop();
     expect(posted("audio_concealed_samples")[0]).toBe(2_016);
     expect(posted("audio_concealment_events")[0]).toBe(4);
+  });
+
+  it("posts total_freezes_duration_ms, nack_count and retransmitted_packets_received cumulative across peer connections, and omits any stat the browser lacks", async () => {
+    const counters = newPostedCounters();
+    // Browser lacks all three stats -> all three omitted.
+    const lacks = { now: { packetsLost: 0, framesDropped: 0, freezeCount: 0 } };
+    const none = telemetry(lacks, counters);
+    await vi.advanceTimersByTimeAsync(5_000);
+    none.t.stop();
+    expect(posts[0]).not.toHaveProperty("total_freezes_duration_ms");
+    expect(posts[0]).not.toHaveProperty("nack_count");
+    expect(posts[0]).not.toHaveProperty("retransmitted_packets_received");
+
+    // PC #1 exposes totalFreezesDuration (in seconds) and nackCount, but no RTX yet.
+    posts = [];
+    const pc1Totals: { now: Totals } = {
+      now: { packetsLost: 1, framesDropped: 0, freezeCount: 1, totalFreezesDuration: 0.25, nackCount: 4 },
+    };
+    const pc1 = telemetry(pc1Totals, counters);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await second(pc1Totals, {
+      packetsLost: 2,
+      framesDropped: 0,
+      freezeCount: 2,
+      totalFreezesDuration: 0.75,
+      nackCount: 9,
+      retransmittedPacketsReceived: 12,
+    });
+    await vi.advanceTimersByTimeAsync(3_000);
+    pc1.t.stop();
+    expect(posted("total_freezes_duration_ms").slice(0, 2)).toEqual([250, 750]);
+    expect(posted("nack_count").slice(0, 2)).toEqual([4, 9]);
+    expect(posts[0]).not.toHaveProperty("retransmitted_packets_received");
+    expect(posted("retransmitted_packets_received")[1]).toBe(12);
+
+    // PC #2 replaces PC #1 and starts its own counters at 0: totals continue without resetting.
+    posts = [];
+    const pc2Totals: { now: Totals } = {
+      now: {
+        packetsLost: 0,
+        framesDropped: 0,
+        freezeCount: 1,
+        totalFreezesDuration: 0.15,
+        nackCount: 3,
+        retransmittedPacketsReceived: 5,
+      },
+    };
+    const pc2 = telemetry(pc2Totals, counters);
+    await vi.advanceTimersByTimeAsync(5_000);
+    pc2.t.stop();
+    expect(posted("total_freezes_duration_ms")[0]).toBeCloseTo(900, 6);
+    expect(posted("nack_count")[0]).toBe(12);
+    expect(posted("retransmitted_packets_received")[0]).toBe(17);
   });
 });

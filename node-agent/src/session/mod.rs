@@ -53,11 +53,13 @@ pub(crate) mod keymap;
 pub mod ladder;
 /// The in-container Steam launch helper's socket, mount and wire (#731).
 pub mod launch_helper;
+pub mod lifecycle;
 pub mod metrics;
 // Host-path policy for wire-supplied bind mounts (QUASAR_APP_MOUNT_ALLOW).
 pub mod mount_policy;
 // #489: deferred NVENC encode-pipeline teardown (QUASAR_NVENC_DEFER_TEARDOWN).
 pub mod nvenc_defer;
+pub mod owner;
 pub mod pipeline;
 /// `probe-encoder`: what the encode branch negotiates, through the production builders.
 pub mod probe_encoder;
@@ -91,6 +93,8 @@ pub mod vulkan_fault;
 pub mod warmup;
 
 use std::sync::Once;
+
+use crate::env_value::non_blank;
 
 /// The universal H.264 floor: every WebRTC browser decodes constrained-baseline.
 /// The [`StreamParams`] default; the effective profile per encoder is resolved in
@@ -521,6 +525,8 @@ pub struct SessionConfig {
     pub intra_refresh_period: u32,
     /// `QUASAR_NON_REF_P` ([`settings::RuntimeSettings::non_ref_p`]).
     pub non_ref_p: bool,
+    /// `QUASAR_WEBRTC_PACER` ([`settings::webrtc_pacer`]): `rtpgccbwe` pacer properties.
+    pub webrtc_pacer: settings::WebRtcPacer,
     /// Connection-scoped authorization for preparing and consuming Steam templates.
     pub source_policy: Option<std::sync::Arc<crate::source_policy::SourcePolicy>>,
     /// The `image_id` this session's container resolves to
@@ -617,10 +623,11 @@ impl SessionConfig {
             // env-direct: from_env has no settings overlay. The assign path snapshots
             // the effective values instead.
             home_root: std::env::var("QUASAR_HOME_ROOT").unwrap_or_default(),
-            nvidia_lib32_path: std::env::var("QUASAR_NV_LIB32_PATH").unwrap_or_default(),
+            nvidia_lib32_path: crate::env_value::var("QUASAR_NV_LIB32_PATH").unwrap_or_default(),
             intra_refresh: env_bool("QUASAR_INTRA_REFRESH"),
             intra_refresh_period: env_u64("QUASAR_INTRA_REFRESH_PERIOD", 0) as u32,
             non_ref_p: env_bool("QUASAR_NON_REF_P"),
+            webrtc_pacer: settings::webrtc_pacer(),
             // No connection-level agent state to snapshot here; callers that want
             // seeding set these explicitly after construction.
             source_policy: None,
@@ -880,6 +887,7 @@ impl SessionConfig {
             intra_refresh: env_bool("QUASAR_INTRA_REFRESH"),
             intra_refresh_period: env_u64("QUASAR_INTRA_REFRESH_PERIOD", 0) as u32,
             non_ref_p: settings.non_ref_p,
+            webrtc_pacer: settings::webrtc_pacer(),
             // `agent.rs`'s SessionAssign handler sets these right after construction,
             // alongside `cfg.console_config` / `cfg.video_topology`.
             source_policy: None,
@@ -1178,8 +1186,8 @@ fn env_rtp_mtu(var: &str) -> u32 {
 /// Pure core of [`env_rtp_mtu`]: unset/empty ⇒ default; unparseable or out of range ⇒
 /// warn and default.
 fn rtp_mtu_from(var: &str, raw: Option<&str>) -> u32 {
-    match raw {
-        None | Some("") => DEFAULT_RTP_MTU,
+    match non_blank(raw) {
+        None => DEFAULT_RTP_MTU,
         Some(s) => match s.parse::<u32>() {
             Ok(n) if RTP_MTU_RANGE.contains(&n) => n,
             _ => {
@@ -1212,8 +1220,8 @@ fn env_mic_jitter_ms(var: &str) -> u32 {
 /// unset; `var` names the knob for the warn message.
 fn mic_jitter_ms_from(var: &str, raw: Option<&str>) -> u32 {
     const DEFAULT_MIC_JITTER_MS: u32 = 60;
-    match raw {
-        None | Some("") => DEFAULT_MIC_JITTER_MS,
+    match non_blank(raw) {
+        None => DEFAULT_MIC_JITTER_MS,
         Some(s) => match s.parse::<u32>() {
             Ok(n) if n > MIC_JITTER_MAX_MS => {
                 tracing::warn!(
@@ -1290,6 +1298,19 @@ pub(crate) fn env_bool_from(var: &str, lookup: &dyn Fn(&str) -> Option<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_rtp_mtu_and_mic_jitter_are_the_default_without_a_warning() {
+        let lines = crate::test_log::logged(|| {
+            for blank in ["", "  "] {
+                let mtu = rtp_mtu_from("QUASAR_RTP_MTU", Some(blank));
+                assert_eq!(mtu, DEFAULT_RTP_MTU);
+                let jitter = mic_jitter_ms_from("QUASAR_MIC_JITTER_MS", Some(blank));
+                assert_eq!(jitter, 60);
+            }
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
 
     // ---- ANV Vulkan Video opt-in (#126) ----
 

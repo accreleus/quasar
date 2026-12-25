@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 use tar::Archive;
 
+use crate::env_value::non_blank;
+
 /// `context_url` host allowlist (agent-api.md `image_build` SSRF containment).
 pub const SOURCE_HOSTS_ENV: &str = "QUASAR_IMAGE_SOURCE_HOSTS";
 
@@ -38,8 +40,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Comma-separated, trimmed, lowercased; empties dropped.
 pub fn allowed_source_hosts() -> BTreeSet<String> {
-    let raw = std::env::var(SOURCE_HOSTS_ENV).unwrap_or_else(|_| DEFAULT_SOURCE_HOSTS.to_string());
-    parse_hosts(&raw)
+    source_hosts_from(std::env::var(SOURCE_HOSTS_ENV).ok())
+}
+
+fn source_hosts_from(raw: Option<String>) -> BTreeSet<String> {
+    parse_hosts(non_blank(raw).as_deref().unwrap_or(DEFAULT_SOURCE_HOSTS))
 }
 
 fn parse_hosts(raw: &str) -> BTreeSet<String> {
@@ -288,6 +293,19 @@ pub fn extract_context(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_blank_source_host_list_is_the_default_allowlist() {
+        for blank in ["", "  "] {
+            let allowed = source_hosts_from(Some(blank.into()));
+            assert_eq!(allowed, hosts(DEFAULT_SOURCE_HOSTS));
+            assert!(validate_context_url("https://evil.example/x", &allowed).is_err());
+        }
+        assert_eq!(
+            source_hosts_from(Some("a.example".into())),
+            hosts("a.example")
+        );
+    }
 
     fn hosts(raw: &str) -> BTreeSet<String> {
         parse_hosts(raw)

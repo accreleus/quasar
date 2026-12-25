@@ -109,13 +109,13 @@ describe("CommandPalette opening", () => {
   });
 
   it("closes on Escape and on a click outside the panel", () => {
-    const { container } = renderPalette();
+    renderPalette();
     fireEvent.keyDown(document, { key: "k", metaKey: true });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(dialog()).toBeNull();
 
     fireEvent.keyDown(document, { key: "k", metaKey: true });
-    fireEvent.mouseDown(container.querySelector(".scrim") as HTMLElement);
+    fireEvent.mouseDown(document.querySelector(".scrim") as HTMLElement);
     expect(dialog()).toBeNull();
   });
 });

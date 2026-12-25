@@ -92,6 +92,21 @@ func TestBrowserAllowListIsDerivedFromManifest(t *testing.T) {
 	if string(got) != `{"fps":60}` {
 		t.Fatalf("FilterBrowserMetrics = %s, want {\"fps\":60}", got)
 	}
+	// Amendment 113: all six new browser keys survive ingest filtering.
+	a113In := `{"wt_reorder_late_p99_ms":35,"wt_reorder_late_samples":12,"wt_audio_arrival_p99_ms":18.5,"total_freezes_duration_ms":420,"nack_count":7,"retransmitted_packets_received":11}`
+	a113Got := FilterBrowserMetrics([]byte(a113In))
+	for _, key := range []string{
+		"wt_reorder_late_p99_ms",
+		"wt_reorder_late_samples",
+		"wt_audio_arrival_p99_ms",
+		"total_freezes_duration_ms",
+		"nack_count",
+		"retransmitted_packets_received",
+	} {
+		if !bytes.Contains(a113Got, []byte(`"`+key+`"`)) {
+			t.Fatalf("FilterBrowserMetrics dropped amendment 113 key %q: %s", key, a113Got)
+		}
+	}
 }
 
 // A key can exist for two sources (frames_dropped does). storedTwin says whether

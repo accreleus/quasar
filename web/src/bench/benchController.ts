@@ -66,9 +66,9 @@ export const READBACKS_IN_FLIGHT = 3;
 const MAX_WINDOWS = 3600;
 /**
  * How long tick() waits for in-flight texture readbacks before closing the
- * window, so a device whose maps never settle cannot stop the windows. Frames
- * are stamped at submit, so measuring them here (before closeWindow) keeps them
- * in the window their submit falls in.
+ * window, so a device whose maps never settle cannot stop the windows. Measuring
+ * them here (before closeWindow) keeps them in the window their submit falls in.
+ * Also the longest wait for a frame's display time (displayTime).
  */
 export const READBACK_SETTLE_MS = 250;
 
@@ -112,8 +112,26 @@ export interface BenchDeps {
   getStats?: () => Promise<RTCStatsReport>;
   /** `performance.timeOrigin` override for tests; production reads the real one. */
   timeOriginMs?: number;
+  /**
+   * A WebTransport session: resolves to when the picture just submitted is expected on screen (epoch
+   * ms), its present_ms in place of the submit, as RVFC's expectedDisplayTime is on WebRTC (#1791).
+   * Absent: present_ms is the RVFC metadata's, else the call time.
+   */
+  displayTime?: () => Promise<number>;
   /** Optional extra numeric diagnostic counters merged into each `bench.window` payload. */
   extraWindowFields?: () => Record<string, number> | null;
+}
+
+/** Counts of frames and windows ever recorded, to resume `dump` from. */
+export interface BenchCursor {
+  frames: number;
+  windows: number;
+}
+
+/** The last `total - since` entries of a capped list that has seen `total` pushes (all of it when `since` is not a count seen so far). */
+function newerThan<T>(list: T[], total: number, since: unknown): T[] {
+  const fresh = typeof since === "number" && since >= 0 && since <= total ? total - since : total;
+  return list.slice(Math.max(0, list.length - fresh));
 }
 
 /** The `window.__qBench` surface the harness drives. */
@@ -122,7 +140,12 @@ export interface BenchHandle {
   pressKey: (code: string) => boolean;
   /** The web build's own identity, for a suite run's builds.json (#1281). */
   build: () => WebBuild;
-  dump: () => { frames: BenchFrame[]; windows: BenchWindowPayload[] };
+  /**
+   * Frames and windows held now; with `since` (a previous call's `next`), only those added after it,
+   * so a periodic drain's cost stays flat as the session ages. A cursor from before a page reload or
+   * from the future returns everything held.
+   */
+  dump: (since?: BenchCursor) => { frames: BenchFrame[]; windows: BenchWindowPayload[]; next: BenchCursor };
   windows: () => BenchWindowPayload[];
   stats: () => {
     frames: number;
@@ -211,6 +234,8 @@ export class BenchController {
 
   private readonly ring: BenchFrame[] = [];
   private readonly windowsOut: BenchWindowPayload[] = [];
+  private ringTotal = 0;
+  private windowsTotal = 0;
 
   private windowFrames: BenchFrame[] = [];
   private windowDeltas: IndexDeltaCounts = { missing: 0, duplicated: 0, reordered: 0 };
@@ -276,10 +301,10 @@ export class BenchController {
    *
    * refreshInbound first, or the counter delta describes a window up to a
    * second away from the frames it is quoted beside. The readback chain first,
-   * or a texture frame stamped at its submit could land in the next window
-   * (#1454): onTexture measures when its map resolves, so a slow map would put
-   * the frame in whatever window is open then. Frames are stamped at submit, so
-   * measuring them here keeps them in the window their submit falls in. The
+   * or a texture frame could land in the next window (#1454): onTexture
+   * measures when its map (and display time) resolves, so a slow map would put
+   * the frame in whatever window is open then. Measuring them here keeps them in
+   * the window their submit falls in. The
    * wait is bounded (#1454): a device whose maps never settle must not stop the
    * windows.
    */
@@ -293,7 +318,7 @@ export class BenchController {
 
   /**
    * Wait for in-flight texture readbacks to settle before closing the window, so
-   * a frame stamped at its submit lands in the window its submit falls in, not
+   * a submitted frame lands in the window its submit falls in, not
    * the next (#1454). Bounded by READBACK_SETTLE_MS: a device whose maps never
    * settle cannot stop the windows, because each readback carries its own bound
    * (#1454) and the chain always moves on.
@@ -359,7 +384,11 @@ export class BenchController {
       enabled: true,
       pressKey: (code: string) => this.pressKey(code),
       build: () => WEB_BUILD,
-      dump: () => ({ frames: [...this.ring], windows: [...this.windowsOut] }),
+      dump: (since?: BenchCursor) => ({
+        frames: newerThan(this.ring, this.ringTotal, since?.frames),
+        windows: newerThan(this.windowsOut, this.windowsTotal, since?.windows),
+        next: { frames: this.ringTotal, windows: this.windowsTotal },
+      }),
       windows: () => [...this.windowsOut],
       stats: () => ({
         frames: this.ring.length,
@@ -419,7 +448,8 @@ export class BenchController {
     if (presented !== undefined) this.prevPresented = presented;
     // Between full searches nothing reads pixels: the readback, not the decode, is what costs presentations.
     const searchDue = this.location !== null || this.deps.nowEpochMs() - this.lastFullSearchMs >= FULL_SEARCH_MIN_INTERVAL_MS;
-    this.measure(presentEpochMs(metadata, this.deps.nowEpochMs), stageMeta, searchDue ? this.grab() : undefined);
+    if (this.deps.displayTime) this.measureAtDisplay(searchDue ? this.grab() : undefined);
+    else this.measure(presentEpochMs(metadata, this.deps.nowEpochMs), stageMeta, searchDue ? this.grab() : undefined);
     const took = performance.now() - started;
     this.totalCallbackMs += took;
     this.maxCallbackMs = Math.max(this.maxCallbackMs, took);
@@ -429,16 +459,29 @@ export class BenchController {
   /**
    * A WebTransport PyroWave frame, just submitted to the presenter: its marker crop is copied off
    * the decoded texture and measured when the copy is mapped, in submission order. Presentation
-   * never waits for it. present_ms is the submit, as on the WebCodecs path (#1035).
+   * never waits for it.
    */
   onTexture(device: GPUDevice, texture: GPUTexture): void {
     if (!this.running) return;
-    const present = this.deps.nowEpochMs();
-    const pixels = this.readBack(device, texture);
+    this.measureAtDisplay(this.readBack(device, texture));
+  }
+
+  /**
+   * Measures a submitted frame on the readback chain, in submission order, stamped at its display
+   * time (deps.displayTime) or else at the submit. A frame with no display within
+   * READBACK_SETTLE_MS (a hidden tab draws nothing) counts as no_image.
+   */
+  private measureAtDisplay(pixels: Promise<MarkerImageData | null> | MarkerImageData | null | undefined): void {
+    const submit = this.deps.nowEpochMs();
+    const display = this.deps.displayTime
+      ? Promise.race([this.deps.displayTime(), this.settleDelay(READBACK_SETTLE_MS).then(() => null)])
+      : submit;
     this.readTail = this.readTail
       .then(async () => {
-        const image = await pixels;
-        if (this.running) this.measure(present, {}, image);
+        const [image, present] = await Promise.all([pixels, display]);
+        if (!this.running) return;
+        if (present === null) this.measure(submit, {}, null);
+        else this.measure(present, {}, image);
       })
       .catch((err: unknown) => {
         if (!this.readTailWarned) {
@@ -588,6 +631,7 @@ export class BenchController {
 
     this.windowFrames.push(frame);
     this.ring.push(frame);
+    this.ringTotal += 1;
     if (this.ring.length > RING_CAPACITY) this.ring.splice(0, this.ring.length - RING_CAPACITY);
   }
 
@@ -649,6 +693,7 @@ export class BenchController {
     this.windowStartMs = nowMs;
 
     this.windowsOut.push(payload);
+    this.windowsTotal += 1;
     if (this.windowsOut.length > MAX_WINDOWS) this.windowsOut.shift();
     try {
       this.deps.emitWindow(payload);

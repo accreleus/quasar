@@ -1,0 +1,30 @@
+# Where each job of ci.yml and agent-live.yml runs outside CI. lint.d/ci-parity.sh fails when a
+# job is missing here.
+#
+#   gate <name> <when> <counted suites, or -> <workflow:job>...
+#       ci-gate.sh runs <name>. <when> is `always`, an area of ci-changed-areas.sh, or `live`
+#       (agent-live.yml's own path filter).
+#   ci-only <workflow:job[/part]> <reason>
+#       cannot run on a development machine; `make ci` prints it.
+gate areas        always -                          ci.yml:changes
+gate lint         always lint                       ci.yml:lint
+gate revert-proof always -                          ci.yml:revert-proof
+gate go-tests     go     udprelay,go-rest,go-session ci.yml:go-tests
+gate compose      deploy -                          ci.yml:compose-overlays
+gate web-build    web    -                          ci.yml:web-build
+gate web-vitest   web    vitest-1,vitest-2          ci.yml:web-vitest
+gate web-webgpu   web    webgpu                     ci.yml:web-webgpu
+gate web-stage    web    -                          ci.yml:web-stage
+gate site         site   site                       ci.yml:site
+gate node-agent   rust   node-agent                 ci.yml:rust
+gate engines      rust   engines                    ci.yml:engines-build ci.yml:engines
+gate live         live   agent-live                 agent-live.yml:image agent-live.yml:live
+gate webtransport live   webtransport               agent-live.yml:webtransport
+ci-only ci.yml:go gathers the results of the control-plane jobs; it runs nothing itself
+ci-only ci.yml:web gathers the results of the web jobs; it runs nothing itself
+ci-only ci.yml:revert-proof/verdict `bash scripts/verify/revert-proof.sh HEAD^1 HEAD` reads the pull request's title and body (warn-only); its self-test runs here
+ci-only ci.yml:rust/uinput `sudo modprobe uinput && ls -l /dev/uinput` and the uinput tests need root and the kernel module (make test-uinput on a host that has it)
+ci-only ci.yml:rust/toolchain CI compiles with the newest stable Rust and the runner's GStreamer; here it is the devtools image's
+ci-only ci.yml:go-tests/user CI runs the Go tests as an ordinary user; here the devtools container's root does, which skips one test
+ci-only ci.yml:lint/host CI has Node 22 and the runner's tools; here lint and the engine suite use this machine's node, python3, shellcheck and Docker
+ci-only ci.yml:engines/docker-rootless,podman-rootful,podman-rootless needs engines and sudo set up on a throwaway VM

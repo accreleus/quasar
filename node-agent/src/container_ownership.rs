@@ -15,6 +15,9 @@ pub(crate) use quasar_runtime::ownership::{owned_id, LABEL};
 /// the boot legacy sweep never removes a container carrying it, because probe
 /// teardown belongs to the durable helper journal.
 pub(crate) const PROBE_NAME_PREFIX: &str = "quasar-probe-";
+/// Name prefix of every library-scan helper. Journaled like a probe, so the legacy sweep
+/// never removes one either.
+pub(crate) const LIBRARY_SCAN_NAME_PREFIX: &str = "quasar-library-scan-";
 static OWNER: OnceLock<Result<Owner, String>> = OnceLock::new();
 
 struct Owner {

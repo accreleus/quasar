@@ -753,6 +753,25 @@ jobs:
         run: |
           rev="$(bash deploy/lib/recipe-revision.sh control)"
           echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - name: Photon /play bundle pin
+        id: photon_play
+        # Checked-in pin (deploy/photon-play.env, #1780) so CI and release builds
+        # stamp org.quasar.pins.photon-play and fetch the verified bundle with no flags.
+        run: |
+          set -euo pipefail
+          req=""; url=""; sha=""
+          while IFS='=' read -r k v; do
+            case "$k" in
+              PHOTON_PLAY_REQUIRED) req="$v" ;;
+              PHOTON_PLAY_URL)      url="$v" ;;
+              PHOTON_PLAY_SHA256)   sha="$v" ;;
+            esac
+          done < deploy/photon-play.env
+          {
+            echo "required=$req"
+            echo "url=$url"
+            echo "sha256=$sha"
+          } >> "$GITHUB_OUTPUT"
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -784,6 +803,9 @@ jobs:
           # expressions have no substring, and the contract serves it without one.
           build-args: |
             QUASAR_BASE_IMAGE=${{ needs.inputs.outputs.base_ref }}
+            PHOTON_PLAY_REQUIRED=${{ steps.photon_play.outputs.required }}
+            PHOTON_PLAY_URL=${{ steps.photon_play.outputs.url }}
+            PHOTON_PLAY_SHA256=${{ steps.photon_play.outputs.sha256 }}
             SOURCE_COMMIT=${{ github.sha }}
             BUILT_AT=${{ needs.inputs.outputs.built_at }}
             SCHEMA_VERSION=${{ steps.schema.outputs.version }}

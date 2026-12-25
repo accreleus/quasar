@@ -239,3 +239,41 @@ func TestLifecycleGateSerializesReplacementRemovalAndDisplacedCallbacks(t *testi
 		t.Fatal("third registration rejected after queued removal")
 	}
 }
+
+// #1214 round 2: a cross-transport epoch checked before replacement must fail
+// closed before enqueue when displaced by a connection lacking adopt_restream_transport_v1.
+func TestHomeCommandEpochRefusesDisplacedCrossTransportBeforeQueue(t *testing.T) {
+	r := NewRegistry(quietLogger())
+	capable := newConn("host-1", nil)
+	capable.parkedSessionsV1 = true
+	capable.adoptRestreamV1 = true
+	capable.adoptRestreamTransportV1 = true
+	r.add(capable)
+
+	epoch, ok := r.CurrentHomeCommandEpoch("host-1")
+	if !ok || !epoch.(*homeCommandEpoch).SupportsAdoptRestreamTransport() {
+		t.Fatal("capable cross-transport epoch missing")
+	}
+
+	// Replacement connection without adopt_restream_transport_v1 lands between
+	// the capability check and SendWithAck enqueue.
+	incapable := newConn("host-1", nil)
+	incapable.parkedSessionsV1 = true
+	incapable.adoptRestreamV1 = true
+	incapable.adoptRestreamTransportV1 = false
+	r.add(incapable)
+
+	_, queued, err := epoch.SendWithAck(context.Background(), "start-1", SessionStartCmd{
+		Type: "session_start", ID: "start-1", SessionID: "s1",
+	})
+	if err != ErrAgentNotConnected || queued {
+		t.Fatalf("displaced cross-transport SendWithAck = (queued=%t, err=%v), want (false, ErrAgentNotConnected)", queued, err)
+	}
+	if len(capable.out) != 0 || len(incapable.out) != 0 {
+		t.Fatalf("session_start leaked onto socket: old=%d new=%d", len(capable.out), len(incapable.out))
+	}
+	nextEpoch, ok := r.CurrentHomeCommandEpoch("host-1")
+	if !ok || nextEpoch.(*homeCommandEpoch).SupportsAdoptRestreamTransport() {
+		t.Fatalf("replacement epoch capability = (ok=%t, transport=%t), want (true, false)", ok, ok && nextEpoch.(*homeCommandEpoch).SupportsAdoptRestreamTransport())
+	}
+}

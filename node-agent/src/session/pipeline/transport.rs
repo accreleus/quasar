@@ -47,6 +47,8 @@ pub struct EncodedSession {
     pub(crate) observe: bool,
     /// The PyroWave feed of a granted WebTransport session, off a tee before the encoder.
     pub(crate) pyrowave_feed: Option<super::pyrowave_branch::Feed>,
+    /// The session's media owner, shared across rebuilds.
+    pub(crate) ownership: Arc<crate::session::owner::Ownership>,
 }
 
 /// One implementation of the transport slot. Audio is the transport's own: it builds the

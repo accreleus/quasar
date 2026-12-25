@@ -31,7 +31,6 @@ import { dominantInFlightState, HOST_STATE_COPY } from "./library/imageStatus";
 interface DetailData {
   images: CatalogImage[];
   presets: RuntimePreset[];
-  apps: AdminApp[];
   policy: ImageUpdatePolicy;
 }
 
@@ -66,16 +65,14 @@ export function ImageDetail() {
       label: "image detail",
       initialData: null as DetailData | null,
       fetch: async (ctx) => {
-        const [imagesEnv, presetsEnv, appsEnv, settingsEnv] = await Promise.all([
+        const [imagesEnv, presetsEnv, settingsEnv] = await Promise.all([
           adminApi.listImages(ctx.token),
           adminApi.listRuntimePresets(ctx.token),
-          adminApi.listAdminApps(ctx.token),
           adminApi.getSettings(ctx.token),
         ]);
         return {
           images: imagesEnv.images,
           presets: presetsEnv.items,
-          apps: appsEnv.items,
           // instance_settings.image_update_policy default 'notify' (migration 0054).
           policy: settingsEnv.settings.image_update_policy ?? "notify",
         };
@@ -84,6 +81,15 @@ export function ImageDetail() {
       pollMs: 4000,
     },
     [id],
+  );
+  // Admin apps can span many pages — fetch once outside the 4 s image poll.
+  const appsResource = useResource<AdminApp[]>(
+    {
+      label: "apps",
+      initialData: [],
+      fetch: async (ctx) => (await adminApi.listAdminApps(ctx.token)).items,
+    },
+    [],
   );
 
   const [pending, setPending] = useState<"install" | "update" | "uninstall" | "pin" | null>(null);
@@ -106,14 +112,15 @@ export function ImageDetail() {
     [data, img],
   );
   const usedByPresetIds = useMemo(() => new Set(usedByPresets.map((p) => p.id)), [usedByPresets]);
+  const apps = appsResource.data;
   const usedByApps = useMemo(
     () =>
       img
-        ? (data?.apps ?? []).filter(
+        ? (apps ?? []).filter(
             (a) => appImageRef(a) === img.registry_ref || (a.runtime_preset_id && usedByPresetIds.has(a.runtime_preset_id)),
           )
         : [],
-    [data, img, usedByPresetIds],
+    [apps, img, usedByPresetIds],
   );
 
   async function withPending<T>(kind: typeof pending, fn: () => Promise<T>): Promise<T | undefined> {
@@ -265,7 +272,7 @@ export function ImageDetail() {
         ]}
       />
 
-      <ResourceStates loading={resource.loading} error={resource.errorMessage} />
+      <ResourceStates loading={resource.loading} error={resource.errorMessage ?? appsResource.errorMessage} />
 
       {!resource.loading && !resource.errorMessage && !img && (
         <p className="note">This image no longer exists in the catalog.</p>

@@ -1,0 +1,22 @@
+# Executed-test floors and skip ceilings, one row per counted suite, read by ci-count.sh in CI
+# and in `make ci`. A floor is 98 % of what CI executes; `=N` is an exact count, for suites under
+# 100 tests. A suite that executes less (or, with `=`, more), or skips more than its ceiling,
+# fails. Floors only go up and ceilings only go down; anything else is a one-line change here
+# that the pull request explains. (go-rest skips one test as root, which is how `make ci` runs it.
+# webgpu is a floor, not exact: one presenter test skips itself when a draw takes over 40 ms,
+# as on CI's runner, and runs on a faster machine.)
+#
+# suite        kind            min-executed  max-skipped
+node-agent     cargo           3708          53
+agent-live     cargo           3708          53
+webtransport   cargo-filtered  425           14
+uinput         cargo-filtered  =8            0
+go-rest        file            3809          1
+go-session     file            1611          0
+udprelay       go              =10           0
+vitest-1       vitest          2735          0
+vitest-2       vitest          2695          0
+webgpu         vitest          66            1
+site           node            =67           0
+engines        engines         =10           3
+lint           file            =17           0

@@ -35,7 +35,7 @@ func buildWebRoot(t *testing.T) string {
 // The installer must come back as itself: index.html here would be piped into
 // `sh` on the new host.
 func TestSPAHandler_EnrollHostScriptServedVerbatim(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/enroll-host.sh")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -64,7 +64,7 @@ func do(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 }
 
 func TestSPAHandler_AssetHit(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/assets/main-abc123.js")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -76,7 +76,7 @@ func TestSPAHandler_AssetHit(t *testing.T) {
 }
 
 func TestSPAHandler_AssetMiss(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/assets/nonexistent-xyz.js")
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("want 404, got %d", rr.Code)
@@ -89,7 +89,7 @@ func TestSPAHandler_AssetMiss(t *testing.T) {
 }
 
 func TestSPAHandler_IndexRoot(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -101,7 +101,7 @@ func TestSPAHandler_IndexRoot(t *testing.T) {
 }
 
 func TestSPAHandler_SPARouteApp(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/app/games")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200 for SPA route /app/games, got %d", rr.Code)
@@ -113,7 +113,7 @@ func TestSPAHandler_SPARouteApp(t *testing.T) {
 }
 
 func TestSPAHandler_SPARouteAdmin(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/admin/users")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200 for SPA route /admin/users, got %d", rr.Code)
@@ -125,7 +125,7 @@ func TestSPAHandler_SPARouteAdmin(t *testing.T) {
 }
 
 func TestSPAHandler_UnmatchedAPIPath404(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	// An unregistered /v1/* path (e.g. a method/route the mux never matched)
 	// must 404, NOT fall through to the SPA index.html with 200 — otherwise a
 	// call to a nonexistent endpoint looks like it succeeded.
@@ -144,7 +144,7 @@ func TestSPAHandler_UnmatchedAPIPath404(t *testing.T) {
 // index.html with 200, so a mis-copied manifest would look like it was served
 // while actually handing the browser HTML.
 func TestSPAHandler_ManifestAndIcons(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	for _, tc := range []struct{ path, want string }{
 		{"/manifest.webmanifest", `{"name":"Quasar"}`},
 		{"/icons/icon-192.png", "\x89PNG"},
@@ -163,7 +163,7 @@ func TestSPAHandler_ManifestAndIcons(t *testing.T) {
 }
 
 func TestSPAHandler_RealStaticFile(t *testing.T) {
-	h := httpx.SPAHandler(buildWebRoot(t))
+	h := httpx.SPAHandler(buildWebRoot(t), true)
 	rr := do(t, h, "/favicon.ico")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200 for favicon.ico, got %d", rr.Code)

@@ -1497,6 +1497,56 @@ export interface paths {
         };
         trace?: never;
     };
+    "/v1/settings/descriptor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's settings descriptor (amendment 109, accreleus/quasar-protocol#89).
+         * @description Per user, from the bearer identity only. Describes the CONTENT of the user's settings:
+         *     groups of fields, each a known kind bound to a typed resource. See control-api.md
+         *     §Settings descriptor (normative). Carries no values, no layout and no HTTP method, path or
+         *     pointer: a client reads and writes each value through the typed route its resource names
+         *     (region_input = GET/PATCH /v1/me/region-input), which validates as before.
+         *
+         *     CLIENT RULES: skip a field of an unknown kind; skip (or show read-only) a field whose
+         *     resource or id is unknown; skip a group with nothing left; an unknown group id goes to the
+         *     client's generic settings host or is skipped; never write a read_only field; options are
+         *     suggestions, so preserve and round-trip a saved value outside them; ignore unknown keys; a
+         *     404 (older server) or any other failure renders the client's built-in settings screens.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK. Sent with Cache-Control no-store. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SettingsDescriptor"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me/region-input": {
         parameters: {
             query?: never;
@@ -3858,10 +3908,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Server-sent session lifecycle events (owner or admin). NOT CURRENTLY SERVED — see x-unimplemented.
-         * @description NOT IMPLEMENTED AS OF 2026-08-07. The Steam game-exit lifecycle arc that introduced this endpoint was parked and its control-plane implementation reverted; this contract text was deliberately left in place so the agreed shape survives for a future resurrection. `x-unimplemented: true` marks that: the route-coverage drift test skips such operations, because a documented-but-unserved route would otherwise fail every branch as a phantom. Remove the marker in the same change that registers the route. Original amendment text follows.
+         * Server-sent session lifecycle events (owner or admin).
+         * @description Amendment 108 (control-api.md §GET /v1/sessions/{id}/events is normative).
          *
-         *     Session-events amendment (2026-08-02): SSE stream (text/event-stream) replacing Session-events amendment (2026-08-02): SSE stream (text/event-stream) replacing lifecycle polling for clients that support it. One event type, `session`, whose data is the same envelope as GET /v1/sessions/{id} — sent once on subscribe (snapshot) and on every change to state / state_detail / app_launch_state / home_seed / health_state; the event for a terminal state is final and the server then closes the stream. Comment lines (`:`) are keep-alives (~25s). Best-effort latency optimization, never an authority: the GET remains canonical, and a client MUST retain polling as fallback (older control plane -> 404; dropped stream -> re-subscribe or poll). Bearer-authenticated like every session read (browsers use fetch-streaming, not EventSource, so the Authorization header carries as normal).
+         *     Level-triggered: each `session` event's data is a full SessionEnvelope with its revision (also the SSE id); one on subscribe and one per new revision, coalesced. A client applies an event only if its revision is >= the one it holds. Heartbeat comment every 25 s; authorization (the GET's check plus the client-version floor) is re-checked on each heartbeat, and a failure closes the stream with a `stream_error` event ({error:{code,message}}), never a session event. The terminal session event is the last one and is published after the failure detail and log-tail write attempt; the client then does one GET and tolerates 404. Per-user stream cap (429 rate_limited). Never an authority: GET stays canonical and clients keep polling as fallback.
          */
         get: {
             parameters: {
@@ -3886,6 +3936,8 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
+                426: components["responses"]["ClientTooOld"];
+                429: components["responses"]["RateLimited"];
             };
         };
         put?: never;
@@ -4120,8 +4172,8 @@ export interface paths {
                 };
             };
             responses: {
-                /** @description Swapped. */
-                200: {
+                /** @description Swap accepted; the agent performs it. The session body; from amendment 108 its last_swap carries the new swap_id with outcome in_progress. */
+                202: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -10723,12 +10775,13 @@ export interface components {
             state: components["schemas"]["SessionState"];
             state_detail: string | null;
             error_message: string | null;
-            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early" today. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
+            /** @description First-run-experience §S5. Machine-readable classification of a terminal failure - "app_exited_early"; amendment 108 documents "app_never_presented" and "answer_rejected" and writes it in the same transaction as the terminal transition. Sits beside error_message (free-text prose that may be rewritten freely); the UI branches on THIS. Always serialized; null unless a failure warranted it. */
             failure_code: string | null;
             /** @description First-run-experience §S5. The app container's own captured log tail (newline-joined, oldest first, ~100 lines bound) - the only surviving copy, since app containers run --rm. Always serialized; null unless a failure warranted capturing it. Rendered preformatted, distinct from error_message's prose rendering. */
             app_log_tail: string | null;
             /**
-             * @description Amendment 24 (#516). Why the control plane stopped the session, from a closed set: "entitlement_revoked" - the owner lost access to the app (amendment 23). Null for a live or failed session and for every other stop. Names no actor and no entitlement row. Always serialized; a client treats an unrecognised value as null.
+             * @deprecated
+             * @description Amendment 24 (#516). Why the control plane stopped the session, from a closed set: "entitlement_revoked" - the owner lost access to the app (amendment 23). Null for a live or failed session and for every other stop. Names no actor and no entitlement row. Always serialized; a client treats an unrecognised value as null. Deprecated by amendment 108 in favour of end_reason; kept and still served.
              * @enum {string|null}
              */
             stop_reason: "entitlement_revoked" | null;
@@ -10758,7 +10811,7 @@ export interface components {
             /** @description AS10-06: optional human explanation accompanying a degraded health state. */
             health_reason?: string;
             /**
-             * @description Steam game-exit lifecycle amendment (2026-08-02): coarse in-container application launch state last reported by the agent (agent-api.md session_metrics. app_launch_state, the normative definition). Read-only; there is no request field. OMITTED when the app image does not report launch state - absence means UNKNOWN, and a client must treat an absent field and an unrecognised value identically and fall back to transport-level readiness. A hint and a metric, never a session-state authority and never access control: `state` remains the only progress signal.
+             * @description Steam game-exit lifecycle amendment (2026-08-02): coarse in-container application launch state last reported by the agent (agent-api.md session_metrics. app_launch_state, the normative definition). Read-only; there is no request field. OMITTED when the app image does not report launch state - absence means UNKNOWN, and a client must treat an absent field and an unrecognised value identically and fall back to transport-level readiness. A hint and a metric, never a session-state authority and never access control: `state` remains the only progress signal. Amendment 108: now served, from the agent's valid lifecycle snapshot, else from the last session_metrics value the control plane holds.
              * @enum {string}
              */
             app_launch_state?: "starting" | "client_only" | "game_running" | "game_exited";
@@ -10775,12 +10828,79 @@ export interface components {
             transport_fallback_reason?: string | null;
             /** @description Amendments 55 and 58: the session's Ultra-low latency (PyroWave) record. Always serialized by a server implementing the amendment; null for every earlier session; absent from an older server. */
             pyrowave?: components["schemas"]["SessionPyroWave"] | null;
+            /**
+             * Format: int64
+             * @description Amendment 108. Unique and increasing per distinct serialized envelope of this session, on GET and SSE alike. A client applies a payload only if its revision is >= the one it holds. Always serialized by a server implementing the amendment; absent from an older one.
+             */
+            revision?: number;
+            /** @description Amendment 108. 1 at launch; incremented when a swap commits. Control-plane owned. */
+            generation?: number;
+            /** @description Amendment 108. The latest accepted swap; null before the first. */
+            last_swap?: null | components["schemas"]["SessionLastSwap"];
+            /**
+             * @description Amendment 108. queued (pending), assigned, preparing (starting), booting (running, not yet ready_to_reveal), ready (running and ready_to_reveal; the last phase: the server grants permission to show the stream, it does not observe presentation). Each generation starts at booting. Null once stopping or terminal, and on a parked session. An unknown value reads as other.
+             * @enum {string|null}
+             */
+            launch_phase?: "queued" | "assigned" | "preparing" | "booting" | "ready" | "other" | null;
+            /** @description Amendment 108. The client may show the stream; exactly launch_phase == ready. Latched per generation. */
+            ready_to_reveal?: boolean;
+            /**
+             * @description Amendment 108. Why the current generation was revealed; null while ready_to_reveal is false. An unknown value reads as other.
+             * @enum {string|null}
+             */
+            reveal_reason?: "app_drawn" | "needs_user" | "reveal_cap" | "swap_budget" | "no_launch_helper" | "deadline" | "legacy" | "other" | null;
+            /** @description Amendment 108. The launch waits on the user inside the stream. From the agent's valid snapshot; null otherwise, and always null when launch_phase is null (stopping, terminal or parked). */
+            needs_user?: null | components["schemas"]["SessionNeedsUser"];
+            /**
+             * @description Amendment 108. Why the session ended; null while live. Set from stopping (or the terminal transition when there is none), first writer wins. Supersedes stop_reason, which is deprecated but still served. An unknown value reads as other.
+             * @enum {string|null}
+             */
+            end_reason?: "user_stopped" | "admin_stopped" | "entitlement_revoked" | "host_draining" | "host_lost" | "start_timed_out" | "session_lost" | "launch_failed" | "signaling_failed" | "stream_unsustainable" | "game_exited" | "app_exited" | "idle_timeout" | "client_disconnected" | "agent_restarted" | "other" | null;
+            reconnectable?: components["schemas"]["SessionReconnectable"];
+            budgets?: components["schemas"]["SessionBudgets"];
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
             started_at: string | null;
             /** Format: date-time */
             ended_at: string | null;
+        };
+        /** @description Amendment 108. Minted when POST /v1/sessions/{id}/swap accepts the swap; the response body that accepts it carries outcome in_progress. */
+        SessionLastSwap: {
+            /** Format: uuid */
+            swap_id: string;
+            /** Format: uuid */
+            target_app_id: string;
+            /**
+             * @description An unknown value reads as other.
+             * @enum {string}
+             */
+            outcome: "in_progress" | "completed" | "rolled_back" | "rejected" | "other";
+            /** @description The generation the swap committed into (completed), else the session's generation when the swap was accepted. */
+            generation: number;
+        };
+        SessionNeedsUser: {
+            /**
+             * @description An unknown value reads as other.
+             * @enum {string}
+             */
+            reason: "sign_in" | "steam_guard" | "cloud_conflict" | "eula" | "install" | "other";
+        };
+        /** @description Amendment 108. Whether POST /v1/sessions/{id}/signaling-token (signaling) and POST /v1/sessions/{id}/transport-token (transport) would succeed now, each per its own route, as eligibility at read time. transport is false on every WebRTC session (409 transport_unavailable). Both false on a stopping or terminal session; signaling false on a live session means the host agent is reconnecting (retryable 503 agent_not_connected). A route may still refuse what true predicted (rate limits; the transport route's 5 s ack). */
+        SessionReconnectable: {
+            signaling: boolean;
+            transport: boolean;
+        };
+        /** @description Amendment 108. The server's clocks, in seconds, so a client times its copy against them. */
+        SessionBudgets: {
+            /** @description The control plane's start watchdog (starting to running). */
+            start_timeout_s: number;
+            /** @description How long an accepted swap may stay unresolved before the control plane ends the session. */
+            swap_ready_timeout_s: number;
+            /** @description The agent's boot budget for the current generation; null when unknown or off. */
+            app_boot_timeout_s: number | null;
+            /** @description The agent's reveal cap for the current generation; null when unknown or off. */
+            reveal_cap_s: number | null;
         };
         LaunchProgress: {
             /** @enum {string} */
@@ -11312,6 +11432,20 @@ export interface components {
              */
             approval_review_id: string;
             remedy: string | null;
+            /** @description Amendment 114, signed off 2026-12-16. Advice shown before approval. Absent or empty means no warning. A warning is never a failure and never changes available, remedy, the prerequisites, their digest or the review ID. */
+            warnings?: components["schemas"]["HostPolicyReviewWarning"][];
+        };
+        /** @description Amendment 114, signed off 2026-12-16. code is an open set: a client shows message for an unknown code and ignores its other fields. Code-specific fields appear only on their code. */
+        HostPolicyReviewWarning: {
+            /** @description Open set. Defined: vulkan_encode_excluded (an explicit or deployment vulkan that can encode on a GPU reported with vulkan_encode_excluded, amendment 112; one warning per such GPU). */
+            code: string;
+            message: string;
+            /** @description vulkan_encode_excluded only: the GPU's capacity.gpus[].index. */
+            gpu_index?: number;
+            /** @description vulkan_encode_excluded only: the encoder the automatic choice would use on that GPU. */
+            recommended?: components["schemas"]["Encoder"];
+        } & {
+            [key: string]: unknown;
         };
         IdleApplyRequest: {
             group: string;
@@ -12775,6 +12909,55 @@ export interface components {
         HomeLayoutWrite: {
             sections: components["schemas"]["HomeSectionWrite"][];
         };
+        /** @description Amendment 109. Unknown keys are ignored by clients, here and in every nested object. Display strings (title, description, label, help, option label) are plain text: not markup, not only whitespace, no Unicode Cc. */
+        SettingsDescriptor: {
+            /** @description Opaque; changes when the descriptor served to this caller changes. */
+            revision: string;
+            /** @description Suggested reading order. The client owns placement and navigation. */
+            groups: components["schemas"]["SettingsGroup"][];
+        };
+        SettingsGroup: {
+            /** @description Unique in the descriptor. An unknown id goes to the client's generic settings host, or is skipped. */
+            id: string;
+            title: string;
+            description?: string;
+            fields: components["schemas"]["SettingsField"][];
+        };
+        SettingsField: {
+            /** @description The value's name within its resource (control-api.md §Settings descriptor, Resources). Not a path. */
+            id: string;
+            /** @description A resource id the client binds to a typed operation it already has. Today: region_input. */
+            resource: string;
+            /**
+             * @description Closed set, extended only by amendment. A client skips a field whose kind it does not know.
+             * @enum {string}
+             */
+            kind: "toggle" | "choice" | "text" | "number" | "timezone";
+            label: string;
+            help?: string;
+            constraints?: components["schemas"]["SettingsConstraints"];
+            /** @description choice and timezone only, and only where the server has a real source of valid values. Display order; values unique. Suggestions, not the validation rule: a saved value outside them is shown and kept, and writes send only changed fields. */
+            options?: components["schemas"]["SettingsOption"][];
+            /**
+             * @description Advisory; the typed route stays the authority. Never set on region_input fields.
+             * @default false
+             */
+            read_only: boolean;
+        };
+        SettingsConstraints: {
+            /** @description Regular expression the whole value must match (text; choice without options), in the subset ECMAScript and RE2 read alike: no lookaround, backreferences or \p{}, ASCII classes only. */
+            pattern?: string;
+            /** @description Inclusive (number). */
+            min?: number;
+            /** @description Inclusive (number). */
+            max?: number;
+            /** @description In Unicode code points (text). */
+            max_length?: number;
+        };
+        SettingsOption: {
+            value: string;
+            label: string;
+        };
         KeyboardLayout: {
             /** @description One xkeyboard-config layout name, e.g. gb. */
             layout: string;
@@ -12976,6 +13159,8 @@ export interface components {
             render_height?: number;
             /** @description The compositor's CURRENT app-facing wl_output logical width. Present only when it differs from the session's pinned stream size. With render_height and ui_scale this is the ONLY authoritative readback of live render resolution; the Session resource carries a cached copy (Session.stream.render_width, amendment 84). */
             render_width?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. CUMULATIVE for the session: keyframes the encoder produced off its GOP schedule (counted from its last keyframe), whatever asked (agent-api.md session_metrics). Absent on PyroWave. Absent means not measured, never zero. */
+            encoder_forced_keyframes?: number;
             /** @description RTP packet bitrate before WebRTC transport overhead (SRTP, RTX, FEC). Always a little above bitrate_kbps; a large gap is retransmission. */
             rtp_bitrate_kbps?: number;
             /** @description RTP access units completed per second, counted on marker packets — the last host-side rate before the wire. */
@@ -13033,7 +13218,7 @@ export interface components {
             wt_capture_to_present_ms?: number;
             /** @description Amendment 63 (accreleus/quasar#1035), additive. keyframe_request messages a WebTransport client put on the wire in the sample's window (transport-webtransport.md Loss recovery), whoever asked: the decoder, a frame given up as late, a tab shown again. Requests merged by the client's spacing window count once. A WebRTC session never posts it. */
             wt_keyframe_requests?: number;
-            /** @description Amendment 66 (accreleus/quasar#1317), additive. A WebTransport session's smoothed video frame arrival jitter in ms (the change in transit time between consecutive decoded frames, averaged over about 16 frames): the input to the client's display cushion, whose size is playout_target_ms. Absent on a PyroWave session and on WebRTC. */
+            /** @description Amendment 66 (accreleus/quasar#1317), additive. A WebTransport session's smoothed video frame arrival jitter in ms (the change in transit time between consecutive decoded frames, averaged over about 16 frames), as telemetry. Erratum (accreleus/quasar#1790, wording only, signed off 2026-12-19 by the owner): the client's display cushion, whose size is playout_target_ms, does not follow it. Absent on a PyroWave session and on WebRTC. */
             wt_arrival_jitter_ms?: number;
             /** @description Amendment 66 (accreleus/quasar#1318), additive. CUMULATIVE for the page view: audio sample frames played that the stream did not supply (48000 is one second). WebRTC: the browser's inbound-rtp concealedSamples. WebTransport: silence played for want of audio plus the fade that replaces a lost packet. Absent until the transport has measured audio. */
             audio_concealed_samples?: number;
@@ -13047,6 +13232,18 @@ export interface components {
             wt_audio_underruns?: number;
             /** @description Amendment 85 (accreleus/quasar#1302), additive. CUMULATIVE for the page view, accumulated like packets_lost (each connection's count is added, so a reconnect never resets it): video fragments a WebTransport client rebuilt from FEC repair datagrams. A rebuilt fragment is never NACKed, so it is not in packets_lost; packets_lost + wt_fec_repaired is the video fragments the path lost. Posted only while FEC is negotiated; never posted by a WebRTC session. */
             wt_fec_repaired?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. Erratum (accreleus/quasar#1446, signed off 2026-12-25 under the owner's delegation): in a second with fewer than 100 fills it is the second-largest fill, so a single late datagram does not set it. Not limited by the NACK hold budget, but at most 150 ms; up to 5 ms under the true value. Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample (control-api.md). */
+            wt_reorder_late_p99_ms?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: datagrams that filled a gap in the client's last closed one-second reorder window (the one wt_reorder_late_p99_ms describes); posted with it, at most once per window. */
+            wt_reorder_late_samples?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the window's audio packets (each once, at its first copy's arrival), of arrival minus capture_us above the lowest that difference has been on this connection, ms. A standing queue shows. Absent for a window with no audio packet (control-api.md). */
+            wt_audio_arrival_p99_ms?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebRTC only: CUMULATIVE ms of video freeze for the page view, inbound-rtp totalFreezesDuration × 1000, summed over the page view's peer connections. */
+            total_freezes_duration_ms?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebRTC only: CUMULATIVE video NACK feedback packets sent (each may ask for several media packets), inbound-rtp nackCount, summed over the page view's peer connections. */
+            nack_count?: number;
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebRTC only: CUMULATIVE video retransmissions received, inbound-rtp retransmittedPacketsReceived, summed over the page view's peer connections; reported only while RTX is negotiated. */
+            retransmitted_packets_received?: number;
             /** @description Amendment 100 (accreleus/quasar#1674), additive. CUMULATIVE for the page view: video decoder failures a WebTransport client recovered from (by replacing the decoder) or ended on, each decoder counted once however many errors it raised. Absent on a PyroWave-only session and never posted by a WebRTC session. */
             wt_decode_errors?: number;
             /** @description Accepted by the browser ingest allow-list and declared here, but no client has ever posted it — the browser cannot observe host encode time. Kept declared so the ingest contract does not change. */
@@ -13735,7 +13932,7 @@ export interface components {
             /** @description Count of hard-deleted home rows. */
             deleted: number;
         };
-        /** @description One scan job, exactly as it goes on the wire. NOTE WHAT IS ABSENT: no user id, no username, no user-derived field. root_path is an opaque home directory and which person it belongs to is resolved control-plane-side on receipt of the report and never leaves that process. This is agent-api.md's P2-01 verdict - per-user concerns never reach the agent - honoured literally, and it is a GUARANTEE OF THE INTERFACE rather than a property of the current implementation. */
+        /** @description One scan job, exactly as it goes on the wire. NOTE WHAT IS ABSENT: no user id, no username, no user-derived field. root_path is an opaque home directory and which person it belongs to is resolved control-plane-side on receipt of the report and never leaves that process. (Amendment 115: whether scan_mounts is present reflects the scanned user's entitlement to the provider app, which still says nothing about who the user is.) This is agent-api.md's P2-01 verdict - per-user concerns never reach the agent - honoured literally, and it is a GUARANTEE OF THE INTERFACE rather than a property of the current implementation. */
         LibraryScanTask: {
             /**
              * Format: uuid
@@ -13744,7 +13941,7 @@ export interface components {
             scan_id: string;
             /** @description The absolute host path of the user's managed home. Control-plane-supplied, so the agent VALIDATES CONTAINMENT against its own configured homes root before walking it: a path outside that root is refused and reported as an error, never walked. The agent does not trust the control plane with a filesystem path any more than it would trust a client. */
             root_path: string;
-            /** @description In-home paths to glob for appmanifest_*.acf, today the flatpak/deb (.local/share/Steam/steamapps) and classic (.steam/steam/steamapps) layouts, which are usually symlinks to each other and are de-duplicated by resolved path. libraryfolders.vdf is deliberately NOT consulted: it records CONTAINER-side paths, meaningless to a host-side scanner, so translating it would be guesswork - libraries on other disks are an accepted limitation instead. */
+            /** @description In-home paths to glob for appmanifest_*.acf, today the flatpak/deb (.local/share/Steam/steamapps) and classic (.steam/steam/steamapps) layouts, which are usually symlinks to each other and are de-duplicated by resolved path. libraryfolders.vdf is read only when home_container_path is sent (amendment 115). Its container-side paths are mapped back through home_container_path and scan_mounts; a path that maps to neither is skipped and counted in the agent log. */
             relative_roots: string[];
             /** @description Cap on manifests per scan (512 today). */
             max_entries: number;
@@ -13753,6 +13950,15 @@ export interface components {
              * @description Per-file read cap (1 MiB today). Both bounds are CONTROL-PLANE-OWNED rather than agent constants, so they can be tightened without an agent release.
              */
             max_manifest_bytes: number;
+            /** @description Amendment 115, optional. The absolute container path where the scanned home is mounted in the provider app's container (the app and runtime preset values merged as at launch). ABSENT MEANS THE SCAN IS EXACTLY AS BEFORE: no libraryfolders.vdf and no mount is read. A value that is not absolute is treated as absent, and so is one longer than 4096 bytes. */
+            home_container_path?: string;
+            /** @description Amendment 115, optional, omitted when empty. The provider app's declared mounts, runtime preset first, then the app's own, the first 16; never a mount added at dispatch (home, shared Steam library, compatibility tools). Sent only while the scanned user is entitled to the provider app, by the entitlement predicate (§6.3). The agent re-checks each source against its own mount policy, refuses a source equal to, under or containing its homes root or template root (as written and as resolved, compared on the resolved path; resolution only ever refuses), and reads an admitted one read-only, for that scan only, through an isolated helper running as the owner of root_path, never as root; inside it only mapped library folders are read, and a .. component, a symlink at any component of the remainder or an unmapped path is not read. */
+            scan_mounts?: {
+                /** @description Absolute host path. */
+                source: string;
+                /** @description Absolute container path. */
+                destination: string;
+            }[];
         };
         LibraryScanPendingResponse: {
             /** @description Empty is the steady state, and is also the answer when discovery is switched off. */
@@ -13786,6 +13992,11 @@ export interface components {
             error?: string;
             /** @description Omitted when empty. An absent entries on an ok:true report is a legitimate "this user has nothing installed" and is reconciled as such when the home has no known library; over a known library it removes nothing (amendment 25). */
             entries?: components["schemas"]["LibraryScanReportEntry"][];
+            /**
+             * @description Amendment 115, omitted when false. true on an ok:true report says a libraryfolders.vdf or a mapped folder that exists could not be read or used, an admitted scan mount could not be read, or the deadline ended the added reads. An absent or symlink-refused vdf or folder, a path that maps to nothing, a refused mount or anything past a cap does not set it. Reconciled like a report at max_entries: what it lists is observed and granted; nothing it omits is marked missing, pruned or revoked, and no mark on a game it omits is confirmed or cleared; a game it lists clears its mark, as in any report.
+             * @default false
+             */
+            incomplete: boolean;
         };
         LibraryScanAccepted: {
             accepted: boolean;

@@ -10,8 +10,9 @@ vi.mock("./client", async (importOriginal) => {
   return { ...actual, apiFetch: vi.fn() };
 });
 
-import { apiFetch } from "./client";
+import { ApiError, apiFetch } from "./client";
 import * as adminApi from "./admin";
+import { MAX_CURSOR_PAGES, PartialLoadError } from "./paginate";
 
 const mockFetch = vi.mocked(apiFetch);
 
@@ -47,14 +48,164 @@ describe("listAllSessions", () => {
   });
 });
 
-describe("listAllAdminApps", () => {
-  it("follows next_cursor past the first page, so an app on page 2 is counted", async () => {
+describe("listAllAdminApps & listAdminApps", () => {
+  it("follows next_cursor across 3 pages (120 apps) in order", async () => {
+    const all = Array.from({ length: 120 }, (_, i) => ({ id: `app-${i}` }));
+    mockFetch
+      .mockResolvedValueOnce({ items: all.slice(0, 50), next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: all.slice(50, 100), next_cursor: "100" } as never)
+      .mockResolvedValueOnce({ items: all.slice(100, 120), next_cursor: null } as never);
+    const res = await adminApi.listAdminApps("tok");
+    expect(res.next_cursor).toBeNull();
+    expect(res.items.map((a) => a.id)).toEqual(all.map((a) => a.id));
+    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual([
+      "/admin/apps",
+      "/admin/apps?cursor=50",
+      "/admin/apps?cursor=100",
+    ]);
+  });
+
+  it("listAllAdminApps follows next_cursor, deduplicates, stops on repeat, caps, and keeps partial data on page-2 error", async () => {
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "a" }, { id: "b" }], next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [{ id: "b" }, { id: "c" }], next_cursor: "50" } as never);
+    const apps = await adminApi.listAllAdminApps("tok");
+    expect(apps.map((a) => a.id)).toEqual(["a", "b", "c"]);
+    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual(["/admin/apps", "/admin/apps?cursor=50"]);
+
+    mockFetch.mockReset();
+    const cause = new ApiError(500, "internal", "boom");
     mockFetch
       .mockResolvedValueOnce({ items: [{ id: "a" }], next_cursor: "50" } as never)
-      .mockResolvedValueOnce({ items: [{ id: "b" }], next_cursor: null } as never);
-    const apps = await adminApi.listAllAdminApps("tok");
-    expect(apps.map((a) => a.id)).toEqual(["a", "b"]);
-    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual(["/admin/apps", "/admin/apps?cursor=50"]);
+      .mockRejectedValueOnce(cause);
+    const err = await adminApi.listAllAdminApps("tok").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartialLoadError);
+    expect((err as PartialLoadError<Array<{ id: string }>>).data.map((a) => a.id)).toEqual(["a"]);
+    expect((err as PartialLoadError).cause).toBe(cause);
+
+    mockFetch.mockReset();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let n = 0;
+    mockFetch.mockImplementation(async () => ({ items: [{ id: `a-${++n}` }], next_cursor: String(n) }) as never);
+    const capped = await adminApi.listAllAdminApps("tok");
+    expect(capped).toHaveLength(MAX_CURSOR_PAGES);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("listAdminApps with an explicit cursor fetches only that single page", async () => {
+    mockFetch.mockResolvedValueOnce({ items: [{ id: "a" }], next_cursor: "100" } as never);
+    const page = await adminApi.listAdminApps("tok", "50");
+    expect(page.next_cursor).toBe("100");
+    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual(["/admin/apps?cursor=50"]);
+  });
+});
+
+describe("listUsers", () => {
+  it("follows next_cursor across 3 pages (120 users) and deduplicates", async () => {
+    const all = Array.from({ length: 120 }, (_, i) => ({ id: `u-${i}` }));
+    mockFetch
+      .mockResolvedValueOnce({ items: all.slice(0, 50), next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [all[49], ...all.slice(50, 100)], next_cursor: "100" } as never)
+      .mockResolvedValueOnce({ items: all.slice(100, 120), next_cursor: null } as never);
+    const res = await adminApi.listUsers("tok");
+    expect(res.next_cursor).toBeNull();
+    expect(res.items.map((u) => u.id)).toEqual(all.map((u) => u.id));
+    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual([
+      "/users",
+      "/users?cursor=50",
+      "/users?cursor=100",
+    ]);
+  });
+
+  it("stops on repeated cursor and throws PartialLoadError on page-2 failure", async () => {
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "u-1" }], next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [{ id: "u-2" }], next_cursor: "50" } as never);
+    const res = await adminApi.listUsers("tok");
+    expect(res.items.map((u) => u.id)).toEqual(["u-1", "u-2"]);
+
+    mockFetch.mockReset();
+    const cause = new ApiError(500, "internal", "users page 2 failed");
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "u-1" }], next_cursor: "50" } as never)
+      .mockRejectedValueOnce(cause);
+    const err = await adminApi.listUsers("tok").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartialLoadError);
+    expect((err as PartialLoadError<{ items: Array<{ id: string }> }>).data.items.map((u) => u.id)).toEqual(["u-1"]);
+    expect((err as PartialLoadError).cause).toBe(cause);
+  });
+});
+
+describe("listAdminHomes", () => {
+  it("follows next_cursor across 3 pages (120 homes) while preserving filters", async () => {
+    const all = Array.from({ length: 120 }, (_, i) => ({ id: `h-${i}` }));
+    mockFetch
+      .mockResolvedValueOnce({ items: all.slice(0, 50), next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [all[49], ...all.slice(50, 100)], next_cursor: "100" } as never)
+      .mockResolvedValueOnce({ items: all.slice(100, 120), next_cursor: null } as never);
+    const res = await adminApi.listAdminHomes("tok", { userId: "u1", pendingGc: true });
+    expect(res.next_cursor).toBeNull();
+    expect(res.items.map((h) => h.id)).toEqual(all.map((h) => h.id));
+    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual([
+      "/admin/storage/homes?user_id=u1&pending_gc=true",
+      "/admin/storage/homes?user_id=u1&pending_gc=true&cursor=50",
+      "/admin/storage/homes?user_id=u1&pending_gc=true&cursor=100",
+    ]);
+  });
+
+  it("stops on repeated cursor and throws PartialLoadError on page-2 failure", async () => {
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "h-1" }], next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [{ id: "h-2" }], next_cursor: "50" } as never);
+    const res = await adminApi.listAdminHomes("tok");
+    expect(res.items.map((h) => h.id)).toEqual(["h-1", "h-2"]);
+
+    mockFetch.mockReset();
+    const cause = new ApiError(500, "internal", "homes page 2 failed");
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "h-1" }], next_cursor: "50" } as never)
+      .mockRejectedValueOnce(cause);
+    const err = await adminApi.listAdminHomes("tok").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartialLoadError);
+    expect((err as PartialLoadError<{ items: Array<{ id: string }> }>).data.items.map((h) => h.id)).toEqual(["h-1"]);
+    expect((err as PartialLoadError).cause).toBe(cause);
+  });
+});
+
+describe("listHosts & listAllHosts", () => {
+  it("follows next_cursor across 3 pages (120 hosts) and deduplicates", async () => {
+    const all = Array.from({ length: 120 }, (_, i) => ({ id: `host-${i}` }));
+    mockFetch
+      .mockResolvedValueOnce({ items: all.slice(0, 50), next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [all[49], ...all.slice(50, 100)], next_cursor: "100" } as never)
+      .mockResolvedValueOnce({ items: all.slice(100, 120), next_cursor: null } as never);
+    const res = await adminApi.listHosts("tok");
+    expect(res.next_cursor).toBeNull();
+    expect(res.items.map((h) => h.id)).toEqual(all.map((h) => h.id));
+    expect(mockFetch.mock.calls.map((c) => c[0])).toEqual([
+      "/hosts",
+      "/hosts?cursor=50",
+      "/hosts?cursor=100",
+    ]);
+  });
+
+  it("listAllHosts stops on repeated cursor and throws PartialLoadError on page-2 failure", async () => {
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "host-1" }], next_cursor: "50" } as never)
+      .mockResolvedValueOnce({ items: [{ id: "host-2" }], next_cursor: "50" } as never);
+    const hosts = await adminApi.listAllHosts("tok");
+    expect(hosts.map((h) => h.id)).toEqual(["host-1", "host-2"]);
+
+    mockFetch.mockReset();
+    const cause = new ApiError(500, "internal", "hosts page 2 failed");
+    mockFetch
+      .mockResolvedValueOnce({ items: [{ id: "host-1" }], next_cursor: "50" } as never)
+      .mockRejectedValueOnce(cause);
+    const err = await adminApi.listAllHosts("tok").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PartialLoadError);
+    expect((err as PartialLoadError<Array<{ id: string }>>).data.map((h) => h.id)).toEqual(["host-1"]);
+    expect((err as PartialLoadError).cause).toBe(cause);
   });
 });
 

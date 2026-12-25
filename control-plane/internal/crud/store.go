@@ -325,6 +325,13 @@ func (s *store) attachCapacities(ctx context.Context, hosts []Host) error {
 	return nil
 }
 
+// EntitledSQL exposes entitledSQL for packages that must match the app-list
+// entitlement predicate against an `apps` table reference (e.g. internal/library's
+// scan_mounts gate). callerExpr is a SQL expression or $N parameter of type uuid.
+func EntitledSQL(callerExpr string) string {
+	return entitledSQL(callerExpr)
+}
+
 // entitledSQL is the entitlement predicate (spec §6.3). callerParam is the $N
 // placeholder holding the caller's user id.
 //

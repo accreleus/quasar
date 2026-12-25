@@ -36,8 +36,10 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     ("-env", "QUASAR_WT_UNAUTH_PER_SOURCE", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
     ("-env", "QUASAR_PYROWAVE_CPU_INPUT", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
     ("-env", "QUASAR_WT_AUDIO_PACING", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
+    ("-env", "QUASAR_WEBRTC_PACER", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
     ("-env", "QUASAR_WT_CAPACITY", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
     ("-env", "QUASAR_WT_REF_RECOVERY", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
+    ("-env", "QUASAR_HOTLOAD_CROSS_TRANSPORT", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
     ("-env", "QUASAR_NON_REF_P", "*", "an agent variable on an owned install: reconfigure sets it (AGENT_VARIABLES)"),
 ];
 
@@ -471,6 +473,10 @@ const COMPOSE_ONLY_KNOBS: &[&str] = &[
     "QUASAR_IMAGE_REGISTRY_HOSTS",
     // This test renders revision 1; revision 4 renders it (recipe_golden).
     "QUASAR_HSTS_MAX_AGE",
+    // Likewise, from revision 5.
+    "QUASAR_PLAY_DOCUMENT",
+    // Likewise, from revision 6.
+    "QUASAR_AGENT_REGISTER_TIMEOUT_S",
 ];
 
 /// A combined machine's control plane at `revision`, and the inputs it was rendered from.
@@ -482,6 +488,8 @@ fn control_plane_at(revision: u32) -> (Inputs, ContainerSpec) {
         machine_role: quasar_recovery::recipe::ControlRole::Combined,
         trusted_proxies: None,
         hsts_max_age: None,
+        play_document: None,
+        agent_register_timeout_s: None,
         http_port: 8080,
         tls_port: 8443,
         public_host: Some("quasar.example.invalid".into()),

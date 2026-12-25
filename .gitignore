@@ -18,11 +18,13 @@ target/
 *.env
 # Carve-outs. These are tracked and must stay stageable — a negation only works
 # because no rule above excludes a PARENT DIRECTORY of them.
-#   *.env.example — the schema templates (deploy/.env.example)
-#   pins.env      — deploy/pins.env, the third-party pin manifest, not a secret
+#   *.env.example  — the schema templates (deploy/.env.example)
+#   pins.env       — deploy/pins.env, the third-party pin manifest, not a secret
+#   photon-play.env — deploy/photon-play.env, the Photon /play bundle pin, not a secret
 !.env.example
 !*.env.example
 !pins.env
+!photon-play.env
 
 # Private keys, of any shape. A release signing key is generated OUTSIDE the tree
 # (scripts/release/new-release-signing-key.sh refuses to write inside it); this is

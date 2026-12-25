@@ -64,12 +64,14 @@ function makeZone(tz: string, cc: string | null, offset: number | null): Zone {
   return { tz, city, country, offset, key: `${city} ${country} ${tz} ${offset === null ? "" : formatOffset(offset)}`.toLowerCase() };
 }
 
-/** The curated list, sorted by place, minus any zone this browser cannot format. */
-export function buildZones(at: Date): Zone[] {
+const COUNTRY_OF = new Map(ZONE_TABLE);
+
+/** `list` (the server's, else the curated one) sorted by place, minus any zone this browser cannot format. */
+export function buildZones(at: Date, list: readonly string[] = ZONE_TABLE.map(([tz]) => tz)): Zone[] {
   const zones: Zone[] = [];
-  for (const [tz, cc] of ZONE_TABLE) {
+  for (const tz of list) {
     const off = offsetMinutes(tz, at);
-    if (off !== null) zones.push(makeZone(tz, cc, off));
+    if (off !== null) zones.push(makeZone(tz, COUNTRY_OF.get(tz) ?? null, off));
   }
   return zones.sort((a, b) => a.city.localeCompare(b.city) || a.tz.localeCompare(b.tz));
 }

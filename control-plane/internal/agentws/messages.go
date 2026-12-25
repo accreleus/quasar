@@ -23,17 +23,21 @@ func peekType(raw []byte) (string, error) {
 
 // RegisterMsg is the first message the agent sends after every connect.
 type RegisterMsg struct {
-	SourcePolicyVersions  map[string]int  `json:"source_policy_versions,omitempty"`
-	TerminalHomeCleanupV1 bool            `json:"terminal_home_cleanup_v1,omitempty"`
-	ParkedSessionsV1      bool            `json:"parked_sessions_v1,omitempty"`
-	AdoptRestreamV1       bool            `json:"adopt_restream_v1,omitempty"` // amendment 59
-	CompatToolsV1         bool            `json:"compat_tools_v1,omitempty"`
-	ConfigPolicyVersions  map[string]int  `json:"config_policy_versions,omitempty"`
-	ConfigPolicyGroups    []string        `json:"config_policy_groups"`
-	Type                  string          `json:"type"`
-	NodeName              string          `json:"node_name"`
-	AgentVersion          string          `json:"agent_version"`
-	Auth                  json.RawMessage `json:"auth"`
+	SourcePolicyVersions  map[string]int `json:"source_policy_versions,omitempty"`
+	TerminalHomeCleanupV1 bool           `json:"terminal_home_cleanup_v1,omitempty"`
+	ParkedSessionsV1      bool           `json:"parked_sessions_v1,omitempty"`
+	AdoptRestreamV1       bool           `json:"adopt_restream_v1,omitempty"` // amendment 59
+	// AdoptRestreamTransportV1: an adoption also moves the runtime to the play session's
+	// transport (amendment 106). Read only beside AdoptRestreamV1.
+	AdoptRestreamTransportV1 bool            `json:"adopt_restream_transport_v1,omitempty"`
+	CompatToolsV1            bool            `json:"compat_tools_v1,omitempty"`
+	SessionLifecycleV1       bool            `json:"session_lifecycle_v1,omitempty"` // #1760
+	ConfigPolicyVersions     map[string]int  `json:"config_policy_versions,omitempty"`
+	ConfigPolicyGroups       []string        `json:"config_policy_groups"`
+	Type                     string          `json:"type"`
+	NodeName                 string          `json:"node_name"`
+	AgentVersion             string          `json:"agent_version"`
+	Auth                     json.RawMessage `json:"auth"`
 	// Images (image-management P2) is a wholesale snapshot of the agent's managed
 	// images. Keep-if-absent: nil ⇒ key absent, stored host_images rows untouched;
 	// an explicit [] is a real "I have none" and flips ready rows to absent.
@@ -93,6 +97,9 @@ type RegisteredMsg struct {
 	BootIncarnation       string    `json:"boot_incarnation,omitempty"`
 	ConnectionIncarnation string    `json:"connection_incarnation,omitempty"`
 	ConfigPolicyGroups    *[]string `json:"config_policy_groups,omitempty"`
+	// Echo of register.session_lifecycle_v1: the control plane reads the agent's
+	// session_lifecycle snapshots.
+	SessionLifecycleV1 bool `json:"session_lifecycle_v1,omitempty"`
 }
 
 type ConfigPolicyStateMsg struct {
@@ -280,6 +287,11 @@ type GPUCapacity struct {
 	// RenderNode/DriverIdentity it is wholesale-replaced with the gpus set, no
 	// keep-if-absent rule.
 	Codecs []string `json:"codecs"`
+	// VulkanEncodeExcluded (amendment 112, #1793, agent-api.md
+	// `capacity.gpus[].vulkan_encode_excluded`): true when the agent excludes
+	// Vulkan video encode on this GPU for the driver loaded now. Absent means
+	// false. Rides in `host_hardware_evidence.gpus` with no column or migration.
+	VulkanEncodeExcluded bool `json:"vulkan_encode_excluded,omitempty"`
 }
 
 // HeartbeatMsg is sent periodically by the agent.
@@ -309,9 +321,11 @@ type GPUVramSample struct {
 // are pointers so an absent key stores as absent, never zero. Trusted host-side
 // reporter, so no browser-path key-filtering applies.
 type SessionMetricsMsg struct {
-	Type                     string   `json:"type"` // "session_metrics"
-	SessionID                string   `json:"session_id"`
-	TsUnixMs                 int64    `json:"ts_unix_ms"`
+	Type      string `json:"type"` // "session_metrics"
+	SessionID string `json:"session_id"`
+	TsUnixMs  int64  `json:"ts_unix_ms"`
+	// AppLaunchState is never stored; the session read keeps the last one (amendment 108).
+	AppLaunchState           *string  `json:"app_launch_state,omitempty"`
 	WindowMs                 *int64   `json:"window_ms"`
 	FPS                      *float64 `json:"fps"`
 	BitrateKbps              *float64 `json:"bitrate_kbps"`
@@ -362,6 +376,9 @@ type SessionMetricsMsg struct {
 	// and as a rate (amendment 85). Present only while FEC is negotiated.
 	WTFecOverheadPct *float64 `json:"wt_fec_overhead_pct"`
 	WTFecKbps        *float64 `json:"wt_fec_kbps"`
+	// Cumulative keyframes the encoder produced off its GOP schedule (amendment 113).
+	// Absent on PyroWave and on encoders that cannot tell forced from scheduled apart.
+	EncoderForcedKeyframes *int64 `json:"encoder_forced_keyframes,omitempty"`
 	// "protective" | "off"; empty from old agents, for which the diagnostic
 	// bundle falls back to the setpoint-presence heuristic.
 	AbrMode string `json:"abr_mode"`

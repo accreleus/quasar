@@ -5,7 +5,7 @@
 // history state: out of the address bar, and carried through /login and back by
 // RequireAuth, which is what a forced re-sign-in relies on.
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { approveDeviceSignIn, denyDeviceSignIn, lookupDeviceSignIn, type DeviceSignIn } from "../api/auth";
 import { ApiError } from "../api/client";
@@ -17,27 +17,52 @@ import { AuthCard } from "./auth/AuthCard";
 import { errorText } from "./auth/errorText";
 import { codeFromHash, normaliseUserCode } from "./auth/userCode";
 
+function clearHistoryCode() {
+  window.history.replaceState({ ...window.history.state, usr: null }, "");
+}
+
 export function DevicePage() {
   const location = useLocation();
   const navigate = useNavigate();
   const { hash, pathname, search, state } = location;
   const code = hash ? (codeFromHash(hash) ?? "") : ((state as { code?: string } | null)?.code ?? "");
+  const valid = normaliseUserCode(code);
+  const spentCode = useRef<string | null>(null);
 
-  const open = (next: string) => navigate({ pathname, search }, { replace: true, state: { code: next } });
+  const open = (next: string) => {
+    spentCode.current = null;
+    navigate({ pathname, search }, { replace: true, state: { code: next } });
+  };
+
+  const onSpentChange = useCallback((forCode: string, spent: boolean) => {
+    if (spent) spentCode.current = forCode;
+    else if (spentCode.current === forCode) spentCode.current = null;
+  }, []);
 
   // Per navigation, not per hash value: a repeated redirect can bring the same
   // fragment back before a render sees it gone.
   useEffect(() => {
-    if (hash) navigate({ pathname, search }, { replace: true, state: { code } });
-  }, [location.key, hash, code, pathname, search, navigate]);
+    if (!hash) return;
+    navigate({ pathname, search }, { replace: true, state: { code } });
+    // If this code was already spent before the hash-stripping navigate ran,
+    // drop it from browser history immediately; react-router has already read
+    // history.location synchronously into its transition state, so the outcome
+    // view stays mounted.
+    if (valid && spentCode.current === valid) clearHistoryCode();
+  }, [location.key, hash, code, valid, pathname, search, navigate]);
 
-  const valid = normaliseUserCode(code);
   return (
     <AuthCard>
       {valid ? (
         // Keyed by the code, not the navigation: /login redirects twice on the way
         // back, and a second look-up of a wrong code is charged to the budget.
-        <DeviceRequest key={valid} code={valid} onCode={open} />
+        <DeviceRequest
+          key={valid}
+          code={valid}
+          locationKey={location.key}
+          onCode={open}
+          onSpentChange={onSpentChange}
+        />
       ) : (
         <CodeForm key={code} initial={code} onCode={open} />
       )}
@@ -90,7 +115,17 @@ function CodeForm({ initial = "", onCode }: { initial?: string; onCode: (code: s
   );
 }
 
-function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) => void }) {
+function DeviceRequest({
+  code,
+  locationKey,
+  onCode,
+  onSpentChange,
+}: {
+  code: string;
+  locationKey: string;
+  onCode: (code: string) => void;
+  onSpentChange: (code: string, spent: boolean) => void;
+}) {
   const { logout } = useAuth();
   const request = useResource<DeviceSignIn>(
     {
@@ -127,10 +162,15 @@ function DeviceRequest({ code, onCode }: { code: string; onCode: (code: string) 
 
   // A decided or dead code does not stay in history. Not navigate(): the router
   // would drop the code too and swap this outcome for the entry form.
+  // Layout effect clears history synchronously on commit (before paint or any
+  // observer sees the outcome), and re-runs on locationKey so a later router
+  // replacement cannot leave a spent code behind.
   const spent = outcome !== null || apiCode === "not_found";
-  useEffect(() => {
-    if (spent) window.history.replaceState({ ...window.history.state, usr: null }, "");
-  }, [spent]);
+  useLayoutEffect(() => {
+    onSpentChange(code, spent);
+    if (spent) clearHistoryCode();
+  }, [code, spent, locationKey, onSpentChange]);
+  useLayoutEffect(() => () => onSpentChange(code, false), [code, onSpentChange]);
 
   if (outcome === "approved") {
     return (

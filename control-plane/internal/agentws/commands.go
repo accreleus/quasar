@@ -137,6 +137,9 @@ type SessionSwapAppCmd struct {
 	// Amendment 39: switch games inside the running Steam. Only to a
 	// parked_sessions_v1 connection.
 	InPlace bool `json:"in_place,omitempty"`
+	// SwapID is minted at acceptance; the agent stamps it on the swap's resolution
+	// and on its session_lifecycle snapshots (#1760).
+	SwapID string `json:"swap_id,omitempty"`
 }
 
 // SessionDisplayUpdateCmd changes a running session's app-facing compositor
@@ -260,4 +263,26 @@ type SessionStateMsg struct {
 	// advertised parked_sessions_v1. LaunchProgress is untrusted display input.
 	RuntimeHeld    bool            `json:"runtime_held"`
 	LaunchProgress json.RawMessage `json:"launch_progress"`
+	// #1760: why a stopping or terminal session ended, and the swap a swap
+	// resolution belongs to. Both absent from an older agent.
+	EndReason *string `json:"end_reason"`
+	SwapID    *string `json:"swap_id"`
+	// Set by the handler from the reporting connection's session_lifecycle_v1.
+	LifecycleV1 bool `json:"-"`
+}
+
+// SessionLifecycleMsg is the agent's full lifecycle snapshot of one session
+// (#1760), stamped with the last swap_id it received (nil before any swap).
+type SessionLifecycleMsg struct {
+	Type         string  `json:"type,omitempty"` // "session_lifecycle"
+	SessionID    string  `json:"session_id"`
+	SwapID       *string `json:"swap_id"`
+	Revealed     bool    `json:"revealed"`
+	RevealReason *string `json:"reveal_reason"`
+	NeedsUser    *struct {
+		Reason string `json:"reason"`
+	} `json:"needs_user"`
+	AppLaunchState  *string `json:"app_launch_state"`
+	AppBootTimeoutS *int    `json:"app_boot_timeout_s"`
+	RevealCapS      *int    `json:"reveal_cap_s"`
 }

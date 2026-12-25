@@ -25,4 +25,7 @@ expect 1 "PASS c"                                 # a failure does not stop the 
 reset; plant a 'true'; expect 1 "FAIL a (printed nothing)"
 reset; plant a 'echo ok'; chmod -x "$work/lint.d/a.sh"; expect 1 "FAIL a (not executable)"
 reset; plant a 'no-such-tool-here'; expect 1 "FAIL a (exit 127)"
+# The count goes to CI_REPORT, which no check inherits.
+reset; plant a 'echo "report: ${CI_REPORT:-none}"'; export CI_REPORT="$work/report"
+expect 0 "report: none"; [ "$(cat "$work/report")" = "1 0" ] || fail "CI_REPORT was not written"
 echo "lint test: ok"

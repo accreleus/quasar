@@ -1,5 +1,5 @@
 {
-  "version": "2026-08-24.1",
+  "version": "2026-12-14.1",
   "_readme": [
     "The metric manifest: the one dictionary of every metric key on either telemetry wire,",
     "with the four things a number needs before it can be read \u2014 unit, clock, window and",
@@ -31,7 +31,7 @@
     "             'cumulative' means the posted value is a running total and every rule",
     "             must delta it. 'rolling_600' is a never-drained ring of up to 600 samples",
     "             \u2014 minutes of history sitting beside 1 s numbers.",
-    "  estimator  mean | median | p50 | p95 | p10 | max | min | sum | count | delta |",
+    "  estimator  mean | median | p50 | p95 | p99 | p10 | max | min | sum | count | delta |",
     "             last | raw. Part of the claim: 'present sigma was 19 ms' means different",
     "             things as a mean, a p95 and a max, and both the 2026-08-22 and 2026-08-23",
     "             false alarms were exactly that confusion.",
@@ -361,6 +361,19 @@
       "deprecated_for": null,
       "since": "0.6.1 amendment 85 (#1302)",
       "why": "The same window's FEC repair payload as a rate, kbit/s. Same presence rule as wt_fec_overhead_pct. Uncurated."
+    },
+    {
+      "key": "encoder_forced_keyframes",
+      "source": "agent",
+      "taxonomy": null,
+      "unit": "count",
+      "clock": "none",
+      "window": "cumulative",
+      "estimator": "raw",
+      "n_key": null,
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "CUMULATIVE for the session: keyframes the encoder produced off its GOP schedule (counted from its last keyframe at the encoder output), whatever asked for them (a client keyframe request, a bitrate write on an encoder that restarts its GOP on one, a resolution step). A keyframe due on the schedule is not counted. Absent on PyroWave (every frame is intra) and on encoders that cannot tell forced from scheduled keyframes apart. Uncurated."
     },
     {
       "key": "gcc_estimate_kbps",
@@ -856,7 +869,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "2026-08-22",
-      "why": "THE READING. fps from the MEDIAN RVFC interval \u2014 the fps a viewer perceives, unmoved by an occasional doubled frame. Since #552 its intervals come from RVFC display metadata (expectedDisplayTime, else presentationTime) and its frames from presentedFrames deltas: RVFC ticks for an already-presented frame (delta 0) are dropped, and a callback the UA coalesced over several presentations contributes its averaged per-frame interval (elapsed / presented frames) ONCE PER presented frame, so neither a display whose refresh rate is not an integer multiple of the source fps (e.g. 98 Hz) nor a skipped callback pollutes the samples \u2014 a healthy 60 fps stream on such a display previously read ~43-49 (#263), and the page's callback cadence moved the number (#552). LIMIT: inside one coalesced callback the frames share that average, so a long frame covered by that callback does not appear as one long interval. A hidden tab drops its accounting (on hide and on a loop restart), so the hidden gap is not reported as a stall. The mediaTime/rtpTimestamp dedup survives only in the callback-cadence fallback (no RVFC metadata). WebTransport: stamped at the display frame (see present_interval_median_ms)."
+      "why": "THE READING. fps from the MEDIAN RVFC interval \u2014 the fps a viewer perceives, unmoved by an occasional doubled frame. Since #552 its intervals come from RVFC display metadata (expectedDisplayTime, else presentationTime) and its frames from presentedFrames deltas: RVFC ticks for an already-presented frame (delta 0) are dropped, and a callback the UA coalesced over several presentations contributes one interval PER presented frame, so neither a display whose refresh rate is not an integer multiple of the source fps (e.g. 98 Hz) nor a skipped callback pollutes the samples \u2014 a healthy 60 fps stream on such a display previously read ~43-49 (#263), and the page's callback cadence moved the number (#552). Since #1791 the frames inside a callback the UA coalesced are taken as on time (the last window's median interval) and the rest of the span is one long frame, never spread evenly across them (#552 spread it, so a stall inside such a callback was invisible). A hidden tab drops its accounting (on hide and on a loop restart), so the hidden gap is not reported as a stall. The mediaTime/rtpTimestamp dedup survives only in the callback-cadence fallback (no RVFC metadata). WebTransport: stamped at the display frame (see present_interval_median_ms)."
     },
     {
       "key": "present_interval_median_ms",
@@ -869,7 +882,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "2026-08-22",
-      "why": "The median frame-to-frame presentation interval itself. Every other cadence key is defined relative to it (doubled band, long-frame factor). WebRTC: the times the display showed distinct frames from RVFC metadata (expectedDisplayTime, else presentationTime); a callback the UA coalesced over several presentations contributes its averaged per-frame interval (elapsed / presented frames) once for each presented frame, while the callback-cadence fallback (no RVFC metadata) measures requestAnimationFrame callback times instead. LIMIT: the frames inside one coalesced callback share that average, so a long frame covered by that callback cannot appear as one long interval. WebTransport: at the start of the display frame (requestAnimationFrame) each picture lands in, pictures submitted within one display frame counting as one displayed frame. Neither is scan-out. A tab with no display frames (hidden) reports none."
+      "why": "The median frame-to-frame presentation interval itself. Every other cadence key is defined relative to it (doubled band, long-frame factor). WebRTC: the times the display showed distinct frames from RVFC metadata (expectedDisplayTime, else presentationTime); a callback the UA coalesced over several presentations contributes one interval per presented frame, while the callback-cadence fallback (no RVFC metadata) measures requestAnimationFrame callback times instead. Since #1791 the frames inside a callback the UA coalesced are taken as on time (the last window's median interval) and the rest of the span is one long frame, never spread evenly across them (#552 spread it, so a stall inside such a callback was invisible). WebTransport: at the start of the display frame (requestAnimationFrame) each picture lands in, pictures submitted within one display frame counting as one displayed frame. Neither is scan-out. A tab with no display frames (hidden) reports none."
     },
     {
       "key": "present_interval_sd_ms",
@@ -882,7 +895,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "#108",
-      "why": "Standard deviation of this window's presentation intervals \u2014 the headline judder metric (#108). A hitch is a property of the WINDOW: two samples must reach classifier.hitch_sd_ms, because as a max one 18.058 ms sample out of 54 flipped a healthy session on 2026-08-23. Since #552 the intervals are per presented frame; inside one coalesced callback the frames share one averaged interval, so a stall covered by that callback is not seen as a long interval here. WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
+      "why": "Standard deviation of this window's presentation intervals \u2014 the headline judder metric (#108). A hitch is a property of the WINDOW: two samples must reach classifier.hitch_sd_ms, because as a max one 18.058 ms sample out of 54 flipped a healthy session on 2026-08-23. Since #552 the intervals are per presented frame. Since #1791 the frames inside a callback the UA coalesced are taken as on time (the last window's median interval) and the rest of the span is one long frame, never spread evenly across them (#552 spread it, so a stall inside such a callback was invisible). Values before #1791 under-read WebRTC judder wherever callbacks coalesced (bench mode, a busy page). WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
     },
     {
       "key": "present_interval_p95_ms",
@@ -895,7 +908,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "#108",
-      "why": "p95 presentation interval \u2014 a sustained long-frame tail sigma can stay modest through. Since #552 the intervals are per presented frame; a long frame covered by a coalesced callback is averaged across that callback's frames and does not appear here. WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
+      "why": "p95 presentation interval \u2014 a sustained long-frame tail sigma can stay modest through. Since #552 the intervals are per presented frame. Since #1791 the frames inside a callback the UA coalesced are taken as on time (the last window's median interval) and the rest of the span is one long frame, never spread evenly across them (#552 spread it, so a stall inside such a callback was invisible). WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
     },
     {
       "key": "present_interval_max_ms",
@@ -908,7 +921,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "2026-08-22",
-      "why": "The longest interval in the window: the real stall length, and the source of client.freeze_detected's gap_ms. LIMIT: inside one coalesced callback the frames share one averaged interval, so a stall covered by that callback cannot appear as one long interval here; the max is seen only across distinct callbacks. A hidden tab drops its accounting (on hide and on a loop restart), so the hidden gap is not reported as a stall. WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
+      "why": "The longest interval in the window: the real stall length, and the source of client.freeze_detected's gap_ms. Since #1791 the frames inside a callback the UA coalesced are taken as on time (the last window's median interval) and the rest of the span is one long frame, never spread evenly across them (#552 spread it, so a stall inside such a callback was invisible). A hidden tab drops its accounting (on hide and on a loop restart), so the hidden gap is not reported as a stall. WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
     },
     {
       "key": "present_beat_fraction",
@@ -921,7 +934,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "2026-08-22",
-      "why": "Share of intervals within +/-20% of exactly 2x the median \u2014 the inherent vsync beat of two free-running clocks, not stutter. Read it WITH present_long_frames: beat > 0 with long frames 0 is benign; long frames > 0 is a stall the beat does not excuse. Since #552 the intervals are per presented frame (a coalesced callback's frames share one averaged interval). WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
+      "why": "Share of intervals within +/-20% of exactly 2x the median \u2014 the inherent vsync beat of two free-running clocks, not stutter. Read it WITH present_long_frames: beat > 0 with long frames 0 is benign; long frames > 0 is a stall the beat does not excuse. Since #552 the intervals are per presented frame (see present_interval_sd_ms for a coalesced callback). WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
     },
     {
       "key": "present_long_frames",
@@ -934,7 +947,7 @@
       "n_key": "present_n",
       "deprecated_for": null,
       "since": "2026-08-22",
-      "why": "Intervals above 2.5x the median \u2014 above the top of the doubled band, so genuine stalls. Zero is what makes a beat benign. LIMIT: inside one coalesced callback the frames share one averaged interval, so a stall covered by that callback is not counted as a long frame; long frames are seen only across distinct callbacks. WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
+      "why": "Intervals above 2.5x the median \u2014 above the top of the doubled band, so genuine stalls. Zero is what makes a beat benign. Since #1791 the frames inside a callback the UA coalesced are taken as on time (the last window's median interval) and the rest of the span is one long frame, never spread evenly across them (#552 spread it, so a stall inside such a callback was invisible). WebTransport: stamped at the display frame, as WebRTC's are (see present_interval_median_ms)."
     },
     {
       "key": "present_n",
@@ -1053,7 +1066,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "0.6 (#1317)",
-      "why": "A WebTransport session's smoothed video frame arrival jitter (RFC 3550 style: the change in transit time between consecutive decoded frames, averaged over about 16 frames), the input the display cushion follows. Measured at decoder output, so decode time variation is in it. Absent on PyroWave, which has no cushion, and on WebRTC, which reports jitter_buffer_ms instead."
+      "why": "A WebTransport session's smoothed video frame arrival jitter (RFC 3550 style: the change in transit time between consecutive decoded frames, averaged over about 16 frames), reported for telemetry alongside playout_target_ms (which sizes the display cushion from recent transit excess above the fastest path delay). Measured at decoder output, so decode time variation is in it. Absent on PyroWave, which has no cushion, and on WebRTC, which reports jitter_buffer_ms instead."
     },
     {
       "key": "audio_concealed_samples",
@@ -1145,6 +1158,84 @@
       "deprecated_for": null,
       "since": "0.6.6 amendment 100 (#1674)",
       "why": "CUMULATIVE for the page view: video decoder failures a WebTransport client recovered from (by replacing the decoder) or ended on, each decoder counted once however many errors it raised. Absent on a PyroWave-only session and never posted by a WebRTC session. Uncurated."
+    },
+    {
+      "key": "wt_reorder_late_p99_ms",
+      "source": "browser",
+      "taxonomy": null,
+      "unit": "ms",
+      "clock": "client_performance",
+      "window": "1s",
+      "estimator": "p99",
+      "n_key": "wt_reorder_late_samples",
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. In a second with fewer than 100 fills it is the second-largest fill, so a single late datagram does not set it. Not limited by the NACK hold budget, at most 150 ms, lower edge of 5 ms buckets (0 means under 5 ms). Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample. Uncurated."
+    },
+    {
+      "key": "wt_reorder_late_samples",
+      "source": "browser",
+      "taxonomy": null,
+      "unit": "count",
+      "clock": "none",
+      "window": "1s",
+      "estimator": "count",
+      "n_key": null,
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "WebTransport only: datagrams that filled a gap in the client's last closed one-second reorder window (the one wt_reorder_late_p99_ms describes). Posted at most once per window, and omitted when no window closed since the previous sample. Uncurated."
+    },
+    {
+      "key": "wt_audio_arrival_p99_ms",
+      "source": "browser",
+      "taxonomy": null,
+      "unit": "ms",
+      "clock": "client_performance",
+      "window": "1s",
+      "estimator": "p99",
+      "n_key": null,
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "WebTransport only: the 99th percentile, over the audio packets that first arrived in the sample's window (each once, at its first 0x02 or 0x06 copy), of arrival minus capture_us above the lowest that difference has been on this connection, ms. Shows a standing queue; a reconnect starts a new floor. Absent for a window with no audio packet. Uncurated."
+    },
+    {
+      "key": "total_freezes_duration_ms",
+      "source": "browser",
+      "taxonomy": null,
+      "unit": "ms",
+      "clock": "none",
+      "window": "cumulative",
+      "estimator": "raw",
+      "n_key": null,
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "WebRTC only: CUMULATIVE ms of video freeze for the page view, inbound-rtp totalFreezesDuration (seconds) x 1000, summed over the page view's peer connections so a replaced one never resets it. Absent when the browser lacks the stat. Uncurated."
+    },
+    {
+      "key": "nack_count",
+      "source": "browser",
+      "taxonomy": null,
+      "unit": "count",
+      "clock": "none",
+      "window": "cumulative",
+      "estimator": "raw",
+      "n_key": null,
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "WebRTC only: CUMULATIVE video NACK feedback packets the client sent (each may ask for several media packets), inbound-rtp nackCount, summed over the page view's peer connections so a replaced one never resets it. Absent when the browser lacks the stat. Uncurated."
+    },
+    {
+      "key": "retransmitted_packets_received",
+      "source": "browser",
+      "taxonomy": null,
+      "unit": "count",
+      "clock": "none",
+      "window": "cumulative",
+      "estimator": "raw",
+      "n_key": null,
+      "deprecated_for": null,
+      "since": "0.6.8 amendment 113 (#1694, #1446, #1755)",
+      "why": "WebRTC only: CUMULATIVE video retransmissions received, inbound-rtp retransmittedPacketsReceived, summed over the page view's peer connections so a replaced one never resets it. Reported only while RTX is negotiated and the browser exposes the stat. Uncurated."
     },
     {
       "key": "network_pacing_ms",
@@ -1414,7 +1505,7 @@
       "n_key": "decoded",
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Marker-based capture-to-display p50, from pixels carrying the app's CLOCK_REALTIME stamp. Unlike the browser key of a similar name this is a real end-to-end measurement, and it is per-window, not rolling."
+      "why": "Marker-based capture-to-display p50, stamped at the frame's expected display on both transports (WebRTC: RVFC expectedDisplayTime; WebTransport since #1791: the display frame after the one the picture is drawn in, before that its submit, one to two refreshes early), from pixels carrying the app's CLOCK_REALTIME stamp. Unlike the browser key of a similar name this is a real end-to-end measurement, and it is per-window, not rolling."
     },
     {
       "key": "g2g_p95_ms",

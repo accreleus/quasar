@@ -2,7 +2,7 @@
 
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RegionSection } from "./RegionSection";
+import { DEFAULT_REGION_GROUP, DescribedFields } from "./DescribedSettings";
 import { ApiError } from "../../../../api/client";
 import { AuthContext, type AuthContextValue } from "../../../../auth/context";
 
@@ -30,7 +30,7 @@ const body = (timezone: string | null, extra: Record<string, unknown> = {}) => (
 const renderSection = () =>
   render(
     <AuthContext.Provider value={auth}>
-      <RegionSection />
+      <DescribedFields fields={DEFAULT_REGION_GROUP.fields} />
     </AuthContext.Provider>,
   );
 
@@ -348,18 +348,25 @@ describe("Language and region format", () => {
   });
 
   it("runs one save at a time across the timezone, language and format", async () => {
-    let release: (v: unknown) => void = () => {};
-    api.patchRegionInput.mockReturnValue(new Promise((r) => (release = r)));
+    const replies: (() => void)[] = [];
+    let state: Record<string, string | null> = { timezone: null, language: null, region_format: null };
+    api.patchRegionInput.mockImplementation((_t: string, patch: { region: Record<string, string | null> }) => {
+      state = { ...state, ...patch.region };
+      const snapshot = { ...state };
+      return new Promise((r) => replies.push(() => r(withRegion(snapshot))));
+    });
     renderSection();
     fireEvent.change(await lang(), { target: { value: "de-DE" } });
     await waitFor(() => expect(status()).toBe("Saving…"));
     expect((await lang()).value).toBe("de-DE");
     fireEvent.change(fmt(), { target: { value: "en-GB" } });
-    fireEvent.click(option(/Paris/));
     expect(api.patchRegionInput).toHaveBeenCalledTimes(1);
-    release(withRegion({ language: "de-DE" }));
+    replies.shift()?.();
+    await waitFor(() => expect(api.patchRegionInput).toHaveBeenCalledTimes(2));
+    replies.shift()?.();
     await waitFor(() => expect(status()).toMatch(/^Saved/));
-    expect(fmt().value).toBe("");
+    expect((await lang()).value).toBe("de-DE");
+    expect(fmt().value).toBe("en-GB");
   });
 });
 

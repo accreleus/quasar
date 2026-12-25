@@ -56,6 +56,28 @@ func TestAgentStateStoresTheAppExitFailureDetail(t *testing.T) {
 	}
 }
 
+// A reader must never see the terminal row without its failure_code (#1761): the
+// code commits in the same transaction as the `failed` transition.
+func TestFailedTransitionCarriesFailureCode(t *testing.T) {
+	pool := testDB(t)
+	store := NewStore(pool)
+	s := seed(t, pool, 4)
+	ctx := context.Background()
+
+	sess, err := store.ScheduleAndCreate(ctx, launchParams(s))
+	if err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	boom, code := "app exited", "app_exited_early"
+	got, err := store.TransitionFromHost(ctx, sess.ID, s.hostID, StateFailed, nil, &boom, &code)
+	if err != nil {
+		t.Fatalf("→ failed: %v", err)
+	}
+	if got.State != StateFailed || got.FailureCode == nil || *got.FailureCode != code {
+		t.Fatalf("committed row: state=%s failure_code=%v, want failed + %q", got.State, got.FailureCode, code)
+	}
+}
+
 // The classification must be strictly additive: an ordinary failure callback —
 // every pre-amendment agent, and every failure that is not an early app exit —
 // leaves both columns NULL rather than acquiring an empty-string code that the

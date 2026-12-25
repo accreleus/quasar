@@ -95,6 +95,9 @@ func validateBrowserFrame(messageType int, frame []byte) (int, string, error) {
 	if !json.Valid(frame) {
 		return websocket.CloseUnsupportedData, "valid JSON required", errFrameNotJSON
 	}
+	if err := inspectClientFrame(frame); err != nil {
+		return websocket.CloseUnsupportedData, err.Error(), err
+	}
 	return 0, "", nil
 }
 
@@ -415,6 +418,14 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 			}
 		case res := <-browserIn:
 			if res.err != nil {
+				// The reader already sent the close frame, and the frame goes nowhere.
+				var refusal *frameRefusal
+				if errors.As(res.err, &refusal) {
+					h.log.Warn("refused a client signaling frame",
+						"token", "signal-frame-refused", "reason", refusal.reason,
+						"session_id", sess.ID, "user_id", sess.UserID)
+					return
+				}
 				reason := "client-hung-up"
 				if !websocket.IsCloseError(res.err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 					reason = "browser-read-failed"

@@ -472,6 +472,8 @@ fn postgres_starts_healthy_with_a_root_only_password_file() {
             machine_role: ControlRole::ControlOnly,
             trusted_proxies: None,
             hsts_max_age: None,
+            play_document: None,
+            agent_register_timeout_s: None,
             http_port: 8080,
             tls_port: 8443,
             public_host: None,

@@ -1567,12 +1567,30 @@ fn hardware_facts(offer: &Offer, evidence: HardwareEvidence<'_>) -> Result<Vec<V
         return Err("hardware_evidence_ambiguous".into());
     }
     if offer.settings["encoder"]["source"] == "automatic" {
-        let encoder = match gpu.vendor.trim().to_ascii_lowercase().as_str() {
-            "amd" | "nvidia" => "vulkan",
-            "intel" => "va",
+        let encoder = match (
+            gpu.vendor.trim().to_ascii_lowercase().as_str(),
+            gpu.vulkan_encode_excluded,
+        ) {
+            ("nvidia", true) => "nvenc",
+            ("amd", true) => "va",
+            ("amd" | "nvidia", false) => "vulkan",
+            ("intel", _) => "va",
             _ => return Err("hardware_vendor_unavailable".into()),
         };
         if offer.resolved_settings["encoder"] != encoder {
+            if gpu.vulkan_encode_excluded {
+                tracing::warn!(
+                    token = "policy-automatic-encoder-vulkan-excluded",
+                    attempt_id = %offer.attempt_id,
+                    gpu_index = gpu.index,
+                    vendor = %gpu.vendor,
+                    render_node = %node,
+                    driver_identity = gpu.driver_identity.as_deref().unwrap_or(""),
+                    expected_encoder = encoder,
+                    offered_encoder = offer.resolved_settings["encoder"].as_str().unwrap_or(""),
+                    "rejecting automatic encoder offer: GPU excludes Vulkan video encode"
+                );
+            }
             return Err("resolved_mismatch".into());
         }
     }
@@ -2067,6 +2085,7 @@ mod tests {
             device_path: Some(node.into()),
             driver_identity: Some("driver:test".into()),
             codecs: None,
+            vulkan_encode_excluded: false,
         };
         let check = ReadinessCheck {
             id: "media_probe_gpu0".into(),
@@ -2135,6 +2154,365 @@ mod tests {
             ))
             .0,
             "awaiting_startup"
+        );
+    }
+
+    fn build_hardware_offer(
+        agent: &PolicyAgent,
+        attempt_id: &str,
+        gpu: &GpuCapacity,
+        node: &str,
+        settings: Value,
+        resolved: Value,
+    ) -> Offer {
+        let mut offer = Offer {
+            attempt_id: attempt_id.into(),
+            host_id: "host".into(),
+            boot_incarnation: "boot".into(),
+            connection_incarnation: "conn".into(),
+            group: "hardware".into(),
+            revision: "1".into(),
+            content_sha256: String::new(),
+            scope: "restart".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            prerequisites_sha256: String::new(),
+            prerequisites: Vec::new(),
+            settings,
+            resolved_settings: resolved,
+        };
+        offer.content_sha256 = policy_catalog::digest(&json!({
+            "group": "hardware",
+            "scope": "restart",
+            "revision": "1",
+            "settings": offer.settings,
+            "resolved_settings": offer.resolved_settings,
+        }));
+        let active = &agent.journal.active_groups["hardware"];
+        let driver = gpu.driver_identity.as_deref().unwrap();
+        let device = hex_digest(format!("gpu\0{}\0{}\0{}\n", gpu.index, node, driver).as_bytes());
+        let probe = hex_digest(
+            format!(
+                "media_probe_gpu{}\0{device}\0{}\0host_probe\0pass\n",
+                gpu.index, offer.connection_incarnation
+            )
+            .as_bytes(),
+        );
+        let mut facts = vec![
+            json!({"kind":"accessible_device","id":device}),
+            json!({"kind":"driver_identity","id":driver}),
+            json!({"kind":"host_probe_result","id":probe}),
+            json!({"kind":"accepted_attempts","id":hex_digest(&[])}),
+            json!({"kind":"seeded_group_digest","id":active.digest}),
+        ];
+        if let Some(baseline) = policy_catalog::deployment_fact(
+            &offer.settings,
+            offer.resolved_settings.as_object().unwrap(),
+        ) {
+            facts.push(json!({"kind":"deployment_baseline","id":baseline}));
+        }
+        facts.sort_by(|a, b| {
+            (a["kind"].as_str(), a["id"].as_str()).cmp(&(b["kind"].as_str(), b["id"].as_str()))
+        });
+        offer.prerequisites_sha256 = facts_digest(&facts).unwrap();
+        offer.prerequisites = facts;
+        offer
+    }
+
+    /// #1793 / amendment 112: when a GPU reports `vulkan_encode_excluded: true`,
+    /// Automatic expects NVIDIA -> nvenc and AMD -> va, while an explicit `vulkan`
+    /// is never rewritten.
+    #[test]
+    fn automatic_encoder_policy_check_honours_vulkan_encode_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device");
+        fs::write(&path, b"device-access").unwrap();
+        let node = path.to_str().unwrap();
+        let check = ReadinessCheck {
+            id: "media_probe_gpu0".into(),
+            status: "pass".into(),
+            summary: String::new(),
+            remediation: String::new(),
+            observed_at: Some("2026-09-23T00:00:00Z".into()),
+            source: Some("host_probe".into()),
+            blocks: None,
+        };
+        let readiness = [check];
+
+        // 1. Excluded NVIDIA GPU: Automatic + nvenc is accepted.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let mut runtime = RuntimeSettings::baseline();
+            let mut agent = test_support::owned_agent(d.path(), &["hardware"], &mut runtime);
+            let gpu = GpuCapacity {
+                index: 0,
+                vendor: "nvidia".into(),
+                model: "RTX 5090".into(),
+                vram_mb_total: 32768,
+                encode_slots_total: 3,
+                render_node: Some(node.into()),
+                device_path: Some(node.into()),
+                driver_identity: Some("nvidia:620.70.06".into()),
+                codecs: None,
+                vulkan_encode_excluded: true,
+            };
+            let offer = build_hardware_offer(
+                &agent,
+                "00000000-0000-4000-8000-000000000201",
+                &gpu,
+                node,
+                json!({
+                    "encoder": {"source": "automatic"},
+                    "render_node": {"source": "automatic"},
+                    "cuda_device": {"source": "deployment"},
+                }),
+                json!({
+                    "encoder": "nvenc",
+                    "render_node": node,
+                    "cuda_device": runtime.deployment_map()["cuda_device"],
+                }),
+            );
+            let gpus = [gpu];
+            assert_eq!(
+                phase_of(&agent.accept_restart(
+                    offer,
+                    &runtime,
+                    true,
+                    Some(HardwareEvidence {
+                        gpus: &gpus,
+                        readiness: &readiness,
+                    }),
+                )),
+                ("awaiting_startup", None),
+                "excluded NVIDIA GPU must accept Automatic -> nvenc"
+            );
+        }
+
+        // 2. Excluded NVIDIA GPU: explicit vulkan is never rewritten.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let mut runtime = RuntimeSettings::baseline();
+            let mut agent = test_support::owned_agent(d.path(), &["hardware"], &mut runtime);
+            let gpu = GpuCapacity {
+                index: 0,
+                vendor: "nvidia".into(),
+                model: "RTX 5090".into(),
+                vram_mb_total: 32768,
+                encode_slots_total: 3,
+                render_node: Some(node.into()),
+                device_path: Some(node.into()),
+                driver_identity: Some("nvidia:620.70.06".into()),
+                codecs: None,
+                vulkan_encode_excluded: true,
+            };
+            let offer = build_hardware_offer(
+                &agent,
+                "00000000-0000-4000-8000-000000000202",
+                &gpu,
+                node,
+                json!({
+                    "encoder": {"source": "explicit", "value": "vulkan"},
+                    "render_node": {"source": "automatic"},
+                    "cuda_device": {"source": "deployment"},
+                }),
+                json!({
+                    "encoder": "vulkan",
+                    "render_node": node,
+                    "cuda_device": runtime.deployment_map()["cuda_device"],
+                }),
+            );
+            let gpus = [gpu];
+            assert_eq!(
+                phase_of(&agent.accept_restart(
+                    offer,
+                    &runtime,
+                    true,
+                    Some(HardwareEvidence {
+                        gpus: &gpus,
+                        readiness: &readiness,
+                    }),
+                )),
+                ("awaiting_startup", None),
+                "explicit vulkan on an excluded GPU must never be rewritten"
+            );
+        }
+
+        // 3. Excluded AMD GPU: Automatic + vulkan rejects; Automatic + va is accepted.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let mut runtime = RuntimeSettings::baseline();
+            let mut agent = test_support::owned_agent(d.path(), &["hardware"], &mut runtime);
+            let gpu = GpuCapacity {
+                index: 0,
+                vendor: "amd".into(),
+                model: "Radeon".into(),
+                vram_mb_total: 16384,
+                encode_slots_total: 2,
+                render_node: Some(node.into()),
+                device_path: Some(node.into()),
+                driver_identity: Some("vk:radv:Mesa 26.0.0".into()),
+                codecs: None,
+                vulkan_encode_excluded: true,
+            };
+            let bad = build_hardware_offer(
+                &agent,
+                "00000000-0000-4000-8000-000000000203",
+                &gpu,
+                node,
+                json!({
+                    "encoder": {"source": "automatic"},
+                    "render_node": {"source": "automatic"},
+                    "cuda_device": {"source": "deployment"},
+                }),
+                json!({
+                    "encoder": "vulkan",
+                    "render_node": node,
+                    "cuda_device": runtime.deployment_map()["cuda_device"],
+                }),
+            );
+            let gpus = [gpu.clone()];
+            assert_eq!(
+                phase_of(&agent.accept_restart(
+                    bad,
+                    &runtime,
+                    true,
+                    Some(HardwareEvidence {
+                        gpus: &gpus,
+                        readiness: &readiness,
+                    }),
+                )),
+                ("failed", Some("resolved_mismatch")),
+                "excluded AMD GPU must reject Automatic -> vulkan"
+            );
+            assert!(agent.journal.records.is_empty());
+
+            let good = build_hardware_offer(
+                &agent,
+                "00000000-0000-4000-8000-000000000204",
+                &gpu,
+                node,
+                json!({
+                    "encoder": {"source": "automatic"},
+                    "render_node": {"source": "automatic"},
+                    "cuda_device": {"source": "deployment"},
+                }),
+                json!({
+                    "encoder": "va",
+                    "render_node": node,
+                    "cuda_device": runtime.deployment_map()["cuda_device"],
+                }),
+            );
+            assert_eq!(
+                phase_of(&agent.accept_restart(
+                    good,
+                    &runtime,
+                    true,
+                    Some(HardwareEvidence {
+                        gpus: &gpus,
+                        readiness: &readiness,
+                    }),
+                )),
+                ("awaiting_startup", None),
+                "excluded AMD GPU must accept Automatic -> va"
+            );
+        }
+    }
+
+    /// Mixed version (new agent + old control plane, #1793 / amendment 112):
+    /// an old control plane resolves Automatic on NVIDIA to `vulkan`; the new
+    /// agent with `vulkan_encode_excluded: true` rejects with `resolved_mismatch`
+    /// at sequence 0 before any restart, writes no journal record, and logs which
+    /// GPU's exclusion caused the rejection.
+    #[test]
+    fn new_agent_rejects_old_control_plane_automatic_vulkan_on_excluded_gpu_before_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device");
+        fs::write(&path, b"device-access").unwrap();
+        let node = path.to_str().unwrap();
+        let mut runtime = RuntimeSettings::baseline();
+        let mut agent = test_support::owned_agent(dir.path(), &["hardware"], &mut runtime);
+        let journal_before = fs::read(dir.path().join("policy.json")).unwrap();
+
+        let gpu = GpuCapacity {
+            index: 0,
+            vendor: "nvidia".into(),
+            model: "RTX 5090".into(),
+            vram_mb_total: 32768,
+            encode_slots_total: 3,
+            render_node: Some(node.into()),
+            device_path: Some(node.into()),
+            driver_identity: Some("nvidia:620.70.06".into()),
+            codecs: None,
+            vulkan_encode_excluded: true,
+        };
+        let check = ReadinessCheck {
+            id: "media_probe_gpu0".into(),
+            status: "pass".into(),
+            summary: String::new(),
+            remediation: String::new(),
+            observed_at: Some("2026-09-23T00:00:00Z".into()),
+            source: Some("host_probe".into()),
+            blocks: None,
+        };
+        let old_cp_offer = build_hardware_offer(
+            &agent,
+            "00000000-0000-4000-8000-000000000205",
+            &gpu,
+            node,
+            json!({
+                "encoder": {"source": "automatic"},
+                "render_node": {"source": "automatic"},
+                "cuda_device": {"source": "deployment"},
+            }),
+            json!({
+                "encoder": "vulkan",
+                "render_node": node,
+                "cuda_device": runtime.deployment_map()["cuda_device"],
+            }),
+        );
+        let gpus = [gpu];
+        let readiness = [check];
+
+        let mut reply = None;
+        let logs = crate::test_log::logged(|| {
+            reply = Some(agent.accept_restart(
+                old_cp_offer,
+                &runtime,
+                true,
+                Some(HardwareEvidence {
+                    gpus: &gpus,
+                    readiness: &readiness,
+                }),
+            ));
+        });
+
+        match reply.as_ref().unwrap() {
+            AgentMsg::ConfigPolicyState {
+                phase,
+                journal_sequence,
+                error,
+                ..
+            } => {
+                assert_eq!(phase, "failed");
+                assert_eq!(journal_sequence, "0");
+                assert_eq!(error.as_deref(), Some("resolved_mismatch"));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert!(
+            agent.journal.records.is_empty(),
+            "rejected offer must leave no journal record"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("policy.json")).unwrap(),
+            journal_before,
+            "rejected offer must not mutate the persisted journal"
+        );
+        let joined_logs = logs.join("\n");
+        assert!(
+            joined_logs.contains("policy-automatic-encoder-vulkan-excluded")
+                && joined_logs.contains("gpu_index=0")
+                && joined_logs.contains(node),
+            "rejection log must identify the excluded GPU: {joined_logs}"
         );
     }
 

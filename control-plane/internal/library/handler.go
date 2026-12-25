@@ -158,7 +158,8 @@ func (h *Handler) discoveryLive(ctx context.Context) bool {
 // GET /v1/agent/library/scan-pending — claim scan jobs for the caller's host.
 //
 // Nothing in the response identifies a user (§7.3): scan_id, an opaque home path, two
-// relative roots, two bounds.
+// relative roots, two bounds, plus the provider app's home_container_path and (while
+// entitled) scan_mounts (amendment 115 — neither of them user-derived).
 func (h *Handler) handleScanPending(w http.ResponseWriter, r *http.Request) {
 	hostID, ok := h.authAgent(w, r)
 	if !ok {
@@ -268,7 +269,7 @@ func (h *Handler) handleScanReport(w http.ResponseWriter, r *http.Request) {
 		h.log.Warn("library: could not resolve the scan interval; this scan prunes nothing", "err", err)
 		interval = 0
 	}
-	res, err := h.store.Reconcile(r.Context(), req.ScanID, hostID, req.Entries, details, interval)
+	res, err := h.store.ReconcileReport(r.Context(), hostID, req, details, interval)
 	if err != nil {
 		h.writeScanErr(w, err, "could not reconcile scan")
 		return
@@ -281,6 +282,10 @@ func (h *Handler) handleScanReport(w http.ResponseWriter, r *http.Request) {
 		"backfilled", res.Backfilled, "missing", res.Missing, "pruned", res.Pruned)
 	if res.Capped {
 		h.log.Warn("library: scan hit the entry cap; games absent from it were not pruned or revoked",
+			"scan_id", req.ScanID, "user_id", res.UserID, "host_id", hostID, "entries", len(req.Entries))
+	}
+	if res.Incomplete {
+		h.log.Warn("library: scan reported incomplete; games absent from it were not pruned or revoked",
 			"scan_id", req.ScanID, "user_id", res.UserID, "host_id", hostID, "entries", len(req.Entries))
 	}
 	h.resolveCreatedArtwork(r.Context(), req.ScanID, res.CreatedAppIDs)

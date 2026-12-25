@@ -9,7 +9,16 @@
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { useAuth } from "../../auth/context";
-import { createResource, type Resource, type ResourceSpec, type ResourceState } from "./core";
+import {
+  createResource,
+  PartialData,
+  rethrowPartialData,
+  type Resource,
+  type ResourceSpec,
+  type ResourceState,
+} from "./core";
+
+export { PartialData, rethrowPartialData };
 
 export interface UseResourceResult<T> extends ResourceState<T> {
   /** True only before the first data arrives — the drop-in for the `loading`

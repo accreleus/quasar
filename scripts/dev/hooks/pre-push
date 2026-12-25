@@ -1,32 +1,68 @@
 #!/usr/bin/env bash
-# pre-push — refuse to push operator infrastructure fingerprints.
+# pre-push — refuse to push operator infrastructure fingerprints, and say whether `make ci`
+# was green for what is pushed.
+# quasar-hook: a copy made by `make hooks`, which replaces it. Edit scripts/dev/hooks/ instead.
 #
-# Install it once, per clone, by COPYING it out of the worktree:
-#
-#     cp scripts/dev/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+# Install it, once per clone, with `make hooks` (`make init` does it too), FROM A CHECKOUT YOU
+# TRUST: those targets are the checkout's own code. They copy this file, pre-commit and
+# leak-scan.sh, as they are on origin/develop, into the clone's .git/hooks, which every linked
+# worktree shares. From then on nothing in a checked-out branch decides what these hooks run.
 #
 # NOT `git config core.hooksPath scripts/dev/hooks`. That points git at a
 # directory INSIDE the worktree, so the hook it runs is whichever version the
 # checked-out branch carries: reviewing an untrusted branch and then pushing
 # executes that branch's copy of this file, and of leak-scan.sh, as you. A
-# checkout must not be able to change which code your own git runs.
+# checkout must not be able to change which code your own git runs. That is also
+# why this runs the leak scan copied beside it, on every commit being pushed (each one the
+# remote, asked at push time, does not have), and reads nothing from the worktree.
 #
 # This is a local convenience that fails fast, at the last moment where the
-# mistake is still free. The authority is .github/workflows/leak-scan.yml, which
-# runs the same script on push and pull_request and cannot be skipped — and,
-# unlike anything in the worktree, cannot be rewritten by a contributor branch.
+# mistake is still free. .github/workflows/leak-scan.yml runs the scan again on
+# every push and pull request.
 #
 # To push anyway (you had better be certain): git push --no-verify
 
 set -euo pipefail
 
-root="$(git rev-parse --show-toplevel)"
-scan="$root/scripts/dev/leak-scan.sh"
-
-[ -x "$scan" ] || exit 0 # branch predates the guard; CI still catches it.
-
-if ! "$scan"; then
-  echo >&2
-  echo "pre-push: refusing to push — see the fingerprints above." >&2
+scan="$(dirname "${BASH_SOURCE[0]}")/quasar-leak-scan"
+if [ ! -x "$scan" ]; then
+  echo "pre-push: no leak scan beside this hook: run make hooks" >&2
   exit 1
 fi
+result="$(cat "$(git rev-parse --git-dir)/quasar-ci-result" 2>/dev/null || true)"
+index="$(mktemp -u)"
+trap 'rm -f "$index"' EXIT
+
+# git gives one line per ref: <local ref> <local sha> <remote ref> <remote sha>.
+refs="$(cat)"
+# What the destination already has, asked now at the URL the push goes to; local tracking refs
+# can be stale. A commit is skipped only when one of these reaches it. If the remote cannot be
+# asked, only the shas git gave us count, and the scan covers more.
+# (The URL is never printed: it can carry credentials.)
+have="$(git ls-remote "$2" 2>/dev/null | cut -f1)" || echo "pre-push: could not list remote $1; scanning more history" >&2
+not=()
+for h in $have $(cut -d' ' -f4 <<<"$refs"); do
+  git cat-file -e "$h^{commit}" 2>/dev/null && not+=("^$h")
+done
+while read -r _ sha ref _; do
+  case "$sha" in *[!0]*) ;; *) continue ;; esac # a deletion
+  commit="$(git rev-parse --verify "$sha^{commit}")"
+  # Every commit the push publishes, not only the tip: a fingerprint added and removed again
+  # is still in history. (To a remote with no refs yet, that is the whole history.)
+  new="$(git rev-list "$commit" ${not[@]+"${not[@]}"})"
+  for c in $new; do
+    rm -f "$index"
+    GIT_INDEX_FILE="$index" git read-tree "$c"
+    if ! GIT_INDEX_FILE="$index" "$scan" --staged </dev/null >/dev/null; then
+      echo >&2
+      echo "pre-push: refusing to push $ref: commit ${c:0:12} carries the fingerprints above." >&2
+      exit 1
+    fi
+  done
+  # Advice only: work in progress is pushed daily.
+  case "$result" in
+    "RESULT status=ok target=ci head=$commit tree=clean "*) echo "pre-push: make ci is green for ${commit:0:12}: $result" >&2 ;;
+    "RESULT "*" head=$commit "*) echo "pre-push: WARNING: make ci is not green for ${commit:0:12}: $result" >&2 ;;
+    *) echo "pre-push: WARNING: make ci has no result for ${commit:0:12}" >&2 ;;
+  esac
+done <<<"$refs"

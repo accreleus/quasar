@@ -32,6 +32,7 @@ const AGENT_CHECK_IDS = [
   "encoder_codecs",
   "media_reachability",
   "nvidia_vulkan_av1_compatibility",
+  "nvidia_vulkan_encode_compatibility",
   // #254: the container runtime (readiness/runtime_facts.rs).
   "runtime_endpoint",
   "runtime_api_version",
@@ -75,7 +76,7 @@ describe("readiness groups (#102)", () => {
 
   it("keeps NVIDIA-related checks together, driver_volume_version included", () => {
     const nvidia = READINESS_GROUPS.find((g) => g.key === "nvidia");
-    expect(nvidia?.ids).toEqual(["nvidia_egl_vendor_json", "nvidia_eglcore_library", "nvidia_lib32_gl", "driver_volume_version", "nvidia_vulkan_av1_compatibility", "nvidia_driver_mount"]);
+    expect(nvidia?.ids).toEqual(["nvidia_egl_vendor_json", "nvidia_eglcore_library", "nvidia_lib32_gl", "driver_volume_version", "nvidia_vulkan_av1_compatibility", "nvidia_vulkan_encode_compatibility", "nvidia_driver_mount"]);
   });
 
   // #254: the runtime is the most basic fault, so it is the first group.

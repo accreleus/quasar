@@ -1,4 +1,5 @@
 import type { TakeoverRefusal } from "../../webrtc/session";
+import { LEGACY_STALL_MS, legacyStatusPhase } from "./legacyLifecycle";
 
 // What a stalled launch is allowed to blame (#482). A scheduling reason may only
 // be shown while the session is genuinely unplaced; once it is running with no
@@ -11,27 +12,12 @@ import type { TakeoverRefusal } from "../../webrtc/session";
 export type LaunchPhase = "host" | "game" | "stream" | "app";
 
 /**
- * The phase named by the live status string. The status still knows things no
- * transport signal does (image pull, app boot), so it keeps the budget where it
- * recognises the phase; `stallPhaseForStep` supplies the one it cannot. It does
- * not drive any visible copy — the rail and the headline come from the signals
- * (`loaderPhases.ts`).
- *
- * Matches the strings the agent and QuasarSession emit (webrtc/session.ts).
+ * The phase named by the live status string: the transport's own (QuasarSession,
+ * webrtc/session.ts), and an older server's. It drives no visible copy.
  */
 export function statusPhase(statusMsg: string): LaunchPhase {
-  // #484 §3.2: container up, app hasn't presented yet. Checked first so it wins
-  // over a stale transport status sharing the same string.
-  if (statusMsg.includes("app booting")) return "app";
-  if (statusMsg.includes("scheduling host")) return "host";
-  if (
-    statusMsg.includes("preparing resources") ||
-    statusMsg.includes("image") ||
-    statusMsg.includes("container started") ||
-    statusMsg.includes("first frame")
-  ) {
-    return "game";
-  }
+  const legacy = legacyStatusPhase(statusMsg);
+  if (legacy) return legacy;
   if (
     statusMsg.includes("media pipeline") ||
     statusMsg.includes("answer sent") ||
@@ -48,14 +34,11 @@ export function statusPhase(statusMsg: string): LaunchPhase {
 }
 
 /** Stall budget per PHASE, not per launch: a launch that keeps advancing never
- *  stalls. Generous on purpose — a false "stuck" on a cold image pull would be
- *  the new defect. */
+ *  stalls. `stream` is the client's own negotiation clock; a server with typed
+ *  fields supplies the rest (`StallInputs.serverStallMs`). */
 export const PHASE_STALL_MS: Record<LaunchPhase, number> = {
-  host: 30_000,
-  game: 120_000,
+  ...LEGACY_STALL_MS,
   stream: 45_000,
-  // matches `game`: a cold app boot is the same order as container prep
-  app: 120_000,
 };
 
 /** Media-path budget for a running session. Much shorter than any phase budget:
@@ -146,6 +129,8 @@ export interface StallInputs {
   transportElapsedMs: number;
   /** WebTransport has no signaling socket or ICE: its "not connected" is its own verdict. */
   transport?: "webrtc" | "webtransport";
+  /** The server's budget for the phases it owns; absent for an older server. */
+  serverStallMs?: number;
   /** Caller/test seam — overrides the per-phase budget (not the transport one). */
   stallMs?: number;
 }
@@ -182,6 +167,8 @@ const phaseVerdict = (phase: LaunchPhase): StallVerdict => ({
  *  known to own the session. */
 export function resolveStall(input: StallInputs): StallVerdict | null {
   const { phase, hostAssigned, sessionRunning, iceState, phaseElapsedMs, transportElapsedMs } = input;
+  const budget =
+    input.stallMs ?? (phase === "stream" ? undefined : input.serverStallMs) ?? PHASE_STALL_MS[phase];
 
   // A running app is not evidence that signaling or media negotiation began.
   if (input.transport === "webtransport" && input.wsOpen === false && sessionRunning && transportElapsedMs >= TRANSPORT_STALL_MS) {
@@ -189,7 +176,7 @@ export function resolveStall(input: StallInputs): StallVerdict | null {
   }
   if (input.transport !== "webtransport" && input.wsOpen === false && (iceState === null || iceState === "new") && (sessionRunning || phase === "stream") && (
     (sessionRunning && transportElapsedMs >= TRANSPORT_STALL_MS) ||
-    phaseElapsedMs >= (input.stallMs ?? PHASE_STALL_MS[phase])
+    phaseElapsedMs >= budget
   )) return signalingVerdict;
 
   // 1. Terminal ICE (`failed` only), reported at once.
@@ -201,7 +188,6 @@ export function resolveStall(input: StallInputs): StallVerdict | null {
   if (sessionRunning && !iceUp && transportElapsedMs >= TRANSPORT_STALL_MS) return transportVerdict;
 
   // 3. The per-phase budget.
-  const budget = input.stallMs ?? PHASE_STALL_MS[phase];
   if (phaseElapsedMs < budget) return null;
 
   if (phase === "host" && hostAssigned) {

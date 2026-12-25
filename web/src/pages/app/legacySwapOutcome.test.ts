@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { swapOutcome } from "./swapOutcome";
+import { swapOutcome } from "./legacyLifecycle";
 
 const running = (state_detail: string | null) => ({
   state: "running" as const,

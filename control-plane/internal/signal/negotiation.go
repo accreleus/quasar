@@ -9,8 +9,8 @@ const defaultPc = "video"
 
 // signalFrameView is the minimal, read-only view of a Phase 0 signaling message
 // that the relay needs. The relay is a bridge, not a participant: it does not
-// parse SDP, does not rewrite anything, and must never grow a third field here
-// without a reason as concrete as the one below.
+// rewrite anything (inspectClientFrame is its one content check), and must never
+// grow a third field here without a reason as concrete as the one below.
 type signalFrameView struct {
 	Type string `json:"type"`
 	Pc   string `json:"pc"`

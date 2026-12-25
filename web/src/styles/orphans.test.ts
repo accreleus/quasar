@@ -111,3 +111,15 @@ describe("custom properties", () => {
     },
   );
 });
+
+describe("webkit user-select prefix", () => {
+  it.each(STYLESHEETS.map((path) => [path.slice(SRC.length + 1), path]))(
+    "%s pairs every user-select with a preceding -webkit-user-select",
+    (_label, path) => {
+      const css = readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      const plain = (css.match(/(?<![-\w])user-select\s*:/g) ?? []).length;
+      const prefixed = (css.match(/-webkit-user-select\s*:/g) ?? []).length;
+      expect(prefixed).toBe(plain);
+    },
+  );
+});

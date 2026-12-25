@@ -16,7 +16,7 @@ import { AudioOut, type AudioOutDeps } from "../../webtransport/audioOut";
 import { MicOut, type MicOutDeps } from "../../webtransport/micOut";
 import { DecodeStage, type DecodeFailure, type DecodeStageOptions } from "../../webtransport/decodeStage";
 import { fallbackCause, fallbackReason } from "../../webtransport/fallback";
-import { Playout } from "../../webtransport/playout";
+import { emptySupersededDropReasons, Playout, SUPERSEDED_DROP_REASONS, type PlayoutDrops } from "../../webtransport/playout";
 import { createWebGpuPresenter, type Presenter } from "../../webtransport/presenter";
 import { WtTelemetry, type WtTelemetryOptions } from "../../webtransport/telemetry";
 import { oldSharpenPreference } from "../../webtransport/transportSwitch";
@@ -24,7 +24,7 @@ import { PyroWaveStage, warmPyroWave, type PyroWaveStageOptions } from "../../py
 import { TransportError, type MediaTransport, type TransportEnd } from "../../webtransport/transport";
 import { webTransportInputSender } from "../../webtransport/inputSender";
 import { PING_MS, WebTransportMedia } from "../../webtransport/webTransportMedia";
-import { REORDER_MIN_SAMPLES } from "../../webtransport/feedback";
+import type { Lateness } from "../../webtransport/feedback";
 import {
   IDLE_SNAPSHOT,
   type SessionRuntime,
@@ -44,16 +44,38 @@ export const MEDIA_SILENCE_MS = 5_000;
 /** The longest a keyframe wait may last, however slow the path: a connection that never shows a
  *  picture must still end (#1426). */
 export const KEY_WAIT_MAX_MS = 30_000;
-/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: a link that
- *  damages 9 seconds apart, never 3 in a row, never fell back). */
+/** Seconds the reordering rule must hold within the last REORDER_WINDOW_S (#1330, #1446: at 360p a frame
+ *  is a datagram or two, so on a badly reordering link the damage comes every few seconds and a 5 s
+ *  window fired late or never). */
 export const REORDER_DAMAGE_S = 3;
-export const REORDER_WINDOW_S = 5;
+export const REORDER_WINDOW_S = 10;
+/** Reordering is severe when the 99th percentile of how late datagrams fill gaps is at least this
+ *  (#1446). Lab pass 2: `delay 10ms 10ms` measured 17-19 ms, `delay 5ms 5ms` 9-10, so 15 leaves 5 ms margin. */
+export const REORDER_SEVERE_MS = 15;
 /** The mime form telemetry's negotiatedCodec uses, from the hello_ack's wire codec. */
 const CODEC_MIME: Record<string, string> = { h264: "video/H264", h265: "video/H265", av1: "video/AV1", pyrowave: "video/pyrowave" };
 /** The failure card's sentence for a failure that stops the view. Every other failure falls back
  *  to WebRTC (fallbackReason) and never reaches the card. */
 export function transportFailureDetail(code: string): string {
   return code === "session_ended" ? "The session ended." : "The WebTransport connection failed.";
+}
+
+/**
+ * Epoch ms of the display frame after the one the picture is drawn in: the counterpart of RVFC's
+ * expectedDisplayTime, so WebTransport bench g2g includes present-to-display (#1791).
+ * Outside a rAF callback (`inRaf = false`), the draw runs in the first rAF and is on screen by the
+ * second; inside Playout's rAF callback (`inRaf = true`, #1790), the draw is already in this
+ * rendering update, so one rAF reaches the display frame.
+ */
+export function nextDisplayEpochMs(
+  raf: (cb: FrameRequestCallback) => number = (cb) => requestAnimationFrame(cb),
+  timeOrigin: number = performance.timeOrigin,
+  inRaf = false,
+): Promise<number> {
+  return new Promise((resolve) => {
+    if (inRaf) raf((t) => resolve(timeOrigin + t));
+    else raf(() => raf((t) => resolve(timeOrigin + t)));
+  });
 }
 
 export interface WebTransportRuntimeDeps {
@@ -165,6 +187,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   let bench: BenchController | null = null;
   /** The decoded frame the bench marker reader reads, for the length of one `onFrame`. */
   let benchFrame: VideoFrame | null = null;
+  /** Whether the current `readBench` call is running inside Playout's rAF callback (#1790). */
+  let benchInRaf = false;
   let benchFaulted = false;
   let audioOut: AudioOut | null = null;
   /** The current AudioOut's dropout totals already given to telemetry; a new AudioOut counts from 0. */
@@ -197,6 +221,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
    *  reorder rule saw in each, null where it did not hold. */
   let keyAsks = 0;
   let reorderSeconds: (string | null)[] = [];
+  /** When the last second with enough fills to judge found reordering severe; null since one did not. */
+  let severeAt: number | null = null;
   /** When the last tick ran; null until ticking starts (connecting is not a stall). */
   let lastTickAt: number | null = null;
 
@@ -292,6 +318,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       };
     }
     telemetry.setAudioBuffer(audio?.buffer?.minMs ?? null, audio?.buffer?.targetMs ?? null);
+    telemetry.setAudioArrivalP99(audio?.arrivalP99Ms ?? null);
     return audio;
   };
 
@@ -402,6 +429,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     const audio = harvestAudio();
     telemetry.setPlayout(playout?.cushion() ?? 0, playout?.arrivalJitterMs() ?? null);
+    if (playout) {
+      telemetry.setPlayoutDrops(playout.drops());
+    }
     const snap = telemetry.tick();
     presenter?.clientHealth?.(snap.clientHealth);
     if (audio?.avOffsetMs != null) {
@@ -414,6 +444,20 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     }
     if (snap.pyrowaveDecodeDrops !== undefined) {
       cfg.canvas.dataset.pyrowaveDecodeDrops = String(snap.pyrowaveDecodeDrops);
+    }
+    if (snap.wtPlayoutSupersededDrops !== undefined) {
+      cfg.canvas.dataset.wtPlayoutSupersededDrops = String(snap.wtPlayoutSupersededDrops);
+    }
+    if (snap.wtPlayoutSupersededByReason !== undefined) {
+      const r = snap.wtPlayoutSupersededByReason;
+      cfg.canvas.dataset.wtPlayoutSupersededThreeOrMoreDue = String(r.three_or_more_due);
+      cfg.canvas.dataset.wtPlayoutSupersededRateGate = String(r.rate_gate);
+      cfg.canvas.dataset.wtPlayoutSupersededAgeBound = String(r.age_bound);
+      cfg.canvas.dataset.wtPlayoutSupersededNotInRaf = String(r.not_in_raf);
+      cfg.canvas.dataset.wtPlayoutSupersededInversion = String(r.inversion);
+    }
+    if (snap.wtPlayoutOverflowDrops !== undefined) {
+      cfg.canvas.dataset.wtPlayoutOverflowDrops = String(snap.wtPlayoutOverflowDrops);
     }
     fpsSeries.push(snap.fps);
     if (snap.g2gMs != null) latencySeries.push(snap.g2gMs);
@@ -486,18 +530,18 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       });
     }
     const pl = new Playout({
-      show: (frame, captureUs) => {
-        readBench(frame);
+      show: (frame, captureUs, inRaf) => {
+        readBench(frame, inRaf);
         if (p.present(frame)) presented(captureUs);
       },
     });
     playout = pl;
     const s = new DecodeStage({
       ...deps.decoder,
-      onFrame: (frame) => {
+      onFrame: (frame, keyframe) => {
         const captureUs = frame.timestamp;
         telemetry.decodeOut(captureUs);
-        pl.push(frame, captureUs);
+        pl.push(frame, captureUs, keyframe);
       },
       requestKeyframe: (reason) => transport?.requestKeyframe(reason),
       onFatal: (reason: DecodeFailure) => fail(reason),
@@ -509,31 +553,37 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
 
   /** #1330: Chrome discards the datagrams a reordering path delivers late, so there frames are lost
    *  for good. The view leaves WebTransport, without the reconnect (the same path loses the same
-   *  way), only when that damages the picture: in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds, the
-   *  reorder window's gate of lateness AND a keyframe asked for, i.e. a frame given up. Loss that
-   *  NACK or FEC repaired asks for none. Not before this connection has shown a picture for
-   *  MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same second, between two calls. */
-  function judgeReordering(late: number): void {
+   *  way), when in REORDER_DAMAGE_S of the last REORDER_WINDOW_S seconds a frame was given up (a
+   *  keyframe asked for; loss NACK or FEC repaired asks for none) while reordering was severe. Severe
+   *  is the last second's fills (`FeedbackRecorder.lateness`, not capped by the NACK budget) late by
+   *  REORDER_SEVERE_MS or more at the 99th percentile (or at the 2nd-largest fill when under 100
+   *  fills, so a single outlier in a sparse second cannot mark the path severe). A second with too few fills to judge, as when
+   *  Chrome discards most late datagrams, takes the last verdict from enough fills if that is under
+   *  REORDER_WINDOW_S old: damage on a path seen reordering severely keeps counting, and a path never
+   *  seen reordering (plain loss) or seen reordering mildly never counts. Not before this connection
+   *  has shown a picture for MEDIA_SILENCE_MS, nor in a hidden tab. Both counts cover the same
+   *  second, between two calls. */
+  function judgeReordering(late: Lateness): void {
     const asks = keyAsks;
     keyAsks = 0;
     const now = performance.now();
+    if (late.p99Ms !== null) severeAt = late.p99Ms >= REORDER_SEVERE_MS ? now : null;
+    const severe = severeAt !== null && now - severeAt <= REORDER_WINDOW_S * 1000;
     const counts =
-      shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" &&
-      late >= REORDER_MIN_SAMPLES && asks > 0;
-    reorderSeconds = [...reorderSeconds, counts ? `${late} late ${asks} kf` : null].slice(-REORDER_WINDOW_S);
+      shownAt !== null && now - shownAt >= MEDIA_SILENCE_MS && document.visibilityState === "visible" && severe && asks > 0;
+    const p99 = late.p99Ms === null ? "?" : `${late.p99Ms}`;
+    reorderSeconds = [...reorderSeconds, counts ? `${late.samples} late p99 ${p99} ms ${asks} kf` : null].slice(-REORDER_WINDOW_S);
     const damaged = reorderSeconds.filter((d) => d !== null);
     // The per-second numbers go into the cause, which fail() logs once.
     if (damaged.length >= REORDER_DAMAGE_S) fail("stream_lost", false, undefined, `reorder: ${damaged.join(", ")}`);
   }
 
   /** ?bench=1 only: the marker is read off the frame about to be presented, at its own size, before
-   *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame.
-   *  The window's present_ms is therefore the presenter's submit, where a WebRTC session's is
-   *  RVFC's expectedDisplayTime: an A/B between the two must say so (#1035). The stats' present
-   *  cadence is not: telemetry stamps it at the display frame (#1328), the marker cannot wait for it. */
-  function readBench(frame: VideoFrame): void {
+   *  the presenter takes (and closes) it. A fault in the instrument must not cost the frame. */
+  function readBench(frame: VideoFrame, inRaf: boolean): void {
     if (!bench) return;
     benchFrame = frame;
+    benchInRaf = inRaf;
     try {
       bench.onFrame();
     } catch (err) {
@@ -542,6 +592,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       benchFaulted = true;
     } finally {
       benchFrame = null;
+      benchInRaf = false;
     }
   }
 
@@ -629,7 +680,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           if (t === transport) keyAsks++;
         },
         second: (late) => {
-          if (t === transport) judgeReordering(late);
+          if (t === transport) {
+            telemetry.reorderLateness(late);
+            judgeReordering(late);
+          }
         },
         lost: (fragments) => {
           // The count is this connection's own, from 0: a reconnect's must add, not replace.
@@ -677,6 +731,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     shownAt = null;
     keyAsks = 0;
     reorderSeconds = [];
+    severeAt = null;
     startInput(t);
     if (timer === null) {
       telemetry.startWindow();
@@ -698,18 +753,38 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
         if (destroyed || failed || bench !== null) return;
         // Every other bench.window counter is per-window, so diff the running totals per window.
         let lastBenchDrops = { pending: 0, decode: 0 };
+        let lastPlayoutDrops: PlayoutDrops = {
+          superseded: 0,
+          supersededByReason: emptySupersededDropReasons(),
+          overflow: 0,
+        };
         const b = new Ctor({
           source: () => (benchFrame ? { image: benchFrame, width: benchFrame.displayWidth, height: benchFrame.displayHeight } : null),
           sendInput: (msg) => inputSender?.send(msg),
           emitWindow: (payload) => tracer.emitBenchWindow(payload as unknown as Record<string, unknown>),
           getClockOffsetMs: () => telemetry.clockOffsetMs(),
+          // Outside rAF: drawn in the first rAF, on screen by the second (#1791). Inside Playout's
+          // rAF callback: drawn in this rendering update, on screen by the next rAF (#1790).
+          displayTime: () => nextDisplayEpochMs(undefined, undefined, benchInRaf),
           extraWindowFields: () => {
+            const out: Record<string, number> = {};
             const drops = telemetry.pyroWaveDrops();
-            if (!drops) return null;
-            const pending = drops.pending - lastBenchDrops.pending;
-            const decode = drops.decode - lastBenchDrops.decode;
-            lastBenchDrops = drops;
-            return { pyrowave_pending_drops: pending, pyrowave_decode_drops: decode };
+            if (drops) {
+              out.pyrowave_pending_drops = drops.pending - lastBenchDrops.pending;
+              out.pyrowave_decode_drops = drops.decode - lastBenchDrops.decode;
+              lastBenchDrops = drops;
+            }
+            const pd = telemetry.playoutDrops();
+            if (pd) {
+              out.wt_playout_superseded_drops = pd.superseded - lastPlayoutDrops.superseded;
+              for (const reason of SUPERSEDED_DROP_REASONS) {
+                out[`wt_playout_superseded_${reason}`] =
+                  pd.supersededByReason[reason] - lastPlayoutDrops.supersededByReason[reason];
+              }
+              out.wt_playout_overflow_drops = pd.overflow - lastPlayoutDrops.overflow;
+              lastPlayoutDrops = pd;
+            }
+            return Object.keys(out).length > 0 ? out : null;
           },
         });
         b.start();
@@ -780,7 +855,8 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     recovering = true;
     set({ status: "reconnecting over WebTransport…", channelOpen: false, inputCaptured: false, pointerLocked: false,
       recovery: { phase: "reconnecting", attempt: 0, maxAttempts: 1, message: "Connection lost. Reconnecting…" } });
-    recoveryDeadline = setTimeout(() => fail("stream_lost", true), 60_000);
+    let sessionLive = false;
+    recoveryDeadline = setTimeout(() => fail("stream_lost", !sessionLive, undefined, lostCause ?? "connect_timeout"), 60_000);
     let attempt = 0;
     let connectivityFailed = false;
     let endedAtOnce = 0;
@@ -794,6 +870,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             fail("session_ended");
             return;
           }
+          sessionLive = true;
           if (reconnected && !connectivityFailed) {
             fail("stream_lost", false, undefined, lostCause);
             return;
@@ -844,6 +921,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
             }
           }
           if (destroyed || failed) return;
+          sessionLive = false;
           connectivityFailed = true;
           const t = transport;
           transport = null;
