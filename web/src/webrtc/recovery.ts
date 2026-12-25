@@ -36,16 +36,23 @@ export interface RecoveryState {
   message: string;
   /** Set on `phase: "failed"` for a non-rebuildable client-side failure. */
   failureKind?: RecoveryFailureKind;
+  /** There is no attempt a user could stop: the notice offers no Cancel. */
+  noCancel?: true;
 }
 
 export interface RecoveryControllerOptions {
   maxAttempts?: number;
   retryDelaysMs?: readonly number[];
   onRetry: (attempt: number) => void;
+  /** The attempts are spent. Default: {@link RecoveryController.terminal}. */
+  onSpent?: (message: string) => void;
   onState: (state: RecoveryState) => void;
   setTimer?: typeof setTimeout;
   clearTimer?: typeof clearTimeout;
 }
+
+/** A replacement's attempts: the last falls at `R` (recoveryEpisode.ts), never sooner (C17). */
+export const REPLACEMENT_RETRY_DELAYS_MS: readonly number[] = [8_000, 9_000, 9_000];
 
 /**
  * Client side of an in-place ICE recovery: keeps the existing media/peer
@@ -80,6 +87,8 @@ export class RecoveryController {
   /** Last phase emitted, so a repeating source (telemetry ticks at 1 Hz) cannot
    *  republish an unchanged state and defeat the snapshot dedupe. */
   private lastPhase: RecoveryPhase | null = null;
+  /** Running a replacement's ladder (amendment 111 C17). */
+  private replacement = false;
 
   constructor(private readonly options: RecoveryControllerOptions) {
     this.maxAttempts = options.maxAttempts ?? 3;
@@ -98,6 +107,7 @@ export class RecoveryController {
     this.clearPending();
     const recovered = this.attempt > 0;
     this.attempt = 0;
+    this.replacement = false;
     // #128: media recovered on its own, so a ladder held for it is no longer
     // wanted. Left armed it fires a pointless ICE restart the moment signalling
     // returns — a visible interruption on a path that was already working.
@@ -181,6 +191,13 @@ export class RecoveryController {
     this.scheduleNext();
   }
 
+  /** C17: run the ladder of a replacement connection that has shown no media yet. */
+  startReplacement(): void {
+    if (this.stopped) return;
+    this.replacement = true;
+    this.scheduleNext();
+  }
+
   terminal(message: string, failureKind?: RecoveryFailureKind): void {
     if (this.stopped) return;
     // Latch before emit so a synchronous callback (e.g. abandonReconnect ->
@@ -219,10 +236,13 @@ export class RecoveryController {
 
   private scheduleNext(): void {
     if (this.attempt >= this.maxAttempts) {
-      this.terminal("Connection could not be recovered after bounded retries");
+      const message = "Connection could not be recovered after bounded retries";
+      if (this.options.onSpent) this.options.onSpent(message);
+      else this.terminal(message);
       return;
     }
-    const delay = this.retryDelaysMs[this.attempt] ?? this.retryDelaysMs.at(-1) ?? 0;
+    const delays = this.replacement ? REPLACEMENT_RETRY_DELAYS_MS : this.retryDelaysMs;
+    const delay = delays[this.attempt] ?? delays.at(-1) ?? 0;
     this.timer = this.setTimer(() => {
       this.timer = null;
       if (this.stopped) return;

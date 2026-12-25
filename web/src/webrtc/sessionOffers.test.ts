@@ -63,6 +63,13 @@ class StubPeerConnection {
     else next.open();
     await settle();
   }
+  /** `drain()` for fake timers: microtasks only. */
+  async drainNow(): Promise<void> {
+    for (let i = 0; i < 40; i++) {
+      this.pending.shift()?.open();
+      await Promise.resolve();
+    }
+  }
   /** Settle steps until none is pending. */
   async drain(): Promise<void> {
     await settle();
@@ -324,24 +331,18 @@ describe("QuasarSession offers for one pc (#535)", () => {
     expect(ws.answers()).toHaveLength(2);
   });
 
-  // Recovery asks for a restart while an offer is still being applied. The request goes
-  // out at once; the offer it brings waits its turn and supersedes the one in flight.
-  it("sends restart_ice at once while an offer is being applied", async () => {
+  it("C4: sends no restart_ice while an offer is being answered; the attempt is spent", async () => {
     const { ws, video, session } = startSession();
     ws.deliver(offer("A"));
     await settle();
 
     session.recoverMediaPath();
     await settle();
-    expect(ws.sent.map((m) => m.type)).toEqual(["restart_ice"]);
-    expect(video.calls).toEqual(["setRemote A"]);
+    expect(ws.sent).toEqual([]);
 
-    ws.deliver(offer("B"));
     await video.drain();
     session.close(false);
-
-    expect(ws.sent.map((m) => m.type)).toEqual(["restart_ice", "answer"]);
-    expect(ws.answers()).toEqual(["video: answer to B"]);
+    expect(ws.sent.map((m) => m.type)).toEqual(["answer"]);
   });
 
   // A later offer does not excuse a DTLS failure: the pc has one DTLS transport, and
@@ -440,7 +441,7 @@ describe("QuasarSession ICE recovery (#1776)", () => {
     expect(restarts(ws)).toEqual([]);
   });
 
-  it("on disconnected, retries restart_ice but never while one is unanswered", () => {
+  it("on disconnected, retries restart_ice but never while one is unanswered", async () => {
     vi.useFakeTimers();
     const { ws, video, phases } = startSession();
     ice(video, "connected");
@@ -452,6 +453,7 @@ describe("QuasarSession ICE recovery (#1776)", () => {
     expect(restarts(ws)).toEqual(["video"]);
 
     ws.deliver(offer("A")); // the host answered it
+    await video.drainNow();
     vi.advanceTimersByTime(10_000); // ladder step 3
     expect(restarts(ws)).toEqual(["video", "video"]);
     expect(phases).toContain("reconnecting");
@@ -490,7 +492,7 @@ describe("QuasarSession connectionState failure classification (#1789)", () => {
 
   afterEach(() => vi.useRealTimers());
 
-  it("classifies restart_ice -> ICE disconnected -> connectionState failed (no ICE failed) as path loss, never DTLS", () => {
+  it("classifies restart_ice -> ICE disconnected -> connectionState failed (no ICE failed) as path loss, never DTLS", async () => {
     vi.useFakeTimers();
     const { session, ws, video, states, statuses } = startSession();
     ice(video, "connected");
@@ -503,6 +505,7 @@ describe("QuasarSession connectionState failure classification (#1789)", () => {
     vi.advanceTimersByTime(0);
     expect(restarts(ws)).toEqual(["video"]);
     ws.deliver(offer("R1"));
+    await video.drainNow();
 
     ice(video, "disconnected");
     vi.advanceTimersByTime(5_000);

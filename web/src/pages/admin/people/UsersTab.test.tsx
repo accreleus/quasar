@@ -390,3 +390,39 @@ describe("UsersTab — head (handoff §A.18)", () => {
     await waitFor(() => expect(mocked.listUsers).toHaveBeenCalledTimes(2));
   });
 });
+
+describe("UsersTab — Clear playback failures (#1830)", () => {
+  async function openConfirm() {
+    mocked.listUsers.mockResolvedValue({ items: [user()], next_cursor: null });
+    renderPage();
+    await openRowMenu("grace");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Clear playback failures" }));
+    await screen.findByRole("dialog");
+  }
+
+  it("asks first, then clears that user and says how many", async () => {
+    mocked.clearPerformanceHistory.mockResolvedValue({ cleared: 3 });
+    await openConfirm();
+    expect(mocked.clearPerformanceHistory).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await screen.findByText("Cleared 3 playback failures for grace");
+    expect(mocked.clearPerformanceHistory).toHaveBeenCalledExactlyOnceWith("tok", "u-1");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("says there was nothing to clear", async () => {
+    mocked.clearPerformanceHistory.mockResolvedValue({ cleared: 0 });
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await screen.findByText("grace had no playback failures");
+  });
+
+  it("keeps the dialog open on a failure and shows the server's message", async () => {
+    mocked.clearPerformanceHistory.mockRejectedValue(new ApiError(404, "not_found", "user not found"));
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    await screen.findByText("user not found");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+});
