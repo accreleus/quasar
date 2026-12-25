@@ -307,11 +307,20 @@ impl Run<'_> {
             && (repaired.is_empty() || followed.len() >= repaired.len().div_ceil(3).max(3))
     }
 
+    /// What the arm really pushed at the pacer: a slow test thread offers less than it asks.
+    fn offered_kbps(&self) -> f64 {
+        let bits = 8 * self.sizes.iter().flatten().sum::<usize>();
+        let frames = self.entered.len();
+        let took = (self.entered[frames - 1] - self.entered[0]).as_secs_f64();
+        bits as f64 / 1000.0 / (took + 1.0 / self.arm.fps as f64)
+    }
+
     fn moved(&self) -> String {
         format!(
-            "{}: {} frames, {} packets in, {} out",
+            "{}: {} frames at {:.0} kbit/s, {} packets in, {} out",
             self.arm.name,
             self.entered.len(),
+            self.offered_kbps(),
             self.packets_in.iter().sum::<usize>(),
             self.out.iter().map(Vec::len).sum::<usize>(),
         )
@@ -600,7 +609,7 @@ impl Run<'_> {
             .max_by(|a, b| (a.0 - a.1).total_cmp(&(b.0 - b.1)));
         let interval_ms = 1000.0 / arm.fps as f64;
         eprintln!(
-            "pacer-queue arm={} held_p50={held_p50:.2} held_p95={held_p95:.2} \
+            "pacer-queue arm={} offered_kbps={:.0} held_p50={held_p50:.2} held_p95={held_p95:.2} \
              span_p50={span_p50:.2} rtx_p95={rtx_p95:.2?} media_start={media_start:.2?} \
              burst_rate={burst_rate:.2?} rtx_runs={runs:?} queue_ms={queue_ms:.1} \
              rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} \
@@ -608,6 +617,7 @@ impl Run<'_> {
              own_late_ticks={}/{} cpu_wait_ms={:.1} max_bps={} est_bps={} enc_bps={} \
              reported_gcc_kbps={:.1}",
             arm.name,
+            self.offered_kbps(),
             self.stalls.len(),
             on_time.len(),
             frames - arm.first,

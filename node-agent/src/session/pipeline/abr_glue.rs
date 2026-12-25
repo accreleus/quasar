@@ -969,6 +969,8 @@ fn pacing_factor_with_fec(
     if !pacer.covers_fec || fec_pt == FEC_PT_NONE || fec_percentage == 0 {
         return pacer.pacing_factor;
     }
+    // A share of packets, each as long as the longest it protects: at low bitrates, where a frame
+    // is a few packets and the last is short, FEC is more of the bytes than this.
     (pacer.pacing_factor * f64::from(100 + fec_percentage) / 100.0).min(MAX_PACING_FACTOR)
 }
 
@@ -986,7 +988,8 @@ struct FecPacing {
 }
 
 impl FecPacing {
-    /// Follow the FEC encoder `webrtcbin` adds, before or after it asks for the pacer.
+    /// Follow the FEC encoder `webrtcbin` adds, before or after it asks for the pacer. Of two,
+    /// the last added wins; there is one per RTP transceiver, and this transport sends only video.
     fn watch(self: &Arc<Self>, webrtc: &gst::Element) {
         let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else {
             return;
@@ -1024,7 +1027,12 @@ impl FecPacing {
             configured_pacing_factor = self.configured.pacing_factor,
             pacing_factor = factor,
             fec_percentage = percentage,
-            "WebRTC pacing rate now covers media plus FEC"
+            "{}",
+            if factor == self.configured.pacing_factor {
+                "WebRTC pacing rate back to the configured factor: no FEC is sent"
+            } else {
+                "WebRTC pacing rate raised to cover media plus FEC"
+            }
         );
     }
 }
