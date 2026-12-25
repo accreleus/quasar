@@ -54,7 +54,7 @@ const CONTROL_WRITE: Duration = Duration::from_secs(2);
 /// (§Bye and error); the client pings once a second.
 const CONTROL_IDLE: Duration = Duration::from_secs(10);
 /// A keyframe this soon after one was forced was asked for (`webtransport-keyframe-sent`); periodic
-/// (GOP) ones are logged at most once per `KEYFRAME_LOG_EVERY`.
+/// (GOP) ones are logged at most once per `KEYFRAME_LOG_EVERY`, except on the keyed sender.
 const KEYFRAME_ASKED: Duration = Duration::from_millis(500);
 const KEYFRAME_LOG_EVERY: Duration = Duration::from_secs(10);
 /// The input datagram channel (§Channels).
@@ -2649,6 +2649,7 @@ async fn stream(
                         && (std::mem::take(&mut config_key)
                             || media.last_forced().is_some_and(|at| at.elapsed() < KEYFRAME_ASKED));
                     let periodic = keyed || key_logged.is_none_or(|at: std::time::Instant| at.elapsed() >= KEYFRAME_LOG_EVERY);
+                    // Since the last keyframe this connection sent, logged or not.
                     let since_key_ms = (unit.keyframe && !unit.pyrowave)
                         .then(|| last_key.replace(std::time::Instant::now()))
                         .flatten()
