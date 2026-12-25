@@ -152,6 +152,8 @@ func policyGroup(key string) (string, string) {
 // An Automatic hardware value is shown as applied only when the observed
 // value reconstructs the exact full group digest verified by this connection's
 // agent journal. A retained legacy effective map alone proves nothing.
+// While the host runs an encoder fallback, an Automatic encoder is shown as the
+// approved `vulkan`, not as the observed encoder (amendment 128).
 func verifiedHardwareValues(group PolicyGroup, choices map[string]PolicyChoice, baseline map[string]any, effective map[string]string) (map[string]any, bool) {
 	if group.AppliedDigest == nil || group.AppliedRevision == nil || *group.AppliedRevision != group.DesiredRevision {
 		return nil, false

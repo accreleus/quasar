@@ -587,7 +587,8 @@ mod tests {
 
         rig.handle.inputs_observed(inputs(&[]));
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        // GpuGone, a Forget and a NotApplicable per GPU probe.
+        for _ in 0..5 {
             seen.push(rig.next_update().await);
         }
         assert!(seen.contains(&ReportUpdate::Forget(ProbeTarget::gpu(Media, 0))));
