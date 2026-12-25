@@ -94,20 +94,36 @@ export function AppHomeNext() {
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, settled, error, stale, reload: loadApps, setApps, homeLayout, highlights, refreshHighlights, optionalSettled } =
-    useLibraryCatalog();
+  const {
+    apps,
+    settled,
+    error,
+    stale,
+    reload: loadApps,
+    setApps,
+    homeLayout,
+    highlights,
+    highlightsSettled,
+    refreshHighlights,
+    historySettled,
+  } = useLibraryCatalog();
+  // No rail or shelf until the layout is known: a guess would flash the built-in one.
+  const sections = useMemo(() => (homeLayout ? shownSections(homeLayout) : []), [homeLayout]);
   // Home also waits for the layout: drawn before it, the library is pushed down by the hero
   // and shelves. Library has neither, and a failed catalogue renders neither.
   const unready = !settled || (view === "home" && !homeLayout && !error);
   // What was missing when this visit to Home first drew the library (null until then). It stays
   // out until the next visit: arriving late, it would push down what is already on screen.
-  const [late, setLate] = useState<{ rail: boolean; history: boolean } | null>(null);
-  const [waited, setWaited] = useState(false);
-  // `!late`: a library already drawn never goes back to "Loading…".
-  const holding = !unready && view === "home" && !error && apps.length > 0 && !optionalSettled && !waited && !late;
+  // `sort`: a remembered "Recently played" would reorder the grid, so it waits for a pick.
+  const [late, setLate] = useState<{ rail: boolean; shelf: boolean; sort: boolean } | null>(null);
+  const optionalSettled = historySettled && (highlightsSettled || !sections.some((s) => s.kind === "highlights"));
+  // Over once Home has drawn a library, a partly loaded one beside an error included: that one
+  // never goes back to "Loading…" for these reads.
+  const [waitOver, setWaitOver] = useState(false);
+  const holding = !unready && view === "home" && !error && apps.length > 0 && !optionalSettled && !waitOver;
   useEffect(() => {
     if (!holding) return;
-    const timer = setTimeout(() => setWaited(true), OPTIONAL_READS_WAIT_MS);
+    const timer = setTimeout(() => setWaitOver(true), OPTIONAL_READS_WAIT_MS);
     return () => clearTimeout(timer);
   }, [holding]);
   const loading = unready || holding;
@@ -126,8 +142,6 @@ export function AppHomeNext() {
     };
   }, [libraryShown]);
   const [mySessions, setMySessions] = useState<Session[]>([]);
-  // No rail or shelf until the layout is known: a guess would flash the built-in one.
-  const sections = useMemo(() => (homeLayout ? shownSections(homeLayout) : []), [homeLayout]);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [stopping, setStopping] = useState(false);
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
@@ -144,9 +158,8 @@ export function AppHomeNext() {
     setEnterDir(view === "library" ? "right" : "left");
     setLate(null);
   }
-  // Late history is held from the sort too: a remembered "Recently played" would reorder the grid.
   const extras = useLibraryExtras();
-  const organised = useOrganised(late?.history ? null : extras);
+  const organised = useOrganised(extras, late?.sort ?? false);
 
   const gridsRef = useRef<HTMLDivElement>(null);
   // The rail's scroll container lives in FeaturedRail but the roving-focus
@@ -272,7 +285,12 @@ export function AppHomeNext() {
     featured.length > 0 &&
     (apps.length > featured.length || featured.some((c) => Boolean(c.sessionId))) &&
     !late?.rail;
-  if (view === "home" && libraryShown && !error && !late) setLate({ rail: !showRail, history: extras === null });
+  if (view === "home" && libraryShown) {
+    if (!waitOver) setWaitOver(true);
+    if (!error && !late) {
+      setLate({ rail: !showRail, shelf: !apps.some((a) => extras?.[a.id]?.play), sort: extras === null });
+    }
+  }
 
   /** The hero's promise ("launch anything") is false over an empty/failed
    *  catalogue, so it is not rendered then. */
@@ -473,7 +491,7 @@ export function AppHomeNext() {
           return section.kind === "favourites" ? (
             <FavouritesShelf key={section.id} id={section.id} title={section.title} apps={filterLibraryApps(sortedApps, "favourite")} tile={shelfTile} />
           ) : (
-            <JumpBackShelf key={section.id} id={section.id} title={section.title} apps={apps} extras={organised.extras} tile={shelfTile} />
+            <JumpBackShelf key={section.id} id={section.id} title={section.title} apps={apps} extras={late?.shelf ? null : extras} tile={shelfTile} />
           );
         })}
 

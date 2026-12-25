@@ -11,6 +11,7 @@ import { LibrarySearchContext } from "./librarySearchContext";
 import { ToastProvider } from "../../components/Toast";
 import * as libraryApi from "../../api/library";
 import { REQUEST_TIMEOUT_MS } from "../../api/client";
+import { PartialLoadError } from "../../api/paginate";
 import { BUILTIN_HOME } from "./home/homeLayout";
 
 vi.mock("../../api/library");
@@ -77,6 +78,23 @@ const rail = () => document.querySelector(".home-rail");
 const jumpBack = () => screen.queryByRole("region", { name: "Jump back in" });
 const gridTiles = () =>
   Array.from(document.querySelectorAll(".home-lib .lib-tile-surface")).map((b) => b.getAttribute("aria-label"));
+/** The grids alone: the head above them may gain its menus. */
+const grids = () => document.querySelector(".home-lib > div:last-child")!.innerHTML;
+/** Runs `fn`, then lets every answer it set off be applied. */
+const settle = (fn: () => void) =>
+  act(async () => {
+    fn();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+/** Hide and show the tab: every read runs again, silently. */
+async function reshowTab() {
+  const hidden = vi.spyOn(document, "hidden", "get");
+  for (const h of [true, false]) {
+    hidden.mockReturnValue(h);
+    await settle(() => void document.dispatchEvent(new Event("visibilitychange")));
+  }
+  hidden.mockRestore();
+}
 const jsonResponse = (body: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
 
 beforeEach(() => {
@@ -93,7 +111,7 @@ afterEach(() => {
 });
 
 describe("Home with late optional reads (#1860)", () => {
-  it("apps, layout, then late highlights, then late history: nothing on screen changes until the next visit", async () => {
+  it("apps, layout, then late highlights, then late history: nothing on screen moves until the next visit", async () => {
     localStorage.setItem("quasar.library.sort", "recent");
     const highlights = deferred();
     const history = deferred();
@@ -107,14 +125,79 @@ describe("Home with late optional reads (#1860)", () => {
 
     await highlights.answer(HIGHLIGHTS);
     expect(page()).toBe(drawn);
+    const drawnGrids = grids();
+    expect(screen.queryByRole("button", { name: /^Sort/ })).toBeNull();
     await history.answer(HISTORY);
-    expect(page()).toBe(drawn);
+    expect(jumpBack()).toBeNull();
+    expect(grids()).toBe(drawnGrids);
+    // The menu arrives in the head row and names the order on screen, not the remembered one.
+    expect(screen.getByRole("button", { name: "Sort: A–Z" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "to library" }));
     fireEvent.click(screen.getByRole("link", { name: "to home" }));
     expect(rail()).not.toBeNull();
     expect(jumpBack()).not.toBeNull();
     expect(gridTiles()).toEqual(["Portal 2", "Celeste", "Hades"]);
+  });
+
+  it("applies a sort picked after late history", async () => {
+    const history = deferred();
+    mocked.listApps.mockResolvedValue(APPS as never);
+    mocked.getHighlights.mockResolvedValue({ items: [] } as never);
+    mocked.getPlayHistory.mockReturnValue(history.promise);
+    render(home());
+    await waitFor(() => expect(gridTiles()).toEqual(["Celeste", "Hades", "Portal 2"]));
+    await history.answer(HISTORY);
+    fireEvent.click(screen.getByRole("button", { name: "Sort: A–Z" }));
+    fireEvent.click(screen.getByRole("option", { name: "Recently played" }));
+    expect(gridTiles()).toEqual(["Portal 2", "Celeste", "Hades"]);
+  });
+
+  it("a tab return adds no Jump back in to a drawn Home that had none", async () => {
+    mocked.listApps.mockResolvedValue(APPS as never);
+    mocked.getHighlights.mockResolvedValue({ items: [] } as never);
+    mocked.getPlayHistory.mockResolvedValue({ items: [] } as never);
+    render(home());
+    await waitFor(() => expect(gridTiles()).toHaveLength(3));
+    const drawn = page();
+    mocked.getPlayHistory.mockResolvedValue(HISTORY as never);
+    await reshowTab();
+    expect(mocked.getPlayHistory).toHaveBeenCalledTimes(2);
+    expect(page()).toBe(drawn);
+    fireEvent.click(screen.getByRole("link", { name: "to library" }));
+    fireEvent.click(screen.getByRole("link", { name: "to home" }));
+    expect(jumpBack()).not.toBeNull();
+  });
+
+  it("a failed history read on tab return keeps the shelf and the sort", async () => {
+    localStorage.setItem("quasar.library.sort", "recent");
+    mocked.listApps.mockResolvedValue(APPS as never);
+    mocked.getHighlights.mockResolvedValue({ items: [] } as never);
+    mocked.getPlayHistory.mockResolvedValue(HISTORY as never);
+    render(home());
+    await waitFor(() => expect(gridTiles()).toEqual(["Portal 2", "Celeste", "Hades"]));
+    const drawn = page();
+    mocked.getPlayHistory.mockRejectedValue(new Error("boom"));
+    await reshowTab();
+    expect(mocked.getPlayHistory).toHaveBeenCalledTimes(2);
+    expect(jumpBack()).not.toBeNull();
+    expect(page()).toBe(drawn);
+  });
+
+  it("Try again never puts a partly loaded library back on Loading", async () => {
+    mocked.listApps.mockRejectedValue(new PartialLoadError({ items: APPS.items.slice(0, 2) }, new Error("page 2 failed")));
+    mocked.getHighlights.mockRejectedValue(new Error("boom"));
+    mocked.getPlayHistory.mockRejectedValue(new Error("boom"));
+    render(home());
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(gridTiles()).toHaveLength(2);
+
+    mocked.listApps.mockResolvedValue(APPS as never);
+    mocked.getHighlights.mockReturnValue(deferred().promise);
+    mocked.getPlayHistory.mockReturnValue(deferred().promise);
+    await settle(() => fireEvent.click(retry));
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(gridTiles()).toHaveLength(3);
   });
 
   it("draws the rail, the shelf and the remembered sort at once when the reads are on time", async () => {
@@ -210,6 +293,17 @@ describe("Home with late optional reads (#1860)", () => {
       await tick(0);
       expect(gridTiles()).toHaveLength(3);
       expect(rail()).not.toBeNull();
+      expect(jumpBack()).not.toBeNull();
+    });
+
+    it("does not wait for highlights when the layout does not show them", async () => {
+      const sections = BUILTIN_HOME.sections.map((s) => ({ ...s, enabled: s.kind !== "highlights" }));
+      vi.stubGlobal("fetch", async () => jsonResponse({ source: "user", sections }));
+      mocked.getHighlights.mockImplementation(never);
+      mocked.getPlayHistory.mockResolvedValue(HISTORY as never);
+      render(home());
+      await tick(0);
+      expect(gridTiles()).toHaveLength(3);
       expect(jumpBack()).not.toBeNull();
     });
 

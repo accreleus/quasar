@@ -33,14 +33,15 @@ export interface LibraryCatalogValue {
   stale: boolean;
   reload: () => void;
   setApps: (updater: (apps: App[]) => App[]) => void;
-  /** Null while it loads or after it failed (an older control plane has no such route). */
+  /** Null until it first answers (an older control plane has no such route); a failed refresh keeps the last one. */
   playHistory: PlayHistoryItem[] | null;
   /** Null until the server has answered; a failed first read is the built-in layout. */
   homeLayout: HomeLayout | null;
   /** Empty while they load and after a failed first read; a failed refresh keeps the last ones. */
   highlights: Highlight[];
-  /** The highlights and the play history have each answered or failed. */
-  optionalSettled: boolean;
+  /** The first read has answered or failed; the same for `historySettled`. */
+  highlightsSettled: boolean;
+  historySettled: boolean;
   /** Stable, so an effect may depend on it. */
   refreshHighlights: () => Promise<void>;
 }
@@ -64,7 +65,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     label: "play history",
     fetch: async (ctx) => (await libraryApi.getPlayHistory(ctx.token)).items,
   });
-  const playHistory = history.status === "ready" || history.status === "refreshing" ? (history.data ?? null) : null;
+  const playHistory = history.data ?? null;
 
   const rail = useResource({
     label: "highlights",
@@ -72,7 +73,8 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     fetch: async (ctx) => (await libraryApi.getHighlights(ctx.token)).items ?? [],
   });
 
-  const optionalSettled = [history, rail].every((r) => r.status !== "idle" && r.status !== "loading");
+  const highlightsSettled = rail.status !== "idle" && rail.status !== "loading";
+  const historySettled = history.status !== "idle" && history.status !== "loading";
 
   const layout = useResource<HomeLayout>({
     label: "home layout",
@@ -96,10 +98,11 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
       playHistory,
       homeLayout,
       highlights: rail.data ?? [],
-      optionalSettled,
+      highlightsSettled,
+      historySettled,
       refreshHighlights: rail.refresh,
     }),
-    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, rail.refresh, rail.data, optionalSettled, playHistory, homeLayout],
+    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, rail.refresh, rail.data, highlightsSettled, historySettled, playHistory, homeLayout],
   );
 
   return <LibraryCatalogCtx.Provider value={value}>{children}</LibraryCatalogCtx.Provider>;
