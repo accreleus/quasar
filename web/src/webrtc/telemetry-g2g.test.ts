@@ -596,3 +596,19 @@ describe("SessionTelemetry present pacing from RVFC metadata (#552)", () => {
     expect(snapshot.presentSource).toBe("rvfc");
   });
 });
+
+it("hands every displayed frame's metadata to the per-frame recorder, and none it does not have (#1323)", () => {
+  const video = { videoWidth: 0, videoHeight: 0, requestVideoFrameCallback: () => 1 } as unknown as HTMLVideoElement;
+  const channel = { readyState: "open", bufferedAmount: 0, onmessage: null, send: () => {} } as unknown as RTCDataChannel;
+  const seen: unknown[] = [];
+  const stats = async () => new Map() as unknown as RTCStatsReport;
+  const t = new SessionTelemetry(video, stats, channel, "s", "t", undefined, undefined, undefined, undefined, undefined, (m) => void seen.push(m)) as unknown as {
+    overlayRunning: boolean;
+    onDisplayedFrame(m?: VideoFrameCallbackMetadata): void;
+  };
+  t.overlayRunning = true;
+  const m = metadata({ presentedFrames: 4 });
+  t.onDisplayedFrame(m);
+  t.onDisplayedFrame(undefined);
+  expect(seen).toEqual([m]);
+});

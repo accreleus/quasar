@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -140,6 +141,32 @@ func TestDecodeFrames(t *testing.T) {
 	}
 	if !frames[0].Incomplete || !frames[0].Overdrawn || frames[0].Keyframe || frames[0].Hidden {
 		t.Errorf("flags: %+v", frames[0])
+	}
+}
+
+// The browser recorder writes these bytes: "writes the wire's 28 bytes" in
+// web/src/frames/frameRecorder.test.ts.
+func TestDecodeFramesReadsTheBrowsersBytes(t *testing.T) {
+	const base = 1_735_689_600_000
+	data, err := hex.DecodeString("07000100a0860100c80000000c000d001c0060005ea3000000010900")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := with(with(framesBody(base), "data", data), "base_capture_us", int64(base)*1000-10_000_000)
+	_, frames, _ := decodeFrames([]telemetry.Event{framesEvent(t, body)}, nil, base, base+1000, 10, 0)
+	if len(frames) != 1 {
+		t.Fatalf("%d frames, want 1", len(frames))
+	}
+	f := frames[0]
+	got := []float64{float64(*f.Seq), f.TsUnixMs, *f.CaptureTsUnixMs, *f.LastArrivalMs, *f.DecodeInMs, *f.DecodeMs, *f.PresentMs, float64(*f.SizeBytes)}
+	want := []float64{65543, base + 20, base, 1.2, 1.3, 2.8, 9.6, 41822}
+	for i := range want {
+		if math.Abs(got[i]-want[i]) > 0.01 {
+			t.Errorf("value %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+	if *f.Lost != 0 || *f.Repaired != 1 || !f.Keyframe || f.Incomplete || f.Overdrawn || !f.Hidden {
+		t.Errorf("fields: %+v", f)
 	}
 }
 

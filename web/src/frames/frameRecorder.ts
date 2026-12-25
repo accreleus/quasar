@@ -33,10 +33,12 @@ const u32 = (v: number) => Math.min(NONE32 - 1, Math.max(0, Math.round(v)));
 const u16 = (v: number) => Math.min(NONE16 - 1, Math.max(0, Math.round(v)));
 const u8 = (v: number) => Math.min(NONE8 - 1, v);
 
-/** The fields read off requestVideoFrameCallback's metadata. */
-export type FrameMetadata = Pick<
-  VideoFrameCallbackMetadata,
-  "presentedFrames" | "expectedDisplayTime" | "receiveTime" | "rtpTimestamp" | "processingDuration"
+/** The fields read off requestVideoFrameCallback's metadata; a browser may leave any of them out. */
+export type FrameMetadata = Partial<
+  Pick<
+    VideoFrameCallbackMetadata,
+    "presentedFrames" | "expectedDisplayTime" | "presentationTime" | "receiveTime" | "rtpTimestamp" | "processingDuration"
+  >
 >;
 
 export interface RecorderClock {
@@ -120,9 +122,10 @@ export class FrameRecorder {
   /** One WebRTC frame, from the video element. A browser that reports no `receiveTime` records nothing. */
   readonly webrtc = (m: FrameMetadata): void => {
     if (typeof m.receiveTime !== "number") return;
-    const at = this.record(m.presentedFrames, m.rtpTimestamp ?? NONE32, m.receiveTime);
+    const at = this.record(m.presentedFrames ?? NONE32, m.rtpTimestamp ?? NONE32, m.receiveTime);
     if (typeof m.processingDuration === "number") this.ring.setUint16(at + 16, u16(m.processingDuration * 10_000), true);
-    this.ring.setUint16(at + 18, this.sinceArrival(at, m.expectedDisplayTime), true);
+    const shownMs = m.expectedDisplayTime ?? m.presentationTime;
+    if (typeof shownMs === "number") this.ring.setUint16(at + 18, this.sinceArrival(at, shownMs), true);
   };
 
   /** The request bodies, oldest record first; each is built when it is asked for. */

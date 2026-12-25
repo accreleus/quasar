@@ -568,3 +568,18 @@ describe("WtTelemetry", () => {
     expect(samples[2]).not.toHaveProperty("wt_audio_arrival_p99_ms");
   });
 });
+
+describe("WtTelemetry onDisplayed (#1323)", () => {
+  it("tells every display frame that showed one, once, a break in between or not", () => {
+    const shown: number[] = [];
+    const h = harness(60, { onDisplayed: (ms) => void shown.push(ms) });
+    h.t.presented(1);
+    h.t.presented(2);
+    h.vsync(100);
+    h.vsync(116);
+    h.t.presented(3);
+    h.t.breakCadence();
+    h.vsync(132);
+    expect(shown).toEqual([100, 132]);
+  });
+});
