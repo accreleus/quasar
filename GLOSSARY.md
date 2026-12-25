@@ -536,6 +536,13 @@ _Avoid_: "downloaded" when additional preparation is required.
 **Home template** — an authorized prepared app home from which a new empty user
 home can be initialized. Existing user homes are preserved. _Avoid_: "backup".
 
+**Save version** *(proposed, ADR 0018)* — one game's save files as they were when a home was last
+idle, kept outside the home. Taking one is a *capture*. _Avoid_: "snapshot" (nothing but the save
+files is in it), "backup" for the versions on the host's own disk.
+
+**Save set** *(proposed, ADR 0018)* — one user's save versions for one canonical app on one host, in
+a folder named by a UUID the control plane mints. It outlives the home it was captured from.
+
 ## Ultra-low latency (PyroWave)
 
 **Ultra-low latency (PyroWave)** — the user-facing name of the PyroWave stream: the launch asks
