@@ -674,6 +674,10 @@ func TestInUseSaysWhetherItClearsByItself(t *testing.T) {
 		{"an old session its host still lists", inUseClears, func() { h.mark(ended("1 hour"), "teardown_held") }},
 		{"a hold awaiting repair", inUseUnproven, func() { h.hold(ended("1 hour")) }},
 		{"a hold whose session row is missing", inUseUnproven, func() { h.hold(missingSession) }},
+		{"a live session beside a hold awaiting repair", inUseUnproven, func() {
+			h.hold(ended("1 hour"))
+			h.session(h.host, "running", []string{"/mnt/games"})
+		}},
 	} {
 		h.reset()
 		tc.setup()
