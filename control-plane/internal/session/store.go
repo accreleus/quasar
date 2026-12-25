@@ -1108,6 +1108,10 @@ func (s *Store) ReapHostExceptRunning(ctx context.Context, hostID, reason, endRe
 
 // ReapHeartbeatMissing atomically terminalizes running rows and started stops
 // omitted by an explicit heartbeat; pre-running stops remain launch-in-flight.
+//
+// The agent's own last report may have been lost (#1863). Nothing on the row tells a
+// session nobody connected to from one that streamed, so the reason must stay
+// session_lost, or a stopping row's own, never a guessed client_never_connected.
 func (s *Store) ReapHeartbeatMissing(ctx context.Context, hostID string, running []string) ([]Session, error) {
 	return s.reapSessions(ctx, hostID, "agent no longer running this session", EndReasonSessionLost,
 		`(state = 'running' OR (state = 'stopping' AND started_at IS NOT NULL))
