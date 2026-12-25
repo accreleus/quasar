@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -55,18 +55,15 @@ const WARMUP_NETWORK: &str = "bridge";
 
 /// The production [`WarmupHost`].
 ///
-/// `settings` is snapshotted at construction so a `config_update`
-/// mid-connection does not retune a warm-up already in flight — a job that
-/// changed encoder halfway through would be harder to reason about than one
-/// that runs to completion on its starting settings. The next `ready` picks up
-/// the new settings.
+/// `settings` is the agent's current effective settings, read once per launch: a change
+/// never retunes a warm-up already in flight, and the next one picks it up.
 pub struct AgentWarmupHost {
     runtime: ContainerRuntime,
-    settings: RuntimeSettings,
+    settings: Arc<Mutex<RuntimeSettings>>,
 }
 
 impl AgentWarmupHost {
-    pub fn new(runtime: ContainerRuntime, settings: RuntimeSettings) -> Self {
+    pub fn new(runtime: ContainerRuntime, settings: Arc<Mutex<RuntimeSettings>>) -> Self {
         AgentWarmupHost { runtime, settings }
     }
 }
@@ -181,11 +178,13 @@ impl WarmupHost for AgentWarmupHost {
             compat_tools: Vec::new(),
         };
 
-        let mut cfg = SessionConfig::for_assignment_with(
-            &self.settings,
-            StreamParams::default(),
-            Some(container),
-        );
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut cfg =
+            SessionConfig::for_assignment_with(&settings, StreamParams::default(), Some(container));
         // See the module docs for all three.
         cfg.idle_timeout = std::time::Duration::ZERO;
         cfg.home_root = String::new();
