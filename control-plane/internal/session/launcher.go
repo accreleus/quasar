@@ -24,9 +24,6 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	// A repeat is answered before the launch is judged: none of the checks or
 	// side effects below may run for it. scheduleAttempt reads again under the
 	// user lock, which is what decides a race.
-	if err := idempotentReplay(ctx, c.store.pool, userID, lp.IdempotencyKey, lp.RequestHash); err != nil {
-		return LaunchResult{}, err
-	}
 	app, err := c.store.GetLaunchApp(ctx, lp.AppID)
 	if err != nil {
 		return LaunchResult{}, err

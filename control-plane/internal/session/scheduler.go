@@ -346,9 +346,6 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	// Under the user lock a racing launch with the same key has committed or not
 	// begun, so this read decides; sessions_user_idempotency_key_uniq guarantees
 	// it. Before every gate: a repeat must not be refused by the session it made.
-	if err := idempotentReplay(ctx, tx, p.UserID, p.IdempotencyKey, p.IdempotencyHash); err != nil {
-		return Session{}, false, err
-	}
 
 	// Keep the parent and launched tile alive through entitlement and reservation.
 	appIDs := []string{p.homeAppID()}
