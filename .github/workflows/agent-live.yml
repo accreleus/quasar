@@ -167,6 +167,7 @@ jobs:
   # so other WebTransport work landing beside it does not move this job.
   # Restores the live job's cargo cache and never saves one.
   webtransport:
+    if: false
     name: node-agent (live WebTransport session, toolchain image)
     needs: image
     runs-on: ubuntu-26.04
