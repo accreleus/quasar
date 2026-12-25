@@ -177,3 +177,61 @@ func (h *Handler) sendRecoveryReleases(ctx context.Context, hostID string) {
 		}
 	}
 }
+
+var journalReviewToken = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// semantics: control-api.md "Accepting restored journal history" (#1865).
+func (h *Handler) handleGetJournalReview(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("id")
+	if !canonicalAttemptID.MatchString(hostID) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid host ID")
+		return
+	}
+	review, err := h.store.JournalReview(r.Context(), hostID)
+	switch {
+	case errors.Is(err, ErrHostNotFound):
+		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "host not found")
+	case err != nil:
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not load the journal review")
+	default:
+		httpx.WriteJSON(w, http.StatusOK, review)
+	}
+}
+
+func (h *Handler) handleAcceptRestoredJournal(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("id")
+	if !canonicalAttemptID.MatchString(hostID) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid host ID")
+		return
+	}
+	var req struct {
+		Acknowledge string `json:"acknowledge"`
+		Review      string `json:"review"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.Acknowledge != "database_restored" || !journalReviewToken.MatchString(req.Review) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, `acknowledge must be "database_restored" and review the token of the list you reviewed`)
+		return
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid accept request")
+		return
+	}
+	// The audit row is written in the accepting transaction.
+	review, _, err := h.store.AcceptRestoredJournalHistory(r.Context(), hostID, req.Review, actorID(r))
+	switch {
+	case errors.Is(err, ErrHostNotFound):
+		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "host not found")
+	case errors.Is(err, ErrJournalNotQuarantined):
+		httpx.WriteError(w, http.StatusConflict, "journal_not_quarantined", "This host's agent journal is not held for review.")
+	case errors.Is(err, ErrJournalNotRepairable):
+		httpx.WriteError(w, http.StatusConflict, "journal_not_repairable", "This review cannot be ended by accepting restored history: it lists no entry, or one that is not final.")
+	case errors.Is(err, ErrJournalReviewChanged):
+		httpx.WriteError(w, http.StatusConflict, "journal_review_changed", "The agent's journal entries changed since you read them. Review the list again.")
+	case err != nil:
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not accept the journal history")
+	default:
+		httpx.WriteJSON(w, http.StatusOK, review)
+	}
+}
