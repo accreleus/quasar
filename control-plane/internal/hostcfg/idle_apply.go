@@ -197,7 +197,7 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	if disruptiveOpen {
 		return nil, nil
 	}
-	if status != "pending" && status != "failed" && status != "applied" {
+	if status != "pending" && status != "failed" {
 		return nil, nil
 	}
 	rows, err := db.Query(ctx, `SELECT key,source,explicit_value FROM host_setting_choices
