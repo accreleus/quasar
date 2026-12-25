@@ -102,6 +102,7 @@ const (
 	ReasonBackupFailed      Reason = "backup_failed"
 	ReasonBackupUnconfirmed Reason = "backup_unconfirmed"
 	ReasonInterrupted       Reason = "interrupted"
+	ReasonRolledBack        Reason = "rolled_back"
 )
 
 // RejectionReasons refuse a submit before anything is journalled.
@@ -113,7 +114,7 @@ var RejectionReasons = []Reason{
 // FailureReasons end an admitted attempt in state failed.
 var FailureReasons = []Reason{
 	ReasonPullFailed, ReasonRecreateFailed, ReasonNeverStarted, ReasonUnhealthy,
-	ReasonRecipeUnsupported, ReasonBackupFailed, ReasonInterrupted,
+	ReasonRecipeUnsupported, ReasonBackupFailed, ReasonInterrupted, ReasonRolledBack,
 }
 
 // KnownReasons is every reason this build emits.

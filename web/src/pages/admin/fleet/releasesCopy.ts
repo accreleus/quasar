@@ -145,6 +145,8 @@ const FAILURE_TEXT: Record<string, string> = {
     "This update changes the database and no backup of your own database was confirmed, so the control plane was not replaced.",
   interrupted:
     "The recovery actor restarted before it had touched the service it was replacing, so that service was not changed and nothing was retried. Anything this update had already replaced stays updated; the details say what.",
+  rolled_back:
+    "The update worked and was then rolled back: a restore put the database and the control plane back to before it.",
 };
 
 export function failureText(reason: string | null | undefined): string {

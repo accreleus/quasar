@@ -302,6 +302,8 @@ pub enum Reason {
     BackupFailed,
     BackupUnconfirmed,
     Interrupted,
+    /// A succeeded update that a later restore undid (`crate::restore::served`).
+    RolledBack,
     Other(String),
 }
 
@@ -327,6 +329,7 @@ impl Reason {
         Reason::RecipeUnsupported,
         Reason::BackupFailed,
         Reason::Interrupted,
+        Reason::RolledBack,
     ];
 
     /// Every identifier this build knows, in vocabulary order.
@@ -346,6 +349,7 @@ impl Reason {
         Reason::BackupFailed,
         Reason::BackupUnconfirmed,
         Reason::Interrupted,
+        Reason::RolledBack,
     ];
 
     pub fn as_str(&self) -> &str {
@@ -365,6 +369,7 @@ impl Reason {
             Reason::BackupFailed => "backup_failed",
             Reason::BackupUnconfirmed => "backup_unconfirmed",
             Reason::Interrupted => "interrupted",
+            Reason::RolledBack => "rolled_back",
             Reason::Other(s) => s,
         }
     }

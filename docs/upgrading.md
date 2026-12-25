@@ -208,6 +208,18 @@ loads the dump into a fresh database, starts that version's control plane and wa
 report healthy; a restart part-way continues it. Details: `docs/configuration.md` "A migrating
 control-plane update, and `restore`".
 
+After a restore, **Apply history** shows an update that had worked as failed: "The update worked
+and was then rolled back", reason `rolled_back` in the API. The dump holds that update still in
+progress, so the restored control plane asks the recovery actor how it ended. The actor is not
+part of the restore and stays on the newer release, so what counts is **its** version:
+
+- **Going back from 0.6.9 or later**, to any release: the history is right. A console older than
+  0.6.9 has no text of its own for this and words it "Failed · not restored".
+- **Going back from 0.6.8 or older**: the history still says the update succeeded. The version
+  shown for the control plane is right in every case.
+
+A fleet update that was in progress in the dump ends failed, and its hosts take sessions again.
+
 **On Podman, a restore back to 0.4.1 or earlier (or an older `edge` build) ends `unhealthy`
 after 300 s although it worked.** Those control planes have no health check of their own and
 Podman keeps none from a published image, so the restore cannot see one report healthy

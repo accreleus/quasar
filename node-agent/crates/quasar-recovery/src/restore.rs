@@ -42,6 +42,7 @@ use crate::journal::{
 use crate::machine::Machine;
 use crate::recipe::{self, names, Book, ImageRef, Role};
 use crate::replace::{fail, Halt, ATTEMPT_LABEL};
+use crate::settle::RECOVERY_ACTOR;
 use crate::socket::{
     Accepted, AttemptResult, MachineRole, Reason, Rejection, Request, RequestKind, State,
 };
@@ -1096,6 +1097,59 @@ impl Actor {
             output,
             false,
         )
+    }
+}
+
+/// `j`'s result as `status` serves it. An update that succeeded and that a later restore
+/// undid reads `failed` / `rolled_back`: the restored database holds that attempt open
+/// again, and the control plane restored with it asks here for the verdict (#1870).
+/// Derived on every read and never journalled: the restored control plane may ask before
+/// its restore has finished, and no crash can part the two.
+pub(crate) fn served(j: &Journal, journals: &[Journal]) -> AttemptResult {
+    let mut result = j.result.clone();
+    if result.state != State::Succeeded {
+        return result;
+    }
+    let undone = journals
+        .iter()
+        .filter(|r| r.seq > j.seq)
+        .find_map(|r| r.restore.as_ref().filter(|p| undid(p, j)).map(|p| (r, p)));
+    let Some((by, plan)) = undone else {
+        return result;
+    };
+    let to = plan
+        .returns_to
+        .as_deref()
+        .unwrap_or("the version before it");
+    let how = match &plan.dump {
+        Some(name) => format!("loaded dump {name}, taken before the update, to go back to {to}"),
+        None => format!("went back to {to} on your own database's backup"),
+    };
+    let mut output = format!(
+        "This update succeeded and was then rolled back: the restore of {} (restore {}) {how}.",
+        by.result.started_at, by.request.request_id
+    );
+    if j.steps.iter().any(|s| s.name == RECOVERY_ACTOR) {
+        output.push_str(" The recovery actor this update installed stays.");
+    }
+    result.state = State::Failed;
+    result.reason = Some(Reason::RolledBack);
+    result.output = output;
+    result
+}
+
+/// Whether the restore `plan` put back the database and the control plane `j` moved on
+/// from. Counted from `starting`, which is journalled before the restored control plane
+/// is created.
+fn undid(plan: &Restore, j: &Journal) -> bool {
+    matches!(
+        plan.phase,
+        RestorePhase::Starting | RestorePhase::Verifying | RestorePhase::Done
+    ) && match &plan.dump {
+        Some(name) => j.result.dump.as_ref() == Some(name),
+        None => j.steps.iter().any(|s| {
+            s.migrating && s.old_digest.as_deref() == Some(plan.control_plane.digest.as_str())
+        }),
     }
 }
 
