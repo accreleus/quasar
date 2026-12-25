@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -536,6 +536,7 @@ describe("SessionDetail — the diagnostic bundle", () => {
     // The download helper's anchor click is a jsdom navigation ("not implemented").
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     mockedApi.getSessionMetrics.mockResolvedValue({ items: [], next_cursor: null });
+    mockedApi.getTraceEvents.mockResolvedValue([]);
     mockedApi.listAllSessions.mockResolvedValue({
       items: [makeSession({ id: "sess-1" })],
       next_cursor: null,
@@ -605,5 +606,42 @@ describe("SessionDetail — the diagnostic bundle", () => {
       fireEvent.click(screen.getByRole("button", { name: /export trace/i }));
     });
     expect(mockedApi.getDiagnosticBundle).toHaveBeenCalledTimes(1);
+  });
+
+  const failedCheck = (pc: string) => ({
+    source: "agent" as const,
+    type: "webrtc.remote_description_failed",
+    ts_unix_ms: NOW,
+    payload: { pc, reason: "r", kind: "fingerprint_mismatch", benign: false },
+  });
+
+  it("says, without Diagnostics opened, that a client failed the fingerprint check and on which host (#641)", async () => {
+    mockedApi.listAllSessions.mockResolvedValue({
+      items: [makeSession({ id: "sess-1", host_name: "host-a" })],
+      next_cursor: null,
+    });
+    mockedApi.getTraceEvents.mockResolvedValue([failedCheck("video"), failedCheck("audio")]);
+    await mountPage();
+
+    expect(mockedApi.getTraceEvents).toHaveBeenCalledWith("tok", "sess-1", "webrtc.remote_description_failed");
+    const note = screen.getByText(/failed a security check/).closest(".note");
+    expect(note).toHaveTextContent("A client on this session failed a security check on host-a.");
+    expect(note).toHaveTextContent("video and sound connections");
+    expect(note).toHaveTextContent("update it and connect again");
+  });
+
+  it("shows no such note for a refused or duplicate answer, or when the read fails", async () => {
+    mockedApi.getTraceEvents.mockResolvedValue([
+      { ...failedCheck("video"), payload: { pc: "video", kind: "duplicate_answer", benign: true } },
+      { ...failedCheck("video"), payload: { pc: "video", kind: "rejected", benign: false } },
+    ]);
+    await mountPage();
+    expect(screen.queryByText(/failed a security check/)).not.toBeInTheDocument();
+
+    cleanup();
+    mockedApi.getTraceEvents.mockRejectedValue(new Error("offline"));
+    await mountPage();
+    expect(screen.queryByText(/failed a security check/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

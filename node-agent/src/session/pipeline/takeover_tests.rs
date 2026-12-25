@@ -129,7 +129,7 @@ struct Host {
     metrics: Arc<SessionMetrics>,
     /// What the session's WebRTC input channels hand the devices (`delivered`).
     input_state: Arc<crate::session::input::InputState>,
-    _trace_rx: mpsc::Receiver<(String, crate::session::runner::TraceEvent)>,
+    trace_rx: mpsc::Receiver<(String, crate::session::runner::TraceEvent)>,
 }
 
 impl Host {
@@ -243,7 +243,7 @@ impl Host {
             reconfigures,
             metrics,
             input_state,
-            _trace_rx: trace_rx,
+            trace_rx,
         }
     }
 
@@ -712,6 +712,31 @@ fn fingerprint_warnings(tag: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// The connections named by the failed-check trace events sent since the last call, in
+/// order (#641). Each must carry the documented payload and no fingerprint.
+fn fingerprint_events(host: &mut Host) -> Vec<String> {
+    let mut pcs = Vec::new();
+    while let Ok((_, event)) = host.trace_rx.try_recv() {
+        if event.payload["kind"] != "fingerprint_mismatch" {
+            continue;
+        }
+        assert_eq!(event.event, "webrtc.remote_description_failed");
+        let pc = event.payload["pc"].as_str().expect("pc").to_string();
+        assert_eq!(
+            event.payload,
+            serde_json::json!({
+                "pc": pc,
+                "reason": "the certificate the client presented in DTLS does not match its \
+                           answer's a=fingerprint",
+                "kind": "fingerprint_mismatch",
+                "benign": false,
+            })
+        );
+        pcs.push(pc);
+    }
+    pcs
+}
+
 /// The first value of an SDP attribute or line prefix.
 fn sdp_value<'a>(sdp: &'a str, prefix: &str) -> &'a str {
     sdp.lines()
@@ -921,6 +946,7 @@ fn a_takeover_mid_stream_moves_the_stream_to_the_new_peer() {
         Vec::<&str>::new(),
         "neither honest peer failed the fingerprint check"
     );
+    assert_eq!(fingerprint_events(&mut host), Vec::<String>::new());
 }
 
 /// Forgets the test's WebTransport registry.
@@ -1962,6 +1988,52 @@ fn a_peer_whose_fingerprint_is_not_its_certificates_gets_video_and_no_input_chan
         fingerprint_warnings("forged"),
         ["video", "audio"],
         "each transport says once that its peer failed the check"
+    );
+    let mut told = fingerprint_events(&mut host);
+    told.sort();
+    told.dedup();
+    assert_eq!(
+        told,
+        ["audio", "video"],
+        "the control plane is told of both"
+    );
+}
+
+/// The failed check is reported again for as long as its transport lasts, and an honest
+/// peer taking the session over ends the reports (#641).
+#[test]
+fn a_failed_fingerprint_check_is_reported_until_an_honest_peer_takes_over() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("forged-then-honest");
+    host.munge_answer = Some(with_another_certificate);
+    let mut forged = Peer::new();
+    let reported = pump(&mut host, &mut forged, Duration::from_secs(20), |_, _| {
+        fingerprint_warnings("forged-then-honest").len() >= 2
+    });
+    assert!(reported, "no warning: {}", describe(&forged));
+    fingerprint_events(&mut host);
+    pump(&mut host, &mut forged, Duration::from_secs(3), |_, _| false);
+    let again = fingerprint_events(&mut host);
+    for pc in ["video", "audio"] {
+        assert!(
+            again.iter().any(|p| p == pc),
+            "the {pc} report was not repeated: {again:?}"
+        );
+    }
+
+    host.munge_answer = None;
+    let mut honest = attach(&mut host);
+    // Longer than a repeat: one may be under way as the old transports go.
+    pump(&mut host, &mut honest, Duration::from_secs(3), |_, _| false);
+    fingerprint_events(&mut host);
+    pump(&mut host, &mut honest, Duration::from_secs(3), |_, _| false);
+    assert_eq!(
+        fingerprint_events(&mut host),
+        Vec::<String>::new(),
+        "still reported after an honest peer took the session over"
     );
 }
 

@@ -6,7 +6,7 @@ import { useParams } from "react-router-dom";
 
 import * as adminApi from "../../api/admin";
 import { ACTIVE_SESSION_STATES } from "../../api/sessionStates";
-import type { AdminSession, DiagnosticBundle, MetricPoint } from "../../api/types";
+import type { AdminSession, DiagnosticBundle, MetricPoint, TraceEvent } from "../../api/types";
 import { useAuth } from "../../auth/context";
 import { Breadcrumbs } from "../../components/Breadcrumbs";
 import { Button } from "../../components/Button";
@@ -17,6 +17,7 @@ import { downloadJson } from "../../lib/download";
 import { useAdminAction } from "../../lib/resource/action";
 import { useResource } from "../../lib/resource/react";
 import { DiagnosticsDisclosure } from "./sessions/DiagnosticsDisclosure";
+import { FINGERPRINT_EVENT_TYPE, FingerprintNote } from "./sessions/FingerprintNote";
 import { LatestCards } from "./sessions/LatestCards";
 import { SessionCharts } from "./sessions/SessionCharts";
 import { SessionHero } from "./sessions/SessionHero";
@@ -30,9 +31,11 @@ interface SessionDetailData {
   points: MetricPoint[];
   /** Best-effort: derived from the session list, kept sticky across a failure. */
   session: AdminSession | null;
+  /** Best-effort and sticky, like `session`. */
+  connectionEvents: TraceEvent[];
 }
 
-const EMPTY: SessionDetailData = { points: [], session: null };
+const EMPTY: SessionDetailData = { points: [], session: null, connectionEvents: [] };
 
 export function SessionDetail() {
   const { id } = useParams<{ id: string }>();
@@ -58,7 +61,14 @@ export function SessionDetail() {
         } catch {
           // best-effort; a header failure is not a page error
         }
-        return { points: items, session };
+
+        let connectionEvents = ctx.current?.connectionEvents ?? [];
+        try {
+          connectionEvents = await adminApi.getTraceEvents(ctx.token, id!, FINGERPRINT_EVENT_TYPE);
+        } catch {
+          // best-effort, as above
+        }
+        return { points: items, session, connectionEvents };
       },
     },
     [id],
@@ -145,6 +155,8 @@ export function SessionDetail() {
           exporting={exportTrace.pending != null}
         />
       )}
+
+      <FingerprintNote events={res.data?.connectionEvents ?? []} hostName={session?.host_name} />
 
       {!res.loading && points.length === 0 && (
         <EmptyState>No telemetry yet for this session.</EmptyState>
