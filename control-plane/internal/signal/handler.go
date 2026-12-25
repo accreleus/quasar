@@ -209,7 +209,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.failures.Release(clientIP)
 		return
 	}
-	defer closeAfterPeer(conn)
+	defer closeAfterPeer(conn, closeLinger)
 	conn.SetReadLimit(browserReadLimit)
 	// Long-lived WS connections outlive the HTTP request context.
 	h.handle(context.Background(), conn, token, clientIP)
@@ -220,17 +220,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // drop what the client had received but not read: the browser reports 1006, a
 // network fault it retries, instead of the code that told it to stop (#1879).
 // So stop sending, read what is still coming, and close when the client has
-// closed or closeLinger is over.
-func closeAfterPeer(conn *websocket.Conn) {
+// closed or linger is over. A peer already past its read deadline gets no wait.
+func closeAfterPeer(conn *websocket.Conn, linger time.Duration) {
 	defer conn.Close()
-	tcp, ok := conn.NetConn().(*net.TCPConn)
-	if !ok || tcp.CloseWrite() != nil {
+	nc := conn.NetConn()
+	// *net.TCPConn, or *tls.Conn on the default listener.
+	half, ok := nc.(interface{ CloseWrite() error })
+	if !ok || half.CloseWrite() != nil {
 		return
 	}
-	// A timer, not a read deadline: the reader goroutine's pong handler may still move the deadline.
-	timer := time.AfterFunc(closeLinger, func() { _ = conn.Close() })
+	// A timer, not a read deadline: the reader goroutine may still move the deadline.
+	timer := time.AfterFunc(linger, func() { _ = conn.Close() })
 	defer timer.Stop()
-	_, _ = io.Copy(io.Discard, tcp)
+	_, _ = io.Copy(io.Discard, nc)
 }
 
 // originAllowed is pure ENFORCEMENT: it asks the shared resolver and acts on

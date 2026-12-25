@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -84,6 +85,10 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 			}
 			if ce.Code != wsCloseTakenOver {
 				t.Fatalf("displaced socket close code = %d, want %d (taken over)", ce.Code, wsCloseTakenOver)
+			}
+			// The handler's reader is still parked on this socket: it must end in order all the same (#1879).
+			if n, err := first.NetConn().Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Fatalf("read after the close frame = %d, %v; want EOF", n, err)
 			}
 			return
 		}
