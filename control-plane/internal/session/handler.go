@@ -894,7 +894,6 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wasTerminal := sess.State.IsTerminal()
 	endReason := EndReasonUserStopped
 	if user.ID != sess.UserID {
 		endReason = EndReasonAdminStopped
@@ -904,6 +903,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return
 	}
+	wasTerminal := sess.State.IsTerminal() // a stop that wrote anything returns `stopping`
 	if user.Role == auth.RoleAdmin {
 		h.recordActivity(r.Context(), user.ID, "session.stop", "session", sess.ID, map[string]any{"already_terminal": wasTerminal})
 	}

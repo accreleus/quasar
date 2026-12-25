@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -153,12 +154,26 @@ func TestNeverConnectedReapReadsStoppingThenFailed(t *testing.T) {
 		t.Errorf("Retry-After = %q, want %q", got, homeStoppingRetryAfterSeconds)
 	}
 
+	// A swap into the same home is refused the same way, without the header.
+	other := r.running(t, r.s.appID, false)
+	swap := doJSON(t, http.MethodPost, r.srv.URL+"/v1/sessions/"+other.ID+"/swap", r.token, map[string]string{"app_id": app})
+	defer swap.Body.Close()
+	var refused derived409Body
+	must(t, json.NewDecoder(swap.Body).Decode(&refused))
+	if swap.StatusCode != http.StatusConflict || refused.Error.Code != "home_in_use" || refused.Error.SessionID != holder.ID {
+		t.Fatalf("swap during the teardown: %d %q naming %q, want 409 home_in_use naming %s",
+			swap.StatusCode, refused.Error.Code, refused.Error.SessionID, holder.ID)
+	}
+	if got := swap.Header.Values("Retry-After"); len(got) != 0 {
+		t.Errorf("a swap carries Retry-After %q, want none", got)
+	}
+
 	r.reapFailed(holder.ID)
 	r.want(t, "after failed", holder.ID, StateFailed, EndReasonIdleTimeout, reapCode, 1)
 
-	_, body = launchHTTP(t, r.srv.URL, r.token, app)
-	if body.Error.Code == "home_in_use" {
-		t.Errorf("the ended session still holds the home: %q", body.Error.Message)
+	resp, body = launchHTTP(t, r.srv.URL, r.token, app)
+	if resp.StatusCode != http.StatusCreated {
+		t.Errorf("relaunch after failed: %d %q %q, want 201", resp.StatusCode, body.Error.Code, body.Error.Message)
 	}
 }
 
@@ -182,6 +197,11 @@ func TestDeleteAroundTheNeverConnectedReap(t *testing.T) {
 	r.want(t, "DELETE during the teardown, before failed", between.ID, StateStopping, EndReasonIdleTimeout, "", 0)
 	r.reapFailed(between.ID)
 	r.want(t, "DELETE during the teardown", between.ID, StateFailed, EndReasonIdleTimeout, reapCode, 1)
+	got, err := r.store.Get(context.Background(), between.ID)
+	must(t, err)
+	if got.StopReason != nil {
+		t.Errorf("DELETE during the teardown: stop_reason = %q, want null", *got.StopReason)
+	}
 
 	after := r.running(t, r.s.appID, false)
 	r.reapStopping(after.ID)
@@ -210,4 +230,72 @@ func TestOnlyTheNeverConnectedCodeKeepsAFailureOnAStoppingRow(t *testing.T) {
 	r.coord.AgentState(ctx, r.s.hostID, agentws.SessionStateMsg{SessionID: otherCode.ID, State: "failed",
 		Error: &lost, ReasonCode: &other})
 	r.want(t, "another code", otherCode.ID, StateStopped, EndReasonIdleTimeout, "", 0)
+}
+
+// A `stopping` row does not outlive its agent's connection (amendment 99): the case ends
+// `stopped`, and the agent's later `failed` is dropped. Deliberate, see control-api.md
+// §Session lifecycle fields, "The agent's connection ends during the teardown".
+func TestNeverConnectedReapInterruptedByAReconnectEndsStopped(t *testing.T) {
+	for name, interrupt := range map[string]func(*Coordinator, context.Context, string){
+		"agent connection lost": (*Coordinator).HostDisconnected,
+		"agent registers again": (*Coordinator).AgentReconnected,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newReapServer(t, "reapblip@test.local", "reapblip")
+			sess := r.running(t, r.s.appID, false)
+			r.reapStopping(sess.ID)
+			interrupt(r.coord, context.Background(), r.s.hostID)
+			r.want(t, name, sess.ID, StateStopped, EndReasonIdleTimeout, "", 0)
+			r.reapFailed(sess.ID)
+			r.want(t, name+", then the late failed", sess.ID, StateStopped, EndReasonIdleTimeout, "", 0)
+		})
+	}
+}
+
+// A DELETE that read a live row and finds it ended under the row lock answers 200 with
+// the ended session, not 500.
+func TestDeleteRacingTheFailedReportAnswersTheEndedSession(t *testing.T) {
+	r := newReapServer(t, "reaprace@test.local", "reaprace")
+	ctx := context.Background()
+	sess := r.running(t, r.s.appID, false)
+	r.reapStopping(sess.ID)
+
+	// Holding the `failed` uncommitted lets the DELETE's reads pass and parks it on the row lock.
+	tx, err := r.pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	_, err = tx.Exec(ctx, `UPDATE sessions SET state='failed', failure_code=$2, error_message=$3, ended_at=now()
+		WHERE id=$1::uuid`, sess.ID, reapCode, reapText)
+	must(t, err)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, r.srv.URL+"/v1/sessions/"+sess.ID, nil)
+	must(t, err)
+	req.Header.Set("Authorization", "Bearer "+r.token)
+	type answer struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		done <- answer{resp, err}
+	}()
+	waitFor(t, func() bool {
+		var blocked bool
+		err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND $1::integer = ANY(pg_blocking_pids(pid)))`,
+			int(tx.Conn().PgConn().PID())).Scan(&blocked)
+		return err == nil && blocked
+	})
+	must(t, tx.Commit(ctx))
+
+	a := <-done
+	must(t, a.err)
+	if a.resp.StatusCode != http.StatusOK {
+		a.resp.Body.Close()
+		t.Fatalf("DELETE racing the failed report: %d, want 200", a.resp.StatusCode)
+	}
+	if got := decodeSessionResp(t, a.resp); got.State != string(StateFailed) || deref(got.FailureCode) != reapCode {
+		t.Errorf("answered %s with failure_code %q, want failed with %q", got.State, deref(got.FailureCode), reapCode)
+	}
 }

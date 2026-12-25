@@ -468,7 +468,9 @@ fn a_held_runtime_stopped_before_anyone_adopts_it_ends_with_its_runner() {
 }
 
 /// #1795: "never connected" is counted per session id. The first session streamed; the one
-/// that adopts its held runtime gets no viewer and ends as a failed launch, no `stopping`.
+/// that adopts its held runtime gets no viewer and ends as a failed launch.
+/// #1862: `StoppingUnconnected` goes out before the teardown, here held open by the game's
+/// quit, and a stop that arrives during it does not change the end.
 #[test]
 fn an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch() {
     if !live_webrtc_available() {
@@ -509,8 +511,29 @@ fn an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch() {
         })
         .unwrap();
     assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    helper.launch_state("game_running");
     // The idle window runs from the game's first frame, as at a launch.
     helper.say(r#"{"type":"game_window","v":1,"on_screen":true}"#);
+    assert_eq!(
+        helper.command_within(&mut session, &mut nobody, Duration::from_secs(30)),
+        "quit 730"
+    );
+    session.pump(&mut nobody, Duration::from_millis(100), |_, _| false);
+    assert!(
+        after(&session.log, adopted_at, |e| matches!(
+            e,
+            SessionEvent::StoppingUnconnected
+        ))
+        .is_some(),
+        "the teardown began before the report: {:?}",
+        &session.log[adopted_at..]
+    );
+    assert!(session.ended.is_none(), "{:?}", session.ended);
+    session.stop.store(true, Ordering::SeqCst);
+    helper.launch_state("game_exited");
+    helper.say(
+        r#"{"type":"command_done","v":1,"command":"quit","appid":730,"ok":true,"cloud_synced":true}"#,
+    );
     let ended = session.ends_within(Duration::from_secs(30));
     assert!(
         matches!(
@@ -525,8 +548,8 @@ fn an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch() {
             .log
             .iter()
             .skip(adopted_at)
-            .any(|e| matches!(e, SessionEvent::StoppingFor(_))),
-        "the adopting session sent `stopping`: {:?}",
+            .any(|e| matches!(e, SessionEvent::Stopping | SessionEvent::StoppingFor(_))),
+        "the adopting session ended as one that had streamed, or as a plain stop: {:?}",
         &session.log[adopted_at..]
     );
 }
