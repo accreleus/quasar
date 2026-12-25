@@ -92,6 +92,9 @@ type PyroWaveGrant struct {
 type CompatToolsSpec struct {
 	Mount   []string          `json:"mount"`
 	Entries []CompatToolEntry `json:"entries"`
+	// Required never goes on the wire: the launched game's own mapping names a GE tool, so a
+	// dispatch that cannot read the mapping fails the launch instead of omitting the block.
+	Required bool `json:"-"`
 }
 
 type CompatToolEntry struct {

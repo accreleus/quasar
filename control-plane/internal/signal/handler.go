@@ -64,7 +64,6 @@ const (
 	// signaling frame without its nonblocking send dropping the tail.
 	relayBufSize            = 256
 	browserReadLimit        = 256 << 10
-	refusedCloseWait        = 2 * time.Second
 	signalFailureLimit      = 10
 	signalFailureTTL        = time.Minute
 	signalFailureMaxIPs     = 4096
@@ -370,13 +369,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	if errors.Is(err, agentws.ErrLaterMintAttached) {
 		// R1c: 4410, not 4404, which would make the client mint again and take the session back.
 		wsClose(wsCloseTakenOver, "session attached from another client", "later-mint-attached")
-		// Closing with client bytes unread resets the connection, and the client can then lose
-		// the 4410. Discard them until the client answers the close, or the bound passes.
-		conn.SetPongHandler(nil) // the one above would extend the bound
-		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
-		for err = nil; err == nil; {
-			_, _, err = conn.NextReader()
-		}
 		return
 	}
 	if err != nil {
@@ -384,7 +376,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		wsClose(wsCloseNotFound, "internal error", "register-timed-out")
 		return
 	}
-	cancelAttach()
 	if h.attach != nil {
 		// Off this goroutine: each record waits on a database write, which must hold neither
 		// the first offer nor the socket's place in the relay.
@@ -483,6 +474,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		// this socket even when the read is what ran past it.
 		h.log.Error("read session after registering; keeping the socket", "session_id", sess.ID, "err", err)
 	}
+	cancelAttach()
 
 	// --- 2a. Flush the frames Register just drained, before the browser
 	// reader exists (#505 ordering): this makes "was an offer outstanding when

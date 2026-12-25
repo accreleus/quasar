@@ -151,12 +151,141 @@ func TestReleaseHomeClaimEndpoint(t *testing.T) {
 	var n int
 	must(t, pool.QueryRow(context.Background(), `SELECT count(*) FROM admin_activity
 		WHERE action = 'storage.home_claim.release' AND target_id = $1
-		  AND details->>'attestation' = 'host decommissioned, disk wiped' AND details->>'rows_removed' = '1'`,
+		  AND details->>'attestation' = 'host decommissioned, disk wiped' AND details->>'rows_removed' = '1'
+		  AND details->>'pending_home_operation_released' = 'false'`,
 		user+"/"+app).Scan(&n))
 	if n != 1 {
 		t.Fatalf("%d release audit rows, want 1", n)
 	}
 	if rr := post(good); rr.Code != http.StatusNotFound {
 		t.Fatalf("second release = %d", rr.Code)
+	}
+}
+
+const (
+	heldSession = "00000000-0000-4000-8000-000000000347"
+	heldToken   = "00000000-0000-4000-8000-000000001347"
+)
+
+// holdClaims puts a hold on every claim of user, as a session that never proved its cleanup
+// leaves it. Dropped at the end: a held home refuses the next test's truncate (QH001).
+func holdClaims(t *testing.T, pool *pgxpool.Pool, user string) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `UPDATE managed_home_claims SET pending_home_session_id=$2::uuid,
+		pending_home_token=$3::uuid,pending_home_started_at=now() WHERE user_id=$1::uuid`, user, heldSession, heldToken)
+	must(t, err)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `UPDATE managed_home_claims SET pending_home_session_id=NULL,
+			pending_home_token=NULL,pending_home_started_at=NULL WHERE user_id=$1::uuid`, user)
+	})
+}
+
+// claimAndHomes is every column of the user's one claim, the hold's three included, and of
+// their home rows.
+func claimAndHomes(t *testing.T, pool *pgxpool.Pool, user string) string {
+	t.Helper()
+	var s string
+	must(t, pool.QueryRow(context.Background(), `SELECT c::text || ' homes: ' || COALESCE(
+			(SELECT string_agg(h::text, ' ' ORDER BY h.id) FROM user_homes h WHERE h.user_id=c.user_id), 'none')
+		FROM managed_home_claims c WHERE c.user_id=$1::uuid`, user).Scan(&s))
+	return s
+}
+
+func heldReleaseReq(user, app, reason string) ReleaseHomeClaimReq {
+	req := releaseReq(user, app, reason)
+	req.ExpectedPendingHomeOperation = true
+	return req
+}
+
+// Naming the hold ends the hold of a forgotten host and lifts no other refusal.
+func TestReleaseNamingAHoldKeepsEveryOtherRefusal(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	user, app, _ := forgetHostHoldingHome(t, pool)
+	other := seedHostWithSecret(t, pool, "other", "s")
+	mgr := NewLocal(pool, t.TempDir())
+	run := func(sql string, args ...any) {
+		t.Helper()
+		_, err := pool.Exec(ctx, sql, args...)
+		must(t, err)
+	}
+	refused := func(when string, req ReleaseHomeClaimReq, want error) {
+		t.Helper()
+		before := claimAndHomes(t, pool, req.UserID)
+		if _, err := mgr.ReleaseHomeClaim(ctx, req); !errors.Is(err, want) {
+			t.Errorf("%s: release = %v, want %v", when, err, want)
+		}
+		if after := claimAndHomes(t, pool, req.UserID); after != before {
+			t.Errorf("%s: the refused release changed\n%s\nto\n%s", when, before, after)
+		}
+	}
+
+	refused("no hold where the admin read one", heldReleaseReq(user, app, "claim_owner_missing"), ErrClaimChanged)
+	holdClaims(t, pool, user)
+	refused("a hold the admin did not name", releaseReq(user, app, "claim_owner_missing"), ErrClaimInUse)
+
+	sess := insertRunningSession(t, pool, user, app, other)
+	refused("a live session", heldReleaseReq(user, app, "claim_owner_missing"), ErrClaimInUse)
+	run(`UPDATE sessions SET state='stopped',ended_at=now(),teardown_held=true WHERE id=$1::uuid`, sess)
+	refused("a session its host has not finished ending", heldReleaseReq(user, app, "claim_owner_missing"), ErrClaimInUse)
+	run(`UPDATE sessions SET teardown_held=false WHERE id=$1::uuid`, sess)
+
+	copyID := insertHome(t, pool, user, app, other)
+	refused("a copy on a host that exists", heldReleaseReq(user, app, "claim_owner_missing"), ErrClaimNotReleasable)
+	run(`DELETE FROM user_homes WHERE id=$1::uuid`, copyID)
+
+	owned := seedUser(t, pool, "claim-held-owned@test.local")
+	run(`INSERT INTO managed_home_claims (user_id,canonical_app_id,host_id,state,conflict_reason)
+		VALUES ($1::uuid,$2::uuid,$3::uuid,'conflict','gc_pending')`, owned, app, other)
+	holdClaims(t, pool, owned)
+	refused("an owner host that exists", heldReleaseReq(owned, app, "gc_pending"), ErrClaimNotReleasable)
+
+	// With every refusal gone, the same request releases the first claim.
+	if _, err := mgr.ReleaseHomeClaim(ctx, heldReleaseReq(user, app, "claim_owner_missing")); err != nil {
+		t.Fatalf("release of the forgotten host's held claim: %v", err)
+	}
+}
+
+func TestReleaseHomeClaimEndpointEndsANamedHold(t *testing.T) {
+	pool := testDB(t)
+	user, app, _ := forgetHostHoldingHome(t, pool)
+	holdClaims(t, pool, user)
+	mux := http.NewServeMux()
+	open := func(h http.Handler) http.Handler { return h }
+	NewHandler(NewLocal(pool, t.TempDir())).Register(mux, open, open)
+	post := func(field string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest("POST", "/v1/admin/storage/home-claims/release", bytes.NewBufferString(
+			`{"user_id":"`+user+`","app_id":"`+app+`","expected_state":"conflict","expected_conflict_reason":"claim_owner_missing",`+
+				field+`"attestation":"machine scrapped"}`)))
+		return rr
+	}
+	before := claimAndHomes(t, pool, user)
+	for _, field := range []string{``, `"expected_pending_home_operation":false,`} {
+		if rr := post(field); rr.Code != http.StatusConflict || !bytes.Contains(rr.Body.Bytes(), []byte(`"home_in_use"`)) {
+			t.Fatalf("release with %q = %d %s, want 409 home_in_use", field, rr.Code, rr.Body)
+		}
+	}
+	const named = `"expected_pending_home_operation":true,`
+	lift := audittest.Refuse(t, pool, "storage.home_claim.release")
+	if rr := post(named); rr.Code != http.StatusInternalServerError {
+		t.Fatalf("release with a failing audit write = %d, want 500", rr.Code)
+	}
+	if after := claimAndHomes(t, pool, user); after != before {
+		t.Fatalf("a release without its audit record changed\n%s\nto\n%s", before, after)
+	}
+	lift()
+	if rr := post(named); rr.Code != http.StatusNoContent {
+		t.Fatalf("release = %d %s, want 204", rr.Code, rr.Body)
+	}
+	// The hold's session and token stay out of the record.
+	var n int
+	must(t, pool.QueryRow(context.Background(), `SELECT count(*) FROM admin_activity
+		WHERE action='storage.home_claim.release' AND target_id=$1
+		  AND details->>'pending_home_operation_released'='true'
+		  AND strpos(details::text,$2)=0 AND strpos(details::text,$3)=0`,
+		user+"/"+app, heldSession, heldToken).Scan(&n))
+	if n != 1 {
+		t.Fatalf("%d release audit rows that say the hold was ended and name neither its session nor its token, want 1", n)
 	}
 }

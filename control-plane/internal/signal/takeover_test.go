@@ -95,6 +95,45 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 	}
 }
 
+// A socket displaced while client frames wait unread still ends with 4410 and a clean end of the
+// connection, not a reset (#1888). The reader goroutine takes in at most three frames and one
+// 4 KiB buffer around a displacement, so most of these 34 KiB are still in the kernel at the close.
+func TestDisplacedSocketWithClientFramesWaitingClosesWithoutAReset(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(true)
+	srv, relay, _ := newStampedServer(t, pool, agent)
+
+	conn, _, err := websocket.DefaultDialer.Dial(signalURL(srv, token), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	// No close reply: a write after a reset would take the error this test reads.
+	conn.SetCloseHandler(func(int, string) error { return nil })
+	writeBrowserFrame(t, conn, `{"type":"ice","pc":"video","candidate":"forwarded"}`)
+	select {
+	case <-agent.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first frame never reached the node")
+	}
+	waiting := `{"type":"ice","pc":"video","candidate":"` + strings.Repeat("x", 2<<10) + `"}`
+	for range 16 {
+		writeBrowserFrame(t, conn, waiting)
+	}
+	// The bus, not a second client: a client's registration probes could precede the 4410 here.
+	_, err = relay.RegisterSocket(context.Background(), sess.ID, time.Now().Add(time.Hour),
+		make(chan agentws.RelayFrame, 1), nil)
+	must(t, err)
+	writeBrowserFrame(t, conn, waiting)
+	close(agent.release)
+
+	requireOrderlyClose(t, conn, wsCloseTakenOver)
+	if got := len(agent.frames); got != 1 {
+		t.Fatalf("%d frames reached the node, want only the one sent before the takeover", got)
+	}
+}
+
 // The takeover code must stay distinct from every other code the handler can
 // send: the client's whole no-escalate decision keys on it, so a collision
 // would silently re-enable the loop for one of the other outcomes.

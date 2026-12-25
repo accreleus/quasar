@@ -584,6 +584,17 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		return Session{}, true, nil // a root was declared here since the pick; the next pick skips the host
 	}
 
+	// The dispatch must know this even when its own read of the mapping fails (fitCompatTools).
+	var mapsGETool bool
+	if p.CompatGameID != "" {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM compat_tool_mappings m JOIN compat_tools t ON t.id = m.tool_id
+			WHERE m.provider = 'steam' AND m.external_id = $1 AND t.family = 'ge')`,
+			p.CompatGameID).Scan(&mapsGETool); err != nil {
+			return Session{}, false, fmt.Errorf("read mapped compat tool: %w", err)
+		}
+	}
+
 	// A malformed device id is dropped, not fatal: it scopes later reads and is
 	// never an authorization input, but the ::uuid cast below would 500 on it.
 	deviceID := p.DeviceID
@@ -694,6 +705,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 			"session_id", sess.ID, "drive_id", skipped.DriveID, "rule", skipped.Rule)
 		sess.notice, sess.noticeCode = noticeDriveNotUsed, noticeCodeLibraryDriveNotUsed
 	}
+	sess.mapsGETool = mapsGETool
 	if claimed != nil {
 		sess.restream = claimed.restream
 		sess.AdoptTransport = claimed.transport
