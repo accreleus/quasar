@@ -464,11 +464,6 @@ test("compare() classifies every criterion id in either side, and the page reads
   assert.match(md, /^Only in A: `only-a\.png`$/m);
   assert.match(md, /^Only in B: `only-b\.png`$/m);
   assert.match(md, /^Pixels are compared decoded, with no tolerance/m);
-  // And the unit's own line, last.
-  assert.match(
-    md,
-    /^UI journeys in a plan are not in this verb\.$/m,
-  );
 });
 
 // A counter read as a median of a running total says little: `packets_lost` compares as its own

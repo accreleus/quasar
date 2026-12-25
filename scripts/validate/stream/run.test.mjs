@@ -16,6 +16,7 @@ import { collect } from "./collect.mjs";
 import { configureTls, loadPlan, makeApi, openHost, probeClient, readThresholds, runnerState, runSuite, secretTooShort, summarise } from "./run.mjs";
 import { review, renderReview } from "./review.mjs";
 import { compare } from "./compare.mjs";
+import { check as checkJourney, JOURNEYS } from "./scenarios/ui-journey.mjs";
 import { errorReason, resolutionLabel } from "./scenarios/stream-common.mjs";
 import { check, checkOwn, keepTicks, keptTicks, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
 
@@ -248,6 +249,38 @@ test("frame_every: refused where the index or the picture could not be had, and 
   }
   assert.match(check(p), /does not define: "frame_every"/);
   assert.match(checkInput(p), /does not define: "frame_every"/);
+});
+
+// ── UI journeys in a plan (#1284) ───────────────────────────────────────────
+
+test("ui-journey: the journey runs signed in, its captures hide the user, and a failed assertion fails the scenario", async () => {
+  const entry = { scenario: "ui-journey", params: { journey: "fake" } };
+  const shots = [];
+  const go = async (journeyRun) => {
+    JOURNEYS.fake = { name: "fake", run: journeyRun };
+    const w = world();
+    const newPage = w.host.newPage;
+    w.host.newPage = async () => {
+      const p = await newPage();
+      const screenshot = p.screenshot;
+      p.getByText = (text) => `text:${text}`;
+      p.locator = (sel) => `css:${sel}`;
+      p.screenshot = async (o) => { shots.push(o); return screenshot(o); };
+      return p;
+    };
+    try { return await runReal(w, entry); } finally { delete JOURNEYS.fake; }
+  };
+  const ok = await go(async (page, ctx) => { assert.equal(ctx.target, "remote"); await ctx.screenshot(page, "account-profile"); });
+  assert.deepEqual(ok.result.errors, []);
+  assert.equal(ok.sc().status, "pass", JSON.stringify(ok.sc()));
+  assert.ok(fs.existsSync(path.join(ok.dir, ok.id(), "shots/account-profile.png")));
+  assert.equal(shots[0].fullPage, true);
+  assert.ok(shots[0].mask.includes(`text:${CREDS.email}`) && shots[0].mask.includes("css:input, textarea"), JSON.stringify(shots[0].mask));
+  const bad = await go(async () => { throw new Error("the username is empty"); });
+  assert.equal(bad.sc().status, "fail");
+  assert.equal(bad.by().journey_completed.pass, false);
+  assert.match(bad.by().journey_completed.observed, /the username is empty/);
+  assert.match(checkJourney({ ...entry.params, journey: "admin-apps", transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 90, app: "x" }), /journey must be one of user-account, user-login-library/);
 });
 
 // ── a healthy run ───────────────────────────────────────────────────────────

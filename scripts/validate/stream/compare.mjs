@@ -16,9 +16,6 @@
 // null and this file's own class words): `jsonOf` is that one projection, and a value it has to
 // leave out is counted in `left_out`. There is no judgement here and no threshold: a single
 // pair of runs is not evidence of a regression (quasar-bench's rule is at least two a side).
-//
-// What is deliberately not in this unit: UI journeys in a
-// plan. COMPARE.md's last section says so.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -668,11 +665,6 @@ export function renderCompare(cmp, leftOut) {
   else L.push("Two scenarios pair only when their bench identity and their `hold_s` are the same.");
   for (const s of cmp.only_a) L.push(`- A only: ${code(s.id)} — ${code(s.dir)}`);
   for (const s of cmp.only_b) L.push(`- B only: ${code(s.id)} — ${code(s.dir)}`);
-
-  L.push("", "## Not in this unit");
-  L.push(
-    "UI journeys in a plan are not in this verb.",
-  );
   return L.join("\n") + "\n";
 }
 

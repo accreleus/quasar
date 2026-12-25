@@ -93,8 +93,8 @@ export class Recorder {
   jsonl(rel, rows) { fs.writeFileSync(this.file(rel), rows.map((r) => `${JSON.stringify(this.value(r))}\n`).join("")); }
 
   /** A picture is binary, so it is not scrubbed: only the page's own pixels, never browser chrome. */
-  async shot(page, rel) {
-    await page.screenshot({ path: this.file(rel) });
+  async shot(page, rel, options) {
+    await page.screenshot({ ...options, path: this.file(rel) });
   }
 
   binary(rel, bytes) { fs.writeFileSync(this.file(rel), bytes); }
@@ -165,6 +165,6 @@ export class ScenarioRecorder {
   json(rel, v) { this.bundle.json(`${this.dirName}/${rel}`, v); }
   jsonl(rel, rows) { this.bundle.jsonl(`${this.dirName}/${rel}`, rows); }
   put(rel, text) { this.bundle.put(`${this.dirName}/${rel}`, text); }
-  shot(page, label) { return this.bundle.shot(page, `${this.dirName}/shots/${label}.png`); }
+  shot(page, label, options) { return this.bundle.shot(page, `${this.dirName}/shots/${label}.png`, options); }
   picture(label, png) { this.bundle.binary(`${this.dirName}/shots/${label}.png`, png); }
 }

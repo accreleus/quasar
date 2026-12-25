@@ -82,6 +82,3 @@ Only in B: `only-b.png`
 Two scenarios pair only when their bench identity and their `hold_s` are the same.
 - A only: `input-kbm/transport=webrtc/codec=h264/profile=1080p60` — `02-input-kbm`
 - B only: `transport-fallback/transport=webtransport/codec=h264/profile=1080p60/when=mid` — `03-transport-fallback`
-
-## Not in this unit
-UI journeys in a plan are not in this verb.

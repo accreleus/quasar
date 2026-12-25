@@ -388,7 +388,8 @@ export function postBundle(
   try {
     for (const name of names) {
       const sc = readJson(path.join(dir, name, "scenario.json")) ?? {};
-      if (sc.status === "skipped") {
+      // A UI journey launches no session: there is no run to measure.
+      if (sc.status === "skipped" || sc.scenario === "ui-journey") {
         out.skipped += 1;
         continue;
       }
