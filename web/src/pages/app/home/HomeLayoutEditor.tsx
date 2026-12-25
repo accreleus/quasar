@@ -52,7 +52,6 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
     unsupported.length > 0 &&
       `Not supported here${own || sections.length > 0 ? ", removed when you save, and cannot be added back here" : ""}: ${titles(unsupported)}`,
     withParams.length > 0 && `Extra settings not supported here, and cleared when you save: ${titles(withParams)}`,
-    layout.data && stored.length === 0 && "This layout has no sections, so Home shows only the library.",
   ]
     .filter(Boolean)
     .join(". ");
@@ -139,7 +138,7 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
               size="sm"
               // Untouched, only your own layout is worth saving (it drops the unsupported sections);
               // any other would become a copy you never asked for.
-              disabled={busy || (draft === null && !(own && unsupported.length > 0)) || !sections.every((s) => titleOk(s.title))}
+              disabled={busy || (draft === null && unsupported.length === 0) || !sections.every((s) => titleOk(s.title))}
               onClick={() => void save.run()}
             >
               Save

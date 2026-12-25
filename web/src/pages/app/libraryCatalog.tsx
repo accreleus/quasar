@@ -65,7 +65,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     label: "play history",
     fetch: async (ctx) => (await libraryApi.getPlayHistory(ctx.token)).items,
   });
-  const playHistory = history.data ?? null;
+  const playHistory = history.status === "ready" || history.status === "refreshing" ? (history.data ?? null) : null;
 
   const rail = useResource({
     label: "highlights",

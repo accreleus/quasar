@@ -66,7 +66,7 @@ import { gamePage, sessionPage } from "../lazyPages";
 type HomeView = "home" | "library";
 
 /** How long Home, with the library and layout in hand, stays on "Loading…" for the highlights and play history. */
-const OPTIONAL_READS_WAIT_MS = 300;
+const OPTIONAL_READS_WAIT_MS = 400;
 
 function prefersReducedMotion(): boolean {
   return (
@@ -103,9 +103,7 @@ export function AppHomeNext() {
     setApps,
     homeLayout,
     highlights,
-    highlightsSettled,
     refreshHighlights,
-    historySettled,
   } = useLibraryCatalog();
   // No rail or shelf until the layout is known: a guess would flash the built-in one.
   const sections = useMemo(() => (homeLayout ? shownSections(homeLayout) : []), [homeLayout]);
@@ -116,11 +114,10 @@ export function AppHomeNext() {
   // out until the next visit: arriving late, it would push down what is already on screen.
   // `sort`: a remembered "Recently played" would reorder the grid, so it waits for a pick.
   const [late, setLate] = useState<{ rail: boolean; shelf: boolean; sort: boolean } | null>(null);
-  const optionalSettled = historySettled && (highlightsSettled || !sections.some((s) => s.kind === "highlights"));
   // Over once Home has drawn a library, a partly loaded one beside an error included: that one
   // never goes back to "Loading…" for these reads.
   const [waitOver, setWaitOver] = useState(false);
-  const holding = !unready && view === "home" && !error && apps.length > 0 && !optionalSettled && !waitOver;
+  const holding = !unready && view === "home" && !error && apps.length > 0 && !waitOver;
   useEffect(() => {
     if (!holding) return;
     const timer = setTimeout(() => setWaitOver(true), OPTIONAL_READS_WAIT_MS);
@@ -286,9 +283,8 @@ export function AppHomeNext() {
     (apps.length > featured.length || featured.some((c) => Boolean(c.sessionId))) &&
     !late?.rail;
   if (view === "home" && libraryShown) {
-    if (!waitOver) setWaitOver(true);
     if (!error && !late) {
-      setLate({ rail: !showRail, shelf: !apps.some((a) => extras?.[a.id]?.play), sort: extras === null });
+      setLate({ rail: false, shelf: extras === null, sort: extras === null });
     }
   }
 
