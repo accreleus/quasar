@@ -106,7 +106,7 @@ const IDLE_SNAPSHOT: SessionRuntimeSnapshot = {
   takeoverRefused: null,
 };
 
-export { IDLE_SNAPSHOT };
+export { IDLE_SNAPSHOT, SESSION_ENDED };
 
 /** ICE states that mean the media path is up. */
 const ICE_UP: readonly string[] = ["connected", "completed"];
@@ -126,6 +126,12 @@ const ICE_UP: readonly string[] = ["connected", "completed"];
 // the larger budget costs nothing in the genuinely-dead case.
 const MINT_RETRY_BUDGET_MS = 120_000;
 const RECONNECT_FAILED_MESSAGE = "Reconnect failed — this session can no longer be resumed";
+const SESSION_ENDED: RecoveryState = {
+  phase: "failed",
+  attempt: 0,
+  maxAttempts: 0,
+  message: "The session has ended.",
+};
 
 /** The page's own reason for the end goes first, but a socket the control plane leaves open
  *  after the host's `bye` must not leave a frozen picture with no way out. */
@@ -378,6 +384,8 @@ export interface SessionRuntime {
    *  state. This is why the runtime is an object and not a hook. */
   isCaptured(): boolean;
   cancelRecovery(): void;
+  /** The page read a terminal state: no reconnect may start or go on. Idempotent. */
+  noteSessionEnded(): void;
   hasMicSlot(): boolean;
   attachMicTrack(track: MediaStreamTrack): Promise<void>;
   detachMicTrack(): Promise<void>;
@@ -711,11 +719,24 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
   /** C14b: a normal end. The page asks the control plane why (#753). */
   function hostEnded(): void | Promise<void> {
+    stopReconnect();
+    return cfg.callbacks.onDisconnectSuspected();
+  }
+
+  function stopReconnect(): void {
     reconnectGaveUp = true;
     cancelMintRetryWait();
     transport?.hostEnded?.();
     finishEpisode();
-    return cfg.callbacks.onDisconnectSuspected();
+  }
+
+  /** The web client's own rule beside C14b: a terminal session read ends the session as a
+   *  mint's `409` does. A takeover or a recovery that already failed keeps its own notice. */
+  function noteSessionEnded(): void {
+    if (destroyed || reconnectGaveUp || episode.finished) return;
+    // First: a runtime seated after this one shows the verdict the episode finishes with.
+    set({ recovery: SESSION_ENDED });
+    stopReconnect();
   }
 
   /** The same with nothing left attached. The page's own reason goes first; a stop that has
@@ -727,9 +748,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       reportBestEffortFailure("silent-debug", "session: read the end reason", err);
     }
     if (snapshot.recovery?.phase === "superseded") return;
-    set({
-      recovery: { phase: "failed", attempt: 0, maxAttempts: 0, message: "The session has ended." },
-    });
+    set({ recovery: SESSION_ENDED });
   }
 
   // Bounded retry around the mint (#128): a control-plane restart fails the
@@ -798,8 +817,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         signaling.token,
       ) ?? Promise.resolve<RebindOutcome>("terminal"));
       if (halted()) return;
-      // Also how a 4401 or 4404 on the attach reaches the mint, whose 409 is the only
-      // proof that the session ended (amendment 111, C14b).
+      // Also how a 4401 or 4404 on the attach reaches the mint: the close code is no proof that
+      // the session ended. The mint's 409 is (amendment 111, C14b), or a terminal session read
+      // (noteSessionEnded).
       if (currentIntent() === "reseat") continue;
 
       // The recovery controller latches itself stopped on its terminal phase,
@@ -1137,6 +1157,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     hasMicSlot: () => transport?.hasMicSlot() ?? false,
     attachMicTrack: (track) => transport?.attachMicTrack(track) ?? Promise.resolve(),
     detachMicTrack: () => transport?.detachMicTrack() ?? Promise.resolve(),
+    noteSessionEnded,
 
     registerTelemetry(fn) {
       telemetrySubs.add(fn);

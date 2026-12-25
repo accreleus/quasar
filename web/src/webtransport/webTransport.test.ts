@@ -2320,6 +2320,38 @@ describe("createWebTransportRuntime fallback", () => {
       expect(callbacks.onTransportFailed).toHaveBeenCalledTimes(end === "deadline" ? 1 : 0);
     });
 
+    it("the page's terminal read ends the recovery, whatever its own read in flight then says", async () => {
+      vi.useFakeTimers();
+      const { agent, rt, callbacks } = setup();
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      let reply!: (v: Awaited<ReturnType<typeof getSession>>) => void;
+      vi.mocked(getSession).mockReturnValue(new Promise((resolve) => { reply = resolve; }));
+      agent.last.closeWith(4400);
+      await vi.advanceTimersByTimeAsync(100);
+      rt.noteSessionEnded();
+      reply({ session: { state: "running" } } as never);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mintTransportToken).not.toHaveBeenCalled();
+      expect(agent.conns).toHaveLength(1);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+      expect(callbacks.onTransportFailed).toHaveBeenCalledTimes(1);
+      expect(callbacks.onTransportFailed).toHaveBeenCalledWith("The session ended.");
+    });
+
+    it("the page's terminal read after a failed reconnect fell back replaces the reconnecting notice", async () => {
+      const { agent, callbacks, rt } = await offline();
+      agent.refuseHandshake = true;
+      networkBack();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(callbacks.onFallback).toHaveBeenCalledTimes(1);
+      expect(rt.getSnapshot().recovery?.phase).toBe("reconnecting");
+      rt.noteSessionEnded();
+      expect(rt.getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
+      expect(callbacks.onFallback).toHaveBeenCalledTimes(1);
+      expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
+    });
+
     it("cancels the wait and ignores later online events", async () => {
       const { agent, rt, callbacks } = await offline();
       rt.cancelRecovery();

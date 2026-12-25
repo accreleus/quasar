@@ -88,6 +88,7 @@ own; the two do not move together, and that is deliberate.
 - A Home section title takes 64 characters as the server counts them, so an emoji counts as one, not two; a longer title is marked and cannot be saved (#1703).
 - Deleting a host while its agent reconnects could fail with a database deadlock, or fail the reconnect's compatibility-tool or settings report instead (#1835, #1787).
 - The Home layout editor can save again when the stored layout holds a section kind this server does not know (after a downgrade, say). It names that section, leaves it out of the list and removes it on Save; before, the server refused the whole layout (#1840).
+- The session page stops asking for signaling tokens as soon as it reads that the session has stopped or failed; before, it went on until the server refused one (#1855).
 - Home and Library no longer say "Your library is empty" for a moment before the library starts to load (#1845).
 - During a launch or a reconnect, a session read or a signaling-token request that the server never answers is now given up after 10 s and handled as a network error, instead of waiting for the browser to give up. Status polling and reconnecting try again; resuming a session and the switch from WebTransport to WebRTC try once and then show their existing error (#1854).
 - Home no longer draws the library and then pushes it down when your layout arrives: it shows "Loading…" until the layout is known (#1846).
