@@ -10,7 +10,8 @@
 #
 # Any advisory that is not in accepted-advisories.txt fails it: any npm severity; for Go only
 # vulnerable code that is called or linked in; for Rust not the informational ones
-# (unmaintained, unsound, yanked). Images are scanned at release instead
+# (unmaintained, unsound, yanked). Not covered: scripts/validate and the scripts/harness Go
+# modules, dev tools that do not ship. Images are scanned at release instead
 # (scripts/release/scan-release-image.sh).
 set -uo pipefail   # not -e: every audit runs, then the verdict
 export LC_ALL=C
@@ -35,14 +36,14 @@ list=scripts/verify/accepted-advisories.txt
 today="$(date -u +%F)"
 declare -A accepted=()
 [ -f "$list" ] || bad "$list is missing"
-while read -r id expires reason || [ -n "$id" ]; do
+while read -r id where expires reason || [ -n "$id" ]; do
   case "$id" in ''|'#'*) continue ;; esac
   if ! [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || [ -z "$reason" ]; then
-    bad "$list: want '<id> <YYYY-MM-DD> <reason>': $id $expires $reason"
+    bad "$list: want '<id> <where> <YYYY-MM-DD> <reason>': $id $where $expires $reason"
   elif [[ "$expires" < "$today" ]]; then
-    bad "$list: $id expired on $expires: fix it, or decide again"
+    bad "$list: $id ($where) expired on $expires: fix it, or decide again"
   else
-    accepted[$id]="$expires"
+    accepted["$where $id"]="$expires"
   fi
 done < <(cat "$list")
 
@@ -50,7 +51,8 @@ done < <(cat "$list")
 # The tools' exit codes do not tell "vulnerable" from "no database", so the report decides:
 # one that is missing or cut short is a failure, never a pass.
 judge() {
-  local label="$1" report="$2" complete="$3" advisories="$4" found id what n=0
+  # An advisory is accepted for one audit, named by the last word of its label.
+  local label="$1" report="$2" complete="$3" advisories="$4" found id what until n=0
   if ! jq -es "$complete" <<<"$report" >/dev/null 2>&1 ||
      ! found="$(jq -rs "[$advisories] | unique[]" <<<"$report")"; then
     bad "$label: could not check"
@@ -58,8 +60,9 @@ judge() {
   fi
   while IFS=$'\t' read -r id what; do
     [ -n "$id" ] || continue
-    if [ -n "${accepted[$id]:-}" ]; then
-      echo "accepted until ${accepted[$id]}: $label: $id $what"
+    until="${accepted["${label##* } $id"]:-}"
+    if [ -n "$until" ]; then
+      echo "accepted until $until: $label: $id $what"
     else
       bad "$label: $id $what"
       n=$((n + 1))
@@ -69,6 +72,10 @@ judge() {
 }
 
 # ── cargo audit ──
+# It reads ignores from .cargo/audit.toml too, which have no reason and no expiry date.
+if [ -n "$(git ls-files -- .cargo/audit.toml '*/.cargo/audit.toml')" ]; then
+  bad "cargo audit: .cargo/audit.toml is tracked: accept an advisory in $list"
+fi
 case "$(uname -sm)" in
   'Linux x86_64') target=x86_64-unknown-linux-musl sha="$CARGO_AUDIT_SHA256_X86_64" ;;
   'Linux aarch64') target=aarch64-unknown-linux-gnu sha="$CARGO_AUDIT_SHA256_AARCH64" ;;

@@ -316,7 +316,8 @@ jobs:
         run: bash scripts/dev/test-compose-overlays.sh
 
   # Known-vulnerable dependencies and Go toolchain (#1842): every push, and a pull request that
-  # touches a lock file. It can turn red with no change here, when an advisory is published;
+  # touches a lock file. Not a check `main` requires. It can turn red with no change here, when an
+  # advisory is published;
   # fix it, or accept it for a while in scripts/verify/accepted-advisories.txt.
   dependency-audit:
     name: dependency audit

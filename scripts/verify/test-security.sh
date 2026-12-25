@@ -2,6 +2,7 @@
 # Self-test for security.sh (#1842), no network and no Docker: PATH stubs stand in for the
 # tools and print the report each case is about.
 set -euo pipefail
+unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE   # set inside a hook: `git add` below is for the scratch repo
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -71,15 +72,22 @@ clean; go_finding GO-1 >> "$out/go"                              # required, nev
 audit 0 "PASS govulncheck control-plane"
 
 # Accepted: only that advisory, only until its date, only with a reason.
-clean; go_finding GO-1 f >> "$out/go"; echo "GO-1 2999-01-01 never called" > "$accept"
+clean; go_finding GO-1 f >> "$out/go"; echo "GO-1 control-plane 2999-01-01 never called" > "$accept"
 audit 0 "accepted until 2999-01-01: govulncheck control-plane: GO-1"
 go_finding GO-2 f >> "$out/go"; audit 1 "FAIL govulncheck control-plane: GO-2"
-clean; echo "GO-1 $(date -u +%F) last day" > "$accept"; audit 0 "dependency audit: ok"
-echo "GO-1 2000-01-01 too late" > "$accept"; audit 1 "GO-1 expired on 2000-01-01"
-printf 'GO-1 2000-01-01 no newline' > "$accept"; audit 1 "GO-1 expired on 2000-01-01"
-echo "GO-1 2999-01-01" > "$accept"; audit 1 "want '<id> <YYYY-MM-DD> <reason>': GO-1"
-echo "GO-1 soon a reason" > "$accept"; audit 1 "want '<id> <YYYY-MM-DD> <reason>': GO-1"
+clean; echo "GO-1 control-plane $(date -u +%F) last day" > "$accept"; audit 0 "dependency audit: ok"
+echo "GO-1 control-plane 2000-01-01 too late" > "$accept"; audit 1 "GO-1 (control-plane) expired on 2000-01-01"
+printf 'GO-1 control-plane 2000-01-01 no newline' > "$accept"; audit 1 "GO-1 (control-plane) expired on 2000-01-01"
+echo "GO-1 control-plane 2999-01-01" > "$accept"; audit 1 "want '<id> <where> <YYYY-MM-DD> <reason>': GO-1"
+echo "GO-1 control-plane soon a reason" > "$accept"; audit 1 "want '<id> <where> <YYYY-MM-DD> <reason>': GO-1"
+clean; npm_report GHSA-1 > "$out/npm"; echo "GHSA-1 site 2999-01-01 build only" > "$accept"   # for site/, not for web/
+audit 1 "accepted until 2999-01-01: npm audit site: GHSA-1"
+audit 1 "FAIL npm audit web: GHSA-1"
 rm "$accept"; audit 1 "accepted-advisories.txt is missing"
+
+clean; mkdir -p "$r/node-agent/.cargo"; touch "$r/node-agent/.cargo/audit.toml"; git -C "$r" add -A
+audit 1 "audit.toml is tracked"
+git -C "$r" rm -qf node-agent/.cargo/audit.toml
 
 # No database, or half an answer, is never a pass.
 clean; : > "$out/cargo"; echo 1 > "$out/cargo.rc"; audit 1 "cargo audit node-agent/Cargo.lock: could not check"
