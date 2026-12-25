@@ -53,4 +53,26 @@ describe("HomeLayoutEditor", () => {
       "Favourites title",
     ]);
   });
+
+  it("saves a stored layout that holds a kind the server refuses, without that section, and says so", async () => {
+    const stored = [
+      { id: "fav", kind: "favourites", title: "My picks", enabled: false, params: {} },
+      { id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} },
+      { id: "hl", kind: "highlights", title: "Highlights", enabled: true, params: {} },
+    ];
+    api.getHomeLayout.mockResolvedValue({ source: "user", sections: stored });
+    // parseHomeLayout (control-plane/internal/crud/home_layout.go) refuses the whole body.
+    api.putHomeLayout.mockImplementation(async (_t, _s, sections) => {
+      const i = sections.findIndex((s) => s.kind === "continue_watching");
+      if (i >= 0) throw new Error(`sections[${i}].kind "continue_watching" is not a known kind`);
+      return { source: "user", sections };
+    });
+    await renderEditor();
+    expect(screen.getByText(/removed when you save: Weekend$/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Move Highlights up" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
+    expect(api.putHomeLayout.mock.calls[0][2]).toEqual([stored[2], stored[0]]);
+    expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+  });
 });

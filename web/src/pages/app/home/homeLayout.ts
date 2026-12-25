@@ -11,7 +11,7 @@ export const HOME_KIND_LABEL: Record<HomeKind, string> = {
   favourites: "Favourites",
 };
 
-const isKnown = (kind: string): kind is HomeKind => Object.hasOwn(HOME_KIND_LABEL, kind);
+export const isKnown = (kind: string): kind is HomeKind => Object.hasOwn(HOME_KIND_LABEL, kind);
 
 /** What an older server (404) implies: today's order. Same list as the server's built-in. */
 export const BUILTIN_HOME: HomeLayout = {

@@ -60,6 +60,53 @@ func TestCapacityCompatToolsReplacesTheHostsSet(t *testing.T) {
 	}
 }
 
+// Lock order against a host delete (host row, then the cascade to tool rows): the replace takes
+// the host row first, so it waits on the delete holding nothing and skips the host once it is gone.
+func TestCompatToolsReplaceWaitsOnAHostDelete(t *testing.T) {
+	pool := testPool(t)
+	s := storeWithMintedTokens(pool, nil)
+	host := seedHost(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	set := json.RawMessage(`{"free_bytes": 1, "tools": [{"name": "GE-Proton11-12-x86_64",
+		"tag": "GE-Proton11-12", "sha512": "` + strings.Repeat("a", 128) + `", "bytes": 7}]}`)
+	// The cycle needs a stored row: that is what the replace's DELETE locks.
+	if _, err := s.upsertHostCompatTools(ctx, host, set); err != nil {
+		t.Fatal(err)
+	}
+
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(ctx) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, host); err != nil {
+		t.Fatal(err)
+	}
+	replaced := make(chan error, 1)
+	go func() {
+		_, err := s.upsertHostCompatTools(ctx, host, set)
+		replaced <- err
+	}()
+	waitUntil(t, "the replace to wait on the delete's host row lock", func() bool {
+		var waiting bool
+		_ = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+		return waiting
+	})
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, host); err != nil {
+		t.Fatalf("delete a host while its tool set is being replaced: %v", err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-replaced; err != nil {
+		t.Fatalf("replace a tool set while its host is being deleted: %v", err)
+	}
+}
+
 // A host that reconnects without compat_tools_v1 (a downgraded agent, or the tools bind mount
 // removed) keeps no installed set: a v1 connection's rows would otherwise keep placing launches.
 func TestRegisterWithoutCompatToolsV1ForgetsTheHostsTools(t *testing.T) {

@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { ChunkLoadError } from "../lib/preloadable";
 
 export function RouteSkeleton({ label = "Loading page" }: { label?: string }) {
   return (
@@ -40,23 +41,29 @@ export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> 
 
   render() {
     if (!this.state.error) return this.props.children;
+    const reload = () => window.location.reload();
+    const chunkFailed = this.state.error instanceof ChunkLoadError;
     return (
       <main className="route-error" role="alert">
         <p className="eyebrow">Page unavailable</p>
         <h1>This view could not be rendered</h1>
         <p>
-          Your session is still safe. Retry the view, or reload if an updated application chunk
-          failed to download.
+          Your session is still safe.{" "}
+          {chunkFailed
+            ? "This page failed to download. Trying again reloads the application."
+            : "Retry the view, or reload if an updated application chunk failed to download."}
         </p>
         <details>
           <summary>Technical detail</summary>
           <code>{this.state.error.message || this.state.error.name}</code>
         </details>
         <div className="route-error__actions">
-          <button className="btn btn-primary" type="button" onClick={this.retry}>Try again</button>
-          <button className="btn btn-ghost" type="button" onClick={() => window.location.reload()}>
-            Reload application
-          </button>
+          <button className="btn btn-primary" type="button" onClick={chunkFailed ? reload : this.retry}>Try again</button>
+          {!chunkFailed && (
+            <button className="btn btn-ghost" type="button" onClick={reload}>
+              Reload application
+            </button>
+          )}
         </div>
       </main>
     );

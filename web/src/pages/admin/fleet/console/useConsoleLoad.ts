@@ -41,7 +41,7 @@ export function useConsoleLoad(id: string | undefined): UseResourceResult<Consol
         const [hostRes, consoleRes, usersRes] = await Promise.all([
           adminApi.getHost(ctx.token, hostId),
           adminApi.getConsoleConfig(ctx.token, hostId),
-          adminApi.listUsers(ctx.token),
+          adminApi.listUsers(ctx.token, undefined, ctx.signal),
         ]);
         return {
           host: hostRes.host,

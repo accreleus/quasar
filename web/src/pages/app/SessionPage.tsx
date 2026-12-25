@@ -599,18 +599,18 @@ function SessionPageBody() {
   useEffect(() => {
     if (!authToken || !polledAppId || polledAppId === currentAppIdRef.current) return;
     const from = currentAppIdRef.current;
-    let live = true;
+    const load = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
     const seat = () =>
-      listApps(authToken).then(
+      listApps(authToken, load.signal).then(
         (apps) => {
-          if (!live) return;
+          if (load.signal.aborted) return;
           const name = apps.items.find((a) => a.id === polledAppId)?.name ?? "Session";
           // A swap commit the page saw while the lookup ran wins.
           setCurrentApp((prev) => (prev.id === from ? { id: polledAppId, name } : prev));
         },
         (err: unknown) => {
-          if (!live) return;
+          if (load.signal.aborted) return;
           if (err instanceof PartialLoadError) {
             const match = (err.data as AppsResponse).items.find((a) => a.id === polledAppId);
             if (match) {
@@ -623,7 +623,7 @@ function SessionPageBody() {
       );
     void seat();
     return () => {
-      live = false;
+      load.abort();
       clearTimeout(retry);
     };
   }, [authToken, polledAppId]);

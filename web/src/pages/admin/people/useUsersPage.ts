@@ -64,7 +64,7 @@ export function useUsersPage(): UsersPageState {
       let items: AdminUser[];
       let partialUsersError: unknown = null;
       try {
-        ({ items } = await adminApi.listUsers(ctx.token));
+        ({ items } = await adminApi.listUsers(ctx.token, undefined, ctx.signal));
       } catch (err) {
         if (err instanceof PartialLoadError) {
           items = (err.data as AdminUsersResponse).items;
@@ -82,7 +82,7 @@ export function useUsersPage(): UsersPageState {
       try {
         let homes: AdminHome[];
         try {
-          homes = (await adminApi.listAdminHomes(ctx.token)).items;
+          homes = (await adminApi.listAdminHomes(ctx.token, {}, ctx.signal)).items;
         } catch (err) {
           if (err instanceof PartialLoadError) homes = (err.data as AdminHomesResponse).items;
           else throw err;
