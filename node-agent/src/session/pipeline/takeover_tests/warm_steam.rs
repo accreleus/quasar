@@ -10,14 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gstreamer as gst;
+
 use super::{
     close_as_a_browser, live_webrtc_available, rtp, serial, streaming, PcId, Peer, Session,
 };
 use crate::messages::SessionKind;
-use crate::session::container::ContainerSpec;
+use crate::session::container::{launched_devices, ContainerSpec};
 use crate::session::runner::{AdoptRequest, SessionEvent, SwapRequest};
 use crate::session::signaling::SignalMsg;
-use crate::session::virtual_input::{held_after, written, TEST_VIRTUAL_PADS};
+use crate::session::virtual_input::{held_after, written, VirtualDevices, TEST_VIRTUAL_PADS};
 
 fn app(flags: &str) -> ContainerSpec {
     ContainerSpec {
@@ -1271,6 +1273,54 @@ fn a_relaunch_after_set_app_spec_launches_the_app_the_container_now_runs() {
     let mut bare = AppSource::new(&cfg, "set-app-spec", &sink, &sink, &res, None).expect("bare");
     bare.set_app_spec(app("-applaunch 730"));
     assert!(bare.launch_spec().is_none());
+}
+
+/// Both launch paths, the runner's source and the standalone host, ask the engine for every
+/// virtual input node of a session with two pads (#1466).
+#[test]
+fn a_launch_asks_for_every_pad_of_the_session() {
+    use crate::session::host::SessionHost;
+    use crate::session::source::{AppSource, SessionResources};
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let devices = Arc::new(VirtualDevices::over_files(dir.path(), 2));
+    let announced = gst::message::Application::new(
+        gst::Structure::builder("wayland.src")
+            .field("WAYLAND_DISPLAY", "wayland-9")
+            .build(),
+    );
+    let input_nodes = |launch: &mut dyn FnMut()| -> Vec<_> {
+        launched_devices(launch)
+            .iter()
+            .filter_map(|node| node.strip_prefix(dir.path()).ok())
+            .map(|name| name.display().to_string())
+            .collect()
+    };
+
+    let mut cfg = super::host_cfg(false);
+    cfg.container = Some(app("-silent"));
+    let mut res = SessionResources::with_sidecar("launch-pads", Box::new(NoSound));
+    res.devices = Some(devices.clone());
+    let sink = format!("launch-pads-{}", std::process::id());
+    let name = "quasar-sess-launch-pads";
+    let mut source = AppSource::new(
+        &cfg,
+        "launch-pads",
+        &sink,
+        name,
+        &res,
+        cfg.container.clone(),
+    )
+    .expect("app source");
+    let want = ["keyboard", "mouse", "pad0", "pad1"];
+    assert_eq!(input_nodes(&mut || source.on_bus_message(&announced)), want);
+
+    let (mut host, _) = SessionHost::prepare("launch-pads", &cfg).expect("session host");
+    host.devices = Some(devices);
+    assert_eq!(input_nodes(&mut || host.on_bus_message(&announced)), want);
 }
 
 // Amendment 59: a restream whose session the agent gave up on while it ran (its deadline,

@@ -1154,38 +1154,59 @@ impl VirtualDevices {
     /// Release all currently-held keys, mouse buttons, and gamepad buttons/analogs.
     /// Called on client disconnect (Wolf #302) and before a launcher<->game swap
     /// so a key held in one app doesn't bleed into the next.
+    ///
+    /// Every device is tried: one failed write is logged and the first is returned at the
+    /// end, so it cannot leave the other players' pads held.
     pub fn release_all(&self) -> Result<()> {
+        let mut result = Ok(());
+        let mut failed = |error: anyhow::Error| {
+            tracing::warn!(token = "vinput-release-failed", "{error:#}");
+            if result.is_ok() {
+                result = Err(error);
+            }
+        };
         let releases = self.held.lock().unwrap().drain_releases();
         if !releases.keyboard.is_empty() {
             let mut evs = releases.keyboard;
             evs.push(syn());
-            self.keyboard
-                .write(&evs)
-                .context("release_all: write keyboard releases")?;
+            if let Err(e) = self.keyboard.write(&evs) {
+                failed(anyhow::Error::new(e).context("release_all: write keyboard releases"));
+            }
         }
         if !releases.mouse.is_empty() {
             let mut evs = releases.mouse;
             evs.push(syn());
-            self.mouse
-                .write(&evs)
-                .context("release_all: write mouse releases")?;
-        }
-        for pad in &self.pads {
-            let mut evs = pad.held.lock().unwrap().drain_releases();
-            if !evs.is_empty() {
-                evs.push(syn());
-                pad.handle
-                    .write(&evs)
-                    .context("release_all: write gamepad releases")?;
+            if let Err(e) = self.mouse.write(&evs) {
+                failed(anyhow::Error::new(e).context("release_all: write mouse releases"));
             }
         }
-        tracing::debug!("release_all: all held inputs released");
+        for (num, pad) in self.pads.iter().enumerate() {
+            // `last` before `held`, as in `gamepad`.
+            let mut last = pad.last.lock().unwrap();
+            let mut evs = pad.held.lock().unwrap().drain_releases();
+            if evs.is_empty() {
+                continue;
+            }
+            evs.push(syn());
+            match pad.handle.write(&evs) {
+                // The pad is at rest, so a button the next `gp` has down is a new press.
+                Ok(_) => *last = PadSnapshot::default(),
+                // Still down on the device: `last` stays, so a `gp` without it releases it.
+                Err(e) => failed(
+                    anyhow::Error::new(e)
+                        .context(format!("release_all: write gamepad {num} releases")),
+                ),
+            }
+        }
         // Drop the fractional remainder so it doesn't bias motion in the next
         // app/session, then flush any pending batched motion so it isn't lost.
         *self.rel_accum.lock().unwrap() = (0.0, 0.0);
         *self.wheel.lock().unwrap() = (WheelAxis::default(), WheelAxis::default());
         self.flush_pending_rel();
-        Ok(())
+        if result.is_ok() {
+            tracing::debug!("release_all: all held inputs released");
+        }
+        result
     }
 }
 
@@ -1630,6 +1651,53 @@ mod tests {
             assert!(held_after(&written(&pad.path)).is_empty());
         }
         assert!(devs.gamepad(4, &[1.0], &[]).is_err());
+    }
+
+    /// A button held across a take-over is a new press for the next viewer.
+    #[test]
+    fn a_button_still_down_after_a_release_is_pressed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let devs = VirtualDevices::over_files(dir.path(), 2);
+        for num in 0..2 {
+            devs.gamepad(num, &[1.0], &[]).unwrap();
+        }
+        devs.release_all().unwrap();
+        for (num, pad) in devs.pads.iter().enumerate() {
+            assert!(held_after(&written(&pad.path)).is_empty());
+            devs.gamepad(num, &[1.0], &[]).unwrap();
+            assert_eq!(held_after(&written(&pad.path)).len(), 1, "pad {num}");
+        }
+    }
+
+    /// Pads that refuse the write are each logged, the first is the error, and the others
+    /// are still brought to rest.
+    #[test]
+    fn a_pad_that_cannot_be_released_does_not_keep_the_others_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut devs = VirtualDevices::over_files(dir.path(), 4);
+        for num in 0..4 {
+            devs.gamepad(num, &[1.0], &[]).unwrap();
+        }
+        for num in [0, 2] {
+            let read_only = File::open(&devs.pads[num].path).unwrap();
+            devs.pads[num].handle = UInputHandle::new(read_only);
+        }
+        let mut result = Ok(());
+        let lines = crate::test_log::logged(|| result = devs.release_all());
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("gamepad 0"), "{error}");
+        let failures: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("vinput-release-failed"))
+            .collect();
+        assert_eq!(failures.len(), 2, "{lines:?}");
+        assert!(failures[1].contains("gamepad 2"), "{lines:?}");
+        for num in [1, 3] {
+            assert!(
+                held_after(&written(&devs.pads[num].path)).is_empty(),
+                "pad {num}"
+            );
+        }
     }
 
     /// uinput rejects a name of `UINPUT_MAX_NAME_SIZE` (80, NUL included) or

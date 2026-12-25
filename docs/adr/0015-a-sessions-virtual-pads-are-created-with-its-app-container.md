@@ -98,4 +98,4 @@ below measures 2 and 4. Raising the default is the owner's call on that evidence
    client: a single-player game and Steam Big Picture take input from controller 0 and show no
    join prompt; a local co-op game moves two players independently; a take-over by a second
    browser leaves nothing held and both pads still present; a parked runtime adopted by a play
-   session has the host's `n`. Pass: every one holds at `n = 2`; `n = 4` is recorded.
+   session has the runtime's `n`. Pass: every one holds at `n = 2`; `n = 4` is recorded.

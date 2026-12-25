@@ -1033,12 +1033,8 @@ impl ContainerRuntime {
         format!("{SESSION_NAME_PREFIX}{session_id}")
     }
 
-    /// Launch the app container as a detached Wayland client of the session
-    /// compositor. Returns a handle whose `Drop` guarantees teardown.
-    pub fn run(&self, spec: &ContainerSpec, params: &LaunchParams) -> Result<RunningContainer> {
-        if let Some(error) = crate::readiness::sibling_mount_error() {
-            anyhow::bail!("Cannot launch an app with unverified host mounts: {error}");
-        }
+    /// The name and arguments [`Self::run`] launches with.
+    fn run_args(&self, spec: &ContainerSpec, params: &LaunchParams) -> Result<RunArgs> {
         // A swap (P2-07) briefly runs the old and new app containers at once, so a
         // per-generation name override avoids a collision; the demo path passes None
         // and gets the stable per-session name.
@@ -1345,6 +1341,30 @@ impl ContainerRuntime {
         }
         args.push(spec.image.clone());
         args.extend(spec.args.iter().cloned());
+
+        Ok(RunArgs {
+            name,
+            args,
+            systempaths_unconfined,
+        })
+    }
+
+    /// Launch the app container as a detached Wayland client of the session
+    /// compositor. Returns a handle whose `Drop` guarantees teardown.
+    pub fn run(&self, spec: &ContainerSpec, params: &LaunchParams) -> Result<RunningContainer> {
+        #[cfg(test)]
+        if CAPTURED_LAUNCH.with_borrow(Option::is_some) {
+            CAPTURED_LAUNCH.set(Some(self.run_args(spec, params)?.args));
+            anyhow::bail!("launch captured by a test");
+        }
+        if let Some(error) = crate::readiness::sibling_mount_error() {
+            anyhow::bail!("Cannot launch an app with unverified host mounts: {error}");
+        }
+        let RunArgs {
+            name,
+            args,
+            systempaths_unconfined,
+        } = self.run_args(spec, params)?;
 
         // A lifecycle operation names one launch attempt, not a generation. A
         // failed/retired attempt cannot authorize a later rollback launch, but
@@ -1685,6 +1705,32 @@ pub struct LaunchParams<'a> {
     /// #731: the launch helper and its session socket; `None` unless the app is the
     /// session's derived Steam tile.
     pub launch_helper: Option<&'a super::launch_helper::LaunchMount>,
+}
+
+/// What [`ContainerRuntime::run`] hands the engine for one launch.
+struct RunArgs {
+    name: String,
+    args: Vec<String>,
+    systempaths_unconfined: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set, a launch on this thread leaves its engine arguments here and fails there.
+    static CAPTURED_LAUNCH: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The `--device` arguments of the app container `launch` asks for on this thread.
+#[cfg(test)]
+pub(crate) fn launched_devices(launch: impl FnOnce()) -> Vec<PathBuf> {
+    CAPTURED_LAUNCH.set(Some(Vec::new()));
+    launch();
+    let args = CAPTURED_LAUNCH.take().unwrap();
+    args.windows(2)
+        .filter(|pair| pair[0] == "--device")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .collect()
 }
 
 /// One `--device` per virtual input node, in order.
