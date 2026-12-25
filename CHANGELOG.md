@@ -58,6 +58,7 @@ own; the two do not move together, and that is deliberate.
 ### Changed
 - `docs/configuration.md` says which relay URL form to write in the experimental `QUASAR_ICE_SERVERS`, what protects the connection to the relay for a browser and for a GStreamer-based client, and that the configured credential is shared by every user (#1877).
 - **Dev tooling:** a console power-off grace test no longer fails on a slow machine, where the grace could end under its database reads; three sibling tests built the same way are changed with it (#1786). No product change.
+- **Dev tooling:** a warm Steam adoption test no longer fails when it looks for the held session's stop before the control plane has sent it (#1847). No product change.
 - **Dev tooling:** a web test pins the raw button and D-pad layout reported in #348: scrambled with a notice while the remap table has no entry for the pad, every reported control in its place with one. No controller behaves differently yet; the table still waits for a real capture.
 - The WebRTC pacer's default leak ceiling is now 10 ms (`max-queue-ms=10`, was 30 in 0.6.7). The new WebRTC pacer default is no worse than 0.6.7 under packet loss, but the lab did not show the hoped-for drop in freezes against 0.6.6; burst-loss tuning continues in #1826. `QUASAR_WEBRTC_PACER=max-queue-ms=30` restores 0.6.7 (#1755).
 - Dependency updates: control-plane Go modules (x/crypto, x/image), node agent crates (hyper, bytes, regex, url, gstreamer-base), web and site npm packages (including `@testing-library/jest-dom` 8) and three GitHub Actions.
