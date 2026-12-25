@@ -152,7 +152,11 @@ describe("QuasarSession WebSocket close handling (#526)", () => {
     const { states, ws } = startSession();
     ws.onclose!({ code: 1003, reason: "unsupported SDP attribute" } as { code: number });
 
-    expect(states.at(-1)).toMatchObject({ phase: "failed", failureKind: "refused" });
+    expect(states.at(-1)).toMatchObject({
+      phase: "failed",
+      failureKind: "refused",
+      detail: "1003: unsupported SDP attribute",
+    });
     expect(states.at(-1)?.message).toContain("(1003: unsupported SDP attribute)");
     expect(states.map((s) => s.phase)).not.toContain("signaling-lost");
   });

@@ -926,7 +926,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // The client's own failure (#1789, amendment 110 / 111 C15b; #1879) or the user's Cancel:
       // report it and end reconnection with no rebuild.
       cancelMintRetryWait();
-      abandonReconnect(next.message, next.message);
+      abandonReconnect(next.message, next.detail ?? next.message);
       return;
     }
     // The media path is gone — only a fresh peer connection fixes that, so this

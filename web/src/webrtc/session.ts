@@ -616,7 +616,7 @@ export class QuasarSession {
       // frame is C17c's, which retries whatever the code.
       if (e.code === WS_CLOSE_UNSUPPORTED_DATA && !this.attachUnproven) {
         const why = e.reason ? `${e.code}: ${e.reason}` : `${e.code}`;
-        this.recovery.terminal(`${FRAME_REFUSED_MESSAGE} (${why})`, "refused");
+        this.recovery.terminal(`${FRAME_REFUSED_MESSAGE} (${why})`, "refused", why);
         return;
       }
       // A rebind attempt that ended before it came up: the waiter owns the

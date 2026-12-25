@@ -38,6 +38,8 @@ export interface RecoveryState {
   message: string;
   /** Set on `phase: "failed"` when no rebuild may follow. */
   failureKind?: RecoveryFailureKind;
+  /** The technical part of `message` on its own (`refused`: the close code and reason). */
+  detail?: string;
 }
 
 export interface RecoveryControllerOptions {
@@ -198,14 +200,14 @@ export class RecoveryController {
     this.scheduleNext();
   }
 
-  terminal(message: string, failureKind?: RecoveryFailureKind): void {
+  terminal(message: string, failureKind?: RecoveryFailureKind, detail?: string): void {
     if (this.stopped) return;
     // Latch before emit so a synchronous callback (e.g. abandonReconnect ->
     // signalingUnrecoverable) cannot re-enter and overwrite the terminal state.
     this.stopped = true;
     this.clearPending();
     this.mediaRetryDeferred = false;
-    this.emit("failed", message, failureKind);
+    this.emit("failed", message, failureKind, detail);
   }
 
   /**
@@ -276,10 +278,10 @@ export class RecoveryController {
     this.timer = null;
   }
 
-  private emit(phase: RecoveryPhase, message: string, failureKind?: RecoveryFailureKind): void {
+  private emit(phase: RecoveryPhase, message: string, failureKind?: RecoveryFailureKind, detail?: string): void {
     this.lastPhase = phase;
     const state: RecoveryState = failureKind
-      ? { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message, failureKind }
+      ? { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message, failureKind, ...(detail && { detail }) }
       : { phase, attempt: this.attempt, maxAttempts: this.maxAttempts, message };
     this.options.onState(state);
   }

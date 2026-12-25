@@ -865,10 +865,8 @@ function SessionPageBody() {
         // Any other refusal may still be a session the control plane stopped,
         // so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          const recovery = runtimeRef.current?.getSnapshot().recovery;
-          statusCallbacksRef.current.noteFailure(
-            recovery?.failureKind === "refused" ? refusedFailure(recovery.message) : unreachableFailure(detail),
-          );
+          const kind = runtimeRef.current?.getSnapshot().recovery?.failureKind;
+          statusCallbacksRef.current.noteFailure(kind === "refused" ? refusedFailure(detail) : unreachableFailure(detail));
           void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the
