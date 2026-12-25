@@ -1025,6 +1025,7 @@ describe("catalogue failure", () => {
 
     const panel = await screen.findByRole("alert");
     expect(panel).toHaveTextContent("Your library didn't load");
+    expect(panel).toHaveTextContent("The server didn't return your catalogue.");
     // The server's own words survive — vague is worse than blunt.
     expect(panel).toHaveTextContent("catalogue unavailable");
     // Nothing on screen pretends the page is healthy.
@@ -1049,6 +1050,8 @@ describe("catalogue failure", () => {
     renderHome();
 
     const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("Some of your library didn't load");
+    expect(panel).toHaveTextContent("The server didn't return all of your catalogue.");
     expect(panel).toHaveTextContent("page 2 failed");
     await waitForGrid(2);
     expect(screen.getByText("Portal 2")).toBeInTheDocument();
@@ -1061,6 +1064,18 @@ describe("catalogue failure", () => {
 
     await waitForGrid(3);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("leaving while the catalogue loads", () => {
+  it("cancels the read", async () => {
+    mocked.listApps.mockReset().mockReturnValue(new Promise(() => {}) as never);
+    const { unmount } = renderHome();
+    await waitFor(() => expect(mocked.listApps).toHaveBeenCalled());
+    const signal = mocked.listApps.mock.calls[0][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
   });
 });
 

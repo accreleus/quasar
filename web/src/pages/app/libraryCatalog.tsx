@@ -48,7 +48,7 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     initialData: [] as App[],
     fetch: async (ctx) => {
       try {
-        return (await libraryApi.listApps(ctx.token)).items;
+        return (await libraryApi.listApps(ctx.token, ctx.signal)).items;
       } catch (err) {
         rethrowPartialData<AppsResponse, App[]>(err, (r) => r.items);
       }

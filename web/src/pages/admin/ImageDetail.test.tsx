@@ -205,6 +205,31 @@ describe("ImageDetail", () => {
     expect(screen.getByText(/Cached versions can be reviewed per host/)).toBeInTheDocument();
   });
 
+  it("says nothing about apps until they have loaded", async () => {
+    let resolve!: (v: unknown) => void;
+    vi.mocked(adminApi.listImages).mockResolvedValue({ images: [steam] } as never);
+    vi.mocked(adminApi.listAdminApps).mockReturnValue(new Promise((r) => (resolve = r)) as never);
+    renderDetail();
+
+    expect(await screen.findByText("0 presets · … apps")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading…");
+    expect(screen.queryByText(/Nothing points at this image/)).not.toBeInTheDocument();
+
+    await act(async () => resolve({ items: [], next_cursor: null }));
+    expect(screen.getByText("0 presets · 0 apps")).toBeInTheDocument();
+    expect(screen.getByText(/Nothing points at this image/)).toBeInTheDocument();
+  });
+
+  it("does not claim an image is unused when the apps failed to load", async () => {
+    vi.mocked(adminApi.listImages).mockResolvedValue({ images: [steam] } as never);
+    vi.mocked(adminApi.listAdminApps).mockRejectedValue(new ApiError(500, "internal", "apps down"));
+    renderDetail();
+
+    expect(await screen.findByText("Couldn't load apps")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("apps down");
+    expect(screen.queryByText(/Nothing points at this image/)).not.toBeInTheDocument();
+  });
+
   it("shows verified protected reasons and requires confirmation before cached removal", async () => {
     vi.mocked(adminApi.listImages).mockResolvedValue({ images: [steam] } as never);
     vi.mocked(adminApi.getHostImageCleanup).mockResolvedValue({

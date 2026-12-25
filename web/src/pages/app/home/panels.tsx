@@ -75,6 +75,35 @@ export function HomeState({ tone, title, body, action }: HomeStateProps) {
   );
 }
 
+/** A failed catalogue read. `partial`: some of the catalogue is on screen anyway. */
+export function LibraryLoadError({
+  error,
+  partial,
+  onRetry,
+}: {
+  error: string;
+  partial: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <HomeState
+      tone="error"
+      title={partial ? "Some of your library didn't load" : "Your library didn't load"}
+      body={
+        <>
+          The server didn't return {partial ? "all of your catalogue" : "your catalogue"}. It
+          reported: “{error}”.
+        </>
+      }
+      action={
+        <Button variant="primary" onClick={onRetry}>
+          Try again
+        </Button>
+      }
+    />
+  );
+}
+
 export function StopSessionModal({
   stopping,
   onCancel,
@@ -142,20 +171,7 @@ export function LibraryStates({
   onClearFilter,
 }: LibraryStatesProps) {
   if (loading) return <p className="muted home-loading">Loading…</p>;
-  if (error) {
-    return (
-      <HomeState
-        tone="error"
-        title="Your library didn't load"
-        body={<>The server didn't return your catalogue. It reported: “{error}”.</>}
-        action={
-          <Button variant="primary" onClick={onRetry}>
-            Try again
-          </Button>
-        }
-      />
-    );
-  }
+  if (error) return <LibraryLoadError error={error} partial={total > 0} onRetry={onRetry} />;
   if (total === 0) {
     // Role-varied: an admin can add apps, a user can only ask. The /admin link
     // is UX only — the admin API enforces role regardless (CLAUDE.md #6).

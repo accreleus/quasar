@@ -6,8 +6,7 @@ import { useMemo } from "react";
 import type { CSSProperties } from "react";
 import { Link, useParams } from "react-router-dom";
 import type { App } from "../../../api/types";
-import { Button } from "../../../components/Button";
-import { HomeState } from "../home/panels";
+import { LibraryLoadError } from "../home/panels";
 import { useHeroPalette } from "../home/useHeroPalette";
 import { useLibraryCatalog } from "../libraryCatalog";
 import "../../../styles/home.css";
@@ -38,16 +37,7 @@ export function GamePageRoute() {
     <div className="home gp">
       <div className="gp-missing" aria-busy={!settled || undefined}>
         {error ? (
-          <HomeState
-            tone="error"
-            title="Your library didn't load"
-            body={<>The server didn't return your catalogue. It reported: “{error}”.</>}
-            action={
-              <Button variant="primary" onClick={reload}>
-                Try again
-              </Button>
-            }
-          />
+          <LibraryLoadError error={error} partial={apps.length > 0} onRetry={reload} />
         ) : !settled ? (
           <p className="muted">Loading…</p>
         ) : (

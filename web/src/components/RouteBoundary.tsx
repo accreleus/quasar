@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { ChunkLoadError } from "../lib/preloadable";
 
 export function RouteSkeleton({ label = "Loading page" }: { label?: string }) {
   return (
@@ -36,7 +37,10 @@ export class RouteErrorBoundary extends Component<BoundaryProps, BoundaryState> 
     console.error("[quasar] route render failed", error, info.componentStack);
   }
 
-  private retry = () => this.setState({ error: null });
+  private retry = () => {
+    if (this.state.error instanceof ChunkLoadError) window.location.reload();
+    else this.setState({ error: null });
+  };
 
   render() {
     if (!this.state.error) return this.props.children;
