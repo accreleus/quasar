@@ -4506,6 +4506,68 @@ else
   warn "readiness-faults:shellcheck" "not installed — SKIPPED"
 fi
 
+# Row 10 (#293) run offline: its own functions, extracted, against a temp runtime
+# dir with a stub engine and agent. The `leftover` and `by-name` modes are the
+# point: a row that cannot read fail proves nothing.
+rf10_run() { # $1 reclaim|leftover|by-name -> the row's result lines, then the runtime dir
+  local dir="$WORK/rf10-$1"
+  mkdir -p "$dir"
+  bash -c '
+    set -euo pipefail
+    AGENT_RUNTIME_DIR=$1 MODE=$2 RID=rh02h-selftest
+    APP_NOHOME_ID=app ADMIN_TOK=tok LAST_SESSION_DIAG="" RECREATED_AT=0
+    CREATED_SESSION_IDS=()
+    only_run() { return 0; }
+    pass() { echo "pass $*"; }; fail() { echo "fail $*"; }; unperformed() { echo "unperformed $*"; }
+    sudo() { "$@"; }
+    now_epoch() { echo 100; }
+    launch_app() { printf "201\t{}\n"; }
+    launch_diag() { :; }
+    json_get() { cat >/dev/null; echo sid1; }
+    wait_session_state() { mkdir "$AGENT_RUNTIME_DIR/udev-sid1"; : >"$AGENT_RUNTIME_DIR/udev-sid1.owner"; }
+    stop_and_wait() { :; }
+    compose_cmd() { echo cid1; }
+    docker() {
+      [ "$1" = logs ] || return 0
+      local n=1; [ "$MODE" = leftover ] && n=0
+      echo "INFO boot: token=\"udev-export-retired\" removed=$n unattributable=2 errors=0"
+    }
+    start_real_agent() {
+      RECREATED_AT=101
+      [ "$MODE" = leftover ] && return 0
+      rm "$AGENT_RUNTIME_DIR/udev-sid1.owner"; rmdir "$AGENT_RUNTIME_DIR/udev-sid1"
+      [ "$MODE" = by-name ] && rm -r "$AGENT_RUNTIME_DIR"/udev-*
+      return 0
+    }
+    eval "$3"
+    scenario_10
+    ls -A "$AGENT_RUNTIME_DIR"
+  ' _ "$dir" "$1" "$(sed -n -e '/^planted_udev() {/,/^has_entry() /p' -e '/^scenario_10() {/,/^}/p' "$RF_HARNESS")" 2>&1
+}
+if ! find "$WORK" -maxdepth 0 -printf '' 2>/dev/null; then
+  warn "readiness-faults:row10" "no GNU find — SKIPPED"
+else
+  rf10="$(rf10_run reclaim)"
+  if [ "$(grep -c '^pass 10:' <<<"$rf10")" = 5 ] && ! grep -qvE '^pass 10:' <<<"$rf10"; then
+    pass "readiness-faults:row10-reclaimed" "five passes and nothing left in the runtime dir"
+  else
+    fail "readiness-faults:row10-reclaimed" "$rf10"
+  fi
+  rf10="$(rf10_run leftover)"
+  if grep -q '^fail 10: udev-sid1 is still there' <<<"$rf10" && grep -q '^fail 10: udev-sid1.owner is still there' <<<"$rf10" \
+    && grep -q '^fail 10: no udev-export-retired line' <<<"$rf10" && ! grep -q 'planted' <<<"$(grep -v '^pass ' <<<"$rf10")"; then
+    pass "readiness-faults:row10-leftover-fails" "a left-behind export reads fail; only the planted entries are removed"
+  else
+    fail "readiness-faults:row10-leftover-fails" "$rf10"
+  fi
+  rf10="$(rf10_run by-name)"
+  if grep -q '^fail 10: the markerless dir' <<<"$rf10" && grep -q '^fail 10: the foreign-owner' <<<"$rf10"; then
+    pass "readiness-faults:row10-by-name-fails" "a reclaim that ignores ownership reads fail"
+  else
+    fail "readiness-faults:row10-by-name-fails" "$rf10"
+  fi
+fi
+
 # No shipped tree may mention the fixture, its synthetic check ids or its env names.
 # Whole shipped trees, not just their src/: a build script or a test helper is
 # as much a way in as a source file. Only build output and installed
