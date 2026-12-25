@@ -403,6 +403,10 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Host row before the scan row (lock order: crud deleteHost); a new observation's FK takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return res, fmt.Errorf("lock scan host: %w", err)
+	}
 	target, err := resolveScan(ctx, tx, scanID, hostID)
 	if err != nil {
 		return res, err

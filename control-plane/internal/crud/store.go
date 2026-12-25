@@ -1718,6 +1718,14 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // Caller must verify the host isn't connected in the agent registry first (the
 // handler layer, where the registry is available). Returns node_name for the
 // audit record.
+//
+// Lock order: the host row first, then rows that reference it (sessions, claims,
+// homes, every cascade). Any transaction that locks a row referencing a host and
+// then takes that host row (an explicit lock, UPDATE hosts, or an insert whose FK
+// names the host) deadlocks with this one (40P01), so it must take the host row
+// first, in the mode it will end at (#1843). Guarded here by
+// TestDeleteHostWaitsForRunningTransitionBeforeTombstone, at each site by its
+// *WaitsOnAHostDelete test.
 func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

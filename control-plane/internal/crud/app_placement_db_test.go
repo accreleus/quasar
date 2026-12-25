@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPlacementReportsFrozenAdoptedImageAndSafePreparationReason(t *testing.T) {
@@ -333,5 +334,64 @@ func TestPlacementPreparationRequiresCurrentConnectionInventory(t *testing.T) {
 	}
 	if row := read(); row["reason"] != "not_required" {
 		t.Fatalf("disabled app claimed requirement: %+v", row)
+	}
+}
+
+// Lock order against deleteHost (host row, then the cascade to its placement rows): a
+// placement edit takes the selected hosts' rows before any placement row, so it waits on the
+// delete holding nothing the delete needs, then answers that the host is unknown.
+func TestPlacementEditWaitsOnAHostDelete(t *testing.T) {
+	pool := testDB(t)
+	srv, authSvc := newTestServer(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	admin := adminBearer(t, ctx, pool, authSvc, "placement-delete-race@test.local", "placement-delete-race")
+	var app, host string
+	if err := pool.QueryRow(ctx, `INSERT INTO apps(name) VALUES('placement delete race') RETURNING id::text`).Scan(&app); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO hosts(node_name,status,capacity_detection)
+		VALUES('placement-delete-race','online','ok') RETURNING id::text`).Scan(&host); err != nil {
+		t.Fatal(err)
+	}
+	// The cycle needs the host in the old set (the edit deletes that row) and the new one
+	// (its insert is what references the host).
+	edit := func(revision string) (*http.Response, map[string]any) {
+		return patch(t, srv.URL+"/v1/admin/apps/"+app+"/placement",
+			map[string]any{"expected_revision": revision, "mode": "fixed", "host_ids": []string{host}}, admin)
+	}
+	if resp, body := edit("0"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first placement edit = %d %+v", resp.StatusCode, body)
+	}
+
+	// deleteHost's two statements on the host in its order;
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer del.Rollback(ctx) //nolint:errcheck
+	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, host); err != nil {
+		t.Fatal(err)
+	}
+	edited := make(chan int, 1)
+	go func() {
+		resp, _ := edit("1")
+		edited <- resp.StatusCode
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the edit to wait on the delete's host row lock: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, host); err != nil {
+		t.Fatalf("delete a host while a placement edit selects it: %v", err)
+	}
+	if err := del.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status := <-edited; status != http.StatusBadRequest {
+		t.Fatalf("placement edit beside its host's delete = %d, want 400 (unknown host)", status)
 	}
 }

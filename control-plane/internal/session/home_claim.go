@@ -586,6 +586,15 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 		return swapHomeGuard{}, fmt.Errorf("begin swap home claim: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// User lock, then host row, then session row: scheduleAttempt's and endHeldPlay's order.
+	// The host row precedes the session row (lock order: crud deleteHost); a first home
+	// claim's FK takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, userID); err != nil {
+		return swapHomeGuard{}, fmt.Errorf("lock swap user: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return swapHomeGuard{}, fmt.Errorf("lock swap host: %w", err)
+	}
 	// Existing-session operations lock session before claim before home. This
 	// row is also the durable swap guard's owner; the in-memory target map may
 	// disappear on restart, so it cannot be the sole GC protection.
@@ -599,9 +608,6 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 	if lockedUser != userID || lockedHost != hostID || lockedState != "running" ||
 		(lockedDetail != nil && *lockedDetail == swapDetailInProgress) {
 		return swapHomeGuard{}, ErrSessionNotSwappable
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, userID); err != nil {
-		return swapHomeGuard{}, fmt.Errorf("lock swap user: %w", err)
 	}
 	appIDs := []string{p.homeAppID()}
 	if p.AppID != p.homeAppID() {
