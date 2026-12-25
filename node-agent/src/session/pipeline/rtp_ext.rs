@@ -391,16 +391,15 @@ mod tests {
         for codec in [Codec::H264, Codec::H265, Codec::Av1] {
             let factory_name = codec.rtp_payloader();
             let Ok(pay) = gst::ElementFactory::make(factory_name).build() else {
-                // rtpav1pay ships in gst-plugins-rs (`rsrtp`); skip rather than fail if
-                // this GStreamer install doesn't have it registered.
-                eprintln!("skipping {factory_name}: not available in this GStreamer install");
+                // rtpav1pay ships in gst-plugins-rs (`rsrtp`).
+                super::super::live_skip(&format!("this image has no {factory_name}"));
                 continue;
             };
             if pay.find_property("extensions").is_none() {
                 // The verify image carries Debian's GStreamer, which predates the
                 // payloader `extensions` property; the shipped images carry the
                 // patched 1.28 build, where this asserts for real.
-                eprintln!("skipping {factory_name}: this GStreamer has no `extensions` property");
+                super::super::live_skip(&format!("{factory_name} has no `extensions` property"));
                 continue;
             }
             attach_abs_capture_time_probe(&pay);
