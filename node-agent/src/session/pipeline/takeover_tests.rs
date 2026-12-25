@@ -712,9 +712,9 @@ fn fingerprint_warnings(tag: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// The PCs the runner's tick reports as failing the check at `now` (#641), each with
-/// exactly the documented payload.
-fn fingerprint_reports(host: &mut Host, now: Instant) -> Vec<String> {
+/// The PCs one runner tick reports as failing the check at `now` (#641), each with exactly
+/// the documented payload.
+fn fingerprint_tick(host: &mut Host, now: Instant) -> Vec<String> {
     host.transports
         .fingerprint_reports(now)
         .into_iter()
@@ -724,8 +724,8 @@ fn fingerprint_reports(host: &mut Host, now: Instant) -> Vec<String> {
                 payload,
                 serde_json::json!({
                     "pc": pc,
-                    "reason": "the certificate the client presented in DTLS does not match its \
-                               answer's a=fingerprint",
+                    "reason": "the certificate the client used in DTLS could not be matched to \
+                               its answer's a=fingerprint, as the host reads it",
                     "kind": "fingerprint_mismatch",
                     "benign": false,
                 })
@@ -733,6 +733,13 @@ fn fingerprint_reports(host: &mut Host, now: Instant) -> Vec<String> {
             pc
         })
         .collect()
+}
+
+/// What two ticks report: one alone never reports a peer the tick before did not see fail.
+fn fingerprint_reports(host: &mut Host, now: Instant) -> Vec<String> {
+    let mut told = fingerprint_tick(host, now);
+    told.extend(fingerprint_tick(host, now));
+    told
 }
 
 /// A peer that fails the check takes `host`'s stream and is reported on both PCs, once, as
@@ -756,6 +763,11 @@ fn reported_forged_peer(host: &mut Host) -> (Peer, Instant) {
 fn host_connected(webrtc: &gst::Element) -> bool {
     webrtc.property::<gstreamer_webrtc::WebRTCPeerConnectionState>("connection-state")
         == gstreamer_webrtc::WebRTCPeerConnectionState::Connected
+}
+
+fn host_audio_connected(host: &Host) -> bool {
+    let audio = host.transports.audio_webrtc.as_ref();
+    audio.is_some_and(host_connected)
 }
 
 /// The first value of an SDP attribute or line prefix.
@@ -2058,9 +2070,7 @@ fn a_webtransport_takeover_ends_the_fingerprint_reports() {
     pump(&mut host, &mut forged, Duration::from_secs(1), |_, _| false);
 
     assert!(host_connected(&host.transports.video.webrtc));
-    assert!(host_connected(
-        host.transports.audio_webrtc.as_ref().expect("audio PC")
-    ));
+    assert!(host_audio_connected(&host));
     assert_eq!(
         fingerprint_reports(&mut host, first + Duration::from_secs(600)),
         Vec::<String>::new(),
@@ -2080,23 +2090,78 @@ fn a_failed_peer_that_leaves_is_not_reported_again() {
     let (forged, first) = reported_forged_peer(&mut host);
 
     forged.stop();
-    assert!(video_ice_fails(&host), "the host's ICE never failed");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while host
-        .transports
-        .audio_webrtc
-        .as_ref()
-        .is_some_and(host_connected)
-        && Instant::now() < deadline
-    {
+    // Consent lapses 30 s after the peer goes.
+    let connected =
+        |h: &Host| host_connected(&h.transports.video.webrtc) || host_audio_connected(h);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while connected(&host) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(!connected(&host), "the host still reads the peer connected");
 
     assert_eq!(
         fingerprint_reports(&mut host, first + Duration::from_secs(600)),
         Vec::<String>::new(),
         "a peer that left is still reported as sent the stream"
     );
+}
+
+/// One tick that reads a failed check reports nothing; the next one does (#641).
+#[test]
+fn a_failed_fingerprint_check_is_reported_on_the_second_tick_that_reads_it() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("forged-ticks");
+    host.munge_answer = Some(with_another_certificate);
+    let mut peer = Peer::new();
+    let up = pump(&mut host, &mut peer, Duration::from_secs(20), |h, p| {
+        rtp(&p.video) > 30
+            && rtp(&p.audio) > 10
+            && host_connected(&h.transports.video.webrtc)
+            && host_audio_connected(h)
+    });
+    assert!(up, "{}", describe(&peer));
+
+    let now = Instant::now();
+    assert_eq!(fingerprint_tick(&mut host, now), Vec::<String>::new());
+    assert_eq!(fingerprint_tick(&mut host, now), ["video", "audio"]);
+}
+
+/// An adopted runtime keeps the previous viewer's transports until the new viewer answers,
+/// the audio one also when the adoption restreamed the video. A check that viewer failed is
+/// not the adopting session's; one its own viewer fails is (#641).
+#[test]
+fn an_adopting_session_is_not_told_of_the_previous_viewers_failed_check() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    for (tag, restreamed) in [("forged-adopt", false), ("forged-restream", true)] {
+        let mut host = Host::start(tag);
+        let (_old, first) = reported_forged_peer(&mut host);
+
+        if restreamed {
+            let to = host.cfg.stream.clone();
+            host.transports.restream(&to).expect("restream");
+        }
+        host.transports.adopted();
+        assert!(host_audio_connected(&host), "{tag}");
+        assert_eq!(
+            host_connected(&host.transports.video.webrtc),
+            !restreamed,
+            "{tag}"
+        );
+        assert_eq!(
+            fingerprint_reports(&mut host, first + Duration::from_secs(600)),
+            Vec::<String>::new(),
+            "{tag}: the previous viewer's failed check was reported to the adopting session"
+        );
+
+        request_offers(&mut host);
+        reported_forged_peer(&mut host);
+    }
 }
 
 /// The runner's own loop puts the reports on the session's trace lane (#641).

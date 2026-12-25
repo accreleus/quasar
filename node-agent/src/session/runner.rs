@@ -1964,6 +1964,11 @@ pub(crate) struct SessionTransports {
     /// not muted.
     muted_audio: Option<u64>,
     pub(crate) audio_pipeline: AudioPipelineGuard,
+    /// Per PC: the transport this session's viewer answered. An adoption clears it, and may
+    /// leave the previous viewer's transport in place until the new viewer answers.
+    answered: [Option<u64>; 2],
+    /// Per PC: the transport the last tick read as failing the fingerprint check.
+    fingerprint_failing: [Option<u64>; 2],
     /// Per PC: the transport last reported by [`Self::fingerprint_reports`], and when.
     fingerprint_reported: [Option<(u64, Instant)>; 2],
     /// Per PC (video, audio): replaced, and that offer not answered yet.
@@ -2079,6 +2084,8 @@ impl SessionTransports {
             audio_id,
             audio_webrtc,
             muted_audio: None,
+            answered: [None; 2],
+            fingerprint_failing: [None; 2],
             fingerprint_reported: [None; 2],
             // #408: owned by a Drop-to-NULL guard from the moment the pipeline exists.
             audio_pipeline: AudioPipelineGuard::new(audio_pipeline),
@@ -2282,23 +2289,26 @@ impl SessionTransports {
             (PcId::Video, Some(self.video.id)),
             (PcId::Audio, self.audio_id),
         ] {
+            let i = pc as usize;
             let Some(id) = id else { continue };
-            let recent = self.fingerprint_reported[pc as usize].is_some_and(|(of, at)| {
+            // A report goes only to the session whose viewer answered this transport.
+            let failing = self.answered[i] == Some(id)
+                && self.sending_to(pc)
+                && self.webrtc(pc).and_then(pipeline::holds_inbound) == Some(true);
+            // Two ticks in a row: an ICE change already queued can publish `connected` just
+            // before webrtcbin makes the check and lets an honest peer's media in.
+            let before = std::mem::replace(&mut self.fingerprint_failing[i], failing.then_some(id));
+            let recent = self.fingerprint_reported[i].is_some_and(|(of, at)| {
                 of == id && now.duration_since(at) < FINGERPRINT_REPORT_EVERY
             });
-            // webrtcbin makes the check before it reads connected, so a connected transport
-            // still holding its inbound media has failed it.
-            if recent
-                || !self.sending_to(pc)
-                || self.webrtc(pc).and_then(pipeline::holds_inbound) != Some(true)
-            {
+            if !failing || before != Some(id) || recent {
                 continue;
             }
-            self.fingerprint_reported[pc as usize] = Some((id, now));
+            self.fingerprint_reported[i] = Some((id, now));
             due.push(serde_json::json!({
                 "pc": pc.to_string(),
-                "reason": "the certificate the client presented in DTLS does not match its \
-                           answer's a=fingerprint",
+                "reason": "the certificate the client used in DTLS could not be matched to \
+                           its answer's a=fingerprint, as the host reads it",
                 "kind": "fingerprint_mismatch",
                 "benign": false,
             }));
@@ -2494,6 +2504,7 @@ impl SessionTransports {
     /// record nothing for the new session, and a failure-held deadline ends.
     pub(crate) fn adopted(&mut self) {
         self.ownership.lock().adopted();
+        self.answered = [None; 2];
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
@@ -2770,6 +2781,10 @@ impl SessionTransports {
             Ok(()) => {
                 if let Some(answer) = answer {
                     self.negotiation[i].applied(answer);
+                    self.answered[i] = match pc {
+                        PcId::Video => Some(self.video.id),
+                        PcId::Audio => self.audio_id,
+                    };
                 }
             }
             Err(e) => tracing::warn!(

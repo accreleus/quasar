@@ -627,7 +627,9 @@ describe("SessionDetail — the diagnostic bundle", () => {
     expect(mockedApi.getTraceEvents).toHaveBeenCalledWith("tok", "sess-1", "webrtc.remote_description_failed");
     const note = screen.getByText(/failed a security check/).closest(".note");
     expect(note).toHaveTextContent("A client on this session failed a security check on host-a.");
-    expect(note).toHaveTextContent("video and sound connections");
+    expect(note).toHaveTextContent(
+      "The host could not match the certificate the client used for its video and sound connections",
+    );
     expect(note).toHaveTextContent("update it and connect again");
   });
 

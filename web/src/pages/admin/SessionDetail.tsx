@@ -53,21 +53,17 @@ export function SessionDetail() {
       fetch: async (ctx) => {
         const { items } = await adminApi.getSessionMetrics(ctx.token, id!, { limit: METRICS_LIMIT });
 
-        let session = ctx.current?.session ?? null;
-        try {
-          const { items: all } = await adminApi.listAllSessions(ctx.token);
-          const found = all.find((s) => s.id === id);
-          if (found) session = found;
-        } catch {
-          // best-effort; a header failure is not a page error
-        }
-
-        let connectionEvents = ctx.current?.connectionEvents ?? [];
-        try {
-          connectionEvents = await adminApi.getTraceEvents(ctx.token, id!, FINGERPRINT_EVENT_TYPE);
-        } catch {
-          // best-effort, as above
-        }
+        // best-effort; a failure of either is not a page error
+        const last = ctx.current ?? EMPTY;
+        const [session, connectionEvents] = await Promise.all([
+          adminApi
+            .listAllSessions(ctx.token)
+            .then(({ items: all }) => all.find((s) => s.id === id) ?? last.session)
+            .catch(() => last.session),
+          adminApi
+            .getTraceEvents(ctx.token, id!, FINGERPRINT_EVENT_TYPE)
+            .catch(() => last.connectionEvents),
+        ]);
         return { points: items, session, connectionEvents };
       },
     },

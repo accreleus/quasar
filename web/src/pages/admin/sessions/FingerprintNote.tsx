@@ -19,11 +19,12 @@ export function FingerprintNote({ events, hostName }: { events: TraceEvent[]; ho
   return (
     <p className="note warn">
       <b>A client on this session failed a security check on {hostName ?? "its host"}.</b>{" "}
-      The certificate it used for its {connections} was not the one it named when it connected. It
-      was sent the stream, but nothing it sent on a failed connection was accepted, so its controls
-      or microphone did not work. Browsers normally pass. Ask the user to close the client, update it
-      and connect again. If it happens in an ordinary browser, something between the user and
-      Quasar may be changing the connection. Last seen at {clockTime(new Date(last).toISOString())}.
+      The host could not match the certificate the client used for its {connections} to the one it
+      named when it connected. The client was sent the stream, but nothing it sent on a failed
+      connection was accepted, so its controls or microphone did not work. Browsers normally pass.
+      Ask the user to close the client, update it and connect again. If it happens in an ordinary
+      browser, something between the user and Quasar may be changing the connection. Last seen
+      at {clockTime(new Date(last).toISOString())}.
     </p>
   );
 }
