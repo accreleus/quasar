@@ -46,6 +46,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Changed
 - **Dev tooling:** a web test pins the raw button and D-pad layout reported in #348: scrambled with a notice while the remap table has no entry for the pad, every reported control in its place with one. No controller behaves differently yet; the table still waits for a real capture.
+- Dependency updates: control-plane Go modules (x/crypto, x/image), node agent crates (hyper, bytes, regex, url, gstreamer-base), web and site npm packages (including `@testing-library/jest-dom` 8) and three GitHub Actions.
 - The WebRTC pacer's default leak ceiling is now 10 ms (`max-queue-ms=10`, was 30 in 0.6.7). Lab: under 2 % random loss, freezes per run 1.50 vs 2.50 with 0.6.7's values; clean-link AMD 8 blocks within every bound; NVENC clean no regression; 4K AV1 within bounds. `QUASAR_WEBRTC_PACER=max-queue-ms=30` restores 0.6.7 (#1755).
 - The agent now hands freed memory back to the system at each session end by default, so memory no longer climbs over many sessions (#1788); set `QUASAR_MALLOC_TRIM=0` to turn it off.
 - **Hot Loading, with `QUASAR_HOTLOAD_CROSS_TRANSPORT` off too (#1214):**
