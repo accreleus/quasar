@@ -15,16 +15,18 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "./AuthProvider";
 import { RequireAuth } from "./RequireAuth";
 import { useAuth } from "./context";
-import { saveSession, loadSession, type PersistedSession } from "./storage";
+import { clearSession, saveSession, loadSession, type PersistedSession } from "./storage";
+import { startOver } from "./pageVisibility";
 import { notifyUnauthorized } from "../api/unauthorized";
 import { apiFetch, ApiError } from "../api/client";
 
 vi.mock("../api/auth", () => ({
   getMe: vi.fn(),
   login: vi.fn(),
-  logout: vi.fn(),
+  logout: vi.fn().mockResolvedValue(undefined),
   postDevice: vi.fn().mockResolvedValue({ device: { id: "d1", first_seen_at: "", last_seen_at: "" } }),
 }));
+vi.mock("./pageVisibility", () => ({ hidePage: vi.fn(), showPage: vi.fn(), startOver: vi.fn() }));
 vi.mock("../webrtc/capability", () => ({
   getOrCreateDeviceKey: () => "dev-key",
   probeCapabilities: vi.fn().mockResolvedValue({ codecs: { h264: true } }),
@@ -70,6 +72,7 @@ function renderApp() {
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  vi.mocked(startOver).mockClear();
   vi.mocked(authApi.getMe).mockResolvedValue({ user: stored.user } as never);
 });
 
@@ -123,28 +126,53 @@ describe("a token rejected mid-session", () => {
     expect(loadSession()).toBeNull();
   });
 
-  // A pairing screen calls with the token that started it (#1727), which can
-  // outlive the session stored by a later sign-in.
+  // What is compared is the token this page holds, whoever is stored now.
   it.each([
-    ["the stored token", false],
-    ["a token since replaced", true],
-  ])("a delayed pairing 401 for %s", async (_name, replaced) => {
-    let answer: (res: Response) => void = () => {};
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+    ["nobody is signed in any more", null],
+    ["the same person signed in again", { ...stored, token: "tok-2" }],
+    ["another person signed in", { ...stored, token: "tok-2", user: { ...stored.user, id: "u2" } }],
+  ])("ends the page whose own token is refused when %s", async (_name, now) => {
+    saveSession(stored, { remember: true });
+    renderApp();
+    await screen.findByText("Cyberpunk 2077");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 401 })));
+
+    if (now) saveSession(now, { remember: true });
+    else clearSession();
+    await act(async () => {
+      await expect(apiFetch("/apps", { token: "tok-1" })).rejects.toMatchObject({ status: 401 });
+    });
+
+    // The sign-in stored now is left alone.
+    expect(loadSession()).toEqual(now);
+    expect(startOver).toHaveBeenCalledTimes(now ? 1 : 0);
+    expect(screen.queryByText("Cyberpunk 2077")).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it("ends a page whose token ran out, though the store drops it unasked", async () => {
     saveSession(stored, { remember: true });
     renderApp();
     await screen.findByText("Cyberpunk 2077");
 
-    const call = apiFetch("/auth/device/pairings/p1", { token: "tok-1" });
-    if (replaced) saveSession({ ...stored, token: "tok-2" }, { remember: true });
-    await act(async () => {
-      answer(new Response(null, { status: 401 }));
-      await expect(call).rejects.toMatchObject({ status: 401 });
-    });
+    localStorage.setItem("quasar.auth.expires_at", new Date(Date.now() - 1000).toISOString());
+    act(() => notifyUnauthorized("tok-1"));
 
-    expect(loadSession()?.token).toBe(replaced ? "tok-2" : undefined);
-    expect(screen.queryByText("Cyberpunk 2077") !== null).toBe(replaced);
-    vi.unstubAllGlobals();
+    expect(await screen.findByText("sign in — session expired")).toBeInTheDocument();
+  });
+
+  // A pairing screen calls with the token that started it (#1727), which can
+  // outlive this page's.
+  it("ignores a refused token that is not the page's own", async () => {
+    saveSession(stored, { remember: true });
+    renderApp();
+    await screen.findByText("Cyberpunk 2077");
+
+    act(() => notifyUnauthorized("tok-0"));
+
+    expect(loadSession()?.token).toBe("tok-1");
+    expect(screen.getByText("Cyberpunk 2077")).toBeInTheDocument();
+    expect(startOver).not.toHaveBeenCalled();
   });
 
   it("keeps a session stored while the start-up /me was still out", async () => {
@@ -157,6 +185,40 @@ describe("a token rejected mid-session", () => {
     await act(async () => reject(new ApiError(401, "unauthorized", "unauthorized")));
 
     expect(loadSession()?.token).toBe("tok-2");
+    expect(startOver).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not write back a session signed out while the start-up /me was still out", async () => {
+    let answer: (me: unknown) => void = () => {};
+    vi.mocked(authApi.getMe).mockReturnValue(new Promise((r) => (answer = r)) as never);
+    saveSession(stored, { remember: true });
+    renderApp();
+
+    clearSession();
+    await act(async () => answer({ user: stored.user }));
+
+    expect(loadSession()).toBeNull();
+    expect(startOver).toHaveBeenCalledWith("/login");
+  });
+
+  it("does not come back signed in when the start-up /me fails after a sign-out", async () => {
+    let reject: (err: unknown) => void = () => {};
+    vi.mocked(authApi.getMe).mockReturnValue(new Promise((_, r) => (reject = r)) as never);
+    saveSession(stored, { remember: true });
+    renderApp();
+
+    clearSession();
+    await act(async () => reject(new ApiError(502, "internal", "bad gateway")));
+
+    expect(screen.queryByText("Cyberpunk 2077")).toBeNull();
+    expect(startOver).toHaveBeenCalledWith("/login");
+  });
+
+  it("stays signed in when the start-up /me fails for another reason", async () => {
+    vi.mocked(authApi.getMe).mockRejectedValue(new ApiError(502, "internal", "bad gateway"));
+    saveSession(stored, { remember: true });
+    renderApp();
+    expect(await screen.findByText("Cyberpunk 2077")).toBeInTheDocument();
   });
 
   it("says nothing about an expiry when there was no session to lose", async () => {
