@@ -40,8 +40,7 @@ func ValidMediaEngineName(s string) bool {
 // false for an absent header. A name outside the grammar comes back "": an
 // unknown engine, which no rule applies to.
 func parseMediaEngine(header string) (name, version string, stated bool) {
-	value, _, _ := strings.Cut(header, ",")
-	value = strings.TrimSpace(value)
+	value := strings.TrimSpace(header)
 	if value == "" {
 		return "", "", false
 	}
@@ -63,9 +62,6 @@ func parseMediaEngine(header string) (name, version string, stated bool) {
 func mediaEngineOf(r *http.Request) (name, version string) {
 	if n, v, stated := parseMediaEngine(r.Header.Get(mediaEngineHeader)); stated {
 		return n, v
-	}
-	if r.Header.Get("Origin") != "" {
-		return MediaEngineBrowser, ""
 	}
 	if r.Header.Get(clientVersionHeader) != "" {
 		return MediaEngineGStreamer, ""
