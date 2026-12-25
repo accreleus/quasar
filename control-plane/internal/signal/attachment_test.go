@@ -311,3 +311,50 @@ func TestFieldsTheRelayDoesNotKnowPassVerbatim(t *testing.T) {
 		t.Fatalf("node received %+v; want the answer verbatim and stamped, with the restart_ice dropped", got)
 	}
 }
+
+// R6, no current socket: a report still queued when the session ends is dropped by the drain
+// that precedes the 4404, not flushed with the node's last frames.
+//
+// Each round parks the pump in a send, queues a report, ends the session, and releases. Without
+// the check in the drain, the report is written in about half the rounds.
+func TestR6ReportQueuedWhenTheSessionEndsIsNotFlushed(t *testing.T) {
+	pool := testDB(t)
+	for round := 0; round < 12; round++ {
+		sess, token := seedAssignedSession(t, pool)
+		agent := newStampedAgentSender(true)
+		srv, relay, _ := newStampedServer(t, pool, agent)
+
+		conn, _, err := websocket.DefaultDialer.Dial(signalURL(srv, token), nil)
+		if err != nil {
+			t.Fatalf("round %d: dial: %v", round, err)
+		}
+		writeBrowserFrame(t, conn, `{"type":"answer","pc":"video","accepts":["transport_failed"],"sdp":"v=0"}`)
+		select {
+		case <-agent.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: the answer never reached the node", round)
+		}
+		if !relay.DeliverTo(sess.ID, agent.next(t).attachmentID, []byte(reportFrame)) {
+			t.Fatalf("round %d: the report for the current socket was not queued", round)
+		}
+		relay.Forget(sess.ID)
+		close(agent.release)
+
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				var ce *websocket.CloseError
+				if !errors.As(err, &ce) || ce.Code != wsCloseNotFound {
+					t.Fatalf("round %d: socket ended with %v, want close %d", round, err, wsCloseNotFound)
+				}
+				break
+			}
+			if strings.Contains(string(frame), "transport_failed") {
+				t.Fatalf("round %d: a report was written after the session ended", round)
+			}
+		}
+		conn.Close()
+		srv.Close()
+	}
+}

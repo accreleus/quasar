@@ -217,23 +217,21 @@ func (b *RelayBus) Current(sessionID, attachmentID string) bool {
 	return ok && reg.attachmentID == attachmentID
 }
 
-// DeliverTo queues a frame the node addressed to one attachment, for that socket only. It
-// never buffers, never blocks and never fails: any other case drops the frame.
-// semantics: protocol/signaling-transport-failed.md R5, R6
-func (b *RelayBus) DeliverTo(sessionID, attachmentID string, frame []byte) {
+// DeliverTo queues a frame the node addressed to one attachment, for that socket only, and
+// reports whether it did. It never buffers, never blocks and never fails: any other case drops
+// the frame. semantics: protocol/signaling-transport-failed.md R5, R6
+func (b *RelayBus) DeliverTo(sessionID, attachmentID string, frame []byte) bool {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	reg, ok := b.browsers[sessionID]
-	queued := false
-	if ok && reg.attachmentID == attachmentID {
-		select {
-		case reg.ch <- RelayFrame{Msg: frame, AttachmentID: attachmentID}:
-			queued = true
-		default:
-		}
+	if !ok || reg.attachmentID != attachmentID {
+		return false
 	}
-	b.mu.Unlock()
-	if !queued {
-		b.log.Info("relay-addressed-frame-dropped", "session_id", sessionID)
+	select {
+	case reg.ch <- RelayFrame{Msg: frame, AttachmentID: attachmentID}:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -165,3 +165,44 @@ func TestR2DropLogIsThrottledAndCarriesNoSessionID(t *testing.T) {
 		t.Fatalf("R2 ran after %d placement lookups, want it first", *calls)
 	}
 }
+
+// R1 across a control-plane restart: a session outlives the process, so each new process (a new
+// RelayBus) must mint ids the previous one did not. A per-process counter would repeat them.
+func TestR1AttachmentIDsDoNotRepeatAcrossRelayBuses(t *testing.T) {
+	seen := map[string]bool{}
+	for bus := 0; bus < 4; bus++ {
+		b := quietBus()
+		for i := 0; i < 4; i++ {
+			id := b.Register("s", make(chan RelayFrame, 1)).AttachmentID
+			if seen[id] {
+				t.Fatalf("bus %d registration %d repeats attachment id %q of the same session", bus, i, id)
+			}
+			seen[id] = true
+		}
+	}
+}
+
+// R6's drop is logged at most once per window: a host can loop a stale attachment_id for a
+// session it owns. The drop still fails nothing.
+func TestR6DropLogIsThrottled(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	ev := &failureEvents{}
+	h := NewHandler(nil, log, nil, ev, nil, nil, nil)
+	t.Cleanup(h.Close)
+	o, _, _ := countingOwners(true, nil, log)
+	ch := make(chan RelayFrame, 4)
+	h.relay.Register(canonicalSession, ch)
+	stale := "an id no socket had"
+	for i := 0; i < 50; i++ {
+		h.relayAgentSignaling(context.Background(), o, "host",
+			SignalingEnvelope{SessionID: canonicalSession, AttachmentID: &stale, Msg: []byte(reportFrame)})
+	}
+	if n := strings.Count(buf.String(), "relay-addressed-frame-dropped"); n != 1 {
+		t.Fatalf("50 dropped frames logged %d lines, want 1", n)
+	}
+	empty(t, "a frame for a stale id", ch)
+	if ev.failures != 0 {
+		t.Fatalf("a dropped frame failed the session %d times", ev.failures)
+	}
+}

@@ -1588,7 +1588,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			// Relay agent→browser: deliver only the verbatim inner msg.
 			var env SignalingEnvelope
 			if err := json.Unmarshal(raw, &env); err != nil {
-				h.log.Warn("decode signaling envelope failed", "err", err)
+				owners.dropUndecodable(err)
 				continue
 			}
 			h.relayAgentSignaling(bg, owners, hostID, env)
@@ -2519,7 +2519,9 @@ func (h *Handler) relayAgentSignaling(ctx context.Context, owners *signalingOwne
 		return
 	}
 	if env.AttachmentID != nil {
-		h.relay.DeliverTo(env.SessionID, *env.AttachmentID, env.Msg)
+		if !h.relay.DeliverTo(env.SessionID, *env.AttachmentID, env.Msg) {
+			owners.dropAddressed()
+		}
 		return
 	}
 	if err := h.relay.Deliver(env.SessionID, env.Msg); err != nil {

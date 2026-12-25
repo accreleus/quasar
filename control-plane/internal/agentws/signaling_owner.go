@@ -56,16 +56,17 @@ func (t *throttledLog) emit(now time.Time, log *slog.Logger, level slog.Level, m
 // sent session_assign; nothing updates it afterwards, so a positive answer is cached for the
 // life of the connection. Read-loop only: no locking.
 type signalingOwners struct {
-	lookup  func(ctx context.Context, sessionID string) (bool, error)
-	log     *slog.Logger
-	hostID  string
-	owned   map[string]struct{}
-	foreign map[string]time.Time
-	unknown map[string]time.Time
-	drops   throttledLog
-	errs    throttledLog
-	reports throttledLog
-	now     func() time.Time // test seam
+	lookup    func(ctx context.Context, sessionID string) (bool, error)
+	log       *slog.Logger
+	hostID    string
+	owned     map[string]struct{}
+	foreign   map[string]time.Time
+	unknown   map[string]time.Time
+	drops     throttledLog
+	errs      throttledLog
+	reports   throttledLog
+	addressed throttledLog
+	now       func() time.Time // test seam
 }
 
 func newSignalingOwners(store *agentStore, log *slog.Logger, hostID string) *signalingOwners {
@@ -129,6 +130,20 @@ func (o *signalingOwners) allows(ctx context.Context, sessionID string) bool {
 func (o *signalingOwners) dropReport() {
 	o.reports.emit(o.now(), o.log, slog.LevelInfo, "agent transport_failed without a valid attachment_id; frame dropped",
 		"token", "relay-report-without-attachment-dropped", "host_id", o.hostID)
+}
+
+// dropUndecodable logs a signaling envelope that failed to decode. A transport_failed with a
+// wrong-typed attachment_id lands here, so it shares R2's throttle.
+func (o *signalingOwners) dropUndecodable(err error) {
+	o.reports.emit(o.now(), o.log, slog.LevelWarn, "decode signaling envelope failed; frame dropped",
+		"host_id", o.hostID, "err", err)
+}
+
+// dropAddressed logs a frame whose attachment_id named no current socket (R6). A host can loop
+// one for a session it owns, so the line is throttled.
+func (o *signalingOwners) dropAddressed() {
+	o.addressed.emit(o.now(), o.log, slog.LevelInfo, "agent frame addressed to a socket that is not current; frame dropped",
+		"token", "relay-addressed-frame-dropped", "host_id", o.hostID)
 }
 
 func (o *signalingOwners) query(ctx context.Context, sessionID string) (bool, error) {

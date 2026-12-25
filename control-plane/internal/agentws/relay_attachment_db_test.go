@@ -1,7 +1,12 @@
 package agentws
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -169,5 +174,48 @@ func TestEnvelopeFieldTheControlPlaneDoesNotKnowIsIgnored(t *testing.T) {
 	sendRaw(t, ws, fmt.Sprintf(`{"type":"signaling","session_id":%q,"from_a_later_amendment":{"b":true},"msg":%s}`, sess, offer))
 	if got, ok := recv(ch); !ok || got != offer {
 		t.Fatalf("relayed = %q, %v; want the offer verbatim", got, ok)
+	}
+}
+
+// syncBuffer is a log sink the test can read while the handler still writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A report whose attachment_id is the wrong JSON type fails to decode, before R2. Its log line
+// is throttled too: a host can loop it.
+func TestUndecodableSignalingEnvelopeLogIsThrottled(t *testing.T) {
+	pool := testPool(t)
+	var logs syncBuffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	h := NewHandler(pool, log, NewRegistry(log), nil, nil, nil, nil)
+	t.Cleanup(h.Close)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	f := &signalingFixture{h: h, pool: pool, url: "ws" + strings.TrimPrefix(srv.URL, "http")}
+	ws, host := f.connect(t, "amend111-undecodable")
+	sess := f.seedSession(t, host)
+	ch := make(chan RelayFrame, 8)
+	f.h.relay.Register(sess, ch)
+
+	for i := 0; i < 50; i++ {
+		sendRaw(t, ws, fmt.Sprintf(`{"type":"signaling","session_id":%q,"attachment_id":7,"msg":%s}`, sess, reportFrame))
+	}
+	sentinel(t, ws, sess, ch, 0)
+	if n := strings.Count(logs.String(), "decode signaling envelope failed"); n != 1 {
+		t.Fatalf("50 undecodable envelopes logged %d lines, want 1", n)
 	}
 }
