@@ -208,6 +208,28 @@ loads the dump into a fresh database, starts that version's control plane and wa
 report healthy; a restart part-way continues it. Details: `docs/configuration.md` "A migrating
 control-plane update, and `restore`".
 
+**After a restore, the database is older than the hosts' agents.** From 0.6.9 on, the control
+plane handles both things that follow:
+
+- **Setting changes.** An agent refuses a change numbered lower than one it already took. When
+  each agent reconnects, the control plane renumbers that host's settings above the agent's.
+  Saved values do not change. A setting whose saved value differs from what the host runs shows
+  as pending, and one that needs a host restart waits for your approval.
+- **A host held for "Agent journal review".** A host that restarted for a setting change after
+  the dump was taken stays `draining`: its agent's journal records a change the database has no
+  record of. In Fleet, open the host and choose **Review entries** on that line, check the
+  list, and accept it as restored history. The host takes sessions again within a few seconds.
+  Accepting changes no setting and runs nothing on the host.
+  - A change the agent is still working on cannot be accepted. Open the list again when the
+    agent has finished it.
+  - An `uncertain` entry cannot be accepted. Remove the host and add it again; that marks its
+    managed homes for cleanup.
+
+**Both need the version you go back to to be 0.6.9 or later**, because the control plane that
+runs after a restore is the older one. A restore back to 0.6.8 or earlier has neither: there a
+held host needs the manual steps in the 0.6.8 release notes ("Known limits"), and setting
+changes are refused until enough later edits pass the agent's numbering.
+
 **On Podman, a restore back to 0.4.1 or earlier (or an older `edge` build) ends `unhealthy`
 after 300 s although it worked.** Those control planes have no health check of their own and
 Podman keeps none from a published image, so the restore cannot see one report healthy
