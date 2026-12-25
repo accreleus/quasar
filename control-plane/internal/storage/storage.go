@@ -735,8 +735,9 @@ func (m *Manager) ListHomes(ctx context.Context, opts ListHomesOpts) ([]Home, st
 	return out, next, nil
 }
 
-// TombstonedHome names the (user, app) pair whose home was just tombstoned. AppName is empty when the app row is already gone
-// (user_homes.app_id is ON DELETE SET NULL, migration 0009).
+// TombstonedHome names the (user, app) pair whose home was just tombstoned.
+// AppName is empty when the app row is already gone (user_homes.app_id is ON
+// DELETE SET NULL, migration 0009).
 type TombstonedHome struct {
 	Username string
 	AppName  string

@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 )
 
 // seedHostWithSecret inserts a host with a known node_secret (stored as
@@ -315,5 +317,43 @@ func TestAgentGCEndpoints_PendingAndConfirm(t *testing.T) {
 	must(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_homes WHERE id::text = $1`, h).Scan(&n))
 	if n != 0 {
 		t.Errorf("home not deleted after confirm")
+	}
+}
+
+// #1856: a reaped home stays indexed until its audit row can be written, and one
+// confirm is one row whose count is the homes really deleted.
+func TestGCConfirm_CommitsWithItsAuditRow(t *testing.T) {
+	pool := testDB(t)
+	mgr := NewLocal(pool, t.TempDir())
+	ctx := context.Background()
+	u := seedUser(t, pool, "audit@test")
+	hostA := seedHostWithSecret(t, pool, "node-a", "s")
+	var ids []string
+	for _, name := range []string{"a1", "a2"} {
+		h := insertHome(t, pool, u, seedApp(t, pool, name), hostA)
+		setGCAfter(t, pool, h, "interval '25 hours'")
+		ids = append(ids, h)
+	}
+
+	lift := audittest.Refuse(t, pool, "storage.gc.confirm")
+	if deleted, err := mgr.GCConfirm(ctx, hostA, ids); err == nil || deleted != 0 {
+		t.Errorf("confirm with a failing audit write: deleted %d, err %v", deleted, err)
+	}
+	var n int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM user_homes WHERE id::text = ANY($1)`, ids).Scan(&n))
+	if n != 2 {
+		t.Errorf("%d homes after the refused confirm, want 2", n)
+	}
+
+	lift()
+	deleted, err := mgr.GCConfirm(ctx, hostA, ids)
+	must(t, err)
+	if deleted != 2 {
+		t.Errorf("deleted = %d, want 2", deleted)
+	}
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM admin_activity WHERE target_id = $1
+		AND details = '{"requested": 2, "deleted": 2}'::jsonb`, hostA).Scan(&n))
+	if total := audittest.Count(t, pool, "storage.gc.confirm", hostA); n != 1 || total != 1 {
+		t.Errorf("%d audit rows, %d with the full count, want 1 and 1", total, n)
 	}
 }

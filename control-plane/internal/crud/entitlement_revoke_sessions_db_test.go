@@ -18,6 +18,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/session"
 )
@@ -141,6 +142,9 @@ func TestRevokeRouteStopsTheSessionsItLeftUnentitled(t *testing.T) {
 	}
 	if ids, _ := details["stopped_session_ids"].([]any); len(ids) != 1 || ids[0] != lost {
 		t.Errorf("audit stopped_session_ids = %v, want [%s]", details["stopped_session_ids"], lost)
+	}
+	if n := audittest.Count(t, pool, "app.entitlement.revoke", appID); n != 1 {
+		t.Errorf("%d audit rows for one revoke, want 1 completed in place", n)
 	}
 
 	// Their own row goes too: now that user's session ends, and only theirs.

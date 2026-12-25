@@ -1191,9 +1191,7 @@ func (s *CleanupService) cleanupState(ctx context.Context, hostID string, state 
 		for _, action := range actions {
 			if err := audit.RecordTx(ctx, tx, "", action, "image", a.ImageID,
 				map[string]any{"host_id": hostID, "attempt_id": state.AttemptID, "version": a.Version}); err != nil {
-				// No ack, so the agent keeps the outcome and its next journal replays it.
-				slog.Error("image cleanup: outcome not recorded", "host_id", hostID, "attempt_id", state.AttemptID, "err", err)
-				return
+				return // no ack, so the agent keeps the outcome and its next journal replays it
 			}
 		}
 	}

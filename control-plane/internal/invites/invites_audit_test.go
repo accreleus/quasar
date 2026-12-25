@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -149,6 +150,52 @@ func TestInviteMintAndRevokeAreAudited(t *testing.T) {
 	for _, forbidden := range []string{minted.Invite.Code, "for the ops team", "code_hash"} {
 		if strings.Contains(string(raw), forbidden) {
 			t.Errorf("invite.minted details leaked %q: %s", forbidden, raw)
+		}
+	}
+}
+
+// TestInviteChangesRollBackWhenAuditFails (#1856): no code exists, and none is
+// revoked, without the record of who did it.
+func TestInviteChangesRollBackWhenAuditFails(t *testing.T) {
+	pool := testDB(t)
+	admin := seedAdmin(t, pool)
+	s := NewStore(pool)
+	ctx := context.Background()
+	live := func() (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM invites WHERE revoked_at IS NULL`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	lift := audittest.Refuse(t, pool, "invite.minted")
+	if _, code, err := s.Mint(ctx, MintParams{CreatedBy: admin}); err == nil || code != "" {
+		t.Errorf("mint without its audit record: code returned = %v, err = %v", code != "", err)
+	}
+	if n := live(); n != 0 {
+		t.Errorf("%d invites after the refused mint, want 0", n)
+	}
+	lift()
+	inv, _, err := s.Mint(ctx, MintParams{CreatedBy: admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lift = audittest.Refuse(t, pool, "invite.revoked")
+	if err := s.Revoke(ctx, admin, inv.ID); err == nil {
+		t.Error("revoke succeeded without its audit record")
+	}
+	if n := live(); n != 1 {
+		t.Errorf("%d live invites after the refused revoke, want 1", n)
+	}
+	lift()
+	if err := s.Revoke(ctx, admin, inv.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"invite.minted", "invite.revoked"} {
+		if n := audittest.Count(t, pool, action, inv.ID); n != 1 {
+			t.Errorf("%d %s rows, want 1", n, action)
 		}
 	}
 }

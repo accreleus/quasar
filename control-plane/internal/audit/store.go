@@ -157,6 +157,7 @@ func RecordTxID(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType,
 	var id int64
 	if err := tx.QueryRow(ctx, insertActivitySQL+` RETURNING id`,
 		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b).Scan(&id); err != nil {
+		slog.Warn("admin activity refused; its change is rolled back", "action", action, "target_id", targetID, "err", err)
 		return 0, fmt.Errorf("insert audit event: %w", err)
 	}
 	return id, nil

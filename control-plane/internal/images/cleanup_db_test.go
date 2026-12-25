@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 )
 
 type fakeCleanupWire struct {
@@ -195,11 +196,26 @@ func TestCleanupHTTPPreviewAndExactAttemptAreCurrentConnectionBound(t *testing.T
 	}
 	env.cleanupWire.set(host, agentws.ImageCleanupSnapshot{ConnectionID: "connection-a", Capable: true, Complete: true,
 		ObservedAt: time.Now().UTC(), Versions: []agentws.ImageVersionEntry{entry}})
+	// #1856: an outcome whose audit row is refused is neither stored nor acknowledged,
+	// so the agent keeps it and reports it again.
+	lift := audittest.Refuse(t, env.pool, "image.cleanup.removed")
 	env.cleanup.ImageCleanupState(context.Background(), host, agentws.ImageCleanupStateMsg{
 		AttemptID: attempt.AttemptID, ImageID: imgID, Version: imgVer2, ImageRef: imgDigest2,
 		RuntimeImageID: "sha256:old-daemon", Generation: "1", State: "removed",
 	})
 	var persistedState, fenceState string
+	if err := env.pool.QueryRow(context.Background(), `SELECT state FROM host_image_cleanup_attempts WHERE id=$1::uuid`,
+		attempt.AttemptID).Scan(&persistedState); err != nil {
+		t.Fatal(err)
+	}
+	if persistedState != "removing" || len(env.cleanupWire.acks) != 0 {
+		t.Fatalf("outcome without an audit row: attempt=%s acks=%d, want removing and none", persistedState, len(env.cleanupWire.acks))
+	}
+	lift()
+	env.cleanup.ImageCleanupState(context.Background(), host, agentws.ImageCleanupStateMsg{
+		AttemptID: attempt.AttemptID, ImageID: imgID, Version: imgVer2, ImageRef: imgDigest2,
+		RuntimeImageID: "sha256:old-daemon", Generation: "1", State: "removed",
+	})
 	if err := env.pool.QueryRow(context.Background(), `SELECT a.state,f.state FROM host_image_cleanup_attempts a
 		JOIN host_image_operation_fences f ON f.host_id=a.host_id AND f.image_id=a.image_id
 		WHERE a.id=$1::uuid`, attempt.AttemptID).Scan(&persistedState, &fenceState); err != nil {
@@ -236,6 +252,15 @@ func TestCleanupHTTPPreviewAndExactAttemptAreCurrentConnectionBound(t *testing.T
 		}
 	default:
 		t.Fatal("terminal replay was not acknowledged")
+	}
+	var requested, removed int
+	if err := env.pool.QueryRow(context.Background(), `SELECT count(*) FILTER (WHERE action='image.cleanup.requested'),
+		count(*) FILTER (WHERE action='image.cleanup.removed') FROM admin_activity WHERE details->>'attempt_id'=$1`,
+		attempt.AttemptID).Scan(&requested, &removed); err != nil {
+		t.Fatal(err)
+	}
+	if requested != 1 || removed != 1 {
+		t.Fatalf("audit rows: %d requested, %d removed, want 1 and 1", requested, removed)
 	}
 	if code, body := env.do(t, http.MethodPost, path, request); code != 200 || !strings.Contains(string(body), attempt.AttemptID) {
 		t.Fatalf("confirmed-idempotent POST = %d %s", code, body)

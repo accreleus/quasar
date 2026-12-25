@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 )
 
 // session seeds a session of cadmin in state, created at created, holding the given mounted names.
@@ -324,5 +326,23 @@ func TestAForceRemoveWaitingOverTenMinutesWarnsEveryPass(t *testing.T) {
 	_ = h.store.StopHolders(context.Background())
 	if got := strings.Count(buf.String(), "has waited"); got != 2 || !strings.Contains(buf.String(), holder) || !strings.Contains(buf.String(), "holders=1") {
 		t.Errorf("warnings = %d, want one per pass naming the tool, the holder count and the oldest holder %s:\n%s", got, holder, buf.String())
+	}
+}
+
+// #1856: a removal whose audit row is refused changes nothing and stops nobody.
+func TestForceRemoveRollsBackWhenAuditFails(t *testing.T) {
+	h := newHarness(t)
+	id, _, name := h.ge()
+	h.exec(`UPDATE compat_tools SET enabled = true WHERE id = $1::uuid`, id)
+	holder := h.session("running", time.Now().Add(-time.Minute), name)
+	audittest.Refuse(t, h.pool, "compat_tool.force_remove")
+	if code, out := h.forceRemove(id, h.admin); code != http.StatusInternalServerError {
+		t.Errorf("force-remove with a failing audit write: %d %v, want 500", code, out)
+	}
+	if n := h.count(`SELECT count(*) FROM compat_tools WHERE id = $1::uuid AND enabled AND force_remove_pending_at IS NULL`, id); n != 1 {
+		t.Error("the tool was removed without an audit record")
+	}
+	if s := h.sessionState(holder); s != "running" || len(h.stopped) != 0 {
+		t.Errorf("holder is %s, stopped %v, want it left alone", s, h.stopped)
 	}
 }
