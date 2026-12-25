@@ -483,12 +483,13 @@ export function judgeShaped({ params, windows = [], frames = [], videoSamples = 
   if (gapWhy === null) {
     if (start >= holdEndMs) gapWhy = "not judged: the hold ended inside the warm-up";
     else if (frames.length < windows.reduce((n, w) => n + w.n, 0)) gapWhy = "not judged: the frame list holds fewer frames than the windows count";
-    else if (windows.some((w) => w.no_image > 0 && w.t_end_ms > start && w.t_start_ms < holdEndMs)) gapWhy = "not judged: some frames had no image, so a gap in the frame list may not be a freeze";
   }
   const longest = gapWhy === null ? longestGapS(frames, start, holdEndMs) : null;
+  // A frame with no image is not in the list: it can only make a gap look longer, so a pass still holds.
+  if (longest > max && windows.some((w) => w.no_image > 0 && w.t_end_ms > start && w.t_start_ms < holdEndMs)) gapWhy = "not judged: some frames had no image, so a gap in the frame list may not be a freeze";
   const freeze = {
     id: "longest_freeze",
-    pass: longest === null || max === undefined ? null : longest <= max,
+    pass: gapWhy !== null || max === undefined ? null : longest <= max,
     observed: longest,
     expected: gapWhy ?? (max === undefined ? "not judged: the plan has no freeze_max_s (observed is in seconds)" : `<= ${max} s between presented frames, after the ${T.warmup_exclude_s} s warm-up`),
   };

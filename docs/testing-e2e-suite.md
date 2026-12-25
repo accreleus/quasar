@@ -754,7 +754,7 @@ and `medians` of the deciding metrics. `null` is never `0`.
 | criterion | plan key | judged as |
 |---|---|---|
 | `recovers_after_clear` | `recover_within_s` (shorter than the post window) | from that long after the clear to the hold end: no second under `web.present_cadence.min_samples` fps, none at 1/(2 - `web.present_cadence.doubled_band`) of the pre-apply median rate or less, and fewer than `classifier.hitch_min_samples` seconds with present-interval sd at or above `classifier.hitch_sd_ms`. Without the key, `observed` covers the whole post window |
-| `longest_freeze` | `freeze_max_s` | the longest gap between presented frames, from the end of the warm-up to the hold end, is at most this. `null` where a frame had no image or the frame list holds fewer frames than the windows count |
+| `longest_freeze` | `freeze_max_s` | the longest gap between presented frames, from the end of the warm-up to the hold end, is at most this. `null` where a longer gap sits in a hold with frames that had no image, or the frame list holds fewer frames than the windows count |
 | `abr_follows_mode` | `abr_down: true` (the shape is below the stream's rate) | `null` in the client half; `e2e-review` and `e2e-post` judge it from the `abr_mode` and `abr_setpoint_kbps` of the session's own agent rows (`e2e-collect`). `off`: the setpoint does not change (needs no key; `null` with no setpoint rows). Any other mode: its median is lower while impaired than before |
 
 A missing bench window, or a hidden page, anywhere in a judged span makes `recovers_after_clear` and

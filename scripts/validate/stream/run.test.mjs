@@ -4123,13 +4123,15 @@ test("judgeShaped: a freeze is measured between frames, not in whole one-second 
   assert.ok(c.longest_freeze.observed > 3.8);
 });
 
-test("judgeShaped: a hidden page or a missing window anywhere in the span, a frame with no image or a short frame list is not judged (#1286)", () => {
+test("judgeShaped: a hidden page or a missing window anywhere in the span, a gap beside a frame with no image or a short frame list is not judged (#1286)", () => {
   const clean = shapedBench([[0, 60, 60]]);
   assert.deepEqual(passes(shapedRun(LIMITS, clean)), [true, true]);
   assert.deepEqual(passes(shapedRun(LIMITS, { ...clean, windows: clean.windows.filter((_, i) => i !== 50) })), [null, null]);
   assert.deepEqual(passes(shapedRun(LIMITS, clean, { hidden: [[T0 + 50_000, T0 + 51_000]] })), [null, null]);
   assert.deepEqual(passes(shapedRun(LIMITS, { ...clean, windows: clean.windows.slice(0, 41) })), [null, null]);
-  assert.equal(shapedRun(LIMITS, { ...clean, windows: clean.windows.map((w, i) => (i === 31 ? { ...w, no_image: 1 } : w)) }).longest_freeze.pass, null);
+  const unread = (bench) => ({ ...bench, windows: bench.windows.map((w, i) => (i === 31 ? { ...w, no_image: 1 } : w)) });
+  assert.equal(shapedRun({ freeze_max_s: 2 }, unread(shapedBench([[0, 30.05, 60], [33.95, 60, 60]]))).longest_freeze.pass, null);
+  assert.equal(shapedRun(LIMITS, unread(clean)).longest_freeze.pass, true, "an unread frame only makes a gap look longer");
   assert.equal(shapedRun(LIMITS, { ...clean, frames: clean.frames.slice(0, -200) }).longest_freeze.pass, null);
 });
 
