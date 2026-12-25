@@ -33,6 +33,8 @@ export interface Options {
   /** Router state for /app/session/:id, as a launch leaves it. */
   launchState?: object;
   captionBottom?: number;
+  /** Where the page itself has something to show at the bottom. */
+  captionTop?: boolean;
 }
 
 const t0 = Date.now();
@@ -50,7 +52,7 @@ async function open(browser: Browser, o: Options, record: boolean): Promise<{ ct
   const size = o.size ?? { width: 1440, height: 900 };
   const say = AsyncLocalStorage.bind(log); // Playwright's callbacks run outside this clip's context
   const ctx = await browser.newContext({ viewport: size, ...(record ? { recordVideo: { dir: `${OUT}/raw`, size } } : {}) });
-  await ctx.addInitScript(({ user, theme, claimH264, launchState, bottom }) => {
+  await ctx.addInitScript(({ user, theme, claimH264, launchState, edge }) => {
     if (location.pathname.startsWith("/__")) return;
     localStorage.setItem("quasar.auth.token", "tok");
     localStorage.setItem("quasar.auth.expires_at", new Date(Date.now() + 3600e3).toISOString());
@@ -76,10 +78,10 @@ async function open(browser: Browser, o: Options, record: boolean): Promise<{ ct
       if (!n) { n = document.createElement("div"); n.id = id; n.style.cssText = css; document.documentElement.appendChild(n); }
       return n;
     };
-    (window as any).__say = (t: string) => { el("__cap", `position:fixed;left:50%;bottom:${bottom}px;transform:translateX(-50%);z-index:2147483647;pointer-events:none;background:#000e;color:#fff;border:2px solid #fc0;border-radius:8px;padding:8px 16px;font:600 16px/1.35 sans-serif;white-space:pre;text-align:center`).textContent = t; };
+    (window as any).__say = (t: string) => { el("__cap", `position:fixed;left:50%;${edge};transform:translateX(-50%);z-index:2147483647;pointer-events:none;background:#000e;color:#fff;border:2px solid #fc0;border-radius:8px;padding:8px 16px;font:600 16px/1.35 sans-serif;white-space:pre;text-align:center`).textContent = t; };
     addEventListener("mousemove", (e) => { const d = el("__dot", "position:fixed;z-index:2147483647;pointer-events:none;width:18px;height:18px;margin:-9px;border-radius:50%;background:#fc0a;border:2px solid #000"); d.style.left = e.clientX + "px"; d.style.top = e.clientY + "px"; }, true);
     addEventListener("DOMContentLoaded", () => { const t = sessionStorage.getItem("__cap"); if (t) (window as any).__say(t); });
-  }, { user: o.user, theme: o.theme ?? "dark", claimH264: !!o.claimH264, launchState: o.launchState ?? null, bottom: o.captionBottom ?? 14 });
+  }, { user: o.user, theme: o.theme ?? "dark", claimH264: !!o.claimH264, launchState: o.launchState ?? null, edge: o.captionTop ? "top:14px" : `bottom:${o.captionBottom ?? 14}px` });
   const page = await ctx.newPage();
   page.on("pageerror", (e) => say("pageerror:", String(e).slice(0, 300)));
   await page.route("**/*", async (route) => {
@@ -157,7 +159,7 @@ export const clip = (name: string, title: string, o: Options, body: (c: Clip) =>
   try {
     const { ctx, page } = await open(browser, o, true);
     const c = new Clip(page, name, title);
-    await guarded(name, () => body(c), () => page.screenshot({ path: `${OUT}/${name}-FAILED.png` }));
+    await guarded(name, async () => { await body(c); await sleep(1200); }, () => page.screenshot({ path: `${OUT}/${name}-FAILED.png` }));
     const video = page.video()!;
     await Promise.race([ctx.close(), sleep(15000)]);
     await video.saveAs(`${OUT}/${name}.webm`);

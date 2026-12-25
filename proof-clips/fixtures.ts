@@ -7,7 +7,7 @@ import type { Api } from "./lib.ts";
 
 type Job = components["schemas"]["Job"];
 export const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
-export const hex = (seed: string, n: number) => { let s = "", h = 7; for (let i = 0; s.length < n; i++) { h = (h * 31 + seed.charCodeAt(i % seed.length) + i) % 65521; s += h.toString(16).padStart(4, "0"); } return s.slice(0, n); };
+export const hex = (seed: string, n: number) => { let s = "", h = 7; for (const c of seed) h = (h * 31 + c.charCodeAt(0)) % 65521; for (let i = 0; s.length < n; i++) { h = (h * 31 + seed.charCodeAt(i % seed.length) + i) % 65521; s += h.toString(16).padStart(4, "0"); } return s.slice(0, n); };
 export const uuid = (seed: string) => { const h = hex(seed, 32); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20)}`; };
 const digest = (seed: string) => `sha256:${hex(seed, 64)}`;
 
@@ -98,7 +98,7 @@ export function run(over: Partial<T.PlatformApplyRun> = {}): T.PlatformApplyRun 
 
 export const APPS = ["Asteroid Run", "Blue Harbour", "Cloud Desktop", "Drift Valley", "Ember Keep", "Frost Line", "Glass Garden", "Hollow Peak"].map((name, i): T.App => ({
   id: uuid(`app ${name}`), name, description: "A sample entry in the mocked library.", cover_url: null, hero_url: null, kind: name === "Cloud Desktop" ? "desktop" : "game",
-  parent_app_id: null, external_source: null, external_id: "", favourite: i === 1, default_width: 1280, default_height: 720, default_fps: 60, default_bitrate_kbps: 8000,
+  parent_app_id: null, external_source: "", external_id: "", favourite: i === 1, default_width: 1280, default_height: 720, default_fps: 60, default_bitrate_kbps: 8000,
   default_profile_id: "lp-1", profile_policy: "prefer", enabled: true,
 } as T.App));
 
@@ -124,9 +124,9 @@ export const adminSession = (over: Partial<T.AdminSession> = {}): T.AdminSession
 
 export const signaling = (token: string) => ({ url: "ws://quasar.test/v1/signal", token, expires_at: ago(-60), ice_servers: [] });
 
-const day: Job["schedule"] = { kind: "weekly", interval_secs: null, window_start: "02:00", window_end: null, window_days: [1], timezone: "UTC", locked: false, locked_by: null } as Job["schedule"];
+const day: Job["schedule"] = { kind: "interval", interval_secs: 604800, window_start: "02:00", window_end: null, window_days: [1], timezone: "UTC", locked: false, locked_by: null } as Job["schedule"];
 const detectJob: Job = { id: "platform.release_detect", name: "Release check", description: "Looks for new releases.", plane: "control", scope: "instance", managed: true, enabled: true, schedule: day, running: false, next_run_at: ago(-86400 * 2), last_run: null, consecutive_failures: 0, targets: [], history_limit: 20 } as Job;
-const settings: T.SettingsResponse = { settings: { steam_preparation_enabled: false, steam_preparation_revision: "1", registration_mode: "invite", storage_provider: "auto", mic_capture_enabled: true, library_discovery_interval_minutes: 60, library_discovery_appdetails_enabled: true, library_discovery_enabled: true, release_channel: "stable", release_edge_branch: "develop", release_check: "weekly", platform_auto_apply: false, updated_by: null, updated_at: ago(86400) } } as T.SettingsResponse;
+const settings: T.SettingsResponse = { settings: { steam_preparation_enabled: false, steam_preparation_revision: "1", registration_mode: "invite_only", storage_provider: "auto", mic_capture_enabled: true, library_discovery_interval_minutes: 60, library_discovery_appdetails_enabled: true, library_discovery_enabled: true, release_channel: "stable", release_edge_branch: "develop", release_check: "weekly", platform_auto_apply: false, updated_by: null, updated_at: ago(86400) } } as T.SettingsResponse;
 const compat: T.HostCompatTools = { supported: true, free_bytes: 1.2e12, reported_at: ago(30), tools: [] };
 const webtransport: T.HostWebTransport = { reported: null, override: null, endpoint: null, usable: false, reason: null };
 

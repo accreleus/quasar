@@ -152,6 +152,7 @@ add("03-1862-admin", async () => {
     await c.say("Its page keeps the reason under Diagnostics", 2500);
     await c.press(c.page.locator("summary", { hasText: "Diagnostics" }));
     await c.see(text(c, "Nobody connected to this session"), "the headline");
+    await text(c, "Nobody connected to this session").first().evaluate((n) => n.scrollIntoView({ block: "center", behavior: "smooth" }));
     await c.say("The same headline as the player saw, and the host's own words", 5000); await c.still("detail");
   });
 });
@@ -180,10 +181,11 @@ add("03-1795-relaunch", async () => {
 add("04-641-identity", async () => {
   const events: object[] = [];
   const metric = (i: number) => ({ source: "agent", ts_unix_ms: Date.now() - i * 2000, metrics: { fps: 60, bitrate_kbps: 7800 + 150 * Math.sin(i), encode_ms: 4 + (i % 3) * 0.3 } });
+  const seen = (i: number) => ({ source: "browser", ts_unix_ms: Date.now() - i * 2000, metrics: { fps: 60 - (i % 7 === 0 ? 1 : 0), rtt_ms: 14 + 2 * Math.sin(i / 3), jitter_buffer_ms: 9, decode_ms: 2.1 } });
   const row = () => f.adminSession({ created_at: f.ago(320), started_at: f.ago(310) });
   const api = {
     "GET /admin/sessions": () => ({ items: [row()], next_cursor: null }),
-    [`GET /admin/sessions/${f.SID}/metrics`]: () => ({ items: Array.from({ length: 40 }, (_, i) => metric(39 - i)), next_cursor: null }),
+    [`GET /admin/sessions/${f.SID}/metrics`]: () => ({ items: Array.from({ length: 40 }, (_, i) => [metric(39 - i), seen(39 - i)]).flat(), next_cursor: null }),
     [`GET /admin/sessions/${f.SID}/trace/events`]: () => ({ events }),
   };
   await clip("04-641-identity", "#641 Admin session page: a client fails the identity check", admin(api), async (c) => {
@@ -327,7 +329,7 @@ add("10-1528-reveal", async () => {
   const NOTICE = "Still starting the game", boot = 10;
   let cap: number | null = 0, drawn = false;
   const api = { [`GET /sessions/${f.SID}`]: () => ({ session: f.session({ launch_phase: drawn ? "ready" : "booting", ready_to_reveal: drawn, reveal_reason: drawn ? "app_drawn" : null, revision: drawn ? 2 : 1, budgets: { start_timeout_s: 300, swap_ready_timeout_s: 120, app_boot_timeout_s: boot, reveal_cap_s: cap, assign_timeout_s: null } }) }) };
-  await clip("10-1528-reveal", "#1528 Launch: the reveal limit is set to 0 (off)", player(api), (c) => withStandIn(c, { hosts: 2 }, async () => {
+  await clip("10-1528-reveal", "#1528 Launch: the reveal limit is set to 0 (off)", player(api, { captionTop: true }), (c) => withStandIn(c, { hosts: 2 }, async () => {
     await c.goto(sessionPath, "BEFORE, as the old server answered (limit 0 sent as 0 seconds):\nthe notice is there at once", text(c, NOTICE), 0);
     await sleep(5500); await c.still("before");
     cap = null;
