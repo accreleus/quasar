@@ -19,8 +19,7 @@ export function JournalReviewAction({ hostId }: { hostId: string }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      {" "}
-      <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>Review entries</Button>
+      <Button className="ml2" variant="ghost" size="sm" onClick={() => setOpen(true)}>Review entries</Button>
       {open && <JournalReviewModal hostId={hostId} onClose={() => setOpen(false)} />}
     </>
   );

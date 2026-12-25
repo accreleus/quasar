@@ -192,6 +192,7 @@
      .mt1–.mt5 margin-top: --s1 … --s5
      .mb1      margin-bottom: --s1
      .mb3–.mb6 margin-bottom: --s3 … --s6
+     .ml2      margin-left: --s2
      .ml-auto  margin-left: auto
    Text
      .nowrap   white-space: nowrap
@@ -221,6 +222,7 @@
 .mb1 { margin-bottom: var(--s1); }
 .mb3 { margin-bottom: var(--s3); } .mb4 { margin-bottom: var(--s4); }
 .mb5 { margin-bottom: var(--s5); } .mb6 { margin-bottom: var(--s6); }
+.ml2 { margin-left: var(--s2); }
 .ml-auto { margin-left: auto; }
 .nowrap { white-space: nowrap; }
 .right { text-align: right; }

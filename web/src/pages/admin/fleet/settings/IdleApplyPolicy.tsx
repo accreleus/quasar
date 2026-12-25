@@ -51,7 +51,7 @@ function valueText(value: unknown): string {
 
 function reviewDetails(reviewed: Reviewed) {
   const automaticHardware = reviewed.sources.encoder === "automatic" || reviewed.sources.render_node === "automatic";
-  return <div className="idle-review">
+  return <div className="idle-review col gap2">
     <p className="hint">Review revision <code>{reviewed.preview.revision}</code>, content digest <code>{reviewed.preview.content_sha256}</code>.</p>
     {automaticHardware && <p className="hint">The host reported an accessible GPU and a passing media probe for its current settings. After the approved restart, the agent probes the exact encoder and device shown below before marking them applied.</p>}
     <h4>Resolved settings and sources</h4>
@@ -200,7 +200,7 @@ export function IdleApplyPolicy({ hostId, gpus = [] }: { hostId: string | undefi
           })}
           <p className="hint">The agent starts only after current idle and preparation checks pass. Approval never ends a running session.</p>
         </div>
-        <div className="acts">
+        <div className="acts row wrap gap2">
           <Button variant="ghost" disabled={busy} onClick={() => void resource.refresh()}>Refresh status</Button>
           {recoveryHeld && !pendingRelease && attempt && <Button variant="danger" disabled={busy} onClick={() => { setAcknowledged(false); setReleasing(attempt.attempt_id); }}>Release recovery hold</Button>}
           {waiting ? <Button variant="ghost" disabled={busy || attempt?.phase === "cancel_pending"} onClick={() => { if (attempt) void cancel.run(attempt.attempt_id, hostId); }}>
