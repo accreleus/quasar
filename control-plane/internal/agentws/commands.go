@@ -281,8 +281,8 @@ type MediaClientMsg struct {
 	SessionID string `json:"session_id"`
 	Transport string `json:"transport"`
 	State     string `json:"state"`
-	// TokenHash must never reach a client.
-	TokenHash string `json:"token_hash"`
+	// TokenHash must never reach a client. Empty on a detached that reports a clientless session.
+	TokenHash string `json:"token_hash,omitempty"`
 }
 
 // SessionLifecycleMsg is the agent's full lifecycle snapshot of one session

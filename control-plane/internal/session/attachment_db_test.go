@@ -28,8 +28,8 @@ func triState(b *bool) string {
 func TestDeriveAttachment(t *testing.T) {
 	socket := lifecycleLocal{Attached: true, AttachedDevice: "dev"}
 	none := lifecycleLocal{}
-	reporting := lifecycleLocal{MediaClients: true}
-	reported := lifecycleLocal{Attached: true, AttachedDevice: "dev", MediaClients: true}
+	reporting := lifecycleLocal{ClientKnown: true}
+	reported := lifecycleLocal{Attached: true, AttachedDevice: "dev", ClientKnown: true}
 	for _, tc := range []struct {
 		name  string
 		s     Session
@@ -45,11 +45,11 @@ func TestDeriveAttachment(t *testing.T) {
 		{"webtransport, no socket", Session{State: StateRunning, Transport: transportWebTransport}, none, "null"},
 		{"webtransport, assigned, no socket", Session{State: StateAssigned, Transport: transportWebTransport}, none, "null"},
 		{"webtransport, pending", Session{State: StatePending, Transport: transportWebTransport}, none, "false"},
-		{"webtransport, the host reports clients and has none", Session{State: StateRunning, Transport: transportWebTransport}, reporting, "false"},
-		{"webtransport, assigned, the host reports clients and has none", Session{State: StateAssigned, Transport: transportWebTransport}, reporting, "false"},
+		{"webtransport, the host reported no client", Session{State: StateRunning, Transport: transportWebTransport}, reporting, "false"},
+		{"webtransport, assigned, the host reported no client", Session{State: StateAssigned, Transport: transportWebTransport}, reporting, "false"},
 		{"webtransport, the host reported a client", Session{State: StateRunning, Transport: transportWebTransport}, reported, "true"},
 		{"webtransport, stopping, the host reported a client", Session{State: StateStopping, Transport: transportWebTransport}, reported, "false"},
-		{"webtransport, parked, the host reports clients", Session{State: StateRunning, Kind: "parked", Transport: transportWebTransport}, reported, "false"},
+		{"webtransport, parked, the host reported a client", Session{State: StateRunning, Kind: "parked", Transport: transportWebTransport}, reported, "false"},
 		{"parked", Session{State: StateRunning, Kind: "parked"}, socket, "false"},
 		{"parked webtransport", Session{State: StateRunning, Kind: "parked", Transport: transportWebTransport}, none, "false"},
 		{"stopping, socket still closing", Session{State: StateStopping}, socket, "false"},
@@ -175,7 +175,7 @@ func TestAttachmentFollowsTheSocket(t *testing.T) {
 
 // A WebTransport session's attachment follows its host's media_client reports.
 func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
-	store, coord, h, disp, s := lifecycleFixture(t)
+	store, coord, h, _, s := lifecycleFixture(t)
 	ctx := context.Background()
 	sess := runningSession(t, store, s)
 	_, err := store.pool.Exec(ctx, `UPDATE sessions SET transport = 'webtransport' WHERE id = $1::uuid`, sess.ID)
@@ -208,16 +208,21 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 	}
 
 	read("the host never connected", "null", "")
-	coord.AgentReconnected(ctx, s.hostID)
 	report(s.hostID, "attached", bound.Hash)
-	read("a host without media_client_v1", "null", "")
-	report(s.hostID, "detached", bound.Hash)
+	read("a report with no current connection", "null", "")
 
-	disp.mu.Lock()
-	disp.mediaClientV1 = true
-	disp.mu.Unlock()
+	// Unknown until the host reports on the session over its current connection.
 	coord.AgentReconnected(ctx, s.hostID)
-	none := read("a reporting host, no client", "false", "")
+	unknown := read("connected, no report yet", "null", "")
+	report(s.hostID, "detached", bound.Hash)
+	if got := read("a detached for a client never reported", "null", ""); got.Revision != unknown.Revision {
+		t.Fatalf("a detached that names no kept client moved the revision %d -> %d", unknown.Revision, got.Revision)
+	}
+	report(s.hostID, "detached", "")
+	none := read("reported with no client", "false", "")
+	if none.Revision <= unknown.Revision {
+		t.Fatalf("the first report kept revision %d (was %d)", none.Revision, unknown.Revision)
+	}
 	report(s.hostID, "attached", bound.Hash)
 	a := read("client attached", "true", device)
 	if a.Revision <= none.Revision {
@@ -240,7 +245,8 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 		{SessionID: sess.ID, Transport: "webrtc", State: "attached", TokenHash: bound.Hash},
 		{SessionID: sess.ID, Transport: "webtransport", State: "gone", TokenHash: unbound.Hash},
 		{SessionID: sess.ID, Transport: "webtransport", State: "attached", TokenHash: strings.ToUpper(bound.Hash)},
-		{SessionID: sess.ID, Transport: "webtransport", State: "detached", TokenHash: ""},
+		{SessionID: sess.ID, Transport: "webtransport", State: "detached", TokenHash: "short"},
+		{SessionID: sess.ID, Transport: "webtransport", State: "attached", TokenHash: ""},
 	} {
 		coord.AgentMediaClient(ctx, s.hostID, m)
 	}
@@ -251,19 +257,28 @@ func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 	report(s.hostID, "attached", hashToken("never minted"))
 	read("an unknown token", "true", "")
 
-	// The host's agent connection ends: forgotten until the agent reports again.
+	// The host's agent connection ends: unknown again, and never false, until the agent
+	// reports on the session over the next connection.
 	coord.HostDisconnected(ctx, s.hostID)
 	read("host agent disconnected", "null", "")
 	coord.AgentReconnected(ctx, s.hostID)
-	read("reconnected, before the re-send", "false", "")
+	read("reconnected, before the report", "null", "")
 	report(s.hostID, "attached", bound.Hash)
-	wt := read("re-sent", "true", device)
+	wt := read("reported again", "true", device)
 
-	// Both kinds of client: the later attach governs.
+	// Both kinds of client: the later attach governs, and its detach falls back to the other.
 	detach := coord.ClientAttached(sess.ID, "dev-socket", func() bool { return true })
-	read("fell back to a signaling socket", "true", "dev-socket")
+	read("a signaling socket attached later", "true", "dev-socket")
+	report(s.hostID, "attached", unbound.Hash)
+	read("a WebTransport client attached later still", "true", "")
+	report(s.hostID, "detached", unbound.Hash)
+	read("the later WebTransport client left, the socket stays", "true", "dev-socket")
 	detach()
-	if got := read("the socket closed, the WebTransport client stays", "true", device); got.Revision <= wt.Revision {
+	read("the socket closed too", "false", "")
+	report(s.hostID, "attached", bound.Hash)
+	detach = coord.ClientAttached(sess.ID, "dev-socket", func() bool { return true })
+	detach()
+	if got := read("the later socket closed, the WebTransport client stays", "true", device); got.Revision <= wt.Revision {
 		t.Fatalf("the socket closing kept revision %d", got.Revision)
 	}
 
@@ -373,9 +388,7 @@ func TestAttachmentNeverServesADeviceIdentity(t *testing.T) {
 
 	s.userID = owner
 	sess := runningSession(t, store, s)
-	disp := newFakeDispatcher(true)
-	disp.mediaClientV1 = true
-	coord := newTestCoordinator(t, store, disp, testLogger())
+	coord := newTestCoordinator(t, store, newFakeDispatcher(true), testLogger())
 	authHandler := auth.NewHandler(authSvc)
 	mux := http.NewServeMux()
 	NewHandler(coord, store).Register(mux, authHandler.RequireAuth, authHandler.RequireAdmin)

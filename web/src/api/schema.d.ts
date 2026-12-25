@@ -10940,7 +10940,7 @@ export interface components {
         };
         /** @description Amendment 121, optional: an older server omits it. Whether a client is attached to the session now, and whether that client is the caller's device. It never carries a device id, name, address or user agent. */
         SessionAttachment: {
-            /** @description true while a client signaling WebSocket is attached to the session, or its host reports a WebTransport client attached. false when neither is, and on a pending, parked, stopping or ended session. null when the server cannot tell: a live WebTransport session with no signaling attachment whose host is disconnected or does not report WebTransport clients. */
+            /** @description true while a client signaling WebSocket is attached to the session, or its host reports a WebTransport client attached. false when neither is, and on a pending, parked, stopping or ended session. null when the server cannot tell: a live WebTransport session with no signaling attachment that its host has not reported on over its current agent connection. */
             attached: boolean | null;
             /** @description true when the attached client is the caller's device, false when it is another one. null when no client is attached, when the caller is not the session's owner, or when the caller's token or the attached client's token has no device binding. */
             this_device: boolean | null;

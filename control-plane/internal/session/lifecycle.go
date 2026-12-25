@@ -156,8 +156,8 @@ func deriveAttachment(s Session, local lifecycleLocal) attachmentResp {
 	case local.Attached:
 		yes := true
 		return attachmentResp{Attached: &yes, device: local.AttachedDevice}
-	case s.Transport == transportWebTransport && !local.MediaClients:
-		// Nothing reports this host's WebTransport clients: unknown, not false.
+	case s.Transport == transportWebTransport && !local.ClientKnown:
+		// The host has not reported on this session over its current connection: unknown, not false.
 		return attachmentResp{}
 	}
 	return attachmentResp{Attached: &no}
@@ -214,8 +214,8 @@ type lifecycleLocal struct {
 	// under, "" for none.
 	Attached       bool
 	AttachedDevice string
-	// MediaClients: the host's current agent connection negotiated media_client_v1.
-	MediaClients bool
+	// ClientKnown: the host sent a media_client for the session on its current connection.
+	ClientKnown bool
 }
 
 func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
@@ -422,8 +422,7 @@ type lifecycleLock struct {
 	sessHost  map[string]string         // canonical session id -> immutable host id (hint for lock order)
 	assigning map[string]bool           // canonical session id -> this process began its assign and start waits
 	attached  map[string]attachedClient // canonical session id -> its current client signaling socket
-	wtClients map[string]wtClient       // canonical session id -> the WebTransport client its host last reported attached
-	hostMedia map[string]bool           // canonical host id -> its current connection negotiated media_client_v1
+	wtClients map[string]wtClient       // canonical session id -> what its host's last media_client said
 	attachSeq uint64                    // orders attaches across attached and wtClients
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
@@ -440,7 +439,6 @@ func newLifecycleLock() *lifecycleLock {
 		assigning: map[string]bool{},
 		attached:  map[string]attachedClient{},
 		wtClients: map[string]wtClient{},
-		hostMedia: map[string]bool{},
 	}
 }
 
@@ -534,7 +532,6 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	c.life.stateMu.RLock()
 	if s.HostID != nil {
 		local.AgentConn = c.life.hostConn[strings.ToLower(*s.HostID)]
-		local.MediaClients = c.life.hostMedia[strings.ToLower(*s.HostID)]
 	}
 	if v, ok := c.life.appLaunch[strings.ToLower(s.ID)]; ok {
 		local.AppLaunchState = &v
@@ -547,8 +544,11 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 		local.Attached, local.AttachedDevice = true, a.deviceID
 	}
 	// A report from a connection that has ended is forgotten; the later attach wins.
-	if w, wt := c.life.wtClients[strings.ToLower(s.ID)]; wt && w.conn == local.AgentConn && w.seq > a.seq {
-		local.Attached, local.AttachedDevice = true, w.deviceID
+	if w, wt := c.life.wtClients[strings.ToLower(s.ID)]; wt && w.conn == local.AgentConn {
+		local.ClientKnown = true
+		if w.tokenHash != "" && w.seq > a.seq {
+			local.Attached, local.AttachedDevice = true, w.deviceID
+		}
 	}
 	c.life.stateMu.RUnlock()
 	return local
@@ -643,33 +643,35 @@ type attachedClient struct {
 	seq      uint64
 }
 
-// wtClient is a WebTransport client a host reported attached. tokenHash must never be
-// serialized; conn is the agent connection that reported it.
+// wtClient is what a host's last media_client said of a session: its client's tokenHash, ""
+// for no client. tokenHash must never be serialized; conn is the agent connection that said it.
 type wtClient struct {
 	tokenHash, deviceID, conn string
 	seq                       uint64
 }
 
-// AgentMediaClient records a host's report that a WebTransport client attached or left, and
-// bumps the revision when that changes the read. The agentws handler calls it only on the
-// host's current connection that negotiated media_client_v1, for a session placed on that
-// host. semantics: agent-api.md §media_client
+// AgentMediaClient records what a host's media_client says of a session's WebTransport
+// client, and bumps the revision when that changes the read. The agentws handler calls it
+// only on the host's current connection that negotiated media_client_v1, for a session
+// placed on that host. semantics: agent-api.md §media_client
 func (c *Coordinator) AgentMediaClient(ctx context.Context, hostID string, m agentws.MediaClientMsg) {
 	attach := m.State == "attached"
-	if m.Transport != transportWebTransport || !attach && m.State != "detached" || !isTokenHash(m.TokenHash) {
+	if m.Transport != transportWebTransport || !attach && m.State != "detached" ||
+		!isTokenHash(m.TokenHash) && (attach || m.TokenHash != "") {
 		c.log.Info("media_client dropped", "session_id", m.SessionID, "host_id", hostID, "why", "malformed")
 		return
 	}
-	key := strings.ToLower(m.SessionID)
+	key, hostKey := strings.ToLower(m.SessionID), strings.ToLower(hostID)
 	c.changeAttachment(m.SessionID, func() bool {
-		if !attach {
+		if !attach && m.TokenHash != "" {
 			c.life.stateMu.Lock()
 			defer c.life.stateMu.Unlock()
 			// Keyed by token: a displaced connection's detach must not clear its successor.
-			if w, ok := c.life.wtClients[key]; !ok || w.tokenHash != m.TokenHash {
+			w, ok := c.life.wtClients[key]
+			if !ok || w.tokenHash != m.TokenHash || w.conn != c.life.hostConn[hostKey] {
 				return false
 			}
-			delete(c.life.wtClients, key)
+			c.life.wtClients[key] = wtClient{conn: w.conn}
 			return true
 		}
 		// Read under the session lock: terminal cleanup takes it too, so a session that
@@ -685,9 +687,8 @@ func (c *Coordinator) AgentMediaClient(ctx context.Context, hostID string, m age
 		}
 		c.life.stateMu.Lock()
 		defer c.life.stateMu.Unlock()
-		hostKey := strings.ToLower(hostID)
 		conn := c.life.hostConn[hostKey]
-		if w := c.life.wtClients[key]; conn == "" || !c.life.hostMedia[hostKey] || w.tokenHash == m.TokenHash && w.conn == conn {
+		if w, ok := c.life.wtClients[key]; conn == "" || ok && w.tokenHash == m.TokenHash && w.conn == conn {
 			return false
 		}
 		c.life.attachSeq++
@@ -788,20 +789,16 @@ func appLaunchState(v *string) *string {
 // previous connection wrote stops counting.
 func (c *Coordinator) setHostUp(ctx context.Context, hostID string, up bool) {
 	hostKey := strings.ToLower(hostID)
-	media, _ := c.dispatcher.(interface{ SupportsMediaClient(string) bool })
-	reports := up && media != nil && media.SupportsMediaClient(hostID)
 	unlock := c.life.hostLocks.lock(hostKey)
 	c.life.stateMu.Lock()
 	if up {
 		c.life.hostConn[hostKey] = newCmdID()
-		c.life.hostMedia[hostKey] = reports
 	} else if _, ok := c.life.hostConn[hostKey]; !ok {
 		c.life.stateMu.Unlock()
 		unlock()
 		return
 	} else {
 		delete(c.life.hostConn, hostKey)
-		delete(c.life.hostMedia, hostKey)
 	}
 	c.life.stateMu.Unlock()
 	ids, err := c.store.bumpHostRevisions(ctx, hostID)

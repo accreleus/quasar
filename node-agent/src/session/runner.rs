@@ -436,10 +436,11 @@ pub enum SessionEvent {
     },
     /// `Stopping` the runner started itself, with the amendment 108 `end_reason`.
     StoppingFor(&'static str),
-    /// A WebTransport connection's `hello` was accepted, or that connection ended
-    /// (agent-api.md §media_client). No `session_state` goes out for it.
+    /// A WebTransport connection's `hello` was accepted or that connection ended, or with no
+    /// hash the session has no client (agent-api.md §media_client). No `session_state` goes
+    /// out for it.
     MediaClient {
-        token_hash: String,
+        token_hash: Option<String>,
         attached: bool,
     },
 }

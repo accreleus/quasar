@@ -354,13 +354,6 @@ func (r *Registry) SupportsSessionLifecycle(hostID string) bool {
 	return ok && c.sessionLifecycleV1
 }
 
-// SupportsMediaClient reports media_client_v1 for the host's current connection; a
-// disconnected host has none.
-func (r *Registry) SupportsMediaClient(hostID string) bool {
-	c, ok := r.get(hostID)
-	return ok && c.mediaClientV1
-}
-
 // SupportsAdoptRestreamTransport is this exact connection's adopt_restream_transport_v1,
 // with the two capabilities it rides on (amendment 106).
 func (e *homeCommandEpoch) SupportsAdoptRestreamTransport() bool {

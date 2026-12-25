@@ -459,7 +459,8 @@ struct Entry {
     /// oldest first (agent-api.md §media_client).
     clients: Vec<String>,
     /// `media_client` reports the runner has yet to take, in order: (token hash, attached).
-    client_reports: Vec<(String, bool)>,
+    /// No hash: the session has no client.
+    client_reports: Vec<(Option<String>, bool)>,
 }
 
 /// The WebTransport sessions this agent holds: their unredeemed token hashes and, once
@@ -566,6 +567,7 @@ impl Registry {
                     hash: hash.to_ascii_lowercase(),
                     expires_at,
                 }],
+                client_reports: vec![(None, false)],
                 ..Entry::default()
             },
         );
@@ -866,7 +868,7 @@ impl Registry {
         // Under the lock that ordered the attach: a takeover's report follows the one it
         // displaced.
         entry.clients.push(hash.clone());
-        entry.client_reports.push((hash, true));
+        entry.client_reports.push((Some(hash), true));
         Ok((media, attached))
     }
 
@@ -877,25 +879,26 @@ impl Registry {
         if let Some(entry) = self.lock().get_mut(session_id) {
             if let Some(at) = entry.clients.iter().position(|h| *h == hash) {
                 entry.clients.remove(at);
-                entry.client_reports.push((hash, false));
+                entry.client_reports.push((Some(hash), false));
             }
         }
     }
 
     /// The session's `media_client` reports since the last call, in order.
-    pub(crate) fn take_client_reports(&self, session_id: &str) -> Vec<(String, bool)> {
+    pub(crate) fn take_client_reports(&self, session_id: &str) -> Vec<(Option<String>, bool)> {
         self.lock()
             .get_mut(session_id)
             .map(|entry| std::mem::take(&mut entry.client_reports))
             .unwrap_or_default()
     }
 
-    /// Every connection attached now, as (session id, token hash), each session's oldest
-    /// first: the re-send a new control-plane connection is owed.
-    pub(crate) fn attached_clients(&self) -> Vec<(String, String)> {
+    /// Every live session with the token hash of its client, `None` for no client: what a
+    /// new control-plane connection is told. The last `hello` accepted is the client.
+    pub(crate) fn client_snapshot(&self) -> Vec<(String, Option<String>)> {
         self.lock()
             .iter()
-            .flat_map(|(id, entry)| entry.clients.iter().map(move |h| (id.clone(), h.clone())))
+            .filter(|(_, entry)| entry.ended_at.is_none())
+            .map(|(id, entry)| (id.clone(), entry.clients.last().cloned()))
             .collect()
     }
 }
@@ -1070,7 +1073,7 @@ impl Tap {
 
     /// The session's `media_client` reports since the last call. They are the registry's,
     /// not this tap's: a rebuild's new tap takes what the old one's clients left behind.
-    pub(crate) fn take_client_reports(&self) -> Vec<(String, bool)> {
+    pub(crate) fn take_client_reports(&self) -> Vec<(Option<String>, bool)> {
         self.registry.take_client_reports(&self.session_id)
     }
 }

@@ -7729,8 +7729,8 @@ async fn pyrowave_branch_build_failure_on_adoption_keeps_play_token_for_fresh_bu
     let _ = raw_pipe.set_state(gst::State::Null);
 }
 
-/// agent-api.md §media_client: one `attached` per accepted `hello` and one `detached` per
-/// connection end, in the order they happened, each naming its token's hash.
+/// agent-api.md §media_client: a clientless report at the assign, one `attached` per accepted
+/// `hello` and one `detached` per connection end, in the order they happened.
 #[test]
 fn accepted_hellos_and_their_ends_are_reported_in_order() {
     let registry = Registry::default();
@@ -7741,31 +7741,33 @@ fn accepted_hellos_and_their_ends_are_reported_in_order() {
     assert!(registry.set_ready_synthetic("s1").is_some());
 
     assert_eq!(registry.probe_hello("s1", "refused"), Err("auth_failed"));
-    assert!(registry.take_client_reports("s1").is_empty());
+    assert_eq!(registry.take_client_reports("s1"), [(None, false)]);
+    assert_eq!(registry.client_snapshot(), [("s1".to_string(), None)]);
 
     // A takeover: the second hello is accepted before the first connection ends.
     registry.probe_hello("s1", "t1").unwrap();
     registry.probe_hello("s1", "t2").unwrap();
     assert_eq!(
-        registry.attached_clients(),
-        [
-            ("s1".to_string(), t1.clone()),
-            ("s1".to_string(), t2.clone())
-        ]
+        registry.client_snapshot(),
+        [("s1".to_string(), Some(t2.clone()))]
     );
     registry.client_left("s1", "t1");
     registry.client_left("s1", "t1");
     registry.client_left("s1", "refused");
     assert_eq!(
         registry.take_client_reports("s1"),
-        [(t1.clone(), true), (t2.clone(), true), (t1, false)]
+        [
+            (Some(t1.clone()), true),
+            (Some(t2.clone()), true),
+            (Some(t1), false)
+        ]
     );
     assert!(registry.take_client_reports("s1").is_empty());
-    assert_eq!(registry.attached_clients(), [("s1".to_string(), t2)]);
+    assert_eq!(registry.client_snapshot(), [("s1".to_string(), Some(t2))]);
 
-    // An ended session owes no `detached`, and a reconnect re-sends nothing for it.
+    // An ended session owes no `detached`, and a registration reports nothing for it.
     registry.end("s1");
     registry.client_left("s1", "t2");
     assert!(registry.take_client_reports("s1").is_empty());
-    assert!(registry.attached_clients().is_empty());
+    assert!(registry.client_snapshot().is_empty());
 }

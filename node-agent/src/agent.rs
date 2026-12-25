@@ -2361,7 +2361,14 @@ async fn connect_and_run(
     sessions.mgr.policy_agent = Some(policy);
     // #1771: the snapshots go out after `capacity`, the handshake's next message.
     let mut lifecycle_resend = sessions.mgr.lifecycle_connected(lifecycle_v1);
-    lifecycle_resend.extend(sessions.mgr.media_clients_connected(media_v1));
+    lifecycle_resend.extend(
+        sessions.mgr.media_clients_connected(
+            media_v1,
+            crate::webtransport::registry()
+                .map(|registry| registry.client_snapshot())
+                .unwrap_or_default(),
+        ),
+    );
     health.set_connected(true);
     // #128: the control plane is back, so the sessions held across the outage are
     // safe. Disarmed HERE rather than at the top of the reconnect loop: doing it
@@ -4596,7 +4603,7 @@ impl SessionManager {
     fn media_client_msg(
         &self,
         session_id: &str,
-        token_hash: String,
+        token_hash: Option<String>,
         attached: bool,
     ) -> Option<AgentMsg> {
         self.media_client_v1.then(|| AgentMsg::MediaClient {
@@ -4607,15 +4614,21 @@ impl SessionManager {
         })
     }
 
-    /// A new connection: whether it takes `media_client`, and every client attached now. The
-    /// control plane forgot them with the old connection (agent-api.md §media_client).
-    fn media_clients_connected(&mut self, echoed: bool) -> Vec<AgentMsg> {
+    /// A new connection: whether it takes `media_client`, and one for each of `sessions` (the
+    /// registry's snapshot), with its client or without. The control plane knows nothing of a
+    /// session on a new connection until then (agent-api.md §media_client).
+    fn media_clients_connected(
+        &mut self,
+        echoed: bool,
+        sessions: Vec<(String, Option<String>)>,
+    ) -> Vec<AgentMsg> {
         self.media_client_v1 = echoed;
-        crate::webtransport::registry()
-            .map(|registry| registry.attached_clients())
-            .unwrap_or_default()
+        sessions
             .into_iter()
-            .filter_map(|(id, hash)| self.media_client_msg(&id, hash, true))
+            .filter_map(|(id, hash)| {
+                let attached = hash.is_some();
+                self.media_client_msg(&id, hash, attached)
+            })
             .collect()
     }
 
@@ -15772,18 +15785,53 @@ mod tests {
     fn media_client_is_sent_only_after_the_capability_echo() {
         let (mut mgr, _warm) = warm_manager();
         let report = |attached| SessionEvent::MediaClient {
-            token_hash: "ab".into(),
+            token_hash: Some("ab".into()),
             attached,
         };
-        mgr.media_clients_connected(false);
+        assert!(mgr.media_clients_connected(false, Vec::new()).is_empty());
         assert!(mgr.relay("p0", report(true)).is_empty());
-        mgr.media_clients_connected(true);
+        mgr.media_clients_connected(true, Vec::new());
         let wire = |state: &str| {
             serde_json::json!({"type": "media_client", "session_id": "p0",
                 "transport": "webtransport", "state": state, "token_hash": "ab"})
         };
         assert_eq!(as_wire(mgr.relay("p0", report(true))), [wire("attached")]);
         assert_eq!(as_wire(mgr.relay("p0", report(false))), [wire("detached")]);
+    }
+
+    /// Amendment 121: after a registration every live WebTransport session is reported once,
+    /// with its client or as having none, and an ended session not at all.
+    #[test]
+    fn a_registration_reports_every_live_webtransport_session_once() {
+        let (mut mgr, _warm) = warm_manager();
+        let registry = crate::webtransport::Registry::default();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let hash = crate::webtransport::Registry::token_hash_for_test;
+        for (id, token) in [("with", "t1"), ("without", "t2"), ("ended", "t3")] {
+            registry.assign(id, &hash(token), later);
+            assert!(registry.set_ready_synthetic(id).is_some());
+        }
+        // Two hellos on one session: the last accepted is its client.
+        assert!(registry.add_token("with", &hash("t4"), later));
+        registry.probe_hello("with", "t1").unwrap();
+        registry.probe_hello("with", "t4").unwrap();
+        registry.probe_hello("ended", "t3").unwrap();
+        registry.end("ended");
+
+        assert!(mgr
+            .media_clients_connected(false, registry.client_snapshot())
+            .is_empty());
+        let mut sent = as_wire(mgr.media_clients_connected(true, registry.client_snapshot()));
+        sent.sort_by_key(|m| m["session_id"].as_str().map(str::to_string));
+        assert_eq!(
+            sent,
+            [
+                serde_json::json!({"type": "media_client", "session_id": "with",
+                    "transport": "webtransport", "state": "attached", "token_hash": hash("t4")}),
+                serde_json::json!({"type": "media_client", "session_id": "without",
+                    "transport": "webtransport", "state": "detached"}),
+            ]
+        );
     }
 
     /// #1771: on a (re)connect with a live session the control plane's handshake reads

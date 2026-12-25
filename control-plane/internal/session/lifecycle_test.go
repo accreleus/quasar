@@ -408,8 +408,6 @@ type fakeDispatcher struct {
 	lastStop *agentws.SessionStopCmd
 	// lifecycleV1 is the host connection's session_lifecycle_v1.
 	lifecycleV1 bool
-	// mediaClientV1 is the host connection's media_client_v1.
-	mediaClientV1 bool
 	// noAck records commands sent WITHOUT an ack. AgentHeartbeat's reverse
 	// reconcile must use Send, never SendWithAck: it runs inside the agent WS
 	// read loop, and that same loop is what would have to read the ack (#128).
@@ -913,10 +911,4 @@ func (d *fakeDispatcher) SupportsSessionLifecycle(string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.lifecycleV1
-}
-
-func (d *fakeDispatcher) SupportsMediaClient(string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.mediaClientV1
 }

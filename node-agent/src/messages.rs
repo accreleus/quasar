@@ -292,12 +292,14 @@ pub enum AgentMsg {
         end_reason: Option<&'static str>,
     },
     /// Amendment 121: a WebTransport connection whose `hello` was accepted, or its end. Sent
-    /// only to a control plane that echoed `media_client_v1`. `token_hash` names the connection.
+    /// only to a control plane that echoed `media_client_v1`. `token_hash` names the
+    /// connection; `None` on the `detached` that reports a session with no client.
     MediaClient {
         session_id: String,
         transport: &'static str,
         state: &'static str,
-        token_hash: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token_hash: Option<String>,
     },
     /// Amendment 108: the session's lifecycle facts, whole, stamped with the last `swap_id`
     /// received (`null` before any swap). Sent only to a control plane that echoed
@@ -2893,19 +2895,27 @@ mod tests {
         assert_eq!(LaunchProgress::shaders(250).percent, 100);
     }
 
-    /// agent-api.md §media_client: the wire shape, `token_hash` on both states.
+    /// agent-api.md §media_client: the wire shape; a clientless `detached` has no `token_hash`.
     #[test]
     fn media_client_wire_shape() {
-        let msg = AgentMsg::MediaClient {
-            session_id: "s1".into(),
-            transport: "webtransport",
-            state: "detached",
-            token_hash: "ab".into(),
+        let msg = |token_hash| {
+            serde_json::to_value(AgentMsg::MediaClient {
+                session_id: "s1".into(),
+                transport: "webtransport",
+                state: "detached",
+                token_hash,
+            })
+            .unwrap()
         };
         assert_eq!(
-            serde_json::to_value(msg).unwrap(),
+            msg(Some("ab".to_string())),
             serde_json::json!({"type": "media_client", "session_id": "s1",
                 "transport": "webtransport", "state": "detached", "token_hash": "ab"})
+        );
+        assert_eq!(
+            msg(None),
+            serde_json::json!({"type": "media_client", "session_id": "s1",
+                "transport": "webtransport", "state": "detached"})
         );
     }
 }
