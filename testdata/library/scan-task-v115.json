@@ -1,0 +1,21 @@
+{
+  "scan_id": "11111111-2222-4333-8444-555555555555",
+  "root_path": "/var/lib/quasar/homes/opaque-user-home",
+  "relative_roots": [
+    ".local/share/Steam/steamapps",
+    ".steam/steam/steamapps"
+  ],
+  "max_entries": 512,
+  "max_manifest_bytes": 1048576,
+  "home_container_path": "/home/quasar",
+  "scan_mounts": [
+    {
+      "source": "/mnt/games/steam-library",
+      "destination": "/games"
+    },
+    {
+      "source": "/mnt/nvme/steamapps",
+      "destination": "/home/quasar/.local/share/Steam/steamapps"
+    }
+  ]
+}
