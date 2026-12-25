@@ -29,6 +29,11 @@ describe("hosts drawer", () => {
     expect(rule(".hosts-page .exp-readiness")).toMatch(/white-space:\s*normal/);
   });
 
+  it("keeps a drawer note as wide as the card while the table scrolls", () => {
+    expect(rule(".hosts-page .table-wrap")).toMatch(/container-type:\s*inline-size/);
+    expect(rule(".hosts-page .exp-row > td > .note")).toMatch(/max-width:\s*calc\(100cqw/);
+  });
+
   it("breaks a long remediation token rather than overflowing the card", () => {
     expect(rule(".hosts-page .exp-readiness code")).toMatch(/overflow-wrap:\s*anywhere/);
   });

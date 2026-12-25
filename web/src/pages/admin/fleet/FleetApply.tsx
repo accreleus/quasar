@@ -36,7 +36,7 @@ import {
   willBeSkipped,
   willBeUpdated,
 } from "./preflight";
-import { eligibilityText, hasUpdate, prefixed, preflightCheckText, releaseLabel, runStateText } from "./releasesCopy";
+import { eligibilityText, hasUpdate, isRolledBack, prefixed, preflightCheckText, releaseLabel, runStateText } from "./releasesCopy";
 
 function hostCount(n: number): string {
   return `${n} host${n === 1 ? "" : "s"}`;
@@ -247,7 +247,7 @@ function FleetApplyModal({
           </ul>
         </div>
       )}
-      <label className="rowflex">
+      <label className="check">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
         <span>Update now — ends every live session on {migrates ? "the instance" : hostCount(hosts)}</span>
       </label>
@@ -313,7 +313,7 @@ function DatabaseNote({
             dumps, restores or upgrades it. Take a backup with your own tools before you continue:
             it is the only way back if the update fails.
           </div>
-          <label className="rowflex">
+          <label className="check">
             <input
               type="checkbox"
               checked={confirmed}
@@ -392,6 +392,10 @@ export function FleetRunPanel({
   const blocked = run.cancel_requested || nothingLeftToStop(run, targets);
   const current = currentTargetName(run);
   const partial = run.state === "succeeded_partial";
+  // #1870: a restore that undoes the control-plane step still ends the run `failed`.
+  const undone =
+    run.state === "failed" &&
+    run.attempts.some((a) => a.target === "control_plane" && isRolledBack(a.reason));
   // Retry is a plain fleet apply of the same release carrying `retry_of`: the
   // updated targets read up_to_date and are skipped, so only the hosts left
   // behind move. Offered on a partial run only, never on a failed one.
@@ -455,9 +459,11 @@ export function FleetRunPanel({
 
   return (
     <>
-      <div className="rowflex center">
-        <Chip variant={RUN_STATE_CHIP[run.state] ?? "neutral"}>{run.state}</Chip>
-        <span>{runStateText(run.state)}</span>
+      <div className="rowflex center mb3">
+        <Chip variant={undone ? "neutral" : (RUN_STATE_CHIP[run.state] ?? "neutral")}>
+          {undone ? "Rolled back" : run.state}
+        </Chip>
+        <span>{undone ? "A restore undid this update." : runStateText(run.state)}</span>
         {/* #122: an admin finding a fleet run they did not start is owed the
             explanation, and `requested_by` cannot give it — that is null both
             for an unattended run and for one whose requesting admin was later

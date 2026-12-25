@@ -362,6 +362,7 @@ export const UTILITIES: ReadonlyMap<string, string> = new Map([
   ["margin-bottom:var(--s4)", "mb4"],
   ["margin-bottom:var(--s5)", "mb5"],
   ["margin-bottom:var(--s6)", "mb6"],
+  ["margin-left:var(--s2)", "ml2"],
   ["margin-left:auto", "ml-auto"],
   ["white-space:nowrap", "nowrap"],
   ["text-align:right", "right"],

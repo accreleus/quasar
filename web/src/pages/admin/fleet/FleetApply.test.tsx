@@ -680,6 +680,17 @@ describe("LastRunPanel (#190)", () => {
     expect(screen.queryByRole("button", { name: "Retry skipped hosts" })).not.toBeInTheDocument();
   });
 
+  it("reads a run whose control-plane step a restore undid as rolled back, not failed (#1870)", () => {
+    renderPanel(run({
+      state: "failed",
+      current_target: null,
+      attempts: [attempt({ target: "control_plane", host_id: null, state: "failed", reason: "rolled_back" as never })],
+    }));
+    expect(screen.getByText("A restore undid this update.")).toBeInTheDocument();
+    expect(screen.queryByText("Stopped at the first target that failed.")).not.toBeInTheDocument();
+    expect(screen.queryByText("failed")).not.toBeInTheDocument();
+  });
+
   it("shows nothing for a clean success", async () => {
     mocked.getPlatformReleases.mockResolvedValue(view({ available: [release({ source_commit: CP_COMMIT })] }));
     mocked.listPlatformApplyRuns.mockResolvedValue({
