@@ -1913,6 +1913,40 @@ async fn only_a_client_that_sends_feedback_takes_quic_congestion_control_away() 
     assert!(governed && kbps >= 4000, "feedback: governed at {kbps}");
 }
 
+/// #1792: the send loop gives a governed connection's keyframe room past QUIC's window. The rest of
+/// the change is tested in `congestion::tests`.
+#[tokio::test]
+async fn a_keyframe_on_a_clean_governed_path_is_given_room() {
+    let captured = Captured::default();
+    let _logs = capture_info(&captured);
+    let agent = governed_agent(Stream::Av1Heavy).await;
+    let (session, mut send, _recv, _) = agent.hello(TOKEN).await;
+    let mut path = Arrivals::default();
+    let mut report = tokio::time::interval(Duration::from_millis(50));
+    let mut ask = tokio::time::interval(Duration::from_millis(300));
+    let end = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(end);
+    loop {
+        tokio::select! {
+            d = session.read_datagram() => path.receive(&d.unwrap()),
+            _ = report.tick() => {
+                if let Some(fb) = path.feedback() {
+                    write_message(&mut send, &fb).await.unwrap();
+                }
+            }
+            _ = ask.tick() => {
+                let ask = json!({"type": "keyframe_request", "reason": "startup"});
+                write_message(&mut send, &ask).await.unwrap();
+            }
+            () = &mut end => break,
+        }
+    }
+    assert!(governed_at_leave(send, &captured).await.0);
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("keyframes_given_room="));
+    assert!(!logs.contains("keyframes_given_room=0 "), "none was");
+}
+
 /// §Feedback: while PyroWave is active its own rate controller stands in for the estimate,
 /// so its feedback leaves QUIC congestion control in place.
 #[tokio::test]
