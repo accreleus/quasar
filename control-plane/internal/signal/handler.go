@@ -371,7 +371,8 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		// R1c: 4410, not 4404, which would make the client mint again and take the session back.
 		wsClose(wsCloseTakenOver, "session attached from another client", "later-mint-attached")
 		// Closing with client bytes unread resets the connection, and the client can then lose
-		// the 4410. Discard them until the client answers the close, or the bound passes.
+		// the 4410. Discard them until the client answers the close, or the bound passes; not in
+		// closeAfterPeer, whose FIN makes some proxies end the tunnel before the client's answer.
 		conn.SetPongHandler(nil) // the one above would extend the bound
 		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
 		for err = nil; err == nil; {
