@@ -145,7 +145,7 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 	details := map[string]any{"tag": out.Tag, "sha512": out.SHA512, "mappings_cleared": out.MappingsCleared,
 		"default_cleared": out.DefaultCleared, "host_count": len(out.HostIDs)}
 	audit.CapIDs(details, "host_ids", out.HostIDs)
-	auditID, err := audit.RecordTxID(ctx, tx, actorID, "compat_tool.force_remove", "compat_tool", id, details)
+	activityID, err := audit.RecordTxID(ctx, tx, actorID, "compat_tool.force_remove", "compat_tool", id, details)
 	if err != nil {
 		return out, err
 	}
@@ -159,16 +159,15 @@ func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, e
 	after()
 	// The removal stands, so a client hanging up must not cut its stops off.
 	ctx = context.WithoutCancel(ctx)
+	outcome := map[string]any{"activity_id": activityID}
 	if out.StoppedIDs, err = s.stopTool(ctx, id); err != nil {
-		details["sessions_stop_failed"] = true
+		outcome["sessions_stop_failed"] = true
 		slog.Warn("compat tools: force-remove stop step incomplete; it is retried", "tool_id", id, "err", err)
 	}
 	out.SessionsStopped = len(out.StoppedIDs)
-	details["sessions_stopped"] = out.SessionsStopped
-	audit.CapIDs(details, "stopped_session_ids", out.StoppedIDs)
-	if err := audit.SetDetails(ctx, s.pool, auditID, details); err != nil {
-		slog.Warn("compat tools: the force-remove audit row lacks its stopped sessions", "tool_id", id, "err", err)
-	}
+	outcome["sessions_stopped"] = out.SessionsStopped
+	audit.CapIDs(outcome, "stopped_session_ids", out.StoppedIDs)
+	audit.RecordOutcome(ctx, s.pool, actorID, "compat_tool.sessions_stopped", "compat_tool", id, outcome)
 	return out, nil
 }
 

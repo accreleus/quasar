@@ -12,10 +12,15 @@
 //   - Everything else (settings, starts, retries, reports) uses TryRecord after the
 //     change: the state it describes can still be read back.
 //   - An effect outside the database (an agent command, a file) never runs inside
-//     the transaction. One that starts from a commit is recorded with that commit,
-//     and what it achieved is added with RecordTxID and SetDetails. One that has
-//     already happened when the control plane hears of it, with no commit to join
-//     (platform.remove.host), is recorded at once and its loss logged in full.
+//     the transaction. One that starts from a commit is ordered by that commit's row,
+//     and what it achieved is a second row (RecordOutcome) naming the first one's id.
+//     One that has already happened when the control plane hears of it is recorded at
+//     once, its loss logged in full: platform.remove.host, storage.gc.confirm.
+//   - The order behind every storage.gc.confirm has its own row (the home's, user's,
+//     app's or host's delete), with one exception: the sweep of expired development
+//     accounts (auth.ReapEphemeral) records nothing, since nobody ordered it.
+//
+// Rows are only ever inserted: no statement updates or deletes one.
 package audit
 
 import (
@@ -28,7 +33,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -149,7 +153,7 @@ func RecordTx(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType, t
 }
 
 // RecordTxID is RecordTx for a change whose outcome is known only later: it
-// returns the row's id for SetDetails.
+// returns the row's id, for the outcome's row to name as activity_id.
 func RecordTxID(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType, targetID string, details map[string]any) (int64, error) {
 	b, err := boundedDetails(details)
 	if err != nil {
@@ -164,22 +168,14 @@ func RecordTxID(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType,
 	return id, nil
 }
 
-// Execer is satisfied by both *pgxpool.Pool and pgx.Tx.
-type Execer interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-}
-
-// SetDetails replaces the details of a row the same operation wrote with
-// RecordTxID. The one exception to append-only: nothing else may edit a row.
-func SetDetails(ctx context.Context, db Execer, id int64, details map[string]any) error {
-	b, err := boundedDetails(details)
-	if err != nil {
-		return err
+// RecordOutcome records what a committed change, or a host, has already done.
+// Nothing can take that back, so a client hanging up does not cost the row and a
+// lost row leaves its facts in the log.
+func RecordOutcome(ctx context.Context, pool *pgxpool.Pool, actorUserID, action, targetType, targetID string, details map[string]any) {
+	if err := NewStore(pool).Record(context.WithoutCancel(ctx), actorUserID, action, targetType, targetID, details); err != nil {
+		slog.Error("admin activity lost; what it records has happened", "action", action, "actor_user_id", actorUserID,
+			"target_type", targetType, "target_id", targetID, "details", details, "err", err)
 	}
-	if _, err := db.Exec(ctx, `UPDATE admin_activity SET details = $2::jsonb WHERE id = $1`, id, b); err != nil {
-		return fmt.Errorf("complete audit event: %w", err)
-	}
-	return nil
 }
 
 // maxTargetIDLen mirrors migration 0028's CHECK (length(target_id) <= 200). A

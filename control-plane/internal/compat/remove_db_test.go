@@ -82,9 +82,15 @@ func TestForceRemoveClearsMappingsAndDefaultStopsHoldersAndAudits(t *testing.T) 
 		t.Error("the fleet default still names the tool")
 	}
 	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.force_remove' AND target_id = $1
-		AND (details->>'mappings_cleared')::int = 2 AND (details->>'sessions_stopped')::int = 1 AND details->>'default_cleared' = 'true'
-		AND details->'stopped_session_ids' = to_jsonb(ARRAY[$2::text]) AND jsonb_typeof(details->'host_ids') = 'array' AND (details->>'host_count')::int = (SELECT count(*) FROM hosts)`, id, holder); n != 1 {
-		t.Errorf("%d force_remove audit rows with the counts, the stopped session ids and a host list, want 1", n)
+		AND (details->>'mappings_cleared')::int = 2 AND details->>'default_cleared' = 'true'
+		AND jsonb_typeof(details->'host_ids') = 'array' AND (details->>'host_count')::int = (SELECT count(*) FROM hosts)`, id); n != 1 {
+		t.Errorf("%d force_remove audit rows with the counts and a host list, want 1", n)
+	}
+	if n := h.count(`SELECT count(*) FROM admin_activity o JOIN admin_activity r ON r.id = (o.details->>'activity_id')::bigint
+		WHERE o.action = 'compat_tool.sessions_stopped' AND o.target_id = $1 AND r.action = 'compat_tool.force_remove'
+		AND o.actor_user_id = r.actor_user_id AND o.target_type = r.target_type AND o.target_id = r.target_id
+		AND o.details = jsonb_build_object('activity_id', r.id, 'sessions_stopped', 1, 'stopped_session_ids', ARRAY[$2::text])`, id, holder); n != 1 {
+		t.Errorf("%d sessions_stopped rows naming the removal and the stopped session, want 1", n)
 	}
 
 	// The host is told to remove the tool without waiting for anything.
@@ -106,9 +112,9 @@ func TestTheStopStepIsRetriedUntilEveryHolderEnds(t *testing.T) {
 	if code, out := h.forceRemove(id, h.admin); code != http.StatusOK || out["sessions_stopped"] != 0.0 {
 		t.Fatalf("force-remove with a failing stop: %d %v", code, out)
 	}
-	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.force_remove' AND target_id = $1
+	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.sessions_stopped' AND target_id = $1
 		AND details->>'sessions_stop_failed' = 'true' AND (details->>'sessions_stopped')::int = 0`, id); n != 1 {
-		t.Errorf("%d force_remove audit rows say the stop failed, want 1", n)
+		t.Errorf("%d sessions_stopped audit rows say the stop failed, want 1", n)
 	}
 	if err := h.store.StopHolders(context.Background()); err == nil {
 		t.Error("a failed stop is not reported")
@@ -150,9 +156,9 @@ func TestForceRemoveStopsHoldersAfterTheClientHangsUp(t *testing.T) {
 	if s := h.sessionState(holder); s != "stopped" {
 		t.Errorf("the holder is %s, want stopped", s)
 	}
-	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.force_remove' AND target_id = $1
+	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.sessions_stopped' AND target_id = $1
 		AND (details->>'sessions_stopped')::int = 1 AND NOT details ? 'sessions_stop_failed'`, id); n != 1 {
-		t.Errorf("%d force_remove audit rows with the stopped session, want 1", n)
+		t.Errorf("%d sessions_stopped audit rows with the stopped session, want 1", n)
 	}
 }
 
@@ -315,9 +321,9 @@ func TestDisablingAnInstalledToolRemovesItFromEveryHost(t *testing.T) {
 	}
 }
 
-// Two id lists of a big force-remove must still fit the audit row's 4096-byte bound, or the row is
+// The id lists of a big force-remove must still fit an audit row's 4096-byte bound, or the row is
 // lost; each list is cut and says so.
-func TestAForceRemoveOfManySessionsStillWritesItsAuditRow(t *testing.T) {
+func TestAForceRemoveOfManySessionsStillWritesItsAuditRows(t *testing.T) {
 	h := newHarness(t)
 	id, _, name := h.ge()
 	for i := 0; i < 120; i++ {
@@ -328,9 +334,13 @@ func TestAForceRemoveOfManySessionsStillWritesItsAuditRow(t *testing.T) {
 		t.Fatalf("force-remove: %d %v", code, out)
 	}
 	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.force_remove' AND target_id = $1
-		AND jsonb_array_length(details->'stopped_session_ids') <= 100 AND details->>'stopped_session_ids_truncated' = 'true'
 		AND details->>'host_ids_truncated' = 'true' AND (details->>'host_count')::int = (SELECT count(*) FROM hosts)`, id); n != 1 {
-		t.Errorf("%d force_remove audit rows for 120 sessions and 120 hosts, want 1 (truncated, host_count = every host)", n)
+		t.Errorf("%d force_remove audit rows for 120 hosts, want 1 (truncated, host_count = every host)", n)
+	}
+	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.sessions_stopped' AND target_id = $1
+		AND jsonb_array_length(details->'stopped_session_ids') <= 100 AND details->>'stopped_session_ids_truncated' = 'true'
+		AND (details->>'sessions_stopped')::int = 120 AND details ? 'activity_id'`, id); n != 1 {
+		t.Errorf("%d sessions_stopped audit rows for 120 sessions, want 1 (truncated, with the true count)", n)
 	}
 }
 

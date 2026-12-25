@@ -190,11 +190,11 @@ func (s *store) grantEntitlement(ctx context.Context, appID, subjectType string,
 // revokeEntitlement deletes one entitlement by id, scoped to the app in the
 // path so a stale pair is a 404 not a cross-app delete. Does not filter on
 // granted_by: a 'provider' row (Phase 4) must be revocable through this path
-// too.
-func (s *store) revokeEntitlement(ctx context.Context, actorID, appID, entitlementID string) (auditRow, error) {
+// too. Returns the id of its audit row.
+func (s *store) revokeEntitlement(ctx context.Context, actorID, appID, entitlementID string) (activityID int64, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return auditRow{}, fmt.Errorf("begin revoke entitlement: %w", err)
+		return 0, fmt.Errorf("begin revoke entitlement: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	var subjectType, grantedBy string
@@ -205,32 +205,25 @@ func (s *store) revokeEntitlement(ctx context.Context, actorID, appID, entitleme
 		RETURNING subject_type, subject_id::text, granted_by`, entitlementID, appID).
 		Scan(&subjectType, &subjectID, &grantedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return auditRow{}, ErrNotFound
+		return 0, ErrNotFound
 	}
 	if err != nil {
-		return auditRow{}, fmt.Errorf("revoke entitlement: %w", err)
+		return 0, fmt.Errorf("revoke entitlement: %w", err)
 	}
 	// granted_by is recorded because a revoked 'provider' row can be re-granted by
 	// the next sync; the audit row explains that.
-	row := auditRow{details: map[string]any{
+	if activityID, err = audit.RecordTxID(ctx, tx, actorID, "app.entitlement.revoke", "app", appID, map[string]any{
 		"entitlement_id": entitlementID,
 		"subject_type":   subjectType,
 		"subject_id":     derefOr(subjectID, ""),
 		"granted_by":     grantedBy,
-	}}
-	if row.id, err = audit.RecordTxID(ctx, tx, actorID, "app.entitlement.revoke", "app", appID, row.details); err != nil {
-		return auditRow{}, err
+	}); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return auditRow{}, fmt.Errorf("commit revoke entitlement: %w", err)
+		return 0, fmt.Errorf("commit revoke entitlement: %w", err)
 	}
-	return row, nil
-}
-
-// auditRow is a committed admin_activity row endUnentitledSessions completes.
-type auditRow struct {
-	id      int64
-	details map[string]any
+	return activityID, nil
 }
 
 // grantOnCreate writes the ('all', granted_by='admin') entitlement that makes a
@@ -376,7 +369,7 @@ func (h *Handler) handleRevokeEntitlement(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "ids must be UUIDs")
 		return
 	}
-	row, err := h.store.revokeEntitlement(r.Context(), derefOr(actorID(r), ""), appID, entID)
+	activityID, err := h.store.revokeEntitlement(r.Context(), derefOr(actorID(r), ""), appID, entID)
 	if errors.Is(err, ErrNotFound) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "entitlement not found")
 		return
@@ -385,7 +378,7 @@ func (h *Handler) handleRevokeEntitlement(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not revoke entitlement")
 		return
 	}
-	h.endUnentitledSessions(r, appID, row)
+	h.endUnentitledSessions(r, appID, activityID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -394,28 +387,28 @@ func (h *Handler) handleRevokeEntitlement(w http.ResponseWriter, r *http.Request
 const maxAuditedStoppedSessions = 50
 
 // endUnentitledSessions stops the sessions an entitlement removal on appID left
-// unentitled (control-api.md amendment 23) and adds them to the removal's audit
-// row. A client hanging up stops neither. A failure is recorded and logged, not surfaced:
-// the removal is committed, a retried request would not sweep again, and the
-// periodic sweep (session.RunEntitlementSweep) finishes the job.
-func (h *Handler) endUnentitledSessions(r *http.Request, appID string, row auditRow) {
+// unentitled (control-api.md amendment 23) and records the outcome in its own row,
+// naming the removal's (activityID). It writes that row even for no session, so a
+// missing one means "not recorded". A client hanging up stops neither. A failure is
+// recorded and logged, not surfaced: the removal is committed, a retried request
+// would not sweep again, and the periodic sweep (session.RunEntitlementSweep)
+// finishes the job.
+func (h *Handler) endUnentitledSessions(r *http.Request, appID string, activityID int64) {
 	if h.stopUnentitled == nil {
 		return
 	}
-	ctx, details := context.WithoutCancel(r.Context()), row.details
+	ctx := context.WithoutCancel(r.Context())
 	stopped, err := h.stopUnentitled(ctx, appID)
-	details["sessions_stopped"] = len(stopped)
+	outcome := map[string]any{"activity_id": activityID, "sessions_stopped": len(stopped)}
 	if len(stopped) > 0 {
-		details["stopped_session_ids"] = stopped[:min(len(stopped), maxAuditedStoppedSessions)]
+		outcome["stopped_session_ids"] = stopped[:min(len(stopped), maxAuditedStoppedSessions)]
 	}
 	if err != nil {
-		details["sessions_stop_failed"] = true
+		outcome["sessions_stop_failed"] = true
 		slog.Error("stop sessions after entitlement removal failed; the entitlement sweep retries",
 			"app_id", appID, "err", err)
 	}
-	if err := audit.SetDetails(ctx, h.store.pool, row.id, details); err != nil {
-		slog.Warn("the entitlement removal's audit row lacks its stopped sessions", "app_id", appID, "err", err)
-	}
+	audit.RecordOutcome(ctx, h.store.pool, derefOr(actorID(r), ""), "app.entitlement.sessions_stopped", "app", appID, outcome)
 }
 
 func derefOr(p *string, fallback string) string {

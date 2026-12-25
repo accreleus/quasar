@@ -4,10 +4,12 @@ package storage
 // TEST_DATABASE_URL-gated (see gc_test.go helpers); reuses testDB/seedUser/etc.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -320,11 +322,39 @@ func TestAgentGCEndpoints_PendingAndConfirm(t *testing.T) {
 	}
 }
 
-// #1856: a reaped home stays indexed until its audit row can be written, and one
-// confirm is one row whose count is the homes really deleted.
-func TestGCConfirm_CommitsWithItsAuditRow(t *testing.T) {
+// #1856: the host has already removed the data, so a lost audit row refuses nothing
+// and leaves its facts in the log.
+func TestGCConfirm_LogsARecordItCouldNotWrite(t *testing.T) {
 	pool := testDB(t)
-	mgr := NewLocal(pool, t.TempDir())
+	u := seedUser(t, pool, "audit@test")
+	hostA := seedHostWithSecret(t, pool, "node-a", "s")
+	home := insertHome(t, pool, u, seedApp(t, pool, "a1"), hostA)
+	setGCAfter(t, pool, home, "interval '25 hours'")
+	audittest.Refuse(t, pool, "storage.gc.confirm")
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	deleted, err := NewLocal(pool, t.TempDir()).GCConfirm(context.Background(), hostA, []string{home, "gone"})
+	must(t, err)
+	if deleted != 1 {
+		t.Errorf("deleted = %d, want 1", deleted)
+	}
+	if n := audittest.Count(t, pool, "storage.gc.confirm", hostA); n != 0 {
+		t.Fatalf("%d audit rows, want the write refused", n)
+	}
+	for _, want := range []string{"storage.gc.confirm", hostA, "deleted:1 requested:2"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log lacks %q: %s", want, logs.String())
+		}
+	}
+}
+
+// #1856: one confirm is one row whose count is the homes really deleted, also when a
+// later home fails.
+func TestGCConfirm_OneRowCountsWhatWasDeleted(t *testing.T) {
+	pool := testDB(t)
 	ctx := context.Background()
 	u := seedUser(t, pool, "audit@test")
 	hostA := seedHostWithSecret(t, pool, "node-a", "s")
@@ -335,25 +365,15 @@ func TestGCConfirm_CommitsWithItsAuditRow(t *testing.T) {
 		ids = append(ids, h)
 	}
 
-	lift := audittest.Refuse(t, pool, "storage.gc.confirm")
-	if deleted, err := mgr.GCConfirm(ctx, hostA, ids); err == nil || deleted != 0 {
-		t.Errorf("confirm with a failing audit write: deleted %d, err %v", deleted, err)
+	// Postgres refuses a NUL byte in text, so the third id fails after two deletions.
+	deleted, err := NewLocal(pool, t.TempDir()).GCConfirm(ctx, hostA, append(ids, "\x00"))
+	if err == nil || deleted != 2 {
+		t.Errorf("deleted %d, err %v, want 2 and the third id's error", deleted, err)
 	}
 	var n int
-	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM user_homes WHERE id::text = ANY($1)`, ids).Scan(&n))
-	if n != 2 {
-		t.Errorf("%d homes after the refused confirm, want 2", n)
-	}
-
-	lift()
-	deleted, err := mgr.GCConfirm(ctx, hostA, ids)
-	must(t, err)
-	if deleted != 2 {
-		t.Errorf("deleted = %d, want 2", deleted)
-	}
 	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM admin_activity WHERE target_id = $1
-		AND details = '{"requested": 2, "deleted": 2}'::jsonb`, hostA).Scan(&n))
+		AND details = '{"requested": 3, "deleted": 2}'::jsonb`, hostA).Scan(&n))
 	if total := audittest.Count(t, pool, "storage.gc.confirm", hostA); n != 1 || total != 1 {
-		t.Errorf("%d audit rows, %d with the full count, want 1 and 1", total, n)
+		t.Errorf("%d audit rows, %d with the true count, want 1 and 1", total, n)
 	}
 }

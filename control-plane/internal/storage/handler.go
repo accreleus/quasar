@@ -208,7 +208,7 @@ func (h *Handler) handleGCConfirm(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not confirm gc")
 		return
 	}
-	if deleted == 0 { // a deletion is recorded with it, by GCConfirm
+	if deleted == 0 { // GCConfirm records any other count
 		h.recordActivity(r.Context(), "", "storage.gc.confirm", "host", hostID, map[string]any{"requested": len(req.HomeIDs), "deleted": 0})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})

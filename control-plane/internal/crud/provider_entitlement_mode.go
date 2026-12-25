@@ -84,18 +84,18 @@ func findProviderAppID(ctx context.Context, tx pgx.Tx, provider string) (string,
 // ErrNotFound only when neither exists.
 //
 // A non-empty appID means the mode committed, even alongside an error: only the
-// read-back of items can fail after the commit. row is then its audit row.
-func (s *store) setProviderEntitlementMode(ctx context.Context, provider, mode string, actorID *string) (appID string, items []Entitlement, pending bool, row auditRow, err error) {
+// read-back of items can fail after the commit. activityID is then its audit row.
+func (s *store) setProviderEntitlementMode(ctx context.Context, provider, mode string, actorID *string) (appID string, items []Entitlement, pending bool, activityID int64, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", nil, false, auditRow{}, fmt.Errorf("begin set provider entitlement mode: %w", err)
+		return "", nil, false, 0, fmt.Errorf("begin set provider entitlement mode: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
 	// Without it the app could be created with 'all' between our existence
 	// check and the stored-mode write.
 	if err := images.LockProviderApp(ctx, tx, provider); err != nil {
-		return "", nil, false, auditRow{}, err
+		return "", nil, false, 0, err
 	}
 
 	appID, err = findProviderAppID(ctx, tx, provider)
@@ -103,10 +103,10 @@ func (s *store) setProviderEntitlementMode(ctx context.Context, provider, mode s
 		var known bool
 		if err := tx.QueryRow(ctx,
 			`SELECT EXISTS (SELECT 1 FROM image_catalog WHERE lower(library_provider) = $1)`, provider).Scan(&known); err != nil {
-			return "", nil, false, auditRow{}, fmt.Errorf("check catalog for provider %q: %w", provider, err)
+			return "", nil, false, 0, fmt.Errorf("check catalog for provider %q: %w", provider, err)
 		}
 		if !known {
-			return "", nil, false, auditRow{}, ErrNotFound
+			return "", nil, false, 0, ErrNotFound
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO pending_provider_entitlement_modes (provider, mode, requested_by)
@@ -114,27 +114,27 @@ func (s *store) setProviderEntitlementMode(ctx context.Context, provider, mode s
 			ON CONFLICT (provider) DO UPDATE
 			   SET mode = EXCLUDED.mode, requested_by = EXCLUDED.requested_by, requested_at = now()
 		`, provider, mode, actorID); err != nil {
-			return "", nil, false, auditRow{}, fmt.Errorf("store entitlement mode for %q: %w", provider, err)
+			return "", nil, false, 0, fmt.Errorf("store entitlement mode for %q: %w", provider, err)
 		}
 		if err := audit.RecordTx(ctx, tx, derefOr(actorID, ""), "app.entitlement.set_mode", "library_provider", provider,
 			map[string]any{"provider": provider, "mode": mode, "pending": true}); err != nil {
-			return "", nil, false, auditRow{}, err
+			return "", nil, false, 0, err
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return "", nil, false, auditRow{}, fmt.Errorf("commit stored entitlement mode for %q: %w", provider, err)
+			return "", nil, false, 0, fmt.Errorf("commit stored entitlement mode for %q: %w", provider, err)
 		}
-		return "", nil, true, auditRow{}, nil
+		return "", nil, true, 0, nil
 	}
 	if err != nil {
-		return "", nil, false, auditRow{}, err
+		return "", nil, false, 0, err
 	}
 
 	// A request stored before the app appeared is superseded by this one.
 	if _, err := tx.Exec(ctx, `DELETE FROM pending_provider_entitlement_modes WHERE provider = $1`, provider); err != nil {
-		return "", nil, false, auditRow{}, fmt.Errorf("clear stored entitlement mode for %q: %w", provider, err)
+		return "", nil, false, 0, fmt.Errorf("clear stored entitlement mode for %q: %w", provider, err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM entitlements WHERE app_id::text = $1`, appID); err != nil {
-		return "", nil, false, auditRow{}, fmt.Errorf("clear provider app entitlements for %q: %w", provider, err)
+		return "", nil, false, 0, fmt.Errorf("clear provider app entitlements for %q: %w", provider, err)
 	}
 
 	itemCount := 1
@@ -144,45 +144,45 @@ func (s *store) setProviderEntitlementMode(ctx context.Context, provider, mode s
 			INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by, granted_by_user)
 			VALUES ('all', NULL, $1::uuid, 'admin', $2::uuid)
 		`, appID, actorID); err != nil {
-			return "", nil, false, auditRow{}, fmt.Errorf("grant all-users entitlement for %q: %w", provider, err)
+			return "", nil, false, 0, fmt.Errorf("grant all-users entitlement for %q: %w", provider, err)
 		}
 	case entitlementModeUser:
 		if actorID == nil {
 			// Unreachable via HTTP (RequireAuth guarantees an identity); guarded so
 			// a NULL subject_id fails here, not on the entitlements CHECK constraint.
-			return "", nil, false, auditRow{}, fmt.Errorf("set provider entitlement mode to user: no acting admin in context")
+			return "", nil, false, 0, fmt.Errorf("set provider entitlement mode to user: no acting admin in context")
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by, granted_by_user)
 			VALUES ('user', $2::uuid, $1::uuid, 'admin', $2::uuid)
 		`, appID, actorID); err != nil {
-			return "", nil, false, auditRow{}, fmt.Errorf("grant self-only entitlement for %q: %w", provider, err)
+			return "", nil, false, 0, fmt.Errorf("grant self-only entitlement for %q: %w", provider, err)
 		}
 	case entitlementModeNone:
 		// Nothing to insert — the DELETE above already leaves it unentitled.
 		itemCount = 0
 	default:
-		return "", nil, false, auditRow{}, fmt.Errorf("set provider entitlement mode: invalid mode %q", mode)
+		return "", nil, false, 0, fmt.Errorf("set provider entitlement mode: invalid mode %q", mode)
 	}
 
-	row.details = map[string]any{"provider": provider, "mode": mode, "item_count": itemCount}
-	if row.id, err = audit.RecordTxID(ctx, tx, derefOr(actorID, ""), "app.entitlement.set_mode", "app", appID, row.details); err != nil {
-		return "", nil, false, auditRow{}, err
+	if activityID, err = audit.RecordTxID(ctx, tx, derefOr(actorID, ""), "app.entitlement.set_mode", "app", appID,
+		map[string]any{"provider": provider, "mode": mode, "item_count": itemCount}); err != nil {
+		return "", nil, false, 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", nil, false, auditRow{}, fmt.Errorf("commit provider entitlement mode for %q: %w", provider, err)
+		return "", nil, false, 0, fmt.Errorf("commit provider entitlement mode for %q: %w", provider, err)
 	}
 
 	rows, err := s.pool.Query(ctx, entitlementSelect+` WHERE e.app_id::text = $1
 		ORDER BY (e.subject_type = 'all') DESC, u.username ASC, e.created_at ASC`, appID)
 	if err != nil {
-		return appID, nil, false, row, fmt.Errorf("read back provider entitlements for %q: %w", provider, err)
+		return appID, nil, false, activityID, fmt.Errorf("read back provider entitlements for %q: %w", provider, err)
 	}
 	items, err = scanEntitlements(rows)
 	if err != nil {
-		return appID, nil, false, row, err
+		return appID, nil, false, activityID, err
 	}
-	return appID, items, false, row, nil
+	return appID, items, false, activityID, nil
 }
 
 // --- handler -------------------------------------------------------------
@@ -208,7 +208,7 @@ func (h *Handler) handleSetProviderEntitlementMode(w http.ResponseWriter, r *htt
 	}
 
 	actor := actorID(r)
-	appID, items, pending, row, err := h.store.setProviderEntitlementMode(r.Context(), provider, req.Mode, actor)
+	appID, items, pending, activityID, err := h.store.setProviderEntitlementMode(r.Context(), provider, req.Mode, actor)
 	if appID != "" {
 		if err != nil {
 			// The mode is in force, so this is a success with nothing to list: a
@@ -219,7 +219,7 @@ func (h *Handler) handleSetProviderEntitlementMode(w http.ResponseWriter, r *htt
 		// Committed, whatever the read-back said: the sweep must not depend on it.
 		// "all" removes nobody's access to the provider app, so it stops nothing.
 		if req.Mode != entitlementModeAll {
-			h.endUnentitledSessions(r, appID, row)
+			h.endUnentitledSessions(r, appID, activityID)
 		}
 	}
 	switch {
