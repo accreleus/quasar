@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -403,6 +404,18 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Host row before the scan row (lock order: crud deleteHost); a new observation's FK takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return res, fmt.Errorf("lock scan host: %w", err)
+	}
+	// The scan's user and provider app before the scan row (lock order: crud deleteHost): an
+	// observation's or a grant's FK takes them anyway, and a user or app delete holds its own
+	// row while its cascade takes the scan row.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM library_scans sc
+		JOIN users u ON u.id = sc.user_id JOIN apps a ON a.id = sc.app_id
+		WHERE sc.id::text = $1 AND sc.host_id::text = $2 FOR KEY SHARE OF u, a`, scanID, hostID); err != nil {
+		return res, fmt.Errorf("lock scan user and app: %w", err)
+	}
 	target, err := resolveScan(ctx, tx, scanID, hostID)
 	if err != nil {
 		return res, err
@@ -472,17 +485,22 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	// the row's missing mark. Only reached from a successful scan (MarkFailed doesn't call in
 	// here); scoped by host too, since a user with homes on two hosts has independent
 	// observation sets.
-	for _, id := range order {
-		e := seen[id]
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO library_observations
-			    (user_id, parent_app_id, external_source, external_id, name, host_id, last_seen_at)
-			VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6::uuid, now())
-			ON CONFLICT (user_id, parent_app_id, external_source, external_id, host_id)
-			DO UPDATE SET name = EXCLUDED.name, last_seen_at = now(), missing_since = NULL
-		`, target.UserID, target.ParentID, SourceSteam, e.ExternalID, e.Name, target.HostID); err != nil {
-			return res, fmt.Errorf("upsert observation: %w", err)
-		}
+	//
+	// Steps 1 and 3 write in one statement each: this transaction holds the host row, which
+	// every launch on it waits for.
+	observed := make([]string, len(order))
+	for i, id := range order {
+		observed[i] = seen[id].Name
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO library_observations
+		    (user_id, parent_app_id, external_source, external_id, name, host_id, last_seen_at)
+		SELECT $1::uuid, $2::uuid, $3::text, t.id, t.name, $4::uuid, now()
+		  FROM unnest($5::text[], $6::text[]) AS t(id, name)
+		ON CONFLICT (user_id, parent_app_id, external_source, external_id, host_id)
+		DO UPDATE SET name = EXCLUDED.name, last_seen_at = now(), missing_since = NULL
+	`, target.UserID, target.ParentID, SourceSteam, target.HostID, order, observed); err != nil {
+		return res, fmt.Errorf("upsert observations: %w", err)
 	}
 	// A row this scan did not list is marked, not pruned: one scan cannot tell an uninstall
 	// from a library out of reach (schema.md amendment 25). The prune needs a scan queued at
@@ -559,44 +577,37 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	// to true by a scan even if the rule row that suppressed it were lost (§8.2, guarded by
 	// TestIgnoreIsDurableAndIsNotADelete / TestScanNeverReEnablesADisabledTile).
 	//
-	// One insert per appid rather than a batched unnest(): N is bounded by scanMaxEntries
-	// (512), and per-row makes res.Created a true count rather than an aggregate that can't
-	// distinguish "created" from "already there". RETURNING yields a row only for an actual
-	// insert (DO NOTHING returns none), which is what makes CreatedAppIDs "new apps only".
-	for _, id := range publish {
-		var createdID string
-		err := tx.QueryRow(ctx, `
-			INSERT INTO apps (name, kind, parent_app_id, external_source, external_id,
-			                  origin, enabled, default_profile_id, profile_policy,
-			                  runtime_spec, managed_home, runtime_preset_id, library_provider)
-			-- default_profile_id is TEXT and holds a launch-profile SLUG
-			-- ("1440p120"), NOT a uuid. It is $5 with no cast for that reason.
-			--
-			-- It was written ::uuid, and that shipped, because every test fixture
-			-- left the parent's default_profile_id NULL — and NULL casts to uuid
-			-- happily. The first parent with a real launch profile set made every
-			-- reconcile of that home fail with 22P02, which stranded the scan in
-			-- 'claimed' and, through library_scans_open_uk, blocked every later
-			-- enqueue for that triple. A cast is not free: it asserts a type, and
-			-- asserting the wrong one is invisible until the column is non-empty.
-			VALUES ($1, 'game', $2::uuid, $3, $4,
-			        'discovered', true, $5, $6,
-			        '{}'::jsonb, false, NULL, '')
-			ON CONFLICT (parent_app_id, external_source, external_id)
-			  WHERE parent_app_id IS NOT NULL
-			DO NOTHING
-			RETURNING id::text
-		`, tileName(seen[id]), target.ParentID, SourceSteam, id, target.ProfileID, target.Policy).
-			Scan(&createdID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue // already there
-		}
-		if err != nil {
-			return res, fmt.Errorf("create derived tile: %w", err)
-		}
-		res.Created++
-		res.CreatedAppIDs = append(res.CreatedAppIDs, createdID)
+	// RETURNING yields a row only for an actual insert, which is what makes CreatedAppIDs "new
+	// apps only". ORDER BY: two users' scans creating the same new tiles wait on each other's
+	// unique-index entries, so both must insert in one order.
+	//
+	// default_profile_id is TEXT and holds a launch-profile slug ("1440p120"), never cast it to
+	// uuid: the cast fails only once a parent has a profile set, and strands the scan.
+	names := make([]string, len(publish))
+	for i, id := range publish {
+		names[i] = tileName(seen[id])
 	}
+	rows, err := tx.Query(ctx, `
+		INSERT INTO apps (name, kind, parent_app_id, external_source, external_id,
+		                  origin, enabled, default_profile_id, profile_policy,
+		                  runtime_spec, managed_home, runtime_preset_id, library_provider)
+		SELECT t.name, 'game', $1::uuid, $2::text, t.id,
+		       'discovered', true, $3::text, $4::text,
+		       '{}'::jsonb, false, NULL, ''
+		  FROM unnest($5::text[], $6::text[]) AS t(id, name)
+		 ORDER BY t.id
+		ON CONFLICT (parent_app_id, external_source, external_id)
+		  WHERE parent_app_id IS NOT NULL
+		DO NOTHING
+		RETURNING id::text
+	`, target.ParentID, SourceSteam, target.ProfileID, target.Policy, publish, names)
+	if err != nil {
+		return res, fmt.Errorf("create derived tiles: %w", err)
+	}
+	if res.CreatedAppIDs, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return res, fmt.Errorf("create derived tiles: %w", err)
+	}
+	res.Created = len(res.CreatedAppIDs)
 
 	// --- STEP 4: suppressed tiles that already exist -------------------------
 	// Disable the tile and revoke its provider entitlements fleet-wide, not just for the
@@ -703,6 +714,8 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	if err != nil {
 		return res, err
 	}
+	// Tiles are shared by every user of the library: two scans must update them in one order.
+	slices.Sort(candidates)
 	for _, id := range candidates {
 		det, ok := appDetails[id]
 		if !ok {

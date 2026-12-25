@@ -390,6 +390,11 @@ func (s *CleanupService) Request(ctx context.Context, hostID string, req Cleanup
 		return zero, 0, nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Host row before the ref lock and the fence, a launch's order (lock order: crud deleteHost);
+	// a first fence's FK takes it anyway.
+	if err := lockReportingHost(ctx, tx, hostID); err != nil {
+		return zero, 0, nil, err
+	}
 	// App/placement writers take this same ref-specific transaction lock after
 	// their app row. It also covers catalog-pruned versions that have no DB ref
 	// mapping until this first exact cleanup request creates a fence.
@@ -1098,6 +1103,11 @@ func (s *CleanupService) ImageCleanupState(ctx context.Context, hostID string, s
 		return
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Host row before the fence: a terminal state takes the fence, then the host_images row,
+	// and a host delete's cascade takes them the other way round (lock order: crud deleteHost).
+	if err := lockReportingHost(ctx, tx, hostID); err != nil {
+		return
+	}
 	var a CleanupAttempt
 	var persistedGen int64
 	var fenceAttempt *string

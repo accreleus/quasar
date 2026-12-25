@@ -1,10 +1,9 @@
 package session
 
-// #553: a launch of a discovered game and the scan report that prunes that game
-// take the game's entitlement and the host row in opposite orders. The launch
-// holds the entitlement from its entitlement check and asks for the host at its
-// recheck; the report holds the host through a new observation's foreign key
-// and asks for the entitlement in its stale-entitlement delete.
+// #553, #1871: a launch of a discovered game against the scan report that prunes that game.
+// Both want the host row and the game's entitlement, and both take the host first, so one
+// waits for the other to commit (TestLaunchAndPruningReportDoNotDeadlock). The launch still
+// retries a deadlock it loses to anything else; the two tests after it build one by hand.
 
 import (
 	"context"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/library"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -30,6 +28,10 @@ const (
 	candidateHead = "SELECT g.id::text, g.host_id::text, g.index"
 	// How the report's stale-entitlement delete starts.
 	staleEntitlementDelete = "DELETE FROM entitlements e"
+	// The report's first statement on a row.
+	reportHostLock = "SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE"
+	// The hand-written host writer's second lock.
+	writerAppLock = "SELECT 1 FROM apps WHERE id=$1::uuid FOR UPDATE"
 )
 
 // pruneRace is a user whose discovered game the next scan report prunes while
@@ -80,13 +82,10 @@ func newPruneRace(t *testing.T, pool *pgxpool.Pool) pruneRace {
 	return r
 }
 
-// park starts the launch of the pruned game and the report, and returns once
-// each sits at its gate: the launch holding the game's entitlement, the report
-// holding the host row.
-func (r pruneRace) park(t *testing.T, ctx context.Context, launchPool *pgxpool.Pool, launchGate *stmtGate,
-	reportPool *pgxpool.Pool, reportGate *stmtGate) (launched, reported chan error) {
+// parkLaunch starts the launch of the pruned game and returns once it sits at its gate.
+func (r pruneRace) parkLaunch(t *testing.T, ctx context.Context, launchPool *pgxpool.Pool, launchGate *stmtGate) chan error {
 	t.Helper()
-	launched, reported = make(chan error, 1), make(chan error, 1)
+	launched := make(chan error, 1)
 	p := launchParams(r.s)
 	p.AppID, p.HomeAppID, p.ManagedHome = r.tile, r.parent, true
 	launchGate.armed.Store(true)
@@ -95,13 +94,50 @@ func (r pruneRace) park(t *testing.T, ctx context.Context, launchPool *pgxpool.P
 		launched <- err
 	}()
 	launchGate.awaitReached(t)
-	reportGate.armed.Store(true)
+	return launched
+}
+
+// reconcile starts the scan report that prunes the game.
+func (r pruneRace) reconcile(ctx context.Context, pool *pgxpool.Pool) chan error {
+	reported := make(chan error, 1)
 	go func() {
-		_, err := library.NewStore(reportPool).Reconcile(ctx, r.scan, r.s.hostID, r.report, nil, time.Hour)
+		_, err := library.NewStore(pool).Reconcile(ctx, r.scan, r.s.hostID, r.report, nil, time.Hour)
 		reported <- err
 	}()
-	reportGate.awaitReached(t)
-	return launched, reported
+	return reported
+}
+
+// hostWriter opens a transaction that holds the race's host row FOR UPDATE. The returned
+// revoke makes it lock the game's tile, delete the game's entitlements and commit, and returns
+// once it waits on the tile, whose key share the parked launch holds. No control-plane
+// transaction takes a host row and then an apps row FOR UPDATE (lock order: crud deleteHost);
+// it is written out here so that schedulePlacement's 40P01 retry stays under test. It never
+// checks for a deadlock.
+func (r pruneRace) hostWriter(t *testing.T, ctx context.Context) (revoke func() <-chan error) {
+	t.Helper()
+	pool, _ := gatedPool(t, "", deadlockNever) // its gate is never armed
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	_, err = tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id=$1::uuid FOR UPDATE`, r.s.hostID)
+	must(t, err)
+	return func() <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := tx.Exec(ctx, writerAppLock, r.tile)
+			if err == nil {
+				_, err = tx.Exec(ctx, `DELETE FROM entitlements WHERE app_id=$1::uuid`, r.tile)
+			}
+			if err == nil {
+				err = tx.Commit(ctx)
+			}
+			done <- err
+		}()
+		if rel := tupleWaitedOn(t, r.pool, writerAppLock); rel != "apps" {
+			t.Fatalf("the host writer waits on a %s row, want the tile the launch holds", rel)
+		}
+		return done
+	}
 }
 
 // pruneOutcome is what a race left behind.
@@ -129,106 +165,99 @@ func (r pruneRace) outcome(t *testing.T) pruneOutcome {
 	return o
 }
 
-// requireApplied: the report committed, so the game is gone and its launch was
-// refused, leaving no session.
-func (r pruneRace) requireApplied(t *testing.T, launchErr error) {
+// requireRefused: the launch lost a deadlock to the host writer, retried, and found
+// the game revoked, leaving no session.
+func (r pruneRace) requireRefused(t *testing.T, launchErr error) {
 	t.Helper()
 	if !errors.Is(launchErr, ErrNotEntitled) {
-		t.Fatalf("launch of a game pruned under it: %v, want ErrNotEntitled", launchErr)
+		t.Fatalf("launch of a game revoked under it: %v, want ErrNotEntitled", launchErr)
 	}
-	want := pruneOutcome{scan: "reported", foundSeen: true, foundTile: true, foundGrants: true}
-	if got := r.outcome(t); got != want {
-		t.Fatalf("report applied: left %+v, want %+v", got, want)
-	}
-}
-
-// requireRolledBack: the report lost whole, so the game stands and its launch
-// was placed.
-func (r pruneRace) requireRolledBack(t *testing.T, launchErr error) {
-	t.Helper()
-	if launchErr != nil {
-		t.Fatalf("launch after the report rolled back: %v", launchErr)
-	}
-	want := pruneOutcome{scan: "claimed", goneSeen: true, goneEntitled: true, sessions: 1}
-	if got := r.outcome(t); got != want {
-		t.Fatalf("report rolled back: left %+v, want %+v", got, want)
+	if got := r.outcome(t); got.goneEntitled || got.sessions != 0 {
+		t.Fatalf("game revoked: left %+v, want no entitlement and no session", got)
 	}
 }
 
-// TestLaunchRacingAPruneOfItsGameIsNeverAnInternalError closes the two-way
-// cycle in both orders at the default deadlock_timeout. The side that blocked
-// first is the victim unless the machine stalls past that timeout between the
-// two waits, so either outcome is accepted and checked for what it must leave.
-// It cannot tell a missing retry from such a stall; the two tests below can.
-func TestLaunchRacingAPruneOfItsGameIsNeverAnInternalError(t *testing.T) {
+// TestLaunchAndPruningReportDoNotDeadlock parks each side in turn holding the host row while
+// the other asks for it. A launch that locks the entitlement before the host closes a cycle
+// with the report that got the host first: 40P01, seen here as a second launch attempt or a
+// failed report.
+func TestLaunchAndPruningReportDoNotDeadlock(t *testing.T) {
 	for _, first := range []string{"launch", "report"} {
-		t.Run(first+" blocks first", func(t *testing.T) {
+		t.Run(first+" holds the host first", func(t *testing.T) {
 			pool := testDB(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 4*lockOrderWait)
 			defer cancel()
 			r := newPruneRace(t, pool)
-			launchPool, launchGate := gatedPool(t, recheckHead)
-			reportPool, reportGate := gatedPool(t, staleEntitlementDelete)
-			launched, reported := r.park(t, ctx, launchPool, launchGate, reportPool, reportGate)
+			attempts := 0
+			attemptObserver = func(int) { attempts++ }
+			t.Cleanup(func() { attemptObserver = nil })
 
+			want := pruneOutcome{scan: "reported", foundSeen: true, foundTile: true, foundGrants: true}
+			var launchErr, reportErr error
 			if first == "launch" {
+				// Past its entitlement lock, before its session row.
+				launchPool, launchGate := gatedPool(t, "INSERT INTO sessions (")
+				launched := r.parkLaunch(t, ctx, launchPool, launchGate)
+				reported := r.reconcile(ctx, pool)
+				if rel := tupleWaitedOn(t, pool, reportHostLock); rel != "hosts" {
+					t.Fatalf("the report waits on a %s row, want the host the launch holds", rel)
+				}
+				launchGate.open()
+				launchErr, reportErr = <-launched, <-reported
+				if launchErr != nil {
+					t.Fatalf("launch that held the host first: %v", launchErr)
+				}
+				want.sessions = 1
+			} else {
+				launchPool, launchGate := gatedPool(t, recheckHead)
+				reportPool, reportGate := gatedPool(t, staleEntitlementDelete)
+				launched := r.parkLaunch(t, ctx, launchPool, launchGate)
+				reportGate.armed.Store(true)
+				reported := r.reconcile(ctx, reportPool)
+				reportGate.awaitReached(t)
 				launchGate.open()
 				if rel := tupleWaitedOn(t, pool, recheckHead); rel != "hosts" {
 					t.Fatalf("the recheck waits on a %s row, want the host the report holds", rel)
 				}
 				reportGate.open()
-			} else {
-				reportGate.open()
-				if rel := tupleWaitedOn(t, pool, staleEntitlementDelete); rel != "entitlements" {
-					t.Fatalf("the report waits on a %s row, want the entitlement the launch holds", rel)
+				launchErr, reportErr = <-launched, <-reported
+				if !errors.Is(launchErr, ErrNotEntitled) {
+					t.Fatalf("launch of a game pruned under it: %v, want ErrNotEntitled", launchErr)
 				}
-				launchGate.open()
 			}
-			launchErr, reportErr := <-launched, <-reported
-
-			var pgErr *pgconn.PgError
-			switch {
-			case reportErr == nil:
-				t.Logf("%s blocked first: the launch was the victim", first)
-				r.requireApplied(t, launchErr)
-			case errors.As(reportErr, &pgErr) && pgErr.Code == "40P01":
-				t.Logf("%s blocked first: the report was the victim", first)
-				r.requireRolledBack(t, launchErr)
-			default:
-				t.Fatalf("report: %v", reportErr)
+			if reportErr != nil || attempts != 1 {
+				t.Fatalf("report: %v, launch attempts: %d; want no error and one attempt", reportErr, attempts)
+			}
+			if got := r.outcome(t); got != want {
+				t.Fatalf("left %+v, want %+v", got, want)
 			}
 		})
 	}
 }
 
-// TestLaunchLosingADeadlockAtItsRecheckIsRetried makes the launch the victim of
-// the two-way cycle: the report blocks first and never checks, the launch
-// blocks last and checks at once.
+// TestLaunchLosingADeadlockAtItsRecheckIsRetried makes the launch the victim of a
+// two-way cycle: the host writer blocks first and never checks, the launch
+// blocks last, on the host row, and checks at once.
 func TestLaunchLosingADeadlockAtItsRecheckIsRetried(t *testing.T) {
 	pool := testDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*lockOrderWait)
 	defer cancel()
 	r := newPruneRace(t, pool)
 	launchPool, launchGate := gatedPool(t, recheckHead, deadlockSoon)
-	reportPool, reportGate := gatedPool(t, staleEntitlementDelete, deadlockNever)
-	launched, reported := r.park(t, ctx, launchPool, launchGate, reportPool, reportGate)
+	launched := r.parkLaunch(t, ctx, launchPool, launchGate)
 
-	reportGate.open()
-	if rel := tupleWaitedOn(t, pool, staleEntitlementDelete); rel != "entitlements" {
-		t.Fatalf("the report waits on a %s row, want the entitlement the launch holds", rel)
-	}
+	revoked := r.hostWriter(t, ctx)()
 	launchGate.open()
-	launchErr, reportErr := <-launched, <-reported
-	if reportErr != nil {
-		t.Fatalf("report: %v", reportErr)
+	if err := <-revoked; err != nil {
+		t.Fatalf("host writer: %v", err)
 	}
-	r.requireApplied(t, launchErr)
+	r.requireRefused(t, <-launched)
 }
 
 // TestLaunchLosingADeadlockAtItsGPULockIsRetried is the three-way cycle, which
 // catches the launch before its recheck: it waits for the GPU lock, a second
-// user's launch holds that lock and waits for the host row, and the report
-// holds the host row and waits for the first launch's entitlement. The first
+// user's launch holds that lock and waits for the host row, and the host writer
+// holds the host row and waits for the tile the first launch holds. The first
 // launch blocks last and is the only one that checks.
 func TestLaunchLosingADeadlockAtItsGPULockIsRetried(t *testing.T) {
 	pool := testDB(t)
@@ -238,8 +267,8 @@ func TestLaunchLosingADeadlockAtItsGPULockIsRetried(t *testing.T) {
 	other := seedUser(t, pool, "other553@test.local", "other553")
 	launchPool, launchGate := gatedPool(t, candidateHead, deadlockSoon)
 	otherPool, _ := gatedPool(t, "", deadlockNever) // its gate is never armed
-	reportPool, reportGate := gatedPool(t, staleEntitlementDelete, deadlockNever)
-	launched, reported := r.park(t, ctx, launchPool, launchGate, reportPool, reportGate)
+	launched := r.parkLaunch(t, ctx, launchPool, launchGate)
+	revoke := r.hostWriter(t, ctx)
 
 	otherLaunched := make(chan error, 1)
 	go func() {
@@ -247,19 +276,16 @@ func TestLaunchLosingADeadlockAtItsGPULockIsRetried(t *testing.T) {
 		otherLaunched <- err
 	}()
 	if rel := tupleWaitedOn(t, pool, recheckHead); rel != "hosts" {
-		t.Fatalf("the second launch's recheck waits on a %s row, want the host the report holds", rel)
+		t.Fatalf("the second launch's recheck waits on a %s row, want the host the writer holds", rel)
 	}
-	reportGate.open()
-	if rel := tupleWaitedOn(t, pool, staleEntitlementDelete); rel != "entitlements" {
-		t.Fatalf("the report waits on a %s row, want the entitlement the first launch holds", rel)
-	}
+	revoked := revoke()
 	launchGate.open()
-	launchErr, otherErr, reportErr := <-launched, <-otherLaunched, <-reported
-	if reportErr != nil {
-		t.Fatalf("report: %v", reportErr)
+	launchErr, otherErr, revokeErr := <-launched, <-otherLaunched, <-revoked
+	if revokeErr != nil {
+		t.Fatalf("host writer: %v", revokeErr)
 	}
 	if otherErr != nil {
 		t.Fatalf("the second user's launch: %v", otherErr)
 	}
-	r.requireApplied(t, launchErr)
+	r.requireRefused(t, launchErr)
 }

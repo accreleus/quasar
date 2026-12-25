@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -2263,5 +2264,156 @@ func TestFailedScanLogsTheClassAndStoresTheFullText(t *testing.T) {
 		if strings.Contains(out, leak) {
 			t.Errorf("log carries %q: %q", leak, out)
 		}
+	}
+}
+
+// Lock order against a host delete (host row, then the cascade to its scan rows): reconcile
+// takes the host row before the scan row, so it waits on the delete holding nothing, then
+// finds its scan gone with the host.
+func TestReconcileWaitsOnAHostDelete(t *testing.T) {
+	pool := testDB(t)
+	f := newFixture(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	scan := f.claimedScan(t, f.user)
+
+	// crud's deleteHost, its two statements on the host in its order; crud's
+	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
+	del, err := pool.Begin(ctx)
+	must(t, err)
+	defer del.Rollback(ctx) //nolint:errcheck
+	_, err = del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, f.host)
+	must(t, err)
+	reconciled := make(chan error, 1)
+	go func() {
+		// A first sighting: the observation insert is what references the host.
+		_, err := f.store.Reconcile(ctx, scan, f.host, []ReportEntry{{ExternalID: "620", Name: "Portal 2"}}, nil, 0)
+		reconciled <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+			t.Fatalf("waiting for the reconcile to wait on the delete's host row lock: %v", err)
+		}
+	}
+	if _, err := del.Exec(ctx, `DELETE FROM hosts WHERE id::text = $1`, f.host); err != nil {
+		t.Fatalf("delete a host while its scan report reconciles: %v", err)
+	}
+	must(t, del.Commit(ctx))
+	if err := <-reconciled; !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reconcile beside its host's delete = %v, want ErrNotFound (the scan went with the host)", err)
+	}
+}
+
+// Lock order against a user or provider-app delete (its own row, then the cascade to its scan
+// rows): reconcile takes the scan's user and app key shares before the scan row, so it waits on
+// the delete holding no row the cascade needs, then finds its scan gone. Locking the scan row
+// first, a first sighting's foreign key waited on the delete's row while the delete's cascade
+// waited on the scan row: 40P01.
+func TestReconcileWaitsOnAUserOrAppDelete(t *testing.T) {
+	for _, table := range []string{"users", "apps"} {
+		t.Run(table, func(t *testing.T) {
+			pool := testDB(t)
+			f := newFixture(t, pool)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			scan := f.claimedScan(t, f.user)
+			id := map[string]string{"users": f.user, "apps": f.parent}[table]
+
+			// The delete's own row, locked as its DELETE locks it; the DELETE itself follows
+			// once the reconcile waits, as a delete that reached its row a moment earlier.
+			del, err := pool.Begin(ctx)
+			must(t, err)
+			defer del.Rollback(context.Background()) //nolint:errcheck
+			_, err = del.Exec(ctx, `SELECT 1 FROM `+table+` WHERE id::text = $1 FOR UPDATE`, id)
+			must(t, err)
+			reconciled := make(chan error, 1)
+			go func() {
+				// A first sighting: the observation insert is what references the user and the app.
+				_, err := f.store.Reconcile(ctx, scan, f.host, []ReportEntry{{ExternalID: "620", Name: "Portal 2"}}, nil, 0)
+				reconciled <- err
+			}()
+			for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+					t.Fatalf("waiting for the reconcile to wait on the delete's row lock: %v", err)
+				}
+			}
+			if _, err := del.Exec(ctx, `DELETE FROM `+table+` WHERE id::text = $1`, id); err != nil {
+				t.Fatalf("delete from %s while a scan report of it reconciles: %v", table, err)
+			}
+			must(t, del.Commit(ctx))
+			if err := <-reconciled; !errors.Is(err, ErrNotFound) {
+				t.Fatalf("reconcile beside a delete from %s = %v, want ErrNotFound (the scan went with it)", table, err)
+			}
+			var scans int
+			must(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM library_scans WHERE id::text = $1`, scan).Scan(&scans))
+			if scans != 0 {
+				t.Fatalf("%d scan rows left after the delete from %s, want 0", scans, table)
+			}
+		})
+	}
+}
+
+// Tiles are shared by every user of a library, so two users' scans create and fill the same
+// ones. Both write them in id order: while a scan waits on the first tile, it holds no other.
+func TestConcurrentScansWriteSharedTilesInOneOrder(t *testing.T) {
+	const first = "10"
+	entries := []ReportEntry{}
+	details := map[string]AppDetail{first: {IsGame: true, ShortDescription: "text"}}
+	for i := 59; i >= 20; i-- { // highest id first, so report order is not id order
+		id := strconv.Itoa(i)
+		entries = append(entries, ReportEntry{ExternalID: id, Name: "Game " + id})
+		details[id] = AppDetail{IsGame: true, ShortDescription: "text"}
+	}
+	entries = append(entries, ReportEntry{ExternalID: first, Name: "Game " + first})
+
+	for _, step := range []string{"create", "backfill"} {
+		t.Run(step, func(t *testing.T) {
+			pool := testDB(t)
+			f := newFixture(t, pool)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if step == "backfill" {
+				_, err := f.store.Reconcile(ctx, f.claimedScan(t, f.user), f.host, entries, nil, 0)
+				must(t, err)
+			}
+			scan := f.claimedScan(t, f.user)
+			other, err := pool.Begin(ctx)
+			must(t, err)
+			defer other.Rollback(context.Background()) //nolint:errcheck
+			// The other scan's lock on one tile, as steps 3 and 6 take it. A lock and not an
+			// UPDATE for step 6: step 3's ON CONFLICT would already wait on an updated tile.
+			lock := func(id string) error {
+				var err error
+				if step == "create" {
+					_, err = other.Exec(ctx, `INSERT INTO apps (name, kind, parent_app_id, external_source, external_id, origin)
+						VALUES ('other scan', 'game', $1::uuid, 'steam', $2, 'discovered')`, f.parent, id)
+				} else {
+					_, err = other.Exec(ctx, `SELECT 1 FROM apps
+						WHERE parent_app_id = $1::uuid AND external_id = $2 FOR NO KEY UPDATE`, f.parent, id)
+				}
+				return err
+			}
+			must(t, lock(first))
+			reconciled := make(chan error, 1)
+			go func() {
+				_, err := f.store.Reconcile(ctx, scan, f.host, entries, details, 0)
+				reconciled <- err
+			}()
+			for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+				if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+					t.Fatalf("waiting for the scan to wait on the other scan's tile: %v", err)
+				}
+			}
+			for _, e := range entries[:len(entries)-1] {
+				if err := lock(e.ExternalID); err != nil {
+					t.Fatalf("lock tile %s while a scan waits on tile %s: %v", e.ExternalID, first, err)
+				}
+			}
+			must(t, other.Commit(ctx))
+			must(t, <-reconciled)
+		})
 	}
 }

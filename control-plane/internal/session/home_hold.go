@@ -44,31 +44,39 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		return 0, fmt.Errorf("begin home cleanup proof: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	var owner *string
-	err = tx.QueryRow(ctx, `SELECT host_id::text FROM sessions WHERE id=$1::uuid FOR UPDATE`, sessionID).Scan(&owner)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return 0, fmt.Errorf("lock cleanup session: %w", err)
+	// The user lock keeps the set of rows adopting this session still: every writer of
+	// adopt_session_id holds it. An adopter committed while the statement below waited
+	// would be outside its snapshot, and its hold would be released.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($2, hashtext(user_id::text)) FROM sessions WHERE id=$1::uuid`,
+		sessionID, lockNamespaceUser); err != nil {
+		return 0, fmt.Errorf("lock cleanup user: %w", err)
 	}
-	if err == nil && (owner == nil || *owner != hostID) {
-		return 0, nil
-	}
+	// The ended session and the rows adopting it, in one statement and in id order
+	// (lock order: crud deleteHost): a host, user or app delete locks them that way.
+	//
 	// The hold passes to a live row adopting the ended runtime, or to a failed one
 	// whose stop is still in flight (#1615). Candidates are locked before the
 	// marker is read: failStart records it before failing the row, so a row read
 	// as failed already has its marker.
-	adoptRows, err := tx.Query(ctx, `SELECT id::text, state NOT IN ('stopped','failed') FROM sessions
-		WHERE adopt_session_id=$1::uuid AND host_id=$2::uuid ORDER BY id FOR UPDATE`, sessionID, hostID)
+	adoptRows, err := tx.Query(ctx, `SELECT id::text, id=$1::uuid, host_id::text, state NOT IN ('stopped','failed')
+		FROM sessions WHERE id=$1::uuid OR (adopt_session_id=$1::uuid AND host_id=$2::uuid)
+		ORDER BY id FOR UPDATE`, sessionID, hostID)
 	if err != nil {
-		return 0, fmt.Errorf("lock adopting session: %w", err)
+		return 0, fmt.Errorf("lock cleanup session and its adopters: %w", err)
 	}
 	var adopter *string
-	var adopterLive bool
+	var adopterLive, foreign bool
 	for adoptRows.Next() {
 		var id string
-		var live bool
-		if err := adoptRows.Scan(&id, &live); err != nil {
+		var ended, live bool
+		var owner *string
+		if err := adoptRows.Scan(&id, &ended, &owner, &live); err != nil {
 			adoptRows.Close()
-			return 0, fmt.Errorf("read adopting session: %w", err)
+			return 0, fmt.Errorf("read cleanup session: %w", err)
+		}
+		if ended {
+			foreign = owner == nil || *owner != hostID
+			continue
 		}
 		if adopter == nil && (live || (stopInFlight != nil && stopInFlight(id))) {
 			adopter, adopterLive = &id, live
@@ -76,9 +84,12 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	}
 	if err := adoptRows.Err(); err != nil {
 		adoptRows.Close()
-		return 0, fmt.Errorf("read adopting sessions: %w", err)
+		return 0, fmt.Errorf("read cleanup sessions: %w", err)
 	}
 	adoptRows.Close()
+	if foreign {
+		return 0, nil
+	}
 	// A live adopter's runtime ended: the agent declined and builds fresh, so it adopts
 	// nothing. A failed adopter keeps the link, which homeHoldRefusal reads as stopping.
 	if adopter != nil && adopterLive {
@@ -328,6 +339,11 @@ func (s *Store) RefreshSwapHomeHold(ctx context.Context, sessionID, userID, appI
 		return nil, fmt.Errorf("begin swap epoch refresh: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// Host row before the session row (lock order: crud deleteHost): a downgrade releases the
+	// hold and then marks the claim, and that second update re-checks the claim's host key.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return nil, fmt.Errorf("lock pending swap host: %w", err)
+	}
 	var owner, host, state string
 	var detail *string
 	err = tx.QueryRow(ctx, `SELECT user_id::text,host_id::text,state,state_detail

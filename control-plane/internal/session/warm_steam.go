@@ -581,6 +581,16 @@ func claimParked(ctx context.Context, tx pgx.Tx, p CreateParams) (*claimedParked
 	if err != nil {
 		return nil, err
 	}
+	// The parked row's GPU lock and host row before the row itself, in the recheck's order and
+	// mode (GPU lock, host FOR UPDATE): locking the row first deadlocks with crud deleteHost,
+	// and a weaker host lock here would deadlock two claims at the recheck's upgrade.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($2, hashtext(gpu_id::text)) FROM sessions WHERE id = $1::uuid`,
+		k.id, lockNamespaceGPU); err != nil {
+		return nil, fmt.Errorf("lock parked gpu: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = (SELECT host_id FROM sessions WHERE id = $1::uuid) FOR UPDATE`, k.id); err != nil {
+		return nil, fmt.Errorf("lock parked host: %w", err)
+	}
 	f, err := readParkedFacts(ctx, tx, &k, p, true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, &ParkedClaimRefusedError{HolderID: k.id}
@@ -1129,6 +1139,10 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2::text))`, lockNamespaceUser, userID); err != nil {
 		return nil, nil, fmt.Errorf("lock user: %w", err)
+	}
+	// Host row before the session row (lock order: crud deleteHost); the park's insert takes it anyway.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE`, hostID); err != nil {
+		return nil, nil, fmt.Errorf("lock held session host: %w", err)
 	}
 	var cur State
 	var kind string
