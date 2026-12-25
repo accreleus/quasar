@@ -489,6 +489,10 @@ source and a per-host install state; it knows nothing of any provider. A tool is
 in its own `compatibilitytool.vdf` (the name Steam stores), which for GE-Proton is not the release tag. _Avoid_: "Proton version"
 for the general concept, "runner".
 
+**Windows app** — an app that runs one Windows program from outside Steam with a compatibility tool:
+its own tile, entitlement and home, no launcher and no library provider in between (proposed, ADR
+0017). _Avoid_: "Wine app", "bottle", "non-Steam game" (Steam's name for a shortcut in its library).
+
 **Tool mapping** — the admin's choice of compatibility tool for one game (keyed by its Steam
 appid, applying to every user's tile of it) or, as the **fleet default**, for every Windows game
 without one. It fills only where the user has chosen nothing in Steam. _Avoid_: "override".
