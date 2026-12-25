@@ -635,6 +635,18 @@ impl Media {
         Some(metrics.pong_frames())
     }
 
+    /// This tap serves no client any more. If its last one was on PyroWave, the session's
+    /// metrics go back to the standard encoder (amendments 113, 122): whatever serves the
+    /// session next, a WebRTC peer or another tap, must not inherit the flag.
+    fn leave_pyrowave(st: &mut State) {
+        if !std::mem::take(&mut st.on_pyrowave) {
+            return;
+        }
+        if let Some(m) = st.metrics.as_ref().and_then(std::sync::Weak::upgrade) {
+            m.set_pyrowave_active(false);
+        }
+    }
+
     /// A PyroWave client is attached: the encode branch has work.
     pub(crate) fn pyrowave_active(&self) -> bool {
         self.lock()
@@ -979,6 +991,7 @@ impl Media {
             if let Some(old) = st.client.take() {
                 let _ = old.gone.set(Gone::Rebuilt);
             }
+            Self::leave_pyrowave(&mut st);
         }
         self.revoke(&mut hold);
     }
@@ -991,6 +1004,7 @@ impl Media {
             if let Some(old) = st.client.take() {
                 let _ = old.gone.set(Gone::SessionEnded);
             }
+            Self::leave_pyrowave(&mut st);
         }
         self.revoke(&mut hold);
         drop(hold);
@@ -1430,6 +1444,8 @@ impl Media {
         let Some(config) = st.client.as_ref().and_then(|c| c.pyrowave.clone()) else {
             return;
         };
+        // Never the last reference: the runner's teardown clears the metrics' hooks before
+        // it lets them go, so nothing drops under this lock.
         if let Some(m) = st.metrics.as_ref().and_then(std::sync::Weak::upgrade) {
             m.record_pyrowave_out();
         }
@@ -3301,6 +3317,50 @@ mod tests {
 
         drop(metrics);
         assert_eq!(media.pong_frames(), None, "the session's metrics are gone");
+    }
+
+    /// #1868 R1: a tap that goes while its client is on PyroWave (the session ended it, or
+    /// a rebuild handed it over) gives the session's metrics back to the standard encoder,
+    /// for `pong.frames.encoded` and for amendment 113's forced keyframes.
+    #[test]
+    fn a_tap_that_goes_on_pyrowave_leaves_the_metrics_on_the_standard_encoder() {
+        for go in [Media::end, Media::hand_over] {
+            let (media, _encoder, _) = granted();
+            let metrics = Arc::new(crate::session::metrics::SessionMetrics::new("off", 60));
+            metrics.set_forced_keyframes_measured(true);
+            media.set_metrics(Arc::downgrade(&metrics));
+            let client = media.attach(true, LAN).unwrap();
+            assert_eq!(client.config.codec, "pyrowave");
+            let encoded = || metrics.pong_frames()["encoded"].as_u64().unwrap();
+            metrics.record_encode_out(Instant::now(), 100);
+            assert_eq!(encoded(), 0, "on PyroWave: standard frames not counted");
+
+            go(&media);
+            metrics.record_encode_out(Instant::now(), 100);
+            assert_eq!(encoded(), 1, "the next viewer's frames were not counted");
+            metrics.record_forced_keyframe();
+            let window = metrics.drain_window(Instant::now());
+            assert_eq!(window.encoder_forced_keyframes, Some(1));
+        }
+    }
+
+    /// The same tap going a second time (its `Drop`, after a rebuild's hand-over) must not
+    /// clear the flag a newer tap's PyroWave client has set since.
+    #[test]
+    fn a_tap_already_gone_does_not_clear_a_newer_taps_pyrowave_flag() {
+        let (old, _encoder, _) = granted();
+        let (new, _encoder2, _) = granted();
+        let metrics = Arc::new(crate::session::metrics::SessionMetrics::new("off", 60));
+        old.set_metrics(Arc::downgrade(&metrics));
+        let _gone = old.attach(true, LAN).unwrap();
+        old.hand_over();
+        new.set_metrics(Arc::downgrade(&metrics));
+        let _client = new.attach(true, LAN).unwrap();
+
+        old.hand_over();
+        metrics.record_encode_out(Instant::now(), 100);
+        let encoded = metrics.pong_frames()["encoded"].as_u64();
+        assert_eq!(encoded, Some(0), "the newer tap is still on PyroWave");
     }
 
     /// #1781 Should 6: WebTransport client ids come from the shared Ownership so a rebuilt

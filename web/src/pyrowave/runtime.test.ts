@@ -190,6 +190,28 @@ describe("a PyroWave session in the WebTransport runtime", () => {
     rt.destroy();
   });
 
+  it("carries a pong's host frame counters into the telemetry snapshot (amendment 122)", async () => {
+    vi.useFakeTimers();
+    const { agent, rt, clock } = setup({
+      deps: { telemetry: { fetch: (async () => new Response("{}")) as unknown as typeof fetch } },
+    });
+    const snaps: { hostFrames?: unknown }[] = [];
+    rt.registerTelemetry((s) => snaps.push(s));
+    rt.start();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(rt.getSnapshot().channelOpen).toBe(true);
+
+    agent.last.control({ type: "pong", id: 1, tc: clock.now, ts: 5, tw: 1762400000000, frames: { captured: 120, encoded: 118 } });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(snaps.at(-1)?.hostFrames).toEqual({ captured: 120, encoded: 118 });
+
+    // An older agent's pong: the counters are not kept from the one before.
+    agent.last.control({ type: "pong", id: 2, tc: clock.now, ts: 6, tw: 1762400001000 });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(snaps.at(-1)?.hostFrames).toBeUndefined();
+    rt.destroy();
+  });
+
   it("holds datagrams that beat their hello_ack, then decodes them", async () => {
     const { agent, rt, textures } = setup();
     rt.start();

@@ -608,9 +608,25 @@ impl WebRtcSlot {
         else {
             return Ok(None);
         };
+        self.bind_metrics(tap.media());
         self.share_input(Some(tap.media().clone()));
         self.tap_audio_for_stream(Some(tap.audio()));
         Ok(Some(tap))
+    }
+
+    /// Binds a WebTransport sender to the session's metrics: the PyroWave flag (amendment
+    /// 113) and `pong.frames` (amendment 122). Not under `QUASAR_DIAG_NO_OBS`, where no
+    /// encode probe counts: its pong must omit `frames`, never hold a standing zero.
+    pub(crate) fn bind_metrics(&self, media: &crate::webtransport::Media) {
+        if self.observe {
+            media.set_metrics(Arc::downgrade(&self.metrics));
+        }
+    }
+
+    /// No WebTransport sender serves the session: nobody is on PyroWave, whatever flag the
+    /// sender that left, or a rebuilt-away one, set on the metrics (amendments 113, 122).
+    pub(crate) fn clear_pyrowave(&self) {
+        self.metrics.set_pyrowave_active(false);
     }
 
     /// A WebTransport client took the session: `video`'s peer gets no more media. The
@@ -784,7 +800,8 @@ impl WebRtcSlot {
                     cfg.stream.width,
                     cfg.stream.height,
                     input_channel_mode,
-                    Some(Arc::downgrade(&self.metrics)),
+                    // As `bind_metrics`: no `frames` under QUASAR_DIAG_NO_OBS.
+                    self.observe.then(|| Arc::downgrade(&self.metrics)),
                 );
                 tracing::info!(
                     "created 'input' DataChannel ({input_channel_mode}, agent side, encode pipeline)"
