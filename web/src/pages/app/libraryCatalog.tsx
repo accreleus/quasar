@@ -13,13 +13,13 @@
  * already in flight, so a list read that predates the toggle cannot stomp it.
  *
  * The caller's play history (`GET /v1/me/play-history`) loads beside it and is
- * reloaded with it; `useLibraryExtras` joins the two. So does the Home layout:
- * kept here, Back from a game page has it at once.
+ * reloaded with it; `useLibraryExtras` joins the two. So do the Home layout and
+ * the rail's highlights: kept here, Back from a game page has them at once.
  */
 
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import * as libraryApi from "../../api/library";
-import type { App, AppsResponse, PlayHistoryItem } from "../../api/types";
+import type { App, AppsResponse, Highlight, PlayHistoryItem } from "../../api/types";
 import type { HomeLayout } from "../../api/home";
 import { rethrowPartialData, useResource } from "../../lib/resource/react";
 import { fetchHomeLayout } from "./home/homeLayout";
@@ -33,10 +33,17 @@ export interface LibraryCatalogValue {
   stale: boolean;
   reload: () => void;
   setApps: (updater: (apps: App[]) => App[]) => void;
-  /** Null while it loads or after it failed (an older control plane has no such route). */
+  /** Null until it first answers (an older control plane has no such route); a failed refresh keeps the last one. */
   playHistory: PlayHistoryItem[] | null;
   /** Null until the server has answered; a failed first read is the built-in layout. */
   homeLayout: HomeLayout | null;
+  /** Empty while they load and after a failed first read; a failed refresh keeps the last ones. */
+  highlights: Highlight[];
+  /** The first read has answered or failed; the same for `historySettled`. */
+  highlightsSettled: boolean;
+  historySettled: boolean;
+  /** Stable, so an effect may depend on it. */
+  refreshHighlights: () => Promise<void>;
 }
 
 const LibraryCatalogCtx = createContext<LibraryCatalogValue | null>(null);
@@ -58,7 +65,16 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
     label: "play history",
     fetch: async (ctx) => (await libraryApi.getPlayHistory(ctx.token)).items,
   });
-  const playHistory = history.status === "ready" || history.status === "refreshing" ? (history.data ?? null) : null;
+  const playHistory = history.data ?? null;
+
+  const rail = useResource({
+    label: "highlights",
+    initialData: [] as Highlight[],
+    fetch: async (ctx) => (await libraryApi.getHighlights(ctx.token)).items ?? [],
+  });
+
+  const highlightsSettled = rail.status !== "idle" && rail.status !== "loading";
+  const historySettled = history.status !== "idle" && history.status !== "loading";
 
   const layout = useResource<HomeLayout>({
     label: "home layout",
@@ -76,12 +92,17 @@ export function LibraryCatalogProvider({ children }: { children: ReactNode }) {
         void res.refresh();
         void history.refresh();
         void layout.refresh();
+        void rail.refresh();
       },
       setApps: res.setData,
       playHistory,
       homeLayout,
+      highlights: rail.data ?? [],
+      highlightsSettled,
+      historySettled,
+      refreshHighlights: rail.refresh,
     }),
-    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, playHistory, homeLayout],
+    [res.data, res.status, res.errorMessage, res.updatedAt, res.refresh, res.setData, history.refresh, layout.refresh, rail.refresh, rail.data, highlightsSettled, historySettled, playHistory, homeLayout],
   );
 
   return <LibraryCatalogCtx.Provider value={value}>{children}</LibraryCatalogCtx.Provider>;
