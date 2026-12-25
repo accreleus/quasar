@@ -44,9 +44,9 @@ describe("apiFetch and a rejected token", () => {
   });
 
   it("says nothing about a 401 on a request with no bearer token", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply(401, "invalid_credentials")));
+    // Not `invalid_credentials`, which is silent with a token too: only the missing token decides here.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply(401)));
 
-    // This is POST /v1/auth/login with a wrong password.
     await expect(apiFetch("/auth/login", { body: { email: "a@b.co" } })).rejects.toBeInstanceOf(
       ApiError,
     );
