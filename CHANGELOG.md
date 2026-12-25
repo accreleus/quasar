@@ -70,6 +70,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Fixed
 - A host that could not keep up no longer marks a healthy device as too slow and steps its quality down for 14 days; existing "too slow" marks are cleared on upgrade (#1828).
+- A launch profile this device could not present smoothly is offered again after 24 hours, marked risky, instead of staying hidden for 14 days; one smooth session on it clears the mark (#1830).
 - The launch flash was blocky in Safari on large screens (#1819).
 - The web library, the in-session games pane and the account page listed only the first 50 apps; they now list every app (#1823).
 - The admin console's users list, managed homes list, fleet hosts list, command palette and image detail now follow pagination past the first 50 rows instead of silently truncating (#1823).

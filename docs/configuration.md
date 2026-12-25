@@ -711,8 +711,11 @@ on any other rung never does: not another codec at the same size, and not the sa
 codec at a lower size, which is usually where the walk fell back to. An older
 history row keyed by launch profile and codec is cleared only by a pass on that
 launch profile's one rung of the codec; otherwise it expires. A presentation
-failure bans the whole launch profile, and a smooth session on any of its rungs
-clears it. Expired rows are kept for diagnostics.
+failure hides the whole launch profile for 24 hours. After that the profile is
+offered again as risky, with the reason, and is never the recommendation. A smooth
+session on any of its rungs clears the failure; another failing one hides the
+profile for 24 hours more. With neither, the failure expires after the same 14
+days. Expired rows are kept for diagnostics.
 
 Nothing is recorded for a session that is not streaming its rung: a `stream.width`,
 `height` or `fps` override, a live resize or ladder step away from the rung's size,

@@ -31,6 +31,7 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 		hostCodecs string
 		probe      map[string]any // nil: the device has no fresh probe
 		fails      []fail
+		failAge    time.Duration
 		menu       map[string]string // launch profile or rung id -> eligibility
 		launches   []launch
 	}{
@@ -122,6 +123,33 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 				{profile: "duo", codec: "h265", admin: true, want: http.StatusCreated, wantRung: "duo-hevc-2160"},
 			},
 		},
+		{
+			name:       "a fresh presentation fail hides the chain",
+			hostCodecs: `["h264"]`,
+			fails:      []fail{{"1080p60", ""}},
+			menu:       map[string]string{"1080p60": "ineligible"},
+			launches:   []launch{{want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible}},
+		},
+		{
+			name:       "a retry-due presentation fail offers the chain as risky",
+			hostCodecs: `["h264"]`,
+			fails:      []fail{{"1080p60", ""}},
+			failAge:    PresentationRetryAfter + time.Hour,
+			menu:       map[string]string{"1080p60": "risky"},
+			launches:   []launch{{want: http.StatusCreated, wantRung: "1080p60-h264"}},
+		},
+		{
+			name:       "the recommendation skips a retry-due chain",
+			hostCodecs: `["h264","h265"]`,
+			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
+			fails:      []fail{{"duo", ""}}, // the recommended chain here
+			failAge:    PresentationRetryAfter + time.Hour,
+			menu:       map[string]string{"duo": "risky", "4k60": "eligible"},
+			launches: []launch{
+				{implicit: true, want: http.StatusCreated, wantRung: "4k60-hevc"},
+				{profile: "duo", want: http.StatusCreated, wantRung: "duo-hevc-2160"},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -172,6 +200,10 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 					}
 					failed[f.id] = true
 				}
+			}
+
+			if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now() - $1::interval`, tc.failAge.String()); err != nil {
+				t.Fatalf("age fails: %v", err)
 			}
 
 			resp, body := getProfiles(t, srv.URL+"/v1/me/profiles?app_id="+appID, userTok)

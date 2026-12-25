@@ -138,6 +138,32 @@ func TestLaunchProfileLevelHistoricalFailureBlocksTheChain(t *testing.T) {
 	}
 }
 
+// TestPresentationRetryDueIsRiskyNeverRecommended (#1830): a retry-due chain can
+// be launched, says why it is risky, and loses the recommendation. It lifts no
+// other hard verdict.
+func TestPresentationRetryDueIsRiskyNeverRecommended(t *testing.T) {
+	in := EvalInput{Probe: &Probe{BandwidthKbps: 500000, RTTMs: 5, MaxDecodeHeight: 2160}}
+	clean := evaluate(in)
+	id := clean.RecommendedID
+	in.HistoricalRetryDue = map[string]bool{id: true}
+	ev := evaluate(in)
+	pe := evalByID(t, ev, id)
+	if pe.Eligibility != EligibilityRisky || len(pe.Reasons) == 0 || pe.Reasons[0].Code != ReasonHistoricalClientPerfFailed {
+		t.Errorf("%s = %s %+v, want risky with historical_client_performance_failed first", id, pe.Eligibility, pe.Reasons)
+	}
+	if ev.RecommendedID == id {
+		t.Errorf("retry-due %s is still recommended", id)
+	}
+
+	in = EvalInput{
+		Probe:              &Probe{BandwidthKbps: 500000, RTTMs: 5, MaxDecodeHeight: 480},
+		HistoricalRetryDue: map[string]bool{"high": true},
+	}
+	if got := EvaluateLaunchProfile(chain(), in); got.Eligibility != EligibilityIneligible {
+		t.Errorf("retry-due chain with no launchable rung = %s, want ineligible", got.Eligibility)
+	}
+}
+
 // TestRungLevelHistoricalFailureIsPerCodec: a decode failure recorded on one
 // codec's rung blocks that rung in every chain that lists it, and nothing else.
 // The case that motivated it: an Apple TV failed 1080p60-h264 once and was then

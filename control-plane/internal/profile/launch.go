@@ -154,10 +154,11 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 	// active failure the walk can only end on a failed rung as its floor. The
 	// chain is refused on that history instead; its other rungs keep their own
 	// verdicts (an unmeasured codec stays unknown → allow per rung).
+	perfFailed := Reason{ReasonHistoricalClientPerfFailed,
+		"this client previously failed performance certification at this profile"}
 	if in.HistoricalFailures[lp.ID] || (in.Probe == nil && everyH264RungFailed(lp.Rungs, in.HistoricalRungFailures)) {
 		out.Eligibility = EligibilityIneligible
-		out.Reasons = []Reason{{ReasonHistoricalClientPerfFailed,
-			"this client previously failed performance certification at this profile"}}
+		out.Reasons = []Reason{perfFailed}
 		return out
 	}
 
@@ -190,6 +191,11 @@ func EvaluateLaunchProfile(lp LaunchProfile, in EvalInput) LaunchProfileEval {
 			out.Eligibility = EligibilityIneligible
 		}
 		out.Reasons = top.Reasons
+	}
+	if in.HistoricalRetryDue[lp.ID] && out.Eligibility != EligibilityIneligible {
+		out.Eligibility = EligibilityRisky
+		// First, because the launch panel's row shows only the first reason.
+		out.Reasons = append([]Reason{perfFailed}, out.Reasons...)
 	}
 	if out.Reasons == nil {
 		out.Reasons = []Reason{}
