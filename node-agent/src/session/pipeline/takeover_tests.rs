@@ -4366,10 +4366,15 @@ fn a_session_nobody_connected_to_is_reaped_as_a_failed_launch() {
         session.log
     );
     // The manager relays this one only to a control plane that keeps the `failed` (#1862).
-    assert!(session
-        .log
-        .iter()
-        .any(|e| matches!(e, SessionEvent::StoppingUnconnected)));
+    // That it precedes the teardown itself is
+    // `an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch`'s to show.
+    let at = |what: fn(&SessionEvent) -> bool| session.log.iter().position(what);
+    let stopping = at(|e| matches!(e, SessionEvent::StoppingUnconnected));
+    assert!(
+        stopping.is_some() && stopping < at(|e| matches!(e, SessionEvent::AppFailed { .. })),
+        "no `StoppingUnconnected` before the failure: {:?}",
+        session.log
+    );
 }
 
 /// The session's first transport, never answered by anyone: a stop ends it on `develop`

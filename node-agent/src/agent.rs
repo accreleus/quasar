@@ -15976,10 +15976,50 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(register).unwrap()["session_lifecycle_v1"],
-            true
-        );
+        let register = serde_json::to_value(register).unwrap();
+        assert_eq!(register["session_lifecycle_v1"], true);
+        assert_eq!(register["idle_reap_stopping_v1"], true);
+    }
+
+    /// Amendment 123: the echo of `idle_reap_stopping_v1` counts only beside
+    /// `session_lifecycle_v1`.
+    #[tokio::test]
+    async fn the_idle_reap_echo_is_read_only_beside_session_lifecycle_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let cfg = test_cfg(path.to_str().unwrap(), Some("enrollment-token"));
+        for (lifecycle, reap) in [(true, true), (true, false), (false, true)] {
+            let registered = serde_json::json!({
+                "type": "registered", "host_id": "h1", "node_secret": null,
+                "heartbeat_interval_ms": 5000,
+                "session_lifecycle_v1": lifecycle, "idle_reap_stopping_v1": reap,
+            });
+            let mut tx = Box::pin(futures_util::sink::unfold((), |(), _msg: Message| async {
+                Ok::<(), tungstenite::Error>(())
+            }));
+            let mut rx = futures_util::stream::iter([Ok::<_, tungstenite::Error>(Message::Text(
+                registered.to_string().into(),
+            ))]);
+            let register = register_message(
+                &cfg,
+                false,
+                Vec::new(),
+                &crate::buildinfo::InstallFacts::default(),
+                true,
+                true,
+                None,
+            )
+            .unwrap();
+            let (.., lifecycle_v1, idle_reap_stopping) =
+                register_and_await_registered(&cfg, &mut tx, &mut rx, register)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (lifecycle_v1, idle_reap_stopping),
+                (lifecycle, lifecycle && reap),
+                "{registered}"
+            );
+        }
     }
 
     /// #1771: on a (re)connect with a live session the control plane's handshake reads
@@ -16015,7 +16055,7 @@ mod tests {
             let mut ws = tungstenite::accept(stream).unwrap();
             assert_eq!(next_type(&mut ws), "register");
             ws.send(Message::Text(
-                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000,"session_lifecycle_v1":true}"#
+                r#"{"type":"registered","host_id":"h1","node_secret":null,"heartbeat_interval_ms":5000,"session_lifecycle_v1":true,"idle_reap_stopping_v1":true}"#
                     .into(),
             ))
             .unwrap();
@@ -16059,6 +16099,10 @@ mod tests {
         assert!(
             capacity.is_some() && capacity < snapshot,
             "capacity must come first after registered: {types:?}"
+        );
+        assert!(
+            sessions.mgr.idle_reap_stopping,
+            "the echo never reached the manager"
         );
         sessions.mgr.stop_all();
     }
@@ -16926,7 +16970,7 @@ mod tests {
         assert!(await_adopted_release(&released, &AtomicBool::new(false), later).is_none());
     }
 
-    // #1214 round 2 (must 4): agent-initiated stop (`StoppingFor` / `StoppingWith`) must end
+    // #1214 round 2 (must 4): agent-initiated stop (any `Stopping*` event) must end
     // the WebTransport entry immediately (`session_ended`), even while teardown (e.g. cloud
     // sync wait in `stop_source`) holds the runner open before terminal `Stopped`.
     #[test]
@@ -16939,6 +16983,7 @@ mod tests {
         for (sid, stop_event) in [
             ("p-idle", SessionEvent::StoppingFor("idle_timeout")),
             ("p-disc", SessionEvent::StoppingFor("client_disconnected")),
+            ("p-unseen", SessionEvent::StoppingUnconnected),
             (
                 "p-game",
                 SessionEvent::StoppingWith(crate::session::runner::GAME_EXITED_DETAIL),
@@ -16958,6 +17003,7 @@ mod tests {
             let teardown_release = Arc::new(AtomicBool::new(false));
             let teardown_gate = teardown_release.clone();
             let (mut mgr, _warm) = warm_manager();
+            mgr.idle_reap_stopping = true;
             mgr.runner = Arc::new(move |_, _, _, _, _, _, _, _, _, _, _| {
                 // Hold teardown open (simulating cloud sync wait in `stop_source`).
                 while !teardown_gate.load(Ordering::Acquire) {
@@ -16986,7 +17032,7 @@ mod tests {
                 &diagnostic_sender(),
             )));
 
-            // Runner emits StoppingFor / StoppingWith while still blocked in teardown (no Stopped yet).
+            // Runner emits its `stopping` event while still blocked in teardown (no Stopped yet).
             let out = mgr.relay(sid, stop_event);
             assert!(
                 out.iter().any(
