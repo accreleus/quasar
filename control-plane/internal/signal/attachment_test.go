@@ -633,14 +633,15 @@ func TestR11NoDisplacementBetweenTheCurrentCheckAndTheForward(t *testing.T) {
 
 // stalledAddressedWrite attaches a socket and parks its pump inside the write of a report it
 // was admitted to, as a client that has stopped reading would. The registration of a later
-// attach waits behind that write. unpark lets the write return.
-func stalledAddressedWrite(t *testing.T, pool *pgxpool.Pool) (srv *httptest.Server, relay *agentws.RelayBus,
-	h *Handler, sess session.Session, first *websocket.Conn, unpark func()) {
+// attach waits behind that write, and after displaceWait drops the first socket's connection.
+// unpark lets the write return.
+func stalledAddressedWrite(t *testing.T, pool *pgxpool.Pool, displaceWait time.Duration) (srv *httptest.Server,
+	relay *agentws.RelayBus, h *Handler, sess session.Session, first *websocket.Conn, unpark func()) {
 	t.Helper()
 	sess, token := seedAssignedSession(t, pool)
 	agent := newStampedAgentSender(false)
 	relay = agentws.NewRelayBus(discardLog())
-	relay.DisplaceWait = time.Minute // a later attach must wait for the write, not abort it
+	relay.DisplaceWait = displaceWait
 	h = NewHandler(session.NewStore(pool), agentws.NewRegistry(discardLog()), relay, discardLog(),
 		origins.NewResolver("", false, nil, discardLog()))
 	h.registry = agent
@@ -693,7 +694,7 @@ func endSession(t *testing.T, pool *pgxpool.Pool, relay *agentws.RelayBus, sess 
 // after registering, that socket stays open and hears nothing.
 func TestSocketRegisteredAfterTheSessionEndedCloses4404(t *testing.T) {
 	pool := testDB(t)
-	srv, relay, h, sess, _, unpark := stalledAddressedWrite(t, pool)
+	srv, relay, h, sess, _, unpark := stalledAddressedWrite(t, pool, time.Minute)
 
 	second := dialNext(t, srv, pool, sess)
 	select {
@@ -714,7 +715,7 @@ func TestSocketRegisteredAfterTheSessionEndedCloses4404(t *testing.T) {
 // RelayBus.WhileCurrent says why the contract allows that order.
 func TestReportAdmittedBeforeTheSessionEndedPrecedesIts4404(t *testing.T) {
 	pool := testDB(t)
-	_, relay, _, sess, first, unpark := stalledAddressedWrite(t, pool)
+	_, relay, _, sess, first, unpark := stalledAddressedWrite(t, pool, time.Minute)
 
 	forgot := make(chan struct{})
 	go func() {
@@ -734,4 +735,57 @@ func TestReportAdmittedBeforeTheSessionEndedPrecedesIts4404(t *testing.T) {
 	if code := awaitClose(t, first); code != wsCloseNotFound {
 		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
 	}
+}
+
+// awaitDropped returns once the socket's connection is dropped with no close frame: the abort
+// a later attach runs from inside its wait to register. From then on that attach has consumed
+// its token and registers as soon as the stalled write returns.
+func awaitDropped(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame, err := conn.ReadMessage()
+	var timeout net.Error
+	if err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+		t.Fatalf("the later attach never aborted the stalled write (read %q, %v)", frame, err)
+	}
+}
+
+// R1 sends the frames buffered for the session, also to a socket that registers after the
+// session ended: the node's `bye`, buffered while no socket was current, is written before
+// the 4404. Without the drain in that arm the socket is closed with the `bye` unwritten.
+func TestSocketRegisteredAfterTheSessionEndedGetsTheBufferedByeBeforeIts4404(t *testing.T) {
+	pool := testDB(t)
+	srv, relay, _, sess, first, unpark := stalledAddressedWrite(t, pool, 50*time.Millisecond)
+
+	second := dialNext(t, srv, pool, sess)
+	awaitDropped(t, first)
+	endSession(t, pool, relay, sess)
+	const bye = `{"type":"bye"}`
+	if err := relay.Deliver(sess.ID, []byte(bye)); err != nil { // no socket is current: buffered
+		t.Fatal(err)
+	}
+	unpark()
+
+	if got := readBrowserFrame(t, second); got != bye {
+		t.Fatalf("the socket read %s, want the buffered bye", got)
+	}
+	if code := awaitClose(t, second); code != wsCloseNotFound {
+		t.Fatalf("close code = %d, want %d", code, wsCloseNotFound)
+	}
+}
+
+// A failed read of the session after registering keeps the socket: the failure does not say
+// the session ended, and the previous socket is already displaced. The handler's own pool is
+// closed once the second socket's token is consumed, so only that read fails.
+func TestSocketIsKeptWhenTheSessionReadAfterRegisteringFails(t *testing.T) {
+	pool := testDB(t)
+	handlerPool := testDB(t)
+	srv, relay, _, sess, first, unpark := stalledAddressedWrite(t, handlerPool, 50*time.Millisecond)
+
+	second := dialNext(t, srv, pool, sess)
+	awaitDropped(t, first)
+	handlerPool.Close()
+	unpark()
+
+	awaitRegistered(t, relay, sess, second) // reads a frame: registered, open and flushing
 }
