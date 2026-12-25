@@ -1143,10 +1143,10 @@ fn a_late_wake_is_the_machines_only_with_a_second_witness() {
 /// machine on time.
 #[test]
 fn a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one() {
-    if ran_in_trace_child("a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one") {
+    if !live_webrtc_available() {
         return;
     }
-    if !live_webrtc_available() {
+    if ran_in_trace_child("a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one") {
         return;
     }
     let _serial = serial();
@@ -1187,10 +1187,10 @@ fn a_stalled_machine_neither_fails_a_good_pacer_nor_hides_a_slow_one() {
 
 #[test]
 fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
-    if ran_in_trace_child("pacer_drains_within_frame_interval_and_keeps_pacing_active") {
+    if !live_webrtc_available() {
         return;
     }
-    if !live_webrtc_available() {
+    if ran_in_trace_child("pacer_drains_within_frame_interval_and_keeps_pacing_active") {
         return;
     }
     let _serial = serial();
@@ -1576,7 +1576,8 @@ struct TraceLine {
 }
 
 /// `GST_DEBUG` is read once, at GStreamer's start, so a test that needs [`PacerTraceCapture`]
-/// calls this first: it runs the named test of this module in a process of its own with the log
+/// calls this right after its [`live_webrtc_available`] check, whose skip message libtest would
+/// drop in the child: it runs the named test of this module in a process of its own with the log
 /// on and returns true, or returns false in that process.
 fn ran_in_trace_child(test: &str) -> bool {
     const CHILD_ENV: &str = "QUASAR_PACER_TRACE_CHILD";
@@ -1681,10 +1682,10 @@ fn parse_pacer_tick_trace_handles_signed_budget_and_compound_durations() {
 ///    negative whole-packet debt rather than carrying positive credit).
 #[test]
 fn pacer_carries_zero_allowance_after_exhausted_tick() {
-    if ran_in_trace_child("pacer_carries_zero_allowance_after_exhausted_tick") {
+    if !live_webrtc_available() {
         return;
     }
-    if !live_webrtc_available() {
+    if ran_in_trace_child("pacer_carries_zero_allowance_after_exhausted_tick") {
         return;
     }
     let _serial = serial();
