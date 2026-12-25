@@ -105,7 +105,7 @@ func KnownFailureReason(reason string) bool {
 		ReasonUnhealthy, ReasonUpdaterUnreachable, ReasonTimeout, ReasonUnsupported,
 		ReasonSignatureMissing, ReasonSignatureInvalid,
 		ReasonRecipeUnsupported, ReasonOwnerConflict, ReasonBackupFailed,
-		ReasonBackupUnconfirmed, ReasonInterrupted, ReasonRolledBack:
+		ReasonBackupUnconfirmed, ReasonInterrupted:
 		return true
 	}
 	return false

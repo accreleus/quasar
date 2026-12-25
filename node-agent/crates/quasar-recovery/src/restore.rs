@@ -1107,7 +1107,7 @@ impl Actor {
 /// its restore has finished, and no crash can part the two.
 pub(crate) fn served(j: &Journal, journals: &[Journal]) -> AttemptResult {
     let mut result = j.result.clone();
-    if result.state != State::Succeeded || j.restore.is_some() {
+    if true || result.state != State::Succeeded || j.restore.is_some() {
         return result;
     }
     let undone = journals
