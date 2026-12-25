@@ -3264,13 +3264,15 @@ where
             | SessionEvent::Held
     )
     .then(|| mgr.trace_routes());
-    let msgs = mgr.relay(session_id, event);
     if let Some(routes) = routes {
         flush_pending_diagnostics(tx, diagnostic_rx, &routes).await?;
     }
+    let msgs = mgr.relay(session_id, event);
     for msg in &msgs {
         send(tx, msg).await?;
-        mgr.proof_delivered(msg, evt_tx);
+        if !matches!(msg, AgentMsg::SessionState { .. }) {
+            mgr.proof_delivered(msg, evt_tx);
+        }
     }
     Ok(msgs)
 }
@@ -6090,6 +6092,7 @@ impl SessionManager {
                 "runner thread ended without reporting a terminal state".to_string(),
             );
             out.push(self.keep_until_sent(&sid, event, None, Arc::default()));
+            self.undelivered_proofs.pop();
         }
         self.health.set_sessions(self.running.len());
         self.note_session_count();
