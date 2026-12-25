@@ -948,6 +948,7 @@ pub(super) fn apply_webrtc_pacer(
             token = "abr-webrtc-pacer",
             session_id = %session_id,
             pacing_factor = pacer.pacing_factor,
+            covers_fec = pacer.covers_fec,
             max_carry_ticks = pacer.max_carry_ticks,
             max_queue_ms = pacer.max_queue_ms,
             rtx_lead = pacer.rtx_lead,
@@ -955,6 +956,90 @@ pub(super) fn apply_webrtc_pacer(
         );
     }
     true
+}
+
+/// `rtpulpfecenc`'s `pt` for a peer that took no ULPFEC: it then sends no FEC, whatever its
+/// `percentage`.
+const FEC_PT_NONE: u32 = 255;
+/// The upper bound of `rtpgccbwe`'s `pacing-factor`.
+const MAX_PACING_FACTOR: f64 = 10.0;
+
+/// The `pacing-factor` that leaves media the headroom `pacer` gives it once the FEC packets
+/// share the pacer.
+fn pacing_factor_with_fec(
+    pacer: crate::session::settings::WebRtcPacer,
+    fec_pt: u32,
+    fec_percentage: u32,
+) -> f64 {
+    if !pacer.covers_fec || fec_pt == FEC_PT_NONE || fec_percentage == 0 {
+        return pacer.pacing_factor;
+    }
+    // A share of packets, each as long as the longest it protects: at low bitrates, where a frame
+    // is a few packets and the last is short, FEC is more of the bytes than this.
+    (pacer.pacing_factor * f64::from(100 + fec_percentage) / 100.0).min(MAX_PACING_FACTOR)
+}
+
+/// Keeps one transport's pacing rate above media plus FEC (#1756): `webrtcbin` puts its FEC
+/// encoder in front of `rtpgccbwe`, so the pacer carries both.
+///
+/// Read from the encoder, never from the transceiver's `fec-percentage` alone: that is 100 with
+/// FEC off, and stays set for a peer that took no ULPFEC. Both handles are weak: closures on
+/// the elements hold this.
+struct FecPacing {
+    configured: crate::session::settings::WebRtcPacer,
+    session_id: String,
+    pacer: Mutex<Option<glib::WeakRef<gst::Element>>>,
+    fec: Mutex<Option<glib::WeakRef<gst::Element>>>,
+}
+
+impl FecPacing {
+    /// Follow the FEC encoder `webrtcbin` adds, before or after it asks for the pacer. Of two,
+    /// the last added wins; there is one per RTP transceiver, and this transport sends only video.
+    fn watch(self: &Arc<Self>, webrtc: &gst::Element) {
+        let Some(bin) = webrtc.downcast_ref::<gst::Bin>() else {
+            return;
+        };
+        let this = self.clone();
+        bin.connect_deep_element_added(move |_, _, element| {
+            if element.factory().is_none_or(|f| f.name() != "rtpulpfecenc") {
+                return;
+            }
+            *this.fec.lock().unwrap() = Some(element.downgrade());
+            for property in ["pt", "percentage"] {
+                let this = this.clone();
+                element.connect_notify(Some(property), move |_, _| this.apply());
+            }
+            this.apply();
+        });
+    }
+
+    fn apply(&self) {
+        // Held across the write: of two changes at once, the last to write has read both.
+        let pacer = self.pacer.lock().unwrap();
+        let fec = self.fec.lock().unwrap().as_ref().and_then(|e| e.upgrade());
+        let (Some(pacer), Some(fec)) = (pacer.as_ref().and_then(|e| e.upgrade()), fec) else {
+            return;
+        };
+        let percentage = fec.property::<u32>("percentage");
+        let factor = pacing_factor_with_fec(self.configured, fec.property("pt"), percentage);
+        if pacer.property::<f64>("pacing-factor") == factor {
+            return;
+        }
+        pacer.set_property("pacing-factor", factor);
+        tracing::info!(
+            token = "abr-webrtc-pacer-fec",
+            session_id = %self.session_id,
+            configured_pacing_factor = self.configured.pacing_factor,
+            pacing_factor = factor,
+            fec_percentage = percentage,
+            "{}",
+            if factor == self.configured.pacing_factor {
+                "WebRTC pacing rate back to the configured factor: no FEC is sent"
+            } else {
+                "WebRTC pacing rate raised to cover media plus FEC"
+            }
+        );
+    }
 }
 
 /// Arm the AS-03 ABR governor on `webrtc`'s send path, retargeting `encoder`. Knobs:
@@ -1026,7 +1111,12 @@ pub(super) fn enable_abr(
         return None;
     }
     let pacer = cfg.webrtc_pacer;
-    let pacer_session_id = session_id.clone();
+    let fec_pacing = Arc::new(FecPacing {
+        configured: pacer,
+        session_id: session_id.clone(),
+        pacer: Mutex::new(None),
+        fec: Mutex::new(None),
+    });
     let (abr_loop, plan) = arm(
         encoder,
         cfg,
@@ -1043,6 +1133,7 @@ pub(super) fn enable_abr(
     let floor_bps = (plan.launch_floor_kbps as u64).saturating_mul(1000);
     let ceiling_bps = (plan.ceiling_kbps as u64).saturating_mul(1000);
 
+    fec_pacing.watch(webrtc);
     // webrtcbin emits request-aux-sender once per send RTP session (one transport under
     // max-bundle). Guard to exactly one rtpgccbwe so two estimators can never fight over
     // the same encoder.
@@ -1059,7 +1150,10 @@ pub(super) fn enable_abr(
                 return None;
             }
         };
-        apply_webrtc_pacer(&bwe, pacer, &pacer_session_id);
+        if apply_webrtc_pacer(&bwe, pacer, &fec_pacing.session_id) {
+            *fec_pacing.pacer.lock().unwrap() = Some(bwe.downgrade());
+            fec_pacing.apply();
+        }
         // Keep the estimator's own search within the tier bounds (bps); guarded in case a
         // future plugin rev renames these.
         if bwe.find_property("min-bitrate").is_some() {
@@ -4615,6 +4709,7 @@ mod tests {
             max_carry_ticks: 4,
             max_queue_ms: 10,
             rtx_lead: false,
+            covers_fec: true,
         };
         let lines = crate::test_log::logged(|| {
             assert!(
@@ -4661,6 +4756,38 @@ mod tests {
             default_lines.is_empty(),
             "default pacer with no override must stay quiet on an older image: {default_lines:?}"
         );
+    }
+
+    #[test]
+    fn the_pacing_factor_grows_by_the_fec_share_and_only_by_it() {
+        let parse = |raw| crate::session::settings::parse_webrtc_pacer(Some(raw));
+        // No FEC on the wire: the configured factor to the bit, whatever it is.
+        for raw in [
+            "default",
+            "upstream",
+            "pacing-factor=1.1",
+            "pacing-factor=10",
+        ] {
+            let pacer = parse(raw);
+            for (pt, percentage) in [(98, 0), (FEC_PT_NONE, 0), (FEC_PT_NONE, 100)] {
+                assert_eq!(
+                    pacing_factor_with_fec(pacer, pt, percentage),
+                    pacer.pacing_factor
+                );
+            }
+        }
+        for (raw, percentage, want) in [
+            ("default", 20, 1.5),
+            ("default", 100, 2.5),
+            ("pacing-factor=1.5", 20, 1.8),
+            // It reproduces the unpatched pacer, which paces media and FEC at 1.0x.
+            ("upstream", 20, 1.0),
+            // Over the property's range, setting it panics.
+            ("pacing-factor=9", 20, MAX_PACING_FACTOR),
+        ] {
+            let got = pacing_factor_with_fec(parse(raw), 98, percentage);
+            assert!((got - want).abs() < 1e-9, "{raw} at {percentage}%: {got}");
+        }
     }
 
     // ---- #1805: NVENC soft retarget (vbv-buffer-size band) ----

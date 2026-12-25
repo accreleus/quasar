@@ -731,6 +731,9 @@ pub struct WebRtcPacer {
     pub max_carry_ticks: i32,
     pub max_queue_ms: u32,
     pub rtx_lead: bool,
+    /// Multiply `pacing_factor` by the FEC share while FEC is sent (#1756). Not a key of its own:
+    /// off under `upstream`, which reproduces the unpatched pacer, until a `pacing-factor` is set.
+    pub covers_fec: bool,
 }
 
 impl Default for WebRtcPacer {
@@ -740,18 +743,20 @@ impl Default for WebRtcPacer {
             max_carry_ticks: 1,
             max_queue_ms: 10,
             rtx_lead: true,
+            covers_fec: true,
         }
     }
 }
 
 impl WebRtcPacer {
     /// Unpatched gst-plugins-rs `rtpgccbwe` (0.6.6 behaviour): 1.0x pacing, unbounded
-    /// carry-over credit, 30 ms leak ceiling, single FIFO (no RTX lead).
+    /// carry-over credit, 30 ms leak ceiling, single FIFO (no RTX lead), FEC not covered.
     pub const UPSTREAM: Self = Self {
         pacing_factor: 1.0,
         max_carry_ticks: -1,
         max_queue_ms: 30,
         rtx_lead: false,
+        covers_fec: false,
     };
 }
 
@@ -794,6 +799,7 @@ pub fn parse_webrtc_pacer(raw: Option<&str>) -> WebRtcPacer {
                         "pacing-factor" | "pacing_factor" => match v.parse::<f64>() {
                             Ok(f) if f.is_finite() && (0.5..=10.0).contains(&f) => {
                                 cfg.pacing_factor = f;
+                                cfg.covers_fec = true;
                             }
                             _ => warn(format!(
                                 "invalid {k}={v:?} (expected 0.5..=10.0); keeping {}",
@@ -1019,6 +1025,7 @@ mod tests {
             max_carry_ticks: 1,
             max_queue_ms: 10,
             rtx_lead: true,
+            covers_fec: true,
         };
         assert_eq!(WebRtcPacer::default(), def);
         let lines = crate::test_log::logged(|| {
@@ -1036,6 +1043,7 @@ mod tests {
                     max_carry_ticks: 1,
                     max_queue_ms: 30,
                     rtx_lead: true,
+                    covers_fec: true,
                 }
             );
             assert_eq!(
@@ -1054,12 +1062,22 @@ mod tests {
                     max_carry_ticks: 0,
                     max_queue_ms: 15,
                     rtx_lead: false,
+                    covers_fec: true,
                 }
             );
             assert_eq!(
                 parse_webrtc_pacer(Some("upstream,max-queue-ms=10")),
                 WebRtcPacer {
                     max_queue_ms: 10,
+                    ..WebRtcPacer::UPSTREAM
+                }
+            );
+            // An operator's own factor is headroom over media, on top of any preset.
+            assert_eq!(
+                parse_webrtc_pacer(Some("upstream,pacing-factor=1.1")),
+                WebRtcPacer {
+                    pacing_factor: 1.1,
+                    covers_fec: true,
                     ..WebRtcPacer::UPSTREAM
                 }
             );
