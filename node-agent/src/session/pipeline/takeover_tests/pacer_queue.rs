@@ -17,7 +17,9 @@
 //!    keeps its share while repairs wait (at most three or four repairs in a row), from a busy
 //!    pacer with no idle credit at 8000 kbps and at 3000 kbps, where a tick is two packets.
 //!    Those two arms raise the leak line to 30 ms to hold a backlog; `loss-burst-8000-default`
-//!    runs the first under the shipped 10 ms, where a burst may leak past the rate (#1826).
+//!    runs the first under the shipped 10 ms, where a burst may leak past the rate (#1826). In
+//!    all of them a tick of a burst sends no more than its budget or the queue past the leak
+//!    line, whichever is larger, and one packet.
 //! 6. Repair j of a burst leaves within two ticks plus 2j packet times (half the rate while
 //!    media waits), down to 1000 and 500 kbps, where a tick's budget is under one packet.
 //! 7. Zero-tick carry (#1752): using `rtpgccbwe`'s own per-tick `TRACE` log, carry-over credit
@@ -553,12 +555,56 @@ impl Run<'_> {
         let held_p95 = percentile(&held, 95);
         let span_p50 = percentile(&spans, 50);
         let rtx_p95 = (!rtx.is_empty()).then(|| percentile(&rtx, 95));
+        // What each tick of a burst sent, against the most the leaky bucket allows it: its budget
+        // (the time since the tick before, and at most one tick of carry) or what it held past
+        // the leak line, whichever is larger, and the packet that crosses that limit.
+        let packets: Vec<(Instant, Instant, f64)> = self
+            .out
+            .iter()
+            .enumerate()
+            .flat_map(|(i, out)| {
+                let entered = i
+                    .checked_sub(frames)
+                    .map_or_else(|| self.entered[i], |j| self.rtx_entered[j]);
+                out.iter()
+                    .zip(&self.sizes[i])
+                    .map(move |((left, _), size)| (entered, *left, *size as f64 * 8.0))
+            })
+            .collect();
+        let largest = packets.iter().map(|p| p.2).fold(0.0, f64::max);
+        let tick_of = |left: Instant| self.ticks.partition_point(|tick| tick.at <= left) - 1;
+        // (bits sent, bits allowed) for the tick furthest over or nearest.
+        let worst_tick = bursts
+            .iter()
+            .flat_map(|f| {
+                let from = first_out(repairs(*f).next().unwrap()).0;
+                let to = first_out(repairs(*f).next_back().unwrap()).0;
+                tick_of(from)..=tick_of(to)
+            })
+            .map(|k| {
+                let tick = &self.ticks[k];
+                let left_after = |at: Instant| packets.iter().filter(move |p| p.1 >= at);
+                let held: f64 = left_after(tick.at)
+                    .filter(|p| p.0 <= tick.at)
+                    .map(|p| p.2)
+                    .sum();
+                let next = self.ticks.get(k + 1).map(|next| next.at);
+                let sent: f64 = left_after(tick.at)
+                    .filter(|p| next.is_none_or(|next| p.1 < next))
+                    .map(|p| p.2)
+                    .sum();
+                let budget = (ms(tick.elapsed) + TICK_MS) * pacing_kbps;
+                let leak = held - f64::from(leak_ms) * pacing_kbps;
+                (sent, budget.max(leak) + largest)
+            })
+            .max_by(|a, b| (a.0 - a.1).total_cmp(&(b.0 - b.1)));
         let interval_ms = 1000.0 / arm.fps as f64;
         eprintln!(
             "pacer-queue arm={} held_p50={held_p50:.2} held_p95={held_p95:.2} \
              span_p50={span_p50:.2} rtx_p95={rtx_p95:.2?} media_start={media_start:.2?} \
              burst_rate={burst_rate:.2?} rtx_runs={runs:?} queue_ms={queue_ms:.1} \
-             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} stalls={} on_time={}/{} \
+             rtx_worst={worst_rtx:.1?} rtx_4th={fourth:.1?} \
+             burst_tick_bits={worst_tick:.0?} stalls={} on_time={}/{} \
              own_late_ticks={}/{} cpu_wait_ms={:.1} max_bps={} est_bps={} enc_bps={} \
              reported_gcc_kbps={:.1}",
             arm.name,
@@ -605,6 +651,12 @@ impl Run<'_> {
             return Err(format!(
                 "{moved}: repair {r} (number {k} of its burst) waited {wait:.1} ms, over \
                  {bound:.1} ms (repairs get under half the rate)"
+            ));
+        }
+        if let Some((sent, allowed)) = worst_tick.filter(|w| w.0 > w.1) {
+            return Err(format!(
+                "{moved}: a tick of a burst sent {sent:.0} bits, over the {allowed:.0} its budget \
+                 or the {leak_ms} ms leak line allows"
             ));
         }
         for &f in &bursts {
@@ -1219,8 +1271,8 @@ fn pacer_drains_within_frame_interval_and_keeps_pacing_active() {
         )
     });
     arms.push(loss_burst_8000());
-    // The same frames and repairs under the shipped leak line, about 10 packets here: a leak
-    // breaks the burst limits by design, and nothing else.
+    // The same frames and repairs under the shipped leak line, about 10 packets here. A leak
+    // passes the 1.25x of `burst` by design; what each tick may send still holds.
     arms.push(Arm {
         name: "loss-burst-8000-default".into(),
         pacer: None,
