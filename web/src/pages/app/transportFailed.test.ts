@@ -1174,8 +1174,15 @@ describe("a host or control plane from before the amendment", () => {
     expect(page.seen.failed).not.toHaveBeenCalled();
   });
 
-  it.each([4500, 4404, 4401, 1006])("a launch closed %i again and again attaches past E, for as long as the session lives", async (code) => {
-    const page = startPage();
+  it.each([
+    ["launch", 4500],
+    ["launch", 4404],
+    ["launch", 4401],
+    ["launch", 1006],
+    ["reload", 4500],
+    ["reload", 4401],
+  ] as const)("a %s closed %i again and again attaches past E, for as long as the session lives", async (how, code) => {
+    const page = startPage(how === "reload");
     const from = performance.now();
     while (performance.now() - from < 3 * E) {
       if (page.ws().readyState === 0) {
@@ -1734,6 +1741,82 @@ describe("an attach the relay refuses after the socket opened (C14b, C17c)", () 
       });
       await tick(1_000);
     }
+  });
+
+  it("C17c: a first 4401 gets a new token at once, the next waits, and a frame starts that again", async () => {
+    const { page } = await rebuilding();
+    const mintsAfter = async (code: number, ms: number) => {
+      const before = page.mint.mock.calls.length;
+      await refuse(page.ws(), code);
+      await tick(ms);
+      return page.mint.mock.calls.length - before;
+    };
+    expect(await mintsAfter(4401, 0)).toBe(1);
+    expect(await mintsAfter(4401, 900)).toBe(0);
+    await tick(100);
+    expect(await mintsAfter(4500, 1_900)).toBe(0); // the same sequence: now 2 s
+    await tick(100);
+    await connect(page.ws()); // frames
+    page.ws().get(failed()); // and another rebuild
+    await tick();
+    expect(await mintsAfter(4401, 0)).toBe(1);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["503 agent_not_connected", () => Promise.reject(new ApiError(503, "agent_not_connected", "x"))],
+    ["404", () => Promise.reject(new ApiError(404, "not_found", "x"))],
+    ["429", () => Promise.reject(new ApiError(429, "rate_limited", "x"))],
+    ["no network", () => Promise.reject(new TypeError("Failed to fetch"))],
+    ["an empty answer", async () => undefined],
+  ])("C17c: a rebuild's mint that fails with %s is retried after the back-off, inside E", async (_, answer) => {
+    const { page, ws } = await live();
+    page.mint.mockImplementation(answer);
+    ws.get(failed());
+    for (const [ms, mints] of [[0, 1], [999, 1], [1, 2], [1_999, 2], [1, 3]]) {
+      await tick(ms);
+      expect(page.mint).toHaveBeenCalledTimes(mints);
+    }
+    await tick(E - 3_001);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    await tick(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+  });
+
+  it("mints that fail every other time do not undo the back-off", async () => {
+    /** Mints a minute over the last minute of `ms`, every attach refused; and when it gave up. */
+    async function flapping(page: ReturnType<typeof startPage>, ms: number) {
+      let n = 0;
+      page.mint.mockImplementation(async () => {
+        if (n++ % 2 === 1) throw new ApiError(503, "agent_not_connected", "x");
+        return { signaling: { url: "wss://cp.test/v1/signal", token: `f${n}` } };
+      });
+      const from = performance.now();
+      let before = 0;
+      while (performance.now() - from < ms && page.seen.failed.mock.calls.length === 0) {
+        if (performance.now() - from <= ms - 60_000) before = page.mint.mock.calls.length;
+        if (page.ws().readyState === 0) await refuse(page.ws(), 4500);
+        await tick(50);
+      }
+      return { perMinute: page.mint.mock.calls.length - before, lasted: performance.now() - from };
+    }
+    const launch = startPage();
+    launch.ws().end(1006);
+    const launched = await flapping(launch, 5 * 60_000);
+    launch.runtime().destroy();
+
+    const rebuild = await rebuilding();
+    const rebuilt = await flapping(rebuild.page, E - 1_000);
+    rebuild.page.runtime().destroy();
+
+    const inPlace = await live();
+    inPlace.ws.end(1006);
+    const held = await flapping(inPlace.page, 10 * 60_000);
+    expect(launched.perMinute).toBeLessThanOrEqual(5);
+    expect(launched.lasted).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(rebuilt.perMinute).toBeLessThan(10);
+    expect(rebuilt.lasted).toBeGreaterThanOrEqual(E - 1_000);
+    expect(held.lasted).toBeGreaterThan(250_000);
   });
 
   it("nor when path and socket are both lost before a rebuild, until media is back", async () => {

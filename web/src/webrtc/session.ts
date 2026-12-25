@@ -594,6 +594,7 @@ export class QuasarSession {
       // C14b, C17c: on a rebuild's own socket before its first frame, these are a failed
       // attach to retry with a new token.
       const refused = NON_REATTACHABLE_CLOSE_CODES.has(e.code) && !this.attachUnproven;
+      if (e.code === WS_CLOSE_TOKEN_REJECTED && this.attachUnproven) this.episode.attachTokenRefused();
       // #526: terminal but not a fault, so it must not escalate.
       if (e.code === WS_CLOSE_TAKEN_OVER) {
         this.recovery.superseded(TAKEN_OVER_MESSAGE);

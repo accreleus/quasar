@@ -57,7 +57,10 @@ export class RecoveryEpisode {
    *  the back-off on. */
   private failures = 0;
   private quickRetries = 0;
-  private mintDown = false;
+  /** `failures` when the mints began to fail; null while they work. */
+  private failuresBeforeOutage: number | null = null;
+  private tokenRefused = false;
+  private mintAtOnce = false;
   private deadlineAt = 0;
   private deadline: ReturnType<typeof setTimeout> | null = null;
   private attachDeadline: ReturnType<typeof setTimeout> | null = null;
@@ -124,21 +127,34 @@ export class RecoveryEpisode {
     this.socketUnproven = false;
     this.failures = 0;
     this.quickRetries = 0;
+    this.failuresBeforeOutage = null;
+    this.tokenRefused = false;
+    this.mintAtOnce = false;
   }
 
   mintFailed(): void {
-    this.mintDown = true;
+    this.failuresBeforeOutage ??= this.failures;
   }
 
-  /** The control plane or the host is back: what failed while it was away says nothing about
-   *  the attaches that follow. */
+  /** The control plane or the host is back: the mints that failed while it was away say nothing
+   *  about the attaches that follow. The attaches that failed before still count. */
   minted(): void {
-    if (this.mintDown) this.failures = 0;
-    this.mintDown = false;
+    this.failures = this.failuresBeforeOutage ?? this.failures;
+    this.failuresBeforeOutage = null;
+  }
+
+  /** C17c, `4401`: the first since a frame arrived is answered with a new token at once. */
+  attachTokenRefused(): void {
+    this.mintAtOnce = !this.tokenRefused;
+    this.tokenRefused = true;
   }
 
   /** The wait before the next mint, after one more failure. */
   nextBackoff(): number {
+    if (this.mintAtOnce) {
+      this.mintAtOnce = false;
+      return 0;
+    }
     if (this.quickRetries > 0) {
       this.quickRetries--;
       return LAUNCH_QUICK_RETRY_MS;
@@ -248,7 +264,6 @@ export class RecoveryEpisode {
     this.finished = false;
     this.verdict = null;
     this.attachProven();
-    this.mintDown = false;
   }
 
   /** Each rebuild has its own `R`. The next one is chosen as the last is abandoned, and has

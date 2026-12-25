@@ -125,6 +125,7 @@ const ICE_UP: readonly string[] = ["connected", "completed"];
 // point. Once the grace HAS expired the host answers 409, which fails fast, so
 // the larger budget costs nothing in the genuinely-dead case.
 const MINT_RETRY_BUDGET_MS = 120_000;
+const MALFORMED_ENVELOPE = new Error("malformed signaling envelope");
 const RECONNECT_FAILED_MESSAGE = "Reconnect failed — this session can no longer be resumed";
 
 /** The page's own reason for the end goes first, but a socket the control plane leaves open
@@ -610,7 +611,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   // case) and is transient the same way. A 4xx means the token or session is
   // genuinely rejected, so it must fail fast rather than burn the budget.
   function isTransientMintError(err: unknown): boolean {
-    if (!(err instanceof ApiError)) return true;
+    if (!(err instanceof ApiError)) return err !== MALFORMED_ENVELOPE;
     return err.status >= 500 && err.status < 600;
   }
 
@@ -747,9 +748,12 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     if (afterFailure) await mintRetryWait(episode.nextBackoff());
     for (;;) {
       if (halted()) return;
-      let res: Awaited<ReturnType<typeof deps.mintSignalingToken>>;
+      let signaling: Awaited<ReturnType<typeof deps.mintSignalingToken>>["signaling"];
       try {
-        res = await deps.mintSignalingToken(cfg.authToken, cfg.sessionId);
+        // apiFetch resolves a bodyless 2xx to undefined; a malformed reconnect
+        // response is a failed reconnect, not a TypeError at the user.
+        signaling = (await deps.mintSignalingToken(cfg.authToken, cfg.sessionId))?.signaling;
+        if (!signaling?.url || !signaling?.token) throw MALFORMED_ENVELOPE;
       } catch (err) {
         if (isSessionEnded(err)) {
           // An abandoned mint's too (C14b), and a later generation may act by now.
@@ -759,7 +763,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         if (halted()) return;
         episode.mintFailed();
         const delay = episode.nextBackoff();
-        if (isTransientMintError(err) && withinBudget(delay)) {
+        // C17c: inside an episode every failure but the `409` is retried until `E`.
+        if ((episode.running || isTransientMintError(err)) && withinBudget(delay)) {
           elapsedBackoffMs += delay;
           await mintRetryWait(delay);
           if (halted()) return;
@@ -770,13 +775,6 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       }
       if (halted()) return;
       episode.minted();
-      // apiFetch resolves a bodyless 2xx to undefined; a malformed reconnect
-      // response is a failed reconnect, not a TypeError at the user.
-      const signaling = res?.signaling;
-      if (!signaling?.url || !signaling?.token) {
-        failReconnect(new Error("malformed signaling envelope"));
-        return;
-      }
       // L1' — the intent is read HERE, not where the mint was requested, so a
       // rebind whose media path died mid-flight re-seats instead.
       if (currentIntent() === "reseat") {
