@@ -433,21 +433,14 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	// Self-deletion is refused: the acting admin would orphan their own
 	// session/token mid-request, and "delete the last admin" UX-wise should
 	// always be a deliberate two-admin operation.
-	if caller, ok := UserFromContext(r.Context()); ok && caller.ID == id {
+	caller, ok := UserFromContext(r.Context())
+	if ok && caller.ID == id {
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "cannot delete your own account")
 		return
 	}
-	username, err := h.svc.DeleteUser(r.Context(), id)
+	err := h.svc.DeleteUser(r.Context(), caller.ID, id)
 	switch {
 	case err == nil:
-		caller, _ := UserFromContext(r.Context())
-		// Stamp the username: the row is gone, so this audit entry is the only
-		// thing that can still say whose account was deleted.
-		var details map[string]any
-		if username != "" {
-			details = map[string]any{"username": username}
-		}
-		audit.TryRecord(r.Context(), h.auditor, caller.ID, "user.deleted", "user", id, details)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrUserNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "user not found")

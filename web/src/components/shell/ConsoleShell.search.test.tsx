@@ -1,9 +1,8 @@
-// The console's search trigger follows the stored layout choice, not the
-// /admin exclusion: the console is not redesigned, but its search finds pages.
+// The console's search trigger names what its search finds.
 
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ConsoleShell } from "./ConsoleShell";
 import { AuthContext, type AuthContextValue } from "../../auth/context";
 import { OverlayPreferencesProvider } from "../../settings/OverlayPreferencesContext";
@@ -25,8 +24,7 @@ const auth = {
   logout: vi.fn(),
 } as unknown as AuthContextValue;
 
-function renderConsole(classic: boolean) {
-  localStorage.setItem("quasar.ui.classic.u1", classic ? "1" : "0");
+function renderConsole() {
   return render(
     <MemoryRouter initialEntries={["/admin/fleet/hosts"]}>
       <AuthContext.Provider value={auth}>
@@ -42,18 +40,10 @@ function renderConsole(classic: boolean) {
   );
 }
 
-beforeEach(() => localStorage.clear());
-
 describe("ConsoleShell search trigger", () => {
-  it("new design: promises the console's pages and settings, with a short phone label", () => {
-    renderConsole(false);
+  it("promises the console's pages and settings, with a short phone label", () => {
+    renderConsole();
     expect(screen.getByText("Search hosts, sessions, apps, users, settings…")).toBeInTheDocument();
     expect(screen.getByText("Search the console…")).toBeInTheDocument();
-  });
-
-  it("Classic layout: the shipped label, no phone variant", () => {
-    renderConsole(true);
-    expect(screen.queryByText("Search hosts, sessions, apps, users, settings…")).toBeNull();
-    expect(screen.queryByText("Search the console…")).toBeNull();
   });
 });

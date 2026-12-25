@@ -9,10 +9,9 @@
  * slide-over, and without a trigger the console would have no navigation at
  * all on a phone. It is `display: none` above that breakpoint.
  *
- * The trigger's label is handed down, not decided here: it has to name exactly
- * what the palette was given to search (paletteScope), and only the shell that
- * supplies those lists knows. The console shell is not admin-only — /app/account
- * renders it for everyone, with apps and nothing else.
+ * The trigger's label is handed down, not decided here: it depends on the place
+ * (settingsSearch/place.ts). The console shell is not admin-only — /app/account
+ * renders it for everyone.
  */
 
 import { Link } from "react-router-dom";
@@ -28,10 +27,9 @@ export function Topbar({
   railOpen,
 }: {
   onOpenPalette: () => void;
-  /** What the palette can actually find here (components/shell/paletteSearch
-   *  `paletteTriggerLabel`). */
+  /** What the palette finds here (settingsSearch/place.ts `settingsTriggerLabel`). */
   searchLabel: string;
-  /** New design: a short form of the label for phones. */
+  /** A short form of the label for phones. */
   searchShort?: string;
   /** Present only when the shell has a rail to slide over. */
   onToggleRail?: () => void;

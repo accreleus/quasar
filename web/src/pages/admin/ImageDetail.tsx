@@ -15,6 +15,7 @@ import { Bar } from "../../components/Bar";
 import { Breadcrumbs } from "../../components/Breadcrumbs";
 import { Button } from "../../components/Button";
 import { IconDownload, IconPin, IconRefresh, IconTrash } from "../../components/icons";
+import { LoadingState } from "../../components/LoadingState";
 import { Modal } from "../../components/Modal";
 import { PageHeader } from "../../components/PageHeader";
 import { ResourceStates } from "../../components/ResourceStates";
@@ -87,7 +88,7 @@ export function ImageDetail() {
     {
       label: "apps",
       initialData: [],
-      fetch: async (ctx) => (await adminApi.listAdminApps(ctx.token)).items,
+      fetch: async (ctx) => (await adminApi.listAdminApps(ctx.token, undefined, ctx.signal)).items,
     },
     [],
   );
@@ -113,6 +114,8 @@ export function ImageDetail() {
   );
   const usedByPresetIds = useMemo(() => new Set(usedByPresets.map((p) => p.id)), [usedByPresets]);
   const apps = appsResource.data;
+  // The seed is an empty list, so only an applied load may say "no apps".
+  const appsLoaded = appsResource.updatedAt !== null;
   const usedByApps = useMemo(
     () =>
       img
@@ -351,9 +354,9 @@ export function ImageDetail() {
               <div className="card">
                 <div className="panel-head">
                   <span className="panel-title">Used by</span>
-                  <div className="acts hint">{usedByPresets.length} presets · {usedByApps.length} apps</div>
+                  <div className="acts hint">{usedByPresets.length} presets · {appsLoaded ? usedByApps.length : appsResource.errorMessage ? "—" : "…"} apps</div>
                 </div>
-                {usedByPresets.length || usedByApps.length ? (
+                {usedByPresets.length || usedByApps.length || !appsLoaded ? (
                   <div className="card-pad img-used-by">
                     <div className="img-used-col">
                       <div className="eyebrow img-used-head">Runtime presets</div>
@@ -370,7 +373,13 @@ export function ImageDetail() {
                     </div>
                     <div className="img-used-col">
                       <div className="eyebrow img-used-head">Apps</div>
-                      {usedByApps.length ? (
+                      {!appsLoaded ? (
+                        appsResource.errorMessage ? (
+                          <div className="sub">Couldn't load apps</div>
+                        ) : (
+                          <LoadingState />
+                        )
+                      ) : usedByApps.length ? (
                         usedByApps.map((a) => (
                           <div className="ae-fact" key={a.id}>
                             <Link to={`/admin/library/apps/${a.id}`}>{a.name}</Link>

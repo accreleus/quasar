@@ -1,6 +1,5 @@
-// Presentational pieces of the game page. The hero reuses
-// the detail band's own classes (`.detail`, `.hero-art`, `.d-rec`, the glass
-// controls) so the page reads as the band grown to a page, not a new world.
+// Presentational pieces of the game page. The hero's base styles (`.detail`,
+// `.hero-art`, `.d-rec`, the glass controls) are in home.css, the rest in game.css.
 
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";

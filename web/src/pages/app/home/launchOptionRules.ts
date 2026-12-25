@@ -1,4 +1,4 @@
-// The launch-options panel's three columns, its verdict line, the band's
+// The launch-options panel's three columns, its verdict line, the page's
 // recommendation line and the healing of an edited draft. Pure. Rows, bitrates
 // and availability come from the rung table, not from the mock's constants.
 
@@ -330,7 +330,7 @@ export interface RecommendationInput {
   recommended?: { height: number; fps: number } | null;
 }
 
-/** The band's `.d-rec` line: one sentence for the committed selection. */
+/** The game page's `.d-rec` line: one sentence for the committed selection. */
 export function recommendation({
   state,
   deadEnd,
@@ -403,8 +403,7 @@ export interface LaunchSpec {
 }
 
 /**
- * The four values the band's `.d-specs` strip and the panel's `.qp-spec` both
- * print. `fallback` is the app's advertised stream, used when the draft
+ * The four values the panel's `.qp-spec` strip prints. `fallback` is the app's advertised stream, used when the draft
  * resolves to nothing — the strip must never render blanks.
  */
 export function launchSpec(

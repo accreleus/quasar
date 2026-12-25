@@ -1654,6 +1654,68 @@ describe("gamepad — Nintendo layout (control-api.md §Region and Input setting
       cap.cleanup();
     });
 
+    // #348's report: this raw order (A 0, B 1, X 3, Y 4, LB 6, RB 7, LT 8, RT 9, Select 10), hat on axes.
+    // The report gives no product id or counts, so this proves the mechanism and is NOT an entry to ship.
+    // [physical control, raw button, W3C index it must reach]
+    const REPORTED = [
+      ["A", 0, 0], ["B", 1, 1], ["X", 3, 2], ["Y", 4, 3], ["LB", 6, 4],
+      ["RB", 7, 5], ["LT", 8, 6], ["RT", 9, 7], ["Select", 10, 8],
+    ] as const;
+    const REPORTED_DPAD = [["up", 7, -1, 12], ["down", 7, 1, 13], ["left", 6, -1, 14], ["right", 6, 1, 15]] as const;
+    const reportedPad = () => ({
+      index: 0, id: "Reported pad (Vendor: 2dc8 Product: ffff)", mapping: "",
+      buttons: Array.from({ length: 15 }, () => ({ value: 0 })), axes: Array<number>(8).fill(0),
+    });
+
+    it("#348's reported raw layout with no entry: scrambled exactly as reported, and the user is told", () => {
+      setEnv("Linux x86_64");
+      const pad = reportedPad();
+      const { cap, send, poll, onNonStandardGamepad } = openWith(pad);
+      const press = (raw: number) => {
+        pad.buttons = pad.buttons.map((_, i) => ({ value: i === raw ? 1 : 0 }));
+        poll();
+        return down(sentButtons(send));
+      };
+      expect(press(4)).toEqual([4]); // Y arrives as LB
+      expect(press(6)).toEqual([6]); // LB arrives as LT
+      expect(press(8)).toEqual([8]); // LT arrives as Back
+      press(-1);
+      pad.axes[7] = -1; // d-pad up presses no button
+      poll();
+      expect(down(sentButtons(send))).toEqual([]);
+      expect(onNonStandardGamepad).toHaveBeenCalledTimes(1);
+      cap.cleanup();
+    });
+
+    it("#348's reported raw layout with an entry: every reported control reaches its W3C index", () => {
+      setEnv("Linux x86_64");
+      const entry: PadEntry = {
+        vid: "2dc8", pid: "ffff", platform: "linux", browser: "chrome", source: "synthetic, from the report in #348",
+        buttons: 15, axes: 8, dpadAxes: { x: 6, y: 7 },
+        map: "a:b0,b:b1,x:b3,y:b4,leftshoulder:b6,rightshoulder:b7,lefttrigger:b8,righttrigger:b9,back:b10,leftx:a0,lefty:a1",
+      };
+      PADS.push(entry);
+      try {
+        const pad = reportedPad();
+        const { cap, send, poll, onNonStandardGamepad } = openWith(pad);
+        for (const [name, raw, w3c] of REPORTED) {
+          pad.buttons = pad.buttons.map((_, i) => ({ value: i === raw ? 1 : 0 }));
+          poll();
+          expect(down(sentButtons(send)), name).toEqual([w3c]);
+        }
+        pad.buttons = pad.buttons.map(() => ({ value: 0 }));
+        for (const [name, axis, value, w3c] of REPORTED_DPAD) {
+          pad.axes = pad.axes.map((_, i) => (i === axis ? value : 0));
+          poll();
+          expect(down(sentButtons(send)), name).toEqual([w3c]);
+        }
+        expect(onNonStandardGamepad).not.toHaveBeenCalled();
+        cap.cleanup();
+      } finally {
+        PADS.splice(PADS.indexOf(entry), 1);
+      }
+    });
+
     it("the Nintendo swap applies after the remap", () => {
       const { cap, send, poll } = openWith(rawPad([1, 4]), NIN);
       poll();

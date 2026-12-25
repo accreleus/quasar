@@ -1,6 +1,6 @@
 // The launch-options overlay's own contract (v3 handoff §B "Launch options").
 // The rules are pinned in launchOptionRules.test.ts and the wiring in
-// DetailBand.*.test.tsx; this is the panel: its head, its three radio columns,
+// GamePage.test.tsx; this is the panel: its head, its three radio columns,
 // the row anatomy, and the foot.
 
 import { describe, expect, it, vi } from "vitest";

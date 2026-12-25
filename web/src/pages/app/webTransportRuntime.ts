@@ -713,7 +713,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       if (code === "taken_over") {
         takenOver();
       } else if (code !== "closed") {
-        if (code === "session_ended") cfg.callbacks.onDisconnectSuspected();
+        if (code === "session_ended") void cfg.callbacks.onDisconnectSuspected();
         fail(code, false, undefined, err);
       }
       return;
@@ -834,7 +834,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
       return;
     }
     // The page asks the control plane why; its verdict outranks this one.
-    cfg.callbacks.onDisconnectSuspected();
+    void cfg.callbacks.onDisconnectSuspected();
     if (e.code === CLOSE_ENDED) {
       fail("session_ended");
       return;

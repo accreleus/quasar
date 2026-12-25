@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,6 +108,7 @@ type budgetsResp struct {
 	SwapReadyTimeoutS int  `json:"swap_ready_timeout_s"`
 	AppBootTimeoutS   *int `json:"app_boot_timeout_s"`
 	RevealCapS        *int `json:"reveal_cap_s"`
+	AssignTimeoutS    *int `json:"assign_timeout_s"`
 }
 
 // lifecycleResp is embedded in sessionResp. semantics: control-api.md §Session lifecycle
@@ -165,6 +167,9 @@ type lifecycleLocal struct {
 	// while none is connected.
 	AgentConn    string
 	StartTimeout time.Duration
+	// AssignTimeout is the sum of the waits this process began for the session's
+	// assign and start; 0 when it began none (a restart loses them).
+	AssignTimeout time.Duration
 	// AppLaunchState is the last metrics sample's, the fallback with no valid snapshot.
 	AppLaunchState *string
 }
@@ -176,9 +181,14 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		LastSwap:   s.LastSwap,
 		NeedsUser:  json.RawMessage("null"),
 		Budgets: budgetsResp{
-			StartTimeoutS:     int(local.StartTimeout / time.Second),
-			SwapReadyTimeoutS: int(swapUnresolvedAfter / time.Second),
+			StartTimeoutS:     max(1, int(local.StartTimeout/time.Second)),
+			SwapReadyTimeoutS: max(1, int(swapUnresolvedAfter/time.Second)),
 		},
+	}
+	if s.State == StateAssigned && local.AssignTimeout > 0 {
+		// Rounded up: the served value must never be shorter than the waits.
+		n := int((local.AssignTimeout + time.Second - 1) / time.Second)
+		out.Budgets.AssignTimeoutS = &n
 	}
 	if out.LastSwap == nil {
 		out.LastSwap = json.RawMessage("null")
@@ -198,7 +208,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 					"sign_in", "steam_guard", "cloud_conflict", "eula", "install", "other")})
 			}
 			out.AppLaunchState = appLaunchState(snap.AppLaunchState)
-			out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = snap.AppBootTimeoutS, snap.RevealCapS
+			out.Budgets.AppBootTimeoutS, out.Budgets.RevealCapS = budgetOrNull(snap.AppBootTimeoutS), budgetOrNull(snap.RevealCapS)
 		} else {
 			out.AppLaunchState = local.AppLaunchState
 		}
@@ -221,7 +231,7 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 			}
 		}
 	}
-	live := s.State == StateRunning && local.AgentConn != ""
+	live := slices.Contains(tokenMintStates, s.State) && local.AgentConn != ""
 	out.Reconnectable = reconnectableResp{Signaling: live, Transport: live && s.Transport == "webtransport"}
 	switch s.State {
 	case StateStopping, StateStopped, StateFailed:
@@ -238,6 +248,16 @@ func deriveLifecycle(s Session, local lifecycleLocal) lifecycleResp {
 		out.NeedsUser = json.RawMessage("null")
 	}
 	return out
+}
+
+// budgetOrNull serves an agent's budget below 1 as null ("off"): every budget is
+// an integer of at least 1 or null (openapi.yaml SessionBudgets), and a strict
+// client fails its whole session decode on anything else.
+func budgetOrNull(v *int) *int {
+	if v == nil || *v < 1 {
+		return nil
+	}
+	return v
 }
 
 // launchPhase is null once the session is ending or ended, and for a parked row.
@@ -328,7 +348,7 @@ func (k *keyedRWMutex) release(key string, e *refRWMutex) {
 // different envelopes) with per-session and per-host locking instead of a
 // process-wide bottleneck:
 //
-//   - Per-session writers (changeDisplay, noteAppLaunchState) hold sessLocks(S).Lock()
+//   - Per-session writers (changeDisplay, noteAppLaunchState, startAssignClock) hold sessLocks(S).Lock()
 //     across the in-memory mutation and bumpRevision(S) in Postgres, so no reader of S
 //     can observe (old revision, new local state) or (new revision, old local state).
 //     Other sessions never block on S's DB write.
@@ -355,6 +375,7 @@ type lifecycleLock struct {
 	hostConn  map[string]string // canonical host id -> this process's id for its current agent connection
 	appLaunch map[string]string // canonical session id -> last session_metrics.app_launch_state
 	sessHost  map[string]string // canonical session id -> immutable host id (hint for lock order)
+	assigning map[string]bool   // canonical session id -> this process began its assign and start waits
 
 	// dropped counts session_lifecycle snapshots refused by the swap_id fence.
 	dropped atomic.Int64
@@ -367,6 +388,7 @@ func newLifecycleLock() *lifecycleLock {
 		hostConn:  map[string]string{},
 		appLaunch: map[string]string{},
 		sessHost:  map[string]string{},
+		assigning: map[string]bool{},
 	}
 }
 
@@ -464,8 +486,46 @@ func (c *Coordinator) lifecycleLocal(s Session) lifecycleLocal {
 	if v, ok := c.life.appLaunch[strings.ToLower(s.ID)]; ok {
 		local.AppLaunchState = &v
 	}
+	if c.life.assigning[strings.ToLower(s.ID)] {
+		local.AssignTimeout = c.assignTimeout()
+	}
 	c.life.stateMu.RUnlock()
 	return local
+}
+
+// startAssignClock makes budgets.assign_timeout_s served from here on
+// (control-api.md §Session lifecycle fields). Call it last before the first of
+// the waits assignTimeout sums: the bound counts from a read, so work between a
+// read that served it and that wait is time the bound does not cover.
+// forgetAppLaunchState drops the entry at every end of a session but one: a
+// session that ends between the dispatch bind and this call keeps it until
+// restart. A stale entry is never served: deriveLifecycle gates on the state.
+func (c *Coordinator) startAssignClock(sessionID string) {
+	key := strings.ToLower(sessionID)
+	unlock := c.life.sessLocks.lock(key)
+	c.life.stateMu.Lock()
+	began := c.life.assigning[key]
+	c.life.assigning[key] = true
+	c.life.stateMu.Unlock()
+	if began {
+		unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	err := c.store.bumpRevision(ctx, sessionID)
+	cancel()
+	if err != nil {
+		// Serve null rather than the number under the revision that served null.
+		c.life.stateMu.Lock()
+		delete(c.life.assigning, key)
+		c.life.stateMu.Unlock()
+	}
+	unlock()
+	if err != nil {
+		c.log.Warn("bump revision for assign_timeout_s failed", "session_id", sessionID, "err", err)
+		return
+	}
+	c.wakeSession(sessionID)
 }
 
 // noteAppLaunchState keeps a metrics sample's app_launch_state (an unknown value
@@ -508,6 +568,7 @@ func (c *Coordinator) forgetAppLaunchState(sessionID string) {
 	c.life.stateMu.Lock()
 	delete(c.life.appLaunch, key)
 	delete(c.life.sessHost, key)
+	delete(c.life.assigning, key)
 	c.life.stateMu.Unlock()
 	unlock()
 }

@@ -1,4 +1,4 @@
-// The password form on /app/account/profile (handoff §A.22).
+// The account page's password form (handoff §A.22).
 //
 // CP-01: POST /v1/me/password returns 204 and revokes every token, so on
 // success the local session is already dead — clear it and go to /login rather
@@ -65,14 +65,7 @@ export function PasswordCard() {
   }
 
   return (
-    <div className="card sec-card mt4">
-      <div className="sec-head">
-        <div>
-          <h3>Password</h3>
-          <div className="desc">Use at least 12 characters.</div>
-        </div>
-      </div>
-
+    <div className="card sec-card">
       <form onSubmit={(e) => void handleSubmit(e)}>
         <div className="ac-pw">
           <TextField

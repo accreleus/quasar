@@ -9,7 +9,6 @@ import {
   formatElapsedMinutes,
   formatRelativeTime,
   homeAppId,
-  lastIndexInRow,
   nextTileIndex,
   presentLaunchError,
   rowSize,
@@ -39,45 +38,25 @@ describe("coverClassAt", () => {
 
 describe("filterLibraryApps", () => {
   const apps = [
-    { name: "Path of Exile 2", description: "Action RPG", kind: "game" as const },
-    { name: "Blender", description: "3D creation suite", kind: "desktop" as const },
-    { name: "Firefox", description: "A browser", kind: "desktop" as const },
-    { name: "Age of Empires", description: "RTS classic", kind: "game" as const },
+    { name: "Path of Exile 2", kind: "game" as const },
+    { name: "Blender", kind: "desktop" as const },
+    { name: "Firefox", kind: "desktop" as const },
+    { name: "Age of Empires", kind: "game" as const },
   ];
 
-  it("returns everything for kind=all with no search", () => {
-    expect(filterLibraryApps(apps, "all", "")).toHaveLength(4);
+  it("returns everything for kind=all", () => {
+    expect(filterLibraryApps(apps, "all")).toHaveLength(4);
   });
 
   it("filters by kind", () => {
-    expect(filterLibraryApps(apps, "game", "").map((a) => a.name)).toEqual([
+    expect(filterLibraryApps(apps, "game").map((a) => a.name)).toEqual([
       "Path of Exile 2",
       "Age of Empires",
     ]);
-    expect(filterLibraryApps(apps, "desktop", "").map((a) => a.name)).toEqual([
+    expect(filterLibraryApps(apps, "desktop").map((a) => a.name)).toEqual([
       "Blender",
       "Firefox",
     ]);
-  });
-
-  it("filters by search over name (case-insensitive)", () => {
-    expect(filterLibraryApps(apps, "all", "blender").map((a) => a.name)).toEqual(["Blender"]);
-    expect(filterLibraryApps(apps, "all", "FIRE").map((a) => a.name)).toEqual(["Firefox"]);
-  });
-
-  it("filters by search over description", () => {
-    expect(filterLibraryApps(apps, "all", "rpg").map((a) => a.name)).toEqual(["Path of Exile 2"]);
-  });
-
-  it("combines kind AND search", () => {
-    expect(filterLibraryApps(apps, "desktop", "browser").map((a) => a.name)).toEqual(["Firefox"]);
-    expect(filterLibraryApps(apps, "game", "browser")).toHaveLength(0);
-  });
-
-  it("treats a missing description as empty, not a crash", () => {
-    const noDesc = [{ name: "Weston Terminal", kind: "desktop" as const }];
-    expect(filterLibraryApps(noDesc, "all", "weston")).toHaveLength(1);
-    expect(filterLibraryApps(noDesc, "all", "nonexistent")).toHaveLength(0);
   });
 });
 
@@ -86,32 +65,27 @@ describe("filterLibraryApps", () => {
 // covered in ProfilePicker.test.tsx).
 describe("filterLibraryApps — the Favourites segment (#385 item 5)", () => {
   const apps = [
-    { name: "Path of Exile 2", description: "Action RPG", kind: "game" as const, favourite: true },
-    { name: "Blender", description: "3D creation suite", kind: "desktop" as const, favourite: true },
-    { name: "Firefox", description: "A browser", kind: "desktop" as const, favourite: false },
-    { name: "Age of Empires", description: "RTS classic", kind: "game" as const },
+    { name: "Path of Exile 2", kind: "game" as const, favourite: true },
+    { name: "Blender", kind: "desktop" as const, favourite: true },
+    { name: "Firefox", kind: "desktop" as const, favourite: false },
+    { name: "Age of Empires", kind: "game" as const },
   ];
 
   it("filters to favourites across kinds — it is a fourth segment value, not a kind", () => {
-    expect(filterLibraryApps(apps, "favourite", "").map((a) => a.name)).toEqual([
+    expect(filterLibraryApps(apps, "favourite").map((a) => a.name)).toEqual([
       "Path of Exile 2",
       "Blender",
     ]);
   });
 
   it("treats an absent favourite flag as not-favourited", () => {
-    expect(filterLibraryApps(apps, "favourite", "").map((a) => a.name)).not.toContain(
+    expect(filterLibraryApps(apps, "favourite").map((a) => a.name)).not.toContain(
       "Age of Empires",
     );
   });
 
-  it("still applies the search on top of the Favourites segment", () => {
-    expect(filterLibraryApps(apps, "favourite", "blender").map((a) => a.name)).toEqual(["Blender"]);
-    expect(filterLibraryApps(apps, "favourite", "firefox")).toHaveLength(0);
-  });
-
   it("leaves the kind segments untouched — a favourite is still a game/desktop", () => {
-    expect(filterLibraryApps(apps, "game", "").map((a) => a.name)).toEqual([
+    expect(filterLibraryApps(apps, "game").map((a) => a.name)).toEqual([
       "Path of Exile 2",
       "Age of Empires",
     ]);
@@ -142,47 +116,14 @@ describe("sortLibraryApps (favourites hoisted, then name)", () => {
   });
 });
 
-describe("row computation (offsetTop-based, column-count-agnostic)", () => {
-  // 7 tiles at 4 columns wide: rows of [0,1,2,3], [4,5,6]
-  const fourCol = [0, 0, 0, 0, 220, 220, 220];
-  // Same 7 tiles at 3 columns wide: rows of [0,1,2],[3,4,5],[6] — the last row
-  // is a partial row of 1, the case most likely to break a row calculation.
-  const threeCol = [0, 0, 0, 220, 220, 220, 440];
-  // Same 7 tiles at 2 columns wide: rows of [0,1],[2,3],[4,5],[6]
-  const twoCol = [0, 0, 220, 220, 440, 440, 660];
-  // Same 7 tiles at 1 column wide: every tile its own row
-  const oneCol = [0, 220, 440, 660, 880, 1100, 1320];
-
-  it("finds the last tile in the clicked tile's row at 4 columns", () => {
-    expect(lastIndexInRow(fourCol, 1)).toBe(3); // click index 1 -> row ends at 3
-    expect(lastIndexInRow(fourCol, 5)).toBe(6); // second row
-  });
-
-  it("finds the last tile in the clicked tile's row at 3 columns, including a final partial row", () => {
-    expect(lastIndexInRow(threeCol, 1)).toBe(2); // first full row
-    expect(lastIndexInRow(threeCol, 4)).toBe(5); // second full row
-    expect(lastIndexInRow(threeCol, 6)).toBe(6); // final partial row of 1
-  });
-
-  it("finds the last tile in the clicked tile's row at 2 columns", () => {
-    expect(lastIndexInRow(twoCol, 0)).toBe(1);
-    expect(lastIndexInRow(twoCol, 3)).toBe(3);
-    expect(lastIndexInRow(twoCol, 6)).toBe(6);
-  });
-
-  it("finds the last tile in the clicked tile's row at 1 column (every row length 1)", () => {
-    expect(lastIndexInRow(oneCol, 4)).toBe(4);
-  });
-
-  it("rowSize reads the first row's tile count, whatever the column count is", () => {
-    expect(rowSize(fourCol)).toBe(4);
-    expect(rowSize(threeCol)).toBe(3);
-    expect(rowSize(twoCol)).toBe(2);
-    expect(rowSize(oneCol)).toBe(1);
-  });
-
-  it("rowSize of an empty grid is 0", () => {
-    expect(rowSize([])).toBe(0);
+describe("rowSize", () => {
+  it.each([
+    ["four", [0, 0, 0, 0, 220, 220, 220], 4],
+    ["three", [0, 0, 0, 220, 220, 220, 440], 3],
+    ["one", [0, 220, 440], 1],
+    ["no", [], 0],
+  ])("counts the first row's tiles: %s", (_, tops, want) => {
+    expect(rowSize(tops)).toBe(want);
   });
 });
 

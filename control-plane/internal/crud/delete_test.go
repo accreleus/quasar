@@ -17,6 +17,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/migrate"
 	"github.com/accreleus/quasar/control-plane/migrations"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -250,6 +251,18 @@ func TestDeleteHostWaitsForRunningTransitionBeforeTombstone(t *testing.T) {
 	case err := <-result:
 		t.Fatalf("host deletion passed locked running transition: %v", err)
 	case <-time.After(50 * time.Millisecond):
+	}
+	// Parked on the session row, the delete already holds the host row: host first is the order
+	// agent-report transactions (agentws compat tools, hostcfg reconnect invalidation) rely on.
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		_, err := pool.Exec(ctx, `SELECT 1 FROM hosts WHERE id=$1::uuid FOR NO KEY UPDATE NOWAIT`, ids.hostID)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("host deletion waits on a session row without holding the host row (last probe: %v)", err)
+		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE sessions SET state='running' WHERE id=$1::uuid`, sessionID)
 	mustExec(t, err)
