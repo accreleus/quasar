@@ -54,6 +54,24 @@ function iconAttrsPlain({ label, className, ...rest }: IconProps) {
   };
 }
 
+// ── Reorder controls ─────────────────────────────────────────────────────────
+
+export function IconArrowUp() {
+  return (
+    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+      <path d="M2.5 7.5L6 4l3.5 3.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function IconArrowDown() {
+  return (
+    <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+      <path d="M2.5 4.5L6 8l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 // ── Close / search / chevrons ────────────────────────────────────────────────
 
 export function IconClose(props: IconProps) {

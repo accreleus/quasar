@@ -57,8 +57,7 @@ import { LibraryStates, SessionSummaryCard, StopSessionModal } from "./home/pane
 import { useHomeKeys } from "./home/useHomeKeys";
 import { useLaunch } from "./home/useLaunch";
 import { FavouritesShelf, JumpBackShelf } from "./home/Shelves";
-import { BUILTIN_HOME, fetchHomeLayout, shownSections } from "./home/homeLayout";
-import { useResource } from "../../lib/resource/react";
+import { shownSections } from "./home/homeLayout";
 import "../../styles/home.css";
 import "../../styles/library-new.css";
 import { gamePage, sessionPage } from "../lazyPages";
@@ -92,7 +91,7 @@ export function AppHomeNext() {
   // Catalogue, loading and error come from the layout's one read (see
   // ./libraryCatalog) — the command palette in the shell above renders the same
   // list, and two components fetching /v1/apps is two answers to one question.
-  const { apps, loading, error, reload: loadApps, setApps } = useLibraryCatalog();
+  const { apps, loading, error, reload: loadApps, setApps, homeLayout } = useLibraryCatalog();
   // Once the library is up, fetch the pages a tile opens while the browser is idle,
   // so the first open renders at once (lazyPages.ts). No idle callback (Safari):
   // hover and focus on a tile still preload.
@@ -108,13 +107,8 @@ export function AppHomeNext() {
     };
   }, [libraryShown]);
   const [mySessions, setMySessions] = useState<Session[]>([]);
-  // Never fails: a 404 (older server) or any error reads as the built-in layout.
-  const homeLayout = useResource({
-    label: "home layout",
-    initialData: BUILTIN_HOME,
-    fetch: ({ token, signal }) => fetchHomeLayout(token, signal),
-  });
-  const sections = useMemo(() => shownSections(homeLayout.data ?? BUILTIN_HOME), [homeLayout.data]);
+  // No rail or shelf until the layout is known: a guess would flash the built-in one.
+  const sections = useMemo(() => (homeLayout ? shownSections(homeLayout) : []), [homeLayout]);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [stopTarget, setStopTarget] = useState<Session | null>(null);
   const [stopping, setStopping] = useState(false);

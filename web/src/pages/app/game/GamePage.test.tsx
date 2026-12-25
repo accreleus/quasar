@@ -13,6 +13,7 @@ import { ApiError } from "../../../api/client";
 import type { App } from "../../../api/types";
 
 vi.mock("../../../api/library");
+vi.mock("../../../api/home");
 const gameData = vi.hoisted(() => ({ putGameSettings: vi.fn() }));
 vi.mock("./gameData", async (orig) => ({ ...(await orig<typeof import("./gameData")>()), ...gameData }));
 const caps = vi.hoisted(() => ({ h264: true, hevc: true, av1: true }));

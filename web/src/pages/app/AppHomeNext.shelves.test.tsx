@@ -1,6 +1,7 @@
 // Home's tiles, shelves and keys: a tile opens the game's page, the heart and
 // `F` toggle the favourite, and the shelves follow the server's layout.
 
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -70,22 +71,23 @@ function Probe() {
   );
 }
 
-function renderHome() {
-  return render(
+function home(page: ReactNode = <AppHomeNext />) {
+  return (
     <MemoryRouter initialEntries={["/app"]}>
       <AuthContext.Provider value={auth}>
         <LibrarySearchContext.Provider value={{ query: "", setQuery: vi.fn() }}>
           <LibraryCatalogProvider>
             <ToastProvider>
-              <AppHomeNext />
+              {page}
               <Probe />
             </ToastProvider>
           </LibraryCatalogProvider>
         </LibrarySearchContext.Provider>
       </AuthContext.Provider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
 }
+const renderHome = () => render(home());
 
 const grid = () => document.querySelector(".lib-grid:not([class*='shelf'])") as HTMLElement;
 
@@ -160,6 +162,32 @@ describe("Home", () => {
     expect(titles).toEqual(["Your picks", "Play again"]);
     expect(screen.queryByText("Continue watching")).toBeNull();
     expect(screen.queryByRole("region", { name: "Favourites" })).toBeNull();
+  });
+
+  it("shows no rail or shelf until the layout is known, and keeps it when Home is opened again (#1703)", async () => {
+    mocked.getHighlights.mockResolvedValue({
+      items: [{ app_id: "a1", reason: "recently_added", session_id: null, session_started_at: null, play_seconds: 0, last_played_at: null }],
+    } as never);
+    let answer!: (v: Awaited<ReturnType<typeof homeApi.getHomeLayout>>) => void;
+    vi.mocked(homeApi).getHomeLayout.mockReturnValue(new Promise((r) => (answer = r)));
+    const { rerender } = renderHome();
+    await waitForGrid();
+    await act(async () => {});
+    const regions = () => Array.from(document.querySelectorAll("[class^='shelf-'] h2")).map((h) => h.textContent);
+    expect(regions()).toEqual([]);
+    expect(document.querySelector(".home-rail")).toBeNull();
+
+    await act(async () =>
+      answer({ source: "user", sections: [{ id: "picks", kind: "favourites", title: "Your picks", enabled: true, params: {} }] }),
+    );
+    expect(regions()).toEqual(["Your picks"]);
+    expect(document.querySelector(".home-rail")).toBeNull();
+
+    rerender(home(null));
+    expect(document.querySelector(".home")).toBeNull();
+    rerender(home());
+    expect(regions()).toEqual(["Your picks"]);
+    expect(homeApi.getHomeLayout).toHaveBeenCalledTimes(1);
   });
 
   it("leaves Ctrl/Cmd/Alt+F and a held F to the browser", async () => {
