@@ -239,7 +239,8 @@ const orphanHoldSQL = `EXISTS (
 // ends between two reads is not missed.
 func checkNotInUse(ctx context.Context, tx Querier, which, what, hostID, arg string) error {
 	var held, clears bool
-	if err := tx.QueryRow(ctx, `SELECT count(*) > 0 OR `+orphanHoldSQL+`, COALESCE(bool_or(`+clearsItselfSQL+`), false)
+	if err := tx.QueryRow(ctx, `SELECT count(*) > 0 OR `+orphanHoldSQL+`,
+			COALESCE(bool_and(`+clearsItselfSQL+`), false) AND NOT `+orphanHoldSQL+`
 		FROM sessions s WHERE `+which+` AND `+mayRunSQL, hostID, arg).Scan(&held, &clears); err != nil {
 		return fmt.Errorf("read runtimes in use: %w", err)
 	}
