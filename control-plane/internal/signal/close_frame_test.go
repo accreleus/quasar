@@ -19,7 +19,7 @@ import (
 // saturated agent outbound queue does (agentws.ErrSendQueueFull).
 type failingAgentSender struct{ err error }
 
-func (f *failingAgentSender) SendSignaling(_, _ string, _ json.RawMessage) error { return f.err }
+func (f *failingAgentSender) SendSignaling(_, _, _ string, _ json.RawMessage) error { return f.err }
 
 func newTestServerWithFailingAgent(t *testing.T, pool *pgxpool.Pool, sendErr error) (*httptest.Server, *agentws.RelayBus) {
 	t.Helper()

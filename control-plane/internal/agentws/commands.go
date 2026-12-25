@@ -11,9 +11,12 @@ import (
 // shape on the agent WebSocket. The inner Msg is verbatim Phase 0
 // offer/answer/ice/bye/error (signaling.md) — the relay is transparent.
 type SignalingEnvelope struct {
-	Type      string          `json:"type"` // "signaling"
-	SessionID string          `json:"session_id"`
-	Msg       json.RawMessage `json:"msg"`
+	Type      string `json:"type"` // "signaling"
+	SessionID string `json:"session_id"`
+	// Amendment 111. To the node: the client socket an answer came from. From the node: the one
+	// socket the frame is for. A pointer so "" (invalid, R2) differs from absent.
+	AttachmentID *string         `json:"attachment_id,omitempty"`
+	Msg          json.RawMessage `json:"msg"`
 }
 
 // This file defines the P1-6 session-lifecycle messages on the agent WebSocket:

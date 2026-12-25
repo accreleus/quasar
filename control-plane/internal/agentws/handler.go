@@ -1588,7 +1588,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 			// Relay agent→browser: deliver only the verbatim inner msg.
 			var env SignalingEnvelope
 			if err := json.Unmarshal(raw, &env); err != nil {
-				h.log.Warn("decode signaling envelope failed", "err", err)
+				owners.dropUndecodable(err)
 				continue
 			}
 			h.relayAgentSignaling(bg, owners, hostID, env)
@@ -2508,12 +2508,24 @@ func (h *Handler) resolveAuth(ctx context.Context, reg RegisterMsg) (registerRes
 // relayAgentSignaling relays an agent's signaling frame to the session's browser, only for a
 // session placed on hostID (#1116).
 func (h *Handler) relayAgentSignaling(ctx context.Context, owners *signalingOwners, hostID string, env SignalingEnvelope) {
+	msgType, _ := peekType(env.Msg)
+	// R2 (protocol/signaling-transport-failed.md): checked before every other row. An id of
+	// the wrong JSON type never gets here: the envelope fails to decode and is dropped.
+	if msgType == "transport_failed" && (env.AttachmentID == nil || *env.AttachmentID == "") {
+		owners.dropReport()
+		return
+	}
 	if !owners.allows(ctx, env.SessionID) {
+		return
+	}
+	if env.AttachmentID != nil {
+		if !h.relay.DeliverTo(env.SessionID, *env.AttachmentID, env.Msg) {
+			owners.dropAddressed()
+		}
 		return
 	}
 	if err := h.relay.Deliver(env.SessionID, env.Msg); err != nil {
 		h.log.Error("reliable signaling relay failed", "host_id", hostID, "session_id", env.SessionID, "err", err)
-		msgType, _ := peekType(env.Msg)
 		h.events.AgentSignalingFailure(ctx, hostID, env.SessionID, msgType == "bye", err.Error())
 	}
 }
