@@ -619,7 +619,15 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	commitCtx := ctx
+	if p.IdempotencyKey != "" {
+		// A commit cancelled mid-flight can still land: the key would be bound to a
+		// row this request never dispatches and never fails.
+		var cancel context.CancelFunc
+		commitCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), keyedLaunchFinishTimeout)
+		defer cancel()
+	}
+	if err := tx.Commit(commitCtx); err != nil {
 		return Session{}, false, fmt.Errorf("commit: %w", err)
 	}
 

@@ -100,6 +100,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  // Sign-in and claim answer without the capability: only GET /v1/me carries it
+  // (control-api.md §Launch idempotency key). Best-effort; unread means no repeat.
+  const readLaunchIdempotency = useCallback(async (tok: string) => {
+    try {
+      setLaunchIdempotency((await authApi.getMe(tok)).launch_idempotency_v1 === true);
+    } catch (err) {
+      reportBestEffortFailure("silent-debug", "auth: launch idempotency capability read", err);
+    }
+  }, []);
+
   const login = useCallback(async (email: string, password: string, remember = true) => {
     // Send the persistent device_key so the minted token is bound to this device
     // (LP-SEC-01 §B.5) and can later be revoked from the account → Devices area.
@@ -111,6 +121,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(res.user);
     setSessionExpired(false);
     setStatus("authenticated");
+    void readLaunchIdempotency(res.access_token);
 
     // The device capability probe, after the state flip so the redirect to /app is never
     // blocked; best-effort (P4-08). Through ensureDeviceProbe, as on rehydrate: a probe with
@@ -119,7 +130,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void ensureDeviceProbe(res.access_token, res.user.id, { force: true }).catch((err) =>
       reportBestEffortFailure("silent-debug", "auth: device capability post", err),
     );
-  }, []);
+  }, [readLaunchIdempotency]);
 
   const claim = useCallback(
     async (setupToken: string, email: string, username: string, password: string) => {
@@ -134,6 +145,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(res.user);
       setSessionExpired(false);
       setStatus("authenticated");
+      void readLaunchIdempotency(res.access_token);
 
       // Same best-effort capability probe as login(), fired AFTER the state
       // flip so the wizard's next step is never blocked on it. Failures are
@@ -142,7 +154,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         reportBestEffortFailure("silent-debug", "auth: claim device capability post", err),
       );
     },
-    [],
+    [readLaunchIdempotency],
   );
 
   const logout = useCallback(async () => {

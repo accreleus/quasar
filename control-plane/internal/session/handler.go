@@ -675,7 +675,8 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if res.Session.HostID != nil {
 		launched["host_id"] = *res.Session.HostID
 	}
-	h.recordActivity(r.Context(), user.ID, "session.launched", "session", res.Session.ID, launched)
+	// The launch happened even if its client has gone (a keyed launch finishes without it).
+	h.recordActivity(context.WithoutCancel(r.Context()), user.ID, "session.launched", "session", res.Session.ID, launched)
 
 	body := map[string]any{
 		"session":   h.rereadSessionResp(r.Context(), res.Session),
