@@ -32,6 +32,7 @@ expect web docs/upgrading.md
 expect rust node-agent/src/main.rs
 expect rust,deps node-agent/Cargo.lock
 expect rust node-agent/Cargo.toml
+expect rust scripts/verify/handback.sh
 expect go,deps control-plane/go.sum
 expect go,deps control-plane/go.mod
 expect web,deps web/package-lock.json
