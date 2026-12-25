@@ -113,7 +113,7 @@ ARG GST_WAYLAND_DISPLAY_REF=8cf90ddb0b8b3becd5f86aa79d4f52f2cfaeac1d
 ARG PYROWAVE_REF=7fe0e2667cd3076b8b2bf04bcb80bc8d691b800b
 ARG GRANITE_REF=53090429539bf3404250d18fe58db971f0907c04
 ARG VULKAN_LOADER_REF=363f465abadab0a8dcfc5c85d2c691e9b0b788d6
-ARG RUST_VERSION=1.94.0
+ARG RUST_VERSION=1.100.1
 ARG CARGO_C_VERSION=0.10.23
 ARG RUSTUP_VERSION=1.29.0
 ARG RUSTUP_INIT_SHA256_X86_64=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
@@ -822,9 +822,9 @@ RUN cd /src/node-agent \
 # ══ Launch helper (#731) ══════════════════════════════════════════════════════
 # The in-container Steam launch helper runs inside the Steam app image, whatever its
 # libc, so it is a static musl binary, built like deploy/Dockerfile.recovery on the same
-# digest-pinned rust:1.94.0-alpine. The runtime stage ships it beside the agent, which
+# digest-pinned rust:1.100.1-alpine. The runtime stage ships it beside the agent, which
 # copies it into its runtime dir for sessions to mount.
-FROM rust@sha256:ff0adc35894eb79586ce752a1b5a9eadc88b938c56d8f2b4b537b6258ff3fa10 AS launch-helper
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS launch-helper
 RUN apk add --no-cache musl-dev
 COPY node-agent /src/node-agent
 RUN cd /src/node-agent \

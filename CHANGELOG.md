@@ -50,6 +50,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Changed
 - **The node agent image builds GStreamer 1.28.10 (was 1.28.8), for the upstream fixes of 1.28.9 and 1.28.10.** libnice stays at 0.1.24. Six of the vendored encoder patches were re-diffed for it and the rest apply unchanged. The image contract now also checks the GStreamer version the image loads, not only the label it was built with.
+- CI and the images build Rust with one pinned version, 1.100.1 (`RUST_VERSION` in `deploy/pins.env`), instead of the newest stable in CI and 1.94.0 in the images. (#1838)
 - **Dev tooling:** a console power-off grace test no longer fails on a slow machine, where the grace could end under its database reads; three sibling tests built the same way are changed with it (#1786). No product change.
 - **Dev tooling:** a web test pins the raw button and D-pad layout reported in #348: scrambled with a notice while the remap table has no entry for the pad, every reported control in its place with one. No controller behaves differently yet; the table still waits for a real capture.
 - The WebRTC pacer's default leak ceiling is now 10 ms (`max-queue-ms=10`, was 30 in 0.6.7). The new WebRTC pacer default is no worse than 0.6.7 under packet loss, but the lab did not show the hoped-for drop in freezes against 0.6.6; burst-loss tuning continues in #1826. `QUASAR_WEBRTC_PACER=max-queue-ms=30` restores 0.6.7 (#1755).
