@@ -136,7 +136,7 @@ running (Steam, Epic, Ubisoft, EA) is not served by naming its executable.
 - Store accounts (Epic, GOG, Amazon).
 - Finding games in a folder, and tiles made automatically. Installers come second (unit 2).
 - A Proton choice per game, protonfixes by game id, and the anti-cheat runtimes.
-- A prefix shared between users or between games, library drives (ADR 0016, #1831) for these apps,
+- A prefix shared between users or between games, library drives (#1831, not in 0.6.9) for these apps,
   and Hot Loading, which is for Steam.
 
 ## New contract surface

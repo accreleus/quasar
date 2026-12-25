@@ -32,7 +32,7 @@ feature is off until an admin turns it on. Nothing is built, and the contract te
   heartbeat, and the hold ends with it.
 - **A shared Steam library** (amendment 53) mounts the Steam home's data directory into a desktop
   session. That session holds both claims.
-- **Library drives** (ADR 0016, amendment 116, a draft) put games on a second disk in one folder per
+- **Library drives** (#1831, a design that is not in 0.6.9) put games on a second disk in one folder per
   user. Proton keeps a game's prefix in the same library as the game [1], so **the saves of a game on
   a drive are on the drive, not in the home**.
 - **The only backup is `tar` of the whole home root** (`site/src/content/docs/operations/backup.mdx`).
@@ -305,7 +305,7 @@ The contract amendment comes first. All of it is additive, and all of it needs s
    account page. **Risk: high.** It writes user data. Two review seats, a kill at every step of a
    restore, and real Steam Cloud games.
 4. **Library drives.** Bind the user's drive folders as extra Steam roots, and skip the home when one
-   is missing. Needs ADR 0016's agent unit. **Risk: medium.** A partial view must not become the
+   is missing. Needs the agent part of #1831. **Risk: medium.** A partial view must not become the
    newest version.
 
 ## Read, and assumed
