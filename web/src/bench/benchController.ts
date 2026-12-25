@@ -531,7 +531,6 @@ export class BenchController {
       if (document.visibilityState === "hidden") giveUp();
     };
     document.addEventListener("visibilitychange", onVisibility);
-    if (this.awaiting.length >= MAX_AWAITING_DISPLAY) this.awaiting.shift()?.();
     this.awaiting.push(giveUp);
     const waiting = new AbortController();
     const at = await Promise.race([displayTime(waiting.signal), unseen]).finally(() => {
