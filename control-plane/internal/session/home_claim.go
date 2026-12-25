@@ -104,8 +104,12 @@ const homeHoldPollInterval = 200 * time.Millisecond
 
 // homeHoldSettlingError is a home_conflict that waiting may resolve. It
 // unwraps to ErrHomeConflict, so every caller that does not wait answers as
-// before.
-type homeHoldSettlingError struct{ holder string }
+// before. teardown: the holder is a session its host has not finished ending
+// (sessions.teardown_held); the refusal keeps this type so the handler can say so.
+type homeHoldSettlingError struct {
+	holder   string
+	teardown bool
+}
 
 func (e *homeHoldSettlingError) Error() string { return ErrHomeConflict.Error() }
 func (e *homeHoldSettlingError) Unwrap() error { return ErrHomeConflict }
@@ -156,13 +160,14 @@ func homeHoldRefusal(ctx context.Context, tx pgx.Tx, holder, claimHost, claimApp
 }
 
 // awaitHomeHoldRelease polls, outside any transaction, until holder no longer
-// holds any of the user's claims (true) or until passes (false). A sharing
+// holds any of the user's claims nor a teardown hold (true) or until passes (false). A sharing
 // session holds two, and one qualified terminal clears both together.
 func (s *Store) awaitHomeHoldRelease(ctx context.Context, p CreateParams, holder string, until time.Time) bool {
 	for {
 		var held bool
 		err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM managed_home_claims
-			WHERE user_id=$1::uuid AND pending_home_session_id=$2::uuid)`,
+			WHERE user_id=$1::uuid AND pending_home_session_id=$2::uuid)
+			OR EXISTS (SELECT 1 FROM sessions WHERE id=$2::uuid AND teardown_held)`,
 			p.UserID, holder).Scan(&held)
 		if err != nil {
 			return false

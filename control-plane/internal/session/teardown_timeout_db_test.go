@@ -2,11 +2,13 @@ package session
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
 
 // #1880: a row `stopping` past the bound is ended, and held while its host lists it.
@@ -27,23 +29,75 @@ func (r reapServer) held(t *testing.T, id string) bool {
 	return held
 }
 
-// placed reports whether a launch of the seeded plain app finds a GPU.
-func (r reapServer) placed(t *testing.T) bool {
+// place launches the seeded plain app on the one GPU and ends it again; the
+// error is the refusal.
+func (r reapServer) place(t *testing.T) error {
 	t.Helper()
 	p := launchParams(r.s)
 	p.UserID = r.userID
 	sess, err := r.store.ScheduleAndCreate(context.Background(), p)
 	if err != nil {
-		return false
+		return err
 	}
 	_, err = r.store.Transition(context.Background(), sess.ID, StateFailed, nil, strptr("test: done"))
 	must(t, err)
-	return true
+	return nil
+}
+
+// gpuHolds is what the admin GPU read shows as holding the one GPU.
+func (r reapServer) gpuHolds(t *testing.T) []TeardownHold {
+	t.Helper()
+	gpus, err := r.store.GPUAvailability(context.Background(), r.s.hostID)
+	must(t, err)
+	if len(gpus) != 1 || gpus[0].TeardownHolds == nil {
+		t.Fatalf("GPU read = %+v, want one GPU with a non-nil hold list", gpus)
+	}
+	return gpus[0].TeardownHolds
+}
+
+// heldNow asserts that neither the home nor the GPU of the ended session id is
+// handed out, and that an admin can see why.
+func (r reapServer) heldNow(t *testing.T, when, app, id string) {
+	t.Helper()
+	if !r.held(t, id) {
+		t.Fatalf("%s: the ended row is not held", when)
+	}
+	resp, body := launchHTTP(t, r.srv.URL, r.token, app)
+	if resp.StatusCode != http.StatusConflict || body.Error.Code != "home_conflict" ||
+		body.Raw["reason"] != httpx.ReasonTeardownPending {
+		t.Errorf("%s: same-home launch = %d %q reason %v, want 409 home_conflict %s",
+			when, resp.StatusCode, body.Error.Code, body.Raw["reason"], httpx.ReasonTeardownPending)
+	}
+	// One GPU, held: busy (503 capacity_exhausted with Retry-After), not absent.
+	if err := r.place(t); !errors.Is(err, ErrCapacityExhausted) {
+		t.Errorf("%s: launch onto the held GPU = %v, want capacity_exhausted", when, err)
+	}
+	if holds := r.gpuHolds(t); len(holds) != 1 || holds[0].SessionID != id || holds[0].Since == "" {
+		t.Errorf("%s: GPU read shows holds %+v, want the one session %s with its end time", when, holds, id)
+	}
+}
+
+// freeNow asserts the opposite.
+func (r reapServer) freeNow(t *testing.T, when, app, id string) {
+	t.Helper()
+	if r.held(t, id) {
+		t.Fatalf("%s: the row is still held", when)
+	}
+	if err := r.place(t); err != nil {
+		t.Errorf("%s: the GPU takes no session: %v", when, err)
+	}
+	if _, body := launchHTTP(t, r.srv.URL, r.token, app); body.Error.Code == "home_conflict" || body.Error.Code == "home_in_use" {
+		t.Errorf("%s: the home is still refused: %q", when, body.Error.Code)
+	}
+	if holds := r.gpuHolds(t); len(holds) != 0 {
+		t.Errorf("%s: GPU read still shows holds %+v", when, holds)
+	}
 }
 
 func TestTeardownSweepEndsAStuckStoppingRowAndHoldsIt(t *testing.T) {
 	r := newReapServer(t, "teardown@test.local", "teardownuser")
 	ctx := context.Background()
+	withHomeHoldSettleWait(t, 50*time.Millisecond)
 	app := seedManagedApp(t, r.pool, `{"image":"teardown:1"}`)
 	provisionHome(t, r.pool, r.userID, app, r.s.hostID)
 	holder := r.running(t, app, true)
@@ -64,53 +118,74 @@ func TestTeardownSweepEndsAStuckStoppingRowAndHoldsIt(t *testing.T) {
 	if deref(got.StateDetail) != detailTeardownTimedOut || got.EndedAt == nil {
 		t.Errorf("state_detail %q, ended_at %v; want %q and an end time", deref(got.StateDetail), got.EndedAt, detailTeardownTimedOut)
 	}
-	if !r.held(t, holder.ID) {
-		t.Fatal("the ended row is not held")
-	}
+	r.heldNow(t, "after the sweep", app, holder.ID)
 
-	// A relaunch at the bound: the home is not handed out, and neither is the GPU.
-	refused := func(when string) {
-		t.Helper()
-		resp, body := launchHTTP(t, r.srv.URL, r.token, app)
-		if resp.StatusCode != http.StatusConflict || body.Error.Code != "home_conflict" {
-			t.Errorf("%s: same-home launch = %d %q, want 409 home_conflict", when, resp.StatusCode, body.Error.Code)
-		}
-		if resp.Header.Get("Retry-After") != "" {
-			t.Errorf("%s: a held home does not clear by waiting, Retry-After %q", when, resp.Header.Get("Retry-After"))
-		}
-		if r.placed(t) {
-			t.Errorf("%s: a session was placed on the GPU the stuck teardown still holds", when)
-		}
-	}
-	refused("after the sweep")
-
-	// The host still lists it: still held.
+	// The host still lists it, or sends no list: still held.
 	r.coord.AgentHeartbeat(ctx, r.s.hostID, []string{holder.ID})
-	refused("after a heartbeat that lists it")
-
-	// A late report changes nothing in the record.
-	late := "teardown finished late"
-	r.coord.AgentState(ctx, r.s.hostID, agentws.SessionStateMsg{SessionID: holder.ID, State: "failed", Error: &late})
-	r.coord.AgentState(ctx, r.s.hostID, agentws.SessionStateMsg{SessionID: holder.ID, State: "stopped"})
-	r.want(t, "after a late report", holder.ID, StateStopped, EndReasonUserStopped, "", 0)
-	if got, err := r.store.Get(ctx, holder.ID); err != nil || deref(got.StateDetail) != detailTeardownTimedOut {
-		t.Errorf("a late report rewrote the row: %q, %v", deref(got.StateDetail), err)
-	}
-
-	// An unknown list releases nothing; a list without it releases the hold.
+	r.heldNow(t, "after a heartbeat that lists it", app, holder.ID)
 	r.coord.AgentHeartbeat(ctx, r.s.hostID, nil)
-	if !r.held(t, holder.ID) {
-		t.Fatal("a heartbeat with no session list released the hold")
-	}
+	r.heldNow(t, "after a heartbeat with no session list", app, holder.ID)
+
 	r.coord.AgentHeartbeat(ctx, r.s.hostID, []string{})
-	if r.held(t, holder.ID) {
-		t.Fatal("the hold outlived a heartbeat that no longer lists the session")
+	r.freeNow(t, "after a heartbeat that no longer lists it", app, holder.ID)
+}
+
+// The host's own end report frees the hold without waiting for a heartbeat, and
+// changes nothing in the record.
+func TestTeardownHoldEndsWithTheHostsOwnEndReport(t *testing.T) {
+	r := newReapServer(t, "teardownlate@test.local", "teardownlate")
+	ctx := context.Background()
+	withHomeHoldSettleWait(t, 50*time.Millisecond)
+	app := seedManagedApp(t, r.pool, `{"image":"teardown:1"}`)
+	provisionHome(t, r.pool, r.userID, app, r.s.hostID)
+	holder := r.running(t, app, true)
+	r.delete(t, holder.ID)
+	r.coord.stopBegan(holder.ID, teardownTimeout)
+	r.coord.sweepOverdueStops(ctx)
+	r.heldNow(t, "after the sweep", app, holder.ID)
+
+	// Not an end: nothing is released.
+	r.coord.AgentState(ctx, r.s.hostID, agentws.SessionStateMsg{SessionID: holder.ID, State: "stopping"})
+	r.heldNow(t, "after a late stopping report", app, holder.ID)
+
+	r.coord.AgentState(ctx, r.s.hostID, agentws.SessionStateMsg{SessionID: holder.ID, State: "stopped"})
+	r.want(t, "after the late end report", holder.ID, StateStopped, EndReasonUserStopped, "", 0)
+	if got, err := r.store.Get(ctx, holder.ID); err != nil || deref(got.StateDetail) != detailTeardownTimedOut {
+		t.Errorf("the late report rewrote the row: %q, %v", deref(got.StateDetail), err)
 	}
-	if !r.placed(t) {
-		t.Error("the GPU takes no session after the hold was released")
-	}
-	if _, body := launchHTTP(t, r.srv.URL, r.token, app); body.Error.Code == "home_conflict" || body.Error.Code == "home_in_use" {
-		t.Errorf("the home is still refused after the hold was released: %q", body.Error.Code)
+	r.freeNow(t, "after the late end report", app, holder.ID)
+}
+
+// A `stopping` row that a reconnect ends (amendment 99) is held like one the
+// sweep ended: the agent that reconnected may still be tearing it down. An
+// agent that restarted lists nothing, and its first heartbeat frees it.
+func TestAStoppingRowEndedByAReconnectIsHeldWhileItsHostListsIt(t *testing.T) {
+	r := newReapServer(t, "teardownreap@test.local", "teardownreap")
+	ctx := context.Background()
+	withHomeHoldSettleWait(t, 50*time.Millisecond)
+	app := seedManagedApp(t, r.pool, `{"image":"teardown:1"}`)
+	provisionHome(t, r.pool, r.userID, app, r.s.hostID)
+	holder := r.running(t, app, true)
+	r.delete(t, holder.ID)
+
+	r.coord.AgentReconnected(ctx, r.s.hostID)
+	r.want(t, "after the reconnect", holder.ID, StateStopped, EndReasonUserStopped, "", 0)
+	r.heldNow(t, "after the reconnect", app, holder.ID)
+	r.coord.AgentHeartbeat(ctx, r.s.hostID, []string{holder.ID})
+	r.heldNow(t, "after a heartbeat that lists it", app, holder.ID)
+
+	r.coord.AgentHeartbeat(ctx, r.s.hostID, []string{})
+	r.freeNow(t, "after the first heartbeat that lists nothing", app, holder.ID)
+}
+
+// A row the reap fails was not being torn down: it holds nothing.
+func TestARunningRowEndedByAReapIsNotHeld(t *testing.T) {
+	r := newReapServer(t, "teardownlost@test.local", "teardownlost")
+	sess := r.running(t, r.s.appID, false)
+	reaped, err := r.store.ReapHost(context.Background(), r.s.hostID, "host lost")
+	must(t, err)
+	if len(reaped) != 1 || r.held(t, sess.ID) {
+		t.Errorf("reaped %d rows, held %v; want the one row, failed and not held", len(reaped), r.held(t, sess.ID))
 	}
 }
 
@@ -152,6 +227,11 @@ func TestStoppingRetryAfterNeverPointsPastTheBound(t *testing.T) {
 	if got := retryAfter(); got != homeStoppingRetryAfterSeconds {
 		t.Errorf("10 s before the bound Retry-After = %q, want the interval %q", got, homeStoppingRetryAfterSeconds)
 	}
+	// Rounded down: 2 here would point past the bound.
+	r.coord.stopBegan(holder.ID, teardownTimeout+teardownSweepInterval-1500*time.Millisecond)
+	if got := retryAfter(); got != "1" {
+		t.Errorf("1.5 s before the holder is ended Retry-After = %q, want 1", got)
+	}
 	r.coord.stopBegan(holder.ID, teardownTimeout+teardownSweepInterval-500*time.Millisecond)
 	if got := retryAfter(); got != "1" {
 		t.Errorf("half a second before the holder is ended Retry-After = %q, want 1", got)
@@ -170,5 +250,9 @@ func TestStoppingRetryAfterNamesNoHolder(t *testing.T) {
 	c := &Coordinator{stopRequested: map[string]time.Time{}}
 	if got := c.stoppingRetryAfter(""); got != "" || len(c.stopRequested) != 0 {
 		t.Errorf("no holder: %q with %d clocks started, want none", got, len(c.stopRequested))
+	}
+	// A holder this process did not see stop: the interval, and no clock started.
+	if got := c.stoppingRetryAfter("s"); got != homeStoppingRetryAfterSeconds || len(c.stopRequested) != 0 {
+		t.Errorf("unseen holder: %q with %d clocks started, want %s and none", got, len(c.stopRequested), homeStoppingRetryAfterSeconds)
 	}
 }

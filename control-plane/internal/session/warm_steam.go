@@ -1293,7 +1293,7 @@ func (c candidacy) evictionQuery() (string, []any) {
 		JOIN gpus g ON g.id = k.gpu_id
 		JOIN hosts h ON h.id = g.host_id
 		WHERE k.kind = 'parked' AND k.state IN ('assigned','starting','running')
-		  AND h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + schedulableBindingSQL + pin + image + gate + codec + placement + `
+		  AND h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + teardownHoldSQL + schedulableBindingSQL + pin + image + gate + codec + placement + `
 		  AND g.encode_slots_total + k.reserved_encode_slots
 		        - COALESCE((SELECT SUM(x.reserved_encode_slots) FROM sessions x
 		                    WHERE x.gpu_id = g.id AND x.state IN ` + activeStatesSQL + `), 0) >= $` + fmt.Sprint(slotsIdx) + `

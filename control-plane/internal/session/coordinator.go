@@ -489,14 +489,11 @@ func (c *Coordinator) AgentHeartbeat(ctx context.Context, hostID string, running
 		return
 	}
 	c.endReaped(ctx, reaped, "heartbeat_reconcile", "agent no longer running this session")
-	// A session the teardown sweep ended stays held while this list names it; one
-	// it still names is sent the stop again below, as any session with no live row.
-	if n, err := c.store.ReleaseTeardownHolds(ctx, hostID, running); err != nil {
-		c.log.Warn("heartbeat reconcile: release teardown holds failed", "host_id", hostID, "err", err)
-	} else if n > 0 {
-		c.log.Info("host no longer lists sessions ended at the teardown bound; holds released",
-			"host_id", hostID, "sessions", n)
-	}
+	// A session that ended before its host said so stays held while this list
+	// names it; one it still names is sent the stop again below, as any session
+	// with no live row.
+	held, err := c.store.ReleaseTeardownHolds(ctx, hostID, running)
+	c.teardownReleased(hostID, held, err)
 
 	cpRunning := make(map[string]struct{}, len(rows))
 	for _, id := range rows {

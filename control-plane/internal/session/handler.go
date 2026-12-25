@@ -621,7 +621,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return
 	case errors.Is(err, ErrHomeConflict):
-		h.writeHomeConflict(w, r.Context(), req.AppID)
+		h.writeHomeConflict(w, r.Context(), req.AppID, err)
 		return
 	// Names the PARENT app and the one action that fixes it. 409 rather than 503:
 	// nothing is busy, and retrying changes nothing.
@@ -652,6 +652,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		// right after a peer's DELETE bounces here for the ~15 s that teardown
 		// takes. Retry-After lets a polling client wait rather than error (#494).
 		retryAfter, reason := capacityExhaustedRetryAfterSeconds, ""
+		h.coord.logTeardownHolds(r.Context())
 		var claim *ParkedClaimRefusedError
 		if errors.As(err, &claim) {
 			retryAfter = parkedClaimRetryAfterSeconds
@@ -978,7 +979,7 @@ func (h *Handler) handleSwap(w http.ResponseWriter, r *http.Request) {
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by that app's storage; stop it before swapping"))
 		return
 	case errors.Is(err, ErrHomeConflict):
-		h.writeHomeConflict(w, r.Context(), req.AppID)
+		h.writeHomeConflict(w, r.Context(), req.AppID, err)
 		return
 	case errors.As(err, new(*CompatToolRejection)):
 		writeNoHostAvailable(w, err)
@@ -1164,7 +1165,14 @@ func homeInUseReason(err error) string {
 	return ""
 }
 
-func (h *Handler) writeHomeConflict(w http.ResponseWriter, ctx context.Context, appID string) {
+func (h *Handler) writeHomeConflict(w http.ResponseWriter, ctx context.Context, appID string, err error) {
+	// Not a fault of the home: its last session is still being ended on its host.
+	var settling *homeHoldSettlingError
+	if errors.As(err, &settling) && settling.teardown {
+		httpx.WriteErrorReason(w, http.StatusConflict, httpx.CodeHomeConflict, httpx.ReasonTeardownPending,
+			"your last session on this app's storage has not finished closing; try again in a moment")
+		return
+	}
 	name, err := h.store.CanonicalAppName(ctx, appID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not resolve managed home app")
@@ -1298,6 +1306,8 @@ func (h *Handler) handleHostGPUs(w http.ResponseWriter, r *http.Request) {
 		// reports none. Null only when neither has ever reported — deliberately
 		// not normalised to ["h264"] (openapi.yaml GPUAvailability.codecs).
 		Codecs []string `json:"codecs"`
+		// Always serialized; empty when nothing holds the GPU (amendment 124).
+		TeardownHolds []TeardownHold `json:"teardown_holds"`
 	}
 	items := make([]gpuResp, 0, len(avail))
 	for _, g := range avail {
@@ -1316,6 +1326,7 @@ func (h *Handler) handleHostGPUs(w http.ResponseWriter, r *http.Request) {
 			RenderNode:     g.RenderNode,
 			DevicePath:     g.DevicePath,
 			Codecs:         g.Codecs,
+			TeardownHolds:  g.TeardownHolds,
 		})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})

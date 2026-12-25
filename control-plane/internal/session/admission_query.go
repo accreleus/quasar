@@ -97,7 +97,7 @@ func (c candidacy) pinGate(a *argset) string {
 // candidate and explanation reads use it; the reservation then locks and rechecks the
 // row so a concurrent removal cannot admit a new session after it commits.
 func (c candidacy) placementGate(a *argset) string {
-	return c.appPlacementGate(a) + c.compatGate(a) + teardownHoldSQL
+	return c.appPlacementGate(a) + c.compatGate(a)
 }
 
 // compatGate keeps a launch whose game has a per-game GE mapping off hosts where the tool is not
@@ -199,7 +199,7 @@ func (c candidacy) candidateQuery(policy PlacementPolicy) (string, []any) {
 		FROM gpus g
 		JOIN hosts h ON h.id = g.host_id
 		LEFT JOIN sessions s ON s.gpu_id = g.id AND s.state IN ` + activeStatesSQL + `
-		WHERE h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + schedulableBindingSQL + pin + image + gate + codec + placement + `
+		WHERE h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + teardownHoldSQL + schedulableBindingSQL + pin + image + gate + codec + placement + `
 		GROUP BY g.id
 		HAVING g.encode_slots_total - COALESCE(SUM(s.reserved_encode_slots), 0) >= $` + fmt.Sprint(slotsIdx) + vetoClause + `
 		ORDER BY ` + policyOrder + `
@@ -235,7 +235,7 @@ func (c candidacy) recheckQuery(gpuID string) (string, []any) {
 	placement := c.placementGate(a)
 
 	return `
-		SELECT h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + `
+		SELECT h.status = 'online' AND h.capacity_detection = 'ok' AND h.config_policy_gate_connection IS NULL AND g.reported` + unrestrictedHostSQL + liveHostSQL + consoleAccessHoldSQL + teardownHoldSQL + `
 		   AND g.encode_slots_total
 		         - COALESCE((SELECT SUM(x.reserved_encode_slots) FROM sessions x
 		                     WHERE x.gpu_id = g.id AND x.state IN ` + activeStatesSQL + `), 0) >= $` + fmt.Sprint(slotsIdx) + vetoClause + image + gate + codec + placement + `

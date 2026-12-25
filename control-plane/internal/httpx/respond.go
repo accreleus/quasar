@@ -113,6 +113,11 @@ const ReasonHomeHostUnavailable = "home_host_unavailable"
 // missing is the GE compatibility tool the launched game's mapping names.
 const ReasonCompatToolMissing = "compat_tool_missing"
 
+// ReasonTeardownPending is the `reason` on a 409 home_conflict whose holder is a
+// session that ended before its host finished ending it. It clears by itself.
+// semantics: control-api.md §Session lifecycle fields (amendment 124)
+const ReasonTeardownPending = "teardown_pending"
+
 // ReasonSteamRestarting is the `reason` on a 503 capacity_exhausted while the
 // caller's parked Steam is stopping or its released runtime holds the home.
 // semantics: control-api.md §Warm Steam "Claim" (amendment 59)

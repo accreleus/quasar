@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"time"
 
@@ -25,38 +24,42 @@ const (
 	detailTeardownTimedOut = "teardown_timed_out"
 )
 
-// teardownHoldSQL keeps new sessions off a GPU while a session the sweep ended is
-// still listed by its host (sessions.teardown_held). The whole GPU, not the one
-// slot: what the stuck teardown still holds on it is unknown.
+// teardownHoldSQL keeps new sessions off a GPU while a session that ended before
+// its host said so is still listed by that host (sessions.teardown_held). The
+// whole GPU, not the one slot: what the unfinished teardown holds is unknown.
+// In the pick, recheck and eviction queries only: the explanation reads must
+// still count the GPU, so the refusal is capacity_exhausted, not no_host_available.
 const teardownHoldSQL = ` AND NOT EXISTS (
 	SELECT 1 FROM sessions th WHERE th.gpu_id = g.id AND th.teardown_held)`
 
-// stopAge is how long this process has seen sessionID `stopping`. A row it did
-// not see stop starts its clock at this call.
+// stopAge is how long this process has seen sessionID `stopping`, and whether it
+// has. It starts no clock: the sweep does (sweepOverdueStops).
 // shortcut: in memory, like stopInGrace; a restart restarts the clock. Agents
 // reconnect after one, and that reap ends every `stopping` row first.
-func (c *Coordinator) stopAge(sessionID string) time.Duration {
-	c.noteStopRequested(sessionID)
+func (c *Coordinator) stopAge(sessionID string) (time.Duration, bool) {
 	c.stopMu.Lock()
-	at := c.stopRequested[sessionID]
+	at, ok := c.stopRequested[sessionID]
 	c.stopMu.Unlock()
-	return time.Since(at)
+	return time.Since(at), ok
 }
 
 // stoppingRetryInterval is homeStoppingRetryAfterSeconds as a duration.
 const stoppingRetryInterval = 2 * time.Second
 
 // stoppingRetryAfter is the Retry-After for a refusal whose holder is `stopping`:
-// the interval at which to ask again, or the whole seconds until the sweep has
-// ended the holder when that is sooner, at least 1. "" names no holder.
-// Not the time left itself: a client waits Retry-After out before it asks again,
-// and most teardowns end in seconds.
+// the interval at which to ask again, or the whole seconds left until the sweep
+// has ended the holder when that is fewer, rounded down, at least 1. "" names no
+// holder. Not the time left itself: a client waits Retry-After out before it asks
+// again, and most teardowns end in seconds.
 func (c *Coordinator) stoppingRetryAfter(holder string) string {
 	if c == nil || holder == "" {
 		return ""
 	}
-	left := min(stoppingRetryInterval, teardownTimeout+teardownSweepInterval-c.stopAge(holder))
-	return strconv.Itoa(max(1, int(math.Ceil(left.Seconds()))))
+	left := stoppingRetryInterval
+	if age, seen := c.stopAge(holder); seen {
+		left = min(left, teardownTimeout+teardownSweepInterval-age)
+	}
+	return strconv.Itoa(max(1, int(left/time.Second)))
 }
 
 // RunTeardownSweep ends rows `stopping` past teardownTimeout until ctx is
@@ -76,7 +79,7 @@ func (c *Coordinator) RunTeardownSweep(ctx context.Context) {
 
 // sweepOverdueStops ends each overdue `stopping` row as the stop that was asked
 // for would have (`stopped`, amendment 99). Its host may still be tearing it
-// down, so the row is held until a heartbeat no longer lists it (AgentHeartbeat).
+// down, so the row is held until the host stops listing it or reports its end.
 func (c *Coordinator) sweepOverdueStops(ctx context.Context) {
 	ids, err := c.store.StoppingSessionIDs(ctx)
 	if err != nil {
@@ -84,7 +87,9 @@ func (c *Coordinator) sweepOverdueStops(ctx context.Context) {
 		return
 	}
 	for _, id := range ids {
-		if c.stopAge(id) < teardownTimeout {
+		// A row this process did not see stop starts its clock here.
+		c.noteStopRequested(id)
+		if age, _ := c.stopAge(id); age < teardownTimeout {
 			continue
 		}
 		sess, err := c.store.EndOverdueStop(ctx, id)
@@ -134,15 +139,71 @@ func (s *Store) EndOverdueStop(ctx context.Context, id string) (Session, error) 
 }
 
 // ReleaseTeardownHolds releases the host's held sessions that its heartbeat no
-// longer lists, and returns how many. A nil listed (unknown) releases none.
-func (s *Store) ReleaseTeardownHolds(ctx context.Context, hostID string, listed []string) (int64, error) {
-	if !isValidUUID(hostID) || listed == nil {
-		return 0, nil
+// longer lists, and returns their ids. A nil listed (unknown) releases none.
+func (s *Store) ReleaseTeardownHolds(ctx context.Context, hostID string, listed []string) ([]string, error) {
+	if listed == nil {
+		return nil, nil
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE sessions SET teardown_held = false
-		WHERE host_id = $1::uuid AND teardown_held AND NOT (id::text = ANY($2::text[]))`, hostID, listed)
+	return s.releaseTeardownHolds(ctx, `NOT (id::text = ANY($2::text[]))`, hostID, listed)
+}
+
+// ReleaseTeardownHold releases the hold of the one session whose end its host
+// reported itself.
+func (s *Store) ReleaseTeardownHold(ctx context.Context, hostID, sessionID string) ([]string, error) {
+	return s.releaseTeardownHolds(ctx, `id::text = $2`, hostID, sessionID)
+}
+
+// releaseTeardownHolds: `which` is a literal of this file over $2.
+func (s *Store) releaseTeardownHolds(ctx context.Context, which, hostID string, arg any) ([]string, error) {
+	if !isValidUUID(hostID) {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `UPDATE sessions SET teardown_held = false
+		WHERE host_id = $1::uuid AND teardown_held AND `+which+`
+		RETURNING id::text`, hostID, arg)
 	if err != nil {
-		return 0, fmt.Errorf("release teardown holds: %w", err)
+		return nil, fmt.Errorf("release teardown holds: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("release teardown holds: %w", err)
+	}
+	return ids, nil
+}
+
+// teardownReleased logs each released hold and re-runs console auto-start, which
+// the held home or GPU may have refused.
+func (c *Coordinator) teardownReleased(hostID string, ids []string, err error) {
+	if err != nil {
+		c.log.Warn("release teardown holds failed", "host_id", hostID, "err", err)
+		return
+	}
+	for _, id := range ids {
+		c.log.Info("host finished a session that ended before it said so; its GPU and home are free",
+			"host_id", hostID, "session_id", id)
+		c.fireConsoleReeval(&hostID, id)
+	}
+}
+
+// logTeardownHolds names the held sessions when a launch is refused for capacity:
+// a held GPU shows free slots, and nothing else in the log says why it took none.
+func (c *Coordinator) logTeardownHolds(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	rows, err := c.store.pool.Query(ctx, `SELECT id::text, host_id::text, gpu_id::text,
+		COALESCE(extract(epoch FROM now() - ended_at), 0)::int
+		FROM sessions WHERE teardown_held AND host_id IS NOT NULL AND gpu_id IS NOT NULL`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, host, gpu string
+		var heldSecs int
+		if rows.Scan(&id, &host, &gpu, &heldSecs) == nil {
+			c.log.Warn("launch refused for capacity while a GPU is held by a session its host has not finished ending",
+				"session_id", id, "host_id", host, "gpu_id", gpu, "held_s", heldSecs)
+		}
+	}
 }
