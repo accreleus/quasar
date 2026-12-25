@@ -290,6 +290,54 @@ describe("FleetApplyButton", () => {
     expect(within(dialog).getByText(/ends every live session on 1 host/)).toBeInTheDocument();
   });
 
+  // What a server really sends before the control plane moves: no host is eligible yet.
+  function waitingView(reason: PlatformReleaseView["targets"][number]["reason"]): PlatformReleaseView {
+    const migrates = reason === "release_above_control_plane";
+    const v = view({ available: [release({ migrates, schema_version: migrates ? 75 : 74 })] });
+    v.targets = [
+      v.targets[0],
+      { ...v.targets[1], eligible: false, reason },
+      { ...v.targets[2], eligible: false, reason },
+    ];
+    return v;
+  }
+
+  it.each(["release_above_control_plane", "control_plane_not_first"] as const)(
+    "counts hosts that read %s as following the control plane, and skips none",
+    async (reason) => {
+      renderButton(waitingView(reason));
+      screen.getByRole("button", { name: "Update Quasar" }).click();
+
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).getByText(/then 2 eligible hosts, to/)).toBeInTheDocument();
+      expect(within(dialog).getByText(/ends every live session on 2 hosts/)).toBeInTheDocument();
+      expect(within(dialog).queryByTestId("fleet-will-skip")).not.toBeInTheDocument();
+    },
+  );
+
+  it("still lists an offline host, and a waiting one whose own check fails, as skipped", async () => {
+    const v = waitingView("release_above_control_plane");
+    v.targets[2] = {
+      ...v.targets[2],
+      preflight: {
+        state: "blocked",
+        checked_at: null,
+        checks: [{ id: "health_addr_bindable", status: "fail", detail: "127.0.0.1:9091 is taken by pid 4121" }],
+      },
+    } as PlatformReleaseView["targets"][number];
+    v.targets.push(view().targets[4]);
+    renderButton(v);
+    screen.getByRole("button", { name: "Update Quasar" }).click();
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/then 1 eligible host, to/)).toBeInTheDocument();
+    const note = within(dialog).getByTestId("fleet-will-skip");
+    expect(note).toHaveTextContent("Will be skipped and stay on the old release (2)");
+    expect(note).toHaveTextContent("gpu-host-02 127.0.0.1:9091 is taken by pid 4121");
+    expect(note).toHaveTextContent("gpu-host-04 The host's agent is not connected.");
+    expect(note).not.toHaveTextContent("gpu-host-01");
+  });
+
   it("sends force false by default", async () => {
     mocked.applyPlatformReleaseToFleet.mockResolvedValue({ run: run() });
     renderButton(view());

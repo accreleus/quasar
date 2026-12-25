@@ -27,13 +27,16 @@ import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
 import { IconRefresh } from "../../../components/icons";
 import { AttemptProgress } from "./ApplyControls";
-import { BACKUP_SPACE, databasePlan, machineName, ownedControlPlane, type DatabasePlan } from "./migratingUpdate";
-import { blockingChecks, partialSummary, willBeSkipped } from "./preflight";
+import { databasePlan, machineName, ownedControlPlane, type DatabasePlan } from "./migratingUpdate";
+import {
+  blockedOnlyBySpace,
+  blockingChecks,
+  partialSummary,
+  waitsOnControlPlane,
+  willBeSkipped,
+  willBeUpdated,
+} from "./preflight";
 import { eligibilityText, hasUpdate, prefixed, preflightCheckText, releaseLabel, runStateText } from "./releasesCopy";
-
-function eligibleHosts(targets: PlatformReleaseTarget[]): PlatformReleaseTarget[] {
-  return targets.filter((t) => t.kind === "host" && t.eligible);
-}
 
 function hostCount(n: number): string {
   return `${n} host${n === 1 ? "" : "s"}`;
@@ -81,7 +84,7 @@ export function FleetApplyButton({
       : undefined;
   // A dump that does not fit is the one refusal the dialog itself explains, with the
   // server's numbers and "Check again" (rh06 update-space.png); Update stays disabled in it.
-  const onlySpace = failing.length > 0 && failing.every((c) => c.id === BACKUP_SPACE);
+  const onlySpace = blockedOnlyBySpace(cp);
 
   return (
     <>
@@ -122,7 +125,7 @@ function FleetApplyModal({
   const [backupConfirmed, setBackupConfirmed] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const newest = view.available[0];
-  const hosts = eligibleHosts(view.targets).length;
+  const hosts = willBeUpdated(view.targets).length;
   // Consent names the partial outcome up front: the hosts this run will pass
   // over, and why (amendment 9).
   const skipped = willBeSkipped(view.targets);
@@ -230,7 +233,10 @@ function FleetApplyModal({
           </p>
           <ul className="release-faults">
             {skipped.map((t) => {
-              const blocker = t.reason === "preflight_blocked" ? blockingChecks(t)[0] : undefined;
+              const blocker =
+                t.reason === "preflight_blocked" || waitsOnControlPlane(t)
+                  ? blockingChecks(t)[0]
+                  : undefined;
               return (
                 <li key={t.host_id}>
                   <b>{t.node_name}</b> {blocker ? blocker.detail : eligibilityText(t.reason ?? null)}
@@ -357,7 +363,7 @@ function currentTargetName(run: PlatformApplyRun): string | null {
  */
 function nothingLeftToStop(run: PlatformApplyRun, targets: PlatformReleaseTarget[] | undefined): boolean {
   if (!targets || run.current_target !== "host") return false;
-  return eligibleHosts(targets).every(
+  return willBeUpdated(targets).every(
     (t) =>
       run.attempts.some((a) => a.host_id === t.host_id) ||
       run.skipped.some((s) => s.host_id === t.host_id),
