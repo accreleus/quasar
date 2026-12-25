@@ -118,6 +118,7 @@ own; the two do not move together, and that is deliberate.
 - An image's "Used by" card in the admin console no longer says "Nothing points at this image" or "0 apps" before the apps have loaded, or when they fail to load (#1829).
 - When a game, session, account, sign-in, setup or admin page fails to download, "Try again" on the "This view could not be rendered" screen now recovers by reloading; retrying in place never could in Chromium (#1829).
 - Leaving a page, signing out or starting a newer load now stops a long list read instead of fetching the rest of its pages (#1829).
+- Short loss bursts that each deliver two or three packets 15 ms or more late no longer switch a WebTransport session to WebRTC. A second now needs at least four packets that late before it counts as severe reordering; with two or three, the last verdict stands (#1836).
 - **Admin Overview: a long "Needs attention" message now wraps inside its card instead of widening the card and scrolling the page sideways (#1821).**
 - Frosted-glass surfaces now blur in Chrome and Firefox too; the build kept only the Safari form of the rule (#1825).
 - In Safari, avatar initials and the timezone map can no longer be accidentally selected, the console shell and mobile menu fit the live viewport height on iPhone and iPad, and sticky table headers and the user menu no longer lose their border or let underlying text bleed through (#1817).
@@ -167,7 +168,7 @@ own; the two do not move together, and that is deliberate.
 
 ### Known limits
 - **Instance lock during a database outage (#1762):** if a control plane loses its database connection and a second control plane takes over the same database, both can run at once for a short time: about 5 seconds on a clean disconnect, up to about 15 seconds if the first can still reach the database, and up to about 75 seconds if it cannot. During that time the first one's background workers can still send commands to agents before it exits.
-- **WebTransport fallback on sparse reordering (#1446):** a second with only a few datagrams no longer falls back over a single late datagram, but sparse loss bursts that each carry two or more datagrams at least 15 ms late can still switch the session to WebRTC, which 0.6.7 did not do. Whether real Wi-Fi produces this pattern is not known (#1836).
+- **WebTransport fallback on light reordering (#1836):** a link that really reorders, but delivers fewer than four packets 15 ms or more late in any one second, stays on WebTransport even when frames are lost. How often real Wi-Fi delivers packets that late has not been measured.
 - **Native client recovery:** 0.6.8 claims no native-client recovery behaviour. After a lost transport, a native client's session is reaped one idle window later unless the client rebuilds. Recovery is claimed only for the web clients that rebuild.
 - **Protocol amendment 111 scope:** 0.6.8 implements amendment 111's restart gate, the media owner and idle deadline, and the relay rules. It does not implement the transport-failure report path (`transport_failed`, `attachment_id`, `offer_seq`, `accepts`); that is planned for a later release.
 - **Safari release testing waived:** the Safari release-test rows were not run for this release.
