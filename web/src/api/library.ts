@@ -1,7 +1,7 @@
 // Library + session API calls. Pure functions over the shared client; state
 // lives in React components.
 
-import { apiFetch } from "./client";
+import { apiFetch, REQUEST_TIMEOUT_MS } from "./client";
 import { collectCursorEnvelope } from "./paginate";
 import type {
   AppsResponse,
@@ -136,7 +136,7 @@ export function launchSession(
 }
 
 export function getSession(token: string, id: string): Promise<SessionResponse> {
-  return apiFetch<SessionResponse>(`/sessions/${id}`, { token });
+  return apiFetch<SessionResponse>(`/sessions/${id}`, { token, timeoutMs: REQUEST_TIMEOUT_MS });
 }
 
 /** Replaces the running app without tearing down the WebRTC session. Pinned to
@@ -193,6 +193,7 @@ export function mintSignalingToken(
   return apiFetch<{ signaling: SignalingCoords }>(`/sessions/${id}/signaling-token`, {
     method: "POST",
     token,
+    timeoutMs: REQUEST_TIMEOUT_MS,
   });
 }
 
