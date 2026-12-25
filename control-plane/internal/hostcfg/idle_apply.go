@@ -336,9 +336,13 @@ func (s *Store) previewIdleApplyExcept(ctx context.Context, db idleQueryDB, host
 	return preview, nil
 }
 
+// The agent hashes every restart record of the group in its journal, so accepted
+// restored history counts although the database holds no attempt for it (#1865).
 func acceptedAttemptSetDigest(ctx context.Context, db idleQueryDB, hostID, group string) (string, error) {
 	rows, err := db.Query(ctx, `SELECT id::text,phase FROM host_config_attempts
-		WHERE host_id=$1::uuid AND group_key=$2 AND started_at IS NOT NULL ORDER BY id::text`, hostID, group)
+		WHERE host_id=$1::uuid AND group_key=$2 AND started_at IS NOT NULL
+		UNION ALL SELECT attempt_id::text,phase FROM host_journal_restored_history
+		WHERE host_id=$1::uuid AND group_key=$2 AND accepted_at IS NOT NULL ORDER BY 1`, hostID, group)
 	if err != nil {
 		return "", err
 	}
