@@ -50,6 +50,51 @@ func TestInventoryHighWaterAboveARestoredDatabaseAdvancesItsRevisions(t *testing
 	}
 }
 
+// The database was restored below the mark and edited up to it before the agent
+// came back: the journal holds other choices at revision 1 (revision_conflict).
+func TestInventoryAtTheMarkWithOtherJournaledChoicesAdvancesTheRevision(t *testing.T) {
+	x := newInventoryHarness(t)
+	x.savedIdleTimeout(t)
+	ctx := context.Background()
+	page := x.page(t, "00000000-0000-4000-8000-000000000306", nil, nil, map[string]string{"idle_timeout_secs": "1"},
+		[]ConfigPolicyStateMsg{x.entry(1, "idle_timeout_secs", "next_session")})
+	if err := x.h.acceptPolicyInventoryPage(ctx, x.c, page); err != nil {
+		t.Fatal(err)
+	}
+	view, err := x.store.GetPolicy(ctx, x.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group := view.Groups["idle_timeout_secs"]; view.Revision != "2" || group.DesiredRevision != "2" || group.Status != "pending" {
+		t.Fatalf("revision=%s group=%+v, want both at 2 and pending", view.Revision, group)
+	}
+}
+
+// An ordinary reconnect: the journal's entry at the mark is the database's own candidate.
+func TestInventoryAtTheMarkWithTheSameJournaledChoicesChangesNothing(t *testing.T) {
+	x := newInventoryHarness(t)
+	x.savedIdleTimeout(t)
+	ctx := context.Background()
+	before, err := x.store.GetPolicy(ctx, x.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := x.entry(1, "idle_timeout_secs", "next_session")
+	entry.ContentSHA256 = *before.Groups["idle_timeout_secs"].DesiredDigest
+	page := x.page(t, "00000000-0000-4000-8000-000000000306", nil, nil, map[string]string{"idle_timeout_secs": "1"},
+		[]ConfigPolicyStateMsg{entry})
+	if err := x.h.acceptPolicyInventoryPage(ctx, x.c, page); err != nil {
+		t.Fatal(err)
+	}
+	view, err := x.store.GetPolicy(ctx, x.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group := view.Groups["idle_timeout_secs"]; view.Revision != "1" || group.DesiredRevision != "1" {
+		t.Fatalf("revision=%s group=%+v, want nothing moved", view.Revision, group)
+	}
+}
+
 func TestInventoryHighWaterNearTheEndOfBigintKeepsTheJournalGated(t *testing.T) {
 	for _, mark := range []string{"9223372036854775806", "18446744073709551615"} {
 		t.Run(mark, func(t *testing.T) {
