@@ -24,6 +24,8 @@ own; the two do not move together, and that is deliberate.
 
 ## Unreleased
 
+## 0.6.8 — 2026-12-25
+
 ### Upgrading
 - If you set `QUASAR_WEBRTC_PACER` (new in 0.6.8), unset it before reverting that host to 0.6.4 or older; recovery actors from 0.6.5 on skip settings they don't know (`docs/upgrading.md`). `QUASAR_WEBRTC_PACER=max-queue-ms=30` restores the 0.6.7 pacer; `upstream` restores the 0.6.6 one.
 - **This release changes the database (migrations 0122, 0123, 0124 and 0125), so there is no going back below it.** Once applied, an older control plane will not start against that database; rolling the control plane back below 0125 is not supported, so restore the pre-upgrade dump instead (take a backup first if you use your own database and may need to return to 0.6.7). **Migration 0125 (`0125_drop_presentation_fails`, #1828) deletes data:** it removes every `user_device_profile_history` row with `outcome='fail'`, `codec=''` and `failure_reason='presentation_degrading'` (the "too slow" marks that stepped a device's quality down for 14 days; some were put there by a slow host, not a slow device, and cannot be told apart afterwards, so all are cleared on upgrade; a device that really is too slow earns its mark again on its next session). The down migration does nothing; the rows are not restored.
