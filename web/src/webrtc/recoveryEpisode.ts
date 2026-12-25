@@ -21,8 +21,10 @@ interface Rebuild {
 
 /** The runtime that currently acts for the page view. */
 export interface EpisodeOwner {
-  /** `E` passed, or `R` passed before the rebuild attached. */
+  /** `E` passed (C14). */
   onExpired(): void;
+  /** `R` passed before the rebuild attached, and another is chosen in its place (C17d). */
+  onAttachExpired(): void;
   onTakenOver(): void;
   onHostBye(): void;
 }
@@ -77,9 +79,7 @@ export class RecoveryEpisode {
     for (const counting of [...this.retiredSockets.values(), ...this.droppedTakeovers]) {
       counting.push(rebuild);
     }
-    // C12b: the mint and every handshake fit in `R`, so C17 does too.
-    this.clearAttachDeadline();
-    this.attachDeadline = setTimeout(() => this.owner?.onExpired(), REBUILD_BUDGET_MS);
+    this.armAttachDeadline();
   }
 
   /** §0 "Retired": a socket replaced by a re-attach, or whose handshake was abandoned.
@@ -179,6 +179,16 @@ export class RecoveryEpisode {
     this.rebuilding = false;
     this.finished = false;
     this.verdict = null;
+  }
+
+  /** Each rebuild has its own `R`. The next one is chosen as the last is abandoned, and has
+   *  answered nothing either, so the record and the retired socket stay as they are (C17d). */
+  private armAttachDeadline(): void {
+    this.clearAttachDeadline();
+    this.attachDeadline = setTimeout(() => {
+      this.armAttachDeadline();
+      this.owner?.onAttachExpired();
+    }, REBUILD_BUDGET_MS);
   }
 
   private clearAttachDeadline(): void {

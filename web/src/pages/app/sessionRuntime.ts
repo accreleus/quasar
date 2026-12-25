@@ -227,6 +227,7 @@ export interface TransportLike {
   /** Amendment 111. Optional so a fake need not carry them. */
   mediaStillStalled?(): void;
   chooseRebuild?(): void;
+  abandonAttach?(): void;
   noteInputSent?(): void;
   hostEnded?(): void;
   takenOver?(): void;
@@ -421,6 +422,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   let handoff = false;
   /** Per-instance dedupe, so an old and a new runtime cannot double-mint. */
   let mintInFlight = false;
+  /** The current mint loop. An earlier one was abandoned with its rebuild (C17d). */
+  let mintRun = 0;
   /**
    * #128 — what the pending mint is FOR. `rebind` re-attaches signalling in
    * place and keeps the peer connection; `reseat` hands new coords to the page,
@@ -675,10 +678,16 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   }
 
   const episodeOwner: EpisodeOwner = {
-    // C12b, C14
+    // C14
     onExpired: () => {
       cancelMintRetryWait();
       abandonReconnect("The connection could not be recovered in time");
+    },
+    // C17d
+    onAttachExpired: () => {
+      cancelMintRetryWait();
+      transport?.abandonAttach?.();
+      startReconnect();
     },
     // C11b, C14d
     onTakenOver: () => {
@@ -716,11 +725,10 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   // session outright. Only the mint call is retried — a successful response
   // with a malformed envelope is a local bug, not a transient condition, and
   // stays a single, immediate failure (matches the pre-#128 behaviour).
-  /** Destroyed, or reconnection abandoned (including by a takeover): a late
-   *  mint or rebind result must be discarded, never acted on. */
-  const halted = (): boolean => destroyed || reconnectGaveUp;
-
-  async function mintReplacementWithRetry(): Promise<void> {
+  async function mintReplacementWithRetry(run: number): Promise<void> {
+    /** Destroyed, reconnection abandoned (including by a takeover), or this run's rebuild
+     *  abandoned (C17d): a late mint or rebind result must be discarded, never acted on. */
+    const halted = (): boolean => destroyed || reconnectGaveUp || run !== mintRun;
     let elapsedBackoffMs = 0;
     for (let attempt = 0; ; attempt++) {
       if (halted()) return;
@@ -728,11 +736,12 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       try {
         res = await deps.mintSignalingToken(cfg.authToken, cfg.sessionId);
       } catch (err) {
-        if (halted()) return;
         if (isSessionEnded(err)) {
-          await sessionEnded();
+          // An abandoned mint's too (C14b), and a later generation may act by now.
+          if (!episode.finished) episode.owner?.onHostBye();
           return;
         }
+        if (halted()) return;
         const delay = Math.min(
           MINT_RETRY_BASE_DELAY_MS * 2 ** attempt,
           MINT_RETRY_MAX_DELAY_MS,
@@ -880,8 +889,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
   function startReconnect(): void {
     mintInFlight = true;
-    void mintReplacementWithRetry().finally(() => {
-      mintInFlight = false;
+    const run = ++mintRun;
+    void mintReplacementWithRetry(run).finally(() => {
+      if (run === mintRun) mintInFlight = false;
     });
   }
 

@@ -612,11 +612,11 @@ describe("the episode (C12, C12b, C13, C14)", () => {
     expect(retry.readyState).toBe(Ws.CLOSED);
   });
 
-  it("C12b, C14: a re-seat the page commits after its budget attaches nothing and shows the failure", async () => {
+  it("C14: a re-seat the page commits after E attaches nothing and shows the failure", async () => {
     const { page, ws } = await live();
     page.commit.hold = true;
     ws.get(failed());
-    await tick(R);
+    await tick(E);
     expect(page.seen.failed).toHaveBeenCalledTimes(1);
     page.commit.run!();
     expect(Ws.all).toHaveLength(1);
@@ -1164,41 +1164,280 @@ describe("a host or control plane from before the amendment", () => {
   });
 });
 
-describe("the rebuild's budget R (C12b)", () => {
-  /** R after the choice the rebuild has not attached: nothing is left open or under way. */
-  async function spent(page: ReturnType<typeof startPage>) {
-    await tick(R - 1);
+describe("a rebuild that has not attached within R (C12b, C17d)", () => {
+  const down = () => new TypeError("Failed to fetch");
+  const granted = (token: string) => ({ signaling: { url: "wss://cp.test/v1/signal", token } });
+
+  /** The report at `E`, once, with nothing before it and nothing left after it. */
+  async function endsAtE(page: ReturnType<typeof startPage>, elapsed = 0) {
+    await tick(E - elapsed - 1);
     expect(page.episode.replacing).toBe(true);
     expect(page.seen.failed).not.toHaveBeenCalled();
     await tick(1);
     expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(page.runtime().getSnapshot().recovery?.phase).toBe("failed");
     expect(Pc.all.every((pc) => pc.closed)).toBe(true);
     const [mints, sockets] = [page.mint.mock.calls.length, Ws.all.length];
     await tick(E);
     expect(page.mint).toHaveBeenCalledTimes(mints);
     expect(Ws.all).toHaveLength(sockets);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
   }
 
-  it("covers a mint that never answers", async () => {
-    const { page, ws } = await live();
-    page.mint.mockReturnValueOnce(new Promise(() => {}));
+  /** Video on the socket in use ends the episode, with one re-seat and no failure. */
+  async function recovers(page: ReturnType<typeof startPage>) {
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(2_000);
+    expect(page.episode.running).toBe(false);
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.seen.reseats).toBe(1);
+  }
+
+  /** The handshake in use at R is abandoned, and the next rebuild has its own. */
+  async function abandoned() {
+    const s = await rebuilding();
+    await tick(R - 1);
+    const old = s.page.ws();
+    expect(old.readyState).toBe(0);
+    await tick(1);
+    expect(old.readyState).toBe(Ws.CLOSED);
+    expect(s.page.ws()).not.toBe(old);
+    return { ...s, old, next: s.page.ws() };
+  }
+
+  it("a mint that never answers is given up at R, and its late token is discarded", async () => {
+    const { page, ws, video } = await live();
+    let answer = (_: unknown) => {};
+    page.mint.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     ws.get(failed());
-    await spent(page);
+    await tick(R - 1);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    await tick(1);
+    expect(page.mint).toHaveBeenCalledTimes(2);
+    expect(video.closed).toBe(false); // C7
+    const sockets = Ws.all.length;
+    answer(granted("late"));
+    await tick();
+    expect(Ws.all).toHaveLength(sockets);
+    expect(page.ws().url).not.toContain("late");
+    await recovers(page);
   });
 
-  it("covers a mint that keeps failing", async () => {
+  it.each(["pending", "granted"])("C14b: a late 409 of an abandoned mint ends the session, the next one %s", async (next) => {
     const { page, ws } = await live();
-    page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
+    let refuse = (_: unknown) => {};
+    page.mint.mockReturnValueOnce(new Promise((_, reject) => (refuse = reject)));
+    if (next === "pending") page.mint.mockReturnValueOnce(new Promise(() => {}));
     ws.get(failed());
-    await spent(page);
+    await tick(R);
+    refuse(new ApiError(409, "session_not_reconnectable", "session has ended"));
+    await tick();
+    expect(page.runtime().getSnapshot().recovery?.message).toBe("The session has ended.");
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
+    const mints = page.mint.mock.calls.length;
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.mint).toHaveBeenCalledTimes(mints);
   });
 
-  it("covers handshakes that never open, each abandoned at 10 s", async () => {
+  it("a control plane away for 60 s, mints failing, ends in a recovery", async () => {
     const { page, ws } = await live();
+    page.mint.mockRejectedValue(down());
     ws.get(failed());
-    await spent(page);
-    expect(Ws.all).toHaveLength(4); // the launch's, and one at 0, 10 and 21 s
+    await tick(60_000);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    page.mint.mockImplementation(async () => granted("back"));
+    await tick(16_000); // the longest back-off
+    expect(page.ws().url).toContain("back");
+    await recovers(page);
+  });
+
+  it("a control plane away for 60 s, handshakes failing, ends in a recovery on the same connections", async () => {
+    const { page } = await rebuilding();
+    const connections = Pc.all.length;
+    for (let t = 0; t < 60; t++) {
+      if (page.ws().readyState === 0) page.ws().end(1006);
+      await tick(1_000);
+    }
+    await tick(16_000);
+    expect(page.ws().readyState).not.toBe(Ws.CLOSED);
+    await recovers(page);
+    expect(Pc.all).toHaveLength(connections + 1); // audio's comes with its first offer
+  });
+
+  it("C14: an outage past E is reported at E, mints failing", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(down());
+    ws.get(failed());
+    await endsAtE(page);
+  });
+
+  it("C14: an outage past E is reported at E, mints never answering", async () => {
+    const { page, ws } = await live();
+    page.mint.mockReturnValue(new Promise(() => {}));
+    ws.get(failed());
+    await endsAtE(page);
+    expect(page.mint).toHaveBeenCalledTimes(5); // at 0, R, 2R, 3R and 4R
+  });
+
+  it("C14: an outage past E is reported at E, handshakes never opening", async () => {
+    const { page } = await rebuilding();
+    await endsAtE(page);
     expect(Ws.all.slice(1).every((w) => w.readyState === Ws.CLOSED)).toBe(true);
+  });
+
+  it("C14: the last rebuild's own R does not outlast E", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(down());
+    ws.get(failed());
+    await tick(LAST_REBUILD);
+    page.mint.mockImplementation(async () => granted("back"));
+    await tick(5_000);
+    expect(page.ws().url).toContain("back");
+    await endsAtE(page, LAST_REBUILD + 5_000);
+  });
+
+  it("C11: late frames on the abandoned handshake change nothing", async () => {
+    const { page, old, next } = await abandoned();
+    const [mints, sockets, before] = [page.mint.mock.calls.length, Ws.all.length, page.runtime().getSnapshot()];
+    old.open();
+    expect(old.readyState).toBe(Ws.CLOSED);
+    await negotiate(old);
+    old.get({ type: "ice", pc: "video", candidate: { candidate: "candidate:1" } });
+    old.get(failed());
+    old.get(RATE_LIMITED);
+    for (const code of [4404, 4401, 4410]) old.end(code);
+    await tick();
+    expect(old.sent).toEqual([]);
+    expect(Pc.all.flatMap((pc) => pc.candidates)).toEqual([]);
+    expect([page.mint.mock.calls.length, Ws.all.length]).toEqual([mints, sockets]);
+    expect(page.ws()).toBe(next);
+    expect(next.readyState).toBe(0);
+    expect(page.runtime().getSnapshot()).toEqual(before);
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+    await recovers(page);
+  });
+
+  it("C11b: taken_over on the abandoned handshake ends the next rebuild", async () => {
+    const { page, old, next } = await abandoned();
+    old.takeOver();
+    await tick();
+    expect(page.seen.takenOver).toHaveBeenCalledTimes(1);
+    expect(next.readyState).toBe(Ws.CLOSED);
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
+    await tick(E);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it("C11, C14d: it is stale once the next rebuild has answered", async () => {
+    const { page, old, next } = await abandoned();
+    await connect(next);
+    old.takeOver();
+    await tick();
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+    next.get(RATE_LIMITED);
+    await tick();
+    expect(page.seen.takenOver).toHaveBeenCalledTimes(1);
+  });
+
+  it("C11b: a 4410 on the retired socket is a takeover until any rebuild has started a handshake", async () => {
+    const { page, ws } = await live();
+    page.mint.mockReturnValue(new Promise(() => {}));
+    ws.get(failed());
+    await tick(R);
+    ws.end(4410);
+    await tick();
+    expect(page.seen.takenOver).toHaveBeenCalledTimes(1);
+  });
+
+  it("C11b: and not after one that was abandoned, whose late `open` attaches nothing", async () => {
+    const { page, ws, ws2 } = await rebuilding();
+    await tick(R - 1);
+    const old = page.ws();
+    page.mint.mockReturnValueOnce(new Promise(() => {}));
+    await tick(1);
+    expect(old.readyState).toBe(Ws.CLOSED);
+    old.open();
+    ws2.end(4410);
+    ws.end(4410);
+    await tick();
+    expect(page.seen.takenOver).not.toHaveBeenCalled();
+    expect(old.readyState).toBe(Ws.CLOSED);
+    expect(old.sent).toEqual([]);
+    expect(page.episode.replacing).toBe(true);
+    await tick(R);
+    await recovers(page);
+  });
+
+  it("a handshake begun late in R leaves the next one its own 10 s", async () => {
+    const { page, ws } = await live();
+    page.mint.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20_000));
+      return granted("slow");
+    });
+    ws.get(failed());
+    await tick(R);
+    const next = page.ws();
+    expect(next.url).not.toContain("slow");
+    await tick(9_999);
+    expect(next.readyState).toBe(0);
+    await tick(1);
+    expect(next.readyState).toBe(Ws.CLOSED);
+  });
+
+  it("an abandoned mint that answers during a later one does not let a second start", async () => {
+    const { page, ws2 } = await rebuilding();
+    let answer = (_: unknown) => {};
+    page.mint.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    ws2.end(4404);
+    await tick(R);
+    const [video] = await connect(page.ws());
+    video.stream();
+    await tick(2_000);
+    page.mint.mockReturnValueOnce(new Promise(() => {}));
+    page.ws().end(1006);
+    await tick();
+    const mints = page.mint.mock.calls.length;
+    answer(granted("late"));
+    await tick();
+    video.ice("failed");
+    await tick();
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+  });
+
+  it("C14: a 409 after E does not change the verdict", async () => {
+    const { page, ws } = await live();
+    let refuse = (_: unknown) => {};
+    page.mint.mockReturnValue(new Promise((_, reject) => (refuse = reject)));
+    ws.get(failed());
+    await tick(E);
+    const before = page.runtime().getSnapshot();
+    refuse(new ApiError(409, "session_not_reconnectable", "session has ended"));
+    await tick();
+    expect(page.runtime().getSnapshot()).toEqual(before);
+  });
+
+  it("leaves no back-off running when the page goes", async () => {
+    const { page, ws } = await live();
+    page.mint.mockRejectedValue(down());
+    ws.get(failed());
+    await tick(R + 6_000); // past the end of the abandoned rebuild's last wait
+    page.runtime().destroy();
+    page.episode.dispose();
+    await tick(20); // the fake channel's last reply
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a re-seat the page has not committed at R is replaced by the next rebuild's", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick(R);
+    page.commit.run!();
+    expect(page.ws().url).toContain("t2");
+    expect(page.seen.failed).not.toHaveBeenCalled();
   });
 
   it("C14b, C17c: ends at C17, so an attach that needs a second token consume may run past it", async () => {
@@ -1403,11 +1642,11 @@ describe("leaving the page", () => {
     expect(everythingClosed()).toBe(true);
   });
 
-  it("L4: after the budget ran out, the host is still told", async () => {
+  it("L4: after a failure that never attached, the host is still told", async () => {
     const { page, ws } = await live();
     page.mint.mockRejectedValue(new TypeError("Failed to fetch"));
     ws.get(failed());
-    await tick(R);
+    await tick(E);
     expect(page.seen.failed).toHaveBeenCalledTimes(1);
     leave(page);
     expect(ws.of("bye")).toHaveLength(1);

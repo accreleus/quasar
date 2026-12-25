@@ -453,6 +453,14 @@ export class QuasarSession {
     attaching?.("retry");
   }
 
+  /** C17d: gives up the handshake in use. The next rebuild attaches these connections, which
+   *  negotiated nothing. */
+  abandonAttach(): void {
+    if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
+    this.retireSocket();
+  }
+
   /** §0 "Retired": the current socket is replaced, or its handshake abandoned. Its handlers
    *  stay, for a `taken_over` or `bye` on it. A handshake is aborted at once; an open socket is
    *  closed by the relay when the next one registers, or with the episode. */
