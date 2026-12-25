@@ -13,6 +13,7 @@ use quasar_recovery::engine::{
     Behaviour, CrashLoop, EngineError, ErrorKind, FakeContainer, FakeEngine, FakeState, Fault,
     Image, RestartPolicy, When,
 };
+use quasar_recovery::journal::Phase;
 use quasar_recovery::recipe::names;
 use quasar_recovery::socket::{Component, Reason, Release, Request, RequestKind, State, Status};
 use quasar_recovery::trust::{
@@ -1125,4 +1126,99 @@ fn a_reboot_mid_verification_with_neither_agent_startable_still_ends_the_attempt
     assert!(result.state.is_terminal(), "{result:?}");
     assert_eq!(result.state, State::Failed, "{result:?}");
     assert_eq!(actor.status().in_flight, None);
+}
+
+/// An attempt that stopped with the agent's step at `phase`, journalled at recipe
+/// `revision`. `handed_over`: the attempt moved the recovery actor first, this machine's
+/// actor is the previous one, and its successor is gone, so it yields to nobody.
+fn stopped_at(
+    phase: Phase,
+    revision: u32,
+    handed_over: bool,
+) -> (Arc<FakeEngine>, tempfile::TempDir) {
+    let (engine, dir) = installed(healthy());
+    let mut c = config(dir.path(), fast());
+    c.crash_after = Some(Box::new(move |name, p| name == "node-agent" && p == phase));
+    let actor = Arc::new(Actor::new(engine.clone(), c));
+    actor.submit(Caller::Agent, agent_request(ID)).unwrap();
+    actor.wait_attempt();
+    drop(actor);
+
+    let path = dir.path().join("journal").join(format!("{ID}.json"));
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let steps = journal["steps"].as_array_mut().unwrap();
+    assert_eq!(steps[0]["phase"], serde_json::to_value(phase).unwrap());
+    steps[0]["revision"] = revision.into();
+    if handed_over {
+        let mut moved = steps[0].clone();
+        moved["name"] = "recovery-actor".into();
+        moved["phase"] = "done".into();
+        moved["revision"] = 1.into();
+        moved["old_container"] = ACTOR_ID.into();
+        moved["new_container"] = "a-successor-that-is-gone".into();
+        steps.insert(0, moved);
+    }
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    (engine, dir)
+}
+
+/// A recipe revision no actor of this build carries.
+const BEYOND: u32 = 99;
+
+/// #794: a previous actor whose successor is gone drives the newer actor's journal. It must
+/// not stop an agent it cannot manage a successor of.
+#[test]
+fn a_yield_to_nobody_refuses_a_recipe_beyond_the_book_before_anything_stops() {
+    let (engine, dir) = stopped_at(Phase::Checked, BEYOND, true);
+    let old = old_agent(&engine);
+    let actor = actor_with(&engine, dir.path(), fast());
+    actor.resume().expect("the start after the refusal");
+
+    let result = result_of(&actor.status_for(Some(ID)));
+    assert_eq!(result.state, State::Failed, "{result:?}");
+    assert_eq!(result.reason, Some(Reason::RecipeUnsupported));
+    assert!(!result.restored);
+    assert!(
+        result.output.contains("revision 99") && result.output.contains("was not touched"),
+        "{}",
+        result.output
+    );
+    assert_unchanged(&engine.state(), &old, "after the refusal");
+    assert_eq!(old_agent(&engine).starts, old.starts, "the agent restarted");
+    assert_eq!(actor.status().in_flight, None);
+}
+
+#[test]
+fn a_yield_to_nobody_goes_on_with_a_recipe_the_book_carries() {
+    let (engine, dir) = stopped_at(Phase::Checked, 1, true);
+    let actor = actor_with(&engine, dir.path(), fast());
+    actor.resume().unwrap();
+    let result = result_of(&actor.status_for(Some(ID)));
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    assert_replaced(&engine.state(), "a known recipe");
+}
+
+/// `recipe_unsupported` means nothing changed, so a step whose old agent was already taken
+/// out of service goes on, and a verified agent is never put back, whoever drives it.
+#[test]
+fn a_step_past_the_old_agent_goes_on_whatever_its_recipe() {
+    for handed_over in [false, true] {
+        for phase in [
+            Phase::OldKept,
+            Phase::Created,
+            Phase::Started,
+            Phase::Verifying,
+            Phase::Verified,
+            Phase::OldDiscarded,
+        ] {
+            let at = format!("{phase:?}, handed over: {handed_over}");
+            let (engine, dir) = stopped_at(phase, BEYOND, handed_over);
+            let actor = actor_with(&engine, dir.path(), fast());
+            actor.resume().unwrap_or_else(|e| panic!("{at}: {e}"));
+            let result = result_of(&actor.status_for(Some(ID)));
+            assert_eq!(result.state, State::Succeeded, "{at}: {result:?}");
+            assert_replaced(&engine.state(), &at);
+        }
+    }
 }

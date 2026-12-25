@@ -1950,3 +1950,46 @@ fn a_migrating_control_plane_that_never_started_is_removed_on_quasars_own_databa
     assert_eq!(m.control_plane().spec.image, control_image(OLD_SCHEMA));
     assert_eq!(m.control_plane().status, "running");
 }
+
+/// #794: a migrating control plane is left out of the refusal of a recipe beyond the
+/// actor's book. A previous actor with no successor to yield to finishes the update.
+#[test]
+fn a_migrating_step_beyond_the_book_goes_on_when_there_is_nobody_to_yield_to() {
+    let m = Machine::install(combined_env(), true);
+    let actor = m.actor_with(|c| {
+        c.crash_after = Some(Box::new(|component, p| {
+            component == "control-plane" && p == Phase::Dumping
+        }))
+    });
+    actor
+        .submit(Caller::ControlPlane, update(ID, 81))
+        .unwrap_or_else(|r| panic!("refused: {r:?}"));
+    actor.wait_attempt();
+    drop(actor);
+
+    let path = m.dir.path().join("journal").join(format!("{ID}.json"));
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let steps = journal["steps"].as_array_mut().unwrap();
+    assert_eq!(steps[0]["phase"], "dumping");
+    assert_eq!(steps[0]["migrating"], true);
+    steps[0]["revision"] = 99.into();
+    let mut moved = steps[0].clone();
+    moved["name"] = "recovery-actor".into();
+    moved["phase"] = "done".into();
+    moved["migrating"] = false.into();
+    moved["old_container"] = m.actor_id.clone().into();
+    moved["new_container"] = "a-successor-that-is-gone".into();
+    steps.insert(0, moved);
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    let actor = m.actor();
+    actor.resume().unwrap();
+    let result = actor.status_for(Some(ID)).result.unwrap();
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    assert!(result.dump.is_some(), "{result:?}");
+    assert_eq!(m.control_plane().spec.image, control_image(81));
+    assert_eq!(m.control_plane().status, "running");
+    assert_eq!(m.db().schema_version, 81);
+    m.never_an_older_control_plane("after the update");
+}
