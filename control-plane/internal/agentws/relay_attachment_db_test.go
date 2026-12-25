@@ -105,10 +105,54 @@ func TestR5R6ReportIsDeliveredByAttachmentID(t *testing.T) {
 	f.h.relay.Register(sess, chC)
 	sentinel(t, ws, sess, chC, 2)
 
+	// R6, a full socket queue: the second report is dropped at once. The sentinel rides another
+	// session of the same connection, so the full queue is still full when both were handled.
+	full := make(chan RelayFrame, 1)
+	d := f.h.relay.Register(sess, full)
+	other := f.seedSession(t, host)
+	chOther := make(chan RelayFrame, 8)
+	f.h.relay.Register(other, chOther)
+	report(d.AttachmentID)
+	report(d.AttachmentID)
+	sentinel(t, ws, other, chOther, 3)
+	if got, ok := recv(full); !ok || got != reportFrame {
+		t.Fatalf("first report on the full queue = %q, %v", got, ok)
+	}
+	silent(t, full)
+
 	ev.mu.Lock()
 	defer ev.mu.Unlock()
 	if ev.failures != 0 {
 		t.Fatalf("a dropped report failed the session %d times", ev.failures)
+	}
+}
+
+// R6 for a frame that is not a report: an attachment_id that is not a non-empty string names no
+// socket, so the frame is dropped, not relayed or buffered as an ordinary one.
+func TestR6FrameWithAnInvalidAttachmentIDIsDropped(t *testing.T) {
+	ev := &failureEvents{}
+	f := newSignalingFixture(t, ev)
+	ws, host := f.connect(t, "amend111-r6-invalid")
+	sess := f.seedSession(t, host)
+	const offer = `{"type":"offer","pc":"video","offer_seq":1,"sdp":"v=0"}`
+	bad := []string{
+		`{"type":"signaling","session_id":%q,"attachment_id":"","msg":` + offer + `}`,
+		`{"type":"signaling","session_id":%q,"attachment_id":7,"msg":` + offer + `}`,
+	}
+	for _, shape := range bad { // no socket current
+		sendRaw(t, ws, fmt.Sprintf(shape, sess))
+	}
+	ch := make(chan RelayFrame, 8)
+	f.h.relay.Register(sess, ch)
+	sentinel(t, ws, sess, ch, 0)
+	for i, shape := range bad { // a socket current
+		sendRaw(t, ws, fmt.Sprintf(shape, sess))
+		sentinel(t, ws, sess, ch, i+1)
+	}
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+	if ev.failures != 0 {
+		t.Fatalf("a dropped frame failed the session %d times", ev.failures)
 	}
 }
 

@@ -1,10 +1,14 @@
 package agentws
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Amendment 111 relay rows: protocol/signaling-transport-failed.md §2.2.
@@ -93,7 +97,16 @@ func TestR6AddressedFrameIsDroppedWhenTheSocketQueueIsFull(t *testing.T) {
 	ch := make(chan RelayFrame, 1)
 	a := bus.Register("s", ch)
 	bus.DeliverTo("s", a.AttachmentID, []byte(reportFrame))
-	bus.DeliverTo("s", a.AttachmentID, []byte(reportFrame))
+	returned := make(chan struct{})
+	go func() {
+		bus.DeliverTo("s", a.AttachmentID, []byte(reportFrame))
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("DeliverTo waited on a full socket queue")
+	}
 	if len(ch) != 1 {
 		t.Fatalf("queue holds %d frames, want 1", len(ch))
 	}
@@ -127,5 +140,28 @@ func TestR13SendSignalingReportsAHostThatIsAway(t *testing.T) {
 	r.remove(c)
 	if err := r.SendSignaling("host", "s", "", json.RawMessage(`{"type":"ice"}`)); err != ErrAgentNotConnected {
 		t.Fatalf("err = %v, want ErrAgentNotConnected", err)
+	}
+}
+
+// R2's drop is logged at most once per window and without the agent-supplied session id: it
+// runs before the placement check, so a host can loop it.
+func TestR2DropLogIsThrottledAndCarriesNoSessionID(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	h := NewHandler(nil, log, nil, nil, nil, nil, nil)
+	t.Cleanup(h.Close)
+	o, calls, _ := countingOwners(true, nil, log)
+	for i := 0; i < 50; i++ {
+		h.relayAgentSignaling(context.Background(), o, "host",
+			SignalingEnvelope{SessionID: "agent-chosen-text", Msg: []byte(reportFrame)})
+	}
+	if n := strings.Count(buf.String(), "relay-report-without-attachment-dropped"); n != 1 {
+		t.Fatalf("50 dropped reports logged %d lines, want 1", n)
+	}
+	if strings.Contains(buf.String(), "agent-chosen-text") {
+		t.Fatalf("the unvalidated session id reached the log: %s", buf.String())
+	}
+	if *calls != 0 {
+		t.Fatalf("R2 ran after %d placement lookups, want it first", *calls)
 	}
 }

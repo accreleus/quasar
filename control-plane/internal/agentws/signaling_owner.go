@@ -64,6 +64,7 @@ type signalingOwners struct {
 	unknown map[string]time.Time
 	drops   throttledLog
 	errs    throttledLog
+	reports throttledLog
 	now     func() time.Time // test seam
 }
 
@@ -121,6 +122,13 @@ func (o *signalingOwners) allows(ctx context.Context, sessionID string) bool {
 	o.foreign[sessionID] = now.Add(foreignTTL)
 	o.dropForeign(now)
 	return false
+}
+
+// dropReport logs a transport_failed dropped for want of a valid attachment_id (R2). It runs
+// before the placement check, so the session id is unvalidated and stays out of the log.
+func (o *signalingOwners) dropReport() {
+	o.reports.emit(o.now(), o.log, slog.LevelInfo, "agent transport_failed without a valid attachment_id; frame dropped",
+		"token", "relay-report-without-attachment-dropped", "host_id", o.hostID)
 }
 
 func (o *signalingOwners) query(ctx context.Context, sessionID string) (bool, error) {

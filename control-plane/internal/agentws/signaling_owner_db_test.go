@@ -122,6 +122,37 @@ func TestAgentSignalingForAnotherHostsSessionIsNotRelayed(t *testing.T) {
 	}
 }
 
+// An addressed frame (amendment 111 R5) is behind the same placement check: host A naming host
+// B's session and its socket's real attachment id delivers nothing.
+func TestAddressedFrameForAnotherHostsSessionIsNotDelivered(t *testing.T) {
+	f := newSignalingFixture(t)
+	wsA, hostA := f.connect(t, "sig-addr-a")
+	wsB, hostB := f.connect(t, "sig-addr-b")
+	sessA, sessB := f.seedSession(t, hostA), f.seedSession(t, hostB)
+	chA, chB := make(chan RelayFrame, 8), make(chan RelayFrame, 8)
+	f.h.relay.Register(sessA, chA)
+	b := f.h.relay.Register(sessB, chB)
+	addressed := func(ws *websocket.Conn) {
+		t.Helper()
+		if err := ws.WriteJSON(map[string]any{"type": "signaling", "session_id": sessB, "attachment_id": b.AttachmentID,
+			"msg": map[string]string{"type": "transport_failed", "pc": "video", "reason": "ice_failed"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	addressed(wsA)
+	signal(t, wsA, sessA, "own") // same read loop: once this lands, the forged frame was handled
+	if got, ok := recv(chA); !ok || !strings.Contains(got, "own") {
+		t.Fatalf("host A's own session frame = %q, %v", got, ok)
+	}
+	silent(t, chB)
+
+	addressed(wsB)
+	if got, ok := recv(chB); !ok || !strings.Contains(got, "transport_failed") {
+		t.Fatalf("the owning host's report = %q, %v", got, ok)
+	}
+}
+
 // A ::uuid cast accepts upper case, no hyphens and misplaced hyphens, so each spelling of an
 // owned id passes the placement query. The relay keys its buffers on the raw string, and Forget
 // evicts only the canonical one, so none may reach it.

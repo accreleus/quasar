@@ -2512,7 +2512,7 @@ func (h *Handler) relayAgentSignaling(ctx context.Context, owners *signalingOwne
 	// R2 (protocol/signaling-transport-failed.md): checked before every other row. An id of
 	// the wrong JSON type never gets here: the envelope fails to decode and is dropped.
 	if msgType == "transport_failed" && (env.AttachmentID == nil || *env.AttachmentID == "") {
-		h.log.Info("relay-report-without-attachment-dropped", "host_id", hostID, "session_id", env.SessionID)
+		owners.dropReport()
 		return
 	}
 	if !owners.allows(ctx, env.SessionID) {
