@@ -4650,8 +4650,15 @@ impl SessionManager {
     }
 
     fn prune_unserved(&mut self) {
-        self.wt_unserved
-            .retain(|id| self.pending.contains_key(id) || self.running.contains_key(id));
+        // As in `note_session_count`: a play id whose restream is in flight is in neither map.
+        self.wt_unserved.retain(|id| {
+            self.pending.contains_key(id)
+                || self.running.contains_key(id)
+                || self
+                    .running
+                    .values()
+                    .any(|h| h.restreaming.as_ref().is_some_and(|r| r.session_id == *id))
+        });
     }
 
     /// A new connection: whether it takes snapshots, and for each live session its last swap

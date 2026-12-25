@@ -292,6 +292,40 @@ func TestAttachmentWhenTheDatabaseFails(t *testing.T) {
 	}
 }
 
+// A socket that closes while one revision write fails is still recorded as gone.
+// Red when: settle() in ClientAttached is called once instead of retried.
+func TestAttachmentRetriesAFailedRevisionBump(t *testing.T) {
+	store, coord, h, _, s := lifecycleFixture(t)
+	ctx := context.Background()
+	sess := runningSession(t, store, s)
+	detach := (&fakeRelay{coord: coord, sessionID: sess.ID}).attach("dev-a")
+	before := served(t, h, sess.ID)
+	if triState(before.Attachment.Attached) != "true" {
+		t.Fatalf("attached = %s, want true", triState(before.Attachment.Attached))
+	}
+
+	// nextval survives the rollback, so exactly the first write fails.
+	const undo = `DROP TRIGGER IF EXISTS fail_once_1867 ON sessions;
+		DROP FUNCTION IF EXISTS fail_once_1867(); DROP SEQUENCE IF EXISTS fail_once_1867_seq`
+	t.Cleanup(func() { _, _ = store.pool.Exec(context.Background(), undo) })
+	_, err := store.pool.Exec(ctx, undo+`;
+		CREATE SEQUENCE fail_once_1867_seq;
+		CREATE FUNCTION fail_once_1867() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('fail_once_1867_seq') = 1 THEN RAISE EXCEPTION 'first write fails'; END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER fail_once_1867 BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION fail_once_1867()`)
+	must(t, err)
+
+	detach()
+	after := served(t, h, sess.ID)
+	if triState(after.Attachment.Attached) != "false" || after.Revision <= before.Revision {
+		t.Fatalf("after the retry: attached = %s revision %d, want false and more than %d",
+			triState(after.Attachment.Attached), after.Revision, before.Revision)
+	}
+}
+
 // A WebTransport session's attachment follows its host's media_client reports.
 func TestAttachmentFollowsTheWebTransportClient(t *testing.T) {
 	store, coord, h, _, s := lifecycleFixture(t)

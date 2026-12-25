@@ -753,11 +753,14 @@ func (s *Store) mediaClientDevice(ctx context.Context, sessionID, hostID, tokenH
 // Both calls settle the record on what the relay holds, read under the session lock, so the
 // sockets of a takeover may report in any order and the takeover never reads as a gap: while
 // another socket holds the relay, that socket's own call does the recording.
+//
+// Both block on the database, and retry a failed write for a few seconds: nothing else
+// would correct this session's record before its next client. Never call them under a lock.
 // semantics: control-api.md §attachment
 func (c *Coordinator) ClientAttached(sessionID, attachmentID, deviceID string, holder func() string) (detach func()) {
 	key := strings.ToLower(sessionID)
-	settle := func() {
-		c.changeAttachment(sessionID, func() (undo func()) {
+	settle := func() bool {
+		return c.changeAttachment(sessionID, func() (undo func()) {
 			held := holder()
 			c.life.stateMu.Lock()
 			defer c.life.stateMu.Unlock()
@@ -774,18 +777,28 @@ func (c *Coordinator) ClientAttached(sessionID, attachmentID, deviceID string, h
 			return restore(c.life.attached, key, was, had)
 		})
 	}
-	settle()
-	return settle
+	record := func() {
+		for try := 1; !settle() && try < 3; try++ {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	record()
+	return record
 }
 
 // changeAttachment runs change under the session lock and bumps the revision. change returns
-// how to undo what it did, nil for nothing done; undo runs under stateMu.
-func (c *Coordinator) changeAttachment(sessionID string, change func() (undo func())) {
+// how to undo what it did, nil for nothing done; undo runs under stateMu. It reports whether
+// the record is settled, false for a change undone because its bump failed.
+func (c *Coordinator) changeAttachment(sessionID string, change func() (undo func())) bool {
 	unlock := c.life.sessLocks.lock(strings.ToLower(sessionID))
 	undo := change()
 	if undo == nil {
 		unlock()
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
 	err := c.store.bumpRevision(ctx, sessionID)
@@ -799,9 +812,10 @@ func (c *Coordinator) changeAttachment(sessionID string, change func() (undo fun
 	unlock()
 	if err != nil {
 		c.log.Warn("bump revision for attachment failed", "session_id", sessionID, "err", err)
-		return
+		return false
 	}
 	c.wakeSession(sessionID)
+	return true
 }
 
 // appLaunchState: an unrecognized value reads as absent (agent-api.md §session_metrics).
