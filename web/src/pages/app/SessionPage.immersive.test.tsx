@@ -100,7 +100,7 @@ const wt = vi.hoisted(() => ({
 vi.mock("./webTransportRuntime", async () => {
   const { IDLE_SNAPSHOT } = await import("./sessionRuntime");
   return {
-    createWebTransportRuntime: (cfg: { callbacks: { onFallback(reason: string): void } }) => {
+    createWebTransportRuntime: (cfg: { callbacks: { onFallback(reason: string): void; onTransportFailed(detail: string): void } }) => {
       let snap = { ...IDLE_SNAPSHOT };
       const listeners = new Set<() => void>();
       wt.callbacks = cfg.callbacks;
@@ -120,6 +120,12 @@ vi.mock("./webTransportRuntime", async () => {
         setVirtualPad() {},
         isCaptured: () => false,
         cancelRecovery() {},
+        // As the real one does for a view that has not fallen back.
+        noteSessionEnded() {
+          const message = "The session ended.";
+          wt.set!({ status: message, channelOpen: false, recovery: { phase: "failed", attempt: 0, maxAttempts: 0, message } });
+          cfg.callbacks.onTransportFailed(message);
+        },
         hasMicSlot: () => false,
         attachMicTrack: () => Promise.resolve(),
         detachMicTrack: () => Promise.resolve(),
@@ -529,6 +535,23 @@ describe("SessionPage — a WebTransport launch goes straight in (#647)", () => 
     await revealOverWebTransport();
     await act(async () => wt.callbacks!.onCodecSwitched!("h264", reason));
     expect(screen.getByText(line)).toBeTruthy();
+  });
+});
+
+describe("SessionPage — a WebTransport session that ends before the reveal", () => {
+  const webtransport = { url: "https://agent/wt", token: "w", expires_at: "2026-11-06T12:01:00Z", cert_hashes: [] };
+
+  it.each([
+    ["stopped", "The session ended before it started"],
+    ["failed", "The launch failed"],
+  ])("%s: the loader's card is the only alert, with the only way out", async (state, title) => {
+    currentSession = makeSession({ state: "running", state_detail: "app booting" });
+    renderPage({ webtransport });
+    await advance(1_000);
+    currentSession = makeSession({ state });
+    await advance(2_000);
+    expect(screen.getAllByRole("alert").map((el) => el.textContent)).toEqual([expect.stringContaining(title)]);
+    expect(screen.getByRole("button", { name: "Back to library" }).closest(".sl-root")).not.toBeNull();
   });
 });
 
