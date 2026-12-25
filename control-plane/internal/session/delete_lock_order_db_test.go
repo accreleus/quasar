@@ -9,6 +9,7 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/devices"
+	"github.com/accreleus/quasar/control-plane/internal/storage"
 )
 
 // The rest of the lock order written at crud deleteHost (#1871): the user lock in front of a
@@ -77,7 +78,8 @@ func TestDeviceRevokeAndHeldStopDoNotDeadlock(t *testing.T) {
 	play := f.runningTile(t)
 
 	stopPool, stopGate := gatedPool(t, "INSERT INTO sessions (")
-	coord := newTestCoordinator(t, NewStore(stopPool), f.disp, testLogger())
+	// With a home provider, or the park fails at once and there is nothing left to collect.
+	coord := newTestCoordinator(t, NewStore(stopPool), f.disp, testLogger(), WithHomeProvider(storage.NewLocal(f.pool, testHomeRoot)))
 	stopGate.armed.Store(true)
 	stopped := make(chan struct{})
 	go func() {

@@ -291,18 +291,24 @@ func TestKeyedLaunchFinishesAfterItsClientIsGone(t *testing.T) {
 func TestLaunchFailedAfterTheInsertKeepsTheKey(t *testing.T) {
 	f := newEntLaunchFixture(t, testDB(t))
 	setHostCodecsRaw(t, f.pool, f.hostID, `["h264","av1"]`)
-	body := map[string]any{"app_id": f.openAppID, "stream": map[string]any{"codec": "av1"}}
+	seedChain(t, f.pool, "idem-av1", []chainRung{
+		{id: "idem-av1-720", codec: "av1", w: 1280, h: 720, minBW: 6000},
+		{id: "idem-h264-720", codec: "h264", w: 1280, h: 720, minBW: 6000},
+	})
+	allowLaunchProfiles(t, f.pool, f.openAppID, "idem-av1")
+	body := map[string]any{"app_id": f.openAppID, "profile_id": "idem-av1", "stream": map[string]any{"codec": "av1"}}
 	var hookErr error
 	afterInsert(t, f.store, func() {
 		_, hookErr = f.pool.Exec(context.Background(), `UPDATE hosts SET codecs = '["h264"]'::jsonb WHERE id = $1::uuid`, f.hostID)
 	})
 
-	refused := launchKeyed(t, f.base, f.userTok, body, idemA)
+	// The admin's token: no device probe is seeded, and eligibility is not under test.
+	refused := launchKeyed(t, f.base, f.adminTok, body, idemA)
 	must(t, hookErr)
 	if refused.status != http.StatusConflict || refused.code != "conflict" {
 		t.Fatalf("launch = %+v, want 409 conflict", refused)
 	}
-	repeat := launchKeyed(t, f.base, f.userTok, body, idemA)
+	repeat := launchKeyed(t, f.base, f.adminTok, body, idemA)
 	if repeat.status != http.StatusOK || repeat.state != "failed" {
 		t.Fatalf("repeat = %+v, want 200 with the failed session", repeat)
 	}
