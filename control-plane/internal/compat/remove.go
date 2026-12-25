@@ -25,11 +25,15 @@ var (
 const liveHolder = `t.steam_name IS NOT NULL AND s.compat_tool_names @> ARRAY[t.steam_name]
 	AND s.state NOT IN ('stopped','failed')`
 
-// mayHold is liveHolder or a live session that mounts the tool only if its agent declined the
-// adoption and built it fresh, which no report says until the adopted runtime's cleanup proof
-// (#1911). Such a session is waited on, never stopped: if it did adopt, it does not mount the tool.
-const mayHold = `(` + liveHolder + ` OR (t.steam_name IS NOT NULL AND s.adopt_session_id IS NOT NULL
-	AND s.compat_tool_names_sent @> ARRAY[t.steam_name] AND s.state NOT IN ('stopped','failed')))`
+// mayHold is liveHolder or a live session that mounts the tool only if an agent declined an
+// adoption and built fresh, which no report says until the adopted runtime's cleanup proof
+// (#1911): its own adoption, or that of the row it adopts, whose runtime it may have taken over.
+// Such a session is waited on, never stopped: it may not mount the tool.
+const mayHold = `t.steam_name IS NOT NULL AND s.state NOT IN ('stopped','failed') AND (
+	s.compat_tool_names @> ARRAY[t.steam_name]
+	OR (s.adopt_session_id IS NOT NULL AND s.compat_tool_names_sent @> ARRAY[t.steam_name])
+	OR EXISTS (SELECT 1 FROM sessions k WHERE k.id = s.adopt_session_id AND k.adopt_session_id IS NOT NULL
+	           AND k.compat_tool_names_sent @> ARRAY[t.steam_name]))`
 
 // Delete is DELETE /v1/admin/compat-tools/{id}: a never-enabled GE row, or a stuck pin_conflict
 // nothing uses, removed by one conditional statement after the row lock (control-api.md

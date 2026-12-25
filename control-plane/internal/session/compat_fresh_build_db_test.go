@@ -74,6 +74,19 @@ func (f *warmFixture) removalPending(t *testing.T, toolID string) bool {
 	return pending
 }
 
+// repark ends play by its game's exit and returns the park that adopts it, once its assign is sent.
+func (f *warmFixture) repark(t *testing.T, play string) string {
+	t.Helper()
+	f.coord.AgentState(context.Background(), f.hostID, heldStop(play))
+	again := f.parkedID(t)
+	if again == "" {
+		t.Fatal("no park on exit")
+	}
+	f.disp.assignFor(t, again)
+	f.disp.waitFor(t, "start")
+	return again
+}
+
 func TestAForceRemoveStopsATakeOverThatWasBuiltFreshWithTheTool(t *testing.T) {
 	ctx := context.Background()
 	t.Run("removed once the fresh build is known", func(t *testing.T) {
@@ -103,6 +116,46 @@ func TestAForceRemoveStopsATakeOverThatWasBuiltFreshWithTheTool(t *testing.T) {
 			t.Errorf("stopped %v after the proof, want the fresh build %s", *stopped, play)
 		}
 	})
+	// The re-park may have been built fresh with the tool; a second take-over then runs it, though
+	// neither its copied names nor its own assign has it.
+	t.Run("a take-over of a park that is itself not known", func(t *testing.T) {
+		f, _, play, later := takeOver(t, false)
+		f.runs(t, play)
+		again := f.repark(t, play)
+		f.runs(t, again)
+		must(t, exec(t, f.pool, `UPDATE compat_tools SET enabled = false WHERE steam_name = $1`, later))
+		res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
+		must(t, err)
+		second := res.Session.ID
+		if a := f.disp.assignFor(t, second); a.AdoptSessionID != again || a.CompatTools == nil || slices.Contains(a.CompatTools.Mount, later) {
+			t.Fatalf("assign adopts %q with %+v, want %s without %s", a.AdoptSessionID, a.CompatTools, again, later)
+		}
+		f.disp.waitFor(t, "start")
+		f.runs(t, second)
+		cs, tool, stopped := f.remover(t, later)
+		_, err = cs.ForceRemove(ctx, "", tool)
+		must(t, err)
+		if len(*stopped) != 0 || !f.removalPending(t, tool) {
+			t.Fatalf("stopped %v, pending %v; want nothing stopped and the removal left pending", *stopped, f.removalPending(t, tool))
+		}
+		f.proof(play)
+		must(t, cs.StopHolders(ctx))
+		if !slices.Equal(*stopped, []string{second}) {
+			t.Errorf("stopped %v after the proof, want the second take-over %s", *stopped, second)
+		}
+	})
+	// A park would be younger than the mark, which would clear with the tool still mounted.
+	t.Run("it does not park once the tool is being removed", func(t *testing.T) {
+		f, _, play, later := takeOver(t, false)
+		f.runs(t, play)
+		cs, tool, _ := f.remover(t, later)
+		_, err := cs.ForceRemove(ctx, "", tool)
+		must(t, err)
+		f.coord.AgentState(ctx, f.hostID, heldStop(play))
+		if got := f.parkedID(t); got != "" {
+			t.Errorf("the session parked as %s", got)
+		}
+	})
 }
 
 // An adoption that took place mounts what the parked Steam mounted, for its whole life and in the
@@ -112,9 +165,10 @@ func TestASuccessfulAdoptionKeepsTheCopiedNames(t *testing.T) {
 	ctx := context.Background()
 	f.runs(t, play)
 	// The register scan asks for the parked id; an adopted id is answered with an ack alone.
+	before := f.disp.stopsFor(k)
 	f.coord.ReconcilePendingHomesAtRegister(ctx, f.hostID, warmEpoch{f.disp})
-	if f.disp.stopsFor(k) == 0 {
-		t.Fatal("the parked id was never asked for")
+	if after := f.disp.stopsFor(k); after <= before {
+		t.Fatalf("the register scan did not ask for the parked id: %d stops before, %d after", before, after)
 	}
 	f.wantNames(t, "of an adopted session", play, geName)
 
@@ -134,36 +188,37 @@ func TestASuccessfulAdoptionKeepsTheCopiedNames(t *testing.T) {
 
 func TestASwapIntoAGameWhoseToolAFreshBuildLacksIsRefused(t *testing.T) {
 	ctx := context.Background()
-	check := func(t *testing.T, f *warmFixture, play string) error {
+	game := func(t *testing.T, f *warmFixture) LaunchApp {
 		t.Helper()
 		app, err := f.store.GetLaunchApp(ctx, seedTile(t, f.pool, f.steam, "Hades", compatGameID))
 		must(t, err)
-		return compatToolNotMounted(ctx, f.pool, play, app)
+		return app
 	}
 	var refused *CompatToolRejection
 	t.Run("built fresh", func(t *testing.T) {
 		f, k, play, _ := takeOver(t, false)
 		f.proof(k)
 		f.runs(t, play)
-		if err := check(t, f, play); !errors.As(err, &refused) {
+		if err := compatToolNotMounted(ctx, f.pool, play, game(t, f)); !errors.As(err, &refused) {
 			t.Errorf("swap check = %v, want the refusal", err)
 		}
 	})
 	t.Run("not known yet", func(t *testing.T) {
 		f, _, play, _ := takeOver(t, false)
 		f.runs(t, play)
-		if err := check(t, f, play); !errors.As(err, &refused) {
+		if err := compatToolNotMounted(ctx, f.pool, play, game(t, f)); !errors.As(err, &refused) {
 			t.Errorf("swap check = %v, want the refusal", err)
 		}
 	})
 	t.Run("in both lists", func(t *testing.T) {
 		f, k, play, _ := takeOver(t, true)
+		app := game(t, f)
 		f.runs(t, play)
-		if err := check(t, f, play); err != nil {
+		if err := compatToolNotMounted(ctx, f.pool, play, app); err != nil {
 			t.Errorf("swap check while not known = %v, want it admitted", err)
 		}
 		f.proof(k)
-		if err := check(t, f, play); err != nil {
+		if err := compatToolNotMounted(ctx, f.pool, play, app); err != nil {
 			t.Errorf("swap check once built fresh = %v, want it admitted", err)
 		}
 	})
@@ -171,26 +226,16 @@ func TestASwapIntoAGameWhoseToolAFreshBuildLacksIsRefused(t *testing.T) {
 
 func TestAReparkOfAFreshBuildNamesWhatItMounts(t *testing.T) {
 	ctx := context.Background()
-	repark := func(t *testing.T, f *warmFixture, play string) string {
-		t.Helper()
-		f.coord.AgentState(ctx, f.hostID, heldStop(play))
-		again := f.parkedID(t)
-		if again == "" {
-			t.Fatal("no park on exit")
-		}
-		f.disp.assignFor(t, again)
-		return again
-	}
 	t.Run("proof before the park", func(t *testing.T) {
 		f, k, play, later := takeOver(t, false)
 		f.proof(k)
 		f.runs(t, play)
-		f.wantNames(t, "of the re-park", repark(t, f, play), later)
+		f.wantNames(t, "of the re-park", f.repark(t, play), later)
 	})
 	t.Run("proof after the park", func(t *testing.T) {
 		f, k, play, later := takeOver(t, false)
 		f.runs(t, play)
-		again := repark(t, f, play)
+		again := f.repark(t, play)
 		f.proof(k)
 		f.wantNames(t, "of the re-park", again, later)
 	})
@@ -200,24 +245,42 @@ func TestAReparkOfAFreshBuildNamesWhatItMounts(t *testing.T) {
 		cancel()
 		f.coord.AgentState(canceled, f.hostID, agentws.SessionStateMsg{SessionID: k, State: "stopped", HomeCleanupQualified: true})
 		f.runs(t, play)
-		f.wantNames(t, "of the re-park", repark(t, f, play), later)
+		f.wantNames(t, "of the re-park", f.repark(t, play), later)
 	})
 	// The re-park may itself have been built fresh, so a claim needs the tool in both lists.
 	t.Run("claimed before any proof", func(t *testing.T) {
 		f, _, play, _ := takeOver(t, false)
 		f.runs(t, play)
-		again := repark(t, f, play)
+		again := f.repark(t, play)
 		f.running(t, again)
-		p := CreateParams{AppID: seedTile(t, f.pool, f.steam, "Hades", compatGameID), claim: &parkedClaim{id: again}}
-		tx, err := f.pool.Begin(ctx)
-		must(t, err)
-		defer tx.Rollback(ctx) //nolint:errcheck
-		missing, err := claimToolMissing(ctx, tx, p)
-		must(t, err)
-		if !missing {
+		if !claimMissesTool(t, f, again) {
 			t.Errorf("a claim for a game mapped to %s passes on a park whose assign did not carry it", geName)
 		}
 	})
+	// Before its assign is recorded a warming park is not known to lack the tool: the claim waits.
+	t.Run("claimed before its assign is recorded", func(t *testing.T) {
+		f, _, play, _ := takeOver(t, false)
+		f.runs(t, play)
+		again := f.repark(t, play)
+		must(t, exec(t, f.pool, `UPDATE sessions SET state = 'assigned', compat_tool_names_sent = NULL,
+			compat_mapping_revision_sent = NULL WHERE id = $1::uuid`, again))
+		if claimMissesTool(t, f, again) {
+			t.Error("a claim on a warming park with no assign recorded fails check 6, want it left to finish")
+		}
+	})
+}
+
+// claimMissesTool runs claim check 6 on the park for a game mapped to geName.
+func claimMissesTool(t *testing.T, f *warmFixture, parked string) bool {
+	t.Helper()
+	ctx := context.Background()
+	p := CreateParams{AppID: seedTile(t, f.pool, f.steam, "Hades", compatGameID), claim: &parkedClaim{id: parked}}
+	tx, err := f.pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	missing, err := claimToolMissing(ctx, tx, p)
+	must(t, err)
+	return missing
 }
 
 // What the assign carried is on the row, so a control plane that restarts before the proof still
@@ -228,6 +291,7 @@ func TestAFreshBuildsNamesSurviveARestartBeforeTheProof(t *testing.T) {
 	f.store, f.disp = NewStore(f.pool), newWarmDispatcher(true)
 	f.coord = newTestCoordinator(t, f.store, f.disp, testLogger(), WithHomeProvider(storage.NewLocal(f.pool, testHomeRoot)))
 	f.wantNames(t, "before the proof", play, geName)
+	must(t, exec(t, f.pool, `UPDATE sessions SET compat_mapping_revision = 0 WHERE id = $1::uuid`, play))
 	f.proof(k)
 	f.wantNames(t, "after the proof", play, later)
 	var same bool

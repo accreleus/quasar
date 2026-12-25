@@ -676,9 +676,9 @@ func (s *Store) parkKeepsDrives(ctx context.Context, tx pgx.Tx, sessionID, userI
 // compat_tools rows the parked session mounted and the one the launched game's mapping names, then
 // reports whether a mounted tool is gone or unusable or the mapped GE tool was not mounted. A
 // mapped tool that is not usable names no tool (the launch maps nothing to it).
-// A park still warming whose names are not recorded yet (NULL: its dispatch writes them) is not
-// known to lack anything, so check 6 passes and the warming rule leaves it to finish; a running
-// park with NULL names mounts nothing.
+// A park still warming whose names, or for one that adopts whose sent names, are not recorded yet
+// (NULL: its dispatch writes them) is not known to lack anything, so check 6 passes and the warming
+// rule leaves it to finish; a running park with NULL names mounts nothing.
 // Check 6 runs before check 5 (the placement), so a launch failing both logs compat_tool.
 // A park that still adopts may have been built fresh, so the mapped tool must also be in what its
 // assign carried (#1911).
@@ -691,7 +691,8 @@ func claimToolMissing(ctx context.Context, tx pgx.Tx, p CreateParams) (bool, err
 	var unrecorded, mappedSent bool
 	err := tx.QueryRow(ctx, `
 		SELECT COALESCE(k.compat_tool_names, '{}'), m.tool_id::text,
-		       k.compat_tool_names IS NULL AND k.state IN ('pending','assigned','starting') AND k.parked_until > now(),
+		       (k.compat_tool_names IS NULL OR (k.adopt_session_id IS NOT NULL AND k.compat_tool_names_sent IS NULL))
+		         AND k.state IN ('pending','assigned','starting') AND k.parked_until > now(),
 		       k.adopt_session_id IS NULL OR COALESCE(mt.steam_name = ANY(k.compat_tool_names_sent), false)
 		FROM sessions k
 		LEFT JOIN apps a ON a.id = $2::uuid AND a.parent_app_id IS NOT NULL AND a.external_source = 'steam'
@@ -1224,9 +1225,9 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	// set) so a declined adoption whose proof failed to apply cannot repark a
 	// smaller fresh build at the old runtime's size.
 	//
-	// Residual, wrong park size (#1804; the park's compat tools are wrong too, until
-	// clearQualifiedHomeHolds applies the proof): a proof of k this process never applied and no
-	// longer remembers (a failed apply and then a restart, or a proof the agent wrote to a
+	// Residual, wrong park size (#1804; the park's compat tools are wrong too, until k's proof is
+	// applied, and once p has ended nothing asks for it again): a proof of k this process never
+	// applied and no longer remembers (a failed apply and then a restart, or a proof the agent wrote to a
 	// connection that was already gone) is asked for again with one session_stop{k}, at the
 	// adopter's first report (#1794) or by the register scan. A held stop that gets here before
 	// that answer, as the reports an agent queued during an outage do, parks at k's size. The

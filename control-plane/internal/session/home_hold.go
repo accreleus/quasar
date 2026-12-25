@@ -76,6 +76,8 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	//
 	// The heir adopts the adopter's own runtime: a claim or a park can end the adopter before
 	// this proof arrives. The subquery yields one row at most (sessions_one_adopter).
+	// One generation is enough: this proof is asked for at the adopter's first report, before the
+	// heir's assign, so it is due before the heir runs and can be adopted in turn.
 	adoptRows, err := tx.Query(ctx, `SELECT id::text, id=$1::uuid, adopt_session_id IS NOT DISTINCT FROM $1::uuid,
 		       host_id::text, state NOT IN ('stopped','failed'), adopter_stop_pending
 		FROM sessions WHERE id=$1::uuid OR (adopt_session_id=$1::uuid AND host_id=$2::uuid)

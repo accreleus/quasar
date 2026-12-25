@@ -96,8 +96,9 @@ func (s *Store) GuardPlacementForSwap(ctx context.Context, sessionID string, app
 // never updated_at, which is now() at the mapping transaction's START and can predate the session
 // when that transaction waits on mappingCapLock (#1555). A running session with NULL names mounts
 // nothing, and one with no recorded revision carries no mapping. While a session still adopts, its
-// agent may have built it fresh, so the tool must also be in what its assign carried (#1911); the
-// revision sent is never the older of the two. Runs in the guard transaction
+// agent may have built it fresh, so the tool must also be in what its assign carried (#1911). The
+// copied revision still decides carried: a mapping at or below it existed before the claim, so the
+// later assign read it too. Runs in the guard transaction
 // after its placement and home checks and before any claim, hold or write.
 // semantics: control-api.md §Compatibility tools, "Placement".
 func compatToolNotMounted(ctx context.Context, q rowQuerier, sessionID string, app LaunchApp) error {
