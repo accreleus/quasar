@@ -3065,11 +3065,7 @@ async fn connect_and_run(
                     };
                 // Which host probes could explain this, and the GPU it ran on — captured
                 // before `relay` drops the `running` entry.
-                let launch_failure = match &event {
-                    SessionEvent::Failed(reason) if live => Some((reason.clone(), false)),
-                    SessionEvent::AppFailed { reason, .. } if live => Some((reason.clone(), true)),
-                    _ => None,
-                };
+                let launch_failure = launch_failure(&event).filter(|_| live);
                 let failed_on = mgr
                     .running
                     .get(&session_id)
@@ -3668,6 +3664,22 @@ impl UndeliveredProof {
             self.swap_id.as_deref(),
             lifecycle_v1,
         )
+    }
+}
+
+/// A failure's text and whether the app caused it, for `host_probe::launch_failure::explains`.
+fn launch_failure(event: &SessionEvent) -> Option<(String, bool)> {
+    match event {
+        SessionEvent::Failed(reason) => Some((reason.clone(), false)),
+        SessionEvent::AppFailed {
+            reason,
+            reason_code,
+            ..
+        } => Some((
+            reason.clone(),
+            *reason_code != crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+        )),
+        _ => None,
     }
 }
 
@@ -15166,6 +15178,44 @@ mod tests {
         msgs.into_iter()
             .map(|m| serde_json::to_value(m).unwrap())
             .collect()
+    }
+
+    /// #1795: what the control plane receives for the idle reap of a session nobody
+    /// connected to: one `failed` with its code, and no app probe is asked for.
+    #[test]
+    fn a_never_connected_reap_reaches_the_control_plane_as_one_failed_with_its_code() {
+        let never = || SessionEvent::AppFailed {
+            reason: "idle: transport never established".to_string(),
+            reason_code: crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+            app_log_tail: Vec::new(),
+        };
+        for negotiated in [true, false] {
+            let (mut mgr, warm) = warm_manager();
+            mgr.lifecycle_v1 = negotiated;
+            let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+            assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+            warm.started.recv_timeout(WAIT).unwrap();
+            mgr.relay("p0", SessionEvent::Running);
+            let out = as_wire(mgr.relay("p0", never()));
+            let states: Vec<_> = out
+                .iter()
+                .filter(|m| m["type"] == "session_state")
+                .collect();
+            assert_eq!(states.len(), 1, "{out:?}");
+            let failed = states[0];
+            assert_eq!(failed["state"], "failed");
+            assert_eq!(failed["error"], "idle: transport never established");
+            assert_eq!(failed["reason_code"], "client_never_connected");
+            assert!(failed.get("app_log_tail").is_none(), "{failed}");
+            if negotiated {
+                assert_eq!(failed["end_reason"], "idle_timeout");
+            } else {
+                assert!(failed.get("end_reason").is_none(), "{failed}");
+            }
+        }
+        let (reason, app_failed) = launch_failure(&never()).unwrap();
+        assert!(!app_failed, "an absent client is no fault of the app");
+        assert!(host_probe::launch_failure::explains(&reason, app_failed).is_empty());
     }
 
     /// What the control plane receives for the runner's held exit, in order: the old

@@ -219,6 +219,12 @@ pub fn end_reason(event: &SessionEvent) -> Option<&'static str> {
         {
             Some("app_exited")
         }
+        // The reap that sent no `stopping`: its terminal carries the reason.
+        SessionEvent::AppFailed { reason_code, .. }
+            if *reason_code == super::runner::REASON_CLIENT_NEVER_CONNECTED =>
+        {
+            Some("idle_timeout")
+        }
         SessionEvent::AppFailed { .. } => Some("launch_failed"),
         SessionEvent::Failed(why) if super::runner::is_app_exit_failure(why) => Some("app_exited"),
         _ => None,
@@ -377,6 +383,19 @@ mod tests {
         t.take();
         t.swap_rejected();
         assert_eq!(t.take().unwrap().0.as_deref(), Some("s1"));
+    }
+
+    /// #1795: the never-connected reap sends no `stopping`, so its terminal names the reason.
+    #[test]
+    fn the_never_connected_reap_ends_as_idle_timeout() {
+        assert_eq!(
+            end_reason(&SessionEvent::AppFailed {
+                reason: "idle: transport never established".into(),
+                reason_code: crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+                app_log_tail: Vec::new(),
+            }),
+            Some("idle_timeout")
+        );
     }
 
     #[test]

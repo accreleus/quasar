@@ -2906,9 +2906,9 @@ impl Session {
                         };
                         peer.pc(pc).inbound(msg);
                     }
-                    SessionEvent::Stopped { .. } | SessionEvent::Failed(_) => {
-                        self.ended = Some(event)
-                    }
+                    SessionEvent::Stopped { .. }
+                    | SessionEvent::Failed(_)
+                    | SessionEvent::AppFailed { .. } => self.ended = Some(event),
                     SessionEvent::SwapDone => self.swapped = true,
                     _ => {}
                 }
@@ -4334,6 +4334,36 @@ fn a_failed_transport_ends_the_session_a_window_after_the_failure() {
     assert!(
         matches!(&ended, Some(SessionEvent::Failed(reason)) if reason.starts_with("idle:")),
         "{ended:?}"
+    );
+}
+
+/// #1795 through the runner: nobody ever connects, so the reap sends no `stopping` and the
+/// session ends as a failed launch.
+#[test]
+fn a_session_nobody_connected_to_is_reaped_as_a_failed_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut session = Session::start("never-connected", Duration::from_secs(3));
+    session.mute = true;
+    let ended = session.ends_within(Duration::from_secs(30));
+    assert!(
+        matches!(
+            &ended,
+            Some(SessionEvent::AppFailed { reason, reason_code, .. })
+                if reason == "idle: transport never established"
+                    && *reason_code == crate::session::runner::REASON_CLIENT_NEVER_CONNECTED
+        ),
+        "{ended:?}"
+    );
+    assert!(
+        !session.log.iter().any(|e| matches!(
+            e,
+            SessionEvent::Stopping | SessionEvent::StoppingFor(_) | SessionEvent::StoppingWith(_)
+        )),
+        "a `stopping` went out first: {:?}",
+        session.log
     );
 }
 

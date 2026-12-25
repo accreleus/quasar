@@ -467,6 +467,70 @@ fn a_held_runtime_stopped_before_anyone_adopts_it_ends_with_its_runner() {
     end(session, &mut a);
 }
 
+/// #1795: "never connected" is counted per session id. The first session streamed; the one
+/// that adopts its held runtime gets no viewer and ends as a failed launch, no `stopping`.
+#[test]
+fn an_adopting_session_nobody_connects_to_is_reaped_as_a_failed_launch() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (runtime, mut session) = steam_session(
+        "adopt-unseen",
+        SessionKind::Play,
+        "-applaunch 620",
+        Duration::from_secs(600),
+    );
+    let mut a = Peer::new();
+    assert!(session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p)));
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    helper.launch_state("game_running");
+    helper.launch_state("game_exited");
+    assert!(session.pump(&mut a, Duration::from_secs(5), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Held))
+    }));
+    session.mute = true;
+    let mut nobody = Peer::new();
+
+    let adopted_at = session.log.len();
+    session.active_id = format!("{}-adopted-{adopted_at}", session.id);
+    session
+        .adopt
+        .send(AdoptRequest {
+            session_id: session.active_id.clone(),
+            kind: Some(SessionKind::Play),
+            container: Some(app("-applaunch 730")),
+            idle_timeout: Duration::from_secs(3),
+            app_boot_timeout: Some(Duration::from_secs(300)),
+            restream: None,
+            retransport: false,
+            webtransport: None,
+            commit: None,
+        })
+        .unwrap();
+    assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    // The idle window runs from the game's first frame, as at a launch.
+    helper.say(r#"{"type":"game_window","v":1,"on_screen":true}"#);
+    let ended = session.ends_within(Duration::from_secs(30));
+    assert!(
+        matches!(
+            &ended,
+            Some(SessionEvent::AppFailed { reason_code, .. })
+                if *reason_code == crate::session::runner::REASON_CLIENT_NEVER_CONNECTED
+        ),
+        "{ended:?}"
+    );
+    assert!(
+        !session
+            .log
+            .iter()
+            .skip(adopted_at)
+            .any(|e| matches!(e, SessionEvent::StoppingFor(_))),
+        "the adopting session sent `stopping`: {:?}",
+        &session.log[adopted_at..]
+    );
+}
+
 /// #1781 Must 4: the previous viewer's ICE failure starts its deadline, the game exits and
 /// the runtime is held past that deadline, and a session adopts it with no restream: the old
 /// deadline and the old transport, which the adopting session keeps, never reap it.
