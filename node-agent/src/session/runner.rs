@@ -21,7 +21,7 @@ use super::encoder_stall;
 use super::metrics::SessionMetrics;
 use super::pipeline::{RemoteDescriptionApplied, RemoteDescriptionFailure};
 use super::server;
-use super::signaling::{self, PcId, SignalMsg};
+use super::signaling::{self, IceCandidate, PcId, SignalMsg};
 use super::source::{AppSource, SessionResources};
 use super::vulkan_fault;
 use super::{pipeline, SessionConfig};
@@ -1821,7 +1821,13 @@ struct Negotiation {
     left: u64,
     /// The current transport's first offer has left for the peer (G2).
     first_left: bool,
+    /// The `ice` messages the current transport has sent, each once, oldest first.
+    sent_ice: Vec<IceCandidate>,
 }
+
+/// How many of a transport's `ice` messages are kept to send again. No lower than the
+/// contract's bound: `protocol/signaling.md` §Mid-session reconnection.
+const SENT_ICE_REMEMBERED: usize = 64;
 
 impl Negotiation {
     fn who(&self, answer: &str, dtls_started: bool) -> pipeline::AnswerFrom {
@@ -1839,11 +1845,28 @@ impl Negotiation {
 
     /// `sdp`, numbered `seq`, is leaving for the peer. A resend, no newer than the last to
     /// leave, is not the offer an outstanding restart waits for.
-    fn offer_left(&mut self, sdp: &str, seq: u64) {
-        self.first_left = true;
+    ///
+    /// Returns the `ice` messages to send again behind it (#1839): the peer it reaches may
+    /// never have had them. None behind the transport's first offer, whose candidates are
+    /// still to come.
+    fn offer_left(&mut self, sdp: &str, seq: u64) -> &[IceCandidate] {
+        let later = std::mem::replace(&mut self.first_left, true);
         if seq > self.left {
             self.left = seq;
             self.restart.offer_sent(sdp, seq);
+        }
+        if later {
+            &self.sent_ice
+        } else {
+            &[]
+        }
+    }
+
+    /// An `ice` message of the current transport is leaving for the peer. One sent again
+    /// passes here too and must not be kept twice.
+    fn ice_left(&mut self, candidate: &IceCandidate) {
+        if self.sent_ice.len() < SENT_ICE_REMEMBERED && !self.sent_ice.contains(candidate) {
+            self.sent_ice.push(candidate.clone());
         }
     }
 
@@ -1852,6 +1875,7 @@ impl Negotiation {
         self.reoffered = false;
         self.restart = RestartGate::default();
         self.first_left = false;
+        self.sent_ice.clear();
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -2252,15 +2276,27 @@ impl SessionTransports {
     /// The outbound pump's step for `msg`. False for an offer that is not the answerable
     /// one any more (its transport was retired, or a newer offer was made since): its
     /// answer would be refused (O3), so it does not leave (O2).
+    ///
+    /// An offer that is not its transport's first is followed by that transport's `ice`
+    /// messages again (`protocol/signaling.md` §Mid-session reconnection).
     pub(crate) fn offer_leaves(&mut self, msg: &SignalMsg) -> bool {
         let SignalMsg::Offer { sdp, pc, offer_seq } = msg else {
+            if let SignalMsg::Ice { candidate, pc } = msg {
+                self.negotiation[pc.unwrap_or_default() as usize].ice_left(candidate);
+            }
             return true;
         };
         let pc = pc.unwrap_or_default();
         let ans = self.ownership.lock().answerable(pc);
         match offer_seq {
             Some(seq) if ans == Some(*seq) => {
-                self.negotiation[pc as usize].offer_left(sdp, *seq);
+                // On the queue this offer is leaving from, so behind it.
+                for candidate in self.negotiation[pc as usize].offer_left(sdp, *seq) {
+                    let _ = self.slot.out_tx.send(SignalMsg::Ice {
+                        candidate: candidate.clone(),
+                        pc: Some(pc),
+                    });
+                }
                 true
             }
             _ => {
@@ -6233,6 +6269,7 @@ mod tests {
         in_place_plan, inherit_session_tools, InPlaceAction, InPlaceStep, ProgressThrottle,
         SwapRequest, IN_PLACE_LAUNCH_BOUND, IN_PLACE_QUIT_BOUND,
     };
+    use super::{IceCandidate, SENT_ICE_REMEMBERED};
 
     // #1214 round 3: a manager that never answers (blocked on a backpressured WebSocket
     // write) cannot hold the runner past the shared deadline, and loses the claim after it.
@@ -10118,6 +10155,46 @@ mod tests {
             negotiation.who(&current, false),
             pipeline::AnswerFrom::ThisPeerCorrecting
         );
+    }
+
+    fn ice(n: usize) -> IceCandidate {
+        IceCandidate {
+            candidate: format!("candidate:{n} 1 UDP 1 192.0.2.1 {n} typ host"),
+            sdp_mid: Some("video0".into()),
+            sdp_m_line_index: Some(0),
+        }
+    }
+
+    /// #1839: a transport's `ice` messages follow each offer after its first, once each,
+    /// however often it offers; a new transport starts with none.
+    #[test]
+    fn a_later_offer_is_followed_by_the_transports_candidates_and_the_record_does_not_grow() {
+        let mut negotiation = Negotiation::default();
+        assert!(negotiation.offer_left("first", 1).is_empty());
+        let end = IceCandidate {
+            candidate: String::new(),
+            ..ice(0)
+        };
+        let sent = [ice(1), ice(2), end];
+        for candidate in sent.iter().chain(&sent[..1]) {
+            negotiation.ice_left(candidate);
+        }
+        for seq in [2, 3, 3] {
+            let again = negotiation.offer_left("later", seq).to_vec();
+            assert_eq!(again, sent, "offer {seq}");
+            // As the pump does: what is sent again passes it too.
+            again.iter().for_each(|c| negotiation.ice_left(c));
+        }
+
+        negotiation.replaced();
+        negotiation.ice_left(&ice(9));
+        assert!(negotiation.offer_left("its first", 4).is_empty());
+        assert_eq!(negotiation.offer_left("its next", 5), [ice(9)]);
+
+        (0..2 * SENT_ICE_REMEMBERED).for_each(|n| negotiation.ice_left(&ice(100 + n)));
+        let kept = negotiation.offer_left("after a flood", 6);
+        assert_eq!(kept.len(), SENT_ICE_REMEMBERED);
+        assert_eq!(kept[..2], [ice(9), ice(100)], "the earliest are kept");
     }
 
     #[test]

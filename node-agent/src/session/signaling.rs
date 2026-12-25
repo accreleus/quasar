@@ -49,7 +49,7 @@ impl fmt::Display for PcId {
 /// One ICE candidate, in the browser `RTCIceCandidateInit` shape the protocol
 /// mandates. `sdp_mid` / `sdp_m_line_index` serialize to the camelCase wire
 /// names `sdpMid` / `sdpMLineIndex`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IceCandidate {
     pub candidate: String,
     #[serde(rename = "sdpMid")]
