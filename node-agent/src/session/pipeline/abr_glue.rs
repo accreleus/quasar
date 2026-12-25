@@ -1133,7 +1133,9 @@ pub(super) fn enable_abr(
     let floor_bps = (plan.launch_floor_kbps as u64).saturating_mul(1000);
     let ceiling_bps = (plan.ceiling_kbps as u64).saturating_mul(1000);
 
-    fec_pacing.watch(webrtc);
+    if false {
+        fec_pacing.watch(webrtc);
+    }
     // webrtcbin emits request-aux-sender once per send RTP session (one transport under
     // max-bundle). Guard to exactly one rtpgccbwe so two estimators can never fight over
     // the same encoder.
