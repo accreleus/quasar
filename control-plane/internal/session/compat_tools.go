@@ -15,7 +15,7 @@ var compatReadTimeout = 2 * time.Second
 
 // These become the session's error_message, so they are written for the user.
 var (
-	errCompatMappingUnread    = errors.New("the compatibility tool setting for this game could not be read; try launching it again")
+	errCompatMappingUnread    = errors.New("the compatibility tool setting for this game could not be read; try again in a moment")
 	errCompatToolsUnsupported = errors.New("the host's agent is too old to use the compatibility tool this game needs; an admin must update that host")
 )
 
