@@ -2074,12 +2074,12 @@ impl SendTimes {
     ) -> Option<SendSummary> {
         let waited = now.saturating_duration_since(queued_at);
         if let Some(open) = self.open.as_mut().filter(|o| o.queued_at == queued_at) {
-            open.last = open.lead + waited;
+            open.last = open.lead;
             return None;
         }
         let at = self.pending.iter().position(|(q, _)| *q == queued_at)?;
         // Frames queued before it were never handed over: skipped or expired.
-        let (_, lead) = self.pending.drain(..=at).next_back()?;
+        let (_, lead) = self.pending.remove(at)?;
         let time = lead + waited;
         let done = self.open.replace(OpenFrame {
             queued_at,
