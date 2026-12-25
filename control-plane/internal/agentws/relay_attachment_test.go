@@ -387,17 +387,36 @@ func TestR5AddressedWriteHoldsOffDisplacement(t *testing.T) {
 	}
 }
 
+// parkBehindAdmit gives goroutines that have started the time to park on the admitted
+// socket's lock. Nothing signals that they have, so this is a hold, well under displaceWait.
+const parkBehindAdmit = 100 * time.Millisecond
+
 // Registrations that queue behind an admitted write all land once it returns: one is current
-// and every other one was displaced, each exactly once.
+// and every other one was displaced, each exactly once. All but the first to get the lock
+// find the registration changed and start again; without that recheck they would displace the
+// first socket a second time.
 func TestRegistrationsQueuedBehindAnAdmittedWriteAllLand(t *testing.T) {
 	bus := quietBus()
 	a := bus.Register("s", make(chan RelayFrame, 1))
 	const n = 4
+	started := make(chan struct{}, n)
 	landed := make(chan BrowserSignals, n)
 	bus.WhileCurrent("s", a.AttachmentID, func() {
 		for i := 0; i < n; i++ {
-			go func() { landed <- bus.Register("s", make(chan RelayFrame, 1)) }()
+			go func() {
+				started <- struct{}{}
+				landed <- bus.Register("s", make(chan RelayFrame, 1))
+			}()
 		}
+		for i := 0; i < n; i++ {
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Error("a registration never started")
+				return
+			}
+		}
+		time.Sleep(parkBehindAdmit)
 	})
 	all := []BrowserSignals{a}
 	for i := 0; i < n; i++ {
@@ -432,7 +451,7 @@ func TestRegisterAbortsAStalledAddressedWriteAndLandsWithinItsBound(t *testing.T
 	bus := quietBus()
 	aborted := make(chan struct{})
 	chA := make(chan RelayFrame, 1)
-	a := bus.RegisterSocket("s", chA, sync.OnceFunc(func() { close(aborted) }))
+	a, _ := bus.RegisterSocket(context.Background(), "s", chA, sync.OnceFunc(func() { close(aborted) }))
 	parked := make(chan struct{})
 	writeErr := make(chan error, 1)
 	go func() {
@@ -480,4 +499,115 @@ func TestRegisterAbortsAStalledAddressedWriteAndLandsWithinItsBound(t *testing.T
 	}
 	empty(t, "the displaced socket", chA)
 	empty(t, "the new socket", chB)
+}
+
+// A registration that waits behind an admitted write finds the socket it meant to displace
+// gone, ended by Forget or closed by Unregister, and lands as the first socket would. The
+// socket that left is not told it was displaced.
+func TestRegisterWaitingBehindAnAdmittedWriteSurvivesForgetAndUnregister(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		remove func(bus *RelayBus, chA chan RelayFrame)
+	}{
+		{"Forget", func(bus *RelayBus, _ chan RelayFrame) { bus.Forget("s") }},
+		{"Unregister", func(bus *RelayBus, chA chan RelayFrame) { bus.Unregister("s", chA) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bus := quietBus()
+			chA := make(chan RelayFrame, 1)
+			a := bus.Register("s", chA)
+			started := make(chan struct{})
+			landed := make(chan BrowserSignals, 1)
+			bus.WhileCurrent("s", a.AttachmentID, func() {
+				go func() {
+					close(started)
+					landed <- bus.Register("s", make(chan RelayFrame, 1))
+				}()
+				select {
+				case <-started:
+				case <-time.After(3 * time.Second):
+					t.Error("the registration never started")
+					return
+				}
+				time.Sleep(parkBehindAdmit)
+				tc.remove(bus, chA)
+			})
+			var b BrowserSignals
+			select {
+			case b = <-landed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the registration never landed")
+			}
+			if !bus.Current("s", b.AttachmentID) || !bus.WhileCurrent("s", b.AttachmentID, func() {}) {
+				t.Fatal("the new socket is not the session's current one")
+			}
+			select {
+			case <-a.Displaced:
+				t.Fatal("a socket that had already left was told it was displaced")
+			default:
+			}
+			select {
+			case <-b.Displaced:
+				t.Fatal("the new socket was displaced")
+			case <-b.Terminal:
+				t.Fatal("the new socket was told its session ended")
+			default:
+			}
+		})
+	}
+}
+
+// R1b: a registration that is still behind a stalled addressed write when its bound passes
+// registers nothing. The socket it would have displaced stays current, is not aborted, and its
+// admitted write completes.
+func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testing.T) {
+	bus := quietBus()
+	bus.DisplaceWait = time.Minute // the bound passes first
+	aborted := false
+	a, _ := bus.RegisterSocket(context.Background(), "s", make(chan RelayFrame, 1), func() { aborted = true })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		signals BrowserSignals
+		ok      bool
+	}
+	done := make(chan result, 1)
+	ran := bus.WhileCurrent("s", a.AttachmentID, func() {
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			s, ok := bus.RegisterSocket(ctx, "s", make(chan RelayFrame, 1), nil)
+			done <- result{s, ok}
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Error("the registration never started")
+			return
+		}
+		time.Sleep(parkBehindAdmit)
+		cancel() // the bound passes while the write is still admitted
+		select {
+		case r := <-done:
+			if r.ok || r.signals.AttachmentID != "" {
+				t.Errorf("past its bound the registration returned %+v, %v; want nothing registered", r.signals, r.ok)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("the registration outlived its bound behind the admitted write")
+		}
+	})
+	if !ran || aborted || !bus.Current("s", a.AttachmentID) {
+		t.Fatalf("ran=%v aborted=%v current=%v; want the previous socket's write admitted, not aborted, and the socket still current",
+			ran, aborted, bus.Current("s", a.AttachmentID))
+	}
+	select {
+	case <-a.Displaced:
+		t.Fatal("the previous socket was told it was displaced by a registration that gave up")
+	default:
+	}
+
+	// A bound that has already passed does not refuse a registration that need not wait.
+	if b, ok := bus.RegisterSocket(ctx, "s", make(chan RelayFrame, 1), nil); !ok || !bus.Current("s", b.AttachmentID) {
+		t.Fatal("a registration with nothing to wait for was refused because its bound had passed")
+	}
 }

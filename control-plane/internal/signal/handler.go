@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -243,7 +244,13 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// host side is the point. `err` is rendered through logSafeErr because a raw
 	// net.OpError string carries the client's address and this line is visible at
 	// the default LOG_LEVEL; the raw error stays at Debug.
+	// Set by the abort a later attach runs to fail an addressed write stalled on this socket.
+	var writeAborted atomic.Bool
 	closedNoFrame := func(reason string, err error) {
+		if writeAborted.Load() {
+			h.log.Info("signaling WS taken over by a later attach, which aborted its stalled write",
+				"token", "signal-taken-over", "session_id", sessionID)
+		}
 		h.log.Info("signaling WS dropped without a close frame",
 			"token", "signal-ws-dropped", "reason", reason,
 			"session_id", sessionID, "err", logSafeErr(err))
@@ -253,9 +260,11 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	}
 
 	// --- 1. Validate + atomically consume the token ---
-	validationCtx, cancelValidation := context.WithTimeout(ctx, h.validationTimeout)
-	sess, err := h.store.ConsumeSignalingToken(validationCtx, token)
-	cancelValidation()
+	// R1b (protocol/signaling-transport-failed.md): one bound covers the consume and the
+	// registration; past it the socket is closed.
+	attachCtx, cancelAttach := context.WithTimeout(ctx, h.validationTimeout)
+	defer cancelAttach()
+	sess, err := h.store.ConsumeSignalingToken(attachCtx, token)
 	h.failures.Release(clientIP)
 	if errors.Is(err, session.ErrTokenInvalid) {
 		// The only outcome that is actual evidence of a bad/guessed
@@ -308,7 +317,15 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	fromAgent := make(chan agentws.RelayFrame, relayBufSize)
 	// The abort lets a later attach fail an addressed write stalled on this socket instead of
 	// waiting out browserWriteTimeout; the pump then exits on the failed write.
-	signals := h.relay.RegisterSocket(sess.ID, fromAgent, func() { _ = conn.Close() })
+	signals, registered := h.relay.RegisterSocket(attachCtx, sess.ID, fromAgent, func() {
+		writeAborted.Store(true)
+		_ = conn.Close()
+	})
+	if !registered {
+		// The token is spent and the previous socket stays current; the client attaches again.
+		wsClose(wsCloseNotFound, "internal error", "register-timed-out")
+		return
+	}
 	defer h.relay.Unregister(sess.ID, fromAgent)
 
 	// #505: which PCs have an offer outstanding on THIS socket. See

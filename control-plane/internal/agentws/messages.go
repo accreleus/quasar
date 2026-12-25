@@ -20,6 +20,9 @@ var errAmbiguousMember = errors.New("duplicate or case-variant member")
 // names. A second member of that name, or one that differs only in case, is errAmbiguousMember:
 // encoding/json matches names case-insensitively and keeps the last match, so it can read a
 // frame differently from the client the frame is relayed to. JSON null has no members.
+//
+// This is stricter than the contract's "ignore unknown fields": a case variant of a routed name
+// is an unknown member there, and here it drops the whole frame.
 func exactMembers(raw []byte, names ...string) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
