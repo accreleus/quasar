@@ -64,7 +64,7 @@ judge() {
     if [ -n "$until" ]; then
       echo "accepted until $until: $label: $id $what"
     else
-      bad "$label: $id $what"
+      echo "FAIL $label: $id $what" >&2
       n=$((n + 1))
     fi
   done <<<"$found"
