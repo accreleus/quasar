@@ -384,7 +384,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		wsClose(wsCloseNotFound, "internal error", "register-timed-out")
 		return
 	}
-	cancelAttach()
 	if h.attach != nil {
 		// Off this goroutine: each record waits on a database write, which must hold neither
 		// the first offer nor the socket's place in the relay.
@@ -483,6 +482,7 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 		// this socket even when the read is what ran past it.
 		h.log.Error("read session after registering; keeping the socket", "session_id", sess.ID, "err", err)
 	}
+	cancelAttach()
 
 	// --- 2a. Flush the frames Register just drained, before the browser
 	// reader exists (#505 ordering): this makes "was an offer outstanding when
