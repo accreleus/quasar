@@ -60,6 +60,9 @@ export interface Presenter {
   readonly device?: GPUDevice;
   /** Draws a texture of `device` (the PyroWave decoder's rgba8unorm output). */
   presentTexture?(texture: GPUTexture): boolean;
+  /** Draws the newest picture again; false when none is held or the device failed. Call it right
+   *  before reading the canvas: Chromium reads back blank in any task that drew nothing. */
+  redraw?(): boolean;
   /** The stream's frame rate, which a late draw is measured in. */
   setFps?(fps: number): void;
   /** Closes a one-second window. Only `backgrounded_or_hidden` is read from the class: the
@@ -556,7 +559,7 @@ export async function createWebGpuPresenter(
   let fadeBroken = false;
   let last: VideoFrame | null = null;
   let prev: Held | null = null;
-  // The copy fallback's newest picture (the external path keeps `last`), for the deadline redraw.
+  // The newest picture when it is a texture (the external path keeps `last`), for a redraw.
   let newest: Layer | null = null;
   let fadeTimer: ReturnType<typeof setTimeout> | null = null;
   const dropPrev = () => {
@@ -575,13 +578,19 @@ export async function createWebGpuPresenter(
     last = null;
   };
 
+  /** The newest picture at full weight; false when none is held. */
+  const drawNewest = (): boolean => {
+    const layer = newest ?? (last && { kind: externalKind, texture: device.importExternalTexture({ source: last }), w: last.displayWidth, h: last.displayHeight });
+    if (layer) draw([layer]);
+    return layer != null;
+  };
+
   /** The fade's deadline passed with no new frame: the newest picture at full weight. */
   const finishFade = () => {
     fadeTimer = null;
     if (failed || destroyed) return;
     try {
-      const layer = last ? { kind: externalKind, texture: device.importExternalTexture({ source: last }), w: last.displayWidth, h: last.displayHeight } : newest;
-      if (layer) draw([layer]);
+      drawNewest();
       dropPrev();
     } catch (err) {
       fail(`the presenter could not draw: ${err instanceof Error ? err.message : String(err)}`);
@@ -594,7 +603,9 @@ export async function createWebGpuPresenter(
       try {
         if (failed || destroyed) return false;
         endFade();
-        draw([{ kind: textureKind, texture: texture.createView(), w: texture.width, h: texture.height }]);
+        const layer = { kind: textureKind, texture: texture.createView(), w: texture.width, h: texture.height };
+        draw([layer]);
+        newest = layer;
         return true;
       } catch (err) {
         fail(`the presenter could not draw: ${err instanceof Error ? err.message : String(err)}`);
@@ -653,6 +664,14 @@ export async function createWebGpuPresenter(
       } finally {
         // Submitted work keeps what it imported; the frame goes back to the decoder now.
         frame.close();
+      }
+    },
+    redraw() {
+      if (failed || destroyed) return false;
+      try {
+        return drawNewest();
+      } catch {
+        return false;
       }
     },
     setFps(fps) {

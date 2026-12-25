@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/admission"
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/images"
 	"github.com/accreleus/quasar/control-plane/internal/managedhome"
 	"github.com/accreleus/quasar/control-plane/internal/readinessgate"
@@ -1586,8 +1587,7 @@ func (s *store) attachAdmissionRestrictions(ctx context.Context, hosts []Host) e
 // deleteApp hard-deletes an app in one transaction: 404 if absent, 409 on any
 // non-terminal session (ErrAppHasActiveSessions), tombstone its managed homes
 // for GC, then DELETE — terminal sessions cascade (migration 0014), home rows'
-// app_id is SET NULL (migration 0009). Returns the deleted name for the audit
-// record; the existence check doubles as that read.
+// app_id is SET NULL (migration 0009). Returns the deleted name.
 //
 // deleteDerived is the caller's explicit opt-in (§4.1) to taking derived tiles
 // with it. The FK (apps_parent_external_uk, ON DELETE CASCADE) is an integrity
@@ -1595,7 +1595,7 @@ func (s *store) attachAdmissionRestrictions(ctx context.Context, hosts []Host) e
 // derived tile and their favourites/artwork, irreversibly. So the API refuses
 // first and lists what would go (ErrAppHasDerivedTiles); only an explicit
 // "yes, those too" proceeds.
-func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (string, error) {
+func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived bool) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", fmt.Errorf("begin delete app tx: %w", err)
@@ -1706,6 +1706,10 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	if tag.RowsAffected() == 0 {
 		return "", ErrNotFound
 	}
+	if err := audit.RecordTx(ctx, tx, actorID, "app.delete", "app", id,
+		map[string]any{"name": name, "delete_derived": deleteDerived}); err != nil {
+		return "", err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
@@ -1718,7 +1722,7 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // Caller must verify the host isn't connected in the agent registry first (the
 // handler layer, where the registry is available). Returns node_name for the
 // audit record.
-func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
+func (s *store) deleteHost(ctx context.Context, actorID, id string) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", fmt.Errorf("begin delete host tx: %w", err)
@@ -1797,6 +1801,10 @@ func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 	}
 	if tag.RowsAffected() == 0 {
 		return "", ErrNotFound
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "host.delete", "host", id,
+		map[string]any{"node_name": nodeName}); err != nil {
+		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", err

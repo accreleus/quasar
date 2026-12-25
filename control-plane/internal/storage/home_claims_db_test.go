@@ -124,7 +124,7 @@ func TestHomeTombstoneAndExactGCConfirmReleaseClaim(t *testing.T) {
 	_, err = pool.Exec(ctx, `INSERT INTO managed_home_claims (user_id,canonical_app_id,host_id,state,materialized_at) VALUES ($1::uuid,$2::uuid,$3::uuid,'materialized',now())`, u, a, h)
 	must(t, err)
 	mgr := NewLocal(pool, t.TempDir())
-	_, err = mgr.TombstoneHome(ctx, homeID)
+	_, err = mgr.TombstoneHome(ctx, "", homeID)
 	must(t, err)
 	var state, reason string
 	var historical bool
@@ -177,7 +177,7 @@ func TestPendingHomeHoldBlocksTombstoneAndAgentGC(t *testing.T) {
 		}
 	})
 	mgr := NewLocal(pool, t.TempDir())
-	if _, err := mgr.TombstoneHome(ctx, homeID); !errors.Is(err, ErrHomeInUse) {
+	if _, err := mgr.TombstoneHome(ctx, "", homeID); !errors.Is(err, ErrHomeInUse) {
 		t.Fatalf("held home tombstone = %v, want in use", err)
 	}
 	// A previously tombstoned row can still gain an uncertain dispatch hold.
@@ -209,7 +209,7 @@ func TestPresetOnlyManagedHomeTombstoneAndGC(t *testing.T) {
 	h := seedHost(t, pool)
 	homeID := insertHome(t, pool, u, a, h)
 	mgr := NewLocal(pool, t.TempDir())
-	_, err = mgr.TombstoneHome(ctx, homeID)
+	_, err = mgr.TombstoneHome(ctx, "", homeID)
 	must(t, err)
 	var state, reason string
 	must(t, pool.QueryRow(ctx, `SELECT state,conflict_reason FROM managed_home_claims

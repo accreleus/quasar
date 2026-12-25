@@ -372,11 +372,11 @@ func (h *Handler) handleClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	appID := r.PathValue("id")
-	if err := h.svc.Clear(r.Context(), appID); err != nil {
+	user, _ := auth.UserFromContext(r.Context())
+	if err := h.svc.Clear(r.Context(), user.ID, appID); err != nil {
 		h.writeErr(w, err, "could not clear artwork")
 		return
 	}
-	h.record(r, "app.artwork.cleared", appID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

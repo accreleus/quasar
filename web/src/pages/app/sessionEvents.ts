@@ -2,6 +2,7 @@
 // authority: control-api.md §GET /v1/sessions/{id}/events. fetch rather than
 // EventSource, so the Authorization header goes as on every other call.
 import type { Session } from "../../api/types";
+import { isTerminalState } from "./sessionLifecycle";
 
 export interface EventTimings {
   /** The first event must arrive within this, or the stream counts as failed. */
@@ -32,8 +33,6 @@ export interface SessionEventHandlers {
   /** After the terminal event: the caller does one GET, tolerating 404. */
   onTerminal: () => void;
 }
-
-const TERMINAL = new Set(["stopped", "failed"]);
 
 /** Opens the stream and keeps it (with retries) until stopped; returns the stop function. */
 export function watchSessionEvents(
@@ -116,7 +115,7 @@ export function watchSessionEvents(
             lastEventAt = now;
             arm(t.silenceMs);
             h.onSession(session);
-            if (TERMINAL.has(session.state)) {
+            if (isTerminalState(session.state)) {
               outcome = "terminal";
               ac.abort();
               break;

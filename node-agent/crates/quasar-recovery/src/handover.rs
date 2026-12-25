@@ -974,15 +974,21 @@ impl Actor {
         Ok(())
     }
 
-    /// Settlement `Yield`: another actor finishes this attempt. Falls back to finishing it
-    /// here when that actor is gone.
+    /// Settlement `Yield`: another actor finishes this attempt. When that actor is gone, it
+    /// is settled here as any other actor would: driving it on instead would stop an old
+    /// container for a recipe this actor may not carry (#794).
     pub(crate) fn yield_attempt(&self, mut j: Journal, party: Party) -> Result<(), ()> {
         let Some(i) = j.steps.iter().position(|s| s.name == RECOVERY_ACTOR) else {
             return self.run(j);
         };
         match self.yield_or_finish(&mut j, i, party)? {
             Flow::Ended => Ok(()),
-            Flow::StepDone => self.run(j),
+            Flow::StepDone => self.settle_as(
+                j,
+                Party::Stranger {
+                    on_new_image: false,
+                },
+            ),
         }
     }
 

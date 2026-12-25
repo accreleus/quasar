@@ -109,14 +109,14 @@ func TestSetGetDeleteRoundTrip(t *testing.T) {
 		t.Fatalf("Status.KeyVersion = %d, want 1", st.KeyVersion)
 	}
 
-	if err := s.Delete(ctx, NameArtworkAPIKey); err != nil {
+	if err := s.Delete(ctx, "", NameArtworkAPIKey); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, err := s.Get(ctx, NameArtworkAPIKey); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get after Delete: want ErrNotFound, got %v", err)
 	}
 	// Deleting again is not an error: the caller asked for "nothing stored".
-	if err := s.Delete(ctx, NameArtworkAPIKey); err != nil {
+	if err := s.Delete(ctx, "", NameArtworkAPIKey); err != nil {
 		t.Fatalf("second Delete: %v", err)
 	}
 	st, _ = s.Status(ctx, NameArtworkAPIKey)
@@ -350,7 +350,7 @@ func TestNoMasterKeyIsUsableNotFatal(t *testing.T) {
 	}
 	// Deleting still works with no key: clearing a value you cannot read is
 	// exactly what an operator in this state needs to be able to do.
-	if err := none.Delete(ctx, NameArtworkAPIKey); err != nil {
+	if err := none.Delete(ctx, "", NameArtworkAPIKey); err != nil {
 		t.Fatalf("Delete with no key: %v", err)
 	}
 }
@@ -389,7 +389,7 @@ func TestResolvePrefersTheDatabaseAndFallsBackToTheEnv(t *testing.T) {
 
 	// 3. Cleared → back to the env, not off a cliff. An operator cannot lock
 	//    themselves out by clearing in the UI.
-	if err := s.Delete(ctx, NameArtworkAPIKey); err != nil {
+	if err := s.Delete(ctx, "", NameArtworkAPIKey); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	v, err = s.Resolve(ctx, NameArtworkAPIKey, envKey)
@@ -422,7 +422,7 @@ func TestUndeclaredNamesAreRejected(t *testing.T) {
 	if _, err := s.Status(ctx, "not.declared"); !errors.Is(err, ErrUnknownSecret) {
 		t.Fatalf("Status: want ErrUnknownSecret, got %v", err)
 	}
-	if err := s.Delete(ctx, "not.declared"); !errors.Is(err, ErrUnknownSecret) {
+	if err := s.Delete(ctx, "", "not.declared"); !errors.Is(err, ErrUnknownSecret) {
 		t.Fatalf("Delete: want ErrUnknownSecret, got %v", err)
 	}
 	// "" is indistinguishable from unset at every later read, so it is refused.

@@ -53,6 +53,10 @@ type Handler struct {
 // few times inside that window.
 const capacityExhaustedRetryAfterSeconds = "5"
 
+// homeStoppingRetryAfterSeconds is the Retry-After on a launch's 409 home_in_use
+// whose holder is already stopping.
+const homeStoppingRetryAfterSeconds = "2"
+
 const stopWriteHeadroom = time.Second
 
 // WithPublicBaseURL hands a proxied client a signaling address it can reach.
@@ -330,8 +334,9 @@ func toSessionResp(s Session) sessionResp {
 
 // rereadSessionResp re-reads the row and serializes it under its per-session
 // and per-host lifecycle locks so mutation responses carry the exact revision
-// of their envelope. Falls back to s if the follow-up read fails after the
-// mutation already committed.
+// of their envelope. The mutation has committed, so a failed follow-up read must
+// still answer: it falls back to s, through the fence that keeps one revision
+// from serving two values of reconnectable.transport.
 func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp {
 	if h.store != nil {
 		if _, resp, err := h.lockedSessionResp(ctx, s.ID); err == nil {
@@ -340,6 +345,9 @@ func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp 
 	}
 	if h.coord == nil {
 		return toSessionResp(s)
+	}
+	if fenced, _, err := h.coord.fenceTransportUsable(ctx, s); err == nil {
+		s = fenced
 	}
 	return h.sessionRespHeld(s)
 }
@@ -604,6 +612,12 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// running session instead of showing a generic failure for an app the user did
 	// not click. Absent rather than empty when the guard named none.
 	case errors.Is(err, ErrHomeInUse):
+		// A stopping holder clears by itself. A swap sends no Retry-After.
+		// semantics: control-api.md §Session lifecycle fields (amendment 123)
+		var hiu *HomeInUseError
+		if errors.As(err, &hiu) && hiu.Stopping {
+			w.Header().Set("Retry-After", homeStoppingRetryAfterSeconds)
+		}
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return
 	case errors.Is(err, ErrHomeConflict):
@@ -851,11 +865,15 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 			items = append(items, h.sessionRespHeld(s))
 			continue
 		}
-		if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
-			items = append(items, resp)
-		} else if !errors.Is(rerr, ErrNotFound) {
-			items = append(items, h.sessionRespHeld(s))
+		_, resp, err := h.lockedSessionResp(r.Context(), s.ID)
+		if errors.Is(err, ErrNotFound) {
+			continue
 		}
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
+			return
+		}
+		items = append(items, resp)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }
@@ -885,7 +903,6 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wasTerminal := sess.State.IsTerminal()
 	endReason := EndReasonUserStopped
 	if user.ID != sess.UserID {
 		endReason = EndReasonAdminStopped
@@ -895,6 +912,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return
 	}
+	wasTerminal := sess.State.IsTerminal() // a stop that wrote anything returns `stopping`
 	if user.Role == auth.RoleAdmin {
 		h.recordActivity(r.Context(), user.ID, "session.stop", "session", sess.ID, map[string]any{"already_terminal": wasTerminal})
 	}
@@ -1429,13 +1447,15 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 		case s.State.IsTerminal():
 			sr = h.sessionRespHeld(s.Session)
 		default:
-			if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
-				sr = resp
-			} else if errors.Is(rerr, ErrNotFound) {
+			_, resp, err := h.lockedSessionResp(r.Context(), s.ID)
+			if errors.Is(err, ErrNotFound) {
 				continue
-			} else {
-				sr = h.sessionRespHeld(s.Session)
 			}
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
+				return
+			}
+			sr = resp
 		}
 		item := adminSessionResp{
 			sessionResp: sr,

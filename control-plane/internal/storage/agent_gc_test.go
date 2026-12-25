@@ -4,16 +4,20 @@ package storage
 // TEST_DATABASE_URL-gated (see gc_test.go helpers); reuses testDB/seedUser/etc.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 )
 
 // seedHostWithSecret inserts a host with a known node_secret (stored as
@@ -315,5 +319,61 @@ func TestAgentGCEndpoints_PendingAndConfirm(t *testing.T) {
 	must(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM user_homes WHERE id::text = $1`, h).Scan(&n))
 	if n != 0 {
 		t.Errorf("home not deleted after confirm")
+	}
+}
+
+// #1856: the host has already removed the data, so a lost audit row refuses nothing
+// and leaves its facts in the log.
+func TestGCConfirm_LogsARecordItCouldNotWrite(t *testing.T) {
+	pool := testDB(t)
+	u := seedUser(t, pool, "audit@test")
+	hostA := seedHostWithSecret(t, pool, "node-a", "s")
+	home := insertHome(t, pool, u, seedApp(t, pool, "a1"), hostA)
+	setGCAfter(t, pool, home, "interval '25 hours'")
+	audittest.Refuse(t, pool, "storage.gc.confirm")
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	deleted, err := NewLocal(pool, t.TempDir()).GCConfirm(context.Background(), hostA, []string{home, "gone"})
+	must(t, err)
+	if deleted != 1 {
+		t.Errorf("deleted = %d, want 1", deleted)
+	}
+	if n := audittest.Count(t, pool, "storage.gc.confirm", hostA); n != 0 {
+		t.Fatalf("%d audit rows, want the write refused", n)
+	}
+	for _, want := range []string{"storage.gc.confirm", hostA, "deleted:1 requested:2"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log lacks %q: %s", want, logs.String())
+		}
+	}
+}
+
+// #1856: one confirm is one row whose count is the homes really deleted, also when a
+// later home fails.
+func TestGCConfirm_OneRowCountsWhatWasDeleted(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	u := seedUser(t, pool, "audit@test")
+	hostA := seedHostWithSecret(t, pool, "node-a", "s")
+	var ids []string
+	for _, name := range []string{"a1", "a2"} {
+		h := insertHome(t, pool, u, seedApp(t, pool, name), hostA)
+		setGCAfter(t, pool, h, "interval '25 hours'")
+		ids = append(ids, h)
+	}
+
+	// Postgres refuses a NUL byte in text, so the third id fails after two deletions.
+	deleted, err := NewLocal(pool, t.TempDir()).GCConfirm(ctx, hostA, append(ids, "\x00"))
+	if err == nil || deleted != 2 {
+		t.Errorf("deleted %d, err %v, want 2 and the third id's error", deleted, err)
+	}
+	var n int
+	must(t, pool.QueryRow(ctx, `SELECT count(*) FROM admin_activity WHERE target_id = $1
+		AND details = '{"requested": 3, "deleted": 2}'::jsonb`, hostA).Scan(&n))
+	if total := audittest.Count(t, pool, "storage.gc.confirm", hostA); n != 1 || total != 1 {
+		t.Errorf("%d audit rows, %d with the true count, want 1 and 1", total, n)
 	}
 }

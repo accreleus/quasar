@@ -1000,6 +1000,12 @@ impl Owned {
         }
     }
 
+    /// A client connected to the session: the idle clock's `ever_connected`, or the owner's
+    /// video ICE is connected now, which a held deadline keeps out of [`Self::link`].
+    pub(crate) fn has_connected(&self, video: u64, ice_connected: bool) -> bool {
+        self.ever_connected || (ice_connected && self.owner == Owner::WebRtc(video))
+    }
+
     /// Fold one tick's [`Self::link`]: a held deadline runs from its detection instant (ICE
     /// failure, evidence loss, or WT departure) and is never cleared by a `None` (`Checking`)
     /// tick.
@@ -1090,6 +1096,29 @@ mod tests {
         );
         assert_eq!(own.grace, None);
         assert!(!own.grace_ends(t0 + PEER_REJOIN_GRACE));
+    }
+
+    #[test]
+    fn a_transport_that_connects_after_its_ice_failed_has_connected_without_a_report() {
+        use WebRTCICEConnectionState as S;
+        let t0 = Instant::now();
+        let mut own = Owned::default();
+        own.set_video_transport(1);
+        assert!(own.webrtc_applied(1, 0));
+        own.observe_video_poll(1, &video_reading(S::Failed, false, None), t0);
+        let t1 = t0 + Duration::from_secs(1);
+        own.observe_video_poll(1, &video_reading(S::Connected, true, None), t1);
+        let link = own.link(1, Some(true));
+        own.fold(link, t1);
+        assert_eq!(
+            link,
+            Some(false),
+            "the held deadline reads the link as gone"
+        );
+        assert!(!own.ever_connected);
+        assert!(own.has_connected(1, true));
+        assert!(!own.has_connected(1, false));
+        assert!(!own.has_connected(2, true), "another transport's ICE");
     }
 
     fn sample_pair() -> SelectedPair {

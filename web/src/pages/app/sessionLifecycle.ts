@@ -10,6 +10,11 @@ export function isTyped(session: Pick<Session, "revision">): boolean {
   return session.revision != null;
 }
 
+/** `stopping` is not one: a reconnect there ends on the mint's own `409`. */
+export function isTerminalState(state: Session["state"]): boolean {
+  return state === "stopped" || state === "failed";
+}
+
 /** One gate per held copy of a session: false for a payload older than one already applied. */
 export function createRevisionGate(): (session: Pick<Session, "revision">) => boolean {
   let held = 0;

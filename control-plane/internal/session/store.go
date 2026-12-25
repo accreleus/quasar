@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/telemetry"
+	"github.com/accreleus/quasar/control-plane/internal/wtendpoint"
 )
 
 // Lifecycle sentinels. Status codes and remedies are control-api.md §Errors;
@@ -335,6 +336,9 @@ type Session struct {
 	Revision         int64
 	RevealDeadlineAt *time.Time
 	RevealReason     *string
+	// transportUsable: reconnectEndpoint found an endpoint when the row was read. Set by
+	// getServed only, false on every other read.
+	transportUsable bool
 	// wt is the first transport token, for the assign dispatch and the 201. Not persisted:
 	// only its hash is, in session_tokens.
 	wt *transportGrant
@@ -540,6 +544,28 @@ func (s *Store) Get(ctx context.Context, id string) (Session, error) {
 	return scanSession(s.pool.QueryRow(ctx, selectSessionSQL+` WHERE id = $1::uuid`, id))
 }
 
+// getServed is Get for a read that serves the session: the same statement also reads the host's
+// WebTransport endpoint, for `reconnectable.transport`.
+func (s *Store) getServed(ctx context.Context, id string) (Session, error) {
+	if !isValidUUID(id) {
+		return Session{}, ErrNotFound
+	}
+	var host wtendpoint.Row
+	sess, err := scanSessionRow(s.pool.QueryRow(ctx, `
+		SELECT s.*, `+wtendpoint.Columns+`
+		FROM (`+selectSessionSQL+` WHERE id = $1::uuid) s
+		LEFT JOIN hosts h ON h.id = s.host_id::uuid
+	`, id), host.Dest()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Session{}, ErrNotFound
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	sess.transportUsable = reconnectEndpoint(sess, host.Host(), time.Now()) != nil
+	return sess, nil
+}
+
 // ListByUser returns a user's sessions, newest first, with offset-cursor
 // pagination (matching the crud store's scheme).
 func (s *Store) ListByUser(ctx context.Context, userID, cursor string, limit int32) ([]Session, string, error) {
@@ -727,7 +753,7 @@ func (s *Store) Transition(ctx context.Context, id string, to State, detail, err
 // supply lifecycle or managed-home materialization evidence for this session.
 // failureCode is written with a `failed` transition, never after it.
 func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode *string) (Session, error) {
-	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil)
+	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil, false)
 	return sess, err
 }
 
@@ -735,12 +761,13 @@ func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to St
 // probeAdopted is the ended (or missing) adopted runtime session id to probe
 // with a one-shot session_stop after commit, fired on the adopter's first
 // non-terminal transition or when its managed-home hold moves (empty otherwise).
-func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string) (Session, string, error) {
+// proven: the report is itself the session's cleanup proof.
+func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string, proven bool) (Session, string, error) {
 	var sess Session
 	var probeAdopted string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason)
+		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason, !proven)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
 			return sess, probeAdopted, err
@@ -775,11 +802,12 @@ var errSessionMoved = errors.New("session no longer in the state the transition 
 // change and never rewritten: a repeated stop keeps the first reason. endReason
 // is recorded the same way, once the row is stopping or terminal.
 func (s *Store) transition(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, error) {
-	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason)
+	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason, true)
 	return sess, err
 }
 
-func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, string, error) {
+// proofOwed false says that ending an adopter here leaves nothing of its own on the host.
+func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string, proofOwed bool) (Session, string, error) {
 	if !isValidUUID(id) {
 		return Session{}, "", ErrNotFound
 	}
@@ -793,11 +821,11 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	var curDetail *string
 	var assignedHost *string
 	var sessionUser, sessionApp string
-	var boundHome, boundDigest, adopts *string
+	var boundHome, boundDigest, adopts, curEndReason *string
 	err = tx.QueryRow(ctx, `SELECT state,state_detail,host_id::text,user_id::text,app_id::text,
-		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text
+		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,end_reason
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
-		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts)
+		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &curEndReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, "", ErrNotFound
 	}
@@ -823,7 +851,8 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	// `stopping` row is a clean stop. Record `stopped`, keep non-SCTP evidence in
 	// state_detail, discard the expected SCTP teardown signature, and clear errMsg
 	// so the session is not user-visibly a failure.
-	if eff := CoerceReport(cur, to); eff != to {
+	keep := reportHostID != "" && keepsNeverConnectedFailure(curEndReason, failureCode)
+	if eff := CoerceReport(cur, to); eff != to && !keep {
 		if errMsg != nil && *errMsg != "" && detail == nil && !isExpectedSCTPTeardown(*errMsg) {
 			detail = errMsg
 		}
@@ -860,9 +889,11 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 			    started_at    = CASE WHEN $2 = 'running' AND started_at IS NULL THEN now() ELSE started_at END,
 			    reveal_deadline_at = CASE WHEN $2 = 'running' AND kind = 'play' AND reveal_deadline_at IS NULL
 			                              THEN now() + make_interval(secs => $8) ELSE reveal_deadline_at END,
-			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END
+			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END,
+			    adopter_stop_pending = adopter_stop_pending
+			        OR ($9::boolean AND $2 IN ('stopped','failed') AND `+adopterOwesProofSQL+`)
 			WHERE id = $1::uuid
-		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds())
+		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds(), proofOwed)
 		if err != nil {
 			return Session{}, "", fmt.Errorf("update state: %w", err)
 		}
@@ -1061,7 +1092,8 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		    error_message = CASE WHEN state = 'stopping' THEN error_message ELSE $2 END,
 		    ended_at      = now(),
 		    launch_progress = NULL,
-		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END
+		    end_reason    = CASE WHEN state = 'stopping' THEN COALESCE(end_reason, 'other') ELSE COALESCE(end_reason, $3) END,
+		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
 		WHERE host_id = $1::uuid AND `+where+`
 		RETURNING id::text, user_id::text, app_id::text, host_id::text, state, state_detail`,
 		append([]any{hostID, reason, endReason}, args...)...)
@@ -1107,6 +1139,10 @@ func (s *Store) ReapHostExceptRunning(ctx context.Context, hostID, reason, endRe
 
 // ReapHeartbeatMissing atomically terminalizes running rows and started stops
 // omitted by an explicit heartbeat; pre-running stops remain launch-in-flight.
+//
+// The agent's own last report may have been lost (#1863). Nothing on the row tells a
+// session nobody connected to from one that streamed, so the reason must stay
+// session_lost, or a stopping row's own, never a guessed client_never_connected.
 func (s *Store) ReapHeartbeatMissing(ctx context.Context, hostID string, running []string) ([]Session, error) {
 	return s.reapSessions(ctx, hostID, "agent no longer running this session", EndReasonSessionLost,
 		`(state = 'running' OR (state = 'stopping' AND started_at IS NOT NULL))

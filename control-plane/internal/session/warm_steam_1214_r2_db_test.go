@@ -409,8 +409,8 @@ func TestCrossTransportStartRaceWithRealRegistryReplacement(t *testing.T) {
 	}
 
 	// Cleanup assertion 1: adopter stop recorded for the adopted runtime.
-	if !coord.adopterStopMarked(parkID)(playID) {
-		t.Fatal("noteAdopterStop did not record cleanup for the adopted runtime")
+	if !adopterStopPending(t, pool, playID) {
+		t.Fatal("the failed adopter's stop was not recorded")
 	}
 
 	// Cleanup assertion 2: agent 2 receives session_stop for playID and NEVER receives session_start.

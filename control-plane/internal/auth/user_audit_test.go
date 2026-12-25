@@ -15,8 +15,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit/audittest"
 )
 
 type auditRow struct {
@@ -83,7 +84,7 @@ func newAuditedUserServer(t *testing.T) (*httptest.Server, *pgxpool.Pool, string
 	}
 
 	mux := http.NewServeMux()
-	h := NewHandler(svc, audit.NewStore(pool))
+	h := NewHandler(svc)
 	h.Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -232,5 +233,35 @@ func TestDeleteUserRollsBackWhenAuditFails(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("the user was deleted without an audit record")
+	}
+}
+
+// TestUpdateUserRollsBackWhenAuditFails (#1856): one PATCH is one transaction, so a
+// refused row undoes the other field's change and its row too.
+func TestUpdateUserRollsBackWhenAuditFails(t *testing.T) {
+	srv, pool, tok, _, subjectID := newAuditedUserServer(t)
+	lift := audittest.Refuse(t, pool, "user.disabled")
+	change := map[string]any{"role": "admin", "disabled": true}
+
+	resp, _ := do(t, req(t, http.MethodPatch, srv.URL+"/v1/users/"+subjectID, change, tok))
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("PATCH with a failing audit write: got %d, want 500", resp.StatusCode)
+	}
+	var unchanged bool
+	if err := pool.QueryRow(context.Background(),
+		`SELECT role = 'user' AND disabled_at IS NULL FROM users WHERE id::text = $1`, subjectID).Scan(&unchanged); err != nil {
+		t.Fatalf("read user: %v", err)
+	}
+	if !unchanged {
+		t.Error("the access change stands without its audit record")
+	}
+	if rows := auditRows(t, pool); len(rows) != 0 {
+		t.Errorf("a rolled-back PATCH recorded %v", rowActions(rows))
+	}
+
+	lift()
+	patchUser(t, srv, tok, subjectID, change)
+	if rows := auditRows(t, pool); len(rows) != 2 {
+		t.Errorf("recorded %v, want one row per changed field", rowActions(rows))
 	}
 }

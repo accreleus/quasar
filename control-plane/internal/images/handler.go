@@ -131,7 +131,7 @@ func (h *Handler) handleCleanupRequest(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid cleanup request")
 		return
 	}
-	attempt, status, conflict, err := h.cleanup.Request(r.Context(), hostID, req)
+	attempt, status, conflict, err := h.cleanup.Request(r.Context(), actor(r), hostID, req)
 	switch {
 	case errors.Is(err, errCleanupValidation):
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "invalid cleanup request")
@@ -153,8 +153,6 @@ func (h *Handler) handleCleanupRequest(w http.ResponseWriter, r *http.Request) {
 			Message string `json:"message"`
 		}{conflict.Code, conflict.Message}, Current: conflict.Current, Remedy: conflict.Remedy})
 	default:
-		audit.TryRecord(r.Context(), h.auditor, actor(r), "image.cleanup.requested", "image", req.ImageID,
-			map[string]any{"host_id": hostID, "attempt_id": attempt.AttemptID, "version": req.Version})
 		httpx.WriteJSON(w, status, attempt)
 	}
 }
@@ -263,11 +261,10 @@ func (h *Handler) handleInstall(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleUninstall(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := h.store.Uninstall(r.Context(), id); err != nil {
+	if err := h.store.Uninstall(r.Context(), actor(r), id); err != nil {
 		h.writeActionError(w, "uninstall", id, err)
 		return
 	}
-	audit.TryRecord(r.Context(), h.auditor, actor(r), "image.uninstalled", "image", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
