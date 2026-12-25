@@ -77,6 +77,7 @@ async function streaming(offer = true) {
   const ws = Ws.all[0];
   if (offer) await connect(ws, advance);
   else ws.open();
+  await advance(); // render the reveal first: its timers start only then
   await advance(3_000);
   return { ws, unmount: view.unmount };
 }
