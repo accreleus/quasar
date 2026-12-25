@@ -3,9 +3,6 @@ package devices
 import (
 	"encoding/json"
 	"math"
-
-	"github.com/accreleus/quasar/control-plane/internal/auth"
-	"github.com/accreleus/quasar/control-plane/internal/semver"
 )
 
 // AS10-08 — capability payload sanitization.
@@ -80,13 +77,6 @@ func sanitizeCapabilities(raw json.RawMessage) (json.RawMessage, error) {
 	// Amendment 125: the two media-engine fields are kept only in the wire
 	// grammar. ice_library and ice_library_version are not modelled and pass
 	// through like any other key.
-	if name, ok := m["media_engine"].(string); !ok || !auth.ValidMediaEngineName(name) {
-		delete(m, "media_engine")
-	}
-	version, _ := m["media_engine_version"].(string)
-	if _, ok := semver.ParseStrict(version); !ok {
-		delete(m, "media_engine_version")
-	}
 	return json.Marshal(m)
 }
 
