@@ -1715,6 +1715,48 @@ describe("createWebGpuPresenter", () => {
       });
     }
 
+    describe("redraw, for a copy of the canvas (#1861)", () => {
+      const texture = { width: 1280, height: 720, createView: () => ({}) } as unknown as GPUTexture;
+
+      it("draws the newest picture alone, whichever path it came by", async () => {
+        for (const importFails of [false, true]) {
+          const g = await open({ importFails });
+          g.show(BIG);
+          g.show(SMALL); // fading: two layers
+          const before = g.drawn.length;
+          expect(g.p.redraw!()).toBe(true);
+          expect(g.drawn.length).toBe(before + 1);
+          expect(g.blends.at(-1)).toBe(false);
+          expect(g.calls.at(-1)).toBe("submit");
+        }
+      });
+
+      it("draws the PyroWave picture, and after it a decoded frame's", async () => {
+        const g = await open();
+        expect(g.p.presentTexture!(texture)).toBe(true);
+        expect(g.p.redraw!()).toBe(true);
+        expect(g.drawn).toHaveLength(2);
+        expect(g.calls).not.toContain("import");
+        g.show(BIG);
+        const imports = g.calls.filter((c) => c === "import").length;
+        expect(g.p.redraw!()).toBe(true);
+        expect(g.calls.filter((c) => c === "import")).toHaveLength(imports + 1);
+      });
+
+      it("draws nothing with no picture held, or after the device failed", async () => {
+        const g = await open();
+        expect(g.p.redraw!()).toBe(false);
+        g.show(BIG);
+        g.uncaptured("validation failed");
+        const before = g.drawn.length;
+        expect(g.p.redraw!()).toBe(false);
+        expect(g.drawn.length).toBe(before);
+        const integer = await open({ mode: "integer" });
+        integer.show(BIG);
+        expect(integer.p.redraw!()).toBe(false);
+      });
+    });
+
     it("cuts, and stays cut, when the previous frame can no longer be drawn", async () => {
       const g = await open();
       g.show(BIG);

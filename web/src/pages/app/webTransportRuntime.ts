@@ -7,6 +7,7 @@ import { getSession, mintTransportToken } from "../../api/library";
 import { ApiError } from "../../api/client";
 import type { WebTransportCoords } from "../../api/types";
 import { setupCapture } from "../../input/capture";
+import { holdPicture } from "./heldPicture";
 import { NEUTRAL_MOUSE, type MouseSettings } from "../../input/mouseScale";
 import type { BenchController } from "../../bench/benchController";
 import { isBenchModeEnabled } from "../../bench/benchFlag";
@@ -106,6 +107,8 @@ export interface WebTransportRuntimeConfig {
   authToken: string;
   coords: WebTransportCoords;
   canvas: HTMLCanvasElement;
+  /** Keeps the last picture up through a fallback; WebRTC's first frame drops it. */
+  heldEl?: HTMLCanvasElement | null;
   /** The launched tier's fps, for client health's per-frame budget; absent: unknown. */
   tierFps?: number;
   /** The page view's posted cumulative counters; a WebRTC fallback continues them. */
@@ -273,8 +276,10 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
   const fail = (code: string, terminal = false, message?: string, err?: unknown) => {
     if (failed || destroyed) return;
     failed = true;
-    const closed = stop();
     const reason = terminal ? null : fallbackReason(code);
+    // Before stop(): the canvas goes with its GPU device.
+    if (reason && presenter?.redraw?.()) holdPicture(cfg.heldEl, cfg.canvas);
+    const closed = stop();
     if (reason) {
       fellBack = true;
       const cause = fallbackCause(code, err);

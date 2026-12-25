@@ -817,7 +817,7 @@ describe("nextDisplayEpochMs", () => {
 });
 
 describe("createWebTransportRuntime", () => {
-  function setup(opts: { draws?: boolean; noWebGpu?: boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
+  function setup(opts: { draws?: boolean; noWebGpu?: boolean; heldEl?: HTMLCanvasElement; redraw?: () => boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
     const agent = new FakeAgent();
     agent.replies = [[helloAck(0, avcC())]];
     const decoders: FakeDecoder[] = [];
@@ -829,6 +829,7 @@ describe("createWebTransportRuntime", () => {
         f.close();
         return opts.draws ?? true;
       },
+      redraw: opts.redraw,
       destroy: vi.fn(),
     };
     const canvas = document.createElement("canvas");
@@ -838,6 +839,7 @@ describe("createWebTransportRuntime", () => {
       authToken: "auth",
       coords: COORDS,
       canvas,
+      heldEl: opts.heldEl,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -1400,6 +1402,47 @@ describe("createWebTransportRuntime", () => {
     rt.start();
     await vi.waitFor(() => expect(callbacks.onFallback).toHaveBeenCalledWith("decoder_unsupported", expect.any(String)));
     expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "a fallback holds the picture, copied in the task that redrew it", close: 4400, redraws: true, held: true },
+    { name: "a fallback with no picture to redraw holds nothing", close: 4400, redraws: false, held: false },
+    { name: "the session's own end holds nothing", close: 4404, redraws: true, held: false },
+  ])("$name (#1861)", async ({ close, redraws, held }) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // As in Chromium: the canvas can be read only in the task that drew it.
+    let readable = false;
+    const redraw = () => {
+      readable = redraws;
+      queueMicrotask(() => (readable = false));
+      return redraws;
+    };
+    const copied: boolean[] = [];
+    const heldEl = document.createElement("canvas");
+    heldEl.hidden = true;
+    const drawImage = vi.fn(() => void copied.push(readable));
+    heldEl.getContext = (() => ({ drawImage })) as never;
+    const { agent, callbacks, canvas, presenter, rt } = setup({ heldEl, redraw });
+    rt.start();
+    await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+    agent.last.closeWith(close);
+    if (close === 4400) {
+      // The first loss reconnects; the second falls back.
+      await vi.waitFor(() => expect(agent.sent("hello")).toHaveLength(2));
+      await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+      expect(copied).toEqual([]);
+      agent.last.closeWith(close);
+    }
+    await vi.waitFor(() =>
+      expect(close === 4400 ? callbacks.onFallback : callbacks.onTransportFailed).toHaveBeenCalledTimes(1),
+    );
+    expect(heldEl.hidden).toBe(!held);
+    expect(copied).toEqual(held ? [true] : []);
+    if (held) {
+      expect(drawImage).toHaveBeenCalledWith(canvas, 0, 0);
+      expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(presenter.destroy).mock.invocationCallOrder[0]);
+    }
+    rt.destroy();
   });
 
   it("reports a presenter failure, and counts no frame it did not draw", async () => {
