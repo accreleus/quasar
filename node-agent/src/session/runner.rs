@@ -2505,6 +2505,7 @@ impl SessionTransports {
     pub(crate) fn adopted(&mut self) {
         self.ownership.lock().adopted();
         self.answered = [None; 2];
+        self.fingerprint_reported = [None; 2];
     }
 
     /// Apply one inbound signaling message as the offerer. An answer from a new peer
