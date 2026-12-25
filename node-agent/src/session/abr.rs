@@ -526,7 +526,7 @@ impl Governor {
             .fed
             .is_some_and(|at| now.saturating_duration_since(at) < REPORT_GAP);
         let held = self.up_held.take().filter(|_| fresh)?;
-        let target = self.clamp(f64::from(held));
+        let target = self.clamp(f64::from(held).min(self.rate.floor()));
         if target <= self.setpoint {
             return None;
         }
@@ -1843,12 +1843,18 @@ mod tests {
     #[test]
     fn per_report_a_downward_write_drops_the_kept_step() {
         let base = Instant::now();
-        let mut g = Governor::new(per_report(1000), base);
-        g.observe(10_000.0, ms(base, 0));
-        g.observe_report(Some(4000.0), ms(base, 1000));
-        assert_eq!(g.observe_report(Some(4000.0), ms(base, 1100)), Some(4000));
-        g.set_up_at_key(Some(Duration::from_secs(3)));
-        assert_eq!(g.observe(10_000.0, ms(base, 1200)), None, "5000 kept");
+        let kept = || {
+            let mut g = Governor::new(per_report(1000), base);
+            g.observe(10_000.0, ms(base, 0));
+            g.observe_report(Some(4000.0), ms(base, 1000));
+            assert_eq!(g.observe_report(Some(4000.0), ms(base, 1100)), Some(4000));
+            g.set_up_at_key(Some(Duration::from_secs(3)));
+            assert_eq!(g.observe(10_000.0, ms(base, 1200)), None, "a step up kept");
+            g
+        };
+        let up = kept().key_due(ms(base, 1220));
+        assert!(up.is_some_and(|up| up > 4000), "no cut: {up:?}");
+        let mut g = kept();
         assert_eq!(g.cut_to(3000.0, ms(base, 1210)), Some(3000));
         assert_eq!(g.key_due(ms(base, 1220)), None);
         assert_eq!(g.setpoint_kbps(), 3000);

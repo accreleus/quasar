@@ -75,6 +75,16 @@ static NEXT_LOOP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 const UP_KEY_GOPS: u32 = 3;
 const UP_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// `None`: keep nothing. Not where the GOP is unmeasured (`gop` 0 or 1): nothing would say when
+/// its keyframe is due, and a zero wait would log every step as one that waited. `UP_KEY_WAIT`
+/// comes first on a GOP over 1 s, so a step is never kept longer whatever the host's `gop` is.
+fn up_key_wait(held: bool, gop: u32, fps: u32) -> Option<std::time::Duration> {
+    (held && gop > 1).then(|| {
+        let gops = f64::from(UP_KEY_GOPS) * f64::from(gop) / f64::from(fps.max(1));
+        std::time::Duration::from_secs_f64(gops).min(UP_KEY_WAIT)
+    })
+}
+
 impl AbrLoop {
     fn owns_encoder(&self) -> bool {
         self.metrics
@@ -320,14 +330,10 @@ impl AbrLoop {
         true
     }
 
-    /// `webtransport::Rate::up_at_key`: a step is kept for `UP_KEY_GOPS` GOPs, `UP_KEY_WAIT` at the
-    /// most. Not where the GOP is unmeasured: nothing would say when its keyframe is due.
+    /// `webtransport::Rate::up_at_key` (`up_key_wait`).
     fn up_at_key(&self, held: bool) {
         let gop = self.metrics.upgrade().map_or(0, |m| m.gop_frames());
-        let wait = (held && gop > 1).then(|| {
-            let gops = f64::from(UP_KEY_GOPS) * f64::from(gop) / f64::from(self.fps().max(1));
-            std::time::Duration::from_secs_f64(gops).min(UP_KEY_WAIT)
-        });
+        let wait = up_key_wait(held, gop, self.fps());
         self.governor.lock().unwrap().set_up_at_key(wait);
     }
 
@@ -3019,6 +3025,21 @@ mod tests {
         metrics.record_encode_out(std::time::Instant::now(), 1);
         (client.key_due)();
         assert_eq!(bitrate(), launch, "written at the due keyframe");
+    }
+
+    /// #1798: a kept step waits 3 GOPs, 3 s at the most, and nothing is kept without a held cap or
+    /// a measured GOP (a zero wait there would log every step up as expired).
+    #[test]
+    fn a_kept_step_waits_three_gops_and_three_seconds_at_the_most() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(up_key_wait(true, 30, 60), Some(ms(1500)));
+        assert_eq!(up_key_wait(true, 60, 60), Some(ms(3000)));
+        assert_eq!(up_key_wait(true, 120, 60), Some(ms(3000)), "a GOP over 1 s");
+        assert_eq!(up_key_wait(true, 60, 120), Some(ms(1500)));
+        assert_eq!(up_key_wait(false, 60, 60), None, "no cap held");
+        for unmeasured in [0, 1] {
+            assert_eq!(up_key_wait(true, unmeasured, 60), None);
+        }
     }
 
     /// #1694: the setpoint follows a standing queue down only where a bitrate write is free; on NVENC

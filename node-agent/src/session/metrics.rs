@@ -971,7 +971,7 @@ impl SessionMetrics {
     }
 
     /// Written by the encoder's output probe for each frame, before `record_encode_out` pops that
-    /// frame: after it, a reader could see the leaving keyframe's stale `true` over an empty FIFO.
+    /// frame, so a reader that finds the FIFO empty reads this frame's value (`gop_key_due`).
     pub fn set_gop_key_due(&self, due: bool) {
         self.gop_key_due.store(due, Ordering::Relaxed);
     }
@@ -979,8 +979,15 @@ impl SessionMetrics {
     /// The encoder's next frame is its GOP's scheduled keyframe and has not entered it (#1798): a
     /// bitrate write that costs a keyframe costs none now. A frame inside the encoder may be that
     /// keyframe already, and a write behind it would force a second one.
+    ///
+    /// The flag is read again under the FIFO's lock: one read before it may be the `true` a
+    /// keyframe left behind, popped since. Every pop follows its frame's `set_gop_key_due`.
     pub fn gop_key_due(&self) -> bool {
-        self.gop_key_due.load(Ordering::Relaxed) && self.pending.lock().unwrap().queue.is_empty()
+        if !self.gop_key_due.load(Ordering::Relaxed) {
+            return false;
+        }
+        let pending = self.pending.lock().unwrap();
+        pending.queue.is_empty() && self.gop_key_due.load(Ordering::Relaxed)
     }
 
     /// Amendment 113: mark whether the session is currently streaming PyroWave (every
