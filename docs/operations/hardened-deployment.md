@@ -52,10 +52,10 @@ secrets would create an admin who cannot sign in either. Never name a network yo
 inbound `X-Real-IP`, so a client-supplied chain cannot survive the edge. Full semantics:
 `docs/configuration.md`.
 
-Bearer tokens remain in browser local storage for the current SPA. Use short TTLs, do not run
-untrusted scripts on the Quasar origin, and rotate tokens after suspected browser compromise. A
-secure HttpOnly same-site cookie migration requires CSRF protection and is tracked as the preferred
-long-term posture.
+Bearer tokens remain in browser local or session storage for the current SPA. Use short TTLs, do
+not run untrusted scripts on the Quasar origin, and rotate tokens after suspected browser
+compromise. A secure HttpOnly same-site cookie migration requires CSRF protection and is tracked
+(#1915) as the preferred long-term posture.
 
 Sibling app containers run with all Linux capabilities dropped, `no-new-privileges`, a default
 512 PID limit, and no network unless the app declares one (`runtime_spec.network` or its runtime
@@ -83,6 +83,8 @@ launch a session from the HTTPS origin and confirm its signaling URL upgrades ov
 
 The Content-Security-Policy's `connect-src` on a page is `'self'`, the origin this client signals
 on (the page's own, or `PUBLIC_BASE_URL` / `X-Forwarded-Host` behind a proxy) and `https:` (#1149).
+The policy also sets `form-action 'none'`: the browser submits no HTML form, so markup injected into
+a page cannot post a typed password elsewhere. It does not protect the sign-in token from a script.
 Files and API responses get at most `'self'`. Without `PUBLIC_BASE_URL`, a proxy that rewrites
 `Host` and sends no `X-Forwarded-Host` puts its upstream address in the page's policy, so set one of
 them. Reload open pages after changing `PUBLIC_BASE_URL`.

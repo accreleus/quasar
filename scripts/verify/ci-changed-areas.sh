@@ -15,6 +15,7 @@
 #         web/index.html  web/src/lib/metrics.generated.json
 #   web   web/**  protocol  testdata/**  deploy/**  docs/session-trace/**  docs/configuration.md
 #         docs/upgrading.md
+#   web   also control-plane/internal/httpx/security.go (the CSP browser test reads the policy)
 #   go    also node-agent/crates/quasar-recovery/src/journal.rs (OUTPUT_LIMIT vs migration 0075)
 #   go    scripts/harness/udprelay/*  (the UDP-relay is its own module; CI vets + tests it)
 #   rust  node-agent/**  testdata/**  deploy/**  docs/session-trace/**  docs/configuration.md
@@ -50,6 +51,7 @@ while IFS= read -r p; do
     docs/upgrading.md) web=true ;;
     protocol|protocol/*) go=true web=true site=true ;;
     control-plane/internal/buildinfo/recipe.go) go=true rust=true ;;
+    control-plane/internal/httpx/security.go) go=true web=true ;;
     control-plane/*) go=true ;;
     node-agent/crates/quasar-recovery/src/journal.rs) go=true rust=true ;;
     web/index.html|web/src/lib/metrics.generated.json) go=true web=true ;;

@@ -61,7 +61,7 @@ func assertPlayPolicy(t *testing.T, path string, rr *httptest.ResponseRecorder, 
 	if !want {
 		return
 	}
-	for _, d := range []string{"script-src 'self' 'wasm-unsafe-eval';", "worker-src 'self';", "default-src 'self';", "frame-ancestors 'none';"} {
+	for _, d := range []string{"script-src 'self' 'wasm-unsafe-eval';", "worker-src 'self';", "default-src 'self';", "frame-ancestors 'none';", "form-action 'none';"} {
 		if !strings.Contains(csp, d) {
 			t.Errorf("%s: csp lacks %q: %q", path, d, csp)
 		}
