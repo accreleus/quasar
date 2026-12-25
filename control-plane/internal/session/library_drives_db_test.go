@@ -405,19 +405,31 @@ func TestNoAppCommandGoesToAConnectionWithoutDriveSupportOnAHostWithARoot(t *tes
 // session ends with the fixed text; one that carries a drive to a connection without support
 // keeps the drive code. Red when sendHomeBoundAssign or sendSessionStart writes a text of its
 // own, or when sendSessionStart stops asking drivesEpoch.
+// An install with no drive pays for the same read, with an old agent too: it gets the same
+// text and no drive code, and the next launch works.
 func TestACommandWhoseReservedRootsCannotBeReadIsNotSent(t *testing.T) {
 	for _, tc := range []struct {
 		what, kind string
 		nth        int  // the ordered command whose list cannot be read
 		drop       bool // the start's connection does not support drives
 		text, code string
+		noDrive    bool // the install never declared a drive
+		oldAgent   bool // no connection supports drives
 	}{
-		{"session_assign", "assign", 1, false, hostStateUnreadText, ""},
-		{"session_start", "start", 2, false, hostStateUnreadText, ""},
-		{"session_start without drive support", "start", 2, true, driveUnsupportedText, failureDriveUnsupported},
+		{what: "session_assign, no drive on the install", kind: "assign", nth: 1, text: hostStateUnreadText, noDrive: true},
+		{what: "session_start, no drive on the install", kind: "start", nth: 2, text: hostStateUnreadText, noDrive: true},
+		{what: "session_assign, no drive and an old agent", kind: "assign", nth: 1, text: hostStateUnreadText, noDrive: true, oldAgent: true},
+		{what: "session_start, no drive and an old agent", kind: "start", nth: 2, text: hostStateUnreadText, noDrive: true, oldAgent: true},
+		{"session_assign", "assign", 1, false, hostStateUnreadText, "", false, false},
+		{"session_start", "start", 2, false, hostStateUnreadText, "", false, false},
+		{"session_start without drive support", "start", 2, true, driveUnsupportedText, failureDriveUnsupported, false, false},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
-			f, _ := newDriveFixture(t)
+			f := newWarmFixture(t, 8)
+			f.disp.setDrives(!tc.oldAgent, !tc.oldAgent)
+			if !tc.noDrive {
+				seedDrive(t, f)
+			}
 			rename := func(from, to string) {
 				if _, err := f.pool.Exec(context.Background(), `ALTER TABLE library_drives RENAME COLUMN `+from+` TO `+to); err != nil {
 					t.Errorf("rename %s: %v", from, err)
@@ -442,6 +454,11 @@ func TestACommandWhoseReservedRootsCannotBeReadIsNotSent(t *testing.T) {
 			}
 			if n := f.sent(tc.kind, id); n != 0 {
 				t.Errorf("%ss sent = %d, want none", tc.kind, n)
+			}
+			// Nothing was sent to the host, so nothing is held: trying again works at once.
+			if tc.noDrive && tc.kind == "assign" {
+				f.mustLaunch(t, f.steam)
+				f.disp.waitFor(t, "start")
 			}
 		})
 	}
