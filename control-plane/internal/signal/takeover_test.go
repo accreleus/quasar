@@ -96,8 +96,8 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 }
 
 // A socket displaced while client frames wait unread still ends with 4410 and a clean end of the
-// connection, not a reset (#1888). The reader goroutine takes in at most three frames and one
-// 4 KiB buffer around a displacement, so most of these 34 KiB are still in the kernel at the close.
+// connection, not a reset (#1888). The reader goroutine takes in at most four frames and one
+// 4 KiB buffer around a displacement, so most of these 35 KiB are still in the kernel at the close.
 func TestDisplacedSocketWithClientFramesWaitingClosesWithoutAReset(t *testing.T) {
 	pool := testDB(t)
 	sess, token := seedAssignedSession(t, pool)
