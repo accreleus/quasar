@@ -1088,10 +1088,12 @@ mod tests {
         assert_eq!(w.encoder_forced_keyframes, Some(2));
     }
 
-    /// #1798: a frame the last encoder never gave back must not stay in the FIFO of the next one:
-    /// `gop_key_due` would read "a frame is in the encoder" for good.
+    /// #1798: a frame the last encoder never gave back stays in the FIFO across an attach, so the
+    /// frame metrics of a rebuild are what they were; the keyed sender's
+    /// `forget_pending_frames` drops it, or `gop_key_due` would read "a frame is in the encoder"
+    /// for good.
     #[test]
-    fn attaching_the_probes_to_a_new_encoder_forgets_the_last_ones_frames() {
+    fn only_the_keyed_sender_forgets_the_last_encoders_frames() {
         init();
         let metrics = Arc::new(SessionMetrics::new("off", 60));
         metrics.record_encode_in(std::time::Instant::now());
@@ -1101,6 +1103,8 @@ mod tests {
         attach_encode_probes(&encoder, metrics.clone(), false, Some(4), false);
         assert!(!metrics.gop_key_due(), "no keyframe due on a new encoder");
         metrics.set_gop_key_due(true);
+        assert!(!metrics.gop_key_due(), "the attach alone keeps the frame");
+        metrics.forget_pending_frames();
         assert!(metrics.gop_key_due(), "the old encoder's frame is gone");
     }
 

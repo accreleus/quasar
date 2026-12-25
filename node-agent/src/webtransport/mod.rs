@@ -15,6 +15,8 @@ mod retransmit;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use congestion::REPORT_EVERY;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;

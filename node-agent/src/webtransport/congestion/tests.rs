@@ -11860,13 +11860,14 @@ fn keyed_va_5m_never_forces_more_keyframes_than_0_6_4_over_64_seeds() {
 /// #1798, one encoder over `SEEDS` (`SIM_SEEDS=64` for the issue's row) under the lab's caps:
 /// while the keyed sender holds a cap no upward step's write forces a keyframe off the GOP
 /// (`Sim::up_forced`), at the default deadband and under 0.13, and the steps a cut called for are
-/// written at the due keyframe (`Sim::up_at_key`). Prints the mean video setpoint (cap + 30 s to
-/// + 210 s) and its share of the cap.
+/// written at the due keyframe (`Sim::up_at_key`). Prints the mean video setpoint (30 s to 210 s
+/// after the cap) and its share of the cap, every forced keyframe after the cap whatever forced
+/// it, and audio's p99 lateness: those two are what the change costs or saves.
 ///
-/// What it proves is the governor's and the estimator's half: no step is written off the GOP
-/// while a cap is held. The simulator's encoder is always between frames when its keyframe is
-/// due and the write reaches it at once, so the zero says nothing of a busy encoder or a late
-/// write (`abr-up-at-keyframe-late`, `abr-up-keyframe-wait-expired`): that half is the lab's.
+/// `up_forced == 0` holds by construction: the simulator's encoder is always between frames when
+/// its keyframe is due and the write reaches it at once, so a kept step never waits its limit out.
+/// It pins that nothing else writes a step up under a held cap, and says nothing of a busy encoder
+/// or a late write (`abr-up-at-keyframe-late`, `abr-up-keyframe-wait-expired`): that half is the lab's.
 fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncoder) {
     let run = |kbps: f64, deadband: Option<f64>, k: u64| {
         let mut s = seeded(Sim::lab_keyed(encoder), k);
@@ -11891,6 +11892,8 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
             s.up_at_key.len(),
             s.up_expired,
             sp.iter().sum::<f64>() / sp.len().max(1) as f64,
+            s.forced_keys.iter().filter(|&&t| t >= 30.0).count(),
+            audio_late_at(&s, 45.0, 240.0, 0.99),
         )
     };
     let (mut bad, mut at_key_all) = (Vec::new(), 0);
@@ -11903,7 +11906,7 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
     ] {
         let rows = over_seeds(|k| run(kbps, deadband, k));
         let (mut forced, mut at_key, mut expired, mut sp) = (0, 0, 0, 0.0);
-        for (k, &(up_forced, up_at_key, up_expired, mean)) in rows.iter().enumerate() {
+        for (k, &(up_forced, up_at_key, up_expired, mean, ..)) in rows.iter().enumerate() {
             (forced, at_key) = (forced + up_forced, at_key + up_at_key);
             (expired, sp) = (expired + up_expired, sp + mean);
             if up_forced > 0 {
@@ -11915,12 +11918,17 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
         }
         at_key_all += at_key;
         let mean = sp / rows.len() as f64;
+        let forced_all: usize = rows.iter().map(|r| r.4).sum();
+        let late: Vec<u64> = rows.iter().map(|r| r.5).collect();
         eprintln!(
             "up-at-key {encoder:?} {kbps} deadband {deadband:?}, {} seeds: off-GOP from upward \
              writes {forced}, written at the due keyframe {at_key}, wait ran out {expired}, mean \
-             setpoint {mean:.0} kbps = {:.2} x the cap",
+             setpoint {mean:.0} kbps = {:.2} x the cap, forced keyframes in all {forced_all}, audio \
+             p99 {} ms median, {} ms worst",
             rows.len(),
-            mean / kbps
+            mean / kbps,
+            median(late.clone()),
+            late.iter().max().unwrap()
         );
     }
     assert!(bad.is_empty(), "{bad:#?}");

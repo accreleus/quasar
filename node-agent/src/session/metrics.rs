@@ -325,7 +325,7 @@ impl ForcedKeyframeTracker {
 
     /// The next frame out is the GOP's scheduled keyframe (or that one is overdue).
     pub(crate) fn key_due(&self) -> bool {
-        self.seen_first_key && self.frames_since_key + 1 >= self.gop
+        self.seen_first_key && self.frames_since_key.saturating_add(1) >= self.gop
     }
 }
 
@@ -978,12 +978,16 @@ impl SessionMetrics {
             .store(measured, Ordering::Relaxed);
     }
 
-    /// A new encoder's probes are attached: its GOP in frames (0: not measured), no keyframe
-    /// due, and no frame of the last encoder's left in the FIFO, where one would pair every later
-    /// output a frame early for good and keep `gop_key_due` false.
+    /// A new encoder's probes are attached: its GOP in frames (0: not measured), and no keyframe
+    /// due.
     pub fn reset_encoder(&self, gop_frames: u32) {
         self.gop_frames.store(gop_frames, Ordering::Relaxed);
         self.gop_key_due.store(false, Ordering::Relaxed);
+    }
+
+    /// Before a new encoder's first frame, for the keyed sender: a frame the last encoder never
+    /// gave back would stay in the FIFO and keep `gop_key_due` false for good.
+    pub fn forget_pending_frames(&self) {
         self.pending.lock().unwrap().queue.clear();
     }
 

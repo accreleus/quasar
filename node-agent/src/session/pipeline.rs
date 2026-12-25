@@ -587,6 +587,13 @@ pub fn build_encode_pipeline<T: Transport>(
         .unwrap_or(false);
     if !diag_no_obs {
         let forced_gop = forced_keyframe_gop_for(cfg.encoder, &encoder);
+        // Only with the opt-in: it moves `encode_ms` and the drop count after a rebuild.
+        if crate::session::settings::wt_audio_pacing()
+            == crate::session::settings::WtAudioPacing::Keyed
+            && abr_glue::keyed(cfg.encoder)
+        {
+            session_metrics.forget_pending_frames();
+        }
         attach_encode_probes(
             &encoder,
             session_metrics.clone(),

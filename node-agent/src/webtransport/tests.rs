@@ -3337,9 +3337,9 @@ fn governed_by(
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
-        // As `abr_glue::feedback_abr`: the share, then the estimate.
         up_at_key: Box::new(|_| {}),
         key_due: Box::new(|| {}),
+        // As `abr_glue::feedback_abr`: the share, then the estimate.
         observe: Box::new(move |kbps, share, _| {
             let mut governor = observed.lock().unwrap();
             let now = governor.1;

@@ -24,6 +24,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::webtransport::REPORT_EVERY;
+
 /// The governor's down-path policy. `Protective`/`Off` map to [`DownPolicy::Protective`]
 /// (byte-identical to AS-03 — `Off` never applies a retarget at the glue layer, but the
 /// pure state machine is shared), `Smooth` maps to [`DownPolicy::Smooth`].
@@ -456,6 +458,9 @@ pub struct Governor {
     up_since: Option<Instant>,
     /// A step was written because `up_wait` ran out (`take_up_expired`).
     up_expired: bool,
+    /// When `key_due` last wrote: holds back the next upward write as `last_retarget` does, and
+    /// never a cut.
+    key_write: Option<Instant>,
 }
 
 /// `Governor::set_share`: a share that falls lowers the ceiling only after staying lower this
@@ -496,6 +501,7 @@ impl Governor {
             up_held: None,
             up_since: None,
             up_expired: false,
+            key_write: None,
         }
     }
 
@@ -519,12 +525,15 @@ impl Governor {
     }
 
     /// The encoder's next frame is its GOP's keyframe: the upward step `set_up_at_key` kept, when
-    /// the estimate that called for it is under `REPORT_GAP` old. No write gap: this write costs
-    /// no keyframe.
+    /// the last report is under three report intervals old: a path gone dark is sent no more. No
+    /// write gap: this write costs no keyframe, and there is one due per GOP.
+    ///
+    /// It does not hold back a cut (`key_write`, not `last_retarget`): one asked for right after it
+    /// costs a second keyframe, where a write gap would leave a tighter link overdriven for 1 s.
     pub fn key_due(&mut self, now: Instant) -> Option<u32> {
         let fresh = self
-            .fed
-            .is_some_and(|at| now.saturating_duration_since(at) < REPORT_GAP);
+            .last_report
+            .is_some_and(|at| now.saturating_duration_since(at) < REPORT_EVERY * 3);
         let held = self.up_held.take().filter(|_| fresh)?;
         let target = self.clamp(f64::from(held).min(self.rate.floor()));
         if target <= self.setpoint {
@@ -532,7 +541,7 @@ impl Governor {
         }
         self.back &= (target as f64) < self.rate.floor();
         self.setpoint = target;
-        self.last_retarget = now;
+        self.key_write = Some(now);
         self.up_since = None;
         Some(target)
     }
@@ -721,7 +730,11 @@ impl Governor {
             self.up_held = Some(target);
             return None;
         }
-        if !self.write_due(now) {
+        let gap = self.cfg.per_report.unwrap_or_default();
+        let after_key = self
+            .key_write
+            .is_some_and(|at| now.saturating_duration_since(at) < gap);
+        if after_key || !self.write_due(now) {
             return None;
         }
         self.up_since = None;
@@ -1786,22 +1799,23 @@ mod tests {
             // 400 ms after that write, inside the gap: the keyframe is due, so it is written.
             let sp = g.setpoint_kbps();
             for i in 0..8u64 {
-                assert_eq!(g.observe(10_000.0, ms(base, 6200 + i * 50)), None);
+                let at = ms(base, 6200 + i * 50);
+                g.observe_report(None, at);
+                assert_eq!(g.observe(10_000.0, at), None);
             }
             let again = g.key_due(ms(base, 6560));
             if deadband < 0.1 {
                 assert!(again.is_some_and(|up| up > sp), "{again:?} from {sp}");
             }
 
-            // An estimate that fell back releases nothing, nor does one 600 ms old.
+            // An estimate that fell back releases nothing.
             let sp = g.setpoint_kbps();
             for i in 0..40u64 {
                 g.observe(10_000.0, ms(base, 7000 + i * 50));
             }
+            g.observe_report(None, ms(base, 9000));
             g.observe(f64::from(sp), ms(base, 9000));
             assert_eq!(g.key_due(ms(base, 9010)), None, "the estimate fell back");
-            g.observe(10_000.0, ms(base, 9050));
-            assert_eq!(g.key_due(ms(base, 9650)), None, "a stale estimate");
             assert_eq!(g.setpoint_kbps(), sp);
         }
     }
@@ -1838,23 +1852,74 @@ mod tests {
         );
     }
 
+    /// At 4000 kbit/s since 1100 ms, with a step up kept by the report at 1200 ms.
+    fn kept_step(cfg: AbrConfig, base: Instant) -> Governor {
+        let mut g = Governor::new(cfg, base);
+        g.observe(10_000.0, ms(base, 0));
+        g.observe_report(Some(4000.0), ms(base, 1000));
+        assert_eq!(g.observe_report(Some(4000.0), ms(base, 1100)), Some(4000));
+        g.set_up_at_key(Some(Duration::from_secs(3)));
+        g.observe_report(None, ms(base, 1200));
+        assert_eq!(g.observe(10_000.0, ms(base, 1200)), None, "a step up kept");
+        g
+    }
+
+    /// #1798: a path that goes dark gets no step up at the due keyframe, neither before the silence
+    /// decay starts (`REPORT_GAP`) nor from an estimate that decay feeds.
+    #[test]
+    fn per_report_a_kept_step_is_not_written_once_reports_stop() {
+        let base = Instant::now();
+        let kept = || kept_step(per_report(1000), base);
+        assert!(kept().key_due(ms(base, 1400)).is_some(), "200 ms");
+        assert_eq!(kept().key_due(ms(base, 1600)), None, "400 ms");
+        let mut g = kept();
+        assert_eq!(g.observe(8000.0, ms(base, 1700)), None);
+        assert_eq!(g.key_due(ms(base, 1710)), None, "the silence decay's");
+        assert_eq!(g.setpoint_kbps(), 4000);
+    }
+
+    /// #1798: a step written at the due keyframe does not hold back a cut, which is written at the
+    /// reading that asks for it (the second of its run). It does hold back the next step up: a hold
+    /// that ends right after it would otherwise add a keyframe off the GOP.
+    #[test]
+    fn per_report_a_write_at_the_due_keyframe_holds_back_a_step_up_and_never_a_cut() {
+        let base = Instant::now();
+        let written = || {
+            let cfg = AbrConfig {
+                deadband: 0.05,
+                ..per_report(1000)
+            };
+            let mut g = kept_step(cfg, base);
+            for i in 1..10u64 {
+                let at = ms(base, 1200 + i * 100);
+                g.observe_report(None, at);
+                assert_eq!(g.observe(10_000.0, at), None);
+            }
+            // Over 1 s after the last cut, so only this write could hold back the next.
+            assert!(g.key_due(ms(base, 2150)).is_some_and(|up| up > 4000));
+            g
+        };
+        let mut g = written();
+        assert_eq!(g.observe_report(Some(2000.0), ms(base, 2200)), None);
+        assert_eq!(g.observe_report(Some(2000.0), ms(base, 2250)), Some(2000));
+
+        let mut g = written();
+        g.set_up_at_key(None);
+        let up = (0..40u64).map(|i| 2200 + i * 50).find(|&at| {
+            g.observe_report(None, ms(base, at));
+            g.observe(10_000.0, ms(base, at)).is_some()
+        });
+        assert_eq!(up, Some(3150));
+    }
+
     /// #1798: a write that lowers the setpoint drops the kept step, so `key_due` cannot write over
     /// the cut.
     #[test]
     fn per_report_a_downward_write_drops_the_kept_step() {
         let base = Instant::now();
-        let kept = || {
-            let mut g = Governor::new(per_report(1000), base);
-            g.observe(10_000.0, ms(base, 0));
-            g.observe_report(Some(4000.0), ms(base, 1000));
-            assert_eq!(g.observe_report(Some(4000.0), ms(base, 1100)), Some(4000));
-            g.set_up_at_key(Some(Duration::from_secs(3)));
-            assert_eq!(g.observe(10_000.0, ms(base, 1200)), None, "a step up kept");
-            g
-        };
-        let up = kept().key_due(ms(base, 1220));
+        let up = kept_step(per_report(1000), base).key_due(ms(base, 1220));
         assert!(up.is_some_and(|up| up > 4000), "no cut: {up:?}");
-        let mut g = kept();
+        let mut g = kept_step(per_report(1000), base);
         assert_eq!(g.cut_to(3000.0, ms(base, 1210)), Some(3000));
         assert_eq!(g.key_due(ms(base, 1220)), None);
         assert_eq!(g.setpoint_kbps(), 3000);

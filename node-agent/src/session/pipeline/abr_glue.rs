@@ -568,7 +568,7 @@ fn report_write_gap(
 }
 
 /// `webtransport::Rate::keyed`: a bitrate write costs `encoder` a keyframe (`report_write_gap`).
-fn keyed(encoder: EncoderChoice) -> bool {
+pub(super) fn keyed(encoder: EncoderChoice) -> bool {
     !report_write_gap(encoder, std::time::Duration::ZERO).is_zero()
 }
 
