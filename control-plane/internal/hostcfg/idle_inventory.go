@@ -349,13 +349,10 @@ func (s *Store) CompleteJournalReconciliation(ctx context.Context, hostID, conne
 			quarantine = true
 			break
 		}
-		if accepted, err := restoredHistoryAccepted(ctx, tx, hostID, entry); err != nil {
+		if _, err := restoredHistoryAccepted(ctx, tx, hostID, entry); err != nil {
 			return err
-		} else if accepted {
-			restored[entry.AttemptID] = true
-		} else {
-			unmatched[entry.AttemptID] = entry
 		}
+		unmatched[entry.AttemptID] = entry
 	}
 	knownAccepted, err := tx.Query(ctx, `SELECT id FROM `+knownAcceptedAttemptsSQL+` WHERE scope='restart'`, hostID)
 	if err != nil {
