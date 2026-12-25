@@ -178,9 +178,9 @@ func TestConsoleAbsentConnectorKeepsTheSessionByDefault(t *testing.T) {
 // timer the first absence armed. Disabling console mode mid-grace stops the session
 // for that reason alone.
 func TestConsoleAutoStopWaitsOutTheDisconnectGrace(t *testing.T) {
-	const grace = 1500 * time.Millisecond
+	const grace = 200 * time.Millisecond
 	h, pool, ev := selfHealHandler(t)
-	h.WithConsoleDisconnectGrace(grace)
+	h.WithConsoleDisconnectGrace(neverEndingGrace)
 	hostID := seedEligibleConsolePinnedHost(t, h, pool, "card0:DP-4")
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{"DP-4"})
 	if got := ev.count(); got != 1 {
@@ -190,6 +190,7 @@ func TestConsoleAutoStopWaitsOutTheDisconnectGrace(t *testing.T) {
 	h.events = stopEv
 
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{})
+	running := runningConsoleGrace(t, h, hostID)
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{"DP-4"})
 	h.consoleAuto.mu.Lock()
 	_, tracked := h.consoleAuto.sessions[hostID]
@@ -198,7 +199,11 @@ func TestConsoleAutoStopWaitsOutTheDisconnectGrace(t *testing.T) {
 	if n := len(stopEv.reasons()); n != 0 || !tracked || noted {
 		t.Fatalf("stops=%d tracked=%v absence=%v, want 0/true/false after the display came back", n, tracked, noted)
 	}
+	if running.timer.Stop() {
+		t.Fatal("the grace timer is still armed after the display came back")
+	}
 
+	h.WithConsoleDisconnectGrace(grace)
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{})
 	deadline := time.Now().Add(grace + 3*time.Second)
 	for len(stopEv.reasons()) == 0 && time.Now().Before(deadline) {
@@ -217,7 +222,7 @@ func TestConsoleAutoStopWaitsOutTheDisconnectGrace(t *testing.T) {
 
 func TestConsoleDisableMidGraceStopsOnceForDisable(t *testing.T) {
 	h, pool, ev := selfHealHandler(t)
-	h.WithConsoleDisconnectGrace(400 * time.Millisecond)
+	h.WithConsoleDisconnectGrace(neverEndingGrace)
 	hostID := seedEligibleConsolePinnedHost(t, h, pool, "card0:DP-4")
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{"DP-4"})
 	if got := ev.count(); got != 1 {
@@ -226,14 +231,33 @@ func TestConsoleDisableMidGraceStopsOnceForDisable(t *testing.T) {
 	stopEv := &teardownEvents{active: true}
 	h.events = stopEv
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{})
+	running := runningConsoleGrace(t, h, hostID)
 	if err := h.consoleStore.Upsert(context.Background(), hostID, map[string]any{"enabled": false}, nil); err != nil {
 		t.Fatalf("disable console: %v", err)
 	}
 	h.handleConsoleAutoStart(context.Background(), hostID, []string{})
-	time.Sleep(700 * time.Millisecond)
 	if got := stopEv.reasons(); len(got) != 1 || got[0] != "console_disabled" {
-		t.Fatalf("stops = %v, want exactly one console_disabled (the grace timer must be disarmed)", got)
+		t.Fatalf("stops = %v, want exactly one console_disabled", got)
 	}
+	if running.timer.Stop() {
+		t.Fatal("the grace timer is still armed after the stop for disable")
+	}
+}
+
+// neverEndingGrace is for a test that acts inside a running grace: its database reads
+// have no time bound, so a grace short enough to wait out can end under them.
+const neverEndingGrace = time.Hour
+
+// runningConsoleGrace returns hostID's absence with its armed grace timer.
+func runningConsoleGrace(t *testing.T, h *Handler, hostID string) consoleAbsence {
+	t.Helper()
+	h.consoleAuto.mu.Lock()
+	defer h.consoleAuto.mu.Unlock()
+	a := h.consoleAuto.absent[hostID]
+	if a == nil || a.timer == nil {
+		t.Fatalf("absence = %+v, want a running grace", a)
+	}
+	return *a
 }
 
 // consoleReport decodes a console_capabilities object in the agent's wire shape and feeds
@@ -336,9 +360,8 @@ func TestConsoleMonitorOnAnotherInputStartsNothingUntilItShowsThisHost(t *testin
 // A monitor read off and then on again within the grace (the user is back) keeps the
 // session and disarms the timer.
 func TestConsolePoweredOffMonitorBackWithinTheGraceKeepsTheSession(t *testing.T) {
-	const grace = 800 * time.Millisecond
 	h, pool, ev := selfHealHandler(t)
-	h.consoleAuto.powerOffGrace = grace
+	h.consoleAuto.powerOffGrace = neverEndingGrace
 	hostID := seedEligibleConsolePinnedHost(t, h, pool, "card0:DP-4")
 	output := `"outputs":[{"id":"card0:DP-4","card":"card0","render_node":null,"connector":"DP-4","connected":true,"active_mode":null,"modes":[]}]`
 	consoleReport(t, h, hostID, `{"connectors":["DP-4"],"input_devices":[],`+output+`}`)
@@ -348,8 +371,11 @@ func TestConsolePoweredOffMonitorBackWithinTheGraceKeepsTheSession(t *testing.T)
 	stopEv := &teardownEvents{active: true}
 	h.events = stopEv
 	consoleReport(t, h, hostID, `{"connectors":[],"input_devices":[],`+output+`}`)
+	running := runningConsoleGrace(t, h, hostID)
 	consoleReport(t, h, hostID, `{"connectors":["DP-4"],"input_devices":[],`+output+`}`)
-	time.Sleep(grace + 500*time.Millisecond)
+	if running.timer.Stop() {
+		t.Fatal("the grace timer is still armed once the monitor is back on")
+	}
 	if got := stopEv.reasons(); len(got) != 0 {
 		t.Fatalf("stops = %v, want none once the monitor is back on", got)
 	}
@@ -651,11 +677,10 @@ func TestConsoleFirstReportOfAConnectionIsNeverAMonitorOff(t *testing.T) {
 
 // A reconnect inside a running power-off grace neither stops the session on the new
 // connection's first report nor restarts the grace: the timer the off read armed still
-// ends it on time.
+// ends it.
 func TestConsoleReconnectInsideThePowerOffGraceKeepsItsClock(t *testing.T) {
-	const grace = 1200 * time.Millisecond
 	h, pool, ev := selfHealHandler(t)
-	h.consoleAuto.powerOffGrace = grace
+	h.consoleAuto.powerOffGrace = neverEndingGrace
 	h.registry = NewRegistry(slog.Default())
 	h.store = &agentStore{pool: pool, isAgentConnected: h.registry.IsConnected}
 	hostID := seedEligibleConsolePinnedHost(t, h, pool, "card0:DP-4")
@@ -668,32 +693,26 @@ func TestConsoleReconnectInsideThePowerOffGraceKeepsItsClock(t *testing.T) {
 	stopEv := &teardownEvents{active: true}
 	h.events = stopEv
 	processConsoleCapacity(t, h, first, dp4Off)
-	since := func() (time.Time, bool) {
-		h.consoleAuto.mu.Lock()
-		defer h.consoleAuto.mu.Unlock()
-		a := h.consoleAuto.absent[hostID]
-		if a == nil {
-			return time.Time{}, false
-		}
-		return a.since, a.timer != nil
-	}
-	armedAt, _ := since()
-	time.Sleep(grace * 3 / 4)
+	armed := runningConsoleGrace(t, h, hostID)
 
 	second := &conn{hostID: hostID}
-	processConsoleCapacity(t, h, second, dp4Off) // first report: before config_update
-	if got, armed := since(); got != armedAt || !armed || len(stopEv.reasons()) != 0 {
-		t.Fatalf("since=%v armed=%v stops=%v, want the clock from %v still armed and no stop", got, armed, stopEv.reasons(), armedAt)
+	for _, report := range []string{"first (before config_update)", "configured"} {
+		processConsoleCapacity(t, h, second, dp4Off)
+		if got := runningConsoleGrace(t, h, hostID); got != armed || len(stopEv.reasons()) != 0 {
+			t.Fatalf("after the %s report: grace=%+v stops=%v, want %+v kept and no stop", report, got, stopEv.reasons(), armed)
+		}
 	}
-	processConsoleCapacity(t, h, second, dp4Off)
-	if got, _ := since(); got != armedAt {
-		t.Fatalf("since = %v after the configured report, want %v kept", got, armedAt)
-	}
-	deadline := armedAt.Add(grace + 300*time.Millisecond)
+
+	// The whole grace has now passed, and the timer from the off read fires.
+	h.consoleAuto.mu.Lock()
+	h.consoleAuto.absent[hostID].since = armed.since.Add(-neverEndingGrace)
+	armed.timer.Reset(0)
+	h.consoleAuto.mu.Unlock()
+	deadline := time.Now().Add(10 * time.Second)
 	for len(stopEv.reasons()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if got := stopEv.reasons(); len(got) != 1 || got[0] != "console_display_disconnected" {
-		t.Fatalf("stops = %v by the original grace's end, want one console_display_disconnected", got)
+		t.Fatalf("stops = %v once the original grace ended, want one console_display_disconnected", got)
 	}
 }
