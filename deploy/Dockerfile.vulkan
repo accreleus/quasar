@@ -563,9 +563,9 @@ RUN git clone https://github.com/games-on-whales/gst-interpipe.git /opt/gst-inte
 # `checkout` the ref, exactly like GST_WAYLAND_DISPLAY_REF / GST_INTERPIPE_REF below.
 # GST_PLUGINS_RS_REF is the SHA baked into the known-good image (0.15.3-cee4522, 2026-07-03; verified
 # via `gst-inspect-1.0 rtpgccbwe` on the good image + the aux host build logs — see
-# docs/third-party-pins.md). cargo uses the repo's committed Cargo.lock at this checkout by default,
-# so the transitive-dep set is also frozen with the SHA (no extra flag needed — the good build used
-# the same bare invocation, only the ref was unpinned).
+# docs/third-party-pins.md). `--locked` freezes the transitive dependencies with the SHA: the build
+# uses the Cargo.lock committed at this checkout and fails if a manifest no longer matches it,
+# where a bare cinstall would quietly resolve newer crates (#1842).
 ARG GST_PLUGINS_RS_REF
 COPY deploy/patches/rtp/*.patch /tmp/rtp-patches/
 RUN git clone --branch 0.15 \
@@ -573,7 +573,7 @@ RUN git clone --branch 0.15 \
     && git -C /opt/gst-plugins-rs checkout ${GST_PLUGINS_RS_REF} \
     && for p in /tmp/rtp-patches/*.patch; do git -C /opt/gst-plugins-rs apply -v "$p" || exit 1; done \
     && cd /opt/gst-plugins-rs/net/rtp \
-    && cargo cinstall --release --prefix=/opt/gst --libdir=/opt/gst/lib64 \
+    && cargo cinstall --locked --release --prefix=/opt/gst --libdir=/opt/gst/lib64 \
     && rm -rf /opt/gst-plugins-rs /opt/cargo/registry/src /tmp/rtp-patches
 
 # gst-wayland-display (compositor element), pinned to the exact commit the vendored patches were
@@ -677,7 +677,7 @@ ARG GST_WAYLAND_DISPLAY_REF
 RUN git clone ${GST_WAYLAND_DISPLAY_REPO} /opt/gst-wayland-display \
     && git -C /opt/gst-wayland-display checkout ${GST_WAYLAND_DISPLAY_REF} \
     && cd /opt/gst-wayland-display \
-    && cargo cinstall --release \
+    && cargo cinstall --locked --release \
         $( [ "$CUDA_ENABLE" = "1" ] && echo --features cuda ) \
         --prefix=/opt/gst \
         --libdir=/opt/gst/lib64/gstreamer-1.0 \
