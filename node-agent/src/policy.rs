@@ -2243,8 +2243,9 @@ mod tests {
             json!({"kind":"accessible_device","id":device}),
             json!({"kind":"driver_identity","id":driver}),
             json!({"kind":"host_probe_result","id":probe}),
-            json!({"kind":"accepted_attempts","id":hex_digest(&[])}),
-            json!({"kind":"seeded_group_digest","id":active.digest}),
+            json!({"kind":"accepted_attempts","id":agent.accepted_attempts_digest("hardware")}),
+            json!({"kind":if active.kind == "verified" { "last_verified_group_digest" } else { "seeded_group_digest" },
+                "id":active.digest}),
         ];
         if let Some(baseline) = policy_catalog::deployment_fact(
             &offer.settings,
@@ -2457,6 +2458,113 @@ mod tests {
                 "excluded AMD GPU must accept Automatic -> va"
             );
         }
+    }
+
+    /// The same saved choices resolve differently once the evidence changes: the offer is
+    /// taken at the revision already applied, and a failed proof returns to the first one.
+    #[test]
+    fn a_new_automatic_resolution_at_the_applied_revision_is_accepted_and_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().join("device");
+        fs::write(&device, b"device-access").unwrap();
+        let node = device.to_str().unwrap();
+        let path = dir.path().join("policy.json");
+        let readiness = [ReadinessCheck {
+            id: "media_probe_gpu0".into(),
+            status: "pass".into(),
+            summary: String::new(),
+            remediation: String::new(),
+            observed_at: Some("2026-09-23T00:00:00Z".into()),
+            source: Some("host_probe".into()),
+            blocks: None,
+        }];
+        let gpu = |driver: &str, excluded| GpuCapacity {
+            index: 0,
+            vendor: "nvidia".into(),
+            model: "test".into(),
+            vram_mb_total: 1,
+            encode_slots_total: 1,
+            render_node: Some(node.into()),
+            device_path: Some(node.into()),
+            driver_identity: Some(driver.into()),
+            codecs: None,
+            vulkan_encode_excluded: excluded,
+        };
+        let accept = |agent: &mut PolicyAgent,
+                      runtime: &RuntimeSettings,
+                      id: &str,
+                      gpu: GpuCapacity,
+                      encoder: &str| {
+            let offer = build_hardware_offer(
+                agent,
+                id,
+                &gpu,
+                node,
+                json!({
+                    "encoder": {"source": "automatic"},
+                    "render_node": {"source": "automatic"},
+                    "cuda_device": {"source": "deployment"},
+                }),
+                json!({
+                    "encoder": encoder,
+                    "render_node": node,
+                    "cuda_device": agent.deployment_baseline.deployment_map()["cuda_device"],
+                }),
+            );
+            let digest = offer.content_sha256.clone();
+            let answer = agent.accept_restart(
+                offer,
+                runtime,
+                true,
+                Some(HardwareEvidence {
+                    gpus: &[gpu],
+                    readiness: &readiness,
+                }),
+            );
+            assert_eq!(phase_of(&answer), ("awaiting_startup", None));
+            digest
+        };
+        // Each start is a new process: it reads the journal and proves what it finds.
+        let restart = |proved| {
+            let boot = PolicyAgent::bootstrap(&path).unwrap();
+            let mut runtime = RuntimeSettings::baseline();
+            let mut agent = open_at(&path, &mut runtime);
+            let outcome = finish_test_boot(&mut agent, &boot, &mut runtime, proved);
+            (agent, runtime, outcome)
+        };
+        let first_id = "00000000-0000-4000-8000-000000000211";
+        let second_id = "00000000-0000-4000-8000-000000000212";
+
+        let mut runtime = RuntimeSettings::baseline();
+        let mut agent = test_support::owned_agent(dir.path(), &["hardware"], &mut runtime);
+        let first = accept(
+            &mut agent,
+            &runtime,
+            first_id,
+            gpu("nvidia:610.57.04", false),
+            "vulkan",
+        );
+        let (mut agent, runtime, outcome) = restart(true);
+        assert_eq!(outcome, BootOutcome::None);
+        assert_eq!(agent.journal.active_groups["hardware"].digest, first);
+
+        let second = accept(
+            &mut agent,
+            &runtime,
+            second_id,
+            gpu("nvidia:620.70.06", true),
+            "nvenc",
+        );
+        assert_ne!(second, first);
+        let known_good = agent.journal.records[second_id].known_good.as_ref();
+        assert_eq!(known_good.unwrap().digest, first);
+
+        let (_, _, outcome) = restart(false);
+        assert_eq!(outcome, BootOutcome::Recovery(second_id.into()));
+        let (agent, _, outcome) = restart(true);
+        assert_eq!(outcome, BootOutcome::None);
+        assert_eq!(agent.journal.records[second_id].phase, "recovered");
+        assert_eq!(agent.journal.active_groups["hardware"].digest, first);
     }
 
     /// Mixed version (new agent + old control plane, #1793 / amendment 112):

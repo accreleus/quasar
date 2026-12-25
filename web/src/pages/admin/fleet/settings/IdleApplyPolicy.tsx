@@ -183,7 +183,7 @@ export function IdleApplyPolicy({ hostId, gpus = [] }: { hostId: string | undefi
             <p className="hint">An administrator released this attempt's recovery hold. The attempt stays applied and its group is unchanged.</p>}
           {attempt?.remedy && <p className="hint">{attempt.remedy}</p>}
           {preview?.remedy && !waiting && <p className="hint">{preview.remedy}</p>}
-          {!preview && group.remedy && !waiting && <p className="hint">{group.remedy}</p>}
+          {group.remedy && !waiting && <p className="hint">{group.remedy}</p>}
           {stale && <p className="form-error" role="alert">The reviewed configuration changed. Review the current values before approving.</p>}
           {actionError && <p className="form-error" role="alert">{actionError}</p>}
           {warnings.map((warning, i) => {

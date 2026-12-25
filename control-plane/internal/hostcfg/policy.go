@@ -56,6 +56,8 @@ type PolicyGroup struct {
 	ApprovalPreview    any        `json:"approval_preview"`
 	AttemptID          *string    `json:"attempt_id,omitempty"`
 	EvidenceConnection *string    `json:"-"`
+	// Reoffered: pending at the revision that is applied, so the applied values still run.
+	Reoffered bool `json:"-"`
 }
 
 type PolicyEvidenceView struct {
@@ -374,6 +376,25 @@ func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error
 		if err != nil {
 			return view, err
 		}
+		if preview != nil && preview.active != nil {
+			// The saved choice may have been approved for facts that have since gone
+			// back: the verified snapshot then restores applied without an approval.
+			if group.Status == "pending" {
+				group.Status = "applied"
+				group.EvidenceConnection, group.ObservedAt = &preview.active.connection, &preview.active.observedAt
+				group.Remedy = nil
+			}
+			if group.Status == "applied" {
+				// All from the preview's read: the group row was read before it.
+				group.AppliedRevision = &preview.Revision
+				group.DesiredDigest, group.AppliedDigest = &preview.ContentSHA256, &preview.ContentSHA256
+			}
+			preview = nil
+		} else if preview != nil && preview.Available && group.Status == "applied" {
+			group.Status = "pending"
+			group.DesiredDigest = &preview.ContentSHA256
+		}
+		group.Reoffered = group.Status == "pending" && group.AppliedRevision != nil && *group.AppliedRevision == group.DesiredRevision
 		if preview == nil && group.Status == "pending" {
 			remedy := "Idle approval awaits complete current host inventory, a resolved configuration candidate, and any open disruptive operation."
 			if key == "hardware" && (view.Choices["encoder"].Source == "automatic" || view.Choices["render_node"].Source == "automatic") {
@@ -389,9 +410,15 @@ func (s *Store) GetPolicy(ctx context.Context, hostID string) (PolicyView, error
 			group.Remedy = &remedy
 		} else if key == "hardware" && preview != nil && preview.Available && group.Status == "pending" {
 			remedy := "Review the resolved hardware candidate and its evidence, then approve an idle restart. The agent verifies the selected media path before reporting it applied."
+			if group.Reoffered {
+				remedy = "The host's hardware settings now resolve to different values from those applied. The applied configuration stays until you approve."
+			}
 			group.Remedy = &remedy
 		}
-		group.ApprovalPreview = preview
+		// A nil *ApprovalPreview in the interface would not compare equal to nil.
+		if preview != nil {
+			group.ApprovalPreview = preview
+		}
 		var attemptID string
 		err = s.pool.QueryRow(ctx, `SELECT id::text FROM host_config_approvals
 			WHERE host_id=$1::uuid AND group_key=$2 ORDER BY created_at DESC,id DESC LIMIT 1`, hostID, key).Scan(&attemptID)
