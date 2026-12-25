@@ -22,8 +22,6 @@ export interface ShelfTiles {
 }
 
 const JUMP_BACK_SIZE = 10;
-// A shelf tile must not take over the grid tile's ref slot (detail band anchoring).
-const noRef = () => {};
 
 function Shelf({
   id,
@@ -58,13 +56,10 @@ function Shelf({
             isBlocked={tile.blockedIds.has(app.id)}
             blockedByName={tile.blockedByName}
             isDimmed={tile.dimmedIds?.has(app.id)}
-            isOpen={false}
             isBusy={tile.busy}
             coverClass={tile.coverClass(app)}
-            tileRef={noRef}
             onOpen={() => tile.onOpen(app)}
             onPlay={() => tile.onPlay(app)}
-            opensPage
             artSizes="96px" /* shelves.css flex-basis */
             meta={meta?.(app)}
           />

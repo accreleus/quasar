@@ -14,7 +14,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import { Rail } from "./Rail";
 import { ADMIN_NAV } from "../../pages/admin/adminNav";
-import { buildAccountSections } from "../../pages/app/account/accountNav";
+import { onePageRail } from "../../pages/app/account/onepage/sections";
 import { ThemeProvider } from "../../settings/ThemeContext";
 
 function renderRail(
@@ -62,11 +62,11 @@ describe("Rail rows", () => {
   // row from arriving at 20x20 or stroke 2 and quietly breaking the column.
   it("draws every glyph in the one shared stroke vocabulary", () => {
     renderRail("/app/account/storage", {
-      sections: buildAccountSections(),
+      sections: onePageRail(),
       label: "Account sections",
     });
     const svgs = [...screen.getByRole("navigation", { name: "Account sections" }).querySelectorAll("svg")];
-    expect(svgs.length).toBe(buildAccountSections().flatMap((s) => s.items).length + 1); // + Collapse
+    expect(svgs.length).toBe(onePageRail().flatMap((s) => s.items).length + 1); // + Collapse
     for (const svg of svgs) {
       expect(svg).toHaveAttribute("viewBox", "0 0 16 16");
       expect(svg).toHaveAttribute("fill", "none");
@@ -104,22 +104,18 @@ describe("Rail rows", () => {
     expect(screen.getByLabelText("1 host needs attention")).toBeInTheDocument();
   });
 
-  it("draws the account rail as three untitled rows, lit by section", () => {
+  it("draws the account rail as one untitled row per section, and lights the open one", () => {
     renderRail("/app/account/storage", {
-      sections: buildAccountSections(),
+      sections: onePageRail(),
       label: "Account sections",
     });
     const nav = screen.getByRole("navigation", { name: "Account sections" });
     expect(nav.querySelectorAll(".rail-sec")).toHaveLength(0);
     expect([...nav.querySelectorAll(".rail-item .lbl")].map((e) => e.textContent)).toEqual([
-      "Account",
-      "Preferences",
-      "Usage",
+      ...onePageRail()[0].items.map((i) => i.label),
       "Collapse",
     ]);
-    // /storage is a Usage page, so Usage lights even though its `to` is not
-    // the current path.
-    expect(within(nav).getByRole("link", { name: "Usage" })).toHaveClass("active");
+    expect(within(nav).getByRole("link", { name: "Storage" })).toHaveClass("active");
   });
 
   it("closes a narrow-screen drawer when a row is followed", async () => {

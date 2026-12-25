@@ -15,11 +15,6 @@ import { ApiError } from "../../api/client";
 import type { App } from "../../api/types";
 
 vi.mock("../../api/library");
-const design = vi.hoisted(() => ({ on: false }));
-vi.mock("../../settings/OverlayPreferencesContext", async (orig) => ({
-  ...(await orig<typeof import("../../settings/OverlayPreferencesContext")>()),
-  useNewDesign: () => design.on,
-}));
 vi.mock("../../webrtc/capability", () => ({ probeCodecs: () => ({ h264: true, hevc: true, av1: true }) }));
 
 const mocked = vi.mocked(libraryApi);
@@ -115,15 +110,13 @@ function renderAt(path: string) {
 const where = () => screen.getByTestId("where").textContent;
 
 /** The toast says what to do and offers the Steam app; the launch was asked once. */
-async function expectGuidance(classic = false) {
+async function expectGuidance() {
   expect(await screen.findByText("Start Steam once first")).toBeTruthy();
   expect(screen.getByText(/Start Steam once, then press Play again/)).toBeTruthy();
   expect(screen.queryByText(/Waiting for/)).toBeNull();
   expect(mocked.launchSession).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Open Steam" }));
-  // Classic has no game page: /app/game/:id bounces to /app and opens that app's detail band.
-  if (classic) await waitFor(() => expect(document.querySelector(".detail")?.textContent).toContain("Steam"));
-  else await waitFor(() => expect(where()).toBe("/app/game/steam"));
+  await waitFor(() => expect(where()).toBe("/app/game/steam"));
 }
 
 beforeEach(() => {
@@ -145,29 +138,15 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("home_not_provisioned on Play", () => {
-  it("Classic tile Play", async () => {
-    design.on = false;
+  it("tile Play", async () => {
     renderAt("/app");
     await waitFor(() => expect(document.querySelectorAll(".lib-tile").length).toBe(2));
     const tile = screen.getByRole("button", { name: "Hades" }).closest(".lib-tile") as HTMLElement;
     fireEvent.click(tile.querySelector(".lib-tile-play") as HTMLButtonElement);
-    await expectGuidance(true);
-  });
-
-  it("Classic detail band Play", async () => {
-    design.on = false;
-    renderAt("/app");
-    await waitFor(() => expect(document.querySelectorAll(".lib-tile").length).toBe(2));
-    fireEvent.click(screen.getByRole("button", { name: "Hades" }));
-    await waitFor(() => expect(document.querySelector(".detail")).toBeTruthy());
-    const play = await screen.findByRole("button", { name: /^Play$/ });
-    await waitFor(() => expect(play).toBeEnabled());
-    fireEvent.click(play);
-    await expectGuidance(true);
+    await expectGuidance();
   });
 
   it("game page Play", async () => {
-    design.on = true;
     renderAt("/app/game/hades");
     const play = await screen.findByRole("button", { name: /^Play$/ });
     await waitFor(() => expect(play).toBeEnabled());

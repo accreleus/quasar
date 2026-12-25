@@ -30,7 +30,8 @@ import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
 import { isLaunchProfileInUse } from "./launchProfileHelpers";
 import { LaunchProfileDrawer } from "./LaunchProfileDrawer";
-import { moveRung, RungEditor } from "./RungEditor";
+import { moveItem } from "../../../lib/moveItem";
+import { RungEditor } from "./RungEditor";
 import { useSectionHead } from "../../../components/shell/sectionHead";
 import { SettingRow } from "../settings/SettingRow";
 import { useSettings } from "../settings/useSettings";
@@ -323,7 +324,7 @@ function LaunchProfileCard({
           availableToAdd={availableToAdd}
           disabled={busy}
           onMove={(from, to) => {
-            const next = moveRung(rungs, from, to);
+            const next = moveItem(rungs, from, to);
             if (next !== rungs) void persist(next.map((r) => r.id));
           }}
           onRemove={(index) => {

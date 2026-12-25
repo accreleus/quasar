@@ -7,11 +7,12 @@ import { useState } from "react";
 import { clearHomeLayout, getHomeLayout, putHomeLayout, type HomeLayout, type HomeScope, type HomeSection } from "../../../api/home";
 import { useAuth } from "../../../auth/context";
 import { Button } from "../../../components/Button";
+import { IconArrowDown, IconArrowUp } from "../../../components/icons";
 import { ResourceStates } from "../../../components/ResourceStates";
 import { Switch } from "../../../components/TextField";
+import { moveItem } from "../../../lib/moveItem";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
-import { IconArrowDown, IconArrowUp, moveRung } from "../../admin/streaming/RungEditor";
 import { HOME_KIND_LABEL, type HomeKind } from "./homeLayout";
 
 const SOURCE_LINE: Record<HomeScope, Record<HomeLayout["source"], string>> = {
@@ -28,7 +29,8 @@ const SOURCE_LINE: Record<HomeScope, Record<HomeLayout["source"], string>> = {
 };
 
 const kindLabel = (kind: string) => HOME_KIND_LABEL[kind as HomeKind] ?? kind;
-const titleOk = (t: string) => t.trim().length > 0;
+// The server counts code points; `maxLength` counts UTF-16 units, so an emoji would cost two.
+const titleOk = (t: string) => t.trim().length > 0 && Array.from(t).length <= 64;
 
 export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   const { token } = useAuth();
@@ -82,7 +84,6 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
                   className="input grow"
                   aria-label={`${name} title`}
                   value={s.title}
-                  maxLength={64}
                   aria-invalid={!titleOk(s.title)}
                   disabled={busy}
                   onChange={(e) => update(i, { title: e.target.value })}
@@ -93,7 +94,7 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
                     title="Move up"
                     aria-label={`Move ${name} up`}
                     disabled={busy || i === 0}
-                    onClick={() => setDraft(moveRung(sections, i, i - 1))}
+                    onClick={() => setDraft(moveItem(sections, i, i - 1))}
                   >
                     <IconArrowUp />
                   </button>
@@ -102,7 +103,7 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
                     title="Move down"
                     aria-label={`Move ${name} down`}
                     disabled={busy || i === sections.length - 1}
-                    onClick={() => setDraft(moveRung(sections, i, i + 1))}
+                    onClick={() => setDraft(moveItem(sections, i, i + 1))}
                   >
                     <IconArrowDown />
                   </button>

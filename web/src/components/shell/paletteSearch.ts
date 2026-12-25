@@ -103,10 +103,6 @@ export const USER_PALETTE_ACTIONS: readonly PaletteItem[] = [
   { id: "toggle-appearance", label: "Toggle appearance", icon: "sun", action: "toggle-appearance" },
 ];
 
-// ── What the palette may PROMISE ─────────────────────────────────────────────
-
-export { paletteScope, palettePlaceholder, paletteTriggerLabel } from "./paletteScope";
-
 const ACTION_CAP_EMPTY = 6;
 const ACTION_CAP_QUERY = 5;
 const ENTITY_CAP = 4;
