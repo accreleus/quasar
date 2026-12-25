@@ -650,7 +650,7 @@ interface NavigatorUAData {
 export interface DeviceCapabilities {
   client_type: "web";
   /** Amendment 125: the media stack that plays the stream. */
-  media_engine: "browser";
+  media_engine?: "browser";
   codecs: CodecCapabilities;
   /** Additive; absent on browsers without the MediaCapabilities API (spec §6.1). */
   codecs_detail?: CodecsDetail;
@@ -784,7 +784,6 @@ export async function probeCapabilities(): Promise<DeviceCapabilities> {
 
   return {
     client_type:       "web",
-    media_engine:      "browser",
     // Only the device record carries the verdict: the library still reads the plain list
     // (probeCodecs) and so does not block play on it (#565).
     codecs:            { ...probeCodecs(), h264: h264Decodable },
