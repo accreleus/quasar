@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 )
 
 // TestSignalingTokenOwnerOnly: an admin may read or stop another user's session
@@ -91,46 +93,236 @@ func TestSignalingTokenRefusedWhenNotReconnectable(t *testing.T) {
 	}
 }
 
-// TestReconnectableAgreesWithTheMints (#1848): `reconnectable` on a session read
-// predicts what each token route answers, in every state, agent connected or away.
+// insertSession writes a session row on the fixture's host in state, past the scheduler.
+func (f *wtFixture) insertSession(t *testing.T, state State, transport string) string {
+	t.Helper()
+	var id string
+	must(t, f.pool.QueryRow(context.Background(), `INSERT INTO sessions
+		(user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, transport)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, 1280, 720, 60, 6000, $6)
+		RETURNING id::text`, f.userID, f.appID, f.hostID, currentSeed(t, f.pool).gpuID, string(state), transport).Scan(&id))
+	return id
+}
+
+// TestReconnectableAgreesWithTheMints (#1848, #1857): `reconnectable` predicts what each token
+// route answers, in every session state and every endpoint condition, on every session read.
 func TestReconnectableAgreesWithTheMints(t *testing.T) {
 	mintable := map[State]bool{StateAssigned: true, StateStarting: true, StateRunning: true}
-	for _, state := range []State{StatePending, StateAssigned, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
-		for _, agentHere := range []bool{true, false} {
-			name := string(state) + "/agent away"
-			if agentHere {
-				name = string(state) + "/agent connected"
+	for _, cond := range []struct {
+		name      string
+		transport string
+		agentAway bool
+		host      string // UPDATE hosts SET ...
+		usable    bool
+	}{
+		{name: "usable endpoint", transport: "webtransport", usable: true},
+		{name: "usable through an override", transport: "webtransport", usable: true,
+			host: `wt_addresses = '[]', wt_public_url = 'https://play.example.com/wt', wt_public_certificate = 'public'`},
+		{name: "endpoint never reported", transport: "webtransport",
+			host: `transports = NULL, wt_port = NULL, wt_addresses = NULL, wt_certificates = NULL`},
+		{name: "no address", transport: "webtransport", host: `wt_addresses = '[]'`},
+		{name: "every certificate expired", transport: "webtransport",
+			host: `wt_certificates = jsonb_build_array(jsonb_build_object('sha256', 'x',
+				'not_before', now() - interval '20 days', 'not_after', now() - interval '1 day'))`},
+		{name: "host row draining", transport: "webtransport", host: `status = 'draining'`},
+		{name: "host row offline", transport: "webtransport", host: `status = 'offline', agent_disconnected_at = now()`},
+		// A control-plane restart: the row still says online.
+		{name: "agent away, row online", transport: "webtransport", agentAway: true},
+		{name: "agent away, row offline", transport: "webtransport", agentAway: true,
+			host: `status = 'offline', agent_disconnected_at = now()`},
+		{name: "webrtc session", transport: "webrtc"},
+	} {
+		t.Run(cond.name, func(t *testing.T) {
+			f := newWTFixture(t, "webtransport")
+			f.coord.agents = fakeAgents(!cond.agentAway)
+			f.coord.setHostUp(context.Background(), f.hostID, !cond.agentAway)
+			// The owner is also an admin, so one user reads all three views.
+			must(t, exec(t, f.pool, `UPDATE users SET role = 'admin' WHERE id = $1::uuid`, f.userID))
+			tok := loginTok(t, f.authSvc, "wt@test.local", "quasar-fixture-pw-04")
+			if cond.host != "" {
+				must(t, exec(t, f.pool, `UPDATE hosts SET `+cond.host+` WHERE id = $1::uuid`, f.hostID))
 			}
-			t.Run(name, func(t *testing.T) {
-				f := newWTFixture(t, "webtransport")
-				f.coord.agents = fakeAgents(agentHere)
-				f.coord.setHostUp(context.Background(), f.hostID, agentHere)
-				sid := sessionForUser(t, f.store, currentSeed(t, f.pool), f.userID)
-				must(t, exec(t, f.pool, `UPDATE sessions SET state = $2, transport = 'webtransport', host_id = $3::uuid
-					WHERE id = $1::uuid`, sid, string(state), f.hostID))
-
-				resp := doJSON(t, http.MethodGet, f.srv.URL+"/v1/sessions/"+sid, f.userTok, nil)
+			type item struct {
+				ID            string            `json:"id"`
+				Reconnectable reconnectableResp `json:"reconnectable"`
+			}
+			read := func(path string) (out struct {
+				Session item   `json:"session"`
+				Items   []item `json:"items"`
+			}) {
+				t.Helper()
+				resp := doJSON(t, http.MethodGet, f.srv.URL+path, tok, nil)
 				defer resp.Body.Close()
-				var body struct {
-					Session struct {
-						Reconnectable reconnectableResp `json:"reconnectable"`
-					} `json:"session"`
+				if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("GET %s: %d %v", path, resp.StatusCode, err)
 				}
-				if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != http.StatusOK {
-					t.Fatalf("read session: %d %v", resp.StatusCode, err)
-				}
-				want := mintable[state] && agentHere
-				for route, read := range map[string]bool{
-					"signaling-token": body.Session.Reconnectable.Signaling,
-					"transport-token": body.Session.Reconnectable.Transport,
-				} {
-					mint := doJSON(t, http.MethodPost, f.srv.URL+"/v1/sessions/"+sid+"/"+route, f.userTok, nil)
-					mint.Body.Close()
-					if minted := mint.StatusCode == http.StatusCreated; read != minted || minted != want {
-						t.Errorf("%s: the read says %v, the mint answers %d, want both %v", route, read, mint.StatusCode, want)
+				return out
+			}
+			for _, state := range []State{StatePending, StateAssigned, StateStarting, StateRunning, StateStopping, StateStopped, StateFailed} {
+				t.Run(string(state), func(t *testing.T) {
+					sid := f.insertSession(t, state, cond.transport)
+					views := map[string]reconnectableResp{"GET session": read("/v1/sessions/" + sid).Session.Reconnectable}
+					for _, list := range []string{"/v1/sessions", "/v1/admin/sessions"} {
+						for _, it := range read(list).Items {
+							if it.ID == sid {
+								views["GET "+list] = it.Reconnectable
+							}
+						}
 					}
-				}
-			})
+					if len(views) != 3 {
+						t.Fatalf("the session is missing from a list: %v", views)
+					}
+					minted := func(route string) bool {
+						resp := doJSON(t, http.MethodPost, f.srv.URL+"/v1/sessions/"+sid+"/"+route, tok, nil)
+						resp.Body.Close()
+						return resp.StatusCode == http.StatusCreated
+					}
+					mints := reconnectableResp{Signaling: minted("signaling-token"), Transport: minted("transport-token")}
+					live := mintable[state] && !cond.agentAway
+					if want := (reconnectableResp{Signaling: live, Transport: live && cond.usable}); mints != want {
+						t.Errorf("the mints succeed %+v, want %+v", mints, want)
+					}
+					for view, got := range views {
+						if got != mints {
+							t.Errorf("%s says %+v, the mints succeed %+v", view, got, mints)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// The host's endpoint moves with no write to the session row, and a certificate expires with no
+// write at all; each change `reconnectable.transport` serves is still a new revision (#1857).
+func TestReconnectableTransportChangeIsANewRevision(t *testing.T) {
+	f := newWTFixture(t, "webtransport")
+	h := NewHandler(f.coord, f.store)
+	f.coord.setHostUp(context.Background(), f.hostID, true)
+	sid := f.insertSession(t, StateRunning, "webtransport")
+	last := served(t, h, sid)
+	if !last.Reconnectable.Transport {
+		t.Fatalf("usable endpoint: %+v", last.Reconnectable)
+	}
+	for _, step := range []struct {
+		host string
+		want bool
+	}{
+		{`status = 'draining'`, false},
+		{`status = 'online'`, true},
+		{`wt_addresses = '[]'`, false},
+		{`wt_public_url = 'https://play.example.com/wt', wt_public_certificate = 'public'`, true},
+	} {
+		must(t, exec(t, f.pool, `UPDATE hosts SET `+step.host+` WHERE id = $1::uuid`, f.hostID))
+		got := served(t, h, sid)
+		if got.Reconnectable.Transport != step.want || got.Revision <= last.Revision {
+			t.Errorf("%s: transport %v rev %d -> %d, want %v and a new revision",
+				step.host, got.Reconnectable.Transport, last.Revision, got.Revision, step.want)
 		}
+		if again := served(t, h, sid); again.Revision != got.Revision {
+			t.Errorf("%s: an unchanged read moved the revision %d -> %d", step.host, got.Revision, again.Revision)
+		}
+		last = got
+	}
+
+	// No write moves this one: the certificate runs out between two reads.
+	must(t, exec(t, f.pool, `UPDATE hosts SET wt_public_url = NULL, wt_addresses = '["192.0.2.10"]',
+		wt_certificates = jsonb_build_array(jsonb_build_object('sha256', $2::text,
+			'not_before', now() - interval '1 day', 'not_after', now() + interval '2 seconds'))
+		WHERE id = $1::uuid`, f.hostID, wtCertA))
+	if last = served(t, h, sid); !last.Reconnectable.Transport {
+		t.Fatalf("certificate not yet expired: %+v", last.Reconnectable)
+	}
+	time.Sleep(2100 * time.Millisecond)
+	if got := served(t, h, sid); got.Reconnectable.Transport || got.Revision <= last.Revision {
+		t.Errorf("expired certificate: transport %v rev %d -> %d, want false and a new revision",
+			got.Reconnectable.Transport, last.Revision, got.Revision)
+	}
+}
+
+// With the database failing, a read never serves the moved value under the revision that served
+// the old one (#1857).
+func TestReconnectableTransportWhenTheRevisionCannotMove(t *testing.T) {
+	f := newWTFixture(t, "webtransport")
+	h := NewHandler(f.coord, f.store)
+	ctx := context.Background()
+	f.coord.setHostUp(ctx, f.hostID, true)
+	sid := f.insertSession(t, StateRunning, "webtransport")
+	old := served(t, h, sid)
+	row, err := f.store.Get(ctx, sid)
+	must(t, err)
+	must(t, exec(t, f.pool, `UPDATE hosts SET status = 'draining' WHERE id = $1::uuid`, f.hostID))
+
+	// The answer to a committed mutation: its follow-up read fails, and so does the bump.
+	dead, kill := context.WithCancel(ctx)
+	kill()
+	if got := h.rereadSessionResp(dead, row); got.Revision != old.Revision || !got.Reconnectable.Transport {
+		t.Errorf("mutation fallback: transport %v rev %d, want the old true at rev %d",
+			got.Reconnectable.Transport, got.Revision, old.Revision)
+	}
+
+	// Readers of one change write once.
+	for i, want := range []bool{true, false} {
+		if wrote, err := f.store.bumpRevisionFrom(ctx, sid, old.Revision); err != nil || wrote != want {
+			t.Errorf("bump %d from rev %d: wrote %v (%v), want %v", i+1, old.Revision, wrote, err, want)
+		}
+	}
+
+	// A row older than one already served has no value of its own to fall back to.
+	if got := served(t, h, sid); got.Revision <= old.Revision || got.Reconnectable.Transport {
+		t.Fatalf("recovered read: transport %v rev %d", got.Reconnectable.Transport, got.Revision)
+	}
+	if _, _, err := f.coord.fenceTransportUsable(dead, row); err == nil {
+		t.Error("an older row whose re-read failed was served")
+	}
+}
+
+// Concurrent reads across a moving endpoint: one revision never serves both values.
+func TestReconnectableTransportRevisionUnderConcurrentReads(t *testing.T) {
+	f := newWTFixture(t, "webtransport")
+	h := NewHandler(f.coord, f.store)
+	f.coord.setHostUp(context.Background(), f.hostID, true)
+	sid := f.insertSession(t, StateRunning, "webtransport")
+
+	var mu sync.Mutex
+	seen := map[int64]bool{}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, resp, err := h.lockedSessionResp(context.Background(), sid)
+				if err != nil {
+					t.Errorf("read: %v", err)
+					return
+				}
+				mu.Lock()
+				if was, ok := seen[resp.Revision]; ok && was != resp.Reconnectable.Transport {
+					t.Errorf("revision %d served transport %v and %v", resp.Revision, was, !was)
+				}
+				seen[resp.Revision] = resp.Reconnectable.Transport
+				mu.Unlock()
+			}
+		}()
+	}
+	for i := range 40 {
+		status := []string{"draining", "online"}[i%2]
+		if err := exec(t, f.pool, `UPDATE hosts SET status = $2 WHERE id = $1::uuid`, f.hostID, status); err != nil {
+			t.Errorf("flip the host: %v", err)
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	if len(seen) < 2 {
+		t.Errorf("the reads saw %d revisions, want the endpoint's changes", len(seen))
 	}
 }

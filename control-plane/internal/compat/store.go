@@ -670,10 +670,10 @@ func refOf(id string, tag, sha *string) ToolRef {
 }
 
 // ClearMapping removes the Steam game's mapping and returns it (nil when none existed).
-func (s *Store) ClearMapping(ctx context.Context, appID string) (prev *Mapping, prevTool ToolRef, err error) {
+func (s *Store) ClearMapping(ctx context.Context, actorID, appID string) (prev *Mapping, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, ToolRef{}, err
+		return nil, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	var p Mapping
@@ -684,18 +684,23 @@ func (s *Store) ClearMapping(ctx context.Context, appID string) (prev *Mapping, 
 		SELECT d.tool_id::text, d.forced, t.tag, t.asset_sha512 FROM d JOIN compat_tools t ON t.id = d.tool_id`, appID).
 		Scan(&p.ToolID, &p.Forced, &tag, &sha)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ToolRef{}, nil
+		return nil, nil // clearing nothing is not a change, so it is not audited
 	}
 	if err != nil {
-		return nil, ToolRef{}, err
+		return nil, err
 	}
 	after, err := s.supersede(ctx, tx)
 	if err != nil {
-		return nil, ToolRef{}, err
+		return nil, err
+	}
+	details := map[string]any{"tool_id": nil, "forced": nil, "previous_tool_id": p.ToolID, "previous_forced": p.Forced}
+	addGE(details, "previous_", refOf(p.ToolID, tag, sha))
+	if err := audit.RecordTx(ctx, tx, actorID, "compat_tool.mapping.clear", "compat_tool_mapping", "steam:"+appID, details); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, ToolRef{}, err
+		return nil, err
 	}
 	after()
-	return &p, refOf(p.ToolID, tag, sha), nil
+	return &p, nil
 }

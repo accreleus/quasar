@@ -240,6 +240,43 @@ func TestPeekTypeReadsTheExactMemberNameOnce(t *testing.T) {
 	}
 }
 
+// The relay reads `type`, `pc` and `code` as the decoder a frame is relayed to reads them: by
+// exact name. A struct decode would also take a name in another letter case, and the last one.
+func TestExactStringsMatchesMemberNamesExactly(t *testing.T) {
+	for _, tc := range []struct {
+		raw        string
+		typ, code  string
+		notStrings bool
+	}{
+		{raw: `{"type":"error","code":"c"}`, typ: "error", code: "c"},
+		{raw: `{"\u0074ype":"error"}`, typ: "error"}, // an escaped name is the same name
+		{raw: `{"Type":"error","CODE":"c"}`},
+		{raw: `{"type":"error","code":"c","Type":"ice","Code":"d"}`, typ: "error", code: "c"},
+		{raw: `{"type":"a","type":"b"}`, typ: "b"},
+		{raw: `{"type":"error","code":null}`, typ: "error"},
+		{raw: `null`},
+		{raw: `{"type":"error","code":7}`, notStrings: true},
+		{raw: `[{"type":"error"}]`, notStrings: true},
+		{raw: `{"type":"error"`, notStrings: true},
+	} {
+		got, ok := ExactStrings([]byte(tc.raw), "type", "code")
+		if ok == tc.notStrings || got["type"] != tc.typ || got["code"] != tc.code {
+			t.Errorf("ExactStrings(%s) = %v, %v; want type %q, code %q, ok=%v", tc.raw, got, ok, tc.typ, tc.code, !tc.notStrings)
+		}
+	}
+	// A coded error is dropped while no browser is attached; `Code` is not `code`.
+	for frame, coded := range map[string]bool{
+		`{"type":"error","code":"takeover_abandoned","message":"x"}`:                true,
+		`{"type":"error","Code":"takeover_abandoned","message":"x"}`:                false,
+		`{"type":"error","code":"takeover_abandoned","Code":"","message":"x"}`:      true,
+		`{"type":"ice","Type":"error","code":"takeover_abandoned","candidate":"x"}`: false,
+	} {
+		if got := isCodedError([]byte(frame)); got != coded {
+			t.Errorf("isCodedError(%s) = %v, want %v", frame, got, coded)
+		}
+	}
+}
+
 // R2: a frame that carries `type` or `attachment_id` twice, or in another case, is dropped.
 // encoding/json keeps the last case-insensitive match, so it relayed a report with no valid id
 // as an ordinary frame, and one with no `attachment_id` member as an addressed one.
@@ -451,7 +488,7 @@ func TestRegisterAbortsAStalledAddressedWriteAndLandsWithinItsBound(t *testing.T
 	bus := quietBus()
 	aborted := make(chan struct{})
 	chA := make(chan RelayFrame, 1)
-	a, _ := bus.RegisterSocket(context.Background(), "s", chA, sync.OnceFunc(func() { close(aborted) }))
+	a, _ := bus.RegisterSocket(context.Background(), "s", time.Time{}, chA, sync.OnceFunc(func() { close(aborted) }))
 	parked := make(chan struct{})
 	writeErr := make(chan error, 1)
 	go func() {
@@ -564,20 +601,20 @@ func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testin
 	bus := quietBus()
 	bus.DisplaceWait = time.Minute // the bound passes first
 	aborted := false
-	a, _ := bus.RegisterSocket(context.Background(), "s", make(chan RelayFrame, 1), func() { aborted = true })
+	a, _ := bus.RegisterSocket(context.Background(), "s", time.Time{}, make(chan RelayFrame, 1), func() { aborted = true })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type result struct {
 		signals BrowserSignals
-		ok      bool
+		err     error
 	}
 	done := make(chan result, 1)
 	ran := bus.WhileCurrent("s", a.AttachmentID, func() {
 		started := make(chan struct{})
 		go func() {
 			close(started)
-			s, ok := bus.RegisterSocket(ctx, "s", make(chan RelayFrame, 1), nil)
-			done <- result{s, ok}
+			s, err := bus.RegisterSocket(ctx, "s", time.Time{}, make(chan RelayFrame, 1), nil)
+			done <- result{s, err}
 		}()
 		select {
 		case <-started:
@@ -589,8 +626,8 @@ func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testin
 		cancel() // the bound passes while the write is still admitted
 		select {
 		case r := <-done:
-			if r.ok || r.signals.AttachmentID != "" {
-				t.Errorf("past its bound the registration returned %+v, %v; want nothing registered", r.signals, r.ok)
+			if !errors.Is(r.err, context.Canceled) || r.signals.AttachmentID != "" {
+				t.Errorf("past its bound the registration returned %+v, %v; want nothing registered and its bound's error", r.signals, r.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Error("the registration outlived its bound behind the admitted write")
@@ -607,7 +644,7 @@ func TestR1bRegisterGivesUpAtItsBoundAndLeavesThePreviousSocketCurrent(t *testin
 	}
 
 	// A bound that has already passed does not refuse a registration that need not wait.
-	if b, ok := bus.RegisterSocket(ctx, "s", make(chan RelayFrame, 1), nil); !ok || !bus.Current("s", b.AttachmentID) {
+	if b, err := bus.RegisterSocket(ctx, "s", time.Time{}, make(chan RelayFrame, 1), nil); err != nil || !bus.Current("s", b.AttachmentID) {
 		t.Fatal("a registration with nothing to wait for was refused because its bound had passed")
 	}
 }

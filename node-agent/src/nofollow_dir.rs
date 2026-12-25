@@ -24,6 +24,16 @@ pub(crate) fn open_dir(path: &Path) -> io::Result<File> {
 /// Opens the one entry `name` of `dir` as a directory. A symlink there fails with
 /// `ELOOP`, any other non-directory with `ENOTDIR`.
 pub(crate) fn open_dir_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    openat_dir(dir, name, libc::O_RDONLY)
+}
+
+/// [`open_dir_at`] for passing through: an `O_PATH` handle, which like a path lookup
+/// needs no read permission on the directory. [`read_dir`] and the `_at` steps take it.
+pub(crate) fn path_dir_at(dir: &File, name: &OsStr) -> io::Result<File> {
+    openat_dir(dir, name, libc::O_PATH)
+}
+
+fn openat_dir(dir: &File, name: &OsStr, mode: libc::c_int) -> io::Result<File> {
     let name = entry_name(name)?;
     // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both
     // alive for the call; the returned descriptor is owned by the new File.
@@ -31,7 +41,7 @@ pub(crate) fn open_dir_at(dir: &File, name: &OsStr) -> io::Result<File> {
         libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -167,6 +177,9 @@ mod tests {
 
         assert!(open_dir_at(&dir, OsStr::new("real")).is_ok());
         let e = open_dir_at(&dir, OsStr::new("link")).unwrap_err();
+        assert!(is_symlink_or_not_dir(&e), "{e}");
+        assert!(path_dir_at(&dir, OsStr::new("real")).is_ok());
+        let e = path_dir_at(&dir, OsStr::new("link")).unwrap_err();
         assert!(is_symlink_or_not_dir(&e), "{e}");
         assert!(mkdir_at(&dir, OsStr::new("link"), 0o755).is_err());
         assert!(open_dir(&d.path().join("link")).is_err());

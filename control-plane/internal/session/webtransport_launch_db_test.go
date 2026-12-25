@@ -459,7 +459,7 @@ func TestReconnectSendsOnlyTransportHashes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
+	if _, _, _, err := f.store.ConsumeSignalingToken(context.Background(), sig.Plaintext); err != nil {
 		t.Errorf("signaling token after a transport mint: %v", err)
 	}
 }

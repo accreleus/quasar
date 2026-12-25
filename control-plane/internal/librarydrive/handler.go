@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"slices"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
@@ -25,13 +24,12 @@ type Supporter interface {
 
 type Handler struct {
 	store     *Store
-	auditor   audit.Recorder
 	supporter Supporter
 }
 
 // NewHandler: a nil supporter reads every drive as unsupported.
-func NewHandler(store *Store, auditor audit.Recorder, supporter Supporter) *Handler {
-	return &Handler{store: store, auditor: auditor, supporter: supporter}
+func NewHandler(store *Store, supporter Supporter) *Handler {
+	return &Handler{store: store, supporter: supporter}
 }
 
 // Register wires the admin routes. admin must compose RequireAuth → RequireAdmin.
@@ -167,14 +165,11 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	in := Write{Name: *req.Name, AppID: *req.AppID, HostID: *req.HostID,
 		HostPath: *req.HostPath, ContainerPath: *req.ContainerPath, Enabled: req.Enabled == nil || *req.Enabled}
-	d, err := h.store.Create(r.Context(), in)
+	d, err := h.store.Create(r.Context(), user.ID, in)
 	if err != nil {
 		writeError(w, err, "no such app or host")
 		return
 	}
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "library_drive.create", "library_drive", d.ID, map[string]any{
-		"name": d.Name, "app_id": d.AppID, "host_id": d.HostID,
-		"host_path": d.HostPath, "container_path": d.ContainerPath, "enabled": d.Enabled})
 	httpx.WriteJSON(w, http.StatusCreated, h.withSupport(d))
 }
 
@@ -200,13 +195,10 @@ func (h *Handler) handlePatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	d, details, err := h.store.Patch(r.Context(), id, req.Name, req.Enabled)
+	d, err := h.store.Patch(r.Context(), user.ID, id, req.Name, req.Enabled)
 	if err != nil {
 		writeError(w, err, "no such library drive")
 		return
-	}
-	if details != nil {
-		audit.TryRecord(r.Context(), h.auditor, user.ID, "library_drive.update", "library_drive", id, details)
 	}
 	httpx.WriteJSON(w, http.StatusOK, h.withSupport(d))
 }
@@ -216,12 +208,10 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	details, err := h.store.Retire(r.Context(), id)
-	if err != nil {
+	if err := h.store.Retire(r.Context(), user.ID, id); err != nil {
 		writeError(w, err, "no such library drive")
 		return
 	}
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "library_drive.delete", "library_drive", id, details)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -230,12 +220,10 @@ func (h *Handler) handleRelease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	details, err := h.store.Release(r.Context(), id)
-	if err != nil {
+	if err := h.store.Release(r.Context(), user.ID, id); err != nil {
 		writeError(w, err, "no such library drive")
 		return
 	}
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "library_drive.release", "library_drive", id, details)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -270,13 +258,10 @@ func (h *Handler) handleAssign(w http.ResponseWriter, r *http.Request) {
 		seen[subjectKey(sub)] = true
 		subjects = append(subjects, sub)
 	}
-	d, details, err := h.store.Assign(r.Context(), id, subjects)
+	d, err := h.store.Assign(r.Context(), user.ID, id, subjects)
 	if err != nil {
 		writeError(w, err, "no such library drive or user")
 		return
-	}
-	if details != nil {
-		audit.TryRecord(r.Context(), h.auditor, user.ID, "library_drive.assign", "library_drive", id, details)
 	}
 	httpx.WriteJSON(w, http.StatusOK, h.withSupport(d))
 }

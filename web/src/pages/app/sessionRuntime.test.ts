@@ -22,6 +22,7 @@ import type { ICEServer } from "../../api/types";
 import { FrameRecordings } from "../../frames/frameRecorder";
 import { QuasarSession, type RebindOutcome } from "../../webrtc/session";
 import { ApiError } from "../../api/client";
+import { mintSignalingToken } from "../../api/library";
 import { RecoveryController, type RecoveryFailureKind } from "../../webrtc/recovery";
 
 // ── fakes ───────────────────────────────────────────────────────────────────
@@ -136,7 +137,16 @@ function snap(over: Partial<TelemetrySnapshot> = {}): TelemetrySnapshot {
   } as TelemetrySnapshot;
 }
 
-function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]; frames?: FrameRecordings | null } = {}) {
+function harness(
+  opts: {
+    mint?: () => Promise<unknown>;
+    iceServers?: ICEServer[];
+    video?: HTMLVideoElement;
+    heldEl?: HTMLCanvasElement;
+    replacement?: boolean;
+    frames?: FrameRecordings | null;
+  } = {},
+) {
   let transport!: FakeTransport;
   let emit!: (s: TelemetrySnapshot) => void;
   let telemetryArgs: TelemetryFactoryArgs | null = null;
@@ -196,17 +206,18 @@ function harness(opts: { mint?: () => Promise<unknown>; iceServers?: ICEServer[]
     isBenchModeEnabled: () => false,
   };
 
-  const video = videoEl();
+  const video = opts.video ?? videoEl();
   const runtime: SessionRuntime = createSessionRuntime({
     sessionId: "sess-1",
     authToken: "auth-1",
     signaling: {
       url: "wss://old",
       token: "tok-1",
-      replacement: false,
+      replacement: opts.replacement ?? false,
       iceServers: opts.iceServers,
     },
     videoEl: video,
+    heldEl: opts.heldEl,
     frames: opts.frames,
     callbacks,
     deps,
@@ -823,6 +834,37 @@ describe("mint retry with backoff (#128)", () => {
     expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
   });
 
+  it("gives up a mint that never answers after 10 s and mints again after the backoff (#1854)", async () => {
+    let mints = 0;
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit): Promise<unknown> =>
+      ++mints === 1
+        ? new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+        : Promise.resolve({
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ signaling: { url: "wss://new", token: "tok-2" } }),
+          }),
+    );
+    try {
+      const h = harness({ mint: mintSignalingToken as unknown as () => Promise<unknown> });
+      h.runtime.start();
+      h.transport.fireRecovery("failed");
+
+      await vi.advanceTimersByTimeAsync(10_999); // the limit, then all but 1 ms of the 1 s backoff
+      expect(mints).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mints).toBe(2);
+      expect(h.callbacks.onReplacementSignaling).toHaveBeenCalledWith({
+        url: "wss://new",
+        token: "tok-2",
+        iceServers: [],
+      });
+      expect(h.callbacks.onReconnectFailed).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("fails fast on a 4xx ApiError, without retrying or burning the budget", async () => {
     const mint = vi.fn(async () => {
       throw new ApiError(404, "session_not_found", "session gone");
@@ -1085,6 +1127,195 @@ describe("launch signals", () => {
 
     h.runtime.destroy();
     expect(cancelVideoFrameCallback).toHaveBeenCalledWith(77);
+  });
+});
+
+describe("the last picture through a rebuild (#1861)", () => {
+  /** One page's <video> and held canvas. As in a browser, a new source leaves the element with
+   *  no picture until its first frame. */
+  function stage() {
+    const video = videoEl();
+    let src: unknown = null;
+    let width = 0;
+    Object.defineProperties(video, {
+      srcObject: { get: () => src, set: (s: unknown) => void ((src = s), (width = 0)) },
+      readyState: { get: () => (width ? 4 : 0) },
+      videoWidth: { get: () => width },
+      videoHeight: { get: () => (width * 9) / 16 },
+    });
+    const held = document.createElement("canvas");
+    held.hidden = true;
+    const drawn: number[] = [];
+    held.getContext = (() => ({
+      drawImage: (s: HTMLVideoElement) => void drawn.push(s.videoWidth),
+    })) as never;
+    const paint = (w: number) => void (width = w);
+    const frame = (w = 1920) => {
+      paint(w);
+      video.dispatchEvent(new Event("loadeddata"));
+    };
+    const seat = (replacement: boolean) => {
+      const h = harness({ video, heldEl: held, replacement });
+      h.runtime.start();
+      return h;
+    };
+    /** The media path fails, and the page re-seats on the replacement coords. */
+    const rebuild = async (old: ReturnType<typeof harness>) => {
+      old.transport.fireRecovery("failed");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(old.callbacks.onReplacementSignaling).toHaveBeenCalledTimes(1);
+      old.runtime.destroy();
+      return seat(true);
+    };
+    const live = () => {
+      const h = seat(false);
+      h.transport.fireTrack();
+      frame();
+      return h;
+    };
+    return { video, held, drawn, paint, frame, seat, rebuild, live };
+  }
+
+  it("holds nothing on the first launch", () => {
+    const s = stage();
+    const h = s.seat(false);
+    h.transport.fireTrack();
+    expect(s.held.hidden).toBe(true);
+    s.frame();
+    expect(s.held.hidden).toBe(true);
+    expect(s.drawn).toEqual([]);
+  });
+
+  it("holds the old picture from the new track to its first frame, also when the old track ended", async () => {
+    const s = stage();
+    const b = await s.rebuild(s.live());
+    s.video.dispatchEvent(new Event("ended"));
+    expect(s.held.hidden).toBe(true); // the element still shows it itself
+
+    const stream = {} as MediaStream;
+    b.transport.fireTrack(stream);
+    expect(s.video.srcObject).toBe(stream);
+    expect(s.held.hidden).toBe(false);
+    expect([s.held.width, s.held.height]).toEqual([1920, 1080]);
+    expect(s.drawn).toEqual([1920]);
+    expect(b.runtime.getSnapshot().firstFrame).toBe(false);
+    expect(b.transport.flowingCalls).toBe(0);
+
+    s.frame(1280);
+    expect(s.held.hidden).toBe(true);
+    expect(s.held.width).toBe(0);
+    expect(b.runtime.getSnapshot().firstFrame).toBe(true);
+    expect(b.transport.flowingCalls).toBe(1);
+  });
+
+  it("keeps it through a second rebuild that comes before the first one's first frame", async () => {
+    const s = stage();
+    const b = await s.rebuild(s.live());
+    b.transport.fireTrack();
+    const c = await s.rebuild(b);
+    expect(s.held.hidden).toBe(false);
+    c.transport.fireTrack();
+    expect(s.held.hidden).toBe(false);
+    expect(s.drawn).toEqual([1920]); // the empty element is not drawn over it
+    s.frame();
+    expect(s.held.hidden).toBe(true);
+    expect(c.runtime.getSnapshot().firstFrame).toBe(true);
+  });
+
+  it("gives way to a late frame of the retired connection, which is not a first frame", async () => {
+    const s = stage();
+    const b = await s.rebuild(s.live());
+    b.transport.fireTrack();
+    const c = await s.rebuild(b);
+    s.frame(1280);
+    expect(s.held.hidden).toBe(true);
+    expect(c.runtime.getSnapshot().firstFrame).toBe(false);
+    c.transport.fireTrack();
+    expect(s.held.hidden).toBe(false);
+    expect(s.drawn).toEqual([1920, 1280]);
+  });
+
+  it("does not stand in for the frame a new track never produces", async () => {
+    const s = stage();
+    const b = await s.rebuild(s.live());
+    b.transport.fireTrack();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(b.runtime.getSnapshot().firstFrame).toBe(false);
+    b.transport.fireRecovery("degraded");
+    expect(b.runtime.getSnapshot().recovery?.phase).toBe("degraded");
+    expect(b.callbacks.onDisconnectSuspected).toHaveBeenCalled();
+    b.transport.fireRecovery("failed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b.callbacks.onReplacementSignaling).toHaveBeenCalledTimes(1);
+  });
+
+  it("plays the new sound at once, and only once", async () => {
+    const s = stage();
+    const a = s.live();
+    a.transport.onAudioTrack!({} as MediaStream);
+    const b = await s.rebuild(a);
+    expect(document.querySelectorAll("audio")).toHaveLength(0);
+    b.transport.fireTrack();
+    const sound = {} as MediaStream;
+    b.transport.onAudioTrack!(sound);
+    expect(s.held.hidden).toBe(false);
+    expect([...document.querySelectorAll("audio")].map((el) => el.srcObject)).toEqual([sound]);
+    s.frame();
+    expect(document.querySelectorAll("audio")).toHaveLength(1);
+    b.runtime.destroy();
+  });
+
+  it("swaps on a presented frame, or on loadeddata where a hidden tab presents none", async () => {
+    for (const hiddenTab of [false, true]) {
+      const s = stage();
+      const requestVideoFrameCallback = vi.fn((_present: () => void) => 1);
+      Object.assign(s.video, { requestVideoFrameCallback, cancelVideoFrameCallback: () => {} });
+      const b = await s.rebuild(s.live());
+      b.transport.fireTrack();
+      expect(s.held.hidden).toBe(false);
+      if (hiddenTab) s.frame();
+      else {
+        s.paint(1920);
+        requestVideoFrameCallback.mock.lastCall![0]();
+      }
+      expect(s.held.hidden).toBe(true);
+      expect(b.runtime.getSnapshot().firstFrame).toBe(true);
+    }
+  });
+
+  it("holds a WebTransport picture through the fallback until WebRTC's first frame", () => {
+    const s = stage();
+    s.held.hidden = false; // as webTransportRuntime left it
+    const h = s.seat(true);
+    h.transport.fireTrack();
+    expect(s.held.hidden).toBe(false);
+    s.frame();
+    expect(s.held.hidden).toBe(true);
+  });
+
+  it("leaves nothing behind when the page ends the session, and listens no more", async () => {
+    const s = stage();
+    const b = await s.rebuild(s.live());
+    b.transport.fireTrack();
+    b.runtime.destroy();
+    expect(s.held.hidden).toBe(true);
+    expect(s.held.width).toBe(0);
+    s.held.hidden = false;
+    s.frame();
+    expect(s.held.hidden).toBe(false);
+  });
+
+  it("still swaps when the picture cannot be drawn", async () => {
+    vi.spyOn(console, "debug").mockImplementation(() => {});
+    const s = stage();
+    const b = await s.rebuild(s.live());
+    s.held.getContext = (() => {
+      throw new Error("no memory");
+    }) as never;
+    const stream = {} as MediaStream;
+    b.transport.fireTrack(stream);
+    expect(s.video.srcObject).toBe(stream);
+    expect(s.held.hidden).toBe(true);
   });
 });
 

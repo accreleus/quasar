@@ -1169,7 +1169,8 @@ func (s *Store) endHeldPlay(ctx context.Context, hostID, sessionID string, detai
 	end, err := scanSession(tx.QueryRow(ctx, `UPDATE sessions SET state = 'stopped',
 		    state_detail = COALESCE($2, state_detail), launch_progress = NULL,
 		    ended_at = COALESCE(ended_at, now()),
-		    end_reason = COALESCE(end_reason, $3, $4)
+		    end_reason = COALESCE(end_reason, $3, $4),
+		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
 		WHERE id = $1::uuid RETURNING `+sessionCols, sessionID, detail, endReason, EndReasonOther))
 	if err != nil {
 		return nil, nil, fmt.Errorf("stop held session: %w", err)
@@ -1336,7 +1337,7 @@ func (c *Coordinator) failBeforeAgentCoded(sessionID, adoptID string, hostID *st
 		c.log.Info("launch abandoned during a stop; not failing the session",
 			"session_id", sessionID, "reason", reason)
 	} else {
-		c.failSessionCoded(sessionID, nil, reason, nil, "", code)
+		c.failSessionOwing(sessionID, nil, reason, nil, "", code, false) // no session_start was sent
 	}
 	if err := c.store.releaseUnusedSharedClaim(context.Background(), sessionID); err != nil {
 		c.log.Warn("releasing an unused shared home claim failed", "session_id", sessionID, "err", err)

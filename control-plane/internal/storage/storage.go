@@ -32,6 +32,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // Home is one user_homes bookkeeping row. The id and name fields are pointers
@@ -733,10 +735,9 @@ func (m *Manager) ListHomes(ctx context.Context, opts ListHomesOpts) ([]Home, st
 	return out, next, nil
 }
 
-// TombstonedHome names the (user, app) pair whose home was just tombstoned, so
-// the audit row says whose data is scheduled for deletion rather than only
-// echoing the home's uuid. AppName is empty when the app row is already gone
-// (user_homes.app_id is ON DELETE SET NULL, migration 0009).
+// TombstonedHome names the (user, app) pair whose home was just tombstoned.
+// AppName is empty when the app row is already gone (user_homes.app_id is ON
+// DELETE SET NULL, migration 0009).
 type TombstonedHome struct {
 	Username string
 	AppName  string
@@ -745,9 +746,9 @@ type TombstonedHome struct {
 // TombstoneHome sets gc_after = now() on a home row. Returns ErrHomeNotFound if
 // absent or ErrHomeInUse if a live session currently mounts it.
 //
-// The UPDATE returns the owning username and app name via RETURNING, so the
-// caller can audit a destructive action without a second round trip.
-func (m *Manager) TombstoneHome(ctx context.Context, id string) (TombstonedHome, error) {
+// The audit row names the user and app: whose data is scheduled for deletion is the
+// fact an operator reading it back needs.
+func (m *Manager) TombstoneHome(ctx context.Context, actorUserID, id string) (TombstonedHome, error) {
 	tx, err := m.pool.Begin(ctx)
 	if err != nil {
 		return TombstonedHome{}, fmt.Errorf("begin tombstone: %w", err)
@@ -809,6 +810,10 @@ func (m *Manager) TombstoneHome(ctx context.Context, id string) (TombstonedHome,
 	}
 	if appName != nil {
 		out.AppName = *appName
+	}
+	if err := audit.RecordTx(ctx, tx, actorUserID, "storage.home.tombstone", "storage_home", id,
+		map[string]any{"username": out.Username, "app_name": out.AppName}); err != nil {
+		return TombstonedHome{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return TombstonedHome{}, fmt.Errorf("commit tombstone: %w", err)

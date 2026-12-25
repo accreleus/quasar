@@ -3189,17 +3189,15 @@ async fn connect_and_run(
                     .running
                     .get(&session_id)
                     .map(|h| (h.gpu_index, h.codec));
-                // #503: get pending trace events out before the terminal state — the control
-                // plane drops them afterwards. The held `stopped` is terminal for the session.
-                if terminal || matches!(&event, SessionEvent::Held) {
-                    let routes = mgr.trace_routes();
-                    flush_pending_diagnostics(&mut tx, &mut *diagnostic_rx, &routes).await?;
-                }
-                let msgs = mgr.relay(&session_id, event);
-                for msg in &msgs {
-                    send(&mut tx, msg).await?;
-                    mgr.proof_delivered(msg, evt_tx);
-                }
+                let msgs = send_report(
+                    &mut tx,
+                    &mut *mgr,
+                    &mut *diagnostic_rx,
+                    evt_tx,
+                    &session_id,
+                    event,
+                )
+                .await?;
                 if terminal && msgs.iter().any(|m| matches!(m, AgentMsg::SessionState { .. })) {
                     // Console auto-start is level-triggered by capacity.
                     send_fresh_capacity(&mut tx, &mut *mgr).await?;
@@ -3348,6 +3346,43 @@ impl TraceRoutes {
             .unwrap_or_else(|| runtime_id.to_string());
         (!self.held.contains(&id)).then_some(id)
     }
+}
+
+/// Send what one runner report puts on the wire, and return it.
+///
+/// The report is relayed before anything is sent: a failed send ends the connection, and a
+/// terminal report `relay` had not seen by then would be gone instead of kept for the next one.
+async fn send_report<S>(
+    tx: &mut S,
+    mgr: &mut SessionManager,
+    diagnostic_rx: &mut Option<mpsc::Receiver<(String, crate::session::runner::TraceEvent)>>,
+    evt_tx: &mpsc::Sender<(String, SessionEvent)>,
+    session_id: &str,
+    event: SessionEvent,
+) -> anyhow::Result<Vec<AgentMsg>>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    // #503: get pending trace events out before the terminal state — the control plane drops
+    // them afterwards. The held `stopped` is terminal for the session. Routed as they stood
+    // before `relay`, which drops the session's label.
+    let routes = matches!(
+        &event,
+        SessionEvent::Stopped { .. }
+            | SessionEvent::Failed(_)
+            | SessionEvent::AppFailed { .. }
+            | SessionEvent::Held
+    )
+    .then(|| mgr.trace_routes());
+    let msgs = mgr.relay(session_id, event);
+    if let Some(routes) = routes {
+        flush_pending_diagnostics(tx, diagnostic_rx, &routes).await?;
+    }
+    for msg in &msgs {
+        send(tx, msg).await?;
+        mgr.proof_delivered(msg, evt_tx);
+    }
+    Ok(msgs)
 }
 
 /// Drain every pending diagnostic trace event so it reaches the control plane BEFORE
@@ -3659,8 +3694,9 @@ struct SessionManager {
     /// Ack-less qualified terminals emitted after a repeated or never-recorded
     /// session_stop. The control loop drains these after the command ack.
     home_cleanup_reports: Vec<AgentMsg>,
-    /// Terminal proofs produced and not yet sent, stored as semantic events and encoded for
-    /// the current connection at send time (amendment 59 via 106, amendment 108).
+    /// Terminal reports produced and not yet sent, proofs where the agent has a cleanup
+    /// ledger, stored as semantic events and encoded for the current connection at send time
+    /// (amendment 59 via 106, amendment 108).
     undelivered_proofs: Vec<UndeliveredProof>,
     /// A deterministic runtime seam for cleanup-proof tests. Production uses
     /// the durable application journal adapter when this is absent.
@@ -6285,19 +6321,10 @@ impl SessionManager {
                 let _ = t.join();
             }
             self.drop_running(&sid);
-            out.push(AgentMsg::SessionState {
-                session_id: sid,
-                state: "failed".to_string(),
-                detail: None,
-                error: Some("runner thread ended without reporting a terminal state".to_string()),
-                reason_code: None,
-                app_log_tail: None,
-                home_seed: None,
-                runtime_held: None,
-                launch_progress: None,
-                swap_id: None,
-                end_reason: None,
-            });
+            let event = SessionEvent::Failed(
+                "runner thread ended without reporting a terminal state".to_string(),
+            );
+            out.push(self.keep_until_sent(&sid, event, None, Arc::default()));
         }
         self.health.set_sessions(self.running.len());
         self.note_session_count();
@@ -7283,7 +7310,8 @@ impl SessionManager {
         raw_swap_id: Option<String>,
     ) -> Option<AgentMsg> {
         if self.home_cleanup.is_none() {
-            return Some(self.on_event(session_id, event));
+            self.drop_running(session_id);
+            return Some(self.keep_until_sent(session_id, event, raw_swap_id, Arc::default()));
         }
         let backstop = self.pending_home_terminal_backstop_interval();
         let handle = self.running.get_mut(session_id)?;
@@ -7349,17 +7377,30 @@ impl SessionManager {
         }
         let released = handle.home_released.clone();
         self.drop_running(session_id);
+        // A fresh build waiting on this runtime starts once the proof is sent, not produced:
+        // a failed send would otherwise let its progress reach the next connection first.
+        Some(self.keep_until_sent(session_id, event, raw_swap_id, released))
+    }
+
+    /// A terminal report for the wire, kept until [`Self::proof_delivered`] so that one whose
+    /// send fails goes out on the next connection. Without it the control plane learns from the
+    /// heartbeat only that the session is gone, and records `session_lost` (#1863).
+    fn keep_until_sent(
+        &mut self,
+        session_id: &str,
+        event: SessionEvent,
+        swap_id: Option<String>,
+        released: Arc<AtomicBool>,
+    ) -> AgentMsg {
         let proof = UndeliveredProof {
             session_id: session_id.to_string(),
             event,
-            swap_id: raw_swap_id,
+            swap_id,
             released,
         };
         let msg = proof.encode(self.lifecycle_v1);
-        // A fresh build waiting on this runtime starts once the proof is sent, not produced:
-        // a failed send would otherwise let its progress reach the next connection first.
         self.undelivered_proofs.push(proof);
-        Some(msg)
+        msg
     }
 
     /// `msg` was sent: a terminal proof it carries releases whatever waits on it, and a report
@@ -12943,6 +12984,11 @@ mod tests {
             }
             other => panic!("expected session_state, got {other:?}"),
         }
+        assert_eq!(
+            mgr.undelivered_proofs().len(),
+            1,
+            "kept until its send succeeds"
+        );
         assert!(mgr.running.is_empty());
         assert!(live_refs.lock().unwrap().is_empty());
     }
@@ -16132,6 +16178,110 @@ mod tests {
         let (reason, app_failed) = launch_failure(&never()).unwrap();
         assert!(!app_failed, "an absent client is no fault of the app");
         assert!(host_probe::launch_failure::explains(&reason, app_failed).is_empty());
+    }
+
+    /// #1863: a report whose send fails is kept and sent on the next connection, whether the
+    /// failing send was the report's own or that of a trace event flushed ahead of it.
+    #[tokio::test]
+    async fn a_never_connected_report_whose_send_fails_goes_out_on_the_next_connection() {
+        for (ledgered, traced) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("ledger {ledgered}, trace pending {traced}");
+            let directory = tempfile::tempdir().unwrap();
+            let (mut mgr, warm) = warm_manager();
+            mgr.lifecycle_v1 = true;
+            if ledgered {
+                let mut ledger =
+                    crate::home_cleanup::HomeCleanupLedger::open_after_startup_cleanup(
+                        directory.path().join("ledger"),
+                    )
+                    .unwrap();
+                ledger.record_active("p0").unwrap();
+                mgr.home_cleanup = Some(ledger);
+                mgr.home_source_retire = Some(Arc::new(|_: &str| true));
+            }
+            let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+            assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+            warm.started.recv_timeout(WAIT).unwrap();
+            mgr.relay("p0", SessionEvent::Running);
+            mgr.running["p0"].stop.store(true, Ordering::Relaxed);
+            wait_finished(&mgr, "p0");
+
+            let (trace_tx, trace_rx) = mpsc::channel(1);
+            if traced {
+                let trace = crate::session::runner::TraceEvent {
+                    ts_unix_ms: 1,
+                    event: "transport.failed",
+                    payload: serde_json::json!({}),
+                };
+                trace_tx.try_send(("p0".to_string(), trace)).unwrap();
+            }
+            let mut dead = Box::pin(futures_util::sink::unfold((), |(), _msg: Message| async {
+                Err::<(), tungstenite::Error>(tungstenite::Error::ConnectionClosed)
+            }));
+            let sent = send_report(
+                &mut dead,
+                &mut mgr,
+                &mut Some(trace_rx),
+                &warm.evt_tx,
+                "p0",
+                SessionEvent::AppFailed {
+                    reason: "idle: transport never established".to_string(),
+                    reason_code: crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+                    app_log_tail: Vec::new(),
+                },
+            )
+            .await;
+            assert!(sent.is_err(), "{case}: the socket was dead");
+            assert!(
+                mgr.running_ids().is_empty(),
+                "{case}: the next heartbeat omits it, so only the report can say why"
+            );
+
+            mgr.begin_connection(Vec::new(), Vec::new());
+            let replay = as_wire(mgr.undelivered_proofs());
+            assert_eq!(replay.len(), 1, "{case}: {replay:?}");
+            assert_eq!(replay[0]["session_id"], "p0", "{case}");
+            assert_eq!(replay[0]["state"], "failed", "{case}");
+            assert_eq!(replay[0]["reason_code"], "client_never_connected", "{case}");
+            assert_eq!(replay[0]["end_reason"], "idle_timeout", "{case}");
+            assert_eq!(
+                replay[0]["error"], "idle: transport never established",
+                "{case}"
+            );
+            mgr.proof_delivered(&mgr.undelivered_proofs()[0], &warm.evt_tx);
+            assert!(
+                mgr.undelivered_proofs().is_empty(),
+                "{case}: sent once, never again"
+            );
+        }
+    }
+
+    /// A report that was sent is not kept: the next connection must not repeat it.
+    #[tokio::test]
+    async fn a_sent_terminal_report_is_not_kept_for_the_next_connection() {
+        let (mut mgr, warm) = warm_manager();
+        let cfg = steam_cfg(SessionKind::Play, "-applaunch 620", (1920, 1080));
+        assert!(acked(start(&mut mgr, &warm, "p0", cfg, None)));
+        warm.started.recv_timeout(WAIT).unwrap();
+        mgr.running["p0"].stop.store(true, Ordering::Relaxed);
+        let mut live = Box::pin(futures_util::sink::unfold((), |(), _msg: Message| async {
+            Ok::<(), tungstenite::Error>(())
+        }));
+        let sent = send_report(
+            &mut live,
+            &mut mgr,
+            &mut None,
+            &warm.evt_tx,
+            "p0",
+            SessionEvent::Failed("encoder lost".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(sent.as_slice(), [AgentMsg::SessionState { state, .. }] if state == "failed"),
+            "{sent:?}"
+        );
+        assert!(mgr.undelivered_proofs().is_empty());
     }
 
     /// #1862: the never-connected reap's `stopping` goes out only where the control plane

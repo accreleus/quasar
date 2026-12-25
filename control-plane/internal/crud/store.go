@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/admission"
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/images"
 	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/managedhome"
@@ -1596,9 +1597,7 @@ func (s *store) attachAdmissionRestrictions(ctx context.Context, hosts []Host) e
 // deleteApp hard-deletes an app in one transaction: 404 if absent, 409 on any
 // non-terminal session (ErrAppHasActiveSessions), tombstone its managed homes
 // for GC, then DELETE — terminal sessions cascade (migration 0014), home rows'
-// app_id is SET NULL (migration 0009). Returns the deleted name and the ids of
-// the library drives it retired for the audit record; the existence check
-// doubles as the name read.
+// app_id is SET NULL (migration 0009). Returns the deleted name.
 //
 // deleteDerived is the caller's explicit opt-in (§4.1) to taking derived tiles
 // with it. The FK (apps_parent_external_uk, ON DELETE CASCADE) is an integrity
@@ -1606,10 +1605,10 @@ func (s *store) attachAdmissionRestrictions(ctx context.Context, hosts []Host) e
 // derived tile and their favourites/artwork, irreversibly. So the API refuses
 // first and lists what would go (ErrAppHasDerivedTiles); only an explicit
 // "yes, those too" proceeds.
-func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (string, []string, error) {
+func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived bool) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", nil, fmt.Errorf("begin delete app tx: %w", err)
+		return "", fmt.Errorf("begin delete app tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
@@ -1617,24 +1616,24 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	// provider, as updateApp: a designation committing in between would go unseen.
 	for _, p := range libraryProviders {
 		if err := images.LockProviderApp(ctx, tx, p); err != nil {
-			return "", nil, err
+			return "", err
 		}
 	}
 	if err := librarydrive.Lock(ctx, tx); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	if err := refuseLastProviderAppWhileDiscoveryOn(ctx, tx, id); err != nil {
-		return "", nil, err
+		return "", err
 	}
 
 	var name string
 	var parentID *string
 	err = tx.QueryRow(ctx, `SELECT name,parent_app_id::text FROM apps WHERE id::text = $1`, id).Scan(&name, &parentID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil, ErrNotFound
+		return "", ErrNotFound
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("check app exists: %w", err)
+		return "", fmt.Errorf("check app exists: %w", err)
 	}
 
 	// Counted inside the transaction so a tile created between the handler's
@@ -1643,10 +1642,10 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		var tiles int
 		if err := tx.QueryRow(ctx,
 			`SELECT COUNT(*) FROM apps WHERE parent_app_id::text = $1`, id).Scan(&tiles); err != nil {
-			return "", nil, fmt.Errorf("count derived tiles: %w", err)
+			return "", fmt.Errorf("count derived tiles: %w", err)
 		}
 		if tiles > 0 {
-			return "", nil, ErrAppHasDerivedTiles
+			return "", ErrAppHasDerivedTiles
 		}
 	}
 
@@ -1654,7 +1653,7 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	// takes this app's key share and then a claim on it. While this waits for one launch, new
 	// launches of the app and its tiles queue behind it.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(5, hashtext($1::text))`, id); err != nil {
-		return "", nil, fmt.Errorf("lock app: %w", err)
+		return "", fmt.Errorf("lock app: %w", err)
 	}
 
 	// Also refuses on a session against a derived tile: without this,
@@ -1668,13 +1667,13 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		ORDER BY s.id FOR UPDATE OF s
 	`, id)
 	if err != nil {
-		return "", nil, fmt.Errorf("lock app sessions: %w", err)
+		return "", fmt.Errorf("lock app sessions: %w", err)
 	}
 	for sessionRows.Next() {
 		var sessionID, state string
 		if err := sessionRows.Scan(&sessionID, &state); err != nil {
 			sessionRows.Close()
-			return "", nil, err
+			return "", err
 		}
 		if state != "stopped" && state != "failed" {
 			active++
@@ -1683,34 +1682,34 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	err = sessionRows.Err()
 	sessionRows.Close()
 	if err != nil {
-		return "", nil, fmt.Errorf("read app sessions: %w", err)
+		return "", fmt.Errorf("read app sessions: %w", err)
 	}
 	if active > 0 {
-		return "", nil, ErrAppHasActiveSessions
+		return "", ErrAppHasActiveSessions
 	}
 	if parentID == nil {
 		claimRows, err := tx.Query(ctx, `SELECT pending_home_token IS NOT NULL
 			FROM managed_home_claims WHERE canonical_app_id=$1::uuid
 			ORDER BY user_id,canonical_app_id FOR UPDATE`, id)
 		if err != nil {
-			return "", nil, fmt.Errorf("lock app home claims: %w", err)
+			return "", fmt.Errorf("lock app home claims: %w", err)
 		}
 		var held bool
 		for claimRows.Next() {
 			var pending bool
 			if err := claimRows.Scan(&pending); err != nil {
 				claimRows.Close()
-				return "", nil, err
+				return "", err
 			}
 			held = held || pending
 		}
 		err = claimRows.Err()
 		claimRows.Close()
 		if err != nil {
-			return "", nil, fmt.Errorf("read app home claims: %w", err)
+			return "", fmt.Errorf("read app home claims: %w", err)
 		}
 		if held {
-			return "", nil, ErrHomeCleanupPending
+			return "", ErrHomeCleanupPending
 		}
 	}
 
@@ -1720,27 +1719,34 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	if _, err := tx.Exec(ctx,
 		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 ORDER BY id FOR UPDATE)
 		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
-		return "", nil, fmt.Errorf("tombstone app homes: %w", err)
+		return "", fmt.Errorf("tombstone app homes: %w", err)
 	}
 
 	// The app's drives are retired, so their roots stay reserved (control-api.md §Library drives).
 	retired, err := librarydrive.RetireForApp(ctx, tx, id)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 
 	// Delete the app; terminal sessions cascade (migration 0014).
 	tag, err := tx.Exec(ctx, `DELETE FROM apps WHERE id::text = $1`, id)
 	if err != nil {
-		return "", nil, fmt.Errorf("delete app: %w", homeCleanupDeleteError(err))
+		return "", fmt.Errorf("delete app: %w", homeCleanupDeleteError(err))
 	}
 	if tag.RowsAffected() == 0 {
-		return "", nil, ErrNotFound
+		return "", ErrNotFound
+	}
+	details := map[string]any{"name": name, "delete_derived": deleteDerived}
+	if len(retired) > 0 {
+		audit.CapIDs(details, "retired_library_drives", retired)
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "app.delete", "app", id, details); err != nil {
+		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", nil, err
+		return "", err
 	}
-	return name, retired, nil
+	return name, nil
 }
 
 // deleteHost hard-deletes a host in one transaction: 404 if absent, 409 on any
@@ -1804,7 +1810,7 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // Guarded by TestDeleteHostWaitsForRunningTransitionBeforeTombstone,
 // TestDeleteHostLocksEndedSessionsBeforeClaims and, at each other site, its *Waits* or
 // *DoNotDeadlock test.
-func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
+func (s *store) deleteHost(ctx context.Context, actorID, id string) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", fmt.Errorf("begin delete host tx: %w", err)
@@ -1876,6 +1882,10 @@ func (s *store) deleteHost(ctx context.Context, id string) (string, error) {
 	}
 	if tag.RowsAffected() == 0 {
 		return "", ErrNotFound
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "host.delete", "host", id,
+		map[string]any{"node_name": nodeName}); err != nil {
+		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", err

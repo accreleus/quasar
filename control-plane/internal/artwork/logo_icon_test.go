@@ -205,7 +205,7 @@ func TestOrphanPruneKeepsCachedLogoAndIcon(t *testing.T) {
 		t.Fatal("the prune deleted a referenced logo or icon")
 	}
 
-	if err := h.svc.Clear(ctx, appID); err != nil {
+	if err := h.svc.Clear(ctx, "", appID); err != nil {
 		t.Fatal(err)
 	}
 	if logo, icon := h.logoIconURLs(t, appID); logo != nil || icon != nil {

@@ -839,7 +839,7 @@ func postEffective(
 	// UI-P5: the zero AppProfileRestriction is "unrestricted", which is the
 	// behaviour this neutrality harness is measuring — no app in the 0036 fixture
 	// has an allow-list, and this must keep reproducing the pre-UI-P5 numbers.
-	profileID, err := store.ResolveDefaultProfile(ctx, userID, launchApp, ev.RecommendedID, AppProfileRestriction{})
+	profileID, err := store.ResolveDefaultProfile(ctx, userID, launchApp, ev.RecommendedID, AppProfileRestriction{}, nil)
 	if err != nil {
 		t.Fatalf("resolve default profile: %v", err)
 	}

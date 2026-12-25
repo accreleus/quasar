@@ -132,7 +132,7 @@ func TestDeleteAppHeldHomeRefusesWithoutTombstone(t *testing.T) {
 			t.Errorf("clear test hold: %v", cleanupErr)
 		}
 	})
-	_, _, err = s.deleteApp(ctx, ids.appID, false)
+	_, err = s.deleteApp(ctx, "", ids.appID, false)
 	if !errors.Is(err, ErrHomeCleanupPending) {
 		t.Fatalf("held app delete = %v", err)
 	}
@@ -152,7 +152,7 @@ func TestDeleteApp_RefusedWhileActive(t *testing.T) {
 	// Insert a running session.
 	insertSession(t, pool, ids, "running")
 
-	_, _, err := s.deleteApp(context.Background(), ids.appID, false)
+	_, err := s.deleteApp(context.Background(), "", ids.appID, false)
 	if !errors.Is(err, ErrAppHasActiveSessions) {
 		t.Fatalf("expected ErrAppHasActiveSessions, got: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 	// Managed home — should be tombstoned.
 	homeID := insertHome(t, pool, ids)
 
-	name, _, err := s.deleteApp(context.Background(), ids.appID, false)
+	name, err := s.deleteApp(context.Background(), "", ids.appID, false)
 	if err != nil {
 		t.Fatalf("deleteApp: %v", err)
 	}
@@ -209,7 +209,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 func TestDeleteApp_NotFound(t *testing.T) {
 	pool := testPool(t)
 	s := &store{pool: pool}
-	_, _, err := s.deleteApp(context.Background(), "00000000-0000-0000-0000-000000000000", false)
+	_, err := s.deleteApp(context.Background(), "", "00000000-0000-0000-0000-000000000000", false)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got: %v", err)
 	}
@@ -225,7 +225,7 @@ func TestDeleteHost_RefusedWhileActiveSessions(t *testing.T) {
 	ids := seedBasic(t, pool)
 	insertSession(t, pool, ids, "starting")
 
-	_, err := s.deleteHost(context.Background(), ids.hostID)
+	_, err := s.deleteHost(context.Background(), "", ids.hostID)
 	if !errors.Is(err, ErrHostHasActiveSessions) {
 		t.Fatalf("expected ErrHostHasActiveSessions, got: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestDeleteHostWaitsForRunningTransitionBeforeTombstone(t *testing.T) {
 	var locked string
 	mustExec(t, tx.QueryRow(ctx, `SELECT id::text FROM sessions WHERE id=$1::uuid FOR UPDATE`, sessionID).Scan(&locked))
 	result := make(chan error, 1)
-	go func() { _, err := s.deleteHost(ctx, ids.hostID); result <- err }()
+	go func() { _, err := s.deleteHost(ctx, "", ids.hostID); result <- err }()
 	select {
 	case err := <-result:
 		t.Fatalf("host deletion passed locked running transition: %v", err)
@@ -333,7 +333,7 @@ func TestDeleteHost_Succeeds(t *testing.T) {
 	sessionID := insertSession(t, pool, ids, "failed")
 	homeID := insertHome(t, pool, ids)
 
-	nodeName, err := s.deleteHost(context.Background(), ids.hostID)
+	nodeName, err := s.deleteHost(context.Background(), "", ids.hostID)
 	if err != nil {
 		t.Fatalf("deleteHost: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestDeleteHost_Succeeds(t *testing.T) {
 func TestDeleteHost_NotFound(t *testing.T) {
 	pool := testPool(t)
 	s := &store{pool: pool}
-	_, err := s.deleteHost(context.Background(), "00000000-0000-0000-0000-000000000000")
+	_, err := s.deleteHost(context.Background(), "", "00000000-0000-0000-0000-000000000000")
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestDeleteApp_RefusedWhileASessionSharesItsHome(t *testing.T) {
 		VALUES ($1, $2, $3, $4, 'running', 1280, 720, 60, 6000, $5) RETURNING id::text`,
 		ids.userID, desktop, ids.hostID, ids.gpuID, ids.appID).Scan(new(string)))
 
-	_, _, err := s.deleteApp(context.Background(), ids.appID, false)
+	_, err := s.deleteApp(context.Background(), "", ids.appID, false)
 	if !errors.Is(err, ErrAppHasActiveSessions) {
 		t.Fatalf("delete of an app whose home a live session shares = %v, want ErrAppHasActiveSessions", err)
 	}
@@ -420,7 +420,7 @@ func TestDeleteAppDoesNotWaitOnAHostDelete(t *testing.T) {
 	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, ids.hostID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.deleteApp(ctx, ids.appID, false); err != nil {
+	if _, err := s.deleteApp(ctx, "", ids.appID, false); err != nil {
 		t.Fatalf("delete an app while a host delete holds the host of its home: %v", err)
 	}
 	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), host_id = NULL WHERE host_id::text = $1`, ids.hostID); err != nil {
@@ -458,7 +458,7 @@ func TestDeleteHostLocksEndedSessionsBeforeClaims(t *testing.T) {
 	_, err = other.Exec(ctx, `SELECT id::text,state FROM sessions WHERE user_id=$1::uuid ORDER BY id FOR UPDATE`, ids.userID)
 	mustExec(t, err)
 	deleted := make(chan error, 1)
-	go func() { _, err := s.deleteHost(ctx, ids.hostID); deleted <- err }()
+	go func() { _, err := s.deleteHost(ctx, "", ids.hostID); deleted <- err }()
 	awaitLockWait(t, ctx, pool, "the host delete")
 	if _, err := other.Exec(ctx, `SELECT pending_home_token IS NOT NULL FROM managed_home_claims
 		WHERE user_id=$1::uuid ORDER BY user_id,canonical_app_id FOR UPDATE`, ids.userID); err != nil {
@@ -505,7 +505,7 @@ func TestDeleteHostDoesNotWaitOnAUserOrAppRow(t *testing.T) {
 	_, err = held.Exec(ctx, `SELECT 1 FROM apps WHERE id=$1::uuid FOR UPDATE`, ids.appID)
 	mustExec(t, err)
 
-	if _, err := s.deleteHost(ctx, ids.hostID); err != nil {
+	if _, err := s.deleteHost(ctx, "", ids.hostID); err != nil {
 		t.Fatalf("delete a host while a user delete and an app delete hold the rows of its home: %v", err)
 	}
 	var orphaned bool
@@ -614,7 +614,7 @@ func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
 				t.Fatalf("%s ended before its home claim: %v", side, err)
 			}
 			deleted := make(chan error, 1)
-			go func() { _, _, err := s.deleteApp(ctx, ids.appID, false); deleted <- err }()
+			go func() { _, err := s.deleteApp(ctx, "", ids.appID, false); deleted <- err }()
 			awaitLockWait(t, ctx, pool, "the app delete")
 			open()
 			if err := <-done; err != nil {
@@ -635,11 +635,11 @@ func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
 	tombstoned := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for name, del := range map[string]func(context.Context, *store, basicIDs) error{
 		"host": func(ctx context.Context, s *store, ids basicIDs) error {
-			_, err := s.deleteHost(ctx, ids.hostID)
+			_, err := s.deleteHost(ctx, "", ids.hostID)
 			return err
 		},
 		"app": func(ctx context.Context, s *store, ids basicIDs) error {
-			_, _, err := s.deleteApp(ctx, ids.appID, false)
+			_, err := s.deleteApp(ctx, "", ids.appID, false)
 			return err
 		},
 	} {

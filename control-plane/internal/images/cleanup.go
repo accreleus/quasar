@@ -37,7 +37,6 @@ type CleanupService struct {
 		EnsureHost(context.Context, string) error
 		RetryHostImage(context.Context, string, string) error
 	}
-	auditor            audit.Recorder
 	mu                 sync.Mutex
 	journalRequests    map[string]pendingCleanupJournal
 	inventorySnapshots map[string]trackedCleanupInventory
@@ -97,7 +96,6 @@ func (s *CleanupService) SetEnsurer(e interface {
 }) {
 	s.ensurer = e
 }
-func (s *CleanupService) SetAuditor(a audit.Recorder) { s.auditor = a }
 
 func newCleanupAttemptID() (string, error) {
 	var b [16]byte
@@ -368,7 +366,7 @@ func reasonCleanupConflict(reason string, current *CleanupCandidate) *CleanupCon
 	return conflict
 }
 
-func (s *CleanupService) Request(ctx context.Context, hostID string, req CleanupRequest) (CleanupAttempt, int, *CleanupConflict, error) {
+func (s *CleanupService) Request(ctx context.Context, actorID, hostID string, req CleanupRequest) (CleanupAttempt, int, *CleanupConflict, error) {
 	var zero CleanupAttempt
 	if req.ImageID == "" || len(req.ImageID) > 128 || req.Version == "" || len(req.Version) > 128 ||
 		req.ImageRef == "" || len(req.ImageRef) > 1024 || req.RuntimeImageID == "" || len(req.RuntimeImageID) > 256 {
@@ -517,6 +515,11 @@ func (s *CleanupService) Request(ctx context.Context, hostID string, req Cleanup
 		(id,host_id,image_id,version,image_ref,runtime_image_id,generation,state,created_at,updated_at)
 		VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7,'removing',now(),now())`,
 		attemptID, hostID, req.ImageID, req.Version, req.ImageRef, req.RuntimeImageID, newGeneration); err != nil {
+		return zero, 0, nil, err
+	}
+	// The one row that names who ordered the removal: the agent's outcome has no actor.
+	if err := audit.RecordTx(ctx, tx, actorID, "image.cleanup.requested", "image", req.ImageID,
+		map[string]any{"host_id": hostID, "attempt_id": attemptID, "version": req.Version}); err != nil {
 		return zero, 0, nil, err
 	}
 	// Retire journal proofs from earlier attempts before this attempt becomes
@@ -1076,6 +1079,12 @@ func (s *CleanupService) ImageVersionsChanged(ctx context.Context, hostID string
 }
 
 func (s *CleanupService) ImageCleanupState(ctx context.Context, hostID string, state agentws.ImageCleanupStateMsg) {
+	s.cleanupState(ctx, hostID, state, false)
+}
+
+// cleanupState applies one report. reconciled marks one the control plane made from
+// a retired journal entry and fresh inventory, not one the agent sent.
+func (s *CleanupService) cleanupState(ctx context.Context, hostID string, state agentws.ImageCleanupStateMsg, reconciled bool) {
 	if state.AttemptID == "" || state.Generation == "" || state.State != "removed" && state.State != "failed" && state.State != "unknown" {
 		return
 	}
@@ -1187,15 +1196,23 @@ func (s *CleanupService) ImageCleanupState(ctx context.Context, hostID string, s
 			return
 		}
 	}
+	if newState == "removed" {
+		actions := []string{"image.cleanup.removed"}
+		if reconciled {
+			actions = append(actions, "image.cleanup.reconciled")
+		}
+		for _, action := range actions {
+			if err := audit.RecordTx(ctx, tx, "", action, "image", a.ImageID,
+				map[string]any{"host_id": hostID, "attempt_id": state.AttemptID, "version": a.Version}); err != nil {
+				return // no ack, so the agent keeps the outcome and its next journal replays it
+			}
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return
 	}
 	if newState == "unknown" {
 		return
-	}
-	if newState == "removed" {
-		audit.TryRecord(ctx, s.auditor, "", "image.cleanup.removed", "image", a.ImageID,
-			map[string]any{"host_id": hostID, "attempt_id": state.AttemptID, "version": a.Version})
 	}
 	_ = s.ackTerminal(hostID, state.AttemptID, state.Generation)
 	if s.ensurer != nil {
@@ -1273,16 +1290,9 @@ func (s *CleanupService) ImageCleanupJournal(ctx context.Context, hostID string,
 		}
 		// A synthetic report is tied to the retired journal ID and the
 		// current connection's exact inventory, then passes the same CAS.
-		s.ImageCleanupState(ctx, hostID, agentws.ImageCleanupStateMsg{AttemptID: id, ImageID: a.ImageID,
+		s.cleanupState(ctx, hostID, agentws.ImageCleanupStateMsg{AttemptID: id, ImageID: a.ImageID,
 			Version: a.Version, ImageRef: a.ImageRef, RuntimeImageID: a.RuntimeImageID,
-			Generation: strconv.FormatInt(gen, 10), State: state})
-		if state == "removed" {
-			var persisted string
-			if s.pool.QueryRow(ctx, `SELECT state FROM host_image_cleanup_attempts WHERE id=$1::uuid`, id).Scan(&persisted) == nil && persisted == "removed" {
-				audit.TryRecord(ctx, s.auditor, "", "image.cleanup.reconciled", "image", a.ImageID,
-					map[string]any{"host_id": hostID, "attempt_id": id, "version": a.Version})
-			}
-		}
+			Generation: strconv.FormatInt(gen, 10), State: state}, true)
 	}
 }
 

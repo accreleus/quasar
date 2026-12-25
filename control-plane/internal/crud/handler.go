@@ -1250,15 +1250,10 @@ func (h *Handler) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	// ("1", "yes") can't trigger a silent cascade.
 	deleteDerived := r.URL.Query().Get("delete_derived") == "true"
 
-	name, retired, err := h.store.deleteApp(r.Context(), id, deleteDerived)
+	_, err := h.store.deleteApp(r.Context(), derefOr(actorID(r), ""), id, deleteDerived)
 	switch {
 	case err == nil:
 		h.nudgeImages(r.Context())
-		details := map[string]any{"name": name, "delete_derived": deleteDerived}
-		if len(retired) > 0 {
-			audit.CapIDs(details, "retired_library_drives", retired)
-		}
-		h.recordActivity(r, "app.delete", "app", id, details)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "app not found")
@@ -1297,10 +1292,9 @@ func (h *Handler) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodeName, err := h.store.deleteHost(r.Context(), id)
+	_, err := h.store.deleteHost(r.Context(), derefOr(actorID(r), ""), id)
 	switch {
 	case err == nil:
-		h.recordActivity(r, "host.delete", "host", id, map[string]any{"node_name": nodeName})
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "host not found")

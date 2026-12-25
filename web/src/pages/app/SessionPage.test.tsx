@@ -140,6 +140,7 @@ vi.mock("./webTransportRuntime", async () => {
         setVirtualPad() {},
         isCaptured: () => false,
         cancelRecovery() {},
+        noteSessionEnded() {},
         hasMicSlot: () => false,
         attachMicTrack: () => Promise.resolve(),
         detachMicTrack: () => Promise.resolve(),

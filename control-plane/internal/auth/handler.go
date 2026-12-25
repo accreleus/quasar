@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 	"github.com/accreleus/quasar/control-plane/internal/ratelimit"
 )
@@ -52,9 +51,6 @@ type Handler struct {
 	plaintext *ratelimit.FailureLimiter
 	log       *slog.Logger
 
-	// auditor records the admin user-management mutations; nil in tests.
-	auditor audit.Recorder
-
 	// Device sign-in (amendment 102): publicBaseURL is PUBLIC_BASE_URL; the
 	// limiters are control-api.md §Device sign-in "Rate limits".
 	publicBaseURL    string
@@ -69,10 +65,10 @@ type Handler struct {
 }
 
 // NewHandler builds the auth HTTP handler.
-func NewHandler(svc *Service, auditors ...audit.Recorder) *Handler {
+func NewHandler(svc *Service) *Handler {
 	// 10 quick attempts, then ~1 every 5s per IP — generous for humans,
 	// useless for credential stuffing.
-	h := &Handler{
+	return &Handler{
 		svc:       svc,
 		limiter:   newLoginLimiter(10, 5*time.Second),
 		plaintext: ratelimit.NewFailureLimiter(10, time.Minute, 4096),
@@ -86,10 +82,6 @@ func NewHandler(svc *Service, auditors ...audit.Recorder) *Handler {
 		pairingPoll:  newLoginLimiter(120, pairingPollRefill),
 		redeemMiss:   newLoginLimiter(10, redeemMissRefill),
 	}
-	if len(auditors) > 0 {
-		h.auditor = auditors[0]
-	}
-	return h
 }
 
 // WithTrustedProxies configures which direct peers' X-Forwarded-For may be
@@ -412,7 +404,8 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "role must be user or admin")
 		return
 	}
-	u, changed, err := h.svc.UpdateUser(r.Context(), id, req.Role, req.Disabled, req.MaxConcurrentSessions)
+	caller, _ := UserFromContext(r.Context())
+	u, err := h.svc.UpdateUser(r.Context(), caller.ID, id, req.Role, req.Disabled, req.MaxConcurrentSessions)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "user not found")
@@ -425,9 +418,6 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not update user")
 		return
 	}
-	// After the error switch, like handleDeleteUser: the feed records what
-	// happened, so a refused change must leave no row.
-	h.recordUserUpdate(r, id, req.Role, req.Disabled, req.MaxConcurrentSessions, changed)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": toAdminUserResp(u)})
 }
 
@@ -455,31 +445,6 @@ func (h *Handler) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "Managed home cleanup is pending")
 	default:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not delete user")
-	}
-}
-
-// recordUserUpdate writes one row PER CHANGED FIELD: role, quota and the
-// disable switch are separate operator intentions with separate severities, and
-// collapsing them into one "user.updated" row would lose which one happened.
-// Values only where the value is the point (the new role, the new quota); never
-// a password, never an email. A field carried with the value the row already
-// held records nothing (#624): the feed shows what changed, not what was sent.
-func (h *Handler) recordUserUpdate(r *http.Request, id string, role *string, disabled *bool, quota *int32, changed UserChanges) {
-	caller, _ := UserFromContext(r.Context())
-	if changed.Role {
-		audit.TryRecord(r.Context(), h.auditor, caller.ID, "user.role_changed", "user", id,
-			map[string]any{"role": *role})
-	}
-	if changed.Disabled {
-		action := "user.enabled"
-		if *disabled {
-			action = "user.disabled"
-		}
-		audit.TryRecord(r.Context(), h.auditor, caller.ID, action, "user", id, nil)
-	}
-	if changed.Quota {
-		audit.TryRecord(r.Context(), h.auditor, caller.ID, "user.quota_changed", "user", id,
-			map[string]any{"max_concurrent_sessions": *quota})
 	}
 }
 

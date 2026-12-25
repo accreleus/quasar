@@ -208,15 +208,21 @@ func checkEnabledCount(ctx context.Context, tx Querier, appID, hostID, except st
 	return nil
 }
 
-// boundSQL is true while a runtime on host $1 may still be bound to a source overlapping $2:
-// its session is non-terminal or is a cleanup hold's historical session. One statement, so a
-// session that ends between two reads is not missed. NULL mount_sources and a hold whose
-// session row is missing count as bound to every path.
+// mayRunSQL is true while session s may still have a runtime, and so its mounts, on its host:
+// it is not over, its host has not said it finished ending it (teardown_held), it is an ended
+// adopter that owes its own cleanup proof (adopter_stop_pending), or a cleanup hold names it.
+// Durable columns only, so a control-plane restart changes no answer. Twin: the checks of
+// migrations/0132_library_drives.down.sql.
+const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held OR s.adopter_stop_pending
+		OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id))`
+
+// boundSQL is true while a runtime on host $1 may still be bound to a source overlapping $2.
+// One statement, so a session that ends between two reads is not missed. NULL mount_sources
+// and a hold whose session row is missing count as bound to every path.
 var boundSQL = `SELECT EXISTS (
 		SELECT 1 FROM sessions s
 		WHERE s.host_id = $1::uuid
-		  AND (s.state NOT IN ('stopped','failed')
-		       OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id))
+		  AND ` + mayRunSQL + `
 		  AND (s.mount_sources IS NULL
 		       OR EXISTS (SELECT 1 FROM unnest(s.mount_sources) src WHERE ` + sqlOverlaps("src", "$2::text") + `)))
 	OR ` + orphanHoldSQL
@@ -279,10 +285,16 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 	return nil
 }
 
+// recordTx writes a drive write's audit row in its transaction, all five kinds: a drive says
+// which users reach which host path. guarded by TestDriveWritesCommitWithTheirAuditRow
+func recordTx(ctx context.Context, tx pgx.Tx, actorID, action, id string, details map[string]any) error {
+	return audit.RecordTx(ctx, tx, actorID, "library_drive."+action, "library_drive", id, details)
+}
+
 // Create declares a drive. It takes the drive lock, then the host's row FOR UPDATE, so it and
 // a transaction that holds any lock on the host row (scheduling, a swap guard, a reserved-roots
 // read) each see the other. A weaker mode here would let a key share read stale roots.
-func (s *Store) Create(ctx context.Context, w Write) (Drive, error) {
+func (s *Store) Create(ctx context.Context, actorID string, w Write) (Drive, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Drive{}, fmt.Errorf("begin drive create: %w", err)
@@ -349,19 +361,24 @@ func (s *Store) Create(ctx context.Context, w Write) (Drive, error) {
 	if err != nil {
 		return Drive{}, err
 	}
+	if err := recordTx(ctx, tx, actorID, "create", id, map[string]any{
+		"name": d.Name, "app_id": d.AppID, "host_id": d.HostID,
+		"host_path": d.HostPath, "container_path": d.ContainerPath, "enabled": d.Enabled}); err != nil {
+		return Drive{}, err
+	}
 	return d, tx.Commit(ctx)
 }
 
-// Patch changes name and enabled. details is nil for a repeat of the current values, which
-// writes nothing; otherwise it holds the changed fields with their previous values.
-func (s *Store) Patch(ctx context.Context, id string, name *string, enabled *bool) (Drive, map[string]any, error) {
+// Patch changes name and enabled. A repeat of the current values writes nothing; the audit
+// row of a change holds the changed fields with their previous values.
+func (s *Store) Patch(ctx context.Context, actorID, id string, name *string, enabled *bool) (Drive, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Drive{}, nil, fmt.Errorf("begin drive update: %w", err)
+		return Drive{}, fmt.Errorf("begin drive update: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if err := Lock(ctx, tx); err != nil {
-		return Drive{}, nil, err
+		return Drive{}, err
 	}
 	var curName, appID, hostID, containerPath string
 	var curEnabled bool
@@ -369,10 +386,10 @@ func (s *Store) Patch(ctx context.Context, id string, name *string, enabled *boo
 		FROM library_drives WHERE id = $1::uuid AND retired_at IS NULL FOR UPDATE`, id).
 		Scan(&curName, &curEnabled, &appID, &hostID, &containerPath)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Drive{}, nil, ErrNotFound
+		return Drive{}, ErrNotFound
 	}
 	if err != nil {
-		return Drive{}, nil, fmt.Errorf("lock library drive: %w", err)
+		return Drive{}, fmt.Errorf("lock library drive: %w", err)
 	}
 	details := map[string]any{}
 	newName, newEnabled := curName, curEnabled
@@ -385,8 +402,7 @@ func (s *Store) Patch(ctx context.Context, id string, name *string, enabled *boo
 		details["enabled"], details["previous_enabled"] = newEnabled, curEnabled
 	}
 	if len(details) == 0 {
-		d, err := getDrive(ctx, tx, id)
-		return d, nil, err
+		return getDrive(ctx, tx, id)
 	}
 	// Every audit row names its drive; previous_name says whether the name changed.
 	details["name"] = newName
@@ -395,44 +411,47 @@ func (s *Store) Patch(ctx context.Context, id string, name *string, enabled *boo
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM library_drives
 			WHERE app_id = $1::uuid AND host_id = $2::uuid AND name = $3 AND retired_at IS NULL AND id <> $4::uuid)`,
 			appID, hostID, newName, id).Scan(&taken); err != nil {
-			return Drive{}, nil, fmt.Errorf("read sibling drive names: %w", err)
+			return Drive{}, fmt.Errorf("read sibling drive names: %w", err)
 		}
 		if taken {
-			return Drive{}, nil, conflict("name_taken", "the app already has a drive with this name on this host")
+			return Drive{}, conflict("name_taken", "the app already has a drive with this name on this host")
 		}
 	}
 	// Disabling is always accepted; only an enable re-runs the checks.
 	if newEnabled && !curEnabled {
 		app, err := readProviderApp(ctx, tx, appID)
 		if err != nil {
-			return Drive{}, nil, err
+			return Drive{}, err
 		}
 		if err := checkCollides(app, containerPath); err != nil {
-			return Drive{}, nil, err
+			return Drive{}, err
 		}
 		if err := checkEnabledCount(ctx, tx, appID, hostID, id); err != nil {
-			return Drive{}, nil, err
+			return Drive{}, err
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE library_drives SET name = $2, enabled = $3 WHERE id = $1::uuid`, id, newName, newEnabled); err != nil {
-		return Drive{}, nil, fmt.Errorf("update library drive: %w", err)
+		return Drive{}, fmt.Errorf("update library drive: %w", err)
 	}
 	d, err := getDrive(ctx, tx, id)
 	if err != nil {
-		return Drive{}, nil, err
+		return Drive{}, err
 	}
-	return d, details, tx.Commit(ctx)
+	if err := recordTx(ctx, tx, actorID, "update", id, details); err != nil {
+		return Drive{}, err
+	}
+	return d, tx.Commit(ctx)
 }
 
 // Retire is DELETE: the row stays as a retired root and keeps its root reserved.
-func (s *Store) Retire(ctx context.Context, id string) (map[string]any, error) {
+func (s *Store) Retire(ctx context.Context, actorID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin drive retire: %w", err)
+		return fmt.Errorf("begin drive retire: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if err := Lock(ctx, tx); err != nil {
-		return nil, err
+		return err
 	}
 	var name, appID, hostID, hostPath, containerPath string
 	err = tx.QueryRow(ctx, `UPDATE library_drives SET retired_at = now()
@@ -440,64 +459,70 @@ func (s *Store) Retire(ctx context.Context, id string) (map[string]any, error) {
 		RETURNING name, app_id::text, host_id::text, host_path, container_path`, id).
 		Scan(&name, &appID, &hostID, &hostPath, &containerPath)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("retire library drive: %w", err)
+		return fmt.Errorf("retire library drive: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM library_drive_assignments WHERE drive_id = $1::uuid`, id); err != nil {
-		return nil, fmt.Errorf("delete drive assignments: %w", err)
+		return fmt.Errorf("delete drive assignments: %w", err)
 	}
-	return map[string]any{"name": name, "app_id": appID, "host_id": hostID,
-		"host_path": hostPath, "container_path": containerPath}, tx.Commit(ctx)
+	if err := recordTx(ctx, tx, actorID, "delete", id, map[string]any{"name": name, "app_id": appID,
+		"host_id": hostID, "host_path": hostPath, "container_path": containerPath}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Release forgets a retired root and its folder records. It locks the drive's row before it
 // reads the sessions, and a scheduling transaction locks each drive row it puts in a set, so
 // each sees the other.
-func (s *Store) Release(ctx context.Context, id string) (map[string]any, error) {
+func (s *Store) Release(ctx context.Context, actorID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin drive release: %w", err)
+		return fmt.Errorf("begin drive release: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if err := Lock(ctx, tx); err != nil {
-		return nil, err
+		return err
 	}
 	var name, hostID, hostPath string
 	var retired bool
 	err = tx.QueryRow(ctx, `SELECT name, host_id::text, host_path, retired_at IS NOT NULL
 		FROM library_drives WHERE id = $1::uuid FOR UPDATE`, id).Scan(&name, &hostID, &hostPath, &retired)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("lock library drive: %w", err)
+		return fmt.Errorf("lock library drive: %w", err)
 	}
 	if !retired {
-		return nil, conflict("not_retired", "the drive is not retired; delete it first")
+		return conflict("not_retired", "the drive is not retired; delete it first")
 	}
 	var held bool
 	err = tx.QueryRow(ctx, `SELECT EXISTS (
 			SELECT 1 FROM sessions s
 			WHERE s.library_drives @> jsonb_build_array(jsonb_build_object('id', $2::text))
-			  AND (s.state NOT IN ('stopped','failed')
-			       OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id)))
+			  AND `+mayRunSQL+`)
 		OR `+orphanHoldSQL, hostID, id).Scan(&held)
 	if err != nil {
-		return nil, fmt.Errorf("read sessions holding the drive: %w", err)
+		return fmt.Errorf("read sessions holding the drive: %w", err)
 	}
 	if held {
-		return nil, conflict("in_use", "a runtime may still hold the drive; retry once its session has ended and its cleanup is proven")
+		return conflict("in_use", "a runtime may still hold the drive; retry once its session has ended and its cleanup is proven")
 	}
 	var folders int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM library_drive_folders WHERE drive_id = $1::uuid`, id).Scan(&folders); err != nil {
-		return nil, fmt.Errorf("count drive folders: %w", err)
+		return fmt.Errorf("count drive folders: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM library_drives WHERE id = $1::uuid`, id); err != nil {
-		return nil, fmt.Errorf("release library drive: %w", err)
+		return fmt.Errorf("release library drive: %w", err)
 	}
-	return map[string]any{"name": name, "host_id": hostID, "host_path": hostPath, "folders": folders}, tx.Commit(ctx)
+	if err := recordTx(ctx, tx, actorID, "release", id, map[string]any{"name": name, "host_id": hostID,
+		"host_path": hostPath, "folders": folders}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // subjectKey is a subject as the audit row and the set comparison name it: "all" or the user id.
@@ -508,25 +533,24 @@ func subjectKey(s Subject) string {
 	return *s.ID
 }
 
-// Assign replaces the drive's subjects as a whole. details is nil for a repeat of the
-// current set, which writes nothing.
-func (s *Store) Assign(ctx context.Context, id string, subjects []Subject) (Drive, map[string]any, error) {
+// Assign replaces the drive's subjects as a whole. A repeat of the current set writes nothing.
+func (s *Store) Assign(ctx context.Context, actorID, id string, subjects []Subject) (Drive, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Drive{}, nil, fmt.Errorf("begin drive assign: %w", err)
+		return Drive{}, fmt.Errorf("begin drive assign: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if err := Lock(ctx, tx); err != nil {
-		return Drive{}, nil, err
+		return Drive{}, err
 	}
 	var locked string
 	err = tx.QueryRow(ctx, `SELECT id::text FROM library_drives
 		WHERE id = $1::uuid AND retired_at IS NULL FOR UPDATE`, id).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Drive{}, nil, ErrNotFound
+		return Drive{}, ErrNotFound
 	}
 	if err != nil {
-		return Drive{}, nil, fmt.Errorf("lock library drive: %w", err)
+		return Drive{}, fmt.Errorf("lock library drive: %w", err)
 	}
 	want := []string{}
 	users := []string{}
@@ -542,36 +566,38 @@ func (s *Store) Assign(ctx context.Context, id string, subjects []Subject) (Driv
 	var known int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM users
 		WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE) u`, users).Scan(&known); err != nil {
-		return Drive{}, nil, fmt.Errorf("read drive subjects: %w", err)
+		return Drive{}, fmt.Errorf("read drive subjects: %w", err)
 	}
 	if known != len(users) {
-		return Drive{}, nil, ErrNotFound
+		return Drive{}, ErrNotFound
 	}
 	have, err := scanStrings(tx.Query(ctx, `SELECT COALESCE(subject_id::text, 'all')
 		FROM library_drive_assignments WHERE drive_id = $1::uuid ORDER BY 1`, id))
 	if err != nil {
-		return Drive{}, nil, fmt.Errorf("read drive assignments: %w", err)
+		return Drive{}, fmt.Errorf("read drive assignments: %w", err)
 	}
 	slices.Sort(have)
-	var details map[string]any
 	if !slices.Equal(have, want) {
 		if _, err := tx.Exec(ctx, `DELETE FROM library_drive_assignments WHERE drive_id = $1::uuid`, id); err != nil {
-			return Drive{}, nil, fmt.Errorf("clear drive assignments: %w", err)
+			return Drive{}, fmt.Errorf("clear drive assignments: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO library_drive_assignments (drive_id, subject_type, subject_id)
 			SELECT $1::uuid, CASE WHEN k = 'all' THEN 'all' ELSE 'user' END, NULLIF(k, 'all')::uuid
 			FROM unnest($2::text[]) k`, id, want); err != nil {
-			return Drive{}, nil, fmt.Errorf("write drive assignments: %w", err)
+			return Drive{}, fmt.Errorf("write drive assignments: %w", err)
 		}
-		details = map[string]any{}
+		details := map[string]any{}
 		audit.CapIDs(details, "subjects", want)
 		audit.CapIDs(details, "previous_subjects", have)
+		if err := recordTx(ctx, tx, actorID, "assign", id, details); err != nil {
+			return Drive{}, err
+		}
 	}
 	d, err := getDrive(ctx, tx, id)
 	if err != nil {
-		return Drive{}, nil, err
+		return Drive{}, err
 	}
-	return d, details, tx.Commit(ctx)
+	return d, tx.Commit(ctx)
 }
 
 // Folders lists the folders minted on a drive, retired or not: by username, then the folders

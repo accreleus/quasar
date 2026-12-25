@@ -19,43 +19,55 @@ type DB interface {
 // ErrHostNotFound is returned for an id that names no host.
 var ErrHostNotFound = errors.New("host not found")
 
-// Load reads one host's reported endpoint and override. A malformed stored column reads as
-// not reported, never an error.
+// Columns is what Row scans, from hosts aliased h; a session read joins it so its row and its
+// host's endpoint come from one statement.
+const Columns = `(h.status = 'online' AND h.agent_disconnected_at IS NULL),
+	h.transports, h.wt_port, h.wt_addresses, h.wt_certificates, h.wt_public_url, h.wt_public_certificate`
+
+// Row receives Columns. Every column may be NULL: a LEFT JOIN that found no host reads as a host
+// that is offline and never reported.
+type Row struct {
+	online                              *bool
+	transports, addresses, certificates []byte
+	port                                *int
+	publicURL, publicCert               *string
+}
+
+func (r *Row) Dest() []any {
+	return []any{&r.online, &r.transports, &r.port, &r.addresses, &r.certificates, &r.publicURL, &r.publicCert}
+}
+
+// Host decodes the row. A malformed stored column reads as not reported, never an error.
+func (r *Row) Host() Host {
+	h := Host{Online: r.online != nil && *r.online}
+	if len(r.transports) > 0 {
+		rep := &Reported{Addresses: []string{}, Certificates: []Certificate{}}
+		if json.Unmarshal(r.transports, &rep.Transports) == nil {
+			if r.port != nil {
+				rep.Port = *r.port
+			}
+			_ = json.Unmarshal(r.addresses, &rep.Addresses)
+			_ = json.Unmarshal(r.certificates, &rep.Certificates)
+			h.Reported = rep
+		}
+	}
+	if r.publicURL != nil && r.publicCert != nil {
+		h.Override = &Override{PublicURL: *r.publicURL, Certificate: *r.publicCert}
+	}
+	return h
+}
+
+// Load reads one host's reported endpoint and override.
 func Load(ctx context.Context, db DB, hostID string) (Host, error) {
-	var (
-		online                              bool
-		transports, addresses, certificates []byte
-		port                                *int
-		publicURL                           *string
-		publicCert                          string
-	)
-	err := db.QueryRow(ctx, `
-		SELECT (status = 'online' AND agent_disconnected_at IS NULL),
-		       transports, wt_port, wt_addresses, wt_certificates, wt_public_url, wt_public_certificate
-		FROM hosts WHERE id = $1::uuid
-	`, hostID).Scan(&online, &transports, &port, &addresses, &certificates, &publicURL, &publicCert)
+	var r Row
+	err := db.QueryRow(ctx, `SELECT `+Columns+` FROM hosts h WHERE h.id = $1::uuid`, hostID).Scan(r.Dest()...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Host{}, ErrHostNotFound
 	}
 	if err != nil {
 		return Host{}, fmt.Errorf("load host webtransport: %w", err)
 	}
-	h := Host{Online: online}
-	if len(transports) > 0 {
-		r := &Reported{Addresses: []string{}, Certificates: []Certificate{}}
-		if json.Unmarshal(transports, &r.Transports) == nil {
-			if port != nil {
-				r.Port = *port
-			}
-			_ = json.Unmarshal(addresses, &r.Addresses)
-			_ = json.Unmarshal(certificates, &r.Certificates)
-			h.Reported = r
-		}
-	}
-	if publicURL != nil {
-		h.Override = &Override{PublicURL: *publicURL, Certificate: publicCert}
-	}
-	return h, nil
+	return r.Host(), nil
 }
 
 // Record stores the agent's capacity report wholesale: a report without WebTransport clears the

@@ -833,7 +833,7 @@ describe("nextDisplayEpochMs", () => {
 });
 
 describe("createWebTransportRuntime", () => {
-  function setup(opts: { draws?: boolean; noWebGpu?: boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
+  function setup(opts: { draws?: boolean; noWebGpu?: boolean; heldEl?: HTMLCanvasElement; redraw?: () => boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
     const agent = new FakeAgent();
     agent.replies = [[helloAck(0, avcC())]];
     const decoders: FakeDecoder[] = [];
@@ -845,6 +845,7 @@ describe("createWebTransportRuntime", () => {
         f.close();
         return opts.draws ?? true;
       },
+      redraw: opts.redraw,
       destroy: vi.fn(),
     };
     const canvas = document.createElement("canvas");
@@ -854,6 +855,7 @@ describe("createWebTransportRuntime", () => {
       authToken: "auth",
       coords: COORDS,
       canvas,
+      heldEl: opts.heldEl,
       callbacks,
       deps: {
         createTransport: (o) => new WebTransportMedia({ ...o, createWebTransport: agent.create, sleep: async () => {} }),
@@ -1424,6 +1426,55 @@ describe("createWebTransportRuntime", () => {
     rt.start();
     await vi.waitFor(() => expect(callbacks.onFallback).toHaveBeenCalledWith("decoder_unsupported", expect.any(String)));
     expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "a fallback holds the picture, copied in the task that redrew it", close: 4400, redraws: true, held: true },
+    { name: "a fallback with no picture to redraw holds nothing", close: 4400, redraws: false, held: false },
+    { name: "the session's own end holds nothing", close: 4404, redraws: true, held: false },
+  ])("$name (#1861)", async ({ close, redraws, held }) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // As in Chromium: the canvas can be read only in the task that drew it.
+    let readable = false;
+    const redraw = () => {
+      readable = redraws;
+      queueMicrotask(() => (readable = false));
+      return redraws;
+    };
+    const copied: boolean[] = [];
+    const heldEl = document.createElement("canvas");
+    heldEl.hidden = true;
+    const drawImage = vi.fn(() => void copied.push(readable));
+    heldEl.getContext = (() => ({ drawImage })) as never;
+    if (close === 4400) {
+      // One read per loss, one token for the reconnect: nothing is left for the next test.
+      const live = { session: { state: "running" } } as never;
+      vi.mocked(getSession).mockResolvedValueOnce(live).mockResolvedValueOnce(live);
+      vi.mocked(mintTransportToken).mockResolvedValueOnce({
+        transport_options: { webtransport: { ...COORDS, token: "tok-2" } },
+      } as never);
+    }
+    const { agent, callbacks, canvas, presenter, rt } = setup({ heldEl, redraw });
+    rt.start();
+    await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+    agent.last.closeWith(close);
+    if (close === 4400) {
+      // The first loss reconnects; the second falls back.
+      await vi.waitFor(() => expect(agent.sent("hello")).toHaveLength(2));
+      await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+      expect(copied).toEqual([]);
+      agent.last.closeWith(close);
+    }
+    await vi.waitFor(() =>
+      expect(close === 4400 ? callbacks.onFallback : callbacks.onTransportFailed).toHaveBeenCalledTimes(1),
+    );
+    expect(heldEl.hidden).toBe(!held);
+    expect(copied).toEqual(held ? [true] : []);
+    if (held) {
+      expect(drawImage).toHaveBeenCalledWith(canvas, 0, 0);
+      expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(presenter.destroy).mock.invocationCallOrder[0]);
+    }
+    rt.destroy();
   });
 
   it("reports a presenter failure, and counts no frame it did not draw", async () => {
@@ -2223,6 +2274,31 @@ describe("createWebTransportRuntime fallback", () => {
       expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
     });
 
+    it("retries a session read that never answers on WebTransport, after 10 s and the backoff (#1854)", async () => {
+      const { getSession: realGetSession } =
+        await vi.importActual<typeof import("../api/library")>("../api/library");
+      vi.useFakeTimers();
+      const { agent, callbacks, rt } = setup();
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      vi.mocked(getSession).mockImplementation(realGetSession);
+      let reads = 0;
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit): Promise<unknown> => {
+        if (url !== "/v1/sessions/s1") return Promise.reject(new TypeError("Failed to fetch"));
+        return ++reads === 1
+          ? new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)))
+          : Promise.resolve({ ok: true, status: 200, text: async () => '{"session":{"state":"running"}}' });
+      });
+      agent.last.closeWith(4400);
+      await vi.advanceTimersByTimeAsync(10_900);
+      expect(reads).toBe(1);
+      expect(rt.getSnapshot().recovery?.phase).toBe("reconnecting");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reads).toBe(2);
+      expect(agent.sent("hello").map((h) => h.token)).toEqual(["tok-1", "tok-2"]);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+    });
+
     it("connectivity recovery leaves the media reconnect available immediately", async () => {
       const { agent, callbacks, rt } = await offline();
       networkBack();
@@ -2329,6 +2405,38 @@ describe("createWebTransportRuntime fallback", () => {
       expect(agent.conns).toHaveLength(1);
       expect(callbacks.onFallback).not.toHaveBeenCalled();
       expect(callbacks.onTransportFailed).toHaveBeenCalledTimes(end === "deadline" ? 1 : 0);
+    });
+
+    it("the page's terminal read ends the recovery, whatever its own read in flight then says", async () => {
+      vi.useFakeTimers();
+      const { agent, rt, callbacks } = setup();
+      rt.start();
+      await vi.advanceTimersByTimeAsync(10);
+      let reply!: (v: Awaited<ReturnType<typeof getSession>>) => void;
+      vi.mocked(getSession).mockReturnValue(new Promise((resolve) => { reply = resolve; }));
+      agent.last.closeWith(4400);
+      await vi.advanceTimersByTimeAsync(100);
+      rt.noteSessionEnded();
+      reply({ session: { state: "running" } } as never);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mintTransportToken).not.toHaveBeenCalled();
+      expect(agent.conns).toHaveLength(1);
+      expect(callbacks.onFallback).not.toHaveBeenCalled();
+      expect(callbacks.onTransportFailed).toHaveBeenCalledTimes(1);
+      expect(callbacks.onTransportFailed).toHaveBeenCalledWith("The session ended.");
+    });
+
+    it("the page's terminal read after a failed reconnect fell back replaces the reconnecting notice", async () => {
+      const { agent, callbacks, rt } = await offline();
+      agent.refuseHandshake = true;
+      networkBack();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(callbacks.onFallback).toHaveBeenCalledTimes(1);
+      expect(rt.getSnapshot().recovery?.phase).toBe("reconnecting");
+      rt.noteSessionEnded();
+      expect(rt.getSnapshot().recovery).toMatchObject({ phase: "failed", message: "The session has ended." });
+      expect(callbacks.onFallback).toHaveBeenCalledTimes(1);
+      expect(callbacks.onTransportFailed).not.toHaveBeenCalled();
     });
 
     it("cancels the wait and ignores later online events", async () => {

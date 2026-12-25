@@ -945,6 +945,12 @@ func (s *Store) SetRule(ctx context.Context, parentID, source, externalID, rule,
 		res.Revoked = int(revoked.RowsAffected())
 	}
 
+	// An Ignore revokes entitlements fleet-wide.
+	if err := audit.RecordTx(ctx, tx, orEmpty(actorID), "app.library.rule.set", "app", parentID, map[string]any{
+		"external_id": externalID, "rule": rule, "disabled": res.Disabled, "revoked": res.Revoked,
+	}); err != nil {
+		return res, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return res, fmt.Errorf("commit set rule: %w", err)
 	}
@@ -954,11 +960,16 @@ func (s *Store) SetRule(ctx context.Context, parentID, source, externalID, rule,
 // DeleteRule removes a rule, returning the appid to whatever layer 1 says about
 // it. It does not re-enable or re-disable anything: the next scan applies the
 // ladder afresh.
-func (s *Store) DeleteRule(ctx context.Context, parentID, source, externalID string) error {
+func (s *Store) DeleteRule(ctx context.Context, parentID, source, externalID string, actorID *string) error {
 	if err := s.requireProviderApp(ctx, parentID); err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin delete rule: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
 		DELETE FROM library_appid_rules
 		 WHERE parent_app_id = $1::uuid AND external_source = $2 AND external_id = $3
 	`, parentID, source, externalID)
@@ -968,7 +979,18 @@ func (s *Store) DeleteRule(ctx context.Context, parentID, source, externalID str
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if err := audit.RecordTx(ctx, tx, orEmpty(actorID), "app.library.rule.delete", "app", parentID,
+		map[string]any{"external_id": externalID}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func orEmpty(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 // --- "Seen, not published" (§8.2) --------------------------------------------

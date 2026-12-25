@@ -359,8 +359,9 @@ func toSessionResp(s Session) sessionResp {
 
 // rereadSessionResp re-reads the row and serializes it under its per-session
 // and per-host lifecycle locks so mutation responses carry the exact revision
-// of their envelope. Falls back to s if the follow-up read fails after the
-// mutation already committed.
+// of their envelope. The mutation has committed, so a failed follow-up read must
+// still answer: it falls back to s, through the fence that keeps one revision
+// from serving two values of reconnectable.transport.
 func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp {
 	if h.store != nil {
 		if _, resp, err := h.lockedSessionResp(ctx, s.ID); err == nil {
@@ -369,6 +370,9 @@ func (h *Handler) rereadSessionResp(ctx context.Context, s Session) sessionResp 
 	}
 	if h.coord == nil {
 		return toSessionResp(s)
+	}
+	if fenced, _, err := h.coord.fenceTransportUsable(ctx, s); err == nil {
+		s = fenced
 	}
 	return h.sessionRespHeld(s)
 }
@@ -948,11 +952,15 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 			items = append(items, h.sessionRespHeld(s))
 			continue
 		}
-		if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
-			items = append(items, resp)
-		} else if !errors.Is(rerr, ErrNotFound) {
-			items = append(items, h.sessionRespHeld(s))
+		_, resp, err := h.lockedSessionResp(r.Context(), s.ID)
+		if errors.Is(err, ErrNotFound) {
+			continue
 		}
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
+			return
+		}
+		items = append(items, resp)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nullable(next)})
 }
@@ -1487,13 +1495,15 @@ func (h *Handler) handleAdminList(w http.ResponseWriter, r *http.Request) {
 		case s.State.IsTerminal():
 			sr = h.sessionRespHeld(s.Session)
 		default:
-			if _, resp, rerr := h.lockedSessionResp(r.Context(), s.ID); rerr == nil {
-				sr = resp
-			} else if errors.Is(rerr, ErrNotFound) {
+			_, resp, err := h.lockedSessionResp(r.Context(), s.ID)
+			if errors.Is(err, ErrNotFound) {
 				continue
-			} else {
-				sr = h.sessionRespHeld(s.Session)
 			}
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not list sessions")
+				return
+			}
+			sr = resp
 		}
 		item := adminSessionResp{
 			sessionResp: sr,

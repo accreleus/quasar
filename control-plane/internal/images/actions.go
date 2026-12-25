@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
@@ -204,7 +205,7 @@ func (s *Store) Install(ctx context.Context, id string, lazy bool) (CatalogImage
 // host_images is deleted here rather than by an FK cascade because those rows
 // FK image_catalog, not the adoption row (migration 0055) — the image stays in
 // the catalog, only this instance's adoption ends.
-func (s *Store) Uninstall(ctx context.Context, id string) error {
+func (s *Store) Uninstall(ctx context.Context, actorID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin uninstall: %w", err)
@@ -250,6 +251,9 @@ func (s *Store) Uninstall(ctx context.Context, id string) error {
 
 	if _, err := tx.Exec(ctx, `DELETE FROM host_images WHERE image_id = $1`, id); err != nil {
 		return fmt.Errorf("delete host_images id=%q: %w", id, err)
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "image.uninstalled", "image", id, nil); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit uninstall id=%q: %w", id, err)

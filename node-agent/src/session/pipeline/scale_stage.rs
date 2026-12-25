@@ -464,9 +464,7 @@ pub(super) fn build_scale_stage(
             if supported {
                 let f = tail_filter()?;
                 let scale = make("vulkanscale")?;
-                let linear = super::source_branch::linear_encode_src_for(
-                    super::source_branch::session_gpu_vendor(cfg),
-                );
+                let linear = super::source_branch::linear_encode_src(cfg);
                 super::source_branch::set_encode_src_properties(&scale, linear, None);
                 (tail_chain(vec![scale], f.clone()), Some(f))
             } else {
@@ -653,18 +651,32 @@ mod tests {
             .map(|e| e.factory().unwrap().name().to_string())
             .collect();
         assert_eq!(names, vec!["vulkanscale", "capsfilter"]);
-        // The scaler gets the compositor's LINEAR choice for this host's vendor, where it has
-        // the property.
-        let scale = &stage.elements[0];
-        if scale.find_property("linear-encode-src").is_some() {
-            let cfg = cfg_for(EncoderChoice::Vulkan, 1920, 1080);
-            let want = super::super::source_branch::linear_encode_src_for(
-                super::super::source_branch::session_gpu_vendor(&cfg),
-            );
-            assert_eq!(scale.property::<bool>("linear-encode-src"), want);
-        }
         assert_eq!(stage.launch, (1920, 1080));
         assert_eq!(stage.current(), (1920, 1080));
+    }
+
+    #[test]
+    fn the_scaler_gets_linear_on_amd_and_on_an_unknown_vendor_only() {
+        use crate::gpu_vendor::GpuVendor;
+        gst::init().unwrap();
+        if !vulkanscale_present() {
+            return self_skip("needs a GPU: vulkanscale registers only with one");
+        }
+        for (vendor, linear) in [
+            (Some(GpuVendor::Amd), true),
+            (Some(GpuVendor::Nvidia), false),
+            (Some(GpuVendor::Intel), false),
+            (None, true),
+        ] {
+            let cfg = cfg_for(EncoderChoice::Vulkan, 1920, 1080);
+            cfg.encode_src_vendor.set(vendor).unwrap();
+            let stage = build_scale_stage(&cfg, None).unwrap();
+            assert_eq!(
+                stage.elements[0].property::<bool>("linear-encode-src"),
+                linear,
+                "{vendor:?}"
+            );
+        }
     }
 
     // "Old pin": no elements, no filter, and set_size is a hard error — which the control

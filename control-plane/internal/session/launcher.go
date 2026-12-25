@@ -102,7 +102,7 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		in := c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID)
 		lp.evalIn = &in
 		ev := profile.EvaluateLaunchProfiles(restriction.Filter(catalog), in)
-		resolved, err := c.store.ResolveDefaultProfile(ctx, userID, app, ev.RecommendedID, restriction)
+		resolved, err := c.store.ResolveDefaultProfile(ctx, userID, app, ev.RecommendedID, restriction, usableDefaults(ev.Profiles, lp))
 		if err != nil {
 			return LaunchResult{}, err
 		}
@@ -1282,11 +1282,6 @@ func (c *Coordinator) failStartUnsupported(sess Session, hostID string, rootsErr
 
 func (c *Coordinator) failStartCoded(sess Session, hostID, reason, code string) {
 	stopAdopter := sess.AdoptSessionID != "" && !c.stopInGrace(sess.ID)
-	if stopAdopter {
-		// Before the row fails, so the old runtime's proof cannot clear the hold
-		// while this stop is in flight (#1615).
-		c.noteAdopterStop(sess.AdoptSessionID, sess.ID)
-	}
 	// Record the failure before a fast stop report can end the row cleanly.
 	c.failCommandCoded(sess.ID, reason, code)
 	if stopAdopter {

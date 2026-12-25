@@ -1,7 +1,7 @@
 // Library + session API calls. Pure functions over the shared client; state
 // lives in React components.
 
-import { apiFetch } from "./client";
+import { apiFetch, REQUEST_TIMEOUT_MS } from "./client";
 import { collectCursorEnvelope } from "./paginate";
 import type {
   AppsResponse,
@@ -42,12 +42,12 @@ export function listApps(token: string, signal?: AbortSignal): Promise<AppsRespo
 /** Ranked and labelled server-side. Render `items` in the order given; never
  *  re-derive or re-sort it, or two rankers drift apart. Empty is a normal 200. */
 export function getHighlights(token: string): Promise<HighlightsResponse> {
-  return apiFetch<HighlightsResponse>("/me/highlights", { token });
+  return apiFetch<HighlightsResponse>("/me/highlights", { token, timeoutMs: REQUEST_TIMEOUT_MS });
 }
 
 /** The caller's own play history, one item per app played (control-api.md amendment 38). */
 export function getPlayHistory(token: string): Promise<PlayHistoryResponse> {
-  return apiFetch<PlayHistoryResponse>("/me/play-history", { token });
+  return apiFetch<PlayHistoryResponse>("/me/play-history", { token, timeoutMs: REQUEST_TIMEOUT_MS });
 }
 
 export function favouriteApp(token: string, appId: string): Promise<void> {
@@ -147,7 +147,7 @@ export function launchSession(
 }
 
 export function getSession(token: string, id: string): Promise<SessionResponse> {
-  return apiFetch<SessionResponse>(`/sessions/${id}`, { token });
+  return apiFetch<SessionResponse>(`/sessions/${id}`, { token, timeoutMs: REQUEST_TIMEOUT_MS });
 }
 
 /** Replaces the running app without tearing down the WebRTC session. Pinned to
@@ -204,6 +204,7 @@ export function mintSignalingToken(
   return apiFetch<{ signaling: SignalingCoords }>(`/sessions/${id}/signaling-token`, {
     method: "POST",
     token,
+    timeoutMs: REQUEST_TIMEOUT_MS,
   });
 }
 

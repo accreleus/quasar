@@ -2346,6 +2346,119 @@ describe("what the old socket had queued (C6)", () => {
   });
 });
 
+// The web client's own rule beside C14b, which names a mint's `409` and `bye`.
+describe("the page reads a terminal state", () => {
+  const ENDED = { phase: "failed", message: "The session has ended." };
+  const away = () => new ApiError(503, "agent_not_connected", "the host agent is reconnecting");
+  type Page = ReturnType<typeof startPage>;
+
+  /** Nothing is asked for from now on, and the notice is the session's end. */
+  async function staysStopped(page: Page) {
+    const [mints, sockets, reseats] = [page.mint.mock.calls.length, Ws.all.length, page.seen.reseats];
+    await tick(2 * E);
+    expect(page.mint).toHaveBeenCalledTimes(mints);
+    expect(Ws.all).toHaveLength(sockets);
+    expect(page.seen.reseats).toBe(reseats);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(ENDED);
+  }
+
+  it.each([
+    ["a re-attach", (s: Awaited<ReturnType<typeof live>>) => s.ws.end(1006)],
+    ["a rebuild", (s: Awaited<ReturnType<typeof live>>) => s.ws.get(failed())],
+  ])("while %s waits out its back-off: no mint follows", async (_name, lose) => {
+    const s = await live();
+    s.page.mint.mockRejectedValue(away());
+    lose(s);
+    await tick(4_000); // mints at 0, 1 and 3 s, and the next is due at 7 s
+    expect(s.page.mint).toHaveBeenCalledTimes(3);
+    s.page.runtime().noteSessionEnded();
+    await staysStopped(s.page);
+  });
+
+  it.each([
+    ["granted", null],
+    ["refused 503", away()],
+    ["refused 409", new ApiError(409, "session_not_reconnectable", "session has ended")],
+  ])("while a rebuild's mint is in flight, then %s: it is not acted on", async (_name, refusal) => {
+    const { page, ws } = await live();
+    let settle!: () => void;
+    page.mint.mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        settle = () => (refusal ? reject(refusal) : resolve({ signaling: { url: "wss://cp.test/v1/signal", token: "late" } }));
+      }),
+    );
+    ws.get(failed());
+    await tick();
+    page.runtime().noteSessionEnded();
+    page.seen.poll.mockClear();
+    settle();
+    await staysStopped(page);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.poll).not.toHaveBeenCalled();
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
+  });
+
+  it("while a re-attach's handshake is under way: it is abandoned", async () => {
+    const { page, ws } = await live();
+    ws.end(1006);
+    await tick();
+    const attach = page.ws();
+    expect(attach.readyState).toBe(0);
+    page.runtime().noteSessionEnded();
+    expect(attach.readyState).toBe(Ws.CLOSED);
+    await staysStopped(page);
+  });
+
+  it("while a rebuild's handshake is under way: it is abandoned, and every connection closes", async () => {
+    const { page, ws2 } = await rebuilding();
+    page.runtime().noteSessionEnded();
+    expect(ws2.readyState).toBe(Ws.CLOSED);
+    expect(Pc.all.every((pc) => pc.closed)).toBe(true);
+    await staysStopped(page);
+  });
+
+  it("while an attached rebuild has no media yet: C15 does not rebuild again", async () => {
+    const { page, ws2 } = await rebuilding();
+    await connect(ws2);
+    page.runtime().noteSessionEnded();
+    await staysStopped(page);
+  });
+
+  it("between the mint and the re-seat: the next runtime attaches nothing", async () => {
+    const { page, ws } = await live();
+    page.commit.hold = true;
+    ws.get(failed());
+    await tick();
+    page.runtime().noteSessionEnded();
+    page.commit.run!();
+    page.runtime().noteSessionEnded(); // the page tells each runtime it builds
+    await staysStopped(page);
+    expect(Ws.all).toHaveLength(1);
+  });
+
+  it("with the stream up: a later loss is not recovered, and leaving still says bye", async () => {
+    const { page, ws, video } = await live();
+    page.runtime().noteSessionEnded();
+    video.lose();
+    video.ice("failed");
+    await staysStopped(page);
+    page.runtime().destroy();
+    expect(ws.of("bye")).toHaveLength(1);
+  });
+
+  it.each([
+    ["a takeover", (s: Awaited<ReturnType<typeof live>>) => s.ws.takeOver(), { phase: "superseded" }],
+    ["a DTLS failure", (s: Awaited<ReturnType<typeof live>>) => s.video.conn("failed"), { phase: "failed", failureKind: "dtls" }],
+  ])("after %s: its notice stands", async (_name, end, notice) => {
+    const s = await live();
+    end(s);
+    await tick();
+    s.page.runtime().noteSessionEnded();
+    expect(s.page.runtime().getSnapshot().recovery).toMatchObject(notice);
+  });
+});
+
 describe("leaving the page", () => {
   /** SessionPage's unmount: the runtime, then the episode. */
   const leave = (page: ReturnType<typeof startPage>) => {

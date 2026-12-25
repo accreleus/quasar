@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
@@ -216,20 +217,33 @@ func (s *store) setUserHome(ctx context.Context, userID string, sections []HomeS
 
 // setAdminHome stores (sections != nil) or clears (nil) the instance default.
 func (s *store) setAdminHome(ctx context.Context, adminID string, sections []HomeSection) error {
-	if sections == nil {
-		_, err := s.pool.Exec(ctx, `UPDATE instance_settings SET home_layout = NULL, updated_by = $1::uuid WHERE id`, adminID)
-		return err
-	}
-	buf, err := json.Marshal(map[string]any{"sections": sections})
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	// The singleton is seeded at boot; the insert arm only covers a bare test database.
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO instance_settings (id, home_layout, updated_by) VALUES (true, $1::jsonb, $2::uuid)
-		ON CONFLICT (id) DO UPDATE SET home_layout = EXCLUDED.home_layout, updated_by = EXCLUDED.updated_by
-	`, buf, adminID)
-	return err
+	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
+	action := "home_layout.set"
+	if sections == nil {
+		action = "home_layout.cleared"
+		_, err = tx.Exec(ctx, `UPDATE instance_settings SET home_layout = NULL, updated_by = $1::uuid WHERE id`, adminID)
+	} else {
+		var buf []byte
+		if buf, err = json.Marshal(map[string]any{"sections": sections}); err != nil {
+			return err
+		}
+		// The singleton is seeded at boot; the insert arm only covers a bare test database.
+		_, err = tx.Exec(ctx, `
+			INSERT INTO instance_settings (id, home_layout, updated_by) VALUES (true, $1::jsonb, $2::uuid)
+			ON CONFLICT (id) DO UPDATE SET home_layout = EXCLUDED.home_layout, updated_by = EXCLUDED.updated_by
+		`, buf, adminID)
+	}
+	if err != nil {
+		return err
+	}
+	if err := audit.RecordTx(ctx, tx, adminID, action, "instance", "", nil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (h *Handler) writeHome(w http.ResponseWriter, r *http.Request, userID any) {
@@ -294,20 +308,19 @@ func (h *Handler) handlePutAdminHome(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	h.saveAdminHome(w, r, sections, "home_layout.set")
+	h.saveAdminHome(w, r, sections)
 }
 
 func (h *Handler) handleDeleteAdminHome(w http.ResponseWriter, r *http.Request) {
-	h.saveAdminHome(w, r, nil, "home_layout.cleared")
+	h.saveAdminHome(w, r, nil)
 }
 
-func (h *Handler) saveAdminHome(w http.ResponseWriter, r *http.Request, sections []HomeSection, action string) {
+func (h *Handler) saveAdminHome(w http.ResponseWriter, r *http.Request, sections []HomeSection) {
 	user, _ := auth.UserFromContext(r.Context())
 	if err := h.store.setAdminHome(r.Context(), user.ID, sections); err != nil {
 		slog.Error("save admin home layout", "err", err)
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not save home layout")
 		return
 	}
-	h.recordActivity(r, action, "instance", "", nil)
 	h.writeHome(w, r, nil)
 }

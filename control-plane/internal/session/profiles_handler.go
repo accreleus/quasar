@@ -534,18 +534,13 @@ func (h *Handler) handleAdminDeleteStreamProfile(w http.ResponseWriter, r *http.
 	id := r.PathValue("id")
 	// Read the name before delete (nothing left to name after); a failed read just
 	// drops the detail. Same pattern as handleAdminDeleteLaunchProfile.
-	var name string
-	if existing, getErr := h.store.GetStreamProfile(r.Context(), id); getErr == nil {
-		name = existing.DisplayName
+	var details map[string]any
+	if existing, getErr := h.store.GetStreamProfile(r.Context(), id); getErr == nil && existing.DisplayName != "" {
+		details = map[string]any{"name": existing.DisplayName}
 	}
-	err := h.store.DeleteStreamProfile(r.Context(), id)
+	err := h.store.DeleteStreamProfile(r.Context(), actorFromRequest(r), id, details)
 	switch {
 	case err == nil:
-		var details map[string]any
-		if name != "" {
-			details = map[string]any{"name": name}
-		}
-		h.recordActivity(r.Context(), actorFromRequest(r), "stream_profile.delete", "stream_profile", id, details)
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, ErrProfileUnknown):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "stream profile not found")

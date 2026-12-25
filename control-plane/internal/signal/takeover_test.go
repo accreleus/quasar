@@ -2,17 +2,20 @@ package signal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http/httptest"
 	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/origins"
@@ -46,14 +49,11 @@ func TestDisplacedBrowserGetsTakeoverCloseCode(t *testing.T) {
 
 	// Dial returning only means the upgrade finished — the handler still has
 	// the token consume (DB roundtrips) ahead of it before it reaches
-	// relay.Register. If tab 2 dials now, a loaded runner can register tab 2
-	// FIRST, so tab 1 displaces tab 2 and then waits out its read deadline for
-	// a close that never comes (the 5.07s i/o-timeout flake, issue #36).
-	// "Last attach wins" is defined by Register order, not dial order, so the
-	// test must observe tab 1's registration before creating tab 2: a frame
-	// delivered on the agent leg reaches the browser socket only after
-	// Register (buffered frames flush immediately after it), so reading it
-	// back is proof of registration.
+	// relay.RegisterSocket. The last mint wins, so if tab 2 registered first,
+	// tab 1 would be refused instead of displaced: the same 4410, but not what
+	// this test is about. Observe tab 1's registration before creating tab 2: a
+	// frame delivered on the agent leg reaches the browser socket only after it
+	// (buffered frames flush immediately after it).
 	if err := relay.Deliver(sess.ID, []byte(`{"type":"ice","pc":"video","candidate":"registration probe"}`)); err != nil {
 		t.Fatalf("deliver registration probe: %v", err)
 	}
@@ -113,22 +113,30 @@ func TestTakeoverCloseCodeIsDistinct(t *testing.T) {
 	}
 }
 
-// gatedAgentSender holds its first send until released, so a test can pile a
-// second frame and a takeover up behind the handler's pump.
+// gatedAgentSender parks the handler's pump once, at the top of the iteration after its first
+// send, until released, so a test can pile a second frame and a takeover up behind the pump.
+// Parked inside the send the pump would hold its socket's admission, and no takeover could land.
 type gatedAgentSender struct {
 	frames  chan []byte
 	entered chan struct{}
 	release chan struct{}
-	once    sync.Once
+	sent    atomic.Bool
+	parked  atomic.Bool
 }
 
 func (g *gatedAgentSender) SendSignaling(_, _, _ string, innerMsg json.RawMessage) error {
 	g.frames <- append([]byte(nil), innerMsg...)
-	g.once.Do(func() {
+	g.sent.Store(true)
+	return nil
+}
+
+// pumpGate is the Handler.pumpGate hook. Every socket's pump runs it, so it must not make a
+// second pump wait for the parked one: no sync.Once.
+func (g *gatedAgentSender) pumpGate() {
+	if g.sent.Load() && g.parked.CompareAndSwap(false, true) {
 		close(g.entered)
 		<-g.release
-	})
-	return nil
+	}
 }
 
 // #535 — a displaced socket forwards nothing it had already read.
@@ -138,9 +146,9 @@ func (g *gatedAgentSender) SendSignaling(_, _, _ string, innerMsg json.RawMessag
 // that wins that draw reaches the agent after the new tab attached: an answer
 // there is applied to the transport the agent built for the new tab.
 //
-// Each round parks the pump inside a send, lets a second frame and a takeover
-// arrive behind it, and releases. Unfixed, the second frame is forwarded in
-// about half the rounds.
+// Each round parks the pump right after a send, lets a second frame and a
+// takeover arrive behind it, and releases. Unfixed, the second frame is
+// forwarded in about half the rounds.
 func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 	pool := testDB(t)
 	store := session.NewStore(pool)
@@ -156,6 +164,7 @@ func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 			release: make(chan struct{}),
 		}
 		h.registry = agent
+		h.pumpGate = agent.pumpGate
 		srv := httptest.NewServer(h)
 
 		first, _, err := websocket.DefaultDialer.Dial(signalURL(srv, firstToken), nil)
@@ -168,7 +177,7 @@ func TestDisplacedSocketForwardsNothingItHadAlreadyRead(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("round %d: the first frame never reached the agent", round)
 		}
-		// Read by the handler's reader while the pump is parked in the send.
+		// Read by the handler's reader while the pump is parked after the send.
 		writeBrowserFrame(t, first, `{"type":"answer","pc":"video","sdp":"v=0 stale"}`)
 		time.Sleep(50 * time.Millisecond)
 
@@ -315,9 +324,152 @@ func TestOtherAgentErrorsDoNotClose(t *testing.T) {
 	for _, f := range []string{
 		`{"type":"error","code":"other","message":"x"}`, `{"type":"ice"}`, `not json`,
 		`{"type":"offer","code":"taken_over"}`,
+		// Member names in another letter case are not the members a client reads.
+		`{"Type":"error","code":"taken_over"}`, `{"type":"error","Code":"taken_over"}`,
 	} {
 		if isTakenOverError([]byte(f)) {
 			t.Errorf("isTakenOverError(%s) = true", f)
 		}
+	}
+	// A case variant beside the real member does not hide it.
+	for _, f := range []string{
+		`{"type":"error","code":"taken_over","Code":"other"}`,
+		`{"type":"error","Type":"ice","code":"taken_over"}`,
+	} {
+		if !isTakenOverError([]byte(f)) {
+			t.Errorf("isTakenOverError(%s) = false", f)
+		}
+	}
+}
+
+// setMintedAt moves a token's place in its session's mint order.
+func setMintedAt(t *testing.T, pool *pgxpool.Pool, tokenPlain, interval string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(tokenPlain))
+	tag, err := pool.Exec(context.Background(),
+		`UPDATE session_tokens SET created_at = now() + $2::interval WHERE token_hash = $1`,
+		hex.EncodeToString(sum[:]), interval)
+	must(t, err)
+	if tag.RowsAffected() != 1 {
+		t.Fatalf("moved %d tokens, want 1", tag.RowsAffected())
+	}
+}
+
+// R1c: an attach that lands after one with a later token is closed 4410 with no host frame, its
+// client frames never reach the node, and the current socket keeps receiving host frames.
+func TestR1cAnAttachWithAnEarlierTokenIsRefused(t *testing.T) {
+	pool := testDB(t)
+	sess, firstToken := seedAssignedSession(t, pool)
+	agent := newStampedAgentSender(false)
+	srv, relay, _ := newStampedServer(t, pool, agent)
+
+	second := attachNext(t, srv, relay, pool, sess)
+
+	first, _, err := websocket.DefaultDialer.Dial(signalURL(srv, firstToken), nil)
+	if err != nil {
+		t.Fatalf("dial with the first token: %v", err)
+	}
+	defer first.Close()
+	writeBrowserFrame(t, first, `{"type":"answer","pc":"video","sdp":"v=0 refused"}`)
+	first.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame, err := first.ReadMessage()
+	var ce *websocket.CloseError
+	if !errors.As(err, &ce) || ce.Code != wsCloseTakenOver {
+		t.Fatalf("the refused socket read %q, %v; want close %d and nothing before it", frame, err, wsCloseTakenOver)
+	}
+
+	const next = `{"type":"ice","pc":"video","candidate":"after the refusal"}`
+	if err := relay.Deliver(sess.ID, []byte(next)); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, second, next)
+	const answer = `{"type":"answer","pc":"video","sdp":"v=0 current"}`
+	writeBrowserFrame(t, second, answer)
+	if got := agent.next(t); got.msg != answer {
+		t.Fatalf("the node received %s, want only the current socket's answer", got.msg)
+	}
+}
+
+// R1c: the relay never cuts short a write to the current socket for an attach it refuses.
+func TestR1cARefusedAttachDoesNotAbortAStalledAddressedWrite(t *testing.T) {
+	pool := testDB(t)
+	srv, _, _, sess, first, unpark := stalledAddressedWrite(t, pool, 50*time.Millisecond)
+
+	tok, err := session.NewStore(pool).MintSignalingToken(context.Background(), sess.ID, "")
+	must(t, err)
+	setMintedAt(t, pool, tok.Plaintext, "-1 hour")
+	refused, _, err := websocket.DefaultDialer.Dial(signalURL(srv, tok.Plaintext), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer refused.Close()
+	if code := awaitClose(t, refused); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+
+	unpark()
+	if got := readBrowserFrame(t, first); got != reportFrame {
+		t.Fatalf("the current socket read %s, want the report it was admitted to", got)
+	}
+}
+
+// The mint order survives a clock that stepped back: with the current socket's token minted an
+// hour in the future, the next mint is still later and its attach displaces that socket.
+func TestAMintAfterTheClockSteppedBackStillWins(t *testing.T) {
+	pool := testDB(t)
+	sess, token := seedAssignedSession(t, pool)
+	srv, relay, _ := newTestServerWithRelay(t, pool)
+	setMintedAt(t, pool, token, "1 hour")
+
+	first := attach(t, srv, relay, sess, token)
+	second := dialNext(t, srv, pool, sess)
+	if code := awaitClose(t, first); code != wsCloseTakenOver {
+		t.Fatalf("the earlier socket's close code = %d, want %d", code, wsCloseTakenOver)
+	}
+	awaitRegistered(t, relay, sess, second)
+}
+
+// R1c: a client that sent restart_ice before the relay refused it reads the 4410 and then a
+// clean end of the connection. Closing with those bytes unread resets the connection, and a
+// reset can destroy a close frame in flight. Loopback delivers the frame first either way, so
+// the end of the connection is what tells the two apart.
+func TestR1cRefusalWithClientFramesWaitingClosesWithoutAReset(t *testing.T) {
+	pool := testDB(t)
+	sess, firstToken := seedAssignedSession(t, pool)
+	srv, relay, _ := newTestServerWithRelay(t, pool)
+	attachNext(t, srv, relay, pool, sess)
+
+	// Hold the consume until the client's frame is waiting on the socket.
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	must(t, err)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	_, err = tx.Exec(ctx, `SELECT 1 FROM session_tokens WHERE session_id = $1::uuid FOR UPDATE`, sess.ID)
+	must(t, err)
+	refused, _, err := websocket.DefaultDialer.Dial(signalURL(srv, firstToken), nil)
+	if err != nil {
+		t.Fatalf("dial with the first token: %v", err)
+	}
+	defer refused.Close()
+	writeBrowserFrame(t, refused, `{"type":"restart_ice","pc":"video"}`)
+	writeBrowserFrame(t, refused, `{"type":"restart_ice","pc":"audio"}`)
+	must(t, tx.Rollback(ctx))
+
+	// A reset shows once, on whichever of the close reply and the read after it comes first.
+	var replyErr error
+	refused.SetCloseHandler(func(code int, _ string) error {
+		replyErr = refused.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+		return nil
+	})
+	if code := awaitClose(t, refused); code != wsCloseTakenOver {
+		t.Fatalf("close code = %d, want %d", code, wsCloseTakenOver)
+	}
+	if replyErr != nil {
+		t.Fatalf("answering the close: %v, want the connection still open", replyErr)
+	}
+	raw := refused.NetConn()
+	must(t, raw.SetReadDeadline(time.Now().Add(5*time.Second)))
+	if _, err := raw.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("after the close frame the connection ended with %v, want a clean end", err)
 	}
 }

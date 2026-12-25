@@ -98,10 +98,10 @@ func TestForcingAnExistingMappingSupersedes(t *testing.T) {
 func TestClearingAMappingSupersedesButClearingNothingDoesNot(t *testing.T) {
 	f := newSupersedeFixture(t)
 	ctx := context.Background()
-	_, _, err := f.cs.ClearMapping(ctx, "480")
+	_, err := f.cs.ClearMapping(ctx, "", "480")
 	must(t, err)
 	f.assertUntouched(t, "clearing nothing")
-	prev, _, err := f.cs.ClearMapping(ctx, "1145360")
+	prev, err := f.cs.ClearMapping(ctx, "", "1145360")
 	must(t, err)
 	if prev == nil {
 		t.Fatal("the fixture mapping was not cleared")
@@ -193,7 +193,7 @@ func TestAFailingSupersederRollsBackTheWrite(t *testing.T) {
 	if _, _, _, _, err := cs.SetMapping(ctx, "480", hotfix, false, admin); !errors.Is(err, boom) {
 		t.Errorf("SetMapping = %v, want the superseder's error", err)
 	}
-	if _, _, err := cs.ClearMapping(ctx, "1145360"); !errors.Is(err, boom) {
+	if _, err := cs.ClearMapping(ctx, "", "1145360"); !errors.Is(err, boom) {
 		t.Errorf("ClearMapping = %v, want the superseder's error", err)
 	}
 	if _, _, _, err := cs.SetDefault(ctx, &hotfix); !errors.Is(err, boom) {
@@ -236,7 +236,7 @@ func TestConcurrentMappingWritersDoNotDeadlock(t *testing.T) {
 				case 0:
 					_, _, _, _, err = cs.SetMapping(ctx, fmt.Sprint(500+w), hotfix, i%2 == 0, admin)
 				case 1:
-					_, _, err = cs.ClearMapping(ctx, fmt.Sprint(500+w))
+					_, err = cs.ClearMapping(ctx, "", fmt.Sprint(500+w))
 				default:
 					_, _, _, err = cs.SetDefault(ctx, nil)
 					if err == nil {

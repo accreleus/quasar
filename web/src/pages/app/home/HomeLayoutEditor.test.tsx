@@ -15,11 +15,11 @@ beforeEach(() => {
   api.putHomeLayout.mockImplementation(async (_t, _s, sections) => ({ source: "user", sections }));
 });
 
-function mountEditor() {
+function mountEditor(scope: homeApi.HomeScope = "/me/home") {
   return render(
     <AuthContext.Provider value={{ status: "authenticated", token: "tok" } as unknown as AuthContextValue}>
       <ToastProvider>
-        <HomeLayoutEditor scope="/me/home" />
+        <HomeLayoutEditor scope={scope} />
       </ToastProvider>
     </AuthContext.Provider>,
   );
@@ -116,6 +116,36 @@ describe("HomeLayoutEditor", () => {
     expect(await screen.findByText("Home layout saved")).toBeInTheDocument();
     expect(api.putHomeLayout.mock.calls[0][2]).toEqual([]);
     expect(screen.queryByText(/removed when you save/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByText("This layout has no sections, so Home shows only the library.")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["/me/home", "admin"],
+    ["/me/home", "builtin"],
+    ["/admin/home", "builtin"],
+  ] as const)("%s on the %s layout: an unsupported section alone does not enable Save (#1860)", async (scope, source) => {
+    api.getHomeLayout.mockResolvedValue({
+      source,
+      sections: [
+        { id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} },
+        { id: "hl", kind: "highlights", title: "Highlights", enabled: true, params: {} },
+      ],
+    });
+    mountEditor(scope);
+    const title = await screen.findByLabelText("Highlights title");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(title, { target: { value: "Top" } });
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("does not talk about saving when an admin layout has no section to change (#1860)", async () => {
+    api.getHomeLayout.mockResolvedValue({
+      source: "admin",
+      sections: [{ id: "cw", kind: "continue_watching", title: "Weekend", enabled: true, params: {} }],
+    });
+    mountEditor();
+    expect(await screen.findByText("Not supported here: Weekend")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
   });
 

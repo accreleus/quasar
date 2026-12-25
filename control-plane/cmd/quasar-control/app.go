@@ -619,7 +619,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 		},
 	})
 
-	authHandler := auth.NewHandler(authSvc, auditStore).
+	authHandler := auth.NewHandler(authSvc).
 		WithVersionPolicy(cfg.MinClientVersion, cfg.LatestClientVersion).
 		WithMediaEngineFloor(cfg.MinGStreamerVersion).
 		WithTrustedProxies(cfg.TrustedProxies).
@@ -680,7 +680,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	settingsHandler := settings.NewHandler(settingsStore, auditStore)
 	settingsHandler.OnAllowedOriginsChanged = originResolver.Invalidate
 	settingsHandler.WebhookHostAllowed = platform.WebhookHostAllowed
-	invitesHandler := invites.NewHandler(invites.NewStore(pool), cfg.PublicBaseURL, auditStore)
+	invitesHandler := invites.NewHandler(invites.NewStore(pool), cfg.PublicBaseURL)
 	compatStore := compat.NewStore(pool)
 	compatStore.Auditor = auditStore
 	compatStore.Superseder = coordinator.SupersedeParked
@@ -697,8 +697,8 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 		return nil, fmt.Errorf("compat tools github client: %w", err)
 	}
 	compatHandler := compat.NewHandler(compatStore, auditStore, compatConv, compatGitHub)
-	driveHandler := librarydrive.NewHandler(librarydrive.NewStore(pool), auditStore, agentRegistry)
-	enrollHandler := hostenroll.NewHandler(hostenroll.NewStore(pool), auditStore)
+	driveHandler := librarydrive.NewHandler(librarydrive.NewStore(pool), agentRegistry)
+	enrollHandler := hostenroll.NewHandler(hostenroll.NewStore(pool))
 	consoleHandler := console.NewHandler(consoleStore, agentRegistry, auditStore)
 	auditHandler := audit.NewHandler(auditStore)
 
@@ -712,7 +712,7 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	if w := secretStore.BootWarning(); w != "" {
 		log.Warn(w)
 	}
-	secretsHandler := secrets.NewHandler(secretStore, log, auditStore)
+	secretsHandler := secrets.NewHandler(secretStore, log)
 
 	// §S6a/S6b. Reports on certManager (the cert the listener serves, not a re-read
 	// file) and on the shared origin resolver (what the socket enforces, not what the
@@ -894,7 +894,6 @@ func NewServices(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger, certM
 	imagesHandler.SetRetryEnsurer(imagesEnsurer)
 	imagesCleanup := images.NewCleanupService(janitorCtx, pool, agentRegistry)
 	imagesCleanup.SetEnsurer(imagesEnsurer)
-	imagesCleanup.SetAuditor(auditStore)
 	imagesStore.SetCleanupService(imagesCleanup)
 	imagesEnsurer.SetCleanupService(imagesCleanup)
 	go imagesCleanup.RunRetention(janitorCtx)

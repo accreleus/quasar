@@ -384,22 +384,21 @@ func nilableString(s *string) any {
 
 // deleteRuntimePreset refuses while any app references it. Existence and
 // in-use checks run in one transaction so a concurrent app edit can't slip a
-// reference in between; mirrors deleteApp's pattern, returning the deleted
-// name for the audit row.
-func (s *store) deleteRuntimePreset(ctx context.Context, id string) (string, error) {
+// reference in between; mirrors deleteApp's pattern.
+func (s *store) deleteRuntimePreset(ctx context.Context, actorID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", fmt.Errorf("begin delete runtime preset tx: %w", err)
+		return fmt.Errorf("begin delete runtime preset tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
 	var name string
 	err = tx.QueryRow(ctx, `SELECT name FROM runtime_presets WHERE id::text = $1`, id).Scan(&name)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFound
+		return ErrNotFound
 	}
 	if err != nil {
-		return "", fmt.Errorf("check runtime preset exists: %w", err)
+		return fmt.Errorf("check runtime preset exists: %w", err)
 	}
 
 	// Enforcement (the disabled Delete button in the UI is not). Counts every
@@ -407,23 +406,24 @@ func (s *store) deleteRuntimePreset(ctx context.Context, id string) (string, err
 	var inUse int
 	if err := tx.QueryRow(ctx,
 		`SELECT COUNT(*) FROM apps WHERE runtime_preset_id::text = $1`, id).Scan(&inUse); err != nil {
-		return "", fmt.Errorf("count apps using runtime preset: %w", err)
+		return fmt.Errorf("count apps using runtime preset: %w", err)
 	}
 	if inUse > 0 {
-		return "", ErrPresetInUse
+		return ErrPresetInUse
 	}
 
 	tag, err := tx.Exec(ctx, `DELETE FROM runtime_presets WHERE id::text = $1`, id)
 	if err != nil {
-		return "", fmt.Errorf("delete runtime preset: %w", err)
+		return fmt.Errorf("delete runtime preset: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return "", ErrNotFound
+		return ErrNotFound
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", err
+	if err := audit.RecordTx(ctx, tx, actorID, "runtime_preset.delete", "runtime_preset", id,
+		map[string]any{"name": name}); err != nil {
+		return err
 	}
-	return name, nil
+	return tx.Commit(ctx)
 }
 
 // validRuntimePresetID: nil/"" (clear the reference) is always valid.
@@ -534,10 +534,9 @@ func (h *Handler) handleUpdateRuntimePreset(w http.ResponseWriter, r *http.Reque
 
 func (h *Handler) handleDeleteRuntimePreset(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	name, err := h.store.deleteRuntimePreset(r.Context(), id)
+	err := h.store.deleteRuntimePreset(r.Context(), derefOr(actorID(r), ""), id)
 	switch {
 	case err == nil:
-		h.recordActivity(r, "runtime_preset.delete", "runtime_preset", id, map[string]any{"name": name})
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writePresetErr(w, err, "could not delete runtime preset")

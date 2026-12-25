@@ -45,10 +45,15 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   const unsupported = stored.filter((s) => !isKnown(s.kind));
   // From the stored titles: the notice is a live region, and must not speak again at each keystroke.
   const withParams = stored.filter((s) => isKnown(s.kind) && Object.keys(s.params).length > 0);
+  const source = layout.data?.source;
+  const own = scope === "/me/home" ? source === "user" : source === "admin";
   const titles = (list: HomeSection[]) => list.map((s) => s.title).join(", ");
   const notice = [
-    unsupported.length > 0 && `Not supported here, removed when you save, and cannot be added back here: ${titles(unsupported)}`,
+    // With no row to change, a layout that is not your own cannot be saved: promise nothing about Save.
+    unsupported.length > 0 &&
+      `Not supported here${own || sections.length > 0 ? ", removed when you save, and cannot be added back here" : ""}: ${titles(unsupported)}`,
     withParams.length > 0 && `Extra settings not supported here, and cleared when you save: ${titles(withParams)}`,
+    layout.data && stored.length === 0 && "This layout has no sections, so Home shows only the library.",
   ]
     .filter(Boolean)
     .join(". ");
@@ -70,9 +75,6 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   const busy = save.pending !== null || clear.pending !== null;
   const update = (i: number, patch: Partial<HomeSection>) =>
     setDraft(sections.map((s, j) => (j === i ? { ...s, ...patch } : s)));
-
-  const source = layout.data?.source;
-  const own = scope === "/me/home" ? source === "user" : source === "admin";
 
   return (
     <div>
@@ -136,7 +138,9 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
             <Button
               variant="primary"
               size="sm"
-              disabled={busy || (draft === null && unsupported.length === 0) || !sections.every((s) => titleOk(s.title))}
+              // Untouched, only your own layout is worth saving (it drops the unsupported sections);
+              // any other would become a copy you never asked for.
+              disabled={busy || (draft === null && !(own && unsupported.length > 0)) || !sections.every((s) => titleOk(s.title))}
               onClick={() => void save.run()}
             >
               Save

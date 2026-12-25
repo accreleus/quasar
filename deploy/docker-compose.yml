@@ -463,6 +463,7 @@ services:
       # to 2 (empty is treated as unset) to dodge NVIDIA's per-slot h265 encode-src tiling
       # defect that blacks 1-in-4 frames — see docs/configuration.md and the multi-codec
       # spec §7 item 4. Set a non-empty value only to override that auto-pin (A/B).
+      # QUASAR_VULKAN_RING (below) is the current name and wins when both are numbers.
       WOLF_VULKAN_RING: ${WOLF_VULKAN_RING:-}
       # VK diagnostics (2026-07-06): per-AU RTP timestamp/seqnum continuity trace
       # (probes::attach_rtp_ts_trace, target quasar.rtp.ts) and the encoder sink/src

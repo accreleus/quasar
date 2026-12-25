@@ -96,6 +96,18 @@ describe("actionSentence", () => {
     expect(actionSentence(minted)).toBe("salty2011 minted invite 2fc39454");
   });
 
+  it("reads the outcome of a removal's stop as a sentence, also when nothing was stopped", () => {
+    const outcome = item({
+      action: "app.entitlement.sessions_stopped",
+      target_type: "app",
+      target_id: APP,
+      details: { activity_id: 7, sessions_stopped: 0 },
+      names: { [APP]: "Steam" },
+    });
+    expect(actionSentence(outcome)).toBe("salty2011 recorded the sessions stopped by an access change to app Steam");
+    expect(actionVerb("compat_tool.sessions_stopped")).toBe("recorded the sessions stopped by the removal of");
+  });
+
   it("omits the noun where the verb already names the object", () => {
     const tombstoned = item({
       action: "storage.home.tombstone",

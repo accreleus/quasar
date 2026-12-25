@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // pgUniqueViolation is the SQLSTATE for a unique-constraint violation.
@@ -601,23 +603,15 @@ func (s *store) listUsers(ctx context.Context, cursor string, limit int32) ([]Ad
 	return out, next, nil
 }
 
-// UserChanges names the fields an update really changed: a field carried with
-// the value the row already held is not a change, and must not read as one in
-// the audit feed.
-type UserChanges struct {
-	Role, Disabled, Quota bool
-}
-
 // updateUser applies partial updates to a user (admin only). Only non-nil fields
 // that differ from the stored row are written. Returns ErrUserNotFound if the
 // user doesn't exist.
-func (s *store) updateUser(ctx context.Context, id string, role *string, disabled *bool, maxSessions *int32) (AdminUser, UserChanges, error) {
-	var ch UserChanges
+func (s *store) updateUser(ctx context.Context, actorUserID, id string, role *string, disabled *bool, maxSessions *int32) (AdminUser, error) {
 	// One transaction reads the prior row under a row lock and writes the
 	// difference, so "changed" is judged against what was really replaced.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return AdminUser{}, ch, fmt.Errorf("begin update tx: %w", err)
+		return AdminUser{}, fmt.Errorf("begin update tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 	// Last-admin guard. Check and UPDATE must be one critical section — two
@@ -626,7 +620,7 @@ func (s *store) updateUser(ctx context.Context, id string, role *string, disable
 	demote := role != nil && *role == RoleUser
 	if demote {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, adminDemoteAdvisoryLock); err != nil {
-			return AdminUser{}, ch, fmt.Errorf("demote advisory lock: %w", err)
+			return AdminUser{}, fmt.Errorf("demote advisory lock: %w", err)
 		}
 	}
 	var curRole string
@@ -635,59 +629,74 @@ func (s *store) updateUser(ctx context.Context, id string, role *string, disable
 	err = tx.QueryRow(ctx, `SELECT role, disabled_at IS NOT NULL, max_concurrent_sessions
 		FROM users WHERE id::text = $1 FOR UPDATE`, id).Scan(&curRole, &curDisabled, &curQuota)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return AdminUser{}, ch, ErrUserNotFound
+		return AdminUser{}, ErrUserNotFound
 	}
 	if err != nil {
-		return AdminUser{}, ch, fmt.Errorf("read user: %w", err)
+		return AdminUser{}, fmt.Errorf("read user: %w", err)
 	}
-	ch = UserChanges{
-		Role:     role != nil && *role != curRole,
-		Disabled: disabled != nil && *disabled != curDisabled,
-		Quota:    maxSessions != nil && *maxSessions != curQuota,
-	}
+	// A field carried with the value the row already held is not a change, and
+	// must not read as one in the audit feed (#624).
+	roleChanged := role != nil && *role != curRole
+	disabledChanged := disabled != nil && *disabled != curDisabled
+	quotaChanged := maxSessions != nil && *maxSessions != curQuota
 	if demote && curRole == RoleAdmin {
 		var adminCount int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&adminCount); err != nil {
-			return AdminUser{}, UserChanges{}, fmt.Errorf("count admins: %w", err)
+			return AdminUser{}, fmt.Errorf("count admins: %w", err)
 		}
 		if adminCount <= 1 {
-			return AdminUser{}, UserChanges{}, ErrLastAdmin
+			return AdminUser{}, ErrLastAdmin
 		}
 	}
 
+	// One audit row PER CHANGED FIELD: role, quota and the disable switch are
+	// separate operator intentions with separate severities.
+	type change struct {
+		action  string
+		details map[string]any
+	}
+	var changes []change
 	var sets []string
 	var args []any
 	i := 1
-	if ch.Role {
+	if roleChanged {
 		sets = append(sets, fmt.Sprintf("role = $%d", i))
 		args = append(args, *role)
 		i++
+		changes = append(changes, change{"user.role_changed", map[string]any{"role": *role}})
 	}
-	if ch.Disabled {
+	if disabledChanged {
 		if *disabled {
 			sets = append(sets, "disabled_at = now()")
+			changes = append(changes, change{"user.disabled", nil})
 		} else {
 			sets = append(sets, "disabled_at = NULL")
+			changes = append(changes, change{"user.enabled", nil})
 		}
 	}
-	if ch.Quota {
+	if quotaChanged {
 		sets = append(sets, fmt.Sprintf("max_concurrent_sessions = $%d", i))
 		args = append(args, *maxSessions)
 		i++
+		changes = append(changes, change{"user.quota_changed", map[string]any{"max_concurrent_sessions": *maxSessions}})
 	}
 	if len(sets) > 0 {
 		args = append(args, id)
 		if _, err := tx.Exec(ctx, "UPDATE users SET "+strings.Join(sets, ", ")+fmt.Sprintf(" WHERE id::text = $%d", i), args...); err != nil {
-			return AdminUser{}, UserChanges{}, fmt.Errorf("update user: %w", err)
+			return AdminUser{}, fmt.Errorf("update user: %w", err)
+		}
+	}
+	for _, c := range changes {
+		if err := audit.RecordTx(ctx, tx, actorUserID, c.action, "user", id, c.details); err != nil {
+			return AdminUser{}, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return AdminUser{}, UserChanges{}, fmt.Errorf("commit update: %w", err)
+		return AdminUser{}, fmt.Errorf("commit update: %w", err)
 	}
 	// The two derived AdminUser fields are aggregates over other tables, so the
 	// shape is read through the one projection every other AdminUser read uses.
-	u, err := s.readAdminUser(ctx, id)
-	return u, ch, err
+	return s.readAdminUser(ctx, id)
 }
 
 // deleteUser hard-deletes an account. Session history and tokens/devices

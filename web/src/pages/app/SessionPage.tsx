@@ -18,7 +18,7 @@ import "../../styles/hud.css";
 import { getSession, listApps, mintSignalingToken, mintTransportToken, stopSession } from "../../api/library";
 import { ApiError } from "../../api/client";
 import { PartialLoadError } from "../../api/paginate";
-import type { AppsResponse, ICEServer, WebTransportCoords } from "../../api/types";
+import type { AppsResponse, ICEServer, Session, WebTransportCoords } from "../../api/types";
 import { useAuth } from "../../auth/context";
 import {
   keyboardLockSupported,
@@ -66,6 +66,7 @@ import { accessRevokedFailure, isBannerVerdict, isRevealReady, refusedFailure, t
 import {
   isRecoveryActive,
   isSessionOver,
+  isTerminalState,
   loaderExitStops,
   loaderSessionState,
   resumeDecision,
@@ -229,6 +230,8 @@ function SessionPageBody() {
   const videoRef = useRef<HTMLVideoElement>(null);
   // WebTransport draws here; the <video> stays mounted and empty.
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // The runtimes show and hide it (heldPicture.ts).
+  const heldRef = useRef<HTMLCanvasElement>(null);
   // Set when WebTransport gave up and the session carries on over WebRTC.
   // A reload of a session that already fell back goes straight to WebRTC.
   const [remembered] = useState(() => rememberedFallback(sessionId));
@@ -359,9 +362,9 @@ function SessionPageBody() {
   // twice and a second mint would burn the first one's token. Ignored once
   // sessionRuntime's own replacement-mint path (L4) re-seats `signalCoords`.
   //
-  // Two tabs, last attach wins, loser is told (#526): the relay's Register
-  // still displaces the incumbent peer, but now via explicit takeover — control
-  // plane closes the displaced socket with 4410 (not 1000), transport maps it
+  // Two tabs, last mint wins, loser is told (#526): this mint is the newest, so
+  // the relay displaces the incumbent peer — control plane closes the loser's
+  // socket with 4410 (not 1000), transport maps it
   // to recovery phase `superseded`, sessionRuntime L6 renders
   // `takenOverFailure()` instead of minting.
   //
@@ -834,6 +837,7 @@ function SessionPageBody() {
           authToken: token ?? "",
           coords: webtransport,
           canvas: canvasRef.current,
+          heldEl: heldRef.current,
           pyrowave: launchState?.pyrowave === true || resumedPyrowave,
           tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
           counters: postedCountersRef.current,
@@ -853,6 +857,7 @@ function SessionPageBody() {
       authToken: token ?? "",
       signaling: signalCoords,
       videoEl: videoRef.current,
+      heldEl: heldRef.current,
       playout0Ms: launchState?.playout0Ms,
       // `?playout=` pins the buffer and keeps the adaptive controller off.
       playoutOverrideMs: launchState?.playoutOverride ?? playoutOverride(),
@@ -902,6 +907,16 @@ function SessionPageBody() {
       setRuntimeSnap(IDLE_SNAPSHOT);
     };
   }, [signalCoords, webtransport, resumedPyrowave, recoveryEpisode, frames]);
+  // Below the runtime's effect, and re-run with it: a runtime built after the terminal read is
+  // told too. The status hook subscribed first, so the page's own verdict is already in.
+  useEffect(() => {
+    if (!sessionObserver) return;
+    const note = (s: Session | null) => {
+      if (s && isTerminalState(s.state)) runtimeRef.current?.noteSessionEnded();
+    };
+    note(sessionObserver.latest());
+    return sessionObserver.subscribe(note);
+  }, [sessionObserver, signalCoords, webtransport, resumedPyrowave, recoveryEpisode, frames]);
   // After the runtime's own teardown: this is for a re-seat the page left before it committed.
   useEffect(() => () => recoveryEpisode.dispose(), [recoveryEpisode]);
 
@@ -1470,6 +1485,8 @@ function SessionPageBody() {
   // states the verdict itself.
   const bannerVerdict = launchFailure && isBannerVerdict(launchFailure) ? launchFailure : null;
   const verdictBanner = loaderInert ? bannerVerdict : null;
+  // Any other held verdict too: a recovery notice under the loader's card is a second alert.
+  const recoveryBanner = recoveryShown && (loaderInert || !launchFailure);
 
   // #1824: warning health banners can be dismissed for the session; critical
   // banners always show regardless of whether an earlier warning was dismissed.
@@ -1486,7 +1503,7 @@ function SessionPageBody() {
     (!bannerVerdict &&
       (visibleHealth != null ||
         clientUnsupported ||
-        recoveryShown));
+        recoveryBanner));
 
   // Same shape, for the mic "hot" pill vs the toast host (`.session-root.mic-on`).
   const rootClassName =
@@ -1524,6 +1541,7 @@ function SessionPageBody() {
             data-compositor-h={compositorSize?.h}
           />
         )}
+        <canvas ref={heldRef} className="session-held-picture" data-scaling-mode={scalingMode} aria-hidden="true" hidden />
       </div>
 
       {/* The launch/status line stays bottom-anchored and click-through. */}
@@ -1608,7 +1626,7 @@ function SessionPageBody() {
 
           {!bannerVerdict &&
             recovery &&
-            recoveryShown && (
+            recoveryBanner && (
               <SessionBanner
                 variant={recovery.phase === "failed" ? "critical" : "warning"}
                 title={

@@ -541,6 +541,11 @@ pub struct SessionConfig {
     pub webtransport: bool,
     /// `session_assign.pyrowave` (amendment 55), kept only for a served WebTransport session.
     pub pyrowave: Option<crate::webtransport::PyroWaveGrant>,
+    /// The vendor behind `render_node`, `None` when unknown: looked up on first use by
+    /// `pipeline::source_branch::linear_encode_src`. Clones share it, so an app swap or an
+    /// encoder rebuild neither looks nor logs again.
+    pub encode_src_vendor:
+        std::sync::Arc<std::sync::OnceLock<Option<crate::gpu_vendor::GpuVendor>>>,
 }
 
 /// Default `XDG_RUNTIME_DIR` for the Wayland socket. Matches the deploy run scripts.
@@ -628,6 +633,7 @@ impl SessionConfig {
             kind: None,
             webtransport: false,
             pyrowave: None,
+            encode_src_vendor: Default::default(),
         }
     }
 
@@ -887,6 +893,7 @@ impl SessionConfig {
             kind: None,
             webtransport: false,
             pyrowave: None,
+            encode_src_vendor: Default::default(),
         }
     }
 

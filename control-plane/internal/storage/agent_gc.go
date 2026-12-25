@@ -25,6 +25,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // gcPendingLimit caps a single pull so a backlog drains over several passes
@@ -122,19 +124,29 @@ func (m *Manager) GCPending(ctx context.Context, hostID string) ([]PendingHome, 
 // confirm a no-op for any home whose tombstone or host no longer matches the
 // authenticated delivery. RH05 launch cannot revive a tombstone; stale or
 // repeated confirmations leave the row unchanged. Returns the count deleted.
+//
+// Each home is its own transaction (one for all would hold several users' locks at
+// once). The one audit row counts what was really deleted, also when a later home
+// failed; the host has already removed the data, so a lost row refuses nothing.
 func (m *Manager) GCConfirm(ctx context.Context, hostID string, homeIDs []string) (int, error) {
 	if len(homeIDs) == 0 {
 		return 0, nil
 	}
 	var deleted int
+	var failed error
 	for _, id := range homeIDs {
 		n, err := m.gcConfirmOne(ctx, hostID, id)
 		if err != nil {
-			return deleted, fmt.Errorf("gc confirm %s: %w", id, err)
+			failed = fmt.Errorf("gc confirm %s: %w", id, err)
+			break
 		}
 		deleted += n
 	}
-	return deleted, nil
+	if deleted > 0 {
+		audit.RecordOutcome(ctx, m.pool, "", "storage.gc.confirm", "host", hostID,
+			map[string]any{"requested": len(homeIDs), "deleted": deleted})
+	}
+	return deleted, failed
 }
 
 func (m *Manager) gcConfirmOne(ctx context.Context, hostID, id string) (int, error) {

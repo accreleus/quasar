@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // HomeClaim is the admin diagnosis of canonical ownership. Recorded hosts are
@@ -328,13 +330,15 @@ var (
 // ReleaseHomeClaimReq is the admin's release request. AppID may name a derived
 // tile. ExpectedState and ExpectedConflictReason are the values the admin read.
 type ReleaseHomeClaimReq struct {
+	ActorUserID            string
 	UserID                 string
 	AppID                  string
 	ExpectedState          string
 	ExpectedConflictReason string
+	Attestation            string // the admin's statement, kept in the audit record
 }
 
-// ReleasedHomeClaim is what the audit record needs about a release.
+// ReleasedHomeClaim is what a release removed.
 type ReleasedHomeClaim struct {
 	CanonicalAppID string
 	State          string
@@ -435,6 +439,13 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 	if _, err := tx.Exec(ctx, `DELETE FROM managed_home_claims WHERE user_id=$1::uuid AND canonical_app_id=$2::uuid`,
 		req.UserID, canonical); err != nil {
 		return ReleasedHomeClaim{}, fmt.Errorf("release home claim: %w", err)
+	}
+	if err := audit.RecordTx(ctx, tx, req.ActorUserID, "storage.home_claim.release", "home_claim", req.UserID+"/"+canonical, map[string]any{
+		"user_id": req.UserID, "canonical_app_id": canonical,
+		"previous_state": state, "previous_conflict_reason": *reason,
+		"rows_removed": len(hostless), "attestation": req.Attestation,
+	}); err != nil {
+		return ReleasedHomeClaim{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ReleasedHomeClaim{}, err

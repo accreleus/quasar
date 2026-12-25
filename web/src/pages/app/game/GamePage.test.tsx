@@ -381,15 +381,15 @@ describe("game page", () => {
     expect(sent(2)).toEqual({ app_id: "a1", mic: true, profile_id: "p-1440" });
   });
 
-  it("an account default this device cannot stream: Play and an unchanged Change send the recommendation", async () => {
+  it("an account default this device cannot stream: Play and an unchanged Change send no profile, and Change opens on the recommendation", async () => {
     mocked.getProfiles.mockResolvedValue(withIneligible4k() as never);
     policy({ default_profile_id: "p-4k" });
     mocked.launchSession.mockRejectedValue(new ApiError(503, "unavailable", "try later"));
     await ready();
-    expect(line()).toBe("1440p · 60 fps · 12 Mbps (codec chosen by the server)");
+    expect(line()).toBe("Default settings (chosen by the server at launch)");
     fireEvent.click(playButton());
     await waitFor(() => expect(mocked.launchSession).toHaveBeenCalledTimes(1));
-    expect(sent(0)).toEqual({ app_id: "a1", mic: true, profile_id: "p-1440" });
+    expect(sent(0)).toEqual({ app_id: "a1", mic: true });
 
     await waitFor(() => expect(playButton()).toBeEnabled());
     const sheet = await openChange();
