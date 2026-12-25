@@ -28,9 +28,11 @@
 #      Each such pair is printed with both run ids and the differing fact. Re-run
 #      the unlike side, or pass BASE=<sha> for a base made the same way.
 #      Also 6, instead of 3, when every regressed metric is one the two runs'
-#      metrics_manifest versions measure differently
-#      (docs/session-trace/metric-changes.json); pass BASE=<sha> for a base
-#      benched on the head's manifest version
+#      metrics_manifest versions measure differently on their transport
+#      (docs/session-trace/metric-changes.json). Whenever the versions differ a
+#      NOTE lists those metrics, on a 0 too. The commit that bumps the manifest
+#      has no base on its own version: judge the listed metrics by hand on that
+#      check. Later checks can pass BASE=<a commit benched on the new version>
 #   1  any other error (the message names the HTTP status and the server's reason),
 #      python3 missing, or JSON that is not the shape a verdict has
 #
@@ -106,7 +108,7 @@ case "$VERB" in
            "WARN bench-check — \"qbench check: nothing comparable\" rather than implying it passed." \
            "WARN bench-check — ======================================================================" >&2
          result=nothing_comparable ;;
-      6) dx_fail bench-check "NOT LIKE FOR LIKE — the UNLIKE pairs above compared runs made or measured differently, so those verdicts mean nothing (qbench's own result, rc $qrc, still stands for the other pairs); re-run the unlike side the same way, or pass BASE=<sha> (for a manifest difference, a base benched on the head's version)"
+      6) dx_fail bench-check "NOT LIKE FOR LIKE — the UNLIKE pairs above compared runs made or measured differently, so those verdicts mean nothing (qbench's own result, rc $qrc, still stands for the other pairs); re-run the unlike side the same way, or pass BASE=<sha>. For a manifest difference, judge the listed metrics by hand: the commit that bumps the manifest has no base on its own version (a later check can pass BASE=<a commit benched on it>)"
          result=unlike ;;
       5) dx_fail bench-check "the bench key is missing or rejected — run \`qbench doctor\`; on a rejected key, ask the operator for one (never retry blindly)"
          result=key ;;

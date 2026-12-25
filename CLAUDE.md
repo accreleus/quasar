@@ -173,7 +173,9 @@ harness-neutral statement of these rules; keep the two identical in meaning.
   Exit 6 (not like for like) is not a verdict: a paired base and head run differ in
   transport asked, fallback part-way or clear method; re-run the unlike side or pass `BASE=`.
   It is also the result when every regressed metric is one the two runs' `metrics_manifest`
-  versions measure differently. A verdict is one run per side: quote it as n=1.
+  versions measure differently on their transport. A `NOTE` lists those metrics whenever the
+  versions differ, on a clean check too: no result either way, judge them by hand. A verdict
+  is one run per side: quote it as n=1.
 - **Every harness run carries `--repo accreleus/quasar --commit <sha>`** (the repo's
   bench scripts send both). Mark a bad run `contaminated` with a reason; never delete it.
 - **At sprint end**, publish a sprint report (`qbench sprint put`) with before/after runs,

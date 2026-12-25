@@ -2945,10 +2945,69 @@ for case_ in "mf:6:UNLIKE " "mfboth:3:NOTE not comparable" "mfother:3:" "mfsame:
     fail "benchcheck:manifest-$name" "rc=$bc_rc $(printf '%s' "$bc_out" | tail -n 4 | tr '\n' ' ')"
   fi
 done
-if python3 -c 'import json,sys; a,b=(json.load(open(sys.argv[1]+"/docs/session-trace/"+f)) for f in ("metrics.json","metric-changes.json")); sys.exit(a["version"] not in b["versions"])' "$DX/../.."; then
-  pass "benchcheck:manifest-version-listed" "metric-changes.json has an entry for the current metrics.json version"
+# bc_case <name> <qbench rc> <want rc> <want substring>...   ("!x" = x must be absent)
+bc_case() {
+  local name="$1" in_rc="$2" want_rc="$3" want bc_rc=0 bc_out bad=""
+  shift 3
+  bc_out="$(env QBENCH="$QB_STUB" QB_STUB_RC="$in_rc" QB_STUB_JSON="$WORK/bc-$name.json" bash "$DX/bench_check.sh" check 2>&1)" || bc_rc=$?
+  for want in "$@"; do
+    case "$want" in
+      '!'*) if printf '%s' "$bc_out" | grep -qF -- "${want#!}"; then bad="has '${want#!}'"; fi ;;
+      *) printf '%s' "$bc_out" | grep -qF -- "$want" || bad="lacks '$want'" ;;
+    esac
+  done
+  if [ "$bc_rc" = "$want_rc" ] && [ -z "$bad" ]; then
+    pass "benchcheck:manifest-$name" "rc $want_rc"
+  else
+    fail "benchcheck:manifest-$name" "rc=$bc_rc $bad $(printf '%s' "$bc_out" | tail -n 4 | tr '\n' ' ')"
+  fi
+}
+RTC_OLD='{"transport":"webrtc"}'
+RTC_NEW='{"transport":"webrtc","metrics_manifest":"2026-12-14.1"}'
+WT_NEW='{"transport":"webtransport","metrics_manifest":"2026-12-14.1"}'
+BC_G2G='{"metric":"browser.g2g_p95_ms","regressed":true}'
+bc_pair "$WORK/bc-rtc-g2g.json" "$RTC_OLD" '{}' "$RTC_NEW" '{}' "[$BC_G2G]"
+bc_case rtc-g2g 3 3 '!is measured differently'
+bc_pair "$WORK/bc-wt-g2g.json" "$WT" '{}' "$WT_NEW" '{}' "[$BC_G2G]"
+bc_case wt-g2g 3 6 'browser.g2g_p95_ms is measured differently' 'transport webtransport; '
+bc_pair "$WORK/bc-rtc-sd.json" "$RTC_OLD" '{}' "$RTC_NEW" '{}' "[$BC_SD]"
+bc_case rtc-sd 3 6 'browser.present_interval_sd_ms is measured differently' '!browser.g2g_p95_ms'
+bc_pair "$WORK/bc-wt-sd.json" "$WT" '{}' "$WT_NEW" '{}' "[$BC_SD]"
+bc_case wt-sd 3 3 '!is measured differently'
+# No transport tag, and both runs fallen back: either list may apply.
+bc_pair "$WORK/bc-unset-g2g.json" '{}' '{}' "$BC_NEW" '{}' "[$BC_G2G]"
+bc_case unset-g2g 3 6 "transport not known (every transport's list applies)"
+bc_pair "$WORK/bc-fell-g2g.json" "$RTC_OLD" '{"fb_at_s":4.0}' "$RTC_NEW" '{"fb_at_s":5.0}' "[$BC_G2G]"
+bc_case fell-g2g 3 6 'transport not known'
+# Nothing regressed: the redefined metrics are still named; qbench's 0 stands.
+bc_pair "$WORK/bc-clean.json" "$RTC_OLD" '{}' "$RTC_NEW" '{}' '[]'
+bc_case clean 0 0 'NOTE lab-reorder/wt-reord5 @lab-amd: metrics_manifest unset (base) vs 2026-12-14.1 (head), transport webrtc; ' \
+  'browser.present_interval_sd_ms' '!browser.g2g_p95_ms' '!UNLIKE'
+bc_pair "$WORK/bc-same.json" "$RTC_NEW" '{}' "$RTC_NEW" '{}' '[]'
+bc_case same 0 0 '!metrics_manifest'
+# A newer base against an unset head (a revert, or a lab kit that tags nothing).
+bc_pair "$WORK/bc-newbase.json" "$RTC_NEW" '{}' "$RTC_OLD" '{}' "[$BC_SD]"
+bc_case newbase 3 6 'metrics_manifest 2026-12-14.1 (base) vs unset (head)'
+# Unlike transport and unlike manifest together: 6, both reasons printed.
+bc_pair "$WORK/bc-both.json" "$RTC_OLD" '{}' "$WT_NEW" '{}' "[$BC_SD]"
+bc_case both 3 6 'transport webrtc (base) vs webtransport (head)' 'browser.present_interval_sd_ms is measured differently'
+bc_pair "$WORK/bc-notstr.json" '{"metrics_manifest":20261214}' '{}' "$BC_NEW" '{}' '[]'
+bc_case notstr 0 1 'not the shape a verdict has (run run-base-1: tag metrics_manifest is not a string)' '!Traceback'
+if python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from bench_pairs import version as v; sys.exit(not v("") < v("2026-12-14.9") < v("2026-12-14.10"))' "$DX"; then
+  pass "benchcheck:manifest-version-order" ".10 sorts after .9, a missing version before both"
 else
-  fail "benchcheck:manifest-version-listed" "metrics.json was bumped: add its changed metrics (or []) to docs/session-trace/metric-changes.json"
+  fail "benchcheck:manifest-version-order" "manifest versions do not sort by number"
+fi
+if python3 -c '
+import json, sys
+a, b = (json.load(open(sys.argv[1] + "/docs/session-trace/" + f)) for f in ("metrics.json", "metric-changes.json"))
+ok = a["version"] in b["versions"] and all(
+    set(e) <= {"webrtc", "webtransport"} and all(isinstance(k, list) for k in e.values())
+    for e in b["versions"].values())
+sys.exit(not ok)' "$DX/../.."; then
+  pass "benchcheck:manifest-version-listed" "metric-changes.json has a per-transport entry for the current metrics.json version"
+else
+  fail "benchcheck:manifest-version-listed" "docs/session-trace/metric-changes.json needs an entry per metrics.json version: {} or {webrtc: [...], webtransport: [...]}"
 fi
 
 # Shape drift: a renamed field must not read as "no pairs" or "nothing set" (a silent clean).

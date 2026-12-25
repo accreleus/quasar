@@ -18,11 +18,15 @@ printed, naming both runs and the fact:
   clear       tag `clear` (absent = unset): how the impairment was cleared
 
 A pair's runs may also differ in tag `metrics_manifest` (absent = older than
-any). The metrics whose measurement changed between those two versions are
-listed in docs/session-trace/metric-changes.json; a regression in one of them
-means nothing. When every regression in the check is such a metric, the rc 3
-becomes 6; when some other metric regressed too, the 3 stands and each is
-printed as a NOTE.
+any). The metrics whose measurement changed between those two versions, per
+transport, are listed in docs/session-trace/metric-changes.json. When the two
+versions differ, a NOTE names them and every listed metric, whatever the rc: a
+redefined metric that reads equal or better is no more a result than one that
+reads worse. A regression in a listed metric means nothing: when every
+regression in the check is one, the rc 3 becomes 6; when some other metric
+regressed too, the 3 stands and each listed one is printed as a NOTE. Where the
+pair's transport is not known (no tag, two different ones, or a run that fell
+back), a metric listed for any transport counts, and the NOTE says so.
 
 The server judges one run per side, so every verdict is printed as n=1.
 
@@ -93,19 +97,39 @@ def version(v: str) -> tuple:
     return tuple(int(n) for n in re.findall(r"\d+", v))  # "" sorts before every version
 
 
-def remeasured(compare: dict) -> tuple[list[str], bool]:
-    """Lines naming regressed metrics the two runs measured differently, and
-    whether any regression is left that the two runs measured the same way."""
+def manifest(run: dict) -> str:
+    v = (run["tags"] or {}).get("metrics_manifest")
+    if v is None:
+        return ""
+    if not isinstance(v, str):
+        raise Drift(f"run {run['id']}: tag metrics_manifest is not a string")
+    return v
+
+
+def remeasured(compare: dict) -> tuple[list[str], list[str], bool]:
+    """A note per pair whose manifest versions differ, a line per regressed metric
+    the two runs measured differently, and whether any regression is left that
+    the two runs measured the same way."""
     with open(CHANGES, encoding="utf-8") as f:
         changes = json.load(f)["versions"]
-    out, real = [], False
+    notes, out, real = [], [], False
     for s in compare["scenarios"]:
         base, head, deltas = s["base_run"], s["head_run"], s.get("deltas")
         if not isinstance(deltas, list) or not all(isinstance(d, dict) for d in deltas):
             raise Drift(f"{where(s)}: deltas is not a list of objects")
-        vb, vh = [(r["tags"] or {}).get("metrics_manifest") or "" for r in (base, head)]
+        vb, vh = manifest(base), manifest(head)
         lo, hi = sorted((version(vb), version(vh)))
-        changed = {m for v, keys in changes.items() if lo < version(v) <= hi for m in keys}
+        between = [entry for v, entry in changes.items() if lo < version(v) <= hi]
+        fb, fh = facts(base), facts(head)
+        known = (fb["transport"] == fh["transport"] and fb["transport"] in ("webrtc", "webtransport")
+                 and "yes" not in (fb["fell_back"], fh["fell_back"]))
+        changed = {m for entry in between for transport, keys in entry.items()
+                   if not known or transport == fb["transport"] for m in keys}
+        if vb != vh:
+            scope = fb["transport"] if known else "not known (every transport's list applies)"
+            notes.append(f"NOTE {where(s)}: metrics_manifest {vb or 'unset'} (base) vs {vh or 'unset'} (head), "
+                         f"transport {scope}; measured differently, so no result either way: "
+                         + (", ".join(sorted(changed)) or "none listed"))
         regressed = [d.get("metric") for d in deltas if d.get("regressed")]
         for m in regressed:
             if m in changed:
@@ -116,7 +140,7 @@ def remeasured(compare: dict) -> tuple[list[str], bool]:
         # A regressed verdict no delta accounts for is not ours to explain away.
         if not regressed and s.get("verdict") in ("regressed", "mixed"):
             real = True
-    return out, real
+    return notes, out, real
 
 
 def human(d: dict) -> None:
@@ -162,12 +186,14 @@ def main() -> int:
         if not isinstance(data.get("compare"), dict):
             raise Drift("compare is missing")
         lines = unlike(data["compare"])
-        other, real = remeasured(data["compare"])
+        notes, other, real = remeasured(data["compare"])
     except Drift as e:
         print(f"bench_pairs: the check's JSON is not the shape a verdict has ({e}); qbench and "
               "this reader disagree, so no pair can be vouched for", file=sys.stderr)
         return 1
     refused = bool(other) and not real
+    for line in notes:
+        print(line)
     for line in other:
         print(("UNLIKE " if refused else "NOTE not comparable, ignore this one: ") + line)
     for line in lines:
