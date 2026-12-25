@@ -164,6 +164,7 @@ describe("StorageTab", () => {
     const first = await openHeldRelease();
     expect(within(first.dialog).getByText(/never confirmed that it closed/).textContent).toMatch(/network share/);
     expect(within(first.dialog).getByText(/never confirmed that it closed/).textContent).toMatch(/enrolled again/);
+    expect(within(first.dialog).getByText(/never confirmed that it closed/).textContent).toMatch(/cannot check this for you/);
     fireEvent.click(first.tick);
     expect(first.release.disabled).toBe(true);
     fireEvent.click(within(first.dialog).getByRole("button", { name: "Cancel" }));
