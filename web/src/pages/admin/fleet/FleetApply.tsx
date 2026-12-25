@@ -249,7 +249,7 @@ function FleetApplyModal({
       )}
       <label className="rowflex">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
-        <span>Update now — ends every live session on {migrates ? "the instance" : hostCount(hosts)}</span>
+        <span>Update now — ends every live session on {hostCount(hosts)}</span>
       </label>
       <p className="hint">
         {migrates
