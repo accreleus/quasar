@@ -8,7 +8,7 @@
 // loading optimisation ONLY — authorization stays server-enforced at the API
 // layer (CLAUDE.md invariant #6); the RequireAdmin guard remains unchanged.
 
-import { lazy, Suspense, type ReactNode } from "react";
+import { Suspense, type ReactNode } from "react";
 import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { RequireAdmin } from "./auth/RequireAdmin";
 import { RequireAuth } from "./auth/RequireAuth";
@@ -17,6 +17,7 @@ import { RequireClaimedInstance } from "./setup/RequireClaimedInstance";
 import { AppHomeNext } from "./pages/app/AppHomeNext";
 import { AppLayout } from "./pages/app/AppLayout";
 import { RouteErrorBoundary, RouteSkeleton } from "./components/RouteBoundary";
+import { preloadable } from "./lib/preloadable";
 import { OverlayPreferencesRoute } from "./settings/OverlayPreferencesContext";
 import { accountArea, gamePage, loginPage, sessionPage } from "./pages/lazyPages";
 import { loadSession } from "./auth/storage";
@@ -28,7 +29,7 @@ import { loadSession } from "./auth/storage";
 // Helper: wrap a lazy-imported component in Suspense with null fallback.
 const lazyPage = (
   loader: () => Promise<{ default: React.ComponentType<any> }>
-) => lazy(loader);
+) => preloadable(loader).component("default");
 
 const Suspended = ({ children }: { children: ReactNode }) => (
   <RouteErrorBoundary>

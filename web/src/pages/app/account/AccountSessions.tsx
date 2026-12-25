@@ -32,10 +32,10 @@ export function AccountSessions() {
 
   const res = useResource<MySessions>({
     label: "your sessions",
-    fetch: async ({ token: t }) => {
+    fetch: async ({ token: t, signal }) => {
       const [{ items }, appsOutcome] = await Promise.all([
         libraryApi.getMySessions(t),
-        libraryApi.listApps(t).then(
+        libraryApi.listApps(t, signal).then(
           (res) => ({ items: res.items, error: null as unknown }),
           (err: unknown) => {
             if (err instanceof PartialLoadError) {

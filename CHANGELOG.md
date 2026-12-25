@@ -84,6 +84,10 @@ own; the two do not move together, and that is deliberate.
 - The launch flash was blocky in Safari on large screens (#1819).
 - The web library, the in-session games pane and the account page listed only the first 50 apps; they now list every app (#1823).
 - The admin console's users list, managed homes list, fleet hosts list, command palette and image detail now follow pagination past the first 50 rows instead of silently truncating (#1823).
+- When only part of your library loads, Home, Library and the game page now say "Some of your library didn't load" instead of claiming none of it did; when a later refresh fails with your whole library on screen, they say "Couldn't refresh your library" (#1829).
+- An image's "Used by" card in the admin console no longer says "Nothing points at this image" or "0 apps" before the apps have loaded, or when they fail to load (#1829).
+- When a game, session, account, sign-in, setup or admin page fails to download, "Try again" on the "This view could not be rendered" screen now recovers by reloading; retrying in place never could in Chromium (#1829).
+- Leaving a page, signing out or starting a newer load now stops a long list read instead of fetching the rest of its pages (#1829).
 - **Admin Overview: a long "Needs attention" message now wraps inside its card instead of widening the card and scrolling the page sideways (#1821).**
 - Frosted-glass surfaces now blur in Chrome and Firefox too; the build kept only the Safari form of the rule (#1825).
 - In Safari, avatar initials and the timezone map can no longer be accidentally selected, the console shell and mobile menu fit the live viewport height on iPhone and iPad, and sticky table headers and the user menu no longer lose their border or let underlying text bleed through (#1817).
