@@ -1422,6 +1422,14 @@ describe("createWebTransportRuntime", () => {
     heldEl.hidden = true;
     const drawImage = vi.fn(() => void copied.push(readable));
     heldEl.getContext = (() => ({ drawImage })) as never;
+    if (close === 4400) {
+      // One read per loss, one token for the reconnect: nothing is left for the next test.
+      const live = { session: { state: "running" } } as never;
+      vi.mocked(getSession).mockResolvedValueOnce(live).mockResolvedValueOnce(live);
+      vi.mocked(mintTransportToken).mockResolvedValueOnce({
+        transport_options: { webtransport: { ...COORDS, token: "tok-2" } },
+      } as never);
+    }
     const { agent, callbacks, canvas, presenter, rt } = setup({ heldEl, redraw });
     rt.start();
     await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
