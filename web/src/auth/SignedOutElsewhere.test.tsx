@@ -255,6 +255,14 @@ describe("the tab the person acts in", () => {
     expect(authApi.logout).toHaveBeenCalledWith("tok-1");
   });
 
+  it("notes a sign-out no earlier than the sign-in it ends, though the clock was set back", async () => {
+    await openPage(first, false);
+    const later = String(Date.now() + 60_000);
+    sessionStorage.setItem("quasar.auth.signed_in_at", later);
+    fireEvent.click(screen.getByText("sign out"));
+    expect(localStorage.getItem(signedOut("u1"))).toBe(later);
+  });
+
   it("signing in again there ends nothing elsewhere", async () => {
     await openPage(first);
     fireEvent.click(screen.getByText("sign in again"));

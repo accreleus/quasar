@@ -38,6 +38,12 @@ export interface SaveOptions {
   remember: boolean;
 }
 
+/** A stored time; missing or unreadable is 0. */
+const timeIn = (store: Storage, key: string) => Number(store.getItem(key)) || 0;
+
+/** When this tab's own (tab-only) sign-in was made; 0 when it has none. */
+export const tabSignedInAt = () => timeIn(sessionStorage, SIGNED_IN_AT_KEY);
+
 /** The store currently holding a token, or null when neither does. */
 function activeStore(): Storage | null {
   if (localStorage.getItem(TOKEN_KEY)) return localStorage;
@@ -77,8 +83,8 @@ export function loadSession(): PersistedSession | null {
     return null;
   }
   // The same person has signed out since.
-  const signedOutAt = localStorage.getItem(signedOutKey(user.id));
-  if (store === sessionStorage && signedOutAt && Number(signedOutAt) >= Number(store.getItem(SIGNED_IN_AT_KEY))) {
+  const signedOutAt = timeIn(localStorage, signedOutKey(user.id));
+  if (store === sessionStorage && signedOutAt && signedOutAt >= tabSignedInAt()) {
     removeKeys(sessionStorage);
     return null;
   }
@@ -91,7 +97,7 @@ export function saveSession(session: PersistedSession, { remember }: SaveOptions
 
   if (!remember) {
     // Always after this person's last sign-out, also when the clock was set back since.
-    const signedOutAt = Number(localStorage.getItem(signedOutKey(session.user.id)));
+    const signedOutAt = timeIn(localStorage, signedOutKey(session.user.id));
     target.setItem(SIGNED_IN_AT_KEY, String(Math.max(Date.now(), signedOutAt + 1)));
   }
   // Expiry before token: a reader never sees a new token with the old expiry.
@@ -113,12 +119,12 @@ export function clearSession(): void {
 }
 
 /** Tells every other tab, also one whose sign-in is its own (sessionStorage), that
- *  this person signed out. */
-export function announceSignOut(userId: string): void {
+ *  this person signed out. `signedInAt`: tabSignedInAt() from before the store was cleared. */
+export function announceSignOut(userId: string, signedInAt = 0): void {
   try {
-    // Never earlier than the last one: the clock can be set back.
+    // Never before the last sign-out or the sign-in it ends: the clock can be set back.
     const key = signedOutKey(userId);
-    localStorage.setItem(key, String(Math.max(Date.now(), Number(localStorage.getItem(key)) + 1)));
+    localStorage.setItem(key, String(Math.max(Date.now(), timeIn(localStorage, key) + 1, signedInAt)));
   } catch {
     /* storage full: the revoke must still go out */
   }

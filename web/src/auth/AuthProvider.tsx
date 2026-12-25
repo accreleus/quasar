@@ -16,6 +16,7 @@ import {
   saveSession,
   saveUser,
   signedOutKey,
+  tabSignedInAt,
   USER_KEY,
   type PersistedSession,
 } from "./storage";
@@ -264,9 +265,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSessionExpired(false);
     endHere();
     if (hereOnly) return;
+    const signedInAt = tabSignedInAt();
     clearSession();
     if (!mine) return;
-    announceSignOut(mine.person);
+    announceSignOut(mine.person, signedInAt);
     // Best-effort revoke; local state is already cleared regardless of outcome.
     try {
       await authApi.logout(mine.token);
