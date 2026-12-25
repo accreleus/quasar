@@ -1,4 +1,4 @@
-// Add drawer for a library drive. Only the name can change once the drive exists.
+// Add drawer for a library drive. The app, the host and both paths are final once the drive exists.
 
 import { useState } from "react";
 import { createLibraryDrive } from "../../../api/admin";
@@ -7,8 +7,10 @@ import { useAuth } from "../../../auth/context";
 import { Button } from "../../../components/Button";
 import { Drawer } from "../../../components/Drawer";
 import { SelectField, TextField } from "../../../components/TextField";
+import { LibraryDriveAliases } from "./LibraryDriveAliases";
 import {
   driveFormErrors,
+  parseAliases,
   refusalOf,
   type DriveField,
   type DriveFieldErrors,
@@ -32,7 +34,9 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
     hostId: "",
     hostPath: "",
     containerPath: "",
+    aliases: "",
   });
+  const [confirmed, setConfirmed] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<DriveFieldErrors>({});
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -42,10 +46,12 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
     setFieldErrors((e) => ({ ...e, [key]: undefined }));
   };
 
+  const aliases = parseAliases(form.aliases);
+
   async function submit() {
     if (!token) return;
     setError(null);
-    const errs = driveFormErrors(form);
+    const errs = driveFormErrors(form, confirmed);
     setFieldErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
@@ -57,12 +63,13 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
           app_id: form.appId,
           host_id: form.hostId,
           host_path: form.hostPath,
+          aliases,
           container_path: form.containerPath,
           enabled: true,
         }),
       );
     } catch (e: unknown) {
-      const refusal = refusalOf(e, "add");
+      const refusal = refusalOf(e, "add", aliases);
       if (refusal.field) setFieldErrors({ [refusal.field]: refusal.text });
       else setError(refusal.text);
     } finally {
@@ -105,6 +112,10 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
         <div className="fs-fields">
           <ul className="sec t-sm m0">
             <li>The disk is mounted and the directory exists on it.</li>
+            <li>
+              For the host&rsquo;s first drive: no session runs there, a parked one included. Quasar cannot
+              check every mount of a session that is already running.
+            </li>
             <li>The directory belongs to the user Steam runs as, and nobody else can write to it.</li>
             <li>
               It holds a marker file named <code className="mono">.quasar-library-drive</code>, so Quasar can tell a
@@ -178,8 +189,12 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
         <div className="fs-label">
           <h4>Paths</h4>
           <p>
-            <strong>You cannot change the host or the paths later.</strong> Only the name can change. No app or preset
-            can mount the directory while it is a drive.
+            <strong>You cannot change the host, the directory or the path in the session later.</strong> The name and
+            the aliases can change. No app or preset can mount the directory or an alias while it is a drive.
+          </p>
+          <p>
+            <strong>List every alias.</strong> An app that mounts a path you left out gives everyone who uses that app
+            every user&rsquo;s folder.
           </p>
         </div>
         <div className="fs-fields">
@@ -196,6 +211,19 @@ export function LibraryDriveDrawer({ apps, hosts, hostsError, onClose, onAdded }
             />
             {fieldError("hostPath")}
           </div>
+          <LibraryDriveAliases
+            id="library-drive-aliases"
+            hostPath={form.hostPath}
+            value={form.aliases}
+            onChange={(value) => {
+              set("aliases", value);
+              setConfirmed(false);
+            }}
+            added={aliases}
+            confirmed={confirmed}
+            onConfirm={setConfirmed}
+            error={fieldErrors.aliases}
+          />
           <div>
             <TextField
               label="Path in the session"

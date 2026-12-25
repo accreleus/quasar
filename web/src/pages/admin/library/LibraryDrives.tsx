@@ -9,7 +9,6 @@ import type {
   Host,
   LibraryDrive,
   LibraryDriveList,
-  LibraryDrivePatch,
   RetiredLibraryDrive,
 } from "../../../api/types";
 import { ActionsMenu, type ActionsMenuEntry } from "../../../components/ActionsMenu";
@@ -23,10 +22,10 @@ import { useResource } from "../../../lib/resource/react";
 import { LibraryDriveDrawer } from "./LibraryDriveDrawer";
 import {
   AssignDriveModal,
+  EditDriveModal,
   FoldersModal,
   HostSetupModal,
   ReleaseDriveModal,
-  RenameDriveModal,
   RetireDriveModal,
 } from "./LibraryDriveModals";
 import { assignedText, hostIssue, refusalOf } from "./libraryDrivesDerived";
@@ -35,7 +34,7 @@ type Row = { retired: false; drive: LibraryDrive } | { retired: true; drive: Ret
 
 type Dialog =
   | { kind: "add" }
-  | { kind: "setup" | "assign" | "rename" | "retire"; drive: LibraryDrive }
+  | { kind: "setup" | "assign" | "edit" | "retire"; drive: LibraryDrive }
   | { kind: "folders"; drive: LibraryDrive | RetiredLibraryDrive }
   | { kind: "release"; drive: RetiredLibraryDrive };
 
@@ -57,28 +56,30 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
     void drives.refresh();
     void hosts.refresh();
   };
-  const closeAndReload = () => {
-    close();
+  /** A late answer closes only the dialog that asked: `dialog` is the one open when the write began. */
+  const closeOwnAndReload = () => {
+    setDialog((open) => (open === dialog ? null : open));
     reload();
   };
+  const isGone = (e: unknown) => e instanceof ApiError && e.status === 404;
   /** Another admin got there first: the open dialog is about a drive that is gone. */
   const onFailure = (e: unknown) => {
-    if (e instanceof ApiError && e.status === 404) closeAndReload();
+    if (isGone(e)) closeOwnAndReload();
   };
 
-  const change = useAdminAction(
-    (drive: LibraryDrive, patch: LibraryDrivePatch) =>
-      drives.mutate((ctx) => adminApi.updateLibraryDrive(ctx.token, drive.id, patch)),
+  const turn = useAdminAction(
+    (drive: LibraryDrive, enabled: boolean) =>
+      drives.mutate((ctx) => adminApi.updateLibraryDrive(ctx.token, drive.id, { enabled })),
     {
-      success: (saved, _drive, patch) => {
-        if (patch.enabled === undefined) return `Renamed to "${saved.name}"`;
-        return patch.enabled
+      success: (saved, _drive, enabled) =>
+        enabled
           ? `"${saved.name}" turned on`
-          : { title: `"${saved.name}" turned off`, body: "New sessions start without it. Running ones keep it." };
-      },
+          : { title: `"${saved.name}" turned off`, body: "New sessions start without it. Running ones keep it." },
       failure: (e, drive) => ({ title: `"${drive.name}" was not changed`, body: refusalOf(e, "change").text }),
-      onSuccess: closeAndReload,
-      onFailure,
+      onSuccess: reload,
+      onFailure: (e) => {
+        if (isGone(e)) reload();
+      },
     },
   );
 
@@ -90,7 +91,7 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
         body: "Its directory stays reserved until you release it.",
       }),
       failure: (e, drive) => ({ title: `"${drive.name}" was not retired`, body: refusalOf(e, "change").text }),
-      onSuccess: closeAndReload,
+      onSuccess: closeOwnAndReload,
       onFailure,
     },
   );
@@ -101,7 +102,7 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
     {
       success: (_r, drive) => `${drive.host_path} released`,
       failure: (e) => ({ title: "The directory was not released", body: refusalOf(e, "release").text }),
-      onSuccess: closeAndReload,
+      onSuccess: closeOwnAndReload,
       onFailure,
     },
   );
@@ -130,12 +131,12 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
       { key: "assign", label: "Assign users", onClick: () => setDialog({ kind: "assign", drive }) },
       folders,
       { key: "setup", label: "Host commands", onClick: () => setDialog({ kind: "setup", drive }) },
-      { key: "rename", label: "Rename", onClick: () => setDialog({ kind: "rename", drive }) },
+      { key: "edit", label: "Edit", onClick: () => setDialog({ kind: "edit", drive }) },
       {
         key: "enabled",
         label: drive.enabled ? "Turn off" : "Turn on",
-        disabled: change.pending != null,
-        onClick: () => void change.run(drive, { enabled: !drive.enabled }),
+        disabled: turn.pending != null,
+        onClick: () => void turn.run(drive, !drive.enabled),
       },
       { key: "sep", separator: true },
       {
@@ -162,6 +163,10 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
     ...new Set(
       items.filter((d) => !d.supported && statusOf.get(d.host_id) === "online").map((d) => d.host_node_name),
     ),
+  ];
+  // Nothing says whether these hosts' agents support drives, so the warning has to be conditional.
+  const retiredOnlyHosts = [
+    ...new Set(retired.filter((d) => !supportedOf.has(d.host_id)).map((d) => d.host_node_name)),
   ];
 
   const columns: TableColumn<Row>[] = [
@@ -194,6 +199,11 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
       render: (row) => (
         <div className="stack">
           <span className="mono">{row.drive.host_path}</span>
+          {row.drive.aliases.length > 0 && (
+            <span className="sub">
+              Aliases: <span className="mono">{row.drive.aliases.join(", ")}</span>
+            </span>
+          )}
           {!row.retired && (
             <span className="sub">
               <span className="mono">{row.drive.container_path}</span> in the session
@@ -264,11 +274,22 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
                 </div>
               </div>
             )}
+            {retiredOnlyHosts.length > 0 && (
+              <div className="note warn">
+                <div>
+                  <b>
+                    {retiredOnlyHosts.join(", ")}: no new sessions start there, for anyone, unless the host&rsquo;s agent
+                    supports library drives.
+                  </b>{" "}
+                  Only retired drives are left there, but their directories are still reserved. Release them to end this.
+                </div>
+              </div>
+            )}
             {retired.length > 0 && (
               <div className="note">
                 <div>
                   A retired drive&rsquo;s directory stays reserved until you release it. Until then, no app or new
-                  drive can use it, and its host takes new sessions only while its agent supports library drives.
+                  drive can use it.
                 </div>
               </div>
             )}
@@ -284,7 +305,7 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
           hostsError={hosts.errorMessage}
           onClose={close}
           onAdded={(drive) => {
-            setDialog({ kind: "setup", drive });
+            setDialog((open) => (open === dialog ? { kind: "setup", drive } : open));
             reload();
           }}
         />
@@ -292,20 +313,16 @@ export function LibraryDrives({ steamApps }: { steamApps: AdminApp[] }) {
       {dialog?.kind === "setup" && (
         <HostSetupModal
           drive={dialog.drive}
+          issue={hostIssue(dialog.drive.supported, statusOf.get(dialog.drive.host_id))}
           onAssign={() => setDialog({ kind: "assign", drive: dialog.drive })}
           onClose={close}
         />
       )}
       {dialog?.kind === "assign" && (
-        <AssignDriveModal drive={dialog.drive} onClose={close} onSaved={closeAndReload} />
+        <AssignDriveModal drive={dialog.drive} onClose={close} onSaved={closeOwnAndReload} />
       )}
-      {dialog?.kind === "rename" && (
-        <RenameDriveModal
-          drive={dialog.drive}
-          pending={change.pending != null}
-          onConfirm={(name) => void change.run(dialog.drive, { name })}
-          onClose={close}
-        />
+      {dialog?.kind === "edit" && (
+        <EditDriveModal drive={dialog.drive} onSaved={closeOwnAndReload} onGone={reload} onClose={close} />
       )}
       {dialog?.kind === "folders" && <FoldersModal drive={dialog.drive} onClose={close} />}
       {dialog?.kind === "retire" && (

@@ -8,7 +8,7 @@ import { ApiError } from "../../../api/client";
 import type { AdminApp, AdminUser, Host, LibraryDrive, RetiredLibraryDrive } from "../../../api/types";
 import { ToastProvider } from "../../../components/Toast";
 import { LibraryDrives } from "./LibraryDrives";
-import { driveFormErrors, hostCommands, refusalOf, type DriveWrite } from "./libraryDrivesDerived";
+import { aliasCommand, aliasError, driveFormErrors, hostCommands, parseAliases, refusalOf, type DriveWrite } from "./libraryDrivesDerived";
 
 vi.mock("../../../auth/context", () => ({ useAuth: () => ({ token: "tok" }) }));
 vi.mock("../../../api/admin");
@@ -28,6 +28,7 @@ function drive(over: Partial<LibraryDrive> = {}): LibraryDrive {
     host_id: "h1",
     host_node_name: "gpu-host-01",
     host_path: "/mnt/disks/games",
+    aliases: [],
     container_path: "/mnt/games",
     enabled: true,
     supported: true,
@@ -44,6 +45,7 @@ const RETIRED: RetiredLibraryDrive = {
   host_id: "h1",
   host_node_name: "gpu-host-01",
   host_path: "/mnt/disks/old",
+  aliases: [],
   retired_at: "2026-12-25T00:00:00Z",
 };
 
@@ -67,6 +69,16 @@ function renderSection(steamApps: AdminApp[] = [STEAM]) {
     </ToastProvider>,
   );
 }
+
+/** A promise the test settles itself, for an answer that comes late. */
+function later<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+const enter = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const confirmAliases = () => fireEvent.click(screen.getByRole("checkbox", { name: /I looked at each new alias/ }));
 
 const rowOf = async (text: string) => (await screen.findByText(text)).closest("tr")!;
 
@@ -108,6 +120,13 @@ describe("list", () => {
     expect(third).toHaveTextContent("/mnt/disks/old");
     expect(within(third).getByText("Retired")).toBeInTheDocument();
     expect(screen.getByText(/stays reserved until you release it/)).toBeInTheDocument();
+  });
+
+  it("shows the aliases of a drive and of a retired one", async () => {
+    list([drive({ aliases: ["/mnt/pool/games", "/srv/games"] })], [{ ...RETIRED, aliases: ["/mnt/pool/old"] }]);
+    renderSection();
+    expect(await rowOf("Games HDD")).toHaveTextContent("Aliases: /mnt/pool/games, /srv/games");
+    expect(await rowOf("Old HDD")).toHaveTextContent("Aliases: /mnt/pool/old");
   });
 
   it("shows the empty state and no table", async () => {
@@ -155,6 +174,26 @@ describe("a host that does not support drives", () => {
     expect(await screen.findByText("not connected, or its agent does not support drives")).toBeInTheDocument();
   });
 
+  it("names a host that has only retired drives left, and not one that has another drive", async () => {
+    list([drive()], [RETIRED, { ...RETIRED, id: "r2", name: "Cold HDD", host_id: "h2", host_node_name: "gpu-host-02" }]);
+    renderSection();
+    const warning = await screen.findByText(/unless the host.s agent supports library drives/);
+    expect(warning).toHaveTextContent(/^gpu-host-02: no new sessions start there, for anyone/);
+  });
+
+  it.each([
+    [false, true],
+    [true, false],
+  ])("the host commands say that they do not fix it (supported: %s)", async (supported, warns) => {
+    list([drive({ supported })]);
+    renderSection();
+    await openMenuItem("Games HDD", "Host commands");
+    const dialog = screen.getByRole("dialog");
+    await within(dialog).findByText(/Do this once on/);
+    expect(within(dialog).queryByText(/The steps below do not/) !== null).toBe(warns);
+    expect(within(dialog).queryByText("No new sessions start on gpu-host-01, for anyone") !== null).toBe(warns);
+  });
+
   it("says nothing about a host that supports them", async () => {
     list([drive()]);
     renderSection();
@@ -182,7 +221,7 @@ describe("add", () => {
     expect(dialog).toHaveTextContent("belongs to the user Steam runs as, and nobody else can write to it");
     expect(dialog).toHaveTextContent(".quasar-library-drive");
     expect(dialog).toHaveTextContent("QUASAR_APP_MOUNT_ALLOW");
-    expect(dialog).toHaveTextContent("You cannot change the host or the paths later.");
+    expect(dialog).toHaveTextContent("You cannot change the host, the directory or the path in the session later.");
     expect(dialog).toHaveTextContent("no new sessions start on that host, for anyone");
   });
 
@@ -194,13 +233,14 @@ describe("add", () => {
 
     const setup = await screen.findByRole("dialog", { name: "Set up the host" });
     expect(setup).toHaveTextContent("sudo touch '/mnt/disks/games/.quasar-library-drive'");
-    expect(setup).toHaveTextContent("'QUASAR_APP_MOUNT_ALLOW=/mnt/disks/games:rw'");
-    expect(within(setup).getAllByRole("button", { name: "Copy" })).toHaveLength(4);
+    expect(setup).toHaveTextContent("--dry-run 'QUASAR_APP_MOUNT_ALLOW=/mnt/disks/games:rw'");
+    expect(within(setup).getAllByRole("button", { name: "Copy" })).toHaveLength(6);
     expect(api.createLibraryDrive).toHaveBeenCalledWith("tok", {
       name: "Games HDD",
       app_id: "steam",
       host_id: "h1",
       host_path: "/mnt/disks/games",
+      aliases: [],
       container_path: "/mnt/games",
       enabled: true,
     });
@@ -208,6 +248,51 @@ describe("add", () => {
 
     press("Assign users");
     expect(screen.getByRole("dialog", { name: "Assign users" })).toBeInTheDocument();
+  });
+
+  it("sends the aliases only once the admin says they looked at them", async () => {
+    api.createLibraryDrive.mockResolvedValue(drive({ aliases: ["/mnt/pool/games", "/srv/games"] }));
+    renderSection();
+    await fillForm();
+    enter("Aliases", "/mnt/pool/games\n\n/srv/games\n");
+    expect(screen.getByRole("dialog")).toHaveTextContent("sudo ls -laH '/mnt/disks/games' '/mnt/pool/games' '/srv/games'");
+    press("Add drive");
+    expect(await screen.findByText(/then tick the box/)).toBeInTheDocument();
+    expect(api.createLibraryDrive).not.toHaveBeenCalled();
+
+    confirmAliases();
+    press("Add drive");
+    const setup = await screen.findByRole("dialog", { name: "Set up the host" });
+    expect(setup).toHaveTextContent("Check the aliases");
+    expect(api.createLibraryDrive).toHaveBeenCalledWith(
+      "tok",
+      expect.objectContaining({ aliases: ["/mnt/pool/games", "/srv/games"] }),
+    );
+  });
+
+  it("asks again after the aliases change", async () => {
+    renderSection();
+    await fillForm();
+    enter("Aliases", "/mnt/pool/games");
+    confirmAliases();
+    enter("Aliases", "/mnt/pool/other");
+    press("Add drive");
+    expect(await screen.findByText(/then tick the box/)).toBeInTheDocument();
+    expect(api.createLibraryDrive).not.toHaveBeenCalled();
+  });
+
+  it("marks the aliases when the refusal is about one", async () => {
+    api.createLibraryDrive.mockRejectedValue(
+      conflict("overlaps_mount", 'alias "/mnt/pool/games" overlaps /mnt/pool, the source of a mount declared on the app "Desktop"'),
+    );
+    renderSection();
+    await fillForm();
+    enter("Aliases", "/mnt/pool/games");
+    confirmAliases();
+    press("Add drive");
+    expect(await screen.findByText(/declared on the app "Desktop"/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Aliases")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText("Directory on the host")).toHaveAttribute("aria-invalid", "false");
   });
 
   it("asks which Steam app only when there are several", async () => {
@@ -241,7 +326,7 @@ describe("add", () => {
     press("Add drive");
 
     const dialog = screen.getByRole("dialog");
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent(/already mounts this directory/);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(/already mounts this path/);
     const field = screen.getByLabelText("Directory on the host");
     expect(field).toHaveAttribute("aria-invalid", "true");
     expect(field).toHaveValue("/mnt/disks/games");
@@ -253,7 +338,7 @@ describe("add", () => {
     renderSection();
     await fillForm();
     press("Add drive");
-    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent(/already has 64/);
+    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent(/can reserve 64 paths/);
   });
 });
 
@@ -261,16 +346,23 @@ describe("refusals", () => {
   // The server's words for each reason, control-plane/internal/librarydrive/store.go.
   it.each<[DriveWrite, string, string, RegExp, string | undefined]>([
     ["add", "name_taken", "the app already has a drive with this name on this host", /Choose another name/, "name"],
-    ["add", "container_path_taken", "container_path overlaps another drive", /Another drive on this host already uses/, "containerPath"],
+    ["add", "container_path_taken", "container_path overlaps another drive", /Another drive of this app on this host already uses/, "containerPath"],
     ["add", "container_path_collides", "container_path overlaps the app's home", /overlaps the Steam home or a mount/, "containerPath"],
     ["add", "overlaps_root", "host_path overlaps another library drive root", /A retired drive counts until you release it/, "hostPath"],
-    ["add", "overlaps_mount", "host_path overlaps the source of a mount", /already mounts this directory/, "hostPath"],
-    ["add", "overlaps_home", "host_path overlaps a managed home", /Users' homes are stored/, "hostPath"],
-    ["add", "in_use", "a runtime may still be bound; retry later", /still be using this directory\. A runtime may still be bound; retry later\./, "hostPath"],
-    ["add", "too_many_roots", "the host already has 64 reserved roots", /already has 64 drive directories/, undefined],
+    ["add", "overlaps_mount", "host_path overlaps /mnt/x, the source of a mount declared on the app \"Desktop\"", /already mounts this path.*Remove that mount first\. host_path overlaps \/mnt\/x/, "hostPath"],
+    ["add", "overlaps_home", "host_path overlaps a managed home", /Users' homes are stored at this path/, "hostPath"],
+    ["add", "in_use", "a runtime may still be bound; retry later", /still be using this path\. A runtime may still be bound; retry later\./, "hostPath"],
+    ["add", "too_many_roots", "the host has 64 reserved names and this write adds 1", /can reserve 64 paths.*The host has 64 reserved names/, undefined],
+    ["add", "mount_under_mount", "the app \"Desktop\" mounts /mnt/a/b, which is under /mnt/a", /inside another one mounted read-write.*The app "Desktop" mounts/, undefined],
+    ["add", "mount_overlaps_homes", "the app \"Desktop\" mounts /mnt/homes", /where users' homes are stored.*The app "Desktop" mounts/, undefined],
     ["add", "too_many_enabled", "the app already has 4 enabled drives", /already has 4 drives turned on/, undefined],
     ["change", "name_taken", "the app already has a drive with this name on this host", /Choose another name/, "name"],
     ["change", "container_path_collides", "container_path overlaps the app's home", /overlaps the Steam home or a mount/, "containerPath"],
+    ["change", "overlaps_root", "alias \"/mnt/a\" overlaps this drive's own host_path", /already reserves.*Alias "\/mnt\/a" overlaps/, "aliases"],
+    ["change", "overlaps_mount", "alias \"/mnt/a\" overlaps /mnt, the source of a mount", /already mounts this path/, "aliases"],
+    ["change", "overlaps_home", "alias \"/mnt/a\" overlaps the host's homes root /mnt", /Users' homes are stored at this path/, "aliases"],
+    ["change", "in_use", "a runtime may still be bound; retry later", /still be using this path/, "aliases"],
+    ["change", "too_many_roots", "the host has 64 reserved names and this write adds 1", /can reserve 64 paths/, undefined],
     ["change", "too_many_enabled", "the app already has 4 enabled drives", /Turn one off first/, undefined],
     ["release", "in_use", "only its agent's proof clears this", /may still be running or shutting down\. Only its agent's proof clears this\./, undefined],
     ["release", "not_retired", "the drive is not retired; delete it first", /Retire it first/, undefined],
@@ -303,7 +395,7 @@ describe("refusals", () => {
 });
 
 describe("field checks", () => {
-  const ok = { name: "Games", appId: "steam", hostId: "h1", hostPath: "/mnt/disks/games", containerPath: "/mnt/games" };
+  const ok = { name: "Games", appId: "steam", hostId: "h1", hostPath: "/mnt/disks/games", containerPath: "/mnt/games", aliases: "" };
 
   it.each(["/mnt/disks/games", "/mnt/my games", "/mnt/it's", "/var/games", "/procfs"])("accepts directory %s", (hostPath) => {
     expect(driveFormErrors({ ...ok, hostPath })).toEqual({});
@@ -323,6 +415,24 @@ describe("field checks", () => {
     },
   );
 
+  it("takes one alias per line and skips empty lines", () => {
+    expect(parseAliases("/mnt/a b\n\n  \n/mnt/c")).toEqual(["/mnt/a b", "/mnt/c"]);
+  });
+
+  it.each([
+    ["not a full path", ["mnt/a"], /cannot be used/],
+    ["a system directory", ["/etc/x"], /cannot be used/],
+    ["a space at the end", ["/mnt/a "], /ends with a space/],
+    ["one listed twice", ["/mnt/a", "/mnt/a"], /listed twice/],
+    ["more than 63", Array.from({ length: 64 }, (_, i) => `/mnt/${i}`), /at most 63/],
+  ])("refuses aliases: %s", (_case, aliases, text) => {
+    expect(aliasError(aliases, aliases, true)).toMatch(text);
+  });
+
+  it("asks nothing about aliases the drive already has", () => {
+    expect(aliasError(["/mnt/a"], [], false)).toBeUndefined();
+  });
+
   it("counts a name in characters, not UTF-16 units", () => {
     expect(driveFormErrors({ ...ok, name: "🎮".repeat(64) }).name).toBeUndefined();
     expect(driveFormErrors({ ...ok, name: "🎮".repeat(65) }).name).toBeDefined();
@@ -332,35 +442,146 @@ describe("field checks", () => {
 describe("host commands", () => {
   it("quotes a path with a quote, a space and a substitution for the shell", () => {
     const c = hostCommands("/mnt/it's $(id) x");
-    expect(c.owner).toBe("sudo chown 1000:1000 '/mnt/it'\\''s $(id) x' && sudo chmod go-w '/mnt/it'\\''s $(id) x'");
+    expect(c.owner).toBe("sudo chown USER:GROUP '/mnt/it'\\''s $(id) x' && sudo chmod go-w '/mnt/it'\\''s $(id) x'");
     expect(c.marker).toBe("sudo touch '/mnt/it'\\''s $(id) x/.quasar-library-drive'");
+    expect(c.entry).toBe("/mnt/it's $(id) x:rw");
     expect(c.allow).toBe(
-      "docker exec -it quasar-recovery quasar-recovery reconfigure --yes 'QUASAR_APP_MOUNT_ALLOW=/mnt/it'\\''s $(id) x:rw'",
+      "docker exec -it quasar-recovery quasar-recovery reconfigure --dry-run 'QUASAR_APP_MOUNT_ALLOW=/mnt/it'\\''s $(id) x:rw'",
     );
   });
 });
 
-describe("rename, on and off", () => {
+describe("host commands dialog", () => {
+  it("reads the app user from the host, and warns before the step that replaces the allow list", async () => {
+    list([drive()]);
+    renderSection();
+    await openMenuItem("Games HDD", "Host commands");
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent('"${QUASAR_APP_PUID:-1000}:${QUASAR_APP_PGID:-1000}"');
+    expect(dialog).toHaveTextContent("It prints 1000:1000, the default, when the host sets neither");
+    const warning = within(dialog).getByText(/replaces the host.s whole list and restarts its agent/);
+    const entry = within(dialog).getByText("/mnt/disks/games:rw");
+    expect(warning.compareDocumentPosition(entry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(dialog).queryByText(/reconfigure --yes/)).toBeNull();
+    expect(dialog).not.toHaveTextContent("Check the aliases");
+  });
+
+  it("quotes each alias in the command that lists them", () => {
+    expect(aliasCommand("/mnt/a", ["/mnt/it's"])).toBe("sudo ls -laH '/mnt/a' '/mnt/it'\\''s'");
+  });
+});
+
+describe("edit, on and off", () => {
   it("renames a drive", async () => {
     list([drive()]);
     api.updateLibraryDrive.mockResolvedValue(drive({ name: "Big HDD" }));
     renderSection();
-    await openMenuItem("Games HDD", "Rename");
+    await openMenuItem("Games HDD", "Edit");
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: " Big HDD " } });
     press("Save");
     await waitFor(() => expect(api.updateLibraryDrive).toHaveBeenCalledWith("tok", "d1", { name: "Big HDD" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("keeps the rename open and explains a taken name", async () => {
+  it("keeps the dialog open and explains a taken name", async () => {
     list([drive()]);
     api.updateLibraryDrive.mockRejectedValue(conflict("name_taken"));
     renderSection();
-    await openMenuItem("Games HDD", "Rename");
+    await openMenuItem("Games HDD", "Edit");
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Shared SSD" } });
     press("Save");
     expect(await screen.findByText(/Choose another name/)).toBeInTheDocument();
     expect(screen.getByLabelText("Name")).toHaveValue("Shared SSD");
+  });
+
+  it("adds and removes aliases, sending only what changed", async () => {
+    list([drive({ aliases: ["/mnt/pool/games", "/srv/old"] })]);
+    api.updateLibraryDrive.mockResolvedValue(drive());
+    renderSection();
+    await openMenuItem("Games HDD", "Edit");
+    expect(screen.getByLabelText("Aliases")).toHaveValue("/mnt/pool/games\n/srv/old");
+    enter("Aliases", "/mnt/pool/games\n/srv/games");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Quasar stops protecting /srv/old.");
+    press("Save");
+    expect(await screen.findByText(/then tick the box/)).toBeInTheDocument();
+    expect(api.updateLibraryDrive).not.toHaveBeenCalled();
+
+    confirmAliases();
+    press("Save");
+    await waitFor(() =>
+      expect(api.updateLibraryDrive).toHaveBeenCalledWith("tok", "d1", {
+        add_aliases: ["/srv/games"],
+        remove_aliases: ["/srv/old"],
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("removes an alias without asking for the check", async () => {
+    list([drive({ aliases: ["/srv/old"] })]);
+    api.updateLibraryDrive.mockResolvedValue(drive());
+    renderSection();
+    await openMenuItem("Games HDD", "Edit");
+    enter("Aliases", "");
+    press("Save");
+    await waitFor(() =>
+      expect(api.updateLibraryDrive).toHaveBeenCalledWith("tok", "d1", { remove_aliases: ["/srv/old"] }),
+    );
+  });
+
+  it("marks the aliases when a new one is refused", async () => {
+    list([drive()]);
+    api.updateLibraryDrive.mockRejectedValue(conflict("overlaps_root", 'alias "/mnt/disks" overlaps this drive\'s own host_path'));
+    renderSection();
+    await openMenuItem("Games HDD", "Edit");
+    enter("Aliases", "/mnt/disks");
+    confirmAliases();
+    press("Save");
+    expect(await screen.findByText(/already reserves/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Aliases")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText("Name")).toHaveAttribute("aria-invalid", "false");
+  });
+
+  it("says so and reloads the list when another admin already retired it", async () => {
+    list([drive()]);
+    api.updateLibraryDrive.mockRejectedValue(new ApiError(404, "not_found", "no such library drive"));
+    renderSection();
+    await openMenuItem("Games HDD", "Edit");
+    enter("Name", "Big HDD");
+    press("Save");
+    expect(await screen.findByText(/Another admin may have retired it/)).toBeInTheDocument();
+    await waitFor(() => expect(api.listLibraryDrives).toHaveBeenCalledTimes(2));
+  });
+
+  it("a late answer to Turn off leaves the add form and its text alone", async () => {
+    list([drive()]);
+    const answer = later<LibraryDrive>();
+    api.updateLibraryDrive.mockReturnValue(answer.promise);
+    renderSection();
+    await openMenuItem("Games HDD", "Turn off");
+    fireEvent.click(screen.getByRole("button", { name: "Add drive" }));
+    enter("Name", "Second HDD");
+    answer.resolve(drive({ enabled: false }));
+
+    expect(await screen.findByText('"Games HDD" turned off')).toBeInTheDocument();
+    await waitFor(() => expect(api.listLibraryDrives).toHaveBeenCalledTimes(2));
+    expect(screen.getByLabelText("Name")).toHaveValue("Second HDD");
+  });
+
+  it("a late answer to Assign users closes no other dialog", async () => {
+    list([drive()]);
+    const answer = later<LibraryDrive>();
+    api.setLibraryDriveAssignments.mockReturnValue(answer.promise);
+    renderSection();
+    await openMenuItem("Games HDD", "Assign users");
+    press("Save");
+    press("Cancel");
+    await openMenuItem("Games HDD", "Edit");
+    enter("Name", "Big HDD");
+    answer.resolve(drive());
+
+    await waitFor(() => expect(api.listLibraryDrives).toHaveBeenCalledTimes(2));
+    expect(screen.getByLabelText("Name")).toHaveValue("Big HDD");
   });
 
   it.each([
@@ -429,9 +650,9 @@ describe("assign", () => {
 
 const FOLDERS = {
   items: [
-    { folder: "f-1", user_id: "u1", username: "alice", created_at: "2026-12-25T00:00:00Z", detached_at: null },
-    { folder: "f-2", user_id: "u1", username: "alice", created_at: "2026-12-25T00:00:00Z", detached_at: "2026-12-25T01:00:00Z" },
-    { folder: "f-3", user_id: null, username: null, created_at: "2026-12-25T00:00:00Z", detached_at: null },
+    { folder: "f-1", user_id: "u1", username: "alice", existing_library: null, created_at: "2026-12-25T00:00:00Z", detached_at: null },
+    { folder: "f-2", user_id: "u1", username: "alice", existing_library: null, created_at: "2026-12-25T00:00:00Z", detached_at: "2026-12-25T01:00:00Z" },
+    { folder: "f-3", user_id: null, username: null, existing_library: null, created_at: "2026-12-25T00:00:00Z", detached_at: null },
   ],
 };
 
@@ -471,7 +692,8 @@ describe("retire", () => {
     renderSection();
     await openMenuItem("Games HDD", "Retire drive");
     expect(screen.getByRole("dialog")).toHaveTextContent("No file on the host is touched");
-    expect(screen.getByRole("dialog")).toHaveTextContent("stays reserved");
+    expect(screen.getByRole("dialog")).toHaveTextContent("until you release the drive’s directory");
+    expect(screen.getByRole("dialog")).toHaveTextContent("The aliases cannot change after this.");
     list([], [{ ...RETIRED, id: "d1", name: "Games HDD" }]);
     press("Retire drive");
 
@@ -514,6 +736,7 @@ describe("release", () => {
     expect(await screen.findByText("f-1")).toBeInTheDocument();
     expect(screen.getByRole("dialog")).toHaveTextContent("No file on the host is touched");
     expect(screen.getByRole("dialog")).toHaveTextContent("forgets whose folder is whose");
+    expect(screen.getByRole("dialog")).toHaveTextContent("gives its users new, empty folders");
     list();
     press("Release directory");
 

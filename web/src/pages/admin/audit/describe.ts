@@ -69,6 +69,7 @@ const ACTION_VERBS: Record<string, string> = {
   "library_drive.assign": "changed who has",
   "library_drive.create": "added",
   "library_drive.delete": "retired",
+  "library_drive.refused": "recorded a path that a host refused, declared on",
   "library_drive.release": "released the directory of",
   "library_drive.update": "updated",
   "platform.apply.run": "started a fleet update to",

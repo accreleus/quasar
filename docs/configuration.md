@@ -2090,15 +2090,23 @@ A library drive (`GLOSSARY.md`) is one directory on one host that an admin decla
 Sources. **No node agent supports library drives yet.** Do not declare one until that part ships: while
 a drive's directory is reserved on a host whose agent does not support drives, no new session starts there.
 
-The host needs all of this. The console shows the commands with the drive's own path filled in:
+Choose the directory and its aliases first ("Library drives: names and aliases" above). Then the host
+needs all of this. The console shows the commands with the drive's own path filled in:
 
-1. The disk is mounted and the directory exists on it. Use its real path, not a symlink.
-2. The directory belongs to the user the Steam app runs as (`QUASAR_APP_PUID`/`QUASAR_APP_PGID`, or the
-   app's own `PUID`/`PGID`; `1000:1000` when neither is set), and no other user can write to it.
+1. The disk is mounted and the directory exists on it.
+2. The directory belongs to the user the Steam app runs as, and no other user can write to it. That user
+   is `QUASAR_APP_PUID`:`QUASAR_APP_PGID` on that host, `1000:1000` when they are unset, or the app's own
+   `PUID`/`PGID` when it sets them.
 3. It holds a regular file named `.quasar-library-drive`. This marker is how the agent tells a mounted
    disk from an empty mount point.
-4. `QUASAR_APP_MOUNT_ALLOW` lists the directory, or one above it, with `:rw`. `reconfigure` replaces the
-   whole list and re-creates the agent, which ends that host's sessions: include the entries you already have.
+4. `QUASAR_APP_MOUNT_ALLOW` lists the directory, or one above it, with `:rw`. **`reconfigure` replaces the
+   whole list and restarts the agent: entries you leave out are lost, and that host's sessions end.** Read
+   the list first, add the new entry to it, and look at the plan with `--dry-run` before `--yes`:
+
+```sh
+docker exec quasar-node-agent printenv QUASAR_APP_MOUNT_ALLOW
+docker exec -it quasar-recovery quasar-recovery reconfigure --dry-run 'QUASAR_APP_MOUNT_ALLOW=<the list>,/mnt/disks/games:rw'
+```
 
 ## Recovery actor (`quasar-recovery`, RH-06)
 
