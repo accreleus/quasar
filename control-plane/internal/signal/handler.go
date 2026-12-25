@@ -64,7 +64,7 @@ const (
 	// signaling frame without its nonblocking send dropping the tail.
 	relayBufSize            = 256
 	browserReadLimit        = 256 << 10
-	refusedCloseWait        = 2 * time.Second
+	closeAnswerWait         = 2 * time.Second
 	signalFailureLimit      = 10
 	signalFailureTTL        = time.Minute
 	signalFailureMaxIPs     = 4096
@@ -248,6 +248,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // network fault it retries, instead of the code that told it to stop (#1879).
 // So stop sending, read what is still coming, and close when the client has
 // closed or linger is over. A peer already past its read deadline gets no wait.
+// After a close frame, awaitCloseAnswer comes first.
 func closeAfterPeer(conn *websocket.Conn, linger time.Duration) {
 	defer conn.Close()
 	nc := conn.NetConn()
@@ -262,6 +263,32 @@ func closeAfterPeer(conn *websocket.Conn, linger time.Duration) {
 	_, _ = io.Copy(io.Discard, nc)
 }
 
+// awaitCloseAnswer returns once the client has answered the close frame, its
+// connection has failed, or closeAnswerWait is over. Some proxies end the whole
+// tunnel on the server's FIN and reset the client's next frame, which can lose
+// the close code (#1909), so the FIN must wait for this. The connection allows
+// one reader: readEnded says when the socket's reader goroutine has ended. With
+// none started it is nil, and the frames are discarded here.
+func awaitCloseAnswer(conn *websocket.Conn, readEnded <-chan struct{}) {
+	if readEnded == nil {
+		ended := make(chan struct{})
+		readEnded = ended
+		go func() {
+			defer close(ended)
+			for {
+				if _, _, err := conn.NextReader(); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	// A timer, not a read deadline: a pong or the reader goroutine would move the deadline.
+	select {
+	case <-readEnded:
+	case <-time.After(closeAnswerWait):
+	}
+}
+
 // originAllowed is pure ENFORCEMENT: it asks the shared resolver and acts on
 // the verdict. Every rule behind that verdict — precedence, normalization, the
 // same-origin exemption, the no-Origin allowance — lives in internal/origins.
@@ -273,12 +300,25 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	// Closed over by both close paths, so a close line always names its session.
 	// Empty until the token resolves.
 	var sessionID string
+	// Whether a close frame went out, from here or from the reader goroutine.
+	var closeSent atomic.Bool
+	// Closed when the reader goroutine ends; nil until it starts.
+	var readEnded chan struct{}
+	// Deferred first, so it runs last: the relay registration and the attachment are
+	// released before the wait.
+	defer func() {
+		if closeSent.Load() {
+			awaitCloseAnswer(conn, readEnded)
+		}
+	}()
 	// #93: every teardown logs at Info with a `reason` naming who closed and why.
 	// The failure exits used to log at Debug — invisible under the default
 	// LOG_LEVEL=info, which is why the issue had no host-side evidence.
 	wsClose := func(code int, msg, reason string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(browserWriteTimeout))
-		_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, msg))
+		if conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, msg)) == nil {
+			closeSent.Store(true)
+		}
 		h.log.Info("signaling WS closed by control plane",
 			"token", "signal-ws-closed", "reason", reason,
 			"session_id", sessionID, "code", code, "detail", msg)
@@ -370,14 +410,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	if errors.Is(err, agentws.ErrLaterMintAttached) {
 		// R1c: 4410, not 4404, which would make the client mint again and take the session back.
 		wsClose(wsCloseTakenOver, "session attached from another client", "later-mint-attached")
-		// Closing with client bytes unread resets the connection, and the client can then lose
-		// the 4410. Discard them until the client answers the close, or the bound passes; not in
-		// closeAfterPeer, whose FIN makes some proxies end the tunnel before the client's answer.
-		conn.SetPongHandler(nil) // the one above would extend the bound
-		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
-		for err = nil; err == nil; {
-			_, _, err = conn.NextReader()
-		}
 		return
 	}
 	if err != nil {
@@ -509,18 +541,23 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	}
 	browserIn := make(chan readResult, 1)
 	// done unblocks the reader if the pump loop exits while the reader is
-	// parked on the channel send (#148) — otherwise it lingers until the
-	// deferred conn.Close() errors the *next* read, which never comes because
-	// it is blocked on the send, not on I/O.
+	// parked on the channel send (#148). The reader then reads on, and every
+	// frame is dropped (R11), until the client answers the close or the
+	// connection is closed.
 	done := make(chan struct{})
 	defer close(done)
+	readEnded = make(chan struct{})
 	go func() {
+		defer close(readEnded)
 		for {
 			conn.SetReadDeadline(time.Now().Add(h.readTimeout))
-			messageType, frame, err := conn.ReadMessage()
+			messageType, frame, readErr := conn.ReadMessage()
+			err := readErr
 			if err == nil {
 				closeCode, closeMessage, validationErr := validateBrowserFrame(messageType, frame)
 				if validationErr != nil {
+					// Before the write: the pump can fail on the sent close, and exit, at once.
+					closeSent.Store(true)
 					_ = conn.WriteControl(websocket.CloseMessage,
 						websocket.FormatCloseMessage(closeCode, closeMessage),
 						time.Now().Add(browserWriteTimeout))
@@ -530,9 +567,9 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 			select {
 			case browserIn <- readResult{frame, err}:
 			case <-done:
-				return
 			}
-			if err != nil {
+			// Not after a refused frame: the client's close answer is still to come.
+			if readErr != nil {
 				return
 			}
 		}
