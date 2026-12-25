@@ -525,9 +525,6 @@
 
 .idle-review {
   grid-column: 1 / -1;
-}
-
-.idle-fact-id {
   overflow-wrap: anywhere;
 }
 

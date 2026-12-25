@@ -64,7 +64,7 @@ function reviewDetails(reviewed: Reviewed) {
     <p className="hint">Facts digest: <code>{reviewed.preview.prerequisites_sha256}</code></p>
     <ul>
       {reviewed.preview.prerequisites.map((fact) => <li key={`${fact.kind}:${fact.id}`}>
-        <code>{fact.kind}</code>: <code className="idle-fact-id">{fact.id}</code>
+        <code>{fact.kind}</code>: <code>{fact.id}</code>
       </li>)}
     </ul>
   </div>;
