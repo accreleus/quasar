@@ -325,7 +325,7 @@ impl AbrLoop {
     fn up_at_key(&self, held: bool) {
         let gop = self.metrics.upgrade().map_or(0, |m| m.gop_frames());
         let wait = (held && gop > 1).then(|| {
-            let gops = f64::from(UP_KEY_GOPS * gop) / f64::from(self.fps().max(1));
+            let gops = f64::from(UP_KEY_GOPS) * f64::from(gop) / f64::from(self.fps().max(1));
             std::time::Duration::from_secs_f64(gops).min(UP_KEY_WAIT)
         });
         self.governor.lock().unwrap().set_up_at_key(wait);

@@ -191,9 +191,11 @@ struct Sim {
     /// the GOP had none due: what restarts the GOP.
     forced_keys: Vec<f64>,
     /// #1798, while the keyed sender held a cap: seconds an upward step's write forced a keyframe
-    /// off the GOP, and seconds a kept step was written at the GOP's due keyframe.
+    /// off the GOP, seconds a kept step was written at the GOP's due keyframe, and how many were
+    /// written without one because their wait ran out.
     up_forced: Vec<f64>,
     up_at_key: Vec<f64>,
+    up_expired: usize,
     up_key_asked: bool,
     /// Seconds the client asked for a keyframe: it gave a frame up (`Client::decode`).
     client_asks: Vec<f64>,
@@ -782,6 +784,7 @@ impl Sim {
             forced_keys: Vec::new(),
             up_forced: Vec::new(),
             up_at_key: Vec::new(),
+            up_expired: 0,
             up_key_asked: false,
             client_asks: Vec::new(),
             quic_in_full: false,
@@ -948,7 +951,8 @@ impl Sim {
     }
 
     fn frame(&mut self) {
-        // `Control::key_due`: the encoder's next frame is its GOP's keyframe.
+        // `Control::key_due`, as an encoder always between frames at its due keyframe would give
+        // it: every time, and before that frame. Production's race is not modelled.
         if self.hw_keys && self.est.keyed && self.since_key + 1 >= HW_GOP {
             let at = self.start + Duration::from_micros(self.t);
             if let Some(sp) = self.abr.as_mut().and_then(|abr| abr.key_due(at)) {
@@ -1740,10 +1744,12 @@ impl Sim {
                 let prev_sp = abr.setpoint_kbps();
                 let share_cut = abr.set_share(if unbounded { 0.0 } else { self.fec_share }, at);
                 abr.set_queue_bound(self.est.follows_queue());
-                // `abr_glue::AbrLoop::up_at_key`: only where the GOP is measured.
+                // `abr_glue::AbrLoop::up_at_key`: only where the GOP is measured, 3 GOPs.
                 let held = self.est.cap_held();
-                abr.set_up_at_key(self.hw_keys && held);
+                let wait = Duration::from_secs_f64(f64::from(3 * HW_GOP) / 60.0);
+                abr.set_up_at_key((self.hw_keys && held).then_some(wait));
                 let step = abr.observe(abr_estimate(kbps, self.fec_share), at);
+                self.up_expired += usize::from(abr.take_up_expired());
                 if let Some(sp) = step.or(share_cut) {
                     self.writes.push((now_s, sp));
                     any_write = true;
@@ -11489,16 +11495,16 @@ fn a_keyed_cap_hold_caps_growth_and_clears_on_lift_or_expiry() {
     };
     let clean = sent_over(3600.0, 3600.0);
 
-    // With encoder at `0.90 * 4000`, `apply()` holds upward growth under `link_cap = 3600`
-    // (and `enc * 1.13`) across multiple 1 s clean updates inside `CAP_HOLD` (without the clamp,
-    // 3 s at 8 %/s grows 26 % to 4535 kbps, well past 3600 * 1.13 = 4068 kbps).
+    // The hold is `CAP_HEADROOM * 4000` = 3080, under the 3600 the bound starts at: across 1 s
+    // clean updates inside `CAP_HOLD` the bound does not grow (without the clamp, 3 s at 8 %/s
+    // takes it to 4535 kbps).
     let mut e = make_held();
     for s in 1..=3 {
         e.apply(clean, empty_at + Duration::from_secs(s), path);
     }
     assert!(
-        e.delay_kbps <= 3600.0 * 1.13 + 1e-3,
-        "cap_link must hold upward growth inside deadband, got {}",
+        e.delay_kbps <= 3600.0 + 1e-3,
+        "cap_link must hold upward growth, got {}",
         e.delay_kbps
     );
 
@@ -11809,12 +11815,18 @@ fn keyed_va_5m_never_forces_more_keyframes_than_0_6_4_over_64_seeds() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// #1798, one encoder over 64 seeds under the lab's caps: while the keyed sender holds a cap no
-/// upward step's write forces a keyframe off the GOP (`Sim::up_forced`), at the default deadband
-/// and under 0.13; the steps a cut called for are written at the due keyframe (`Sim::up_at_key`).
-/// Prints the mean video setpoint over 0.6.4's (cap + 30 s to + 210 s).
+/// #1798, one encoder over `SEEDS` (`SIM_SEEDS=64` for the issue's row) under the lab's caps:
+/// while the keyed sender holds a cap no upward step's write forces a keyframe off the GOP
+/// (`Sim::up_forced`), at the default deadband and under 0.13, and the steps a cut called for are
+/// written at the due keyframe (`Sim::up_at_key`). Prints the mean video setpoint (cap + 30 s to
+/// + 210 s) and its share of the cap.
+///
+/// What it proves is the governor's and the estimator's half: no step is written off the GOP
+/// while a cap is held. The simulator's encoder is always between frames when its keyframe is
+/// due and the write reaches it at once, so the zero says nothing of a busy encoder or a late
+/// write (`abr-up-at-keyframe-late`, `abr-up-keyframe-wait-expired`): that half is the lab's.
 fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncoder) {
-    let run = |kbps: f64, deadband: Option<f64>, pacing: bool, k: u64| {
+    let run = |kbps: f64, deadband: Option<f64>, k: u64| {
         let mut s = seeded(Sim::lab_keyed(encoder), k);
         if let Some(deadband) = deadband {
             let cfg = crate::session::abr::AbrConfig {
@@ -11823,7 +11835,6 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
             };
             s.abr = Some(crate::session::abr::Governor::new(cfg, s.start));
         }
-        s.keyed(pacing);
         s.run(30.0);
         keyed_cap(&mut s, kbps);
         s.run(210.0);
@@ -11836,6 +11847,7 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
         (
             s.up_forced.len(),
             s.up_at_key.len(),
+            s.up_expired,
             sp.iter().sum::<f64>() / sp.len().max(1) as f64,
         )
     };
@@ -11847,15 +11859,11 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
         (5000.0, None),
         (5000.0, Some(0.05)),
     ] {
-        // 0.6.4's arm only where the ratio is read.
-        let rows = over(0..64, |k| {
-            let old = deadband.is_none().then(|| run(kbps, None, false, k).2);
-            (run(kbps, deadband, true, k), old)
-        });
-        let (mut forced, mut at_key, mut sp, mut old_sp) = (0, 0, 0.0, 0.0);
-        for (k, &((up_forced, up_at_key, new), old)) in rows.iter().enumerate() {
-            (forced, at_key, sp) = (forced + up_forced, at_key + up_at_key, sp + new);
-            old_sp += old.unwrap_or_default();
+        let rows = over_seeds(|k| run(kbps, deadband, k));
+        let (mut forced, mut at_key, mut expired, mut sp) = (0, 0, 0, 0.0);
+        for (k, &(up_forced, up_at_key, up_expired, mean)) in rows.iter().enumerate() {
+            (forced, at_key) = (forced + up_forced, at_key + up_at_key);
+            (expired, sp) = (expired + up_expired, sp + mean);
             if up_forced > 0 {
                 bad.push(format!(
                     "{encoder:?} {kbps} deadband {deadband:?} seed {k}: {up_forced} off-GOP \
@@ -11864,15 +11872,13 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
             }
         }
         at_key_all += at_key;
-        let ratio = match deadband {
-            None => format!("{:.2}", sp / old_sp.max(1.0)),
-            Some(_) => "not run".to_string(),
-        };
+        let mean = sp / rows.len() as f64;
         eprintln!(
-            "up-at-key {encoder:?} {kbps} deadband {deadband:?}: off-GOP from upward writes \
-             {forced}, written at the due keyframe {at_key}, mean setpoint {:.0} kbps, over 0.6.4 \
-             {ratio}",
-            sp / 64.0
+            "up-at-key {encoder:?} {kbps} deadband {deadband:?}, {} seeds: off-GOP from upward \
+             writes {forced}, written at the due keyframe {at_key}, wait ran out {expired}, mean \
+             setpoint {mean:.0} kbps = {:.2} x the cap",
+            rows.len(),
+            mean / kbps
         );
     }
     assert!(bad.is_empty(), "{bad:#?}");
@@ -11880,13 +11886,58 @@ fn upward_writes_under_a_held_cap_wait_for_the_due_keyframe(encoder: KeyedEncode
 }
 
 #[test]
-fn keyed_va_upward_writes_under_a_held_cap_wait_for_the_due_keyframe_over_64_seeds() {
+fn keyed_va_upward_writes_under_a_held_cap_wait_for_the_due_keyframe() {
     upward_writes_under_a_held_cap_wait_for_the_due_keyframe(KeyedEncoder::Va);
 }
 
 #[test]
-fn keyed_nvenc_upward_writes_under_a_held_cap_wait_for_the_due_keyframe_over_64_seeds() {
+fn keyed_nvenc_upward_writes_under_a_held_cap_wait_for_the_due_keyframe() {
     upward_writes_under_a_held_cap_wait_for_the_due_keyframe(KeyedEncoder::Nvenc);
+}
+
+/// #1798, `Control`'s half of the kept step: each estimate first tells the ABR whether the keyed
+/// sender holds a cap (`Rate::up_at_key`, then `Rate::observe`), and a video unit reaches
+/// `Rate::key_due` only for a keyed sender that has started and still has the session.
+#[test]
+fn control_tells_the_abr_of_a_held_cap_before_each_estimate_and_of_units_only_when_keyed() {
+    use std::sync::{Arc, Mutex, OnceLock};
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (up, obs, due) = (calls.clone(), calls.clone(), calls.clone());
+    let rate = super::super::Rate {
+        up_at_key: Box::new(move |held| up.lock().unwrap().push(format!("up_at_key {held}"))),
+        observe: Box::new(move |_, _, _| {
+            obs.lock().unwrap().push("observe".to_string());
+            false
+        }),
+        key_due: Box::new(move || due.lock().unwrap().push("key_due".to_string())),
+        ..keyed_rate()
+    };
+    let take = || std::mem::take(&mut *calls.lock().unwrap());
+    let gone = Arc::new(OnceLock::new());
+    let mut c = super::super::Control::new(&rate, gone.clone(), false, Governor::default());
+    c.codec("h264");
+    c.key_due();
+    assert!(take().is_empty(), "not started");
+    c.feed(5000.0, true);
+    assert_eq!(take(), ["up_at_key false", "observe"]);
+    c.estimator.cap_link = Some((4000.0, Instant::now()));
+    c.feed(5000.0, false);
+    assert_eq!(take(), ["up_at_key true", "observe"]);
+    c.key_due();
+    assert_eq!(take(), ["key_due"]);
+
+    c.codec("pyrowave");
+    c.estimator.cap_link = Some((4000.0, Instant::now()));
+    c.key_due();
+    assert!(take().is_empty(), "not keyed");
+    c.feed(5000.0, false);
+    assert_eq!(take(), ["up_at_key false", "observe"], "not keyed");
+
+    c.codec("h264");
+    assert!(gone.set(super::super::media::Gone::TakenOver).is_ok());
+    c.key_due();
+    c.feed(5000.0, false);
+    assert!(take().is_empty(), "gone");
 }
 
 /// #1694 round 2/3 must 3: calibrated sim cap gate with per-seed deciding assertions across VA and

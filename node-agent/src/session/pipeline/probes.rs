@@ -477,7 +477,11 @@ pub(super) fn attach_encode_probes(
         }
     });
     state.set_forced_keyframes_measured(tracker.is_some());
-    state.reset_encoder(forced_keyframe_gop.filter(|_| tracker.is_some()).unwrap_or(0));
+    state.reset_encoder(
+        forced_keyframe_gop
+            .filter(|_| tracker.is_some())
+            .unwrap_or(0),
+    );
     let Some(sink) = encoder.static_pad("sink") else {
         tracing::warn!(
             token = "encode-metrics-no-sink-pad",
