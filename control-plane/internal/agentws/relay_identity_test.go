@@ -18,8 +18,8 @@ import (
 // of reaching the live browser.
 func TestRelayUnregisterIsIdentityAware(t *testing.T) {
 	bus := NewRelayBus(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	chA := make(chan []byte, 1)
-	chB := make(chan []byte, 1)
+	chA := make(chan RelayFrame, 1)
+	chB := make(chan RelayFrame, 1)
 
 	bus.Register("s1", chA)
 	bus.Register("s1", chB) // reconnect: chB supersedes chA
@@ -33,7 +33,8 @@ func TestRelayUnregisterIsIdentityAware(t *testing.T) {
 	}
 
 	select {
-	case got := <-chB:
+	case f := <-chB:
+		got := f.Msg
 		if string(got) != string(want) {
 			t.Fatalf("chB got %q want %q", got, want)
 		}
@@ -42,7 +43,7 @@ func TestRelayUnregisterIsIdentityAware(t *testing.T) {
 	}
 	select {
 	case got := <-chA:
-		t.Fatalf("chA (displaced) unexpectedly received %q", got)
+		t.Fatalf("chA (displaced) unexpectedly received %q", got.Msg)
 	default:
 	}
 }
@@ -53,7 +54,7 @@ func TestRelayUnregisterIsIdentityAware(t *testing.T) {
 // the check landed on the wrong entry.
 func TestRelayUnregisterCurrentRemovesIt(t *testing.T) {
 	bus := NewRelayBus(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ch := make(chan []byte, 1)
+	ch := make(chan RelayFrame, 1)
 	bus.Register("s1", ch)
 	bus.Unregister("s1", ch)
 
@@ -62,7 +63,7 @@ func TestRelayUnregisterCurrentRemovesIt(t *testing.T) {
 	}
 	select {
 	case got := <-ch:
-		t.Fatalf("unregistered channel unexpectedly received %q", got)
+		t.Fatalf("unregistered channel unexpectedly received %q", got.Msg)
 	default:
 	}
 }
@@ -73,8 +74,8 @@ func TestRelayUnregisterCurrentRemovesIt(t *testing.T) {
 // agent frames until its read deadline expires (up to browserReadTimeout).
 func TestRelayRegisterSignalsDisplacement(t *testing.T) {
 	bus := NewRelayBus(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	chA := make(chan []byte, 1)
-	chB := make(chan []byte, 1)
+	chA := make(chan RelayFrame, 1)
+	chB := make(chan RelayFrame, 1)
 
 	displacedA := bus.Register("s1", chA).Displaced
 	select {

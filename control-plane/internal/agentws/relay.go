@@ -1,6 +1,7 @@
 package agentws
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -25,9 +26,18 @@ const relayDeliveryTimeout = time.Second
 // raises against it. At most one is ever closed per registration: displacement
 // hands off the old reg, Forget deletes the entry.
 type browserReg struct {
-	ch        chan<- []byte
-	displaced chan struct{}
-	terminal  chan struct{}
+	ch           chan<- RelayFrame
+	attachmentID string
+	displaced    chan struct{}
+	terminal     chan struct{}
+}
+
+// RelayFrame is one agent frame queued for a browser socket. AttachmentID is set when the
+// node addressed the frame to one socket: that socket must check Current again right before
+// it writes. semantics: protocol/signaling-transport-failed.md R5, R6
+type RelayFrame struct {
+	Msg          []byte
+	AttachmentID string
 }
 
 // BrowserSignals is why a registered signaling socket must tear itself down.
@@ -40,6 +50,8 @@ type BrowserSignals struct {
 	// ended (#93). Without it the socket was silently deleted and left deaf, so
 	// the client learned of the teardown only when its own transport died.
 	Terminal <-chan struct{}
+	// AttachmentID is this socket's amendment 111 id (R1), never reused within a session.
+	AttachmentID string
 }
 
 type RelayBus struct {
@@ -76,14 +88,15 @@ func NewRelayBus(log *slog.Logger) *RelayBus {
 // displacement for agent connections: the caller (signal/handler.go) selects
 // on the returned channel and tears its own connection down immediately on
 // displacement, instead of waiting out a read deadline while deaf.
-func (b *RelayBus) Register(sessionID string, ch chan<- []byte) BrowserSignals {
+func (b *RelayBus) Register(sessionID string, ch chan<- RelayFrame) BrowserSignals {
+	// Random, not a counter: a session outlives a control-plane restart, and R1 forbids reuse.
+	reg := browserReg{ch: ch, attachmentID: rand.Text(), displaced: make(chan struct{}), terminal: make(chan struct{})}
 	b.mu.Lock()
 	old, hadOld := b.browsers[sessionID]
-	reg := browserReg{ch: ch, displaced: make(chan struct{}), terminal: make(chan struct{})}
 	b.browsers[sessionID] = reg
 	for _, frame := range b.pending[sessionID] {
 		select {
-		case ch <- frame:
+		case ch <- RelayFrame{Msg: frame}:
 		default:
 		}
 	}
@@ -94,7 +107,7 @@ func (b *RelayBus) Register(sessionID string, ch chan<- []byte) BrowserSignals {
 	if hadOld {
 		close(old.displaced)
 	}
-	return BrowserSignals{Displaced: reg.displaced, Terminal: reg.terminal}
+	return BrowserSignals{Displaced: reg.displaced, Terminal: reg.terminal, AttachmentID: reg.attachmentID}
 }
 
 // Unregister drops ch's registration for sessionID iff it is still the
@@ -102,7 +115,7 @@ func (b *RelayBus) Register(sessionID string, ch chan<- []byte) BrowserSignals {
 // newer reconnect's channel (#415; mirrors agentws.Registry.remove's identity
 // check). A call from an already-displaced connection is a no-op: the
 // registration it would have removed is already gone.
-func (b *RelayBus) Unregister(sessionID string, ch chan<- []byte) {
+func (b *RelayBus) Unregister(sessionID string, ch chan<- RelayFrame) {
 	b.mu.Lock()
 	dropped := 0
 	if reg, ok := b.browsers[sessionID]; ok && reg.ch == ch {
@@ -160,7 +173,7 @@ func (b *RelayBus) Deliver(sessionID string, frame []byte) error {
 	if reg, ok := b.browsers[sessionID]; ok {
 		b.mu.Unlock()
 		select {
-		case reg.ch <- frame:
+		case reg.ch <- RelayFrame{Msg: frame}:
 			return nil
 		case <-time.After(relayDeliveryTimeout):
 			return fmt.Errorf("relay browser queue blocked for session %s", sessionID)
@@ -194,6 +207,34 @@ func (b *RelayBus) Deliver(sessionID string, frame []byte) error {
 	b.pending[sessionID] = append(b.pending[sessionID], cp)
 	b.mu.Unlock()
 	return nil
+}
+
+// Current reports whether attachmentID names the session's current browser socket.
+func (b *RelayBus) Current(sessionID, attachmentID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	reg, ok := b.browsers[sessionID]
+	return ok && reg.attachmentID == attachmentID
+}
+
+// DeliverTo queues a frame the node addressed to one attachment, for that socket only. It
+// never buffers, never blocks and never fails: any other case drops the frame.
+// semantics: protocol/signaling-transport-failed.md R5, R6
+func (b *RelayBus) DeliverTo(sessionID, attachmentID string, frame []byte) {
+	b.mu.Lock()
+	reg, ok := b.browsers[sessionID]
+	queued := false
+	if ok && reg.attachmentID == attachmentID {
+		select {
+		case reg.ch <- RelayFrame{Msg: frame, AttachmentID: attachmentID}:
+			queued = true
+		default:
+		}
+	}
+	b.mu.Unlock()
+	if !queued {
+		b.log.Info("relay-addressed-frame-dropped", "session_id", sessionID)
+	}
 }
 
 // oldestICE is the index of the first buffered `ice` frame, or -1.
@@ -232,12 +273,15 @@ func isCodedError(frame []byte) bool {
 
 // SendSignaling wraps innerMsg (raw Phase 0 JSON) in a signaling envelope and
 // sends it to the agent for the given host. Called by the browser signal handler
-// to forward answer/ICE to the node agent.
-func (r *Registry) SendSignaling(hostID, sessionID string, innerMsg json.RawMessage) error {
+// to forward answer/ICE to the node agent. A non-empty attachmentID goes on the envelope.
+func (r *Registry) SendSignaling(hostID, sessionID, attachmentID string, innerMsg json.RawMessage) error {
 	env := SignalingEnvelope{
 		Type:      "signaling",
 		SessionID: sessionID,
 		Msg:       innerMsg,
+	}
+	if attachmentID != "" {
+		env.AttachmentID = &attachmentID
 	}
 	frame, err := json.Marshal(env)
 	if err != nil {
