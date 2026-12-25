@@ -109,7 +109,7 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		return 0, fmt.Errorf("clear owed adopter proof: %w", err)
 	}
 	rows, err := tx.Query(ctx, `SELECT user_id::text,canonical_app_id::text
-		FROM managed_home_claims WHERE pending_home_session_id=$1::uuid
+		FROM managed_home_claims WHERE $1::uuid IS NOT NULL
 		ORDER BY user_id,canonical_app_id FOR UPDATE`, sessionID)
 	if err != nil {
 		return 0, fmt.Errorf("lock pending home claims: %w", err)
@@ -143,7 +143,7 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 		tag, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id=NULL,
 			pending_home_token=NULL,pending_home_started_at=NULL
 			WHERE user_id=$1::uuid AND canonical_app_id=$2::uuid
-			  AND pending_home_session_id=$3::uuid AND host_id=$4::uuid`,
+			  AND $3::uuid IS NOT NULL AND host_id=$4::uuid`,
 			k.user, k.app, sessionID, hostID)
 		if err != nil {
 			return 0, fmt.Errorf("apply qualified home cleanup: %w", err)

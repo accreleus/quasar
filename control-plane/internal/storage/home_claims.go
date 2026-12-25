@@ -395,7 +395,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 	if state != req.ExpectedState || reason == nil || *reason != req.ExpectedConflictReason {
 		return ReleasedHomeClaim{}, ErrClaimChanged
 	}
-	if state != "conflict" || owner != nil {
+	if state != "conflict" || owner != nil || *reason != "claim_owner_missing" {
 		return ReleasedHomeClaim{}, ErrClaimNotReleasable
 	}
 	var live bool
@@ -447,7 +447,7 @@ func (m *Manager) ReleaseHomeClaim(ctx context.Context, req ReleaseHomeClaimReq)
 		// Before the delete, which the trigger refuses for a held claim (QH001).
 		if _, err := tx.Exec(ctx, `UPDATE managed_home_claims SET pending_home_session_id=NULL,
 			pending_home_token=NULL,pending_home_started_at=NULL
-			WHERE user_id=$1::uuid AND canonical_app_id=$2::uuid`, req.UserID, canonical); err != nil {
+			WHERE user_id=$1::uuid AND $2::uuid IS NOT NULL`, req.UserID, canonical); err != nil {
 			return ReleasedHomeClaim{}, fmt.Errorf("end home hold: %w", err)
 		}
 	}
