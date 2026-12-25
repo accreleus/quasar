@@ -4,6 +4,10 @@ use std::path::PathBuf;
 // for escaped output plus the fixed request/identity record.
 pub const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 pub const MAX_LOG_BYTES: usize = 4 * 1024;
+/// The library-scan helper's stdout cap. Its output is returned to the caller and never
+/// journaled, so it is not bounded by [`MAX_JOURNAL_BYTES`].
+pub const MAX_LIBRARY_SCAN_STDOUT: usize = 1024 * 1024;
+pub const MAX_LIBRARY_SCAN_BINDS: usize = 8;
 
 /// Quasar-owned requirements for this diagnostic class. These narrow enums
 /// describe the supported profile without exposing engine request types.
@@ -153,6 +157,28 @@ pub struct AudioRun {
     pub command: Vec<String>,
 }
 
+/// The library-scan profile (amendment 115): [`DiagnosticRequirements::FIXED`] run as the
+/// scanned home's owner, with one read-only bind per scan mount at `/scan/<index>` and
+/// nothing else. `uid` is never 0. The container name carries
+/// [`crate::container_ownership::LIBRARY_SCAN_NAME_PREFIX`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LibraryScanRun {
+    pub entrypoint: Vec<String>,
+    pub command: Vec<String>,
+    pub binds: Vec<ReadOnlyHostBind>,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// What a library-scan create came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryScanStart {
+    Started(OwnedHelperId),
+    /// The engine refused the create because the source of `binds[n]` does not exist on
+    /// the host. Nothing was created and nothing is journaled.
+    SourceMissing(usize),
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
 pub(crate) enum HelperProfile {
     #[default]
@@ -161,6 +187,7 @@ pub(crate) enum HelperProfile {
     NvidiaGpu,
     Audio,
     GpuProbe,
+    LibraryScan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -217,6 +244,8 @@ pub(crate) struct HelperIntent {
     pub profile: HelperProfile,
     #[serde(default)]
     pub audio: Option<AudioRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_scan: Option<LibraryScanRun>,
     #[serde(default)]
     pub audio_dir_created: bool,
     #[serde(default)]
@@ -352,6 +381,15 @@ impl HelperJournal {
     /// anything. Ambiguous mutations intentionally retain their journal.
     pub fn discard_definitive(&self) -> Result<(), super::RuntimeError> {
         match std::fs::remove_file(&self.path) {
+            Ok(()) => self.sync_parent(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(super::ErrorKind::Unavailable.into()),
+        }
+    }
+    /// Deletes a terminal journal and then its lock file.
+    pub fn delete_completed(&self) -> Result<(), super::RuntimeError> {
+        self.discard_definitive()?;
+        match std::fs::remove_file(self.path.with_extension("lock")) {
             Ok(()) => self.sync_parent(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(super::ErrorKind::Unavailable.into()),

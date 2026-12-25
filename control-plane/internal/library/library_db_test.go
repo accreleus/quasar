@@ -1582,15 +1582,15 @@ func TestAgentPullCarriesNoUser(t *testing.T) {
 		t.Fatalf("scans = %d, want 1", len(scans))
 	}
 	want := map[string]bool{"scan_id": true, "root_path": true, "relative_roots": true,
-		"max_entries": true, "max_manifest_bytes": true}
+		"max_entries": true, "max_manifest_bytes": true, "home_container_path": true}
 	for k := range scans[0] {
 		if !want[k] {
-			t.Errorf("unexpected field %q on the wire; §7.3 fixes this payload exactly", k)
+			t.Errorf("unexpected field %q on the wire; §7.3 + amendment 115 fixes this payload exactly", k)
 		}
 	}
 	for k := range want {
 		if _, ok := scans[0][k]; !ok {
-			t.Errorf("missing field %q from the §7.3 payload", k)
+			t.Errorf("missing field %q from the §7.3 + amendment 115 payload", k)
 		}
 	}
 }

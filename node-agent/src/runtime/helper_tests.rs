@@ -54,6 +54,10 @@ struct State {
     lose_remove: bool,
     refuse_remove: bool,
     refuse_create: bool,
+    /// Bind sources a create reports absent, as Docker does: 400, first in mount order.
+    missing_sources: Vec<String>,
+    /// One create answered with this status and message.
+    create_error: Option<(u16, String)>,
     replace_id: bool,
     inspect_code: Option<u16>,
     inspect_after_start_code: Option<u16>,
@@ -529,7 +533,23 @@ fn serve(mut socket: UnixStream, state: &Mutex<State>) {
             response = json!([]);
         }
     } else if method == "POST" && route.starts_with("/containers/create?") {
-        if s.refuse_create {
+        let requested: Value = serde_json::from_slice(&body).unwrap();
+        let missing = requested["HostConfig"]["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["Source"].as_str())
+            .find(|source| s.missing_sources.iter().any(|m| m == source))
+            .map(str::to_owned);
+        if let Some(source) = missing {
+            code = 400;
+            response = json!({"message": format!(
+                "invalid mount config for type \"bind\": bind source path does not exist: {source}"
+            )});
+        } else if let Some((status, message)) = s.create_error.take() {
+            code = status;
+            response = json!({ "message": message });
+        } else if s.refuse_create {
             s.refuse_create = false;
             code = 400;
             response = json!({"message":"invalid bind source"});
@@ -6243,6 +6263,7 @@ fn a_dead_fixture_reports_its_real_cause_instead_of_looking_unreachable() {
 
 mod diagnostic_registration;
 mod host_probes;
+mod library_scan;
 
 /// #283: the sibling EGL probe's container lifecycle — recover, create and start, wait,
 /// stop, remove — was bounded only by the client's per-operation deadline, once per

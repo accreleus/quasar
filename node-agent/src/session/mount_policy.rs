@@ -306,7 +306,7 @@ fn normalize_opts(mount: &str, raw: &str, writable: bool) -> Result<String> {
 
 /// Collapse `.` and duplicate separators. `..` is rejected before this runs, so
 /// no component here can climb.
-fn lexical_normalize(p: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for c in p.components() {
         if let Component::Normal(part) = c {
@@ -318,14 +318,14 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 
 /// True when `path` is `root` itself or lives under it. Component-wise, so
 /// `/var/lib/dockerfoo` is not under `/var/lib/docker`.
-fn is_under(root: &Path, path: &Path) -> bool {
+pub(crate) fn is_under(root: &Path, path: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
 /// Resolve symlinks on the longest existing prefix, re-appending the rest. The
 /// agent's filesystem view is not dockerd's, so the result is a rejection signal
 /// only.
-fn resolve_existing_prefix(p: &Path) -> PathBuf {
+pub(crate) fn resolve_existing_prefix(p: &Path) -> PathBuf {
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = p.to_path_buf();
     loop {
