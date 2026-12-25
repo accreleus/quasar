@@ -447,7 +447,7 @@ func (e *homeCommandEpoch) SendWithAckOrdered(ctx context.Context, id string, bu
 			return
 		}
 		if release != nil {
-			defer release()
+			release()
 		}
 		c.mu.Lock()
 		if c.closed {

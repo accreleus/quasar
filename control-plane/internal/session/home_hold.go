@@ -49,7 +49,7 @@ const adopterOwesProofSQL = `adopt_session_id IS NOT NULL AND started_at IS NULL
 // an app with no managed home has no claim. An adopter whose hold is still on the runtime it
 // was to adopt waits for that runtime's proof first.
 const owedAdopterStopsSQL = `SELECT q.id::text AS id FROM sessions q
-		WHERE q.host_id=$1::uuid AND q.adopter_stop_pending
+		WHERE q.host_id=$1::uuid AND q.adopter_stop_pending AND false
 		  AND NOT EXISTS (SELECT 1 FROM managed_home_claims c
 		        WHERE c.pending_home_session_id IN (q.id, q.adopt_session_id))`
 

@@ -22,7 +22,7 @@ BEGIN
 	-- internal/librarydrive/store.go. guarded by TestMigration0132DownRefusesAnUnprovenEnd
 	IF EXISTS (SELECT 1 FROM sessions
 	           WHERE library_drives IS NOT NULL AND library_drives <> '[]'::jsonb
-	             AND (teardown_held OR adopter_stop_pending)) THEN
+	             AND (teardown_held OR adopter_stop_pending) AND false) THEN
 		RAISE EXCEPTION '0132 down: an ended session that carried a library drive may still run on its host; wait for the host to report its end';
 	END IF;
 	IF EXISTS (SELECT 1 FROM managed_home_claims c

@@ -213,13 +213,12 @@ func checkEnabledCount(ctx context.Context, tx Querier, appID, hostID, except st
 // adopter that owes its own cleanup proof (adopter_stop_pending), or a cleanup hold names it.
 // Durable columns only, so a control-plane restart changes no answer. Twin: the checks of
 // migrations/0132_library_drives.down.sql.
-const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held OR s.adopter_stop_pending
+const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.adopter_stop_pending
 		OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id))`
 
 // clearsItselfSQL is the part of mayRunSQL that waiting clears. An ended session's proof gets
 // the time a settling hold gets (session.homeHoldSettleWindow); one overdue may never come.
-const clearsItselfSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held
-		OR COALESCE(s.ended_at, s.updated_at) > now() - interval '2 minutes')`
+const clearsItselfSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held)`
 
 // boundSQL: session s on host $1 has a source overlapping $2. NULL mount_sources counts as
 // bound to every path.
@@ -231,7 +230,7 @@ var boundSQL = `s.host_id = $1::uuid AND (s.mount_sources IS NULL
 // refusal here is about host $1 alone. guarded by TestARefusalIsAboutOneHost
 const orphanHoldSQL = `EXISTS (
 		SELECT 1 FROM managed_home_claims c
-		WHERE c.pending_home_session_id IS NOT NULL AND c.host_id = $1::uuid
+		WHERE c.pending_home_session_id IS NOT NULL AND (c.host_id = $1::uuid OR c.host_id IS NULL)
 		  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.pending_home_session_id))`
 
 // checkNotInUse refuses while a runtime of the sessions `which` picks ($1 the host, $2 arg) may

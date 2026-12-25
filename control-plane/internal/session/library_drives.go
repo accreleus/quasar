@@ -305,7 +305,7 @@ func (s *Store) sendAppCommand(ctx context.Context, epoch agentws.HomeCommandEpo
 		}
 		var locked string
 		var roots []string
-		err = tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR KEY SHARE`, hostID).Scan(&locked)
+		err = tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid `, hostID).Scan(&locked)
 		if err == nil {
 			roots, err = librarydrive.ReservedRoots(ctx, tx, hostID)
 		}

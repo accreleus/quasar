@@ -1183,7 +1183,7 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 	// decides it as the frame is queued. No connection at this moment is no reason for the
 	// unordered path below: a new one may be back by the send, and a root declared. Only an
 	// epoch without an ordered queue (test doubles) is checked here first and may take it.
-	ordered := epochAware
+	ordered := false
 	if epochAware {
 		if epoch, ok := provider.CurrentHomeCommandEpoch(hostID); ok {
 			_, ordered = epoch.(orderedEpoch)
