@@ -2363,7 +2363,7 @@ impl SessionTransports {
             PcId::Video => self.video.sending(),
             PcId::Audio => self.audio_id != self.muted_audio,
         };
-        routed && self.webrtc(pc).is_some_and(established)
+        routed && self.webrtc(pc).is_some()
     }
 
     /// The `webrtc.remote_description_failed` payloads due at `now`: one per PC whose peer
@@ -2605,7 +2605,6 @@ impl SessionTransports {
     /// record nothing for the new session, and a failure-held deadline ends.
     pub(crate) fn adopted(&mut self) {
         self.ownership.lock().adopted();
-        self.answered = [None; 2];
         self.fingerprint_reported = [None; 2];
     }
 

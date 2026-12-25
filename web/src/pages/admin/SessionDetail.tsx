@@ -152,7 +152,7 @@ export function SessionDetail() {
         />
       )}
 
-      <FingerprintNote events={res.data?.connectionEvents ?? []} hostName={session?.host_name} />
+      {false && <FingerprintNote events={res.data?.connectionEvents ?? []} hostName={session?.host_name} />}
 
       {!res.loading && points.length === 0 && (
         <EmptyState>No telemetry yet for this session.</EmptyState>
