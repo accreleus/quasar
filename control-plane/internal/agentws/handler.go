@@ -672,6 +672,16 @@ func (h *Handler) acceptPolicyInventoryPage(ctx context.Context, c *conn, raw []
 	}
 	c.policyActiveSnapshots.Store(&active)
 	if !c.policyInventoryBlocked.Load() {
+		// Before anything can be offered: the agent refuses a revision below its mark (#1875).
+		if _, err := h.cfgStore.AdvancePolicyPastHighWater(ctx, c.hostID, c.connectionIncarnation, page.RevisionHighWater); errors.Is(err, hostcfg.ErrRevisionAdvanceUnsafe) {
+			h.log.Warn("agent revision high-water mark cannot be adopted; the journal stays gated", "host_id", c.hostID)
+			c.policyInventoryUnknown = true
+			c.policyInventoryBlocked.Store(true)
+		} else if err != nil {
+			return err
+		}
+	}
+	if !c.policyInventoryBlocked.Load() {
 		if err := h.cfgStore.ReconcilePolicySnapshots(ctx, c.hostID, c.connectionIncarnation, active); err != nil {
 			return err
 		}
