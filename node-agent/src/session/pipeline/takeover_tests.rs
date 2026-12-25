@@ -22,7 +22,7 @@ use crate::session::metrics::SessionMetrics;
 use crate::session::owner::{Owner, PEER_REJOIN_GRACE};
 use crate::session::runner::{DiagnosticEventTx, RelaySignal, SessionEvent, SessionTransports};
 use crate::session::signaling::{
-    PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED, TRANSPORT_FAILED,
+    IceCandidate, PcId, SignalMsg, TAKEOVER_ABANDONED, TAKEOVER_RATE_LIMITED, TRANSPORT_FAILED,
 };
 use crate::session::{Codec, EncoderChoice, SessionConfig, StreamParams};
 
@@ -85,6 +85,8 @@ struct Host {
     wire: Vec<(&'static str, PcId, String)>,
     /// The `offer_seq` of every offer the host sent, per PC.
     offer_seqs: [Vec<u64>; 2],
+    /// Every `ice` message that left the host through [`pump_with`], per PC.
+    ice: [Vec<IceCandidate>; 2],
     /// What the control plane stamps on a relayed envelope (amendment 111 R7).
     attachment: Option<String>,
     /// The control-plane connection the relayed messages arrive on.
@@ -213,6 +215,7 @@ impl Host {
             transports,
             replaced: Vec::new(),
             wire: Vec::new(),
+            ice: Default::default(),
             offer_seqs: Default::default(),
             attachment: None,
             control_plane: Arc::new(()),
@@ -679,7 +682,13 @@ fn pump_with(
                     host.wire.push(("offer", pc_id, sdp.clone()));
                     *pc
                 }
-                SignalMsg::Ice { pc, .. } if carry_ice => *pc,
+                SignalMsg::Ice { candidate, pc } => {
+                    host.ice[pc.unwrap_or_default() as usize].push(candidate.clone());
+                    if !carry_ice {
+                        continue;
+                    }
+                    *pc
+                }
                 _ => continue,
             };
             attached.pc(pc).inbound(msg);
@@ -4533,6 +4542,79 @@ fn a_failure_is_read_from_the_transport_a_takeover_retires() {
         host.transports.failure_since().is_some(),
         "the retired transport's failure was lost with it"
     );
+}
+
+/// #1839, `protocol/signaling.md` §Mid-session reconnection. The first copies of the
+/// transports' candidates reached nobody and the host knows none of the client's, so only the
+/// client can start the connection. Each offer it asks for is followed by the candidates
+/// again, the end-of-candidates message too, each once however often it asks.
+#[test]
+fn a_later_offer_is_followed_by_the_transports_candidates_again() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("candidates-again");
+    let mut peer = Peer::new();
+    // Every candidate is lost, both ways; the offers and the answers arrive.
+    let gathered = pump_with(
+        &mut host,
+        &mut peer,
+        Duration::from_secs(10),
+        false,
+        |h, _| {
+            h.ice
+                .iter()
+                .all(|pc| pc.iter().any(|c| c.candidate.is_empty()))
+        },
+    );
+    assert!(
+        gathered,
+        "the host never finished gathering: {:?}",
+        host.ice
+    );
+    // The peer's last ones too.
+    pump_with(
+        &mut host,
+        &mut peer,
+        Duration::from_secs(1),
+        false,
+        |_, _| false,
+    );
+    assert_eq!(rtp(&peer.video), 0, "nothing connects without a candidate");
+    let lost = host.ice.clone();
+    let once = lost.clone().map(|pc| {
+        pc.into_iter().fold(Vec::new(), |mut once, c| {
+            if !once.contains(&c) {
+                once.push(c);
+            }
+            once
+        })
+    });
+
+    request_offers(&mut host);
+    let up = pump(&mut host, &mut peer, Duration::from_secs(20), |_, p| {
+        streaming(p)
+    });
+    assert!(
+        up,
+        "no media from the candidates sent again: {}",
+        describe(&peer)
+    );
+    request_offers(&mut host);
+    let pcs = [PcId::Video as usize, PcId::Audio as usize];
+    let want = pcs.map(|pc| [&lost[pc][..], &once[pc][..], &once[pc][..]].concat());
+    // Until the second offers and what follows them are out.
+    pump(&mut host, &mut peer, Duration::from_secs(20), |h, _| {
+        pcs.iter().all(|&pc| h.ice[pc].len() >= want[pc].len())
+    });
+
+    for pc in pcs {
+        assert_eq!(
+            host.ice[pc], want[pc],
+            "PC {pc}: each candidate again, once per offer"
+        );
+    }
 }
 
 /// #1781 Must 2: the video m-line is read from the description webrtcbin holds. A duplicate

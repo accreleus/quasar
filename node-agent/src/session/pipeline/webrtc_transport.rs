@@ -272,7 +272,7 @@ pub struct WebRtcSlot {
     /// viewer reconnecting over the same path would black out again at the configured size.
     payloader: gst::Element,
     encoder: gst::Element,
-    out_tx: OutTx,
+    pub(crate) out_tx: OutTx,
     devices: Option<Arc<VirtualDevices>>,
     input_state: Arc<InputState>,
     metrics: Arc<SessionMetrics>,
