@@ -84,4 +84,4 @@ Two scenarios pair only when their bench identity and their `hold_s` are the sam
 - B only: `transport-fallback/transport=webtransport/codec=h264/profile=1080p60/when=mid` — `03-transport-fallback`
 
 ## Not in this unit
-UI journeys in a plan and decoded-frame pairs at the same reference-app tick are not in this verb.
+UI journeys in a plan are not in this verb.

@@ -89,6 +89,14 @@ error, exit 2), so a typo cannot silently select a default. `params` may be omit
 `expect_marker: true` (set `false` on a non-marker app so `marker_decoded` is recorded as not judged
 and the scenario is judged on the remaining criteria).
 
+**Frame pictures at the same app tick.** `frame_every: <n>` (no default) keeps the decoded `<video>` picture at each marker
+frame index that is a multiple of `n`, at most five, as `shots/tick-<index>.png`, so `e2e-compare` pairs two runs' pictures of
+the same app frame and counts the pixels that differ (600 is every 10 s at 60 fps). The index is the app's own, so both runs
+must launch the app fresh. It needs `transport: webrtc`, bench mode and a marker app, and is refused where shots are covered
+(`cover_qr`, Steam). A frame the browser never presented has no picture and shows as "only in A" or "only in B"; the
+`tick-watch` and `tick-pictures` timeline rows say whether the watch started and how many were kept. The marker's own clock
+cells differ in every run.
+
 `profile` is `<height>p<fps>` (`1080p60`, `2160p120`). The Launch options sheet is asked for that frame rate and resolution, so the height must be one the sheet lists for the app: `2160` (the sheet's "4K" row, profile id `4k120` at 120 fps), `1440`, `1080` or `720`. The 4K row is offered only on a codec whose ladder has a 4K rung (AV1 or HEVC on the reference profile), so a `2160p…` entry also sets `codec: av1` or `codec: h265`; with H.264 the sheet keeps 4K disabled.
 
 The run ends with one line:
@@ -513,7 +521,7 @@ two bundles give the same bytes out, in any directory.
   this cannot read, or two of different size, says so instead of a number. A picture only one side
   took is listed.
 - **Last**, what this verb does not do: UI journeys in a
-  plan and decoded-frame pairs at the same reference-app tick.
+  plan. Decoded frames pair by app tick through `frame_every` (above).
 
 **How to read the result.** Read `COMPARE.md` first: what the runs differed in, then what moved. It
 carries **no judgement and no threshold** — the numbers are the report — because one pair of runs is

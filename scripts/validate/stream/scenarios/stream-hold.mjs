@@ -86,6 +86,56 @@ export function check(p) {
   return null;
 }
 
+export const MAX_TICK_PICTURES = 5;
+
+/**
+ * stream-hold's own check: the shared parameters (`check`, which the other scenarios build on) plus `frame_every`, which only this
+ * scenario runs. It keeps the raw video, so it is refused where a shot would need the QR cover.
+ */
+export function checkOwn(p) {
+  const { frame_every: every, ...shared } = p;
+  const bad = check(shared);
+  if (bad || every === undefined) return bad;
+  if (!Number.isSafeInteger(every) || every < 1) return `frame_every must be a whole number of app frames, got ${shown(every)}`;
+  if (p.transport !== "webrtc") return "frame_every needs transport webrtc: the frame index is matched on the <video>'s own frame callbacks";
+  if (p.bench === false || p.expect_marker === false) return "frame_every needs bench mode and an app with a marker: the marker's frame index is the tick";
+  if (p.cover_qr ?? p.app === "Steam") return "frame_every keeps the raw video, so it cannot be used with an app whose shots are covered";
+  return null;
+}
+
+/**
+ * In the page: keeps the `<video>`'s picture at each marker frame index that is a multiple of `every`, up to `max`, so two runs
+ * hold the same app frames. The bench's frame callback was registered first and so runs first: it stamps `present_ms` from the
+ * same metadata, and a picture is kept only when the ring's newest frame carries exactly this callback's stamp.
+ */
+export function keepTicks({ every, max }) {
+  const video = [...document.querySelectorAll(".session-video")].find((e) => e.videoWidth);
+  if (!video?.requestVideoFrameCallback || !window.__qBench) return false;
+  const kept = new Map();
+  window.__e2eTicks = kept;
+  let since;
+  const onFrame = (_now, metadata) => {
+    const dump = window.__qBench?.dump(since);
+    since = dump?.next ?? since;
+    const f = dump?.frames?.at(-1);
+    if (f && f.present_ms === performance.timeOrigin + metadata.expectedDisplayTime && f.frame_index % every === 0 && !kept.has(f.frame_index)) {
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      kept.set(f.frame_index, canvas);
+    }
+    if (kept.size < max) video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+  return true;
+}
+
+/** In the page: the kept pictures as PNG data URLs, encoded only now so that the judged hold does not pay for it. */
+export const keptTicks = () => [...(window.__e2eTicks ?? [])].map(([tick, canvas]) => [tick, canvas.toDataURL("image/png")]);
+
+const PNG_URL = "data:image/png;base64,";
+
 const validSpan = (span) => Array.isArray(span) && finite(span[0]) && finite(span[1]);
 const validWindowTimes = (w) => Boolean(w && typeof w === "object" && finite(w.t_start_ms) && finite(w.t_end_ms) && w.t_end_ms >= w.t_start_ms);
 const overlaps = (w, hidden) => (Array.isArray(hidden) ? hidden : []).some((span) => validSpan(span) && w.t_start_ms < span[1] && w.t_end_ms > span[0]);
@@ -210,7 +260,7 @@ export function judge({ params, session, windows, frames, firstFrameS, stats, hi
 
 export default {
   name,
-  check,
+  check: checkOwn,
   async run(page, ctx) {
     const { params, rec, api, client, now, sleep } = ctx;
     const why = cannotRun(params, client);
@@ -301,6 +351,9 @@ export default {
       }
       const firstFrameS = firstFrameAt === null ? null : (firstFrameAt - tClick) / 1000;
       rec.step("first-frame", { first_frame_s: firstFrameS });
+      if (params.frame_every && firstFrameAt !== null) {
+        rec.step("tick-watch", { every: params.frame_every, watching: await page.evaluate(keepTicks, { every: params.frame_every, max: MAX_TICK_PICTURES }) });
+      }
 
       const holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
       let nextDrain = (firstFrameAt ?? now()) + FRAME_DRAIN_EVERY_S * 1000;
@@ -316,6 +369,17 @@ export default {
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
       await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
+      if (params.frame_every) {
+        const kept = await page.evaluate(keptTicks);
+        let saved = 0;
+        // The page is untrusted: a tick is a whole number and a picture a PNG data URL, or it is not written.
+        for (const [tick, url] of Array.isArray(kept) ? kept.slice(0, MAX_TICK_PICTURES) : []) {
+          if (!Number.isSafeInteger(tick) || tick < 0 || typeof url !== "string" || !url.startsWith(PNG_URL)) continue;
+          rec.picture(`tick-${tick}`, Buffer.from(url.slice(PNG_URL.length), "base64"));
+          saved += 1;
+        }
+        rec.step("tick-pictures", { saved });
+      }
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
       rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...dedupStatsRows(postedStats, sid)]);

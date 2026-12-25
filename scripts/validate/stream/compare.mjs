@@ -18,7 +18,7 @@
 // pair of runs is not evidence of a regression (quasar-bench's rule is at least two a side).
 //
 // What is deliberately not in this unit: UI journeys in a
-// plan and decoded-frame pairs at the same reference-app tick. COMPARE.md's last section says so.
+// plan. COMPARE.md's last section says so.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -671,7 +671,7 @@ export function renderCompare(cmp, leftOut) {
 
   L.push("", "## Not in this unit");
   L.push(
-    "UI journeys in a plan and decoded-frame pairs at the same reference-app tick are not in this verb.",
+    "UI journeys in a plan are not in this verb.",
   );
   return L.join("\n") + "\n";
 }

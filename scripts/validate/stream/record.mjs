@@ -96,6 +96,8 @@ export class Recorder {
   async shot(page, rel) {
     await page.screenshot({ path: this.file(rel) });
   }
+
+  binary(rel, bytes) { fs.writeFileSync(this.file(rel), bytes); }
 }
 
 /** A scenario's recorder: `step()` writes a timeline row as it happens, so a crash keeps the story. */
@@ -164,4 +166,5 @@ export class ScenarioRecorder {
   jsonl(rel, rows) { this.bundle.jsonl(`${this.dirName}/${rel}`, rows); }
   put(rel, text) { this.bundle.put(`${this.dirName}/${rel}`, text); }
   shot(page, label) { return this.bundle.shot(page, `${this.dirName}/shots/${label}.png`); }
+  picture(label, png) { this.bundle.binary(`${this.dirName}/shots/${label}.png`, png); }
 }

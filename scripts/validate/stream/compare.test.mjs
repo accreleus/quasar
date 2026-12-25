@@ -467,7 +467,7 @@ test("compare() classifies every criterion id in either side, and the page reads
   // And the unit's own line, last.
   assert.match(
     md,
-    /^UI journeys in a plan and decoded-frame pairs at the same reference-app tick are not in this verb\.$/m,
+    /^UI journeys in a plan are not in this verb\.$/m,
   );
 });
 

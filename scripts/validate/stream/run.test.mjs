@@ -17,7 +17,7 @@ import { configureTls, loadPlan, makeApi, openHost, probeClient, readThresholds,
 import { review, renderReview } from "./review.mjs";
 import { compare } from "./compare.mjs";
 import { errorReason, resolutionLabel } from "./scenarios/stream-common.mjs";
-import { check, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
+import { check, checkOwn, keepTicks, keptTicks, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = JSON.parse(fs.readFileSync(path.join(HERE, "../../dx/tests/fixtures/appfold/bench-windows.json"), "utf8")).windows;
@@ -187,6 +187,68 @@ async function run(w, plan = PLAN({}), extra = {}) {
 }
 const read = (dir, rel) => fs.readFileSync(path.join(dir, rel), "utf8");
 const everyFile = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name));
+
+// ── frame pictures at the same app tick (#1284) ─────────────────────────────
+
+test("frame_every: a picture is kept only for the frame the bench stamped in this very callback, at a multiple of the tick", () => {
+  const saved = Object.fromEntries(["window", "document"].map((k) => [k, globalThis[k]]));
+  let next;
+  const drawn = [];
+  const video = { videoWidth: 4, videoHeight: 2, requestVideoFrameCallback: (fn) => { next = fn; } };
+  let ring = [];
+  try {
+    globalThis.window = { __qBench: { dump: () => ({ frames: ring, next: {} }) } };
+    globalThis.document = {
+      querySelectorAll: () => [video],
+      createElement: () => { const c = { getContext: () => ({ drawImage: () => drawn.push(ring.at(-1).frame_index) }), toDataURL: () => `url-${c.width}x${c.height}` }; return c; },
+    };
+    assert.equal(keepTicks({ every: 600, max: 2 }), true);
+    const step = (frame_index, at, stamp = at) => {
+      ring = [{ frame_index, present_ms: performance.timeOrigin + stamp }];
+      const fn = next;
+      next = null;
+      fn(0, { expectedDisplayTime: at });
+    };
+    step(599, 10);
+    step(600, 30, 20); // the ring's newest frame is an earlier picture: not this one's index
+    assert.deepEqual(drawn, []);
+    step(600, 40);
+    step(600, 50); // the same tick again is not a second picture
+    step(1200, 60);
+    assert.equal(next, null, "the watch stops at the maximum");
+    assert.deepEqual(keptTicks(), [[600, "url-4x2"], [1200, "url-4x2"]]);
+    assert.deepEqual(drawn, [600, 1200]);
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});
+
+test("frame_every: what the scenario saves is a whole tick with a PNG data URL, under shots/ where e2e-compare pairs it", async () => {
+  const w = world();
+  const newPage = w.host.newPage;
+  const url = `data:image/png;base64,${Buffer.from("picture").toString("base64")}`;
+  w.host.newPage = async () => {
+    const p = await newPage();
+    const evaluate = p.evaluate;
+    p.evaluate = async (fn, arg) => (fn === keepTicks ? true : fn === keptTicks ? [[600, url], ["../x", url], [1200, "javascript:x"]] : evaluate(fn, arg));
+    return p;
+  };
+  const r = await run(w, PLAN({ frame_every: 600 }));
+  assert.deepEqual(r.result.errors, []);
+  const shots = fs.readdirSync(path.join(r.dir, "01-stream-hold/shots")).filter((f) => f.startsWith("tick-"));
+  assert.deepEqual(shots, ["tick-600.png"]);
+  assert.equal(read(r.dir, "01-stream-hold/shots/tick-600.png"), "picture");
+});
+
+test("frame_every: refused where the index or the picture could not be had, and by the scenarios that would ignore it", () => {
+  const p = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 30, app: "x", frame_every: 600 };
+  assert.equal(checkOwn(p), null);
+  for (const [over, re] of [[{ frame_every: 0 }, /whole number/], [{ frame_every: "600" }, /whole number/], [{ transport: "webtransport" }, /needs transport webrtc/], [{ bench: false }, /bench mode/], [{ expect_marker: false }, /marker/], [{ app: "Steam" }, /covered/], [{ cover_qr: true }, /covered/]]) {
+    assert.match(checkOwn({ ...p, ...over }), re, JSON.stringify(over));
+  }
+  assert.match(check(p), /does not define: "frame_every"/);
+  assert.match(checkInput(p), /does not define: "frame_every"/);
+});
 
 // ── a healthy run ───────────────────────────────────────────────────────────
 
