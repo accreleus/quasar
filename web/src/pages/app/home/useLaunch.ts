@@ -12,6 +12,7 @@ import type { App, ProfilesResponse, Session } from "../../../api/types";
 import { AuthContext } from "../../../auth/context";
 import { ensureDeviceProbeForLaunch } from "../../../auth/deviceProbe";
 import { useToast } from "../../../components/Toast";
+import { randomUuidV4 } from "../../../webrtc/capability";
 import { playoutOverride } from "../../../webrtc/playoutOverride";
 import { pyrowavePreference, rememberUrlSwitches, transportPreference } from "../../../webtransport/transportSwitch";
 import {
@@ -173,6 +174,9 @@ export function useLaunch({
       // unmount aborts whichever is current.
       const controller = new AbortController();
       launchAbortRef.current = controller;
+      // One key for this click and every retry of it below, so a POST whose answer
+      // was lost cannot launch twice (control-api.md §Launch idempotency key).
+      const idempotencyKey = randomUuidV4();
 
       // capacity_exhausted ("full right now") and no_host_available (a host
       // mid-(re)connect) are both transient 503s that clear on their own, so
@@ -197,13 +201,15 @@ export function useLaunch({
       if (token && userId) await ensureDeviceProbeForLaunch(token, userId);
       for (;;) {
         try {
-          const { session, signaling, notice, transport_options } = await libraryApi.launchSession(
-            token,
-            req,
-            controller.signal,
-          );
+          const res = await libraryApi.launchSession(token, req, controller.signal, idempotencyKey);
           dismissWaitingToast();
           launchAbortRef.current = null;
+          // An earlier request with this key made the session: join it as a reload does.
+          if (!("signaling" in res)) {
+            navigate(`/app/session/${res.session.id}`);
+            return;
+          }
+          const { session, signaling, notice, transport_options } = res;
           // steam_library_not_shared: the desktop opened without the user's library.
           if (notice) addToast({ variant: "info", title: notice.message });
           navigate(`/app/session/${session.id}`, {

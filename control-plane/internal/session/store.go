@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,8 @@ import (
 // the notes here are only what the mapping cannot show.
 var (
 	ErrNotFound = errors.New("not found")
+	// The key already names one of the user's sessions, made by a different request.
+	ErrIdempotencyKeyReused = errors.New("idempotency key reused for a different launch")
 	// No online GPU whose TOTALS could ever serve the launch: "nothing could",
 	// not "everything is busy". 503 no_host_available.
 	ErrNoHostAvailable = errors.New("no host available")
@@ -316,6 +319,8 @@ type Session struct {
 	// SharedHomeAppID is the Steam parent whose home this session also mounts
 	// (migration 0110), nil otherwise.
 	SharedHomeAppID *string
+	// IdempotencyKey is the launch request's Idempotency-Key (migration 0126), nil for none.
+	IdempotencyKey *string
 	// Transport is webrtc | webtransport (migration 0111): what the stream plan chose at
 	// launch. TransportReason says why a wanted WebTransport was not chosen;
 	// TransportFallbackReason is the client's last reported fallback. semantics: control-api.md §Transport
@@ -1359,6 +1364,37 @@ func homeInUse(ctx context.Context, q rowQuerier, userID, homeAppID, excludeID s
 	return &HomeInUseError{SessionID: id, Stopping: stopping, holderShares: shares}, nil
 }
 
+// IdempotentReplayError names the session an earlier launch with the same key made.
+type IdempotentReplayError struct{ SessionID string }
+
+func (e *IdempotentReplayError) Error() string {
+	return "launch already made session " + e.SessionID
+}
+
+// idempotentReplay answers a launch whose key this user has already used:
+// *IdempotentReplayError for the same request, ErrIdempotencyKeyReused for a
+// different one, nil for a free key. semantics: control-api.md §Launch idempotency key
+func idempotentReplay(ctx context.Context, q rowQuerier, userID, key string, requestHash []byte) error {
+	if key == "" {
+		return nil
+	}
+	var id string
+	var stored []byte
+	err := q.QueryRow(ctx, `
+		SELECT id::text, idempotency_request_hash FROM sessions
+		WHERE user_id = $1::uuid AND idempotency_key = $2`, userID, key).Scan(&id, &stored)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("idempotency key lookup: %w", err)
+	}
+	if !bytes.Equal(stored, requestHash) {
+		return ErrIdempotencyKeyReused
+	}
+	return &IdempotentReplayError{SessionID: id}
+}
+
 // rowQuerier is the QueryRow half of a pool or a transaction.
 type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -1776,7 +1812,8 @@ const sessionCols = `id::text, user_id::text, app_id::text, host_id::text, gpu_i
 	transport, transport_reason, transport_fallback_reason,
 	pyrowave, pyrowave_slot,
 	end_reason, agent_lifecycle, generation, swap_id::text, last_swap,
-	revision, reveal_deadline_at, reveal_reason`
+	revision, reveal_deadline_at, reveal_reason,
+	idempotency_key`
 
 // selectSessionSQL is the column list + FROM shared by all session reads.
 const selectSessionSQL = `SELECT ` + sessionCols + ` FROM sessions`
@@ -1841,6 +1878,7 @@ func scanSessionRow(r row, extra ...any) (Session, error) {
 		&pyrowave, &s.PyroWaveSlot,
 		&s.EndReason, &s.AgentLifecycle, &s.Generation, &s.SwapID, &s.LastSwap,
 		&s.Revision, &s.RevealDeadlineAt, &s.RevealReason,
+		&s.IdempotencyKey,
 	}
 	if err := r.Scan(append(dest, extra...)...); err != nil {
 		return Session{}, err

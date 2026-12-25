@@ -158,6 +158,58 @@ describe("useLaunch while the parked Steam restarts (#1163)", () => {
   });
 });
 
+describe("useLaunch idempotency key (#1866)", () => {
+  const launched = {
+    session: { id: "new-1", stream: { width: 1920, height: 1080, fps: 60, codec: "h264" } },
+    signaling: { url: "ws://x", token: "t" },
+  } as never;
+  const key = (call: number) => vi.mocked(libraryApi.launchSession).mock.calls[call][3];
+  afterEach(() => vi.resetAllMocks());
+
+  it("sends the same key on its own retry of one launch", async () => {
+    vi.mocked(libraryApi.launchSession)
+      .mockRejectedValueOnce(
+        new ApiError(503, "capacity_exhausted", "restarting", undefined, undefined, 0, "steam_restarting"),
+      )
+      .mockResolvedValueOnce(launched);
+    const { result } = renderLaunch();
+
+    act(() => {
+      void result.current.launchApp(app, "1080p60");
+    });
+
+    await waitFor(() => expect(libraryApi.launchSession).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    expect(key(0)).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+    expect(key(1)).toBe(key(0));
+  });
+
+  it("sends a fresh key for each launch the user asks for", async () => {
+    vi.mocked(libraryApi.launchSession).mockRejectedValue(new ApiError(409, "conflict", "no"));
+    const { result } = renderLaunch();
+
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+
+    expect(libraryApi.launchSession).toHaveBeenCalledTimes(2);
+    expect(key(1)).not.toBe(key(0));
+  });
+
+  it("joins the session a repeat names, which carries no signaling", async () => {
+    vi.mocked(libraryApi.launchSession).mockResolvedValue({ session: { id: "made-earlier" } } as never);
+    const { result } = renderLaunch();
+
+    await act(async () => {
+      await result.current.launchApp(app, "1080p60");
+    });
+
+    expect(navigate).toHaveBeenCalledWith("/app/session/made-earlier");
+  });
+});
+
 describe("useLaunch when the home is on an offline host (#602)", () => {
   afterEach(() => vi.resetAllMocks());
 

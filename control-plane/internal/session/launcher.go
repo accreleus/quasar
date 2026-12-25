@@ -21,6 +21,12 @@ import (
 // (409), ErrRungCodecNotAvailable (400), ErrCodecUnsupportedByHost (409), plus
 // the scheduler's admission errors.
 func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp LaunchParams) (LaunchResult, error) {
+	// A repeat is answered before the launch is judged: none of the checks or
+	// side effects below may run for it. scheduleAttempt reads again under the
+	// user lock, which is what decides a race.
+	if err := idempotentReplay(ctx, c.store.pool, userID, lp.IdempotencyKey, lp.RequestHash); err != nil {
+		return LaunchResult{}, err
+	}
 	app, err := c.store.GetLaunchApp(ctx, lp.AppID)
 	if err != nil {
 		return LaunchResult{}, err
@@ -252,6 +258,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		AppImage: app.Image(),
 		// A PyroWave slot is taken under the scheduler's locks (§The PyroWave ceiling).
 		PyroWaveCandidate: pyrowaveCandidate(launchProfile, lp),
+		IdempotencyKey:    lp.IdempotencyKey,
+		IdempotencyHash:   lp.RequestHash,
 	}
 	if app.IsDerived() && app.ExternalSource == "steam" {
 		p.CompatGameID = app.ExternalID

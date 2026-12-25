@@ -18,7 +18,7 @@ const DEVICE_KEY_STORAGE_KEY = "quasar_device_key";
  * http://<lan-ip> threw and silently aborted the whole login probe (#79). Build
  * v4 from `crypto.getRandomValues()` instead, using randomUUID as a fast path.
  */
-function randomUuidV4(): string {
+export function randomUuidV4(): string {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
