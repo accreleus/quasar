@@ -274,7 +274,7 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
     failed = true;
     const reason = terminal ? null : fallbackReason(code);
     // Before stop(): the canvas goes with its GPU device.
-    if (reason && snapshot.firstFrame) holdPicture(cfg.heldEl, cfg.canvas);
+    if (reason && presenter?.redraw?.()) holdPicture(cfg.heldEl, cfg.canvas);
     const closed = stop();
     if (reason) {
       const cause = fallbackCause(code, err);

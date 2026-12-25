@@ -817,7 +817,7 @@ describe("nextDisplayEpochMs", () => {
 });
 
 describe("createWebTransportRuntime", () => {
-  function setup(opts: { draws?: boolean; noWebGpu?: boolean; heldEl?: HTMLCanvasElement; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
+  function setup(opts: { draws?: boolean; noWebGpu?: boolean; heldEl?: HTMLCanvasElement; redraw?: () => boolean; deps?: Partial<WebTransportRuntimeDeps> } = {}) {
     const agent = new FakeAgent();
     agent.replies = [[helloAck(0, avcC())]];
     const decoders: FakeDecoder[] = [];
@@ -829,6 +829,7 @@ describe("createWebTransportRuntime", () => {
         f.close();
         return opts.draws ?? true;
       },
+      redraw: opts.redraw,
       destroy: vi.fn(),
     };
     const canvas = document.createElement("canvas");
@@ -1404,28 +1405,39 @@ describe("createWebTransportRuntime", () => {
   });
 
   it.each([
-    { name: "a fallback after a picture holds it, before the GPU device goes", draws: true, end: "fatal", held: true },
-    { name: "a fallback before any picture holds nothing", draws: false, end: "fatal", held: false },
-    { name: "the session's own end holds nothing", draws: true, end: "ended", held: false },
-  ])("$name (#1861)", async ({ draws, end, held }) => {
+    { name: "a fallback holds the picture, copied in the task that redrew it", close: 4400, redraws: true, held: true },
+    { name: "a fallback with no picture to redraw holds nothing", close: 4400, redraws: false, held: false },
+    { name: "the session's own end holds nothing", close: 4404, redraws: true, held: false },
+  ])("$name (#1861)", async ({ close, redraws, held }) => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
+    // As in Chromium: the canvas can be read only in the task that drew it.
+    let readable = false;
+    const redraw = () => {
+      readable = redraws;
+      queueMicrotask(() => (readable = false));
+      return redraws;
+    };
+    const copied: boolean[] = [];
     const heldEl = document.createElement("canvas");
     heldEl.hidden = true;
-    const drawImage = vi.fn();
+    const drawImage = vi.fn(() => void copied.push(readable));
     heldEl.getContext = (() => ({ drawImage })) as never;
-    const { agent, callbacks, canvas, presented, presenter, presenterFatal, rt } = setup({ draws, heldEl });
+    const { agent, callbacks, canvas, presenter, rt } = setup({ heldEl, redraw });
     rt.start();
     await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
-    agent.last.datagrams(packetize({ configId: 0, frameSeq: 0, keyframe: true, data: bytes(10, 0) }));
-    await vi.waitFor(() => expect(presented).toHaveLength(1));
-    await vi.waitFor(() => expect(rt.getSnapshot().firstFrame).toBe(draws));
-    if (end === "fatal") presenterFatal()("the GPU device was lost");
-    else agent.last.closeWith(4404);
+    agent.last.closeWith(close);
+    if (close === 4400) {
+      // The first loss reconnects; the second falls back.
+      await vi.waitFor(() => expect(agent.sent("hello")).toHaveLength(2));
+      await vi.waitFor(() => expect(rt.getSnapshot().channelOpen).toBe(true));
+      expect(copied).toEqual([]);
+      agent.last.closeWith(close);
+    }
     await vi.waitFor(() =>
-      expect(end === "fatal" ? callbacks.onFallback : callbacks.onTransportFailed).toHaveBeenCalledTimes(1),
+      expect(close === 4400 ? callbacks.onFallback : callbacks.onTransportFailed).toHaveBeenCalledTimes(1),
     );
     expect(heldEl.hidden).toBe(!held);
-    expect(drawImage).toHaveBeenCalledTimes(held ? 1 : 0);
+    expect(copied).toEqual(held ? [true] : []);
     if (held) {
       expect(drawImage).toHaveBeenCalledWith(canvas, 0, 0);
       expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(presenter.destroy).mock.invocationCallOrder[0]);
