@@ -4,6 +4,7 @@
 
 import { useState, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
+import * as adminApi from "../../../api/admin";
 import type { AdminUser } from "../../../api/types";
 import { useAuth } from "../../../auth/context";
 import { ActionsMenu, type ActionsMenuItem } from "../../../components/ActionsMenu";
@@ -21,6 +22,7 @@ import { useToast } from "../../../components/Toast";
 import { downloadBlob } from "../../../lib/download";
 import { bytes } from "../../../lib/format/bytes";
 import { relativeTime } from "../../../lib/format/relativeTime";
+import { useAdminAction } from "../../../lib/resource/action";
 import { avatarGradient } from "./format";
 import { QuotaModal } from "./QuotaModal";
 import { UserDrawer } from "./UserDrawer";
@@ -66,10 +68,23 @@ export function UsersTab() {
   const [disableTarget, setDisableTarget] = useState<AdminUser | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [clearTarget, setClearTarget] = useState<AdminUser | null>(null);
   const [quotaTarget, setQuotaTarget] = useState<AdminUser | null>(null);
   const [drawerUser, setDrawerUser] = useState<AdminUser | null>(null);
   const [bulkDeleteConfirm, setBulkDeleteConfirm] = useState(false);
   const [bulkRoleOpen, setBulkRoleOpen] = useState(false);
+
+  const clearFailures = useAdminAction(
+    (u: AdminUser) => adminApi.clearPerformanceHistory(token!, u.id),
+    {
+      success: ({ cleared }, u) =>
+        cleared === 0
+          ? `${u.username} had no playback failures`
+          : `Cleared ${cleared} playback failure${cleared === 1 ? "" : "s"} for ${u.username}`,
+      failure: "Could not clear playback failures",
+      onSuccess: () => setClearTarget(null),
+    },
+  );
 
   // ── Row actions menu ─────────────────────────────────────────────────────
 
@@ -89,6 +104,7 @@ export function UsersTab() {
       },
       { key: "quota", label: "Session quota", onClick: () => setQuotaTarget(u) },
       { key: "history", label: "Session history", onClick: () => setDrawerUser(u) },
+      { key: "clear-failures", label: "Clear playback failures", onClick: () => setClearTarget(u) },
       {
         key: "delete",
         label: "Delete",
@@ -443,6 +459,33 @@ export function UsersTab() {
                 immediately.
               </>
             )}
+          </p>
+        </Modal>
+      )}
+
+      {/* Clear playback failures confirmation modal */}
+      {clearTarget && (
+        <Modal
+          open
+          onClose={() => setClearTarget(null)}
+          title="Clear playback failures"
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setClearTarget(null)}>Cancel</Button>
+              <Button
+                variant="primary"
+                disabled={clearFailures.pending != null}
+                onClick={() => void clearFailures.run(clearTarget)}
+              >
+                {clearFailures.pending ? "Clearing…" : "Clear"}
+              </Button>
+            </>
+          }
+        >
+          <p className="sec">
+            Quasar stops offering a quality to a device that couldn't play it smoothly. Clear this
+            for all of <strong>{clearTarget.username}</strong>'s devices? One that still can't keep
+            up is marked again.
           </p>
         </Modal>
       )}

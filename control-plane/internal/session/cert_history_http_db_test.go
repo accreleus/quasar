@@ -9,9 +9,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
 )
 
@@ -31,7 +34,10 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 		hostCodecs string
 		probe      map[string]any // nil: the device has no fresh probe
 		fails      []fail
+		failAge    time.Duration
+		savedPref  string            // the account's default launch profile
 		menu       map[string]string // launch profile or rung id -> eligibility
+		retryDue   string            // launch profile whose first reason is the recorded fail
 		launches   []launch
 	}{
 		{
@@ -122,6 +128,55 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 				{profile: "duo", codec: "h265", admin: true, want: http.StatusCreated, wantRung: "duo-hevc-2160"},
 			},
 		},
+		{
+			name:       "a fresh presentation fail hides the chain",
+			hostCodecs: `["h264","h265"]`,
+			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
+			fails:      []fail{{"1080p60", ""}},
+			menu:       map[string]string{"1080p60": "ineligible", "1080p60-hevc": "eligible", "4k60": "eligible"},
+			launches: []launch{
+				{want: http.StatusConflict, wantCode: httpx.CodeProfileIneligible},
+				{profile: "4k60", want: http.StatusCreated, wantRung: "4k60-hevc"},
+			},
+		},
+		{
+			// With no fresh probe the recommendation is the conservative default
+			// (1080p60) whatever its verdict, so the implicit launch retries it.
+			name:       "a retry-due chain is risky and launchable without a probe",
+			hostCodecs: `["h264"]`,
+			fails:      []fail{{"1080p60", ""}},
+			failAge:    PresentationRetryAfter + time.Hour,
+			menu:       map[string]string{"1080p60": "risky"},
+			retryDue:   "1080p60",
+			launches: []launch{
+				{want: http.StatusCreated, wantRung: "1080p60-h264"},
+				{implicit: true, want: http.StatusCreated, wantRung: "1080p60-h264"},
+			},
+		},
+		{
+			name:       "a saved default on a retry-due chain launches it",
+			hostCodecs: `["h264","h265"]`,
+			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
+			fails:      []fail{{"1440p60", ""}},
+			failAge:    PresentationRetryAfter + time.Hour,
+			savedPref:  "1440p60",
+			menu:       map[string]string{"1440p60": "risky"},
+			retryDue:   "1440p60",
+			launches:   []launch{{implicit: true, want: http.StatusCreated, wantRung: "1440p60-hevc"}},
+		},
+		{
+			name:       "the recommendation skips a retry-due chain",
+			hostCodecs: `["h264","h265"]`,
+			probe:      map[string]any{"codecs": map[string]bool{"h264": true, "hevc": true, "av1": false}},
+			fails:      []fail{{"duo", ""}}, // the recommended chain here
+			failAge:    PresentationRetryAfter + time.Hour,
+			menu:       map[string]string{"duo": "risky", "4k60": "eligible"},
+			retryDue:   "duo",
+			launches: []launch{
+				{implicit: true, want: http.StatusCreated, wantRung: "4k60-hevc"},
+				{profile: "duo", want: http.StatusCreated, wantRung: "duo-hevc-2160"},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -174,6 +229,15 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 				}
 			}
 
+			if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now() - $1::interval`, tc.failAge.String()); err != nil {
+				t.Fatalf("age fails: %v", err)
+			}
+			if tc.savedPref != "" {
+				if _, err := store.UpdateUserProfilePreferences(ctx, u.ID, &tc.savedPref); err != nil {
+					t.Fatalf("save default profile: %v", err)
+				}
+			}
+
 			resp, body := getProfiles(t, srv.URL+"/v1/me/profiles?app_id="+appID, userTok)
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("GET /v1/me/profiles = %d", resp.StatusCode)
@@ -187,6 +251,12 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 				}
 				if got != want {
 					t.Errorf("menu %s = %q, want %q", id, got, want)
+				}
+			}
+			if tc.retryDue != "" {
+				lp := launchProfileByID(body, tc.retryDue)
+				if lp == nil || len(lp.Reasons) == 0 || lp.Reasons[0].Code != "historical_client_performance_failed" {
+					t.Errorf("menu %s = %+v, want the recorded fail as its first reason", tc.retryDue, lp)
 				}
 			}
 
@@ -253,4 +323,145 @@ func TestCertHistoryMenuAndLaunchAgree(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAdminClearPerformanceHistory (#1830, amendment 119): the reset is
+// admin-only, reaches every device and codec of that user and no one else's, and
+// the hidden chain is offered on the next menu read.
+func TestAdminClearPerformanceHistory(t *testing.T) {
+	pool := testDB(t)
+	ctx := context.Background()
+	authSvc, err := auth.NewService(pool, auth.DefaultParams(), time.Hour)
+	if err != nil {
+		t.Fatalf("auth service: %v", err)
+	}
+	store := NewStore(pool)
+	mux := http.NewServeMux()
+	ah := auth.NewHandler(authSvc)
+	NewHandler(newTestCoordinator(t, store, newFakeDispatcher(true), testLogger()), store, audit.NewStore(pool)).
+		Register(mux, ah.RequireAuth, ah.RequireAdmin)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	appleTVChains(t, pool)
+
+	const pass = "quasar-fixture-pw-08"
+	ids := map[string]string{}
+	for _, name := range []string{"admin", "target", "other"} {
+		u, err := authSvc.Register(ctx, name+"@test.local", name, pass)
+		if err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+		ids[name] = u.ID
+		seedDeviceProbe(t, pool, u.ID, "tv", true, false, time.Now())
+	}
+	if _, err := pool.Exec(ctx, `UPDATE users SET role = 'admin' WHERE id = $1::uuid`, ids["admin"]); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+	adminTok := loginTokWithDevice(t, authSvc, "admin@test.local", pass, "tv")
+	userTok := loginTokWithDevice(t, authSvc, "target@test.local", pass, "tv")
+
+	for _, f := range []struct{ user, device, id, codec string }{
+		{"target", "tv", "1080p60", ""},
+		{"target", "tv", "4k60-hevc", "h265"},
+		{"target", "phone", "4k60", ""},
+		{"other", "tv", "1080p60", ""},
+	} {
+		if err := store.RecordProfileOutcome(ctx, ids[f.user], f.device, f.id, f.codec, outcomeFail, strptr("presentation_degrading")); err != nil {
+			t.Fatalf("record fail: %v", err)
+		}
+	}
+	if err := store.RecordProfilePass(ctx, ids["target"], "tv", "1440p60", "1440p60-hevc", "h265"); err != nil {
+		t.Fatalf("record pass: %v", err)
+	}
+	// One of the fails has expired: the reset takes it too.
+	if _, err := pool.Exec(ctx, `UPDATE user_device_profile_history SET updated_at = now() - interval '20 days' WHERE device_key = 'phone'`); err != nil {
+		t.Fatalf("expire a fail: %v", err)
+	}
+
+	menu := func() string {
+		t.Helper()
+		resp, body := getProfiles(t, srv.URL+"/v1/me/profiles", userTok)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/me/profiles = %d", resp.StatusCode)
+		}
+		lp := launchProfileByID(body, "1080p60")
+		if lp == nil {
+			t.Fatal("1080p60 missing from the menu")
+		}
+		return lp.Eligibility
+	}
+	clear := func(tok, id string, wantStatus int, wantCleared int64) {
+		t.Helper()
+		resp := doJSON(t, "DELETE", srv.URL+"/v1/admin/users/"+id+"/performance-history", tok, nil)
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("clear %s = %d, want %d", id, resp.StatusCode, wantStatus)
+		}
+		if wantStatus != http.StatusOK {
+			return
+		}
+		var out struct {
+			Cleared *int64 `json:"cleared"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Cleared == nil {
+			t.Fatalf("clear %s body: cleared missing (err %v)", id, err)
+		}
+		if *out.Cleared != wantCleared {
+			t.Fatalf("clear %s = %d rows, want %d", id, *out.Cleared, wantCleared)
+		}
+	}
+	rows := func(user, outcome string) (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_device_profile_history WHERE user_id = $1::uuid AND outcome = $2`,
+			ids[user], outcome).Scan(&n); err != nil {
+			t.Fatalf("count history: %v", err)
+		}
+		return n
+	}
+
+	if got := menu(); got != "ineligible" {
+		t.Fatalf("menu before the reset = %q, want ineligible", got)
+	}
+	clear("", ids["target"], http.StatusUnauthorized, 0)
+	clear(userTok, ids["target"], http.StatusForbidden, 0)
+	clear(adminTok, "00000000-0000-4000-8000-000000000000", http.StatusNotFound, 0)
+	clear(adminTok, "not-a-uuid", http.StatusNotFound, 0)
+	if n := rows("target", outcomeFail); n != 3 {
+		t.Fatalf("refused calls left %d fails, want 3", n)
+	}
+
+	// An actor the audit insert cannot store fails the insert: nothing is cleared.
+	if _, err := store.ClearPerformanceFailures(ctx, "not-a-uuid", ids["target"]); err == nil {
+		t.Fatal("a failed audit write was ignored")
+	}
+	if n := rows("target", outcomeFail); n != 3 {
+		t.Fatalf("a failed audit write left %d fails, want 3", n)
+	}
+
+	clear(adminTok, ids["target"], http.StatusOK, 3)
+	if got := menu(); got != "eligible" {
+		t.Errorf("menu after the reset = %q, want eligible", got)
+	}
+	clear(adminTok, ids["target"], http.StatusOK, 0)
+	if p, o := rows("target", outcomePass), rows("other", outcomeFail); p != 1 || o != 1 {
+		t.Errorf("after the reset: target passes %d, other user's fails %d; want 1 and 1", p, o)
+	}
+
+	// One row: the refused calls and the empty second one record nothing.
+	var n int
+	var actor, details string
+	if err := pool.QueryRow(ctx, `SELECT count(*), coalesce(min(actor_user_id::text), ''), coalesce(min(details::text), '')
+		FROM admin_activity WHERE action = 'user.performance_history_cleared' AND target_type = 'user' AND target_id = $1`,
+		ids["target"]).Scan(&n, &actor, &details); err != nil {
+		t.Fatalf("read activity: %v", err)
+	}
+	if n != 1 || actor != ids["admin"] || details != `{"cleared": 3}` {
+		t.Errorf("activity = %d row(s), actor %s, details %s; want one by the admin with cleared 3", n, actor, details)
+	}
+
+	// Another admin's history is no exception.
+	if _, err := pool.Exec(ctx, `UPDATE users SET role = 'admin' WHERE id = $1::uuid`, ids["other"]); err != nil {
+		t.Fatalf("promote other: %v", err)
+	}
+	clear(adminTok, ids["other"], http.StatusOK, 1)
 }
