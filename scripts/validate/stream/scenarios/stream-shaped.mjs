@@ -5,7 +5,7 @@
 // `scenario.json`. Reads only what the product exposes; wraps no browser API.
 import { benchRows } from "../benchfold.mjs";
 import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
-import { check as holdCheck, framelessSeconds, hitchCount, instrumentShare, INSTRUMENT_MIN_SHARE, judge, observeWindows, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
+import { check as holdCheck, hitchCount, instrumentShare, INSTRUMENT_MIN_SHARE, judge, observeWindows, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
 import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
@@ -391,24 +391,41 @@ export function judgeKeyed({ windows, params }) {
   ];
 }
 
-/** Do `obs` reach both ends of [from, to] (within the counter edge tolerance)? */
-const covers = (obs, from, to) => obs.length > 0 && obs[0].t_start_ms <= from + COUNTER_EDGE_TOLERANCE_MS && obs.at(-1).t_end_ms >= to - COUNTER_EDGE_TOLERANCE_MS;
-
-/** The longest unbroken run of frameless one-second bench windows, in seconds. */
-function longestFreezeS(obs) {
+/** The longest stretch of [from, to] with no frame presented, in seconds; the span's own ends are edges. */
+function longestGapS(frames, from, to) {
   let longest = 0;
-  let from = null;
-  let to = null;
-  for (const w of obs) {
-    if (framelessSeconds([w]) === 0) {
-      from = null;
-      continue;
-    }
-    if (from === null || w.t_start_ms - to > 1000) from = w.t_start_ms;
-    to = w.t_end_ms;
-    longest = Math.max(longest, (to - from) / 1000);
+  let last = from;
+  for (const t of frames.map((f) => f.present_ms).filter((p) => p > from && p < to).sort((x, y) => x - y)) {
+    longest = Math.max(longest, t - last);
+    last = t;
   }
-  return longest;
+  return Math.max(longest, to - last) / 1000;
+}
+
+/**
+ * Why [from, to] was not observed all the way through, or null. The last window may end early: the one
+ * open at the hold end is not in the dump.
+ */
+function spanProblem(windows, hidden, from, to) {
+  if (hidden.some(([x, y]) => x < to && y > from)) return "not judged: the page was hidden during the span";
+  const over = windows.filter((w) => w.t_end_ms > from && w.t_start_ms < to);
+  const broken = !over.length || over[0].t_start_ms > from || over.at(-1).t_end_ms < to - COUNTER_EDGE_TOLERANCE_MS || over.some((w, i) => i > 0 && w.t_start_ms - over[i - 1].t_end_ms > 1);
+  return broken ? "not judged: a bench window is missing from the span" : null;
+}
+
+/**
+ * `judge`, but where the plan limits recovery or freezes, its two whole-hold cadence criteria read only
+ * the windows before the apply: the plan's own criteria judge the rest (#1286).
+ */
+export function judgeHold(args, shapeAppliedMs) {
+  const hold = judge(args);
+  if ((args.params.recover_within_s === undefined && args.params.freeze_max_s === undefined) || !finite(shapeAppliedMs)) return hold;
+  const before = judge({ ...args, windows: args.windows.filter((w) => !(w?.t_end_ms > shapeAppliedMs)) });
+  return hold.map((c) => {
+    if (c.id !== "frameless_seconds" && c.id !== "present_cadence") return c;
+    const b = before.find((x) => x.id === c.id);
+    return { ...b, expected: `${b.expected} (before the shape was applied)` };
+  });
 }
 
 /**
@@ -419,31 +436,39 @@ function longestFreezeS(obs) {
  */
 export function judgeShaped({ params, windows = [], frames = [], videoSamples = [], hidden = [], malformedFrames = false, firstFrameMs = null, shapeAppliedMs = null, shapeClearedMs = null, holdEndMs = null, thresholds: T }) {
   if (params?.verdict !== undefined) return [];
-  const obs = windows.every((w) => finite(w?.t_start_ms) && finite(w?.t_end_ms)) ? observeWindows(windows, T.warmup_exclude_s, hidden) : [];
-  const counted = obs.every((w) => finite(w.n) && finite(w.no_image));
+  const numbers = !malformedFrames && windows.every((w) => [w?.t_start_ms, w?.t_end_ms, w?.n, w?.no_image].every(finite)) && frames.every((f) => finite(f?.present_ms));
+  const obs = numbers ? observeWindows(windows, T.warmup_exclude_s, hidden) : [];
   const shaped = [firstFrameMs, shapeAppliedMs, shapeClearedMs, holdEndMs].every(finite);
-  const notShaped = "not judged: the shape was not applied and cleared during a hold with a first frame";
+  const unjudged = (from) => {
+    if (!shaped) return "not judged: the shape was not applied and cleared during a hold with a first frame";
+    if (!numbers) return "not judged: the bench evidence has a value that is not a number";
+    return spanProblem(windows, hidden, from, holdEndMs);
+  };
 
-  // Recovery: from `recover_within_s` after the clear to the hold end, the product's own present cadence rule, and no second
-  // too slow for that rule to read (a stream at 2 fps has no cadence to fail).
+  // Recovery: from `recover_within_s` after the clear to the hold end, the product's own hitch rule, and no second too slow
+  // for that rule to read or at half the pre-apply frame rate or worse (a steady 10 fps has no hitch to count).
   const limit = params.recover_within_s;
   const from = shaped ? shapeClearedMs + (limit ?? 0) * 1000 : null;
   let observed = null;
-  let why = shaped ? null : notShaped;
-  if (shaped) {
+  let why = unjudged(from);
+  if (why === null) {
+    // no_image frames arrived, so they count towards the rate.
+    const fps = (w) => ((w.n + w.no_image) * 1000) / (w.t_end_ms - w.t_start_ms);
+    const before = median(obs.filter((w) => w.t_end_ms <= shapeAppliedMs).map(fps));
     const span = obs.filter((w) => w.t_start_ms >= from && w.t_end_ms <= holdEndMs);
     const share = instrumentShare(frames, videoSamples, from, holdEndMs);
     const cad = hitchCount(frames, from, holdEndMs, hidden, T);
-    if (!counted || malformedFrames || share?.malformed) why = "not judged: the bench evidence has a value that is not a number";
-    else if (!covers(span, from, holdEndMs)) why = "not judged: the bench windows do not cover the span to the hold end";
+    if (share?.malformed) why = "not judged: the bench evidence has a value that is not a number";
+    else if (before === null) why = "not judged: no second after the warm-up and before the apply to compare the frame rate with";
+    else if (!span.length) why = "not judged: no whole bench window in the span";
     else {
-      const slow = span.filter((w) => w.n < T.present_min_samples && !(w.no_image > 0)).length;
-      observed = { slow_seconds: slow, hitch_seconds: cad.judged ? cad.hitches : null };
+      const slow = span.filter((w) => fps(w) < T.present_min_samples || fps(w) * (2 - T.doubled_band) <= before).length;
+      observed = { slow_seconds: slow, hitch_seconds: cad.judged ? cad.hitches : null, fps_before_apply: before };
       if (share?.decoded && share.seen / share.decoded < INSTRUMENT_MIN_SHARE) why = "not judged: the bench callback saw too few of the decoded frames to judge the cadence (issue #1304)";
       else if (!cad.judged && slow === 0) why = `not judged: no second had ${T.present_min_samples} present intervals`;
     }
   }
-  const rule = `no second with fewer than ${T.present_min_samples} frames and < ${T.hitch_min_samples} seconds with present-interval sd >= ${T.hitch_sd_ms} ms`;
+  const rule = `no second under ${T.present_min_samples} fps or at 1/${2 - T.doubled_band} of the pre-apply rate or less, and < ${T.hitch_min_samples} seconds with present-interval sd >= ${T.hitch_sd_ms} ms`;
   const recovered = {
     id: "recovers_after_clear",
     pass: why !== null || limit === undefined ? null : observed.slow_seconds === 0 && observed.hitch_seconds < T.hitch_min_samples,
@@ -451,19 +476,21 @@ export function judgeShaped({ params, windows = [], frames = [], videoSamples = 
     expected: why ?? (limit === undefined ? `not judged: the plan has no recover_within_s (observed is the whole post window)` : `${rule}, from ${limit} s after the clear to the hold end`),
   };
 
-  // Freeze: over the whole judged hold. One over the limit fails even where the windows stop early.
+  // Freeze: the longest gap between presented frames, from the end of the warm-up to the hold end.
   const max = params.freeze_max_s;
-  const longest = shaped && counted && obs.length ? longestFreezeS(obs.filter((w) => w.t_end_ms <= holdEndMs)) : null;
-  const covered = shaped && covers(obs, shapeAppliedMs, holdEndMs);
-  const over = max !== undefined && longest !== null && longest > max;
+  const start = shaped ? firstFrameMs + T.warmup_exclude_s * 1000 : null;
+  let gapWhy = unjudged(start);
+  if (gapWhy === null) {
+    if (start >= holdEndMs) gapWhy = "not judged: the hold ended inside the warm-up";
+    else if (frames.length < windows.reduce((n, w) => n + w.n, 0)) gapWhy = "not judged: the frame list holds fewer frames than the windows count";
+    else if (windows.some((w) => w.no_image > 0 && w.t_end_ms > start && w.t_start_ms < holdEndMs)) gapWhy = "not judged: some frames had no image, so a gap in the frame list may not be a freeze";
+  }
+  const longest = gapWhy === null ? longestGapS(frames, start, holdEndMs) : null;
   const freeze = {
     id: "longest_freeze",
-    pass: max === undefined || longest === null ? null : over ? false : covered ? true : null,
+    pass: longest === null || max === undefined ? null : longest <= max,
     observed: longest,
-    expected: !shaped ? notShaped
-      : max === undefined ? "not judged: the plan has no freeze_max_s (observed is in seconds)"
-      : longest === null || (!over && !covered) ? "not judged: the bench windows do not cover the shaped run"
-      : `<= ${max} s without a frame (one-second bench windows), after the ${T.warmup_exclude_s} s warm-up`,
+    expected: gapWhy ?? (max === undefined ? "not judged: the plan has no freeze_max_s (observed is in seconds)" : `<= ${max} s between presented frames, after the ${T.warmup_exclude_s} s warm-up`),
   };
 
   return [
@@ -729,7 +756,7 @@ export default {
       });
       result = {
         criteria: [
-          ...judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
+          ...judgeHold({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }, shapeAppliedMs),
           ...judgeKeyed({ windows: windowSummary, params }),
           ...judgeShaped({ params, windows, frames, videoSamples, hidden, malformedFrames, firstFrameMs: firstFrameBrowserMs, shapeAppliedMs, shapeClearedMs, holdEndMs: holdEndBrowserMs, thresholds: ctx.thresholds }),
         ],

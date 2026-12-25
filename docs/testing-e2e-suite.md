@@ -753,9 +753,13 @@ and `medians` of the deciding metrics. `null` is never `0`.
 
 | criterion | plan key | judged as |
 |---|---|---|
-| `recovers_after_clear` | `recover_within_s` (shorter than the post window) | from that long after the clear to the hold end: no second with fewer frames than the cadence rule needs (`web.present_cadence.min_samples`) and fewer than `classifier.hitch_min_samples` seconds with present-interval sd at or above `classifier.hitch_sd_ms`. Without the key, `observed` covers the whole post window |
-| `longest_freeze` | `freeze_max_s` | the longest run of frameless one-second bench windows after the warm-up is at most this. A stall shorter than a window is invisible |
-| `abr_follows_mode` | `abr_down: true` (the shape is below the stream's rate) | `null` in the client half; `e2e-review` judges it after `e2e-collect`, from the session's `abr_mode` and the agent's `abr_setpoint_kbps`. `off`: the setpoint does not change (needs no key). Any other mode: its median is lower while impaired than before |
+| `recovers_after_clear` | `recover_within_s` (shorter than the post window) | from that long after the clear to the hold end: no second under `web.present_cadence.min_samples` fps, none at 1/(2 - `web.present_cadence.doubled_band`) of the pre-apply median rate or less, and fewer than `classifier.hitch_min_samples` seconds with present-interval sd at or above `classifier.hitch_sd_ms`. Without the key, `observed` covers the whole post window |
+| `longest_freeze` | `freeze_max_s` | the longest gap between presented frames, from the end of the warm-up to the hold end, is at most this. `null` where a frame had no image or the frame list holds fewer frames than the windows count |
+| `abr_follows_mode` | `abr_down: true` (the shape is below the stream's rate) | `null` in the client half; `e2e-review` and `e2e-post` judge it from the `abr_mode` and `abr_setpoint_kbps` of the session's own agent rows (`e2e-collect`). `off`: the setpoint does not change (needs no key; `null` with no setpoint rows). Any other mode: its median is lower while impaired than before |
+
+A missing bench window, or a hidden page, anywhere in a judged span makes `recovers_after_clear` and
+`longest_freeze` `null`. A plan that sets `recover_within_s` or `freeze_max_s` also has
+`frameless_seconds` and `present_cadence` judge only the windows before the apply.
 
 `network.json` keeps `shaping` (the level, or the list of levels) and adds `shaping_applied`: one
 `{scenario, shape, where}` per applied shape. `where` is what the hook's `apply` printed as a line

@@ -81,6 +81,7 @@ export function readThresholds(file = path.join(ROOT, "docs/session-trace/thresh
     hitch_min_samples: get("classifier.hitch_min_samples"),
     warmup_exclude_s: get("classifier.warmup_exclude_s"),
     present_min_samples: get("web.present_cadence.min_samples"),
+    doubled_band: get("web.present_cadence.doubled_band"),
   };
 }
 

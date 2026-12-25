@@ -863,8 +863,8 @@ test("client.json: a full charging battery is not a power source, a hidden tab d
 
 // ── the instruments that did not change ─────────────────────────────────────
 
-test("readThresholds states four numbers and refuses a file that does not", () => {
-  assert.deepEqual(Object.keys(T).sort(), ["hitch_min_samples", "hitch_sd_ms", "present_min_samples", "warmup_exclude_s"]);
+test("readThresholds states five numbers and refuses a file that does not", () => {
+  assert.deepEqual(Object.keys(T).sort(), ["doubled_band", "hitch_min_samples", "hitch_sd_ms", "present_min_samples", "warmup_exclude_s"]);
   const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "thr-")), "t.json");
   fs.writeFileSync(f, JSON.stringify({ thresholds: { "classifier.hitch_sd_ms": { value: 18 } } }));
   assert.throws(() => readThresholds(f), /states no number for classifier\.hitch_min_samples/);
@@ -3049,6 +3049,7 @@ test("stream-hold drains only what the page recorded since the last drain, and t
 // ── stream-shaped (#1286): timed shaping hook + per-window summary ──────────
 import {
   check as checkShaped,
+  judgeHold,
   judgeShaped,
   checkTransitionTiming,
   COUNTER_EDGE_TOLERANCE_MS,
@@ -4090,37 +4091,71 @@ print(json.dumps([[s["ts_unix_ms"], ph(s["ts_unix_ms"])] for s in p["samples"] i
   assert.deepEqual(JSON.parse(out.stdout), want, "bench files every posted /stats gauge in the phase the scenario judged it in");
 });
 
-test("judgeShaped: recovery and freeze use the plan's limits, and are null with the reason without one (#1286)", () => {
-  // 60 s hold, shape applied at 25 s and cleared at 40 s; the stream stops from 30 s to 44 s.
-  const windows = Array.from({ length: 60 }, (_, i) => ({ t_start_ms: T0 + i * 1000, t_end_ms: T0 + (i + 1) * 1000, n: i >= 30 && i < 44 ? 0 : 60, no_image: 0 }));
-  const all = Array.from({ length: 3600 }, (_, i) => ({ present_ms: T0 + (i * 1000) / 60 })).filter((f) => f.present_ms < T0 + 30_000 || f.present_ms >= T0 + 44_000);
-  const run = (params, more = {}) => Object.fromEntries(judgeShaped({ params, windows, frames: all, firstFrameMs: T0, shapeAppliedMs: T0 + 25_000, shapeClearedMs: T0 + 40_000, holdEndMs: T0 + 60_000, thresholds: T, ...more }).map((c) => [c.id, c]));
+// Frames at `fps` over each [from, to) second of a hold, and the one-second windows that count them.
+const shapedBench = (segments, seconds = 60) => {
+  const frames = segments.flatMap(([from, to, fps]) => Array.from({ length: Math.round((to - from) * fps) }, (_, i) => ({ present_ms: T0 + from * 1000 + (i * 1000) / fps })));
+  const windows = Array.from({ length: seconds }, (_, i) => ({ t_start_ms: T0 + i * 1000, t_end_ms: T0 + (i + 1) * 1000, n: frames.filter((f) => f.present_ms >= T0 + i * 1000 && f.present_ms < T0 + (i + 1) * 1000).length, no_image: 0 }));
+  return { frames, windows };
+};
+// The shape is applied at 25 s and cleared at 40 s of a 60 s hold.
+const shapedRun = (params, bench, more = {}) => Object.fromEntries(judgeShaped({ params, ...bench, firstFrameMs: T0, shapeAppliedMs: T0 + 25_000, shapeClearedMs: T0 + 40_000, holdEndMs: T0 + 60_000, thresholds: T, ...more }).map((c) => [c.id, c]));
+const LIMITS = { recover_within_s: 5, freeze_max_s: 15 };
+const passes = (c) => [c.recovers_after_clear.pass, c.longest_freeze.pass];
 
-  const none = run({});
-  assert.deepEqual([none.recovers_after_clear.pass, none.longest_freeze.pass, none.abr_follows_mode.pass], [null, null, null]);
+test("judgeShaped: recovery and freeze use the plan's limits, and are null with the reason without one (#1286)", () => {
+  const stopped = shapedBench([[0, 30, 60], [44, 60, 60]]); // no frame from 30 s to 44 s
+  const none = shapedRun({}, stopped);
+  assert.deepEqual([...passes(none), none.abr_follows_mode.pass], [null, null, null]);
   assert.match(none.recovers_after_clear.expected, /no recover_within_s/);
   assert.match(none.longest_freeze.expected, /no freeze_max_s/);
-  assert.equal(none.longest_freeze.observed, 14);
+  assert.ok(Math.abs(none.longest_freeze.observed - 14) < 0.1);
   assert.equal(none.recovers_after_clear.observed.slow_seconds, 4);
-
-  const ok = run({ recover_within_s: 5, freeze_max_s: 15 });
-  assert.deepEqual([ok.recovers_after_clear.pass, ok.longest_freeze.pass], [true, true]);
-  const bad = run({ recover_within_s: 2, freeze_max_s: 10 });
-  assert.deepEqual([bad.recovers_after_clear.pass, bad.longest_freeze.pass], [false, false]);
-
-  // No shape applied, and windows that stop before the hold end, are not judged as passes.
-  const unshaped = run({ recover_within_s: 5, freeze_max_s: 15 }, { shapeClearedMs: null });
-  assert.deepEqual([unshaped.recovers_after_clear.pass, unshaped.longest_freeze.pass], [null, null]);
-  const short = run({ recover_within_s: 5, freeze_max_s: 15 }, { windows: windows.slice(0, 41) });
-  assert.deepEqual([short.recovers_after_clear.pass, short.longest_freeze.pass], [null, null]);
+  assert.deepEqual(passes(shapedRun(LIMITS, stopped)), [true, true]);
+  assert.deepEqual(passes(shapedRun({ recover_within_s: 2, freeze_max_s: 10 }, stopped)), [false, false]);
+  assert.deepEqual(passes(shapedRun(LIMITS, stopped, { shapeClearedMs: null })), [null, null]);
   assert.deepEqual(judgeShaped({ params: { verdict: "keyed" }, thresholds: T }), []);
+});
+
+test("judgeShaped: a freeze is measured between frames, not in whole one-second windows (#1286)", () => {
+  // 30.05 s to 33.95 s: only two windows are frameless.
+  const c = shapedRun({ freeze_max_s: 2 }, shapedBench([[0, 30.05, 60], [33.95, 60, 60]]));
+  assert.equal(c.longest_freeze.pass, false);
+  assert.ok(c.longest_freeze.observed > 3.8);
+});
+
+test("judgeShaped: a hidden page or a missing window anywhere in the span, a frame with no image or a short frame list is not judged (#1286)", () => {
+  const clean = shapedBench([[0, 60, 60]]);
+  assert.deepEqual(passes(shapedRun(LIMITS, clean)), [true, true]);
+  assert.deepEqual(passes(shapedRun(LIMITS, { ...clean, windows: clean.windows.filter((_, i) => i !== 50) })), [null, null]);
+  assert.deepEqual(passes(shapedRun(LIMITS, clean, { hidden: [[T0 + 50_000, T0 + 51_000]] })), [null, null]);
+  assert.deepEqual(passes(shapedRun(LIMITS, { ...clean, windows: clean.windows.slice(0, 41) })), [null, null]);
+  assert.equal(shapedRun(LIMITS, { ...clean, windows: clean.windows.map((w, i) => (i === 31 ? { ...w, no_image: 1 } : w)) }).longest_freeze.pass, null);
+  assert.equal(shapedRun(LIMITS, { ...clean, frames: clean.frames.slice(0, -200) }).longest_freeze.pass, null);
+});
+
+test("judgeShaped: a steady rate far under the pre-apply rate has not recovered (#1286)", () => {
+  for (const fps of [10, 30]) {
+    const c = shapedRun(LIMITS, shapedBench([[0, 40, 60], [40, 60, fps]])).recovers_after_clear;
+    assert.equal(c.observed.hitch_seconds, 0, "an even slow stream has no hitch");
+    assert.equal(c.pass, false, `${fps} fps`);
+  }
+});
+
+test("judgeHold: with a limit in the plan, the two whole-hold cadence criteria read only the windows before the apply (#1286)", () => {
+  const args = { params: {}, session: null, ...shapedBench([[0, 30, 60], [44, 60, 60]]), firstFrameS: 1, stats: null, thresholds: T };
+  const by = (params) => Object.fromEntries(judgeHold({ ...args, params }, T0 + 25_000).map((c) => [c.id, c]));
+  assert.equal(by({}).frameless_seconds.pass, false);
+  for (const params of [{ freeze_max_s: 15 }, { recover_within_s: 5 }]) {
+    assert.equal(by(params).frameless_seconds.pass, true);
+    assert.match(by(params).present_cadence.expected, /before the shape was applied/);
+  }
 });
 
 test("network.json records where a shape was applied, also when the scenario then fails (#1286)", async () => {
   const entry = { scenario: "stream-shaped", params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 30, shape: "c2", shape_at_s: 5, shape_for_s: 5 } };
-  const network = async (script) => {
-    const r = await runReal(world(), entry, { hooksDir: mkHooks(script, ["shape-c2"]) });
-    return { status: r.sc().status, ids: r.sc().criteria.map((c) => c.id), ...JSON.parse(read(r.dir, "network.json")) };
+  const network = async (script, limits = {}) => {
+    const r = await runReal(world(), { ...entry, params: { ...entry.params, ...limits } }, { hooksDir: mkHooks(script, ["shape-c2"]) });
+    return { status: r.sc().status, ids: r.sc().criteria.map((c) => c.id), by: r.by(), ...JSON.parse(read(r.dir, "network.json")) };
   };
   const failed = await network('[ "$1" = apply ] && echo where=client-ingress\n[ "$1" = clear ] && exit 1');
   assert.equal(failed.status, "error");
@@ -4130,4 +4165,6 @@ test("network.json records where a shape was applied, also when the scenario the
   const unnamed = await network('[ "$1" = apply ] && echo where=some-machine');
   assert.equal(unnamed.shaping_applied[0].where, null);
   for (const id of ["recovers_after_clear", "longest_freeze", "abr_follows_mode"]) assert.ok(unnamed.ids.includes(id), `scenario.json has no ${id}`);
+  const limited = await network("true", { freeze_max_s: 15 });
+  assert.match(limited.by.frameless_seconds.expected, /before the shape was applied/);
 });
