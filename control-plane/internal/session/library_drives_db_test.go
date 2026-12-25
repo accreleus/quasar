@@ -788,8 +788,18 @@ func TestASwapKeepsTheDriveSetOrIsRefused(t *testing.T) {
 		if set := f.driveSetOf(t, sess); len(set) != 0 {
 			t.Fatalf("a desktop that shares nothing was scheduled with %+v", set)
 		}
+		// The guard claims the Steam home before it reads the drives; a refusal commits none of it.
+		written := func() (claims, holds int, sources string) {
+			must(t, f.pool.QueryRow(ctx, `SELECT count(*), count(pending_home_session_id) FROM managed_home_claims`).Scan(&claims, &holds))
+			must(t, f.pool.QueryRow(ctx, `SELECT mount_sources::text FROM sessions WHERE id = $1::uuid`, sess).Scan(&sources))
+			return
+		}
+		claims, holds, sources := written()
 		if _, err := f.coord.Swap(ctx, sess, f.steam); !errors.Is(err, ErrSessionNotSwappable) {
 			t.Fatalf("swap into Steam = %v, want session_not_swappable", err)
+		}
+		if c, h, src := written(); c != claims || h != holds || src != sources {
+			t.Errorf("after the refused swap: %d claims, %d holds, sources %s; want %d, %d, %s", c, h, src, claims, holds, sources)
 		}
 		// The drive is what refused it: disabled, the same swap is admitted.
 		must(t, exec(t, f.pool, `UPDATE library_drives SET enabled = false WHERE id = $1::uuid`, drive))
