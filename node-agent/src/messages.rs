@@ -304,6 +304,9 @@ pub enum AgentMsg {
     /// control-plane relay, which unwraps and forwards it to the browser.
     Signaling {
         session_id: String,
+        /// Only on a `transport_failed` (agent-api.md §Signaling relay, amendment 111).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
         msg: serde_json::Value,
     },
     /// ST-03 per-session trace event: a discrete host-side marker emitted when the
@@ -1299,6 +1302,10 @@ pub enum ControlMsg {
     /// verbatim Phase 0 JSON object.
     Signaling {
         session_id: String,
+        /// The client attachment a stamped answer came from (agent-api.md §Signaling
+        /// relay, amendment 111). Any JSON: only a non-empty string stamps the envelope.
+        #[serde(default)]
+        attachment_id: serde_json::Value,
         msg: serde_json::Value,
     },
     /// Per-host runtime settings push. Overlaid onto RuntimeSettings; live

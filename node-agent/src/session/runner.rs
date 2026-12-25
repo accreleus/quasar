@@ -29,7 +29,8 @@ use super::{pipeline, SessionConfig};
 mod direct_display;
 use super::launch_helper::{HelperCommand, LaunchReports, STEAM_CLIENT_APPID};
 use super::owner::{
-    ice_is_connected, Owned, Owner, Ownership, VideoReading, VideoStatsReading, PEER_REJOIN_GRACE,
+    ice_is_connected, Binding, Connection, Owned, Owner, Ownership, VideoReading,
+    VideoStatsReading, PEER_REJOIN_GRACE,
 };
 use crate::messages::{AppExitPolicy, SessionKind, VideoTopology};
 
@@ -399,6 +400,12 @@ pub enum SessionEvent {
     },
     /// A signaling message (offer/ICE) to relay to the control plane.
     Signaling(SignalMsg),
+    /// Amendment 111 H5: `pc`'s transport failed, for the attachment `to` names. The agent
+    /// loop writes it only while `to` still stands on its connection (H1, H2, H8–H11).
+    TransportFailed {
+        pc: PcId,
+        to: Binding,
+    },
     /// Swap in progress; `session_state{running, detail:"swapping"}`.
     Swapping,
     /// Swap succeeded: the new app is the source AND has presented at least one frame
@@ -1046,6 +1053,11 @@ impl AdoptDecision {
 pub struct RelaySignal {
     pub session_id: String,
     pub msg: SignalMsg,
+    /// The envelope's `attachment_id` (agent-api.md §Signaling relay), when it is a
+    /// non-empty string.
+    pub attachment_id: Option<String>,
+    /// The control-plane connection that carried it.
+    pub connection: Connection,
 }
 
 /// A `session_assign` that adopts this runner's runtime (amendment 39, `adopt_session_id`).
@@ -1716,8 +1728,9 @@ pub(crate) const RESTART_ANSWER_BOUND: Duration = Duration::from_secs(15);
 struct RestartGate {
     /// When the outstanding restart offer was asked of `webrtcbin`.
     outstanding: Option<Instant>,
-    /// That offer, once it went out.
-    sent: Option<String>,
+    /// The newest offer to go out since: its SDP and `offer_seq` (G4). Never an older one
+    /// than the answerable offer, or its answer would be refused (O3).
+    sent: Option<(String, u64)>,
     /// A request joined it before it went out.
     queued: bool,
 }
@@ -1730,7 +1743,7 @@ enum RestartAction {
     Join,
     /// Send the waiting offer again, unchanged: the request may come over a socket that
     /// never got it, and `webrtcbin` is not touched.
-    Resend(String),
+    Resend(String, u64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1749,7 +1762,7 @@ impl RestartGate {
             return RestartAction::Offer;
         }
         match &self.sent {
-            Some(sdp) => RestartAction::Resend(sdp.clone()),
+            Some((sdp, seq)) => RestartAction::Resend(sdp.clone(), *seq),
             None => {
                 self.queued = true;
                 RestartAction::Join
@@ -1765,10 +1778,10 @@ impl RestartGate {
         };
     }
 
-    /// A new offer (never a resend) for the PC went out: the outstanding one, if any.
-    fn offer_sent(&mut self, sdp: &str) {
-        if self.outstanding.is_some() && self.sent.is_none() {
-            self.sent = Some(sdp.to_string());
+    /// A new offer for the PC went out, the answerable one.
+    fn offer_sent(&mut self, sdp: &str, seq: u64) {
+        if self.outstanding.is_some() {
+            self.sent = Some((sdp.to_string(), seq));
         }
     }
 
@@ -1808,8 +1821,10 @@ struct Negotiation {
     /// The transport was asked for another offer since that answer.
     reoffered: bool,
     restart: RestartGate,
-    /// The `o=` version of the newest offer the transport sent: a resend repeats one.
-    offer_version: u64,
+    /// `offer_seq` of the newest offer that left for the peer.
+    left: u64,
+    /// The current transport's first offer has left for the peer (G2).
+    first_left: bool,
 }
 
 impl Negotiation {
@@ -1826,26 +1841,21 @@ impl Negotiation {
         }
     }
 
-    fn offer_sent(&mut self, sdp: &str) {
-        // `o=<user> <session id> <version> ...`: `webrtcbin` raises the version per offer.
-        let version = sdp
-            .lines()
-            .find_map(|l| l.strip_prefix("o="))
-            .and_then(|o| o.split_whitespace().nth(2)?.parse::<u64>().ok());
-        if let Some(version) = version {
-            if version <= self.offer_version {
-                return;
-            }
-            self.offer_version = version;
+    /// `sdp`, numbered `seq`, is leaving for the peer. A resend, no newer than the last to
+    /// leave, is not the offer an outstanding restart waits for.
+    fn offer_left(&mut self, sdp: &str, seq: u64) {
+        self.first_left = true;
+        if seq > self.left {
+            self.left = seq;
+            self.restart.offer_sent(sdp, seq);
         }
-        self.restart.offer_sent(sdp);
     }
 
     /// The transport is being replaced. Returns the ICE ufrag of the peer it leaves.
     fn replaced(&mut self) -> Option<String> {
         self.reoffered = false;
         self.restart = RestartGate::default();
-        self.offer_version = 0;
+        self.first_left = false;
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -2243,9 +2253,28 @@ impl SessionTransports {
         }
     }
 
-    /// An offer for `pc` left for the peer (the runner's outbound pump).
-    pub(crate) fn offer_sent(&mut self, pc: PcId, sdp: &str) {
-        self.negotiation[pc as usize].offer_sent(sdp);
+    /// The outbound pump's step for `msg`. False for an offer that is not the answerable
+    /// one any more (its transport was retired, or a newer offer was made since): its
+    /// answer would be refused (O3), so it does not leave (O2).
+    pub(crate) fn offer_leaves(&mut self, msg: &SignalMsg) -> bool {
+        let SignalMsg::Offer { sdp, pc, offer_seq } = msg else {
+            return true;
+        };
+        let pc = pc.unwrap_or_default();
+        let ans = self.ownership.lock().answerable(pc);
+        match offer_seq {
+            Some(seq) if ans == Some(*seq) => {
+                self.negotiation[pc as usize].offer_left(sdp, *seq);
+                true
+            }
+            _ => {
+                tracing::info!(
+                    token = "signaling-offer-superseded",
+                    "{pc} PC: dropped offer {offer_seq:?}; the answerable offer is {ans:?}"
+                );
+                false
+            }
+        }
     }
 
     fn webrtc(&self, pc: PcId) -> Option<&gst::Element> {
@@ -2506,7 +2535,28 @@ impl SessionTransports {
 
     pub(crate) fn inbound(
         &mut self,
+        msg: SignalMsg,
+        out_tx: &pipeline::OutTx,
+        srd_fail_tx: Option<&pipeline::SrdFailTx>,
+        srd_ok_tx: Option<&pipeline::SrdOkTx>,
+    ) -> anyhow::Result<Option<PcId>> {
+        self.inbound_from(
+            msg,
+            None,
+            &Connection::new(),
+            out_tx,
+            srd_fail_tx,
+            srd_ok_tx,
+        )
+    }
+
+    /// [`Self::inbound`] for a relayed message: `attachment_id` is its envelope's, and
+    /// `connection` the control-plane connection that carried it (amendment 111 H1).
+    pub(crate) fn inbound_from(
+        &mut self,
         mut msg: SignalMsg,
+        attachment_id: Option<&str>,
+        connection: &Connection,
         out_tx: &pipeline::OutTx,
         srd_fail_tx: Option<&pipeline::SrdFailTx>,
         srd_ok_tx: Option<&pipeline::SrdOkTx>,
@@ -2518,6 +2568,24 @@ impl SessionTransports {
             _ => PcId::Video,
         };
         let i = pc as usize;
+        // O3, ahead of everything an answer can change: this one is not a new peer, spends
+        // none of amendment 27's bound and does not end a restart exchange (G6).
+        // One that names no offer is read as before amendment 111 (O5).
+        if let SignalMsg::Answer {
+            offer_seq: Some(seq),
+            ..
+        } = &msg
+        {
+            let ans = self.ownership.lock().answerable(pc);
+            if ans != Some(*seq) {
+                tracing::info!(
+                    token = "signaling-answer-names-another-offer",
+                    "{pc} PC: dropped an answer to offer_seq {seq}; the answerable offer is \
+                     {ans:?}"
+                );
+                return Ok(None);
+            }
+        }
         let target = match pc {
             PcId::Video => Some(&self.video.webrtc),
             PcId::Audio => self.audio_webrtc.as_ref(),
@@ -2665,10 +2733,21 @@ impl SessionTransports {
                 msg = SignalMsg::RestartIce { pc: Some(pc) };
             }
             server::Inbound::Apply => {
-                // One that reaches a transport before its first offer is absorbed.
-                if matches!(msg, SignalMsg::RestartIce { .. })
-                    && target.is_some_and(pipeline::has_offered)
-                {
+                // No target: an absent audio PC, which `server` drops aloud (#523).
+                if matches!(msg, SignalMsg::RestartIce { .. }) && target.is_some() {
+                    // G2: absorbed until the transport's first offer has left: one made
+                    // sooner leaves after the first one's ICE candidates, which a browser
+                    // then loses. And until `webrtcbin` holds it: it would make none
+                    // (#535) while the gate waited 15 s on it.
+                    if !self.negotiation[i].first_left || !target.is_some_and(pipeline::has_offered)
+                    {
+                        tracing::info!(
+                            token = "signaling-restart-before-first-offer",
+                            "{pc} PC: ICE restart requested before the transport's first \
+                             offer left and was set — that offer answers it"
+                        );
+                        return Ok(None);
+                    }
                     match self.negotiation[i].restart.request(Instant::now()) {
                         RestartAction::Offer => {}
                         RestartAction::Join => {
@@ -2679,13 +2758,17 @@ impl SessionTransports {
                             );
                             return Ok(None);
                         }
-                        RestartAction::Resend(sdp) => {
+                        RestartAction::Resend(sdp, seq) => {
                             tracing::info!(
                                 token = "signaling-restart-resent",
                                 "{pc} PC: ICE restart requested again while the restart offer \
                                  awaits its answer — sending that offer again"
                             );
-                            let _ = out_tx.send(SignalMsg::Offer { sdp, pc: Some(pc) });
+                            let _ = out_tx.send(SignalMsg::Offer {
+                                sdp,
+                                pc: Some(pc),
+                                offer_seq: Some(seq),
+                            });
                             return Ok(None);
                         }
                     }
@@ -2695,16 +2778,33 @@ impl SessionTransports {
                 }
             }
         }
-        let answer = match &msg {
-            SignalMsg::Answer { sdp, .. } => Some(sdp.clone()),
-            _ => None,
+        let (answer, declared) = match &msg {
+            SignalMsg::Answer { sdp, accepts, .. } => (
+                Some(sdp.clone()),
+                attachment_id.filter(|_| accepts.iter().any(|a| a == signaling::TRANSPORT_FAILED)),
+            ),
+            _ => (None, None),
         };
-        let confirm = answer
+        let selects = answer
             .as_deref()
             .filter(|sdp| {
                 pc == PcId::Video && pipeline::names_a_peer(sdp) && pipeline::accepts_video(sdp)
             })
             .map(|_| self.on_confirmed());
+        let transport = match pc {
+            PcId::Video => Some(self.video.id),
+            PcId::Audio => self.audio_id,
+        };
+        // H1 before H13, both once webrtcbin applied the answer.
+        let confirm = answer.as_ref().and(transport).map(|transport| {
+            let binds = self.on_applied(pc, transport, connection, declared);
+            Box::new(move || {
+                binds();
+                if let Some(selects) = selects {
+                    selects();
+                }
+            }) as pipeline::OnConfirmed
+        });
         match server::apply_inbound_as_offerer(
             msg,
             &self.video.webrtc,
@@ -2713,6 +2813,7 @@ impl SessionTransports {
             srd_fail_tx,
             srd_ok_tx,
             confirm,
+            transport.map(|transport| (self.ownership.clone(), transport)),
         ) {
             // Recorded only now: an answer that does not parse was handed to nothing, and
             // must not stand for the peer the next answer is read against.
@@ -2727,6 +2828,27 @@ impl SessionTransports {
             ),
         }
         Ok(None)
+    }
+
+    /// What runs once webrtcbin applied an answer on `pc`'s `transport` (amendment 111
+    /// H1–H3): the transport is bound to the answer's attachment if it declared
+    /// `transport_failed`, and unbound if not. Read against this adoption, as
+    /// [`Self::on_confirmed`].
+    fn on_applied(
+        &self,
+        pc: PcId,
+        transport: u64,
+        connection: &Connection,
+        declared: Option<&str>,
+    ) -> pipeline::OnConfirmed {
+        let ownership = self.ownership.clone();
+        let epoch = ownership.lock().epoch();
+        let (connection, declared) = (connection.clone(), declared.map(str::to_string));
+        Box::new(move || {
+            ownership
+                .lock()
+                .answer_applied(pc, transport, epoch, &connection, declared);
+        })
     }
 
     /// What runs once webrtcbin applied a video answer naming a peer and accepting video
@@ -4439,6 +4561,9 @@ pub fn run_blocking(
         // `AppSource::first_frame` is an idempotent `AtomicBool` store rather than a
         // one-shot promise, so there is no double-satisfy crash path.
         while let Ok(msg) = sig_rx.try_recv() {
+            if !transports.offer_leaves(&msg) {
+                continue;
+            }
             if matches!(msg, SignalMsg::Offer { .. }) && !running {
                 running = true;
                 running_since = Some(Instant::now());
@@ -4490,9 +4615,6 @@ pub fn run_blocking(
                         cfg.stream.fps,
                     ),
                 });
-            }
-            if let SignalMsg::Offer { sdp, pc } = &msg {
-                transports.offer_sent(pc.unwrap_or_default(), sdp);
             }
             emit(SessionEvent::Signaling(msg));
         }
@@ -4650,6 +4772,8 @@ pub fn run_blocking(
         while let Ok(RelaySignal {
             session_id: relay_sid,
             msg,
+            attachment_id,
+            connection,
         }) = sig_in_rx.try_recv()
         {
             if held_since.is_some() {
@@ -4664,7 +4788,14 @@ pub fn run_blocking(
                 );
                 continue;
             }
-            match transports.inbound(msg, &sig_tx, Some(&srd_fail_tx), Some(&srd_ok_tx)) {
+            match transports.inbound_from(
+                msg,
+                attachment_id.as_deref(),
+                &connection,
+                &sig_tx,
+                Some(&srd_fail_tx),
+                Some(&srd_ok_tx),
+            ) {
                 Ok(None) => {}
                 // The idle reap watches the new video transport, which has yet to connect.
                 Ok(Some(PcId::Video)) => {
@@ -5057,12 +5188,15 @@ pub fn run_blocking(
         // as it is now (#1781). A parked or held runtime has no viewer to wait for, and
         // neither does a session inside its peer-rejoin grace (amendment 92): that grace owns
         // its own deadline.
+        // Amendment 111 H5. Emitted outside the owner lock: the event lane can block.
+        let mut reports = Vec::new();
         let reaped = held_since.is_none().then(|| {
             let now = Instant::now();
             let readings = transports.readings(now);
             let ownership = transports.ownership.clone();
             let mut own = ownership.lock();
             transports.note_failed_transports(&mut own, &readings, now);
+            reports = own.due_reports();
             let since = running_since
                 .filter(|_| own.grace.is_none() && kind != Some(SessionKind::Parked))?;
             let ice = readings.0.ice;
@@ -5095,6 +5229,14 @@ pub fn run_blocking(
             own.fire_idle_reap(age, "idle_timeout", reason);
             Some((reason, own.ever_connected, running_for))
         });
+        for (pc, to) in reports {
+            tracing::info!(
+                token = "transport-failed-reported",
+                "{pc} PC: ICE failed; told attachment {}",
+                to.attachment_id
+            );
+            emit(SessionEvent::TransportFailed { pc, to });
+        }
         if let Some((reason, ever_connected, running_for)) = reaped.flatten() {
             tracing::warn!(
                 token = "session-teardown-summary",
@@ -10031,7 +10173,7 @@ mod tests {
                 RestartAction::Join
             ]
         );
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 7);
         gate.answered();
         assert_eq!(
             gate.expire(now + RESTART_ANSWER_BOUND),
@@ -10052,7 +10194,7 @@ mod tests {
         assert_eq!(gate.request(now), RestartAction::Offer);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Join);
-        gate.offer_sent("v=0 offer");
+        gate.offer_sent("v=0 offer", 7);
         gate.answered();
         assert_eq!(gate.request(now), RestartAction::Offer);
     }
@@ -10064,9 +10206,11 @@ mod tests {
         let mut gate = RestartGate::default();
         let t0 = Instant::now();
         assert_eq!(gate.request(t0), RestartAction::Offer);
-        gate.offer_sent("v=0 offer");
-        gate.offer_sent("v=0 other");
-        assert_eq!(gate.request(t0), RestartAction::Resend("v=0 offer".into()));
+        gate.offer_sent("v=0 offer", 7);
+        assert_eq!(
+            gate.request(t0),
+            RestartAction::Resend("v=0 offer".into(), 7)
+        );
         assert_eq!(
             gate.expire(t0 + RESTART_ANSWER_BOUND),
             RestartExpiry::GaveUp
@@ -10077,18 +10221,36 @@ mod tests {
     #[test]
     fn a_resent_offer_is_not_taken_for_the_next_one() {
         let mut negotiation = Negotiation::default();
-        let offer = |v: u32| format!("v=0\r\no=- 42 {v} IN IP4 0.0.0.0\r\n");
         let now = Instant::now();
         assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
-        negotiation.offer_sent(&offer(2));
+        negotiation.offer_left("v=0 a", 2);
         negotiation.restart.answered();
         assert_eq!(negotiation.restart.request(now), RestartAction::Offer);
-        negotiation.offer_sent(&offer(2));
-        negotiation.offer_sent(&offer(3));
+        negotiation.offer_left("v=0 a", 2);
+        assert_eq!(negotiation.restart.request(now), RestartAction::Join);
+        negotiation.offer_left("v=0 b", 3);
         assert_eq!(
             negotiation.restart.request(now),
-            RestartAction::Resend(offer(3))
+            RestartAction::Resend("v=0 b".into(), 3),
+            "G5: with the number it went out under"
         );
+    }
+
+    /// G4 with O3: a request joined an offer, the peer's association ended
+    /// (`release_restarts`) and the next request made a second offer before the first
+    /// left. The offer sent again is the newer, answerable one; an answer to the older
+    /// would be refused on every retry until the gate lapses.
+    #[test]
+    fn g4_the_restart_offer_sent_again_is_the_newest_to_leave() {
+        let mut gate = RestartGate::default();
+        let now = Instant::now();
+        assert_eq!(gate.request(now), RestartAction::Offer);
+        assert_eq!(gate.request(now), RestartAction::Join);
+        assert!(std::mem::take(&mut gate).queued);
+        assert_eq!(gate.request(now), RestartAction::Offer);
+        gate.offer_sent("v=0 a", 7);
+        gate.offer_sent("v=0 b", 8);
+        assert_eq!(gate.request(now), RestartAction::Resend("v=0 b".into(), 8));
     }
 
     #[test]

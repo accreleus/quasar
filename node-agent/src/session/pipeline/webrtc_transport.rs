@@ -735,6 +735,7 @@ impl WebRtcSlot {
             self.out_tx.clone(),
             PcId::Video,
             self.session_id.clone(),
+            Some((self.ownership.clone(), id)),
         );
         warn_on_fingerprint_mismatch(&webrtc, PcId::Video, self.session_id.clone());
         // Its peer connected: the encoder is mid-GOP, so RTP flows from a keyframe on,
@@ -1018,6 +1019,7 @@ impl WebRtcSlot {
             self.out_tx.clone(),
             PcId::Audio,
             self.session_id.clone(),
+            Some((self.ownership.clone(), audio_id)),
         );
         warn_on_fingerprint_mismatch(&audio_webrtc, PcId::Audio, self.session_id.clone());
         audio_pipe

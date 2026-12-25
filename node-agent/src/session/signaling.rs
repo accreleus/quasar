@@ -17,10 +17,14 @@
 //! to. Absent → `"video"` (backwards-compatible). The host creates two
 //! webrtcbin instances when audio is enabled; the video PC carries video + the
 //! `"input"` DataChannel, the audio PC carries only audio.
+//!
+//! Amendment 111 (`protocol/signaling-transport-failed.md` §4): `offer` may carry
+//! `offer_seq`, `answer` may echo it and carry `accepts`, and the host may send
+//! `transport_failed`. A peer that knows none of them sees the shapes it always did.
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Which PeerConnection a signaling message belongs to (#304). The video PC
 /// carries video + the `"input"` DataChannel; the audio PC carries only audio.
@@ -69,12 +73,24 @@ pub enum SignalMsg {
         sdp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc: Option<PcId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer_seq: Option<u64>,
     },
     /// Client -> host. SDP answer.
     Answer {
         sdp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc: Option<PcId>,
+        /// The `offer_seq` of the offer it answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer_seq: Option<u64>,
+        /// The host -> client types this client handles.
+        #[serde(
+            default,
+            deserialize_with = "accepts_list",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        accepts: Vec<String>,
     },
     /// Either direction. Trickled ICE candidate.
     Ice {
@@ -99,6 +115,24 @@ pub enum SignalMsg {
     },
     /// Either direction (diagnostics).
     Bye,
+    /// Host -> client, only to an attachment whose applied answer listed it in `accepts`.
+    #[serde(rename = "transport_failed")]
+    TransportFailed { pc: Option<PcId>, reason: String },
+}
+
+/// The `accepts` value, and message type, of [`SignalMsg::TransportFailed`].
+pub const TRANSPORT_FAILED: &str = "transport_failed";
+
+/// `accepts`, read so that a value this host does not know never costs the answer: anything
+/// that is not a string is skipped, and anything that is not a list is no list.
+fn accepts_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(values) => values
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Amendment 42 `code`s.
@@ -108,6 +142,33 @@ pub const TAKEOVER_RATE_LIMITED: &str = "takeover_rate_limited";
 pub const TAKEN_OVER: &str = "taken_over";
 
 impl SignalMsg {
+    /// An offer as `webrtcbin` made it; `offer_seq` is `None` outside a session runtime.
+    pub fn offer(sdp: String, pc: PcId, offer_seq: Option<u64>) -> Self {
+        SignalMsg::Offer {
+            sdp,
+            pc: Some(pc),
+            offer_seq,
+        }
+    }
+
+    /// An answer with no amendment 111 field, as every client before it sends.
+    pub fn answer(sdp: String, pc: Option<PcId>) -> Self {
+        SignalMsg::Answer {
+            sdp,
+            pc,
+            offer_seq: None,
+            accepts: Vec::new(),
+        }
+    }
+
+    /// The report that `pc`'s transport failed (`reason` has one value so far).
+    pub fn transport_failed(pc: PcId) -> Self {
+        SignalMsg::TransportFailed {
+            pc: Some(pc),
+            reason: "ice_failed".to_string(),
+        }
+    }
+
     /// The `error` that tells the client holding signaling why it gets no media on `pc`.
     pub fn takeover_error(code: &str, pc: PcId, message: &str) -> Self {
         SignalMsg::Error {
@@ -162,6 +223,7 @@ mod tests {
         let m = SignalMsg::Offer {
             sdp: "v=0\r\n".to_string(),
             pc: None,
+            offer_seq: None,
         };
         let json = m.to_json().unwrap();
         assert_eq!(json, r#"{"type":"offer","sdp":"v=0\r\n"}"#);
@@ -169,10 +231,7 @@ mod tests {
 
     #[test]
     fn offer_with_pc_serializes_pc_field() {
-        let m = SignalMsg::Offer {
-            sdp: "v=0\r\n".to_string(),
-            pc: Some(PcId::Audio),
-        };
+        let m = SignalMsg::offer("v=0\r\n".to_string(), PcId::Audio, None);
         let json = m.to_json().unwrap();
         assert_eq!(json, r#"{"type":"offer","sdp":"v=0\r\n","pc":"audio"}"#);
     }
@@ -181,7 +240,7 @@ mod tests {
     fn answer_with_pc_parses_back() {
         let json = r#"{"type":"answer","pc":"video","sdp":"v=0\r\n"}"#;
         match SignalMsg::from_json(json).unwrap() {
-            SignalMsg::Answer { sdp, pc } => {
+            SignalMsg::Answer { sdp, pc, .. } => {
                 assert_eq!(sdp, "v=0\r\n");
                 assert_eq!(pc, Some(PcId::Video));
             }
@@ -194,9 +253,15 @@ mod tests {
         // Pre-#304 shape: no pc field → defaults to None (treated as Video).
         let json = r#"{"type":"answer","sdp":"v=0\r\n"}"#;
         match SignalMsg::from_json(json).unwrap() {
-            SignalMsg::Answer { sdp, pc } => {
+            SignalMsg::Answer {
+                sdp,
+                pc,
+                offer_seq,
+                accepts,
+            } => {
                 assert_eq!(sdp, "v=0\r\n");
                 assert_eq!(pc, None);
+                assert_eq!((offer_seq, accepts), (None, Vec::new()));
             }
             other => panic!("expected answer, got {other:?}"),
         }
@@ -267,6 +332,71 @@ mod tests {
             }
         ));
         assert_eq!(parsed.to_json().unwrap(), plain);
+    }
+
+    /// Amendment 111 §4, the three shapes as the contract prints them.
+    #[test]
+    fn amendment_111_shapes_match_the_contract() {
+        let offer = SignalMsg::Offer {
+            sdp: "v=0".to_string(),
+            pc: Some(PcId::Video),
+            offer_seq: Some(7),
+        };
+        assert_eq!(
+            serde_json::to_value(&offer).unwrap(),
+            serde_json::json!({ "type": "offer", "pc": "video", "offer_seq": 7, "sdp": "v=0" })
+        );
+        let answer = r#"{ "type": "answer", "pc": "video", "offer_seq": 7, "accepts": ["transport_failed"], "sdp": "v=0" }"#;
+        match SignalMsg::from_json(answer).unwrap() {
+            SignalMsg::Answer {
+                offer_seq, accepts, ..
+            } => assert_eq!(
+                (offer_seq, accepts),
+                (Some(7), vec![TRANSPORT_FAILED.to_string()])
+            ),
+            other => panic!("expected answer, got {other:?}"),
+        }
+        assert_eq!(
+            SignalMsg::transport_failed(PcId::Video).to_json().unwrap(),
+            r#"{"type":"transport_failed","pc":"video","reason":"ice_failed"}"#
+        );
+    }
+
+    /// §3 "Unknown values": an `accepts` value this host does not know is ignored, whatever
+    /// its JSON type, and the answer still parses.
+    #[test]
+    fn an_unknown_accepts_value_is_ignored_and_never_costs_the_answer() {
+        for (accepts, want) in [
+            (
+                r#"["future_type","transport_failed"]"#,
+                vec!["future_type", "transport_failed"],
+            ),
+            (
+                r#"[7, null, {"a":1}, "transport_failed"]"#,
+                vec!["transport_failed"],
+            ),
+            (r#""transport_failed""#, vec![]),
+            ("null", vec![]),
+            ("{}", vec![]),
+        ] {
+            let json = format!(r#"{{"type":"answer","sdp":"v=0","accepts":{accepts}}}"#);
+            match SignalMsg::from_json(&json).unwrap() {
+                SignalMsg::Answer { accepts, .. } => assert_eq!(accepts, want, "{json}"),
+                other => panic!("expected answer, got {other:?}"),
+            }
+        }
+    }
+
+    /// §4 (B3, B4): a field this build does not know is ignored on every message.
+    #[test]
+    fn an_unknown_field_is_ignored() {
+        for json in [
+            r#"{"type":"answer","sdp":"v=0","some_later_field":{"x":1}}"#,
+            r#"{"type":"restart_ice","pc":"video","some_later_field":1}"#,
+            r#"{"type":"ice","candidate":{"candidate":"c","sdpMid":"0","sdpMLineIndex":0},"some_later_field":1}"#,
+        ] {
+            SignalMsg::from_json(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        }
     }
 
     #[test]

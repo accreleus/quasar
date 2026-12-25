@@ -39,6 +39,7 @@ pub(super) fn connect_negotiation_needed(
     out_tx: OutTx,
     pc: PcId,
     session_id: String,
+    numbering: OfferNumbering,
 ) {
     let weak = webrtc.downgrade();
     let offered = std::sync::atomic::AtomicBool::new(false);
@@ -49,7 +50,14 @@ pub(super) fn connect_negotiation_needed(
             return None;
         }
         tracing::info!("negotiation needed ({pc} PC) — creating offer");
-        create_offer(&webrtc, out_tx.clone(), pc, session_id.clone());
+        create_offer_with_options(
+            &webrtc,
+            out_tx.clone(),
+            pc,
+            None,
+            session_id.clone(),
+            numbering.clone(),
+        );
         None
     });
 }
@@ -78,17 +86,23 @@ fn munge_offer_sdp(sdp: &str) -> String {
         .join("\r\n")
 }
 
-fn create_offer(webrtc: &gst::Element, out_tx: OutTx, pc: PcId, session_id: String) {
-    create_offer_with_options(webrtc, out_tx, pc, None, session_id);
-}
+/// The session's ownership and the id of the transport making the offer: its offers are
+/// numbered as they are made (amendment 111 O1). `None` outside a session runtime.
+pub(crate) type OfferNumbering = Option<(Arc<crate::session::owner::Ownership>, u64)>;
 
 /// Generate a new offer with fresh ICE credentials while keeping the live
 /// pipeline and transceivers intact.
-pub(crate) fn restart_ice(webrtc: &gst::Element, out_tx: OutTx, pc: PcId, session_id: String) {
+pub(crate) fn restart_ice(
+    webrtc: &gst::Element,
+    out_tx: OutTx,
+    pc: PcId,
+    session_id: String,
+    numbering: OfferNumbering,
+) {
     let options = gst::Structure::builder("offer-options")
         .field("ice-restart", true)
         .build();
-    create_offer_with_options(webrtc, out_tx, pc, Some(options), session_id);
+    create_offer_with_options(webrtc, out_tx, pc, Some(options), session_id, numbering);
 }
 
 fn create_offer_with_options(
@@ -97,6 +111,7 @@ fn create_offer_with_options(
     pc: PcId,
     options: Option<gst::Structure>,
     session_id: String,
+    numbering: OfferNumbering,
 ) {
     let webrtc2 = webrtc.clone();
     let promise = gst::Promise::with_change_func(move |reply| {
@@ -110,7 +125,8 @@ fn create_offer_with_options(
                 return;
             }
         };
-        webrtc2.emit_by_name::<()>("set-local-description", &[&sdp, &None::<gst::Promise>]);
+        // Before the number is taken: an offer that cannot be sent must not become the
+        // answerable one.
         let sdp_text = match sdp.sdp().as_text() {
             Ok(t) => t,
             Err(e) => {
@@ -121,6 +137,18 @@ fn create_offer_with_options(
                 return;
             }
         };
+        // The guard must not outlive this statement: `webrtcbin` is called below.
+        let offer_seq = numbering
+            .as_ref()
+            .map(|(ownership, transport)| ownership.lock().offer_created(pc, *transport));
+        if offer_seq == Some(None) {
+            tracing::info!(
+                token = "signaling-offer-from-retired-transport",
+                "{pc} PC: dropped an offer its retired transport made"
+            );
+            return;
+        }
+        webrtc2.emit_by_name::<()>("set-local-description", &[&sdp, &None::<gst::Promise>]);
         let text = munge_offer_sdp(&sdp_text);
         // The TWCC negotiation surface (extmap + rtcp-fb): both absent is normal with ABR
         // off, but with ABR armed either one missing means rtpgccbwe is blind. The
@@ -134,10 +162,7 @@ fn create_offer_with_options(
             text.contains("transport-cc"),
             text.contains(super::ABS_CAPTURE_TIME_URI),
         );
-        let _ = out_tx.send(SignalMsg::Offer {
-            sdp: text,
-            pc: Some(pc),
-        });
+        let _ = out_tx.send(SignalMsg::offer(text, pc, offer_seq.flatten()));
     });
     webrtc.emit_by_name::<()>("create-offer", &[&options, &promise]);
 }
@@ -233,10 +258,7 @@ fn create_answer(webrtc: &gst::Element, out_tx: OutTx) {
             }
         };
         tracing::info!("answer created ({} bytes) — sending to agent", text.len());
-        let _ = out_tx.send(SignalMsg::Answer {
-            sdp: text,
-            pc: None,
-        });
+        let _ = out_tx.send(SignalMsg::answer(text, None));
     });
     webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &promise]);
 }
@@ -937,6 +959,7 @@ pub(super) fn connect_state_logging(
 ) {
     let ice_trace = trace_tx.clone();
     let ice_sid = session_id.clone();
+    let dtls_owner = ice_owner.clone();
     // Survives ICE restarts: a failure after the first connection is a dropped session.
     let connected_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     webrtc.connect_notify(Some("ice-connection-state"), move |webrtc, _pspec| {
@@ -988,6 +1011,11 @@ pub(super) fn connect_state_logging(
         tracing::info!("peer connection state: {state:?}");
         if state == gstreamer_webrtc::WebRTCPeerConnectionState::Connected {
             tracing::info!("✅ PEER CONNECTION CONNECTED");
+            // `connected` needs the DTLS handshake complete (amendment 111 H6). Recorded
+            // under the lock the ICE failure edge takes, so the two observations are ordered.
+            if let Some((ref ownership, pc, transport)) = dtls_owner {
+                ownership.lock().record_dtls(pc, transport);
+            }
         }
         if matches!(
             state,

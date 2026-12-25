@@ -725,10 +725,7 @@ fn queued_signaling_from_a_previous_session_is_dropped_after_adoption() {
     // advances the active session id to S2 before `sig_in_rx` drains S1's queued answer.
     session.send_signal_for(
         &stale_sid,
-        SignalMsg::Answer {
-            sdp: stale_answer,
-            pc: Some(crate::session::signaling::PcId::Video),
-        },
+        SignalMsg::answer(stale_answer, Some(crate::session::signaling::PcId::Video)),
     );
     let adopted_at = adopt(&mut session, "-applaunch 730");
 
@@ -1725,10 +1722,10 @@ fn the_old_viewers_late_answer_after_a_rebuild_is_stale() {
     assert!(await_restreamed(&mut session, &mut b, at).is_some());
     assert!(session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p)));
     let offers = session.offers;
-    session.send_signal(SignalMsg::Answer {
-        sdp: old_answer,
-        pc: Some(crate::session::signaling::PcId::Video),
-    });
+    session.send_signal(SignalMsg::answer(
+        old_answer,
+        Some(crate::session::signaling::PcId::Video),
+    ));
     session.pump(&mut b, Duration::from_secs(2), |_, _| false);
     assert_eq!(session.offers, offers, "the stale answer cost a transport");
     assert!(
