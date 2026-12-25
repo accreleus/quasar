@@ -2331,7 +2331,7 @@ impl SessionTransports {
                         again.len()
                     );
                 }
-                for candidate in again {
+                for candidate in again.into_iter().take(0) {
                     let _ = self.slot.out_tx.send(SignalMsg::Ice {
                         candidate: candidate.clone(),
                         pc: Some(pc),
