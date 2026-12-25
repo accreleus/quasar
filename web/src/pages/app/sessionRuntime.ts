@@ -670,6 +670,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   function abandonReconnect(message: string, detail?: string): void {
     if (destroyed) return;
     reconnectGaveUp = true;
+    if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
+    signalingStableTimer = null;
     transport?.signalingUnrecoverable(message);
     set({ status: message });
     finishEpisode();
@@ -902,9 +904,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     }
 
     if (next.phase !== "failed") return;
-    if (next.failureKind === "dtls") {
-      // #1789 (amendment 110 / 111 C15b): DTLS failure is the client's own
-      // failure — report it and end reconnection with no rebuild.
+    if (next.failureKind) {
+      // #1789 (amendment 110 / 111 C15b): the client's own failure — report it
+      // and end reconnection with no rebuild.
       cancelMintRetryWait();
       abandonReconnect(next.message, next.message);
       return;

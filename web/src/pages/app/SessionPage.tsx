@@ -61,7 +61,7 @@ import {
   SessionBannerHost,
 } from "./sessionAlerts";
 import { LOCK_TO_STREAM_MS, SessionLoader } from "./SessionLoader";
-import { accessRevokedFailure, isBannerVerdict, isRevealReady, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import { accessRevokedFailure, isBannerVerdict, isRevealReady, refusedFailure, takenOverFailure, unreachableFailure } from "./sessionFailure";
 import {
   isRecoveryActive,
   isSessionOver,
@@ -865,7 +865,10 @@ function SessionPageBody() {
         // Any other refusal may still be a session the control plane stopped,
         // so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
+          const recovery = runtimeRef.current?.getSnapshot().recovery;
+          statusCallbacksRef.current.noteFailure(
+            recovery?.failureKind === "refused" ? refusedFailure(recovery.message) : unreachableFailure(detail),
+          );
           void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the

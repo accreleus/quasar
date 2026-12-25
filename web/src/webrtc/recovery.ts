@@ -25,9 +25,10 @@ export type RecoveryPhase =
 /**
  * Why recovery reached `phase: "failed"`, when the runtime must distinguish
  * non-rebuildable client failures from path/signaling losses without matching
- * prose (#1789, amendment 110 / 111 C15b).
+ * prose (#1789, amendment 110 / 111 C15b). `refused`: the relay refused a frame
+ * this client sent (WS close 1003); the same client would send it again.
  */
-export type RecoveryFailureKind = "dtls";
+export type RecoveryFailureKind = "dtls" | "refused";
 
 export interface RecoveryState {
   phase: RecoveryPhase;

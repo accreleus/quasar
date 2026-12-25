@@ -52,6 +52,10 @@ export const WS_CLOSE_TAKEN_OVER = 4410;
  */
 export const WS_CLOSE_TOKEN_REJECTED = 4401;
 
+/** The relay refused a frame this client sent and forwarded nothing
+ *  (control-plane/internal/signal/handler.go, `validateBrowserFrame`). */
+export const WS_CLOSE_UNSUPPORTED_DATA = 1003;
+
 /**
  * #128 — close codes that end the in-place re-attach loop, because another
  * attach of THIS media generation cannot help.
@@ -94,6 +98,9 @@ const ICE_PATH_LOST_MESSAGE = "ICE failed — reconnecting with a new connection
 
 /** #1789 (amendment 110 / 111 C15b): terminal message for a non-rebuildable DTLS failure. */
 const DTLS_FAILED_MESSAGE = "Peer connection failed (DTLS) — the media path cannot be recovered";
+
+const FRAME_REFUSED_MESSAGE =
+  "The server refused a message this browser sent, and would refuse it again. Try another browser.";
 
 /** Amendment 111 C4l / G7: an unanswered `restart_ice` lapses after 15 s (independent timer). */
 const RESTART_ICE_LAPSE_MS = 15_000;
@@ -603,6 +610,13 @@ export class QuasarSession {
       }
       if (this.ended) {
         this.onHostGone?.();
+        return;
+      }
+      // Final: every retry would send the same frame. A rebuild's socket before its first
+      // frame is C17c's, which retries whatever the code.
+      if (e.code === WS_CLOSE_UNSUPPORTED_DATA && !this.attachUnproven) {
+        const why = e.reason ? `${e.code}: ${e.reason}` : `${e.code}`;
+        this.recovery.terminal(`${FRAME_REFUSED_MESSAGE} (${why})`, "refused");
         return;
       }
       // A rebind attempt that ended before it came up: the waiter owns the

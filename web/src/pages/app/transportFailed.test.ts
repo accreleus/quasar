@@ -2191,3 +2191,75 @@ describe("leaving the page", () => {
     expect(ws.of("bye")).toEqual([]);
   });
 });
+
+describe("a frame the relay refused: close 1003 (#1879)", () => {
+  const REFUSED = { phase: "failed", failureKind: "refused", message: expect.stringContaining("The server refused a message") };
+
+  it("ends a launch after one attempt, with nothing left to fire", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    page.ws().end(1003);
+    await tick();
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(E);
+    expect(Ws.all).toHaveLength(1);
+    expect(page.mint).not.toHaveBeenCalled();
+    expect(page.episode.running).toBe(false);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(REFUSED);
+  });
+
+  it("ends an in-place re-attach too, with nothing left to fire", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    Pc.all[0].up(); // no input channel, so no telemetry timers
+    page.ws().end(1006);
+    await tick();
+    page.ws().open();
+    await tick();
+    expect(vi.getTimerCount()).toBeGreaterThan(0); // the stable-signaling reset
+    page.ws().end(1003);
+    await tick();
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(E);
+    expect(Ws.all).toHaveLength(2);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(REFUSED);
+  });
+
+  it("ends a rebuild once the host has sent it a frame", async () => {
+    const { page, video, ws2 } = await rebuilding();
+    ws2.open();
+    await negotiate(ws2);
+    ws2.end(1003);
+    await tick(E);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(page.seen.reseats).toBe(1);
+    expect(page.seen.failed).toHaveBeenCalledTimes(1);
+    expect(video.closed).toBe(true);
+    expect(page.runtime().getSnapshot().recovery).toMatchObject(REFUSED);
+  });
+
+  it("C17c: before that frame it is a failed attach, retried like any other close", async () => {
+    const { page, ws2 } = await rebuilding();
+    ws2.open();
+    ws2.end(1003);
+    await tick(1_000);
+    expect(page.ws()).not.toBe(ws2);
+    expect(page.mint).toHaveBeenCalledTimes(2);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+
+  it("1006 at the same point of a launch still retries", async () => {
+    const page = startPage();
+    page.ws().open();
+    await negotiate(page.ws());
+    page.ws().end(1006);
+    await tick(1_000);
+    expect(page.mint).toHaveBeenCalledTimes(1);
+    expect(Ws.all).toHaveLength(2);
+    expect(page.seen.failed).not.toHaveBeenCalled();
+  });
+});
