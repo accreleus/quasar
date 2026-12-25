@@ -13,7 +13,7 @@ import { Switch } from "../../../components/TextField";
 import { moveItem } from "../../../lib/moveItem";
 import { useAdminAction } from "../../../lib/resource/action";
 import { useResource } from "../../../lib/resource/react";
-import { HOME_KIND_LABEL, type HomeKind } from "./homeLayout";
+import { HOME_KIND_LABEL, isKnown, type HomeKind } from "./homeLayout";
 
 const SOURCE_LINE: Record<HomeScope, Record<HomeLayout["source"], string>> = {
   "/me/home": {
@@ -28,7 +28,6 @@ const SOURCE_LINE: Record<HomeScope, Record<HomeLayout["source"], string>> = {
   },
 };
 
-const kindLabel = (kind: string) => HOME_KIND_LABEL[kind as HomeKind] ?? kind;
 // The server counts code points; `maxLength` counts UTF-16 units, so an emoji would cost two.
 const titleOk = (t: string) => t.trim().length > 0 && Array.from(t).length <= 64;
 
@@ -40,7 +39,10 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
   );
   // null = untouched: the rows follow the server.
   const [draft, setDraft] = useState<HomeSection[] | null>(null);
-  const sections = draft ?? layout.data?.sections ?? [];
+  const stored = layout.data?.sections ?? [];
+  const sections = draft ?? stored.filter((s) => isKnown(s.kind));
+  // A read serves a kind the server no longer knows, a write refuses the whole layout for it.
+  const unsupported = stored.filter((s) => !isKnown(s.kind));
 
   const applied = (next: HomeLayout) => {
     layout.setData(() => next);
@@ -69,7 +71,7 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
       {layout.data && (
         <>
           {sections.map((s, i) => {
-            const name = kindLabel(s.kind);
+            const name = HOME_KIND_LABEL[s.kind as HomeKind];
             return (
               <div className="rung" key={s.id}>
                 <span className="rank" aria-hidden="true">{i + 1}</span>
@@ -111,6 +113,11 @@ export function HomeLayoutEditor({ scope }: { scope: HomeScope }) {
               </div>
             );
           })}
+          {unsupported.length > 0 && (
+            <p className="hint m0 mt3">
+              Not supported here, and removed when you save: {unsupported.map((s) => s.title).join(", ")}
+            </p>
+          )}
           <div className="row between wrap gap3 mt3">
             <p className="hint m0" role="status">
               {source && SOURCE_LINE[scope][source]}
