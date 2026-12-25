@@ -15,7 +15,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -83,7 +82,7 @@ func newAuditedUserServer(t *testing.T) (*httptest.Server, *pgxpool.Pool, string
 	}
 
 	mux := http.NewServeMux()
-	h := NewHandler(svc, audit.NewStore(pool))
+	h := NewHandler(svc)
 	h.Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)

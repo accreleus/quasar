@@ -183,15 +183,9 @@ func (h *Handler) handleClearMapping(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "external_id must be a Steam appid")
 		return
 	}
-	prev, prevTool, err := h.store.ClearMapping(r.Context(), appID)
-	if err != nil {
+	if _, err := h.store.ClearMapping(r.Context(), user.ID, appID); err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not clear the compatibility tool mapping")
 		return
-	}
-	if prev != nil { // clearing nothing is not a change, so it is not audited
-		details := map[string]any{"tool_id": nil, "forced": nil, "previous_tool_id": prev.ToolID, "previous_forced": prev.Forced}
-		addGE(details, "previous_", prevTool)
-		audit.TryRecord(r.Context(), h.auditor, user.ID, "compat_tool.mapping.clear", "compat_tool_mapping", "steam:"+appID, details)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -272,7 +266,7 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "no such compatibility tool")
 		return
 	}
-	tag, sha, err := h.store.Delete(r.Context(), id)
+	err := h.store.Delete(r.Context(), user.ID, id)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "no such compatibility tool")
@@ -281,8 +275,6 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not delete the compatibility tool")
 	default:
-		audit.TryRecord(r.Context(), h.auditor, user.ID, "compat_tool.delete", "compat_tool", id,
-			map[string]any{"tag": tag, "sha512": sha, "host_ids": []string{}})
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -304,7 +296,7 @@ func (h *Handler) handleForceRemove(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "no such compatibility tool")
 		return
 	}
-	res, err := h.store.ForceRemove(r.Context(), id)
+	res, err := h.store.ForceRemove(r.Context(), user.ID, id)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "no such compatibility tool")
@@ -316,11 +308,6 @@ func (h *Handler) handleForceRemove(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not force-remove the compatibility tool")
 		return
 	}
-	details := map[string]any{"tag": res.Tag, "sha512": res.SHA512, "mappings_cleared": res.MappingsCleared,
-		"default_cleared": res.DefaultCleared, "sessions_stopped": res.SessionsStopped, "host_count": len(res.HostIDs)}
-	audit.CapIDs(details, "host_ids", res.HostIDs)
-	audit.CapIDs(details, "stopped_session_ids", res.StoppedIDs)
-	audit.TryRecord(r.Context(), h.auditor, user.ID, "compat_tool.force_remove", "compat_tool", id, details)
 	if h.conv != nil {
 		h.conv.All(r.Context(), true)
 	}

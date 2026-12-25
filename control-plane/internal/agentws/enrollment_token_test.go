@@ -85,7 +85,7 @@ func TestMintedEnrollmentTokenRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mint revoked: %v", err)
 	}
-	if err := mint.Revoke(ctx, row.ID); err != nil {
+	if err := mint.Revoke(ctx, "", row.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	if _, err := st.enrollHost(ctx, "n-rev", "0.1.0", revoked); !errors.Is(err, ErrInvalidEnrollmentToken) {

@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 var (
@@ -26,18 +28,19 @@ const liveHolder = `t.steam_name IS NOT NULL AND s.compat_tool_names @> ARRAY[t.
 // Delete is DELETE /v1/admin/compat-tools/{id}: a never-enabled GE row, or a stuck pin_conflict
 // nothing uses, removed by one conditional statement after the row lock (control-api.md
 // §Compatibility tools). A removed pin_conflict row is replaced by the shipped entry in the same
-// transaction. It returns the removed row's tag and pin.
-func (s *Store) Delete(ctx context.Context, id string) (tag, sha string, err error) {
+// transaction.
+func (s *Store) Delete(ctx context.Context, actorID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if err := tx.QueryRow(ctx, `SELECT 1 FROM compat_tools WHERE id = $1::uuid FOR UPDATE`, id).Scan(new(int)); errors.Is(err, pgx.ErrNoRows) {
-		return "", "", ErrNotFound
+		return ErrNotFound
 	} else if err != nil {
-		return "", "", err
+		return err
 	}
+	var tag, sha string
 	var wasPin bool
 	err = tx.QueryRow(ctx, `
 		DELETE FROM compat_tools t
@@ -52,9 +55,9 @@ func (s *Store) Delete(ctx context.Context, id string) (tag, sha string, err err
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows), errors.As(err, &pgErr) && pgErr.Code == "23503":
-		return "", "", ErrNotDeletable
+		return ErrNotDeletable
 	case err != nil:
-		return "", "", err
+		return err
 	}
 	if wasPin {
 		for _, r := range recommended {
@@ -64,14 +67,18 @@ func (s *Store) Delete(ctx context.Context, id string) (tag, sha string, err err
 			if _, err := tx.Exec(ctx, `INSERT INTO compat_tools (family, source, tag, steam_name, display_name, recommended,
 				asset_name, asset_size_bytes, asset_sha512) VALUES ('ge', 'recommended', $1, $2, $2, true, $3, $4, $5)
 				ON CONFLICT DO NOTHING`, r.Tag, r.SteamName, r.Asset, r.SizeBytes, r.SHA512); err != nil {
-				return "", "", fmt.Errorf("insert the shipped entry: %w", err)
+				return fmt.Errorf("insert the shipped entry: %w", err)
 			}
 		}
 	}
-	return tag, sha, tx.Commit(ctx)
+	if err := audit.RecordTx(ctx, tx, actorID, "compat_tool.delete", "compat_tool", id,
+		map[string]any{"tag": tag, "sha512": sha, "host_ids": []string{}}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-// Removed is what an accepted force-remove changed, for the response and its audit row.
+// Removed is what an accepted force-remove changed.
 type Removed struct {
 	Tag, SHA512     *string
 	MappingsCleared int
@@ -83,8 +90,9 @@ type Removed struct {
 
 // ForceRemove is POST /v1/admin/compat-tools/{id}/force-remove. One transaction, in the lock order
 // of control-api.md §Usable: instance_settings, the tool row, the mappings, then the parked
-// sessions. The stop step runs after commit; a failure there is retried by StopHolders.
-func (s *Store) ForceRemove(ctx context.Context, id string) (Removed, error) {
+// sessions. The stop step runs after commit; a failure there is retried by StopHolders. The audit
+// row commits with the removal and gains the stopped sessions after the stop step.
+func (s *Store) ForceRemove(ctx context.Context, actorID, id string) (Removed, error) {
 	var out Removed
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -138,6 +146,13 @@ func (s *Store) ForceRemove(ctx context.Context, id string) (Removed, error) {
 	if out.HostIDs, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
 		return out, err
 	}
+	details := map[string]any{"tag": out.Tag, "sha512": out.SHA512, "mappings_cleared": out.MappingsCleared,
+		"default_cleared": out.DefaultCleared, "host_count": len(out.HostIDs)}
+	audit.CapIDs(details, "host_ids", out.HostIDs)
+	auditID, err := audit.RecordTxID(ctx, tx, actorID, "compat_tool.force_remove", "compat_tool", id, details)
+	if err != nil {
+		return out, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, err
 	}
@@ -146,6 +161,11 @@ func (s *Store) ForceRemove(ctx context.Context, id string) (Removed, error) {
 		slog.Warn("compat tools: force-remove stop step incomplete; it is retried", "tool_id", id, "err", err)
 	}
 	out.SessionsStopped = len(out.StoppedIDs)
+	details["sessions_stopped"] = out.SessionsStopped
+	audit.CapIDs(details, "stopped_session_ids", out.StoppedIDs)
+	if err := audit.SetDetails(context.WithoutCancel(ctx), s.pool, auditID, details); err != nil {
+		slog.Warn("compat tools: the force-remove audit row lacks its stopped sessions", "tool_id", id, "err", err)
+	}
 	return out, nil
 }
 

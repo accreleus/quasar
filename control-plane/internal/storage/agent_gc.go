@@ -25,6 +25,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/audit"
 )
 
 // gcPendingLimit caps a single pull so a backlog drains over several passes
@@ -122,13 +124,26 @@ func (m *Manager) GCPending(ctx context.Context, hostID string) ([]PendingHome, 
 // confirm a no-op for any home whose tombstone or host no longer matches the
 // authenticated delivery. RH05 launch cannot revive a tombstone; stale or
 // repeated confirmations leave the row unchanged. Returns the count deleted.
+//
+// Each home is its own transaction (one for all would hold several users' locks at
+// once). The first deletion writes the audit row and each later one raises its count,
+// so the row is true even when a later home fails.
 func (m *Manager) GCConfirm(ctx context.Context, hostID string, homeIDs []string) (int, error) {
 	if len(homeIDs) == 0 {
 		return 0, nil
 	}
 	var deleted int
+	var auditID int64
+	record := func(tx pgx.Tx) (err error) {
+		details := map[string]any{"requested": len(homeIDs), "deleted": deleted + 1}
+		if deleted > 0 {
+			return audit.SetDetails(ctx, tx, auditID, details)
+		}
+		auditID, err = audit.RecordTxID(ctx, tx, "", "storage.gc.confirm", "host", hostID, details)
+		return err
+	}
 	for _, id := range homeIDs {
-		n, err := m.gcConfirmOne(ctx, hostID, id)
+		n, err := m.gcConfirmOne(ctx, hostID, id, record)
 		if err != nil {
 			return deleted, fmt.Errorf("gc confirm %s: %w", id, err)
 		}
@@ -137,7 +152,7 @@ func (m *Manager) GCConfirm(ctx context.Context, hostID string, homeIDs []string
 	return deleted, nil
 }
 
-func (m *Manager) gcConfirmOne(ctx context.Context, hostID, id string) (int, error) {
+func (m *Manager) gcConfirmOne(ctx context.Context, hostID, id string, record func(pgx.Tx) error) (int, error) {
 	tx, err := m.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -203,6 +218,9 @@ func (m *Manager) gcConfirmOne(ctx context.Context, hostID, id string) (int, err
 				return 0, err
 			}
 		}
+	}
+	if err := record(tx); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err

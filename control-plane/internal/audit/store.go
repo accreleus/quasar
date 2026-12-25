@@ -1,3 +1,20 @@
+// Package audit is the append-only admin activity log (admin_activity).
+//
+// Which call to use depends on the change being recorded:
+//
+//   - Access (a role, a disabled account, an entitlement), credentials (invite,
+//     enrollment token, device sign-in or pairing, stored secret) and deletes
+//     (including an accepted order to delete later) use RecordTx, in the
+//     transaction that makes the change, inside the store function that owns it.
+//     A failed audit insert fails the change: the row is often the only trace of
+//     who did it, or of what was there.
+//   - Everything else (settings, starts, retries, reports) uses TryRecord after the
+//     change: the state it describes can still be read back.
+//   - An effect outside the database (an agent command, a file) never runs inside
+//     the transaction. One that starts from a commit is recorded with that commit,
+//     and what it achieved is added with RecordTxID and SetDetails. One that has
+//     already happened when the control plane hears of it, with no commit to join
+//     (platform.remove.host), is recorded at once and its loss logged in full.
 package audit
 
 import (
@@ -10,6 +27,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,10 +65,10 @@ type Recorder interface {
 	Record(ctx context.Context, actorUserID, action, targetType, targetID string, details map[string]any) error
 }
 
-// TryRecord records one row through rec and SWALLOWS a failure, logging it: an
-// audit write must never fail the operation it describes. A nil rec is a no-op,
-// which is what makes the auditor optional at construction. Named for that
-// swallow — a caller that needs the error calls Record directly.
+// TryRecord records one row through rec and SWALLOWS a failure, logging it. Not for
+// an access, credential or delete write (package doc). A nil rec is a no-op, which
+// is what makes the auditor optional at construction. Named for that swallow — a
+// caller that needs the error calls Record directly.
 func TryRecord(ctx context.Context, rec Recorder, actor, action, targetType, targetID string, details map[string]any) {
 	if rec == nil {
 		return
@@ -115,26 +133,57 @@ func (s *Store) Record(ctx context.Context, actorUserID, action, targetType, tar
 		return err
 	}
 	if _, err := s.pool.Exec(ctx, insertActivitySQL,
-		actorUserID, action, targetType, targetID, b); err != nil {
+		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b); err != nil {
 		return fmt.Errorf("insert audit event: %w", err)
 	}
 	return nil
 }
 
 // RecordTx is Record inside a caller-owned transaction: a rolled-back change
-// leaves no row, and a committed one always has one. Used where the audit row
-// must land atomically with the change it describes (readinessgate).
+// leaves no row, and a committed one always has one. The package doc says which
+// writes must use it.
 func RecordTx(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType, targetID string, details map[string]any) error {
+	_, err := RecordTxID(ctx, tx, actorUserID, action, targetType, targetID, details)
+	return err
+}
+
+// RecordTxID is RecordTx for a change whose outcome is known only later: it
+// returns the row's id for SetDetails.
+func RecordTxID(ctx context.Context, tx pgx.Tx, actorUserID, action, targetType, targetID string, details map[string]any) (int64, error) {
+	b, err := boundedDetails(details)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	if err := tx.QueryRow(ctx, insertActivitySQL+` RETURNING id`,
+		actorUserID, action, targetType, TruncateBytes(targetID, maxTargetIDLen), b).Scan(&id); err != nil {
+		return 0, fmt.Errorf("insert audit event: %w", err)
+	}
+	return id, nil
+}
+
+// Execer is satisfied by both *pgxpool.Pool and pgx.Tx.
+type Execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// SetDetails replaces the details of a row the same operation wrote with
+// RecordTxID. The one exception to append-only: nothing else may edit a row.
+func SetDetails(ctx context.Context, db Execer, id int64, details map[string]any) error {
 	b, err := boundedDetails(details)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, insertActivitySQL,
-		actorUserID, action, targetType, targetID, b); err != nil {
-		return fmt.Errorf("insert audit event: %w", err)
+	if _, err := db.Exec(ctx, `UPDATE admin_activity SET details = $2::jsonb WHERE id = $1`, id, b); err != nil {
+		return fmt.Errorf("complete audit event: %w", err)
 	}
 	return nil
 }
+
+// maxTargetIDLen mirrors migration 0028's CHECK (length(target_id) <= 200). A
+// profile id has no bound of its own, and an over-long one must not make its row
+// impossible to delete.
+const maxTargetIDLen = 200
 
 const insertActivitySQL = `
 	INSERT INTO admin_activity (actor_user_id, action, target_type, target_id, details)

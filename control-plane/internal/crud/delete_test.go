@@ -129,7 +129,7 @@ func TestDeleteAppHeldHomeRefusesWithoutTombstone(t *testing.T) {
 			t.Errorf("clear test hold: %v", cleanupErr)
 		}
 	})
-	_, err = s.deleteApp(ctx, ids.appID, false)
+	_, err = s.deleteApp(ctx, "", ids.appID, false)
 	if !errors.Is(err, ErrHomeCleanupPending) {
 		t.Fatalf("held app delete = %v", err)
 	}
@@ -149,7 +149,7 @@ func TestDeleteApp_RefusedWhileActive(t *testing.T) {
 	// Insert a running session.
 	insertSession(t, pool, ids, "running")
 
-	_, err := s.deleteApp(context.Background(), ids.appID, false)
+	_, err := s.deleteApp(context.Background(), "", ids.appID, false)
 	if !errors.Is(err, ErrAppHasActiveSessions) {
 		t.Fatalf("expected ErrAppHasActiveSessions, got: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 	// Managed home — should be tombstoned.
 	homeID := insertHome(t, pool, ids)
 
-	name, err := s.deleteApp(context.Background(), ids.appID, false)
+	name, err := s.deleteApp(context.Background(), "", ids.appID, false)
 	if err != nil {
 		t.Fatalf("deleteApp: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestDeleteApp_Succeeds(t *testing.T) {
 func TestDeleteApp_NotFound(t *testing.T) {
 	pool := testPool(t)
 	s := &store{pool: pool}
-	_, err := s.deleteApp(context.Background(), "00000000-0000-0000-0000-000000000000", false)
+	_, err := s.deleteApp(context.Background(), "", "00000000-0000-0000-0000-000000000000", false)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestDeleteHost_RefusedWhileActiveSessions(t *testing.T) {
 	ids := seedBasic(t, pool)
 	insertSession(t, pool, ids, "starting")
 
-	_, err := s.deleteHost(context.Background(), ids.hostID)
+	_, err := s.deleteHost(context.Background(), "", ids.hostID)
 	if !errors.Is(err, ErrHostHasActiveSessions) {
 		t.Fatalf("expected ErrHostHasActiveSessions, got: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestDeleteHostWaitsForRunningTransitionBeforeTombstone(t *testing.T) {
 	var locked string
 	mustExec(t, tx.QueryRow(ctx, `SELECT id::text FROM sessions WHERE id=$1::uuid FOR UPDATE`, sessionID).Scan(&locked))
 	result := make(chan error, 1)
-	go func() { _, err := s.deleteHost(ctx, ids.hostID); result <- err }()
+	go func() { _, err := s.deleteHost(ctx, "", ids.hostID); result <- err }()
 	select {
 	case err := <-result:
 		t.Fatalf("host deletion passed locked running transition: %v", err)
@@ -330,7 +330,7 @@ func TestDeleteHost_Succeeds(t *testing.T) {
 	sessionID := insertSession(t, pool, ids, "failed")
 	homeID := insertHome(t, pool, ids)
 
-	nodeName, err := s.deleteHost(context.Background(), ids.hostID)
+	nodeName, err := s.deleteHost(context.Background(), "", ids.hostID)
 	if err != nil {
 		t.Fatalf("deleteHost: %v", err)
 	}
@@ -373,7 +373,7 @@ func TestDeleteHost_Succeeds(t *testing.T) {
 func TestDeleteHost_NotFound(t *testing.T) {
 	pool := testPool(t)
 	s := &store{pool: pool}
-	_, err := s.deleteHost(context.Background(), "00000000-0000-0000-0000-000000000000")
+	_, err := s.deleteHost(context.Background(), "", "00000000-0000-0000-0000-000000000000")
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got: %v", err)
 	}
@@ -393,7 +393,7 @@ func TestDeleteApp_RefusedWhileASessionSharesItsHome(t *testing.T) {
 		VALUES ($1, $2, $3, $4, 'running', 1280, 720, 60, 6000, $5) RETURNING id::text`,
 		ids.userID, desktop, ids.hostID, ids.gpuID, ids.appID).Scan(new(string)))
 
-	_, err := s.deleteApp(context.Background(), ids.appID, false)
+	_, err := s.deleteApp(context.Background(), "", ids.appID, false)
 	if !errors.Is(err, ErrAppHasActiveSessions) {
 		t.Fatalf("delete of an app whose home a live session shares = %v, want ErrAppHasActiveSessions", err)
 	}

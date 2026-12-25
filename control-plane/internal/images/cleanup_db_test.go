@@ -1082,7 +1082,7 @@ func TestCleanupAdoptionWritersReconcileManagedIdentitySet(t *testing.T) {
 	snapshot.ReconciledRevision, snapshot.ReconciledRequestID = 2, updated.ID
 	env.cleanupWire.set(host, snapshot)
 	env.cleanup.ImageVersionsChanged(context.Background(), host)
-	if err := env.store.Uninstall(context.Background(), imgID); err != nil {
+	if err := env.store.Uninstall(context.Background(), "", imgID); err != nil {
 		t.Fatal(err)
 	}
 	select {

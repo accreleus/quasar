@@ -124,9 +124,11 @@ func (h *Handler) handleReleaseHomeClaim(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "expected_conflict_reason is not a conflict reason")
 		return
 	}
-	released, err := h.mgr.ReleaseHomeClaim(r.Context(), ReleaseHomeClaimReq{
-		UserID: req.UserID, AppID: req.AppID,
+	user, _ := auth.UserFromContext(r.Context())
+	_, err := h.mgr.ReleaseHomeClaim(r.Context(), ReleaseHomeClaimReq{
+		ActorUserID: user.ID, UserID: req.UserID, AppID: req.AppID,
 		ExpectedState: req.ExpectedState, ExpectedConflictReason: req.ExpectedConflictReason,
+		Attestation: attestation,
 	})
 	switch {
 	case errors.Is(err, ErrClaimNotFound):
@@ -141,13 +143,6 @@ func (h *Handler) handleReleaseHomeClaim(w http.ResponseWriter, r *http.Request)
 	case err != nil:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not release home claim")
 	default:
-		user, _ := auth.UserFromContext(r.Context())
-		h.recordActivity(r.Context(), user.ID, "storage.home_claim.release", "home_claim",
-			req.UserID+"/"+released.CanonicalAppID, map[string]any{
-				"user_id": req.UserID, "canonical_app_id": released.CanonicalAppID,
-				"previous_state": released.State, "previous_conflict_reason": released.ConflictReason,
-				"rows_removed": released.RowsRemoved, "attestation": attestation,
-			})
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -213,7 +208,9 @@ func (h *Handler) handleGCConfirm(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not confirm gc")
 		return
 	}
-	h.recordActivity(r.Context(), "", "storage.gc.confirm", "host", hostID, map[string]any{"requested": len(req.HomeIDs), "deleted": deleted})
+	if deleted == 0 { // a deletion is recorded with it, by GCConfirm
+		h.recordActivity(r.Context(), "", "storage.gc.confirm", "host", hostID, map[string]any{"requested": len(req.HomeIDs), "deleted": 0})
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
@@ -298,7 +295,8 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 // DELETE /v1/admin/storage/homes/{id} — tombstone for GC; 202 accepted.
 func (h *Handler) handleTombstone(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	tombstoned, err := h.mgr.TombstoneHome(r.Context(), id)
+	user, _ := auth.UserFromContext(r.Context())
+	_, err := h.mgr.TombstoneHome(r.Context(), user.ID, id)
 	switch {
 	case errors.Is(err, ErrHomeNotFound):
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "home not found")
@@ -308,12 +306,6 @@ func (h *Handler) handleTombstone(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not tombstone home")
 	default:
-		user, _ := auth.UserFromContext(r.Context())
-		// Names the (user, app) whose data is now scheduled for deletion. Which
-		// home id it was is already the target; whose data it holds is the fact an
-		// operator reading this line back actually needs.
-		h.recordActivity(r.Context(), user.ID, "storage.home.tombstone", "storage_home", id,
-			map[string]any{"username": tombstoned.Username, "app_name": tombstoned.AppName})
 		w.WriteHeader(http.StatusAccepted)
 	}
 }

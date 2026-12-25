@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -87,7 +86,7 @@ func TestInviteMintAndRevokeAreAudited(t *testing.T) {
 
 	authHandler := auth.NewHandler(authSvc)
 	mux := http.NewServeMux()
-	NewHandler(NewStore(pool), "", audit.NewStore(pool)).Register(mux,
+	NewHandler(NewStore(pool), "").Register(mux,
 		func(next http.Handler) http.Handler {
 			return authHandler.RequireAuth(authHandler.RequireAdmin(next))
 		})
