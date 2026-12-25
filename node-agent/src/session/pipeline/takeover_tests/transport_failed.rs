@@ -384,6 +384,51 @@ fn g9_the_input_association_ending_serves_a_joined_restart_with_one_new_offer() 
     assert_eq!(next_video_offer(&mut host).and_then(|o| o.1), Some(4), "G1");
 }
 
+/// G9 through the runner: the page's input association ends while a restart offer waits for
+/// its answer and a second request has joined it. The runner makes the joined request's one
+/// offer then, well before G7 would.
+#[test]
+fn g9_the_runner_offers_once_for_a_joined_restart_when_the_page_goes_away() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut session = Session::start("g9runner", Duration::from_secs(600));
+    let mut a = Peer::new();
+    let up = session.pump(&mut a, Duration::from_secs(20), |_, p| streaming(p));
+    assert!(up, "the peer never streamed: {}", describe(&a));
+    let video = PcId::Video as usize;
+    assert_eq!(session.offer_seqs[video], [Some(1)]);
+
+    // The restart offer is never answered, and the second request joins it (G3).
+    session.mute = true;
+    let asked = Instant::now();
+    for _ in 0..2 {
+        session.send_signal(SignalMsg::RestartIce {
+            pc: Some(PcId::Video),
+        });
+    }
+    session.pump(&mut a, Duration::from_secs(1), |_, _| false);
+    assert_eq!(session.offer_seqs[video], [Some(1), Some(2)], "G1, G3");
+
+    close_as_a_browser(&mut session, &mut a);
+    let mut nobody = Peer::new();
+    let served = session.pump(&mut nobody, Duration::from_secs(6), |s, _| {
+        s.offers[video] > 2
+    });
+    assert!(served, "G9: the joined request got no offer");
+    assert!(
+        asked.elapsed() < crate::session::runner::RESTART_ANSWER_BOUND,
+        "too late to tell G9 from G7"
+    );
+    session.pump(&mut nobody, Duration::from_secs(1), |_, _| false);
+    assert_eq!(
+        session.offer_seqs[video],
+        [Some(1), Some(2), Some(3)],
+        "G9: exactly one new offer"
+    );
+}
+
 /// G10 (#1812), O1: an adoption drops the cached restart offer, so the adopter's
 /// `restart_ice` makes an offer of its own, under the next number.
 #[test]

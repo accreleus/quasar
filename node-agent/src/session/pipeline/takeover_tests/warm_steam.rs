@@ -251,6 +251,52 @@ fn a_parked_session_is_never_reaped_or_revealed_and_a_claim_streams_on_it() {
     end(session, &mut b);
 }
 
+/// Amendment 111 G10 through the runner: a restart offer the parked session's client never
+/// answered is not what the adopting session is sent. It gets an offer of its own.
+#[test]
+fn an_adoption_sends_a_new_offer_not_the_previous_clients_waiting_one() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (runtime, mut session) = steam_session(
+        "g10runner",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    session.mute = true;
+    let video = PcId::Video as usize;
+    let mut nobody = Peer::new();
+    let offered = session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.offers == [1, 1]
+    });
+    assert!(offered, "offers per PC: {:?}", session.offers);
+    // Past G2: `webrtcbin` holds its first offer, so the request makes the next one.
+    session.pump(&mut nobody, Duration::from_millis(500), |_, _| false);
+    session.send_signal(SignalMsg::RestartIce {
+        pc: Some(PcId::Video),
+    });
+    let waiting = session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.offers[video] == 2
+    });
+    assert!(waiting, "restart_ice made no offer");
+
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    adopt(&mut session, "-applaunch 730");
+    assert_eq!(helper.command(&mut session, &mut nobody), "launch 730");
+    let sent = session.pump(&mut nobody, Duration::from_secs(5), |s, _| {
+        s.offers[video] > 2
+    });
+    assert!(sent, "the adopting session was sent no offer");
+    assert_eq!(
+        session.offer_seqs[video],
+        [Some(1), Some(2), Some(3)],
+        "G10: offer 2 again is the previous client's"
+    );
+    end(session, &mut nobody);
+}
+
 /// The host's `QUASAR_VIRTUAL_PADS` for one test, unset however the test ends.
 struct HostPads;
 
