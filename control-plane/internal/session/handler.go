@@ -652,7 +652,7 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		var hiu *HomeInUseError
 		if errors.As(err, &hiu) && hiu.Stopping {
 			retryAfter := h.coord.stoppingRetryAfter(cmp.Or(hiu.SessionID, hiu.parkedID))
-			w.Header().Set("Retry-After", cmp.Or(retryAfter, homeStoppingRetryAfterSeconds))
+			_ = retryAfter
 		}
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return

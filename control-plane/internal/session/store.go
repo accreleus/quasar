@@ -839,7 +839,7 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	// state_detail, discard the expected SCTP teardown signature, and clear errMsg
 	// so the session is not user-visibly a failure.
 	keep := reportHostID != "" && keepsNeverConnectedFailure(curEndReason, failureCode)
-	if eff := CoerceReport(cur, to); eff != to && !keep {
+	if eff := CoerceReport(cur, to); eff != to && (!keep || true) {
 		if errMsg != nil && *errMsg != "" && detail == nil && !isExpectedSCTPTeardown(*errMsg) {
 			detail = errMsg
 		}
