@@ -55,9 +55,10 @@
 //! the runner when it ends the session itself, and whichever comes second reads
 //! the first one's ([`deadline`]). The wait for a game's exit cloud sync is the
 //! one long step that can be shortened, so it takes what the deadline leaves
-//! ([`step_allowance`]). An engine call and a pipeline NULL cannot be interrupted
-//! from their own thread: past the deadline the agent's sweep stops the runtime's
-//! containers itself ([`kill_due`]) and still reports nothing until the runner
+//! ([`step_allowance`], less [`after_quit_reserve`]). An engine call and a pipeline
+//! NULL cannot be interrupted from their own thread: past the deadline the agent's
+//! sweep stops the runtime's containers itself ([`kill_due`]), again every
+//! [`KILL_RETRY`] until none is left, and still reports nothing until the runner
 //! has finished, so nothing is reported free that is not.
 //!
 //! # Audio ordering
@@ -91,17 +92,24 @@ use crate::runtime::ErrorKind;
 /// (`control-plane/internal/session/teardown_timeout.go`) is the same number.
 pub const TEARDOWN_BOUND: Duration = Duration::from_secs(90);
 
-/// Kept back from the game-quit wait for what follows it: a 10 s container stop,
-/// [`STOP_RETRY_BUDGET`] and one more stop.
-pub const AFTER_QUIT_RESERVE: Duration = Duration::from_secs(32);
+/// Kept back from the game-quit wait for what follows it: a container stop of
+/// `stop_timeout` (`QUASAR_APP_STOP_TIMEOUT_SECS`), [`STOP_RETRY_BUDGET`] and one
+/// more stop. 32 s at the default; from 39 s up it exceeds the bound, and the
+/// forced stop at the deadline can cut the configured grace short.
+pub fn after_quit_reserve(stop_timeout: Duration) -> Duration {
+    stop_timeout * 2 + STOP_RETRY_BUDGET
+}
 
 /// How long after a forced container stop ends the sweep may start another.
 const KILL_RETRY: Duration = Duration::from_secs(30);
 
 struct Clock {
     deadline: Instant,
-    /// When the sweep may next force the containers; `None` while one runs.
+    /// When the sweep may next force the containers; `None` while one runs, and
+    /// for good once none is left.
     next_kill: Option<Instant>,
+    /// Forced stops started so far.
+    kills: u32,
 }
 
 #[cfg(not(test))]
@@ -139,6 +147,7 @@ pub fn deadline(runtime: &str) -> Instant {
                 Clock {
                     deadline,
                     next_kill: Some(deadline),
+                    kills: 0,
                 }
             })
             .deadline
@@ -146,27 +155,41 @@ pub fn deadline(runtime: &str) -> Instant {
 }
 
 /// Whether the sweep should force `runtime`'s containers now: its teardown is
-/// past the deadline and no forced stop is running. `true` claims the attempt;
-/// [`kill_done`] gives it back.
-pub fn kill_due(runtime: &str, now: Instant) -> bool {
+/// past the deadline and no forced stop is running. `Some` claims the attempt and
+/// numbers it from 1; [`kill_done`] gives it back.
+pub fn kill_due(runtime: &str, now: Instant) -> Option<u32> {
     with_clocks(|clocks| {
-        let Some(clock) = clocks.get_mut(runtime) else {
-            return false;
-        };
-        let due = clock.next_kill.is_some_and(|at| now >= at);
-        if due {
-            clock.next_kill = None;
+        let clock = clocks.get_mut(runtime)?;
+        if !clock.next_kill.is_some_and(|at| now >= at) {
+            return None;
         }
-        due
+        clock.next_kill = None;
+        clock.kills += 1;
+        Some(clock.kills)
     })
 }
 
-pub fn kill_done(runtime: &str) {
+/// A forced stop ended. `gone`: no container of the runtime is left, so nothing
+/// is forced again; otherwise the sweep may try once more after [`KILL_RETRY`].
+pub fn kill_done(runtime: &str, gone: bool) {
     with_clocks(|clocks| {
         if let Some(clock) = clocks.get_mut(runtime) {
-            clock.next_kill = Some(Instant::now() + KILL_RETRY);
+            clock.next_kill = (!gone).then(|| Instant::now() + KILL_RETRY);
         }
     })
+}
+
+/// One forced stop in flight. Dropping it reports back ([`kill_done`]), on a
+/// panic too: an attempt that never did would be the last.
+pub struct KillAttempt {
+    pub runtime: String,
+    pub gone: bool,
+}
+
+impl Drop for KillAttempt {
+    fn drop(&mut self) {
+        kill_done(&self.runtime, self.gone);
+    }
 }
 
 /// The runtime is gone: its id may be told nothing more.
@@ -772,14 +795,10 @@ mod tests {
     fn the_quit_wait_takes_what_the_deadline_leaves() {
         let now = Instant::now();
         let own = Duration::from_secs(30);
-        let allowed = |left: u64| {
-            step_allowance(
-                own,
-                now + Duration::from_secs(left),
-                AFTER_QUIT_RESERVE,
-                now,
-            )
-        };
+        let reserve = after_quit_reserve(Duration::from_secs(10));
+        assert_eq!(reserve, Duration::from_secs(32));
+        let allowed =
+            |left: u64| step_allowance(own, now + Duration::from_secs(left), reserve, now);
         assert_eq!(allowed(90), own, "a prompt runner keeps the whole wait");
         assert_eq!(allowed(62), own);
         assert_eq!(allowed(42), Duration::from_secs(10));
@@ -789,26 +808,55 @@ mod tests {
             Duration::ZERO,
             "a late runner waits for nothing"
         );
-        let passed = step_allowance(own, now, AFTER_QUIT_RESERVE, now + Duration::from_secs(5));
+        let passed = step_allowance(own, now, reserve, now + Duration::from_secs(5));
         assert_eq!(passed, Duration::ZERO);
+        // A longer configured stop keeps more back; past the bound nothing is left.
+        let long = after_quit_reserve(Duration::from_secs(45));
+        assert!(long > TEARDOWN_BOUND);
+        assert_eq!(
+            step_allowance(own, now + TEARDOWN_BOUND, long, now),
+            Duration::ZERO
+        );
     }
 
     #[test]
     fn the_sweep_forces_an_overdue_teardown_once_at_a_time() {
         let now = Instant::now();
-        assert!(
-            !kill_due("bound-b", now + TEARDOWN_BOUND * 2),
-            "no stop was asked"
-        );
+        let far = now + TEARDOWN_BOUND * 2;
+        assert_eq!(kill_due("bound-b", far), None, "no stop was asked");
         let at = deadline("bound-b");
-        assert!(!kill_due("bound-b", now), "inside the bound");
-        assert!(kill_due("bound-b", at));
-        assert!(!kill_due("bound-b", at + TEARDOWN_BOUND), "one is running");
-        kill_done("bound-b");
-        assert!(!kill_due("bound-b", Instant::now()), "the retry waits");
-        assert!(kill_due("bound-b", Instant::now() + KILL_RETRY));
+        assert_eq!(kill_due("bound-b", now), None, "inside the bound");
+        assert_eq!(kill_due("bound-b", at), Some(1));
+        assert_eq!(kill_due("bound-b", far), None, "one is running");
+        kill_done("bound-b", false);
+        assert_eq!(kill_due("bound-b", Instant::now()), None, "the retry waits");
+        assert_eq!(kill_due("bound-b", Instant::now() + KILL_RETRY), Some(2));
         forget("bound-b");
-        assert!(!kill_due("bound-b", at + TEARDOWN_BOUND * 2));
+        assert_eq!(kill_due("bound-b", far), None);
+    }
+
+    #[test]
+    fn a_forced_stop_that_left_no_container_is_the_last() {
+        let far = Instant::now() + TEARDOWN_BOUND * 4;
+        let at = deadline("bound-c");
+        assert_eq!(kill_due("bound-c", at), Some(1));
+        kill_done("bound-c", true);
+        assert_eq!(kill_due("bound-c", far), None, "nothing is left to force");
+        forget("bound-c");
+    }
+
+    #[test]
+    fn a_forced_stop_that_never_reported_back_is_tried_again() {
+        let far = Instant::now() + TEARDOWN_BOUND * 4;
+        let at = deadline("bound-d");
+        assert_eq!(kill_due("bound-d", at), Some(1));
+        // As the kill thread's unwind drops it.
+        drop(KillAttempt {
+            runtime: "bound-d".into(),
+            gone: false,
+        });
+        assert_eq!(kill_due("bound-d", far), Some(2));
+        forget("bound-d");
     }
 
     fn fake_clock() -> Arc<Mutex<Duration>> {

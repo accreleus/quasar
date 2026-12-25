@@ -90,6 +90,7 @@ fn default_runner() -> RunnerFn {
          capture_rx,
          metrics,
          adopt_rx| {
+            let runtime = session_id.clone();
             run_blocking(
                 session_id,
                 cfg,
@@ -103,6 +104,9 @@ fn default_runner() -> RunnerFn {
                 metrics,
                 adopt_rx,
             );
+            // A deadline the runner started after the manager dropped its handle has no
+            // one else to forget it.
+            crate::session::teardown::forget(&runtime);
         },
     )
 }
@@ -5953,15 +5957,17 @@ impl SessionManager {
         diagnostic_tx: &DiagnosticEventTx,
     ) -> Vec<AgentMsg> {
         let mut abandoned: Vec<String> = Vec::new();
-        let mut overdue: Vec<(String, String)> = Vec::new();
+        let mut overdue: Vec<(String, String, u32)> = Vec::new();
         for (sid, h) in self.running.iter_mut() {
             // A stop the agent decided itself (drain, shutdown, a declined runtime) starts
             // its deadline here; `session_stop` already started its own.
             if h.stop.load(Ordering::Relaxed) {
                 crate::session::teardown::deadline(&h.runtime_id);
             }
-            if !h.runner_finished() && crate::session::teardown::kill_due(&h.runtime_id, now) {
-                overdue.push((sid.clone(), h.runtime_id.clone()));
+            if !h.runner_finished() {
+                if let Some(attempt) = crate::session::teardown::kill_due(&h.runtime_id, now) {
+                    overdue.push((sid.clone(), h.runtime_id.clone(), attempt));
+                }
             }
             // A restream in flight is bounded by its own deadline, not the held TTL.
             let restreaming = h.restreaming.is_some();
@@ -6010,8 +6016,8 @@ impl SessionManager {
                 }
             }
         }
-        for (sid, runtime_id) in overdue {
-            self.force_overdue_teardown(&sid, runtime_id);
+        for (sid, runtime_id, attempt) in overdue {
+            self.force_overdue_teardown(&sid, runtime_id, attempt);
         }
         let mut out = Vec::with_capacity(abandoned.len());
         for sid in abandoned {
@@ -6872,62 +6878,70 @@ impl SessionManager {
         None
     }
 
-    /// Remove a terminal session from `running` and free its home refs from the
-    /// shared live set (#175), so the GC reaper may reap a now-tombstoned home.
-    /// The one place a session's handle goes, however it ended (a terminal report, its proof,
-    /// or a runner reaped with none): its WebTransport registration ends with it. A runtime's
-    /// tap never ends it (amendment 106), and the control plane sends no stop for a session
-    /// that is already terminal.
     /// A teardown past its bound whose runner has not finished: stop the runtime's
     /// containers from here, off the control loop. The entry stays in `running`, so it is
     /// still listed in heartbeats and no terminal is sent: the runner may hold the GPU,
     /// and a container that would not stop holds the home (agent-api.md, amendment 124).
-    fn force_overdue_teardown(&self, session_id: &str, runtime_id: String) {
-        error!(
-            token = "session-teardown-overdue",
-            "session {session_id}: teardown has not finished within {}s; stopping its \
-             containers and holding its report until the runner ends",
-            crate::session::teardown::TEARDOWN_BOUND.as_secs()
-        );
+    /// `attempt` counts from 1; a later one follows a stop that left containers behind.
+    fn force_overdue_teardown(&self, session_id: &str, runtime_id: String, attempt: u32) {
+        if attempt == 1 {
+            error!(
+                token = "session-teardown-overdue",
+                "session {session_id}: teardown has not finished within {}s; stopping its \
+                 containers and holding its report until the runner ends",
+                crate::session::teardown::TEARDOWN_BOUND.as_secs()
+            );
+        }
         let retire = self.home_source_retire.clone();
         let session_id = session_id.to_string();
         let unspawned = runtime_id.clone();
         let spawned = std::thread::Builder::new()
             .name("quasar-td-kill".into())
             .spawn(move || {
+                let mut kill = crate::session::teardown::KillAttempt {
+                    runtime: runtime_id,
+                    gone: false,
+                };
                 let gone = retire.as_ref().map_or_else(
                     || {
                         crate::runtime::configured()
                             .and_then(|runtime| {
-                                runtime.retire_session_applications(&runtime_id).wait()
+                                runtime.retire_session_applications(&kill.runtime).wait()
                             })
                             .is_ok()
                     },
-                    |retire| retire(&runtime_id),
+                    |retire| retire(&kill.runtime),
                 );
+                kill.gone = gone;
                 if gone {
                     info!(
                         token = "session-teardown-containers-gone",
-                        "session {session_id}: no container of the overdue teardown is left"
+                        "session {session_id}: no container of the overdue teardown is left \
+                         (attempt {attempt}); waiting for its runner"
                     );
                 } else {
                     warn!(
                         token = "session-teardown-containers-unverified",
                         "session {session_id}: the overdue teardown's containers could not \
-                         be proven gone; asking again"
+                         be proven gone (attempt {attempt}); asking again"
                     );
                 }
-                crate::session::teardown::kill_done(&runtime_id);
             });
         if let Err(e) = spawned {
             warn!(
                 token = "session-teardown-kill-unspawned",
                 "could not start the overdue teardown's container stop for {unspawned}: {e}"
             );
-            crate::session::teardown::kill_done(&unspawned);
+            crate::session::teardown::kill_done(&unspawned, false);
         }
     }
 
+    /// Remove a terminal session from `running` and free its home refs from the
+    /// shared live set (#175), so the GC reaper may reap a now-tombstoned home.
+    /// The one place a session's handle goes, however it ended (a terminal report, its proof,
+    /// or a runner reaped with none): its WebTransport registration ends with it. A runtime's
+    /// tap never ends it (amendment 106), and the control plane sends no stop for a session
+    /// that is already terminal.
     fn drop_running(&mut self, session_id: &str) {
         if let Some(h) = self.running.remove(session_id) {
             end_webtransport(session_id);
@@ -12604,6 +12618,56 @@ mod tests {
             mgr.running_ids().contains(&"stuck-sess".to_string()),
             "the heartbeat must still list a session whose runner has not finished"
         );
+        hold.store(true, Ordering::Relaxed);
+    }
+
+    /// A stop the agent decides itself gets no `session_stop`: the sweep starts its
+    /// deadline. Dropping the handle forgets the deadline with it.
+    #[test]
+    fn a_stop_the_agent_decided_starts_its_deadline_at_the_sweep_and_ends_it_with_the_handle() {
+        let hold = Arc::new(AtomicBool::new(false));
+        let hold2 = hold.clone();
+        let (mut mgr, _live_refs) = manager_with_runner(Arc::new(
+            move |_sid,
+                  _cfg,
+                  _evt,
+                  _diag,
+                  _stop,
+                  _sig,
+                  _swap,
+                  _display,
+                  _capture,
+                  _metrics,
+                  _adopt| {
+                while !hold2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        ));
+        let (evt_tx, _evt_rx) = mpsc::channel::<(String, SessionEvent)>(8);
+        start_seam_session(&mut mgr, "self-stop", &evt_tx);
+        mgr.running["self-stop"].stop.store(true, Ordering::Relaxed);
+        mgr.reconcile(
+            Instant::now(),
+            RUNNER_REAP_GRACE,
+            PENDING_ASSIGNMENT_TTL,
+            &mpsc::channel(8).0,
+            &diagnostic_sender(),
+        );
+        let swept = Instant::now();
+        std::thread::sleep(Duration::from_millis(10));
+        let first = crate::session::teardown::deadline("self-stop");
+        assert!(
+            first <= swept + crate::session::teardown::TEARDOWN_BOUND,
+            "the sweep did not start the deadline of a stop the agent decided"
+        );
+
+        mgr.drop_running("self-stop");
+        assert!(
+            crate::session::teardown::deadline("self-stop") > first,
+            "the dropped handle's deadline was kept"
+        );
+        crate::session::teardown::forget("self-stop");
         hold.store(true, Ordering::Relaxed);
     }
 

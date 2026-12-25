@@ -2396,19 +2396,26 @@ pub struct RunningContainer {
     writable_sources: BTreeSet<String>,
 }
 
+/// `QUASAR_APP_STOP_TIMEOUT_SECS`: the graceful window of one app container stop.
+pub(crate) fn app_stop_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("QUASAR_APP_STOP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10),
+    )
+}
+
 impl RunningContainer {
     /// Tear the container down (idempotent) on the normal stop/failure path; `Drop` is
     /// the backstop. Intentional stop is deliberately separate from removal proof: a
     /// lost stop/remove reply retains the same handle and requires another exact-ID
     /// reconciliation before any replacement may use its managed home.
     pub fn stop(&mut self) -> Result<()> {
-        let seconds: u64 = std::env::var("QUASAR_APP_STOP_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
+        let timeout = app_stop_timeout();
         self.stop_with(|application| {
             let api = crate::runtime::configured().map_err(anyhow::Error::from)?;
-            api.stop_application(application.clone(), Duration::from_secs(seconds))
+            api.stop_application(application.clone(), timeout)
                 .wait()
                 .map_err(anyhow::Error::from)?;
             api.cleanup_application(application.clone())

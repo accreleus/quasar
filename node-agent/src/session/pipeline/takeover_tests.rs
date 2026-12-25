@@ -2179,6 +2179,38 @@ impl crate::session::teardown::Sidecar for SoundServer {
     }
 }
 
+/// agent-api.md, amendment 124: the transport release is inside the teardown deadline, so
+/// a session end starts the deadline before it lets the transport go.
+#[test]
+fn a_session_end_starts_its_deadline_before_it_releases_the_transport() {
+    use crate::session::source::{AppSource, SessionResources};
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let host = Host::start("deadline-end");
+    let res = SessionResources::with_sidecar(
+        "takeover-deadline-end",
+        Box::new(SoundServer {
+            capture: audio_capture(&host),
+            at_stop: Arc::new(Mutex::new(None)),
+        }),
+    );
+    let sink = format!("takeover-deadline-end-app-{}", std::process::id());
+    let mut source = AppSource::new(&host.cfg, "takeover-deadline-end", &sink, &sink, &res, None)
+        .expect("app source");
+
+    let log = logged(|| crate::session::runner::stop_source(&mut source, &host.transports, None));
+    crate::session::teardown::forget("takeover-deadline-end");
+
+    let started = log.find("session-end-deadline");
+    let released = log.find("session-transport-released");
+    assert!(
+        matches!((started, released), (Some(started), Some(released)) if started < released),
+        "the deadline starts before the transport is released:\n{log}"
+    );
+}
+
 /// #588: every session end stops the sound server under a capture that is still PLAYING
 /// (`session::teardown`, "Audio ordering"), and the capture's report of that read as an
 /// audio fault.

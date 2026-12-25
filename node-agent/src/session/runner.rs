@@ -2881,23 +2881,40 @@ pub(crate) fn stop_source(
     transports: &SessionTransports,
     launch: Option<&super::launch_helper::LaunchSocket>,
 ) {
+    // First: an end the runner decided itself has no clock yet, and the transport release
+    // below must be inside it (agent-api.md, amendment 124). Guarded by
+    // `takeover_tests::a_session_end_starts_its_deadline_before_it_releases_the_transport`.
+    let deadline = super::teardown::deadline(source.session_id());
+    tracing::info!(
+        token = "session-end-deadline",
+        "session end: {:?} of the teardown bound left",
+        deadline.saturating_duration_since(Instant::now())
+    );
     pipeline::Transport::release(transports);
     tracing::info!(
         token = "session-transport-released",
         "video transport released ahead of the source teardown"
     );
     transports.audio_pipeline.stop_reporting();
-    // The stop may have been asked long before the runner got here (a swap in flight): the
-    // wait then gives way to the container stop, which the deadline has to cover first.
-    let deadline = super::teardown::deadline(source.session_id());
-    let quit = super::teardown::step_allowance(
-        END_QUIT_BOUND,
+    let quit = end_quit_wait(
         deadline,
-        super::teardown::AFTER_QUIT_RESERVE,
         Instant::now(),
+        super::container::app_stop_timeout(),
     );
     quit_game_for_end(launch, "session end", quit);
     source.teardown();
+}
+
+/// The game-quit wait of a session end: [`END_QUIT_BOUND`], or what `deadline` leaves once
+/// the container stops after it are kept back. The stop may have been asked long before the
+/// runner got here (a swap in flight).
+fn end_quit_wait(deadline: Instant, now: Instant, stop_timeout: Duration) -> Duration {
+    super::teardown::step_allowance(
+        END_QUIT_BOUND,
+        deadline,
+        super::teardown::after_quit_reserve(stop_timeout),
+        now,
+    )
 }
 
 /// The `codec.switched` events the WebTransport tap queued, onto the reliable lane (#1299).
@@ -6110,6 +6127,26 @@ fn roll_back_stopped_app(
 
 #[cfg(test)]
 mod tests {
+    /// A session end's game-quit wait gives way to the container stops its deadline covers.
+    #[test]
+    fn a_session_ends_quit_wait_gives_way_to_the_container_stops() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let wait = |left: u64, stop: u64| {
+            super::end_quit_wait(
+                now + Duration::from_secs(left),
+                now,
+                Duration::from_secs(stop),
+            )
+        };
+        assert_eq!(wait(90, 10), super::END_QUIT_BOUND);
+        assert_eq!(wait(40, 10), Duration::from_secs(8));
+        assert_eq!(wait(20, 10), Duration::ZERO);
+        // A longer `QUASAR_APP_STOP_TIMEOUT_SECS` takes more of it.
+        assert_eq!(wait(90, 30), Duration::from_secs(18));
+        assert_eq!(wait(90, 45), Duration::ZERO);
+    }
+
     use super::{
         app_exit_event, audio_path_label, client_link, context_object_identity,
         effective_encoder_device_path, fold_display_update, ice_is_connected, idle_reap_reason,
