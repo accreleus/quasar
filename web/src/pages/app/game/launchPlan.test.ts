@@ -5,11 +5,11 @@ import type { ProfilesResponse } from "../../../api/types";
 import { optionsFor } from "../launchOptions";
 import { launchPlan, type LaunchPlan } from "./launchPlan";
 
-const profile = (id: string, height: number, eligibility: string) => {
+const profile = (id: string, height: number, eligibility: string, codecs = ["hevc", "h264"]) => {
   const width = Math.round((height * 16) / 9);
   const rung = (codec: string, position: number) => ({ id: `${id}-${codec}`, display_name: id, codec, width, height, fps: 60, nominal_bitrate_kbps: 8000, position, eligibility, reasons: [] });
   // HEVC first, so a browser without H.264 still decodes each profile and only one-click changes.
-  return { id, display_name: id, description: "", nominal: { width, height, fps: 60, bitrate_kbps: 8000 }, eligibility, reasons: [], rungs: [rung("hevc", 1), rung("h264", 2)] };
+  return { id, display_name: id, description: "", nominal: { width, height, fps: 60, bitrate_kbps: 8000 }, eligibility, reasons: [], rungs: codecs.map((c, i) => rung(c, i + 1)) };
 };
 /** p-gone is not in the menu: outside the app's allow-list. */
 const menu = (recommended: string) =>
@@ -17,7 +17,7 @@ const menu = (recommended: string) =>
     recommended_id: recommended,
     confidence: "high",
     notes: [],
-    profiles: [profile("p-rec", 1080, "eligible"), profile("p-ok", 720, "eligible"), profile("p-risky", 1440, "risky"), profile("p-bad", 2160, "ineligible")],
+    profiles: [profile("p-rec", 1080, "eligible"), profile("p-ok", 720, "eligible"), profile("p-risky", 1440, "risky"), profile("p-bad", 2160, "ineligible"), profile("p-h264", 900, "eligible", ["h264"])],
   }) as unknown as ProfilesResponse;
 
 type Policy = "inherit" | "prefer" | "force";
@@ -71,17 +71,27 @@ const rows: Row[] = [
   { name: "account default, no H.264", prefs: L("p-ok"), h264: false, want: plan("p-ok", false, null, "p-ok") },
   { name: "force pin, risky", policy: "force", pin: "p-risky", prefs: L(), want: plan("p-risky", false, null, "p-risky") },
 
-  // A server pick that cannot stream here, overrides allowed: the recommendation is sent.
-  { name: "account default, ineligible", prefs: L("p-bad"), want: plan("p-bad", false, null, null) },
-  { name: "global default, ineligible", prefs: L(undefined, "p-bad"), want: plan("p-bad", false, null, null) },
+  // The server skips a default it calls ineligible (amendment 129), so Play is what it is without one.
+  { name: "account default, ineligible", prefs: L("p-bad"), want: plan(null, true, null, null) },
+  { name: "account default, ineligible, falls to the global", prefs: L("p-bad", "p-ok"), want: plan("p-ok", true, null, "p-ok") },
+  { name: "account default, ineligible, falls to a risky global", prefs: L("p-bad", "p-risky"), want: plan("p-risky", false, null, "p-risky") },
+  { name: "account and global defaults, ineligible", prefs: L("p-bad", "p-bad"), want: plan(null, true, null, null) },
+  { name: "account default, ineligible, risky recommendation", prefs: L("p-bad"), rec: "p-risky", want: plan(null, false, null, null) },
+  { name: "global default, ineligible", prefs: L(undefined, "p-bad"), want: plan(null, true, null, null) },
+  { name: "account default outside the menu, global ineligible", prefs: L("p-gone", "p-bad"), want: plan(null, true, null, null) },
+  // Eligible to the server; only this browser cannot decode it. The server does not skip it.
+  { name: "account default H.264-only, no H.264", prefs: L("p-h264", "p-ok"), h264: false, want: plan("p-h264", false, null, null) },
+
+  // A server pick that cannot stream here and is not skipped: the recommendation is sent.
   { name: "prefer pin, ineligible", policy: "prefer", pin: "p-bad", prefs: L("p-ok"), want: plan("p-bad", false, null, null) },
   { name: "prefer pin outside the menu (never skipped)", policy: "prefer", pin: "p-gone", prefs: L("p-ok"), want: plan("p-gone", false, null, null) },
-  { name: "admin, account default ineligible", admin: true, prefs: L("p-bad"), want: plan("p-bad", false, null, null) },
+  { name: "admin, account default ineligible (never skipped)", admin: true, prefs: L("p-bad", "p-ok"), want: plan("p-bad", false, null, null) },
 
   // Overrides off: the account default is not honoured, so Play lets the server pick (global default, then recommendation) (#721).
   { name: "overrides off, none, risky recommendation", prefs: Loff(), rec: "p-risky", want: plan(null, true, "overrides", null) },
   { name: "overrides off, account default ignored", prefs: Loff("p-ok"), want: plan(null, true, "overrides", null) },
-  { name: "overrides off, account default ignored for the global default", prefs: Loff("p-ok", "p-bad"), want: plan("p-bad", true, "overrides", null) },
+  { name: "overrides off, account default ignored for the global default", prefs: Loff("p-ok", "p-risky"), want: plan("p-risky", true, "overrides", "p-risky") },
+  { name: "overrides off, global ineligible is skipped, never for the account default", prefs: Loff("p-ok", "p-bad"), want: plan(null, true, "overrides", null) },
   { name: "overrides off, prefer pin", policy: "prefer", pin: "p-ok", prefs: Loff(), want: plan("p-ok", true, "overrides", "p-ok") },
   { name: "overrides off, remembered", prefs: Loff(), remembered: true, want: plan(null, true, "overrides", null) },
   // A force pin the menu offers keeps Change (its codec), and Play still sends nothing.
@@ -106,7 +116,7 @@ describe("launchPlan", () => {
     const prefs = r.prefs
       ? { default_profile_id: r.prefs.def ?? null, steam_dialogs: "show" as const, global_default_profile_id: r.prefs.global ?? null, user_overrides_allowed: r.prefs.overrides ?? true }
       : null;
-    const got = launchPlan({ app, model, recommendedId: data.recommended_id, prefs, isAdmin: r.admin ?? false, h264, remembered: r.remembered ?? false });
+    const got = launchPlan({ app, model, data, prefs, isAdmin: r.admin ?? false, h264, remembered: r.remembered ?? false });
     expect(got).toEqual(r.want);
   });
 });

@@ -198,7 +198,7 @@ function StreamSection() {
   const hadFocus = useRef(false);
   const prefs = res.data;
   const recommended = `Recommended (${prefs?.recommendedName ?? "for this device"})`;
-  // What the empty choice launches (#814): the admin's global default when one is set, else the recommendation.
+  // What the empty choice asks for (#814): the admin's global default when one is set, else the recommendation.
   const emptyLabel = prefs?.adminDefaultName ? `Admin default (${prefs.adminDefaultName})` : recommended;
   // With overrides off the stored default is not what a launch starts (#721): say the admin's default.
   const current =
@@ -218,8 +218,8 @@ function StreamSection() {
         (d, r) => ({ ...d, defaultId: r.default_profile_id ?? "" }),
       );
       const name = prefs?.profiles.find((p) => p.id === id)?.name;
-      const again = prefs?.adminDefaultName ? `the admin's default (${prefs.adminDefaultName})` : "the recommendation";
-      setStatus({ ok: true, text: name ? `Saved. Your next launch asks for ${name}.` : `Saved. Launches use ${again} again.` });
+      const again = prefs?.adminDefaultName ? `ask for the admin's default (${prefs.adminDefaultName})` : "use the recommendation";
+      setStatus({ ok: true, text: name ? `Saved. Your next launch asks for ${name}.` : `Saved. Launches ${again} again.` });
     } catch (e) {
       setStatus({ ok: false, text: e instanceof ApiError ? e.message : "Could not save the stream default." });
     } finally {

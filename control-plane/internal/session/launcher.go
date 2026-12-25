@@ -101,7 +101,7 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 		in := c.probeEvalInput(ctx, userID, lp.DeviceID, lp.AppID)
 		lp.evalIn = &in
 		ev := profile.EvaluateLaunchProfiles(restriction.Filter(catalog), in)
-		resolved, err := c.store.ResolveDefaultProfile(ctx, userID, app, ev.RecommendedID, restriction)
+		resolved, err := c.store.ResolveDefaultProfile(ctx, userID, app, ev.RecommendedID, restriction, usableDefaults(ev.Profiles, lp))
 		if err != nil {
 			return LaunchResult{}, err
 		}

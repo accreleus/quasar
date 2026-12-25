@@ -139,7 +139,7 @@ export function useGamePage(app: App) {
   const planned = useMemo(() => {
     if (!loaded || prefs === undefined) return null;
     const m = optionsFor({ app, data: loaded, caps: codecCaps, isAdmin });
-    const plan = launchPlan({ app, model: m, recommendedId: loaded.recommended_id, prefs, isAdmin, h264: codecCaps.h264, remembered });
+    const plan = launchPlan({ app, model: m, data: loaded, prefs, isAdmin, h264: codecCaps.h264, remembered });
     return { plan, model: plan.seedId ? { ...m, seed: defaultDraft(m.space, plan.seedId) } : m };
   }, [loaded, prefs, app, codecCaps, isAdmin, remembered]);
   const model = planned?.model ?? null;
