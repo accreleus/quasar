@@ -752,9 +752,11 @@ export interface NativeHealth {
 /** Additive superset of DeviceCapabilities — protocol/native-client.md. */
 export interface NativeCapabilities extends Omit<DeviceCapabilities, "client_type" | "media_engine"> {
   client_type: "native" | "web";
-  /** Amendment 125: an open lower-case name; absent on a native report reads as GStreamer. */
+  /** Amendment 125: an open lower-case name; absent is unknown. */
   media_engine?: string;
   media_engine_version?: string;
+  ice_library?: string;
+  ice_library_version?: string;
   report_version?: number;
   client_name?: string;
   client_version?: string;
