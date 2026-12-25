@@ -57,17 +57,29 @@ expected is listed under "Assumed, not verified".
   newest one mounted. With none mounted it says so and exits, so the admin reads the reason in
   `app_exited_early`. It never downloads a Proton itself: umu does that only when `PROTONPATH` is a
   codename such as `GE-Proton`, and that would go around ADR 0013.
-- **Valve's Steam Linux Runtime is part of the image, pinned.** umu needs it to run Proton. Left
-  alone, umu downloads the latest public beta into each home (175 MB compressed), so every user of
-  every game would hold a copy nobody pinned. `UMU_RUNTIME_UPDATE=0` stops the update check. With
-  the runtime in the image a single-player game can keep `network: none`.
+- **Valve's Steam Linux Runtime is not in our image. The host fetches it from Valve, once.** umu
+  needs it to run Proton. Left alone, umu downloads the latest public beta into each home (175 MB
+  compressed), so every user of every game would hold a copy nobody pinned. Instead the agent
+  downloads one pinned version from `repo.steampowered.com` the first time a Windows app starts on
+  the host, checks it against a digest kept in our source, and mounts it read-only into the app, as
+  it does for a GE-Proton build. The agent already has that downloader for NVIDIA's NVRTC library
+  (`node-agent/src/artifact.rs`, `cuda_runtime.rs`). The first launch waits for the download; if it
+  fails, the launch fails and the message names the download. `UMU_RUNTIME_UPDATE=0` stops umu's own
+  update check. The app itself needs no network for this, so a single-player game can keep
+  `network: none`. Running Proton without the runtime would drop the download, but umu 1.4.4's
+  manual has no option for it, so it is only the fallback to measure if the mount does not work.
 - **Game files are a folder the admin puts on the host**, shared read-only by an app mount and
   allowed in `QUASAR_APP_MOUNT_ALLOW`. The admin sets the game up once and every user gets a prefix
-  of their own, with their own saves and registry. A game that writes next to its executable does
-  not work this way, and a `:rw` mount is no answer, because users would overwrite each other.
+  of their own, with their own saves and registry.
+- **A game that writes into its install folder** (settings, saves or a patcher beside the
+  executable) gets a "read-only" error on that write. Depending on the game it shows an error, loses
+  the setting, or does not start. The shared copy never changes, so no user can break the game for
+  another. A `:rw` mount is no answer, because users would overwrite each other. Such a game needs a
+  full copy per user, which is what the installer unit gives: until then the docs page says these
+  games are not supported, and how to recognise one.
 - **The app asks for the tools.** A new runtime-spec key, `compat_tools: true`, set by the image's
   manifest entry, makes the control plane send the existing `session_assign.compat_tools` block. The
-  agent does not change.
+  agent treats the block as it does today, and also mounts the runtime for such an app.
 - **A Quick switch into a Windows app needs the tools already mounted.** A swap sends no tools and
   the agent carries the running session's. A session that mounted none is refused with the existing
   `compat_tool_missing`, and the game is launched on its own.
@@ -88,7 +100,7 @@ expected is listed under "Assumed, not verified".
 | Install by command | copy files, or run the installer | `bottles-cli new`, `add` | `lutris -i <file>`, windows appear | needs a store login first | no |
 | Prefix lives in | the path we set | its own data folder | its own data folder | its own data folder | the desktop's home |
 | Proton comes from | Quasar's tools | its own download | its own download, through umu | its own download, through umu | its own download |
-| Size to add | about 0.2 GB on the Steam runtime layers | 0.5 GB plus a 1.1 GB GNOME runtime, installed | 1.0 GB as Flatpak, installed | 0.6 GB as Flatpak, installed | none |
+| Size to add | little on the Steam runtime layers, plus a 0.2 GB runtime once per host | 0.5 GB plus a 1.1 GB GNOME runtime, installed | 1.0 GB as Flatpak, installed | 0.6 GB as Flatpak, installed | none |
 | Tile per game | yes | possible, through its library | possible, through its library | possible, through its library | no, one desktop tile |
 
 - **(a) umu-launcher, recommended.** GE-Proton's README says running it outside Steam "is only
@@ -121,14 +133,16 @@ running (Steam, Epic, Ubisoft, EA) is not served by naming its executable.
 ## Not in the first version
 
 - Bottles, Lutris and Heroic images, and any Wine or Proton upload (ADR 0013 stays as it is).
-- Installers, finding games in a folder, and tiles made automatically.
+- Store accounts (Epic, GOG, Amazon).
+- Finding games in a folder, and tiles made automatically. Installers come second (unit 2).
 - A Proton choice per game, protonfixes by game id, and the anti-cheat runtimes.
 - A prefix shared between users or between games, library drives (ADR 0016, #1831) for these apps,
   and Hot Loading, which is for Steam.
 
 ## New contract surface
 
-Additive, and it needs the owner's sign-off before unit 1 is built. No migration.
+Additive, no migration. The direction is approved (see "Decisions"). The text still goes through a
+contract amendment with two reviews, once there is code for it. That is not in 0.6.9.
 
 - `agent-api.md`, `session_assign.compat_tools`: "only for a Steam-family app" becomes "for a
   Steam-family app, or an app whose effective runtime spec sets `compat_tools: true`". For the
@@ -136,6 +150,7 @@ Additive, and it needs the owner's sign-off before unit 1 is built. No migration
 - `control-api.md` §Compatibility tools, "What the session receives" and the swap rule: the same
   widening, and the refusal of a Quick switch from a session that mounted no tool.
 - `control-api.md`, runtime spec: the key `compat_tools` (boolean, default false).
+- How the app learns where the runtime is mounted: a fixed path, stated beside the tools' one.
 - `schema.md`, `sessions.compat_tool_names`: wording only, it now covers these sessions too.
 
 ## Build plan
@@ -143,50 +158,70 @@ Additive, and it needs the owner's sign-off before unit 1 is built. No migration
 1. **One Windows game from a shared folder (the smallest useful unit).** *Images repo*: the image,
    wrapper, verify script and manifest entry. *Control plane*: add the key
    to the copied set in `internal/images/launch_profile.go` (creating or editing an app stamps it
-   from there), widen `compatToolsFor`, refuse the swap. *Contract*: the text above. *Web*: none, the editor has
+   from there), widen `compatToolsFor`, refuse the swap. *Agent*: fetch the pinned runtime and mount
+   it. *Contract*: the text above. *Web*: none, the editor has
    the fields. *Docs*: one page, "Add a Windows game". Risk: medium, all of it in the assumptions
    below, so the image is built and run by hand on a lab host before the contract text is merged.
    Lab rows on the AMD and the NVIDIA lab host, with a Windows program that may be freely shared: it
    streams, closing it ends the session, a starter program does not end it early, two users get
    separate prefixes, and a disabled tool gives the clear message.
-2. **A Proton choice per app.** *Contract*, *migration*, *control plane*, *web* (the app editor),
+2. **Installers.** *Images repo* mostly: a first launch that runs a GOG-style setup program into the
+   user's prefix, then the game. Serves games that write beside their executable, at the cost of a
+   full copy per user. Risk: medium, installers differ.
+3. **A Proton choice per app.** *Contract*, *migration*, *control plane*, *web* (the app editor),
    and *images repo* for the variable. Placement then treats "tool not installed here" as
    ineligible, as it does for Steam. The tool mappings table is keyed by Steam appid, so this needs
    a column on the app or a wider key. Risk: medium.
-3. **Installers.** *Images repo* mostly: a first launch that runs a GOG-style setup program into the
-   user's prefix, then the game. Serves games that write beside their executable, at the cost of a
-   full copy per user. Risk: medium, installers differ.
 4. **An "Add a Windows game" form** that picks the folder, executable and artwork. *Web*, and the
    *control plane* and *agent* if it lists a host's files. Risk: low without the listing.
 5. **Heroic as a library provider.** *All four*, including the frozen provider and external-id
-   checks, a scanner and store logins. Large, high risk, and only if owners ask for store accounts.
+   checks, a scanner and store logins. Large, high risk, and not planned.
 
-Option (e) can be a docs page at any time, after one lab row shows that Lutris or Bottles installs
-and streams a game in a desktop session.
+Option (e) becomes a docs page only after somebody has installed and streamed a game that way in a
+desktop session from start to finish, with a recording.
 
-## Questions for the owner
+## Decisions
 
-1. Is one tile per game right, or is one launcher tile per user what you want? The requester was
-   asked the same and had not answered when this was written.
-2. Which source of games comes first: ready folders (unit 1), installers (unit 3) or store accounts
-   (unit 5)?
-3. Is one read-only copy of a game with a prefix per user acceptable as the first version, knowing
-   that games that write beside their executable will not work?
-4. May a published image contain Valve's Steam Linux Runtime? umu's README says its
-   parts are under various open-source licences; nobody has checked our duties when we redistribute
-   it. The other ways are a
-   download into each home, or an image built on the host.
-5. Do you sign off the contract widening above?
-6. Should the desktop recipe be tested and published now as the interim answer?
+Made on 2026-12-25 by the 0.6.9 planning agent, which the owner told to decide without waiting.
+They are not the owner's own answers, and the owner can overrule them. The requester has been asked
+about 1 and 2 on the issue and has not answered yet; an answer that disagrees reopens them.
+
+1. One tile per game, not one launcher tile.
+2. Ready folders first (unit 1), then installers (unit 2). No store accounts in the first version.
+3. One read-only copy of a game, and one prefix per user.
+4. Our images do not contain Valve's Steam Linux Runtime for now. The host fetches it from Valve, or
+   the design does without it. Shipping it ourselves stays the owner's decision; the terms we read
+   are below.
+5. Widening `compat_tools` is approved as the direction. The contract text is not signed.
+6. No desktop recipe until somebody has run it from start to finish.
+
+### Licence terms read for the Steam Linux Runtime
+
+This is what the texts say, not a legal opinion.
+
+- [`COPYING` in ValveSoftware/steam-runtime](https://github.com/ValveSoftware/steam-runtime/blob/master/COPYING):
+  "This is a collection of software packages and scripts to build them. The individual packages each
+  have their own licensing terms included with them." Only Valve's own scripts and documentation
+  carry a permission notice there.
+- [umu-launcher's README](https://github.com/Open-Wine-Components/umu-launcher/blob/1.4.4/README.md),
+  repeating Valve's notes: "The Steam Runtime contains many third-party software packages under
+  various open-source licenses", with a link to the full source.
+- [Valve's image directory](https://repo.steampowered.com/steamrt4/images/): each version has a
+  `sources/` folder, package manifests and a `source-required.txt`, but no licence file beside them.
+- [Steam Subscriber Agreement](https://store.steampowered.com/subscriber_agreement/): covers software
+  downloaded "via Steam". It does not mention this runtime or files fetched from Valve's repository.
+
+We found no single licence for the runtime as a whole. The licence files in Valve's own GitLab could
+not be read (access refused), and nobody has gone through the packages one by one.
 
 ## Assumed, not verified
 
 - umu and Proton run in our app container with `/proc` masked and `no_new_privileges` on. The Steam
   image runs the same kind of runtime with `/proc` masked, but nobody has tried umu.
-- umu accepts a runtime baked into a read-only image. It writes lock and marker files beside the
+- umu accepts a runtime mounted read-only from the host. It writes lock and marker files beside the
   runtime, so the wrapper may have to link or copy parts of it into the home.
-- The baked runtime fits every GE-Proton build a fleet enables. GE-Proton11-19 asks for
-  `steamrt4`; a release that asks for another would need a new image.
+- One pinned runtime fits every GE-Proton build a fleet enables. GE-Proton11-19 asks for
+  `steamrt4`; a release that asks for another would need a second pin.
 - The wrapper can tell when a prefix is idle. Valve's runtime helper adopts processes that outlive
   their parent and has a timeout option to end them, off by default; what it does under umu was not
   measured.
@@ -203,7 +238,8 @@ and streams a game in a desktop session.
 - [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom): README, licence and release
   GE-Proton11-19 (599 MB). [Proton](https://github.com/ValveSoftware/Proton/tree/proton_11.0):
   `proton` and `steam_helper/steam.c`.
-- Steam Linux Runtime: [images](https://repo.steampowered.com/steamrt4/images/) (4.0.20261209) and
+- Steam Linux Runtime: [images](https://repo.steampowered.com/steamrt4/images/) (4.0.20261209 and
+  4.0.20261110) and
   [steam-runtime-tools](https://gitlab.steamos.cloud/steamrt/steam-runtime-tools), files
   `docs/distro-assumptions.md`, `pressure-vessel/adverb.1.md` and `pressure-vessel/wrap.1.md`.
 - Bottles: [repository](https://github.com/bottlesdevs/Bottles),
