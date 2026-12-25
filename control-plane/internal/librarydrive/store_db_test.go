@@ -457,7 +457,8 @@ func TestCreateRefusalsCarryTheirReason(t *testing.T) {
 
 // Reserved roots, rule 2: every case in which a runtime on the host may still be bound to a
 // source that overlaps H, and its neighbours that are not one.
-// Red when boundSQL loses its NULL arm, its hold arm or orphanHoldSQL, or stops scoping by host.
+// Red when boundSQL loses its NULL arm or its host, mayRunSQL its hold arm, or checkNotInUse
+// orphanHoldSQL.
 func TestDeclareRefusedWhileARuntimeMayStillBeBound(t *testing.T) {
 	h := newHarness(t)
 	other := h.addHost("drive-host-2")
@@ -652,6 +653,36 @@ func TestAssignReplacesTheSubjects(t *testing.T) {
 
 // A delete retires and keeps the root reserved; only the release forgets it, and it is refused
 // while a runtime may still hold the drive, the missing historical row included.
+// The two messages of in_use: which refusal waiting clears, and which it does not.
+// Red when clearsItselfSQL loses an arm, or checkNotInUse its `case clears`.
+func TestInUseSaysWhetherItClearsByItself(t *testing.T) {
+	h := newHarness(t)
+	ended := func(ago string) string {
+		id := h.session(h.host, "stopped", []string{"/mnt/games"})
+		h.exec(`UPDATE sessions SET ended_at = now() - $2::interval WHERE id = $1::uuid`, id, ago)
+		return id
+	}
+	for _, tc := range []struct {
+		what, want string
+		setup      func()
+	}{
+		{"a live session", inUseClears, func() { h.session(h.host, "running", []string{"/mnt/games"}) }},
+		{"a hold whose proof is on its way", inUseClears, func() { h.hold(ended("10 seconds")) }},
+		{"an old session its host still lists", inUseClears, func() { h.mark(ended("1 hour"), "teardown_held") }},
+		{"a hold awaiting repair", inUseUnproven, func() { h.hold(ended("1 hour")) }},
+		{"a hold whose session row is missing", inUseUnproven, func() { h.hold(missingSession) }},
+	} {
+		h.reset()
+		tc.setup()
+		status, out, _ := h.do("POST", "/v1/admin/library-drives", h.admin, driveBody("Games", h.steam, h.host, "/mnt/games", "/mnt/library"))
+		h.refused(tc.what, status, out, "in_use")
+		e, _ := out["error"].(map[string]any)
+		if msg, _ := e["message"].(string); !strings.HasSuffix(msg, tc.want) {
+			t.Errorf("%s: message %q, want it to end %q", tc.what, msg, tc.want)
+		}
+	}
+}
+
 // Red when Retire deletes the row, when Release drops its held read or orphanHoldSQL, or when
 // Release accepts a live drive.
 func TestDeleteRetiresAndReleaseForgets(t *testing.T) {

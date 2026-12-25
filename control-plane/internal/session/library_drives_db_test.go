@@ -401,6 +401,52 @@ func TestNoAppCommandGoesToAConnectionWithoutDriveSupportOnAHostWithARoot(t *tes
 	})
 }
 
+// A command whose reserved-roots list cannot be read is not sent on any connection, and the
+// session ends with the fixed text; one that carries a drive to a connection without support
+// keeps the drive code. Red when sendHomeBoundAssign or sendSessionStart writes a text of its
+// own, or when sendSessionStart stops asking drivesEpoch.
+func TestACommandWhoseReservedRootsCannotBeReadIsNotSent(t *testing.T) {
+	for _, tc := range []struct {
+		what, kind string
+		nth        int  // the ordered command whose list cannot be read
+		drop       bool // the start's connection does not support drives
+		text, code string
+	}{
+		{"session_assign", "assign", 1, false, hostStateUnreadText, ""},
+		{"session_start", "start", 2, false, hostStateUnreadText, ""},
+		{"session_start without drive support", "start", 2, true, driveUnsupportedText, failureDriveUnsupported},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			f, _ := newDriveFixture(t)
+			rename := func(from, to string) {
+				if _, err := f.pool.Exec(context.Background(), `ALTER TABLE library_drives RENAME COLUMN `+from+` TO `+to); err != nil {
+					t.Errorf("rename %s: %v", from, err)
+				}
+			}
+			commands := 0
+			f.disp.mu.Lock()
+			f.disp.dropDrivesAfterAssign = tc.drop
+			f.disp.beforeBuild = func() func() {
+				if commands++; commands != tc.nth {
+					return func() {}
+				}
+				rename("host_path", "host_path_unread")
+				return func() { rename("host_path_unread", "host_path") }
+			}
+			f.disp.mu.Unlock()
+			id := f.mustLaunch(t, f.steam).Session.ID
+			waitState(t, f, id, "failed")
+			if got := f.get(t, id); deref(got.ErrorMessage) != tc.text || deref(got.FailureCode) != tc.code {
+				t.Errorf("failed row error=%q failure_code=%q, want %q and %q",
+					deref(got.ErrorMessage), deref(got.FailureCode), tc.text, tc.code)
+			}
+			if n := f.sent(tc.kind, id); n != 0 {
+				t.Errorf("%ss sent = %d, want none", tc.kind, n)
+			}
+		})
+	}
+}
+
 // Checked means sent. On a connection without drive support, "this host has no reserved root"
 // still holds when session_assign, session_start or session_swap_app enters the queue: the
 // host row's key share is kept until then, and a drive POST takes that row FOR UPDATE first.

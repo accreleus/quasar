@@ -216,16 +216,15 @@ func checkEnabledCount(ctx context.Context, tx Querier, appID, hostID, except st
 const mayRunSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held OR s.adopter_stop_pending
 		OR EXISTS (SELECT 1 FROM managed_home_claims c WHERE c.pending_home_session_id = s.id))`
 
-// boundSQL is true while a runtime on host $1 may still be bound to a source overlapping $2.
-// One statement, so a session that ends between two reads is not missed. NULL mount_sources
-// and a hold whose session row is missing count as bound to every path.
-var boundSQL = `SELECT EXISTS (
-		SELECT 1 FROM sessions s
-		WHERE s.host_id = $1::uuid
-		  AND ` + mayRunSQL + `
-		  AND (s.mount_sources IS NULL
-		       OR EXISTS (SELECT 1 FROM unnest(s.mount_sources) src WHERE ` + sqlOverlaps("src", "$2::text") + `)))
-	OR ` + orphanHoldSQL
+// clearsItselfSQL is the part of mayRunSQL that waiting clears. An ended session's proof gets
+// the time a settling hold gets (session.homeHoldSettleWindow); one overdue may never come.
+const clearsItselfSQL = `(s.state NOT IN ('stopped','failed') OR s.teardown_held
+		OR COALESCE(s.ended_at, s.updated_at) > now() - interval '2 minutes')`
+
+// boundSQL: session s on host $1 has a source overlapping $2. NULL mount_sources counts as
+// bound to every path.
+var boundSQL = `s.host_id = $1::uuid AND (s.mount_sources IS NULL
+		OR EXISTS (SELECT 1 FROM unnest(s.mount_sources) src WHERE ` + sqlOverlaps("src", "$2::text") + `))`
 
 // orphanHoldSQL: a cleanup hold on host $1 names a session whose row is gone. A claim with no
 // host lost it to a host delete, so its runtime was on no host that still has a row: every
@@ -234,6 +233,30 @@ const orphanHoldSQL = `EXISTS (
 		SELECT 1 FROM managed_home_claims c
 		WHERE c.pending_home_session_id IS NOT NULL AND c.host_id = $1::uuid
 		  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = c.pending_home_session_id))`
+
+// checkNotInUse refuses while a runtime of the sessions `which` picks ($1 the host, $2 arg) may
+// still run, or while a hold on the host names no session row. One statement, so a session that
+// ends between two reads is not missed.
+func checkNotInUse(ctx context.Context, tx Querier, which, what, hostID, arg string) error {
+	var held, clears bool
+	if err := tx.QueryRow(ctx, `SELECT count(*) > 0 OR `+orphanHoldSQL+`, COALESCE(bool_or(`+clearsItselfSQL+`), false)
+		FROM sessions s WHERE `+which+` AND `+mayRunSQL, hostID, arg).Scan(&held, &clears); err != nil {
+		return fmt.Errorf("read runtimes in use: %w", err)
+	}
+	switch {
+	case !held:
+		return nil
+	case clears:
+		return conflict("in_use", what+"; "+inUseClears)
+	}
+	return conflict("in_use", what+"; "+inUseUnproven)
+}
+
+const (
+	inUseClears = "it clears by itself once that runtime's cleanup is proven, so retry later"
+	// A home claim release does not end the hold of a host that still has a row (#347).
+	inUseUnproven = "that runtime's session is over but its cleanup was never proven: only its agent's proof clears this, or forgetting the host"
+)
 
 // checkRoot is the reserved-roots rules a POST holds its root to, under the drive lock and
 // the host's row lock.
@@ -264,7 +287,7 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 			}
 		}
 	}
-	var home, bound bool
+	var home bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM user_homes
 		WHERE host_id = $1::uuid AND provider = 'local' AND `+sqlOverlaps("ref", "$2::text")+`)`,
 		hostID, root).Scan(&home); err != nil {
@@ -273,11 +296,9 @@ func checkRoot(ctx context.Context, tx Querier, hostID, root string) error {
 	if home {
 		return conflict("overlaps_home", "host_path overlaps a managed home recorded for this host")
 	}
-	if err := tx.QueryRow(ctx, boundSQL, hostID, root).Scan(&bound); err != nil {
-		return fmt.Errorf("read bound runtimes: %w", err)
-	}
-	if bound {
-		return conflict("in_use", "a runtime on this host may still be bound to a path that overlaps host_path; retry once its session has ended and its cleanup is proven")
+	if err := checkNotInUse(ctx, tx, boundSQL,
+		"a runtime on this host may still be bound to a path that overlaps host_path", hostID, root); err != nil {
+		return err
 	}
 	if len(roots) >= maxRootsPerHost {
 		return conflict("too_many_roots", fmt.Sprintf("the host already has %d reserved roots; release one first", maxRootsPerHost))
@@ -499,17 +520,9 @@ func (s *Store) Release(ctx context.Context, actorID, id string) error {
 	if !retired {
 		return conflict("not_retired", "the drive is not retired; delete it first")
 	}
-	var held bool
-	err = tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM sessions s
-			WHERE s.library_drives @> jsonb_build_array(jsonb_build_object('id', $2::text))
-			  AND `+mayRunSQL+`)
-		OR `+orphanHoldSQL, hostID, id).Scan(&held)
-	if err != nil {
-		return fmt.Errorf("read sessions holding the drive: %w", err)
-	}
-	if held {
-		return conflict("in_use", "a runtime may still hold the drive; retry once its session has ended and its cleanup is proven")
+	if err := checkNotInUse(ctx, tx, `s.library_drives @> jsonb_build_array(jsonb_build_object('id', $2::text))`,
+		"a runtime may still hold the drive", hostID, id); err != nil {
+		return err
 	}
 	var folders int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM library_drive_folders WHERE drive_id = $1::uuid`, id).Scan(&folders); err != nil {
