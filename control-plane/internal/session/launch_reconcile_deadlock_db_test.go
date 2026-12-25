@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/library"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -26,7 +27,7 @@ const (
 const (
 	// How candidateQuery starts: the launch's last statement before its GPU lock.
 	candidateHead = "SELECT g.id::text, g.host_id::text, g.index"
-	// How the report's stale-entitlement delete starts.
+	// In the report's entitlement delete, after the CTE that locks the rows in order.
 	staleEntitlementDelete = "DELETE FROM entitlements e"
 	// The report's first statement on a row.
 	reportHostLock = "SELECT 1 FROM hosts WHERE id::text = $1 FOR KEY SHARE"
@@ -232,6 +233,44 @@ func TestLaunchAndPruningReportDoNotDeadlock(t *testing.T) {
 				t.Fatalf("left %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+// TestReportLosingADeadlockLeavesTheScanClaimed: a report that Postgres ends with 40P01 rolls
+// back whole, so the scan stays claimed and the library is as it was. The other side is written
+// out by hand: it holds the stale entitlement and asks for the host the report holds.
+func TestReportLosingADeadlockLeavesTheScanClaimed(t *testing.T) {
+	pool := testDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*lockOrderWait)
+	defer cancel()
+	r := newPruneRace(t, pool)
+	before := r.outcome(t)
+	otherPool, _ := gatedPool(t, "", deadlockNever) // its gate is never armed
+	other, err := otherPool.Begin(ctx)
+	must(t, err)
+	defer other.Rollback(context.Background()) //nolint:errcheck
+	_, err = other.Exec(ctx, `SELECT 1 FROM entitlements WHERE app_id=$1::uuid FOR UPDATE`, r.tile)
+	must(t, err)
+
+	reportPool, reportGate := gatedPool(t, staleEntitlementDelete, deadlockSoon)
+	reportGate.armed.Store(true)
+	reported := r.reconcile(ctx, reportPool)
+	reportGate.awaitReached(t)
+	const hostLock = "SELECT 1 FROM hosts WHERE id=$1::uuid FOR UPDATE"
+	locked := make(chan error, 1)
+	go func() { _, err := other.Exec(ctx, hostLock, r.s.hostID); locked <- err }()
+	if rel := tupleWaitedOn(t, pool, hostLock); rel != "hosts" {
+		t.Fatalf("the other transaction waits on a %s row, want the host the report holds", rel)
+	}
+	reportGate.open()
+	var pgErr *pgconn.PgError
+	if err := <-reported; !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
+		t.Fatalf("report that closes the cycle: %v, want 40P01", err)
+	}
+	must(t, <-locked)
+	must(t, other.Rollback(ctx))
+	if got := r.outcome(t); got != before || got.scan != "claimed" {
+		t.Fatalf("left %+v, want %+v with the scan claimed", got, before)
 	}
 }
 

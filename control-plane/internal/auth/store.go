@@ -792,17 +792,17 @@ func (s *store) deleteUser(ctx context.Context, id string, record func(tx pgx.Tx
 
 	// Tombstone and orphan the user's homes before deleting the user row (P5-05):
 	// storage.gcReapable skips the 24h grace for an orphan. The orphaning must be
-	// this statement, not the FK's SET NULL: a second update of the row would
-	// take its host row (lock order: crud deleteHost). RETURNING carries the hosts
+	// this statement, not the FK's SET NULL, on every home, tombstoned ones too: a
+	// second update of a row would take its host row, and the FK locks in no order
+	// (lock order: crud deleteHost). RETURNING carries the hosts
 	// back so the caller can nudge each one's home.gc job instead of waiting for
 	// its 6h tick (#92).
 	var hostIDs []string
 	if err := tx.QueryRow(ctx, `
 		WITH t AS (
-			SELECT id FROM user_homes WHERE user_id = $1::uuid AND gc_after IS NULL
-			ORDER BY id FOR UPDATE
+			SELECT id FROM user_homes WHERE user_id = $1::uuid ORDER BY id FOR UPDATE
 		), tombstoned AS (
-			UPDATE user_homes SET gc_after = now(), user_id = NULL
+			UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), user_id = NULL
 			FROM t WHERE user_homes.id = t.id
 			RETURNING host_id
 		)

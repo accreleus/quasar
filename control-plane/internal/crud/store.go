@@ -1069,17 +1069,18 @@ func (s *store) updateApp(ctx context.Context, id string, name, desc *string, co
 		}
 		return App{}, fmt.Errorf("update app: %w", err)
 	}
+	// Entitlements before the image lock, as a launch (lock order: deleteHost).
+	if becomesProvider {
+		if _, err := images.ApplyRequestedEntitlementMode(ctx, tx, id, *libraryProvider); err != nil {
+			return App{}, err
+		}
+	}
 	if enabled != nil || len(runtimeSpec) > 0 || runtimePresetID != nil || parentAppID != nil {
 		newRef, err := imageRefForApp(ctx, tx, id)
 		if err != nil {
 			return App{}, fmt.Errorf("read new app image: %w", err)
 		}
 		if err := fenceImageRequirementWrite(ctx, tx, oldRef, newRef); err != nil {
-			return App{}, err
-		}
-	}
-	if becomesProvider {
-		if _, err := images.ApplyRequestedEntitlementMode(ctx, tx, id, *libraryProvider); err != nil {
 			return App{}, err
 		}
 	}
@@ -1650,7 +1651,8 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	}
 
 	// The app lock (session lockNamespaceApp), before any row: a launch or a managed swap
-	// takes this app's key share and then a claim on it.
+	// takes this app's key share and then a claim on it. While this waits for one launch, new
+	// launches of the app and its tiles queue behind it.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(5, hashtext($1::text))`, id); err != nil {
 		return "", nil, fmt.Errorf("lock app: %w", err)
 	}
@@ -1712,11 +1714,12 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 		}
 	}
 
-	// app_id is cleared here, not left to the FK's SET NULL: a second update of the
-	// row would take its host row (lock order: deleteHost).
+	// app_id is cleared here, on every home, not left to the FK's SET NULL: a second
+	// update of a row would take its host row, and the FK locks in no order (lock
+	// order: deleteHost).
 	if _, err := tx.Exec(ctx,
-		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 AND gc_after IS NULL ORDER BY id FOR UPDATE)
-		UPDATE user_homes SET gc_after = now(), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
+		`WITH t AS (SELECT id FROM user_homes WHERE app_id::text = $1 ORDER BY id FOR UPDATE)
+		UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), app_id = NULL FROM t WHERE user_homes.id = t.id`, id); err != nil {
 		return "", nil, fmt.Errorf("tombstone app homes: %w", err)
 	}
 
@@ -1747,16 +1750,20 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // handler layer, where the registry is available). Returns node_name for the
 // audit record.
 //
-// Lock order (#1843, #1871), for every control-plane transaction; none goes back up it:
+// Lock order (#1843, #1871). A transaction takes these classes in this order, and several rows
+// of one class in the order given, except as listed below:
 //
-//  1. advisory locks: provider app, the drive lock (librarydrive.Lock), admin demote, user,
-//     app, GPU
-//  2. the host row, in the mode the transaction ends at, then its GPU rows
-//  3. sessions, in id order
-//  4. entitlements, app_placement; the image ref lock, its fence, host_images
-//  5. managed_home_claims in (user_id, canonical_app_id) order, user_homes in id order
-//  6. library_drives, then their assignments, then library_drive_folders in folder order
-//  7. the users or apps row a delete removes, then its cascade
+//  1. advisory locks: provider app, the drive lock (librarydrive.Lock), admin demote, user
+//     (class 1), app (class 5)
+//  2. compat_tools by id, then the GPU advisory lock (class 2)
+//  3. the host row, in the mode the transaction ends at, then its gpus and library_scans rows
+//  4. user_devices, then sessions by id, then session_tokens
+//  5. library_observations, tiles (apps) by external_id, entitlements by (app_id, subject_id),
+//     app_placement
+//  6. the image ref advisory lock (class 4), its fence by (host_id, image_id), host_images
+//  7. managed_home_claims by (user_id, canonical_app_id), then user_homes by id
+//  8. library_drives, then their assignments, then library_drive_folders by folder
+//  9. the users or apps row a delete removes, then its cascade
 //
 // Library drives (#1831): a transaction that locks a drive row for update, or any assignment
 // row, holds the drive lock; that is every drive route and every app, host and user delete.
@@ -1765,14 +1772,26 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // under its host's row FOR UPDATE, so a key share on the host is enough to read its reserved
 // roots.
 //
-// A launch or a sharing swap takes its own claim and homes, then the shared claim and homes
-// (schema.md amendment 53); the user lock covers the inversion. Key shares on users and apps
-// may come at any point before the row whose cascade a delete of them takes (library
-// reconcile), or under the user or app lock.
-//
 // An insert takes the rows its foreign keys name. A second update of a row in one transaction
 // checks all of them again, so a transaction updates a row once, or holds that row's host
 // first; a delete clears the key in its own tombstone and leaves nothing to SET NULL.
+//
+// Out of order, and why it is safe:
+//   - Key shares on users and apps come early: under the user and app locks, or before any row
+//     that the cascade of a delete of them takes (a scan, a placement edit).
+//   - A device's key share follows its session (a launch, a park): under the user lock, which a
+//     device revoke takes too.
+//   - A shared home's claim and homes follow the launch's own claim and homes (schema.md
+//     amendment 53): under the user lock, or behind the session row that every taker in
+//     canonical order locks first.
+//   - A launch locks its tile's and its parent's entitlements FOR SHARE in no id order: no
+//     writer of entitlements that can run beside it takes both.
+//
+// Known gaps, each a possible 40P01 for one side: a cascade locks in no
+// order, so a user delete can cross an app delete or a scan that hides a tile;
+// session SupersedeParked locks two session sets; a write that names its admin (updated_by)
+// takes that users row last; the provider-app updates of several apps rows, and an app's
+// launch profiles against a delete of one, are unordered.
 //
 // Guarded by TestDeleteHostWaitsForRunningTransitionBeforeTombstone,
 // TestDeleteHostLocksEndedSessionsBeforeClaims and, at each other site, its *Waits* or

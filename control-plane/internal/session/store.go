@@ -794,8 +794,9 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	// An adopting row's report can update one claim twice (the hold move, then the
-	// materialization), and the second update re-checks the claim's host key. So an adopter
-	// takes its host row before its own row (lock order: crud deleteHost).
+	// materialization), and the second update re-checks the claim's host, user and app keys. So
+	// an adopter takes its host row before its own row (lock order: crud deleteHost); a user or
+	// app delete locks this session before it takes the users or apps row.
 	if reportHostID != "" {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = (SELECT host_id FROM sessions
 			WHERE id = $1::uuid AND adopt_session_id IS NOT NULL) FOR KEY SHARE`, id); err != nil {

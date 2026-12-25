@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -609,10 +608,30 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	}
 	res.Created = len(res.CreatedAppIDs)
 
+	// Every existing tile steps 4 and 6 write, locked in one statement and in step 3's order.
+	// Tiles are shared by every user of the library: locked step by step, two scans each hold
+	// the tile the other's next step wants.
+	detailed := make([]string, 0, len(order))
+	for _, id := range order {
+		if _, ok := appDetails[id]; ok {
+			detailed = append(detailed, id)
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		SELECT 1 FROM apps
+		 WHERE parent_app_id = $1::uuid AND external_source = $2
+		   AND ((external_id = ANY($3::text[]) AND enabled)
+		        OR (external_id = ANY($4::text[]) AND origin = 'discovered'
+		            AND (description = '' OR store_details_at IS NULL)))
+		 ORDER BY external_id FOR NO KEY UPDATE
+	`, target.ParentID, SourceSteam, suppress, detailed); err != nil {
+		return res, fmt.Errorf("lock tiles: %w", err)
+	}
+
 	// --- STEP 4: suppressed tiles that already exist -------------------------
-	// Disable the tile and revoke its provider entitlements fleet-wide, not just for the
-	// scanning user: an Ignore is a fleet decision, so half-revoking it would leave the tile
-	// live for everyone not scanned next.
+	// Disable the tile and (step 5's delete) revoke its provider entitlements fleet-wide, not
+	// just for the scanning user: an Ignore is a fleet decision, so half-revoking it would leave
+	// the tile live for everyone not scanned next.
 	//
 	// Never deletes the row (§8.2, operator requirement): `apps` cascades to
 	// user_app_favourites and app_artwork, so deleting would destroy every user's favourite
@@ -627,30 +646,49 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 			return res, fmt.Errorf("disable suppressed tiles: %w", err)
 		}
 		res.Disabled = int(tag.RowsAffected())
-
-		// granted_by='admin' rows are never touched: the sync owns only what it wrote.
-		revoked, err := tx.Exec(ctx, `
-			DELETE FROM entitlements e
-			 USING apps a
-			 WHERE e.app_id = a.id
-			   AND e.granted_by = 'provider'
-			   AND a.parent_app_id = $1::uuid AND a.external_source = $2
-			   AND a.external_id = ANY($3::text[])
-		`, target.ParentID, SourceSteam, suppress)
-		if err != nil {
-			return res, fmt.Errorf("revoke suppressed entitlements: %w", err)
-		}
-		res.Revoked += int(revoked.RowsAffected())
 	}
 
 	// --- STEP 5: entitlements ------------------------------------------------
+	// Revoke the provider entitlements of every suppressed tile, and this user's where no
+	// observation remains on any host; a row marked missing still counts. One statement, in
+	// (app_id, subject_id) order: as two, two scans each hold what the other's second wants.
+	//
+	// No host predicate in the NOT EXISTS is deliberate: a user who moved a game from host A to
+	// B still has it; scoping to the scanned host would flap the tile in and out.
+	// granted_by='provider' is the other load-bearing predicate: the sync owns only what it
+	// wrote, so an admin grant survives an uninstall and an Ignore.
+	revoked, err := tx.Exec(ctx, `
+		WITH t AS (
+			SELECT e.id FROM entitlements e JOIN apps a ON a.id = e.app_id
+			 WHERE e.granted_by = 'provider'
+			   AND a.parent_app_id = $2::uuid
+			   AND a.external_source = $3
+			   AND (a.external_id = ANY($5::text[])
+			        OR (NOT $4::bool
+			            AND e.subject_type = 'user'
+			            AND e.subject_id = $1::uuid
+			            AND NOT EXISTS (
+			                SELECT 1 FROM library_observations o
+			                 WHERE o.user_id = $1::uuid
+			                   AND o.parent_app_id = a.parent_app_id
+			                   AND o.external_source = a.external_source
+			                   AND o.external_id = a.external_id)))
+			 ORDER BY e.app_id, e.subject_id FOR UPDATE OF e
+		)
+		DELETE FROM entitlements e USING t WHERE e.id = t.id
+	`, target.UserID, target.ParentID, SourceSteam, partial, suppress)
+	if err != nil {
+		return res, fmt.Errorf("revoke provider entitlements: %w", err)
+	}
+	res.Revoked = int(revoked.RowsAffected())
+
 	// Grant ('user', granted_by='provider') for every not-suppressed appid with both an
 	// observation and a tile.
 	//
 	// The suppression filter (`publish`, not the observations) is load-bearing: step 1 wrote
 	// an observation for suppressed appids too ("Seen, not published"), so granting over
-	// observations would re-grant what step 4 just revoked, undoing an Ignore inside this
-	// same transaction.
+	// observations would re-grant what was just revoked, undoing an Ignore inside this same
+	// transaction.
 	//
 	// ON CONFLICT DO NOTHING is also how an admin grant wins: entitlements_user_uk is on
 	// (subject_id, app_id), so an existing granted_by='admin' row absorbs the conflict and
@@ -662,6 +700,7 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 			  FROM apps a
 			 WHERE a.parent_app_id = $3::uuid AND a.external_source = $2
 			   AND a.external_id = ANY($4::text[])
+			 ORDER BY a.id
 			ON CONFLICT DO NOTHING
 		`, target.UserID, SourceSteam, target.ParentID, publish)
 		if err != nil {
@@ -669,35 +708,6 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 		}
 		res.Granted = int(granted.RowsAffected())
 	}
-
-	// ...and revoke this user's provider entitlements where no observation remains on any
-	// host; a row marked missing still counts. No host predicate in the NOT EXISTS is
-	// deliberate: a user who moved a game from host A to B still has it; scoping to the
-	// scanned host would flap the tile in and out.
-	// granted_by='provider' is the other load-bearing predicate: an admin grant survives an
-	// uninstall.
-	revoked, err := tx.Exec(ctx, `
-		DELETE FROM entitlements e
-		 USING apps a
-		 WHERE NOT $4::bool
-		   AND e.app_id = a.id
-		   AND e.granted_by = 'provider'
-		   AND e.subject_type = 'user'
-		   AND e.subject_id = $1::uuid
-		   AND a.parent_app_id = $2::uuid
-		   AND a.external_source = $3
-		   AND NOT EXISTS (
-		       SELECT 1 FROM library_observations o
-		        WHERE o.user_id = $1::uuid
-		          AND o.parent_app_id = a.parent_app_id
-		          AND o.external_source = a.external_source
-		          AND o.external_id = a.external_id
-		   )
-	`, target.UserID, target.ParentID, SourceSteam, partial)
-	if err != nil {
-		return res, fmt.Errorf("revoke stale entitlements: %w", err)
-	}
-	res.Revoked += int(revoked.RowsAffected())
 
 	// --- STEP 6: backfill -----------------------------------------------------
 	// Existing discovered tiles with description still '' or no store details yet
@@ -714,8 +724,6 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	if err != nil {
 		return res, err
 	}
-	// Tiles are shared by every user of the library: two scans must update them in one order.
-	slices.Sort(candidates)
 	for _, id := range candidates {
 		det, ok := appDetails[id]
 		if !ok {
@@ -918,10 +926,13 @@ func (s *Store) SetRule(ctx context.Context, parentID, source, externalID, rule,
 		res.Disabled = tag.RowsAffected() > 0
 
 		revoked, err := tx.Exec(ctx, `
-			DELETE FROM entitlements e
-			 USING apps a
-			 WHERE e.app_id = a.id AND e.granted_by = 'provider'
-			   AND a.parent_app_id = $1::uuid AND a.external_source = $2 AND a.external_id = $3
+			WITH t AS (
+				SELECT e.id FROM entitlements e JOIN apps a ON a.id = e.app_id
+				 WHERE e.granted_by = 'provider'
+				   AND a.parent_app_id = $1::uuid AND a.external_source = $2 AND a.external_id = $3
+				 ORDER BY e.app_id, e.subject_id FOR UPDATE OF e
+			)
+			DELETE FROM entitlements e USING t WHERE e.id = t.id
 		`, parentID, source, externalID)
 		if err != nil {
 			return res, fmt.Errorf("revoke ignored entitlements: %w", err)

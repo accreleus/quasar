@@ -25,9 +25,9 @@ func insertHighThenLow(t *testing.T, f *warmFixture, highState, lowState string)
 	t.Helper()
 	for _, row := range [][2]string{{highSession, highState}, {lowSession, lowState}} {
 		must(t, exec(t, f.pool, `INSERT INTO sessions
-			(id, user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, started_at)
-			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1280, 720, 60, 6000, now())`,
-			row[0], f.userID, f.appID, f.hostID, f.gpuID, row[1]))
+			(id, user_id, app_id, host_id, gpu_id, state, width, height, fps, bitrate_kbps, started_at, device_id)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1280, 720, 60, 6000, now(), $7::uuid)`,
+			row[0], f.userID, f.appID, f.hostID, f.gpuID, row[1], f.deviceID))
 	}
 }
 
@@ -181,8 +181,8 @@ func TestCleanupProofLocksSessionsInIDOrder(t *testing.T) {
 	must(t, <-proved)
 }
 
-// Every statement that writes several sessions of a host takes them in id order, as the deletes
-// do: while it waits on the lowest id it holds no other.
+// Each of these writes several sessions in id order, as the deletes do: while it waits on the
+// lowest id it holds no other.
 func TestMultiSessionWritesLockInIDOrder(t *testing.T) {
 	for name, write := range map[string]func(context.Context, *warmFixture) error{
 		"reap": func(ctx context.Context, f *warmFixture) error {
@@ -194,6 +194,10 @@ func TestMultiSessionWritesLockInIDOrder(t *testing.T) {
 			return err
 		},
 		"all revisions": func(ctx context.Context, f *warmFixture) error { return f.coord.BumpRevisions(ctx) },
+		"device revoke": func(ctx context.Context, f *warmFixture) error {
+			_, err := devices.NewStore(f.pool).Revoke(ctx, f.userID, f.deviceID)
+			return err
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newWarmFixture(t, 4)

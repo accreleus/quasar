@@ -1878,7 +1878,11 @@ func TestImageCleanupStateWaitsOnAHostDelete(t *testing.T) {
 		VALUES($1::uuid,$2,1,'removing',$3::uuid)`, h, imgID, attempt)
 	seedRow(`INSERT INTO host_image_cleanup_attempts(id,host_id,image_id,version,image_ref,runtime_image_id,generation,state,created_at,updated_at)
 		VALUES($1::uuid,$2::uuid,$3,$4,$5,'sha256:old-daemon',1,'removing',now(),now())`, attempt, h, imgID, imgVer, imgRef)
-	svc := NewCleanupService(ctx, pool, &fakeCleanupWire{snapshots: make(map[string]agentws.ImageCleanupSnapshot)})
+	// The agent no longer lists the version, so the report ends the attempt and writes host_images.
+	svc := NewCleanupService(ctx, pool, &fakeCleanupWire{snapshots: map[string]agentws.ImageCleanupSnapshot{
+		h: {ConnectionID: "c", Capable: true, Complete: true, Versions: []agentws.ImageVersionEntry{
+			{ImageID: imgID, Version: imgVer, ImageRef: imgRef, RuntimeImageID: "sha256:old-daemon", State: "absent"}}},
+	}})
 
 	// crud's deleteHost, its two statements on the host in its order; crud's
 	// TestDeleteHostWaitsForRunningTransitionBeforeTombstone pins that the real one locks the host first.
@@ -1897,6 +1901,11 @@ func TestImageCleanupStateWaitsOnAHostDelete(t *testing.T) {
 		close(reported)
 	}()
 	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		select {
+		case <-reported:
+			t.Fatal("the cleanup report finished while a delete held its host row")
+		default:
+		}
 		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
 			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
 			t.Fatalf("waiting for the cleanup report to wait on the delete's host row lock: %v", err)

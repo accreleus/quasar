@@ -156,3 +156,54 @@ func TestRH05ConcurrentImageReferenceSwapsDoNotDeadlock(t *testing.T) {
 		t.Fatalf("only %d/2 matching cleanup generations advanced twice", changed)
 	}
 }
+
+// Entitlements before the image lock, as a launch: waiting on an entitlement, the PATCH does
+// not hold the image ref.
+func TestAppPatchTakesEntitlementsBeforeTheImageLock(t *testing.T) {
+	pool := testDB(t)
+	srv, authSvc := newTestServer(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	admin := adminBearer(t, ctx, pool, authSvc, "patch-order@test.local", "patch-order")
+	const ref = "registry.example.test/launcher@sha256:abc"
+	var app string
+	if err := pool.QueryRow(ctx, `INSERT INTO apps(name,kind,runtime_spec)
+		VALUES('patch-order-app','launcher','{}'::jsonb) RETURNING id::text`).Scan(&app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO entitlements(subject_type,app_id,granted_by) VALUES('all',$1::uuid,'admin')`, app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO pending_provider_entitlement_modes(provider,mode) VALUES('steam','none')`); err != nil {
+		t.Fatal(err)
+	}
+	held, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Rollback(context.Background()) //nolint:errcheck
+	if _, err := held.Exec(ctx, `SELECT 1 FROM entitlements WHERE app_id=$1::uuid FOR UPDATE`, app); err != nil {
+		t.Fatal(err)
+	}
+	status := make(chan int, 1)
+	go func() {
+		resp, _ := patch(t, srv.URL+"/v1/apps/"+app, map[string]any{
+			"library_provider": "steam", "runtime_spec": map[string]any{"image": ref},
+		}, admin)
+		status <- resp.StatusCode
+	}()
+	awaitLockWait(t, ctx, pool, "the app PATCH")
+	var free bool
+	if err := held.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(4,hashtext($1::text))`, ref).Scan(&free); err != nil {
+		t.Fatal(err)
+	}
+	if !free {
+		t.Error("the app PATCH holds the image ref lock while it waits on an entitlement")
+	}
+	if err := held.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-status; got != http.StatusOK {
+		t.Fatalf("app PATCH = %d, want 200", got)
+	}
+}
