@@ -1638,7 +1638,8 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 	}
 
 	// The app lock (session lockNamespaceApp), before any row: a launch or a managed swap
-	// takes this app's key share and then a claim on it.
+	// takes this app's key share and then a claim on it. While this waits for one launch, new
+	// launches of the app and its tiles queue behind it.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(5, hashtext($1::text))`, id); err != nil {
 		return "", fmt.Errorf("lock app: %w", err)
 	}
@@ -1730,23 +1731,39 @@ func (s *store) deleteApp(ctx context.Context, id string, deleteDerived bool) (s
 // handler layer, where the registry is available). Returns node_name for the
 // audit record.
 //
-// Lock order (#1843, #1871), for every control-plane transaction; none goes back up it:
+// Lock order (#1843, #1871). A transaction takes these classes in this order, and several rows
+// of one class in the order given, except as listed below:
 //
-//  1. advisory locks: provider app, admin demote, user, app, GPU
-//  2. the host row, in the mode the transaction ends at, then its GPU rows
-//  3. sessions, in id order
-//  4. entitlements, app_placement; the image ref lock, its fence, host_images
-//  5. managed_home_claims in (user_id, canonical_app_id) order, user_homes in id order
-//  6. the users or apps row a delete removes, then its cascade
-//
-// A launch or a sharing swap takes its own claim and homes, then the shared claim and homes
-// (schema.md amendment 53); the user lock covers the inversion. Key shares on users and apps
-// may come at any point before the row whose cascade a delete of them takes (library
-// reconcile), or under the user or app lock.
+//  1. advisory locks: provider app, admin demote, user (class 1), app (class 5)
+//  2. compat_tools by id, then the GPU advisory lock (class 2)
+//  3. the host row, in the mode the transaction ends at, then its gpus and library_scans rows
+//  4. user_devices, then sessions by id, then session_tokens
+//  5. library_observations, tiles (apps) by external_id, entitlements by (app_id, subject_id),
+//     app_placement
+//  6. the image ref advisory lock (class 4), its fence by (host_id, image_id), host_images
+//  7. managed_home_claims by (user_id, canonical_app_id), then user_homes by id
+//  8. the users or apps row a delete removes, then its cascade
 //
 // An insert takes the rows its foreign keys name. A second update of a row in one transaction
 // checks all of them again, so a transaction updates a row once, or holds that row's host
 // first; a delete clears the key in its own tombstone and leaves nothing to SET NULL.
+//
+// Out of order, and why it is safe:
+//   - Key shares on users and apps come early: under the user and app locks, or before any row
+//     that the cascade of a delete of them takes (a scan, a placement edit).
+//   - A device's key share follows its session (a launch, a park): under the user lock, which a
+//     device revoke takes too.
+//   - A shared home's claim and homes follow the launch's own claim and homes (schema.md
+//     amendment 53): under the user lock, or behind the session row that every taker in
+//     canonical order locks first.
+//   - A launch locks its tile's and its parent's entitlements FOR SHARE in no id order: no
+//     writer of entitlements that can run beside it takes both.
+//
+// Known gaps, each a possible 40P01 for one side: a cascade locks in no
+// order, so a user delete can cross an app delete or a scan that hides a tile;
+// session SupersedeParked locks two session sets; a write that names its admin (updated_by)
+// takes that users row last; the provider-app updates of several apps rows, and an app's
+// launch profiles against a delete of one, are unordered.
 //
 // Guarded by TestDeleteHostWaitsForRunningTransitionBeforeTombstone,
 // TestDeleteHostLocksEndedSessionsBeforeClaims and, at each other site, its *Waits* or
