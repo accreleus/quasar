@@ -298,7 +298,7 @@ func (s *Store) sendAppCommand(ctx context.Context, epoch agentws.HomeCommandEpo
 	}
 	drives := ordered.SupportsLibraryDrives()
 	return ordered.SendWithAckOrdered(ctx, id, func() (any, func(), error) {
-		ctx, cancel := context.WithTimeout(ctx, rootsReadTimeout)
+		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
