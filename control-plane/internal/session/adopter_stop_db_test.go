@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -12,7 +11,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
-	"github.com/accreleus/quasar/control-plane/internal/crud"
+	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/storage"
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -270,9 +269,9 @@ func TestOnlyTheFailedAdoptersOwnProofClearsItsStop(t *testing.T) {
 	f.wantHolder(t, "after both proofs", "")
 }
 
-// Pins what happens today, without judging it: the deleted host takes the failed adopter's row
-// and mark with it, nobody can prove its cleanup any more, and the claim release refuses the
-// hold that is left. The audited repair of such a claim is #347.
+// The deleted host takes the failed adopter's row and mark with it, so nobody can prove its
+// cleanup any more. The hold that is left keeps the claim and the user, until an admin
+// releases the claim and names the hold (#347).
 func TestDeletingTheHostLeavesTheFailedAdoptersHoldOnAnUnreleasableClaim(t *testing.T) {
 	f := newWarmFixture(t, 4)
 	ctx := context.Background()
@@ -280,14 +279,7 @@ func TestDeletingTheHostLeavesTheFailedAdoptersHoldOnAnUnreleasableClaim(t *test
 	f.proof(k)
 	f.wantHolder(t, "after the old runtime's proof", q)
 
-	mux := http.NewServeMux()
-	open := func(next http.Handler) http.Handler { return next }
-	crud.NewHandler(f.pool).Register(mux, open, open)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/hosts/"+f.hostID, nil))
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("delete host = %d %s, want 204", rec.Code, rec.Body)
-	}
+	f.forgetHost(t)
 
 	var rows int
 	must(t, f.pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id = $1::uuid`, q).Scan(&rows))
@@ -302,10 +294,24 @@ func TestDeletingTheHostLeavesTheFailedAdoptersHoldOnAnUnreleasableClaim(t *test
 	if state != "conflict" || reason != "claim_owner_missing" || !held {
 		t.Errorf("claim = %s/%s held=%v, want conflict/claim_owner_missing still held", state, reason, held)
 	}
-	_, err := storage.NewLocal(f.pool, testHomeRoot).ReleaseHomeClaim(ctx, storage.ReleaseHomeClaimReq{
-		UserID: f.userID, AppID: f.steam, ExpectedState: "conflict", ExpectedConflictReason: "claim_owner_missing"})
-	if !errors.Is(err, storage.ErrClaimInUse) {
-		t.Errorf("release of the held claim = %v, want claim in use", err)
+	if err := f.releaseClaim(f.steam, "claim_owner_missing", false); !errors.Is(err, storage.ErrClaimInUse) {
+		t.Errorf("release that does not name the hold = %v, want claim in use", err)
+	}
+	f.wantHolder(t, "after the refused release", q)
+	users, err := auth.NewService(f.pool, auth.DefaultParams(), time.Hour)
+	must(t, err)
+	if err := users.DeleteUser(ctx, "", f.userID); !errors.Is(err, auth.ErrHomeCleanupPending) {
+		t.Errorf("delete of the user with a held home = %v, want home cleanup pending", err)
+	}
+
+	if err := f.releaseClaim(f.steam, "claim_owner_missing", true); err != nil {
+		t.Fatalf("release that names the hold: %v", err)
+	}
+	if n := f.claimCount(t); n != 0 {
+		t.Errorf("%d claims left after the release, want 0", n)
+	}
+	if err := users.DeleteUser(ctx, "", f.userID); err != nil {
+		t.Errorf("delete of the user after the release: %v", err)
 	}
 }
 
