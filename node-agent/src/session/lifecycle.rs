@@ -212,12 +212,19 @@ fn reveal_reason(why: &str) -> &'static str {
 pub fn end_reason(event: &SessionEvent) -> Option<&'static str> {
     match event {
         SessionEvent::StoppingFor(reason) => Some(reason),
+        SessionEvent::StoppingUnconnected => Some("idle_timeout"),
         SessionEvent::StoppingWith(d) if *d == GAME_EXITED_DETAIL => Some("game_exited"),
         SessionEvent::Held => Some("game_exited"),
         SessionEvent::AppFailed { reason_code, .. }
             if *reason_code == super::runner::REASON_APP_EXITED_EARLY =>
         {
             Some("app_exited")
+        }
+        // Its `stopping` goes out only with `idle_reap_stopping_v1`, so the terminal repeats it.
+        SessionEvent::AppFailed { reason_code, .. }
+            if *reason_code == super::runner::REASON_CLIENT_NEVER_CONNECTED =>
+        {
+            Some("idle_timeout")
         }
         SessionEvent::AppFailed { .. } => Some("launch_failed"),
         SessionEvent::Failed(why) if super::runner::is_app_exit_failure(why) => Some("app_exited"),
@@ -377,6 +384,24 @@ mod tests {
         t.take();
         t.swap_rejected();
         assert_eq!(t.take().unwrap().0.as_deref(), Some("s1"));
+    }
+
+    /// #1795: the never-connected reap's terminal names the reason, and so does its
+    /// `stopping` (#1862).
+    #[test]
+    fn the_never_connected_reap_ends_as_idle_timeout() {
+        assert_eq!(
+            end_reason(&SessionEvent::StoppingUnconnected),
+            Some("idle_timeout")
+        );
+        assert_eq!(
+            end_reason(&SessionEvent::AppFailed {
+                reason: "idle: transport never established".into(),
+                reason_code: crate::session::runner::REASON_CLIENT_NEVER_CONNECTED,
+                app_log_tail: Vec::new(),
+            }),
+            Some("idle_timeout")
+        );
     }
 
     #[test]

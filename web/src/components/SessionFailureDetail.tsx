@@ -17,6 +17,7 @@ const FAILURE_CODE_HEADLINE: Record<string, string> = {
   // #484 §3.3: the boot watchdog's failure (QUASAR_APP_BOOT_TIMEOUT_SECS
   // expiry) — the app container ran, but never committed a presented frame.
   app_never_presented: "The game never started",
+  client_never_connected: "Nobody connected to this session",
 };
 
 export function failurePresentation(code: string | null | undefined): string | null {

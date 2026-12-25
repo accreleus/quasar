@@ -53,6 +53,10 @@ type Handler struct {
 // few times inside that window.
 const capacityExhaustedRetryAfterSeconds = "5"
 
+// homeStoppingRetryAfterSeconds is the Retry-After on a launch's 409 home_in_use
+// whose holder is already stopping.
+const homeStoppingRetryAfterSeconds = "2"
+
 const stopWriteHeadroom = time.Second
 
 // WithPublicBaseURL hands a proxied client a signaling address it can reach.
@@ -604,6 +608,12 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// running session instead of showing a generic failure for an app the user did
 	// not click. Absent rather than empty when the guard named none.
 	case errors.Is(err, ErrHomeInUse):
+		// A stopping holder clears by itself. A swap sends no Retry-After.
+		// semantics: control-api.md §Session lifecycle fields (amendment 123)
+		var hiu *HomeInUseError
+		if errors.As(err, &hiu) && hiu.Stopping {
+			w.Header().Set("Retry-After", homeStoppingRetryAfterSeconds)
+		}
 		writeHomeInUse(w, err, homeInUseMessage(err, "you already have a live session backed by this app's storage; go to it or stop it before launching another"))
 		return
 	case errors.Is(err, ErrHomeConflict):
@@ -885,7 +895,6 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wasTerminal := sess.State.IsTerminal()
 	endReason := EndReasonUserStopped
 	if user.ID != sess.UserID {
 		endReason = EndReasonAdminStopped
@@ -895,6 +904,7 @@ func (h *Handler) handleStop(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not stop session")
 		return
 	}
+	wasTerminal := sess.State.IsTerminal() // a stop that wrote anything returns `stopping`
 	if user.Role == auth.RoleAdmin {
 		h.recordActivity(r.Context(), user.ID, "session.stop", "session", sess.ID, map[string]any{"already_terminal": wasTerminal})
 	}
