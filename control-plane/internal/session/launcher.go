@@ -369,6 +369,8 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	}
 	if p.claim != nil {
 		sess.AdoptSessionID = p.claim.id
+		// The claim ended the parked row by SQL, with no afterTerminal to drop its entries.
+		c.forgetAppLaunchState(p.claim.id)
 		if len(sess.restream) > 0 {
 			c.log.Info("warm steam: claim adopted", "session_id", sess.ID, "adopts", p.claim.id, "restream", sess.restream)
 		}
@@ -1277,6 +1279,7 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			c.failBeforeAgent(sessionID, assign.AdoptSessionID, &hostID, "managed home dispatch binding failed")
 			return false
 		}
+		c.startAssignClock(sessionID)
 		if epoch == nil {
 			return c.commandOK(hostID, wire.ID, wire, assignAckTimeout, sessionID, "assign")
 		}

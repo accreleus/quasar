@@ -10,6 +10,7 @@ import { LibraryCatalogProvider } from "../libraryCatalog";
 import { ToastProvider } from "../../../components/Toast";
 import * as libraryApi from "../../../api/library";
 import { ApiError } from "../../../api/client";
+import { PartialLoadError } from "../../../api/paginate";
 import type { App } from "../../../api/types";
 
 vi.mock("../../../api/library");
@@ -714,6 +715,41 @@ describe("game page deep links", () => {
     expect(await screen.findByText("Your library didn't load")).toBeTruthy();
     expect(screen.queryByText("This game is not in your library")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Portal 2" })).toBeTruthy();
+  });
+});
+
+describe("a partly loaded catalogue", () => {
+  const partial = () =>
+    mocked.listApps.mockRejectedValueOnce(
+      new PartialLoadError({ items: [game], next_cursor: null }, new ApiError(500, "internal", "page 2 failed")),
+    );
+
+  it("says some of the library is missing when this game is not in what loaded", async () => {
+    partial();
+    renderAt("/app/game/nope");
+    const panel = await screen.findByRole("alert");
+    expect(panel).toHaveTextContent("Some of your library didn't load");
+    expect(panel).toHaveTextContent("page 2 failed");
+    expect(screen.queryByText("This game is not in your library")).toBeNull();
+  });
+
+  it("says the refresh failed when the whole library had loaded before", async () => {
+    renderAt("/app/game/nope");
+    await screen.findByText("This game is not in your library");
+    mocked.listApps.mockRejectedValue(new ApiError(500, "internal", "db down"));
+    const hidden = vi.spyOn(document, "hidden", "get");
+    for (const h of [true, false]) {
+      hidden.mockReturnValue(h);
+      await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    }
+    hidden.mockRestore();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't refresh your library");
+  });
+
+  it("opens a game that did load", async () => {
+    partial();
+    renderAt("/app/game/a1");
     expect(await screen.findByRole("heading", { level: 1, name: "Portal 2" })).toBeTruthy();
   });
 });

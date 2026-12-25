@@ -264,3 +264,27 @@ describe("listInvites", () => {
     expect(calledPath()).toBe("/admin/invites");
   });
 });
+
+describe("cancelling a paged read", () => {
+  const reads: [string, (signal: AbortSignal) => Promise<unknown>][] = [
+    ["listAdminApps", (s) => adminApi.listAdminApps("tok", undefined, s)],
+    ["listAllAdminApps", (s) => adminApi.listAllAdminApps("tok", s)],
+    ["listAllHosts", (s) => adminApi.listAllHosts("tok", s)],
+    ["listHosts", (s) => adminApi.listHosts("tok", undefined, s)],
+    ["listUsers", (s) => adminApi.listUsers("tok", undefined, s)],
+    ["listAdminHomes", (s) => adminApi.listAdminHomes("tok", {}, s)],
+  ];
+
+  it.each(reads)("%s fetches no further page after an abort", async (_name, read) => {
+    const ctrl = new AbortController();
+    let page = 0;
+    mockFetch.mockImplementation(async () => {
+      if (++page === 1) ctrl.abort();
+      return { items: [{ id: `row-${page}` }], next_cursor: page < 5 ? String(page) : null };
+    });
+
+    await expect(read(ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0][1]?.signal).toBe(ctrl.signal);
+  });
+});

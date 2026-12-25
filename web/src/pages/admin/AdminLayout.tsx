@@ -39,7 +39,7 @@ function AdminConsoleShell() {
     initialData: [] as AdminApp[],
     fetch: async (ctx) => {
       try {
-        return (await adminApi.listAdminApps(ctx.token)).items;
+        return (await adminApi.listAdminApps(ctx.token, undefined, ctx.signal)).items;
       } catch (err) {
         rethrowPartialData<AdminAppsResponse, AdminApp[]>(err, (r) => r.items);
       }
@@ -50,7 +50,7 @@ function AdminConsoleShell() {
     initialData: [] as AdminUser[],
     fetch: async (ctx) => {
       try {
-        return (await adminApi.listUsers(ctx.token)).items;
+        return (await adminApi.listUsers(ctx.token, undefined, ctx.signal)).items;
       } catch (err) {
         rethrowPartialData<AdminUsersResponse, AdminUser[]>(err, (r) => r.items);
       }

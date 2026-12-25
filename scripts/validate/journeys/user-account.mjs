@@ -17,11 +17,11 @@ export default {
     const card = page.locator(".sec-card").first();
     await card.waitFor({ state: "visible", timeout: 15000 });
 
-    const heading = card.locator("h3").first();
-    await heading.waitFor({ state: "visible", timeout: 15000 });
-    const username = (await heading.textContent())?.trim() ?? "";
+    const name = card.locator(".os-name");
+    await name.waitFor({ state: "visible", timeout: 15000 });
+    const username = (await name.textContent())?.trim() ?? "";
     if (!username) {
-      throw new Error("account profile card rendered but the username <h3> is empty — GET /v1/me rehydrate likely failed");
+      throw new Error("account profile card rendered but the username is empty — GET /v1/me rehydrate likely failed");
     }
 
     await ctx.screenshot(page, "account-profile");

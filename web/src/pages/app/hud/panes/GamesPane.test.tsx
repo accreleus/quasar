@@ -306,4 +306,22 @@ describe("GamesPane", () => {
     expect(screen.getByText(/stream resolution stays as it is now/)).toBeTruthy();
     expect(screen.queryByText(/stays as launched/)).toBeNull();
   });
+
+  it("cancels its app list when it closes", () => {
+    listApps.mockReturnValue(new Promise(() => {}));
+    const { unmount } = render(
+      <GamesPane
+        sessionId="s1"
+        currentAppId="a1"
+        swapPending={false}
+        onSwapStart={vi.fn()}
+        onSwapAccepted={vi.fn()}
+        onSwapRejected={vi.fn()}
+      />,
+    );
+    const signal = listApps.mock.calls[0][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
+  });
 });
