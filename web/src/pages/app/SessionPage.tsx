@@ -33,6 +33,7 @@ import {
   type SessionRuntimeSnapshot,
 } from "./sessionRuntime";
 import { createWebTransportRuntime } from "./webTransportRuntime";
+import { RecoveryEpisode } from "../../webrtc/recoveryEpisode";
 import { TraceEventEmitter } from "../../webrtc/traceEvents";
 // Aliased: `fallbackCause` is also this page's state for the overlay's row.
 import { fallbackCause as describeFallback, rememberedFallback, rememberedFallbackCause, rememberFallback } from "../../webtransport/fallback";
@@ -263,6 +264,9 @@ function SessionPageBody() {
   const telemetrySubsRef = useRef<Set<(snap: TelemetrySnapshot) => void>>(new Set());
   // One for the page view: every runtime built here (re-seat, fallback) continues it.
   const postedCountersRef = useRef(newPostedCounters());
+  // Same lifetime: a recovery outlives the runtime it started in (sessionRuntime L7).
+  const [recoveryEpisode] = useState(() => new RecoveryEpisode());
+  useEffect(() => () => recoveryEpisode.dispose(), [recoveryEpisode]);
 
   const [signalCoords, setSignalCoords] = useState(() => ({
     // Empty after a remembered fallback: the launch token was meant for WebTransport's fallback
@@ -853,6 +857,7 @@ function SessionPageBody() {
       // Parsed from tier "W×H@fps"; undefined falls back to an absolute decode ceiling.
       tierFps: launchState?.tier ? parseInt(launchState.tier.split("@")[1] ?? "", 10) || undefined : undefined,
       counters: postedCountersRef.current,
+      episode: recoveryEpisode,
       callbacks: {
         ...inputCallbacks,
         onDisconnectSuspected: () => void statusCallbacksRef.current.pollEndReason(),
@@ -892,7 +897,7 @@ function SessionPageBody() {
       runtimeRef.current = null;
       setRuntimeSnap(IDLE_SNAPSHOT);
     };
-  }, [signalCoords, webtransport, resumedPyrowave]);
+  }, [signalCoords, webtransport, resumedPyrowave, recoveryEpisode]);
 
   // Mic spec §3.4: release the device and reset to off on transport
   // rebuild/teardown — never carried across a reconnect.

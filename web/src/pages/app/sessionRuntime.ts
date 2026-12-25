@@ -30,6 +30,9 @@
  *       terminal WITHOUT a mint — minting re-attaches and the two tabs displace
  *       each other forever. L3 reads: a dead channel escalates unless the close
  *       code says someone else owns the session now.
+ *   L7  A recovery outlives the runtime (amendment 111). What must survive a
+ *       re-seat (the deadline, the retired connection and socket) lives in the
+ *       page view's RecoveryEpisode; once that is finished no runtime attaches.
  */
 
 import { mintSignalingToken } from "../../api/library";
@@ -41,6 +44,7 @@ import { dataChannelSender } from "../../input/inputSender";
 import { NEUTRAL_MOUSE, type MouseSettings } from "../../input/mouseScale";
 import { QuasarSession, type RebindOutcome, type TakeoverRefusal } from "../../webrtc/session";
 import type { RecoveryState } from "../../webrtc/recovery";
+import { RecoveryEpisode, type EpisodeOwner } from "../../webrtc/recoveryEpisode";
 import { PlayoutController, resolveInitialPlayoutMs } from "../../webrtc/playout";
 import {
   SessionTelemetry,
@@ -217,6 +221,10 @@ export interface TransportLike {
   signalingUnrecoverable(message: string): void;
   recoverMediaPath(): void;
   mediaPathFlowing(): void;
+  /** Amendment 111. Optional so a fake need not carry them. */
+  noteInputSent?(): void;
+  hostEnded?(): void;
+  takenOver?(): void;
   close(notifyPeer?: boolean): void;
 }
 
@@ -235,6 +243,7 @@ export interface TransportFactoryOptions extends TransportHandlers {
   /** #509: the deployment's STUN/TURN servers, carried with the coords they
    *  arrived on. Empty is the LAN default. */
   iceServers: ICEServer[];
+  episode: RecoveryEpisode;
 }
 
 export interface SessionRuntimeDeps {
@@ -289,6 +298,7 @@ const productionDeps: SessionRuntimeDeps = {
       o.onRecoveryState,
       o.requestOfferOnOpen,
       o.iceServers,
+      o.episode,
     ) as unknown as TransportLike,
   createTelemetry: (a) =>
     new SessionTelemetry(
@@ -330,6 +340,8 @@ export interface SessionRuntimeConfig {
   tierFps?: number;
   /** The page view's posted cumulative counters; each runtime it builds continues them. */
   counters?: PostedCounters;
+  /** The page view's; each runtime it builds continues it (L7). */
+  episode?: RecoveryEpisode;
   callbacks: SessionRuntimeCallbacks;
   deps?: Partial<SessionRuntimeDeps>;
 }
@@ -378,6 +390,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   let snapshot: SessionRuntimeSnapshot = { ...IDLE_SNAPSHOT };
   const listeners = new Set<() => void>();
 
+  const episode = cfg.episode ?? new RecoveryEpisode();
+
   let transport: TransportLike | null = null;
   let tracer: TracerLike | null = null;
   let telemetry: TelemetryLike | null = null;
@@ -400,6 +414,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
   let destroyed = false;
   /** L4 — latched before the page is told, never cleared. */
   let handoff = false;
+  /** This runtime was built to replace another one inside an episode. */
+  let attachingRebuild = false;
   /** Per-instance dedupe, so an old and a new runtime cannot double-mint. */
   let mintInFlight = false;
   /**
@@ -502,7 +518,11 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     if (destroyed) return;
     set({ channelOpen: true });
 
-    const { send: sendInput } = dataChannelSender(ch);
+    const { send } = dataChannelSender(ch);
+    const sendInput: typeof send = (msg) => {
+      transport?.noteInputSent?.();
+      send(msg);
+    };
 
     const capture = deps.setupCapture({
       videoEl: cfg.videoEl,
@@ -631,7 +651,41 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     reconnectGaveUp = true;
     transport?.signalingUnrecoverable(message);
     set({ status: message });
+    finishEpisode();
     cfg.callbacks.onReconnectFailed(detail);
+  }
+
+  /** The recovery is over for good. While replacing, that closes the retired connection, and a
+   *  rebuild still attaching with it so that it cannot come up later (amendment 111, C14).
+   *  The transport of an ended session otherwise stays, to say `bye` when the page leaves. */
+  function finishEpisode(closeTransport = attachingRebuild && !snapshot.wsOpen): void {
+    const replacing = episode.replacing;
+    episode.finish(snapshot.recovery);
+    if (replacing || closeTransport) onChannelGone();
+    if (closeTransport) transport?.close(false);
+  }
+
+  const episodeOwner: EpisodeOwner = {
+    // C14
+    onExpired: () => {
+      cancelMintRetryWait();
+      abandonReconnect("The connection could not be recovered in time");
+    },
+    // C11b, C14d
+    onTakenOver: () => {
+      transport?.takenOver?.();
+      finishEpisode(true);
+    },
+    onHostBye: () => hostEnded(),
+  };
+
+  /** C14b: a normal end. The page asks the control plane why (#753). */
+  function hostEnded(): void {
+    reconnectGaveUp = true;
+    cancelMintRetryWait();
+    transport?.hostEnded?.();
+    finishEpisode();
+    cfg.callbacks.onDisconnectSuspected();
   }
 
   // Bounded retry around the mint (#128): a control-plane restart fails the
@@ -695,6 +749,9 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         signaling.token,
       ) ?? Promise.resolve<RebindOutcome>("terminal"));
       if (halted()) return;
+      // Also how a 4401 or 4404 on the attach reaches the mint, whose 409 is the only
+      // proof that the session ended (amendment 111, C14b).
+      if (currentIntent() === "reseat") continue;
 
       // The recovery controller latches itself stopped on its terminal phase,
       // so a media failure that arrived while this rebind was in flight was
@@ -702,7 +759,6 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // intent HERE or that upgrade is lost and the session sits on a
       // reconnected socket with a dead media path.
       if (outcome === "open") {
-        if (currentIntent() === "reseat") continue;
         if (signalingStableTimer !== null) clearTimeout(signalingStableTimer);
         signalingStableTimer = setTimeout(() => {
           signalingStableTimer = null;
@@ -744,6 +800,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // page has stopped, and the replacement would re-attach over the new owner.
       reconnectGaveUp = true;
       cancelMintRetryWait();
+      finishEpisode();
       if (!destroyed) cfg.callbacks.onSessionTakenOver();
       return;
     }
@@ -768,8 +825,10 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // And before media is up there is nothing to protect — a silent
       // re-attach sends no `restart_ice`, so no offer would ever arrive and
       // the launch would hang. Re-seat, which requests one on open.
+      // A rebuild's own attach is retried on its peer connections instead: another
+      // generation would be a second rebuild (amendment 111, C14b, C17c).
       if (reconnectIntent !== "reseat") {
-        reconnectIntent = snapshot.pcConnected ? "rebind" : "reseat";
+        reconnectIntent = snapshot.pcConnected || episode.running ? "rebind" : "reseat";
       }
       startReconnect();
       return;
@@ -810,23 +869,37 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
     start() {
       if (started || destroyed) return;
       started = true;
+      if (episode.finished) {
+        // The recovery ended between the mint and this re-seat: nothing may attach.
+        set({ recovery: episode.verdict, status: episode.verdict?.message ?? snapshot.status });
+        return;
+      }
+      episode.owner = episodeOwner;
+      attachingRebuild = episode.replacing;
 
       // First decoded frame. `loadeddata` is the portable signal; rVFC fires on
       // the first presented frame and is preferred where it exists. Both are
       // one-shot, and `set` is a no-op after destroy (L5).
+      // A retired connection keeps playing in the element until the replacement's track
+      // arrives; its frames are not this generation's.
+      const inherited = cfg.videoEl.srcObject;
       const onFirstFrame = () => {
+        if (inherited && cfg.videoEl.srcObject === inherited) {
+          rvfcHandle = video.requestVideoFrameCallback?.(onFirstFrame) ?? null;
+          return;
+        }
         const wasFirstFrame = snapshot.firstFrame;
         set({ firstFrame: true });
         if (!wasFirstFrame && cfg.signaling.replacement) {
           transport?.mediaPathFlowing();
         }
       };
-      cfg.videoEl.addEventListener("loadeddata", onFirstFrame, { once: true });
+      cfg.videoEl.addEventListener("loadeddata", onFirstFrame);
       const video = cfg.videoEl as HTMLVideoElement & {
         requestVideoFrameCallback?: (cb: () => void) => number;
         cancelVideoFrameCallback?: (handle: number) => void;
       };
-      const rvfcHandle =
+      let rvfcHandle =
         typeof video.requestVideoFrameCallback === "function"
           ? video.requestVideoFrameCallback(onFirstFrame)
           : null;
@@ -849,6 +922,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         // A missing key means the same thing as an empty list: no ICE servers
         // configured, host candidates only (control-api.md #509).
         iceServers: cfg.signaling.iceServers ?? [],
+        episode,
 
         onTrack: (stream) => {
           cfg.videoEl.srcObject = stream;
@@ -899,7 +973,7 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
 
       transport.onSignalingOpen = () => set({ wsOpen: true });
       // #753: a game exit says `bye` seconds before media stalling would tell us.
-      transport.onHostBye = () => cfg.callbacks.onDisconnectSuspected();
+      transport.onHostBye = hostEnded;
       transport.onTakeoverRefused = (refusal) => set({ takeoverRefused: refusal });
 
       transport.onWebRtcStateChange = (kind, from, to) => {
@@ -954,6 +1028,8 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // leaving the host session and its app alive; an ordinary unmount says bye.
       transport?.close(!handoff);
       transport = null;
+      if (episode.owner === episodeOwner) episode.owner = null;
+      if (!handoff) episode.dispose();
     },
 
     holdAudio() {
