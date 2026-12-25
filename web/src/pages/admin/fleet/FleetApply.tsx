@@ -366,7 +366,7 @@ function currentTargetName(run: PlatformApplyRun): string | null {
 function nothingLeftToStop(run: PlatformApplyRun, targets: PlatformReleaseTarget[] | undefined): boolean {
   if (!targets || run.current_target !== "host") return false;
   return targets
-    .filter((t) => t.kind === "host" && (t.eligible || t.reason === "run_active"))
+    .filter((t) => t.kind === "host" && t.eligible)
     .every(
       (t) =>
         run.attempts.some((a) => a.host_id === t.host_id) ||
