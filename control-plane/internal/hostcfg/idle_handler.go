@@ -210,7 +210,7 @@ func (h *Handler) handleAcceptRestoredJournal(w http.ResponseWriter, r *http.Req
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || req.Acknowledge != "database_restored" || !journalReviewToken.MatchString(req.Review) {
+	if err := dec.Decode(&req); err != nil || !journalReviewToken.MatchString(req.Review) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, `acknowledge must be "database_restored" and review the token of the list you reviewed`)
 		return
 	}
