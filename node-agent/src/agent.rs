@@ -7344,7 +7344,7 @@ impl SessionManager {
             return None;
         }
         // `runner_finished` can hold just before the thread itself ends; it then ends detached.
-        if let Some(thread) = handle.thread.take_if(|t| t.is_finished()) {
+        if let Some(thread) = handle.thread.take() {
             let _ = thread.join();
         }
         let released = handle.home_released.clone();
