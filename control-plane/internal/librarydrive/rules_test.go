@@ -126,6 +126,11 @@ func TestMountSourcesAndDests(t *testing.T) {
 	if got := SpecMounts([]byte(`{"mounts":["/a:/b", 7, {"x":1}]}`)); !slices.Equal(got, []string{"/a:/b"}) {
 		t.Errorf("SpecMounts = %v", got)
 	}
+	// Red when SpecMounts decodes into a struct: Go then takes the last key that matches
+	// without case, and the mount under the exact key is never checked against a root.
+	if got := MountSources(SpecMounts([]byte(`{"mounts":["/a:/b"],"Mounts":[]}`))); !slices.Equal(got, []string{"/a"}) {
+		t.Errorf("SpecMounts with a second key in another case = %v, want the exact key's mount kept", got)
+	}
 }
 
 // Sets are compared by drive id and folder; created and the paths take no part, and a drive

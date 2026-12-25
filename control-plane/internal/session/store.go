@@ -343,9 +343,9 @@ type Session struct {
 	wt *transportGrant
 	// restream: what a claim's play stream changes on the adopted runtime.
 	restream []string
-	// notice is the launch's steam_library_not_shared message, "" for none.
-	// Not persisted.
-	notice string
+	// notice is the launch notice's message, "" for none; noticeCode its code, "" for
+	// steam_library_not_shared. Not persisted.
+	notice, noticeCode string
 }
 
 // IsEntitled is a hand-copy of entitledSQL (internal/crud/store.go, the
@@ -808,10 +808,11 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	var sessionUser, sessionApp string
 	var boundHome, boundDigest, adopts *string
 	var driveSet []byte
+	var curFailure *string
 	err = tx.QueryRow(ctx, `SELECT state,state_detail,host_id::text,user_id::text,app_id::text,
-		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,library_drives
+		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,library_drives,failure_code
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
-		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &driveSet)
+		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &driveSet, &curFailure)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, "", ErrNotFound
 	}
@@ -851,7 +852,11 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 
 	// A drive failure code is written only with the transition that ends the row failed, and
 	// an agent's only as library_drive_unavailable on a session that carries a drive
-	// (control-api.md §Library drives, "At launch"). The public text is ours, never the agent's.
+	// (control-api.md §Library drives, "At launch"). The public text is ours, never the agent's,
+	// so a later report on a row that failed on a drive writes no detail (SetFailureDetail too).
+	if isDriveFailureCode(curFailure) {
+		detail = nil
+	}
 	driveFailure := false
 	if isDriveFailureCode(failureCode) {
 		fromAgent := reportHostID != ""
@@ -963,6 +968,8 @@ func isExpectedSCTPTeardown(message string) bool {
 // that carries the terminal state, so the live-session updaters' `state NOT IN
 // ('stopped','failed')` predicate would match nothing and discard every log
 // tail. Addressed by session id and idempotent.
+//
+// A row that failed on a library drive keeps its code and takes no agent text.
 func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, appLogTail *string) error {
 	if !isValidUUID(id) {
 		return ErrNotFound
@@ -971,8 +978,8 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 		UPDATE sessions
 		SET failure_code = COALESCE($2, failure_code),
 		    app_log_tail = COALESCE($3, app_log_tail)
-		WHERE id = $1::uuid
-	`, id, failureCode, appLogTail)
+		WHERE id = $1::uuid AND failure_code IS DISTINCT FROM $4 AND failure_code IS DISTINCT FROM $5
+	`, id, failureCode, appLogTail, failureDriveUnsupported, failureDriveUnavailable)
 	if err != nil {
 		return fmt.Errorf("set session failure detail: %w", err)
 	}

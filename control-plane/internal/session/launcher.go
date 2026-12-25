@@ -465,7 +465,7 @@ func (c *Coordinator) LaunchByProfile(ctx context.Context, userID string, lp Lau
 	expectedHome := expectedHomeDispatch(app)
 	go c.prepareAndDispatch(sess, dispatchSpec, app.Image(), &expectedHome)
 
-	return LaunchResult{Session: sess, SignalingToken: tok.Plaintext, TokenExpiresAt: tok.ExpiresAt, Notice: sess.notice, Transport: transport}, nil
+	return LaunchResult{Session: sess, SignalingToken: tok.Plaintext, TokenExpiresAt: tok.ExpiresAt, Notice: sess.notice, NoticeCode: sess.noticeCode, Transport: transport}, nil
 }
 
 // mintLaunchTransport mints the first transport token when the plan chose WebTransport, sets it
@@ -1150,7 +1150,7 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 	var err error
 	// Drive support is read on the epoch that enqueues the start, which may not be the one
 	// that took the assign (control-api.md §Library drives, "At launch").
-	gated := c.store.hostHasRoots(c.ctx, hostID)
+	gated, rootsErr := c.store.hostRoots(c.ctx, hostID)
 	if crossTransport || gated {
 		provider, epochAware := c.dispatcher.(interface {
 			CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool)
@@ -1164,7 +1164,7 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 					return false
 				}
 				if gated && !dispatcherDrives(c.dispatcher, hostID, epoch) {
-					c.failStartUnsupported(sess, hostID)
+					c.failStartUnsupported(sess, hostID, rootsErr)
 					return false
 				}
 				if crossTransport && !dispatcherRestreamsTransport(c.dispatcher, hostID, epoch) {
@@ -1189,7 +1189,7 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 			}
 		} else {
 			if gated && !dispatcherDrives(c.dispatcher, hostID, nil) {
-				c.failStartUnsupported(sess, hostID)
+				c.failStartUnsupported(sess, hostID, rootsErr)
 				return false
 			}
 			if crossTransport && !dispatcherRestreamsTransport(c.dispatcher, hostID, nil) {
@@ -1229,12 +1229,12 @@ func (c *Coordinator) failStart(sess Session, hostID, reason string) {
 	c.failStartCoded(sess, hostID, reason, "")
 }
 
-func (c *Coordinator) failStartUnsupported(sess Session, hostID string) {
+func (c *Coordinator) failStartUnsupported(sess Session, hostID string, rootsErr error) {
 	set, err := c.store.driveSet(c.ctx, sess.ID)
 	if err != nil {
 		set = []agentws.LibraryDriveBind{{}} // an unreadable set is still a set
 	}
-	c.failStartCoded(sess, hostID, driveUnsupportedText, driveWithheldCode(set))
+	c.failStartCoded(sess, hostID, driveWithheldText(set, rootsErr), driveWithheldCode(set))
 }
 
 func (c *Coordinator) failStartCoded(sess Session, hostID, reason, code string) {
@@ -1297,10 +1297,13 @@ func (c *Coordinator) sendHomeBoundAssign(hostID, sessionID string, app []byte, 
 			return false
 		}
 		drives, driveOK := drivesEpoch(epoch)
-		if !driveOK && (len(set) > 0 || c.store.hostHasRoots(c.ctx, hostID)) {
-			// Before the bind: nothing is held for a command that is not sent.
-			c.failBeforeAgentCoded(sessionID, assign.AdoptSessionID, &hostID, driveUnsupportedText, driveWithheldCode(set))
-			return false
+		if !driveOK {
+			gated, rootsErr := c.store.hostRoots(c.ctx, hostID)
+			if len(set) > 0 || gated {
+				// Before the bind: nothing is held for a command that is not sent.
+				c.failBeforeAgentCoded(sessionID, assign.AdoptSessionID, &hostID, driveWithheldText(set, rootsErr), driveWithheldCode(set))
+				return false
+			}
 		}
 		capable := epoch != nil && epoch.SupportsHomeCleanup()
 		hold, err := c.store.bindManagedHomeDispatchWithHold(c.ctx, sessionID, app, capable, expected)

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -667,7 +666,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	for _, skipped := range skippedDrives {
 		slog.Info("session scheduled without a library drive its owner is assigned",
 			"session_id", sess.ID, "drive_id", skipped.DriveID, "rule", skipped.Rule)
-		sess.notice = noticeDriveNotUsed
+		sess.notice, sess.noticeCode = noticeDriveNotUsed, noticeCodeLibraryDriveNotUsed
 	}
 	if claimed != nil {
 		sess.restream = claimed.restream
@@ -878,14 +877,12 @@ func (e *DriveUnsupportedRejection) Error() string {
 
 func (e *DriveUnsupportedRejection) Unwrap() error { return e.err }
 
-// driveSkipDecided: the launch is pinned to a skipped host, or the fleet's totals would fit
-// it with the skipped hosts counted. Fail-open on its own query failure: only a reason is lost.
+// driveSkipDecided: the fleet's totals would fit the launch with the skipped hosts counted. The
+// totals carry the pin and need the host online, so a launch pinned to an offline host with a
+// root is not blamed on drives. Fail-open on its own query failure: only a reason is lost.
 func driveSkipDecided(ctx context.Context, tx pgx.Tx, cand candidacy) bool {
 	if len(cand.p.driveBlocked) == 0 {
 		return false
-	}
-	if slices.Contains(cand.p.driveBlocked, cand.p.PinHostID) {
-		return true
 	}
 	cand.p.driveBlocked = nil
 	totalsSQL, args := cand.totalsQuery()

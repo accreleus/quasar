@@ -674,8 +674,8 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	// Omitted, never empty. semantics: control-api.md §Storage
 	if res.Notice != "" {
 		code := noticeCodeSteamLibraryNotShared
-		if res.Notice == noticeDriveNotUsed {
-			code = noticeCodeLibraryDriveNotUsed
+		if res.NoticeCode != "" {
+			code = res.NoticeCode
 		}
 		body["notice"] = map[string]string{"code": code, "message": res.Notice}
 	}

@@ -144,15 +144,21 @@ func decodeMounts(raw json.RawMessage) []string {
 	return out
 }
 
-// SpecMounts is the `mounts` of a runtime_spec, read leniently.
+// SpecMounts is the `mounts` of a runtime_spec, read leniently. It takes every key a reader
+// could take for it: Go's decoder matches keys without case, SQL and the agent match exactly,
+// so {"mounts":[root],"Mounts":[]} must not read as no mounts.
 func SpecMounts(spec json.RawMessage) []string {
-	var v struct {
-		Mounts json.RawMessage `json:"mounts"`
-	}
+	var v map[string]json.RawMessage
 	if len(spec) == 0 || json.Unmarshal(spec, &v) != nil {
 		return nil
 	}
-	return decodeMounts(v.Mounts)
+	var out []string
+	for k, raw := range v {
+		if strings.EqualFold(k, "mounts") {
+			out = append(out, decodeMounts(raw)...)
+		}
+	}
+	return out
 }
 
 // mountPaths returns the cleaned absolute path in field i (0 the source, 1 the destination)

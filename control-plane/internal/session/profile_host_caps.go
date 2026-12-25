@@ -60,13 +60,18 @@ func (s *Store) profileHostCaps(ctx context.Context, userID, appID string) (prof
 			p.PinHostID = owner
 		}
 	}
+	// A host placement skips for its library-drive roots offers no codec either.
+	var err error
+	if p.driveBlocked, err = s.driveBlockedHosts(ctx, s.pool); err != nil {
+		return profile.HostCaps{}, err
+	}
 	a := &argset{}
 	c := candidacy{p: p, readiness: s.readiness}
 	slotsIdx := a.add(p.NeedEncodeSlots)
 	pin := c.pinGate(a)
 	image := c.imageGate(a, " AND ")
 	gate := c.readinessGate(a, " AND ")
-	placement := ""
+	placement := c.driveGate(a)
 	if appID != "" {
 		placement = c.placementGate(a)
 	}

@@ -26,6 +26,7 @@ const (
 
 	driveUnsupportedText = "This host's agent does not support library drives."
 	driveUnreadableText  = "A library drive is not available."
+	hostStateUnreadText  = "The host's state could not be read. Try again."
 
 	// noticeDriveNotUsed is the launch 201's notice message for code library_drive_not_used.
 	noticeDriveNotUsed = "A library drive is not used in this app"
@@ -198,11 +199,26 @@ func detachUnboundFolders(ctx context.Context, q librarydrive.Querier, sessionID
 	return nil
 }
 
-// hostHasRoots reports a reserved root on the host. Fail-closed: a list that cannot be read
-// withholds the command from a connection that does not support drives.
-func (s *Store) hostHasRoots(ctx context.Context, hostID string) bool {
+// hostRoots reports a reserved root on the host. Fail-closed: a list that cannot be read
+// answers true with the error, which withholds the command from a connection that does not
+// support drives.
+func (s *Store) hostRoots(ctx context.Context, hostID string) (bool, error) {
 	roots, err := librarydrive.ReservedRoots(ctx, s.pool, hostID)
-	return err != nil || len(roots) > 0
+	return err != nil || len(roots) > 0, err
+}
+
+func (s *Store) hostHasRoots(ctx context.Context, hostID string) bool {
+	has, _ := s.hostRoots(ctx, hostID)
+	return has
+}
+
+// driveWithheldText is the public text for a withheld command. A session with no drive on a
+// host whose roots could not be read is not told about drives the host may not have.
+func driveWithheldText(set []agentws.LibraryDriveBind, rootsErr error) string {
+	if len(set) == 0 && rootsErr != nil {
+		return hostStateUnreadText
+	}
+	return driveUnsupportedText
 }
 
 // driveWithheldCode is the failure_code of a session that waited for a command its host's

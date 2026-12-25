@@ -422,6 +422,21 @@ func TestAnAgentsDriveFailureIsAcceptedOnlyForASessionThatCarriesTheDrive(t *tes
 		report(f, id, failureDriveUnavailable, `{"id":"`+drive+`","reason":"marker_missing"}`)
 		accepted(t, f.get(t, id), "Library drive "+drive+" is not available (marker_missing).")
 	})
+	// Red when transitionCore's same-state branch writes state_detail on a row that failed on a
+	// drive, or SetFailureDetail loses its failure_code guard (the code and the tail land).
+	t.Run("a later failure report writes nothing over it", func(t *testing.T) {
+		f, drive := newDriveFixture(t)
+		id := launched(t, f)
+		report(f, id, failureDriveUnavailable, `{"id":"`+drive+`","reason":"marker_missing"}`)
+		detail, code := "agent detail", "app_exited"
+		if _, _, err := f.store.transitionFromHost(ctx, id, f.hostID, StateFailed, &detail, &agentText, &code, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.SetFailureDetail(ctx, id, &code, &tail); err != nil {
+			t.Fatal(err)
+		}
+		accepted(t, f.get(t, id), "Library drive "+drive+" is not available (marker_missing).")
+	})
 	t.Run("a reason outside the list is not repeated", func(t *testing.T) {
 		f, drive := newDriveFixture(t)
 		id := launched(t, f)

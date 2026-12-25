@@ -1031,10 +1031,16 @@ func (c *Coordinator) evictParkedFor(ctx context.Context, p CreateParams) {
 			p.PinHostID = owner
 		}
 	}
+	// No eviction on a host placement skips for its library-drive roots.
+	var err error
+	if p.driveBlocked, err = c.store.driveBlockedHosts(ctx, c.store.pool); err != nil {
+		c.log.Warn("warm steam: eviction query failed", "err", err)
+		return
+	}
 	cand := candidacy{p: p, readiness: c.store.readiness}
 	q, args := cand.evictionQuery()
 	var id, owner string
-	err := c.store.pool.QueryRow(ctx, q, args...).Scan(&id, &owner)
+	err = c.store.pool.QueryRow(ctx, q, args...).Scan(&id, &owner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return
 	}
