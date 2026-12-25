@@ -91,7 +91,7 @@ function JournalReviewModal({ hostId, onClose }: { hostId: string; onClose: () =
                 history. No setting changes and nothing runs on the host. If the saved configuration differs from
                 what the host runs, it shows as pending for you to review and approve.
               </div>
-              <label className="rowflex">
+              <label className="check">
                 <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
                 <span>I restored this database from an earlier backup.</span>
               </label>

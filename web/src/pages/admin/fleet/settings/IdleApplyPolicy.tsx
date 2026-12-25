@@ -233,7 +233,7 @@ export function IdleApplyPolicy({ hostId, gpus = [] }: { hostId: string | undefi
         : "Quasar tells the host's agent to set this attempt aside. Once the agent confirms, the host takes new sessions again, unless another hold remains."}
     </div>
     <p>Nothing on the host is repaired. Check its readiness and media probe first, then review and approve the configuration again.</p>
-    <label className="rowflex">
+    <label className="check">
       <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} />
       <span>I understand this host's configuration is unverified.</span>
     </label>

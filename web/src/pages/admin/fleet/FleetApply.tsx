@@ -247,7 +247,7 @@ function FleetApplyModal({
           </ul>
         </div>
       )}
-      <label className="rowflex">
+      <label className="check">
         <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
         <span>Update now — ends every live session on {migrates ? "the instance" : hostCount(hosts)}</span>
       </label>
@@ -313,7 +313,7 @@ function DatabaseNote({
             dumps, restores or upgrades it. Take a backup with your own tools before you continue:
             it is the only way back if the update fails.
           </div>
-          <label className="rowflex">
+          <label className="check">
             <input
               type="checkbox"
               checked={confirmed}
