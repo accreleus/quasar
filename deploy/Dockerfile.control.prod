@@ -130,10 +130,10 @@ ARG BUILT_AT=unknown
 RUN npm run build
 
 # ── Go build stage ────────────────────────────────────────────────────────────
-# golang:1.26.8-alpine. Must stay >= control-plane/go.mod's `go` directive
+# golang:1.26.12-alpine. Must stay >= control-plane/go.mod's `go` directive
 # (currently 1.26.0) — the official golang images set GOTOOLCHAIN=local, so a
 # lower pin fails the build instead of auto-downloading the newer toolchain.
-FROM golang@sha256:8ac98ca534ac3f51e1f420a1dd2c15e74c75cfa0f23f3ad27eb5d7236c349a0c AS builder
+FROM golang@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 
 WORKDIR /src
 COPY control-plane/go.mod control-plane/go.sum ./
