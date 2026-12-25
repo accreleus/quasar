@@ -123,12 +123,15 @@ export default {
         const count = () => page.evaluate(() => window.__e2ePad.sent.length);
         const since = (n) => page.evaluate((from) => window.__e2ePad.sent.slice(from), n);
         // Every pad change, plugging and unplugging too, makes the client send: wait for that before the next one.
+        // A client that has sent none at all (no pointer lock, WebTransport) is not waited for a second time.
+        let silent = false;
         const change = async (fn, arg) => {
           const from = await count();
           await page.evaluate(fn, arg);
           const until = now() + SEND_WAIT_MS;
           do await sleep(STEP_MS);
-          while ((await count()) === from && now() < until);
+          while (!silent && (await count()) === from && now() < until);
+          silent = (await count()) === 0;
           return since(from);
         };
         const set = (step, value) => change((s) => window.__e2ePad.set(s), { kind: step.kind, index: step.index, value });
