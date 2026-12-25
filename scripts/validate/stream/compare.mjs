@@ -24,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { manifestEstimators, manifestKeys, validateBundle } from "./bundle.mjs";
 import { SHAPES } from "./collect.mjs";
+import { renderHtml } from "./comparehtml.mjs";
 import { pixelDiff } from "./pixels.mjs";
 import { NAME_SHAPE, benchIdentity } from "./post.mjs";
 import { THRESHOLDS_FILE, bundleText, loadThresholds, median, readJsonl, warmupStartMs } from "./review.mjs";
@@ -441,6 +442,7 @@ export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
 
   return {
     format: FORMAT,
+    dirs: { a: aDir, b: bDir }, // for the report's pictures; written nowhere
     a: { bundle: path.basename(aDir), suite_run_id: a.manifest.suite_run_id ?? null },
     b: { bundle: path.basename(bDir), suite_run_id: b.manifest.suite_run_id ?? null },
     runs,
@@ -675,8 +677,8 @@ export function renderCompare(cmp, leftOut) {
 }
 
 /**
- * Write COMPARE.md and compare.json into `out`, which must not exist and must not be inside
- * either bundle: nothing a comparison writes lands in a bundle, and nothing is overwritten. Both
+ * Write COMPARE.md, compare.json and report.html into `out`, which must not exist and must not be inside
+ * either bundle: nothing a comparison writes lands in a bundle, and nothing is overwritten. All
  * are rendered in memory and written to temporary names, renamed into place together; a write
  * that fails removes the directory, so no half a comparison is left behind.
  */
@@ -685,6 +687,7 @@ export function writeCompare(out, cmp) {
   const bodies = [
     ["compare.json", JSON.stringify(json, null, 2) + "\n"],
     ["COMPARE.md", renderCompare(cmp, json.left_out)],
+    ["report.html", renderHtml(cmp)],
   ];
   // Checked again here: the caller's check was before the comparison ran, and nothing is ever
   // written over an entry that appeared meanwhile.
@@ -799,7 +802,7 @@ export function main(argv, { compareFn = compare, writeFn = writeCompare } = {})
   }
 
   const { counts } = json;
-  console.log(`wrote ${path.join(out, "COMPARE.md")} and ${path.join(out, "compare.json")}`);
+  console.log(`wrote COMPARE.md, compare.json and report.html in ${out}`);
   const more = [json.left_out ? `left_out=${json.left_out}` : "", json.truncated ? "truncated=1" : ""].filter(Boolean).join(" ");
   console.log(
     `RESULT status=ok target=e2e-compare changed=${counts.changed} scenarios=${counts.scenarios} only_a=${counts.only_a} only_b=${counts.only_b}${more ? ` ${more}` : ""}`,

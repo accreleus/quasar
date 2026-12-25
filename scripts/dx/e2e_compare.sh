@@ -6,8 +6,8 @@
 #   make e2e-compare A=<bundle-dir> B=<bundle-dir> [OUT=<dir>]
 #
 # Thin, like scripts/dx/e2e_post.sh: scripts/validate/stream/compare.mjs validates both bundles,
-# says what differed about the runs and then what the results show, and writes COMPARE.md and
-# compare.json into OUT (default: a new directory beside B). Nothing here reaches a host, a bench
+# says what differed about the runs and then what the results show, and writes COMPARE.md,
+# compare.json and report.html into OUT (default: a new directory beside B). Nothing here reaches a host, a bench
 # server or a token: two directories are all this verb takes, and it can run on any machine that
 # has Node 22.
 #

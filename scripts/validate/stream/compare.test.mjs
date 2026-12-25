@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { MAX_CRITERIA, MAX_METRIC_KEYS, MAX_PAIRS, compare, renderCompare } from "./compare.mjs";
 import { validateBundle } from "./bundle.mjs";
+import { renderHtml } from "./comparehtml.mjs";
 import { decodePng, pixelDiff } from "./pixels.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -72,7 +73,7 @@ test("the same bundles give the same bytes out, from any directory and twice ove
   assert.equal(run(again.a, again.b, again.out).status, 0);
   assert.equal(run(again.a, again.b, secondOut).status, 0);
   for (const out of [second.out, again.out, secondOut]) {
-    for (const file of ["COMPARE.md", "compare.json"]) {
+    for (const file of ["COMPARE.md", "compare.json", "report.html"]) {
       assert.equal(read(out, file), read(first.out, file), `${file} at ${out}`);
     }
   }
@@ -90,7 +91,7 @@ test("member order changes neither file", () => {
   edit(second.b, "01-stream-hold/scenario.json", (s) => ({ ...s, criteria: [...s.criteria].reverse() }));
   edit(second.a, "builds.json", (b) => ({ ...b, components: Object.fromEntries(Object.entries(b.components).reverse()) }));
   assert.equal(run(second.a, second.b, second.out).status, 0);
-  for (const file of ["COMPARE.md", "compare.json"]) assert.equal(read(second.out, file), read(first.out, file), file);
+  for (const file of ["COMPARE.md", "compare.json", "report.html"]) assert.equal(read(second.out, file), read(first.out, file), file);
 });
 
 test("a bundle that is not valid is refused and nothing is written", () => {
@@ -585,6 +586,27 @@ test("the pixel difference: what cannot be compared says why and gives no number
   huge.writeUInt32BE(100_000, 16);
   huge.writeUInt32BE(100_000, 20);
   assert.equal(decodePng(huge), null);
+});
+
+test("report.html holds the paired pictures and the numbers, and no bundle text is markup", () => {
+  const { a, b, out } = pair();
+  const PAYLOAD = '<script>alert(1)</script>{{FOOTER}}$&';
+  edit(a, "client.json", (c) => ({ ...c, label: PAYLOAD }));
+  const r = run(a, b, out);
+  assert.equal(r.status, 0, r.stderr);
+  const html = read(out, "report.html");
+  assert.doesNotMatch(html, /<script/);
+  assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;{{FOOTER}}$&amp;"), "the text is there as text, unexpanded");
+  assert.doesNotMatch(html.replace("{{FOOTER}}$", ""), /\{\{[A-Z_]+\}\}/, "every placeholder of the template is filled");
+  assert.equal(html.includes(path.dirname(a)), false, "no absolute path");
+  const src = (dir) => `data:image/png;base64,${fs.readFileSync(path.join(dir, "01-stream-hold", "shots", "end.png")).toString("base64")}`;
+  assert.ok(html.includes(src(a)) && html.includes(src(b)), "both sides of the picture");
+  assert.match(html, /1 pixels changed \(100 %\)/);
+  assert.match(html, /<code>browser\.packets_lost<\/code>/);
+  assert.match(html, /<code>regressed<\/code>/);
+  const bare = renderHtml(compare(a, b), { maxBytes: 0 });
+  assert.doesNotMatch(bare, /data:image/);
+  assert.match(bare, /not shown: the report's size bound/);
 });
 
 // A percent is rounded before it is tested, so a rounding that overflows is no percent at all.

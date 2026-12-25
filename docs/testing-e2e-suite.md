@@ -466,9 +466,11 @@ test clients, or two runs of one build — and Node 22. No stack, no token, no b
 reads two directories and nothing else. Both bundles are validated first, and an invalid one is
 refused (its problems are printed and nothing is written).
 
-**What it does.** It writes `COMPARE.md` and `compare.json` into `OUT`, a new directory beside `B` by
+**What it does.** It writes `COMPARE.md`, `compare.json` and `report.html` into `OUT`, a new directory beside `B` by
 default (`<B>-compare`). Nothing is written into `A` or `B`, and an `OUT` that exists is refused, so a
-comparison is never overwritten. Neither file holds the time it was written or an absolute path (the runs table does show each run's own start and end), so the same
+comparison is never overwritten. `report.html` is the page for a person: the same runs table, criteria and
+metrics with each pair of pictures side by side, one self-contained file (no script; past 100 MB of
+pictures the rest are named, not embedded). No file holds the time it was written or an absolute path (the runs table does show each run's own start and end), so the same
 two bundles give the same bytes out, in any directory.
 
 - **First, what differed about the runs**: one table of the field, each side's value and whether they
