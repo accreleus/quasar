@@ -1282,10 +1282,7 @@ impl ContainerRuntime {
 
         // ── Virtual input device nodes (mouse/keyboard for evdev-native apps,
         //    gamepad always — Wayland has no pad protocol) ─────────────────────
-        for node in &params.device_nodes {
-            args.push("--device".into());
-            args.push(node.to_string_lossy().into_owned());
-        }
+        args.extend(input_device_args(&params.device_nodes));
 
         // ── xdg document portal: /dev/fuse for its fuse mount ─────────────────
         // Desktop images run xdg-document-portal, which fuse-mounts itself and fails
@@ -1688,6 +1685,14 @@ pub struct LaunchParams<'a> {
     /// #731: the launch helper and its session socket; `None` unless the app is the
     /// session's derived Steam tile.
     pub launch_helper: Option<&'a super::launch_helper::LaunchMount>,
+}
+
+/// One `--device` per virtual input node, in order.
+fn input_device_args(nodes: &[PathBuf]) -> Vec<String> {
+    nodes
+        .iter()
+        .flat_map(|node| ["--device".to_string(), node.to_string_lossy().into_owned()])
+        .collect()
 }
 
 const APP_WAYLAND_RUNTIME_DIR: &str = "/run/quasar-wayland";
@@ -2546,6 +2551,28 @@ mod tests {
             vec!["seccomp={\"defaultAction\":\"SCMP_ACT_ERRNO\"}"]
         );
         assert_eq!(request.command, vec!["--arg"]);
+    }
+
+    /// The app container gets the keyboard, the mouse and every pad, pad 0 first.
+    #[test]
+    fn the_container_is_given_every_virtual_input_node() {
+        for pads in 1..=4 {
+            let dir = tempfile::tempdir().unwrap();
+            let nodes = super::super::virtual_input::VirtualDevices::over_files(dir.path(), pads)
+                .device_nodes();
+            let mut args: Vec<String> = ["run", "-d", "--name", "quasar-sess-pads"]
+                .map(String::from)
+                .into();
+            args.extend(input_device_args(&nodes));
+            args.push("image:test".into());
+            let request = application_request_from_args(&args, "application-pads".into()).unwrap();
+            let want: Vec<String> = ["keyboard", "mouse", "pad0", "pad1", "pad2", "pad3"]
+                [..pads + 2]
+                .iter()
+                .map(|name| dir.path().join(name).display().to_string())
+                .collect();
+            assert_eq!(request.devices, want);
+        }
     }
 
     /// #574: the launch's image step, refused a slot by four calls that have no answer yet,

@@ -335,6 +335,8 @@ struct PeerPc {
     rtp: Arc<AtomicU64>,
     channel: Arc<Mutex<Option<Channel>>>,
     pongs: Arc<AtomicU64>,
+    /// Everything else the host said on the input channel.
+    told: Arc<Mutex<Vec<String>>>,
     /// The H.264 NAL unit type the first RTP packet out of webrtcbin starts with.
     first_nal: Arc<Mutex<Option<u8>>>,
     /// The `a=fingerprint` value of this PC's own certificate, when it was given one.
@@ -422,14 +424,17 @@ impl PeerPc {
         });
         let channel = Arc::new(Mutex::new(None));
         let pongs = Arc::new(AtomicU64::new(0));
-        let (slot, pong_count) = (channel.clone(), pongs.clone());
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (slot, pong_count, other) = (channel.clone(), pongs.clone(), told.clone());
         webrtc.connect("on-data-channel", false, move |values| {
             let dc = values[1].get::<glib::Object>().ok()?;
-            let pong_count = pong_count.clone();
+            let (pong_count, other) = (pong_count.clone(), other.clone());
             dc.connect("on-message-string", false, move |values| {
                 let text = values[1].get::<String>().ok()?;
                 if text.contains("\"pong\"") {
                     pong_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    other.lock().unwrap().push(text);
                 }
                 None
             });
@@ -448,6 +453,7 @@ impl PeerPc {
             rtp,
             channel,
             pongs,
+            told,
             first_nal,
             fingerprint: certificate.map(|c| c.fingerprint.clone()),
         }
@@ -522,6 +528,13 @@ impl PeerPc {
     fn ping(&self) {
         if let Some(dc) = self.channel.lock().unwrap().as_ref() {
             dc.0.emit_by_name::<()>("send-string", &[&r#"{"t":"ping","id":1,"tc":0}"#]);
+        }
+    }
+
+    /// One `input.md` message on the input channel, as a page sends it.
+    fn input(&self, json: &str) {
+        if let Some(dc) = self.channel.lock().unwrap().as_ref() {
+            dc.0.emit_by_name::<()>("send-string", &[&json]);
         }
     }
 

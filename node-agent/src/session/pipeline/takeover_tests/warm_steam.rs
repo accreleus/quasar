@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{close_as_a_browser, live_webrtc_available, rtp, serial, streaming, Peer, Session};
+use super::{
+    close_as_a_browser, live_webrtc_available, rtp, serial, streaming, PcId, Peer, Session,
+};
 use crate::messages::SessionKind;
 use crate::session::container::ContainerSpec;
 use crate::session::runner::{AdoptRequest, SessionEvent, SwapRequest};
 use crate::session::signaling::SignalMsg;
+use crate::session::virtual_input::{held_after, written, TEST_VIRTUAL_PADS};
 
 fn app(flags: &str) -> ContainerSpec {
     ContainerSpec {
@@ -244,6 +247,99 @@ fn a_parked_session_is_never_reaped_or_revealed_and_a_claim_streams_on_it() {
     });
     assert!(shown, "the game on screen did not reveal it");
     end(session, &mut b);
+}
+
+/// The host's `QUASAR_VIRTUAL_PADS` for one test, unset however the test ends.
+struct HostPads;
+
+impl HostPads {
+    fn set(&self, pads: usize) {
+        TEST_VIRTUAL_PADS.store(pads, Ordering::Relaxed);
+    }
+}
+
+impl Drop for HostPads {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// `protocol/input.md` §Gamepad index (#1466): a runtime parked with two pads is adopted after
+/// the host's setting went back to one, and the adopting session has the runtime's two, through
+/// a take-over by another browser as well. A session built fresh has the host's one. A client
+/// whose `gp` is dropped is told nothing.
+#[test]
+fn an_adopted_runtime_keeps_its_pads_and_a_fresh_one_has_the_hosts() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let host = HostPads;
+    host.set(2);
+    let (runtime, mut session) = steam_session(
+        "pads",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    session.mute = true;
+    let mut nobody = Peer::new();
+    assert!(session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Running))
+    }));
+    host.set(1);
+
+    let mut helper = FakeHelper::connect(runtime.path(), &session.id);
+    session.mute = false;
+    adopt(&mut session, "-applaunch 730");
+    let pad = |num: usize| held_after(&written(&runtime.path().join(format!("pad{num}"))));
+    let press = |num: usize, buttons: &str| {
+        format!(r#"{{"t":"gp","i":{num},"buttons":{buttons},"axes":[0,0]}}"#)
+    };
+    let mut b = Peer::new();
+    assert_eq!(helper.command(&mut session, &mut b), "launch 730");
+    assert!(session.pump(&mut b, Duration::from_secs(20), |_, p| streaming(p)));
+    b.video.input(&press(1, "[1]"));
+    assert!(
+        session.pump(&mut b, Duration::from_secs(5), |_, _| !pad(1).is_empty()),
+        "the adopting session lost the runtime's second pad"
+    );
+
+    let mut c = Peer::another_browser();
+    for pc in [PcId::Video, PcId::Audio] {
+        session.send_signal(SignalMsg::RestartIce { pc: Some(pc) });
+    }
+    assert!(session.pump(&mut c, Duration::from_secs(20), |_, p| streaming(p)));
+    assert!(pad(1).is_empty(), "the previous viewer's press stayed held");
+    // The channel is ordered: the pong says the drop is behind us.
+    c.video.input(&press(2, "[0,1]"));
+    c.video.input(&press(1, "[0,1]"));
+    c.video.ping();
+    assert!(session.pump(&mut c, Duration::from_secs(5), |_, p| {
+        p.video.pongs.load(Ordering::Relaxed) > 0
+    }));
+    assert_eq!(pad(1).len(), 1, "the take-over lost the second pad");
+    assert!(pad(0).is_empty(), "a dropped number reached pad 0");
+    assert!(!runtime.path().join("pad2").exists());
+    assert!(
+        c.video.told.lock().unwrap().is_empty() && session.errors.is_empty(),
+        "the client was told of the drop"
+    );
+    end(session, &mut c);
+
+    let (runtime, mut session) = steam_session(
+        "pads-fresh",
+        SessionKind::Parked,
+        "-silent",
+        Duration::from_secs(60),
+    );
+    session.mute = true;
+    assert!(session.pump(&mut nobody, Duration::from_secs(20), |s, _| {
+        s.log.iter().any(|e| matches!(e, SessionEvent::Running))
+    }));
+    assert!(runtime.path().join("pad0").exists());
+    assert!(!runtime.path().join("pad1").exists(), "not the host's one");
+    end(session, &mut nobody);
 }
 
 /// Hand the runtime to a play session for `flags`; where its reports start in the log.

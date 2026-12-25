@@ -1,10 +1,10 @@
 //! Virtual input devices (uinput) — the real evdev input path for a session.
 //!
-//! Creates three real Linux virtual input devices via `uinput` (keyboard, mouse,
-//! gamepad) as real evdev nodes (`/dev/input/eventN`), so:
+//! Creates real Linux virtual input devices via `uinput` (a keyboard, a mouse and
+//! `QUASAR_VIRTUAL_PADS` gamepads) as real evdev nodes (`/dev/input/eventN`), so:
 //!   - the per-session compositor opens mouse + keyboard via libinput (node paths
 //!     handed to `waylanddisplaysrc`'s `mouse`/`keyboard` properties), and
-//!   - the container gets all three nodes bind-mounted (`--device`), so an
+//!   - the container gets every node bind-mounted (`--device`), so an
 //!     evdev-reading game — and the gamepad, which has no Wayland protocol — sees
 //!     real devices.
 //!
@@ -232,11 +232,49 @@ fn device_name(kind: &str, tag: &str) -> String {
 /// the host's physical ones.
 const GAMEPAD_NAME: &str = "Quasar Virtual Gamepad";
 
-/// Per-session `phys` for the gamepad, carrying the tag `device_name` carries
-/// for the keyboard and mouse (visible in `/proc/bus/input/devices`).
-fn gamepad_phys(tag: &str) -> String {
-    format!("quasar/{tag}/input0")
+/// `phys` for gamepad `num`, carrying the tag `device_name` carries for the
+/// keyboard and mouse (visible in `/proc/bus/input/devices`).
+fn gamepad_phys(tag: &str, num: usize) -> String {
+    format!("quasar/{tag}/input{num}")
 }
+
+/// `protocol/input.md` §Gamepad index numbers controllers `0` to `3`.
+const MAX_PADS: usize = 4;
+
+/// `QUASAR_VIRTUAL_PADS` (#1466, ADR 0015, `docs/configuration.md`): `1` to `4`; unset or
+/// empty is `1`, and anything else warns and is `1`.
+fn parse_virtual_pads(raw: Option<&str>) -> usize {
+    let raw = raw.map_or("", str::trim);
+    match raw.parse() {
+        Ok(n @ 1..=MAX_PADS) => n,
+        _ => {
+            if !raw.is_empty() {
+                tracing::warn!(
+                    token = "virtual-pads-invalid",
+                    "QUASAR_VIRTUAL_PADS={raw:?} is not a number from 1 to {MAX_PADS}; \
+                     sessions get one virtual gamepad"
+                );
+            }
+            1
+        }
+    }
+}
+
+/// How many gamepads a session created now gets. Read per creation, never kept: a runtime
+/// that already exists answers with its own [`VirtualDevices::pads`].
+fn virtual_pads() -> usize {
+    #[cfg(test)]
+    if let n @ 1.. = TEST_VIRTUAL_PADS.load(Ordering::Relaxed) {
+        return n;
+    }
+    parse_virtual_pads(std::env::var("QUASAR_VIRTUAL_PADS").ok().as_deref())
+}
+
+/// Stands in for the host's `QUASAR_VIRTUAL_PADS` when nonzero, and gives a test-source
+/// session file-backed devices ([`VirtualDevices::for_test_source`]).
+#[cfg(test)]
+pub(crate) static TEST_VIRTUAL_PADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The gamepad presents as a wired Xbox 360 controller (`xpad`, 045e:028e) on
 /// `BUS_USB`, not a synthetic `ab1e` ID. SDL, Steam and games that read evdev
@@ -436,25 +474,29 @@ fn udev_record_body(props: &[&str]) -> String {
     body
 }
 
-/// Tracks which keys, mouse buttons, and pad buttons are currently held, and
-/// whether any pad analog has last been emitted nonzero. Pure (no I/O), so
+/// Tracks which keys and mouse buttons are currently held. Pure (no I/O), so
 /// unit-testable without uinput.
 #[derive(Default)]
 struct HeldInputs {
     keys: std::collections::BTreeSet<u16>,
     mouse_buttons: std::collections::BTreeSet<u16>,
-    pad_buttons: std::collections::BTreeSet<u16>,
-    /// True when any trigger, stick or d-pad hat was last written nonzero, so
-    /// `drain_releases` knows to zero them.
-    pad_analog_active: bool,
 }
 
-/// Events that bring all held inputs to released (zero). Returned by
-/// [`HeldInputs::drain_releases`].
+/// [`HeldInputs`] for one gamepad: its held buttons, and whether any of its
+/// analogs was last emitted nonzero.
+#[derive(Default)]
+struct HeldPad {
+    buttons: std::collections::BTreeSet<u16>,
+    /// True when any trigger, stick or d-pad hat was last written nonzero, so
+    /// `drain_releases` knows to zero them.
+    analog_active: bool,
+}
+
+/// Events that bring all held keys and mouse buttons to released (zero).
+/// Returned by [`HeldInputs::drain_releases`].
 pub struct ReleaseEvents {
     pub keyboard: Vec<isys::input_event>,
     pub mouse: Vec<isys::input_event>,
-    pub gamepad: Vec<isys::input_event>,
 }
 
 impl HeldInputs {
@@ -474,18 +516,6 @@ impl HeldInputs {
         }
     }
 
-    fn note_pad_button(&mut self, code: u16, pressed: bool) {
-        if pressed {
-            self.pad_buttons.insert(code);
-        } else {
-            self.pad_buttons.remove(&code);
-        }
-    }
-
-    fn note_pad_analog(&mut self, active: bool) {
-        self.pad_analog_active = active;
-    }
-
     /// Events needed to release all currently-held inputs; clears state.
     fn drain_releases(&mut self) -> ReleaseEvents {
         let keyboard: Vec<_> = self
@@ -502,14 +532,33 @@ impl HeldInputs {
             .collect();
         self.mouse_buttons.clear();
 
+        ReleaseEvents { keyboard, mouse }
+    }
+}
+
+impl HeldPad {
+    fn note_button(&mut self, code: u16, pressed: bool) {
+        if pressed {
+            self.buttons.insert(code);
+        } else {
+            self.buttons.remove(&code);
+        }
+    }
+
+    fn note_analog(&mut self, active: bool) {
+        self.analog_active = active;
+    }
+
+    /// Events needed to bring this pad to rest; clears state.
+    fn drain_releases(&mut self) -> Vec<isys::input_event> {
         let mut gamepad: Vec<_> = self
-            .pad_buttons
+            .buttons
             .iter()
             .map(|&code| ev(isys::EV_KEY as u16, code, 0))
             .collect();
-        self.pad_buttons.clear();
+        self.buttons.clear();
 
-        if self.pad_analog_active {
+        if self.analog_active {
             // Zero all sticks and triggers.
             for &(_, abs_code) in PAD_AXES {
                 gamepad.push(ev(isys::EV_ABS as u16, abs_code, 0));
@@ -520,29 +569,36 @@ impl HeldInputs {
             for &(_, _, abs_code) in PAD_HATS {
                 gamepad.push(ev(isys::EV_ABS as u16, abs_code, 0));
             }
-            self.pad_analog_active = false;
+            self.analog_active = false;
         }
-
-        ReleaseEvents {
-            keyboard,
-            mouse,
-            gamepad,
-        }
+        gamepad
     }
 }
 
-/// The three virtual input devices backing one session. `Send + Sync` (only
+/// One virtual gamepad with its own last state: two controller numbers never share
+/// one (`protocol/input.md` §Gamepad index).
+pub struct VirtualPad {
+    handle: UInputHandle<File>,
+    pub path: PathBuf,
+    /// Last snapshot, for state-on-change diffing (`gp` arrives at frame rate; only
+    /// transitions are emitted).
+    last: Mutex<PadSnapshot>,
+    held: Mutex<HeldPad>,
+}
+
+/// The virtual input devices backing one session. `Send + Sync` (only
 /// `File` handles + `Mutex` state) so it can live in an `Arc` captured by the
 /// DataChannel signal closure.
 pub struct VirtualDevices {
     keyboard: UInputHandle<File>,
     /// Shared with the relative-mouse flush thread (writes are `&self`).
     mouse: Arc<UInputHandle<File>>,
-    gamepad: UInputHandle<File>,
     /// evdev node paths, for the compositor properties + container `--device`.
     pub keyboard_path: PathBuf,
     pub mouse_path: PathBuf,
-    pub gamepad_path: PathBuf,
+    /// Indexed by controller number. Fixed at creation, because the app container's device
+    /// set is: a session that adopts the runtime has these, whatever the host's setting is now.
+    pub pads: Vec<VirtualPad>,
     /// The devices' fake-udev records (`(major, minor)` + serialized body),
     /// exported for the app container via `export_udev_data`.
     udev_records: Vec<((u32, u32), String)>,
@@ -552,9 +608,6 @@ pub struct VirtualDevices {
     /// skipped (foreign/unreadable marker). Retired explicitly by
     /// [`Self::retire_udev_export`]; `Drop` is only the backstop.
     udev_export_ids: Mutex<Option<(String, String)>>,
-    /// Last gamepad snapshot, for state-on-change diffing (`gp` arrives at frame
-    /// rate; only transitions are emitted).
-    last_pad: Mutex<PadSnapshot>,
     /// Last absolute pointer position (output pixels) so `ma` can emit a delta on
     /// the relative virtual mouse. `None` until the first `ma` seeds it.
     last_abs: Mutex<Option<(f64, f64)>>,
@@ -582,12 +635,19 @@ struct PadSnapshot {
 }
 
 impl VirtualDevices {
-    /// Create the keyboard, mouse, and gamepad uinput devices and resolve their
-    /// `/dev/input/eventN` nodes. `tag` disambiguates devices across sessions.
+    /// Create the keyboard, mouse, and the host's current number of gamepads as uinput
+    /// devices and resolve their `/dev/input/eventN` nodes. `tag` disambiguates devices
+    /// across sessions.
     pub fn create(tag: &str) -> Result<Self> {
+        Self::create_with(tag, virtual_pads())
+    }
+
+    fn create_with(tag: &str, pads: usize) -> Result<Self> {
         let keyboard = Self::create_keyboard(tag).context("create virtual keyboard")?;
         let mouse = Self::create_mouse(tag).context("create virtual mouse")?;
-        let gamepad = Self::create_gamepad(tag).context("create virtual gamepad")?;
+        let gamepads = (0..pads)
+            .map(|num| Self::create_gamepad(tag, num).context("create virtual gamepad"))
+            .collect::<Result<Vec<_>>>()?;
 
         // Per-class udev properties so libinput classifies + binds each device.
         const KB_PROPS: &[&str] = &["ID_INPUT=1", "ID_INPUT_KEYBOARD=1"];
@@ -598,20 +658,40 @@ impl VirtualDevices {
         // libinput ignores joysticks (gamepad reaches the app via the container's
         // device node, not the compositor seat), but SDL/Steam discover devices
         // via libudev, so `export_udev_data` must still publish this record.
-        let (gamepad_path, pad_dev) = resolve_and_ensure_node(&gamepad, PAD_PROPS)?;
-        let udev_records: Vec<((u32, u32), String)> = vec![
+        let mut udev_records: Vec<((u32, u32), String)> = vec![
             (kb_dev, udev_record_body(KB_PROPS)),
             (mouse_dev, udev_record_body(MOUSE_PROPS)),
-            (pad_dev, udev_record_body(PAD_PROPS)),
         ];
+        let mut pads = Vec::with_capacity(gamepads.len());
+        for gamepad in gamepads {
+            let (path, pad_dev) = resolve_and_ensure_node(&gamepad, PAD_PROPS)?;
+            udev_records.push((pad_dev, udev_record_body(PAD_PROPS)));
+            pads.push((gamepad, path));
+        }
 
         tracing::info!(
             "virtual input devices ready: keyboard={}, mouse={}, gamepad={}",
             keyboard_path.display(),
             mouse_path.display(),
-            gamepad_path.display()
+            pads.iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         );
+        Ok(Self::assemble(
+            (keyboard, keyboard_path),
+            (mouse, mouse_path),
+            pads,
+            udev_records,
+        ))
+    }
 
+    fn assemble(
+        (keyboard, keyboard_path): (UInputHandle<File>, PathBuf),
+        (mouse, mouse_path): (UInputHandle<File>, PathBuf),
+        pads: Vec<(UInputHandle<File>, PathBuf)>,
+        udev_records: Vec<((u32, u32), String)>,
+    ) -> Self {
         // Arc so the dedicated flush thread can share the mouse handle
         // (UInputHandle::write is &self) without racing other writers on the fd.
         let mouse = Arc::new(mouse);
@@ -632,23 +712,39 @@ impl VirtualDevices {
             tracing::info!("relative-mouse batching disabled (QUASAR_INPUT_BATCH_MS=0)");
         }
 
-        Ok(VirtualDevices {
+        VirtualDevices {
             keyboard,
             mouse,
-            gamepad,
             keyboard_path,
             mouse_path,
-            gamepad_path,
+            pads: pads
+                .into_iter()
+                .map(|(handle, path)| VirtualPad {
+                    handle,
+                    path,
+                    last: Mutex::default(),
+                    held: Mutex::default(),
+                })
+                .collect(),
             udev_records,
             udev_export_ids: Mutex::new(None),
-            last_pad: Mutex::new(PadSnapshot::default()),
             last_abs: Mutex::new(None),
             rel_accum: Mutex::new((0.0, 0.0)),
             wheel: Mutex::new((WheelAxis::default(), WheelAxis::default())),
             rel_flush,
             flush_thread,
             held: Mutex::new(HeldInputs::default()),
-        })
+        }
+    }
+
+    /// Every node the app container is given as a `--device`: keyboard, mouse, then the
+    /// gamepads in number order.
+    pub fn device_nodes(&self) -> Vec<PathBuf> {
+        [&self.keyboard_path, &self.mouse_path]
+            .into_iter()
+            .chain(self.pads.iter().map(|pad| &pad.path))
+            .cloned()
+            .collect()
     }
 
     /// Publish this session's fake-udev records under `runtime_dir` (see
@@ -755,7 +851,7 @@ impl VirtualDevices {
         Ok(h)
     }
 
-    fn create_gamepad(tag: &str) -> Result<UInputHandle<File>> {
+    fn create_gamepad(tag: &str, num: usize) -> Result<UInputHandle<File>> {
         let h = open_uinput()?;
         h.set_evbit(EventKind::Key)?;
         h.set_evbit(EventKind::Absolute)?;
@@ -834,7 +930,7 @@ impl VirtualDevices {
         }
         // Best-effort: `phys` is only a label, and must never cost the session
         // its input devices (`VirtualDevices::create` failing ends the launch).
-        if let Err(e) = set_phys(&h, &gamepad_phys(tag)) {
+        if let Err(e) = set_phys(&h, &gamepad_phys(tag, num)) {
             tracing::warn!(
                 token = "vinput-set-phys-failed",
                 "gamepad phys not set (device still created): {e:#}"
@@ -983,11 +1079,15 @@ impl VirtualDevices {
         Ok(())
     }
 
-    /// Gamepad state-on-change. `buttons`/`axes` follow the W3C Standard Gamepad
-    /// layout (browser Gamepad API, `protocol/input.md`); we diff against the
-    /// last snapshot and emit only transitions, then one `SYN_REPORT`.
-    pub fn gamepad(&self, buttons: &[f64], axes: &[f64]) -> Result<()> {
-        let mut last = self.last_pad.lock().unwrap();
+    /// State-on-change for gamepad `num`. `buttons`/`axes` follow the W3C Standard
+    /// Gamepad layout (browser Gamepad API, `protocol/input.md`); we diff against that
+    /// pad's last snapshot and emit only transitions, then one `SYN_REPORT`.
+    pub fn gamepad(&self, num: usize, buttons: &[f64], axes: &[f64]) -> Result<()> {
+        let pad = self
+            .pads
+            .get(num)
+            .with_context(|| format!("no virtual gamepad {num}"))?;
+        let mut last = pad.last.lock().unwrap();
         let mut evs: Vec<isys::input_event> = Vec::new();
 
         for &(idx, code) in PAD_BUTTONS.iter() {
@@ -1024,15 +1124,15 @@ impl VirtualDevices {
             return Ok(());
         }
         evs.push(syn());
-        self.gamepad.write(&evs).context("write gamepad state")?;
+        pad.handle.write(&evs).context("write gamepad state")?;
 
         {
-            let mut held = self.held.lock().unwrap();
+            let mut held = pad.held.lock().unwrap();
             for &(idx, code) in PAD_BUTTONS.iter() {
                 let pressed = buttons.get(idx).map(|v| *v >= 0.5).unwrap_or(false);
                 let was = last.buttons.get(idx).copied().unwrap_or(false);
                 if pressed != was {
-                    held.note_pad_button(code, pressed);
+                    held.note_button(code, pressed);
                 }
             }
             let any_trigger = PAD_TRIGGERS
@@ -1044,7 +1144,7 @@ impl VirtualDevices {
             let any_hat = PAD_HATS
                 .iter()
                 .any(|&(neg, pos, _)| hat_value(buttons, neg, pos) != 0);
-            held.note_pad_analog(any_trigger || any_stick || any_hat);
+            held.note_analog(any_trigger || any_stick || any_hat);
         }
 
         last.buttons = (0..buttons.len()).map(|i| buttons[i] >= 0.5).collect();
@@ -1070,12 +1170,14 @@ impl VirtualDevices {
                 .write(&evs)
                 .context("release_all: write mouse releases")?;
         }
-        if !releases.gamepad.is_empty() {
-            let mut evs = releases.gamepad;
-            evs.push(syn());
-            self.gamepad
-                .write(&evs)
-                .context("release_all: write gamepad releases")?;
+        for pad in &self.pads {
+            let mut evs = pad.held.lock().unwrap().drain_releases();
+            if !evs.is_empty() {
+                evs.push(syn());
+                pad.handle
+                    .write(&evs)
+                    .context("release_all: write gamepad releases")?;
+            }
         }
         tracing::debug!("release_all: all held inputs released");
         // Drop the fractional remainder so it doesn't bias motion in the next
@@ -1088,7 +1190,7 @@ impl VirtualDevices {
 }
 
 /// Exclusive hold (`EVIOCGRAB`) on one of this process's own evdev nodes
-/// (a `VirtualDevices::{keyboard,mouse,gamepad}_path`). While held, the kernel
+/// (one of `VirtualDevices::device_nodes`). While held, the kernel
 /// delivers that device's events only to this fd — not to the host's VT
 /// keyboard handler or any other reader — which matters for callers that write
 /// real events outside a session (the vinput self-test / input probe run at
@@ -1144,6 +1246,64 @@ impl Drop for VirtualDevices {
         // Reading a poisoned lock here is safer than aborting during unwinding.
         self.retire_udev_export();
     }
+}
+
+#[cfg(test)]
+impl VirtualDevices {
+    /// Devices whose "nodes" are plain files under `dir`, so what each one was sent can be
+    /// read back ([`written`]) with no uinput: `keyboard`, `mouse`, `pad0`, ...
+    pub(crate) fn over_files(dir: &Path, pads: usize) -> Self {
+        let device = |name: String| {
+            let path = dir.join(name);
+            let file = File::create(&path).unwrap();
+            (UInputHandle::new(file), path)
+        };
+        Self::assemble(
+            device("keyboard".into()),
+            device("mouse".into()),
+            (0..pads).map(|num| device(format!("pad{num}"))).collect(),
+            Vec::new(),
+        )
+    }
+
+    /// What a test-source session gets: no devices, or file-backed ones under `dir` in the
+    /// number the host's setting says ([`TEST_VIRTUAL_PADS`]) when a test asks for them.
+    pub(crate) fn for_test_source(dir: &str) -> Option<Arc<Self>> {
+        (TEST_VIRTUAL_PADS.load(Ordering::Relaxed) > 0)
+            .then(|| Arc::new(Self::over_files(Path::new(dir), virtual_pads())))
+    }
+}
+
+/// Every event an [`VirtualDevices::over_files`] device was sent, as `(type, code, value)`.
+#[cfg(test)]
+pub(crate) fn written(path: &Path) -> Vec<(u16, u16, i32)> {
+    const SIZE: usize = std::mem::size_of::<isys::input_event>();
+    let bytes = std::fs::read(path).unwrap();
+    let (events, torn) = bytes.as_chunks::<SIZE>();
+    assert!(torn.is_empty(), "a torn event in {path:?}");
+    events
+        .iter()
+        .map(|event| {
+            let at = std::mem::offset_of!(isys::input_event, type_);
+            let half = |i: usize| u16::from_ne_bytes([event[i], event[i + 1]]);
+            let value = event[at + 4..at + 8].try_into().unwrap();
+            (half(at), half(at + 2), i32::from_ne_bytes(value))
+        })
+        .collect()
+}
+
+/// The buttons and axes a device is left holding (code -> nonzero value) after `events`.
+#[cfg(test)]
+pub(crate) fn held_after(
+    events: &[(u16, u16, i32)],
+) -> std::collections::BTreeMap<(u16, u16), i32> {
+    let mut state: std::collections::BTreeMap<_, _> = events
+        .iter()
+        .filter(|(kind, _, _)| *kind != isys::EV_SYN as u16)
+        .map(|&(kind, code, value)| ((kind, code), value))
+        .collect();
+    state.retain(|_, value| *value != 0);
+    state
 }
 
 /// Hi-res wheel units per detent (the kernel's `REL_WHEEL_HI_RES` convention).
@@ -1364,8 +1524,112 @@ mod tests {
             assert_ne!(device_name(kind, a), device_name(kind, b));
         }
         // The gamepad carries its tag in `phys` instead of the name.
-        assert!(gamepad_phys(a).contains(a));
-        assert_ne!(gamepad_phys(a), gamepad_phys(b));
+        assert_eq!(gamepad_phys(a, 0), "quasar/sess-a/input0");
+        assert_ne!(gamepad_phys(a, 0), gamepad_phys(b, 0));
+        assert_ne!(gamepad_phys(a, 0), gamepad_phys(a, 1));
+    }
+
+    #[test]
+    fn the_pad_setting_is_one_to_four_and_anything_else_warns_and_is_one() {
+        for (raw, want) in [
+            (None, 1),
+            (Some(""), 1),
+            (Some("1"), 1),
+            (Some("2"), 2),
+            (Some(" 4 "), 4),
+        ] {
+            let lines = crate::test_log::logged(|| assert_eq!(parse_virtual_pads(raw), want));
+            assert!(lines.is_empty(), "{raw:?}: {lines:?}");
+        }
+        for raw in ["0", "5", "-1", "2.0", "two", "99999999999999999999999"] {
+            let lines = crate::test_log::logged(|| assert_eq!(parse_virtual_pads(Some(raw)), 1));
+            assert_eq!(lines.len(), 1, "{raw:?}: {lines:?}");
+            assert!(lines[0].contains("WARN") && lines[0].contains("virtual-pads-invalid"));
+        }
+    }
+
+    /// `n = 1` is what sessions had before the setting: these three nodes in this order, and
+    /// these exact events for a press, an unchanged state and a release-all.
+    #[test]
+    fn one_pad_is_the_device_list_and_the_events_from_before_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let devs = VirtualDevices::over_files(dir.path(), 1);
+        let node = |name: &str| dir.path().join(name);
+        assert_eq!(
+            devs.device_nodes(),
+            [node("keyboard"), node("mouse"), node("pad0")]
+        );
+
+        let mut buttons = [0.0; 17];
+        buttons[0] = 1.0;
+        let axes = [0.0, 1.0, 0.0, 0.0];
+        devs.gamepad(0, &buttons, &axes).unwrap();
+        devs.gamepad(0, &buttons, &axes).unwrap();
+        devs.release_all().unwrap();
+        let key = |value| (isys::EV_KEY as u16, isys::BTN_SOUTH as u16, value);
+        let abs = |code: i32, value| (isys::EV_ABS as u16, code as u16, value);
+        let analog = [
+            abs(isys::ABS_Z, 0),
+            abs(isys::ABS_RZ, 0),
+            abs(isys::ABS_HAT0X, 0),
+            abs(isys::ABS_HAT0Y, 0),
+            abs(isys::ABS_X, 0),
+            abs(isys::ABS_Y, 32767),
+            abs(isys::ABS_RX, 0),
+            abs(isys::ABS_RY, 0),
+        ];
+        let syn = (isys::EV_SYN as u16, isys::SYN_REPORT as u16, 0);
+        let mut want = vec![key(1)];
+        want.extend(analog);
+        want.push(syn);
+        want.extend(analog);
+        want.push(syn);
+        want.push(key(0));
+        want.extend(
+            [
+                isys::ABS_X,
+                isys::ABS_Y,
+                isys::ABS_RX,
+                isys::ABS_RY,
+                isys::ABS_Z,
+                isys::ABS_RZ,
+                isys::ABS_HAT0X,
+                isys::ABS_HAT0Y,
+            ]
+            .map(|code| abs(code, 0)),
+        );
+        want.push(syn);
+        assert_eq!(written(&devs.pads[0].path), want);
+    }
+
+    /// Each pad diffs against its own last state, and `release_all` (a peer leaving, a
+    /// take-over, a swap) rests every pad and takes none away.
+    #[test]
+    fn pads_keep_their_own_state_and_all_rest_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let devs = VirtualDevices::over_files(dir.path(), 4);
+        assert_eq!(devs.device_nodes().len(), 6);
+        for num in 0..4 {
+            let mut buttons = [0.0; 17];
+            buttons[num] = 1.0;
+            devs.gamepad(num, &buttons, &[0.5]).unwrap();
+        }
+        for (num, pad) in devs.pads.iter().enumerate() {
+            let held = held_after(&written(&pad.path));
+            let button = (isys::EV_KEY as u16, PAD_BUTTONS[num].1);
+            let stick = (isys::EV_ABS as u16, isys::ABS_X as u16);
+            assert_eq!(
+                held.keys().copied().collect::<Vec<_>>(),
+                [button, stick],
+                "pad {num}"
+            );
+        }
+        devs.release_all().unwrap();
+        assert_eq!(devs.pads.len(), 4);
+        for pad in &devs.pads {
+            assert!(held_after(&written(&pad.path)).is_empty());
+        }
+        assert!(devs.gamepad(4, &[1.0], &[]).is_err());
     }
 
     /// uinput rejects a name of `UINPUT_MAX_NAME_SIZE` (80, NUL included) or
@@ -1480,7 +1744,6 @@ mod tests {
             "key released before drain → nothing to emit"
         );
         assert!(r.mouse.is_empty());
-        assert!(r.gamepad.is_empty());
     }
 
     /// Keys held at drain time appear in the keyboard release list; a second
@@ -1518,13 +1781,12 @@ mod tests {
     /// the button releases in the gamepad list.
     #[test]
     fn pad_buttons_and_analog_appear_in_drain() {
-        let mut h = HeldInputs::default();
-        h.note_pad_button(isys::BTN_SOUTH as u16, true);
-        h.note_pad_analog(true);
+        let mut h = HeldPad::default();
+        h.note_button(isys::BTN_SOUTH as u16, true);
+        h.note_analog(true);
         let r = h.drain_releases();
 
         let btn_releases: Vec<_> = r
-            .gamepad
             .iter()
             .filter(|e| e.type_ == isys::EV_KEY as u16)
             .collect();
@@ -1533,7 +1795,6 @@ mod tests {
         assert_eq!(btn_releases[0].value, 0);
 
         let abs_zeros: Vec<_> = r
-            .gamepad
             .iter()
             .filter(|e| e.type_ == isys::EV_ABS as u16)
             .collect();
@@ -1544,18 +1805,17 @@ mod tests {
         assert!(abs_zeros.iter().all(|e| e.value == 0));
 
         let r2 = h.drain_releases();
-        assert!(r2.gamepad.is_empty());
+        assert!(r2.is_empty());
     }
 
-    /// When pad_analog_active is false, no ABS zeroes are emitted.
+    /// When analog_active is false, no ABS zeroes are emitted.
     #[test]
     fn no_analog_events_when_analog_was_not_active() {
-        let mut h = HeldInputs::default();
-        h.note_pad_button(isys::BTN_EAST as u16, true);
-        h.note_pad_analog(false);
+        let mut h = HeldPad::default();
+        h.note_button(isys::BTN_EAST as u16, true);
+        h.note_analog(false);
         let r = h.drain_releases();
         let abs_events: Vec<_> = r
-            .gamepad
             .iter()
             .filter(|e| e.type_ == isys::EV_ABS as u16)
             .collect();
