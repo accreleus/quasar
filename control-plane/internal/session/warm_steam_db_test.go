@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
@@ -35,6 +36,9 @@ type warmDispatcher struct {
 	// the next session_assign acks, exercising the session_start dispatch guard.
 	dropTransportAfterAssign bool
 	noEpoch                  bool // the agent's socket is gone: no command epoch to send on
+	// blinkAfterAssign: once the next session_assign acks, one read finds no connection and
+	// the next finds it back.
+	blinkAfterAssign, blink bool
 	// incapable is a connection that did not report terminal_home_cleanup_v1.
 	incapable bool
 	// downgradeSwap answers the FIRST swap ack as a lost frame and marks the
@@ -170,7 +174,8 @@ func (d *warmDispatcher) Send(_ string, v any) error { d.record(v); return nil }
 func (d *warmDispatcher) CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.noEpoch {
+	if d.noEpoch || d.blink {
+		d.blink = false
 		return nil, false
 	}
 	return warmEpoch{d}, true
@@ -212,6 +217,9 @@ func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckR
 		if e.d.dropTransportAfterAssign {
 			e.d.dropTransportAfterAssign = false
 			e.d.epochWithoutTransport = true
+		}
+		if e.d.blinkAfterAssign {
+			e.d.blinkAfterAssign, e.d.blink = false, true
 		}
 		if e.d.dropDrivesAfterAssign {
 			e.d.dropDrivesAfterAssign = false
@@ -441,9 +449,17 @@ func (f *warmFixture) park(t *testing.T) string {
 	return id
 }
 
+// running writes what the agent's first running report stores, its folder binding included: a
+// session that ends with a folder never bound detaches it (detachUnboundFolders).
 func (f *warmFixture) running(t *testing.T, id string) {
 	t.Helper()
-	must(t, exec(t, f.pool, `UPDATE sessions SET state = 'running', started_at = now() WHERE id = $1::uuid`, id))
+	ctx := context.Background()
+	must(t, pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET state = 'running', started_at = now() WHERE id = $1::uuid`, id); err != nil {
+			return err
+		}
+		return markFoldersBound(ctx, tx, id)
+	}))
 }
 
 // parkedID is the user's live parked session, "" when none.

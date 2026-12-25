@@ -1180,9 +1180,10 @@ func (c *Coordinator) sendSessionStart(sess Session, hostID string, crossTranspo
 	})
 	// Drive support is read on the epoch that enqueues the start, which may not be the one
 	// that took the assign (control-api.md §Library drives, "At launch"): sendAppCommand
-	// decides it as the frame is queued. A dispatcher whose epochs have no ordered queue
-	// (test doubles) is checked here first, as it was.
-	ordered := false
+	// decides it as the frame is queued. No connection at this moment is no reason for the
+	// unordered path below: a new one may be back by the send, and a root declared. Only an
+	// epoch without an ordered queue (test doubles) is checked here first and may take it.
+	ordered := epochAware
 	if epochAware {
 		if epoch, ok := provider.CurrentHomeCommandEpoch(hostID); ok {
 			_, ordered = epoch.(orderedEpoch)

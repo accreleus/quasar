@@ -254,9 +254,8 @@ func checkNotInUse(ctx context.Context, tx Querier, which, what, hostID, arg str
 }
 
 const (
-	inUseClears = "it clears by itself once that runtime's cleanup is proven, so retry later"
-	// A home claim release does not end the hold of a host that still has a row (#347).
-	inUseUnproven = "that runtime's session is over but its cleanup was never proven: only its agent's proof clears this, or forgetting the host"
+	inUseClears   = "it clears by itself once that runtime's cleanup is proven, so retry later"
+	inUseUnproven = "that runtime's session is over but its cleanup was never proven: only its agent's proof clears this"
 )
 
 // checkRoot is the reserved-roots rules a POST holds its root to, under the drive lock and

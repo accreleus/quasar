@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -119,9 +120,13 @@ func (s *Store) scheduleDrives(ctx context.Context, tx pgx.Tx, p CreateParams, h
 		return nil, nil, nil, false, err
 	}
 	sources = mergeSources(declared, librarydrive.MountSources(p.AppMounts))
-	if len(roots) == 0 || p.claim != nil {
-		// A claim copies the adopted runtime's set (adoptRuntime).
+	if len(roots) == 0 {
 		return nil, sources, nil, false, nil
+	}
+	if p.claim != nil {
+		// A claim copies the adopted runtime's set (adoptRuntime); only the notice is decided here.
+		skipped, err = librarydrive.WouldSkip(ctx, tx, p.driveCarry(hostID))
+		return nil, sources, skipped, false, err
 	}
 	drives, skipped, err := librarydrive.Schedule(ctx, tx, p.driveCarry(hostID))
 	if err != nil || len(drives) == 0 {
@@ -247,6 +252,9 @@ var errDriveCommandWithheld = errors.New("the agent connection does not support 
 // sent (fail-closed).
 var errReservedRootsUnread = errors.New("the host's reserved roots could not be read")
 
+// releaseTimeout bounds sendAppCommand's rollback, which runs under the host's lifecycle gate.
+const releaseTimeout = 5 * time.Second
+
 // orderedEpoch is a command epoch with an ordered queue; every agentws.Registry epoch is one.
 type orderedEpoch interface {
 	SupportsLibraryDrives() bool
@@ -260,14 +268,15 @@ func drivesEpoch(epoch agentws.HomeCommandEpoch) bool {
 }
 
 // sendAppCommand is the one way session_assign, session_start and session_swap_app enter a
-// connection's queue (control-api.md §Library drives, "Reserved roots"). Under the connection's
-// order lock it takes a key share on the host row, which a drive POST takes FOR UPDATE, reads
+// connection's queue (control-api.md §Library drives, "Reserved roots"). Under the host's
+// lifecycle gate it takes a key share on the host row, which a drive POST takes FOR UPDATE, reads
 // the host's reserved roots and builds the command; the key share is kept until the frame is
 // queued. A connection that supports drives is so sent the lists in the order they were read.
 // One that does not is sent the command only while the host has no reserved root, and that
 // still holds when the frame enters the queue: errDriveCommandWithheld otherwise, with nothing
-// queued. Lock order (crud deleteHost): the order lock, then the host row; both are released
-// before the ack wait, and the caller holds no database lock.
+// queued. Lock order (crud deleteHost): the gate, then the host row; both are released before
+// the ack wait. The caller holds no database lock, is on no agent callback, and passes a ctx
+// with a deadline: the host's callbacks wait while this one reads.
 // guarded by TestCheckedMeansSent
 func (s *Store) sendAppCommand(ctx context.Context, epoch agentws.HomeCommandEpoch, hostID, id string, build func(roots []string, drives bool) any) (agentws.AckResult, bool, error) {
 	ordered, ok := epoch.(orderedEpoch)
@@ -289,7 +298,11 @@ func (s *Store) sendAppCommand(ctx context.Context, epoch agentws.HomeCommandEpo
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", errReservedRootsUnread, err)
 		}
-		release := func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+		release := func() {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+			defer cancel()
+			_ = tx.Rollback(rctx)
+		}
 		var locked string
 		var roots []string
 		err = tx.QueryRow(ctx, `SELECT id::text FROM hosts WHERE id = $1::uuid FOR KEY SHARE`, hostID).Scan(&locked)

@@ -61,7 +61,7 @@ func orderedEpoch(t *testing.T) (orderedSender, *conn) {
 }
 
 // reserved_roots must reach the agent in the order the lists were read. Red when
-// SendWithAckOrdered builds outside the connection's order lock, or holds it across the
+// SendWithAckOrdered builds outside the host's lifecycle gate, or holds it across the
 // ack wait (one slow ack would then stall every command to the host).
 func TestOrderedSendEnqueuesInBuildOrder(t *testing.T) {
 	epoch, c := orderedEpoch(t)
@@ -111,7 +111,7 @@ func TestOrderedSendEnqueuesInBuildOrder(t *testing.T) {
 	if _, queued, _ := epoch.SendWithAckOrdered(noWait, "next", func() (any, func(), error) { return map[string]string{"id": "next"}, nil, nil }); !queued || len(c.out) != 2 {
 		t.Fatalf("a command behind an unacknowledged one: queued=%v frames=%d, want it queued", queued, len(c.out))
 	}
-	// Red when sendWithAck calls enqueued after the ack wait: what the build held to keep its
+	// Red when SendWithAckOrdered releases after the ack wait: what the build held to keep its
 	// check true (a row lock) would then be held for as long as the agent takes to answer.
 	select {
 	case <-slowReleased:
@@ -146,6 +146,109 @@ func TestOrderedSendEnqueuesNothingWhenTheBuildFails(t *testing.T) {
 	if !errors.Is(err, boom) || queued || len(c.out) != 0 {
 		t.Fatalf("failed build = (queued=%v, err=%v, frames=%d), want the error and nothing queued", queued, err, len(c.out))
 	}
+}
+
+// The order is the gate, then the host row, on both sides. A callback (ObserveIdleHeartbeat, a
+// capacity report) holds the gate and takes the host row FOR UPDATE; a send takes the row FOR KEY
+// SHARE in its build. Postgres sees no cycle through the gate, so an inversion stalls both until
+// a timeout. Red when SendWithAckOrdered builds before withCurrent: in the first case the build
+// then holds the row the callback waits for, and waits for the callback's gate itself.
+func TestOrderedSendTakesTheGateBeforeTheHostRow(t *testing.T) {
+	pool := testPool(t)
+	hostID := seedHost(t, pool)
+	r := NewRegistry(quietLogger())
+	c := newConn(hostID, nil)
+	r.add(c)
+	current, _ := r.CurrentHomeCommandEpoch(hostID)
+	epoch := current.(orderedSender)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// lockHost leaves the row locked until the returned func runs.
+	lockHost := func(mode string) (func(), error) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		release := func() { _ = tx.Rollback(context.Background()) }
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = $1::uuid `+mode, hostID); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	}
+	callback := func(entered chan<- struct{}, proceed <-chan struct{}) error {
+		var err error
+		r.withCurrent(c, func() {
+			close(entered)
+			<-proceed
+			var release func()
+			if release, err = lockHost("FOR UPDATE"); err == nil {
+				release()
+			}
+		})
+		return err
+	}
+	// send answers its build's error; the ack never comes, so noWait ends the wait for it.
+	noWait, stop := context.WithCancel(context.Background())
+	stop()
+	send := func(built chan<- struct{}, proceed <-chan struct{}) error {
+		var buildErr error
+		_, queued, err := epoch.SendWithAckOrdered(noWait, "id", func() (any, func(), error) {
+			release, err := lockHost("FOR KEY SHARE")
+			buildErr = err
+			close(built)
+			<-proceed
+			return map[string]string{"id": "id"}, release, err
+		})
+		if buildErr == nil && !queued {
+			return err
+		}
+		return buildErr
+	}
+	finish := func(name string, results ...<-chan error) {
+		t.Helper()
+		for _, result := range results {
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Errorf("%s: %v; want the send and the callback both to finish", name, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: the send and the callback wait for each other", name)
+			}
+		}
+	}
+	run := func(fn func() error) <-chan error {
+		out := make(chan error, 1)
+		go func() { out <- fn() }()
+		return out
+	}
+	open := make(chan struct{})
+	close(open)
+
+	entered, proceed, built := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	called := run(func() error { return callback(entered, proceed) })
+	<-entered
+	sent := run(func() error { return send(built, open) })
+	select {
+	case <-built:
+		t.Error("the send took the host row while a callback held the gate")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(proceed)
+	finish("callback first", called, sent)
+
+	entered, proceed, built = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	sent = run(func() error { return send(built, proceed) })
+	<-built
+	called = run(func() error { return callback(entered, open) })
+	select {
+	case <-entered:
+		t.Error("a callback took the gate while a send held the host row")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(proceed)
+	finish("send first", sent, called)
 }
 
 // Red when a drive field loses omitempty (an older agent would be sent an empty list) or

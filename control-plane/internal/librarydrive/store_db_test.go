@@ -328,6 +328,7 @@ func TestCreateValidation(t *testing.T) {
 	}{
 		{"malformed", `{`, 400, "validation_failed"},
 		{"unknown key", with("subjects", []string{}), 400, "validation_failed"},
+		{"a key in another case", strings.Replace(with("enabled", false), `"enabled"`, `"Enabled"`, 1), 400, "validation_failed"},
 		{"trailing data", with("name", "Games") + `{}`, 400, "validation_failed"},
 		{"wrong type", with("enabled", "yes"), 400, "validation_failed"},
 		{"missing name", with("name", nil), 400, "validation_failed"},
@@ -555,7 +556,9 @@ func TestPatchRenamesEnablesAndRefuses(t *testing.T) {
 	h.refused("a taken name", status, out, "name_taken")
 	// Red on the two null bodies when decodeBody stops refusing a null (Go reads it as absent).
 	for _, body := range []string{`{}`, `{"host_path":"/mnt/x"}`, `{"name":" x"}`, `{"enabled":"no"}`,
-		`{"name":null,"enabled":true}`, `{"enabled":null}`} {
+		`{"name":null,"enabled":true}`, `{"enabled":null}`,
+		// Red when clean stops comparing keys: Go matches them without case.
+		`{"ENABLED":false}`, `{"name":"Fast disk","Enabled":false}`} {
 		if status, _ := patch(id, body); status != http.StatusBadRequest {
 			t.Errorf("PATCH %s: %d, want 400", body, status)
 		}
@@ -631,6 +634,9 @@ func TestAssignReplacesTheSubjects(t *testing.T) {
 		"a null list":      `{"subjects":null}`,
 		"user without id":  `{"subjects":[{"subject_type":"user"}]}`,
 		"an unknown type":  `{"subjects":[{"subject_type":"group","subject_id":"` + h.userID + `"}]}`,
+		"a list in caps":   `{"Subjects":[]}`,
+		"a type in caps":   `{"subjects":[{"SUBJECT_TYPE":"all"}]}`,
+		"an id in caps":    `{"subjects":[{"subject_type":"user","Subject_ID":"` + h.userID + `"}]}`,
 		"an unknown key":   `{"subjects":[{"subject_type":"all","note":"x"}]}`,
 		"more than 500":    `{"subjects":[` + strings.TrimSuffix(strings.Repeat(`{"subject_type":"all"},`, 501), ",") + `]}`,
 		"a malformed uuid": `{"subjects":[{"subject_type":"user","subject_id":"nope"}]}`,

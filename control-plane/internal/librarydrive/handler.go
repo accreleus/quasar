@@ -48,35 +48,38 @@ func (h *Handler) withSupport(d Drive) Drive {
 	return d
 }
 
-// decodeBody reads one JSON object with no unknown key, no null and nothing after it. No
-// request schema of these routes allows a null, and Go would read one as an absent key.
-func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+// decodeBody reads one JSON object with no key outside keys, no null and nothing after it. No
+// request schema of these routes allows a null, and Go would read one as an absent key. Go also
+// matches a key without case, so the spelling is checked against keys, at every depth: no two
+// levels of these bodies share a name, and dst's fields hold each to its own level.
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any, keys ...string) bool {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var loose any
 	if err != nil || dec.Decode(dst) != nil || dec.Decode(&json.RawMessage{}) != io.EOF ||
-		json.Unmarshal(raw, &loose) != nil || hasNull(loose) {
+		json.Unmarshal(raw, &loose) != nil || !clean(loose, keys) {
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationFailed, "malformed body, unknown field or null")
 		return false
 	}
 	return true
 }
 
-func hasNull(v any) bool {
+// clean: v holds no null and no object key that is not exactly one of keys.
+func clean(v any, keys []string) bool {
 	switch t := v.(type) {
 	case nil:
-		return true
+		return false
 	case map[string]any:
-		for _, e := range t {
-			if hasNull(e) {
-				return true
+		for k, e := range t {
+			if !slices.Contains(keys, k) || !clean(e, keys) {
+				return false
 			}
 		}
 	case []any:
-		return slices.ContainsFunc(t, hasNull)
+		return !slices.ContainsFunc(t, func(e any) bool { return !clean(e, keys) })
 	}
-	return false
+	return true
 }
 
 func invalid(w http.ResponseWriter, message string) {
@@ -140,7 +143,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		ContainerPath *string `json:"container_path"`
 		Enabled       *bool   `json:"enabled"`
 	}
-	if !decodeBody(w, r, &req) {
+	if !decodeBody(w, r, &req, "name", "app_id", "host_id", "host_path", "container_path", "enabled") {
 		return
 	}
 	if req.Name == nil || req.AppID == nil || req.HostID == nil || req.HostPath == nil || req.ContainerPath == nil {
@@ -182,7 +185,7 @@ func (h *Handler) handlePatch(w http.ResponseWriter, r *http.Request) {
 		Name    *string `json:"name"`
 		Enabled *bool   `json:"enabled"`
 	}
-	if !decodeBody(w, r, &req) {
+	if !decodeBody(w, r, &req, "name", "enabled") {
 		return
 	}
 	if req.Name == nil && req.Enabled == nil {
@@ -238,7 +241,7 @@ func (h *Handler) handleAssign(w http.ResponseWriter, r *http.Request) {
 			ID   *string `json:"subject_id"`
 		} `json:"subjects"`
 	}
-	if !decodeBody(w, r, &req) {
+	if !decodeBody(w, r, &req, "subjects", "subject_type", "subject_id") {
 		return
 	}
 	if req.Subjects == nil || len(*req.Subjects) > maxSubjects {
