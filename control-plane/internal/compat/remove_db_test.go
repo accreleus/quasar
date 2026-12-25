@@ -338,7 +338,7 @@ func TestAForceRemoveOfManySessionsStillWritesItsAuditRows(t *testing.T) {
 		t.Errorf("%d force_remove audit rows for 120 hosts, want 1 (truncated, host_count = every host)", n)
 	}
 	if n := h.count(`SELECT count(*) FROM admin_activity WHERE action = 'compat_tool.sessions_stopped' AND target_id = $1
-		AND jsonb_array_length(details->'stopped_session_ids') <= 100 AND details->>'stopped_session_ids_truncated' = 'true'
+		AND jsonb_array_length(details->'stopped_session_ids') = 40 AND details->>'stopped_session_ids_truncated' = 'true'
 		AND (details->>'sessions_stopped')::int = 120 AND details ? 'activity_id'`, id); n != 1 {
 		t.Errorf("%d sessions_stopped audit rows for 120 sessions, want 1 (truncated, with the true count)", n)
 	}

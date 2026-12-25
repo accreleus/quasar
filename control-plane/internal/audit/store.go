@@ -16,6 +16,8 @@
 //     and what it achieved is a second row (RecordOutcome) naming the first one's id.
 //     One that has already happened when the control plane hears of it is recorded at
 //     once, its loss logged in full: platform.remove.host, storage.gc.confirm.
+//     image.cleanup.removed uses RecordTx instead: a lost row withholds the ack, and the
+//     host reports it again.
 //   - The order behind every storage.gc.confirm has its own row (the home's, user's,
 //     app's or host's delete), with one exception: the sweep of expired development
 //     accounts (auth.ReapEphemeral) records nothing, since nobody ordered it.
