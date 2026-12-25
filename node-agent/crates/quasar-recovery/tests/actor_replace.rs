@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quasar_recovery::actor::{Actor, ActorConfig, ReplaceTiming, TrustConfig};
+use quasar_recovery::actor::{Actor, ActorConfig, ReplaceTiming, ResumeError, TrustConfig};
 use quasar_recovery::engine::{
     Behaviour, CrashLoop, EngineError, ErrorKind, FakeContainer, FakeEngine, FakeState, Fault,
     Image, RestartPolicy, When,
 };
 use quasar_recovery::journal::Phase;
-use quasar_recovery::recipe::names;
+use quasar_recovery::recipe::{labels, names};
 use quasar_recovery::socket::{Component, Reason, Release, Request, RequestKind, State, Status};
 use quasar_recovery::trust::{
     Caller, SignatureEvidence, SignatureMode, SignaturePolicy, TrustedKey,
@@ -1128,9 +1128,13 @@ fn a_reboot_mid_verification_with_neither_agent_startable_still_ends_the_attempt
     assert_eq!(actor.status().in_flight, None);
 }
 
-/// An attempt that stopped with the agent's step at `phase`, journalled at recipe
-/// `revision`. `handed_over`: the attempt moved the recovery actor first, this machine's
-/// actor is the previous one, and its successor is gone, so it yields to nobody.
+/// A recipe revision no actor of this build carries.
+const BEYOND: u32 = 99;
+
+/// An attempt that stopped with the agent's step at `phase` and recipe `revision`, on the
+/// journal and on whatever container it made. `handed_over`: the attempt moved the recovery
+/// actor first, the actor started next is the previous one, and its successor is gone, so
+/// it has nobody to yield to.
 fn stopped_at(
     phase: Phase,
     revision: u32,
@@ -1144,12 +1148,22 @@ fn stopped_at(
     actor.wait_attempt();
     drop(actor);
 
+    engine.with_state(|s| {
+        for c in s.containers.values_mut() {
+            if c.spec.image == NEW_AGENT {
+                c.spec
+                    .labels
+                    .insert(labels::RECIPE.into(), revision.to_string());
+            }
+        }
+    });
     let path = dir.path().join("journal").join(format!("{ID}.json"));
     let mut journal: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let steps = journal["steps"].as_array_mut().unwrap();
     assert_eq!(steps[0]["phase"], serde_json::to_value(phase).unwrap());
     steps[0]["revision"] = revision.into();
+    steps[0]["spec"]["labels"][labels::RECIPE] = revision.to_string().into();
     if handed_over {
         let mut moved = steps[0].clone();
         moved["name"] = "recovery-actor".into();
@@ -1163,44 +1177,30 @@ fn stopped_at(
     (engine, dir)
 }
 
-/// A recipe revision no actor of this build carries.
-const BEYOND: u32 = 99;
-
-/// #794: a previous actor whose successor is gone drives the newer actor's journal. It must
-/// not stop an agent it cannot manage a successor of.
+/// #794: a previous actor whose successor is gone never stops a running agent for the
+/// update the successor had checked, whatever its recipe: the restart interrupted it.
 #[test]
-fn a_yield_to_nobody_refuses_a_recipe_beyond_the_book_before_anything_stops() {
-    let (engine, dir) = stopped_at(Phase::Checked, BEYOND, true);
-    let old = old_agent(&engine);
-    let actor = actor_with(&engine, dir.path(), fast());
-    actor.resume().expect("the start after the refusal");
+fn a_yield_to_nobody_interrupts_a_step_whose_old_agent_still_runs() {
+    for revision in [1, BEYOND] {
+        let at = format!("revision {revision}");
+        let (engine, dir) = stopped_at(Phase::Checked, revision, true);
+        let old = old_agent(&engine);
+        let actor = actor_with(&engine, dir.path(), fast());
+        actor.resume().unwrap_or_else(|e| panic!("{at}: {e}"));
 
-    let result = result_of(&actor.status_for(Some(ID)));
-    assert_eq!(result.state, State::Failed, "{result:?}");
-    assert_eq!(result.reason, Some(Reason::RecipeUnsupported));
-    assert!(!result.restored);
-    assert!(
-        result.output.contains("revision 99") && result.output.contains("was not touched"),
-        "{}",
-        result.output
-    );
-    assert_unchanged(&engine.state(), &old, "after the refusal");
-    assert_eq!(old_agent(&engine).starts, old.starts, "the agent restarted");
-    assert_eq!(actor.status().in_flight, None);
+        let result = result_of(&actor.status_for(Some(ID)));
+        assert_eq!(result.state, State::Failed, "{at}: {result:?}");
+        assert_eq!(result.reason, Some(Reason::Interrupted), "{at}");
+        assert!(!result.restored, "{at}");
+        assert_unchanged(&engine.state(), &old, &at);
+        assert_eq!(old_agent(&engine).starts, old.starts, "{at}: it restarted");
+        assert_eq!(actor.status().in_flight, None, "{at}");
+    }
 }
 
-#[test]
-fn a_yield_to_nobody_goes_on_with_a_recipe_the_book_carries() {
-    let (engine, dir) = stopped_at(Phase::Checked, 1, true);
-    let actor = actor_with(&engine, dir.path(), fast());
-    actor.resume().unwrap();
-    let result = result_of(&actor.status_for(Some(ID)));
-    assert_eq!(result.state, State::Succeeded, "{result:?}");
-    assert_replaced(&engine.state(), "a known recipe");
-}
-
-/// `recipe_unsupported` means nothing changed, so a step whose old agent was already taken
-/// out of service goes on, and a verified agent is never put back, whoever drives it.
+/// Once the old agent is being taken out of service the update goes on, whoever drives it
+/// and whatever its recipe, and a verified agent is never put back. An actor that cannot
+/// render the agent it now runs says so and leaves it running.
 #[test]
 fn a_step_past_the_old_agent_goes_on_whatever_its_recipe() {
     for handed_over in [false, true] {
@@ -1215,10 +1215,53 @@ fn a_step_past_the_old_agent_goes_on_whatever_its_recipe() {
             let at = format!("{phase:?}, handed over: {handed_over}");
             let (engine, dir) = stopped_at(phase, BEYOND, handed_over);
             let actor = actor_with(&engine, dir.path(), fast());
-            actor.resume().unwrap_or_else(|e| panic!("{at}: {e}"));
+            let started = actor.resume();
+            assert!(
+                matches!(started, Err(ResumeError::RecipeUnsupported(_))),
+                "{at}: {started:?}"
+            );
             let result = result_of(&actor.status_for(Some(ID)));
             assert_eq!(result.state, State::Succeeded, "{at}: {result:?}");
             assert_replaced(&engine.state(), &at);
         }
     }
+}
+
+/// The way back from a recipe the actor does not carry is the ordinary one: a new agent
+/// that does not verify gives way to the kept one.
+#[test]
+fn a_step_beyond_the_book_that_does_not_verify_restores_the_old_agent() {
+    let (engine, dir) = stopped_at(Phase::OldKept, BEYOND, true);
+    let old = engine.state().container_named(names::NODE_AGENT).cloned();
+    let old = old.expect("the old agent, not renamed yet");
+    engine.with_state(|s| {
+        s.behaviour.insert(NEW_AGENT.into(), unhealthy());
+    });
+    let actor = actor_with(&engine, dir.path(), fast());
+    actor.resume().unwrap();
+    let result = result_of(&actor.status_for(Some(ID)));
+    assert_eq!(result.state, State::Failed, "{result:?}");
+    assert_eq!(result.reason, Some(Reason::Unhealthy));
+    assert!(result.restored, "{result:?}");
+    assert_unchanged(&engine.state(), &old, "after the restore");
+}
+
+/// #438 on this path too: a reboot stopped the new agent mid-verification, and the previous
+/// actor that has nobody to yield to starts it before it verifies it.
+#[test]
+fn a_yield_to_nobody_starts_a_new_agent_the_reboot_stopped() {
+    let (engine, dir) = stopped_at(Phase::Verifying, 1, true);
+    engine.with_state(|s| {
+        for c in s.containers.values_mut() {
+            if c.spec.image == NEW_AGENT {
+                c.status = "exited".into();
+                c.exit_code = Some(143);
+            }
+        }
+    });
+    let actor = actor_with(&engine, dir.path(), fast());
+    actor.resume().unwrap();
+    let result = result_of(&actor.status_for(Some(ID)));
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    assert_replaced(&engine.state(), "after the reboot");
 }

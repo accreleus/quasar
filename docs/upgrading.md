@@ -351,18 +351,24 @@ services it manages. Now the new actor writes the file again at every start
 while the attempt that moved it is among the last 16 finished ones; after that a stale file only
 gets the `actor-seed-file-differs` warning.
 
-What this does not fix: an older actor that finds an update a newer actor left half done, at a
-recipe revision it does not carry. What it leaves running depends on how far the update got:
+What this does not fix: an older actor that finds an update a newer actor left half done. What it
+leaves running depends on how far the update got:
 
-- **The old service was still running.** The update ends `failed` and the old service keeps
-  running, untouched: `interrupted`, or `recipe_unsupported` when the previous actor was started
-  again and the newer one is gone.
-- **The old service was already stopped, or the update migrates the database** (a control
-  plane). The older actor finishes the update. The new service runs, but every later start of
-  this actor fails with `actor-resume-failed … recipe_unsupported`: the services keep running,
-  and the install pass stops at the one the actor cannot render (#794).
+- **The old service was still running.** The update ends `failed` with `interrupted` and the old
+  service keeps running, untouched, whether or not the update migrates the database. A previous
+  actor from 0.6.9 or older that you start again after the newer one is gone does not have this
+  rule: it goes on with the update.
+- **The old service was already being stopped.** The older actor carries the update on: the new
+  service runs once it verifies, and otherwise the old one is put back (a control plane whose
+  update migrates the database is not; its output prints the `restore` command). If the new
+  service needs a recipe this actor does not carry, it runs, but every start of this actor ends
+  with `actor-resume-failed … recipe_unsupported` and the install pass stops there.
+- **The older actor cannot read the update's record** (`actor-journal-unreadable`), which happens
+  when the newer recipe uses a container setting it does not know. It changes nothing: a running
+  service keeps running, one already stopped stays stopped, and every apply is refused `busy`
+  until a newer actor is back.
 
-To get out of either, bring the newer actor back. If the one running is `quasar-recovery.kept`,
+To get out of any of these, bring the newer actor back. If the one running is `quasar-recovery.kept`,
 remove it (`docker rm -f quasar-recovery.kept`): a running seed then starts or re-creates the
 actor `seed.json` names. After a failed update, apply it again. If `seed.json` is stale too, on a
 GPU host apply the release again from Fleet ▸ Releases: its first step moves the actor, which

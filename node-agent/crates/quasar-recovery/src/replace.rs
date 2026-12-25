@@ -27,7 +27,7 @@ use crate::engine::{Container, EngineError, RestartPolicy};
 use crate::handover::Flow;
 use crate::journal::{embedded_log_tail, tail_output, Failure, Journal, Phase, OUTPUT_LIMIT};
 use crate::recipe::{self, labels, names, Book, RenderError, Role};
-use crate::settle::{settle, Settlement, RECOVERY_ACTOR};
+use crate::settle::{settle, Party, Settlement, RECOVERY_ACTOR};
 use crate::socket::{Reason, State};
 use crate::submit::kept_name;
 
@@ -104,9 +104,13 @@ impl Actor {
     /// Drive an open journal this process just took the lease for to its outcome, by the
     /// settle table for this process's party.
     pub(crate) fn settle_journal(&self, mut journal: Journal) -> Result<(), ()> {
-        let id = journal.request.request_id.clone();
         let party = self.party(&journal);
         self.count_successor_start(&mut journal, party)?;
+        self.settle_as(journal, party)
+    }
+
+    pub(crate) fn settle_as(&self, mut journal: Journal, party: Party) -> Result<(), ()> {
+        let id = journal.request.request_id.clone();
         match settle(&journal, party) {
             Settlement::Terminal => Ok(()),
             Settlement::Interrupted => {
@@ -298,15 +302,6 @@ impl Actor {
                     Flow::Ended => return Ok(()),
                 }
             }
-            if let Some(why) = self.beyond_book(&j, i) {
-                return self.finish(
-                    &mut j,
-                    State::Failed,
-                    Some(Reason::RecipeUnsupported),
-                    why,
-                    false,
-                );
-            }
             let outcome = match j.steps[i].phase {
                 Phase::Admitted => {
                     self.advance(&mut j, i, Phase::Pulling)?;
@@ -369,27 +364,6 @@ impl Actor {
                 }
             }
         }
-    }
-
-    /// Rule C (ADR 0008) for a step another actor checked: a previous actor that finds no
-    /// successor to yield to drives a newer actor's journal. Why component `i` must not go
-    /// on, only while its old container still runs, which is all `recipe_unsupported` may
-    /// mean (agent-api.md §`release_state`): a step past that goes on, and so does a
-    /// migrating control plane at any phase (ADR 0004: it is never restored).
-    fn beyond_book(&self, j: &Journal, i: usize) -> Option<String> {
-        let step = &j.steps[i];
-        let role = self.role(j, i);
-        let revision = step.revision?;
-        if step.phase.touched_old() || step.migrating || Book::supports(role, revision) {
-            return None;
-        }
-        Some(format!(
-            "{} needs {} recipe revision {revision}, checked by a newer recovery actor that no longer runs this machine; the one running now does not carry it (it renders {:?}). The running {} was not touched. Bring the newer recovery actor back, then apply again",
-            step.image.reference(),
-            role.as_str(),
-            Book::window(role),
-            step.name
-        ))
     }
 
     /// Settle an attempt interrupted before the old container was touched: remove anything

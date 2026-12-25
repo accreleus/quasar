@@ -33,8 +33,10 @@ control plane or node agent is always that release's actor (#352 decisions 5 and
   **floor** up to its own. That covers an agent or actor revert, the restore of a pre-update
   control plane, and an ADR 0004 restore of a kept container.
 - **Rule C — refuse before stopping.** An actor asked to render a revision it does not carry
-  (reachable only by a hand-built developer apply that omits the actor) fails
-  `recipe_unsupported` after the pull and before anything stops: nothing changed.
+  (reachable only by an apply that omits the actor that supports it: a hand-built developer
+  apply, or a host step on the control plane's own machine, which never names the actor, after
+  an older actor came back there) fails `recipe_unsupported` after the pull and before anything
+  stops: nothing changed.
 - **The A1 exception to ADR 0002's "never ahead"** (decision A1,
   `docs/rh06/2026-09-24-decisions.md`). On the control plane's own machine the recovery actor may be **one release ahead** of the
   control plane while a control-plane replacement is in flight, or after one failed and was
