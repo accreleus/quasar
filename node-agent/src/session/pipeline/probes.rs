@@ -477,7 +477,7 @@ pub(super) fn attach_encode_probes(
         }
     });
     state.set_forced_keyframes_measured(tracker.is_some());
-    state.set_gop_key_due(false);
+    state.reset_encoder(forced_keyframe_gop.filter(|_| tracker.is_some()).unwrap_or(0));
     let Some(sink) = encoder.static_pad("sink") else {
         tracing::warn!(
             token = "encode-metrics-no-sink-pad",
@@ -513,14 +513,15 @@ pub(super) fn attach_encode_probes(
     src.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
         if let Some(buffer) = info.buffer() {
             let now = std::time::Instant::now();
-            state.record_encode_out(now, buffer.size() as u64);
             if let Some(t) = tracker.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                 if t.observe(keyframe) {
                     state.record_forced_keyframe();
                 }
+                // Before the FIFO pops this frame (`SessionMetrics::set_gop_key_due`).
                 state.set_gop_key_due(t.key_due());
             }
+            state.record_encode_out(now, buffer.size() as u64);
             if latency_probe {
                 state.probe_record_enc_out(now);
             }
@@ -1044,9 +1045,10 @@ mod tests {
         attach_encode_probes(&encoder, metrics.clone(), false, Some(4), false);
 
         pipe.set_state(gst::State::Playing).unwrap();
-        // GOP=4: [K(init), D, D, D, K(scheduled@4), D, K(forced@2), D, D, D, K(scheduled@4 after forced), K(forced@1)]
+        // GOP=4: [K(init), D, D, D, K(scheduled@4), D, K(forced@2), D, D, D, K(scheduled@4 after forced), K(forced@1), D, D, D]
         let pattern = [
-            true, false, false, false, true, false, true, false, false, false, true, true,
+            true, false, false, false, true, false, true, false, false, false, true, true, false,
+            false, false,
         ];
         for is_key in pattern {
             let mut buf = gst::Buffer::with_size(64).unwrap();
@@ -1069,9 +1071,28 @@ mod tests {
         ));
         pipe.set_state(gst::State::Null).unwrap();
 
+        // #1798: three frames after a keyframe at GOP=4, the next one is the scheduled keyframe.
+        assert!(metrics.gop_key_due());
+        assert_eq!(metrics.gop_frames(), 4);
         let w = metrics.drain_window(std::time::Instant::now());
         assert_eq!(w.frames_encoded, pattern.len() as u64);
         assert_eq!(w.encoder_forced_keyframes, Some(2));
+    }
+
+    /// #1798: a frame the last encoder never gave back must not stay in the FIFO of the next one:
+    /// `gop_key_due` would read "a frame is in the encoder" for good.
+    #[test]
+    fn attaching_the_probes_to_a_new_encoder_forgets_the_last_ones_frames() {
+        init();
+        let metrics = Arc::new(SessionMetrics::new("off", 60));
+        metrics.record_encode_in(std::time::Instant::now());
+        metrics.set_gop_key_due(true);
+        assert!(!metrics.gop_key_due(), "a frame is in the encoder");
+        let encoder = gst::ElementFactory::make("identity").build().unwrap();
+        attach_encode_probes(&encoder, metrics.clone(), false, Some(4), false);
+        assert!(!metrics.gop_key_due(), "no keyframe due on a new encoder");
+        metrics.set_gop_key_due(true);
+        assert!(metrics.gop_key_due(), "the old encoder's frame is gone");
     }
 
     #[test]

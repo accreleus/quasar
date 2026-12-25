@@ -6,7 +6,7 @@
 //! `abs-capture-time` RTP header extension, not here.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -351,8 +351,10 @@ pub struct SessionMetrics {
     /// schedule, whether PyroWave is currently active (suppresses reporting), and the
     /// session's cumulative count of forced keyframes.
     forced_keyframes_measured: AtomicBool,
-    /// `ForcedKeyframeTracker::key_due` after the encoder's last frame out.
+    /// `ForcedKeyframeTracker::key_due` after the encoder's last frame out, and that encoder's
+    /// GOP in frames (0: not measured).
     gop_key_due: AtomicBool,
+    gop_frames: AtomicU32,
     pyrowave_active: AtomicBool,
     encoder_forced_keyframes: AtomicU64,
     /// Amendment 79: the governor's unclamped link rate in kbit/s, published once per
@@ -554,6 +556,7 @@ impl SessionMetrics {
             fec_repair_bytes: AtomicU64::new(0),
             forced_keyframes_measured: AtomicBool::new(false),
             gop_key_due: AtomicBool::new(false),
+            gop_frames: AtomicU32::new(0),
             pyrowave_active: AtomicBool::new(false),
             encoder_forced_keyframes: AtomicU64::new(0),
             abr_link_rate: Mutex::new((0, 0.0)),
@@ -954,11 +957,21 @@ impl SessionMetrics {
             .store(measured, Ordering::Relaxed);
     }
 
-    pub fn forced_keyframes_measured(&self) -> bool {
-        self.forced_keyframes_measured.load(Ordering::Relaxed)
+    /// A new encoder's probes are attached: its GOP in frames (0: not measured), no keyframe
+    /// due, and no frame of the last encoder's left in the FIFO, where one would pair every later
+    /// output a frame early for good and keep `gop_key_due` false.
+    pub fn reset_encoder(&self, gop_frames: u32) {
+        self.gop_frames.store(gop_frames, Ordering::Relaxed);
+        self.gop_key_due.store(false, Ordering::Relaxed);
+        self.pending.lock().unwrap().queue.clear();
     }
 
-    /// Written by the encoder's output probe after each frame.
+    pub fn gop_frames(&self) -> u32 {
+        self.gop_frames.load(Ordering::Relaxed)
+    }
+
+    /// Written by the encoder's output probe for each frame, before `record_encode_out` pops that
+    /// frame: after it, a reader could see the leaving keyframe's stale `true` over an empty FIFO.
     pub fn set_gop_key_due(&self, due: bool) {
         self.gop_key_due.store(due, Ordering::Relaxed);
     }

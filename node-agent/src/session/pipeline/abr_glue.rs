@@ -69,6 +69,12 @@ struct AbrLoop {
 /// `AbrLoop::id`s; 0 is "no owner".
 static NEXT_LOOP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// How long the keyed sender keeps a step up for the GOP's due keyframe under a held cap (#1798,
+/// `AbrLoop::up_at_key`): this many GOPs, `UP_KEY_WAIT` at the most. Past it the encoder is never
+/// seen between frames at that keyframe, and the step is written as any other.
+const UP_KEY_GOPS: u32 = 3;
+const UP_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl AbrLoop {
     fn owns_encoder(&self) -> bool {
         self.metrics
@@ -241,6 +247,13 @@ impl AbrLoop {
                 gov.set_queue_bound(queue);
             }
             let step = gov.observe(est_kbps, now);
+            if step.is_some() && gov.take_up_expired() {
+                tracing::info!(
+                    token = "abr-up-keyframe-wait-expired",
+                    "ABR: a step up kept for the GOP's keyframe under a held cap was not \
+                     written there in time; written now as any other"
+                );
+            }
             (prev, step.or(cut), step.is_none() && cut.is_some())
         };
         // In `Off` the governor still tracks, but its output is discarded. `Protective`
@@ -307,22 +320,20 @@ impl AbrLoop {
         true
     }
 
-    /// `webtransport::Rate::up_at_key`. Not where the GOP is unmeasured: nothing would say when
-    /// its keyframe is due.
+    /// `webtransport::Rate::up_at_key`: a step is kept for `UP_KEY_GOPS` GOPs, `UP_KEY_WAIT` at the
+    /// most. Not where the GOP is unmeasured: nothing would say when its keyframe is due.
     fn up_at_key(&self, held: bool) {
-        let measured = self
-            .metrics
-            .upgrade()
-            .is_some_and(|m| m.forced_keyframes_measured());
-        self.governor
-            .lock()
-            .unwrap()
-            .set_up_at_key(held && measured);
+        let gop = self.metrics.upgrade().map_or(0, |m| m.gop_frames());
+        let wait = (held && gop > 1).then(|| {
+            let gops = f64::from(UP_KEY_GOPS * gop) / f64::from(self.fps().max(1));
+            std::time::Duration::from_secs_f64(gops).min(UP_KEY_WAIT)
+        });
+        self.governor.lock().unwrap().set_up_at_key(wait);
     }
 
     /// `webtransport::Rate::key_due`: the step `up_at_key` kept, written while the encoder's next
-    /// frame is its GOP's keyframe.
-    fn key_due(&self, now: std::time::Instant) {
+    /// frame is its GOP's keyframe. `est_kbps`: the last estimate, for the log.
+    fn key_due(&self, est_kbps: f64, now: std::time::Instant) {
         let Some(m) = self.metrics.upgrade() else {
             return;
         };
@@ -340,13 +351,25 @@ impl AbrLoop {
         let Some(kbps) = up else {
             return;
         };
-        if self.retarget(prev, kbps, f64::from(kbps), false) {
+        if !self.retarget(prev, kbps, est_kbps, false) {
+            return;
+        }
+        tracing::info!(
+            token = "abr-up-at-keyframe",
+            from_kbps = prev,
+            to_kbps = kbps,
+            "ABR: the step up {prev} → {kbps} kbps a held cap kept, written at the GOP's due \
+             keyframe"
+        );
+        // The encoder may have taken that keyframe's frame before the write reached it; nothing
+        // outside the encoder can close this. Counted, so a lab row can tell (an upper bound: a
+        // frame that entered after the write reads the same).
+        if !m.gop_key_due() {
             tracing::info!(
-                token = "abr-up-at-keyframe",
-                from_kbps = prev,
+                token = "abr-up-at-keyframe-late",
                 to_kbps = kbps,
-                "ABR: the step up {prev} → {kbps} kbps a held cap kept, written at the GOP's \
-                 due keyframe"
+                "ABR: a frame was in the encoder right after the step up to {kbps} kbps was \
+                 written; the write may have cost a keyframe after the scheduled one"
             );
         }
     }
@@ -1843,7 +1866,7 @@ fn feedback_abr_armed(
     let hold_loop = abr_loop.clone();
     let (held_loop, due_loop) = (abr_loop.clone(), abr_loop.clone());
     let handle = abr_loop.clone();
-    let observed = latest.clone();
+    let (observed, due_est) = (latest.clone(), latest.clone());
     // #1294: what the takeover itself does to this session's encoder. A loop — a WebRTC
     // peer's, or this client's predecessor — can still own it when the next client takes
     // the session, and §Feedback lets a client send no feedback at all: then nothing would
@@ -1918,7 +1941,10 @@ fn feedback_abr_armed(
                 }
             }),
             up_at_key: Box::new(move |held| held_loop.up_at_key(held)),
-            key_due: Box::new(move || due_loop.key_due(std::time::Instant::now())),
+            key_due: Box::new(move || {
+                let est = f64::from_bits(due_est.load(std::sync::atomic::Ordering::Relaxed));
+                due_loop.key_due(est, std::time::Instant::now())
+            }),
             observe: Box::new(move |kbps, share, queue| {
                 observed.store(kbps.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 // One ABR owner per encoder; an owner that lost the encoder re-takes it from
@@ -2981,7 +3007,7 @@ mod tests {
         estimate(6000.0, true, false);
         assert_eq!(bitrate(), 6000);
 
-        metrics.set_forced_keyframes_measured(true);
+        metrics.reset_encoder(60);
         estimate(f64::from(launch), false, true);
         assert_eq!(bitrate(), 6000, "kept for the keyframe");
         (client.key_due)();
