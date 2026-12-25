@@ -53,7 +53,7 @@ function JournalReviewModal({ hostId, onClose }: { hostId: string; onClose: () =
         <Button variant="ghost" onClick={onClose}>Close</Button>
         <Button
           variant="danger"
-          disabled={!review?.review || !acknowledged || accept.pending !== null}
+          disabled={accept.pending !== null}
           onClick={() => { if (review?.review) void accept.run(review.review); }}
         >
           Accept as restored history
