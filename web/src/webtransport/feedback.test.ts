@@ -247,7 +247,7 @@ describe("FeedbackRecorder", () => {
       expect(measure([20, 20, 20, 20, 20, 20, 20])).toEqual({ samples: 7, p99Ms: null, severe: 7 });
     });
 
-    it("uses the 2nd-largest fill below 100 fills, so one outlier does not set the p99, and counts the fills at the bar", () => {
+    it("uses the 2nd-largest fill below 100 fills so one outlier cannot set severity, while 2 at the bar do", () => {
       // Sparse (n = 10): 1 outlier at 20 ms among nine 2 ms fills -> 2nd-largest is 2 ms (bucket 0).
       expect(measure([2, 2, 2, 2, 2, 2, 2, 2, 2, 20])).toEqual({ samples: 10, p99Ms: 0, severe: 1 });
       // Sparse (n = 10): 1 at 20 ms + 1 at 14 ms (just under 15 ms bar) -> 2nd-largest is 14 ms (bucket 10).
