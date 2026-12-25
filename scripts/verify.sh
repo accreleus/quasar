@@ -87,6 +87,7 @@ case "$cmd" in
     "${COMPOSE[@]}" up -d --wait postgres
     trap '"${COMPOSE[@]}" stop postgres >/dev/null 2>&1 || true' EXIT
     "${COMPOSE[@]}" run --rm ${GIT_MOUNT[@]+"${GIT_MOUNT[@]}"} devtools bash scripts/verify/handback.sh bash "scripts/verify/$cmd.sh"
+    [ "$cmd" != full ] || bash "$ROOT/scripts/verify/security.sh"
     ;;
   ci-gate)
     # One gate of `make ci` (scripts/verify/ci-gate.sh). The ones that need Postgres take the

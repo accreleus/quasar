@@ -302,7 +302,7 @@ What each target really runs:
 
 | Target | Runs | Does not run |
 |---|---|---|
-| `make ci` | `lint.sh`, and one gate per CI job of the changed areas (`scripts/verify/ci-jobs.txt`): Go with Postgres, vitest, WebGPU, the web image stage, site, compose, node-agent, the engine suite on rootful Docker, and the live WebRTC and WebTransport suites in the toolchain image | the CI-ONLY list it prints (uinput, three engine modes, version and user differences); leak-scan and image-build workflows; on a clean `origin/develop` only the always-on gates (a push runs every area: `ALL=1`) |
+| `make ci` | `lint.sh`, and one gate per CI job of the changed areas (`scripts/verify/ci-jobs.txt`): Go with Postgres, vitest, WebGPU, the web image stage, site, compose, node-agent, the dependency audit (`scripts/verify/security.sh`; needs the network), the engine suite on rootful Docker, and the live WebRTC and WebTransport suites in the toolchain image | the CI-ONLY list it prints (uinput, three engine modes, version and user differences); leak-scan and image-build workflows; on a clean `origin/develop` only the always-on gates (a push runs every area: `ALL=1`) |
 | `make verify` | the DX tooling's self-tests | any fmt, lint, build or test of a component |
 | `make test-go` | gofmt, build, vet, Go tests | DB tests (they SKIP): `make test-db` |
 | `make test-rust` | fmt, clippy, tests in the devtools image | the live WebRTC tests and others that need the toolchain image: they self-skip, and the run ends with their count, names and reasons. `bash scripts/verify/ci-gate.sh live` (a gate of `make ci`) runs them |
