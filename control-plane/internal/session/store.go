@@ -150,6 +150,9 @@ type Store struct {
 	// onWake is wired by Coordinator to wake open SSE streams directly after any
 	// successful session row write (outside locks / after commit).
 	onWake atomic.Pointer[func(string)]
+	// drivesSupported is wired by Coordinator: the host's current connection supports
+	// library drives. Unset reads every host as unsupported.
+	drivesSupported atomic.Pointer[func(string) bool]
 }
 
 func (s *Store) setWake(fn func(string)) {
@@ -351,9 +354,9 @@ type Session struct {
 	restream []string
 	// mapsGETool: at placement, the launched game's per-game mapping named a GE tool. Not persisted.
 	mapsGETool bool
-	// notice is the launch's steam_library_not_shared message, "" for none.
-	// Not persisted.
-	notice string
+	// notice is the launch notice's message, "" for none; noticeCode its code, "" for
+	// steam_library_not_shared. Not persisted.
+	notice, noticeCode string
 }
 
 // IsEntitled is a hand-copy of entitledSQL (internal/crud/store.go, the
@@ -760,7 +763,7 @@ func (s *Store) Transition(ctx context.Context, id string, to State, detail, err
 // supply lifecycle or managed-home materialization evidence for this session.
 // failureCode is written with a `failed` transition, never after it.
 func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode *string) (Session, error) {
-	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil, false)
+	sess, _, err := s.transitionFromHost(ctx, id, hostID, to, detail, errMsg, failureCode, nil, nil, false)
 	return sess, err
 }
 
@@ -768,13 +771,13 @@ func (s *Store) TransitionFromHost(ctx context.Context, id, hostID string, to St
 // probeAdopted is the ended (or missing) adopted runtime session id to probe
 // with a one-shot session_stop after commit, fired on the adopter's first
 // non-terminal transition or when its managed-home hold moves (empty otherwise).
-// proven: the report is itself the session's cleanup proof.
-func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string, proven bool) (Session, string, error) {
+// drive is the report's library_drive payload. proven: the report is itself the session's cleanup proof.
+func (s *Store) transitionFromHost(ctx context.Context, id, hostID string, to State, detail, errMsg, failureCode, endReason *string, drive json.RawMessage, proven bool) (Session, string, error) {
 	var sess Session
 	var probeAdopted string
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason, !proven)
+		sess, probeAdopted, err = s.transitionCore(ctx, id, hostID, nil, to, detail, errMsg, failureCode, nil, endReason, drive, !proven)
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
 			return sess, probeAdopted, err
@@ -809,12 +812,13 @@ var errSessionMoved = errors.New("session no longer in the state the transition 
 // change and never rewritten: a repeated stop keeps the first reason. endReason
 // is recorded the same way, once the row is stopping or terminal.
 func (s *Store) transition(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string) (Session, error) {
-	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason, true)
+	sess, _, err := s.transitionCore(ctx, id, reportHostID, only, to, detail, errMsg, failureCode, stopReason, endReason, nil, true)
 	return sess, err
 }
 
+// drive is an agent report's library_drive payload, read only under the rule below.
 // proofOwed false says that ending an adopter here leaves nothing of its own on the host.
-func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string, proofOwed bool) (Session, string, error) {
+func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, only rowGuard, to State, detail, errMsg, failureCode, stopReason, endReason *string, drive json.RawMessage, proofOwed bool) (Session, string, error) {
 	if !isValidUUID(id) {
 		return Session{}, "", ErrNotFound
 	}
@@ -839,10 +843,12 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 	var assignedHost *string
 	var sessionUser, sessionApp string
 	var boundHome, boundDigest, adopts, curEndReason *string
+	var driveSet []byte
+	var curFailure *string
 	err = tx.QueryRow(ctx, `SELECT state,state_detail,host_id::text,user_id::text,app_id::text,
-		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,end_reason
+		managed_home_id::text,managed_home_mount_sha256,adopt_session_id::text,library_drives,failure_code,end_reason
 		FROM sessions WHERE id = $1::uuid FOR UPDATE`, id).
-		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &curEndReason)
+		Scan(&cur, &curDetail, &assignedHost, &sessionUser, &sessionApp, &boundHome, &boundDigest, &adopts, &driveSet, &curFailure, &curEndReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Session{}, "", ErrNotFound
 	}
@@ -881,6 +887,29 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 		return Session{}, "", fmt.Errorf("%w: %s → %s", ErrInvalidTransition, cur, to)
 	}
 
+	// A drive failure code is written only with the transition that ends the row failed, and
+	// an agent's only as library_drive_unavailable on a session that carries a drive
+	// (control-api.md §Library drives, "At launch"). The public text is ours, never the agent's,
+	// so a later report on a row that failed on a drive writes no detail (SetFailureDetail too).
+	if isDriveFailureCode(curFailure) {
+		detail = nil
+	}
+	driveFailure := false
+	if isDriveFailureCode(failureCode) {
+		fromAgent := reportHostID != ""
+		if to != StateFailed || cur == to || (fromAgent && (*failureCode != failureDriveUnavailable || driveSet == nil)) {
+			failureCode = nil
+		} else {
+			driveFailure = true
+			detail = nil
+			if fromAgent {
+				set, _ := decodeDriveSet(driveSet)
+				text := driveFailureText(set, drive)
+				errMsg = &text
+			}
+		}
+	}
+
 	// Same-state reports update detail without churning lifecycle timestamps,
 	// carrying launch sub-stages while the state stays `starting`.
 	if cur == to && (detail != nil || endReason != nil) {
@@ -896,7 +925,8 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 		_, err = tx.Exec(ctx, `
 			UPDATE sessions SET
 			    state         = $2,
-			    state_detail  = COALESCE($3, state_detail),
+			    state_detail  = CASE WHEN $9::boolean THEN NULL ELSE COALESCE($3, state_detail) END,
+			    app_log_tail  = CASE WHEN $9::boolean THEN NULL ELSE app_log_tail END,
 			    error_message = CASE WHEN $2 = 'failed' THEN $4 ELSE error_message END,
 			    failure_code  = CASE WHEN $2 = 'failed' THEN COALESCE($6, failure_code) ELSE failure_code END,
 			    stop_reason   = COALESCE(stop_reason, $5),
@@ -908,9 +938,9 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 			                              THEN now() + make_interval(secs => $8) ELSE reveal_deadline_at END,
 			    ended_at      = CASE WHEN $2 IN ('stopped','failed') AND ended_at IS NULL THEN now() ELSE ended_at END,
 			    adopter_stop_pending = adopter_stop_pending
-			        OR ($9::boolean AND $2 IN ('stopped','failed') AND `+adopterOwesProofSQL+`)
+			        OR ($10::boolean AND $2 IN ('stopped','failed') AND `+adopterOwesProofSQL+`)
 			WHERE id = $1::uuid
-		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds(), proofOwed)
+		`, id, string(to), detail, errMsg, stopReason, failureCode, endReason, revealDeadline.Seconds(), driveFailure, proofOwed)
 		if err != nil {
 			return Session{}, "", fmt.Errorf("update state: %w", err)
 		}
@@ -944,6 +974,16 @@ func (s *Store) transitionCore(ctx context.Context, id, reportHostID string, onl
 			return Session{}, "", err
 		}
 	}
+	if driveSet != nil && cur != to {
+		if to == StateRunning {
+			err = markFoldersBound(ctx, tx, id)
+		} else if to.IsTerminal() {
+			err = detachUnboundFolders(ctx, tx, id)
+		}
+		if err != nil {
+			return Session{}, "", err
+		}
+	}
 
 	sess, err := scanSession(tx.QueryRow(ctx, selectSessionSQL+` WHERE id = $1::uuid`, id))
 	if err != nil {
@@ -967,6 +1007,8 @@ func isExpectedSCTPTeardown(message string) bool {
 // that carries the terminal state, so the live-session updaters' `state NOT IN
 // ('stopped','failed')` predicate would match nothing and discard every log
 // tail. Addressed by session id and idempotent.
+//
+// A row that failed on a library drive keeps its code and takes no agent text.
 func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, appLogTail *string) error {
 	if !isValidUUID(id) {
 		return ErrNotFound
@@ -975,8 +1017,8 @@ func (s *Store) SetFailureDetail(ctx context.Context, id string, failureCode, ap
 		UPDATE sessions
 		SET failure_code = COALESCE($2, failure_code),
 		    app_log_tail = COALESCE($3, app_log_tail)
-		WHERE id = $1::uuid
-	`, id, failureCode, appLogTail)
+		WHERE id = $1::uuid AND failure_code IS DISTINCT FROM $4 AND failure_code IS DISTINCT FROM $5
+	`, id, failureCode, appLogTail, failureDriveUnsupported, failureDriveUnavailable)
 	if err != nil {
 		return fmt.Errorf("set session failure detail: %w", err)
 	}
@@ -1106,8 +1148,13 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 	if !isValidUUID(hostID) {
 		return nil, nil // no such host's sessions to reap
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reap sessions: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 	// Locked in id order (lock order: crud deleteHost).
-	rows, err := s.pool.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		WITH t AS (SELECT id FROM sessions WHERE host_id = $1::uuid AND `+where+` ORDER BY id FOR UPDATE)
 		UPDATE sessions SET
 		    state         = CASE WHEN state = 'stopping' THEN 'stopped' ELSE 'failed' END,
@@ -1130,6 +1177,16 @@ func (s *Store) reapSessions(ctx context.Context, hostID, reason, endReason, whe
 		return sess, err
 	})
 	if err != nil {
+		return nil, fmt.Errorf("reap sessions: %w", err)
+	}
+	ids := make([]string, len(out))
+	for i, sess := range out {
+		ids[i] = sess.ID
+	}
+	if err := detachUnboundFolders(ctx, tx, ids...); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("reap sessions: %w", err)
 	}
 	return out, nil
@@ -1221,14 +1278,26 @@ func (s *Store) EndUnstartedStop(ctx context.Context, id string) (Session, error
 	if !isValidUUID(id) {
 		return Session{}, ErrNotFound
 	}
-	sess, err := scanSession(s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Session{}, fmt.Errorf("end unstarted stop: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	sess, err := scanSession(tx.QueryRow(ctx, `
 		UPDATE sessions SET state = 'stopped', ended_at = now(), launch_progress = NULL
 		WHERE id = $1::uuid AND state = 'stopping' AND started_at IS NULL
 		RETURNING `+sessionCols, id))
-	if err == nil {
-		s.notifyWake(sess.ID)
+	if err != nil {
+		return sess, err
 	}
-	return sess, err
+	if err := detachUnboundFolders(ctx, tx, id); err != nil {
+		return Session{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Session{}, fmt.Errorf("end unstarted stop: %w", err)
+	}
+	s.notifyWake(sess.ID)
+	return sess, nil
 }
 
 // Host mirrors the schema.md `hosts` columns; the response DTO is built from it.

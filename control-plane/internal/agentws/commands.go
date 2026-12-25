@@ -63,6 +63,20 @@ type SessionAssignCmd struct {
 	// Amendment 55: the grant to send this WebTransport session's client PyroWave; present
 	// only when the stream plan allowed it.
 	PyroWave *PyroWaveGrant `json:"pyrowave,omitempty"`
+	// Amendment 116: the session's scheduled set and the host's reserved roots, only on a
+	// connection that supports drives. Never sent empty.
+	LibraryDrives []LibraryDriveBind `json:"library_drives,omitempty"`
+	ReservedRoots []string           `json:"reserved_roots,omitempty"`
+}
+
+// LibraryDriveBind is one session_assign.library_drives entry (agent-api.md), and the
+// descriptor stored in sessions.library_drives.
+type LibraryDriveBind struct {
+	ID            string `json:"id"`
+	HostPath      string `json:"host_path"`
+	Folder        string `json:"folder"`
+	ContainerPath string `json:"container_path"`
+	Created       bool   `json:"created"`
 }
 
 // PyroWaveGrant is session_assign.pyrowave (agent-api.md, amendment 55).
@@ -158,6 +172,8 @@ type SessionSwapAppCmd struct {
 	// SwapID is minted at acceptance; the agent stamps it on the swap's resolution
 	// and on its session_lifecycle snapshots (#1760).
 	SwapID string `json:"swap_id,omitempty"`
+	// Amendment 116: as on session_assign. A swap carries no library_drives.
+	ReservedRoots []string `json:"reserved_roots,omitempty"`
 }
 
 // SessionDisplayUpdateCmd changes a running session's app-facing compositor
@@ -287,6 +303,9 @@ type SessionStateMsg struct {
 	SwapID    *string `json:"swap_id"`
 	// Set by the handler from the reporting connection's session_lifecycle_v1.
 	LifecycleV1 bool `json:"-"`
+	// Amendment 116: {id, reason} beside reason_code library_drive_unavailable. Raw, so a
+	// malformed value cannot drop the report.
+	LibraryDrive json.RawMessage `json:"library_drive"`
 }
 
 // MediaClientMsg reports a WebTransport client attaching to a session or leaving it

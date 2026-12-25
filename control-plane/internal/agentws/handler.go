@@ -963,6 +963,7 @@ func (h *Handler) handleConn(reqCtx context.Context, conn *websocket.Conn, clien
 	ac.sessionLifecycleV1 = caps.SessionLifecycleV1
 	ac.mediaClientV1 = caps.MediaClientV1
 	ac.compatToolsV1 = caps.CompatToolsV1
+	ac.libraryDrivesV1 = caps.LibraryDrivesV1
 	if !caps.CompatToolsV1 {
 		if err := h.store.forgetHostCompatTools(bg, hostID); err != nil {
 			h.log.Warn("host compat tools clear failed", "host_id", hostID, "err", err)
@@ -1637,6 +1638,7 @@ type registerCaps struct {
 	ParkedSessionsV1      bool
 	AdoptRestreamV1       bool
 	CompatToolsV1         bool
+	LibraryDrivesV1       bool
 	RecoveryRelease       bool // config_policy_versions.recovery_release (amendment 51)
 	SessionLifecycleV1    bool
 	MediaClientV1         bool
@@ -1813,7 +1815,7 @@ func (h *Handler) handleRegister(ctx context.Context, conn *websocket.Conn, clie
 	return result.HostID, result.RegisteredAt, reg.Images, identity.SourceCommit,
 		registerCaps{TerminalHomeCleanupV1: reg.TerminalHomeCleanupV1, ParkedSessionsV1: reg.ParkedSessionsV1, CompatToolsV1: reg.CompatToolsV1,
 			AdoptRestreamV1: reg.AdoptRestreamV1, AdoptRestreamTransportV1: reg.AdoptRestreamTransportV1,
-			SessionLifecycleV1: reg.SessionLifecycleV1, MediaClientV1: reg.MediaClientV1,
+			SessionLifecycleV1: reg.SessionLifecycleV1, MediaClientV1: reg.MediaClientV1, LibraryDrivesV1: reg.LibraryDrivesV1,
 			RecoveryRelease: reg.ConfigPolicyVersions["recovery_release"] == 1},
 		policyTyped, acceptedGroups, connectionID, cleanupRegister, nil
 }

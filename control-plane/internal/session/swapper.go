@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 // swapper owns the app-swap lifecycle and its in-flight state.
@@ -132,6 +133,11 @@ func (s *swapper) Swap(ctx context.Context, sessionID, newAppID string) (Session
 	if app.DefaultEncodeSlots > sess.ReservedSlots {
 		return Session{}, ErrSwapExceedsReservation
 	}
+	// A host that cannot be told its reserved roots is sent no session_swap_app, for a session
+	// with a drive or without (control-api.md §Library drives, "Swaps").
+	if s.store.hostHasRoots(ctx, *sess.HostID) && !dispatcherDrives(s.dispatcher, *sess.HostID, nil) {
+		return Session{}, ErrSessionNotSwappable
+	}
 
 	// Single-writer guard for managed-home swap targets (P5-04). The swapping
 	// session excludes itself: a same-app swap of the only session stays allowed.
@@ -231,6 +237,10 @@ func (s *swapper) Swap(ctx context.Context, sessionID, newAppID string) (Session
 		specSess.SharedHomeAppID = &sharedHome
 	}
 	dispatchSpec, err := s.resolveSpec(ctx, app, specSess)
+	if err == nil && app.ManagedHome {
+		// The home mounts are added here, so they join the record before the command leaves.
+		err = appendMountSources(ctx, s.store.pool, sessionID, librarydrive.MountSources(librarydrive.SpecMounts(dispatchSpec)))
+	}
 	if err != nil {
 		if app.ManagedHome {
 			_ = s.store.ClearNewHomeHold(ctx, homeHold)
@@ -339,9 +349,20 @@ func (s *swapper) dispatchSwap(hostID, sessionID string, runtimeSpec []byte, man
 		ctx, cancel := context.WithTimeout(context.Background(), swapAckTimeout)
 		switch {
 		case epoch != nil:
-			res, queued, err = epoch.SendWithAck(ctx, cmd.ID, cmd)
+			// A withheld command is provably not sent: the swap is rejected below.
+			res, queued, err = s.store.sendAppCommand(ctx, epoch, hostID, cmd.ID, func(roots []string, drives bool) any {
+				c := cmd
+				if drives {
+					c.ReservedRoots = roots
+				}
+				return c
+			})
 		case provable:
 			err = agentws.ErrAgentNotConnected // no connection to hand the frame to
+		case s.store.hostHasRoots(ctx, hostID):
+			// A dispatcher with no epochs cannot say it supports drives. Withheld, so
+			// provably not sent.
+			res, queued, err, provable = agentws.AckResult{}, false, errDriveCommandWithheld, true
 		default:
 			res, err = s.dispatcher.SendWithAck(ctx, hostID, cmd.ID, cmd)
 			queued = err == nil

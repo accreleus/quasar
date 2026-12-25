@@ -1065,6 +1065,8 @@ export function tombstoneHome(token: string, id: string): Promise<void> {
 
 // Amendment 15 (#379): release a conflicting claim whose host is gone. The
 // expected state and reason are the values the admin read (compare-and-swap).
+// expected_pending_home_operation: true also ends the claim's hold (#347).
+// Send it for a held claim only: an older control plane refuses the field.
 export function releaseHomeClaim(
   token: string,
   req: {
@@ -1072,6 +1074,7 @@ export function releaseHomeClaim(
     app_id: string;
     expected_state: string;
     expected_conflict_reason: string;
+    expected_pending_home_operation?: true;
     attestation: string;
   },
 ): Promise<void> {

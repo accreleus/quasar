@@ -15,6 +15,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/admission"
 	"github.com/accreleus/quasar/control-plane/internal/audit"
 	"github.com/accreleus/quasar/control-plane/internal/images"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/managedhome"
 	"github.com/accreleus/quasar/control-plane/internal/readinessgate"
 )
@@ -663,6 +664,9 @@ func (s *store) createApp(ctx context.Context, name, desc string, coverURL, kind
 			return App{}, err
 		}
 	}
+	if err := librarydrive.GuardSpecMounts(ctx, tx, runtimeSpec); err != nil {
+		return App{}, err
+	}
 	if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
 		if translated := appConstraintError(err); translated != nil {
 			return App{}, translated
@@ -1033,6 +1037,11 @@ func (s *store) updateApp(ctx context.Context, id string, name, desc *string, co
 			err = refuseLastProviderAppWhileDiscoveryOn(ctx, tx, id)
 		}
 		if err != nil {
+			return App{}, err
+		}
+	}
+	if len(runtimeSpec) > 0 {
+		if err := librarydrive.GuardSpecMounts(ctx, tx, runtimeSpec); err != nil {
 			return App{}, err
 		}
 	}
@@ -1610,6 +1619,9 @@ func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived
 			return "", err
 		}
 	}
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return "", err
+	}
 	if err := refuseLastProviderAppWhileDiscoveryOn(ctx, tx, id); err != nil {
 		return "", err
 	}
@@ -1710,6 +1722,12 @@ func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived
 		return "", fmt.Errorf("tombstone app homes: %w", err)
 	}
 
+	// The app's drives are retired, so their roots stay reserved (control-api.md §Library drives).
+	retired, err := librarydrive.RetireForApp(ctx, tx, id)
+	if err != nil {
+		return "", err
+	}
+
 	// Delete the app; terminal sessions cascade (migration 0014).
 	tag, err := tx.Exec(ctx, `DELETE FROM apps WHERE id::text = $1`, id)
 	if err != nil {
@@ -1718,8 +1736,11 @@ func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived
 	if tag.RowsAffected() == 0 {
 		return "", ErrNotFound
 	}
-	if err := audit.RecordTx(ctx, tx, actorID, "app.delete", "app", id,
-		map[string]any{"name": name, "delete_derived": deleteDerived}); err != nil {
+	details := map[string]any{"name": name, "delete_derived": deleteDerived}
+	if len(retired) > 0 {
+		audit.CapIDs(details, "retired_library_drives", retired)
+	}
+	if err := audit.RecordTx(ctx, tx, actorID, "app.delete", "app", id, details); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1738,7 +1759,8 @@ func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived
 // Lock order (#1843, #1871). A transaction takes these classes in this order, and several rows
 // of one class in the order given, except as listed below:
 //
-//  1. advisory locks: provider app, admin demote, user (class 1), app (class 5)
+//  1. advisory locks: provider app, the drive lock (librarydrive.Lock), admin demote, user
+//     (class 1), app (class 5)
 //  2. compat_tools by id, then the GPU advisory lock (class 2)
 //  3. the host row, in the mode the transaction ends at, then its gpus and library_scans rows
 //  4. user_devices, then sessions by id, then session_tokens
@@ -1746,7 +1768,24 @@ func (s *store) deleteApp(ctx context.Context, actorID, id string, deleteDerived
 //     app_placement
 //  6. the image ref advisory lock (class 4), its fence by (host_id, image_id), host_images
 //  7. managed_home_claims by (user_id, canonical_app_id), then user_homes by id
-//  8. the users or apps row a delete removes, then its cascade
+//  8. library_drives, then their assignments, then library_drive_folders by folder
+//  9. the users or apps row a delete removes, then its cascade
+//
+// Library drives (#1831): a transaction that locks a drive row for update, or any assignment
+// row, holds the drive lock; that is every drive route and every app, host and user delete.
+// Scheduling holds no drive lock: it share-locks drive rows under the host row and the app
+// lock, and it and a session transition lock folder rows in folder order. A drive is declared
+// under its host's row FOR UPDATE, so a key share on the host is enough to read its reserved
+// roots.
+//
+// Commands (#1831): session_assign, session_start and session_swap_app enter a connection's
+// queue under the host's lifecycle gate (agentws withCurrent), which is in process and comes
+// before every lock above: the agent's read-loop callbacks hold it and take the host row FOR
+// UPDATE. Under it the sender takes one thing, a key share on the host row in a transaction of
+// its own, and releases both once the frame is queued, before the ack wait. A transaction that
+// holds any lock above never waits for a gate, and a callback never sends an ordered command.
+// So a drive declaration (the drive lock, then the host row) is wholly before or wholly after a
+// command entering the queue (session sendAppCommand).
 //
 // An insert takes the rows its foreign keys name. A second update of a row in one transaction
 // checks all of them again, so a transaction updates a row once, or holds that row's host
@@ -1779,6 +1818,10 @@ func (s *store) deleteHost(ctx context.Context, actorID, id string) (string, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
+	// The cascade deletes the host's drives, their assignments and their folder records.
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return "", err
+	}
 	var nodeName string
 	err = tx.QueryRow(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, id).Scan(&nodeName)
 	if errors.Is(err, pgx.ErrNoRows) {

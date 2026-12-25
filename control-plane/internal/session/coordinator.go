@@ -173,6 +173,10 @@ func NewCoordinator(store *Store, dispatcher Dispatcher, log *slog.Logger, opts 
 	c.life = newLifecycleLock()
 	c.events = newEventHub(c.store, c.log)
 	c.store.setWake(c.wakeSession)
+	drives := func(hostID string) bool { return dispatcherDrives(c.dispatcher, hostID, nil) }
+	if c.store != nil {
+		c.store.drivesSupported.Store(&drives)
+	}
 	c.swapper.wake = c.wakeSession
 	c.health.effectiveSize = c.display.externalSizeOf
 	c.certRuns = newCertRunManager()
@@ -392,12 +396,16 @@ func (c *Coordinator) commandOK(hostID, id string, cmd any, timeout time.Duratio
 // has (#1451); that refusal is the stop's outcome, and failing the session
 // would report the user's own stop as a launch error.
 func (c *Coordinator) failCommand(sessionID, reason string) {
+	c.failCommandCoded(sessionID, reason, "")
+}
+
+func (c *Coordinator) failCommandCoded(sessionID, reason, code string) {
 	if c.stopInGrace(sessionID) {
 		c.log.Info("command refused during a stop; not failing the session",
 			"session_id", sessionID, "reason", reason)
 		return
 	}
-	c.failSession(sessionID, reason)
+	c.failSessionOwing(sessionID, nil, reason, nil, "", code, true)
 }
 
 // failSession records reason as error_message, leaving state_detail unchanged
@@ -552,16 +560,20 @@ func (c *Coordinator) failSessionWithDetail(sessionID, reason string, detail *st
 // always), and reports whether this call moved the row. An empty endReason
 // leaves end_reason to the derive default.
 func (c *Coordinator) failSessionIf(sessionID string, only rowGuard, reason string, detail *string, endReason string) bool {
-	return c.failSessionOwing(sessionID, only, reason, detail, endReason, true)
+	return c.failSessionOwing(sessionID, only, reason, detail, endReason, "", true)
 }
 
-// failSessionOwing is failSessionIf; proofOwed is transitionCore's.
-func (c *Coordinator) failSessionOwing(sessionID string, only rowGuard, reason string, detail *string, endReason string, proofOwed bool) bool {
-	var er *string
+// failSessionOwing is failSessionIf with a failure_code the control plane writes itself
+// ("" for none); proofOwed is transitionCore's.
+func (c *Coordinator) failSessionOwing(sessionID string, only rowGuard, reason string, detail *string, endReason, code string, proofOwed bool) bool {
+	var er, fc *string
 	if endReason != "" {
 		er = &endReason
 	}
-	sess, _, err := c.store.transitionCore(context.Background(), sessionID, "", only, StateFailed, detail, &reason, nil, nil, er, proofOwed)
+	if code != "" {
+		fc = &code
+	}
+	sess, _, err := c.store.transitionCore(context.Background(), sessionID, "", only, StateFailed, detail, &reason, fc, nil, er, nil, proofOwed)
 	if errors.Is(err, errSessionMoved) {
 		// The guard said no: the expected end of every healthy start watchdog (#1761), so not worth an Info line.
 		c.log.Debug("session moved on; not failing it", "session_id", sessionID, "reason", reason, "err", err)
@@ -583,7 +595,7 @@ func (c *Coordinator) failSessionOwing(sessionID string, only rowGuard, reason s
 		return true
 	}
 	c.log.Warn("session failed", "session_id", sessionID, "reason", reason)
-	c.recordSessionFailed(context.Background(), sess, "control_plane", nil, reason)
+	c.recordSessionFailed(context.Background(), sess, "control_plane", fc, reason)
 	// No telemetry prune: terminal FREEZES a failed session's last window for
 	// post-mortem retention (internal/telemetry) rather than deleting it.
 	// Drop every per-session in-memory map so none leaks an entry.

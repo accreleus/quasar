@@ -111,8 +111,10 @@ type LaunchResult struct {
 	Session        Session
 	SignalingToken string
 	TokenExpiresAt time.Time
-	// Notice is the steam_library_not_shared message, "" for none.
-	Notice string
+	// Notice is the launch notice's message, "" for none; NoticeCode its code, "" for
+	// steam_library_not_shared.
+	Notice     string
+	NoticeCode string
 	// Transport carries the WebTransport options when the session's transport is
 	// WebTransport, nil otherwise.
 	Transport *TransportOptions

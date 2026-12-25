@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
@@ -35,12 +36,22 @@ type warmDispatcher struct {
 	// the next session_assign acks, exercising the session_start dispatch guard.
 	dropTransportAfterAssign bool
 	noEpoch                  bool // the agent's socket is gone: no command epoch to send on
+	// blinkAfterAssign: once the next session_assign acks, one read finds no connection and
+	// the next finds it back.
+	blinkAfterAssign, blink bool
 	// incapable is a connection that did not report terminal_home_cleanup_v1.
 	incapable bool
 	// downgradeSwap answers the FIRST swap ack as a lost frame and marks the
 	// connection incapable: an agent that reconnects without home cleanup
 	// between the swap's guard and its handoff.
 	downgradeSwap bool
+	// drives: the connection supports library drives. epochNoDrives: the epoch a command
+	// is enqueued on does not, as after a reconnect by an older agent since scheduling.
+	drives, epochNoDrives, dropDrivesAfterAssign bool
+	// beforeBuild runs before an ordered command is built; what it returns runs after the send.
+	beforeBuild func() (after func())
+	// atEnqueue runs with an ordered command after its build and before it is recorded.
+	atEnqueue func(cmd any)
 	// reject answers one command kind: "assign" or "start" refused, "assign-ack"
 	// or "start-ack" queued with its ack lost, or "swap" refused.
 	reject  string
@@ -84,6 +95,18 @@ func (d *warmDispatcher) setAcrossTransports() {
 func (d *warmDispatcher) setRestream(v bool) {
 	d.mu.Lock()
 	d.restream = v
+	d.mu.Unlock()
+}
+
+func (d *warmDispatcher) SupportsLibraryDrives(string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.drives
+}
+
+func (d *warmDispatcher) setDrives(host, epoch bool) {
+	d.mu.Lock()
+	d.drives, d.epochNoDrives = host, !epoch
 	d.mu.Unlock()
 }
 
@@ -151,7 +174,8 @@ func (d *warmDispatcher) Send(_ string, v any) error { d.record(v); return nil }
 func (d *warmDispatcher) CurrentHomeCommandEpoch(string) (agentws.HomeCommandEpoch, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.noEpoch {
+	if d.noEpoch || d.blink {
+		d.blink = false
 		return nil, false
 	}
 	return warmEpoch{d}, true
@@ -194,6 +218,13 @@ func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckR
 			e.d.dropTransportAfterAssign = false
 			e.d.epochWithoutTransport = true
 		}
+		if e.d.blinkAfterAssign {
+			e.d.blinkAfterAssign, e.d.blink = false, true
+		}
+		if e.d.dropDrivesAfterAssign {
+			e.d.dropDrivesAfterAssign = false
+			e.d.epochNoDrives = true
+		}
 		e.d.mu.Unlock()
 	case agentws.SessionStartCmd:
 		switch e.d.rejecting() {
@@ -211,6 +242,35 @@ func (e warmEpoch) SendWithAck(_ context.Context, _ string, v any) (agentws.AckR
 		}
 	}
 	return agentws.AckResult{OK: true}, true, nil
+}
+
+func (e warmEpoch) SupportsLibraryDrives() bool {
+	e.d.mu.Lock()
+	defer e.d.mu.Unlock()
+	return e.d.drives && !e.d.epochNoDrives
+}
+
+// SendWithAckOrdered keeps agentws.Registry's order: build, enqueue, release, then the ack.
+// atEnqueue runs between the build and the enqueue.
+func (e warmEpoch) SendWithAckOrdered(ctx context.Context, id string, build func() (any, func(), error)) (agentws.AckResult, bool, error) {
+	e.d.mu.Lock()
+	before, hook := e.d.beforeBuild, e.d.atEnqueue
+	e.d.mu.Unlock()
+	if before != nil {
+		defer before()()
+	}
+	v, release, err := build()
+	if err != nil {
+		return agentws.AckResult{}, false, err
+	}
+	if hook != nil {
+		hook(v)
+	}
+	res, queued, err := e.SendWithAck(ctx, id, v)
+	if release != nil {
+		release()
+	}
+	return res, queued, err
 }
 
 func (d *warmDispatcher) SendWithAck(_ context.Context, _, _ string, v any) (agentws.AckResult, error) {
@@ -389,9 +449,17 @@ func (f *warmFixture) park(t *testing.T) string {
 	return id
 }
 
+// running writes what the agent's first running report stores, its folder binding included: a
+// session that ends with a folder never bound detaches it (detachUnboundFolders).
 func (f *warmFixture) running(t *testing.T, id string) {
 	t.Helper()
-	must(t, exec(t, f.pool, `UPDATE sessions SET state = 'running', started_at = now() WHERE id = $1::uuid`, id))
+	ctx := context.Background()
+	must(t, pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET state = 'running', started_at = now() WHERE id = $1::uuid`, id); err != nil {
+			return err
+		}
+		return markFoldersBound(ctx, tx, id)
+	}))
 }
 
 // parkedID is the user's live parked session, "" when none.

@@ -2,7 +2,7 @@
 //
 // Which call to use depends on the change being recorded:
 //
-//   - Access (a role, a disabled account, an entitlement), credentials (invite,
+//   - Access (a role, a disabled account, an entitlement, a library drive), credentials (invite,
 //     enrollment token, device sign-in or pairing, stored secret) and deletes
 //     (including an accepted order to delete later) use RecordTx, in the
 //     transaction that makes the change, inside the store function that owns it.

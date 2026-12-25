@@ -698,6 +698,10 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 			return swapHomeGuard{}, conflict
 		}
 	}
+	sources, err := swapDrives(ctx, tx, sessionID, hostID, app, p.SharedHomeAppID)
+	if err != nil {
+		return swapHomeGuard{}, err
+	}
 	var priorToken *string
 	if err := tx.QueryRow(ctx, `SELECT pending_home_token::text FROM managed_home_claims
 		WHERE user_id=$1::uuid AND canonical_app_id=$2::uuid`, userID, p.homeAppID()).Scan(&priorToken); err != nil {
@@ -733,8 +737,9 @@ func (s *Store) GuardHomeForSwapWithHold(ctx context.Context, sessionID, userID 
 		sharedHold = &HomeHoldDecision{Token: token, Created: created,
 			UserID: userID, AppID: p.SharedHomeAppID, SessionID: sessionID}
 	}
-	tag, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+`
-		WHERE id=$1::uuid AND `+swapAdmitSQL, sessionID, swapDetailInProgress, app.ID)
+	tag, err := tx.Exec(ctx, `UPDATE sessions SET state_detail=$2, launch_progress=NULL, `+beginSwapSQL+`,
+		mount_sources = `+mountSourcesPlus("mount_sources", "$4::text[]")+`
+		WHERE id=$1::uuid AND `+swapAdmitSQL, sessionID, swapDetailInProgress, app.ID, sources)
 	if err != nil {
 		return swapHomeGuard{}, fmt.Errorf("persist pending swap guard: %w", err)
 	}

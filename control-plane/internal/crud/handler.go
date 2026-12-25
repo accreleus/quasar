@@ -18,6 +18,7 @@ import (
 	"github.com/accreleus/quasar/control-plane/internal/admission"
 	"github.com/accreleus/quasar/control-plane/internal/auth"
 	"github.com/accreleus/quasar/control-plane/internal/httpx"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 	"github.com/accreleus/quasar/control-plane/internal/readiness"
 	"github.com/accreleus/quasar/control-plane/internal/readinessgate"
 )
@@ -1113,6 +1114,9 @@ func writeAppConstraintError(w http.ResponseWriter, err error) bool {
 		return true
 	case errors.Is(err, ErrProviderAppExists):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, errProviderAppExists)
+		return true
+	case errors.Is(err, librarydrive.ErrMountOverlapsRoot):
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, librarydrive.ErrMountOverlapsRoot.Error())
 		return true
 	case errors.Is(err, ErrLastProviderAppWhileDiscoveryOn):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeProviderEnabled, errProviderClearWhileDiscoveryOn)

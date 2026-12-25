@@ -138,17 +138,30 @@ func (s *Store) EndOverdueStop(ctx context.Context, id string) (Session, error) 
 	if !isValidUUID(id) {
 		return Session{}, ErrNotFound
 	}
-	sess, err := scanSession(s.pool.QueryRow(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Session{}, fmt.Errorf("end overdue stop: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	sess, err := scanSession(tx.QueryRow(ctx, `
 		UPDATE sessions SET state = 'stopped', state_detail = $2, ended_at = now(),
 		    launch_progress = NULL, end_reason = COALESCE(end_reason, 'other'),
 		    teardown_held = host_id IS NOT NULL,
 		    adopter_stop_pending = adopter_stop_pending OR (`+adopterOwesProofSQL+`)
 		WHERE id = $1::uuid AND state = 'stopping'
 		RETURNING `+sessionCols, id, detailTeardownTimedOut))
-	if err == nil {
-		s.notifyWake(sess.ID)
+	if err != nil {
+		return sess, err
 	}
-	return sess, err
+	// Terminal in this transaction, so the library-drive folders it never bound are detached here.
+	if err := detachUnboundFolders(ctx, tx, id); err != nil {
+		return Session{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Session{}, fmt.Errorf("end overdue stop: %w", err)
+	}
+	s.notifyWake(sess.ID)
+	return sess, nil
 }
 
 // ReleaseTeardownHolds releases the host's held sessions that its heartbeat no

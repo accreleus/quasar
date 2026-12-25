@@ -728,12 +728,19 @@ func (h *Handler) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	// Omitted, never empty. semantics: control-api.md §Storage
 	if res.Notice != "" {
-		body["notice"] = map[string]string{"code": noticeCodeSteamLibraryNotShared, "message": res.Notice}
+		code := noticeCodeSteamLibraryNotShared
+		if res.NoticeCode != "" {
+			code = res.NoticeCode
+		}
+		body["notice"] = map[string]string{"code": code, "message": res.Notice}
 	}
 	httpx.WriteJSON(w, http.StatusCreated, body)
 }
 
-const noticeCodeSteamLibraryNotShared = "steam_library_not_shared"
+const (
+	noticeCodeSteamLibraryNotShared = "steam_library_not_shared"
+	noticeCodeLibraryDriveNotUsed   = "library_drive_not_used" // semantics: control-api.md §Library drives
+)
 
 // launchRequest is the POST /v1/sessions body.
 //
@@ -1210,6 +1217,12 @@ func writeNoHostAvailable(w http.ResponseWriter, err error) {
 	if errors.As(err, &off) {
 		httpx.WriteErrorReason(w, http.StatusServiceUnavailable, httpx.CodeNoHostAvailable,
 			httpx.ReasonHomeHostUnavailable, noHostMessage(err))
+		return
+	}
+	var drives *DriveUnsupportedRejection
+	if errors.As(err, &drives) {
+		httpx.WriteErrorReason(w, http.StatusServiceUnavailable, httpx.CodeNoHostAvailable,
+			httpx.ReasonLibraryDrivesUnsupported, noHostMessage(err))
 		return
 	}
 	httpx.WriteError(w, http.StatusServiceUnavailable, httpx.CodeNoHostAvailable,

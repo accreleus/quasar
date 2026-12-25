@@ -131,7 +131,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 		errMsg = m.Error
 	}
 
-	sess, probeAdopted, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason), m.HomeCleanupQualified)
+	sess, probeAdopted, err := c.store.transitionFromHost(ctx, m.SessionID, hostID, to, detail, errMsg, m.ReasonCode, agentEndReason(m.EndReason), m.LibraryDrive, m.HomeCleanupQualified)
 	if errors.Is(err, ErrInvalidTransition) {
 		c.log.Warn("agent reported illegal transition", "session_id", m.SessionID, "to", to, "err", err)
 		return
@@ -170,8 +170,18 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// Transition coerces a `failed` report on an already-`stopping` row to
 	// `stopped` and clears error_message, so keying off the message would
 	// re-attach failure_code and render an operator stop as an app crash.
-	if sess.State == StateFailed && (m.ReasonCode != nil || m.AppLogTail != nil) {
-		if err := c.store.SetFailureDetail(ctx, sess.ID, m.ReasonCode, m.AppLogTail); err != nil {
+	//
+	// A drive code is the transition's alone: accepted, the row keeps no agent text; discarded,
+	// the report is handled as if it carried none (control-api.md §Library drives, "At launch").
+	code, tail := m.ReasonCode, m.AppLogTail
+	if isDriveFailureCode(code) {
+		code = nil
+		if isDriveFailureCode(sess.FailureCode) {
+			code, tail = sess.FailureCode, nil
+		}
+	}
+	if sess.State == StateFailed && !isDriveFailureCode(code) && (code != nil || tail != nil) {
+		if err := c.store.SetFailureDetail(ctx, sess.ID, code, tail); err != nil {
 			c.log.Warn("failure detail write failed", "session_id", sess.ID, "err", err)
 		}
 	}
@@ -179,7 +189,7 @@ func (c *Coordinator) AgentState(ctx context.Context, hostID string, m agentws.S
 	// a `failed` report on an already-`stopping` row is coerced to `stopped`, and
 	// auditing what the agent said would call an operator stop an app crash.
 	if sess.State == StateFailed {
-		c.recordSessionFailed(ctx, sess, "agent", m.ReasonCode, "")
+		c.recordSessionFailed(ctx, sess, "agent", code, "")
 	}
 
 	if sess.State.IsTerminal() {

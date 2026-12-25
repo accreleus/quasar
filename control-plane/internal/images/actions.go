@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/accreleus/quasar/control-plane/internal/audit"
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 // Install / uninstall / pin / update — the P3 admin actions
@@ -95,6 +96,10 @@ func (s *Store) Install(ctx context.Context, id string, lazy bool) (CatalogImage
 		return CatalogImage{}, fmt.Errorf("begin install: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// A manifest's mounts are a mounts write: the drive lock comes before any row lock.
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return CatalogImage{}, err
+	}
 
 	var version, kind, digest, contextSHA, dockerfile, displayName string
 	var catalogBuildArgs, runtimeRaw []byte
@@ -287,6 +292,9 @@ func (s *Store) Update(ctx context.Context, id string) (applied bool, img Catalo
 		return false, CatalogImage{}, fmt.Errorf("begin update: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := librarydrive.Lock(ctx, tx); err != nil {
+		return false, CatalogImage{}, err
+	}
 
 	var (
 		installedVersion, catalogVersion, kind, digest, contextSHA, dockerfile, displayName string

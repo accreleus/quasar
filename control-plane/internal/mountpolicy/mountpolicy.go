@@ -99,6 +99,22 @@ func Validate(mount string) error {
 	return nil
 }
 
+// SourceRefusal is why a cleaned absolute host path may never be bound, "" when it may:
+// the two lists Validate holds a mount source to.
+func SourceRefusal(clean string) string {
+	for _, denied := range deniedRoots {
+		if under(denied, clean) {
+			return "is under " + denied + ", which a session may never bind"
+		}
+	}
+	for _, sock := range runtimeSockets {
+		if under(clean, sock) {
+			return "contains the container-runtime socket " + sock
+		}
+	}
+	return ""
+}
+
 // ValidateAll returns the first rejection.
 func ValidateAll(mounts []string) error {
 	for _, m := range mounts {

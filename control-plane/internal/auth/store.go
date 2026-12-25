@@ -325,6 +325,9 @@ const bootstrapAdvisoryLock int64 = 0x5175_61_5341 // "Qua" + 'SA' mnemonic
 // guard's check+update is atomic across concurrent requests (#148).
 const adminDemoteAdvisoryLock int64 = 0x5175_61_4445 // "Qua" + 'DE' mnemonic
 
+// libraryDriveAdvisoryLock is librarydrive's driveLock: that package imports this one.
+const libraryDriveAdvisoryLock int64 = 0x71_6c64
+
 // ensureBootstrapAdmin provisions the operator-configured first admin when no
 // admin exists yet. It runs inside one transaction holding an advisory lock so
 // the decision is race-free across concurrently-booting instances:
@@ -715,6 +718,11 @@ func (s *store) deleteUser(ctx context.Context, id string, record func(tx pgx.Tx
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck — no-op after commit
 
+	// The drive lock (librarydrive.Lock, which imports this package), before every other lock:
+	// the cascade takes the user's drive assignments and folder records.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, libraryDriveAdvisoryLock); err != nil {
+		return nil, fmt.Errorf("take the drive lock: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, adminDemoteAdvisoryLock); err != nil {
 		return nil, fmt.Errorf("delete advisory lock: %w", err)
 	}

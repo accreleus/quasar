@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -97,6 +99,12 @@ type CreateParams struct {
 	CompatGameID string
 	// Kind is KindParked for a warm Steam (amendment 39); "" is a play.
 	Kind string
+	// AppMounts are the mounts of the runtime spec this launch will dispatch, read before
+	// the scheduling transaction; their sources are recorded on sessions.mount_sources.
+	AppMounts []string
+	// driveBlocked are the hosts placement skips: a reserved library-drive root and a
+	// connection that does not support drives. Set by scheduleAttempt only.
+	driveBlocked []string
 	// IdempotencyKey and IdempotencyHash are the launch request's key and body
 	// digest (control-api.md §Launch idempotency key); "" for none.
 	IdempotencyKey  string
@@ -342,6 +350,9 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 	); err != nil {
 		return Session{}, false, fmt.Errorf("lock user: %w", err)
 	}
+	if p.driveBlocked, err = s.driveBlockedHosts(ctx, tx); err != nil {
+		return Session{}, false, err
+	}
 
 	// Under the user lock a racing launch with the same key has committed or not
 	// begun, so this read decides; sessions_user_idempotency_key_uniq guarantees
@@ -564,6 +575,15 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		}
 	}
 
+	// After the host row lock and the shared-home decision: the scheduled set, written once.
+	driveSet, mountSources, skippedDrives, driveBlocked, err := s.scheduleDrives(ctx, tx, p, hostID)
+	if err != nil {
+		return Session{}, false, err
+	}
+	if driveBlocked {
+		return Session{}, true, nil // a root was declared here since the pick; the next pick skips the host
+	}
+
 	// The dispatch must know this even when its own read of the mapping fails (fitCompatTools).
 	var mapsGETool bool
 	if p.CompatGameID != "" {
@@ -603,6 +623,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		    kind, parked_until,
 		    shared_home_app_id,
 		    pyrowave_slot,
+		    library_drives, mount_sources,
 		    idempotency_key, idempotency_request_hash
 		) VALUES (
 		    $1, $2, $3, $4, 'assigned',
@@ -624,7 +645,8 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		        SELECT count(*) FROM sessions x
 		        WHERE x.gpu_id = $4::uuid AND x.pyrowave_slot AND x.state IN `+activeStatesSQL+`
 		    ) < COALESCE((SELECT pyrowave_max_per_gpu FROM instance_settings WHERE id = true), 1),
-		    NULLIF($22, ''), CASE WHEN $22 <> '' THEN $23::bytea END
+		    $22::jsonb, $23::text[],
+		    NULLIF($24, ''), CASE WHEN $24 <> '' THEN $25::bytea END
 		)
 		RETURNING `+sessionCols,
 		p.UserID, p.AppID, hostID, gpuID,
@@ -639,6 +661,7 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 		p.Kind, parkedMinutes,
 		p.SharedHomeAppID,
 		p.PyroWaveCandidate,
+		driveSet, mountSources,
 		p.IdempotencyKey, p.IdempotencyHash,
 	))
 	var pgErr *pgconn.PgError
@@ -677,6 +700,11 @@ func (s *Store) scheduleAttempt(ctx context.Context, p CreateParams) (_ Session,
 
 	sess.GPUIndex = &gpuIndex
 	sess.notice = sharedNotice
+	for _, skipped := range skippedDrives {
+		slog.Info("session scheduled without a library drive its owner is assigned",
+			"session_id", sess.ID, "drive_id", skipped.DriveID, "rule", skipped.Rule)
+		sess.notice, sess.noticeCode = noticeDriveNotUsed, noticeCodeLibraryDriveNotUsed
+	}
 	sess.mapsGETool = mapsGETool
 	if claimed != nil {
 		sess.restream = claimed.restream
@@ -758,6 +786,9 @@ func classifyRejectPlain(ctx context.Context, tx pgx.Tx, cand candidacy) error {
 			if err == nil && !connected {
 				return &HomeHostOfflineRejection{err: rej}
 			}
+		}
+		if driveSkipDecided(ctx, tx, cand) {
+			return &DriveUnsupportedRejection{err: rej}
 		}
 		return rej
 	}
@@ -872,6 +903,35 @@ func (e *HomeHostOfflineRejection) Error() string {
 }
 
 func (e *HomeHostOfflineRejection) Unwrap() error { return e.err }
+
+// DriveUnsupportedRejection marks a no_host_available refusal for a launch pinned to a host
+// that placement skips for its library-drive roots, or one that found no host and skipped at
+// least one for that cause (control-api.md §Library drives). It names no host.
+type DriveUnsupportedRejection struct{ err error }
+
+func (e *DriveUnsupportedRejection) Error() string {
+	return fmt.Sprintf("%v (a host with a library drive root has an agent without drive support)", e.err)
+}
+
+func (e *DriveUnsupportedRejection) Unwrap() error { return e.err }
+
+// driveSkipDecided: the launch is pinned to a skipped host, or the fleet's totals would fit
+// it with the skipped hosts counted. An offline host is skipped for nothing: a launch pinned
+// to one is not blamed on drives. Fail-open on its own query failure: only a reason is lost.
+func driveSkipDecided(ctx context.Context, tx pgx.Tx, cand candidacy) bool {
+	if len(cand.p.driveBlocked) == 0 {
+		return false
+	}
+	if slices.Contains(cand.p.driveBlocked, cand.p.PinHostID) {
+		var online bool
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts h
+			WHERE h.id = $1::uuid AND h.status = 'online'`+liveHostSQL+`)`, cand.p.PinHostID).Scan(&online) == nil && online
+	}
+	cand.p.driveBlocked = nil
+	totalsSQL, args := cand.totalsQuery()
+	var fit bool
+	return tx.QueryRow(ctx, totalsSQL, args...).Scan(&fit) == nil && fit
+}
 
 // noHostRejection attaches fleet counts to ErrNoHostAvailable so the launcher
 // can log why nothing fit. Fail-open on its own query failure: a wrong log

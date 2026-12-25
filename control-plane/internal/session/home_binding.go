@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/accreleus/quasar/control-plane/internal/librarydrive"
 )
 
 // resolvedDispatchHome reads the same effective parent and preset policy used
@@ -204,13 +206,20 @@ func (s *Store) bindManagedHomeDispatchWithHold(ctx context.Context, sessionID s
 	if !slices.Equal(injected, want) {
 		return nil, errors.New("resolved managed home mount changed before dispatch")
 	}
+	// The home mounts are added at dispatch, so they join the record before the command
+	// leaves, in this transaction's one update of the row (lock order: crud deleteHost).
+	sources := librarydrive.MountSources(librarydrive.SpecMounts(spec))
 	if oldHome != nil || oldDigest != nil {
 		if oldHome == nil || oldDigest == nil || *oldHome != homeID || *oldDigest != digest {
 			return nil, errors.New("managed home dispatch binding changed")
 		}
+		if err := appendMountSources(ctx, tx, sessionID, sources); err != nil {
+			return nil, err
+		}
 	} else {
 		_, err = tx.Exec(ctx, `UPDATE sessions SET managed_home_id=$2::uuid,
-			managed_home_mount_sha256=$3 WHERE id=$1::uuid`, sessionID, homeID, digest)
+			managed_home_mount_sha256=$3, mount_sources = `+mountSourcesPlus("mount_sources", "$4::text[]")+`
+			WHERE id=$1::uuid`, sessionID, homeID, digest, sources)
 		if err != nil {
 			return nil, fmt.Errorf("persist home dispatch binding: %w", err)
 		}
