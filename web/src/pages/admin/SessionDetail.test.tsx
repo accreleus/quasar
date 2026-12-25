@@ -37,6 +37,21 @@ describe("FailureCard", () => {
     expect(screen.getByText("Steam needs to be online to update.")).toBeInTheDocument();
   });
 
+  it("says nobody connected for client_never_connected", () => {
+    render(
+      <FailureCard
+        session={{
+          failure_code: "client_never_connected",
+          error_message: "idle: transport never established",
+          state_detail: null,
+          app_log_tail: null,
+        }}
+      />,
+    );
+    expect(screen.getByText("Nobody connected to this session")).toBeInTheDocument();
+    expect(screen.getByText("idle: transport never established")).toBeInTheDocument();
+  });
+
   it("falls back to a generic headline for an unrecognized failure_code", () => {
     render(
       <FailureCard
