@@ -54,7 +54,7 @@ const CONTROL_WRITE: Duration = Duration::from_secs(2);
 /// (§Bye and error); the client pings once a second.
 const CONTROL_IDLE: Duration = Duration::from_secs(10);
 /// A keyframe this soon after one was forced was asked for (`webtransport-keyframe-sent`); periodic
-/// (GOP) ones are logged at most once per `KEYFRAME_LOG_EVERY`.
+/// (GOP) ones are logged at most once per `KEYFRAME_LOG_EVERY`, except on the keyed sender.
 const KEYFRAME_ASKED: Duration = Duration::from_millis(500);
 const KEYFRAME_LOG_EVERY: Duration = Duration::from_secs(10);
 /// The input datagram channel (§Channels).
@@ -2426,8 +2426,11 @@ async fn stream(
     let mut nacks_capped = 0u64;
     let mut warned_oversized = false;
     // `webtransport-keyframe-sent`: every keyframe a request or a new configuration caused, a
-    // periodic (GOP) one at most every `KEYFRAME_LOG_EVERY`.
+    // periodic (GOP) one at most every `KEYFRAME_LOG_EVERY`; on the keyed sender every keyframe
+    // (`webtransport-keyframe-skipped` for one the stall guard kept back), so their order under a
+    // cap can be read (#1811).
     let (mut key_logged, mut config_key) = (None::<std::time::Instant>, true);
+    let mut last_key = None::<std::time::Instant>;
     // Amendment 85: whether this connection is sent repairs, so the session's windows carry
     // the FEC keys (0 repair) exactly while it is. The publish refuses a client the session
     // no longer has, under the lock that replaces it: a displaced connection's attach lands
@@ -2606,15 +2609,32 @@ async fn stream(
                     if let Some(rate) = pyro.as_mut().filter(|_| unit.pyrowave) {
                         rate.offer(unit.data.len());
                     }
+                    let keyed = control.as_ref().is_some_and(|c| c.keyed);
                     match admit(&mut backlog, session, media, unit.keyframe || unit.pyrowave, governor.acks()) {
                         congestion::Admit::Send => {}
                         congestion::Admit::GiveUp => break stalled(),
-                        _ => continue,
+                        _ => {
+                            if keyed && unit.keyframe {
+                                tracing::info!(
+                                    token = "webtransport-keyframe-skipped",
+                                    bytes = unit.data.len(),
+                                    "WebTransport keyframe {} bytes not sent: the datagram queue \
+                                     has not drained",
+                                    unit.data.len()
+                                );
+                            }
+                            continue;
+                        }
                     }
                     let asked = unit.keyframe
                         && (std::mem::take(&mut config_key)
                             || media.last_forced().is_some_and(|at| at.elapsed() < KEYFRAME_ASKED));
-                    let periodic = key_logged.is_none_or(|at: std::time::Instant| at.elapsed() >= KEYFRAME_LOG_EVERY);
+                    let periodic = keyed || key_logged.is_none_or(|at: std::time::Instant| at.elapsed() >= KEYFRAME_LOG_EVERY);
+                    // Since the last keyframe this connection sent, logged or not.
+                    let since_key_ms = (unit.keyframe && !unit.pyrowave)
+                        .then(|| last_key.replace(std::time::Instant::now()))
+                        .flatten()
+                        .map(|at| at.elapsed().as_millis() as u64);
                     if unit.keyframe && !unit.pyrowave && (asked || periodic) {
                         if !asked {
                             key_logged = Some(std::time::Instant::now());
@@ -2625,6 +2645,8 @@ async fn stream(
                         tracing::info!(
                             token = "webtransport-keyframe-sent",
                             asked,
+                            keyed,
+                            since_key_ms,
                             bytes = unit.data.len(),
                             width = current.width,
                             height = current.height,
