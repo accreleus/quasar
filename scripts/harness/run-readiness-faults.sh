@@ -283,7 +283,7 @@ GPU_INDEX=""
 
 # ── docker unavailable guard — never silently pass ──────────────────────────
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-  for id in 1a 1b 1c 1d 1e 2a 2b 3 4a 4a\' 4b 4c 5a 5b 6a 6b 6c 6d 7a 7b 7c 7d 7e 7f 7g 7h 8 9; do
+  for id in 1a 1b 1c 1d 1e 2a 2b 3 4a 4a\' 4b 4c 5a 5b 6a 6b 6c 6d 7a 7b 7c 7d 7e 7f 7g 7h 8 9 10; do
     unperformed "$id: docker is unavailable in this environment"
   done
   echo "docker unavailable — every scenario unperformed" >&2
@@ -971,6 +971,27 @@ QUASAR_HOME_ROOT=$HOMES_ROOT
 QUASAR_TEMPLATE_ROOT=$TEMPLATE_ROOT
 ENV
 
+# ── Row 10's two planted entries: defined before the trap below, which removes them.
+planted_udev() { printf '%s/udev-%s-planted-%s' "$AGENT_RUNTIME_DIR" "$RID" "$1"; } # $1 markerless|foreign
+# Exactly the three paths this run plants, never recursively.
+remove_planted_udev() {
+  sudo rm -f "$(planted_udev foreign).owner" 2>/dev/null || true
+  sudo rmdir "$(planted_udev markerless)" "$(planted_udev foreign)" 2>/dev/null || true
+}
+runtime_entries() { sudo find "$AGENT_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null; }
+has_entry() { local nl=$'\n'; case "$nl$1$nl" in *"$nl$2$nl"*) return 0 ;; esac; return 1; } # $1 listing $2 name
+
+# Set while row 10 has the agent killed and not yet back. Teardown then deletes
+# the agent's owner token, so nothing could ever retire that session's containers.
+ROW10_KILLED_SID=""
+remove_row10_containers() { # $1 session id; anything but a UUID removes nothing
+  local uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' name
+  [[ "$1" =~ $uuid ]] || return 0
+  docker ps -a --format '{{.Names}}' 2>/dev/null \
+    | grep -xE "quasar-sess-$1(-g[0-9]+)?|quasar-pulse-$1" \
+    | while IFS= read -r name; do docker rm -f -v "$name" >/dev/null 2>&1 || true; done || true
+}
+
 # ── Cleanup (idempotent; verified by scenario 9) ────────────────────────────
 # Order: stop sessions and wait stopped -> stop every agent/scripted
 # host/nested agent -> delete every $RID-* host row via the API (asserting
@@ -980,6 +1001,7 @@ cleanup() {
   local rc=$?
   echo ""
   echo "== cleanup (RID=$RID) =="
+  remove_planted_udev # before row 9 counts, and under --keep too
   if [ "$KEEP" = "1" ]; then
     echo "  --keep given: skipping teardown; scenario 9 is unperformed"
     unperformed "9: --keep given, teardown skipped"
@@ -1007,6 +1029,7 @@ cleanup() {
   if [ "$STACK_UP" = "1" ]; then
     compose_cmd stop quasar-node-agent >/dev/null 2>&1 || true
   fi
+  remove_row10_containers "$ROW10_KILLED_SID" # set only if row 10 was cut off
 
   if [ -n "${ADMIN_TOK:-}" ]; then
     delete_all_rid_hosts
@@ -2396,6 +2419,82 @@ scenario_1() {
   start_real_agent
 }
 
+# ══════════════════════════════════════════════════════════════════════════
+# Scenario 10 — a killed agent's udev export is reclaimed at its next boot
+# (#286, #293). Row 9 cannot catch a leftover: it removes what it can attribute
+# before it counts. The two planted entries are the other half: the reclaim must
+# go by owner, so a markerless dir and another owner's export survive it.
+# ══════════════════════════════════════════════════════════════════════════
+scenario_10() {
+  only_run 10 || return 0
+  local res st sid entries cid t0 logs line name
+  res=$(launch_app "$APP_NOHOME_ID" "$ADMIN_TOK"); st="${res%%$'\t'*}"
+  if [ "$st" != "201" ]; then fail "10: launch got HTTP $st (want 201)$(launch_diag "$res")"; return; fi
+  sid=$(printf '%s' "${res#*$'\t'}" | json_get session.id)
+  CREATED_SESSION_IDS+=("$sid")
+  if ! wait_session_state "$sid" running 90; then
+    fail "10: launch did not reach running — $LAST_SESSION_DIAG"
+    stop_and_wait "$sid"; return
+  fi
+  if ! entries=$(runtime_entries) || ! has_entry "$entries" "udev-$sid" || ! has_entry "$entries" "udev-$sid.owner"; then
+    unperformed "10: the running session has no readable udev export and marker under $AGENT_RUNTIME_DIR, so there is nothing to reclaim"
+    stop_and_wait "$sid"; return
+  fi
+  cid=$(compose_cmd ps -q quasar-node-agent 2>/dev/null || echo "")
+  # Planted before the kill: only a boot sweeps, so they are there for this one.
+  if [ -z "$cid" ] \
+    || ! sudo mkdir "$(planted_udev markerless)" "$(planted_udev foreign)" \
+    || ! printf '{"owner":"%s-not-this-agent","session":"%s-planted-foreign"}' "$RID" "$RID" \
+      | sudo tee "$(planted_udev foreign).owner" >/dev/null; then
+    unperformed "10: no agent container, or the two control entries could not be planted"
+    remove_planted_udev; stop_and_wait "$sid"; return
+  fi
+
+  t0=$(now_epoch)
+  ROW10_KILLED_SID="$sid"
+  if ! docker kill -s KILL "$cid" >/dev/null 2>&1; then
+    ROW10_KILLED_SID=""
+    unperformed "10: could not SIGKILL the agent"
+    remove_planted_udev; stop_and_wait "$sid"; return
+  fi
+  start_real_agent # returns once the new process has sent a capacity report
+  if [ "$RECREATED_AT" -lt "$t0" ]; then
+    fail "10: the killed agent did not come back with a capacity report"
+    remove_row10_containers "$sid"; remove_planted_udev; return
+  fi
+  ROW10_KILLED_SID="" # its boot retired the session; row 9 judges what is left
+
+  if entries=$(runtime_entries); then
+    for name in "udev-$sid" "udev-$sid.owner"; do
+      if has_entry "$entries" "$name"; then fail "10: $name is still there after the restart"; else pass "10: $name is gone after the restart"; fi
+    done
+    name="udev-$RID-planted-markerless"
+    if has_entry "$entries" "$name"; then pass "10: the markerless dir survived the restart"; else fail "10: the markerless dir $name was removed"; fi
+    name="udev-$RID-planted-foreign"
+    if has_entry "$entries" "$name" && has_entry "$entries" "$name.owner"; then
+      pass "10: the foreign-owner dir and marker survived the restart"
+    else
+      fail "10: the foreign-owner dir or marker $name was removed"
+    fi
+  else
+    unperformed "10: $AGENT_RUNTIME_DIR could not be listed after the restart"
+  fi
+
+  # --since the kill, not the current StartedAt: a self-restart after the reclaim
+  # (NVIDIA provisioning) would hide the boot that did it.
+  if logs=$(docker logs --since "$t0" "$cid" 2>&1); then
+    line=$(printf '%s\n' "$logs" | grep -F 'udev-export-retired' || true)
+    if printf '%s\n' "$line" | grep -qE 'removed"?[=:]1([^0-9]|$)'; then
+      pass "10: the agent logged udev-export-retired with removed=1"
+    else
+      fail "10: no udev-export-retired line with removed=1 since the kill (last: ${line##*$'\n'})"
+    fi
+  else
+    unperformed "10: the agent log could not be read"
+  fi
+  remove_planted_udev
+}
+
 # ── Run scenarios ────────────────────────────────────────────────────────────
 scenario_1
 scenario_2a
@@ -2408,6 +2507,7 @@ scenario_5a
 scenario_5b
 scenario_6
 scenario_7
+scenario_10
 scenario_8
 
 # Falls through to the EXIT trap (cleanup), which tears everything down,
