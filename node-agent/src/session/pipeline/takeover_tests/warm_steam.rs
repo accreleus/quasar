@@ -321,7 +321,11 @@ fn an_adopted_runtime_keeps_its_pads_and_a_fresh_one_has_the_hosts() {
     assert!(session.pump(&mut c, Duration::from_secs(5), |_, p| {
         p.video.pongs.load(Ordering::Relaxed) > 0
     }));
-    assert_eq!(pad(1).len(), 1, "the take-over lost the second pad or the new viewer's press");
+    assert_eq!(
+        pad(1).len(),
+        1,
+        "the take-over lost the second pad or the new viewer's press"
+    );
     assert!(pad(0).is_empty(), "a dropped number reached pad 0");
     assert!(!runtime.path().join("pad2").exists());
     assert!(
