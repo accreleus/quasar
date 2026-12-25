@@ -3,8 +3,9 @@ package httpx
 import "net/http"
 
 // The directives the app's policy and the /play policy share; only script and worker differ.
+// form-action is spelled out because it does not fall back to default-src.
 const (
-	cspHead = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+	cspHead = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
 	cspTail = "; media-src 'self' blob:; connect-src "
 
 	// The two hashes pin web/index.html's anti-FOUC inline scripts and MUST be recomputed
