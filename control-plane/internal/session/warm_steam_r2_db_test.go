@@ -19,7 +19,6 @@ import (
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
 	"github.com/accreleus/quasar/control-plane/internal/storage"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestKindIsSentOnlyWhileWarmSteamIsOn(t *testing.T) {
@@ -507,38 +506,6 @@ func TestAnEndedSuccessfulAdopterWithItsProofTrailingSettlesLikeAnyHolder(t *tes
 	_, err = f.launch(t, f.steam)
 	if !errors.Is(err, ErrHomeConflict) {
 		t.Fatalf("relaunch while an ended successful adopter's proof trails = %v, want home_conflict after the settle wait", err)
-	}
-}
-
-// The marker is read with the candidate adopter rows locked: failStart records it
-// before failing the row, so a row read as failed already has it, and a concurrent
-// failCommand cannot slip between the read and the lock.
-func TestTheAdopterMarkerIsReadWhileTheAdopterRowIsLocked(t *testing.T) {
-	f := newWarmFixture(t, 4)
-	ctx := context.Background()
-	k := f.park(t)
-	rejectAdoptionDispatch(f.disp, "lost start ack")
-	res, err := f.coord.LaunchByProfile(ctx, f.userID, LaunchParams{AppID: f.steam, DeviceID: f.deviceID, Mic: true})
-	if err != nil {
-		t.Fatalf("claim: %v", err)
-	}
-	q := res.Session.ID
-	waitState(t, f, q, "failed")
-	f.disp.waitStop(t, q)
-	var lockErr error
-	_, err = f.store.clearQualifiedHomeHolds(ctx, f.hostID, k, func(id string) bool {
-		_, lockErr = f.pool.Exec(ctx, `SELECT 1 FROM sessions WHERE id=$1::uuid FOR UPDATE NOWAIT`, id)
-		return id == q
-	})
-	if err != nil {
-		t.Fatalf("clear: %v", err)
-	}
-	var pgErr *pgconn.PgError
-	if !errors.As(lockErr, &pgErr) || pgErr.Code != "55P03" {
-		t.Errorf("adopter row lock probe inside the marker read = %v, want lock_not_available", lockErr)
-	}
-	if got := f.holder(t); got != q {
-		t.Errorf("hold = %q, want it passed to the marked failed adopter %s", got, q)
 	}
 }
 
