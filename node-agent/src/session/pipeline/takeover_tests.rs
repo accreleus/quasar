@@ -2511,6 +2511,9 @@ fn answer_to_the_pending_video_offer(host: &mut Host, peer: &mut Peer) -> Signal
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             if let SignalMsg::Offer { pc, .. } | SignalMsg::Ice { pc, .. } = &msg {
                 if pc.unwrap_or_default() == PcId::Video {
                     peer.video.inbound(msg);
@@ -4941,6 +4944,9 @@ fn a_rejected_first_answer_does_not_consume_ownership_for_a_valid_second_answer(
     let deadline = Instant::now() + Duration::from_secs(10);
     while valid_b_answer.is_none() && Instant::now() < deadline {
         while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
             if let SignalMsg::Offer { pc, .. } = &msg {
                 if pc.unwrap_or_default() == PcId::Video {
                     b.pc(*pc).inbound(msg);
@@ -5988,6 +5994,9 @@ fn browser_host() {
                         eprintln!("HOST the replacement window cleared");
                     }
                     while let Ok(msg) = host.sig_rx.try_recv() {
+                        if !host.transports.offer_leaves(&msg) {
+                            continue;
+                        }
                         let mut video_offer = false;
                         if let SignalMsg::Offer { sdp, pc, .. } = &msg {
                             eprintln!("HOST offer {}: {}", pc.unwrap_or_default(), sdp_facts(sdp));

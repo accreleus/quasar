@@ -45,6 +45,15 @@ fn next_video_offer(host: &mut Host) -> Option<(String, Option<u64>)> {
     }
 }
 
+/// Wait until the host has made video offer `seq`, pumping nothing.
+fn made(host: &Host, seq: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.transports.ownership.lock().answerable(PcId::Video) != Some(seq) {
+        assert!(Instant::now() < deadline, "offer {seq} was never made");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn bound(host: &Host, pc: PcId) -> Option<String> {
     host.transports.ownership.lock().bound(pc)
 }
@@ -124,13 +133,6 @@ fn o1_an_offer_replaced_before_it_left_does_not_leave() {
     let _serial = serial();
     let mut host = Host::start("superseded");
     let _a = first_attach(&mut host);
-    let made = |host: &Host, seq: u64| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while host.transports.ownership.lock().answerable(PcId::Video) != Some(seq) {
-            assert!(Instant::now() < deadline, "offer {seq} was never made");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
     restart_video(&mut host);
     made(&host, 2);
     // As an adoption: the next request makes its own offer.
@@ -140,6 +142,80 @@ fn o1_an_offer_replaced_before_it_left_does_not_leave() {
     let left = next_video_offer(&mut host).expect("the newer offer");
     assert_eq!(left.1, Some(3), "O1: the replaced offer left");
     assert_eq!(next_video_offer(&mut host), None);
+}
+
+/// O2 at the host's outbound queue: an offer its transport made that is still queued when
+/// the transport is retired does not leave; the successor's first offer is the next.
+#[test]
+fn o2_an_offer_queued_when_its_transport_is_retired_does_not_leave() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("retiredoffer");
+    let _a = first_attach(&mut host);
+    // A second browser answers offer 2, and the answer is held.
+    restart_video(&mut host);
+    let mut b = Peer::another_browser();
+    let takeover = capture_video_answer(&mut host, &mut b);
+    // Offer 3 is made on the same transport and stays queued.
+    host.transports.forget_restarts();
+    restart_video(&mut host);
+    made(&host, 3);
+    host.inbound(SignalMsg::answer(takeover, Some(PcId::Video)));
+    assert!(host.replaced.contains(&PcId::Video), "{:?}", host.replaced);
+    made(&host, 4);
+    let left = next_video_offer(&mut host).expect("the successor's first offer");
+    assert_eq!(left.1, Some(4), "O2: the retired transport's offer left");
+}
+
+/// G2: a `restart_ice` that arrives after the transport made its first offer and before
+/// that offer left is absorbed. On the wire the offer comes first and its ICE candidates
+/// after it; a second offer made then would leave behind them.
+#[test]
+fn g2_a_restart_before_the_first_offer_left_is_absorbed() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("earlyrestart");
+    made(&host, 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::pipeline::has_offered(&host.transports.video.webrtc) {
+        assert!(Instant::now() < deadline, "the first offer was never set");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    restart_video(&mut host);
+
+    let mut wire = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        while let Ok(msg) = host.sig_rx.try_recv() {
+            if !host.transports.offer_leaves(&msg) {
+                continue;
+            }
+            match msg {
+                SignalMsg::Offer { pc, offer_seq, .. } if pc.unwrap_or_default() == PcId::Video => {
+                    wire.push(format!("offer {offer_seq:?}"))
+                }
+                SignalMsg::Ice { pc, .. } if pc.unwrap_or_default() == PcId::Video => {
+                    wire.push("ice".to_string())
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        wire.first().map(String::as_str),
+        Some("offer Some(1)"),
+        "{wire:?}"
+    );
+    assert!(wire.len() > 1, "no ICE candidate followed the offer");
+    assert!(
+        wire[1..].iter().all(|m| m == "ice"),
+        "G2: an offer left after the first one's candidates: {wire:?}"
+    );
 }
 
 /// O3 (#1837 "restart-gate reset timing"): an answer whose `offer_seq` names a

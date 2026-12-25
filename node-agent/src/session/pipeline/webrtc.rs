@@ -125,6 +125,18 @@ fn create_offer_with_options(
                 return;
             }
         };
+        // Before the number is taken: an offer that cannot be sent must not become the
+        // answerable one.
+        let sdp_text = match sdp.sdp().as_text() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!(
+                    token = "offer-serialize-failed",
+                    "offer ({pc}) SDP failed to serialize: {e}"
+                );
+                return;
+            }
+        };
         // The guard must not outlive this statement: `webrtcbin` is called below.
         let offer_seq = numbering
             .as_ref()
@@ -137,16 +149,6 @@ fn create_offer_with_options(
             return;
         }
         webrtc2.emit_by_name::<()>("set-local-description", &[&sdp, &None::<gst::Promise>]);
-        let sdp_text = match sdp.sdp().as_text() {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!(
-                    token = "offer-serialize-failed",
-                    "offer ({pc}) SDP failed to serialize: {e}"
-                );
-                return;
-            }
-        };
         let text = munge_offer_sdp(&sdp_text);
         // The TWCC negotiation surface (extmap + rtcp-fb): both absent is normal with ABR
         // off, but with ABR armed either one missing means rtpgccbwe is blind. The

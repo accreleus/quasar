@@ -1819,6 +1819,8 @@ struct Negotiation {
     restart: RestartGate,
     /// `offer_seq` of the newest offer that left for the peer.
     left: u64,
+    /// The current transport's first offer has left for the peer (G2).
+    first_left: bool,
 }
 
 impl Negotiation {
@@ -1838,6 +1840,7 @@ impl Negotiation {
     /// `sdp`, numbered `seq`, is leaving for the peer. A resend, no newer than the last to
     /// leave, is not the offer an outstanding restart waits for.
     fn offer_left(&mut self, sdp: &str, seq: u64) {
+        self.first_left = true;
         if seq > self.left {
             self.left = seq;
             self.restart.offer_sent(sdp, seq);
@@ -1848,6 +1851,7 @@ impl Negotiation {
     fn replaced(&mut self) -> Option<String> {
         self.reoffered = false;
         self.restart = RestartGate::default();
+        self.first_left = false;
         let gone = self.answer.take()?;
         pipeline::ice_ufrag(&gone).map(str::to_string)
     }
@@ -2725,10 +2729,19 @@ impl SessionTransports {
                 msg = SignalMsg::RestartIce { pc: Some(pc) };
             }
             server::Inbound::Apply => {
-                // One that reaches a transport before its first offer is absorbed.
-                if matches!(msg, SignalMsg::RestartIce { .. })
-                    && target.is_some_and(pipeline::has_offered)
-                {
+                if matches!(msg, SignalMsg::RestartIce { .. }) {
+                    // G2: absorbed until the transport's first offer has left, not merely
+                    // been made. A second offer made sooner replaces the first at the
+                    // outbound queue and leaves after the first one's ICE candidates,
+                    // which a browser then loses.
+                    if !self.negotiation[i].first_left {
+                        tracing::info!(
+                            token = "signaling-restart-before-first-offer",
+                            "{pc} PC: ICE restart requested before the transport's first \
+                             offer left — that offer answers it"
+                        );
+                        return Ok(None);
+                    }
                     match self.negotiation[i].restart.request(Instant::now()) {
                         RestartAction::Offer => {}
                         RestartAction::Join => {
