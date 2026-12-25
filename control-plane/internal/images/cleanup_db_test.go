@@ -1976,7 +1976,7 @@ func TestCleanupRequestWaitsOnALaunch(t *testing.T) {
 	}
 	requested := make(chan error, 1)
 	go func() {
-		_, _, _, err := svc.Request(ctx, h, CleanupRequest{ImageID: imgID, Version: imgVer, ImageRef: imgRef,
+		_, _, _, err := svc.Request(ctx, "", h, CleanupRequest{ImageID: imgID, Version: imgVer, ImageRef: imgRef,
 			RuntimeImageID: "sha256:old-daemon", ExpectedGeneration: "0"})
 		requested <- err
 	}()

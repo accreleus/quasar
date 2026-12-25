@@ -420,7 +420,7 @@ func TestDeleteAppDoesNotWaitOnAHostDelete(t *testing.T) {
 	if _, err := del.Exec(ctx, `SELECT node_name FROM hosts WHERE id::text = $1 FOR UPDATE`, ids.hostID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.deleteApp(ctx, ids.appID, false); err != nil {
+	if _, err := s.deleteApp(ctx, "", ids.appID, false); err != nil {
 		t.Fatalf("delete an app while a host delete holds the host of its home: %v", err)
 	}
 	if _, err := del.Exec(ctx, `UPDATE user_homes SET gc_after = COALESCE(gc_after, now()), host_id = NULL WHERE host_id::text = $1`, ids.hostID); err != nil {
@@ -614,7 +614,7 @@ func TestDeleteAppAndALaunchOrASwapDoNotDeadlock(t *testing.T) {
 				t.Fatalf("%s ended before its home claim: %v", side, err)
 			}
 			deleted := make(chan error, 1)
-			go func() { _, err := s.deleteApp(ctx, ids.appID, false); deleted <- err }()
+			go func() { _, err := s.deleteApp(ctx, "", ids.appID, false); deleted <- err }()
 			awaitLockWait(t, ctx, pool, "the app delete")
 			open()
 			if err := <-done; err != nil {
@@ -639,7 +639,7 @@ func TestDeletesTombstoneHomesInIDOrder(t *testing.T) {
 			return err
 		},
 		"app": func(ctx context.Context, s *store, ids basicIDs) error {
-			_, err := s.deleteApp(ctx, ids.appID, false)
+			_, err := s.deleteApp(ctx, "", ids.appID, false)
 			return err
 		},
 	} {
