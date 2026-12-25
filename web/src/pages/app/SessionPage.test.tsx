@@ -115,6 +115,7 @@ vi.mock("../../webrtc/traceEvents", () => ({
 }));
 const emitTransportFallback = vi.fn();
 
+let lastWtFrames: unknown;
 /** The WebTransport runtime's callbacks, so a test plays its verdict without a QUIC connection. */
 let lastWtCallbacks: { onFallback(reason: string, cause: string): void } | null = null;
 /** Optional hook invoked synchronously from `runtime.start()`, before observer state re-renders. */
@@ -122,7 +123,8 @@ let onWtStart: ((cb: { onFallback(reason: string, cause: string): void }) => voi
 vi.mock("./webTransportRuntime", async () => {
   const { IDLE_SNAPSHOT } = await import("./sessionRuntime");
   return {
-    createWebTransportRuntime: (cfg: { callbacks: { onFallback(reason: string, cause: string): void } }) => {
+    createWebTransportRuntime: (cfg: { frames?: unknown; callbacks: { onFallback(reason: string, cause: string): void } }) => {
+      lastWtFrames = cfg.frames;
       lastWtCallbacks = cfg.callbacks;
       return {
         getSnapshot: () => IDLE_SNAPSHOT,
@@ -320,6 +322,7 @@ beforeEach(() => {
   lastOnRecovery = null;
   lastTransport = null;
   lastWtCallbacks = null;
+  lastWtFrames = undefined;
   onWtStart = null;
   mintTransportToken.mockRejectedValue(
     new ApiError(409, "transport_unavailable", "the session's transport is webrtc"),
@@ -1950,6 +1953,24 @@ describe("SessionPage — per-frame records (?frames=1, #1323)", () => {
     });
     return { upload, page };
   }
+
+  it("gives the page view's one recording to the WebTransport runtime and the WebRTC one after it", async () => {
+    localStorage.setItem("quasar.frames", "1");
+    const rtc = vi.spyOn(sessionRuntime, "createSessionRuntime");
+    currentSession = makeSession({ state: "running" });
+    renderPage({ webtransport: { url: "https://agent/wt", token: "w", expires_at: "2026-11-06T12:01:00Z", cert_hashes: [] } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(lastWtFrames).toBeInstanceOf(FrameRecordings);
+    await act(async () => {
+      lastWtCallbacks!.onFallback("connect_timeout", "connect_timeout: boom");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(rtc.mock.calls.at(-1)?.[0].frames).toBe(lastWtFrames);
+  });
 
   it("uploads nothing while the stream runs, and once it is left", async () => {
     localStorage.setItem("quasar.frames", "1");

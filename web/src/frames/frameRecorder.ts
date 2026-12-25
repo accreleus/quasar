@@ -12,8 +12,8 @@ export type FrameTransport = "webtransport" | "webrtc";
 export const RECORD_BYTES = 28;
 /** 256 KiB of whole records: the most one chunk may carry. */
 export const CHUNK_RECORDS = 9362;
-/** Half the session's 16 chunks, so a WebTransport recording and the WebRTC one after a fallback
- *  both fit. 2 MiB: 10 minutes at 120 fps, 20 at 60. */
+/** Half of what one session may hold and the server takes back to back (16 chunks): a WebTransport
+ *  recording and the WebRTC one after a fallback. 2 MiB: 10 minutes at 120 fps, 20 at 60. */
 export const RING_CHUNKS = 8;
 
 const NONE16 = 0xffff;
@@ -25,8 +25,9 @@ const OVERDRAWN = 4;
 const HIDDEN = 8;
 /** How far back a decode or present looks for its frame. */
 const LOOKBACK = 64;
-/** The capture base sits this far before the first frame, for one captured earlier that closes later. */
-const CAPTURE_MARGIN_US = 10_000_000;
+/** Both bases sit this far before the recording: a frame can have arrived, or been captured, before
+ *  the first one it is told of. */
+const MARGIN_MS = 10_000;
 
 /** A measured value never reads as "not measured": it stops one below it. */
 const u32 = (v: number) => Math.min(NONE32 - 1, Math.max(0, Math.round(v)));
@@ -60,7 +61,6 @@ export class FrameRecorder {
   /** Records ever written; the ring holds the last `capacity` of them. */
   private written = 0;
   private readonly startMs: number;
-  private readonly baseUnixMs: number;
   private baseCaptureUs: number | null = null;
   private lastSeq: number | null = null;
   /** The drawn frame no display frame has shown yet. */
@@ -72,8 +72,7 @@ export class FrameRecorder {
     private readonly capacity = RING_CHUNKS * CHUNK_RECORDS,
   ) {
     this.ring = new DataView(new ArrayBuffer(capacity * RECORD_BYTES));
-    this.startMs = clock.now();
-    this.baseUnixMs = clock.epoch();
+    this.startMs = clock.now() - MARGIN_MS;
   }
 
   /** `MediaSink.frameClosed`: a WebTransport frame is whole, or given up. */
@@ -85,7 +84,7 @@ export class FrameRecorder {
     const last = this.lastSeq ?? wireSeq + 0x10000;
     const seq = last + (((wireSeq - last + 0x8000) & 0xffff) - 0x8000);
     this.lastSeq = Math.max(last, seq);
-    this.baseCaptureUs ??= captureUs - CAPTURE_MARGIN_US;
+    this.baseCaptureUs ??= captureUs - MARGIN_MS * 1000;
     const at = this.record(seq, this.captureKey(captureUs), firstMs);
     this.ring.setUint16(at + 12, u16((lastMs - firstMs) * 10), true);
     this.ring.setUint32(at + 20, u32(bytes), true);
@@ -103,9 +102,10 @@ export class FrameRecorder {
     const at = this.find(captureUs);
     if (at === null) return;
     const from = this.ring.getUint16(at + 14, true);
-    // Not handed on, or so late that the length is unknown.
-    if (from >= NONE16 - 1) return;
-    this.ring.setUint16(at + 16, u16(this.sinceArrival(at, this.clock.now()) - from), true);
+    const to = this.sinceArrival(at, this.clock.now());
+    // Not handed on, or an end so late that the length is unknown.
+    if (from >= NONE16 - 1 || to >= NONE16 - 1) return;
+    this.ring.setUint16(at + 16, u16(to - from), true);
   }
 
   /** The frame was drawn; the next `displayed` shows it, unless a later one is drawn over it first. */
@@ -128,15 +128,19 @@ export class FrameRecorder {
     if (typeof shownMs === "number") this.ring.setUint16(at + 18, this.sinceArrival(at, shownMs), true);
   };
 
-  /** The request bodies, oldest record first; each is built when it is asked for. */
+  /** The request bodies, oldest record first; each is built when it is asked for. A frame that still
+   *  closes meanwhile is left out. */
   *chunks(): Generator<Record<string, unknown>> {
-    const held = Math.min(this.written, this.capacity);
-    const oldest = this.written - held;
+    const written = this.written;
+    const held = Math.min(written, this.capacity);
+    const oldest = written - held;
+    // From the epoch clock as it is now: the session's host offset was last measured against that.
+    const baseUnixMs = this.clock.epoch() - (this.clock.now() - this.startMs);
     const chunks = Math.ceil(held / CHUNK_RECORDS);
     const view = randomUuidV4();
     for (let chunk = 0; chunk < chunks; chunk++) {
       const from = oldest + chunk * CHUNK_RECORDS;
-      const count = Math.min(CHUNK_RECORDS, this.written - from);
+      const count = Math.min(CHUNK_RECORDS, written - from);
       const start = from % this.capacity;
       const first = Math.min(count, this.capacity - start);
       const out = new Uint8Array(count * RECORD_BYTES);
@@ -147,7 +151,7 @@ export class FrameRecorder {
         view,
         v: 1,
         transport: this.transport,
-        base_unix_ms: this.baseUnixMs,
+        base_unix_ms: baseUnixMs,
         ...(this.baseCaptureUs === null ? {} : { base_capture_us: this.baseCaptureUs }),
         chunk,
         chunks,
@@ -161,6 +165,7 @@ export class FrameRecorder {
   /** Starts the next record, over the oldest once the ring is full; returns where it is. */
   private record(seq: number, key: number, arrivalMs: number): number {
     const at = (this.written++ % this.capacity) * RECORD_BYTES;
+    if (this.drawn === at) this.drawn = null;
     this.ring.setUint32(at, seq, true);
     this.ring.setUint32(at + 4, key, true);
     this.ring.setUint32(at + 8, u32((arrivalMs - this.startMs) * 10), true);

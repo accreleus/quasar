@@ -115,7 +115,7 @@ func (h *Handler) handlePostTraceFrames(w http.ResponseWriter, r *http.Request) 
 	}
 
 	id = sess.ID // canonical spelling (#1100)
-	if h.statsLimiter != nil && !h.statsLimiter.allow(id+"/trace/frames") {
+	if h.framesLimiter != nil && !h.framesLimiter.allow(id) {
 		httpx.WriteError(w, http.StatusTooManyRequests, httpx.CodeRateLimited,
 			"too many frame record posts; slow down")
 		return
@@ -288,7 +288,7 @@ func (ref frameRef) decode(clock *telemetry.Clock) frameResp {
 	}
 	if clock != nil {
 		// The offset is the client's too: an absurd one leaves JSON's range.
-		if ms := ref.ts + clock.ClientOffsetMs; math.Abs(ms) <= maxExactMs {
+		if ms := clock.ToHost(ref.ts); math.Abs(ms) <= maxExactMs {
 			ms = tenths(ms)
 			f.HostTsUnixMs = &ms
 		}

@@ -284,6 +284,7 @@ the agent, and share no manifest with it.
 | `client.visibility_changed` | tab/window visibility flips (pairs with the `client.is_hidden` sample key) | `hidden` (bool) |
 | `webrtc.state_changed` | a client-side `RTCPeerConnection` ICE/connection state transition | `kind` (string: `"ice"` \| `"connection"`), `from` (string), `to` (string) |
 | `transport.fallback` | *(amendment 54)* the web client falls back from WebTransport to WebRTC | `from` (`"webtransport"`), `to` (`"webrtc"`), `reason` (string, `^[a-z0-9_]{1,64}$`, e.g. `connect_timeout`) |
+| `client.frames` | *(amendment 126)* reserved: one chunk of per-frame records (§11). Written only by `POST /v1/sessions/{id}/trace/frames`; the trace-events ingest drops it and no trace read returns it | the validated chunk |
 
 > The two `webrtc.state_changed` sources are distinguished by the row's `source` column
 > (agent = host webrtcbin; browser = client `RTCPeerConnection`). A bundle reader can place
@@ -486,7 +487,7 @@ The trace surface reuses the **existing** telemetry trust boundaries — it intr
 auth mechanism, and (per CLAUDE.md) **never** uses a client-side flag as access control.
 
 - **Reads are admin-gated.** Every trace read (`GET .../trace`, `.../trace/window`,
-  `.../trace/metrics`, `.../trace/events`, `.../diagnostic-bundle`) requires
+  `.../trace/metrics`, `.../trace/events`, `.../trace/frames`, `.../diagnostic-bundle`) requires
   `RequireAuth → RequireAdmin` — a valid non-admin bearer is `403` before any resource
   lookup (so an admin endpoint never leaks existence), exactly like
   `GET /v1/admin/sessions/{id}/metrics`.
@@ -839,8 +840,15 @@ Record layout, limits and errors: `control-api.md` (amendment 126), `POST
   60. Past that the **oldest record is overwritten first**, and the upload says how many were
   (`overwritten`).
 - **After the stream ends**, or when the page is left inside the app, the page uploads the ring
-  once: at most 8 chunks per transport, so a WebTransport recording and the WebRTC one after a
-  fallback fit the session's 16. There is no retry, and the first refusal ends the upload.
+  once: at most 8 chunks per transport. A session holds 16, and takes 16 posts back to back, so a
+  WebTransport recording and the WebRTC one after a fallback both go up. There is no retry, and the
+  first refusal ends the upload.
+- **A takeover uploads too**, while the session goes on in the other tab. Both tabs share the 16
+  chunks, so the later one can be refused.
+- **A slow uplink loses records:** the server reads a request for at most 5 s, so a full chunk needs
+  about 0.6 Mbit/s.
+- **A page view of more than 24 hours loses them all:** a chunk counts from the recording's start,
+  and a start more than 24 hours old is dropped as implausible (§4).
 - **A tab that is closed, reloaded or crashes mid-stream loses its records.** Nothing is sent
   during the stream and there is no send on unload.
 - **What each transport measures.** WebTransport: every field, except that PyroWave has no decode

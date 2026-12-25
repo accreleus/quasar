@@ -148,11 +148,11 @@ func TestDecodeFrames(t *testing.T) {
 // web/src/frames/frameRecorder.test.ts.
 func TestDecodeFramesReadsTheBrowsersBytes(t *testing.T) {
 	const base = 1_735_689_600_000
-	data, err := hex.DecodeString("07000100a0860100c80000000c000d001c0060005ea3000000010900")
+	data, err := hex.DecodeString("07000100a0860100688701000c000d001c0060005ea3000000010900")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := with(with(framesBody(base), "data", data), "base_capture_us", int64(base)*1000-10_000_000)
+	body := with(with(framesBody(base-10_000), "data", data), "base_capture_us", int64(base)*1000-10_000_000)
 	_, frames, _ := decodeFrames([]telemetry.Event{framesEvent(t, body)}, nil, base, base+1000, 10, 0)
 	if len(frames) != 1 {
 		t.Fatalf("%d frames, want 1", len(frames))
@@ -288,7 +288,7 @@ func TestTraceFramesHTTP(t *testing.T) {
 		{"another user", "POST", post, toks["other"], good(), 403},
 		{"unknown session", "POST", srv.URL + unknown, toks["other"], good(), 404},
 		{"malformed", "POST", post, toks["owner"], `{"data":"***"}`, 400},
-		{"over the body bound", "POST", post, toks["owner"], `{"data":"` + strings.Repeat("A", maxFramesBodyBytes) + `"}`, 400},
+		{"over the body bound", "POST", post, toks["owner"], with(good(), "padding", strings.Repeat("A", maxFramesBodyBytes)), 400},
 		{"another version", "POST", post, toks["owner"], with(good(), "v", 2), 400},
 		{"an implausible clock is dropped", "POST", post, toks["owner"], with(good(), "base_unix_ms", 1e300), 202},
 		{"owner", "POST", post, toks["owner"], good(), 202},
@@ -373,6 +373,42 @@ func TestTraceFramesAcceptedForTenMinutesAfterTheEnd(t *testing.T) {
 		if resp.StatusCode != c.want {
 			t.Errorf("ended %v ago: %d, want %d", c.ago, resp.StatusCode, c.want)
 		}
+	}
+}
+
+// A full session's upload is 16 posts back to back. The limiter is asked before the cap, so the
+// 17th is a 429, or the cap's 409 when the posts took long enough to earn a token back.
+func TestTraceFramesTakesAFullSessionBackToBack(t *testing.T) {
+	pool := testDB(t)
+	srv, authSvc, store := newMetricsServer(t, pool)
+	_ = seed(t, pool, 4)
+	owner, err := authSvc.Register(context.Background(), "owner@test.local", "owner", "quasar-fixture-pw-03")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := loginTok(t, authSvc, "owner@test.local", "quasar-fixture-pw-03")
+	sid := sessionForUser(t, store, currentSeed(t, pool), owner.ID)
+	post := func(view string, chunk int) int {
+		body := with(with(framesBody(float64(nowMs()), testRecord{}), "chunk", chunk), "chunks", 8)
+		resp := doJSON(t, "POST", srv.URL+"/v1/sessions/"+sid+"/trace/frames", tok, with(body, "view", view))
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	const second = "11111111-1111-4111-8111-111111111111"
+	for i := range telemetry.MaxFrameChunks {
+		view := testView
+		if i >= 8 {
+			view = second
+		}
+		if got := post(view, i%8); got != http.StatusAccepted {
+			t.Fatalf("post %d: %d, want 202", i+1, got)
+		}
+	}
+	if got := post("22222222-2222-4222-8222-222222222222", 0); got != http.StatusTooManyRequests && got != http.StatusConflict {
+		t.Errorf("post 17: %d, want 429 or 409", got)
+	}
+	if n := countTraceEvents(t, pool, sid); n != telemetry.MaxFrameChunks {
+		t.Errorf("%d rows, want %d", n, telemetry.MaxFrameChunks)
 	}
 }
 

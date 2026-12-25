@@ -28,6 +28,8 @@ type Handler struct {
 	// statsLimiter rate-limits the untrusted browser telemetry POST per session.
 	// Nil-safe: a nil limiter never throttles.
 	statsLimiter *rateLimiter
+	// framesLimiter admits a full session's frame-record chunks back to back.
+	framesLimiter *rateLimiter
 	// ingest counts what client ingest dropped for an implausible ts_unix_ms, per
 	// session, in memory (ingest_counters.go). Served in the diagnostic bundle;
 	// nil-safe.
@@ -75,10 +77,11 @@ func NewHandler(coord *Coordinator, store *Store, auditors ...interface {
 	Record(context.Context, string, string, string, string, map[string]any) error
 }) *Handler {
 	h := &Handler{
-		coord:        coord,
-		store:        store,
-		statsLimiter: newRateLimiter(statsRateBurst, statsRateRefill),
-		ingest:       newIngestCounters(),
+		coord:         coord,
+		store:         store,
+		statsLimiter:  newRateLimiter(statsRateBurst, statsRateRefill),
+		framesLimiter: newRateLimiter(telemetry.MaxFrameChunks, statsRateRefill),
+		ingest:        newIngestCounters(),
 	}
 	if len(auditors) > 0 {
 		h.auditor = auditors[0]

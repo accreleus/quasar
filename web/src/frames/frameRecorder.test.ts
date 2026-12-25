@@ -3,12 +3,16 @@ import { CHUNK_RECORDS, FrameRecorder, frameRecordings, FrameRecordings, RECORD_
 import { FRAMES_STORAGE_KEY, isFrameRecordingEnabled } from "./framesFlag";
 
 const CAPTURE = 1_735_689_600_000_000;
+const EPOCH = 1_735_689_600_000;
+/** The recorder's start in `arrival` units: its base is 10 s earlier. */
+const START = 100_000;
 const NONE16 = 0xffff;
 const NONE32 = 0xffffffff;
 
 function recorder(transport: "webtransport" | "webrtc" = "webtransport", capacity?: number) {
-  const clock = { mono: 1_000, hidden: false };
-  const r = new FrameRecorder(transport, { now: () => clock.mono, epoch: () => 1_735_689_600_000, hidden: () => clock.hidden }, capacity);
+  /** `mono` starts at 1000, which is EPOCH; `step` is how far the epoch clock has moved from it since. */
+  const clock = { mono: 1_000, step: 0, hidden: false };
+  const r = new FrameRecorder(transport, { now: () => clock.mono, epoch: () => EPOCH + clock.mono - 1_000 + clock.step, hidden: () => clock.hidden }, capacity);
   /** A whole frame of `seq`, captured `seq` ms after the base, its only datagram arriving at `at`. */
   const frame = (seq: number, at = clock.mono) => r.closed(seq, CAPTURE + seq * 1_000, false, true, at, at, 100, 0, 0);
   return { r, clock, frame };
@@ -65,12 +69,13 @@ describe("FrameRecorder on WebTransport", () => {
     r.decodeOut(CAPTURE);
     r.presented(CAPTURE);
     r.displayed(1_029.6);
+    clock.mono = 1_030;
     const [chunk] = r.chunks();
     expect(Array.from(bytesOf(chunk), (b) => b.toString(16).padStart(2, "0")).join("")).toBe(
-      "07000100a0860100c80000000c000d001c0060005ea3000000010900",
+      "07000100a0860100688701000c000d001c0060005ea3000000010900",
     );
     expect(chunk).toMatchObject({
-      v: 1, transport: "webtransport", base_unix_ms: 1_735_689_600_000, base_capture_us: CAPTURE - 10_000_000,
+      v: 1, transport: "webtransport", base_unix_ms: EPOCH - 10_000, base_capture_us: CAPTURE - 10_000_000,
       chunk: 0, chunks: 1, overwritten: 0, record_bytes: RECORD_BYTES,
     });
   });
@@ -85,6 +90,15 @@ describe("FrameRecorder on WebTransport", () => {
     const [given, late] = records(r);
     expect(given).toMatchObject({ decodeIn: NONE16, decode: NONE16, present: NONE16, lost: 254, repaired: 0, flags: 2 });
     expect(late.present).toBe(NONE16 - 1);
+  });
+
+  it("leaves a decode that ended too late to time unmeasured", () => {
+    const { r, clock, frame } = recorder();
+    frame(1);
+    r.decodeIn(CAPTURE + 1_000);
+    clock.mono = 9_000;
+    r.decodeOut(CAPTURE + 1_000);
+    expect(records(r)[0]).toMatchObject({ decodeIn: 0, decode: NONE16 });
   });
 
   it("unwraps the frame number across 65535, frames closing out of order included", () => {
@@ -123,11 +137,17 @@ describe("FrameRecorder on WebRTC", () => {
     const { r } = recorder("webrtc");
     r.webrtc({ presentedFrames: 3, rtpTimestamp: 90_000, receiveTime: 1_005, processingDuration: 0.0042, expectedDisplayTime: 1_021 });
     expect(records(r)).toEqual([
-      { seq: 3, key: 90_000, arrival: 50, lastArrival: NONE16, decodeIn: NONE16, decode: 42, present: 160, size: NONE32, lost: 255, repaired: 255, flags: 0 },
+      { seq: 3, key: 90_000, arrival: START + 50, lastArrival: NONE16, decodeIn: NONE16, decode: 42, present: 160, size: NONE32, lost: 255, repaired: 255, flags: 0 },
     ]);
     const [chunk] = r.chunks();
     expect(chunk).toMatchObject({ transport: "webrtc" });
     expect(chunk).not.toHaveProperty("base_capture_us");
+  });
+
+  it("keeps a frame that arrived before the recorder was made in its place", () => {
+    const { r } = recorder("webrtc");
+    r.webrtc({ presentedFrames: 1, receiveTime: 900, expectedDisplayTime: 1_010 });
+    expect(records(r)[0]).toMatchObject({ arrival: START - 1_000, present: 1_100 });
   });
 
   it("records no frame with no arrival, and leaves out what else the browser does", () => {
@@ -146,8 +166,37 @@ describe("the ring", () => {
   it("overwrites the oldest first, says how many, and uploads oldest first", () => {
     const { r, frame } = recorder("webtransport", 4);
     for (let seq = 1; seq <= 6; seq++) frame(seq, 1_000 + seq);
-    expect(records(r).map((x) => x.arrival)).toEqual([30, 40, 50, 60]);
+    expect(records(r).map((x) => x.arrival)).toEqual([30, 40, 50, 60].map((a) => START + a));
     expect([...r.chunks()].map((c) => c.overwritten)).toEqual([2]);
+  });
+
+  it("gives a frame that took a drawn one's slot none of its display", () => {
+    const { r, frame } = recorder("webtransport", 2);
+    frame(1);
+    r.presented(CAPTURE + 1_000);
+    frame(2);
+    frame(3); // over frame 1
+    r.displayed(1_010);
+    expect(records(r).map((x) => [x.present, x.flags])).toEqual([[NONE16, 0], [NONE16, 0]]);
+  });
+
+  it("counts from the epoch clock as it is at the upload", () => {
+    const { r, clock, frame } = recorder();
+    frame(1);
+    clock.mono = 61_000;
+    clock.step = 250;
+    expect([...r.chunks()].map((c) => c.base_unix_ms)).toEqual([EPOCH - 10_000 + 250]);
+  });
+
+  it("uploads what it held when the upload began, whatever still closes", () => {
+    const { r, frame } = recorder("webtransport", CHUNK_RECORDS + 10);
+    for (let i = 0; i < CHUNK_RECORDS + 2; i++) frame(i);
+    const upload = r.chunks();
+    const first = upload.next().value as Record<string, unknown>;
+    for (let i = 0; i < 5; i++) frame(CHUNK_RECORDS + 2 + i);
+    const second = upload.next().value as Record<string, unknown>;
+    expect([first, second].map((c) => bytesOf(c).length / RECORD_BYTES)).toEqual([CHUNK_RECORDS, 2]);
+    expect(upload.next().done).toBe(true);
   });
 
   it("is 2 MiB, and uploads as whole chunks of one view within the cap", () => {
