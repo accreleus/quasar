@@ -172,6 +172,12 @@ pub(crate) struct Rate {
     /// (`abr::Governor::set_queue_bound`; always false on v2). Returns `true` when a bitrate
     /// write lowered the encoder's setpoint.
     pub(crate) observe: Box<dyn Fn(f64, f64, bool) -> bool + Send + Sync>,
+    /// Before `observe`: the keyed sender holds a cap (`congestion::Estimator::cap_held`), so an
+    /// upward step waits for `key_due` (`abr::Governor::set_up_at_key`, #1798).
+    pub(crate) up_at_key: Box<dyn Fn(bool) + Send + Sync>,
+    /// Keyed sender, as each video unit arrives from the encoder: writes the step `up_at_key`
+    /// kept if the encoder's next frame is its GOP's keyframe.
+    pub(crate) key_due: Box<dyn Fn() + Send + Sync>,
     /// Before `observe`, for every estimate that came from a receiver report, never for the
     /// silence decay: what the report showed the link carrying when the link held the
     /// sender back (`congestion::Estimator::measured`), `None` when it did not. Returns `true`
@@ -398,6 +404,7 @@ impl<'a> Control<'a> {
             }
         }
         let queue = report && self.estimator.follows_queue();
+        (self.rate.up_at_key)(self.estimator.cap_held());
         if (self.rate.observe)(
             congestion::abr_estimate(kbps, self.charged),
             self.charged,
@@ -405,6 +412,13 @@ impl<'a> Control<'a> {
         ) {
             self.estimator.encoder_kbps = Some((self.rate.setpoint_kbps)() * (1.0 + self.charged));
             self.estimator.note_downward_write();
+        }
+    }
+
+    /// `Rate::key_due`, never for a client that no longer has the session (`Self::feed`).
+    fn key_due(&self) {
+        if self.keyed && self.started && self.gone.get().is_none() {
+            (self.rate.key_due)();
         }
     }
 
@@ -2426,8 +2440,10 @@ async fn stream(
     let mut nacks_capped = 0u64;
     let mut warned_oversized = false;
     // `webtransport-keyframe-sent`: every keyframe a request or a new configuration caused, a
-    // periodic (GOP) one at most every `KEYFRAME_LOG_EVERY`.
+    // periodic (GOP) one at most every `KEYFRAME_LOG_EVERY`; on the keyed sender every keyframe,
+    // so their order under a cap can be read (#1811).
     let (mut key_logged, mut config_key) = (None::<std::time::Instant>, true);
+    let mut last_key = None::<std::time::Instant>;
     // Amendment 85: whether this connection is sent repairs, so the session's windows carry
     // the FEC keys (0 repair) exactly while it is. The publish refuses a client the session
     // no longer has, under the lock that replaces it: a displaced connection's attach lands
@@ -2594,6 +2610,11 @@ async fn stream(
             out = client.rx.recv() => match out {
                 Some(Out::Unit(unit)) if unit.config_id != current.config_id => {}
                 Some(Out::Unit(mut unit)) => {
+                    // The encoder is between frames here, the one moment a kept step can land on
+                    // its due keyframe.
+                    if let Some(control) = control.as_ref() {
+                        control.key_due();
+                    }
                     // Before it takes a `frame_seq`: a numbered frame the client never gets any
                     // of reads as loss and asks for a keyframe; nothing is coded from this one.
                     if unit.discardable && video.drop_late(std::time::Instant::now(), current.fps.max(1) as u32) {
@@ -2614,7 +2635,12 @@ async fn stream(
                     let asked = unit.keyframe
                         && (std::mem::take(&mut config_key)
                             || media.last_forced().is_some_and(|at| at.elapsed() < KEYFRAME_ASKED));
-                    let periodic = key_logged.is_none_or(|at: std::time::Instant| at.elapsed() >= KEYFRAME_LOG_EVERY);
+                    let keyed = control.as_ref().is_some_and(|c| c.keyed);
+                    let periodic = keyed || key_logged.is_none_or(|at: std::time::Instant| at.elapsed() >= KEYFRAME_LOG_EVERY);
+                    let since_key_ms = (unit.keyframe && !unit.pyrowave)
+                        .then(|| last_key.replace(std::time::Instant::now()))
+                        .flatten()
+                        .map(|at| at.elapsed().as_millis() as u64);
                     if unit.keyframe && !unit.pyrowave && (asked || periodic) {
                         if !asked {
                             key_logged = Some(std::time::Instant::now());
@@ -2625,6 +2651,8 @@ async fn stream(
                         tracing::info!(
                             token = "webtransport-keyframe-sent",
                             asked,
+                            keyed,
+                            since_key_ms,
                             bytes = unit.data.len(),
                             width = current.width,
                             height = current.height,

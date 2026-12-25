@@ -9170,6 +9170,8 @@ fn control_feeds_legacys_queue_bound_only_with_audio_pacing() {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
+            up_at_key: Box::new(|_| {}),
+            key_due: Box::new(|| {}),
             observe: Box::new(move |_, _, queue| {
                 fed.lock().unwrap().push(queue);
                 false
@@ -10541,6 +10543,8 @@ fn keyed_rate() -> super::super::Rate {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(|_, _, _| false),
         held: Box::new(|_| false),
         fec: Box::new(|_| {}),

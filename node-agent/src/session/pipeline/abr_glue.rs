@@ -307,6 +307,50 @@ impl AbrLoop {
         true
     }
 
+    /// `webtransport::Rate::up_at_key`. Not where the GOP is unmeasured: nothing would say when
+    /// its keyframe is due.
+    fn up_at_key(&self, held: bool) {
+        let measured = self
+            .metrics
+            .upgrade()
+            .is_some_and(|m| m.forced_keyframes_measured());
+        self.governor
+            .lock()
+            .unwrap()
+            .set_up_at_key(held && measured);
+    }
+
+    /// `webtransport::Rate::key_due`: the step `up_at_key` kept, written while the encoder's next
+    /// frame is its GOP's keyframe.
+    fn key_due(&self, now: std::time::Instant) {
+        let Some(m) = self.metrics.upgrade() else {
+            return;
+        };
+        if !self.per_report
+            || self.mode == AbrMode::Off
+            || m.abr_owner() != self.id
+            || !m.gop_key_due()
+        {
+            return;
+        }
+        let (prev, up) = {
+            let mut gov = self.governor.lock().unwrap();
+            (gov.setpoint_kbps(), gov.key_due(now))
+        };
+        let Some(kbps) = up else {
+            return;
+        };
+        if self.retarget(prev, kbps, f64::from(kbps), false) {
+            tracing::info!(
+                token = "abr-up-at-keyframe",
+                from_kbps = prev,
+                to_kbps = kbps,
+                "ABR: the step up {prev} → {kbps} kbps a held cap kept, written at the GOP's \
+                 due keyframe"
+            );
+        }
+    }
+
     /// Per-report loop (#1376), once per WebTransport receiver report, after its estimate
     /// (`webtransport::Rate::measured`), never for the silence decay: the governor's down
     /// path, then the resolution rung. A reading taken while a step is in flight or within
@@ -1797,6 +1841,7 @@ fn feedback_abr_armed(
     let setpoint_loop = abr_loop.clone();
     let report_loop = abr_loop.clone();
     let hold_loop = abr_loop.clone();
+    let (held_loop, due_loop) = (abr_loop.clone(), abr_loop.clone());
     let handle = abr_loop.clone();
     let observed = latest.clone();
     // #1294: what the takeover itself does to this session's encoder. A loop — a WebRTC
@@ -1872,6 +1917,8 @@ fn feedback_abr_armed(
                     );
                 }
             }),
+            up_at_key: Box::new(move |held| held_loop.up_at_key(held)),
+            key_due: Box::new(move || due_loop.key_due(std::time::Instant::now())),
             observe: Box::new(move |kbps, share, queue| {
                 observed.store(kbps.to_bits(), std::sync::atomic::Ordering::Relaxed);
                 // One ABR owner per encoder; an owner that lost the encoder re-takes it from
@@ -2897,6 +2944,55 @@ mod tests {
         (client.measured)(None);
         (client.observe)(11_000.0, 0.0, true);
         assert_eq!(bitrate(), 11_000, "the queue bound");
+    }
+
+    /// #1798: the step up a held cap kept is written only once the encoder's next frame is its
+    /// GOP's keyframe (`SessionMetrics::gop_key_due`), and never where the GOP is unmeasured.
+    #[test]
+    fn a_step_up_kept_under_a_held_cap_is_written_at_the_due_keyframe() {
+        init();
+        let metrics = Arc::new(SessionMetrics::new("smooth", 60));
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let trace =
+            crate::session::runner::DiagnosticEventTx::new(tx, Arc::default(), Arc::default());
+        let mut cfg = cfg_with_floors(0, Some(500));
+        cfg.abr_governor.min_interval_ms = 1;
+        let Ok(encoder) = gst::ElementFactory::make("openh264enc").build() else {
+            return; // openh264 unavailable: skip
+        };
+        let client =
+            feedback_abr(&encoder, &cfg, metrics.clone(), trace, "k".into(), None).unwrap();
+        let bitrate = || encoder.property::<u32>("bitrate") / 1000;
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        let estimate = |kbps: f64, queue: bool, held: bool| {
+            pause();
+            (client.measured)(None);
+            (client.up_at_key)(held);
+            (client.observe)(kbps, 0.0, queue);
+        };
+        (client.start)();
+        pause();
+        let launch = bitrate();
+        estimate(6000.0, true, false);
+        assert_eq!(bitrate(), 6000, "the queue bound");
+
+        estimate(f64::from(launch), false, true);
+        assert_eq!(bitrate(), launch, "an unmeasured GOP keeps nothing");
+        estimate(6000.0, true, false);
+        assert_eq!(bitrate(), 6000);
+
+        metrics.set_forced_keyframes_measured(true);
+        estimate(f64::from(launch), false, true);
+        assert_eq!(bitrate(), 6000, "kept for the keyframe");
+        (client.key_due)();
+        assert_eq!(bitrate(), 6000, "no keyframe due");
+        metrics.set_gop_key_due(true);
+        metrics.record_encode_in(std::time::Instant::now());
+        (client.key_due)();
+        assert_eq!(bitrate(), 6000, "the due frame is in the encoder");
+        metrics.record_encode_out(std::time::Instant::now(), 1);
+        (client.key_due)();
+        assert_eq!(bitrate(), launch, "written at the due keyframe");
     }
 
     /// #1694: the setpoint follows a standing queue down only where a bitrate write is free; on NVENC

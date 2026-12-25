@@ -1746,6 +1746,8 @@ async fn governed_agent(stream: Stream) -> Agent {
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
+                up_at_key: Box::new(|_| {}),
+                key_due: Box::new(|| {}),
                 observe: Box::new(|_, _, _| false),
                 held: Box::new(|_| false),
                 fec: Box::new(|_| {}),
@@ -2290,6 +2292,8 @@ async fn feedback_while_pyrowave_is_active_feeds_no_estimate() {
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
+                up_at_key: Box::new(|_| {}),
+                key_due: Box::new(|| {}),
                 observe: Box::new(move |_, _, _| {
                     count.fetch_add(1, Ordering::SeqCst);
                     false
@@ -2448,6 +2452,8 @@ async fn audio_alone_never_moves_the_video_estimate() {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
+            up_at_key: Box::new(|_| {}),
+            key_due: Box::new(|| {}),
             observe: Box::new(move |kbps, _, _| {
                 seen.lock().unwrap().push(kbps);
                 false
@@ -2501,6 +2507,8 @@ fn rate(retargets: bool) -> Rate {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(|_, _, _| false),
         held: Box::new(|_| false),
         fec: Box::new(|_| {}),
@@ -2779,6 +2787,8 @@ fn the_silence_decay_is_never_fed_to_the_collapse_as_a_measured_link() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             f.fetch_add(1, SeqCst);
             false
@@ -2834,6 +2844,8 @@ fn a_report_gives_the_abr_its_reading_before_its_estimate() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             o.lock().unwrap().push("observe");
             false
@@ -2868,6 +2880,8 @@ fn a_client_that_is_gone_neither_starts_nor_feeds_the_abr() {
         }),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(move |_, _, _| {
             fed.fetch_add(1, SeqCst);
             false
@@ -2935,6 +2949,8 @@ fn the_abr_is_fed_the_estimate_less_the_fec_share() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(move |kbps: f64, _, _| {
             seen.lock().unwrap().push(kbps.round());
             false
@@ -2976,6 +2992,8 @@ async fn lossy_session(retargets: bool) -> (Agent, Arc<crate::session::metrics::
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
+                up_at_key: Box::new(|_| {}),
+                key_due: Box::new(|| {}),
                 observe: Box::new(|_, _, _| false),
                 held: Box::new(|_| false),
                 fec: Box::new(move |event| match event {
@@ -3232,6 +3250,8 @@ fn repairs_spend_only_what_the_estimate_leaves_above_the_abr_floor() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(move |kbps: f64, _, _| {
             seen.lock().unwrap().push(kbps.round());
             false
@@ -3302,6 +3322,8 @@ fn governed_by(
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
         // As `abr_glue::feedback_abr`: the share, then the estimate.
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(move |kbps, share, _| {
             let mut governor = observed.lock().unwrap();
             let now = governor.1;
@@ -3388,6 +3410,8 @@ fn governed_after_a_report(capacity: crate::session::settings::WtCapacity) -> (f
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(|_, _, _| false),
         held: Box::new(|_| false),
         fec: Box::new(|_| {}),
@@ -3538,6 +3562,8 @@ fn a_pyrowave_frame_gets_no_repair_at_any_overhead() {
         start: Box::new(|| {}),
         owns: Box::new(|| false),
         displaced: Box::new(|| {}),
+        up_at_key: Box::new(|_| {}),
+        key_due: Box::new(|| {}),
         observe: Box::new(|_, _, _| false),
         held: Box::new(|_| false),
         fec: Box::new(|_| {}),
@@ -6157,6 +6183,8 @@ async fn pyrowave_feedback_under_the_floor_for_1_s_steps_down_for_congestion() {
                 start: Box::new(|| {}),
                 owns: Box::new(|| false),
                 displaced: Box::new(|| {}),
+                up_at_key: Box::new(|_| {}),
+                key_due: Box::new(|| {}),
                 observe: Box::new(move |kbps, _, _| {
                     if active.get().is_some_and(|m| m.pyrowave_active()) {
                         pyro_fed.lock().unwrap().push(kbps);

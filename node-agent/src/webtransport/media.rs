@@ -2470,6 +2470,8 @@ mod tests {
             start: Box::new(|| {}),
             owns: Box::new(|| false),
             displaced: Box::new(|| {}),
+            up_at_key: Box::new(|_| {}),
+            key_due: Box::new(|| {}),
             observe: Box::new(|_, _, _| false),
             held: Box::new(|_| false),
             fec: Box::new(move |event| {
