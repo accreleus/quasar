@@ -37,7 +37,7 @@
 
 import { mintSignalingToken } from "../../api/library";
 import { ApiError } from "../../api/client";
-import { dropHeldPicture, holdPicture } from "./heldPicture";
+import { dropHeldPicture } from "./heldPicture";
 import type { ICEServer } from "../../api/types";
 import { setupCapture, type GamepadIdentity } from "../../input/capture";
 import type { VirtualPadState } from "../../input/virtualPad";
@@ -972,8 +972,6 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
       // arrives; its frames are not this generation's.
       const inherited = cfg.videoEl.srcObject;
       const onFirstFrame = () => {
-        // Any frame will do, the retired connection's too: the element has a picture again.
-        dropHeldPicture(cfg.heldEl);
         if (inherited && cfg.videoEl.srcObject === inherited) {
           rvfcHandle = video.requestVideoFrameCallback?.(onFirstFrame) ?? null;
           return;
@@ -1015,7 +1013,6 @@ export function createSessionRuntime(cfg: SessionRuntimeConfig): SessionRuntime 
         episode,
 
         onTrack: (stream) => {
-          holdPicture(cfg.heldEl, cfg.videoEl);
           cfg.videoEl.srcObject = stream;
           // No Cast/AirPlay probing on a WebRTC-fed element.
           cfg.videoEl.disableRemotePlayback = true;

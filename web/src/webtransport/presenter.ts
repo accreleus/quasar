@@ -666,14 +666,6 @@ export async function createWebGpuPresenter(
         frame.close();
       }
     },
-    redraw() {
-      if (failed || destroyed) return false;
-      try {
-        return drawNewest();
-      } catch {
-        return false;
-      }
-    },
     setFps(fps) {
       if (fps > 0) lateMs = (SHARPEN_LATE_INTERVALS * 1000) / fps;
     },
