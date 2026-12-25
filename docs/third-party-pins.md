@@ -343,3 +343,25 @@ retired.
 
 The Quasar-authored `gst-wayland-display-vulkan-pts.patch` applies to the `43d4c25` checkout,
 i.e. every image on this lineage (`runtime`/`dev`) — no longer vulkan-only.
+
+## Photon /play bundle (`deploy/photon-play.env`)
+
+The control-plane image serves the photon browser client at `/play`. The bundle is not built
+here: `deploy/Dockerfile.control.prod` downloads `PHOTON_PLAY_URL`, checks `PHOTON_PLAY_SHA256`,
+and unpacks only `play.html` and `play/`. `deploy/build-images.sh` and the Images workflow read
+the same file, so every build ships the same bytes.
+
+Where it comes from: photon's `play-web` workflow builds a reproducible tarball and uploads it
+as a workflow artifact. The pinned release asset must be that artifact, byte for byte. Never a
+tarball built on a workstation. `PHOTON_PLAY_SOURCE_COMMIT` and `PHOTON_PLAY_CI_RUN` record the
+photon commit and the run that built it. The readers ignore them.
+
+To bump it:
+1. Pick the photon commit and its successful `play-web` run.
+2. `gh run download <run> -R accreleus/photon -n photon-play-web` and check that the tarball's
+   sha256 matches its `.sha256` file.
+3. Publish those bytes, unchanged, as the release asset the URL names.
+4. Set the URL, the sha256, the source commit and the run id in `deploy/photon-play.env`.
+5. Run `scripts/release/test-photon-play-bundle.sh` and build the control image with
+   `deploy/build-images.sh`, which unpacks and validates the bundle.
+
