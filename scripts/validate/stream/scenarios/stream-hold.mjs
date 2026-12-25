@@ -373,7 +373,7 @@ export default {
       // Facts only (#1287): the offset over the hold, and the power state at its end (client.json has the one at the start).
       rec.step("av-offset", avOffsets.length
         ? { median_ms: median(avOffsets), min_ms: Math.min(...avOffsets), max_ms: Math.max(...avOffsets), count: avOffsets.length }
-        : { result: "not measured", count: 0, why: params.transport === "webrtc" ? "the WebRTC client puts no audio/video offset on the page" : "the stream canvas carried no data-av-offset-ms" });
+        : { result: "not measured", count: 0, why: params.transport === "webrtc" ? "the WebRTC client puts no audio/video offset on the page" : "no look at the stream canvas found a data-av-offset-ms" });
       // The same rule as probeClient (run.mjs): a full battery that is charging says nothing.
       const power = await page.evaluate(async () => {
         const bat = navigator.getBattery ? await navigator.getBattery().catch(() => null) : null;

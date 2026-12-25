@@ -285,10 +285,11 @@ agent identity, no trace; `host-half.json` says
 
 **What is and is not stripped.** Credential-named fields are dropped, the admin bearer and
 addresses are replaced wherever they appear, and free text an answer carries (an event's
-message) is passed through the validator's secret patterns. A PCI address (in a by-path device path
-or an Xid line) is written as `[pci]`; a bundle collected before this still holds it, so collect it
-again before sharing it, or leave out `diagnostic-bundle.json` and `trace.json`. That last step is best effort: no
-pattern finds every credential in free text. So every string the collector projects itself into
+message) is passed through the validator's secret patterns. That last step is best effort: no
+pattern finds every credential in free text. A PCI address (in a by-path device path or an Xid
+line) is written as `[pci]`. An older bundle still holds PCI addresses and what its hooks printed.
+Before sharing one, leave out `diagnostic-bundle.json`, `trace.json` and `timeline.jsonl`;
+collecting it again does not clean it. Every string the collector projects itself into
 `session.json`, `conditions.json`, `host-half.json` and `builds.json` passes a shape check for
 its own field, including closed vocabularies such as session state and transport, or is left out.
 The count of what was left out is written in that scenario's
