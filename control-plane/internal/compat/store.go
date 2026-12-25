@@ -459,6 +459,7 @@ func (s *Store) Entries(ctx context.Context, hostID string) ([]Entry, []string, 
 // FOR SHARE on every catalogue row, so a disable or force-remove (FOR UPDATE) either committed
 // before the read, and the tool is left out, or waits until the session's compat_tool_names
 // holds the name, and force-remove's stop step finds the session (control-api.md §Usable).
+// A session adopting a parked Steam keeps the names and revision its claim copied from it.
 // shortcut: locks the whole catalogue (a few dozen rows) instead of only the rows it reads.
 // The watermark is read before the mappings so a mapping committed between the two reads makes the
 // swap guard refuse conservatively, never admit a table this launch did not carry (#1555).
@@ -497,7 +498,7 @@ func (s *Store) Assign(ctx context.Context, sessionID, hostID string) ([]Entry, 
 		return nil, nil, &ToolMissingError{Tag: tag}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE sessions SET compat_tool_names = $2::text[], compat_mapping_revision = $3
-		WHERE id = $1::uuid`, sessionID, mount, revision); err != nil {
+		WHERE id = $1::uuid AND adopt_session_id IS NULL`, sessionID, mount, revision); err != nil {
 		return nil, nil, fmt.Errorf("record mounted compat tools: %w", err)
 	}
 	return out, mount, tx.Commit(ctx)
