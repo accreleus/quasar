@@ -3833,6 +3833,20 @@ async fn input_arrives_by_datagram_and_control_stream_only_after_hello_ack() {
         (pong["tw"].as_f64().unwrap() - wall).abs() < 5_000.0,
         "tw is Unix ms: {pong}"
     );
+    assert_eq!(pong.get("frames"), None, "no session metrics here: {pong}");
+
+    // Amendment 122: once the session's metrics are bound, the pong carries their counters.
+    let metrics = Arc::new(crate::session::metrics::SessionMetrics::new("off", 60));
+    metrics.record_compositor_frame(None);
+    let media = agent.tap.as_ref().unwrap().media();
+    media.set_metrics(Arc::downgrade(&metrics));
+    write_message(&mut send, &json!({"type": "ping", "id": 18, "tc": 1.0}))
+        .await
+        .unwrap();
+    let pong = read_message(&mut recv).await.unwrap();
+    assert_eq!(pong["id"], 18, "{pong}");
+    assert_eq!(pong["frames"]["captured"], 1, "{pong}");
+    assert!(pong["frames"]["encoded"].is_u64(), "{pong}");
 
     // A departing client's held inputs are lifted.
     assert_eq!(agent.released.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -3847,6 +3861,32 @@ async fn input_arrives_by_datagram_and_control_stream_only_after_hello_ack() {
         assert!(Instant::now() < deadline, "release_all never ran");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Amendment 122: `frames` is added to the pong when the session has counters, and the
+/// rest of the pong is the same either way.
+#[test]
+fn the_pong_carries_frames_only_when_the_session_has_counters() {
+    let ping = json!({"type": "ping", "id": 17, "tc": 123456.7});
+    let without = pong(&ping, None);
+    assert_eq!(without.get("frames"), None);
+
+    let metrics = crate::session::metrics::SessionMetrics::new("off", 60);
+    metrics.record_compositor_frame(None);
+    metrics.record_encode_out(std::time::Instant::now(), 100);
+    let with = pong(&ping, Some(metrics.pong_frames()));
+    assert_eq!(with["frames"], json!({"captured": 1, "encoded": 1}));
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let mut expected = keys(&without);
+    expected.push("frames".into());
+    expected.sort();
+    let mut got = keys(&with);
+    got.sort();
+    assert_eq!(got, expected, "frames is the only new member");
+    assert_eq!(
+        (&with["type"], &with["id"], &with["tc"]),
+        (&json!("pong"), &json!(17), &json!(123456.7))
+    );
 }
 
 #[tokio::test]

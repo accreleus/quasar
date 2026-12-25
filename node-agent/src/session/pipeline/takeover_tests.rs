@@ -354,6 +354,8 @@ struct PeerPc {
     rtp: Arc<AtomicU64>,
     channel: Arc<Mutex<Option<Channel>>>,
     pongs: Arc<AtomicU64>,
+    /// The newest `pong` the host sent, as it came.
+    last_pong: Arc<Mutex<String>>,
     /// The H.264 NAL unit type the first RTP packet out of webrtcbin starts with.
     first_nal: Arc<Mutex<Option<u8>>>,
     /// The `a=fingerprint` value of this PC's own certificate, when it was given one.
@@ -441,13 +443,15 @@ impl PeerPc {
         });
         let channel = Arc::new(Mutex::new(None));
         let pongs = Arc::new(AtomicU64::new(0));
-        let (slot, pong_count) = (channel.clone(), pongs.clone());
+        let last_pong = Arc::new(Mutex::new(String::new()));
+        let (slot, pong_count, pong_text) = (channel.clone(), pongs.clone(), last_pong.clone());
         webrtc.connect("on-data-channel", false, move |values| {
             let dc = values[1].get::<glib::Object>().ok()?;
-            let pong_count = pong_count.clone();
+            let (pong_count, pong_text) = (pong_count.clone(), pong_text.clone());
             dc.connect("on-message-string", false, move |values| {
                 let text = values[1].get::<String>().ok()?;
                 if text.contains("\"pong\"") {
+                    *pong_text.lock().unwrap() = text;
                     pong_count.fetch_add(1, Ordering::Relaxed);
                 }
                 None
@@ -467,6 +471,7 @@ impl PeerPc {
             rtp,
             channel,
             pongs,
+            last_pong,
             first_nal,
             fingerprint: certificate.map(|c| c.fingerprint.clone()),
         }
@@ -1092,6 +1097,70 @@ fn takeover_crosses_between_webrtc_and_webtransport() {
     assert_eq!(host.bus_errors, Vec::<String>::new());
 }
 
+/// `pong.frames.encoded` (amendment 122) as the session's metrics hold it.
+fn encoded(host: &Host) -> u64 {
+    host.metrics.pong_frames()["encoded"].as_u64().unwrap()
+}
+
+/// #1868: a PyroWave play parks with its client on PyroWave, and a WebRTC play adopts the
+/// runtime (amendment 106 (d) releases the sender). The released sender must not leave the
+/// session counting PyroWave frames only: `encoded` rises for the WebRTC peer, whose input
+/// channel's pong carries the counters.
+#[test]
+fn a_webrtc_peer_after_a_released_pyrowave_sender_sees_encoded_rise() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let (mut host, media, _wt) = start_webtransport("pyro-parked");
+    assert!(media.pong_frames().is_some(), "the launch sender is bound");
+    media.grant_pyrowave(
+        crate::webtransport::PyroWaveGrant {
+            wanted: true,
+            target_kbps: 200_000,
+            floor_kbps: 100_000,
+            max_rtt_ms: 5,
+        },
+        (320, 192, 60),
+        true,
+    );
+    let client = media.attach(true, Duration::ZERO).expect("hello accepted");
+    assert_eq!(client.config.codec, "pyrowave");
+    media.detach(client.id);
+
+    host.transports.retransport(None).unwrap();
+    let mut a = first_attach(&mut host);
+    let before = encoded(&host);
+    let rose = pump(&mut host, &mut a, Duration::from_secs(2), |h, _| {
+        encoded(h) > before + 10
+    });
+    assert!(rose, "encoded stood at {before} on a streaming session");
+    assert!(input_reaches_host(&mut host, &mut a));
+    let pong = a.video.last_pong.lock().unwrap().clone();
+    let pong: serde_json::Value = serde_json::from_str(&pong).expect("a JSON pong");
+    assert!(pong["frames"]["encoded"].as_u64() > Some(before), "{pong}");
+    assert!(pong["frames"]["captured"].is_u64(), "{pong}");
+    a.stop();
+}
+
+/// The rebuild variant: a runtime rebuilt while its client was on PyroWave reaches the
+/// adoption with no sender and the old one's flag, so `retransport` clears it with or
+/// without a sender to release.
+#[test]
+fn retransport_clears_a_pyrowave_flag_no_sender_is_left_to_clear() {
+    if !live_webrtc_available() {
+        return;
+    }
+    let _serial = serial();
+    let mut host = Host::start("pyro-rebuilt");
+    host.metrics.set_pyrowave_active(true);
+    host.transports.retransport(None).unwrap();
+    let before = encoded(&host);
+    let a = first_attach(&mut host);
+    assert!(encoded(&host) > before, "encoded stood at {before}");
+    a.stop();
+}
+
 /// Does a key `peer` presses reach the devices within `within`?
 fn key_reaches_devices(host: &mut Host, peer: &mut Peer, within: Duration) -> bool {
     let before = host.input_state.delivered();
@@ -1158,6 +1227,10 @@ fn a_webrtc_peer_on_a_runtime_given_a_sender_is_gated_by_its_client() {
         assert!(Instant::now() < deadline, "no caps reached the sender");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        media.pong_frames().is_some(),
+        "the adopted sender is not bound to the session's metrics"
+    );
     let _client = media.attach(false, Duration::ZERO).expect("hello accepted");
     assert!(
         !key_reaches_devices(&mut host, &mut a, Duration::from_secs(1)),

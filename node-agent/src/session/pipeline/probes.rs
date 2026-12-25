@@ -984,6 +984,11 @@ mod tests {
         let enc_kbits = w.bitrate_kbps * secs;
         assert_eq!(w.frames_encoded, 60, "encoder did not emit every frame");
         assert_eq!(
+            metrics.pong_frames()["encoded"].as_u64(),
+            Some(60),
+            "pong.frames.encoded (amendment 122) counts each frame out of the encoder"
+        );
+        assert_eq!(
             rtp_frames, w.frames_encoded,
             "rtp_fps must count one marker per AU (buffer lists not probed?)"
         );

@@ -2023,11 +2023,9 @@ impl pipeline::Transport for SessionTransports {
                     ownership.clone(),
                 )
             });
-        if let Some(tap) = &webtransport {
-            tap.media().set_metrics(Arc::downgrade(&session.metrics));
-        }
         let slot = pipeline::WebRtcSlot::new(session)?;
         if let Some(tap) = &webtransport {
+            slot.bind_metrics(tap.media());
             slot.share_input(Some(tap.media().clone()));
             slot.tap_audio_for_stream(Some(tap.audio()));
         }
@@ -2112,6 +2110,10 @@ impl SessionTransports {
             self.slot.tap_audio_for_stream(None);
             drop(old);
         }
+        // Outside the `if`: a rebuilt runtime arrives with no sender and the old one's flag.
+        // The old tap must be gone before `attach_webtransport` below: its `end()` clears the
+        // flag (`Media::leave_pyrowave`), which a new tap's PyroWave client must never lose.
+        self.slot.clear_pyrowave();
         let (Some(to), Some((video, feed))) = (to, &self.wt_source) else {
             return Ok(());
         };

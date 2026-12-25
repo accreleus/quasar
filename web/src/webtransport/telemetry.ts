@@ -8,7 +8,7 @@ import { median, percentile } from "../lib/stats";
 import type { CaptureMetrics } from "../input/capture";
 import { getOrCreateDeviceKey } from "../webrtc/capability";
 import { classifyClientHealth } from "../webrtc/clientHealth";
-import { estimateClockOffset, shouldPostClock, type ClockSample, type PostedClock } from "../webrtc/clockOffset";
+import { estimateClockOffset, shouldPostClock, type ClockSample, type HostFrames, type PostedClock } from "../webrtc/clockOffset";
 import { summarizePresentWindow } from "../webrtc/presentCadence";
 import { addAudioDropouts, addAudioUnderruns, EMPTY_SNAPSHOT, newPostedCounters, type PostedCounters, type TelemetrySnapshot } from "../webrtc/telemetry";
 import { REORDER_MIN_SAMPLES, type Lateness } from "./feedback";
@@ -103,6 +103,7 @@ export class WtTelemetry {
   private readonly g2g: number[] = [];
   private readonly clock: ClockSample[] = [];
   private rttMs: number | null = null;
+  private hostFrames: HostFrames | null = null;
   private codec: string | null = null;
   private decodeFailed = false;
   private cushionMs = 0;
@@ -276,10 +277,12 @@ export class WtTelemetry {
   /**
    * One control-stream pong: its round trip, and the agent's wall clock `tw` (Unix ms) at
    * the instant it answered (transport-webtransport.md §Ping and pong). The offset is
-   * host − client, the direction every other consumer uses (clockOffset.ts).
+   * host − client, the direction every other consumer uses (clockOffset.ts). `hostFrames` is
+   * that pong's `frames`, null when it carried none.
    */
-  pong(rttMs: number, agentWallMs?: number): void {
+  pong(rttMs: number, agentWallMs?: number, hostFrames: HostFrames | null = null): void {
     this.rttMs = rttMs;
+    this.hostFrames = hostFrames;
     if (typeof agentWallMs !== "number" || !Number.isFinite(agentWallMs)) return;
     this.clock.push({ rtt: rttMs, offset: agentWallMs - (this.nowEpochMs() - rttMs / 2) });
     if (this.clock.length > CLOCK_WINDOW) this.clock.shift();
@@ -370,6 +373,7 @@ export class WtTelemetry {
       clientHealthReason: health.reason,
       negotiatedCodec: this.codec,
       framesDecodedTotal: this.framesTotal,
+      ...(this.hostFrames ? { hostFrames: this.hostFrames } : {}),
       bytesReceivedTotal: this.bytesTotal,
       audioConcealedSamples: this.counters.audioConcealedSamples,
       audioConcealmentEvents: this.counters.audioConcealmentEvents,

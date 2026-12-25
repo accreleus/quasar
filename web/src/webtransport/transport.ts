@@ -6,6 +6,7 @@
 
 import type { AudioPacket } from "./framing";
 import type { Lateness } from "./feedback";
+import type { HostFrames } from "../webrtc/clockOffset";
 import type { PyroWaveFrame } from "../pyrowave/receiver";
 import type { InputWire } from "./inputSender";
 
@@ -79,9 +80,9 @@ export interface MediaSink {
   pyrowave(frame: PyroWaveFrame): void;
   /** Called once, after connect resolved, when the transport is gone. */
   end(end: TransportEnd): void;
-  /** A pong, once a second while connected (§Ping and pong): the round trip in ms, and the
-   *  agent's wall clock (`tw`, Unix ms) when it answered. */
-  rtt?(ms: number, agentWallMs?: number): void;
+  /** A pong, once a second while connected (§Ping and pong): the round trip in ms, the agent's
+   *  wall clock (`tw`, Unix ms) when it answered, and its `frames` (null when it carried none). */
+  rtt?(ms: number, agentWallMs?: number, hostFrames?: HostFrames | null): void;
   /** §Feedback `decoded`: the newest `frame_seq` the decoder was given with its whole chain since
    *  its last configure; null while there is none. Sent on `feedback` and `keyframe_request`. */
   decoded?(): number | null;

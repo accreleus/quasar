@@ -252,6 +252,24 @@ describe("SessionTelemetry negotiated-codec resolution (multi-codec spec §6.1)"
   });
 });
 
+describe("SessionTelemetry host frame counters (amendment 122)", () => {
+  it("carries the latest DataChannel pong's frames, and none from an older host's pong", () => {
+    const video = { videoWidth: 0, videoHeight: 0, requestVideoFrameCallback: () => 1 } as unknown as HTMLVideoElement;
+    const channel = { readyState: "open", bufferedAmount: 0, onmessage: null, send: () => {} } as unknown as RTCDataChannel;
+    const tm = new SessionTelemetry(video, async () => new Map() as unknown as RTCStatsReport, channel, "session", "token");
+    const receive = (msg: object) => {
+      channel.onmessage?.({ data: JSON.stringify(msg) } as MessageEvent);
+    };
+
+    expect(tm.getSnapshot().hostFrames).toBeUndefined();
+    receive({ t: "pong", id: 1, ts: 5, frames: { captured: 120, encoded: 118 } });
+    expect(tm.getSnapshot().hostFrames).toEqual({ captured: 120, encoded: 118 });
+    receive({ t: "pong", id: 2, ts: 6 });
+    expect(tm.getSnapshot().hostFrames).toBeUndefined();
+    tm.stop();
+  });
+});
+
 describe("SessionTelemetry.setDecodeFailed (multi-codec spec §6.1)", () => {
   it("feeds classifyClientHealth's decodeFailed input, surfacing client_unsupported", async () => {
     const report = statsReport([

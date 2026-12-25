@@ -699,9 +699,9 @@ export function createWebTransportRuntime(cfg: WebTransportRuntimeConfig): Sessi
           if (t === transport) telemetry.addRepaired(fragments - repairedOnThisConnection);
           repairedOnThisConnection = fragments;
         },
-        rtt: (ms, agentWallMs) => {
+        rtt: (ms, agentWallMs, hostFrames) => {
           if (t !== transport) return;
-          telemetry.pong(ms, agentWallMs);
+          telemetry.pong(ms, agentWallMs, hostFrames);
           pong = { at: performance.now(), rttMs: ms };
         },
         end: (e) => onEnd(t, e),

@@ -383,7 +383,8 @@ describe("WebTransportMedia input and ping", () => {
     let clock = 1000;
     const rtts: number[] = [];
     const walls: (number | undefined)[] = [];
-    const { agent, t, up } = connected({ ...NO_SINK, rtt: (ms, tw) => (walls.push(tw), rtts.push(ms)) }, () => clock);
+    const frames: unknown[] = [];
+    const { agent, t, up } = connected({ ...NO_SINK, rtt: (ms, tw, f) => (walls.push(tw), frames.push(f), rtts.push(ms)) }, () => clock);
     await up;
     await flush();
     expect(agent.sent("ping")).toEqual([{ type: "ping", id: 1, tc: 1000 }]);
@@ -394,11 +395,16 @@ describe("WebTransportMedia input and ping", () => {
     expect(rtts).toEqual([42]);
     // The agent's wall clock rides along: it is what maps capture_us to this machine's clock (#1035).
     expect(walls).toEqual([1762400000000]);
+    // An older agent's pong has no `frames` (amendment 122).
+    expect(frames).toEqual([null]);
 
     clock = 2000;
     vi.advanceTimersByTime(1000);
     await flush();
     expect(agent.sent("ping").map((p) => [p.id, p.tc])).toEqual([[1, 1000], [2, 2000]]);
+    agent.last.control({ type: "pong", id: 2, tc: 2000, ts: 6, tw: 1762400001000, frames: { captured: 60, encoded: 59 } });
+    await flush();
+    expect(frames).toEqual([null, { captured: 60, encoded: 59 }]);
     t.close();
     vi.advanceTimersByTime(5000);
     await flush();
