@@ -95,6 +95,8 @@ func TestSanitizeMediaEngine(t *testing.T) {
 		{`{"media_engine":"GStreamer 1.28","media_engine_version":"1.28"}`, "", ""},
 		{`{"media_engine":7,"media_engine_version":{"a":1}}`, "", ""},
 		{`{"media_engine":"` + strings.Repeat("a", 33) + `","media_engine_version":"1.28.8-rc1"}`, "", ""},
+		// A valid version of 34 bytes: over the 32-byte bound.
+		{`{"media_engine":"gstreamer","media_engine_version":"` + strings.Repeat("0", 28) + `1.28.8"}`, "gstreamer", ""},
 	} {
 		m := mustSanitize(t, tc.in)
 		engine, _ := m["media_engine"].(string)

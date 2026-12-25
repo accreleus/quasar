@@ -26,7 +26,9 @@ func (mediaGated) ServeHTTP(http.ResponseWriter, *http.Request) {}
 func TestMediaEngineGateWrapsOnlyTheLaunch(t *testing.T) {
 	routes := recordingRouter{}
 	requireAuth := func(next http.Handler) http.Handler { return authWrapped{next} }
-	h := (&Handler{}).WithMediaEngineGate(func(http.Handler) http.Handler { return mediaGated{} })
+	// The count covers what the loop below cannot see: closures and admin routes.
+	wrapped := 0
+	h := (&Handler{}).WithMediaEngineGate(func(http.Handler) http.Handler { wrapped++; return mediaGated{} })
 	h.Register(routes, requireAuth, requireAuth)
 
 	var gated []string
@@ -37,8 +39,8 @@ func TestMediaEngineGateWrapsOnlyTheLaunch(t *testing.T) {
 			}
 		}
 	}
-	if len(gated) != 1 || gated[0] != "POST /v1/sessions" {
-		t.Fatalf("gated routes = %v, want only POST /v1/sessions", gated)
+	if wrapped != 1 || len(gated) != 1 || gated[0] != "POST /v1/sessions" {
+		t.Fatalf("gated routes = %v, gate used %d times, want only POST /v1/sessions, once", gated, wrapped)
 	}
 	if len(routes) < 10 {
 		t.Fatalf("only %d routes registered: the check above saw too little", len(routes))
