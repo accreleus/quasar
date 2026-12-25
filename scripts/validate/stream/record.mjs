@@ -165,6 +165,15 @@ export class ScenarioRecorder {
   json(rel, v) { this.bundle.json(`${this.dirName}/${rel}`, v); }
   jsonl(rel, rows) { this.bundle.jsonl(`${this.dirName}/${rel}`, rows); }
   put(rel, text) { this.bundle.put(`${this.dirName}/${rel}`, text); }
-  shot(page, label, options) { return this.bundle.shot(page, `${this.dirName}/shots/${label}.png`, options); }
-  picture(label, png) { this.bundle.binary(`${this.dirName}/shots/${label}.png`, png); }
+  // Every file in shots/ has a `shot` row (#1287). Its time is when the file was written.
+  async shot(page, label, options) {
+    await this.bundle.shot(page, `${this.dirName}/shots/${label}.png`, options);
+    this.step("shot", { label, time: "written at" });
+  }
+
+  /** A picture the page kept during the hold and handed back afterwards. */
+  picture(label, png) {
+    this.bundle.binary(`${this.dirName}/shots/${label}.png`, png);
+    this.step("shot", { label, time: "written at", drawn: "earlier, during the hold" });
+  }
 }

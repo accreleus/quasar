@@ -20,6 +20,12 @@ export function errorReason(err) {
   const name = typeof err?.name === "string" && err.name.trim() ? err.name.trim() : null;
   return name ? `${name} (no message)` : "error with no message";
 }
+export function median(values) {
+  if (!values.length) return null;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
 // A criterion that was not judged has no observed value (the validator's rule).
 export const crit = (id, pass, observed, expected) => ({ id, pass, observed: pass === null ? null : observed, expected });
 
@@ -92,6 +98,12 @@ export async function play(page, ctx, app) {
   if (!row0 || row0.id !== sid) throw new Error("the API no longer returns the session this run launched");
   rec.step("session-route", { session: sid });
   return { sid, tClick };
+}
+
+/** One timeline fact after the first-frame wait: was bench mode asked for, and did the page have it (#1287). */
+export async function noteBenchMode(page, ctx) {
+  const present = await page.evaluate(() => !!window.__qBench).catch(() => null);
+  ctx.rec.step("bench-mode", { asked: ctx.params.bench !== false, present });
 }
 
 /** Waits for a frame (a bench count, or the playing <video>'s), up to the limit plus 90 s for a cold host. Returns the time it was seen, or null. */
@@ -180,18 +192,23 @@ export const REVEALED = ".sl-root.is-locking:not(.is-failed):not(.is-over), .sl-
 
 /** What the page shows right now: bench frames, the playing <video> (WebRTC), whether a stream surface (<video>/canvas) is visible, whether the loader has revealed the stream (noted, never a frame), and whether it is visible. */
 export const probe = (page) =>
-  page.evaluate((sel) => ({
-    frames: window.__qBench?.stats().frames ?? 0,
-    videoFrames: document.querySelector("video.session-video:not([hidden])")?.getVideoPlaybackQuality?.().totalVideoFrames ?? 0,
-    surface: [...document.querySelectorAll(".session-video")].some((e) => {
-      if (e.hidden || !(e.videoWidth || e.tagName === "CANVAS")) return false;
-      const r = e.getBoundingClientRect?.();
-      return !!(r && r.width > 0 && r.height > 0);
-    }),
-    revealed: !!document.querySelector(sel),
-    visible: document.visibilityState,
-    focused: document.hasFocus?.(),
-  }), REVEALED);
+  page.evaluate((sel) => {
+    // WebTransport only. Read as a number here, so no page text reaches the timeline; an absent attribute is null, never 0.
+    const av = [...document.querySelectorAll(".session-video")].find((e) => e.tagName === "CANVAS")?.dataset?.avOffsetMs;
+    return {
+      frames: window.__qBench?.stats().frames ?? 0,
+      videoFrames: document.querySelector("video.session-video:not([hidden])")?.getVideoPlaybackQuality?.().totalVideoFrames ?? 0,
+      surface: [...document.querySelectorAll(".session-video")].some((e) => {
+        if (e.hidden || !(e.videoWidth || e.tagName === "CANVAS")) return false;
+        const r = e.getBoundingClientRect?.();
+        return !!(r && r.width > 0 && r.height > 0);
+      }),
+      revealed: !!document.querySelector(sel),
+      visible: document.visibilityState,
+      avOffsetMs: av?.trim() && Number.isFinite(Number(av)) ? Number(av) : null,
+      focused: document.hasFocus?.(),
+    };
+  }, REVEALED);
 
 /** A reason this client cannot run `params` at all (a scenario is then `skipped`), or null. */
 export function cannotRun(params, client) {

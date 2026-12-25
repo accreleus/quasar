@@ -4,7 +4,7 @@
 // and records per-window (pre / impaired / post) deltas and medians of the deciding metrics in
 // `scenario.json`. Reads only what the product exposes; wraps no browser API.
 import { benchRows } from "../benchfold.mjs";
-import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
+import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, median, noteBenchMode, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
 import { check as holdCheck, hitchCount, instrumentShare, INSTRUMENT_MIN_SHARE, judge, observeWindows, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
 import { fallbackEvents } from "./transport-fallback.mjs";
 
@@ -148,13 +148,6 @@ export function check(p) {
     return `shape_at_s (${shape_at_s}) + shape_for_s (${shape_for_s}) exceeds hold_s (${rest.hold_s})`;
   }
   return null;
-}
-
-function median(values) {
-  if (!values.length) return null;
-  const s = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
 function latestStatsTs(entries, sid) {
@@ -661,6 +654,7 @@ export default {
       }
       const firstFrameS = firstFrameAt === null ? null : (firstFrameAt - tClick) / 1000;
       rec.step("first-frame", { first_frame_s: firstFrameS });
+      await noteBenchMode(page, ctx);
 
       const shapeHook = `shape:${params.shape}`;
       const postMs = Math.max(0, (params.hold_s - params.shape_at_s - params.shape_for_s) * 1000);

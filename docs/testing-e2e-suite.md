@@ -166,8 +166,10 @@ make e2e-run TARGET=... PLAN=... HOOKS=<dir>        # or QUASAR_E2E_HOOKS=<dir>
   `QUASAR_E2E_PASSWORD`, `QUASAR_E2E_CRED_FILE`), plus `QUASAR_E2E_SCENARIO` (the scenario directory name),
   `QUASAR_E2E_SESSION` (only once a session was launched), `QUASAR_E2E_TRANSPORT` and `QUASAR_E2E_PHASE`.
   `clear` must be safe to run when `apply` did nothing or only half of it.
-- **Timeline.** Each run is a `hook` row: hook, phase, exit code, `timed_out`, milliseconds, and the first
-  2000 characters of its output, redacted like everything the bundle holds.
+- **Timeline.** Each run is a `hook` row: hook, phase, exit code, `timed_out` and milliseconds. The hook's
+  output is **not** in the bundle (a script's own words can say what hardware a host has): the first 2000
+  characters of each stream are printed on the runner's console, redacted. Keep that console output to
+  read a failed hook. The one line a bundle takes from it is `where=` (`network.json`).
 - **Cleared on every exit path.** The scenario asks for `apply` when it needs the fault, so it can be
   applied mid-stream. Whatever a scenario does not clear itself, the runner clears when the scenario ends,
   however it ended (a throw, Ctrl-C, SIGTERM). A clear that fails makes the scenario `error`, names the
@@ -197,10 +199,25 @@ browser's clock with it, and each row says `clock_source`.
 
 The runner reads only what the product exposes (`window.__qBench`, the page, the API) and wraps no
 browser API. What it cannot see is in `manifest.json` `not_recorded`, each with a reason.
+
+It also records these facts in `timeline.jsonl`; none is judged, and a bundle from an older runner
+without a step or key did not record it:
+
+- `bench-mode` (after the first-frame wait, streaming scenarios): `asked` by the plan, `present` on the page.
+- `shot`: one per file in `shots/`, with its `label`. Its time is when the file was written; a
+  `frame_every` picture was drawn earlier and says so (`drawn`).
+- `bench-stats` (`stream-hold`): the final `__qBench.stats()`.
+- `av-offset` (`stream-hold`): median, minimum, maximum and count of the WebTransport canvas's
+  `data-av-offset-ms`, read once a second during the hold (positive: the sound is late). WebRTC, or
+  no attribute, reads `"result": "not measured"`.
+- `power-at-end` (`stream-hold`): the battery state at the end of the hold, by `client.json`'s rule.
+
+`stream-hold` also writes the `rtt_ms` the page posts to `network.json` `path`: the run's median and
+sample count, and each scenario's under `scenarios`; `null` with `why` when there was none.
 `stream-hold` records `hold-done` before taking its screenshot because capture can stall the browser
 and inflate client packet loss (#1642). Use `first-frame` through `hold-done` on the browser clock
 when measuring loss from collected telemetry. The runner copies
-`present_interval_sd_ms`, `present_interval_p95_ms` and `is_hidden` from the page's own
+`present_interval_sd_ms`, `present_interval_p95_ms`, `is_hidden` and `rtt_ms` from the page's own
 `POST /v1/sessions/{id}/stats` requests beside the bench windows (the host half adds the rest),
 and posting is `e2e-post` (#1276).
 
@@ -269,7 +286,10 @@ agent identity, no trace; `host-half.json` says
 **What is and is not stripped.** Credential-named fields are dropped, the admin bearer and
 addresses are replaced wherever they appear, and free text an answer carries (an event's
 message) is passed through the validator's secret patterns. That last step is best effort: no
-pattern finds every credential in free text. So every string the collector projects itself into
+pattern finds every credential in free text. A PCI address (in a by-path device path or an Xid
+line) is written as `[pci]`. An older bundle still holds PCI addresses and what its hooks printed.
+Before sharing one, leave out `diagnostic-bundle.json`, `trace.json` and `timeline.jsonl`;
+collecting it again does not clean it. Every string the collector projects itself into
 `session.json`, `conditions.json`, `host-half.json` and `builds.json` passes a shape check for
 its own field, including closed vocabularies such as session state and transport, or is left out.
 The count of what was left out is written in that scenario's
@@ -923,7 +943,7 @@ A directory, zipped when it is handed between machines.
 | `manifest.json` | `format: 1`, `suite_run_id`, the `plan` as run, `started_at_ms` and `ended_at_ms`, the runner's commit (`runner.dirty: true` when tracked files differ from it), which `halves` are present (`client`, `host`), the scenario directories in order, `shaped_rows` (`2` from a runner whose stream-shaped rows post in phase), `not_recorded` (each fact with why), what was `redacted` |
 | `client.json` | the test client: `kind` (`web` or `native`), browser, operating system, CPU, GPU adapter, displays, decode support per codec, power source |
 | `builds.json` | `components`: the exact build of each part (control plane, node agent, web client, app image, reference app, GPU driver, ...). A part that cannot say is `null` and `unknown` gives the reason |
-| `network.json` | `path` facts, `shaping` (`null` when none was applied) and, when one was, `shaping_applied` (scenario, shape, where) |
+| `network.json` | `path` facts (`rtt_ms`, or `null` with `why`), `shaping` (`null` when none was applied) and, when one was, `shaping_applied` (scenario, shape, where) |
 | `<scenario>/scenario.json` | the scenario as run: `id`, `params`, `status`, `reason` when skipped or in error, `sessions`, `clock_offset_ms`, `criteria` |
 | `<scenario>/timeline.jsonl` | one step or event per line: `ts_unix_ms`, `clock`, `ev` |
 | `<scenario>/metrics.jsonl`, `trace.json`, `session.json`, `conditions.json`, `summary.json` | the series and events, in the run-directory shape `scripts/dx/bench_submit.py` reads. Posting (`e2e-post`, #1276) adds what that script does not take from the directory: the verdict from `status`, and `scenario.json` and `timeline.jsonl` as artifacts |

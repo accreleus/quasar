@@ -3,7 +3,7 @@
 // pad received is `pass: null` until the reference app logs it. The pad is page-made, so Chrome's own mapping is not tested.
 import fs from "node:fs";
 import { check as holdCheck } from "./stream-hold.mjs";
-import { cannotRun, crit, errorReason, finite, firstFrameCriterion, openCdp, play, shotCovered, signIn, skipped, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
+import { cannotRun, crit, errorReason, finite, firstFrameCriterion, noteBenchMode, openCdp, play, shotCovered, signIn, skipped, takeLock, verdict, waitFirstFrame, watchApiErrors } from "./stream-common.mjs";
 
 export const name = "input-gamepad";
 export const DATA = JSON.parse(fs.readFileSync(new URL("../../../../testdata/gamepad/chrome-pads.json", import.meta.url), "utf8"));
@@ -111,6 +111,7 @@ export default {
       const firstFrameAt = await waitFirstFrame(page, ctx, tClick);
       const firstFrameS = firstFrameAt === null ? null : (firstFrameAt - tClick) / 1000;
       rec.step("first-frame", { first_frame_s: firstFrameS });
+      await noteBenchMode(page, ctx);
       await shot(firstFrameAt === null ? "no-frame" : "first-frame");
 
       const seen = { locked: false, sequenceRan: false, transport: params.transport, rows: [], end: null };

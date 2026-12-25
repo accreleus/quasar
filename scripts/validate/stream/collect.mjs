@@ -83,8 +83,13 @@ function isAddress(ip) {
 // ("authorization=...", "Bearer ..."): whatever the validator would call a secret is replaced.
 const SECRET_TEXT = SECRETS.map(([re]) => new RegExp(re.source, `${re.flags}g`));
 
+// A PCI address (a by-path device path, an Xid line) says what hardware a host has (#1287). The domain is 4 or 8 hex
+// digits and the function digit may be missing. A `hex:` before or a `:hex` after means a longer thing (an IPv6
+// address, a MAC address), and `2026:01:02 03:` is a time: those are left alone.
+const PCI = /(?<![0-9a-z])(?<!(?<![0-9a-z])[0-9a-f]{0,4}:)(?!\d{4}:\d\d:\d\d[ T]\d\d:)(?:[0-9a-f]{8}|[0-9a-f]{4}):[0-9a-f]{2}:[0-9a-f]{2}(?:\.[0-7])?(?![0-9a-z])(?!:[0-9a-f:])/gi;
+
 function redactText(text, token) {
-  let out = text.replace(IPV4, (m) => (isAddress(m) ? "[address]" : m));
+  let out = text.replace(IPV4, (m) => (isAddress(m) ? "[address]" : m)).replace(PCI, "[pci]");
   if (token) out = out.split(token).join("[redacted]");
   for (const re of SECRET_TEXT) out = out.replace(re, "[redacted]");
   return out;

@@ -26,7 +26,7 @@ import { attachEvidenceListeners } from "../lib/listeners.mjs";
 import { FORMAT, parseWebBuild, SHAPED_ROWS, validateBundle } from "./bundle.mjs";
 import { declaredHooks, Hooks, LEDGER } from "./hooks.mjs";
 import { Recorder, ScenarioRecorder } from "./record.mjs";
-import { errorReason } from "./scenarios/stream-common.mjs";
+import { errorReason, median } from "./scenarios/stream-common.mjs";
 import { loadWebDist, serveWebDist, webBuild } from "./webdist.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -47,9 +47,9 @@ export const MIN_SECRET = 8;
 
 const NOT_RECORDED = [
   { fact: "audio_latency_ms", why: "nothing in the product or the page measures audio latency yet" },
-  { fact: "audio_video_offset_ms", why: "the WebTransport client computes an audio/video offset but bench mode does not expose it" },
+  { fact: "audio_video_offset_ms", why: "no scenario of this run read one: stream-hold reads it from the WebTransport stream canvas (the av-offset timeline step), and WebRTC does not measure it" },
   { fact: "client_thermal_state", why: "no browser API reports thermal pressure to a page" },
-  { fact: "path_rtt_ms", why: "bench-mode windows carry no round-trip time; only present cadence and visibility are copied from the page's stats posts" },
+  { fact: "path_rtt_ms", why: "no scenario of this run read an rtt_ms from the page's stats posts (only stream-hold does)" },
 ];
 
 export function loadPlan(arg) {
@@ -310,7 +310,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     const url = new URL(baseUrl);
     const bundle = new Recorder(staging, { now, secrets, literals: [[url.host, "<stack>"], [url.hostname, "<stack>"], [creds.email, "<user>"], [String(creds.email).split("@")[0], "<user>"], [creds.password, "<credential>"]] });
     // Hooks: a runner that died between apply and clear left a ledger beside the bundle; it is cleared before anything else, or the run does not start.
-    const hooks = hooksDir ? new Hooks({ dir: hooksDir, ledgerDir: path.dirname(path.resolve(dir)), timeoutMs: hookTimeoutMs, redact: (s) => bundle.text(s) }) : null;
+    const hooks = hooksDir ? new Hooks({ dir: hooksDir, ledgerDir: path.dirname(path.resolve(dir)), timeoutMs: hookTimeoutMs, redact: (s) => bundle.text(s), print: onNote }) : null;
     // Without HOOKS= nothing here can clear a hook; a ledger beside the bundle says a run left one applied.
     const hookLedgerWarning = !hooks && fs.existsSync(path.join(path.dirname(path.resolve(dir)), LEDGER))
       ? `${LEDGER} beside the bundle says an earlier run left a hook applied; this run has no HOOKS= and cannot clear it`
@@ -351,6 +351,8 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     const dirs = [];
     const reportedWeb = new Set(); // the web builds the scenarios' pages reported through bench mode, as JSON
     const applied = []; // each shape hook that was applied: its scenario, level and where the hook says it shapes
+    const rtts = []; // each scenario that read the page's stats posts: its rtt_ms samples
+    let avOffsetMeasured = false;
     let interrupted = false;
     abort.then(() => { interrupted = true; });
     for (const e of entries) {
@@ -431,6 +433,8 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
         }
       }
       counts[["pass", "fail", "skipped"].includes(out.status) ? out.status : "error"] += 1;
+      if (out.rtt_samples) rtts.push({ scenario: e.id, samples: out.rtt_samples });
+      avOffsetMeasured ||= out.av_offset_measured === true;
       const reason = typeof out.reason === "string" && out.reason.trim() ? out.reason : out.status === "error" ? "error with no message" : null;
       rec.json("scenario.json", { id: e.id, scenario: String(e.scenario), params: e.params, status: out.status, ...(reason ? { reason } : {}), sessions: out.sessions ?? [], clock_offset_ms: out.clock_offset_ms ?? null, criteria: out.criteria ?? [], ...("fallback_after_shape_s" in out ? { fallback_after_shape_s: out.fallback_after_shape_s } : {}), ...(out.windows ? { windows: out.windows } : {}) });
       if (out.status === "skipped") rec.step("skipped", { reason: out.reason });
@@ -457,7 +461,15 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
     });
     const shapes = [...new Set(applied.map((a) => a.shape))].sort();
     const shaping = shapes.length === 0 ? null : shapes.length === 1 ? shapes[0] : shapes;
-    bundle.json("network.json", { path: { rtt_ms: null }, shaping, ...(applied.length ? { shaping_applied: applied } : {}), tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
+    const noRtt = "the page posted no rtt_ms";
+    const rttSamples = rtts.flatMap((r) => r.samples);
+    const rtt = {
+      rtt_ms: median(rttSamples),
+      ...(rttSamples.length ? { rtt_samples: rttSamples.length } : { why: rtts.length ? noRtt : NOT_RECORDED.find((n) => n.fact === "path_rtt_ms").why }),
+      ...(rtts.length ? { scenarios: rtts.map(({ scenario, samples }) => ({ scenario, rtt_ms: median(samples), samples: samples.length, ...(samples.length ? {} : { why: noRtt }) })) } : {}),
+    };
+    const recorded = [...(rttSamples.length ? ["path_rtt_ms"] : []), ...(avOffsetMeasured ? ["audio_video_offset_ms"] : [])];
+    bundle.json("network.json", { path: rtt, shaping, ...(applied.length ? { shaping_applied: applied } : {}), tls_verification: insecureTls ? "off (INSECURE_TLS=1)" : "on" });
     bundle.json("manifest.json", {
       format: FORMAT,
       shaped_rows: SHAPED_ROWS,
@@ -468,7 +480,7 @@ export async function runSuite({ plan, dir, baseUrl, creds, host, api, threshold
       runner: { commit, ...(dirty ? { dirty: true } : {}) },
       halves: { client: true, host: false },
       scenarios: dirs,
-      not_recorded: NOT_RECORDED,
+      not_recorded: NOT_RECORDED.filter((n) => !recorded.includes(n.fact)),
       redacted: Object.keys(bundle.redacted),
       target: "stack",
       ...(webDist ? { web_build: { served_by: "runner", source: "web-dist" } } : {}),

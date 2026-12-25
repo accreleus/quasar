@@ -6,7 +6,7 @@
 // thresholds, secrets, now(), clockOffset(), sleep(ms) }.
 // Returns { status, reason?, criteria, clock_offset_ms }; the runner owns the sessions (ctx.launches) and their cleanup.
 import { benchRows } from "../benchfold.mjs";
-import { cannotRun, CODEC_LABEL, crit, errorReason, FIRST_FRAME_LIMIT_S, finite, firstFrameCriterion, play, probe, REVEALED, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
+import { cannotRun, CODEC_LABEL, crit, errorReason, FIRST_FRAME_LIMIT_S, finite, firstFrameCriterion, median, noteBenchMode, play, probe, REVEALED, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
 
 export { FIRST_FRAME_LIMIT_S, REVEALED, shotCovered, verdict };
 
@@ -21,11 +21,11 @@ const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
 const sd = (xs) => Math.sqrt(mean(xs.map((x) => (x - mean(xs)) ** 2)));
 
 const STATS_POST = /^\/v1\/sessions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/stats$/i;
-// The three manifest keys `review.mjs`'s anomaly rules read from browser telemetry rows.
-const STATS_KEYS = ["present_interval_sd_ms", "present_interval_p95_ms", "is_hidden"];
+// The three manifest keys `review.mjs`'s anomaly rules read from browser telemetry rows, and the path's round trip (network.json).
+const STATS_KEYS = ["present_interval_sd_ms", "present_interval_p95_ms", "is_hidden", "rtt_ms"];
 
 /**
- * Projects the three review-checked cadence/visibility keys from a `POST /v1/sessions/{id}/stats`
+ * Projects the review-checked cadence/visibility keys and `rtt_ms` from a `POST /v1/sessions/{id}/stats`
  * request body (`{ samples: [{ ts_unix_ms, metrics: { ... } }] }`, web/src/{webrtc,webtransport}/telemetry.ts
  * and control-plane/internal/session/metrics_handler.go). Keeps only finite numbers for STATS_KEYS,
  * never copies free text or unknown keys, and drops samples carrying none of them.
@@ -351,15 +351,18 @@ export default {
       }
       const firstFrameS = firstFrameAt === null ? null : (firstFrameAt - tClick) / 1000;
       rec.step("first-frame", { first_frame_s: firstFrameS });
+      await noteBenchMode(page, ctx);
       if (params.frame_every && firstFrameAt !== null) {
         rec.step("tick-watch", { every: params.frame_every, watching: await page.evaluate(keepTicks, { every: params.frame_every, max: MAX_TICK_PICTURES }) });
       }
 
       const holdUntil = firstFrameAt === null ? now() : firstFrameAt + params.hold_s * 1000;
       let nextDrain = (firstFrameAt ?? now()) + FRAME_DRAIN_EVERY_S * 1000;
+      const avOffsets = [];
       while (now() < holdUntil) {
         await sleep(Math.min(1000, holdUntil - now()));
         const p = await look();
+        if (params.transport === "webtransport" && finite(p.avOffsetMs)) avOffsets.push(p.avOffsetMs);
         if (now() >= nextDrain) {
           nextDrain += FRAME_DRAIN_EVERY_S * 1000;
           await pullFrames();
@@ -367,11 +370,24 @@ export default {
         }
       }
       if (hiddenFrom !== null) hidden.push([hiddenFrom, tb()]);
+      // Facts only (#1287): the offset over the hold, and the power state at its end (client.json has the one at the start).
+      rec.step("av-offset", avOffsets.length
+        ? { median_ms: median(avOffsets), min_ms: Math.min(...avOffsets), max_ms: Math.max(...avOffsets), count: avOffsets.length }
+        : { result: "not measured", count: 0, why: params.transport === "webrtc" ? "the WebRTC client puts no audio/video offset on the page" : "no look at the stream canvas found a data-av-offset-ms" });
+      // The same rule as probeClient (run.mjs): a full battery that is charging says nothing.
+      const power = await page.evaluate(async () => {
+        const bat = navigator.getBattery ? await navigator.getBattery().catch(() => null) : null;
+        return bat && !(bat.charging && bat.level === 1) ? { source: bat.charging ? "ac" : "battery", level: bat.level } : null;
+      }).catch(() => null);
+      rec.step("power-at-end", { power });
       await pullFrames();
       const stats = await page.evaluate(() => window.__qBench?.stats() ?? null);
+      // The page's own words: not written while its bearer is unknown.
+      if (!rec.holding) rec.step("bench-stats", { stats });
       rec.json("bench-windows.json", { windows });
       rec.json("bench-frames.json", { frames });
-      rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...dedupStatsRows(postedStats, sid)]);
+      const statsRows = dedupStatsRows(postedStats, sid);
+      rec.jsonl("metrics.jsonl", [...benchRows(windows, 0), ...statsRows]);
       // After the run's own evidence, on its own catch: a page that cannot hand its pictures back loses only them.
       if (params.frame_every) {
         let saved = 0;
@@ -397,6 +413,9 @@ export default {
       result = {
         criteria: judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
         clock_offset_ms: known ? known.offset_ms : null,
+        // For network.json and the manifest (run.mjs); not part of scenario.json.
+        rtt_samples: statsRows.map((r) => r.metrics.rtt_ms).filter(finite),
+        av_offset_measured: avOffsets.length > 0,
       };
       // A session that is already over before this run's own stop was not held: whatever the criteria say.
       if (TERMINAL.includes(row.state)) result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };

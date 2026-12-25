@@ -752,7 +752,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "P1",
-      "why": "candidate-pair currentRoundTripTime at poll time. Half of it is what network_pacing_ms uses as the one-way estimate."
+      "why": "WebRTC: candidate-pair currentRoundTripTime at poll time. WebTransport: the control stream's ping and pong. Half of it is what network_pacing_ms uses as the one-way estimate."
     },
     {
       "key": "jitter_buffer_ms",
