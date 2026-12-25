@@ -215,9 +215,12 @@ plane handles both things that follow:
   each agent reconnects, the control plane renumbers that host's settings above the agent's.
   Saved values do not change. A renumbered setting shows as pending until the host confirms it;
   one that needs a host restart waits for your approval, even if the value is the same.
-  A setting you changed after the restore and before its host reconnected can still show as
-  failed (`revision_conflict`) when one of its values is Automatic or left to the deployment
-  setting: save it again.
+  A setting you changed after the restore and before its host reconnected can still be
+  refused by the host (`revision_conflict`) when one of its values is Automatic or left to the
+  deployment setting. It shows as failed, or, if it needs a host restart, stays pending after
+  you approve it: save it again.
+  An encoder set to Automatic that the host re-resolved after the dump was taken is offered
+  for approval again when the restored record and the running host disagree.
 - **A host held for "Agent journal review".** A host that restarted for a setting change after
   the dump was taken stays `draining`: its agent's journal records a change the database has no
   record of. In Fleet, open the host and choose **Review entries** on that line, check the
