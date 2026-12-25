@@ -380,8 +380,8 @@ func (b *RelayBus) logDropped(sessionID string, n int) {
 // isCodedError reports whether frame is a host `error` carrying a `code`; the relay
 // reads nothing else of the message.
 func isCodedError(frame []byte) bool {
-	m, _ := ExactStrings(frame, "type", "code")
-	return m["type"] == "error" && m["code"] != ""
+	var m struct{ Type, Code string }
+	return json.Unmarshal(frame, &m) == nil && m.Type == "error" && m.Code != ""
 }
 
 // SendSignaling wraps innerMsg (raw Phase 0 JSON) in a signaling envelope and

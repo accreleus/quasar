@@ -1,6 +1,6 @@
 package signal
 
-import "github.com/accreleus/quasar/control-plane/internal/agentws"
+import "encoding/json"
 
 // defaultPc is the PeerConnection a signaling message belongs to when it
 // carries no `pc` field. signaling.md (#304 amendment): "`pc` is optional. When
@@ -20,10 +20,10 @@ type signalFrameView struct {
 // JSON object (the wire permits any valid JSON — see validateBrowserFrame)
 // classifies as the empty kind, which every caller treats as "not interesting".
 func classifySignalFrame(frame []byte) (kind, pc string) {
-	// By exact name, as the host's decoder reads them: a struct decode would also take `Type`
-	// or `PC`, and stamp or count a frame the host reads as something else.
-	m, _ := agentws.ExactStrings(frame, "type", "pc")
-	v := signalFrameView{Type: m["type"], Pc: m["pc"]}
+	var v signalFrameView
+	if err := json.Unmarshal(frame, &v); err != nil {
+		return "", defaultPc
+	}
 	if v.Pc == "" {
 		return v.Type, defaultPc
 	}
