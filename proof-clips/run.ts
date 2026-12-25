@@ -149,8 +149,10 @@ add("03-1862-admin", async () => {
     await c.press(c.page.getByRole("tab", { name: "Failed sessions" }));
     await c.say("It is listed under Failed", 3000); await c.still("list");
     await c.press(text(c, f.APPS[0].name));
+    await c.say("Its page keeps the reason under Diagnostics", 2500);
+    await c.press(c.page.locator("summary", { hasText: "Diagnostics" }));
     await c.see(text(c, "Nobody connected to this session"), "the headline");
-    await c.say("Its page gives the same headline, and the host's own words", 5000); await c.still("detail");
+    await c.say("The same headline as the player saw, and the host's own words", 5000); await c.still("detail");
   });
 });
 add("03-1795-relaunch", async () => {
