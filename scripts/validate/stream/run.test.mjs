@@ -3049,6 +3049,7 @@ test("stream-hold drains only what the page recorded since the last drain, and t
 // ── stream-shaped (#1286): timed shaping hook + per-window summary ──────────
 import {
   check as checkShaped,
+  judgeShaped,
   checkTransitionTiming,
   COUNTER_EDGE_TOLERANCE_MS,
   hooks as shapedHooks,
@@ -4087,4 +4088,46 @@ print(json.dumps([[s["ts_unix_ms"], ph(s["ts_unix_ms"])] for s in p["samples"] i
   const out = spawnSync("python3", ["-c", py, path.resolve(HERE, "../../dx/bench_submit.py"), path.join(r.dir, "01-stream-shaped"), path.resolve(HERE, "../../..")], { encoding: "utf8" });
   assert.equal(out.status, 0, out.stderr);
   assert.deepEqual(JSON.parse(out.stdout), want, "bench files every posted /stats gauge in the phase the scenario judged it in");
+});
+
+test("judgeShaped: recovery and freeze use the plan's limits, and are null with the reason without one (#1286)", () => {
+  // 60 s hold, shape applied at 25 s and cleared at 40 s; the stream stops from 30 s to 44 s.
+  const windows = Array.from({ length: 60 }, (_, i) => ({ t_start_ms: T0 + i * 1000, t_end_ms: T0 + (i + 1) * 1000, n: i >= 30 && i < 44 ? 0 : 60, no_image: 0 }));
+  const all = Array.from({ length: 3600 }, (_, i) => ({ present_ms: T0 + (i * 1000) / 60 })).filter((f) => f.present_ms < T0 + 30_000 || f.present_ms >= T0 + 44_000);
+  const run = (params, more = {}) => Object.fromEntries(judgeShaped({ params, windows, frames: all, firstFrameMs: T0, shapeAppliedMs: T0 + 25_000, shapeClearedMs: T0 + 40_000, holdEndMs: T0 + 60_000, thresholds: T, ...more }).map((c) => [c.id, c]));
+
+  const none = run({});
+  assert.deepEqual([none.recovers_after_clear.pass, none.longest_freeze.pass, none.abr_follows_mode.pass], [null, null, null]);
+  assert.match(none.recovers_after_clear.expected, /no recover_within_s/);
+  assert.match(none.longest_freeze.expected, /no freeze_max_s/);
+  assert.equal(none.longest_freeze.observed, 14);
+  assert.equal(none.recovers_after_clear.observed.slow_seconds, 4);
+
+  const ok = run({ recover_within_s: 5, freeze_max_s: 15 });
+  assert.deepEqual([ok.recovers_after_clear.pass, ok.longest_freeze.pass], [true, true]);
+  const bad = run({ recover_within_s: 2, freeze_max_s: 10 });
+  assert.deepEqual([bad.recovers_after_clear.pass, bad.longest_freeze.pass], [false, false]);
+
+  // No shape applied, and windows that stop before the hold end, are not judged as passes.
+  const unshaped = run({ recover_within_s: 5, freeze_max_s: 15 }, { shapeClearedMs: null });
+  assert.deepEqual([unshaped.recovers_after_clear.pass, unshaped.longest_freeze.pass], [null, null]);
+  const short = run({ recover_within_s: 5, freeze_max_s: 15 }, { windows: windows.slice(0, 41) });
+  assert.deepEqual([short.recovers_after_clear.pass, short.longest_freeze.pass], [null, null]);
+  assert.deepEqual(judgeShaped({ params: { verdict: "keyed" }, thresholds: T }), []);
+});
+
+test("network.json records where a shape was applied, also when the scenario then fails (#1286)", async () => {
+  const entry = { scenario: "stream-shaped", params: { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 30, shape: "c2", shape_at_s: 5, shape_for_s: 5 } };
+  const network = async (script) => {
+    const r = await runReal(world(), entry, { hooksDir: mkHooks(script, ["shape-c2"]) });
+    return { status: r.sc().status, ids: r.sc().criteria.map((c) => c.id), ...JSON.parse(read(r.dir, "network.json")) };
+  };
+  const failed = await network('[ "$1" = apply ] && echo where=client-ingress\n[ "$1" = clear ] && exit 1');
+  assert.equal(failed.status, "error");
+  assert.equal(failed.shaping, "c2");
+  assert.deepEqual(failed.shaping_applied, [{ scenario: "01-stream-shaped", shape: "c2", where: "client-ingress" }]);
+  // A place outside the closed set of roles is not written.
+  const unnamed = await network('[ "$1" = apply ] && echo where=some-machine');
+  assert.equal(unnamed.shaping_applied[0].where, null);
+  for (const id of ["recovers_after_clear", "longest_freeze", "abr_follows_mode"]) assert.ok(unnamed.ids.includes(id), `scenario.json has no ${id}`);
 });

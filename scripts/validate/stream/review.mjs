@@ -527,10 +527,37 @@ function keyedReviewCriteria(dir, name, scenario, samples) {
   ];
 }
 
+/**
+ * "ABR moved the way its mode says" for a shaped run that is not `keyed` (#1286), from the host half:
+ * replaces the client's null `abr_follows_mode`. `off`: the setpoint does not change. Any other mode:
+ * when the plan says the shape is below the stream's rate (`abr_down`), its median is lower while impaired.
+ */
+function shapedAbrCriteria(dir, name, scenario, samples) {
+  if (scenario.scenario !== "stream-shaped" || !scenario.criteria.some((c) => c.id === "abr_follows_mode")) return [];
+  const mode = readJsonIfExists(path.join(dir, name, "conditions.json"))?.effective?.abr_mode;
+  const crit = (pass, observed, expected) => [{ id: "abr_follows_mode", pass, observed, expected }];
+  if (typeof mode !== "string") return crit(null, null, "not judged: no effective abr_mode (host half not collected)");
+  // The agent's rows are on the windows' clock once collected (marks.jsonl); it reports no setpoint with ABR off.
+  const read = (phase) => {
+    const w = scenario.windows?.[phase];
+    const rows = samples.filter((s) => s.source === "agent" && Number.isFinite(w?.from_ms) && s.ts_unix_ms >= w.from_ms && s.ts_unix_ms <= w.to_ms);
+    return { rows: rows.length, setpoints: rows.map((s) => s.metrics.abr_setpoint_kbps).filter(Number.isFinite) };
+  };
+  const pre = read("pre");
+  const impaired = read("impaired");
+  if (!pre.rows || !impaired.rows) return crit(null, { abr_mode: mode }, "not judged: no agent sample in the pre or impaired window");
+  const mid = (xs) => (xs.length ? median(xs) : null);
+  const observed = { abr_mode: mode, pre_kbps: mid(pre.setpoints), impaired_kbps: mid(impaired.setpoints) };
+  if (mode === "off") return crit(new Set([...pre.setpoints, ...impaired.setpoints]).size <= 1, observed, "abr_mode off: the setpoint does not change");
+  if (scenario.params?.abr_down !== true) return crit(null, observed, "not judged: the plan does not say this shape is below the stream's rate (abr_down)");
+  if (observed.pre_kbps === null || observed.impaired_kbps === null) return crit(null, observed, "not judged: no abr_setpoint_kbps in the pre or impaired window");
+  return crit(observed.impaired_kbps < observed.pre_kbps, observed, `abr_mode ${mode}: the median setpoint is lower while impaired than before`);
+}
+
 function scenarioReview(dir, name, thresholds) {
   const scenario = readJson(path.join(dir, name, "scenario.json"));
   const samples = readJsonl(path.join(dir, name, "metrics.jsonl"));
-  const extra = keyedReviewCriteria(dir, name, scenario, samples);
+  const extra = [...keyedReviewCriteria(dir, name, scenario, samples), ...shapedAbrCriteria(dir, name, scenario, samples)];
   const byId = new Map();
   for (const c of [...scenario.criteria, ...extra]) byId.set(c.id, c);
   const criteria = [...byId.values()]

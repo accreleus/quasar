@@ -5,7 +5,7 @@
 // `scenario.json`. Reads only what the product exposes; wraps no browser API.
 import { benchRows } from "../benchfold.mjs";
 import { cannotRun, errorReason, FIRST_FRAME_LIMIT_S, finite, play, probe, shotCovered, shown, signIn, skipped, verdict, watchApiErrors } from "./stream-common.mjs";
-import { check as holdCheck, judge, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
+import { check as holdCheck, framelessSeconds, hitchCount, instrumentShare, INSTRUMENT_MIN_SHARE, judge, observeWindows, PARAM_KEYS as HOLD_PARAM_KEYS } from "./stream-hold.mjs";
 import { fallbackEvents } from "./transport-fallback.mjs";
 
 export const name = "stream-shaped";
@@ -13,7 +13,7 @@ export const SHAPE_LEVEL = /^[a-z0-9-]{1,40}$/;
 /** The one symbolic shape check (a level name, never a command), shared by this scenario, run.mjs and post.mjs. */
 export const isShapeLevel = (v) => typeof v === "string" && SHAPE_LEVEL.test(v);
 export const DEFAULT_ONSET_S = 15;
-export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s", "verdict", "onset_s"];
+export const PARAM_KEYS = [...HOLD_PARAM_KEYS, "shape", "shape_at_s", "shape_for_s", "verdict", "onset_s", "recover_within_s", "freeze_max_s", "abr_down"];
 export const TRANSITION_TOLERANCE_MS = 2000;
 export const COUNTER_EDGE_TOLERANCE_MS = 2000;
 // The browser polls /stats every 1 s and posts every 5 s: a sample at or past the hold end is posted within ~6 s.
@@ -108,7 +108,7 @@ export function hooks(p) {
 
 /** Why `p` cannot be run, or null. */
 export function check(p) {
-  const { shape, shape_at_s, shape_for_s, verdict: mode, onset_s, ...rest } = p;
+  const { shape, shape_at_s, shape_for_s, verdict: mode, onset_s, recover_within_s, freeze_max_s, abr_down, ...rest } = p;
   if (!isShapeLevel(shape)) {
     return `shape must be a level matching ${SHAPE_LEVEL} (e.g. c2), got ${shown(shape)}`;
   }
@@ -124,8 +124,23 @@ export function check(p) {
   if (onset_s !== undefined && (!finite(onset_s) || onset_s <= 0 || onset_s >= shape_for_s)) {
     return `onset_s must be a positive finite number of seconds less than shape_for_s (${shape_for_s}), got ${shown(onset_s)}`;
   }
+  if (recover_within_s !== undefined && (!finite(recover_within_s) || recover_within_s < 0)) {
+    return `recover_within_s must be a non-negative finite number of seconds, got ${shown(recover_within_s)}`;
+  }
+  if (freeze_max_s !== undefined && (!finite(freeze_max_s) || freeze_max_s < 0)) {
+    return `freeze_max_s must be a non-negative finite number of seconds, got ${shown(freeze_max_s)}`;
+  }
+  if (abr_down !== undefined && abr_down !== true) {
+    return `abr_down must be true when set, got ${shown(abr_down)}`;
+  }
+  if (mode === "keyed" && [recover_within_s, freeze_max_s, abr_down].some((v) => v !== undefined)) {
+    return "recover_within_s, freeze_max_s and abr_down are not judged for verdict \"keyed\"";
+  }
   const base = holdCheck(rest);
   if (base) return base;
+  if (recover_within_s !== undefined && recover_within_s >= rest.hold_s - shape_at_s - shape_for_s) {
+    return `recover_within_s (${recover_within_s}) must be shorter than the post window (hold_s - shape_at_s - shape_for_s)`;
+  }
   if (shape_at_s + shape_for_s > rest.hold_s) {
     return `shape_at_s (${shape_at_s}) + shape_for_s (${shape_for_s}) exceeds hold_s (${rest.hold_s})`;
   }
@@ -373,6 +388,88 @@ export function judgeKeyed({ windows, params }) {
       observed: "client half only",
       expected: "host half verified (effective encoder, abr_mode=smooth, keyed pacing mode, ABR writes, encoder-forced keyframes; #1287)",
     },
+  ];
+}
+
+/** Do `obs` reach both ends of [from, to] (within the counter edge tolerance)? */
+const covers = (obs, from, to) => obs.length > 0 && obs[0].t_start_ms <= from + COUNTER_EDGE_TOLERANCE_MS && obs.at(-1).t_end_ms >= to - COUNTER_EDGE_TOLERANCE_MS;
+
+/** The longest unbroken run of frameless one-second bench windows, in seconds. */
+function longestFreezeS(obs) {
+  let longest = 0;
+  let from = null;
+  let to = null;
+  for (const w of obs) {
+    if (framelessSeconds([w]) === 0) {
+      from = null;
+      continue;
+    }
+    if (from === null || w.t_start_ms - to > 1000) from = w.t_start_ms;
+    to = w.t_end_ms;
+    longest = Math.max(longest, (to - from) / 1000);
+  }
+  return longest;
+}
+
+/**
+ * The three criteria of a shaped run that is not `keyed` (#1286): recovered after the clear, ABR moved
+ * the way its mode says, no freeze over the limit. The limits are the plan's (the thresholds file has
+ * none for them); without one the criterion is `pass: null` and says so. `abr_follows_mode` needs the
+ * host half, so here it is always null and `review.mjs` judges it after `e2e-collect`.
+ */
+export function judgeShaped({ params, windows = [], frames = [], videoSamples = [], hidden = [], malformedFrames = false, firstFrameMs = null, shapeAppliedMs = null, shapeClearedMs = null, holdEndMs = null, thresholds: T }) {
+  if (params?.verdict !== undefined) return [];
+  const obs = windows.every((w) => finite(w?.t_start_ms) && finite(w?.t_end_ms)) ? observeWindows(windows, T.warmup_exclude_s, hidden) : [];
+  const counted = obs.every((w) => finite(w.n) && finite(w.no_image));
+  const shaped = [firstFrameMs, shapeAppliedMs, shapeClearedMs, holdEndMs].every(finite);
+  const notShaped = "not judged: the shape was not applied and cleared during a hold with a first frame";
+
+  // Recovery: from `recover_within_s` after the clear to the hold end, the product's own present cadence rule, and no second
+  // too slow for that rule to read (a stream at 2 fps has no cadence to fail).
+  const limit = params.recover_within_s;
+  const from = shaped ? shapeClearedMs + (limit ?? 0) * 1000 : null;
+  let observed = null;
+  let why = shaped ? null : notShaped;
+  if (shaped) {
+    const span = obs.filter((w) => w.t_start_ms >= from && w.t_end_ms <= holdEndMs);
+    const share = instrumentShare(frames, videoSamples, from, holdEndMs);
+    const cad = hitchCount(frames, from, holdEndMs, hidden, T);
+    if (!counted || malformedFrames || share?.malformed) why = "not judged: the bench evidence has a value that is not a number";
+    else if (!covers(span, from, holdEndMs)) why = "not judged: the bench windows do not cover the span to the hold end";
+    else {
+      const slow = span.filter((w) => w.n < T.present_min_samples && !(w.no_image > 0)).length;
+      observed = { slow_seconds: slow, hitch_seconds: cad.judged ? cad.hitches : null };
+      if (share?.decoded && share.seen / share.decoded < INSTRUMENT_MIN_SHARE) why = "not judged: the bench callback saw too few of the decoded frames to judge the cadence (issue #1304)";
+      else if (!cad.judged && slow === 0) why = `not judged: no second had ${T.present_min_samples} present intervals`;
+    }
+  }
+  const rule = `no second with fewer than ${T.present_min_samples} frames and < ${T.hitch_min_samples} seconds with present-interval sd >= ${T.hitch_sd_ms} ms`;
+  const recovered = {
+    id: "recovers_after_clear",
+    pass: why !== null || limit === undefined ? null : observed.slow_seconds === 0 && observed.hitch_seconds < T.hitch_min_samples,
+    observed,
+    expected: why ?? (limit === undefined ? `not judged: the plan has no recover_within_s (observed is the whole post window)` : `${rule}, from ${limit} s after the clear to the hold end`),
+  };
+
+  // Freeze: over the whole judged hold. One over the limit fails even where the windows stop early.
+  const max = params.freeze_max_s;
+  const longest = shaped && counted && obs.length ? longestFreezeS(obs.filter((w) => w.t_end_ms <= holdEndMs)) : null;
+  const covered = shaped && covers(obs, shapeAppliedMs, holdEndMs);
+  const over = max !== undefined && longest !== null && longest > max;
+  const freeze = {
+    id: "longest_freeze",
+    pass: max === undefined || longest === null ? null : over ? false : covered ? true : null,
+    observed: longest,
+    expected: !shaped ? notShaped
+      : max === undefined ? "not judged: the plan has no freeze_max_s (observed is in seconds)"
+      : longest === null || (!over && !covered) ? "not judged: the bench windows do not cover the shaped run"
+      : `<= ${max} s without a frame (one-second bench windows), after the ${T.warmup_exclude_s} s warm-up`,
+  };
+
+  return [
+    recovered,
+    freeze,
+    { id: "abr_follows_mode", pass: null, observed: null, expected: "not judged: the ABR mode and setpoint are in the host half (e2e-collect, then e2e-review)" },
   ];
 }
 
@@ -634,11 +731,11 @@ export default {
         criteria: [
           ...judge({ params, session: row, windows, frames, firstFrameS, stats, hidden, videoSamples, malformedFrames, thresholds: ctx.thresholds }),
           ...judgeKeyed({ windows: windowSummary, params }),
+          ...judgeShaped({ params, windows, frames, videoSamples, hidden, malformedFrames, firstFrameMs: firstFrameBrowserMs, shapeAppliedMs, shapeClearedMs, holdEndMs: holdEndBrowserMs, thresholds: ctx.thresholds }),
         ],
         clock_offset_ms: known ? known.offset_ms : null,
         fallback_after_shape_s: fallbackAfterShapeS(postedFallbacks, sid, shapeAppliedMs),
         windows: windowSummary,
-        ...(applied ? { shaping: params.shape } : {}),
       };
       if (TERMINAL.includes(row.state)) {
         result = { ...result, status: "error", reason: `the session ended during the hold (it was ${row.state} before this run stopped it)` };
