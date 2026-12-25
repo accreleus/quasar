@@ -517,6 +517,30 @@ func TestCheckedMeansSent(t *testing.T) {
 	hook(nil)
 }
 
+// A blocked host row costs only the command that needs it: the read under the host's gate gives up
+// well before the ack deadline, so the acks of other sessions on the host are not held up.
+// Red when sendAppCommand reads on the caller's ctx.
+func TestABlockedRootsReadGivesUpBeforeTheAckDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*rootsReadTimeout)
+	defer cancel()
+	f := newWarmFixture(t, 8)
+	epoch, _ := f.disp.CurrentHomeCommandEpoch(f.hostID)
+	tx, err := f.pool.Begin(ctx)
+	must(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	_, err = tx.Exec(ctx, `SELECT 1 FROM hosts WHERE id = $1::uuid FOR UPDATE`, f.hostID)
+	must(t, err)
+	_, queued, err := f.store.sendAppCommand(ctx, epoch, f.hostID, "c", func([]string, bool) any {
+		return agentws.SessionStartCmd{Type: "session_start", ID: "c", SessionID: "blocked"}
+	})
+	if !errors.Is(err, errReservedRootsUnread) || queued {
+		t.Errorf("behind a locked host row: (queued=%v, %v), want it unsent for unread roots", queued, err)
+	}
+	if ctx.Err() != nil {
+		t.Error("the read used up the caller's whole deadline")
+	}
+}
+
 // A connection that is gone at sendSessionStart's first look may be back, without drive support
 // and with a root declared, by the time of the send: the start still goes through the ordered
 // queue, which checks both. Red when `ordered` starts as false there.

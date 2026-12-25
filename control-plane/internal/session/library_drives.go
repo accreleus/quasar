@@ -252,8 +252,12 @@ var errDriveCommandWithheld = errors.New("the agent connection does not support 
 // sent (fail-closed).
 var errReservedRootsUnread = errors.New("the host's reserved roots could not be read")
 
-// releaseTimeout bounds sendAppCommand's rollback, which runs under the host's lifecycle gate.
-const releaseTimeout = 5 * time.Second
+// sendAppCommand's database work runs under the host's lifecycle gate, which acks for the host's
+// other sessions wait behind: rootsReadTimeout bounds its read, releaseTimeout its rollback.
+const (
+	rootsReadTimeout = 3 * time.Second
+	releaseTimeout   = 5 * time.Second
+)
 
 // orderedEpoch is a command epoch with an ordered queue; every agentws.Registry epoch is one.
 type orderedEpoch interface {
@@ -294,13 +298,15 @@ func (s *Store) sendAppCommand(ctx context.Context, epoch agentws.HomeCommandEpo
 	}
 	drives := ordered.SupportsLibraryDrives()
 	return ordered.SendWithAckOrdered(ctx, id, func() (any, func(), error) {
+		ctx, cancel := context.WithTimeout(ctx, rootsReadTimeout)
+		defer cancel()
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: %w", errReservedRootsUnread, err)
 		}
 		release := func() {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-			defer cancel()
+			rctx, done := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+			defer done()
 			_ = tx.Rollback(rctx)
 		}
 		var locked string
