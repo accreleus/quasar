@@ -492,6 +492,67 @@ fn a_waiter_on_a_deleted_lock_file_never_deletes_the_next_holders() {
     assert_eq!(helper_files(&engine), Vec::<String>::new());
 }
 
+/// A scan finishes and deletes its journal after a GPU probe listed it: that is no
+/// unreadable record, which would refuse the probe as `Busy`.
+#[test]
+fn a_journal_deleted_after_the_listing_is_not_a_failure() {
+    let engine = Engine::new();
+    engine.state.lock().unwrap().keep_running = true;
+    let client = engine.client();
+    start_scan(&client);
+    let (records, failure) = docker::helpers::scan_journals_with_hook(&engine.config, |journal| {
+        std::fs::remove_file(journal).unwrap();
+    })
+    .unwrap();
+    assert!(records.is_empty());
+    assert_eq!(failure, None);
+}
+
+/// Runs a scan that must fail after it took its lock and before any create.
+fn assert_failed_start_leaves_nothing(engine: &Engine) {
+    let run = plan(
+        &[read_request(0, "/srv/games", deadline(4000))],
+        Instant::now(),
+    )
+    .unwrap();
+    let client = engine.client();
+    client
+        .run_library_scan(helper_identity(IMAGE.into()), run)
+        .wait()
+        .unwrap_err();
+    // The name inspect is the first request made under the lock.
+    assert_eq!(engine.requests("GET /containers/"), 1);
+    assert_eq!(engine.requests("POST /containers/create"), 0);
+    // A cancelled operation is dropped just after its caller hears of the timeout.
+    let until = deadline(2000);
+    while !helper_files(engine).is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(helper_files(engine), Vec::<String>::new());
+}
+
+#[test]
+fn a_scan_whose_image_cannot_be_pinned_leaves_no_lock_file() {
+    let engine = Engine::new();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.podman = true;
+        s.image_missing = true;
+    }
+    assert_failed_start_leaves_nothing(&engine);
+}
+
+#[test]
+fn a_scan_cancelled_before_its_first_journal_leaves_no_lock_file() {
+    let mut engine = Engine::new();
+    engine.config.deadline = Duration::from_millis(500);
+    let gate = Arc::new(LogGate::default());
+    engine.state.lock().unwrap().pause_mutation_reply =
+        Some(("GET /containers/".into(), gate.clone()));
+    assert_failed_start_leaves_nothing(&engine);
+    gate.released.store(true, Ordering::SeqCst);
+}
+
 /// Over-cap output, a failed helper and a timeout each leave the scan ok and incomplete,
 /// keeping what the home itself holds.
 #[test]

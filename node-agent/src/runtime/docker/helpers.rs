@@ -1168,6 +1168,9 @@ async fn create_or_adopt_inner(
         let _ = inspect(&docker, &intent).await?;
         return Ok((docker, journal, intent));
     }
+    if library_scan.is_some() {
+        journal.delete_lock_unless_written();
+    }
     // One probe at a time per host: a second one would contend for the same
     // GPU while the first is still unaccounted for. Refused before any create.
     if gpu_probe.is_some() && another_probe_unreconciled(config)? {
@@ -2019,6 +2022,14 @@ fn retired_at_boot(profile: HelperProfile) -> bool {
 fn scan_journals(
     config: &RuntimeConfig,
 ) -> Result<(Vec<HelperIntent>, Option<ErrorKind>), RuntimeError> {
+    scan_journals_with_hook(config, |_| {})
+}
+
+/// `on_listed` runs with a journal's path before it is opened.
+pub(crate) fn scan_journals_with_hook(
+    config: &RuntimeConfig,
+    on_listed: impl Fn(&std::path::Path),
+) -> Result<(Vec<HelperIntent>, Option<ErrorKind>), RuntimeError> {
     let root = config
         .image_state_path
         .as_ref()
@@ -2058,18 +2069,22 @@ fn scan_journals(
         }
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let mut bytes = Vec::new();
-        if std::fs::OpenOptions::new()
+        on_listed(&path);
+        match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .and_then(|file| {
                 file.take((MAX_JOURNAL_BYTES + 1) as u64)
                     .read_to_end(&mut bytes)
-            })
-            .is_err()
-        {
-            fail(ErrorKind::Unavailable);
-            continue;
+            }) {
+            Ok(_) => {}
+            // Deleted since the listing: its operation is over.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                fail(ErrorKind::Unavailable);
+                continue;
+            }
         }
         if bytes.len() > MAX_JOURNAL_BYTES {
             fail(ErrorKind::Protocol);
@@ -2150,7 +2165,10 @@ pub(crate) async fn retire_gpu_probes(config: &RuntimeConfig) -> Result<(), Runt
 
 async fn reconcile_probe(config: &RuntimeConfig, operation: &str) -> Result<(), RuntimeError> {
     let journal = HelperJournal::acquire(config, operation).await?;
-    let intent = journal.read_recorded()?.ok_or(ErrorKind::UnknownOutcome)?;
+    // A journal is deleted only when its operation is over, so nothing is left to retire.
+    let Some(intent) = journal.read_recorded()? else {
+        return Ok(());
+    };
     if intent.phase == HelperPhase::Completed {
         return Ok(());
     }

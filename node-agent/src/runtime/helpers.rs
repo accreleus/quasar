@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Two 4KiB raw streams can expand to six bytes per byte in JSON. Leave room
 // for escaped output plus the fixed request/identity record.
@@ -276,6 +277,8 @@ fn default_phase() -> HelperPhase {
 /// operation and the record is bounded on both read and write.
 pub(crate) struct HelperJournal {
     path: PathBuf,
+    /// Set while a new operation has no journal yet, see `delete_lock_unless_written`.
+    unwritten: AtomicBool,
     _lease: std::fs::File,
 }
 impl HelperJournal {
@@ -341,6 +344,7 @@ impl HelperJournal {
         };
         Ok(Self {
             path: root.join(key),
+            unwritten: false.into(),
             _lease: lease,
         })
     }
@@ -399,7 +403,13 @@ impl HelperJournal {
             .and_then(|_| file.sync_all())
             .map_err(|_| super::ErrorKind::Unavailable)?;
         std::fs::rename(&temp, &self.path).map_err(|_| super::ErrorKind::Unavailable)?;
+        self.unwritten.store(false, Ordering::Relaxed);
         self.sync_parent()
+    }
+    /// Deletes the lock file on drop if no journal was written by then. On drop, because
+    /// the client's deadline cancels an operation by dropping it.
+    pub fn delete_lock_unless_written(&self) {
+        self.unwritten.store(true, Ordering::Relaxed);
     }
     /// Used only when Docker conclusively rejected a mutation before creating
     /// anything. Ambiguous mutations intentionally retain their journal.
@@ -423,5 +433,12 @@ impl HelperJournal {
         std::fs::File::open(self.path.parent().unwrap())
             .and_then(|f| f.sync_all())
             .map_err(|_| super::ErrorKind::Unavailable.into())
+    }
+}
+impl Drop for HelperJournal {
+    fn drop(&mut self) {
+        if *self.unwritten.get_mut() {
+            let _ = self.delete_completed();
+        }
     }
 }

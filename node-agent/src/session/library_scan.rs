@@ -815,7 +815,7 @@ fn walk_home_until_with_hook(
         if full {
             break;
         }
-        // Follows the open, so a failure names the component that caused it.
+        // Grows by each component as it is opened, so a failure names the one that caused it.
         let mut path = root_path.to_path_buf();
         match open_rel_dir_nofollow_with_hook(&root, rel, |seg| path.push(seg)) {
             Ok(DirResolveFd::Dir(dir)) => {
