@@ -1040,8 +1040,7 @@ impl ContainerRuntime {
             anyhow::bail!("Cannot launch an app with unverified host mounts: {error}");
         }
         // A swap (P2-07) briefly runs the old and new app containers at once, so a
-        // per-generation name override avoids a collision; the demo path passes None
-        // and gets the stable per-session name.
+        // per-generation name override avoids a collision.
         let name = params
             .container_name
             .clone()
@@ -1618,47 +1617,6 @@ fn resolve_network_with(spec_network: Option<&str>, host_knob: Option<&str>) -> 
         );
     }
     Ok(value)
-}
-
-impl ContainerSpec {
-    /// Build a spec from the environment for the demo/dev path (`node-agent session
-    /// --image ...` / `QUASAR_APP_IMAGE`); the control-plane path builds from the
-    /// assign's `AppSpec`. `None` when no image is configured (bare compositor).
-    pub fn from_env() -> Option<ContainerSpec> {
-        let image = std::env::var("QUASAR_APP_IMAGE")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        let args = std::env::var("QUASAR_APP_ARGS")
-            .ok()
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .unwrap_or_default();
-        // GPU on by default for a real app (game streaming); opt out explicitly.
-        let gpu = !matches!(
-            std::env::var("QUASAR_APP_GPU").ok().as_deref(),
-            Some("0") | Some("false")
-        );
-        // Knob: QUASAR_APP_EXIT_POLICY. D2/D3: absent or unrecognized ⇒ `fail`.
-        let on_app_exit = match std::env::var("QUASAR_APP_EXIT_POLICY").as_deref() {
-            Ok("keep") => AppExitPolicy::Keep,
-            _ => AppExitPolicy::Fail,
-        };
-        Some(ContainerSpec {
-            image,
-            args,
-            env: BTreeMap::new(),
-            mounts: Vec::new(),
-            gpu,
-            no_new_privileges: true,
-            on_app_exit,
-            // No catalog row on this path: `None` keeps the
-            // QUASAR_CONTAINER_NETWORK-else-none chain, and the profile knob stays off.
-            network: None,
-            systempaths_unconfined: false,
-            require_local_image: false,
-            direct_display: false,
-            compat_tools: Vec::new(),
-        })
-    }
 }
 
 /// Per-launch wiring the agent computes at `session_start` time (not part of the

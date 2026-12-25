@@ -79,13 +79,6 @@ use crate::runtime::ErrorKind;
 /// (10 s) can finish and free the admission slot, with a little slack.
 pub const STOP_RETRY_BUDGET: Duration = Duration::from_secs(12);
 
-/// The demo host (`session::host::SessionHost`) drops inside `handle_peer`, on a
-/// Tokio worker, so its release gets a much smaller allowance. It already blocks
-/// that worker on a full `stop_application` + `cleanup_application`, so this adds
-/// seconds, not an order of magnitude, and it is the whole session end's
-/// allowance rather than a per-call one.
-pub const DEMO_STOP_RETRY_BUDGET: Duration = Duration::from_secs(2);
-
 /// Upper bound on iterations of one retry loop. Belt-and-braces next to
 /// [`RetryBudget`]: an admission `Busy` returns synchronously, so without this
 /// the loop would spin at [`STOP_PAUSE`] resolution for the whole budget.
@@ -367,11 +360,9 @@ pub fn action_this_chance(action: UdevAction, final_chance: bool, mount_live: bo
 }
 
 /// Apply one settled stop outcome to the session's udev export and return the
-/// state to store back. The whole udev half of a release lives here, so the
-/// production session (`source::SharedSessionRuntime::apply`) and the demo host
-/// (`host::SessionHost::release`) cannot drift: they differ only in how they
-/// hold `state` (atomics behind an `Arc` vs. plain fields), which is why this
-/// takes and returns it by value instead of owning it.
+/// state to store back. The whole udev half of a release lives here.
+/// `state` goes in and out by value because the caller
+/// (`source::SharedSessionRuntime::apply`) holds it as atomics behind an `Arc`.
 pub fn settle_udev(
     session: &str,
     report: StopAttempt,

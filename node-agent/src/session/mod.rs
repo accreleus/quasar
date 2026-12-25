@@ -2,10 +2,8 @@
 //! negotiation, as a launchable parameterized session. Resolution/framerate/bitrate are
 //! per-session [`StreamParams`], mirroring `session_assign.stream` (`protocol/agent-api.md`).
 //!
-//! [`pipeline::build_session_pipeline`] is transport-agnostic: outbound signaling
-//! (offer/ICE) goes on an mpsc channel, inbound via [`server::handle_inbound`]. Both the
-//! direct WebSocket server ([`server::serve_direct`]) and the control-plane signaling
-//! relay drive the same pipeline core.
+//! [`pipeline`] is transport-agnostic: outbound signaling (offer/ICE) goes on an mpsc
+//! channel, inbound through [`server`]. The control-plane signaling relay drives both.
 
 pub mod abr;
 pub mod adaptation;
@@ -47,7 +45,6 @@ pub mod settings;
 // Shared GstCudaContext FFI (zero-copy NVENC). Only with `--features cuda`.
 #[cfg(feature = "cuda")]
 pub mod cuda_share;
-pub mod host;
 pub mod input;
 pub(crate) mod keymap;
 pub mod ladder;
@@ -199,7 +196,7 @@ impl Codec {
 }
 
 /// Per-session stream parameters. Mirrors the `stream` object of `session_assign`
-/// (`protocol/agent-api.md`); env/flags supply them on the standalone path.
+/// (`protocol/agent-api.md`); the environment supplies them to the probes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamParams {
     pub width: i32,
@@ -443,7 +440,7 @@ pub struct SessionConfig {
     pub runtime_dir: String,
     /// PulseAudio socket URI (`unix:/path/to/native`) for `pulsesrc` and the app
     /// container's `PULSE_SERVER`. `None` ⇒ no sidecar, and `use_test_audio` should then
-    /// be true. Populated by [`host::SessionHost::prepare`].
+    /// be true. Populated by [`source::SessionResources::prepare`].
     pub pulse_server: Option<String>,
     /// Why this session fell back to silent audio when it wanted real audio; `None` on
     /// the healthy path and under test audio. Reported on `effective_media.audio` so a
@@ -505,8 +502,7 @@ pub struct SessionConfig {
     /// `config_update.console_config`. A `local_only` session needs it enabled; a streamed
     /// session never reads it.
     pub console_config: Option<crate::messages::ConsoleConfig>,
-    /// Assignment-scoped output plan; defaults to stream-only for old control planes and
-    /// standalone/dev sessions.
+    /// Assignment-scoped output plan; defaults to stream-only for old control planes.
     pub video_topology: crate::messages::VideoTopology,
     /// #377: the session's effective `home_root`, driving pre-launch home provisioning
     /// and post-session home-usage measurement (`session::home`). Empty ⇒ both are
@@ -555,7 +551,8 @@ pub(crate) fn default_runtime_dir() -> String {
 }
 
 impl SessionConfig {
-    /// Build from the environment plus the `use_test_src` / `stun` command-line flags.
+    /// Build from the environment, for the probes and self-tests; an assigned session uses
+    /// [`Self::for_assignment_with`].
     pub fn from_env(use_test_src: bool, stun: Option<String>) -> Self {
         let encoder = settings::resolve_encoder_choice();
         let stream = StreamParams::from_env();
@@ -586,9 +583,7 @@ impl SessionConfig {
             use_test_src,
             use_test_audio: use_test_src || env_bool("QUASAR_USE_TEST_AUDIO"),
             stun,
-            // QUASAR_APP_IMAGE on this path; the agent path fills it from the assign's
-            // AppSpec (see for_assignment).
-            container: container::ContainerSpec::from_env(),
+            container: None,
             runtime_dir: default_runtime_dir(),
             pulse_server: None,
             audio_degraded_reason: None,

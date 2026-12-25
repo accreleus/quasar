@@ -18,9 +18,9 @@ For the node-agent settings that `deploy/docker-compose.yml` passes through as b
 `deploy/.env`, means the same as unset.
 
 > **Per-session vs. process config.** The node-agent's **stream** knobs
-> (`QUASAR_WIDTH/HEIGHT/FPS/BITRATE_KBPS/H264_PROFILE`) and the `QUASAR_APP_*`
-> launch knobs are **dev / standalone-path defaults**. On a real control-plane
-> assignment the per-app catalog values (`default_width`, `runtime_spec`, …) and
+> (`QUASAR_WIDTH/HEIGHT/FPS/BITRATE_KBPS/H264_PROFILE`) are defaults for the
+> agent's **probe subcommands**. On a control-plane assignment the per-app catalog
+> values (`default_width`, `runtime_spec`, …) and
 > the negotiated tier override them — see [the launch-resolution note](#note-launch-resolution).
 > The encoder/GPU/ABR/container knobs below apply to every session on that agent.
 
@@ -1223,9 +1223,8 @@ requirements merely to make a connection work. Podman and rootless certification
 remain separate milestones.
 
 
-Read in `node-agent/src/session/container.rs` / `audio.rs`. The `QUASAR_APP_*`
-trio is the **dev/standalone** launch path; on a control-plane assignment the
-app's catalog `runtime_spec` (image/args/env/mounts/gpu) is used instead.
+Read in `node-agent/src/session/container.rs` / `audio.rs`. What an app container
+runs (image/args/env/mounts/gpu) is the app's catalog `runtime_spec`, not an env var.
 
 | Variable | Default | Values / notes |
 |---|---|---|
@@ -1250,7 +1249,6 @@ app's catalog `runtime_spec` (image/args/env/mounts/gpu) is used instead.
 | *(per-app)* `runtime_spec.mounts` / preset `mounts` | `[]` | Not an env var — the host paths an app binds. Both the control plane (image install, admin preset write) and the node agent vet them; what a given host actually permits is `QUASAR_APP_MOUNT_ALLOW` above, which is default-deny apart from the managed-home root. |
 | *(per-app)* `runtime_spec.direct_display` | `false` | Not an env var — an additive boolean in an app's `runtime_spec`. `true` means the image can run its desktop directly on a monitor, so it may be a host's console app. A console session runs only such an app (see "Direct display" below). |
 | *(per-app)* `runtime_spec.on_app_exit` | `fail` | Not an env var — an additive string key (`"fail"` \| `"keep"`) in an app's `runtime_spec` (admin app catalog). App-liveness: policy for a steady-state app-container exit (crash, OOM, or a clean quit), detected through runtime-API observation by immutable container identity. `fail` (default) ends the session — a dead app streaming a stale frame forever is the bug this closes. `keep` logs the exit and lets the session continue; set it explicitly on catalog rows whose app legitimately exits mid-session (e.g. a console/local_only desktop process). A container torn down by Quasar itself (session stop, launcher↔game swap) is never misclassified as an app exit either way. |
-| `QUASAR_APP_EXIT_POLICY` | `fail` | Host default for `runtime_spec.on_app_exit` on the dev/standalone `QUASAR_APP_*` launch path (`from_env`). `keep` restores the pre-liveness behaviour of ignoring app exits; any other value (including unset) is `fail`. A catalog app's own `runtime_spec.on_app_exit` always wins on a control-plane assignment — this only affects the direct demo/dev path. |
 | `QUASAR_GPU_NVIDIA` | unset → detected from the GPU vendor | `1`/`true` → NVIDIA passthrough (CDI, or `--gpus all` on a rootful Docker without an NVIDIA CDI device) and the whole `/dev/dri`; `0`/`false` → each render node and each card node mknod-only (AMD/Intel, see "Streamed sessions beside a console"). |
 | `QUASAR_NV_LIB32_PATH` | unset (auto-detect) | #375: host directory holding the **32-bit** NVIDIA driver libs (e.g. `/usr/lib` on unraid), bind-mounted read-only into NVIDIA app containers at `/opt/quasar/nvidia-lib32` so native 32-bit Linux titles resolve `libGLX_nvidia.so.*` (the container ships only 64-bit driver libs; the container toolkit/CDI spec never injects 32-bit). Must be empty or an absolute path. Empty ⇒ the agent auto-detects at startup via a short-lived probe container that globs the host `/usr` (`busybox`/`alpine`), and failing that falls back to the `lib32/` half of the Quasar-provisioned driver volume (`QUASAR_NVIDIA_DRIVER_VOLUME`) — which reuses this exact mount mechanism, just pointed at the volume's host path; if both fail (no network on a locked-down host), set this explicitly. Also a per-host `nvidia_lib32_path` admin knob (live-class); the override wins over auto-detect. **NVIDIA-only** — inert on VA/AMD hosts. Requires the quasar-images `ld.so.conf.d` entry for `/opt/quasar/nvidia-lib32` (the mount deliberately avoids GOW's `/usr/nvidia` driver-volume path — upstream GOW images' cont-init treats that as a full driver volume and exits 1 when it isn't one). |
 | `QUASAR_NVIDIA_DRIVER_HOST_PATH` | unset → automatic Docker mount discovery | Advanced recovery escape hatch for the **host** directory already mounted at `/opt/quasar/nvidia-driver` inside the node agent. Unset preserves named-volume discovery and injection. A non-empty value takes precedence and must be an absolute directory other than `/`, without parent traversal, commas or control characters. It does **not** create or change the agent's mount. Quasar writes a temporary nonce inside that mount and verifies the same nonce through a read-only Docker sibling bind before provisioning and before app launch; a missing, wrong or unverifiable path blocks injection and appears as `nvidia_driver_mount` readiness, without silently falling back. The check uses the existing `QUASAR_PULSE_IMAGE` (the generated Compose supplies the agent image), requires that image locally and never pulls it; a custom stack with no discoverable container identity must supply that image too. Checks retry after transient failure, and temporary markers/helper containers are cleaned up. Recreate the agent after changing this setting. For a named volume, its Docker-reported `Mountpoint` is a possible override, but leaving discovery enabled is preferred because that path can change with Docker's data root. |
@@ -1261,9 +1259,6 @@ app's catalog `runtime_spec` (image/args/env/mounts/gpu) is used instead.
 | `QUASAR_CUDA_RUNTIME_DIR` | unset | Air-gapped escape hatch for `QUASAR_CUDA_RUNTIME`: an absolute path to a directory that already holds `libnvrtc*.so*` (e.g. unpacked from NVIDIA's redistributable by hand, or copied out of a CUDA install). The agent uses it as the **source** — no download, and no digest check, since the operator staged it — and otherwise does exactly the same placement. It is a source and not a destination on purpose: `LD_LIBRARY_PATH` is latched at `execve`, so a hatch that merely *named* a directory would also need a compose edit and would fail silently without one; copying into the volume reuses the path compose already sets. The r580 driver gate still applies (a pre-staged CUDA 13 NVRTC is just as unusable on an older driver). |
 | `LD_LIBRARY_PATH` | set by `docker-compose.nvidia.yml` | Prefixed with `/opt/quasar/nvidia-driver/lib64` **and** `/opt/quasar/nvidia-driver/cuda/lib64` **unconditionally** on NVIDIA hosts (driver userspace and runtime-provisioned NVRTC respectively — see `QUASAR_CUDA_RUNTIME`). Safe when the driver volume is empty — a nonexistent/empty directory in `LD_LIBRARY_PATH` is inert. It must come from compose rather than the agent process because glibc latches the value at `execve`; `setenv` at runtime changes nothing about `dlopen`. Any operator value from `.env` is appended after it. |
 | `QUASAR_PULSE_IMAGE` | follows the agent image | Image for each session's audio sidecar (PipeWire speaking the PulseAudio protocol, started with the config baked at `/etc/pipewire/quasar-session.conf`). Compose defaults it to whatever `QUASAR_AGENT_IMAGE` (or the legacy `QUASAR_NODE_IMAGE`) resolves to, on every host: a sidecar from another lineage, or an agent image from before #392, has no PipeWire and silently mutes every session. |
-| `QUASAR_APP_IMAGE` | unset | Dev path: image to launch as the app. |
-| `QUASAR_APP_ARGS` | unset | Dev path: JSON array of the app's argv. |
-| `QUASAR_APP_GPU` | off | Dev path: `1`/`true` → give the app container GPU access. |
 | `QUASAR_APP_DISPLAY_ENV` | on | #384: inject the session's display mode (resolution + refresh) into every app container as env — see the injection note below. `0`/`false`/`no` injects nothing, so an app that cannot read the Wayland output falls back to its **image default** and the selected profile has no effect inside the container (the #384 bug, kept as an escape hatch). The session trace records `app_display.source = "disabled"` when off. |
 | `QUASAR_APP_GAMESCOPE_ENV` | on | #384: also emit the `GAMESCOPE_WIDTH`/`GAMESCOPE_HEIGHT`/`GAMESCOPE_REFRESH` compatibility shim. `0`/`false`/`no` emits only the `QUASAR_STREAM_*` contract — set it once every app image reads those. Ignored when `QUASAR_APP_DISPLAY_ENV` is off. |
 
@@ -2032,8 +2027,7 @@ control-only machine. Not agent variables:
   `QUASAR_APP_ENGINE_GROUPS`, `QUASAR_ALLOW_PLAINTEXT_AGENT`. `QUASAR_TEMPLATE_ROOT`,
   `QUASAR_APP_PUID`, `QUASAR_APP_PGID` and `QUASAR_CONTAINER_NETWORK` are seed inputs in
   their own right.
-- **Dev and test only:** `QUASAR_APP_IMAGE`, `QUASAR_APP_ARGS`, `QUASAR_APP_GPU`,
-  `QUASAR_APP_EXIT_POLICY`, `QUASAR_FPS`, `QUASAR_WIDTH`, `QUASAR_HEIGHT`,
+- **Dev and test only:** `QUASAR_FPS`, `QUASAR_WIDTH`, `QUASAR_HEIGHT`,
   `QUASAR_BITRATE_KBPS`, `QUASAR_CODEC`, `QUASAR_H264_PROFILE`, `QUASAR_USE_TEST_SRC`,
   `QUASAR_USE_TEST_AUDIO`, `QUASAR_SYNTHETIC_GPU_CAPACITY`, `QUASAR_DIAG_NO_OBS`,
   `QUASAR_MEDIA_PROBE_DUMP`.
@@ -2811,7 +2805,7 @@ default `all` grant in place.
 For a control-plane-assigned session the **launch resolution/fps/bitrate** come
 from the app's catalog defaults run through the AS-01 tier ladder and the client
 connection probe — not from the node-agent's `QUASAR_WIDTH/HEIGHT/FPS` (those are
-the standalone-path fallback). The current capping behaviour (a weak probe can
+defaults for the agent's probe subcommands). The current capping behaviour (a weak probe can
 down-tier the launch resolution below the app's configured value) and the proposed
 "app config authoritative + admin max-res/fps ceiling + per-app override" model are
 tracked in issue #181. Until that lands, setting an app to e.g. 1440p does not

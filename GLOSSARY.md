@@ -435,8 +435,8 @@ and the two have different owners, cadences, and validation.
 
 **Session image** (also **app image**) — the container image a *session* runs:
 the game, the desktop, the launcher. Built in the separate `quasar-images`
-repo, named per app, referenced from the catalog's `runtime_spec.image` and by
-`QUASAR_APP_IMAGE`. It is never validated against the platform image contract
+repo, named per app, referenced from the catalog's `runtime_spec.image`. It
+is never validated against the platform image contract
 and never renamed by platform work. _Avoid_: "runtime image" for this — that
 phrase names the node agent's own image in `hosts.json` and in
 `build-images.sh`'s `runtime` role.

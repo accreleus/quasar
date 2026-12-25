@@ -93,8 +93,7 @@ pub fn publish(
     let marker = marker_path(runtime_dir, session_id);
     match owned_entry::read_marker::<Marker>(&marker) {
         Ok(Some(existing)) if existing.owner == owner => {
-            // A stale marker from an earlier life of this exact agent (e.g. the
-            // standalone harness's fixed sid "demo"). Reclaim it inline.
+            // A stale marker from an earlier life of this exact agent. Reclaim it inline.
             retire(runtime_dir, session_id).context("reclaim stale udev export before publish")?;
         }
         Ok(Some(_)) => {
@@ -330,8 +329,7 @@ mod tests {
     fn publish_reclaims_its_own_stale_marker() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime_dir = tmp.path().to_str().unwrap();
-        // A prior life of this exact agent (e.g. the standalone harness's fixed
-        // sid "demo") left a marker+dir behind without retiring it.
+        // A prior life of this exact agent left a marker+dir behind without retiring it.
         publish(runtime_dir, "demo", "owner-a", &records()).unwrap();
 
         let dir = publish(runtime_dir, "demo", "owner-a", &records())

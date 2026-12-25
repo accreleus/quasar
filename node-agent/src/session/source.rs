@@ -50,7 +50,6 @@ use super::container::{
     AppDisplayMode, AppExitStatus, AppLogRing, ContainerRuntime, ContainerSpec, LaunchParams,
     RunningContainer,
 };
-use super::host::wayland_display_from_message;
 use super::input::InputState;
 use super::metrics::SessionMetrics;
 use super::pipeline;
@@ -58,6 +57,19 @@ use super::teardown::{self, StopAttempt};
 use super::virtual_input::VirtualDevices;
 use super::SessionConfig;
 use crate::messages::AppExitPolicy;
+
+/// Extract `WAYLAND_DISPLAY` from a `waylanddisplaysrc` environment announcement:
+/// an `Application` message named `wayland.src` carrying the compositor's env
+/// vars, since the element has no property/signal for the socket name.
+fn wayland_display_from_message(msg: &gst::Message) -> Option<String> {
+    if let gst::MessageView::Application(app) = msg.view() {
+        let s = app.structure()?;
+        if s.name() == "wayland.src" {
+            return s.get::<String>("WAYLAND_DISPLAY").ok();
+        }
+    }
+    None
+}
 
 /// Has the CURRENT app container drawn anything? `baseline` is `app-surface-commits` as
 /// of that container's launch; `now` is the live reading. Pure so the relaunch case is
