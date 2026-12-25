@@ -68,9 +68,11 @@ const MAX_WINDOWS = 3600;
  * How long tick() waits for in-flight texture readbacks before closing the
  * window, so a device whose maps never settle cannot stop the windows. Measuring
  * them here (before closeWindow) keeps them in the window their submit falls in.
- * Also the longest wait for a frame's display time (displayTime).
  */
 export const READBACK_SETTLE_MS = 250;
+/** Extra wait for a texture map once READBACK_SETTLE_MS is up: after a jank longer than that, the
+ *  expired timer runs before the map's reply that is already queued (#1796). */
+const READBACK_GRACE_MS = 50;
 
 const NOT_READ: MarkerDecodeResult = { decoded: false, confidence: 0, error: "not read" };
 
@@ -482,21 +484,19 @@ export class BenchController {
 
   /**
    * Measures a submitted frame on the readback chain, in submission order, stamped at its display
-   * time (deps.displayTime) or else at the submit. A frame with no display within
-   * READBACK_SETTLE_MS (a hidden tab draws nothing) counts as no_image. A frame a later one was
-   * drawn over is not measured, as RVFC never reports one: its index reads as missing (#1797).
+   * time (deps.displayTime) or else at the submit. A frame the page was hidden for (a hidden tab
+   * draws nothing) counts as no_image. A frame a later one was drawn over is not measured, as RVFC
+   * never reports one: its index reads as missing (#1797).
    */
   private measureAtDisplay(pixels: Promise<MarkerImageData | null> | MarkerImageData | null | undefined): void {
     const submit = this.deps.nowEpochMs();
-    const display = this.deps.displayTime
-      ? Promise.race([this.shownAt(this.deps.displayTime()), this.settleDelay(READBACK_SETTLE_MS).then(() => null)])
-      : submit;
+    const display = this.deps.displayTime ? this.shownAt(this.deps.displayTime) : submit;
     this.readTail = this.readTail
       .then(async () => {
         const [image, present] = await Promise.all([pixels, display]);
         if (!this.running) return;
         if (present === "overdrawn") this.totalOverdrawn += 1;
-        else if (present === null) this.measure(submit, {}, null);
+        else if (present === "hidden") this.measure(submit, {}, null);
         else this.measure(present, {}, image);
       })
       .catch((err: unknown) => {
@@ -507,10 +507,20 @@ export class BenchController {
       });
   }
 
-  /** The frame's display time, or "overdrawn" when a later submit has the same one: only the last picture drawn in a refresh is shown. */
-  private async shownAt(display: Promise<number>): Promise<number | "overdrawn"> {
+  /**
+   * The frame's display time; "overdrawn" when a later submit has the same one (only the last picture
+   * drawn in a refresh is shown); "hidden" when the page is or becomes hidden first. A visible page
+   * waits however late the display is: a jank is latency the viewer saw (#1796).
+   */
+  private async shownAt(displayTime: () => Promise<number>): Promise<number | "overdrawn" | "hidden"> {
     const seq = ++this.submits;
-    const frame: ShownFrame = { seq, at: await display, overdrawn: false };
+    if (document.visibilityState === "hidden") return "hidden";
+    let onHide = (): void => {};
+    const hidden = new Promise<"hidden">((resolve) => (onHide = () => resolve("hidden")));
+    document.addEventListener("visibilitychange", onHide);
+    const at = await Promise.race([displayTime(), hidden]).finally(() => document.removeEventListener("visibilitychange", onHide));
+    if (at === "hidden") return at;
+    const frame: ShownFrame = { seq, at, overdrawn: false };
     const prev = this.lastShown;
     if (prev === null || prev.at !== frame.at) this.lastShown = frame;
     else if (prev.seq < seq) {
@@ -559,7 +569,9 @@ export class BenchController {
       // A map that rejects before it settles falls through to the read-fault path.
       const mappedValue = await Promise.race([
         mapped,
-        this.settleDelay(READBACK_SETTLE_MS).then(() => "timeout" as const),
+        this.settleDelay(READBACK_SETTLE_MS)
+          .then(() => this.settleDelay(READBACK_GRACE_MS))
+          .then(() => "timeout" as const),
       ]);
       if (mappedValue === "timeout") {
         buf.destroy();

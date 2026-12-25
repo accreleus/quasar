@@ -1492,7 +1492,7 @@
       "n_key": null,
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Frames that yielded no pixels: an RVFC callback with no readable <video>, or a PyroWave frame whose texture readback failed or was skipped because the in-flight readback limit was reached. Excluded from n."
+      "why": "Frames that yielded no pixels: an RVFC callback with no readable <video>, or a PyroWave frame whose texture readback failed or was skipped because the in-flight readback limit was reached, or a WebTransport frame whose page was hidden before it was displayed (before #1796 also one displayed over 250 ms late on a visible page). Excluded from n."
     },
     {
       "key": "g2g_p50_ms",
@@ -1505,7 +1505,7 @@
       "n_key": "decoded",
       "deprecated_for": null,
       "since": "bench-mode 2026-08-18",
-      "why": "Marker-based capture-to-display p50, stamped at the frame's expected display on both transports (WebRTC: RVFC expectedDisplayTime; WebTransport since #1791: the display frame after the one the picture is drawn in, before that its submit, one to two refreshes early; since #1797 a WebTransport frame drawn over by a later one in the same refresh has no sample), from pixels carrying the app's CLOCK_REALTIME stamp. Unlike the browser key of a similar name this is a real end-to-end measurement, and it is per-window, not rolling."
+      "why": "Marker-based capture-to-display p50, stamped at the frame's expected display on both transports (WebRTC: RVFC expectedDisplayTime; WebTransport since #1791: the display frame after the one the picture is drawn in, before that its submit, one to two refreshes early; since #1797 a WebTransport frame drawn over by a later one in the same refresh has no sample, and since #1796 one displayed over 250 ms late on a visible page does), from pixels carrying the app's CLOCK_REALTIME stamp. Unlike the browser key of a similar name this is a real end-to-end measurement, and it is per-window, not rolling."
     },
     {
       "key": "g2g_p95_ms",

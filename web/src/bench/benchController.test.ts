@@ -787,6 +787,18 @@ describe("BenchController — settle deadline (#1575)", () => {
     ctl.stop(); // idempotent
   });
 
+  it("reads a texture whose map reply is queued behind its expired timer, as after a jank of over 250 ms (#1796)", async () => {
+    const ctl = new BenchController({ sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms });
+    const gpu = textureDevice({ image: scene(1) });
+    ctl.start();
+    ctl.onTexture(gpu.device, { width: W, height: H } as GPUTexture);
+    await vi.advanceTimersByTimeAsync(READBACK_SETTLE_MS);
+    void gpu.release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ctl.handle().stats()).toMatchObject({ frames: 1, decoded: 1, no_image: 0 });
+    ctl.stop();
+  });
+
   it("merges extraWindowFields into bench.window without letting them overwrite summarizer keys (#1635)", () => {
     const windows: BenchWindowPayload[] = [];
     const ctl = new BenchController({
@@ -826,20 +838,55 @@ describe("BenchController on WebTransport: present_ms at display, not submit (#1
     ctl.stop();
   });
 
-  it("counts a frame never displayed (a hidden tab) as no_image and keeps the chain moving", async () => {
-    let display = (): Promise<number> => new Promise(() => {});
+  /** Resolves the display time of each submitted frame by hand. */
+  function displayRig() {
+    const shown: ((ms: number) => void)[] = [];
+    const s = { image: markerImage({ frame_index: 5 }) };
     const ctl = new BenchController({
       sendInput: () => {}, emitWindow: () => {}, getClockOffsetMs: () => 0, nowEpochMs: () => BASE.host_time_ms + 40,
-      grabFrame: () => markerImage({ frame_index: 5 }),
-      displayTime: () => display(),
+      grabFrame: () => s.image,
+      displayTime: () => new Promise((r) => shown.push(r)),
     });
+    return { ctl, shown, s };
+  }
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("on a visible page still measures a frame whose display comes after a jank of over 250 ms (#1796)", async () => {
+    const { ctl, shown } = displayRig();
     ctl.start();
     ctl.onFrame();
-    display = () => Promise.resolve(BASE.host_time_ms + 60);
-    ctl.onFrame();
-    await new Promise((r) => setTimeout(r, READBACK_SETTLE_MS + 20));
-    expect(ctl.handle().stats()).toMatchObject({ no_image: 1, frames: 1 });
+    await wait(READBACK_SETTLE_MS + 50);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 0 });
+    shown[0]!(BASE.host_time_ms + 400);
+    await wait(10);
+    expect(ctl.handle().dump().frames.map((f) => [f.frame_index, f.g2g_ms])).toEqual([[5, 400]]);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 0, frames: 1 });
     ctl.stop();
+  });
+
+  it("counts a frame the page was hidden for as no_image, at once, and keeps the chain moving (#1796)", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const { ctl, shown, s } = displayRig();
+    ctl.start();
+    ctl.onFrame(); // hidden while it waits for its display
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    ctl.onFrame(); // submitted while hidden
+    await wait(10);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 2, frames: 0 });
+
+    // Shown again: the first frame's late display is time in the background, not latency.
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    shown[0]!(BASE.host_time_ms + 9_000);
+    s.image = markerImage({ frame_index: 6 });
+    ctl.onFrame();
+    shown.at(-1)!(BASE.host_time_ms + 9_060);
+    await wait(10);
+    expect(ctl.handle().dump().frames.map((f) => f.frame_index)).toEqual([6]);
+    expect(ctl.handle().stats()).toMatchObject({ no_image: 2, frames: 1 });
+    ctl.stop();
+    visibility.mockRestore();
   });
 });
 

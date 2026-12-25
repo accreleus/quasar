@@ -109,6 +109,11 @@ RVFC never reports it, and `__qBench.stats().overdrawn` counts such frames (#179
 WebTransport runs measured it too, so under bursts their `g2g_ms` and `n` read higher and their
 `missing_indices` lower.
 
+A frame whose display comes late on a visible page is measured however long the wait: a
+main-thread stall is latency the viewer saw. Only a page that is hidden gives up on a frame, which
+then counts as `no_image`. Runs before #1796 dropped every WebTransport frame displayed over 250 ms
+late, so their `g2g_max_ms` and `g2g_p95_ms` leave out the worst stalls.
+
 | key | stage | kind |
 |---|---|---|
 | `stage_host_to_receive_p50_ms` / `_p95_ms` | app submit → the frame's last packet arrives at the browser: app render, the compositor repaint wait, the whole agent chain, and the wire | measured (the only stage needing the ST-05 offset) |
