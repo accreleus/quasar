@@ -47,10 +47,6 @@ func (s *Store) clearQualifiedHomeHolds(ctx context.Context, hostID, sessionID s
 	// The user lock keeps the set of rows adopting this session still: every writer of
 	// adopt_session_id holds it. An adopter committed while the statement below waited
 	// would be outside its snapshot, and its hold would be released.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($2, hashtext(user_id::text)) FROM sessions WHERE id=$1::uuid`,
-		sessionID, lockNamespaceUser); err != nil {
-		return 0, fmt.Errorf("lock cleanup user: %w", err)
-	}
 	// The ended session and the rows adopting it, in one statement and in id order
 	// (lock order: crud deleteHost): a host, user or app delete locks them that way.
 	//

@@ -664,22 +664,6 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 	// ON CONFLICT DO NOTHING is also how an admin grant wins: entitlements_user_uk is on
 	// (subject_id, app_id), so an existing granted_by='admin' row absorbs the conflict and
 	// the sync may not revoke it.
-	if len(publish) > 0 {
-		granted, err := tx.Exec(ctx, `
-			INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by, source_ref)
-			SELECT 'user', $1::uuid, a.id, 'provider', 'library:' || $2 || ':' || a.external_id
-			  FROM apps a
-			 WHERE a.parent_app_id = $3::uuid AND a.external_source = $2
-			   AND a.external_id = ANY($4::text[])
-			 ORDER BY a.id
-			ON CONFLICT DO NOTHING
-		`, target.UserID, SourceSteam, target.ParentID, publish)
-		if err != nil {
-			return res, fmt.Errorf("grant provider entitlements: %w", err)
-		}
-		res.Granted = int(granted.RowsAffected())
-	}
-
 	// Revoke the provider entitlements of every suppressed tile, and this user's where no
 	// observation remains on any host; a row marked missing still counts. One statement, in
 	// (app_id, subject_id) order: as two, two scans each hold what the other's second wants.
@@ -714,6 +698,22 @@ func (s *Store) reconcile(ctx context.Context, scanID, hostID string, entries []
 		return res, fmt.Errorf("revoke provider entitlements: %w", err)
 	}
 	res.Revoked = int(revoked.RowsAffected())
+
+	if len(publish) > 0 {
+		granted, err := tx.Exec(ctx, `
+			INSERT INTO entitlements (subject_type, subject_id, app_id, granted_by, source_ref)
+			SELECT 'user', $1::uuid, a.id, 'provider', 'library:' || $2 || ':' || a.external_id
+			  FROM apps a
+			 WHERE a.parent_app_id = $3::uuid AND a.external_source = $2
+			   AND a.external_id = ANY($4::text[])
+			 ORDER BY a.id
+			ON CONFLICT DO NOTHING
+		`, target.UserID, SourceSteam, target.ParentID, publish)
+		if err != nil {
+			return res, fmt.Errorf("grant provider entitlements: %w", err)
+		}
+		res.Granted = int(granted.RowsAffected())
+	}
 
 	// --- STEP 6: backfill -----------------------------------------------------
 	// Existing discovered tiles with description still '' or no store details yet
