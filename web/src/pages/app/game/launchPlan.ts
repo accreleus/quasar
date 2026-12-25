@@ -39,7 +39,7 @@ export function launchPlan(i: {
   const pin = app.profile_policy !== "inherit" ? app.default_profile_id || null : null;
   const accountDefault = prefs.user_overrides_allowed === false ? null : prefs.default_profile_id;
   const refused = (id: string | null | undefined) =>
-    !isAdmin && data.profiles.find((p) => p.id === id)?.eligibility === "ineligible";
+    !isAdmin && data.profiles.find((p) => p.id === id) === null;
   const serverPick = pin ?? [accountDefault, prefs.global_default_profile_id].find((id) => row(id) && !refused(id)) ?? null;
   const pick = row(serverPick);
 

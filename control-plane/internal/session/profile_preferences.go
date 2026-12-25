@@ -186,7 +186,7 @@ func (s *Store) ResolveDefaultProfile(ctx context.Context, userID string, app La
 		return *app.DefaultProfileID, nil
 	}
 	takes := func(id *string) bool {
-		return id != nil && *id != "" && restriction.Permits(*id) && (usable == nil || usable(*id))
+		return id != nil && *id != "" && restriction.Permits(*id)
 	}
 	policy, err := s.GetProfilePolicy(ctx)
 	if err != nil {
