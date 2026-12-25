@@ -3,12 +3,18 @@ package session
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/agentws"
+	"github.com/accreleus/quasar/control-plane/internal/crud"
 	"github.com/accreleus/quasar/control-plane/internal/storage"
+	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -238,6 +244,99 @@ func TestOnlyTheFailedAdoptersOwnProofClearsItsStop(t *testing.T) {
 	f.wantHolder(t, "after the failed adopter's proof alone", k)
 	f.proof(k)
 	f.wantHolder(t, "after both proofs", "")
+}
+
+// Pins what happens today, without judging it: the deleted host takes the failed adopter's row
+// and mark with it, nobody can prove its cleanup any more, and the claim release refuses the
+// hold that is left. The audited repair of such a claim is #347.
+func TestDeletingTheHostLeavesTheFailedAdoptersHoldOnAnUnreleasableClaim(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	k, q := f.lostStartAck(t)
+	f.proof(k)
+	f.wantHolder(t, "after the old runtime's proof", q)
+
+	mux := http.NewServeMux()
+	open := func(next http.Handler) http.Handler { return next }
+	crud.NewHandler(f.pool).Register(mux, open, open)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v1/hosts/"+f.hostID, nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete host = %d %s, want 204", rec.Code, rec.Body)
+	}
+
+	var rows int
+	must(t, f.pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id = $1::uuid`, q).Scan(&rows))
+	if rows != 0 {
+		t.Error("the failed adopter's row outlived its host")
+	}
+	var state, reason string
+	var held bool
+	must(t, f.pool.QueryRow(ctx, `SELECT state, COALESCE(conflict_reason, ''), pending_home_token IS NOT NULL
+		FROM managed_home_claims WHERE user_id = $1::uuid AND canonical_app_id = $2::uuid`,
+		f.userID, f.steam).Scan(&state, &reason, &held))
+	if state != "conflict" || reason != "claim_owner_missing" || !held {
+		t.Errorf("claim = %s/%s held=%v, want conflict/claim_owner_missing still held", state, reason, held)
+	}
+	_, err := storage.NewLocal(f.pool, testHomeRoot).ReleaseHomeClaim(ctx, storage.ReleaseHomeClaimReq{
+		UserID: f.userID, AppID: f.steam, ExpectedState: "conflict", ExpectedConflictReason: "claim_owner_missing"})
+	if !errors.Is(err, storage.ErrClaimInUse) {
+		t.Errorf("release of the held claim = %v, want claim in use", err)
+	}
+}
+
+// A re-enrollment keeps the host row, so the register scan finds the failed adopter and its
+// proof on the new connection ends the hold. Over the real agent endpoint.
+func TestAReEnrolledHostsProofReleasesTheFailedAdoptersHold(t *testing.T) {
+	f := newWarmFixture(t, 4)
+	ctx := context.Background()
+	k, q := f.lostStartAck(t)
+	f.proof(k)
+	f.wantHolder(t, "after the old runtime's proof", q)
+	// As the agent's disconnect leaves it; a live host refuses a re-enrollment.
+	must(t, exec(t, f.pool, `UPDATE hosts SET status = 'offline', agent_disconnected_at = now()
+		WHERE id = $1::uuid`, f.hostID))
+	var node string
+	must(t, f.pool.QueryRow(ctx, `SELECT node_name FROM hosts WHERE id = $1::uuid`, f.hostID).Scan(&node))
+	const token = "re-enroll-1654"
+	seedBoundSingleUseToken(t, f.pool, token, node)
+
+	registry := agentws.NewRegistry(testLogger())
+	h := agentws.NewHandler(f.pool, testLogger(), registry,
+		newTestCoordinator(t, f.store, registry, testLogger()), nil, nil, nil)
+	t.Cleanup(h.Close)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	must(t, err)
+	t.Cleanup(func() { _ = ws.Close() })
+	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "register", "node_name": node, "agent_version": "test",
+		"auth": map[string]string{"enrollment_token": token}, "terminal_home_cleanup_v1": true,
+	}))
+	if registered := readAgentCommand(t, ws); registered["host_id"] != f.hostID {
+		t.Fatalf("re-enrollment as %s = %+v, want the same host %s", node, registered, f.hostID)
+	}
+	must(t, ws.WriteJSON(map[string]any{
+		"type": "capacity", "host": map[string]any{"cpu_cores": 8, "mem_mb": 32000}, "gpus": []any{},
+	}))
+
+	ids, err := f.store.HeldTerminalSessionIDsOnHostAtRegister(ctx, f.hostID)
+	must(t, err)
+	if !slices.Equal(ids, []string{q}) {
+		t.Fatalf("register scan lists %v, want the failed adopter %s", ids, q)
+	}
+	for {
+		if msg := readAgentCommand(t, ws); msg["type"] == "session_stop" && msg["session_id"] == q {
+			break
+		}
+	}
+	must(t, ws.WriteJSON(map[string]any{"type": "session_state", "session_id": q, "state": "stopped"}))
+	waitFor(t, func() bool { return f.holder(t) == "" })
+	if adopterStopPending(t, f.pool, q) {
+		t.Error("the failed adopter's proof released the home and left its mark")
+	}
 }
 
 // A crash right after the send must find the record, so it commits before the stop leaves.
