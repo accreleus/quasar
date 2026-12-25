@@ -24,7 +24,7 @@ ci-only ci.yml:go gathers the results of the control-plane jobs; it runs nothing
 ci-only ci.yml:web gathers the results of the web jobs; it runs nothing itself
 ci-only ci.yml:revert-proof/verdict `bash scripts/verify/revert-proof.sh HEAD^1 HEAD` reads the pull request's title and body (warn-only); its self-test runs here
 ci-only ci.yml:rust/uinput `sudo modprobe uinput && ls -l /dev/uinput` and the uinput tests need root and the kernel module (make test-uinput on a host that has it)
-ci-only ci.yml:rust/toolchain CI compiles with the newest stable Rust and the runner's GStreamer; here it is the devtools image's
+ci-only ci.yml:rust/toolchain CI installs deploy/pins.env's Rust with rustup and builds against the runner's GStreamer; here both are the devtools image's
 ci-only ci.yml:go-tests/user CI runs the Go tests as an ordinary user; here the devtools container's root does, which skips one test
 ci-only ci.yml:lint/host CI has Node 22 and the runner's tools; here lint and the engine suite use this machine's node, python3, shellcheck and Docker
 ci-only ci.yml:engines/docker-rootless,podman-rootful,podman-rootless needs engines and sudo set up on a throwaway VM

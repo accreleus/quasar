@@ -141,4 +141,25 @@ PY
 reject "$valid_control" "$valid_vulkan" "$evidence_dir/unpinned-base.json" \
   "release Dockerfile base must be digest-pinned"
 
+# A Rust version that disagrees with deploy/pins.env is drift, in a workflow as in a
+# Dockerfile (#1838).
+python3 - "$worktree" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+for rel, old, new in (
+    (".github/workflows/ci.yml", r"toolchain: \$\{\{ steps\.image\.outputs\.rust \}\}", "toolchain: stable"),
+    ("scripts/verify/Dockerfile.devtools", r"RUST_IMAGE=rust:[0-9.]+-", "RUST_IMAGE=rust:1.0.0-"),
+    ("deploy/Dockerfile.recovery", r"FROM rust:[0-9.]+-", "FROM rust:1.0.0-"),
+):
+    path = Path(sys.argv[1]) / rel
+    text, count = re.subn(old, new, path.read_text(), count=1)
+    assert count == 1, (rel, old)
+    path.write_text(text)
+PY
+for rel in .github/workflows/ci.yml scripts/verify/Dockerfile.devtools deploy/Dockerfile.recovery; do
+  reject "$valid_control" "$valid_vulkan" "$evidence_dir/rust-drift-${rel##*/}.json" "Rust pin drift: $rel"
+done
+
 echo "Release preflight strict contract: PASS"
