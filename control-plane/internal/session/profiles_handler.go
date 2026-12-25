@@ -153,6 +153,28 @@ func (h *Handler) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 	}))
 }
 
+// handleAdminClearPerformanceHistory serves
+// DELETE /v1/admin/users/{id}/performance-history.
+func (h *Handler) handleAdminClearPerformanceHistory(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cleared, err := h.store.ClearPerformanceFailures(r.Context(), id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "user not found")
+		return
+	case err != nil:
+		slog.Error("clear performance history failed", "user_id", id, "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "could not clear the performance history")
+		return
+	}
+	if cleared > 0 {
+		caller, _ := auth.UserFromContext(r.Context())
+		h.recordActivity(r.Context(), caller.ID, "user.performance_history_cleared", "user", id,
+			map[string]any{"cleared": cleared})
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
+}
+
 // pyrowaveMenuInputs is everything the pyrowave block reads, gathered by the handler.
 type pyrowaveMenuInputs struct {
 	probe            *DeviceProbe

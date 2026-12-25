@@ -25,9 +25,10 @@ import (
 // host side is then left to placement's 503.
 //
 // Hard failure means EVERY rung is ineligible, or a chain-level presentation
-// failure younger than PresentationRetryAfter is on record. A chain whose top rung is ineligible but whose floor is
-// fine is `risky` and allowed — the eligible-if-any inversion, so a 4K chain does
-// not vanish for a client that cannot decode 4K.
+// failure younger than PresentationRetryAfter is on record. A chain whose top
+// rung is ineligible but whose floor is fine is `risky` and allowed — the
+// eligible-if-any inversion, so a 4K chain does not vanish for a client that
+// cannot decode 4K.
 func (c *Coordinator) resolveLaunchProfile(ctx context.Context, userID string, lp LaunchParams) (profile.LaunchProfile, error) {
 	p, err := c.store.GetLaunchProfile(ctx, lp.ProfileID)
 	if err != nil {

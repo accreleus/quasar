@@ -110,7 +110,8 @@ type EvalInput struct {
 	// from HistoricalFailures so a chain and a rung sharing an id are not confused.
 	HistoricalRungFailures map[string]bool
 	// HistoricalRetryDue marks LAUNCH PROFILE ids whose presentation failure is old
-	// enough to retry: launchable as risky, never recommended.
+	// enough to retry: launchable as risky, so not recommended while a probe is
+	// present and another profile is eligible.
 	HistoricalRetryDue map[string]bool
 }
 

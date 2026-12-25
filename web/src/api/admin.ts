@@ -801,6 +801,11 @@ export function deleteUser(token: string, id: string): Promise<void> {
   return apiFetch<void>(`/users/${id}`, { method: "DELETE", token });
 }
 
+/** Deletes the user's recorded playback failures, on every device. */
+export function clearPerformanceHistory(token: string, id: string): Promise<{ cleared: number }> {
+  return apiFetch<{ cleared: number }>(`/admin/users/${id}/performance-history`, { method: "DELETE", token });
+}
+
 // ── App + host delete ────────────────────────────────────────────────────────
 
 export function deleteApp(token: string, id: string): Promise<void> {

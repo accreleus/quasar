@@ -2652,6 +2652,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/users/{id}/performance-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["PathId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete the user's recorded client-performance failures, on all devices (Amendment 119, accreleus/quasar#1830, DRAFT, not signed). */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: components["parameters"]["PathId"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Cleared; 0 when there was nothing to clear. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @description Failure rows deleted. */
+                            cleared: number;
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/users/{id}/entitlements": {
         parameters: {
             query?: never;
@@ -4082,7 +4128,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
-                /** @description session_not_reconnectable (terminal or stopping), or transport_unavailable (the session's transport is webrtc, or its host's WebTransport endpoint is no longer usable; use signaling-token instead). */
+                /** @description session_not_reconnectable (terminal or stopping), or transport_unavailable (the session's transport is webrtc, or its host's WebTransport endpoint is no longer usable; use signaling-token instead; amendment 117: also when the agent holds no WebTransport session for the id, which is temporary while the session is still assigned). */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -10893,7 +10939,7 @@ export interface components {
         };
         /** @description Amendment 108. The server's clocks, in seconds, so a client times its copy against them. */
         SessionBudgets: {
-            /** @description The control plane's start watchdog (starting to running). */
+            /** @description The control plane's start watchdog (the agent's session_start ack to running; amendment 117). */
             start_timeout_s: number;
             /** @description How long an accepted swap may stay unresolved before the control plane ends the session. */
             swap_ready_timeout_s: number;
@@ -10901,6 +10947,8 @@ export interface components {
             app_boot_timeout_s: number | null;
             /** @description The agent's reveal cap for the current generation; null when unknown or off. */
             reveal_cap_s: number | null;
+            /** @description Amendment 118 (signed 2026-12-25 by the 0.6.9 lead (Claude Fable 5.2) under the owner's delegation), optional: absent on a control plane from before it. The sum of the control plane's waits on the way out of assigned (the session_assign ack, the session_start ack, the start watchdog), counted from the first read that serves it as an integer; null at every other time: before the assign is sent, once the session has left assigned, and after a control-plane restart (control-api.md, budgets). */
+            assign_timeout_s?: number | null;
         };
         LaunchProgress: {
             /** @enum {string} */
@@ -12792,7 +12840,7 @@ export interface components {
             fps: number;
             bitrate_kbps: number;
         };
-        /** @description UI-P4: a launch profile with its eligibility verdict and its per-rung verdicts. A launch profile is `eligible` if ANY rung is - which INVERTS the pre-UI-P4 semantics on purpose, so a 4K launch profile no longer vanishes for a client that cannot decode 4K; it is offered and resolves to its H.264 floor rung. Counterweight: a launch profile whose TOP rung is ineligible while a lower one is not is classified `risky`, NOT `eligible`, so it can never become recommended_id - without that rule the inverted semantics would silently recommend a "4K" profile that always streams 1080p. */
+        /** @description UI-P4: a launch profile with its eligibility verdict and its per-rung verdicts. A launch profile is `eligible` if ANY rung is - which INVERTS the pre-UI-P4 semantics on purpose, so a 4K launch profile no longer vanishes for a client that cannot decode 4K; it is offered and resolves to its H.264 floor rung. Counterweight: a launch profile whose TOP rung is ineligible while a lower one is not is classified `risky`, NOT `eligible`, so it can never become recommended_id - without that rule the inverted semantics would silently recommend a "4K" profile that always streams 1080p. Amendment 119, accreleus/quasar#1830, DRAFT, not signed: `historical_client_performance_failed` on a launch profile makes it `ineligible` at first. Once the failure is old enough to retry, the profile is `risky` with the same code, even when every rung is `eligible`. */
         LaunchProfileEvaluation: {
             id: string;
             display_name: string;
@@ -13232,7 +13280,7 @@ export interface components {
             wt_audio_underruns?: number;
             /** @description Amendment 85 (accreleus/quasar#1302), additive. CUMULATIVE for the page view, accumulated like packets_lost (each connection's count is added, so a reconnect never resets it): video fragments a WebTransport client rebuilt from FEC repair datagrams. A rebuilt fragment is never NACKed, so it is not in packets_lost; packets_lost + wt_fec_repaired is the video fragments the path lost. Posted only while FEC is negotiated; never posted by a WebRTC session. */
             wt_fec_repaired?: number;
-            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. Not limited by the NACK hold budget, but at most 150 ms; up to 5 ms under the true value. Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample (control-api.md). */
+            /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: the 99th percentile, over the gap-filling datagrams of the client's last closed one-second reorder window, of how long after the gap-opening datagram each arrived, ms. Erratum (accreleus/quasar#1446, signed off 2026-12-25 under the owner's delegation): in a second with fewer than 100 fills it is the second-largest fill, so a single late datagram does not set it. Not limited by the NACK hold budget, but at most 150 ms; up to 5 ms under the true value. Absent when wt_reorder_late_samples is under 8, and with it when no window closed since the previous sample (control-api.md). */
             wt_reorder_late_p99_ms?: number;
             /** @description Amendment 113 (accreleus/quasar#1694, #1446, #1755), additive. WebTransport only: datagrams that filled a gap in the client's last closed one-second reorder window (the one wt_reorder_late_p99_ms describes); posted with it, at most once per window. */
             wt_reorder_late_samples?: number;

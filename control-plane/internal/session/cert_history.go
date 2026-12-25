@@ -116,9 +116,9 @@ const ClientPerfFailureExpiry = 14 * 24 * time.Hour
 // PresentationRetryAfter is how long a presentation fail hides its chain. Past
 // it the chain is offered as risky until the fail clears or expires: only a run
 // on that chain can write the clearing pass (#1830). A failed retry renews
-// updated_at and hides the chain again, so a device that cannot keep up gets at
-// most one bad session per period. Decode fails get no retry: clamp 4 picks
-// rungs unasked, and an undecodable one is a black stream.
+// updated_at and hides the chain again: at most one recorded failure per
+// period. Decode fails get no retry: clamp 4 picks rungs unasked, and an
+// undecodable one is a black stream.
 const PresentationRetryAfter = 24 * time.Hour
 
 // activeFailSQL is the predicate, on alias h, for a fail row that still counts:
@@ -230,4 +230,31 @@ func (s *Store) RungFailures(ctx context.Context, userID, deviceKey string, lp p
 		return nil, fmt.Errorf("rung failures: %w", err)
 	}
 	return rungs, nil
+}
+
+// ClearPerformanceFailures deletes every fail row of the user, on all devices,
+// and returns how many. Pass rows restrict nothing and stay. ErrNotFound for an
+// unknown user. semantics: control-api.md
+// §DELETE /v1/admin/users/{id}/performance-history
+func (s *Store) ClearPerformanceFailures(ctx context.Context, userID string) (int64, error) {
+	if !isValidUUID(userID) {
+		return 0, ErrNotFound
+	}
+	var exists bool
+	var cleared int64
+	err := s.pool.QueryRow(ctx, `
+		WITH cleared AS (
+			DELETE FROM user_device_profile_history
+			WHERE user_id = $1::uuid AND outcome = 'fail'
+			RETURNING 1
+		)
+		SELECT EXISTS (SELECT 1 FROM users WHERE id = $1::uuid), (SELECT count(*) FROM cleared)
+	`, userID).Scan(&exists, &cleared)
+	if err != nil {
+		return 0, fmt.Errorf("clear performance failures: %w", err)
+	}
+	if !exists {
+		return 0, ErrNotFound
+	}
+	return cleared, nil
 }

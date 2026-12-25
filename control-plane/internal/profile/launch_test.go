@@ -138,10 +138,11 @@ func TestLaunchProfileLevelHistoricalFailureBlocksTheChain(t *testing.T) {
 	}
 }
 
-// TestPresentationRetryDueIsRiskyNeverRecommended (#1830): a retry-due chain can
-// be launched, says why it is risky, and loses the recommendation. It lifts no
+// TestPresentationRetryDueIsRisky (#1830): a retry-due chain can
+// be launched, says why it is risky, and loses the recommendation to an eligible
+// chain. It lifts no
 // other hard verdict.
-func TestPresentationRetryDueIsRiskyNeverRecommended(t *testing.T) {
+func TestPresentationRetryDueIsRisky(t *testing.T) {
 	in := EvalInput{Probe: &Probe{BandwidthKbps: 500000, RTTMs: 5, MaxDecodeHeight: 2160}}
 	clean := evaluate(in)
 	id := clean.RecommendedID
