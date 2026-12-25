@@ -371,7 +371,8 @@ pub enum SessionEvent {
     /// reason text. An app container exiting is never a device-lost.
     AppFailed {
         reason: String,
-        /// [`REASON_APP_EXITED_EARLY`] or [`REASON_APP_NEVER_PRESENTED`] (#484).
+        /// [`REASON_APP_EXITED_EARLY`], [`REASON_APP_NEVER_PRESENTED`] (#484) or
+        /// [`REASON_CLIENT_NEVER_CONNECTED`], which is no fault of the app.
         reason_code: &'static str,
         /// Oldest first; may be empty (a genuinely silent app).
         app_log_tail: Vec<String>,
@@ -436,6 +437,9 @@ pub enum SessionEvent {
     },
     /// `Stopping` the runner started itself, with the amendment 108 `end_reason`.
     StoppingFor(&'static str),
+    /// `Stopping` for the idle reap of a session nobody connected to (`idle_timeout`). The
+    /// manager relays it only where the control plane echoed `idle_reap_stopping_v1`.
+    StoppingUnconnected,
 }
 
 fn serialized_property(element: &gst::Element, name: &str) -> Option<String> {
@@ -4034,7 +4038,8 @@ pub fn run_blocking(
         .by_name(pipeline::VIDEO_ENCODER_NAME)
         .or_else(|| encode_pipe.by_name(pipeline::VULKAN_ENCODER_NAME));
     let mut running_since: Option<Instant> = None;
-    // The session has streamed on some transport; `Owned::ever_connected` is the owner's.
+    // The session has streamed on some transport, counted anew from an adoption;
+    // `Owned::ever_connected` is the owner's.
     let mut streamed = false;
     // When the video transport was last replaced for a new peer (#535), or adopted.
     let mut transport_since: Option<Instant> = None;
@@ -4366,6 +4371,7 @@ pub fn run_blocking(
             effective_media_sent = true;
             running_since = Some(now);
             transport_since = Some(now);
+            streamed = false;
             if !(restreamed || req.retransport) {
                 transports.adopted();
             }
@@ -5062,7 +5068,7 @@ pub fn run_blocking(
             let ice = readings.0.ice;
             let link = own.link(transports.video.id, client_link(ice, own.ever_connected));
             own.fold(link, now);
-            streamed |= own.ever_connected;
+            streamed |= own.has_connected(transports.video.id, ice_is_connected(ice));
             // #484: charge the never-connected window from the app-presented instant, not
             // the first offer — a cold app boot is 30–50 s. Appless sessions keep the old
             // clock. A replaced transport gets the whole window to connect, from its own
@@ -5099,7 +5105,11 @@ pub fn run_blocking(
                 app_presented_at.is_some()
             );
             report_switches(&transports, running, &emit);
-            emit(SessionEvent::StoppingFor("idle_timeout"));
+            emit(if streamed {
+                SessionEvent::StoppingFor("idle_timeout")
+            } else {
+                SessionEvent::StoppingUnconnected
+            });
             stop_source(&mut current_source, &transports, res.launch());
             super::nvenc_defer::finish_encode(&encode_pipe, defer_encode_teardown);
             transports.audio_pipeline.finish();
@@ -5119,7 +5129,7 @@ pub fn run_blocking(
                 );
             }
             report_switches(&transports, running, &emit);
-            emit(SessionEvent::Failed(reason.to_string()));
+            emit(idle_reap_end(streamed, reason));
             return;
         }
 
@@ -5582,6 +5592,23 @@ pub const REASON_APP_EXITED_EARLY: &str = "app_exited_early";
 /// [`REASON_APP_EXITED_EARLY`]; this case used to surface as a mute
 /// `idle: transport never established` reap.
 pub const REASON_APP_NEVER_PRESENTED: &str = "app_never_presented";
+
+/// #1795 reason code: the idle reap of a session no client's media transport ever connected
+/// to. semantics: control-api.md §Session lifecycle fields
+pub const REASON_CLIENT_NEVER_CONNECTED: &str = "client_never_connected";
+
+/// The idle reap's last report. A session that streamed sent `stopping` first, so its
+/// `failed` is stored `stopped`; one nobody connected to is a failed launch.
+fn idle_reap_end(streamed: bool, reason: &'static str) -> SessionEvent {
+    if streamed {
+        return SessionEvent::Failed(reason.to_string());
+    }
+    SessionEvent::AppFailed {
+        reason: reason.to_string(),
+        reason_code: REASON_CLIENT_NEVER_CONNECTED,
+        app_log_tail: Vec::new(),
+    }
+}
 
 /// The terminal event for a `fail`-policy app-container exit.
 ///

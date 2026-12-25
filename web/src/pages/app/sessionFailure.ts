@@ -64,6 +64,12 @@ const FAILURE_CODE_GENERIC_MESSAGE: Partial<Record<string, string>> = {
     "The app produced no video within the boot time limit. Nothing is running, so it is safe to launch again.",
 };
 
+// Codes whose `error_message` is the host's wording, not copy: their line is fixed.
+const FAILURE_CODE_MESSAGE: Partial<Record<string, string>> = {
+  client_never_connected:
+    "No device connected to this session, so the host closed it. Nothing is running, so it is safe to launch again.",
+};
+
 /**
  * Terminal verdict for a session that has not opened its input channel yet, or
  * `null` while the launch is still legitimately in flight
@@ -86,6 +92,7 @@ export function launchFailureFromSession(s: SessionVerdictInput): LaunchFailure 
         kind: "failed",
         title: headline,
         message:
+          FAILURE_CODE_MESSAGE[s.failure_code ?? ""] ??
           s.error_message ??
           FAILURE_CODE_GENERIC_MESSAGE[s.failure_code ?? ""] ??
           "The app container exited before the stream could start. Check the log below for what happened.",
@@ -128,6 +135,10 @@ export function launchFailureFromSession(s: SessionVerdictInput): LaunchFailure 
   }
   const exited = gameExitedFailure(s);
   if (exited) return exited;
+  // An idle reap still tearing down can end `failed` (client_never_connected), which has its
+  // own verdict; the verdict is sticky, so wait for the terminal state.
+  // semantics: control-api.md §Session lifecycle fields (amendment 123)
+  if (s.state === "stopping" && s.end_reason === "idle_timeout") return null;
   if (s.state === "stopping" || s.state === "stopped") {
     return {
       kind: "ended",

@@ -161,6 +161,22 @@ fn a_token_is_single_use_lives_its_expiry_plus_15_s_and_never_crosses() {
     assert!(!registry.add_token("b", &token_hash("late"), at(60)));
 }
 
+/// The idle reap of a session nobody connected to sends no `stopping`, so its entry is not
+/// ended until teardown is over: the decided reap alone refuses a `hello` (#1795).
+#[test]
+fn a_hello_during_the_teardown_of_a_decided_idle_reap_is_refused_as_session_ended() {
+    let registry = Registry::default();
+    let expires = SystemTime::now() + Duration::from_secs(60);
+    registry.assign("reaped", &token_hash("t"), expires);
+    let media = registry.set_ready_synthetic("reaped").expect("media set");
+    media.ownership().lock().fire_idle_reap(
+        Duration::from_secs(120),
+        "idle_timeout",
+        "idle: transport never established",
+    );
+    assert_eq!(registry.probe_hello("reaped", "t"), Err("session_ended"));
+}
+
 /// Hand-made access units for the codecs the image has no encoder for. The tap and the
 /// framing read NAL and OBU headers only, never slice data.
 pub(super) mod streams {
