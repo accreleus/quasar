@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -877,12 +878,17 @@ func (e *DriveUnsupportedRejection) Error() string {
 
 func (e *DriveUnsupportedRejection) Unwrap() error { return e.err }
 
-// driveSkipDecided: the fleet's totals would fit the launch with the skipped hosts counted. The
-// totals carry the pin and need the host online, so a launch pinned to an offline host with a
-// root is not blamed on drives. Fail-open on its own query failure: only a reason is lost.
+// driveSkipDecided: the launch is pinned to a skipped host, or the fleet's totals would fit
+// it with the skipped hosts counted. An offline host is skipped for nothing: a launch pinned
+// to one is not blamed on drives. Fail-open on its own query failure: only a reason is lost.
 func driveSkipDecided(ctx context.Context, tx pgx.Tx, cand candidacy) bool {
 	if len(cand.p.driveBlocked) == 0 {
 		return false
+	}
+	if slices.Contains(cand.p.driveBlocked, cand.p.PinHostID) {
+		var online bool
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM hosts h
+			WHERE h.id = $1::uuid AND h.status = 'online'`+liveHostSQL+`)`, cand.p.PinHostID).Scan(&online) == nil && online
 	}
 	cand.p.driveBlocked = nil
 	totalsSQL, args := cand.totalsQuery()
