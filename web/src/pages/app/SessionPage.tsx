@@ -61,7 +61,7 @@ import {
   SessionBannerHost,
 } from "./sessionAlerts";
 import { LOCK_TO_STREAM_MS, SessionLoader } from "./SessionLoader";
-import { accessRevokedFailure, isBannerVerdict, isRevealReady, takenOverFailure, unreachableFailure } from "./sessionFailure";
+import { accessRevokedFailure, isBannerVerdict, isRevealReady, refusedFailure, takenOverFailure, unreachableFailure } from "./sessionFailure";
 import {
   isRecoveryActive,
   isSessionOver,
@@ -865,7 +865,8 @@ function SessionPageBody() {
         // Any other refusal may still be a session the control plane stopped,
         // so ask it why before settling on "unreachable".
         onReconnectFailed: (detail) => {
-          statusCallbacksRef.current.noteFailure(unreachableFailure(detail));
+          const kind = runtimeRef.current?.getSnapshot().recovery?.failureKind;
+          statusCallbacksRef.current.noteFailure(kind === "refused" ? refusedFailure(detail) : unreachableFailure(detail));
           void statusCallbacksRef.current.pollEndReason();
         },
         // #526: another attach won this session. Terminal HERE only — the
@@ -1619,7 +1620,8 @@ function SessionPageBody() {
                     <Button variant="primary" onClick={() => navigate("/app")}>
                       Back to library
                     </Button>
-                  ) : recovery.phase === "signaling-lost" || recovery.noCancel ? null : (
+                  ) : recovery.phase === "signaling-lost" || !loaderInert ? null : (
+                    // Not under the loader, which has its own exit: Tab would still reach it.
                     <Button variant="ghost" onClick={() => runtimeRef.current?.cancelRecovery()}>
                       Cancel
                     </Button>
