@@ -35,7 +35,8 @@ const teardownHoldSQL = ` AND NOT EXISTS (
 	SELECT 1 FROM sessions th WHERE th.gpu_id = g.id AND th.teardown_held)`
 
 // teardownHold is teardownHoldSQL for a pick, and nothing for a claim of a parked
-// session: that starts no new runtime on the GPU (control-api.md §Warm Steam).
+// session: that normally starts no new runtime on the GPU; a declined adoption
+// builds fresh there (control-api.md §Warm Steam).
 func (c candidacy) teardownHold() string {
 	if c.p.claim != nil {
 		return ""
@@ -231,7 +232,8 @@ func (c *Coordinator) teardownHoldsToLog(ctx context.Context, pinHost string) []
 	}
 	holds, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (loggedHold, error) {
 		var h loggedHold
-		return h, row.Scan(&h.id, &h.host, &h.gpu, &h.heldSecs)
+		err := row.Scan(&h.id, &h.host, &h.gpu, &h.heldSecs)
+		return h, err
 	})
 	if err != nil {
 		return nil

@@ -534,7 +534,7 @@ func boolStr(b bool) string {
 }
 
 // #1880: the eviction read carries the teardown hold like a pick, and a claim of
-// a parked session carries it in neither pick (it starts no new runtime).
+// a parked session carries it in neither pick (it normally starts no new runtime).
 func TestTeardownHoldInEvictionAndNotInAClaim(t *testing.T) {
 	hold := normSQL(teardownHoldSQL)
 	c := candidacy{p: CreateParams{
