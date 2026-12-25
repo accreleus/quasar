@@ -214,32 +214,6 @@ impl std::fmt::Debug for PlatformContainer {
     }
 }
 
-#[cfg(test)]
-mod debug_tests {
-    #[test]
-    fn a_containers_debug_never_shows_an_environment_value() {
-        let c = super::PlatformContainer {
-            id: "id".into(),
-            name: "quasar-seed".into(),
-            image: String::new(),
-            image_id: String::new(),
-            labels: Default::default(),
-            status: "running".into(),
-            running: true,
-            health: None,
-            restart: None,
-            mounts: Vec::new(),
-            command: Vec::new(),
-            env: vec!["QUASAR_ENROLLMENT=qenr1.secret-token".into()],
-            created: None,
-            started_at: None,
-        };
-        let shown = format!("{c:?}");
-        assert!(shown.contains("QUASAR_ENROLLMENT"), "{shown}");
-        assert!(!shown.contains("secret-token"), "{shown}");
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformImage {
     pub id: String,
@@ -541,5 +515,31 @@ pub fn describe(error: &RuntimeError) -> &'static str {
         ErrorKind::InsufficientDisk => "the engine is out of disk space",
         ErrorKind::InvalidBuildContext => "the build context is invalid",
         ErrorKind::BuildFailed => "the build failed",
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    #[test]
+    fn a_containers_debug_never_shows_an_environment_value() {
+        let c = super::PlatformContainer {
+            id: "id".into(),
+            name: "quasar-seed".into(),
+            image: String::new(),
+            image_id: String::new(),
+            labels: Default::default(),
+            status: "running".into(),
+            running: true,
+            health: None,
+            restart: None,
+            mounts: Vec::new(),
+            command: Vec::new(),
+            env: vec!["QUASAR_ENROLLMENT=qenr1.secret-token".into()],
+            created: None,
+            started_at: None,
+        };
+        let shown = format!("{c:?}");
+        assert!(shown.contains("QUASAR_ENROLLMENT"), "{shown}");
+        assert!(!shown.contains("secret-token"), "{shown}");
     }
 }
