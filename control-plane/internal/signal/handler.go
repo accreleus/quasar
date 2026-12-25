@@ -64,7 +64,6 @@ const (
 	// signaling frame without its nonblocking send dropping the tail.
 	relayBufSize            = 256
 	browserReadLimit        = 256 << 10
-	refusedCloseWait        = 2 * time.Second
 	signalFailureLimit      = 10
 	signalFailureTTL        = time.Minute
 	signalFailureMaxIPs     = 4096
@@ -370,13 +369,6 @@ func (h *Handler) handle(ctx context.Context, conn *websocket.Conn, token, clien
 	if errors.Is(err, agentws.ErrLaterMintAttached) {
 		// R1c: 4410, not 4404, which would make the client mint again and take the session back.
 		wsClose(wsCloseTakenOver, "session attached from another client", "later-mint-attached")
-		// Closing with client bytes unread resets the connection, and the client can then lose
-		// the 4410. Discard them until the client answers the close, or the bound passes.
-		conn.SetPongHandler(nil) // the one above would extend the bound
-		_ = conn.SetReadDeadline(time.Now().Add(refusedCloseWait))
-		for err = nil; err == nil; {
-			_, _, err = conn.NextReader()
-		}
 		return
 	}
 	if err != nil {
