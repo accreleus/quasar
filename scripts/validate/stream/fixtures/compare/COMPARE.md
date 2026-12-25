@@ -57,7 +57,7 @@
 | `audio_latency_ms` | `not judged` `null` | `not judged` `null` | `same` |
 | `freeze_count` | `pass` `0` | `pass` `0` | `same` |
 ### Metrics
-A median over the samples after the warm-up the review uses (`classifier.warmup_exclude_s` after each scenario's first browser sample, `docs/session-trace/thresholds.json`), except a running total, which is last minus first: the metric manifest marks one with `window: cumulative` (such as `packets_lost`), and the row's `estimator` says which was used.
+A median over the samples after the warm-up the review uses (`classifier.warmup_exclude_s` after each scenario's first browser sample, `docs/session-trace/thresholds.json`), except a running total, which is last minus first: the metric manifest marks one with `window: cumulative` (such as `packets_lost`), and the row's `estimator` says which was used (`rises`: the total fell on a side, so its rises are summed).
 
 | source.key | estimator | A | B | B − A | change | samples A | samples B |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -69,18 +69,16 @@ A median over the samples after the warm-up the review uses (`classifier.warmup_
 No judgement and no threshold: these are numbers. One pair of runs is not evidence of a regression — quasar-bench's rule is at least two runs a side.
 Too few samples to compare (fewer than 5 on a side): `browser.missing_indices` (`3` and `3`).
 ### Pictures
-| label | identical bytes | A bytes | B bytes |
-| --- | --- | --- | --- |
-| `end.png` | no | `70` | `70` |
-| `frame-1s.png` | yes | `70` | `70` |
+| label | identical bytes | A bytes | B bytes | pixels changed | box |
+| --- | --- | --- | --- | --- | --- |
+| `end.png` | no | `70` | `70` | `1` (`100` %) | `[0,0,0,0]` |
+| `frame-1s.png` | yes | `70` | `70` | `0` (`0` %) | — |
 
-Not compared pixel by pixel: this verb reports whether the bytes are identical and their sizes; a PNG decoder is a dependency it does not take.
+Pixels are compared decoded, with no tolerance, so a stream picture differs between any two runs: read how much and where (the box is left, top, right, bottom), not whether. Only 8-bit RGB or RGBA PNGs without interlace are read.
 Only in A: `only-a.png`
 Only in B: `only-b.png`
 
 ## Scenarios only in one bundle
+Two scenarios pair only when their bench identity and their `hold_s` are the same.
 - A only: `input-kbm/transport=webrtc/codec=h264/profile=1080p60` — `02-input-kbm`
 - B only: `transport-fallback/transport=webtransport/codec=h264/profile=1080p60/when=mid` — `03-transport-fallback`
-
-## Not in this unit
-UI journeys in a plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures are not in this verb.

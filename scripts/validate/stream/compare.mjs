@@ -16,15 +16,13 @@
 // null and this file's own class words): `jsonOf` is that one projection, and a value it has to
 // leave out is counted in `left_out`. There is no judgement here and no threshold: a single
 // pair of runs is not evidence of a regression (quasar-bench's rule is at least two a side).
-//
-// What is deliberately not in this unit: UI journeys in a
-// plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures
-// (that needs a PNG decoder, and this verb takes no dependency). COMPARE.md's last section says so.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { manifestEstimators, manifestKeys, validateBundle } from "./bundle.mjs";
 import { SHAPES } from "./collect.mjs";
+import { renderHtml } from "./comparehtml.mjs";
+import { MAX_TOTAL_PIXELS, pixelDiff } from "./pixels.mjs";
 import { NAME_SHAPE, benchIdentity } from "./post.mjs";
 import { THRESHOLDS_FILE, bundleText, loadThresholds, median, readJsonl, warmupStartMs } from "./review.mjs";
 
@@ -159,13 +157,14 @@ function runDiff(a, b) {
  * The scenarios of one bundle, each under the identity `e2e-post` would post it under: two
  * bundles' scenarios pair exactly when the bench would compare them. A scenario whose name is
  * not a plain name, or whose params `e2e-post` would refuse, has no trustworthy identity, so it
- * takes part in no comparison and is counted. Two scenarios of one bundle may share an identity
- * (a param the identity leaves out, such as `hold_s`): they are kept in plan order, with the
- * place each holds in it.
+ * takes part in no comparison and is counted. The bench name leaves `hold_s` out and the key here
+ * does not: a 60 s and a 240 s hold never pair, since a running total grows with the hold. Two
+ * scenarios of one bundle may still share a key: they are kept in plan order, with the place each
+ * holds in it.
  */
 function scenariosOf(dir, leftOut) {
   const manifest = readJson(path.join(dir, "manifest.json"));
-  const byId = new Map();
+  const byKey = new Map();
   const names = Array.isArray(manifest.scenarios) ? manifest.scenarios : [];
   for (const [at, name] of names.entries()) {
     let scenario;
@@ -184,9 +183,10 @@ function scenariosOf(dir, leftOut) {
       continue;
     }
     leftOut.n += identity.leftOut.length;
-    byId.set(identity.name, [...(byId.get(identity.name) ?? []), { dir: name, scenario, at }]);
+    const key = `${identity.name}\u0000${canon(scenario.params.hold_s ?? null)}`;
+    byKey.set(key, [...(byKey.get(key) ?? []), { id: identity.name, dir: name, scenario, at }]);
   }
-  return byId;
+  return byKey;
 }
 
 /** The class of one criterion's change, from its two sides (a side may lack it). */
@@ -225,7 +225,7 @@ function criteriaOf(scenarioA, scenarioB) {
 /**
  * Every metric key both sides hold for the same source: its value on each side over the samples
  * after the review's warm-up, B minus A and the change. A key the manifest calls a counter — a
- * running total (`window: cumulative`, such as `packets_lost`) — is read as last minus first, never
+ * running total (`window: cumulative`, such as `packets_lost`) — is read as the sum of its rises, never
  * as the median of a running total; every other key is a median, a count already taken per window
  * (the manifest's `estimator: delta`) included, because its samples are already differences. `estimator` on each row says which was used. No judgement
  * and no threshold — the numbers are the report. A side with fewer than MIN_SAMPLES is listed as
@@ -251,11 +251,19 @@ function metricsOf(rowsA, rowsB, warmup) {
     }
     return values;
   };
-  // A counter is differenced over its own samples in time order: the file order is not trusted.
+  // A counter is differenced over its own samples in time order (the file order is not trusted) as the sum of its rises: last
+  // minus first when it never falls. A fall (a restart, or the source revising the total) takes nothing away, and is said.
   const sideValue = (samples, counter) => {
-    if (!counter) return median(samples.map((s) => s.value));
+    if (!counter) return { value: median(samples.map((s) => s.value)), fell: false };
     const byTime = [...samples].sort((x, y) => x.ts - y.ts);
-    return byTime[byTime.length - 1].value - byTime[0].value;
+    let rises = 0;
+    let fell = false;
+    for (let i = 1; i < byTime.length; i += 1) {
+      const step = byTime[i].value - byTime[i - 1].value;
+      if (step > 0) rises += step;
+      else if (step < 0) fell = true;
+    }
+    return { value: rises, fell };
   };
   // Both sides or neither: a warm-up cut on one side only would compare unlike spans.
   const both = warmup.startA !== null && warmup.startB !== null;
@@ -273,15 +281,17 @@ function metricsOf(rowsA, rowsB, warmup) {
     }
     const m = estimators.get(id);
     const counter = m?.window === "cumulative";
-    const a = sideValue(values, counter);
-    const b = sideValue(other, counter);
+    const sideA = sideValue(values, counter);
+    const sideB = sideValue(other, counter);
+    const a = sideA.value;
+    const b = sideB.value;
     // A percent is rounded first and then tested: a rounding that overflows is no percent, and a
     // base of 0 has none either.
     const pct = a === 0 ? null : round(((b - a) / a) * 100, 1);
     compared.push({
       source,
       key,
-      estimator: counter ? "delta" : "median",
+      estimator: !counter ? "median" : sideA.fell || sideB.fell ? "rises" : "delta",
       value_a: round(a, 3),
       value_b: round(b, 3),
       delta: round(b - a, 3),
@@ -305,10 +315,9 @@ function metricsOf(rowsA, rowsB, warmup) {
 }
 
 /**
- * `shots/<label>.png` paired by label: whether the bytes are identical and the two sizes. Not a
- * pixel comparison: that needs a PNG decoder, and this verb takes no dependency.
+ * `shots/<label>.png` paired by label: whether the bytes are identical, the two sizes and the pixels that differ.
  */
-function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
+function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB, budget) {
   const list = (dir) => {
     let entries = [];
     try {
@@ -332,7 +341,7 @@ function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
     .map((label) => {
       const a = fs.readFileSync(path.join(baseA, "shots", label));
       const b = fs.readFileSync(path.join(baseB, "shots", label));
-      return { label, identical: a.equals(b), bytes_a: a.length, bytes_b: b.length };
+      return { label, identical: a.equals(b), bytes_a: a.length, bytes_b: b.length, ...pixelDiff(a, b, budget) };
     });
   return { pairs, only_a: labelsA.filter((l) => !inB.has(l)), only_b: labelsB.filter((l) => !inA.has(l)) };
 }
@@ -342,7 +351,7 @@ function picturesOf(dirA, scenarioDirA, dirB, scenarioDirB) {
  * (they reach the page only through `bundleText`, and the JSON only through `jsonOf`). Throws an
  * Error with `problems` set when a bundle is not valid. Writes nothing.
  */
-export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
+export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE, pixelBudget = MAX_TOTAL_PIXELS } = {}) {
   for (const [side, dir] of [["A", aDir], ["B", bDir]]) {
     const problems = validateBundle(dir);
     if (problems.length) {
@@ -353,23 +362,25 @@ export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
     }
   }
   const leftOut = { n: 0 };
+  const budget = { left: pixelBudget };
   const a = doc(aDir);
   const b = doc(bDir);
   const runs = runDiff(a, b);
   const thresholds = loadThresholds(thresholdsFile);
   const scenariosA = scenariosOf(aDir, leftOut);
   const scenariosB = scenariosOf(bDir, leftOut);
-  // Within one identity the scenarios whose params are exactly equal pair with each other first
-  // (a 60 s hold with the 60 s hold, wherever a plan that gained or lost an entry put it: a
+  // Within one key the scenarios whose params are exactly equal pair with each other first
+  // (wherever a plan that gained or lost an entry put them: a
   // directory name is a plan position, not an identity); the rest pair n-th with n-th in plan order. A scenario with no partner is listed with its directory
   // name, so a repeated identity's extra hold is not just its identity again.
   const ids = [];
   const onlyA = [];
   const onlyB = [];
   const identities = [...scenariosA.keys(), ...[...scenariosB.keys()].filter((id) => !scenariosA.has(id))];
-  for (const id of identities) {
-    const la = scenariosA.get(id) ?? [];
-    const lb = scenariosB.get(id) ?? [];
+  for (const key of identities) {
+    const la = scenariosA.get(key) ?? [];
+    const lb = scenariosB.get(key) ?? [];
+    const { id } = la[0] ?? lb[0];
     const taken = new Set();
     const paired = new Set();
     for (const sa of la) {
@@ -423,12 +434,13 @@ export function compare(aDir, bDir, { thresholdsFile = THRESHOLDS_FILE } = {}) {
       criteria: criteria.criteria,
       criteria_changed: criteria.changed,
       metrics,
-      pictures: picturesOf(aDir, sa.dir, bDir, sb.dir),
+      pictures: picturesOf(aDir, sa.dir, bDir, sb.dir, budget),
     });
   }
 
   return {
     format: FORMAT,
+    dirs: { a: aDir, b: bDir }, // for the report's pictures; written nowhere
     a: { bundle: path.basename(aDir), suite_run_id: a.manifest.suite_run_id ?? null },
     b: { bundle: path.basename(bDir), suite_run_id: b.manifest.suite_run_id ?? null },
     runs,
@@ -524,7 +536,7 @@ export function jsonOf(cmp) {
         truncated: pair.metrics.truncated,
       },
       pictures: {
-        pairs: pair.pictures.pairs.map((p) => ({ label: take(p.label), identical: p.identical, bytes_a: p.bytes_a, bytes_b: p.bytes_b })),
+        pairs: pair.pictures.pairs.map(({ label, ...rest }) => ({ label: take(label), ...rest })), // the rest: this verb's numbers and words
         only_a: pair.pictures.only_a.map(take).filter((v) => v !== undefined),
         only_b: pair.pictures.only_b.map(take).filter((v) => v !== undefined),
       },
@@ -549,6 +561,10 @@ function sideCell(c) {
   const observed = c.observed === undefined ? "" : ` ${span(bundleText(c.observed))}`;
   return `${code(passWord(c.pass))}${observed}`;
 }
+
+const PIXELS_NOTE =
+  "Pixels are compared decoded, with no tolerance, so a stream picture differs between any two runs: read how much and where (the box is left, top, right, bottom), not whether. Only 8-bit RGB or RGBA PNGs without interlace are read.";
+const pixelsCell = (p) => (p.pixels_changed === null ? code(p.pixels_why) : `${code(p.pixels_changed)} (${code(p.pixels_changed_pct)} %)`);
 
 /** A side's value of a fact: the value's own text, one line, inside a code span. */
 const factCell = (value, present) => (present ? code(value) : dash);
@@ -604,11 +620,11 @@ export function renderCompare(cmp, leftOut) {
     L.push("### Metrics");
     if (pair.warmup.applied) {
       L.push(
-        "A median over the samples after the warm-up the review uses (`classifier.warmup_exclude_s` after each scenario's first browser sample, `docs/session-trace/thresholds.json`), except a running total, which is last minus first: the metric manifest marks one with `window: cumulative` (such as `packets_lost`), and the row's `estimator` says which was used.",
+        "A median over the samples after the warm-up the review uses (`classifier.warmup_exclude_s` after each scenario's first browser sample, `docs/session-trace/thresholds.json`), except a running total, which is last minus first: the metric manifest marks one with `window: cumulative` (such as `packets_lost`), and the row's `estimator` says which was used (`rises`: the total fell on a side, so its rises are summed).",
       );
     } else {
       L.push(
-        "No warm-up: the thresholds file states no `classifier.warmup_exclude_s`, or a side has no browser sample to anchor it on, so every sample counts. A median, except a counter, which is last minus first (`estimator` on the row says which).",
+        "No warm-up: the thresholds file states no `classifier.warmup_exclude_s`, or a side has no browser sample to anchor it on, so every sample counts. A median, except a counter, which is last minus first, or the sum of its rises when it fell (`estimator` on the row says which).",
       );
     }
     if (pair.metrics.compared.length) {
@@ -633,16 +649,13 @@ export function renderCompare(cmp, leftOut) {
 
     L.push("### Pictures");
     if (pair.pictures.pairs.length) {
-      L.push("| label | identical bytes | A bytes | B bytes |", "| --- | --- | --- | --- |");
+      L.push("| label | identical bytes | A bytes | B bytes | pixels changed | box |", "| --- | --- | --- | --- | --- | --- |");
       for (const p of pair.pictures.pairs) {
-        L.push(`| ${code(p.label)} | ${p.identical ? "yes" : "no"} | ${code(p.bytes_a)} | ${code(p.bytes_b)} |`);
+        L.push(`| ${code(p.label)} | ${p.identical ? "yes" : "no"} | ${code(p.bytes_a)} | ${code(p.bytes_b)} | ${pixelsCell(p)} | ${p.pixels_box ? code(p.pixels_box) : dash} |`);
       }
-      L.push(
-        "",
-        "Not compared pixel by pixel: this verb reports whether the bytes are identical and their sizes; a PNG decoder is a dependency it does not take.",
-      );
+      L.push("", PIXELS_NOTE);
     } else {
-      L.push("No `shots/*.png` in both bundles for this scenario, so no picture is paired. Not compared pixel by pixel.");
+      L.push("No `shots/*.png` in both bundles for this scenario, so no picture is paired.");
     }
     if (pair.pictures.only_a.length) L.push(`Only in A: ${pair.pictures.only_a.map(code).join(", ")}`);
     if (pair.pictures.only_b.length) L.push(`Only in B: ${pair.pictures.only_b.map(code).join(", ")}`);
@@ -650,19 +663,15 @@ export function renderCompare(cmp, leftOut) {
 
   L.push("", "## Scenarios only in one bundle");
   if (!cmp.only_a.length && !cmp.only_b.length) L.push("Every scenario is in both bundles.");
+  else L.push("Two scenarios pair only when their bench identity and their `hold_s` are the same.");
   for (const s of cmp.only_a) L.push(`- A only: ${code(s.id)} — ${code(s.dir)}`);
   for (const s of cmp.only_b) L.push(`- B only: ${code(s.id)} — ${code(s.dir)}`);
-
-  L.push("", "## Not in this unit");
-  L.push(
-    "UI journeys in a plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures are not in this verb.",
-  );
   return L.join("\n") + "\n";
 }
 
 /**
- * Write COMPARE.md and compare.json into `out`, which must not exist and must not be inside
- * either bundle: nothing a comparison writes lands in a bundle, and nothing is overwritten. Both
+ * Write COMPARE.md, compare.json and report.html into `out`, which must not exist and must not be inside
+ * either bundle: nothing a comparison writes lands in a bundle, and nothing is overwritten. All
  * are rendered in memory and written to temporary names, renamed into place together; a write
  * that fails removes the directory, so no half a comparison is left behind.
  */
@@ -671,6 +680,7 @@ export function writeCompare(out, cmp) {
   const bodies = [
     ["compare.json", JSON.stringify(json, null, 2) + "\n"],
     ["COMPARE.md", renderCompare(cmp, json.left_out)],
+    ["report.html", renderHtml(cmp)],
   ];
   // Checked again here: the caller's check was before the comparison ran, and nothing is ever
   // written over an entry that appeared meanwhile.
@@ -785,7 +795,7 @@ export function main(argv, { compareFn = compare, writeFn = writeCompare } = {})
   }
 
   const { counts } = json;
-  console.log(`wrote ${path.join(out, "COMPARE.md")} and ${path.join(out, "compare.json")}`);
+  console.log(`wrote COMPARE.md, compare.json and report.html in ${out}`);
   const more = [json.left_out ? `left_out=${json.left_out}` : "", json.truncated ? "truncated=1" : ""].filter(Boolean).join(" ");
   console.log(
     `RESULT status=ok target=e2e-compare changed=${counts.changed} scenarios=${counts.scenarios} only_a=${counts.only_a} only_b=${counts.only_b}${more ? ` ${more}` : ""}`,

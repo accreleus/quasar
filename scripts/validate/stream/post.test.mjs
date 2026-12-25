@@ -386,6 +386,15 @@ test("a skipped scenario posts nothing and is counted", () => {
   assert.equal(rec.calls.length, 0);
 });
 
+test("a UI journey launched no session: it is counted as skipped and nothing is posted", () => {
+  const dir = bundle();
+  edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, scenario: "ui-journey" }));
+  const rec = recorder();
+  const out = postBundle(dir, { host: HOST, spawn: rec.spawn });
+  assert.deepEqual([out.exit, out.posted, out.skipped, out.failed], [0, 0, 1, 0]);
+  assert.equal(rec.calls.length, 0);
+});
+
 test("a failed scenario posts FAIL and is not withheld", () => {
   const dir = bundle();
   edit(dir, `${SC}/scenario.json`, (s) => ({ ...s, status: "fail", criteria: [{ id: "first_frame_s", pass: false, observed: 41, expected: "<= 20" }] }));

@@ -15,8 +15,10 @@ import { validateBundle } from "./bundle.mjs";
 import { collect } from "./collect.mjs";
 import { configureTls, loadPlan, makeApi, openHost, probeClient, readThresholds, runnerState, runSuite, secretTooShort, summarise } from "./run.mjs";
 import { review, renderReview } from "./review.mjs";
+import { compare } from "./compare.mjs";
+import { check as checkJourney, JOURNEYS } from "./scenarios/ui-journey.mjs";
 import { errorReason, resolutionLabel } from "./scenarios/stream-common.mjs";
-import { check, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
+import { check, checkOwn, keepTicks, keptTicks, framelessSeconds, hitchCount, instrumentShare, judge, missingRate, observeWindows, shotCovered, statsSamples, verdict } from "./scenarios/stream-hold.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = JSON.parse(fs.readFileSync(path.join(HERE, "../../dx/tests/fixtures/appfold/bench-windows.json"), "utf8")).windows;
@@ -186,6 +188,127 @@ async function run(w, plan = PLAN({}), extra = {}) {
 }
 const read = (dir, rel) => fs.readFileSync(path.join(dir, rel), "utf8");
 const everyFile = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name));
+
+// ── frame pictures at the same app tick (#1284) ─────────────────────────────
+
+test("frame_every: a picture is kept only for the frame the bench stamped in this very callback, at a multiple of the tick", () => {
+  const saved = Object.fromEntries(["window", "document"].map((k) => [k, globalThis[k]]));
+  let next;
+  const drawn = [];
+  const video = { videoWidth: 4, videoHeight: 2, requestVideoFrameCallback: (fn) => { next = fn; } };
+  let ring = [];
+  try {
+    globalThis.window = { __qBench: { dump: () => ({ frames: ring, next: {} }) } };
+    globalThis.document = {
+      querySelectorAll: () => [video],
+      createElement: () => { const c = { getContext: () => ({ drawImage: () => drawn.push(ring.at(-1).frame_index) }), toDataURL: () => `url-${c.width}x${c.height}` }; return c; },
+    };
+    assert.equal(keepTicks({ every: 600, max: 2 }), true);
+    const step = (frame_index, at, stamp = at) => {
+      ring = [{ frame_index, present_ms: performance.timeOrigin + stamp }];
+      const fn = next;
+      next = null;
+      fn(0, { expectedDisplayTime: at });
+    };
+    step(599, 10);
+    step(600, 30, 20); // the ring's newest frame is an earlier picture: not this one's index
+    assert.deepEqual(drawn, []);
+    step(600, 40);
+    step(600, 50); // the same tick again is not a second picture
+    step(1200, 60);
+    assert.equal(next, null, "the watch stops at the maximum");
+    assert.deepEqual(keptTicks(), [[600, "url-4x2"], [1200, "url-4x2"]]);
+    assert.deepEqual(drawn, [600, 1200]);
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});
+
+test("frame_every: what the scenario saves is a whole tick with a PNG data URL, under shots/ where e2e-compare pairs it", async () => {
+  const w = world();
+  const newPage = w.host.newPage;
+  const url = `data:image/png;base64,${Buffer.from("picture").toString("base64")}`;
+  w.host.newPage = async () => {
+    const p = await newPage();
+    const evaluate = p.evaluate;
+    p.evaluate = async (fn, arg) => (fn === keepTicks ? true : fn === keptTicks ? [[600, url], ["../x", url], [1200, "javascript:x"]] : evaluate(fn, arg));
+    return p;
+  };
+  const r = await run(w, PLAN({ frame_every: 600 }));
+  assert.deepEqual(r.result.errors, []);
+  const shots = fs.readdirSync(path.join(r.dir, "01-stream-hold/shots")).filter((f) => f.startsWith("tick-"));
+  assert.deepEqual(shots, ["tick-600.png"]);
+  assert.equal(read(r.dir, "01-stream-hold/shots/tick-600.png"), "picture");
+});
+
+test("frame_every: pictures the page cannot hand back cost only the pictures, and the timeline says why", async () => {
+  const w = world();
+  const newPage = w.host.newPage;
+  w.host.newPage = async () => {
+    const p = await newPage();
+    const evaluate = p.evaluate;
+    p.evaluate = async (fn, arg) => {
+      if (fn === keptTicks) throw new Error("the canvas is tainted");
+      return fn === keepTicks ? true : evaluate(fn, arg);
+    };
+    return p;
+  };
+  const r = await run(w, PLAN({ frame_every: 600 }));
+  assert.equal(r.scenario().status, "pass", JSON.stringify(r.scenario()));
+  assert.ok(fs.existsSync(path.join(r.dir, "01-stream-hold/metrics.jsonl")));
+  assert.match(read(r.dir, "01-stream-hold/timeline.jsonl"), /"ev":"tick-pictures","saved":0,"reason":"the canvas is tainted"/);
+});
+
+test("frame_every: refused where the index or the picture could not be had, and by the scenarios that would ignore it", () => {
+  const p = { transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 30, app: "x", frame_every: 600 };
+  assert.equal(checkOwn(p), null);
+  for (const [over, re] of [[{ frame_every: 0 }, /whole number/], [{ frame_every: "600" }, /whole number/], [{ transport: "webtransport" }, /needs transport webrtc/], [{ bench: false }, /bench mode/], [{ expect_marker: false }, /marker/], [{ app: "Steam" }, /covered/], [{ cover_qr: true }, /covered/]]) {
+    assert.match(checkOwn({ ...p, ...over }), re, JSON.stringify(over));
+  }
+  assert.match(check(p), /does not define: "frame_every"/);
+  assert.match(checkInput(p), /does not define: "frame_every"/);
+});
+
+// ── UI journeys in a plan (#1284) ───────────────────────────────────────────
+
+test("ui-journey: the journey runs signed in, its captures hide the user, and a failed assertion fails the scenario", async () => {
+  const entry = { scenario: "ui-journey", params: { journey: "fake" } };
+  const shots = [];
+  const go = async (journeyRun, afterLogin) => {
+    JOURNEYS.fake = { name: "fake", run: journeyRun };
+    const w = world();
+    w.afterLogin = afterLogin;
+    const newPage = w.host.newPage;
+    w.host.newPage = async () => {
+      const p = await newPage();
+      const screenshot = p.screenshot;
+      p.getByText = (text) => `text:${text}`;
+      p.locator = (sel) => `css:${sel}`;
+      p.screenshot = async (o) => { shots.push(o); return screenshot(o); };
+      return p;
+    };
+    try { return await runReal(w, entry); } finally { delete JOURNEYS.fake; }
+  };
+  const ok = await go(async (page, ctx) => { assert.equal(ctx.target, "remote"); await ctx.screenshot(page, "account-profile"); },
+    (w) => w.ls.set("quasar.auth.user", JSON.stringify({ username: "pat-q" })));
+  assert.deepEqual(ok.result.errors, []);
+  assert.equal(ok.sc().status, "pass", JSON.stringify(ok.sc()));
+  assert.ok(fs.existsSync(path.join(ok.dir, ok.id(), "shots/account-profile.png")));
+  assert.equal(shots[0].fullPage, true);
+  const mask = shots[0].mask;
+  assert.ok(mask.includes(`text:${CREDS.email}`) && mask.includes("text:pat-q"), JSON.stringify(mask));
+  assert.ok(mask.some((m) => m.startsWith("css:") && m.includes(".u-ava,") && m.includes("select")), JSON.stringify(mask));
+  assert.match(shots[0].style, /\.app \{ height: auto.*\.main \{ overflow: visible/);
+  const bad = await go(async () => { throw new Error("the username is empty"); });
+  assert.equal(bad.sc().status, "fail");
+  assert.equal(bad.by().journey_completed.pass, false);
+  assert.match(bad.by().journey_completed.observed, /the username is empty/);
+  // No bearer in the page's storage: the sign-in is never read, and the error's words are not written.
+  const unread = await go(async () => { throw new Error("the page says pat-q"); }, (w) => w.ls.delete("quasar.auth.token"));
+  assert.match(unread.by().journey_completed.observed, /did not complete/);
+  assert.doesNotMatch(unread.by().journey_completed.observed, /pat-q/);
+  assert.match(checkJourney({ ...entry.params, journey: "admin-apps", transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 90, app: "x" }), /journey must be one of user-account, user-login-library/);
+});
 
 // ── a healthy run ───────────────────────────────────────────────────────────
 
@@ -1327,7 +1450,9 @@ test("#1281: a WEB_DIST run keeps naming its served build by digest, whatever th
   const src = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-wd-"));
   fs.writeFileSync(path.join(src, "index.html"), "<html></html>");
   const webDist = loadWebDist(src);
-  const { dir, result } = await run(world({ webBuild: WEB }), PLAN({}), { webDist });
+  const w = world({ webBuild: WEB });
+  w.afterLogin = () => { webDist.served += 1; }; // the fake page routes nothing
+  const { dir, result } = await run(w, PLAN({}), { webDist });
   assert.deepEqual(result.errors, []);
   assert.deepEqual(JSON.parse(read(dir, "builds.json")).components.web, { source: "web-dist", sha256: webDist.sha256, files: 1 });
   fs.rmSync(src, { recursive: true, force: true });
@@ -1337,7 +1462,17 @@ test("WEB_DIST: the bundle says which web build was served (digest and count, no
   const src = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-wd-secret-name-"));
   fs.writeFileSync(path.join(src, "index.html"), "<html></html>");
   const webDist = loadWebDist(src);
-  const { dir, result } = await run(world(), PLAN({}), { webDist });
+  const none = await run(world(), PLAN({}), { webDist });
+  assert.equal(none.result.bundle, null, "nothing was served, so no bundle names this build");
+  assert.match(none.result.errors.join(), /no file of it was served/);
+  const probed = world();
+  const probeClient = probed.host.probeClient;
+  probed.host.probeClient = async (p) => { webDist.served += 1; return probeClient(p); };
+  const probeOnly = await run(probed, PLAN({}), { webDist });
+  assert.match(probeOnly.result.errors.join(), /no file of it was served/, "the probe page's own load is not a scenario's");
+  const w = world();
+  w.afterLogin = () => { webDist.served += 1; }; // the fake page routes nothing
+  const { dir, result } = await run(w, PLAN({}), { webDist });
   assert.deepEqual(result.errors, []);
   const builds = JSON.parse(read(dir, "builds.json"));
   assert.deepEqual(builds.components.web, { source: "web-dist", sha256: webDist.sha256, files: 1 });
@@ -2009,6 +2144,15 @@ test("input-kbm: no pointer lock fails pointer_lock_taken; an unreadable record 
   assert.match(get({ motion: { sent: { x: 50, y: 25 }, received: { x: 50, y: 25 }, events: 3 } }).motion_sum_matches.expected, /received 3 mousemove events summing to \(50, 25\)/);
   assert.match(get({ locked: false, lockClicks: 0, lockHud: "no-surface" }).pointer_lock_taken.observed, /no visible stream surface to click/);
   assert.equal(checkInput({ transport: "webrtc", codec: "h264", profile: "1080p60", hold_s: 5, app: "x" }), null);
+});
+
+test("input-kbm: two runs 100 ms apart in input-to-photon are told apart by e2e-compare", async () => {
+  const at = (ms) => windows(10).map((x, i) => ({ ...x, i2p_ms: i < 6 ? [ms] : [], i2p_missed: 0 }));
+  const a = await runReal(world({ wins: at(40) }), INPUT());
+  const b = await runReal(world({ wins: at(140) }), INPUT());
+  const m = compare(a.dir, b.dir).pairs[0].metrics.compared.find((x) => x.key === "i2p_p50_ms");
+  assert.deepEqual([m?.source, m?.value_a, m?.value_b, m?.delta, m?.samples_a], ["browser", 40, 140, 100, 6]);
+  assert.equal(JSON.parse(read(a.dir, `${a.id()}/input-sent.json`)).bench_keys_pressed, 12);
 });
 
 test("input-kbm: a sample that is not a number is not counted", async () => {

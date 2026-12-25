@@ -10,8 +10,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { MAX_CRITERIA, MAX_METRIC_KEYS, MAX_PAIRS, compare, renderCompare } from "./compare.mjs";
 import { validateBundle } from "./bundle.mjs";
+import { renderHtml } from "./comparehtml.mjs";
+import { decodePng, pixelDiff } from "./pixels.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(HERE, "fixtures/compare");
@@ -70,7 +73,7 @@ test("the same bundles give the same bytes out, from any directory and twice ove
   assert.equal(run(again.a, again.b, again.out).status, 0);
   assert.equal(run(again.a, again.b, secondOut).status, 0);
   for (const out of [second.out, again.out, secondOut]) {
-    for (const file of ["COMPARE.md", "compare.json"]) {
+    for (const file of ["COMPARE.md", "compare.json", "report.html"]) {
       assert.equal(read(out, file), read(first.out, file), `${file} at ${out}`);
     }
   }
@@ -88,7 +91,7 @@ test("member order changes neither file", () => {
   edit(second.b, "01-stream-hold/scenario.json", (s) => ({ ...s, criteria: [...s.criteria].reverse() }));
   edit(second.a, "builds.json", (b) => ({ ...b, components: Object.fromEntries(Object.entries(b.components).reverse()) }));
   assert.equal(run(second.a, second.b, second.out).status, 0);
-  for (const file of ["COMPARE.md", "compare.json"]) assert.equal(read(second.out, file), read(first.out, file), file);
+  for (const file of ["COMPARE.md", "compare.json", "report.html"]) assert.equal(read(second.out, file), read(first.out, file), file);
 });
 
 test("a bundle that is not valid is refused and nothing is written", () => {
@@ -332,11 +335,11 @@ test("the warm-up is cut on both sides or on neither: a side with no browser sam
   assert.equal(cmp.pairs[0].warmup.applied, false);
 });
 
-test("two scenarios of one bundle with the same identity pair in plan order; none is dropped", () => {
+test("two holds of one bench identity are both compared, each with its like; none is dropped", () => {
   const { a, b } = pair();
   const LONG = "03-stream-hold-long";
   for (const dir of [a, b]) {
-    // Both sides' second hold is A's first one with a longer hold: `hold_s` is not in the identity.
+    // Both sides' second hold is A's first one held longer: the same bench identity, its own pairing key (`hold_s` is in it).
     fs.cpSync(path.join(a, "01-stream-hold"), path.join(dir, LONG), { recursive: true });
     edit(dir, `${LONG}/scenario.json`, (sc) => ({ ...sc, id: LONG, params: { ...sc.params, hold_s: 600 } }));
     edit(dir, "manifest.json", (m) => ({ ...m, scenarios: [...m.scenarios, LONG] }));
@@ -456,16 +459,11 @@ test("compare() classifies every criterion id in either side, and the page reads
   assert.match(md, /^\| `profile_as_asked` \| `pass` `true` \| — \| `only_a` \|$/m);
   // Pictures: one the two runs took and that differs in its bytes, one they share, and the two
   // only one of them took.
-  assert.match(md, /^\| `end\.png` \| no \| `\d+` \| `\d+` \|$/m);
+  assert.match(md, /^\| `end\.png` \| no \| `\d+` \| `\d+` \| `1` \(`100` %\) \| `\[0,0,0,0\]` \|$/m);
   assert.match(md, /^\| `frame-1s\.png` \| yes \|/m);
   assert.match(md, /^Only in A: `only-a\.png`$/m);
   assert.match(md, /^Only in B: `only-b\.png`$/m);
-  assert.match(md, /^Not compared pixel by pixel:/m);
-  // And the unit's own line, last.
-  assert.match(
-    md,
-    /^UI journeys in a plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures are not in this verb\.$/m,
-  );
+  assert.match(md, /^Pixels are compared decoded, with no tolerance/m);
 });
 
 // A counter read as a median of a running total says little: `packets_lost` compares as its own
@@ -505,6 +503,114 @@ test("a per-window count the manifest calls `delta` stays a median: its samples 
   // Eight samples a side after the warm-up, seven of them 1: the median is 1 on both sides. Last minus first would read 4 and 8,
   // and a steady 60 a window against a steady 30 would read 0 against 0.
   assert.deepEqual([m.estimator, m.value_a, m.value_b, m.samples_a], ["median", 1, 1, 8]);
+});
+
+test("a counter that falls mid-run is the sum of its rises on both sides, and the row says so", () => {
+  const { a, b } = pair();
+  const write = (dir, values) => {
+    const rows = values.map((v, i) => ({ kind: "metric", source: "browser", ts_unix_ms: 1786940000000 + i * 1000, metrics: { freeze_count: v } }));
+    // An earlier browser row anchors the warm-up, so every counter row is past it.
+    const early = [{ kind: "metric", source: "browser", ts_unix_ms: 1786940000000 - 30000, metrics: { fps: 1 } }];
+    fs.writeFileSync(path.join(dir, "01-stream-hold", "metrics.jsonl"), [...early, ...rows].map((r) => JSON.stringify(r) + "\n").join(""));
+  };
+  write(a, [10, 11, 12, 13, 14, 15]); // rises 5, never falls
+  write(b, [100, 103, 104, 0, 2, 3]); // the source restarted: 3 + 1 + 2 + 1 = 7, where last minus first reads -97
+  const m = compare(a, b).pairs[0].metrics.compared.find((x) => x.key === "freeze_count");
+  assert.deepEqual([m.estimator, m.value_a, m.value_b, m.delta], ["rises", 5, 7, 2]);
+});
+
+test("a 60 s hold and a 240 s hold do not pair: a running total grows with the hold", () => {
+  const { a, b } = pair();
+  edit(b, "01-stream-hold/scenario.json", (sc) => ({ ...sc, params: { ...sc.params, hold_s: 60 } }));
+  const cmp = compare(a, b);
+  assert.deepEqual(cmp.pairs, []);
+  const id = "stream-hold/transport=webrtc/codec=h264/profile=1080p60";
+  assert.deepEqual(cmp.only_a.filter((x) => x.dir === "01-stream-hold"), [{ id, dir: "01-stream-hold" }]);
+  assert.deepEqual(cmp.only_b.filter((x) => x.dir === "01-stream-hold"), [{ id, dir: "01-stream-hold" }]);
+});
+
+/** A PNG of `rows` (each a list of bytes, RGB or RGBA), every row written with `filter`. CRCs are zero: the reader ignores them. */
+function png(rows, { bpp = 3, filter = 0, depth = 8, interlace = 0 } = {}) {
+  const chunk = (type, data) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    return Buffer.concat([length, Buffer.from(type, "latin1"), data, Buffer.alloc(4)]);
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(rows[0].length / bpp, 0);
+  head.writeUInt32BE(rows.length, 4);
+  head.set([depth, bpp === 3 ? 2 : 6, 0, 0, interlace], 8);
+  const raw = rows.flatMap((row, y) => [
+    filter,
+    ...row.map((v, x) => {
+      const left = x >= bpp ? row[x - bpp] : 0;
+      const up = y ? rows[y - 1][x] : 0;
+      const corner = y && x >= bpp ? rows[y - 1][x - bpp] : 0;
+      const p = left + up - corner;
+      const [dl, du, dc] = [Math.abs(p - left), Math.abs(p - up), Math.abs(p - corner)];
+      const paeth = dl <= du && dl <= dc ? left : du <= dc ? up : corner;
+      return (v - [0, left, up, (left + up) >> 1, paeth][filter] + 256) % 256;
+    }),
+  ]);
+  return Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), chunk("IHDR", head), chunk("IDAT", zlib.deflateSync(Buffer.from(raw))), chunk("IEND", Buffer.alloc(0))]);
+}
+
+test("the pixel difference: every row filter reads back, and only the changed pixels are counted and boxed", () => {
+  // 4 wide, 3 high, values far apart so that every filter's prediction matters.
+  const rows = [0, 1, 2].map((y) => Array.from({ length: 12 }, (_, x) => (x * 37 + y * 91) % 256));
+  for (let filter = 0; filter <= 4; filter += 1) assert.deepEqual([...decodePng(png(rows, { filter })).px], rows.flat(), `filter ${filter}`);
+  const other = rows.map((r) => [...r]);
+  other[0][3] ^= 1; // pixel (1,0)
+  other[2][11] ^= 1; // pixel (3,2)
+  const want = { pixels_changed: 2, pixels_changed_pct: 16.667, pixels_box: [1, 0, 3, 2] };
+  assert.deepEqual(pixelDiff(png(rows), png(other, { filter: 4 })), want);
+  // Other bytes, the same pixels: an RGBA picture with full alpha is the RGB one.
+  const rgba = rows.map((r) => r.flatMap((v, x) => (x % 3 === 2 ? [v, 255] : [v])));
+  assert.deepEqual(pixelDiff(png(rows), png(rgba, { bpp: 4, filter: 2 })), { pixels_changed: 0, pixels_changed_pct: 0, pixels_box: null });
+});
+
+test("the pixel difference: what cannot be compared says why and gives no number", () => {
+  const rows = [[1, 2, 3, 4, 5, 6]];
+  const why = (a, b) => [pixelDiff(a, b).pixels_changed, pixelDiff(a, b).pixels_why];
+  assert.deepEqual(why(png(rows), png([[1, 2, 3]])), [null, "sizes_differ"]);
+  for (const bad of [Buffer.from("not a png"), png(rows, { depth: 16 }), png(rows, { interlace: 1 }), png(rows).subarray(0, 40)]) {
+    assert.deepEqual(why(png(rows), bad), [null, "unreadable"]);
+  }
+  // A header that claims a huge picture is refused before anything is inflated.
+  const huge = png(rows);
+  huge.writeUInt32BE(100_000, 16);
+  huge.writeUInt32BE(100_000, 20);
+  assert.equal(decodePng(huge), null);
+});
+
+test("the pixel budget is one for the whole comparison: past it a picture says `budget` and gives no number", () => {
+  const { a, b } = pair();
+  // end.png is 1x1 and differs, so it and its copy cost 2 pixels each.
+  for (const dir of [a, b]) fs.copyFileSync(path.join(dir, "01-stream-hold/shots/end.png"), path.join(dir, "01-stream-hold/shots/end2.png"));
+  const pictures = compare(a, b, { pixelBudget: 2 }).pairs.find((p) => p.dir_a === "01-stream-hold").pictures.pairs;
+  const got = pictures.filter((p) => p.label.startsWith("end")).map((p) => [p.label, p.pixels_changed, p.pixels_why]);
+  assert.deepEqual(got, [["end.png", 1, undefined], ["end2.png", null, "budget"]]);
+});
+
+test("report.html holds the paired pictures and the numbers, and no bundle text is markup", () => {
+  const { a, b, out } = pair();
+  const PAYLOAD = '<script>alert(1)</script>{{FOOTER}}$&';
+  edit(a, "client.json", (c) => ({ ...c, label: PAYLOAD }));
+  const r = run(a, b, out);
+  assert.equal(r.status, 0, r.stderr);
+  const html = read(out, "report.html");
+  assert.doesNotMatch(html, /<script/);
+  assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;{{FOOTER}}$&amp;"), "the text is there as text, unexpanded");
+  assert.doesNotMatch(html.replace("{{FOOTER}}$", ""), /\{\{[A-Z_]+\}\}/, "every placeholder of the template is filled");
+  assert.equal(html.includes(path.dirname(a)), false, "no absolute path");
+  const src = (dir) => `data:image/png;base64,${fs.readFileSync(path.join(dir, "01-stream-hold", "shots", "end.png")).toString("base64")}`;
+  assert.ok(html.includes(src(a)) && html.includes(src(b)), "both sides of the picture");
+  assert.match(html, /1 pixels changed \(100 %\)/);
+  assert.match(html, /<code>browser\.packets_lost<\/code>/);
+  assert.match(html, /<code>regressed<\/code>/);
+  const bare = renderHtml(compare(a, b), { maxBytes: 0 });
+  assert.doesNotMatch(bare, /data:image/);
+  assert.match(bare, /not shown: the report's size bound/);
 });
 
 // A percent is rounded before it is tested, so a rounding that overflows is no percent at all.
@@ -560,15 +666,15 @@ test("within one identity equal params pair first, then by position; a lone one 
     fs.cpSync(path.join(a, "01-stream-hold"), path.join(dir, L), { recursive: true });
     edit(dir, `${L}/scenario.json`, (sc) => ({ ...sc, id: L, params: { ...sc.params, hold_s: 600 } }));
   }
-  // The identity leaves `hold_s` out, so all three share it; A has two of them plus one only it
-  // holds, B the same two in the other order plus one whose directory name is not A's.
+  // The pairing key is the bench identity and `hold_s`: the long hold has its own, and the others share one. A has one more of
+  // those, B one whose directory name is not A's.
   fs.cpSync(path.join(a, "01-stream-hold"), path.join(a, X), { recursive: true });
   edit(a, `${X}/scenario.json`, (sc) => ({ ...sc, id: X }));
   fs.cpSync(path.join(b, "01-stream-hold"), path.join(b, Y), { recursive: true });
   edit(b, `${Y}/scenario.json`, (sc) => ({ ...sc, id: Y }));
   edit(a, "manifest.json", (m) => ({ ...m, scenarios: ["01-stream-hold", "02-input-kbm", L, X] }));
   edit(b, "manifest.json", (m) => ({ ...m, scenarios: [L, "01-stream-hold", "03-transport-fallback", Y] }));
-  // A's second hold is the one that differs, so a pair by position would swap them.
+  // Only the long hold's criteria are replaced, on both sides.
   edit(a, `${L}/scenario.json`, (sc) => ({
     ...sc,
     criteria: [{ id: "second_hold_only", pass: true, observed: 1, expected: "1" }],

@@ -112,10 +112,10 @@ test("the digest names the content, not the place: same files same digest, one b
 
 // ── the handler in a browser context, against a fake route ──────────────────
 
-async function handler(fetchImpl) {
+async function handler(fetchImpl, from = dist) {
   let match;
   let fn;
-  await serveWebDist({ route: async (m, f) => { match = m; fn = f; } }, `${ORIGIN}/`, dist);
+  await serveWebDist({ route: async (m, f) => { match = m; fn = f; } }, `${ORIGIN}/`, from);
   const send = async (method, url) => {
     const out = {};
     const route = {
@@ -144,6 +144,18 @@ test("the handler: only the stack's origin is matched; the API goes on, a file i
   assert.equal(js.headers["content-security-policy"], undefined, "a script needs no copy of the document's headers");
   const miss = (await send("GET", `${ORIGIN}/assets/gone.js`)).fulfilled;
   assert.deepEqual([miss.status, miss.headers["cache-control"]], [404, "no-store"]);
+});
+
+test("the handler counts the files it answered with: a miss, a pass-through and a stack that is down count nothing", async () => {
+  const from = loadWebDist(build());
+  const { send } = await handler(undefined, from);
+  await send("GET", `${ORIGIN}/v1/me`);
+  await send("GET", `${ORIGIN}/assets/gone.js`);
+  await (await handler(async () => { throw new Error("down"); }, from)).send("GET", `${ORIGIN}/`);
+  assert.equal(from.served, 0);
+  await send("GET", `${ORIGIN}/assets/index-abc.js`);
+  await send("GET", `${ORIGIN}/app`);
+  assert.equal(from.served, 2);
 });
 
 test("the handler: a document carries the stack's security headers and nothing else of its answer", async () => {

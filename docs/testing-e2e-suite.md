@@ -89,6 +89,21 @@ error, exit 2), so a typo cannot silently select a default. `params` may be omit
 `expect_marker: true` (set `false` on a non-marker app so `marker_decoded` is recorded as not judged
 and the scenario is judged on the remaining criteria).
 
+**UI journeys in a plan.** `{ "scenario": "ui-journey", "params": { "journey": "user-account" } }` runs one of the journeys
+in `scripts/validate/journeys/` on a page signed in as the run's test user, with a full-page capture in `shots/` that
+`e2e-compare` pairs. `journey` is `user-account` or `user-login-library` (the admin journeys need another identity). It is
+judged on `journey_completed`, `console_errors` and `network_failures`. The user's name, initials and address, device
+names, the timezone and every input and select are painted over in the capture. It launches no session, so `e2e-post`
+skips it.
+
+**Frame pictures at the same app tick.** `frame_every: <n>` (no default) keeps the decoded `<video>` picture at each marker
+frame index that is a multiple of `n`, at most five, as `shots/tick-<index>.png`, so `e2e-compare` pairs two runs' pictures of
+the same app frame and counts the pixels that differ (600 is every 10 s at 60 fps). The index is the app's own, so both runs
+must launch the app fresh. It needs `transport: webrtc`, bench mode and a marker app, and is refused where shots are covered
+(`cover_qr`, Steam). A frame the browser never presented has no picture and shows as "only in A" or "only in B"; the
+`tick-watch` and `tick-pictures` timeline rows say whether the watch started and how many were kept. The marker's own clock
+cells differ in every run.
+
 `profile` is `<height>p<fps>` (`1080p60`, `2160p120`). The Launch options sheet is asked for that frame rate and resolution, so the height must be one the sheet lists for the app: `2160` (the sheet's "4K" row, profile id `4k120` at 120 fps), `1440`, `1080` or `720`. The 4K row is offered only on a codec whose ladder has a 4K rung (AV1 or HEVC on the reference profile), so a `2160p…` entry also sets `codec: av1` or `codec: h265`; with H.264 the sheet keeps 4K disabled.
 
 The run ends with one line:
@@ -466,9 +481,11 @@ test clients, or two runs of one build — and Node 22. No stack, no token, no b
 reads two directories and nothing else. Both bundles are validated first, and an invalid one is
 refused (its problems are printed and nothing is written).
 
-**What it does.** It writes `COMPARE.md` and `compare.json` into `OUT`, a new directory beside `B` by
+**What it does.** It writes `COMPARE.md`, `compare.json` and `report.html` into `OUT`, a new directory beside `B` by
 default (`<B>-compare`). Nothing is written into `A` or `B`, and an `OUT` that exists is refused, so a
-comparison is never overwritten. Neither file holds the time it was written or an absolute path (the runs table does show each run's own start and end), so the same
+comparison is never overwritten. `report.html` is the page for a person: the same runs table, criteria and
+metrics with each pair of pictures side by side, one self-contained file (no script; past 100 MB of
+pictures the rest are named, not embedded). No file holds the time it was written or an absolute path (the runs table does show each run's own start and end), so the same
 two bundles give the same bytes out, in any directory.
 
 - **First, what differed about the runs**: one table of the field, each side's value and whether they
@@ -481,8 +498,9 @@ two bundles give the same bytes out, in any directory.
   under — the scenario's name, then `transport`, `codec`, `profile`, the app and every other param —
   so two scenarios pair exactly when quasar-bench would compare them, and a scenario whose name or
   params either verb refuses is not paired (the poster's other refusals, such as a file it does not
-  write, do not stop a comparison). Within one identity the scenarios whose params are exactly
-  equal pair first (a 60 s hold with the 60 s hold, wherever each plan put it); the rest pair
+  write, do not stop a comparison), and only when their `hold_s` is the same too, since a running
+  total grows with the hold. Within one identity and hold the scenarios whose params are exactly
+  equal pair first (wherever each plan put them); the rest pair
   n-th with n-th in plan order, and the pairs are listed in A's plan order. A scenario in only one
   bundle is listed with its directory name beside its identity, not compared. Every criterion id in
   either side is one row: A's verdict and observed value,
@@ -496,16 +514,21 @@ two bundles give the same bytes out, in any directory.
   after each side's own first browser sample), so the first seconds of a run do not decide the
   number; when either side has no browser sample to anchor it on, neither side is cut and the page
   says so. A running total is not a median: the manifest marks one with `window: cumulative` (such as
-  `packets_lost`), and it is compared as its last sample minus its first. A count already taken per
+  `packets_lost`), and it is compared as its last sample minus its first. When a total falls on a side
+  (the source restarted, or revised it), both sides are the sum of their rises instead and the row says
+  `rises`; a revision downwards is then not subtracted. A count already taken per
   window (`estimator: delta` in the manifest) stays a median: its samples are already differences. The row's
-  `estimator` column says which was used (`delta` or `median`). A percent is rounded before it is
+  `estimator` column says which was used (`delta`, `rises` or `median`). A percent is rounded before it is
   tested, so a rounding that overflows is no percent: the cell is a dash, never `+Infinity`, and
   `compare.json` has `null`. A key with fewer
   than five samples on a side is listed as too few, not compared.
-- **Then the pictures**: `shots/<label>.png` paired by label, whether the bytes are identical, and
-  the two sizes; a picture only one side took is listed.
-- **Last**, what this verb does not do: UI journeys in a
-  plan, decoded-frame pairs at the same reference-app tick, and a pixel difference in pictures.
+- **Then the pictures**: `shots/<label>.png` paired by label, whether the bytes are identical, the
+  two sizes, and the pixels that differ (their count, share and the box around them), compared decoded
+  with no tolerance. Stream pictures differ between any two runs: read how much and where. A picture
+  this cannot read, two of different size, or those past 500 million decoded pixels in one comparison
+  (`budget`) say so instead of a number. A picture only one side
+  took is listed.
+  A `ui-journey` entry's page captures and a `frame_every` entry's app ticks pair the same way.
 
 **How to read the result.** Read `COMPARE.md` first: what the runs differed in, then what moved. It
 carries **no judgement and no threshold** — the numbers are the report — because one pair of runs is
@@ -578,7 +601,8 @@ file system. The directory is read once at the start, so the bytes served are th
 is refused (exit 2, nothing run) when `index.html` is missing, when anything in it is a link or
 other non-regular file, when it holds more than 200 MB, or when a file has an extension outside the
 table the runner knows (what Vite emits: html, js, css, json, webmanifest, svg, images, fonts, wasm,
-map, txt, sh).
+map, txt, sh). A run that answered no request from the directory writes no bundle (exit 2): the page
+was not reached on the stack's own origin, so the build under test never loaded.
 
 **How to read the result.** `builds.json` says `web: {"source": "web-dist", "sha256": ...,
 "files": N}` and `manifest.json` has `web_build: {"served_by": "runner", "source": "web-dist"}`. The
@@ -733,7 +757,7 @@ motion and motion that cancels are different bundles.
 | `pointer_lock_taken` | `document.pointerLockElement` is the stream surface after the click on the "Click to play" layer, or on the HUD's "Capture input" button when no layer appeared within the wait and no lock was held (cause unknown); `pass: null` when no first frame was seen (the sequence was not sent) |
 | `keys_match`, `buttons_match`, `motion_sum_matches` | `pass: null`. The reference app does not log individual keys, buttons or motion (its echo is one bit) and the runner cannot see the page's input channel. Needs the app's own input log on the host: one line per key and mouse button down and up (by name), per wheel step and per relative motion (`dx`, `dy`), each with the host's time, readable per session by the host half. `motion_sum_matches`'s `expected` also says how many `mousemove` events the page received, their sum, and the sum sent |
 | `nothing_held_at_end` | every key and button the page was sent down was also sent up, as the page received them. The product's own held-key set is not exposed, so a key the page failed to release on the host is not seen here |
-| `input_to_photon_ms` | `pass: null` (no limit is calibrated); `expected` carries the count, median and max of the samples from eight `__qBench.pressKey` rounds. A sample that is not a finite number is not counted; none at all says the marker echoed no key |
+| `input_to_photon_ms` | `pass: null` (no limit is calibrated); `expected` carries the count, median and max of the samples from twelve `__qBench.pressKey` rounds. A sample that is not a finite number is not counted; none at all says the marker echoed no key. The bench windows go to `metrics.jsonl`, so `e2e-compare` shows `browser.i2p_p50_ms` and `browser.i2p_max_ms` between two runs |
 
 ### The gamepad matrix (input-gamepad, #1283)
 

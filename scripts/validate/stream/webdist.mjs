@@ -50,7 +50,8 @@ export function loadWebDist(dir, max = MAX_BYTES) {
   if (!files.has("index.html")) throw new Error("WEB_DIST has no index.html at its top");
   const h = crypto.createHash("sha256");
   for (const r of [...files.keys()].sort()) h.update(`${r}\0${crypto.createHash("sha256").update(files.get(r).body).digest("hex")}\n`);
-  return { files, sha256: h.digest("hex"), count: files.size };
+  // `served` counts the files a browser context was answered with: a run that served none did not test this build.
+  return { files, sha256: h.digest("hex"), count: files.size, served: 0 };
 }
 
 /** What builds.json records for the web build: the digest and the count, no path. */
@@ -95,6 +96,7 @@ export async function serveWebDist(context, baseUrl, dist) {
         for (const k of SECURITY_HEADERS) if (theirs[k] !== undefined) headers[k] = theirs[k];
       } catch { return route.fulfill({ status: 502, headers: { "cache-control": "no-store" }, body: "the stack did not answer" }); }
     }
+    if (d.status === 200) dist.served += 1;
     return route.fulfill({ status: d.status, headers, body: d.body ?? d.why });
   });
 }
