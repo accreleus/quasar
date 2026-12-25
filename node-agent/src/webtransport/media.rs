@@ -639,9 +639,7 @@ impl Media {
     /// metrics go back to the standard encoder (amendments 113, 122): whatever serves the
     /// session next, a WebRTC peer or another tap, must not inherit the flag.
     fn leave_pyrowave(st: &mut State) {
-        if !std::mem::take(&mut st.on_pyrowave) {
-            return;
-        }
+        st.on_pyrowave = false;
         if let Some(m) = st.metrics.as_ref().and_then(std::sync::Weak::upgrade) {
             m.set_pyrowave_active(false);
         }
@@ -1004,7 +1002,6 @@ impl Media {
             if let Some(old) = st.client.take() {
                 let _ = old.gone.set(Gone::SessionEnded);
             }
-            Self::leave_pyrowave(&mut st);
         }
         self.revoke(&mut hold);
         drop(hold);
