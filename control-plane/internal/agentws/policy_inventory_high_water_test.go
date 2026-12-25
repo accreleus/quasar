@@ -2,7 +2,12 @@ package agentws
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/accreleus/quasar/control-plane/internal/hostcfg"
 )
@@ -119,4 +124,46 @@ func TestInventoryHighWaterNearTheEndOfBigintKeepsTheJournalGated(t *testing.T) 
 			}
 		})
 	}
+}
+
+// #1875 over the socket: the database was restored to before every gop edit of an
+// agent whose journal took gop up to revision 7. The next edit must reach the
+// agent above that mark, and the agent's acceptance must be recorded.
+func TestRestoredHostTakesTheNextEditAboveTheAgentMark(t *testing.T) {
+	pool := testPool(t)
+	store := hostcfg.NewStore(pool)
+	ctx := context.Background()
+	h := NewHandler(pool, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, store, nil)
+	t.Cleanup(h.Close)
+	const mark = 7
+	agent, _ := connectTypedAgentAt(t, pool, h, hostcfg.NextSessionPolicyGroups(), nil,
+		map[string]string{"idle_timeout_secs": "0", "gop": strconv.Itoa(mark)})
+	view, err := store.GetPolicy(ctx, agent.hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SavePolicy(ctx, agent.hostID, view.Revision, map[string]hostcfg.PolicyChoice{
+		"gop": {Source: "explicit", Value: policyExplicit["gop"]},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	offer := agent.collectOffers(t, 1)["gop"]
+	// The agent answers stale_revision below its mark and revision_conflict at it.
+	if revision, err := strconv.ParseInt(fmt.Sprint(offer["revision"]), 10, 64); err != nil || revision <= mark {
+		t.Fatalf("offer revision %v is not above the agent's mark %d (%v)", offer["revision"], mark, err)
+	}
+	agent.send(t, map[string]any{
+		"type": "config_policy_state", "attempt_id": offer["attempt_id"], "host_id": agent.hostID,
+		"group": "gop", "revision": offer["revision"], "content_sha256": offer["content_sha256"], "scope": "next_session",
+		"grant_boot_incarnation": offer["boot_incarnation"], "grant_connection_incarnation": offer["connection_incarnation"],
+		"journal_sequence": "1", "phase": "applied", "active_scope": "next_session", "error": nil,
+		"evidence": map[string]any{
+			"revision": offer["revision"], "content_sha256": offer["content_sha256"], "resolved_settings": offer["resolved_settings"],
+			"agent_process_id": "4242", "observed_at": time.Now().UTC().Format(time.RFC3339), "evidence_ids": []string{},
+		},
+	})
+	waitUntil(t, "the agent's acceptance recorded", func() bool {
+		view, err := store.GetPolicy(ctx, agent.hostID)
+		return err == nil && view.Groups["gop"].Status == "applied" && view.Groups["gop"].DesiredRevision == fmt.Sprint(offer["revision"])
+	})
 }

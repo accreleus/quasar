@@ -104,21 +104,44 @@ func TestAgentHighWaterNotAheadChangesNothing(t *testing.T) {
 }
 
 // Restored below the mark, then edited up to it before the agent came back: the
-// journal holds other choices at that revision and the agent answers revision_conflict.
+// journal holds other choices at that revision and the agent answers
+// revision_conflict. A mark without any entry there is no ordinary host either.
 func TestRestoredDatabaseEditedUpToTheAgentMarkTakesAFreshRevision(t *testing.T) {
+	for name, journal := range map[string]map[JournaledCandidate]bool{
+		"other choices journaled": {{Group: "idle_timeout_secs", Revision: "1", Digest: strings.Repeat("b", 64)}: true},
+		"no entry at the mark":    nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, store, hostID, connection := highWaterHost(t)
+			ctx := context.Background()
+			marks := map[string]string{"idle_timeout_secs": "1"}
+			advanced, err := store.AdvancePolicyPastHighWater(ctx, hostID, connection, marks, journal)
+			if err != nil || !advanced {
+				t.Fatalf("advanced=%v err=%v", advanced, err)
+			}
+			if revision, group := idleGroup(t, store, hostID); revision != "2" || group.DesiredRevision != "2" || group.Status != "pending" {
+				t.Fatalf("revision=%s group=%+v, want both at 2 and pending", revision, group)
+			}
+			if again, err := store.AdvancePolicyPastHighWater(ctx, hostID, connection, marks, journal); err != nil || again {
+				t.Fatalf("repeat: advanced=%v err=%v", again, err)
+			}
+		})
+	}
+}
+
+// Another group's mark above the host revision means a restore: every group at
+// its own mark moves too, even one whose journal entry matches.
+func TestGroupAtItsMarkMovesWhenAnotherGroupHoldsAHigherMark(t *testing.T) {
 	_, store, hostID, connection := highWaterHost(t)
-	ctx := context.Background()
-	marks := map[string]string{"idle_timeout_secs": "1"}
-	journal := map[JournaledCandidate]bool{{Group: "idle_timeout_secs", Revision: "1", Digest: strings.Repeat("b", 64)}: true}
-	advanced, err := store.AdvancePolicyPastHighWater(ctx, hostID, connection, marks, journal)
+	_, group := idleGroup(t, store, hostID)
+	journal := map[JournaledCandidate]bool{{Group: "idle_timeout_secs", Revision: "1", Digest: *group.DesiredDigest}: true}
+	advanced, err := store.AdvancePolicyPastHighWater(context.Background(), hostID, connection,
+		map[string]string{"idle_timeout_secs": "1", "gop": "5"}, journal)
 	if err != nil || !advanced {
 		t.Fatalf("advanced=%v err=%v", advanced, err)
 	}
-	if revision, group := idleGroup(t, store, hostID); revision != "2" || group.DesiredRevision != "2" || group.Status != "pending" {
-		t.Fatalf("revision=%s group=%+v, want both at 2 and pending", revision, group)
-	}
-	if again, err := store.AdvancePolicyPastHighWater(ctx, hostID, connection, marks, journal); err != nil || again {
-		t.Fatalf("repeat: advanced=%v err=%v", again, err)
+	if revision, group := idleGroup(t, store, hostID); revision != "6" || group.DesiredRevision != "6" || group.Status != "pending" {
+		t.Fatalf("revision=%s group=%+v, want both at 6 and pending", revision, group)
 	}
 }
 

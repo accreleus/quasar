@@ -109,6 +109,13 @@ func (a typedAgent) collectOffers(t *testing.T, want int) map[string]map[string]
 
 func connectTypedAgent(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised []string, capacityExtra map[string]any) (typedAgent, []string) {
 	t.Helper()
+	return connectTypedAgentAt(t, pool, h, advertised, capacityExtra, map[string]string{})
+}
+
+// connectTypedAgentAt is connectTypedAgent for an agent whose journal already
+// holds these per-group revision high-water marks.
+func connectTypedAgentAt(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised []string, capacityExtra map[string]any, highWater map[string]string) (typedAgent, []string) {
+	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
@@ -147,7 +154,7 @@ func connectTypedAgent(t *testing.T, pool *pgxpool.Pool, h *Handler, advertised 
 	agent.send(t, map[string]any{
 		"type": "config_policy_journal_inventory_page", "inventory_id": request["inventory_id"],
 		"snapshot_id": "00000000-0000-4000-8000-000000000336", "cursor": nil, "next_cursor": nil,
-		"revision_high_water": map[string]string{}, "active_snapshots": snapshots, "entries": []any{},
+		"revision_high_water": highWater, "active_snapshots": snapshots, "entries": []any{},
 	})
 	delivery := agent.readUntil(t, "config_update")
 	for delivery["settings_delivery_id"] == nil {
